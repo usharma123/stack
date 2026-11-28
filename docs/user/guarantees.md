@@ -161,23 +161,50 @@ the lease is kept and `owner_unknown` says
 
 ## Security model
 
-Stack isolates checkouts from each other's mistakes, not users or processes from each other.
+By default, Stack isolates checkouts from each other's mistakes (checkout hygiene), not users or
+processes from each other. Opt-in M1 controls harden local endpoints, command environments, and
+MCP scope; OS-level execution sandboxing (Landlock/Seatbelt) and active containment/canaries are
+future work (`stack doctor` reports host kernel capabilities read-only).
 
-- **Loopback is trusted.** Services listen on `127.0.0.1` without authentication: Postgres
-  with `trust` authentication, Redis without a password, CockroachDB `--insecure`, SpiceDB with
-  a well-known development key. Any process on the machine, of any user, can connect to them.
-  Do not put data in them that other local users must not read or change, and do not run
-  Stack on a host shared with users you do not trust.
-- **Your user is the boundary.** Stack, its supervisors, its services and `stack mcp` run as
-  you, with your files and environment. The supervisor's records are readable by your user
-  alone, but any process running as you can read or change Stack's state, and can run fnox for
-  secrets that were not granted. Instance tokens and identity checks tell instances apart;
-  they are not credentials and do not authenticate anyone.
+- **Default loopback mode (`local_endpoints = "legacy"`).** Services listen on `127.0.0.1`
+  without authentication: Postgres with `trust` authentication, Redis without a password,
+  CockroachDB `--insecure`, SpiceDB with a well-known development key. Any process on the
+  machine, of any user, can connect to them. Do not put data in them that other local users
+  must not read or change, and do not run legacy mode on a host shared with untrusted users.
+- **Opt-in authenticated loopback and UDS (`[security] local_endpoints = "auth" | "uds"`).**
+  Project-only (`stack.toml`, not bundles), for Postgres and Redis:
+  - `"auth"` generates ephemeral 256-bit per-session credentials on `127.0.0.1`: Postgres runs
+    with a runtime `pg_hba.conf` requiring `scram-sha-256` (applying a salted SCRAM verifier via
+    single-user stdin without altering `data_dir/pg_hba.conf`), and Redis runs with a `0600`
+    `--aclfile` holding only a `#<sha256>` hash.
+  - `"uds"` disables TCP listening (`listen_addresses = ''` / `--port 0`) and binds Unix domain
+    sockets inside a `0700` per-checkout directory, still requiring ephemeral per-session auth.
+    **Permission limits:** `0700` directory and socket permissions isolate other local OS users;
+    same-UID processes still require the ephemeral credentials or future OS sandboxing. Unix
+    socket paths are constrained by `sun_path` (104 bytes on macOS, 108 on Linux); when
+    `$STACK_STATE_DIR` is too deep, Stack falls back to `/tmp/st-<uid>-<key>`.
+  - Ephemeral credentials live only in `<supervisor_dir>/auth/session-auth.json` (`0700`/`0600`),
+    rotate on start/restart, are deleted on `stack down`, and never enter `argv`, `stack.lock`,
+    `.config/mise/conf.d/stack.toml`, `session.json`, `spec.json`, `state.json`, `ports.json`,
+    `data.json`, `identities.json`, `status`/`up` endpoints, `logs`, or captured `--json`/MCP
+    outputs. Snapshots remain compatible across `legacy`, `auth`, and `uds`.
+- **Opt-in clean environments (`--clean-env` / `[security] clean_env = true`).** Strips ambient
+  caller environment variables (such as cloud credentials or `SSH_AUTH_SOCK`) down to a minimal
+  allowlist before overlaying stack `[env]`, verified endpoints, and granted secrets.
+- **Your user is still the OS boundary.** Stack, its supervisors, its services and `stack mcp`
+  run as you, with your files and environment. Any process running as your UID can read or
+  change Stack's state (including `0600` files owned by you) and can run `fnox` directly for
+  ungranted secrets. Instance tokens and identity checks tell instances apart; they are not
+  credentials.
 - **Bundles and tasks are code you run.** A bundle's tasks, `setup` commands, identity probes
   and service commands run with your privileges. Review a bundle like any other dependency.
-- **MCP roots are not a sandbox.** An agent connected over MCP can act on every checkout Stack
-  has records for on the machine; see [coding agents](agents.md#connect-over-mcp). Deleting
-  service data of checkouts selected machine-wide by labels needs `stack mcp --allow-host-purge`.
+- **MCP authorization.** Without `--scope`, MCP roots and `dir` are not a sandbox: an agent can
+  act on every checkout Stack has records for on the machine (deleting service data selected
+  machine-wide by labels needs `--allow-host-purge`). Start `stack mcp --scope <dir>` to
+  confine every call to checkouts inside `<dir>`, rejecting outside paths, symlink escapes,
+  upward discovery past `<dir>`, machine-wide tools (`stack_gc`, `stack_ps`, `stack_mv`), and
+  cross-checkout fleet selectors (`all`, `project`, `labels`) with `scope_denied`. See
+  [coding agents](agents.md#connect-over-mcp).
 
 Reporting a vulnerability: see [SECURITY.md](../../SECURITY.md).
 

@@ -176,6 +176,23 @@ pub struct ProjectManifest {
     /// Session defaults (`default_ttl`). Project only; a bundle cannot set it.
     #[serde(default)]
     pub session: Option<SessionSettings>,
+    /// Opt-in local security controls (`local_endpoints`, `clean_env`). Project only; a bundle
+    /// cannot set it.
+    #[serde(default)]
+    pub security: Option<SecuritySettings>,
+}
+
+/// `[security]` in stack.toml.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecuritySettings {
+    /// Local endpoint mode for Postgres and Redis: `"legacy"` (default), `"auth"` (ephemeral
+    /// per-session auth on loopback TCP), or `"uds"` (0700 Unix domain sockets + ephemeral auth).
+    #[serde(default)]
+    pub local_endpoints: Option<String>,
+    /// Strip ambient caller environment variables on `stack exec` and `stack run` by default.
+    #[serde(default)]
+    pub clean_env: Option<bool>,
 }
 
 /// `[session]` in stack.toml.
@@ -203,9 +220,31 @@ impl ProjectManifest {
             Err(e) => Err(invalid(e.message)),
         }
     }
-}
 
-/// `[skills]` in stack.toml.
+    /// Resolved `[security]` settings, validated (`manifest_invalid` on unknown mode).
+    pub fn security_policy(&self) -> Result<crate::security::SecurityPolicy> {
+        let Some(sec) = &self.security else {
+            return Ok(crate::security::SecurityPolicy::default());
+        };
+        let local_endpoints = match sec.local_endpoints.as_deref() {
+            None | Some("legacy") => crate::security::LocalEndpoints::Legacy,
+            Some("auth") => crate::security::LocalEndpoints::Auth,
+            Some("uds") => crate::security::LocalEndpoints::Uds,
+            Some(other) => {
+                return Err(StackError::new(
+                    "manifest_invalid",
+                    format!("{PROJECT_FILE}: [security] local_endpoints {other:?} is not supported"),
+                )
+                .hint("use \"legacy\" (default), \"auth\" (ephemeral TCP auth) or \"uds\" (0700 Unix domain sockets + auth)")
+                .with_detail(serde_json::json!({ "file": PROJECT_FILE, "key": "security.local_endpoints", "value": other })));
+            }
+        };
+        Ok(crate::security::SecurityPolicy {
+            local_endpoints,
+            clean_env: sec.clean_env.unwrap_or(false),
+        })
+    }
+}
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SkillsConfig {
@@ -335,6 +374,7 @@ pub fn read_project(root: &Path) -> Result<ProjectManifest> {
     })?;
     let project: ProjectManifest = parse(&text).map_err(|e| e.into_error("manifest_invalid", &path, None))?;
     project.default_ttl_secs()?;
+    project.security_policy()?;
     Ok(project)
 }
 

@@ -663,3 +663,148 @@ fn resp_lengths_must_be_written_as_redis_writes_them() {
     failed(&ask(b"*00\r\n"), "malformed reply");
     assert_eq!(ask(b"*2\r\n$3\r\ndir\r\n$0\r\n\r\n"), Asked::Answer("dir\n\n".into()));
 }
+
+#[test]
+fn auth_and_uds_targets_parse_expected_urls_and_reject_others() {
+    let pg_tcp = postgres_auth_target("postgresql://postgres:secret@127.0.0.1:5432/postgres").unwrap();
+    assert_eq!(pg_tcp.endpoint, Endpoint::Tcp("127.0.0.1:5432".parse().unwrap()));
+    assert_eq!(pg_tcp.password.as_deref(), Some("secret"));
+
+    #[cfg(unix)]
+    {
+        let pg_uds = postgres_auth_target("postgresql://postgres:secret@/postgres?host=%2Ftmp%2Fst&port=25432").unwrap();
+        assert_eq!(pg_uds.endpoint, Endpoint::Unix(PathBuf::from("/tmp/st/.s.PGSQL.25432")));
+        assert_eq!(pg_uds.password.as_deref(), Some("secret"));
+
+        let redis_uds = redis_auth_target("unix://:secret@/tmp/st/redis.sock").unwrap();
+        assert_eq!(redis_uds.endpoint, Endpoint::Unix(PathBuf::from("/tmp/st/redis.sock")));
+        assert_eq!(redis_uds.password.as_deref(), Some("secret"));
+    }
+
+    let redis_tcp = redis_auth_target("redis://:secret@127.0.0.1:6379").unwrap();
+    assert_eq!(redis_tcp.endpoint, Endpoint::Tcp("127.0.0.1:6379".parse().unwrap()));
+    assert_eq!(redis_tcp.password.as_deref(), Some("secret"));
+
+    assert_eq!(postgres_auth_target("postgresql://postgres:s@/postgres?host=relative&port=5432"), None);
+    assert_eq!(redis_auth_target("unix://relative/redis.sock"), None);
+}
+
+#[test]
+fn postgres_auth_requires_scram_sha_256_and_verifies_server_signature() {
+    // Server returning AuthenticationOk without SCRAM when require_auth is true must fail.
+    let (addr, server) = scripted(answering(vec![row(&[Some(b"/data/pg")])]));
+    let url = format!("postgresql://postgres:pw@{addr}/postgres");
+    failed(&postgres_auth_seeing(&url, &[], None, QUERY, None), "without SCRAM-SHA-256");
+    server.join().unwrap();
+
+    // Full SCRAM-SHA-256 handshake over TCP.
+    let password = "correct-ephemeral-password-12345";
+    let salt = [7u8; 16];
+    let salted = crate::security::pbkdf2_hmac_sha256(password.as_bytes(), &salt, 4096);
+    let server_key = crate::security::hmac_sha256(&salted, b"Server Key");
+    let client_key = crate::security::hmac_sha256(&salted, b"Client Key");
+    let stored_key = Sha256::digest(client_key);
+
+    let run_scram = |tamper_sig: bool| -> Asked {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut c, _) = listener.accept().unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let read_exact = |c: &mut TcpStream, n: usize| -> Vec<u8> {
+                let mut b = vec![0u8; n];
+                c.read_exact(&mut b).unwrap();
+                b
+            };
+            // 1. Read startup.
+            let len = u32::from_be_bytes(read_exact(&mut c, 4).try_into().unwrap()) as usize;
+            let _ = read_exact(&mut c, len - 4);
+            // 2. Send AuthenticationSASL offering SCRAM-SHA-256.
+            let mut sasl = 10u32.to_be_bytes().to_vec();
+            sasl.extend_from_slice(b"SCRAM-SHA-256\0\0");
+            c.write_all(&msg(b'R', &sasl)).unwrap();
+            // 3. Read SASLInitialResponse ('p').
+            let hdr = read_exact(&mut c, 5);
+            assert_eq!(hdr[0], b'p');
+            let plen = u32::from_be_bytes(hdr[1..5].try_into().unwrap()) as usize;
+            let body = read_exact(&mut c, plen - 4);
+            let mech_end = body.iter().position(|b| *b == 0).unwrap();
+            assert_eq!(&body[..mech_end], b"SCRAM-SHA-256");
+            let client_first = std::str::from_utf8(&body[mech_end + 5..]).unwrap();
+            let client_first_bare = client_first.strip_prefix("n,,").unwrap();
+            let cnonce = client_first_bare.split(',').find_map(|p| p.strip_prefix("r=")).unwrap();
+            // 4. Send AuthenticationSASLContinue (code 11).
+            let server_nonce = format!("{cnonce}servernonce");
+            let server_first = format!("r={server_nonce},s={},i=4096", crate::security::base64_encode(&salt));
+            let mut cont = 11u32.to_be_bytes().to_vec();
+            cont.extend_from_slice(server_first.as_bytes());
+            c.write_all(&msg(b'R', &cont)).unwrap();
+            // 5. Read SASLResponse ('p') and verify client proof.
+            let hdr = read_exact(&mut c, 5);
+            assert_eq!(hdr[0], b'p');
+            let plen = u32::from_be_bytes(hdr[1..5].try_into().unwrap()) as usize;
+            let client_final = String::from_utf8(read_exact(&mut c, plen - 4)).unwrap();
+            let (without_proof, proof_b64) = client_final.rsplit_once(",p=").unwrap();
+            let auth_msg = format!("{client_first_bare},{server_first},{without_proof}");
+            let client_sig = crate::security::hmac_sha256(&stored_key, auth_msg.as_bytes());
+            let got_proof = crate::security::base64_decode(proof_b64).unwrap();
+            let recovered_key: Vec<u8> = got_proof.iter().zip(client_sig.iter()).map(|(a, b)| a ^ b).collect();
+            assert_eq!(Sha256::digest(&recovered_key).as_slice(), stored_key.as_slice());
+            // 6. Send AuthenticationSASLFinal (code 12) + AuthenticationOk + ReadyForQuery.
+            let mut sig = crate::security::hmac_sha256(&server_key, auth_msg.as_bytes());
+            if tamper_sig {
+                sig[0] ^= 0xff;
+            }
+            let server_final = format!("v={}", crate::security::base64_encode(&sig));
+            let mut fin = 12u32.to_be_bytes().to_vec();
+            fin.extend_from_slice(server_final.as_bytes());
+            let mut ok_seq = msg(b'R', &fin);
+            ok_seq.extend(auth(0));
+            ok_seq.extend(ready());
+            let _ = c.write_all(&ok_seq);
+            if !tamper_sig {
+                let hdr = read_exact(&mut c, 5);
+                let qlen = u32::from_be_bytes(hdr[1..5].try_into().unwrap()) as usize;
+                let _ = read_exact(&mut c, qlen - 4);
+                let mut ans = description(1);
+                ans.extend(row(&[Some(b"/data/scram")]));
+                ans.extend(complete());
+                ans.extend(ready());
+                let _ = c.write_all(&ans);
+            }
+        });
+        let url = format!("postgresql://postgres:{password}@{addr}/postgres");
+        let asked = postgres_auth_seeing(&url, &[], None, QUERY, None);
+        handle.join().unwrap();
+        asked
+    };
+
+    assert_eq!(run_scram(false), Asked::Answer("/data/scram\n".into()));
+    failed(&run_scram(true), "signature verification failed");
+}
+
+#[cfg(unix)]
+#[test]
+fn redis_auth_works_over_unix_domain_socket_with_peer_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("redis.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    let pw = "redis-uds-password-xyz123456";
+    let expected_pw = pw.to_string();
+    let handle = std::thread::spawn(move || {
+        let (mut c, _) = listener.accept().unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut buf = [0u8; 256];
+        let n = c.read(&mut buf).unwrap();
+        let auth_cmd = String::from_utf8_lossy(&buf[..n]);
+        assert!(auth_cmd.contains("AUTH") && auth_cmd.contains(&expected_pw), "{auth_cmd:?}");
+        c.write_all(b"+OK\r\n").unwrap();
+        let n = c.read(&mut buf).unwrap();
+        assert!(String::from_utf8_lossy(&buf[..n]).contains("CONFIG"));
+        c.write_all(b"*2\r\n$3\r\ndir\r\n$11\r\n/data/redis\r\n").unwrap();
+    });
+    let url = format!("unix://:{pw}@{}", sock.display());
+    let asked = redis_dir_auth_seeing(&url, &[], None, Some(std::process::id()));
+    handle.join().unwrap();
+    assert_eq!(asked, Asked::Answer("dir\n/data/redis\n".into()));
+}

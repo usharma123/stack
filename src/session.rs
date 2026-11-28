@@ -357,9 +357,10 @@ fn verify_all(
     report: &Report,
     env: &IndexMap<String, String>,
     statuses: &[DaemonStatus],
+    auth: Option<&crate::security::SessionAuth>,
     timings: &Timings,
 ) -> Vec<Check> {
-    verify_some(root, report, env, statuses, timings, None)
+    verify_some(root, report, env, statuses, auth, timings, None)
 }
 
 /// [`verify_all`] for `only` those services (all when `None`), in manifest order.
@@ -368,6 +369,7 @@ fn verify_some(
     report: &Report,
     env: &IndexMap<String, String>,
     statuses: &[DaemonStatus],
+    auth: Option<&crate::security::SessionAuth>,
     timings: &Timings,
     only: Option<&[String]>,
 ) -> Vec<Check> {
@@ -375,6 +377,7 @@ fn verify_some(
     let check = |&(name, service): &(&String, &Service)| {
         let port = report.ports.get(name).copied();
         let status = statuses.iter().find(|d| d.name == *name);
+        let service_auth = auth.and_then(|a| a.services.get(name));
         let mut check = Check {
             service: name.clone(),
             ready: false,
@@ -393,7 +396,7 @@ fn verify_some(
         };
         let token = report.identities.get(name).map(String::as_str);
         let started = Instant::now();
-        let verified = verify_one(root, service, port, status, env, token);
+        let verified = verify_one(root, service, port, status, env, service_auth, token);
         if timings.enabled() {
             timings.record(&format!("verify.{name}"), started.elapsed());
         }
@@ -462,6 +465,7 @@ fn verify_one(
     port: Option<u16>,
     status: Option<&DaemonStatus>,
     env: &IndexMap<String, String>,
+    service_auth: Option<&crate::security::ServiceAuth>,
     token: Option<&str>,
 ) -> std::result::Result<Identity, (ReasonCode, String)> {
     use ReasonCode as R;
@@ -480,9 +484,21 @@ fn verify_one(
             return Err((R::WrongPort, format!("running on port {actual}, but this checkout is assigned {port}; run `stack down && stack up`")));
         }
     }
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    TcpStream::connect_timeout(&addr, Duration::from_millis(500))
-        .map_err(|_| (R::PortClosed, format!("port {port} is not accepting connections")))?;
+    let uds_mode = service_auth.is_some_and(|a| a.mode.is_uds());
+    if uds_mode {
+        #[cfg(unix)]
+        {
+            let sock = service_auth
+                .and_then(|a| a.socket_path.as_deref())
+                .ok_or((R::PortClosed, "no Unix socket path recorded for this service".to_string()))?;
+            std::os::unix::net::UnixStream::connect(sock)
+                .map_err(|_| (R::PortClosed, format!("socket {} is not accepting connections", sock.display())))?;
+        }
+    } else {
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        TcpStream::connect_timeout(&addr, Duration::from_millis(500))
+            .map_err(|_| (R::PortClosed, format!("port {port} is not accepting connections")))?;
+    }
 
     let (var, bin) = match service.preset.as_deref() {
         Some("postgres") => ("DATABASE_URL", "psql"),
@@ -507,19 +523,17 @@ fn verify_one(
         .as_deref()
         .ok_or((R::ProbeFailed, "supervisor did not report a data directory".to_string()))?;
     let query = "select current_setting('data_directory')";
-    let args: Vec<&str> = match bin {
-        // `-X`: no ~/.psqlrc, whose settings (`\timing`, say) would change what it prints.
-        "psql" => vec!["-X", url, "-Atc", query],
-        _ => vec!["-u", url, "--no-auth-warning", "config", "get", "dir"],
-    };
+    let authenticated = service_auth.is_some_and(|a| a.mode.is_authenticated());
     // Asked over the wire when that is exactly the client's question; the client otherwise.
-    let asked = match bin {
-        "psql" => crate::wire::postgres(url, env, query),
-        _ => crate::wire::redis_dir(url, env),
+    let asked = match (bin, authenticated) {
+        ("psql", true) => crate::wire::postgres_auth(url, env, query, status.pid),
+        ("psql", false) => crate::wire::postgres(url, env, query),
+        (_, true) => crate::wire::redis_dir_auth(url, env, status.pid),
+        (_, false) => crate::wire::redis_dir(url, env),
     };
     let out = match asked {
         crate::wire::Asked::Answer(out) => out,
-        crate::wire::Asked::Fallback(_) => run_probe(env, bin, &args).map_err(|why| (R::ProbeFailed, why))?,
+        crate::wire::Asked::Fallback(_) => run_client_probe(env, bin, url, query).map_err(|why| (R::ProbeFailed, why))?,
         crate::wire::Asked::Failed(why) => return Err((R::ProbeFailed, why)),
     };
     let reported = out
@@ -597,6 +611,72 @@ fn same_path(a: &str, b: &str) -> bool {
 /// Bytes of client output kept. The probes print one short line; more is not an answer.
 const PROBE_OUTPUT_LIMIT: usize = 16 * 1024;
 
+/// Run `psql` or `redis-cli` as a fallback probe without ever placing a password in `argv`.
+/// Passwords embedded in a URL are stripped from the argument and moved into `PGPASSWORD` /
+/// `REDISCLI_AUTH` in the child environment, and `unix://` Redis URLs use `-s <socket>`.
+fn run_client_probe(
+    env: &IndexMap<String, String>,
+    bin: &str,
+    url: &str,
+    query: &str,
+) -> std::result::Result<String, String> {
+    let mut probe_env = env.clone();
+    match bin {
+        "psql" => {
+            let (clean_url, pw) = strip_url_password(url);
+            if let Some(pw) = pw {
+                probe_env.entry("PGPASSWORD".into()).or_insert(pw);
+            }
+            // `-X`: no ~/.psqlrc, whose settings (`\timing`, say) would change what it prints;
+            // `-w`: never prompt interactively on /dev/tty.
+            run_probe(&probe_env, bin, &["-X", "-w", &clean_url, "-Atc", query])
+        }
+        _ => {
+            if let Some(rest) = url.strip_prefix("unix://") {
+                let (pw, sock) = match rest.split_once('@') {
+                    Some((userinfo, path)) if !userinfo.contains('/') => {
+                        let pw = userinfo.split_once(':').map(|(_, p)| p.to_string());
+                        (pw, path)
+                    }
+                    _ => (None, rest),
+                };
+                if let Some(pw) = pw {
+                    probe_env.entry("REDISCLI_AUTH".into()).or_insert(pw);
+                }
+                run_probe(&probe_env, bin, &["-s", sock, "--no-auth-warning", "config", "get", "dir"])
+            } else {
+                let (clean_url, pw) = strip_url_password(url);
+                if let Some(pw) = pw {
+                    probe_env.entry("REDISCLI_AUTH".into()).or_insert(pw);
+                }
+                run_probe(&probe_env, bin, &["-u", &clean_url, "--no-auth-warning", "config", "get", "dir"])
+            }
+        }
+    }
+}
+
+/// Remove any `:password` from a URL's authority component and return `(cleaned_url, password)`.
+fn strip_url_password(url: &str) -> (String, Option<String>) {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return (url.to_string(), None);
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    let suffix = &rest[end..];
+    let Some((userinfo, hostport)) = authority.rsplit_once('@') else {
+        return (url.to_string(), None);
+    };
+    let Some((user, pw)) = userinfo.split_once(':') else {
+        return (url.to_string(), None);
+    };
+    let clean_auth = if user.is_empty() {
+        hostport.to_string()
+    } else {
+        format!("{user}@{hostport}")
+    };
+    (format!("{scheme}://{clean_auth}{suffix}"), Some(pw.to_string()))
+}
+
 /// Run a client binary from the stack's PATH with a hard deadline. Like identity probes, it runs
 /// in its own process group, which is killed at the deadline or on completion, and its output is
 /// bounded.
@@ -662,7 +742,7 @@ fn binding_vars(
         ]
         .map(String::from)
         .to_vec(),
-        Some("redis") => vec!["REDIS_URL".into()],
+        Some("redis") => ["REDIS_URL", "REDIS_SOCKET", "REDISCLI_AUTH"].map(String::from).to_vec(),
         _ => Vec::new(),
     };
     let folded = name.to_uppercase().replace('-', "_");
@@ -697,7 +777,10 @@ fn binding_vars(
 /// a variable that names a key, token, secret or password is left out (SpiceDB's preshared
 /// key), and a password inside a URL is masked.
 fn endpoints(name: &str, service: &Service, port: u16, env: &IndexMap<String, String>) -> BTreeMap<String, String> {
-    let rendered = mise::service_urls(name, service.preset.as_deref(), port, &IndexMap::new());
+    let mut rendered = mise::service_urls(name, service.preset.as_deref(), port, &IndexMap::new());
+    if service.preset.as_deref() == Some("redis") && env.contains_key("REDIS_SOCKET") {
+        rendered.push(("REDIS_SOCKET".into(), String::new()));
+    }
     let port_str = port.to_string();
     let colon_port = format!(":{port}");
     // Confirm that at least one port-bearing variable in `env` actually points at this service's
@@ -705,7 +788,11 @@ fn endpoints(name: &str, service: &Service, port: u16, env: &IndexMap<String, St
     // elsewhere, from attributing another instance's address to this service).
     let primary_matches = rendered.iter().any(|(key, expected)| {
         env.get(key).is_some_and(|val| {
-            val == expected || val == &port_str || val.contains(&colon_port) || val.contains(&format!("port={port}"))
+            val == expected
+                || val == &port_str
+                || val.contains(&colon_port)
+                || val.contains(&format!("port={port}"))
+                || (key == "REDIS_URL" && val.starts_with("unix://"))
         })
     });
     rendered
@@ -716,10 +803,11 @@ fn endpoints(name: &str, service: &Service, port: u16, env: &IndexMap<String, St
             let matches_port = actual == &expected
                 || actual == &port_str
                 || actual.contains(&colon_port)
-                || actual.contains(&format!("port={port}"));
+                || actual.contains(&format!("port={port}"))
+                || (key == "REDIS_URL" && actual.starts_with("unix://"));
             let companion_var = matches!(
                 key.as_str(),
-                "PGHOST" | "PGUSER" | "PGDATABASE" | "CRDB_HTTP_PORT" | "NATS_MONITOR_PORT" | "SPICEDB_HTTP_PORT" | "SPICEDB_METRICS_PORT"
+                "PGHOST" | "PGUSER" | "PGDATABASE" | "REDIS_SOCKET" | "CRDB_HTTP_PORT" | "NATS_MONITOR_PORT" | "SPICEDB_HTTP_PORT" | "SPICEDB_METRICS_PORT"
             );
             if !(matches_port || companion_var && primary_matches) {
                 return None;
@@ -758,6 +846,55 @@ fn sanitize_endpoint(key: &str, value: &str) -> Option<String> {
 }
 
 fn sanitize_url(value: &str) -> Option<String> {
+    // Handle `unix://[:password@]/path/to/socket` explicitly because WHATWG URL parsing treats
+    // empty-host authority on non-special schemes inconsistently.
+    if let Some(rest) = value.strip_prefix("unix://") {
+        let masked = match rest.split_once('@') {
+            Some((userinfo, path)) if !userinfo.contains('/') && path.starts_with('/') => {
+                if userinfo.contains(':') {
+                    format!("unix://:***{}{path}", "@")
+                } else {
+                    format!("unix://***@{path}")
+                }
+            }
+            _ if rest.starts_with('/') => format!("unix://{rest}"),
+            _ => return None,
+        };
+        return Some(masked);
+    }
+    // Handle libpq UDS URIs `postgres[ql]://user[:password]@/db?host=...&port=...` where the
+    // empty host before `/db` is rejected by WHATWG URL parsers.
+    if let Some((scheme, rest)) = value.split_once("://") {
+        if matches!(scheme, "postgres" | "postgresql") {
+            let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+            let authority = &rest[..end];
+            if let Some((userinfo, hostport)) = authority.rsplit_once('@') {
+                if hostport.is_empty() {
+                    let masked_user = match userinfo.split_once(':') {
+                        Some((user, _)) => format!("{user}:***"),
+                        None => userinfo.to_string(),
+                    };
+                    let suffix = &rest[end..];
+                    let sanitized_suffix = match suffix.split_once('?') {
+                        Some((path, query)) => {
+                            let pairs: Vec<String> = query
+                                .split('&')
+                                .filter(|p| !p.is_empty())
+                                .map(|pair| match pair.split_once('=') {
+                                    Some((k, _)) if is_sensitive_key(k) || k.eq_ignore_ascii_case("pass") => format!("{k}=***"),
+                                    Some((k, v)) => format!("{k}={v}"),
+                                    None => pair.to_string(),
+                                })
+                                .collect();
+                            format!("{path}?{}", pairs.join("&"))
+                        }
+                        None => suffix.to_string(),
+                    };
+                    return Some(format!("{scheme}://{masked_user}@{sanitized_suffix}"));
+                }
+            }
+        }
+    }
     let mut parsed = url::Url::parse(value).ok()?;
     let keep_bare_user = matches!(parsed.scheme(), "postgres" | "postgresql" | "cockroachdb" | "mysql");
     if parsed.password().is_some() {
@@ -905,10 +1042,61 @@ fn exited_on_start(ctx: &Ctx, statuses: &[DaemonStatus], names: &[String]) -> Re
         .details(details))
 }
 
+/// Ephemeral auth helpers for `[security] local_endpoints = "auth" | "uds"`.
+fn is_uds_service(report: &Report, name: &str) -> bool {
+    report.security.local_endpoints.is_uds()
+        && report
+            .stack
+            .services
+            .get(name)
+            .is_some_and(|e| crate::security::LocalEndpoints::supports_preset(e.value.preset.as_deref()))
+}
+
+fn load_auth_for(ctx: &Ctx, report: &Report) -> Option<crate::security::SessionAuth> {
+    if !report.security.local_endpoints.is_authenticated() {
+        return None;
+    }
+    crate::security::load_session_auth(&supervisor_dir(ctx)).ok().flatten()
+}
+
+fn overlay_auth_all(
+    report: &Report,
+    auth: Option<&crate::security::SessionAuth>,
+    env: &mut IndexMap<String, String>,
+) {
+    let Some(auth) = auth else { return };
+    for (name, svc_auth) in &auth.services {
+        if let Some(&port) = report.ports.get(name) {
+            crate::security::apply_service_auth_env(svc_auth, port, env);
+        }
+    }
+}
+
+fn overlay_auth_verified(
+    report: &Report,
+    auth: Option<&crate::security::SessionAuth>,
+    checks: &[Check],
+    env: &mut IndexMap<String, String>,
+) {
+    let Some(auth) = auth else { return };
+    for check in checks.iter().filter(|c| c.ready) {
+        if let (Some(svc_auth), Some(&port)) = (auth.services.get(&check.service), report.ports.get(&check.service)) {
+            crate::security::apply_service_auth_env(svc_auth, port, env);
+        }
+    }
+}
+
 /// How the supervisor runs each service of `report`, with `env` (the provider's environment for
 /// this checkout) over what this command inherited, the preset's own variables and the
 /// checkout's token and the service's `$PORT` (a project's `[env]` value wins, as under mise).
-fn service_specs(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>) -> Result<IndexMap<String, supervisor::ServiceSpec>> {
+/// Ephemeral session credentials are never placed in `ServiceSpec.argv` or `ServiceSpec.env`
+/// (which are persisted in `spec.json`).
+fn service_specs(
+    ctx: &Ctx,
+    report: &Report,
+    env: &IndexMap<String, String>,
+    auth: Option<&crate::security::SessionAuth>,
+) -> Result<IndexMap<String, supervisor::ServiceSpec>> {
     let token = crate::checkout::token(&ctx.root);
     let dropped = mise::inherited_config_keys();
     let base: IndexMap<String, String> = inherited_env()
@@ -953,8 +1141,45 @@ fn service_specs(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>) -> 
                     .iter()
                     .filter_map(|role| Some((role.to_string(), *report.secondary_ports.get(&format!("{name}.{role}"))?)))
                     .collect();
-                let ready = declared.unwrap_or_else(|| supervisor::preset_ready(preset.name, port, &secondary));
-                (supervisor::preset_argv(preset.name, &dir, port, pinned, &secondary, Some(&crate::pgtemplate::root(&ctx.state)))?, ready, preset.stop_signal, Some(dir))
+                let svc_auth = auth.and_then(|a| a.services.get(name));
+                let auth_args = svc_auth.map(|a| match preset.name {
+                    "postgres" => supervisor::PresetAuthArgs {
+                        hba: a.config_file.clone(),
+                        pg_auth_sql: a.bootstrap_file.clone(),
+                        socket_dir: a.socket_dir.clone(),
+                        aclfile: None,
+                        unixsocket: None,
+                    },
+                    "redis" => supervisor::PresetAuthArgs {
+                        hba: None,
+                        pg_auth_sql: None,
+                        socket_dir: None,
+                        aclfile: a.config_file.clone(),
+                        unixsocket: a.socket_path.clone(),
+                    },
+                    _ => supervisor::PresetAuthArgs::default(),
+                });
+                let ready = declared.unwrap_or_else(|| {
+                    if let Some(sock) = svc_auth.filter(|a| a.mode.is_uds()).and_then(|a| a.socket_path.clone()) {
+                        supervisor::Ready::UnixSocket { path: sock }
+                    } else {
+                        supervisor::preset_ready(preset.name, port, &secondary)
+                    }
+                });
+                (
+                    supervisor::preset_argv(
+                        preset.name,
+                        &dir,
+                        port,
+                        pinned,
+                        &secondary,
+                        Some(&crate::pgtemplate::root(&ctx.state)),
+                        auth_args.as_ref(),
+                    )?,
+                    ready,
+                    preset.stop_signal,
+                    Some(dir),
+                )
             }
             None => {
                 let run = service.run.clone().ok_or_else(|| StackError::new("start_failed", format!("services.{name} has neither a preset nor a run command")))?;
@@ -1801,7 +2026,21 @@ fn start_in_order(ctx: &Ctx, report: &Report, names: &[String]) -> Result<()> {
 /// provider's environment make it now. Returns once they are spawned.
 fn start_wave(ctx: &Ctx, report: &Report, names: &[String]) -> Result<()> {
     let env = provider_env(ctx, report)?;
-    let specs = service_specs(ctx, report, &env)?;
+    let services: IndexMap<String, (Option<String>, u16)> = report
+        .stack
+        .services
+        .iter()
+        .filter_map(|(name, e)| Some((name.clone(), (e.value.preset.clone(), *report.ports.get(name)?))))
+        .collect();
+    let auth = crate::security::prepare_session_auth(
+        &ctx.state,
+        &ctx.root,
+        &supervisor_dir(ctx),
+        report.security.local_endpoints,
+        &services,
+        names,
+    )?;
+    let specs = service_specs(ctx, report, &env, auth.as_ref())?;
     let mut timings = Timings::new("start");
     supervisor::start(&supervisor_dir(ctx), &ctx.root, &specs, names)?;
     timings.mark("spawn");
@@ -1857,7 +2096,14 @@ fn run_setups(ctx: &Ctx, report: &Report, names: &[String]) -> Result<()> {
     if wanted.is_empty() {
         return Ok(());
     }
-    let env = provider_env(ctx, report)?;
+    let mut env = provider_env(ctx, report)?;
+    let auth = load_auth_for(ctx, report);
+    overlay_auth_all(report, auth.as_ref(), &mut env);
+    let mut redactor = crate::process::Redactor::default();
+    if let Some(a) = auth.as_ref() {
+        crate::security::add_auth_to_redactor(a, &mut redactor);
+    }
+    let redactor_ref = (!redactor.is_empty()).then_some(&redactor);
     for (name, setup) in wanted {
         let mut sh = Command::new("sh");
         sh.args(["-c", setup]).current_dir(&ctx.root);
@@ -1867,7 +2113,7 @@ fn run_setups(ctx: &Ctx, report: &Report, names: &[String]) -> Result<()> {
             sh.env("PORT", port.to_string());
         }
         cancelled(names)?;
-        let out = crate::process::capture_redacted(&mut sh, crate::process::bounded(SETUP_TIMEOUT), SETUP_OUTPUT_LIMIT, None)
+        let out = crate::process::capture_redacted(&mut sh, crate::process::bounded(SETUP_TIMEOUT), SETUP_OUTPUT_LIMIT, redactor_ref)
             .map_err(|e| StackError::new("setup_failed", format!("cannot run {name}'s setup: {e}")))?;
         // Before its exit status: a setup that handled the signal and exited 0 did not succeed.
         if let Some(signal) = crate::process::passed_on() {
@@ -1946,13 +2192,16 @@ fn prerequisites_ready(ctx: &Ctx, report: &Report, starting: &[String], names: &
     if outside.is_empty() {
         return Ok(());
     }
-    let (env, statuses) = (provider_env(ctx, report)?, listing(ctx, report));
+    let (mut env, statuses) = (provider_env(ctx, report)?, listing(ctx, report));
+    let auth = load_auth_for(ctx, report);
+    overlay_auth_all(report, auth.as_ref(), &mut env);
     let mut unready = Vec::new();
     for name in &outside {
         let Some(entry) = report.stack.services.get(name) else { continue };
         let status = statuses.iter().find(|d| d.name == *name);
+        let service_auth = auth.as_ref().and_then(|a| a.services.get(name));
         let token = report.identities.get(name).map(String::as_str);
-        let reason = match (verify_one(&ctx.root, &entry.value, report.ports.get(name).copied(), status, &env, token), &entry.value.ready_cmd) {
+        let reason = match (verify_one(&ctx.root, &entry.value, report.ports.get(name).copied(), status, &env, service_auth, token), &entry.value.ready_cmd) {
             (Err((_, reason)), _) => Some((reason, None)),
             // A declared ready_cmd runs once, kept with what it answered when it fails. One that
             // cannot be run says nothing of readiness, so it does not pass either.
@@ -2028,7 +2277,9 @@ fn stop_and_wait(ctx: &Ctx, names: &[String], session: Option<&Session>) -> Resu
 fn await_readiness(ctx: &Ctx, report: &Report, names: &[String]) -> Result<()> {
     let window = Instant::now() + READY_TIMEOUT;
     let timings = Timings::new("start_watch");
-    let env = provider_env(ctx, report)?;
+    let mut env = provider_env(ctx, report)?;
+    let auth = load_auth_for(ctx, report);
+    overlay_auth_all(report, auth.as_ref(), &mut env);
     let mut seen: Option<Vec<DaemonStatus>> = None;
     let mut pause = Pause::new();
     loop {
@@ -2043,7 +2294,7 @@ fn await_readiness(ctx: &Ctx, report: &Report, names: &[String]) -> Result<()> {
         let pending: Vec<String> = if starting && !out_of_time {
             names.to_vec()
         } else {
-            let checks = verify_some(&ctx.root, report, &env, &statuses, &timings, Some(names));
+            let checks = verify_some(&ctx.root, report, &env, &statuses, auth.as_ref(), &timings, Some(names));
             names
                 .iter()
                 .filter(|n| !checks.iter().any(|c| c.service == **n && c.ready) || declared_ready(ctx, report, &env, n) != Some(true))
@@ -2072,7 +2323,8 @@ fn run_ready_cmd(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, nam
     if let Some(port) = report.ports.get(name) {
         sh.env("PORT", port.to_string());
     }
-    crate::process::capture(&mut sh, crate::process::bounded(Duration::from_secs(5)), 4096)
+    let redactor = crate::security::log_redactor(&supervisor_dir(ctx));
+    crate::process::capture_redacted(&mut sh, crate::process::bounded(Duration::from_secs(5)), 4096, redactor.as_ref())
 }
 
 /// Whether `name` passes the readiness check its definition declares, as the supervisor would
@@ -2159,7 +2411,9 @@ fn startup_timed_out(mut error: StackError, command: &str, timeout: Duration) ->
 /// when every declared check passes or none is declared.
 fn with_readiness(ctx: &Ctx, report: &Report, names: &[String], error: StackError) -> StackError {
     let _grace = crate::process::grace_scope(READINESS_GRACE);
-    let Ok(env) = provider_env(ctx, report) else { return error };
+    let Ok(mut env) = provider_env(ctx, report) else { return error };
+    let auth = load_auth_for(ctx, report);
+    overlay_auth_all(report, auth.as_ref(), &mut env);
     let failing: Vec<Value> = names.iter().filter_map(|name| ready_failure(ctx, report, &env, name)).collect();
     if failing.is_empty() {
         return error;
@@ -2250,7 +2504,9 @@ fn verify_until_ready(
     let timings = Timings::new(timings);
     let names: Vec<String> = report.stack.services.keys().cloned().collect();
     // The environment is the provider's for this configuration: asked once.
-    let env = provider_env(ctx, report).map_err(|e| ("verify", e))?;
+    let mut env = provider_env(ctx, report).map_err(|e| ("verify", e))?;
+    let auth = load_auth_for(ctx, report);
+    overlay_auth_all(report, auth.as_ref(), &mut env);
     let mut seen: Option<Vec<DaemonStatus>> = None;
     // Each service's last real check: a service the supervisor still reports starting is not
     // checked (it cannot pass), one that passed is kept (a service that exits after is caught
@@ -2268,7 +2524,7 @@ fn verify_until_ready(
         let starting: Vec<String> = statuses.iter().filter(|d| d.status == "starting").map(|d| d.name.clone()).collect();
         let due: Vec<String> = names.iter().filter(|n| !starting.contains(n) && !last.get(*n).is_some_and(|c| c.ready)).cloned().collect();
         if !due.is_empty() && !crate::process::expired() {
-            for check in verify_some(&ctx.root, report, &env, &statuses, &timings, Some(&due)) {
+            for check in verify_some(&ctx.root, report, &env, &statuses, auth.as_ref(), &timings, Some(&due)) {
                 last.insert(check.service.clone(), check);
             }
         }
@@ -3773,6 +4029,7 @@ fn down_stopping(ctx: &Ctx, session: Option<Session>, recovery: Option<&RecordRe
         }
     }
     forget_project_completions(&ctx.state, &ctx.root);
+    crate::security::clear_auth(&dir);
     // Everything stack owned is gone, so whatever still answers on a reserved port is foreign.
     let pinned = pinned_ports(ctx);
     let conflicts = reserved
@@ -3902,6 +4159,9 @@ fn port_conflicts(report: &Report, statuses: &[DaemonStatus]) -> Vec<PortConflic
         .ports
         .iter()
         .filter(|(name, port)| {
+            if is_uds_service(report, name) {
+                return false;
+            }
             let owned = statuses.iter().any(|d| {
                 d.name == **name
                     && d.port == Some(**port)
@@ -3921,6 +4181,9 @@ fn port_conflicts(report: &Report, statuses: &[DaemonStatus]) -> Vec<PortConflic
 /// recorded (see [`stray`]), which `up` stops itself: the program `up` would refuse to start
 /// beside.
 fn foreign_listener(ctx: &Ctx, report: &Report, statuses: &[DaemonStatus], service: &str) -> Option<PortConflict> {
+    if is_uds_service(report, service) {
+        return None;
+    }
     let port = *report.ports.get(service)?;
     let owned = statuses
         .iter()
@@ -4318,6 +4581,9 @@ pub struct ExecPlan {
     /// The command's entry in the checkout's command registry (see `crate::commands`), removed
     /// when the plan is dropped or finished, after the command ends. `None` for `stack env`.
     pub command: Option<commands::Registration>,
+    /// Strip ambient caller environment variables down to [`crate::security::CLEAN_ENV_ALLOWLIST`]
+    /// before overlaying `env` (from `--clean-env`, MCP `clean_env: true`, or `[security] clean_env = true`).
+    pub clean_env: bool,
 }
 
 /// Host that can never resolve (RFC 2606), so a poisoned endpoint fails loudly and says why.
@@ -4329,6 +4595,9 @@ pub const UNVERIFIED_HOST: &str = "unverified.stack.invalid";
 /// would let the app fall back to a default such as localhost.
 fn poison(preset: Option<&str>, var: &str, value: &str) -> Option<String> {
     let upper = var.to_ascii_uppercase();
+    if upper == "REDIS_SOCKET" {
+        return Some(format!("/{UNVERIFIED_HOST}/redis.sock"));
+    }
     if ["PGHOST", "PGHOSTADDR", "PGSERVICE"].contains(&upper.as_str())
         || upper.ends_with("_HOST")
         || upper.ends_with("_HOSTNAME")
@@ -4337,7 +4606,7 @@ fn poison(preset: Option<&str>, var: &str, value: &str) -> Option<String> {
     }
     let endpoint = ["_URL", "_URI", "_DSN"].iter().any(|s| upper.ends_with(s));
     if !endpoint
-        && (["PGPORT", "PGUSER", "PGDATABASE", "PGPASSWORD"].contains(&upper.as_str())
+        && (["PGPORT", "PGUSER", "PGDATABASE", "PGPASSWORD", "REDISCLI_AUTH"].contains(&upper.as_str())
             || upper.ends_with("_PORT")
             || (!value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())))
     {
@@ -4817,6 +5086,7 @@ fn plan(ctx: &Ctx, target: Target<'_>) -> Result<ExecPlan> {
     }
     let (mut env, statuses) = provided?;
     timings.mark("env");
+    let auth = load_auth_for(ctx, &report);
     let checks = match statuses {
         None => Vec::new(),
         Some(statuses) => {
@@ -4825,6 +5095,10 @@ fn plan(ctx: &Ctx, target: Target<'_>) -> Result<ExecPlan> {
             checks
         }
     };
+    // Overlay ephemeral session credentials ONLY for verified services, before TaskConfig::capture
+    // so task runs declare those keys as inherited (`{{ env["..."] }}`, never writing credentials
+    // into the copied config) instead of keeping unauthenticated literals.
+    overlay_auth_verified(&report, auth.as_ref(), &checks, &mut env);
     // Under the lock, from what this compile wrote, with the provider lock rendered from the
     // stack.lock it validated (never the project's rendered file, which may be missing or
     // stale); removed if planning fails after this. The `[env]` values just read from the
@@ -4849,6 +5123,7 @@ fn plan(ctx: &Ctx, target: Target<'_>) -> Result<ExecPlan> {
         // after installing. The project's `[env]` values, which the copy declares, are the same.
         if !missing.is_empty() {
             env = provider_env(ctx, &report)?;
+            overlay_auth_verified(&report, auth.as_ref(), &checks, &mut env);
             timings.mark("env");
         }
         // Set before secrets resolve, so no grant can replace them.
@@ -5010,10 +5285,13 @@ fn plan(ctx: &Ctx, target: Target<'_>) -> Result<ExecPlan> {
     };
     timings.mark("reserve");
 
-    let (secrets, secret_warnings, redactor) = match granted {
+    let (secrets, secret_warnings, mut redactor) = match granted {
         Some(r) => (r.keys, r.warnings, r.redactor),
         None => Default::default(),
     };
+    if let Some(auth) = auth.as_ref() {
+        crate::security::add_auth_to_redactor(auth, &mut redactor);
+    }
     Ok(ExecPlan {
         prepared: Vec::new(),
         program,
@@ -5028,6 +5306,7 @@ fn plan(ctx: &Ctx, target: Target<'_>) -> Result<ExecPlan> {
         task_config,
         dir: None,
         command,
+        clean_env: report.security.clean_env,
     })
 }
 
@@ -5606,6 +5885,8 @@ fn reclaim_gone(state: &Path, index: &Path, session: Session, reason: &str, stop
     if let Some(provider) = session.provider.as_ref().filter(|p| p.legacy().is_none()) {
         if let Err(e) = supervisor::shutdown(&provider.state_dir) {
             problems.push(e.to_string());
+        } else {
+            crate::security::clear_auth(&provider.state_dir);
         }
     }
     for (name, record) in &session.services {
@@ -6412,6 +6693,10 @@ fn digest_of(ctx: &Ctx, report: &Report, with_tasks: bool, normalized: bool) -> 
     if !implicit.is_empty() {
         config["implicit_env"] = json!(implicit);
     }
+    // Only when opted into non-legacy local endpoints, so existing legacy sessions stay current.
+    if report.security.local_endpoints != crate::security::LocalEndpoints::Legacy {
+        config["local_endpoints"] = json!(report.security.local_endpoints.as_str());
+    }
     sha256_hex(config.to_string().as_bytes())
 }
 
@@ -6423,7 +6708,10 @@ fn verify_session(
     session: Option<&Session>,
     timings: &Timings,
 ) -> Vec<Check> {
-    let mut checks = verify_all(&ctx.root, report, env, statuses, timings);
+    let auth = load_auth_for(ctx, report);
+    let mut verify_env = env.clone();
+    overlay_auth_all(report, auth.as_ref(), &mut verify_env);
+    let mut checks = verify_all(&ctx.root, report, &verify_env, statuses, auth.as_ref(), timings);
     let reason = match session {
         None => Some((ReasonCode::NotLaunched, NO_LAUNCH_RECORD)),
         Some(s) if s.launching => Some((
@@ -6460,7 +6748,7 @@ fn verify_session(
                 &check.service,
                 &report.stack.services[&check.service].value,
                 check.port,
-                env,
+                &verify_env,
                 &inherited_env(),
             );
         }
@@ -7675,19 +7963,19 @@ mod tests {
         let env = |port: u16| IndexMap::from([("DATABASE_URL".to_string(), format!("postgresql://postgres@127.0.0.1:{port}/postgres")), ("PATH".to_string(), "/nonexistent".to_string())]);
         let root = Path::new("/");
         let port = wire_postgres("/data/this-checkout");
-        assert_eq!(verify_one(root, &service, Some(port), Some(&status(port, "/data/this-checkout")), &env(port), None), Ok(Identity::Instance));
+        assert_eq!(verify_one(root, &service, Some(port), Some(&status(port, "/data/this-checkout")), &env(port), None, None), Ok(Identity::Instance));
         let other = wire_postgres("/data/another-checkout");
-        let (code, why) = verify_one(root, &service, Some(other), Some(&status(other, "/data/this-checkout")), &env(other), None).unwrap_err();
+        let (code, why) = verify_one(root, &service, Some(other), Some(&status(other, "/data/this-checkout")), &env(other), None, None).unwrap_err();
         assert_eq!(code, ReasonCode::WrongInstance);
         assert!(why.contains("data dir '/data/another-checkout', expected '/data/this-checkout'"), "{why}");
         // A URL Stack does not read itself goes to psql, run without ~/.psqlrc.
         let (_dir, mut with_psql) = fake_client("psql", r#"test "$1" = -X && echo /data/this-checkout"#);
         with_psql.insert("DATABASE_URL".into(), format!("postgresql://postgres@localhost:{port}/postgres"));
-        assert_eq!(verify_one(root, &service, Some(port), Some(&status(port, "/data/this-checkout")), &with_psql, None), Ok(Identity::Instance));
+        assert_eq!(verify_one(root, &service, Some(port), Some(&status(port, "/data/this-checkout")), &with_psql, None, None), Ok(Identity::Instance));
         // ... and when psql is not there, it is never verified.
         let mut by_name = env(port);
         by_name.insert("DATABASE_URL".into(), format!("postgresql://postgres@localhost:{port}/postgres"));
-        let (code, why) = verify_one(root, &service, Some(port), Some(&status(port, "/data/this-checkout")), &by_name, None).unwrap_err();
+        let (code, why) = verify_one(root, &service, Some(port), Some(&status(port, "/data/this-checkout")), &by_name, None, None).unwrap_err();
         assert_eq!((code, why.as_str()), (ReasonCode::ProbeFailed, "psql not found on the stack's PATH"));
     }
 
@@ -8242,6 +8530,24 @@ mod native_records {
             let pass = gc_pass::gc_with(&state, &GcOptions::default()).unwrap();
             assert!(pass.reclaimed.iter().any(|e| e.project == root && e.stopped), "{kind}: {pass:?}");
             assert!(!index_path(&state, &root).exists(), "{kind}");
+        }
+    }
+
+    #[test]
+    fn sanitize_url_and_strip_password_cover_auth_and_uds_endpoints() {
+        let secret = "superSecretSessionToken1234567890";
+        for url in [
+            format!("postgresql://postgres:{secret}@127.0.0.1:25432/postgres"),
+            format!("postgresql://postgres:{secret}@/postgres?host=%2Ftmp%2Fst&port=25432"),
+            format!("redis://:{secret}@127.0.0.1:26379"),
+            format!("unix://:{secret}@/tmp/st/redis.sock"),
+        ] {
+            let masked = sanitize_url(&url).unwrap_or_else(|| panic!("failed to sanitize {url}"));
+            assert!(!masked.contains(secret), "{masked}");
+            assert!(masked.contains("***"), "{masked}");
+            let (clean, pw) = strip_url_password(&url);
+            assert!(!clean.contains(secret), "{clean}");
+            assert_eq!(pw.as_deref(), Some(secret));
         }
     }
 }

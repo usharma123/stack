@@ -3,7 +3,7 @@ name = "stack"
 version = "0.1.25"
 edition = "2021"
 rust-version = "1.88"
-description = "Reusable, agent-safe development stacks"
+description = "Per-checkout development stacks with isolated ports, data, and opt-in local auth"
 publish = false
 
 [lib]

@@ -17,7 +17,7 @@ use std::process::{Command, ExitCode};
 use std::time::Duration;
 
 #[derive(Parser)]
-#[command(name = "stack", version, about = "Reusable, agent-safe development stacks")]
+#[command(name = "stack", version, about = "Per-checkout development stacks with isolated ports, data, and opt-in local auth")]
 struct Cli {
     /// Project directory containing stack.toml (default: the nearest one at or above the
     /// working directory, searching up to the Git worktree root)
@@ -204,6 +204,10 @@ enum Cmd {
         /// Install pinned tools that are missing instead of failing with tools_not_installed
         #[arg(long)]
         install: bool,
+        /// Strip ambient caller environment variables down to a minimal allowlist before
+        /// overlaying stack env and granted secrets
+        #[arg(long)]
+        clean_env: bool,
         #[arg(trailing_var_arg = true, required = true)]
         cmd: Vec<String>,
     },
@@ -223,6 +227,10 @@ enum Cmd {
         /// session without one gets `[session] default_ttl` of stack.toml, else 30m)
         #[arg(long, value_name = "DURATION", requires = "up")]
         ttl: Option<String>,
+        /// Strip ambient caller environment variables down to a minimal allowlist before
+        /// overlaying stack env and declared task secrets
+        #[arg(long)]
+        clean_env: bool,
         /// Task name, as in [tasks.<name>], then extra arguments appended to the task's command.
         /// Every argument after the name is the task's, `--timeout` and `--json` included; a `--`
         /// right after the name is only a separator
@@ -381,6 +389,11 @@ enum Cmd {
         /// checkout or `dir`'s project (`project: true`) needs no consent
         #[arg(long)]
         allow_host_purge: bool,
+        /// Restrict every tool call to checkouts inside this directory; denies paths outside it,
+        /// upward stack.toml discovery above it, machine-wide tools (`stack_gc`, `stack_ps`,
+        /// `stack_mv`), and cross-checkout fleet selectors (`all`, `project`, `labels`)
+        #[arg(long, value_name = "DIR")]
+        scope: Option<PathBuf>,
     },
     /// Save, restore, list or remove snapshots of service data, shared by every checkout of
     /// the project
@@ -477,8 +490,16 @@ fn main() -> ExitCode {
         Err(e) => return usage_error(e),
     };
     update_call(|c| c.command = matches.subcommand_name().unwrap_or_default().to_string());
-    if let Cmd::Mcp { profile, allow_host_purge } = cli.cmd {
-        return match mcp::serve(profile, mcp::Policy { host_purge: allow_host_purge }) {
+    if let Cmd::Mcp { profile, allow_host_purge, scope } = cli.cmd {
+        let scope = match scope {
+            Some(dir) => match dir.canonicalize() {
+                Ok(canonical) if canonical.is_dir() => Some(canonical),
+                Ok(_) => return fail(false, StackError::new("usage", format!("--scope must be a directory, not {}", dir.display()))),
+                Err(e) => return fail(false, StackError::new("dir_not_found", format!("--scope {}: {e}", dir.display()))),
+            },
+            None => None,
+        };
+        return match mcp::serve(profile, mcp::Policy { host_purge: allow_host_purge, scope }) {
             Ok(()) => stack::process::passed_on().map_or(ExitCode::SUCCESS, |signal| ExitCode::from(contract::child_exit(None, Some(signal.into())))),
             Err(e) => fail(false, StackError::new("io", e.to_string())),
         };
@@ -711,7 +732,7 @@ fn main() -> ExitCode {
             });
             if passed { code } else { ExitCode::from(contract::exit::UNHEALTHY) }
         }),
-        Cmd::Exec { require, require_all, timeout, secret, up, ttl, install, cmd } => {
+        Cmd::Exec { require, require_all, timeout, secret, up, ttl, install, clean_env, cmd } => {
             let req = if *require_all {
                 Require::All
             } else if require.is_empty() {
@@ -724,16 +745,22 @@ fn main() -> ExitCode {
                     session::plan_prepared(&ctx, prepare, || {
                         session::plan_exec_with(&ctx, cmd, &req, &Grant { keys: secret.clone(), captured }).map(|mut plan| {
                             plan.dir = child_dir.clone();
+                            plan.clean_env |= *clean_env;
                             plan
                         })
                     })
                 })
             })
         }
-        Cmd::Run { task, timeout, up, ttl } => prepare(*up, ttl.as_deref(), false).and_then(|prepare| {
+        Cmd::Run { task, timeout, up, ttl, clean_env } => prepare(*up, ttl.as_deref(), false).and_then(|prepare| {
             let (task, args) = task_and_args(task);
             run_command(&ctx, cli.json, timeout.as_deref(), |captured| {
-                session::plan_prepared(&ctx, prepare, || session::plan_task(&ctx, task, args, captured))
+                session::plan_prepared(&ctx, prepare, || {
+                    session::plan_task(&ctx, task, args, captured).map(|mut plan| {
+                        plan.clean_env |= *clean_env;
+                        plan
+                    })
+                })
             })
         }),
         Cmd::Down { keep_supervisor, purge, project, labels, .. } if project.is_some() || !labels.is_empty() => fleet_filter(&root, project.as_ref(), labels, false)
@@ -1283,10 +1310,8 @@ fn exec(ctx: &Ctx, plan: session::ExecPlan, timeout: Option<Duration>) -> Result
         eprintln!("stack: {warning}");
     }
     let mut command = Command::new(&plan.program);
-    for var in &plan.removed {
-        command.env_remove(var);
-    }
-    command.args(&plan.args).envs(&plan.env).current_dir(plan.dir.as_deref().unwrap_or(&ctx.root));
+    stack::security::configure_exec_env(&mut command, &plan.env, &plan.removed, plan.clean_env);
+    command.args(&plan.args).current_dir(plan.dir.as_deref().unwrap_or(&ctx.root));
     let start_error = |e: std::io::Error| StackError::new("exec_failed", format!("cannot start {}: {e}", plan.program.display()));
     let _recorded = plan.record_spawn();
     let code = match timeout {

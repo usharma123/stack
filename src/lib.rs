@@ -34,6 +34,7 @@ pub mod procinfo;
 pub mod project;
 pub mod provider;
 pub mod secrets;
+pub mod security;
 pub mod session;
 pub mod setup;
 pub mod shell;

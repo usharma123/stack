@@ -13,6 +13,8 @@ pub struct Check {
     pub detail: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hint: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<crate::security::SecurityCapabilities>,
 }
 
 /// Every check, or `doctor_failed` listing them all when any fails.
@@ -26,6 +28,14 @@ pub fn run(root: &Path, cache: &Path, state: &Path) -> Result<Vec<Check>> {
     ];
     checks.push(writable(state));
     checks.push(stack_release(root));
+    let caps = crate::security::probe_capabilities();
+    checks.push(Check {
+        name: "security",
+        ok: true,
+        detail: caps.summary(),
+        hint: None,
+        capabilities: Some(caps),
+    });
     if root.join(crate::manifest::PROJECT_FILE).exists() {
         let compiled = project::compile(&Options {
             root: root.to_path_buf(),
@@ -44,7 +54,7 @@ pub fn run(root: &Path, cache: &Path, state: &Path) -> Result<Vec<Check>> {
             let fnox = r.versions.iter().find(|v| v.kind == "tool" && v.name == crate::secrets::FNOX).and_then(|v| v.resolved.as_deref());
             if let Some(f) = crate::secrets::doctor(root, cache, &r.stack, fnox) {
                 let hint = (!f.ok).then_some("run `fnox env --json --describe` in the project to see fnox's own message; stack never shows it");
-                checks.push(Check { name: "fnox", ok: f.ok, detail: f.detail, hint });
+                checks.push(Check { name: "fnox", ok: f.ok, detail: f.detail, hint, capabilities: None });
             }
         }
         checks.push(match compiled {
@@ -58,8 +68,9 @@ pub fn run(root: &Path, cache: &Path, state: &Path) -> Result<Vec<Check>> {
                     if r.lock_changed { "; stack.lock needs `stack compile`" } else { "" }
                 ),
                 hint: None,
+                capabilities: None,
             },
-            Err(e) => Check { name: "project", ok: false, detail: e.to_string(), hint: None },
+            Err(e) => Check { name: "project", ok: false, detail: e.to_string(), hint: None, capabilities: None },
         });
     }
     let failed = checks.iter().filter(|c| !c.ok).count();
@@ -78,14 +89,16 @@ fn tool(name: &'static str, program: &str, args: &[&str], hint: &'static str) ->
             ok: true,
             detail: String::from_utf8_lossy(&o.stdout).lines().next().unwrap_or_default().trim().to_string(),
             hint: None,
+            capabilities: None,
         },
         Ok(o) => Check {
             name,
             ok: false,
             detail: format!("`{program} {}` exited with {}", args.join(" "), o.status),
             hint: Some(hint),
+            capabilities: None,
         },
-        Err(e) => Check { name, ok: false, detail: format!("cannot run {program}: {e}"), hint: Some(hint) },
+        Err(e) => Check { name, ok: false, detail: format!("cannot run {program}: {e}"), hint: Some(hint), capabilities: None },
     }
 }
 
@@ -95,10 +108,10 @@ fn provider_release(root: &Path, requirements: &[crate::provider::mise::Requirem
     use crate::provider::mise;
     let version = match mise::require(root, requirements) {
         Ok(version) => version?,
-        Err(e) => return Some(Check { name: "mise_release", ok: false, detail: e.message, hint: Some("upgrade mise (`mise self-update`)") }),
+        Err(e) => return Some(Check { name: "mise_release", ok: false, detail: e.message, hint: Some("upgrade mise (`mise self-update`)"), capabilities: None }),
     };
     let needs: Vec<String> = requirements.iter().map(|r| format!("{} ({})", r.minimum, r.reason)).collect();
-    Some(Check { name: "mise_release", ok: true, detail: format!("mise {version}; needs {}", needs.join(", ")), hint: None })
+    Some(Check { name: "mise_release", ok: true, detail: format!("mise {version}; needs {}", needs.join(", ")), hint: None, capabilities: None })
 }
 
 /// This Stack's release and binary, and anything that disagrees with it: another `stack` first
@@ -133,6 +146,7 @@ fn stack_release(root: &Path) -> Check {
         ok: true,
         detail: notes.join("; "),
         hint: warned.then_some("run the same Stack everywhere: put it first on PATH, or register MCP and hooks with its full path"),
+        capabilities: None,
     }
 }
 
@@ -174,6 +188,7 @@ fn writable(state: &Path) -> Check {
             Err(e) => format!("{}: {e}", state.display()),
         },
         hint: (!ok).then_some("set STACK_STATE_DIR to a writable directory"),
+        capabilities: None,
     }
 }
 

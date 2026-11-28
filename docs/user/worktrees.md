@@ -39,9 +39,13 @@ Each checkout's services run under a supervisor of its own: the `stack` binary i
 by the first `stack up` in a session of its own (so it outlives that command and a closed
 terminal), with no socket and nothing shared with other checkouts. It keeps its records in
 Stack's state directory (`$STACK_STATE_DIR/supervisors/<checkout key>/`): `spec.json` (what
-should run, written by Stack commands under the checkout's lock), `state.json` (each service's
-status, pid, process start time and process group) and `logs/<service>.log`, which
-`stack logs` reads. `stack status` and `stack exec` read those files and check each pid's start
+should run, written by Stack commands under the checkout's lock; never stores ephemeral service
+passwords), `state.json` (each service's status, pid, process start time and process group) and
+`logs/<service>.log`, which `stack logs` reads. When `[security] local_endpoints = "auth" | "uds"`
+is enabled in `stack.toml`, ephemeral per-session credentials and server verifier/ACL files live
+only under `<supervisor_dir>/auth/` (`0700`/`0600`), rotate on start/restart, and are removed on
+`stack down` (and `"uds"` places Postgres/Redis sockets in a `0700` per-checkout socket
+directory, with no TCP listener). `stack status` and `stack exec` read those files and check each pid's start
 time; they start no process to find out what runs. `stack down` stops the services and the
 supervisor exits; `stack down --purge` and `stack gc` (for a deleted checkout) also remove its
 directory. A supervisor still running for a deleted checkout whose session record is gone is

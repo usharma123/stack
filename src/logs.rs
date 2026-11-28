@@ -175,6 +175,13 @@ impl Serialize for Logs {
     }
 }
 
+fn redact_line(redactor: Option<&crate::process::Redactor>, line: String) -> String {
+    match redactor {
+        Some(r) => r.redact(&line),
+        None => line,
+    }
+}
+
 fn one(ctx: &Ctx, service: &str, q: &Query) -> Result<LogsReport> {
     let mut r = match q.cursor.as_ref().and_then(|c| c.entry(service)) {
         Some(Some(pos)) => return after(ctx, service, pos, q),
@@ -182,6 +189,12 @@ fn one(ctx: &Ctx, service: &str, q: &Query) -> Result<LogsReport> {
         Some(None) => fresh(ctx, service, q)?,
         None => session::logs_since(ctx, service, q.window(), q.since_start, q.since())?,
     };
+    let redactor = crate::security::log_redactor(&supervisor::dir(&ctx.state, &ctx.root));
+    if let Some(redactor) = redactor.as_ref() {
+        for line in &mut r.lines {
+            *line = redactor.redact(line);
+        }
+    }
     if q.grep.is_some() {
         let kept: Vec<(String, u64)> = r.lines.drain(..).zip(std::mem::take(&mut r.stamps)).filter(|(l, _)| q.matches(l)).collect();
         let skip = kept.len().saturating_sub(q.tail);
@@ -230,6 +243,7 @@ fn after(ctx: &Ctx, service: &str, pos: LogPos, q: &Query) -> Result<LogsReport>
         .map_err(|e| StackError::new("logs_failed", format!("cannot read {service}'s output: {e}")))?;
     let (mut lines, mut stamps) = (Vec::new(), Vec::new());
     let (mut at, mut more) = (read.pos, read.more);
+    let redactor = crate::security::log_redactor(&dir);
     for (i, record) in read.records.into_iter().enumerate() {
         if lines.len() == q.tail {
             // Full: the next read starts after the last line looked at (where this one began,
@@ -237,8 +251,9 @@ fn after(ctx: &Ctx, service: &str, pos: LogPos, q: &Query) -> Result<LogsReport>
             (at, more) = (Some(i.checked_sub(1).map_or(pos, |last| read.ends[last])), true);
             break;
         }
-        if from.is_none_or(|f| record.at_ms >= f) && q.matches(&record.line) {
-            lines.push(record.line);
+        let line = redact_line(redactor.as_ref(), record.line);
+        if from.is_none_or(|f| record.at_ms >= f) && q.matches(&line) {
+            lines.push(line);
             stamps.push(record.at_ms);
         }
     }
@@ -360,7 +375,11 @@ pub fn follow(ctx: &Ctx, q: &Query, interval: Duration) -> Result<()> {
             }
             Err(e) => return Err(e),
         };
-        let raw = report.as_ref().map(|r| r.lines.clone()).unwrap_or_default();
+        let redactor = crate::security::log_redactor(&dir);
+        let raw: Vec<String> = report
+            .as_ref()
+            .map(|r| r.lines.iter().map(|l| redact_line(redactor.as_ref(), l.clone())).collect())
+            .unwrap_or_default();
         let shown: Vec<String> = raw.iter().filter(|l| q.matches(l)).cloned().collect();
         if print_lines(name, width, &shown[shown.len().saturating_sub(q.tail)..]).is_err() {
             return Ok(());
@@ -391,11 +410,17 @@ pub fn follow(ctx: &Ctx, q: &Query, interval: Duration) -> Result<()> {
                 continue;
             }
             // Every line since the last read, in as many reads as a burst takes.
+            let redactor = crate::security::log_redactor(&dir);
             while let Ok(step) = poll(&dir, name, pos.get(name).copied(), from * 1000) {
                 if let Some(gap) = step.gap {
                     eprintln!("# {name}: some output was {} before it could be read", if gap == supervisor::Gap::Truncated { "truncated" } else { "rotated away" });
                 }
-                let fresh: Vec<String> = step.lines.into_iter().filter(|l| q.matches(l)).collect();
+                let fresh: Vec<String> = step
+                    .lines
+                    .into_iter()
+                    .map(|l| redact_line(redactor.as_ref(), l))
+                    .filter(|l| q.matches(l))
+                    .collect();
                 if print_lines(name, width, &fresh).is_err() {
                     return Ok(());
                 }

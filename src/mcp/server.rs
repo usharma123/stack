@@ -90,24 +90,40 @@ enum Event {
 /// Serve `profile`'s tools until `input` ends, then let calls in flight finish and answer them.
 /// `tools/list` lists only the tools `profile` offers, and `tools/call` refuses the others.
 pub fn serve(input: impl BufRead + Send + 'static, output: impl Write + Send + 'static, profile: Profile, policy: Policy) -> std::io::Result<()> {
-    serve_with(input, output, Arc::new(move |params: &Value, roots: Option<&[PathBuf]>| call_in(profile, policy, params, roots)), profile)
+    let call_policy = policy.clone();
+    serve_signalled(
+        input,
+        output,
+        Arc::new(move |params: &Value, roots: Option<&[PathBuf]>| call_in(profile, &call_policy, params, roots)),
+        profile,
+        policy,
+        Arc::new(|| crate::process::passed_on().is_some()),
+    )
 }
 
+#[cfg(test)]
 pub(super) fn serve_with(input: impl BufRead + Send + 'static, output: impl Write + Send + 'static, caller: Caller, profile: Profile) -> std::io::Result<()> {
-    serve_signalled(input, output, caller, profile, Arc::new(|| crate::process::passed_on().is_some()))
+    serve_signalled(input, output, caller, profile, Policy::default(), Arc::new(|| crate::process::passed_on().is_some()))
 }
 
 /// Whether a signal that would have ended the server came (see the loop).
 type Signalled = Arc<dyn Fn() -> bool + Send + Sync>;
 
-fn serve_signalled(input: impl BufRead + Send + 'static, output: impl Write + Send + 'static, caller: Caller, profile: Profile, signalled: Signalled) -> std::io::Result<()> {
+fn serve_signalled(
+    input: impl BufRead + Send + 'static,
+    output: impl Write + Send + 'static,
+    caller: Caller,
+    profile: Profile,
+    policy: Policy,
+    signalled: Signalled,
+) -> std::io::Result<()> {
     let (events, received) = mpsc::channel();
     let credit = Arc::new(Credit::default());
     {
         let (events, credit) = (events.clone(), credit.clone());
         std::thread::spawn(move || read_frames(input, &events, &credit));
     }
-    let mut server = Server::new(Arc::new(Out(Mutex::new(Box::new(output)))), caller, events, profile);
+    let mut server = Server::new(Arc::new(Out(Mutex::new(Box::new(output)))), caller, events, profile, policy);
     server.signalled = signalled;
     let result = loop {
         // A signal that would have ended the server was passed on to the command a call ran
@@ -317,6 +333,7 @@ struct Server {
     events: mpsc::Sender<Event>,
     /// The tools `tools/list` lists.
     profile: Profile,
+    policy: Policy,
     /// The protocol revision `initialize` settled on.
     version: &'static str,
     client_roots: bool,
@@ -345,12 +362,13 @@ struct Server {
 }
 
 impl Server {
-    fn new(out: Arc<Out>, caller: Caller, events: mpsc::Sender<Event>, profile: Profile) -> Self {
+    fn new(out: Arc<Out>, caller: Caller, events: mpsc::Sender<Event>, profile: Profile, policy: Policy) -> Self {
         Server {
             out,
             caller,
             events,
             profile,
+            policy,
             version: super::PROTOCOL_VERSIONS[0],
             client_roots: false,
             roots: Roots::Unsupported,
@@ -439,7 +457,7 @@ impl Server {
                     "protocolVersion": self.version,
                     "capabilities": { "tools": { "listChanged": false }, "resources": { "listChanged": false }, "logging": {} },
                     "serverInfo": { "name": "stack", "title": "Stack", "version": env!("CARGO_PKG_VERSION") },
-                    "instructions": self.profile.instructions(),
+                    "instructions": self.profile.instructions_for(&self.policy),
                 }));
             }
             "ping" => reply.ok(&id, json!({})),
@@ -607,7 +625,7 @@ impl Server {
     /// not move a call already accepted.
     fn accept(&mut self, message: Value, reply: Reply) {
         let roots = self.roots_snapshot();
-        let project = project_key(&message["params"], roots.as_deref());
+        let project = project_key(&self.policy, &message["params"], roots.as_deref());
         self.waiting.push_back(Waiting { message, reply, project, roots });
         self.admit();
     }
@@ -1180,7 +1198,7 @@ mod tests {
         let (events, received) = mpsc::channel();
         let (messages, output) = mpsc::channel();
         let out = Arc::new(Out(Mutex::new(Box::new(Sink { buffer: Vec::new(), messages }))));
-        let mut server = Server::new(out, gate.caller(), events, Profile::Full);
+        let mut server = Server::new(out, gate.caller(), events, Profile::Full, Policy::default());
         let total = (MAX_RUNNING + MAX_WAITING + 1) as u64;
         for id in 1..=total {
             server.line(&anywhere(id));
@@ -1212,7 +1230,7 @@ mod tests {
         let (events, received) = mpsc::channel();
         let (messages, output) = mpsc::channel();
         let out = Arc::new(Out(Mutex::new(Box::new(Sink { buffer: Vec::new(), messages }))));
-        let mut server = Server::new(out, caller, events, Profile::Full);
+        let mut server = Server::new(out, caller, events, Profile::Full, Policy::default());
         let signal = Arc::new(std::sync::atomic::AtomicBool::new(false));
         server.signalled = {
             let signal = Arc::clone(&signal);
@@ -1412,7 +1430,7 @@ mod tests {
         let (messages, output) = mpsc::channel();
         let server = {
             let caller = gate.caller();
-            std::thread::spawn(move || serve_signalled(std::io::Cursor::new(input.into_bytes()), Sink { buffer: Vec::new(), messages }, caller, Profile::Full, Arc::new(|| false)))
+            std::thread::spawn(move || serve_signalled(std::io::Cursor::new(input.into_bytes()), Sink { buffer: Vec::new(), messages }, caller, Profile::Full, Policy::default(), Arc::new(|| false)))
         };
         gate.running(MAX_RUNNING);
         gate.open();
@@ -1423,7 +1441,7 @@ mod tests {
         assert_eq!(gate.counts(), (MAX_RUNNING, total as usize));
         // A line past the bound that input ends in is refused as well.
         let (messages, output) = mpsc::channel();
-        serve_signalled(std::io::Cursor::new("y".repeat(MAX_FRAME + 1).into_bytes()), Sink { buffer: Vec::new(), messages }, Arc::new(call), Profile::Full, Arc::new(|| false)).unwrap();
+        serve_signalled(std::io::Cursor::new("y".repeat(MAX_FRAME + 1).into_bytes()), Sink { buffer: Vec::new(), messages }, Arc::new(call), Profile::Full, Policy::default(), Arc::new(|| false)).unwrap();
         assert_eq!(output.try_iter().map(|m| m["error"]["code"].clone()).collect::<Vec<_>>(), [json!(-32600)]);
     }
 
@@ -1471,7 +1489,7 @@ mod tests {
         let (events, received) = mpsc::channel();
         let (messages, output) = mpsc::channel();
         let out = Arc::new(Out(Mutex::new(Box::new(Sink { buffer: Vec::new(), messages }))));
-        let mut server = Server::new(out, caller, events, Profile::Full);
+        let mut server = Server::new(out, caller, events, Profile::Full, Policy::default());
         server.line(&initialize(BATCH_VERSION, json!({})).to_string());
         assert_eq!(output.recv().unwrap()["id"], 0);
         // A call on a checkout, tagged beside its arguments (outside the tool's schema) so the
@@ -1610,7 +1628,7 @@ mod tests {
 
     #[test]
     fn the_core_profile_lists_and_answers_only_its_tools() {
-        let session = Session::start_with(Arc::new(|params: &Value, roots: Option<&[PathBuf]>| call_in(Profile::Core, Policy::default(), params, roots)), Profile::Core);
+        let session = Session::start_with(Arc::new(|params: &Value, roots: Option<&[PathBuf]>| call_in(Profile::Core, &Policy::default(), params, roots)), Profile::Core);
         session.send(initialize("2025-06-18", json!({})));
         let instructions = session.recv()["result"]["instructions"].as_str().unwrap().to_string();
         assert!(instructions.contains("--profile core"), "{instructions}");

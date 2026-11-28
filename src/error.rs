@@ -304,6 +304,8 @@ codes! {
         "Run the snapshot command again or `stack up`: Stack first finishes or undoes the interrupted restore. Data marked `manual_recovery` must be moved back where details say, then the journal they name removed.";
     "root_unsupported", false, [], "PostgreSQL refuses to run as root, and Stack is running as root.",
         "Run Stack as an unprivileged user that owns the checkout (e.g. `su dev -c 'stack up'`); installs and tools-only commands work as root.";
+    "scope_denied", false, [], "This MCP server is scoped to one checkout directory and refused a call targeting another path or machine-wide state.",
+        "Pass a `dir` inside the server's `--scope` directory, or drop machine-wide flags (`all`, `project`, `labels`, `stack_ps`, `stack_gc`, `stack_mv`).";
     "secret_missing", false, [], "fnox does not know a granted secret.",
         "Define the key in fnox.toml for the active profile (FNOX_PROFILE), or remove the grant.";
     "secret_unavailable", true, [], "fnox could not be run or could not resolve the secrets.",

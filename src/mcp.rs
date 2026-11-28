@@ -52,6 +52,17 @@ impl Profile {
             ),
         }
     }
+
+    fn instructions_for(self, policy: &Policy) -> String {
+        let mut text = self.instructions();
+        if let Some(scope) = &policy.scope {
+            text.push_str(&format!(
+                " This server is scoped to {} (`--scope`): every call is restricted to checkouts inside that directory; machine-wide tools (stack_gc, stack_ps, stack_mv) and cross-checkout fleet selectors (all, project, labels) are denied.",
+                scope.display()
+            ));
+        }
+        text
+    }
 }
 
 fn startup_timeout_schema() -> Value {
@@ -64,11 +75,15 @@ fn duration_schema(what: &str) -> Value {
 }
 
 /// What a server lets its client do beyond its tools' own checks.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Policy {
     /// `stack_down` may purge checkouts selected machine-wide (by `labels`, without `project`):
     /// `stack mcp --allow-host-purge`. Off by default in every profile.
     pub host_purge: bool,
+    /// Restrict every tool call to checkouts inside this canonical directory (`stack mcp --scope <dir>`).
+    /// Denies outside paths, upward discovery above the scope, machine-wide tools (`stack_gc`,
+    /// `stack_ps`, `stack_mv`), and cross-checkout fleet selectors (`all`, `project`, `labels`).
+    pub scope: Option<PathBuf>,
 }
 
 /// Serve the tools of `profile` over stdio until the client closes stdin. Requests run
@@ -78,11 +93,39 @@ pub fn serve(profile: Profile, policy: Policy) -> std::io::Result<()> {
     server::serve(std::io::BufReader::new(std::io::stdin()), std::io::stdout(), profile, policy)
 }
 
-/// Refuse a call `policy` does not allow, before anything runs: a purge of checkouts selected
-/// machine-wide. A client's roots are where it works, not a sandbox, so a selection by labels
-/// reaches every checkout on the machine; deleting their data takes the server's consent.
-/// Purging one checkout, or `dir`'s project (`project: true`), is not affected.
-fn permitted(policy: Policy, name: &str, args: &Value) -> Result<()> {
+/// Refuse a call `policy` does not allow, before anything runs:
+/// - under `--scope <dir>`: machine-wide tools (`stack_gc`, `stack_ps`, `stack_mv`) and
+///   cross-checkout fleet selectors (`all`, `project`, `labels`);
+/// - without `--allow-host-purge`: purging checkouts selected machine-wide by `labels`.
+fn permitted(policy: &Policy, name: &str, args: &Value) -> Result<()> {
+    if let Some(scope) = &policy.scope {
+        if matches!(name, "stack_gc" | "stack_ps" | "stack_mv") {
+            return Err(StackError::new(
+                "scope_denied",
+                format!("{name} is disabled because this MCP server is scoped to {}", scope.display()),
+            ));
+        }
+        if FLEET.contains(&name) {
+            if args["all"] == true {
+                return Err(StackError::new(
+                    "scope_denied",
+                    format!("{name}: `all: true` is denied because this MCP server is scoped to {}", scope.display()),
+                ));
+            }
+            if args["project"] == true {
+                return Err(StackError::new(
+                    "scope_denied",
+                    format!("{name}: `project: true` is denied because it spans worktrees outside {}", scope.display()),
+                ));
+            }
+            if args["labels"].as_object().is_some_and(|m| !m.is_empty()) {
+                return Err(StackError::new(
+                    "scope_denied",
+                    format!("{name}: `labels` fleet selection is denied because this MCP server is scoped to {}", scope.display()),
+                ));
+            }
+        }
+    }
     if name == "stack_down" && args["purge"] == true && machine_wide(name, args) && !policy.host_purge {
         return Err(StackError::new(
             "host_purge_disabled",
@@ -154,7 +197,7 @@ fn labels_schema(what: &str) -> Value {
 
 /// The fleet selection of `stack_status`, `stack_logs` and `stack_down`.
 fn fleet_props(mut props: Value, verb: &str, all: bool) -> Value {
-    props["project"] = json!({ "type": "boolean", "description": format!("{verb} ALL worktrees of dir's repo (not just dir)") });
+    props["project"] = json!({ "type": "boolean", "description": format!("{verb} all repo worktrees") });
     props["labels"] = labels_schema("Match labels");
     if all {
         props["all"] = json!({ "type": "boolean", "description": format!("{verb} all checkouts") });
@@ -429,14 +472,16 @@ fn tool_definitions() -> Value {
         "secrets": { "type": "array", "items": { "type": "string", "pattern": SECRET_NAME_PATTERN }, "description": "fnox secrets (redacted, not ACL)" },
         "timeout_secs": { "type": "integer", "minimum": 1, "description": "Timeout seconds (600)" },
         "timeout": duration_schema("Duration"),
-        "install": { "type": "boolean", "description": "Install missing pins" }
+        "install": { "type": "boolean", "description": "Install missing pins" },
+        "clean_env": { "type": "boolean", "description": "Strip ambient env" }
     });
     prepare_schemas(&mut exec);
     let mut run = json!({
         "task": { "type": "string" },
         "args": { "type": "array", "items": { "type": "string" }, "description": "Extra args" },
         "timeout_secs": { "type": "integer", "minimum": 1, "description": "Timeout seconds (600)" },
-        "timeout": duration_schema("Duration")
+        "timeout": duration_schema("Duration"),
+        "clean_env": { "type": "boolean", "description": "Strip ambient env" }
     });
     prepare_schemas(&mut run);
     json!([
@@ -510,7 +555,7 @@ fn tool_definitions() -> Value {
                 "since": { "type": "string", "description": "Span, e.g. 10m" },
                 "grep": { "type": "string", "description": "Substring" },
                 "ignore_case": { "type": "boolean" },
-                "cursor": { "type": "string", "description": "A result's cursor: only newer output (\"\" to begin)" }
+                "cursor": { "type": "string", "description": "Log cursor (\"\" to begin)" }
             }), "Read", false), &[])),
         tool("stack_env", annotations("Command env", true, None, true, false),
             "Return stack_exec env. Use it for unwrapped tools; prefer stack_exec.",
@@ -531,7 +576,7 @@ fn tool_definitions() -> Value {
             "Stop services; stop_unconfirmed while a started command runs. Use it when finished; keeps data unless purge.",
             schema(fleet_props(json!({
                 "stop_supervisor": { "type": "boolean", "description": "Stop idle supervisor (true)" },
-                "purge": { "type": "boolean", "description": "Delete service data (with labels: server must allow)" },
+                "purge": { "type": "boolean", "description": "Delete service data" },
                 "forget_unrecorded": { "type": "boolean", "description": "Forget dead unrecorded cmds" }
             }), "Stop", false), &[])),
         tool("stack_gc", annotations("Reclaim sessions", false, Some(true), true, false),
@@ -569,11 +614,11 @@ fn tool_definitions() -> Value {
 /// when it offers none.
 #[cfg(test)]
 fn call(params: &Value, roots: Option<&[PathBuf]>) -> Value {
-    call_in(Profile::Full, Policy::default(), params, roots)
+    call_in(Profile::Full, &Policy::default(), params, roots)
 }
 
 /// Run one `tools/call` on a server offering `profile`'s tools under `policy`.
-fn call_in(profile: Profile, policy: Policy, params: &Value, roots: Option<&[PathBuf]>) -> Value {
+fn call_in(profile: Profile, policy: &Policy, params: &Value, roots: Option<&[PathBuf]>) -> Value {
     let name = params["name"].as_str().unwrap_or_default();
     let mut call = crate::contract::Call::new(name.strip_prefix("stack_").unwrap_or(name));
     let mut resolved = None;
@@ -582,7 +627,7 @@ fn call_in(profile: Profile, policy: Policy, params: &Value, roots: Option<&[Pat
         .and_then(|args| {
             let args = Value::Object(args);
             permitted(policy, name, &args)?;
-            let found = locate(name, &args, roots)?;
+            let found = locate(policy, name, &args, roots)?;
             resolved = found.as_ref().map(|d| d.root.clone());
             let here = found.as_ref().map(|d| d.from.clone()).filter(|from| Some(from) != resolved.as_ref());
             dispatch(name, &args, &ctx(resolved.as_deref()), here).map_err(|e| match &found {
@@ -639,8 +684,57 @@ fn explain(profile: Profile, found: &Discovery, mut e: StackError) -> StackError
 }
 
 /// The checkout a call acts on: see [`locate`].
+#[cfg(test)]
 fn project(name: &str, args: &Value, roots: Option<&[PathBuf]>) -> Result<Option<PathBuf>> {
-    Ok(locate(name, args, roots)?.map(|d| d.root))
+    Ok(locate(&Policy::default(), name, args, roots)?.map(|d| d.root))
+}
+
+/// Resolve an absolute `path` (which may not exist yet) relative to its deepest existing
+/// canonical ancestor, applying lexical `.` and `..` normalization, so scope checks reject
+/// outside paths even when they do not exist (avoiding a filesystem existence oracle).
+fn resolve_for_scope(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::Prefix(p) => normalized.push(p.as_os_str()),
+            std::path::Component::RootDir => normalized.push(Path::new("/")),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            std::path::Component::Normal(c) => normalized.push(c),
+        }
+    }
+    let mut cur = normalized.as_path();
+    let mut suffix: Vec<&std::ffi::OsStr> = Vec::new();
+    loop {
+        if let Ok(canon) = cur.canonicalize() {
+            let mut out = canon;
+            for part in suffix.into_iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        match (cur.parent(), cur.file_name()) {
+            (Some(parent), Some(name)) => {
+                suffix.push(name);
+                cur = parent;
+            }
+            _ => return normalized,
+        }
+    }
+}
+
+/// Ensure `dir` is inside `scope`, returning its canonical directory path or `scope_denied`.
+fn ensure_in_scope(name: &str, dir: &Path, scope: &Path) -> Result<()> {
+    let resolved = resolve_for_scope(dir);
+    if !resolved.starts_with(scope) {
+        return Err(StackError::new(
+            "scope_denied",
+            format!("{name}: path {} is outside MCP server scope {}", dir.display(), scope.display()),
+        ));
+    }
+    Ok(())
 }
 
 /// The checkout a call acts on: its `dir`, which must be absolute, else the client's only root,
@@ -650,7 +744,16 @@ fn project(name: &str, args: &Value, roots: Option<&[PathBuf]>) -> Result<Option
 /// `stack_init` (which writes `stack.toml` in exactly `dir`) and machine-wide tools search
 /// nothing. `root` is the directory itself when no `stack.toml` was found, so the tool reports
 /// `manifest_missing` as usual. `None` for a machine-wide tool given neither.
-fn locate(name: &str, args: &Value, roots: Option<&[PathBuf]>) -> Result<Option<Discovery>> {
+///
+/// When `policy.scope` is set, every `dir`, client root, canonical target, and upward
+/// `stack.toml` search is strictly confined inside `scope` (`scope_denied` otherwise).
+fn locate(policy: &Policy, name: &str, args: &Value, roots: Option<&[PathBuf]>) -> Result<Option<Discovery>> {
+    let scope = match &policy.scope {
+        Some(s) => Some(s.canonicalize().map_err(|e| {
+            StackError::new("dir_not_found", format!("MCP --scope {}: {e}", s.display()))
+        })?),
+        None => None,
+    };
     let dir = match args["dir"].as_str() {
         Some(dir) => {
             let dir = Path::new(dir);
@@ -658,26 +761,51 @@ fn locate(name: &str, args: &Value, roots: Option<&[PathBuf]>) -> Result<Option<
                 return Err(StackError::new("usage", format!("{name}: `dir` must be an absolute path, not {:?}", dir.display().to_string()))
                     .hint("pass `dir` as the absolute path of your checkout, e.g. the output of `pwd` there"));
             }
+            if let Some(scope) = scope.as_deref() {
+                ensure_in_scope(name, dir, scope)?;
+            }
             dir.to_path_buf()
         }
         None => match roots {
-            Some([only]) => only.clone(),
+            Some([only]) => {
+                if let Some(scope) = scope.as_deref() {
+                    ensure_in_scope(name, only, scope)?;
+                }
+                only.clone()
+            }
             _ if machine_wide(name, args) => return Ok(None),
             Some(several) if several.len() > 1 => {
+                if let Some(scope) = scope.as_deref() {
+                    for root in several {
+                        ensure_in_scope(name, root, scope)?;
+                    }
+                }
                 let shown: Vec<String> = several.iter().map(|r| r.display().to_string()).collect();
                 return Err(StackError::new("usage", format!("{name}: `dir` is required: the client exposes {} roots, so none can be chosen", several.len()))
                     .hint("pass `dir` as the absolute path of the checkout to act on")
                     .with_detail(json!({ "roots": shown })));
             }
             _ => {
-                return Err(StackError::new("usage", format!("{name}: `dir` is required"))
-                    .hint("pass `dir` as the absolute path of your checkout; this server is shared and never acts on its own working directory"))
+                if let Some(scope) = scope.as_deref() {
+                    scope.to_path_buf()
+                } else {
+                    return Err(StackError::new("usage", format!("{name}: `dir` is required"))
+                        .hint("pass `dir` as the absolute path of your checkout; this server is shared and never acts on its own working directory"));
+                }
             }
         },
     };
     let start = dir
         .canonicalize()
         .map_err(|e| StackError::new("dir_not_found", format!("{}: {e}", dir.display())).hint("pass `dir` as the absolute path of an existing checkout"))?;
+    if let Some(scope) = scope.as_deref() {
+        if !start.starts_with(scope) {
+            return Err(StackError::new(
+                "scope_denied",
+                format!("{name}: path {} resolves outside MCP server scope {}", dir.display(), scope.display()),
+            ));
+        }
+    }
     if !start.is_dir() {
         return Err(StackError::new("usage", format!("{name}: `dir` must be a directory, not {}", dir.display()))
             .hint("pass `dir` as the absolute path of a checkout directory"));
@@ -685,6 +813,17 @@ fn locate(name: &str, args: &Value, roots: Option<&[PathBuf]>) -> Result<Option<
     if name == "stack_init" || (MACHINE_WIDE.contains(&name) && machine_wide(name, args)) {
         let found = start.join(crate::manifest::PROJECT_FILE).is_file();
         return Ok(Some(Discovery { root: start.clone(), found, from: start.clone(), stop: start }));
+    }
+    if let Some(scope) = scope.as_deref() {
+        // Never walk upward past the MCP scope boundary.
+        let found = crate::discover::find(&start, Some(scope));
+        if !found.root.starts_with(scope) {
+            return Err(StackError::new(
+                "scope_denied",
+                format!("{name}: discovered checkout {} is outside MCP server scope {}", found.root.display(), scope.display()),
+            ));
+        }
+        return Ok(Some(found));
     }
     let home = std::env::var_os("HOME").map(PathBuf::from).and_then(|h| h.canonicalize().ok());
     Ok(Some(crate::discover::find(&start, home.as_deref())))
@@ -703,10 +842,11 @@ fn needs_roots(profile: Profile, params: &Value) -> bool {
 
 /// The checkout a call will act on, for running calls on one checkout one at a time; `None`
 /// when it acts on none or will fail before acting.
-fn project_key(params: &Value, roots: Option<&[PathBuf]>) -> Option<PathBuf> {
+fn project_key(policy: &Policy, params: &Value, roots: Option<&[PathBuf]>) -> Option<PathBuf> {
     let name = params["name"].as_str().unwrap_or_default();
     let args = Value::Object(validate(name, &params["arguments"]).ok()?);
-    project(name, &args, roots).ok().flatten()
+    permitted(policy, name, &args).ok()?;
+    locate(policy, name, &args, roots).ok().flatten().map(|d| d.root)
 }
 
 fn ctx(project: Option<&Path>) -> Ctx {
@@ -955,9 +1095,11 @@ fn exec(args: &Value, ctx: &Ctx, here: Option<PathBuf>) -> Result<Value> {
     let secrets = strings(args, "secrets")?;
     let require = if args["require_all"] == true { Require::All } else { Require::Only(strings(args, "require")?) };
     let prepare = prepare(args, args["install"] == true)?;
+    let clean_env = args["clean_env"] == true;
     captured(args, ctx, || session::plan_prepared(ctx, prepare, || {
         session::plan_exec_with(ctx, &command, &require, &Grant { keys: secrets, captured: true }).map(|mut plan| {
             plan.dir = here;
+            plan.clean_env |= clean_env;
             plan
         })
     }))
@@ -986,7 +1128,15 @@ fn run(args: &Value, ctx: &Ctx) -> Result<Value> {
     let task = args["task"].as_str().ok_or_else(|| StackError::new("usage", "task is required"))?;
     let extra = strings(args, "args")?;
     let prepare = prepare(args, false)?;
-    captured(args, ctx, || session::plan_prepared(ctx, prepare, || session::plan_task(ctx, task, &extra, true)))
+    let clean_env = args["clean_env"] == true;
+    captured(args, ctx, || {
+        session::plan_prepared(ctx, prepare, || {
+            session::plan_task(ctx, task, &extra, true).map(|mut plan| {
+                plan.clean_env |= clean_env;
+                plan
+            })
+        })
+    })
 }
 
 /// Plan and run within `timeout_secs` (or `timeout`), which counts from the call: planning (including a
@@ -1041,15 +1191,12 @@ pub fn run_captured(ctx: &Ctx, plan: &session::ExecPlan, timeout: Duration) -> R
     // Inherit the server's environment as raw bytes, like `stack exec`; `std::env::vars`
     // panics on values that are not Unicode.
     let mut command = Command::new(&plan.program);
-    for var in &plan.removed {
-        command.env_remove(var);
-    }
-    // Granted values are replaced as the output streams in, before it is bounded.
+    crate::security::configure_exec_env(&mut command, &plan.env, &plan.removed, plan.clean_env);
+    // Granted values and ephemeral session passwords are replaced as the output streams in, before it is bounded.
     let _recorded = plan.record_spawn();
     let output = crate::process::capture_redacted(
         command
             .args(&plan.args)
-            .envs(&plan.env)
             .current_dir(plan.dir.as_deref().unwrap_or(&ctx.root)),
         timeout,
         OUTPUT_LIMIT,
@@ -1353,16 +1500,16 @@ mod tests {
     #[test]
     fn a_machine_wide_purge_needs_the_servers_consent_and_a_scoped_one_does_not() {
         let by_label = json!({ "labels": { "agent": "claude" }, "purge": true });
-        let allowed = Policy { host_purge: true };
+        let allowed = Policy { host_purge: true, scope: None };
         for profile in [Profile::Full, Profile::Core] {
             // Refused before anything is located or stopped: no dir, no roots, nothing runs.
-            let called = call_in(profile, Policy::default(), &json!({ "name": "stack_down", "arguments": by_label }), None);
+            let called = call_in(profile, &Policy::default(), &json!({ "name": "stack_down", "arguments": by_label }), None);
             let error = &called["structuredContent"]["error"];
             assert_eq!(error["code"], "host_purge_disabled", "{profile:?}: {called}");
             assert!(error["hint"].as_str().unwrap().contains("--allow-host-purge"), "{called}");
             assert_eq!(error["retryable"], false, "{called}");
         }
-        let refused = |args: Value| permitted(Policy::default(), "stack_down", &args).is_err();
+        let refused = |args: Value| permitted(&Policy::default(), "stack_down", &args).is_err();
         assert!(refused(by_label.clone()));
         assert!(refused(json!({ "dir": "/w", "labels": { "a": "b" }, "purge": true })), "dir does not scope a label selection");
         // Scoped to one checkout or dir's project, or not purging: as before.
@@ -1371,8 +1518,8 @@ mod tests {
         assert!(!refused(json!({ "dir": "/w", "project": true, "labels": { "a": "b" }, "purge": true })));
         assert!(!refused(json!({ "labels": { "a": "b" } })));
         assert!(!refused(json!({ "labels": {}, "purge": true })), "an empty selection selects nothing machine-wide");
-        assert!(permitted(allowed, "stack_down", &by_label).is_ok());
-        assert!(permitted(Policy::default(), "stack_gc", &json!({ "reclaim_data": true })).is_ok(), "gc reclaims only deleted checkouts");
+        assert!(permitted(&allowed, "stack_down", &by_label).is_ok());
+        assert!(permitted(&Policy::default(), "stack_gc", &json!({ "reclaim_data": true })).is_ok(), "gc reclaims only deleted checkouts");
     }
 
     #[test]
@@ -1454,16 +1601,16 @@ mod tests {
             same.as_object_mut().unwrap().remove("outputSchema");
             assert_eq!(*tool, same);
         }
-        let refused = call_in(Profile::Core, Policy::default(), &json!({ "name": "stack_inspect", "arguments": { "dir": "/does/not/exist" } }), None);
+        let refused = call_in(Profile::Core, &Policy::default(), &json!({ "name": "stack_inspect", "arguments": { "dir": "/does/not/exist" } }), None);
         let error = &refused["structuredContent"]["error"];
         assert_eq!((refused["isError"].clone(), error["code"].clone()), (json!(true), json!("unknown_tool")), "{refused}");
         assert!(error["hint"].as_str().unwrap().contains("--profile full"), "{error}");
         assert!(refused["structuredContent"].get("project").is_none(), "nothing was resolved: {refused}");
         // A name no profile has is unknown as on a full server; core tools are checked as ever.
-        let unknown = call_in(Profile::Core, Policy::default(), &json!({ "name": "stack_nope", "arguments": {} }), None);
+        let unknown = call_in(Profile::Core, &Policy::default(), &json!({ "name": "stack_nope", "arguments": {} }), None);
         assert_eq!(unknown["structuredContent"]["error"]["code"], "unknown_tool");
         assert!(!unknown["structuredContent"]["error"]["hint"].as_str().unwrap_or_default().contains("--profile"), "{unknown}");
-        let relative = call_in(Profile::Core, Policy::default(), &json!({ "name": "stack_status", "arguments": { "dir": "relative" } }), None);
+        let relative = call_in(Profile::Core, &Policy::default(), &json!({ "name": "stack_status", "arguments": { "dir": "relative" } }), None);
         assert_eq!(relative["structuredContent"]["error"]["code"], "usage", "{relative}");
         assert!(Profile::Core.instructions().contains("--profile core") && !Profile::Full.instructions().contains("--profile core"));
     }
@@ -1524,5 +1671,68 @@ mod tests {
         assert!(description("stack_up").contains("kept, not restarted"));
         assert!(description("stack_status").contains("nothing reloads them, so call stack_restart"));
         assert!(description("stack_restart").contains("it never reloads"));
+    }
+
+    #[test]
+    fn scoped_policy_confines_paths_symlinks_roots_discovery_and_fleet_tools() {
+        let tmp = tempfile::tempdir().unwrap();
+        let top = tmp.path().canonicalize().unwrap();
+        let parent = top.join("parent");
+        let scope = parent.join("checkout");
+        let sub = scope.join("sub");
+        let outside = top.join("other");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(parent.join("stack.toml"), "[env]\nP = '1'\n").unwrap();
+        std::fs::write(outside.join("stack.toml"), "[env]\nO = '1'\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, scope.join("link_out")).unwrap();
+
+        let policy = Policy { host_purge: false, scope: Some(scope.clone()) };
+        assert!(Profile::Full.instructions_for(&policy).contains("--scope"));
+
+        // Upward discovery from `sub` must stop at `scope`, never finding `parent/stack.toml`.
+        let found = locate(&policy, "stack_inspect", &json!({ "dir": sub }), None).unwrap().unwrap();
+        assert!(!found.found && found.root == sub && found.stop == scope);
+
+        // Once `scope/stack.toml` exists, in-scope dir and omitted dir (no roots) both resolve to `scope`.
+        std::fs::write(scope.join("stack.toml"), "[env]\nOK = '1'\n").unwrap();
+        assert_eq!(locate(&policy, "stack_inspect", &json!({ "dir": sub }), None).unwrap().unwrap().root, scope);
+        assert_eq!(locate(&policy, "stack_inspect", &json!({}), None).unwrap().unwrap().root, scope);
+        assert_eq!(locate(&policy, "stack_inspect", &json!({}), Some(std::slice::from_ref(&sub))).unwrap().unwrap().root, scope);
+
+        // Outside dir, nonexistent outside path, `..` traversal, symlink escape, and outside client roots -> scope_denied.
+        for bad in [
+            outside.clone(),
+            top.join("missing_outside"),
+            scope.join("../other"),
+            scope.join("link_out"),
+        ] {
+            let err = locate(&policy, "stack_inspect", &json!({ "dir": bad }), None).unwrap_err();
+            assert_eq!(err.code, "scope_denied", "{}", bad.display());
+        }
+        let root_err = locate(&policy, "stack_inspect", &json!({}), Some(std::slice::from_ref(&outside))).unwrap_err();
+        assert_eq!(root_err.code, "scope_denied");
+        let multi_root_err = locate(&policy, "stack_inspect", &json!({}), Some(&[scope.clone(), outside.clone()])).unwrap_err();
+        assert_eq!(multi_root_err.code, "scope_denied");
+
+        // Machine-wide tools and fleet selectors -> scope_denied.
+        for (tool, args) in [
+            ("stack_gc", json!({})),
+            ("stack_ps", json!({})),
+            ("stack_ps", json!({ "dir": scope, "project": true })),
+            ("stack_mv", json!({ "from": scope, "to": outside })),
+            ("stack_status", json!({ "all": true })),
+            ("stack_status", json!({ "dir": scope, "project": true })),
+            ("stack_status", json!({ "dir": scope, "labels": { "a": "b" } })),
+            ("stack_logs", json!({ "dir": scope, "project": true })),
+            ("stack_down", json!({ "dir": scope, "labels": { "a": "b" } })),
+        ] {
+            let err = permitted(&policy, tool, &args).unwrap_err();
+            assert_eq!(err.code, "scope_denied", "{tool} {args}");
+        }
+        // Single-checkout calls and stack_errors are permitted.
+        assert!(permitted(&policy, "stack_status", &json!({ "dir": scope })).is_ok());
+        assert!(permitted(&policy, "stack_errors", &json!({})).is_ok());
     }
 }

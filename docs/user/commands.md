@@ -10,8 +10,8 @@
 | `stack up [--ttl 30m] [--owner-pid N \| ancestor:NAME] [--timeout D] [--reassign-ports] [--no-init \| --reinit S] [--from-snapshot NAME] [--label K=V]...` | Start services, verify them, run pending [init tasks](data.md), record a session |
 | `stack status [--project[=PATH] \| --all] [--label K=V]...` | Verify every service now (exit 1 if any fails in a started checkout) and renew the lease; with a [fleet selection](#fleet-selections), of every matching checkout |
 | `stack restart [service... \| --changed] [--timeout D]` | Restart services (all when none named) and verify again |
-| `stack run [--timeout D] [--up [--ttl D]] <task> [args]` | Run a `[tasks.<name>]` once every service verifies |
-| `stack exec [--require S \| --require-all] [--timeout D] [--secret KEY]... [--up [--ttl D]] [--install] -- <cmd>` | Run a command with the stack's tools and env |
+| `stack run [--timeout D] [--up [--ttl D]] [--clean-env] <task> [args]` | Run a `[tasks.<name>]` once every service verifies |
+| `stack exec [--require S \| --require-all] [--timeout D] [--secret KEY]... [--up [--ttl D]] [--install] [--clean-env] -- <cmd>` | Run a command with the stack's tools and env |
 | `stack logs [service...] [--tail N] [--since-start] [--since D] [--grep TEXT [-i]] [--follow \| --project[=PATH] \| --label K=V]` | Show services' recent output (default 100 lines each) |
 | `stack env [--shell bash\|zsh\|fish]` | Print the environment `exec` would give a command, for `eval` |
 | `stack hook direnv` | Print an `.envrc` snippet that loads `stack env` |
@@ -25,9 +25,9 @@
 | `stack setup [--force]` | Get mise, unless a working one is already on `PATH`; one it installs comes first on `PATH` for Stack |
 | `stack setup --gc-agent [--print \| --remove] [--enable]` | Write a launchd agent or systemd user unit that runs `gc --watch` |
 | `stack completions <bash\|zsh\|fish\|elvish\|powershell>` | Print a shell completion script |
-| `stack doctor` | Check mise, git, tar, and that the project compiles |
+| `stack doctor` | Check mise, git, tar, host security capabilities, and that the project compiles |
 | `stack errors [--markdown]` | List every [error code](errors.md) with its meaning, default hint and whether a retry can succeed |
-| `stack mcp [--profile core] [--allow-host-purge]` | Serve these operations over MCP (stdio); `--profile core` offers only the daily loop; `--allow-host-purge` lets `stack_down` purge checkouts selected by label. See [coding agents](agents.md) |
+| `stack mcp [--profile core] [--allow-host-purge] [--scope DIR]` | Serve these operations over MCP (stdio); `--profile core` offers only the daily loop; `--scope DIR` confines calls to `DIR`; `--allow-host-purge` lets `stack_down` purge checkouts selected by label. See [coding agents](agents.md) |
 
 Every command accepts `-C <dir>` (the project directory), `--json` (one result object on
 stdout; see [reading results](agents.md#reading-results)) and `--quiet` (`-q`).
@@ -389,6 +389,10 @@ neither mark, and `[env]` cannot set it.
 - `--install` installs pinned tools that are missing, as `stack install` would, instead of
   failing with `tools_not_installed`. It is listed under `prepared` too (`step` `install`,
   with the `missing` pins), only when it ran.
+- `--clean-env` (or `[security] clean_env = true` in `stack.toml`; MCP `clean_env: true`) strips
+  ambient caller environment variables down to a minimal allowlist (`HOME`, `TMPDIR`, `USER`,
+  locale/terminal and XDG/Stack/mise store variables) before overlaying stack `[env]`, verified
+  endpoints, and granted secrets.
 
 ## run
 
@@ -396,7 +400,7 @@ Runs a `[tasks.<name>]` through `mise run`, so mise's task rules apply (template
 arguments after `--`). Every service must verify first, whatever the task's `services` list
 says; for a command that should run with services down, use `exec`. A task gets the secrets it
 declares, and installs any missing pinned tool before it starts. `unknown_task` lists the
-tasks the project defines. `--up` and `--ttl` work as for [`exec`](#exec).
+tasks the project defines. `--up`, `--ttl` and `--clean-env` work as for [`exec`](#exec).
 
 Stack's options, global ones such as `--json` included, go before the task's name. Every
 argument after the name is the task's: `stack run test --timeout 3` gives the task `--timeout 3`,
@@ -970,6 +974,9 @@ stack completions fish > ~/.config/fish/completions/stack.fish
 
 `doctor` checks mise, git and tar, that
 mise is new enough for the project's options and lock, and that the project compiles. Its
+`security` check reports host OS security capabilities read-only (Postgres/Redis local auth and
+UDS `sun_path` limits; Linux Landlock ABI, seccomp, pidfd and user namespace sysctls; macOS
+Seatbelt availability, lack of pidfd/namespaces, and SIP Apple-binary env hiding). Its
 `stack` check names this release and binary, and warns when another `stack` comes first on
 `PATH` (which hooks, agents and `stack mcp` registrations run) or when `stack.lock` was last
 written by another release. `stack.lock` records that release as `written_by`; it is not part

@@ -31,15 +31,23 @@ there. Every result carries the checkout it acted on as `project`, an absolute p
 directory whose `stack.toml` was found. `stack_gc`, `stack_ps` and `stack_mv`
 act machine-wide and need no `dir`, as does `stack_errors`; their `dir` is never searched.
 
-**Roots and `dir` are where an agent works, not a sandbox.** They pick the checkout a call acts
-on and the project it searches for; they do not confine the server. It runs as your user and can
-reach every checkout Stack has records for: `stack_ps` lists them all, a fleet selection by
-`labels` matches checkouts anywhere on the machine, and `stack_gc` and `stack_mv` act
-machine-wide. One thing needs the server's consent: `stack_down` with `purge: true` and a
-`labels` selection (without `project`), which would delete the data of matching checkouts
-wherever they are, fails with `host_purge_disabled` and changes nothing unless the server was
-started as `stack mcp --allow-host-purge`. Purging the checkout `dir` names, or every checkout of
-its project (`project: true`), is unaffected, as is the CLI's `stack down --label K=V --purge`.
+**Roots and `dir` are where an agent works, not a sandbox unless `--scope` is set.** By default,
+they pick the checkout a call acts on and the project it searches for; they do not confine the
+server. It runs as your user and can reach every checkout Stack has records for: `stack_ps` lists
+them all, a fleet selection by `labels` matches checkouts anywhere on the machine, and `stack_gc`
+and `stack_mv` act machine-wide. `stack_down` with `purge: true` and a `labels` selection
+(without `project`) fails with `host_purge_disabled` unless the server was started as
+`stack mcp --allow-host-purge`.
+
+To confine an MCP server to one checkout or directory tree, start it with
+`stack mcp --scope <dir>`. Every `dir`, client root, canonical target, and upward `stack.toml`
+search must stay inside `<dir>`, and machine-wide tools (`stack_gc`, `stack_ps`, `stack_mv`) plus
+cross-checkout fleet selectors (`all`, `project`, `labels`) are denied with `scope_denied`. When
+a call omits `dir` and the client exposes no roots, a scoped server defaults to `<dir>`.
+Note that `--scope` restricts MCP authorization, not the host OS privileges of commands run via
+`stack_exec`/`stack_run` (pair with `clean_env: true` or `[security] clean_env = true` to strip
+ambient caller variables, and `[security] local_endpoints = "auth" | "uds"` for ephemeral local
+service auth).
 
 | Tool | Does |
 |---|---|
@@ -293,11 +301,12 @@ refused, not split. `null` counts as omitted.
 `--purge`. `stack_up` takes `labels` (an object of strings, like `--label K=V`). `stack_ps` takes `no_size`, `project` (`dir`'s project), `state`, `labels` and `worktrees`, like the CLI's `--no-size`, `--project`, `--state`, `--label` and `--worktrees`. `stack_status`, `stack_logs` and `stack_down` take `project` (every checkout of `dir`'s project) and `labels`, and `stack_status` also `all`: a [fleet selection](commands.md#fleet-selections), which needs no `dir` unless `project` is set. `stack_mv` takes `from` and `to`: absolute paths, or paths relative to
 `dir` when it is given.
 
-`stack_exec` takes `secrets: ["KEY"]` to grant named fnox secrets to one command. A name that
-is not an upper-case variable name is `invalid_secret`, as `--secret` reports it on the CLI. `stack_run`
-grants the task's declared `secrets`. Granted values show up as `[redacted:KEY]` in captured
-output. A grant controls what Stack injects. It does not limit what the command can read on
-its own. See [secrets](secrets.md).
+`stack_exec` takes `secrets: ["KEY"]` to grant named fnox secrets to one command, and
+`clean_env: true` to strip ambient caller environment variables down to Stack's minimal allowlist
+before overlaying stack env and granted secrets. `stack_run` also takes `clean_env: true`, and
+grants the task's declared `secrets`. Granted values (and ephemeral session service passwords in
+`auth`/`uds` mode) show up as `[redacted:KEY]` in captured output. A grant controls what Stack
+injects. It does not limit what the command can read on its own. See [secrets](secrets.md).
 
 See [what Stack guarantees](guarantees.md) for how services are verified and cleaned up.
 

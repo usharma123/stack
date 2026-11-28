@@ -119,6 +119,9 @@ pub struct Report {
     /// `[session] default_ttl` of the project, in seconds.
     #[serde(skip)]
     pub default_ttl_secs: Option<u64>,
+    /// `[security]` settings of the project (opt-in local endpoint auth/UDS and clean-env).
+    #[serde(skip)]
+    pub security: crate::security::SecurityPolicy,
 }
 
 impl Report {
@@ -475,6 +478,7 @@ pub(crate) fn compile_checked(opts: &Options, preflight: Preflight) -> Result<Re
         skills: None,
         provider_skills: None,
         default_ttl_secs: project.default_ttl_secs()?,
+        security: project.security_policy()?,
         skills_dir: project.skills.map(|s| s.dir),
     })
 }

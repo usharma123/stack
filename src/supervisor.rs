@@ -205,6 +205,8 @@ pub enum Ready {
     Spawned,
     /// Once a TCP connection to 127.0.0.1 on this port succeeds.
     Port { port: u16 },
+    /// Once a Unix domain socket at `path` accepts connections.
+    UnixSocket { path: PathBuf },
     /// Once this command, run through `sh -c` with the service's environment, exits 0.
     Command { command: String },
 }
@@ -1916,7 +1918,8 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
                 };
                 started_seq.insert(name.clone(), s.start_seq);
                 let started_at_ms = now_ms();
-                match spawn_service(name, s, writers.sender(dir, name)) {
+                let effective_env = runtime_env(dir, &spec, s);
+                match spawn_service(name, s, &effective_env, writers.sender(dir, name)) {
                     Ok(process) => {
                         stopped.shift_remove(name);
                         live.insert(
@@ -1928,7 +1931,7 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
                                 data_dir: s.data_dir.clone(),
                                 stop_signal: s.stop_signal,
                                 ready: s.ready.clone(),
-                                env: s.env.clone(),
+                                env: effective_env,
                                 cwd: s.cwd.clone(),
                                 started_at_ms,
                                 spawned: now,
@@ -1968,6 +1971,15 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
                 Ready::Port { port } => {
                     if now >= l.next_check {
                         if std::net::TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_millis(50)).is_ok() {
+                            l.status = "running";
+                        } else {
+                            l.checked(now);
+                        }
+                    }
+                }
+                Ready::UnixSocket { path } => {
+                    if now >= l.next_check {
+                        if std::os::unix::net::UnixStream::connect(&path).is_ok() {
                             l.status = "running";
                         } else {
                             l.checked(now);
@@ -2230,14 +2242,31 @@ fn output_pipe() -> std::io::Result<(fs::File, fs::File)> {
     Ok(unsafe { (fs::File::from_raw_fd(fds[0]), fs::File::from_raw_fd(fds[1])) })
 }
 
-fn spawn_service(name: &str, s: &ServiceSpec, log: LogSender) -> std::io::Result<Proc> {
+/// Overlay ephemeral session credentials in memory for non-preset services and readiness
+/// probes so `spec.json` never stores credentials on disk. Preset server processes receive
+/// only verifier/hash config files, never plaintext passwords.
+fn runtime_env(dir: &Path, spec: &Spec, s: &ServiceSpec) -> IndexMap<String, String> {
+    let mut env = s.env.clone();
+    if s.argv.get(1).map(String::as_str) == Some(PRESET) {
+        return env;
+    }
+    if let Ok(Some(auth)) = crate::security::load_session_auth(dir) {
+        for (svc_name, svc_auth) in &auth.services {
+            if let Some(port) = spec.services.get(svc_name).map(|svc| svc.port) {
+                crate::security::apply_service_auth_env(svc_auth, port, &mut env);
+            }
+        }
+    }
+    env
+}
+
+fn spawn_service(name: &str, s: &ServiceSpec, env: &IndexMap<String, String>, log: LogSender) -> std::io::Result<Proc> {
     use std::os::unix::process::CommandExt;
     let (program, args) = s.argv.split_first().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no command"))?;
     // Looked up on the service's PATH, not the supervisor's (which is empty).
     let program = match program.contains('/') {
         true => PathBuf::from(program),
-        false => s
-            .env
+        false => env
             .get("PATH")
             .and_then(|p| std::env::split_paths(p).map(|d| d.join(program)).find(|p| p.is_file()))
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, format!("{program} is not on the service's PATH")))?,
@@ -2249,7 +2278,7 @@ fn spawn_service(name: &str, s: &ServiceSpec, log: LogSender) -> std::io::Result
     command
         .args(args)
         .env_clear()
-        .envs(&s.env)
+        .envs(env)
         .current_dir(&s.cwd)
         .stdin(std::process::Stdio::null())
         .stdout(writer.try_clone()?)
@@ -2772,15 +2801,77 @@ pub fn preset_ready(preset: &str, port: u16, secondary: &Secondary) -> Ready {
     }
 }
 
-/// The server's arguments for `data_dir` and its ports, as mise's presets ran it.
-fn server_args(preset: &str, data_dir: &str, port: u16, secondary: &Secondary) -> Vec<String> {
+/// Runtime auth and UDS options passed by path (never containing passwords) to `stack __preset`.
+#[derive(Debug, Clone, Default)]
+pub struct PresetAuthArgs {
+    /// Postgres: path to ephemeral `0600` `pg_hba.conf`.
+    pub hba: Option<PathBuf>,
+    /// Postgres: path to ephemeral `0600` bootstrap SQL containing only a salted SCRAM verifier,
+    /// fed over stdin to `postgres --single` and unlinked immediately after.
+    pub pg_auth_sql: Option<PathBuf>,
+    /// Postgres UDS mode: `0700` socket directory (`-h "" -k <dir>`).
+    pub socket_dir: Option<PathBuf>,
+    /// Redis: path to ephemeral `0600` ACL file containing only `#<sha256>`.
+    pub aclfile: Option<PathBuf>,
+    /// Redis UDS mode: socket path (`--port 0 --unixsocket <path> --unixsocketperm 700`).
+    pub unixsocket: Option<PathBuf>,
+}
+
+/// The server's arguments for `data_dir` and its ports, as mise's presets ran it, with optional
+/// runtime auth / UDS paths (never raw credentials).
+fn server_args(preset: &str, data_dir: &str, port: u16, secondary: &Secondary, auth: &PresetAuthArgs) -> Vec<String> {
     let s = |v: &[&str]| v.iter().map(|a| a.to_string()).collect::<Vec<_>>();
     let r = |name: &str| role(secondary, preset, name);
     let port_s = port.to_string();
     match preset {
-        // `-k ""`: no Unix socket, only TCP on loopback.
-        "postgres" => s(&["-D", data_dir, "-p", &port_s, "-h", "127.0.0.1", "-k", ""]),
-        "redis" => s(&["--bind", "127.0.0.1", "--port", &port_s, "--dir", data_dir, "--appendonly", "yes"]),
+        "postgres" => {
+            let mut args = if let Some(sock_dir) = &auth.socket_dir {
+                // UDS-only: no TCP listener (`-h ""`), socket inside `0700` directory.
+                vec![
+                    "-D".into(),
+                    data_dir.into(),
+                    "-p".into(),
+                    port_s,
+                    "-h".into(),
+                    String::new(),
+                    "-k".into(),
+                    sock_dir.to_string_lossy().into_owned(),
+                ]
+            } else {
+                // `-k ""`: no Unix socket, only TCP on loopback.
+                s(&["-D", data_dir, "-p", &port_s, "-h", "127.0.0.1", "-k", ""])
+            };
+            if let Some(hba) = &auth.hba {
+                args.push("-c".into());
+                args.push(format!("hba_file={}", hba.to_string_lossy()));
+                args.push("-c".into());
+                args.push("password_encryption=scram-sha-256".into());
+            }
+            args
+        }
+        "redis" => {
+            let mut args = if let Some(sock) = &auth.unixsocket {
+                vec![
+                    "--port".into(),
+                    "0".into(),
+                    "--unixsocket".into(),
+                    sock.to_string_lossy().into_owned(),
+                    "--unixsocketperm".into(),
+                    "700".into(),
+                    "--dir".into(),
+                    data_dir.into(),
+                    "--appendonly".into(),
+                    "yes".into(),
+                ]
+            } else {
+                s(&["--bind", "127.0.0.1", "--port", &port_s, "--dir", data_dir, "--appendonly", "yes"])
+            };
+            if let Some(acl) = &auth.aclfile {
+                args.push("--aclfile".into());
+                args.push(acl.to_string_lossy().into_owned());
+            }
+            args
+        }
         "cockroachdb" => vec![
             "start-single-node".into(),
             "--insecure".into(),
@@ -2909,9 +3000,30 @@ pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
     let pinned = rest.first().and_then(|p| p.to_str()).filter(|p| *p != "-" && !p.contains('='));
     let mut secondary = Secondary::new();
     let mut templates = None;
+    let mut auth = PresetAuthArgs::default();
     for arg in rest.iter().skip(1) {
         if let Some(dir) = arg.to_str().and_then(|a| a.strip_prefix(TEMPLATES_ARG)) {
             templates = Some(PathBuf::from(dir));
+            continue;
+        }
+        if let Some(p) = arg.to_str().and_then(|a| a.strip_prefix(HBA_ARG)) {
+            auth.hba = Some(PathBuf::from(p));
+            continue;
+        }
+        if let Some(p) = arg.to_str().and_then(|a| a.strip_prefix(PG_AUTH_SQL_ARG)) {
+            auth.pg_auth_sql = Some(PathBuf::from(p));
+            continue;
+        }
+        if let Some(p) = arg.to_str().and_then(|a| a.strip_prefix(SOCKET_DIR_ARG)) {
+            auth.socket_dir = Some(PathBuf::from(p));
+            continue;
+        }
+        if let Some(p) = arg.to_str().and_then(|a| a.strip_prefix(ACLFILE_ARG)) {
+            auth.aclfile = Some(PathBuf::from(p));
+            continue;
+        }
+        if let Some(p) = arg.to_str().and_then(|a| a.strip_prefix(UNIXSOCKET_ARG)) {
+            auth.unixsocket = Some(PathBuf::from(p));
             continue;
         }
         let Some((role, port)) = arg.to_str().and_then(|a| a.split_once('=')) else { return usage() };
@@ -2931,23 +3043,102 @@ pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
         eprintln!("stack: {e}");
         return 1;
     }
-    let err = std::process::Command::new(p.server).args(server_args(p.name, &dir.to_string_lossy(), port, &secondary)).exec();
+    if p.name == "postgres" {
+        if let Some(sql_path) = &auth.pg_auth_sql {
+            if let Err(e) = apply_postgres_auth_sql(p.server, &dir, sql_path) {
+                eprintln!("stack: {e}");
+                return 1;
+            }
+        }
+        if let Some(sock_dir) = &auth.socket_dir {
+            let stale = sock_dir.join(format!(".s.PGSQL.{port}"));
+            let _ = fs::remove_file(&stale);
+            let _ = fs::remove_file(sock_dir.join(format!(".s.PGSQL.{port}.lock")));
+        }
+    }
+    if p.name == "redis" {
+        if let Some(sock) = &auth.unixsocket {
+            let _ = fs::remove_file(sock);
+        }
+    }
+    let err = std::process::Command::new(p.server).args(server_args(p.name, &dir.to_string_lossy(), port, &secondary, &auth)).exec();
     eprintln!("stack: cannot run {}: {err}", p.server);
     127
 }
 
+/// Apply the ephemeral salted SCRAM-SHA-256 verifier SQL to Postgres via `--single` mode
+/// (no listening socket, no password in argv) and remove the bootstrap SQL file immediately.
+fn apply_postgres_auth_sql(server: &str, data_dir: &Path, sql_path: &Path) -> std::result::Result<(), String> {
+    let sql = match read_regular(sql_path) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Ok(()),
+        Err(e) => return Err(format!("cannot read {}: {e}", sql_path.display())),
+    };
+    let mut child = std::process::Command::new(server)
+        .args(["--single", "-D"])
+        .arg(data_dir)
+        .arg("postgres")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot run {server} --single to configure session auth: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(&sql).map_err(|e| format!("cannot write session auth SQL to {server} --single: {e}"))?;
+    }
+    let out = child.wait_with_output().map_err(|e| format!("waiting for {server} --single: {e}"))?;
+    let _ = fs::remove_file(sql_path);
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let tail: Vec<&str> = err.lines().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
+        return Err(format!("{server} --single failed ({}): {}", out.status, tail.join(" | ")));
+    }
+    Ok(())
+}
+
 /// How `stack __preset` is told where Postgres templates are kept (see [`crate::pgtemplate`]).
 pub const TEMPLATES_ARG: &str = "templates=";
+const HBA_ARG: &str = "hba=";
+const PG_AUTH_SQL_ARG: &str = "pg_auth_sql=";
+const SOCKET_DIR_ARG: &str = "socket_dir=";
+const ACLFILE_ARG: &str = "aclfile=";
+const UNIXSOCKET_ARG: &str = "unixsocket=";
 
 /// The argv the supervisor runs for a preset service. `templates`: where Stack keeps Postgres
-/// templates, passed to a Postgres service.
-pub fn preset_argv(preset: &str, data_dir: &Path, port: u16, pinned: Option<&str>, secondary: &Secondary, templates: Option<&Path>) -> Result<Vec<String>> {
+/// templates, passed to a Postgres service. `auth`: optional paths to `0600` runtime auth/UDS
+/// files (never raw passwords).
+pub fn preset_argv(
+    preset: &str,
+    data_dir: &Path,
+    port: u16,
+    pinned: Option<&str>,
+    secondary: &Secondary,
+    templates: Option<&Path>,
+    auth: Option<&PresetAuthArgs>,
+) -> Result<Vec<String>> {
     let exe = std::env::current_exe().map_err(|e| StackError::new("start_failed", format!("cannot find the stack executable: {e}")))?;
     let mut argv = vec![exe.to_string_lossy().into_owned(), PRESET.into(), preset.into(), data_dir.to_string_lossy().into_owned(), port.to_string()];
     argv.push(pinned.unwrap_or("-").to_string());
     argv.extend(secondary.iter().map(|(role, port)| format!("{role}={port}")));
     if let Some(dir) = templates.filter(|_| preset == "postgres") {
         argv.push(format!("{TEMPLATES_ARG}{}", dir.display()));
+    }
+    if let Some(auth) = auth {
+        if let Some(hba) = &auth.hba {
+            argv.push(format!("{HBA_ARG}{}", hba.display()));
+        }
+        if let Some(sql) = &auth.pg_auth_sql {
+            argv.push(format!("{PG_AUTH_SQL_ARG}{}", sql.display()));
+        }
+        if let Some(sock_dir) = &auth.socket_dir {
+            argv.push(format!("{SOCKET_DIR_ARG}{}", sock_dir.display()));
+        }
+        if let Some(acl) = &auth.aclfile {
+            argv.push(format!("{ACLFILE_ARG}{}", acl.display()));
+        }
+        if let Some(sock) = &auth.unixsocket {
+            argv.push(format!("{UNIXSOCKET_ARG}{}", sock.display()));
+        }
     }
     Ok(argv)
 }
@@ -3573,14 +3764,15 @@ mod tests {
         assert!(preset_exports("custom", 1, &none).is_empty());
         assert_eq!(preset_ready("redis", 9, &none), Ready::Port { port: 9 });
         assert!(matches!(preset_ready("nats", 9, &none), Ready::Command { .. }));
-        assert_eq!(server_args("postgres", "/d", 5, &none), vec!["-D", "/d", "-p", "5", "-h", "127.0.0.1", "-k", ""]);
+        let no_auth = PresetAuthArgs::default();
+        assert_eq!(server_args("postgres", "/d", 5, &none, &no_auth), vec!["-D", "/d", "-p", "5", "-h", "127.0.0.1", "-k", ""]);
         // The further ports are the checkout's own.
         let own: Secondary = [("monitor".to_string(), 21001), ("http".to_string(), 21002), ("metrics".to_string(), 21003)].into_iter().collect();
         assert_eq!(preset_ready("nats", 9, &own), Ready::Command { command: "curl -fsS http://127.0.0.1:21001/healthz".into() });
-        assert!(server_args("nats", "/d", 9, &own).contains(&"21001".to_string()));
-        let spice = server_args("spicedb", "/d", 9, &own);
+        assert!(server_args("nats", "/d", 9, &own, &no_auth).contains(&"21001".to_string()));
+        let spice = server_args("spicedb", "/d", 9, &own, &no_auth);
         assert!(spice.contains(&"127.0.0.1:21002".to_string()) && spice.contains(&"127.0.0.1:21003".to_string()), "{spice:?}");
-        assert!(server_args("cockroachdb", "/d", 9, &own).contains(&"--http-addr=127.0.0.1:21002".to_string()));
+        assert!(server_args("cockroachdb", "/d", 9, &own, &no_auth).contains(&"--http-addr=127.0.0.1:21002".to_string()));
         assert!(preset_exports("nats", 9, &own).contains(&("NATS_MONITORING_URL", "http://127.0.0.1:21001".to_string())));
     }
 

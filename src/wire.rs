@@ -19,8 +19,10 @@
 //! one; connecting gets at most 3, as `PGCONNECT_TIMEOUT=3` gives psql).
 
 use indexmap::IndexMap;
+use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// What asking over the wire found.
@@ -59,6 +61,18 @@ pub fn postgres(url: &str, env: &IndexMap<String, String>, query: &str) -> Asked
     postgres_seeing(url, &client_vars(env), query)
 }
 
+/// [`postgres`] for an authenticated or UDS session endpoint (`[security] local_endpoints =
+/// "auth" | "uds"`). Performs SCRAM-SHA-256 authentication and, on Unix domain sockets, checks
+/// the peer's UID (and PID when `expected_pid` is known).
+pub fn postgres_auth(
+    url: &str,
+    env: &IndexMap<String, String>,
+    query: &str,
+    expected_pid: Option<u32>,
+) -> Asked {
+    postgres_auth_seeing(url, &client_vars(env), env.get("PGPASSWORD").map(String::as_str), query, expected_pid)
+}
+
 /// [`postgres`] for a client that would see the variables named `vars`.
 fn postgres_seeing(url: &str, vars: &[String], query: &str) -> Asked {
     // The URL names host, port, user and database, which win over PGHOST, PGPORT, PGUSER and
@@ -73,9 +87,42 @@ fn postgres_seeing(url: &str, vars: &[String], query: &str) -> Asked {
         Ok(conn) => conn,
         Err(why) => return Asked::Failed(format!("cannot connect to {}: {why}", target.addr)),
     };
-    match postgres_conversation(&mut conn, &target, query) {
+    let auth_target = PostgresAuthTarget {
+        endpoint: Endpoint::Tcp(target.addr),
+        user: target.user,
+        password: None,
+        database: target.database,
+    };
+    match postgres_conversation(&mut conn, &auth_target, query, false) {
         Ok(answer) => answer,
         Err(why) => Asked::Failed(format!("postgres at {}: {why}", target.addr)),
+    }
+}
+
+fn postgres_auth_seeing(
+    url: &str,
+    vars: &[String],
+    env_password: Option<&str>,
+    query: &str,
+    expected_pid: Option<u32>,
+) -> Asked {
+    let allowed = ["PGHOST", "PGPORT", "PGUSER", "PGDATABASE", "PGCONNECT_TIMEOUT", "PGPASSWORD"];
+    if let Some(var) = vars.iter().find(|k| k.starts_with("PG") && !allowed.contains(&k.as_str())) {
+        return Asked::Fallback(format!("{var} is set"));
+    }
+    let Some(mut target) = postgres_auth_target(url) else {
+        return Asked::Fallback("the URL is not one Stack reads itself".into());
+    };
+    if target.password.is_none() {
+        target.password = env_password.map(str::to_string);
+    }
+    let mut conn = match Conn::open_endpoint(&target.endpoint, expected_pid) {
+        Ok(conn) => conn,
+        Err(why) => return Asked::Failed(format!("cannot connect to {}: {why}", target.endpoint)),
+    };
+    match postgres_conversation(&mut conn, &target, query, true) {
+        Ok(answer) => answer,
+        Err(why) => Asked::Failed(format!("postgres at {}: {why}", target.endpoint)),
     }
 }
 
@@ -83,6 +130,16 @@ fn postgres_seeing(url: &str, vars: &[String], query: &str) -> Asked {
 /// one per line.
 pub fn redis_dir(url: &str, env: &IndexMap<String, String>) -> Asked {
     redis_dir_seeing(url, &client_vars(env))
+}
+
+/// [`redis_dir`] for an authenticated or UDS session endpoint (`[security] local_endpoints =
+/// "auth" | "uds"`). Authenticates with `AUTH` and verifies peer credentials on UDS.
+pub fn redis_dir_auth(
+    url: &str,
+    env: &IndexMap<String, String>,
+    expected_pid: Option<u32>,
+) -> Asked {
+    redis_dir_auth_seeing(url, &client_vars(env), env.get("REDISCLI_AUTH").map(String::as_str), expected_pid)
 }
 
 /// [`redis_dir`] for a client that would see the variables named `vars`.
@@ -96,19 +153,75 @@ fn redis_dir_seeing(url: &str, vars: &[String]) -> Asked {
         Ok(conn) => conn,
         Err(why) => return Asked::Failed(format!("cannot connect to {addr}: {why}")),
     };
-    match redis_conversation(&mut conn) {
+    match redis_conversation(&mut conn, None) {
         Ok(answer) => answer,
         Err(why) => Asked::Failed(format!("redis at {addr}: {why}")),
+    }
+}
+
+fn redis_dir_auth_seeing(
+    url: &str,
+    vars: &[String],
+    env_password: Option<&str>,
+    expected_pid: Option<u32>,
+) -> Asked {
+    if let Some(var) = vars.iter().find(|k| k.starts_with("REDISCLI_") && *k != "REDISCLI_AUTH") {
+        return Asked::Fallback(format!("{var} is set"));
+    }
+    let Some(mut target) = redis_auth_target(url) else {
+        return Asked::Fallback("the URL is not one Stack reads itself".into());
+    };
+    if target.password.is_none() {
+        target.password = env_password.map(str::to_string);
+    }
+    let mut conn = match Conn::open_endpoint(&target.endpoint, expected_pid) {
+        Ok(conn) => conn,
+        Err(why) => return Asked::Failed(format!("cannot connect to {}: {why}", target.endpoint)),
+    };
+    match redis_conversation(&mut conn, target.password.as_deref()) {
+        Ok(answer) => answer,
+        Err(why) => Asked::Failed(format!("redis at {}: {why}", target.endpoint)),
     }
 }
 
 // ---- targets -------------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+enum Endpoint {
+    Tcp(SocketAddr),
+    #[cfg(unix)]
+    Unix(PathBuf),
+}
+
+impl std::fmt::Display for Endpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Endpoint::Tcp(addr) => write!(f, "{addr}"),
+            #[cfg(unix)]
+            Endpoint::Unix(path) => write!(f, "{}", path.display()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct PostgresTarget {
     addr: SocketAddr,
     user: String,
     database: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PostgresAuthTarget {
+    endpoint: Endpoint,
+    user: String,
+    password: Option<String>,
+    database: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RedisAuthTarget {
+    endpoint: Endpoint,
+    password: Option<String>,
 }
 
 /// `postgres[ql]://<user>@<ip>:<port>/<database>` and nothing more: no password, query,
@@ -130,6 +243,73 @@ fn postgres_target(url: &str) -> Option<PostgresTarget> {
     Some(PostgresTarget { addr: socket_addr(hostport)?, user, database })
 }
 
+/// Parse an authenticated or UDS PostgreSQL URL:
+/// - `postgres[ql]://<user>[:<pw>]@<ip>:<port>/<database>`
+/// - `postgres[ql]://<user>[:<pw>]@/<database>?host=<socket_dir>&port=<port>`
+fn postgres_auth_target(url: &str) -> Option<PostgresAuthTarget> {
+    let rest = url.strip_prefix("postgresql://").or_else(|| url.strip_prefix("postgres://"))?;
+    if rest.contains('#') {
+        return None;
+    }
+    let (before_query, query) = match rest.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (rest, None),
+    };
+    let (authority, database) = before_query.split_once('/')?;
+    let (userinfo, hostport) = authority.rsplit_once('@')?;
+    let (user_raw, pw_raw) = match userinfo.split_once(':') {
+        Some((u, p)) => (u, Some(p)),
+        None => (userinfo, None),
+    };
+    let user = decode(user_raw)?;
+    let password = match pw_raw {
+        Some(p) => Some(decode(p)?),
+        None => None,
+    };
+    let database = decode(database)?;
+    if user.is_empty() || database.is_empty() || user.contains('\0') || database.contains('\0') {
+        return None;
+    }
+    if let Some(q) = query {
+        #[cfg(unix)]
+        {
+            if !hostport.is_empty() {
+                return None;
+            }
+            let mut host_dir: Option<String> = None;
+            let mut port: Option<u16> = None;
+            for pair in q.split('&') {
+                let (k, v) = pair.split_once('=')?;
+                match k {
+                    "host" => host_dir = Some(decode(v)?),
+                    "port" => port = v.parse::<u16>().ok().filter(|p| *p != 0),
+                    _ => return None,
+                }
+            }
+            let dir = host_dir.filter(|d| d.starts_with('/') && !d.contains('\0'))?;
+            let port = port?;
+            let sock = PathBuf::from(dir).join(format!(".s.PGSQL.{port}"));
+            return Some(PostgresAuthTarget {
+                endpoint: Endpoint::Unix(sock),
+                user,
+                password,
+                database,
+            });
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = q;
+            return None;
+        }
+    }
+    Some(PostgresAuthTarget {
+        endpoint: Endpoint::Tcp(socket_addr(hostport)?),
+        user,
+        password,
+        database,
+    })
+}
+
 /// `redis://<ip>:<port>` with nothing after but an optional `/`.
 fn redis_target(url: &str) -> Option<SocketAddr> {
     let rest = url.strip_prefix("redis://")?;
@@ -138,6 +318,51 @@ fn redis_target(url: &str) -> Option<SocketAddr> {
         return None;
     }
     socket_addr(hostport)
+}
+
+/// Parse an authenticated or UDS Redis URL:
+/// - `redis://[:<pw>@]<ip>:<port>[/]`
+/// - `unix://[:<pw>@]</path/to/redis.sock>`
+fn redis_auth_target(url: &str) -> Option<RedisAuthTarget> {
+    if let Some(rest) = url.strip_prefix("redis://") {
+        let rest = rest.strip_suffix('/').unwrap_or(rest);
+        if rest.contains(['/', '?', '#']) {
+            return None;
+        }
+        let (password, hostport) = match rest.rsplit_once('@') {
+            Some((userinfo, hp)) => {
+                let pw = match userinfo.split_once(':') {
+                    Some(("", p)) => decode(p)?,
+                    Some(("default", p)) => decode(p)?,
+                    _ => return None,
+                };
+                (Some(pw), hp)
+            }
+            None => (None, rest),
+        };
+        return Some(RedisAuthTarget { endpoint: Endpoint::Tcp(socket_addr(hostport)?), password });
+    }
+    #[cfg(unix)]
+    if let Some(rest) = url.strip_prefix("unix://") {
+        if rest.contains(['?', '#']) {
+            return None;
+        }
+        let (password, path) = match rest.split_once('@') {
+            Some((userinfo, p)) if !userinfo.contains('/') => {
+                let pw = match userinfo.split_once(':') {
+                    Some(("", pw)) | Some(("default", pw)) => decode(pw)?,
+                    _ => return None,
+                };
+                (Some(pw), p)
+            }
+            _ => (None, rest),
+        };
+        if !path.starts_with('/') || path.contains('\0') {
+            return None;
+        }
+        return Some(RedisAuthTarget { endpoint: Endpoint::Unix(PathBuf::from(path)), password });
+    }
+    None
 }
 
 /// `<ipv4>:<port>` or `[<ipv6>]:<port>`, with an explicit nonzero port. An IPv6 address must be
@@ -177,9 +402,59 @@ fn decode(text: &str) -> Option<String> {
 
 // ---- connection ----------------------------------------------------------------------------
 
+enum Transport {
+    Tcp(TcpStream),
+    #[cfg(unix)]
+    Unix(std::os::unix::net::UnixStream),
+}
+
+impl Transport {
+    fn set_write_timeout(&self, dur: Option<Duration>) -> std::io::Result<()> {
+        match self {
+            Transport::Tcp(s) => s.set_write_timeout(dur),
+            #[cfg(unix)]
+            Transport::Unix(s) => match s.set_write_timeout(dur) {
+                // macOS returns EINVAL from setsockopt(SO_SNDTIMEO) on an AF_UNIX socket once
+                // the peer has closed its end; ignore it here so write/read reports cleanly.
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => Ok(()),
+                other => other,
+            },
+        }
+    }
+
+    fn set_read_timeout(&self, dur: Option<Duration>) -> std::io::Result<()> {
+        match self {
+            Transport::Tcp(s) => s.set_read_timeout(dur),
+            #[cfg(unix)]
+            Transport::Unix(s) => match s.set_read_timeout(dur) {
+                // macOS returns EINVAL from setsockopt(SO_RCVTIMEO) on an AF_UNIX socket once
+                // the peer closed after writing its reply, even while unread bytes remain buffered.
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => Ok(()),
+                other => other,
+            },
+        }
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        match self {
+            Transport::Tcp(s) => s.write_all(buf),
+            #[cfg(unix)]
+            Transport::Unix(s) => s.write_all(buf),
+        }
+    }
+
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Transport::Tcp(s) => s.read(buf),
+            #[cfg(unix)]
+            Transport::Unix(s) => s.read(buf),
+        }
+    }
+}
+
 /// A connection bounded by one deadline and a read budget.
 struct Conn {
-    stream: TcpStream,
+    stream: Transport,
     deadline: Instant,
     read: usize,
 }
@@ -193,7 +468,29 @@ impl Conn {
         }
         let stream = TcpStream::connect_timeout(&addr, total.min(CONNECT_TIMEOUT)).map_err(|e| e.to_string())?;
         let _ = stream.set_nodelay(true);
-        Ok(Self { stream, deadline, read: 0 })
+        Ok(Self { stream: Transport::Tcp(stream), deadline, read: 0 })
+    }
+
+    fn open_endpoint(endpoint: &Endpoint, expected_pid: Option<u32>) -> Result<Self, String> {
+        match endpoint {
+            Endpoint::Tcp(addr) => Self::open(*addr),
+            #[cfg(unix)]
+            Endpoint::Unix(path) => Self::open_unix(path, expected_pid),
+        }
+    }
+
+    #[cfg(unix)]
+    fn open_unix(path: &Path, expected_pid: Option<u32>) -> Result<Self, String> {
+        let total = crate::process::bounded(TIMEOUT);
+        let deadline = Instant::now() + total;
+        if total.is_zero() {
+            return Err("no time is left".into());
+        }
+        let stream = std::os::unix::net::UnixStream::connect(path).map_err(|e| e.to_string())?;
+        let _ = stream.set_read_timeout(Some(total));
+        let _ = stream.set_write_timeout(Some(total));
+        verify_unix_peer(&stream, expected_pid)?;
+        Ok(Self { stream: Transport::Unix(stream), deadline, read: 0 })
     }
 
     fn left(&self) -> Result<Duration, String> {
@@ -239,9 +536,77 @@ impl Conn {
     }
 }
 
+/// Verify the peer of a connected Unix domain socket belongs to our effective UID and (when
+/// known) matches `expected_pid` or is a direct child of `expected_pid`.
+#[cfg(unix)]
+fn verify_unix_peer(stream: &std::os::unix::net::UnixStream, expected_pid: Option<u32>) -> Result<(), String> {
+    use std::os::unix::io::AsRawFd;
+    let fd = stream.as_raw_fd();
+    // SAFETY: geteuid cannot fail.
+    let me = unsafe { libc::geteuid() };
+
+    #[cfg(target_os = "linux")]
+    let (peer_uid, peer_pid) = {
+        let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&mut cred as *mut libc::ucred).cast(),
+                &mut len,
+            )
+        };
+        if rc != 0 {
+            return Err(format!("cannot read Unix socket peer credentials: {}", std::io::Error::last_os_error()));
+        }
+        (cred.uid, (cred.pid > 0).then_some(cred.pid as u32))
+    };
+
+    #[cfg(target_os = "macos")]
+    let (peer_uid, peer_pid) = {
+        let mut euid: libc::uid_t = 0;
+        let mut egid: libc::gid_t = 0;
+        if unsafe { libc::getpeereid(fd, &mut euid, &mut egid) } != 0 {
+            return Err(format!("cannot read Unix socket peer credentials: {}", std::io::Error::last_os_error()));
+        }
+        let mut pid: libc::pid_t = 0;
+        let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_LOCAL,
+                libc::LOCAL_PEERPID,
+                (&mut pid as *mut libc::pid_t).cast(),
+                &mut len,
+            )
+        };
+        (euid, (rc == 0 && pid > 0).then_some(pid as u32))
+    };
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let (peer_uid, peer_pid): (libc::uid_t, Option<u32>) = (me, None);
+
+    if peer_uid != me {
+        return Err(format!("Unix socket peer uid {peer_uid} does not match current uid {me}"));
+    }
+    if let (Some(expected), Some(actual)) = (expected_pid, peer_pid) {
+        if actual != expected && crate::procinfo::process(actual).is_none_or(|p| p.parent != expected) {
+            return Err(format!("Unix socket peer pid {actual} does not match supervised pid {expected}"));
+        }
+    }
+    Ok(())
+}
+
 // ---- Postgres (protocol 3.0) ----------------------------------------------------------------
 
-fn postgres_conversation(conn: &mut Conn, target: &PostgresTarget, query: &str) -> Result<Asked, String> {
+fn postgres_conversation(
+    conn: &mut Conn,
+    target: &PostgresAuthTarget,
+    query: &str,
+    require_auth: bool,
+) -> Result<Asked, String> {
     let mut body = Vec::new();
     body.extend(196_608u32.to_be_bytes()); // 3.0
     // No `client_encoding`: like psql on a pipe, the text comes in the server's encoding, so the
@@ -276,25 +641,114 @@ fn postgres_conversation(conn: &mut Conn, target: &PostgresTarget, query: &str) 
     };
 
     let mut authenticated = false;
+    let mut scram_state: Option<ScramState> = None;
+    let mut scram_verified = false;
     loop {
         let (kind, body) = next(conn)?;
         match kind {
             b'R' => {
                 let code = be_i32(&body, 0).ok_or("sent a malformed authentication request")?;
-                if code != 0 {
-                    // AuthenticationOk only: anything else needs credentials or a mechanism
-                    // this module does not have; psql may.
-                    return Ok(Asked::Fallback(format!("the server asks for authentication (method {code})")));
+                match code {
+                    0 => {
+                        if body.len() != 4 || authenticated {
+                            return Err("sent a malformed authentication message".into());
+                        }
+                        if require_auth && !scram_verified {
+                            return Err("server accepted connection without SCRAM-SHA-256 authentication".into());
+                        }
+                        authenticated = true;
+                    }
+                    10 => {
+                        // AuthenticationSASL: mechanism list is NUL-terminated strings ending in empty string.
+                        let Some(password) = target.password.as_deref() else {
+                            return Ok(Asked::Fallback(format!("the server asks for authentication (method {code})")));
+                        };
+                        if authenticated || scram_state.is_some() {
+                            return Err("sent an unexpected SASL authentication request".into());
+                        }
+                        let offered: Vec<&[u8]> = body[4..].split(|b| *b == 0).filter(|m| !m.is_empty()).collect();
+                        if !offered.iter().any(|m| *m == b"SCRAM-SHA-256") {
+                            return Ok(Asked::Fallback("the server does not offer SCRAM-SHA-256".into()));
+                        }
+                        let nonce_bytes = crate::security::random_bytes::<18>().map_err(|e| e.to_string())?;
+                        let client_nonce = crate::security::base64_encode(&nonce_bytes);
+                        let client_first_bare = format!("n=,r={client_nonce}");
+                        let client_first = format!("n,,{client_first_bare}");
+                        let mut resp_body = Vec::new();
+                        resp_body.extend_from_slice(b"SCRAM-SHA-256\0");
+                        resp_body.extend((client_first.len() as i32).to_be_bytes());
+                        resp_body.extend_from_slice(client_first.as_bytes());
+                        let mut packet = vec![b'p'];
+                        packet.extend(((resp_body.len() + 4) as u32).to_be_bytes());
+                        packet.extend(resp_body);
+                        conn.send(&packet)?;
+                        scram_state = Some(ScramState::FirstSent {
+                            password: password.to_string(),
+                            client_nonce,
+                            client_first_bare,
+                        });
+                    }
+                    11 => {
+                        // AuthenticationSASLContinue: server-first-message.
+                        let Some(ScramState::FirstSent { password, client_nonce, client_first_bare }) = scram_state.take() else {
+                            return Err("sent unexpected SASL continue".into());
+                        };
+                        let server_first = std::str::from_utf8(&body[4..]).map_err(|_| "sent non-UTF-8 SASL continue")?;
+                        let (server_nonce, salt_b64, iterations) = parse_scram_server_first(server_first)?;
+                        if !server_nonce.starts_with(&client_nonce) || server_nonce.len() <= client_nonce.len() {
+                            return Err("server SCRAM nonce does not extend client nonce".into());
+                        }
+                        if !(4096..=1_000_000).contains(&iterations) {
+                            return Err(format!("server SCRAM iteration count {iterations} out of bounds"));
+                        }
+                        let salt = crate::security::base64_decode(salt_b64).ok_or("malformed SCRAM salt")?;
+                        let salted = crate::security::pbkdf2_hmac_sha256(password.as_bytes(), &salt, iterations);
+                        let client_key = crate::security::hmac_sha256(&salted, b"Client Key");
+                        let stored_key = Sha256::digest(client_key);
+                        let client_final_without_proof = format!("c=biws,r={server_nonce}");
+                        let auth_message = format!("{client_first_bare},{server_first},{client_final_without_proof}");
+                        let client_sig = crate::security::hmac_sha256(&stored_key, auth_message.as_bytes());
+                        let mut proof = [0u8; 32];
+                        for i in 0..32 {
+                            proof[i] = client_key[i] ^ client_sig[i];
+                        }
+                        let server_key = crate::security::hmac_sha256(&salted, b"Server Key");
+                        let expected_server_sig = crate::security::base64_encode(&crate::security::hmac_sha256(
+                            &server_key,
+                            auth_message.as_bytes(),
+                        ));
+                        let client_final = format!("{client_final_without_proof},p={}", crate::security::base64_encode(&proof));
+                        let mut packet = vec![b'p'];
+                        packet.extend(((client_final.len() + 4) as u32).to_be_bytes());
+                        packet.extend_from_slice(client_final.as_bytes());
+                        conn.send(&packet)?;
+                        scram_state = Some(ScramState::FinalSent { expected_server_sig });
+                    }
+                    12 => {
+                        // AuthenticationSASLFinal: verify ServerSignature.
+                        let Some(ScramState::FinalSent { expected_server_sig }) = scram_state.take() else {
+                            return Err("sent unexpected SASL final".into());
+                        };
+                        let server_final = std::str::from_utf8(&body[4..]).map_err(|_| "sent non-UTF-8 SASL final")?;
+                        let server_sig = server_final
+                            .split(',')
+                            .find_map(|part| part.strip_prefix("v="))
+                            .ok_or("server SCRAM final message missing verifier")?;
+                        if !constant_time_eq(server_sig.as_bytes(), expected_server_sig.as_bytes()) {
+                            return Err("server SCRAM-SHA-256 signature verification failed".into());
+                        }
+                        scram_verified = true;
+                    }
+                    _ => {
+                        return Ok(Asked::Fallback(format!("the server asks for authentication (method {code})")));
+                    }
                 }
-                if body.len() != 4 || authenticated {
-                    return Err("sent a malformed authentication message".into());
-                }
-                authenticated = true;
             }
             // Starting up, shutting down or recovering: psql is refused the same way. Any
             // other refusal (no such role or database, a pg_hba.conf line that wants SSL or
             // GSS encryption, which psql would try first) is psql's to answer.
             b'E' if field(&body, b'C').as_deref() == Some("57P03") => return Err(format!("refused the connection: {}", error_text(&body))),
+            b'E' if require_auth => return Err(format!("authentication refused: {}", error_text(&body))),
             b'E' => return Ok(Asked::Fallback(format!("the server refused a plain connection: {}", error_text(&body)))),
             b'N' => notice(&body)?,
             b'S' if authenticated && parameter_status(&body) => {}
@@ -466,12 +920,60 @@ fn printable(byte: u8) -> String {
     }
 }
 
+enum ScramState {
+    FirstSent {
+        password: String,
+        client_nonce: String,
+        client_first_bare: String,
+    },
+    FinalSent {
+        expected_server_sig: String,
+    },
+}
+
+fn parse_scram_server_first(msg: &str) -> Result<(&str, &str, u32), String> {
+    let (mut nonce, mut salt, mut iter) = (None, None, None);
+    for attr in msg.split(',') {
+        if let Some(v) = attr.strip_prefix("r=") {
+            nonce = Some(v);
+        } else if let Some(v) = attr.strip_prefix("s=") {
+            salt = Some(v);
+        } else if let Some(v) = attr.strip_prefix("i=") {
+            iter = v.parse::<u32>().ok();
+        }
+    }
+    match (nonce, salt, iter) {
+        (Some(r), Some(s), Some(i)) => Ok((r, s, i)),
+        _ => Err("malformed SCRAM server-first message".into()),
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 // ---- Redis (RESP2) --------------------------------------------------------------------------
 
 /// Elements a `CONFIG GET` reply may have; one parameter has two.
 const REDIS_ELEMENTS: usize = 16;
 
-fn redis_conversation(conn: &mut Conn) -> Result<Asked, String> {
+fn redis_conversation(conn: &mut Conn, password: Option<&str>) -> Result<Asked, String> {
+    if let Some(pw) = password {
+        let auth_cmd = format!("*2\r\n$4\r\nAUTH\r\n${}\r\n{pw}\r\n", pw.len());
+        conn.send(auth_cmd.as_bytes())?;
+        let reply = redis_line(conn)?;
+        if reply != "+OK" {
+            let reason = reply.strip_prefix('-').unwrap_or("unexpected AUTH reply");
+            return Err(format!("AUTH failed: {}", reason.chars().take(200).collect::<String>()));
+        }
+    }
     conn.send(b"*3\r\n$6\r\nCONFIG\r\n$3\r\nGET\r\n$3\r\ndir\r\n")?;
     let line = redis_line(conn)?;
     let (kind, rest) = (line.as_bytes()[0], line.get(1..).unwrap_or_default());
@@ -480,7 +982,7 @@ fn redis_conversation(conn: &mut Conn) -> Result<Asked, String> {
             // A server that wants credentials: redis-cli has none either (no password in the
             // URL, no REDISCLI_AUTH), but it is the one to say so.
             let code = rest.split_whitespace().next().unwrap_or_default();
-            if matches!(code, "NOAUTH" | "WRONGPASS" | "NOPERM") {
+            if password.is_none() && matches!(code, "NOAUTH" | "WRONGPASS" | "NOPERM") {
                 return Ok(Asked::Fallback(format!("the server asks for authentication ({code})")));
             }
             Err(format!("answered an error: {}", rest.chars().take(200).collect::<String>()))
