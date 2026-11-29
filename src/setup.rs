@@ -164,10 +164,14 @@ fn download(url: &str) -> Result<Vec<u8>> {
         .timeout_connect(Some(std::time::Duration::from_secs(30)))
         .max_redirects(5)
         .build();
-    let resp = ureq::Agent::new_with_config(config)
-        .get(url)
-        .call()
-        .map_err(|e| fail(e.to_string()))?;
+    let resp = ureq::Agent::with_parts(
+        config,
+        crate::oci::bounded_connector(),
+        ureq::unversioned::resolver::DefaultResolver::default(),
+    )
+    .get(url)
+    .call()
+    .map_err(|e| fail(e.to_string()))?;
     if !resp.status().is_success() {
         return Err(fail(ureq::Error::StatusCode(resp.status().as_u16()).to_string()));
     }
