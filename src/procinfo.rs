@@ -157,10 +157,26 @@ pub fn session(pid: u32) -> Option<u32> {
 }
 
 /// Every live process seen in `session` (other than this one). A zombie is no process.
-pub fn in_session(session: u32) -> Vec<Process> {
+/// Returns `Err` when the process table cannot be read or verified (for example `/proc` does
+/// not match this process's PID namespace, or a live non-zombie process in `session` cannot be
+/// inspected).
+pub fn in_session(session: u32) -> Result<Vec<Process>, String> {
     let me = std::process::id();
     let within = |pid: u32| self::session(pid) == Some(session);
-    imp::pids().into_iter().filter(|pid| *pid != me && *pid > 1 && within(*pid)).filter_map(|pid| process(pid).filter(|_| within(pid))).collect()
+    let mut members = Vec::new();
+    for pid in imp::try_pids()? {
+        if pid == me || pid <= 1 || !within(pid) {
+            continue;
+        }
+        if let Some(p) = process(pid) {
+            if within(pid) {
+                members.push(p);
+            }
+        } else if pid != session && within(pid) && imp::zombie(pid) != Some(true) && matches!(liveness(pid), Liveness::Running) {
+            return Err(format!("live process {pid} in session {session} could not be inspected"));
+        }
+    }
+    Ok(members)
 }
 
 /// This boot of the machine: the kernel's boot id on Linux (`/proc/sys/kernel/random/boot_id`),
@@ -225,6 +241,13 @@ pub fn liveness(pid: u32) -> Liveness {
 /// another namespace may name another process here.
 pub const PID_NAMESPACES: bool = cfg!(target_os = "linux");
 
+/// The PID reported as the first field of `/proc/self/stat`, used on Linux to verify that
+/// `/proc` matches this process's PID namespace.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_proc_self_pid(stat: &str) -> Option<u32> {
+    stat.split(' ').next()?.parse().ok()
+}
+
 /// The namespace number in a `/proc/<pid>/ns/pid` link's target, `pid:[4026531836]`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn parse_namespace(link: &str) -> Option<u64> {
@@ -253,20 +276,35 @@ mod imp {
         (!id.is_empty()).then(|| id.to_string())
     }
 
-    pub fn pids() -> Vec<u32> {
+    pub fn try_pids() -> Result<Vec<u32>, String> {
         // SAFETY: with a null buffer proc_listallpids returns the count; then it writes at most
         // `size` bytes.
         unsafe {
             let count = libc::proc_listallpids(std::ptr::null_mut(), 0);
             if count <= 0 {
-                return Vec::new();
+                return Err(format!("proc_listallpids failed ({})", std::io::Error::last_os_error()));
             }
-            let mut pids = vec![0 as libc::pid_t; count as usize * 2 + 64];
-            let size = (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int;
-            let n = libc::proc_listallpids(pids.as_mut_ptr().cast(), size);
-            pids.truncate(n.max(0) as usize);
-            pids.into_iter().filter_map(|p| u32::try_from(p).ok()).collect()
+            let mut cap = count as usize * 2 + 64;
+            for _ in 0..2 {
+                let mut pids = vec![0 as libc::pid_t; cap];
+                let size = (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int;
+                let n = libc::proc_listallpids(pids.as_mut_ptr().cast(), size);
+                if n <= 0 {
+                    return Err(format!("proc_listallpids failed ({})", std::io::Error::last_os_error()));
+                }
+                let n = n as usize;
+                if n < pids.len() {
+                    pids.truncate(n);
+                    return Ok(pids.into_iter().filter_map(|p| u32::try_from(p).ok()).collect());
+                }
+                cap = cap.saturating_mul(4);
+            }
+            Err("proc_listallpids result was truncated".into())
         }
+    }
+
+    pub fn pids() -> Vec<u32> {
+        try_pids().unwrap_or_default()
     }
 
     fn bsdinfo(pid: u32) -> Option<libc::proc_bsdinfo> {
@@ -411,10 +449,26 @@ mod imp {
         Some(id.trim().to_string()).filter(|i| !i.is_empty())
     }
 
+    /// Verify that `/proc` belongs to this process's PID namespace: its own entry there must
+    /// report `std::process::id()`.
+    fn verify_proc_namespace() -> Result<(), String> {
+        let me = std::fs::read_to_string("/proc/self/stat").map_err(|e| format!("cannot read /proc/self/stat ({e})"))?;
+        let proc_pid = super::parse_proc_self_pid(&me).ok_or_else(|| "cannot parse /proc/self/stat to verify PID namespace".to_string())?;
+        let actual = std::process::id();
+        if proc_pid != actual {
+            return Err(format!("/proc does not match this process's PID namespace (/proc/self reports PID {proc_pid}, expected {actual})"));
+        }
+        Ok(())
+    }
+
+    pub fn try_pids() -> Result<Vec<u32>, String> {
+        verify_proc_namespace()?;
+        let entries = std::fs::read_dir("/proc").map_err(|e| format!("cannot read /proc ({e})"))?;
+        Ok(entries.flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).collect())
+    }
+
     pub fn pids() -> Vec<u32> {
-        std::fs::read_dir("/proc")
-            .map(|entries| entries.flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).collect())
-            .unwrap_or_default()
+        try_pids().unwrap_or_default()
     }
 
     pub fn process(pid: u32) -> Option<Process> {
@@ -480,6 +534,10 @@ mod imp {
         None
     }
 
+    pub fn try_pids() -> Result<Vec<u32>, String> {
+        Err("process enumeration is not supported on this platform".into())
+    }
+
     pub fn pids() -> Vec<u32> {
         Vec::new()
     }
@@ -533,6 +591,8 @@ mod tests {
         assert_eq!(parse_namespace("pid:[4026531836]"), Some(4026531836));
         assert_eq!(parse_namespace("net:[4026531836]"), None);
         assert_eq!(parse_namespace("pid:[x]"), None);
+        assert_eq!(parse_proc_self_pid("42 (stack) R 1 42 42 0 -1"), Some(42));
+        assert_eq!(parse_proc_self_pid("bad (stack) R"), None);
         #[cfg(target_os = "linux")]
         assert!(pid_namespace().is_some(), "this process's own namespace is readable");
         #[cfg(not(target_os = "linux"))]

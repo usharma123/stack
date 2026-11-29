@@ -1299,12 +1299,15 @@ fn exec(ctx: &Ctx, plan: session::ExecPlan, timeout: Option<Duration>) -> Result
         }
         Some(timeout) => {
             // What planning left of the timeout.
-            let (code, timed_out) = stack::process::run_with_deadline(&mut command, stack::process::bounded(timeout)).map_err(start_error)?;
-            if timed_out {
-                eprintln!("stack: command did not finish within {}s and was killed", timeout.as_secs());
+            let run = stack::process::run_with_deadline(&mut command, stack::process::bounded(timeout)).map_err(start_error)?;
+            if run.timed_out {
+                eprintln!("stack: {}", mcp::timed_out_message(timeout, &run.cleanup));
                 return Ok(ExitCode::from(contract::exit::TIMED_OUT));
             }
-            code
+            if !run.cleanup.confirmed() {
+                eprintln!("stack: {}", mcp::unconfirmed_cleanup_message(&run.cleanup));
+            }
+            run.exit_code
         }
     };
     Ok(ExitCode::from(contract::child_exit(code.map(i64::from), None)))

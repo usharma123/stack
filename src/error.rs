@@ -355,7 +355,7 @@ codes! {
     "tar_unavailable", false, [DOCTOR], "tar is not installed or cannot run.",
         "Install tar (git bundle sources need it), then retry; `stack doctor` checks it.";
     "timed_out", true, [STATUS], "The call did not finish within its deadline.",
-        "Raise the timeout if the work needs longer; for `up`/`restart` check `stack status` first, since services may still be starting.";
+        "Raise the timeout if the work needs longer; for `up`/`restart` check `stack status` first, since services may still be starting; for `exec`/`run` check `details[0].cleanup` if cleanup was not confirmed.";
     "tools_not_installed", false, [INSTALL], "A pinned tool release is not installed on this machine.",
         "Run `stack install`, then retry.";
     "unknown_service", false, [INSPECT], "No service has that name in the composed stack.",

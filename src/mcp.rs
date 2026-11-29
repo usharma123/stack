@@ -1027,12 +1027,81 @@ fn reported(outcome: Result<Value>, released: Result<()>) -> Result<Value> {
     }
 }
 
-/// A command stack killed at its deadline did not do its job: `timed_out`, with the captured
-/// result (output so far, checks) as the error's only detail.
+/// Human-readable summary for a command that hit its deadline, never claiming the command
+/// was killed unless session cleanup was confirmed.
+pub fn timed_out_message(timeout: Duration, cleanup: &crate::process::Cleanup) -> String {
+    match cleanup {
+        crate::process::Cleanup::Confirmed => {
+            format!("command did not finish within {}s and was killed", timeout.as_secs())
+        }
+        crate::process::Cleanup::Unverifiable { reason, pids } => {
+            if pids.is_empty() {
+                format!("command did not finish within {}s; cleanup could not be confirmed ({reason})", timeout.as_secs())
+            } else {
+                format!(
+                    "command did not finish within {}s; cleanup could not be confirmed for pids {pids:?} ({reason})",
+                    timeout.as_secs()
+                )
+            }
+        }
+        crate::process::Cleanup::StillRunning { pids, reason } => {
+            format!(
+                "command did not finish within {}s; processes still running in its session: {pids:?} ({reason})",
+                timeout.as_secs()
+            )
+        }
+    }
+}
+
+/// Diagnostic when a command cut short by an interruption finished with unconfirmed cleanup.
+pub fn unconfirmed_cleanup_message(cleanup: &crate::process::Cleanup) -> String {
+    match cleanup {
+        crate::process::Cleanup::Confirmed => String::new(),
+        crate::process::Cleanup::Unverifiable { reason, pids } => {
+            if pids.is_empty() {
+                format!("cleanup after interruption could not be confirmed ({reason})")
+            } else {
+                format!("cleanup after interruption could not be confirmed for pids {pids:?} ({reason})")
+            }
+        }
+        crate::process::Cleanup::StillRunning { pids, reason } => {
+            format!("processes still running after interruption: {pids:?} ({reason})")
+        }
+    }
+}
+
+/// A command stack cut short at its deadline did not do its job: `timed_out`, with the captured
+/// result (output so far, checks, cleanup status) as the error's only detail. Never claims the
+/// command was killed when cleanup could not be confirmed.
 pub fn timed_out(timeout: Duration, result: Value, raise: &str) -> StackError {
-    StackError::new("timed_out", format!("command did not finish within {}s and was killed", timeout.as_secs()))
-        .hint(format!("{raise} if it needs longer; its output so far is in details"))
-        .details(vec![result])
+    let cleanup = match result["cleanup"]["status"].as_str() {
+        Some("unverifiable") => crate::process::Cleanup::Unverifiable {
+            reason: result["cleanup"]["reason"].as_str().unwrap_or("cleanup could not be confirmed").into(),
+            pids: result["cleanup"]["pids"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok())).collect())
+                .unwrap_or_default(),
+        },
+        Some("still_running") => crate::process::Cleanup::StillRunning {
+            pids: result["cleanup"]["pids"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok())).collect())
+                .unwrap_or_default(),
+            reason: result["cleanup"]["reason"].as_str().unwrap_or("processes remained in its session").into(),
+        },
+        _ => crate::process::Cleanup::Confirmed,
+    };
+    let message = timed_out_message(timeout, &cleanup);
+    let hint = match cleanup {
+        crate::process::Cleanup::Confirmed => format!("{raise} if it needs longer; its output so far is in details"),
+        crate::process::Cleanup::Unverifiable { .. } => {
+            format!("check whether processes from the command are still running before retrying; {raise} if it needs longer; its output so far is in details")
+        }
+        crate::process::Cleanup::StillRunning { .. } => {
+            format!("check the PIDs in details[0].cleanup.pids before retrying; {raise} if it needs longer; its output so far is in details")
+        }
+    };
+    StackError::new("timed_out", message).hint(hint).details(vec![result])
 }
 
 /// Run a planned command with bounded output capture; MCP and `stack exec --json` call it
@@ -1080,6 +1149,10 @@ pub fn run_captured(ctx: &Ctx, plan: &session::ExecPlan, timeout: Duration) -> R
     // Only for a command a signal ended, so other results keep their shape.
     if let Some(signal) = output.signal {
         result["signal"] = json!(signal);
+    }
+    // Only on timeout or when session cleanup could not be confirmed, so other results keep their shape.
+    if output.timed_out || !output.cleanup.confirmed() {
+        result["cleanup"] = output.cleanup.json();
     }
     // Names only, and only for commands granted secrets, so other results keep their shape.
     if !plan.secrets.is_empty() {
@@ -1524,5 +1597,64 @@ mod tests {
         assert!(description("stack_up").contains("kept, not restarted"));
         assert!(description("stack_status").contains("nothing reloads them, so call stack_restart"));
         assert!(description("stack_restart").contains("it never reloads"));
+    }
+
+    #[test]
+    fn timed_out_never_claims_killed_when_cleanup_is_unconfirmed() {
+        let timeout = Duration::from_secs(5);
+        let confirmed = timed_out(
+            timeout,
+            json!({ "timed_out": true, "cleanup": crate::process::Cleanup::Confirmed.json() }),
+            "raise --timeout",
+        );
+        assert_eq!(confirmed.code, "timed_out");
+        assert!(confirmed.message.contains("and was killed"), "{}", confirmed.message);
+        assert_eq!(confirmed.details[0]["cleanup"]["status"], "confirmed");
+
+        let unverifiable = timed_out(
+            timeout,
+            json!({
+                "timed_out": true,
+                "cleanup": crate::process::Cleanup::Unverifiable {
+                    reason: "pidfd_open refused (EPERM)".into(),
+                    pids: vec![4242],
+                }.json()
+            }),
+            "raise timeout_secs",
+        );
+        assert_eq!(unverifiable.code, "timed_out");
+        assert!(!unverifiable.message.contains("was killed"), "{}", unverifiable.message);
+        assert!(unverifiable.message.contains("cleanup could not be confirmed"), "{}", unverifiable.message);
+        assert!(unverifiable.message.contains("4242"), "{}", unverifiable.message);
+        assert_eq!(unverifiable.details[0]["cleanup"]["status"], "unverifiable");
+        assert_eq!(unverifiable.details[0]["cleanup"]["pids"], json!([4242]));
+
+        let still_running = timed_out(
+            timeout,
+            json!({
+                "timed_out": true,
+                "cleanup": crate::process::Cleanup::StillRunning {
+                    pids: vec![7777],
+                    reason: "processes remained in the command's session after 2s".into(),
+                }.json()
+            }),
+            "raise --timeout",
+        );
+        assert_eq!(still_running.code, "timed_out");
+        assert!(!still_running.message.contains("was killed"), "{}", still_running.message);
+        assert!(still_running.message.contains("7777"), "{}", still_running.message);
+        assert_eq!(still_running.details[0]["cleanup"]["status"], "still_running");
+        assert_eq!(still_running.details[0]["cleanup"]["pids"], json!([7777]));
+
+        // Plain CLI diagnostic uses the same helper and never says "was killed" when unconfirmed.
+        let plain_unverifiable = timed_out_message(
+            timeout,
+            &crate::process::Cleanup::Unverifiable {
+                reason: "/proc does not match this process's PID namespace".into(),
+                pids: Vec::new(),
+            },
+        );
+        assert!(!plain_unverifiable.contains("was killed"), "{plain_unverifiable}");
+        assert!(plain_unverifiable.contains("cleanup could not be confirmed"), "{plain_unverifiable}");
     }
 }

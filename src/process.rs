@@ -161,11 +161,57 @@ fn cancellable() -> bool {
     CANCEL.with(|c| c.borrow().is_some()) || CALL.with(|c| c.borrow().is_some())
 }
 
+/// Whether everything a cut-short command started inside its session was confirmed stopped.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Cleanup {
+    /// Every process in the command's session was confirmed gone (or no session sweep was needed).
+    #[default]
+    Confirmed,
+    /// Session cleanup could not be read, verified, or bound (for example `/proc` does not match
+    /// this PID namespace, leader waitability was lost, pidfd was denied by seccomp or kernel
+    /// < 5.3, or the macOS in-session helper was unavailable).
+    Unverifiable { reason: String, pids: Vec<u32> },
+    /// Live processes remained in the command's session when the cleanup budget elapsed.
+    StillRunning { pids: Vec<u32>, reason: String },
+}
+
+impl Cleanup {
+    pub fn confirmed(&self) -> bool {
+        matches!(self, Self::Confirmed)
+    }
+
+    /// Structured representation for command timeout / unconfirmed-cleanup details.
+    pub fn json(&self) -> serde_json::Value {
+        match self {
+            Self::Confirmed => serde_json::json!({ "status": "confirmed" }),
+            Self::Unverifiable { reason, pids } => serde_json::json!({
+                "status": "unverifiable",
+                "reason": reason,
+                "pids": pids,
+            }),
+            Self::StillRunning { pids, reason } => serde_json::json!({
+                "status": "still_running",
+                "pids": pids,
+                "reason": reason,
+            }),
+        }
+    }
+}
+
+/// Outcome of [`run_with_deadline`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeadlineRun {
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub cleanup: Cleanup,
+}
+
 pub struct Captured {
     pub exit_code: Option<i32>,
     /// The signal that ended the command, when one did and it was not cut short by the deadline.
     pub signal: Option<i32>,
     pub timed_out: bool,
+    pub cleanup: Cleanup,
     pub stdout: String,
     pub stderr: String,
     /// More than `limit` bytes were written; `stdout` holds only the tail.
@@ -503,6 +549,8 @@ struct OwnedChild {
     /// from reuse). Cleared if `waitid` ever fails with `ECHILD`; once false, Stack sends no
     /// numeric group or session signals for this child.
     waitable: bool,
+    /// Outcome of any session cleanup performed during retirement.
+    cleanup: Cleanup,
     #[cfg(target_os = "macos")]
     helper: Option<SessionHelper>,
 }
@@ -515,6 +563,7 @@ impl OwnedChild {
             status: None,
             session: false,
             waitable: true,
+            cleanup: Cleanup::Confirmed,
             #[cfg(target_os = "macos")]
             helper: None,
         }
@@ -529,6 +578,7 @@ impl OwnedChild {
             status: None,
             session: true,
             waitable: true,
+            cleanup: Cleanup::Confirmed,
             #[cfg(target_os = "macos")]
             helper,
         }
@@ -573,7 +623,14 @@ impl OwnedChild {
     /// waitable) and to the child itself, without sweeping secondary groups or reaping.
     #[cfg(unix)]
     fn kill_primary_group(&mut self) {
-        if self.terminated || !self.confirm_waitable() {
+        if self.terminated {
+            return;
+        }
+        if !self.confirm_waitable() {
+            self.cleanup = Cleanup::Unverifiable {
+                reason: "leader process is no longer waitable; numeric group and session signalling skipped".into(),
+                pids: Vec::new(),
+            };
             return;
         }
         // SAFETY: the child was launched into its own process group and was just confirmed
@@ -588,10 +645,17 @@ impl OwnedChild {
     /// direct child remains waitable (not yet reaped).
     #[cfg(unix)]
     fn sweep_session(&mut self) {
-        if self.terminated || !self.session || !self.confirm_waitable() {
+        if self.terminated || !self.session {
             return;
         }
-        end_session(
+        if !self.confirm_waitable() {
+            self.cleanup = Cleanup::Unverifiable {
+                reason: "leader process is no longer waitable; numeric group and session signalling skipped".into(),
+                pids: Vec::new(),
+            };
+            return;
+        }
+        self.cleanup = end_session(
             self.child.id(),
             &mut self.waitable,
             #[cfg(target_os = "macos")]
@@ -1084,44 +1148,147 @@ fn is_waitable_pid(pid: u32) -> bool {
 #[cfg(unix)]
 const SESSION_END_LIMIT: Duration = Duration::from_secs(2);
 
-/// Kill every process in the session `leader` leads, whatever group each moved to, until none
-/// is left: one that forked as it was killed is found on the next look. For an unreaped child
-/// started by [`own_session`]: until it is reaped its PID names no other session, and only
-/// processes forked inside a session are in it, so everything found there descends from the
-/// command, and none of it chose to leave. Each signal is bound to a process seen in the
-/// session (on Linux via pidfd; on macOS via the in-session helper's kernel-checked `setpgid` +
-/// `kill(0, SIGKILL)`). Stops immediately without signalling if the leader loses waitability,
-/// and gives up after [`SESSION_END_LIMIT`].
+/// Core bounded session sweep loop, parameterized by waitability, enumeration, and signalling
+/// so every outcome ([`Cleanup::Confirmed`], [`Cleanup::Unverifiable`], [`Cleanup::StillRunning`]),
+/// double-empty fork confirmation, and per-member budget enforcement can be tested directly.
 #[cfg(unix)]
-fn end_session(leader: u32, waitable: &mut bool, #[cfg(target_os = "macos")] mut helper: Option<&mut SessionHelper>) {
+fn end_session_with(
+    helper_pid: Option<u32>,
+    budget: Duration,
+    mut waitable: impl FnMut() -> bool,
+    mut list: impl FnMut() -> Result<Vec<crate::procinfo::Process>, String>,
+    mut signal: impl FnMut(&crate::procinfo::Process, Duration) -> crate::stopping::SessionSignal,
+) -> Cleanup {
     let start = Instant::now();
+    // Require two consecutive empty scans so a fork racing the initial kill or a prior pass's
+    // kill is not mistaken for an empty session.
+    let mut empty_passes: u8 = 0;
+
+    loop {
+        if !waitable() {
+            return Cleanup::Unverifiable {
+                reason: "leader process is no longer waitable; numeric group and session signalling skipped".into(),
+                pids: Vec::new(),
+            };
+        }
+        let members: Vec<_> = match list() {
+            Ok(all) => all
+                .into_iter()
+                .filter(|m| Some(m.pid) != helper_pid && Some(m.group) != helper_pid)
+                .collect(),
+            Err(reason) => {
+                return Cleanup::Unverifiable { reason, pids: Vec::new() };
+            }
+        };
+
+        if members.is_empty() {
+            empty_passes += 1;
+            if empty_passes >= 2 {
+                return Cleanup::Confirmed;
+            }
+            if start.elapsed() >= budget {
+                return Cleanup::Unverifiable {
+                    reason: "cleanup budget elapsed before an empty session scan could be confirmed".into(),
+                    pids: Vec::new(),
+                };
+            }
+            std::thread::sleep(Duration::from_millis(1));
+            continue;
+        }
+
+        empty_passes = 0;
+        let pids = || members.iter().map(|m| m.pid).collect::<Vec<_>>();
+
+        if start.elapsed() >= budget {
+            return Cleanup::StillRunning {
+                pids: pids(),
+                reason: format!("processes remained in the command's session after {}s", budget.as_secs()),
+            };
+        }
+
+        let mut delivered_any = false;
+        let mut gone_any = false;
+        let mut unbound_reason: Option<String> = None;
+
+        for member in &members {
+            let Some(remaining) = budget.checked_sub(start.elapsed()).filter(|r| !r.is_zero()) else {
+                return Cleanup::StillRunning {
+                    pids: pids(),
+                    reason: format!("cleanup budget elapsed while signalling session ({}s)", budget.as_secs()),
+                };
+            };
+            if !waitable() {
+                return Cleanup::Unverifiable {
+                    reason: "leader process lost waitability during session cleanup".into(),
+                    pids: pids(),
+                };
+            }
+            match signal(member, remaining) {
+                crate::stopping::SessionSignal::Delivered => delivered_any = true,
+                crate::stopping::SessionSignal::Gone => gone_any = true,
+                crate::stopping::SessionSignal::Unbound(reason) => {
+                    if unbound_reason.is_none() {
+                        unbound_reason = Some(reason);
+                    }
+                }
+            }
+        }
+
+        // When every live member in this pass could not be signalled in a bound way (e.g. pidfd
+        // denied by seccomp, kernel < 5.3, missing helper, or permission denied on every member),
+        // stop at once and report unconfirmed cleanup instead of spinning out the full budget.
+        if !delivered_any && !gone_any {
+            if let Some(reason) = unbound_reason {
+                return Cleanup::Unverifiable { reason, pids: pids() };
+            }
+        }
+
+        if start.elapsed() >= budget {
+            return Cleanup::StillRunning {
+                pids: pids(),
+                reason: format!("processes remained in the command's session after {}s", budget.as_secs()),
+            };
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Kill every process in the session `leader` leads, whatever group each moved to, until two
+/// consecutive scans confirm none is left. For an unreaped child started by [`own_session`]:
+/// until it is reaped its PID names no other session, and only processes forked inside a session
+/// are in it, so everything found there descends from the command, and none of it chose to leave.
+/// Each signal is bound to a process seen in the session (on Linux via pidfd; on macOS via the
+/// in-session helper's kernel-checked `setpgid` + `kill(0, SIGKILL)`). Stops immediately without
+/// signalling if the leader loses waitability, and bounds work by [`SESSION_END_LIMIT`].
+#[cfg(unix)]
+fn end_session(leader: u32, waitable: &mut bool, #[cfg(target_os = "macos")] mut helper: Option<&mut SessionHelper>) -> Cleanup {
     #[cfg(target_os = "macos")]
     let helper_pid = helper.as_deref().and_then(SessionHelper::pid);
     #[cfg(not(target_os = "macos"))]
     let helper_pid: Option<u32> = None;
 
-    loop {
-        if !*waitable || !is_waitable_pid(leader) {
-            *waitable = false;
-            return;
-        }
-        let members: Vec<_> = crate::procinfo::in_session(leader)
-            .into_iter()
-            .filter(|m| Some(m.pid) != helper_pid && Some(m.group) != helper_pid)
-            .collect();
-        if members.is_empty() || start.elapsed() >= SESSION_END_LIMIT {
-            return;
-        }
-        #[cfg(target_os = "macos")]
-        let mut tried_groups: Vec<u32> = Vec::new();
-        for member in &members {
-            if start.elapsed() >= SESSION_END_LIMIT {
-                return;
-            }
-            if !is_waitable_pid(leader) {
+    // Cache secondary-group kill outcomes within a single scan pass on macOS so multiple
+    // members in the same secondary PGID trigger one helper call per scan.
+    #[cfg(target_os = "macos")]
+    let pass_cache: std::cell::RefCell<Vec<(u32, crate::stopping::SessionSignal)>> = std::cell::RefCell::new(Vec::new());
+
+    end_session_with(
+        helper_pid,
+        SESSION_END_LIMIT,
+        || {
+            if !*waitable || !is_waitable_pid(leader) {
                 *waitable = false;
-                return;
+                false
+            } else {
+                true
             }
+        },
+        || {
+            #[cfg(target_os = "macos")]
+            pass_cache.borrow_mut().clear();
+            crate::procinfo::in_session(leader)
+        },
+        |member, remaining| {
             #[cfg(target_os = "macos")]
             let has_group_helper = helper.as_deref().is_some_and(SessionHelper::available);
             #[cfg(not(target_os = "macos"))]
@@ -1129,34 +1296,55 @@ fn end_session(leader: u32, waitable: &mut bool, #[cfg(target_os = "macos")] mut
             match crate::stopping::choose_session_target(
                 member,
                 leader,
-                *waitable,
+                true,
                 cfg!(target_os = "linux"),
                 has_group_helper,
             ) {
                 crate::stopping::SessionTarget::PinnedPrimaryGroup(pgid) => {
                     // SAFETY: `leader` was just confirmed waitable, so its initial PGID is pinned.
-                    unsafe { libc::kill(-(pgid as libc::pid_t), libc::SIGKILL) };
+                    if unsafe { libc::kill(-(pgid as libc::pid_t), libc::SIGKILL) } == 0 {
+                        crate::stopping::SessionSignal::Delivered
+                    } else {
+                        let err = io::Error::last_os_error();
+                        if err.raw_os_error() == Some(libc::ESRCH) {
+                            crate::stopping::SessionSignal::Gone
+                        } else {
+                            crate::stopping::SessionSignal::Unbound(format!("primary group kill refused ({err})"))
+                        }
+                    }
                 }
                 crate::stopping::SessionTarget::BoundProcess => {
-                    let _ = crate::stopping::kill_in_session(member, leader);
+                    let _ = remaining;
+                    crate::stopping::kill_in_session(member, leader)
                 }
                 crate::stopping::SessionTarget::InSessionGroupHelper(pgid) => {
                     #[cfg(target_os = "macos")]
-                    if !tried_groups.contains(&pgid) {
-                        tried_groups.push(pgid);
-                        if let Some(h) = helper.as_deref_mut() {
-                            let rem = SESSION_END_LIMIT.saturating_sub(start.elapsed());
-                            let _ = h.kill_group(pgid, rem);
+                    {
+                        if let Some((_, cached)) = pass_cache.borrow().iter().find(|(g, _)| *g == pgid) {
+                            return cached.clone();
                         }
+                        let outcome = match helper.as_deref_mut() {
+                            Some(h) => h.kill_group(pgid, remaining),
+                            None => crate::stopping::SessionSignal::Unbound("in-session helper is unavailable".into()),
+                        };
+                        pass_cache.borrow_mut().push((pgid, outcome.clone()));
+                        outcome
                     }
                     #[cfg(not(target_os = "macos"))]
-                    let _ = pgid;
+                    {
+                        let _ = (pgid, remaining);
+                        crate::stopping::SessionSignal::Unbound("in-session group helper is unavailable on this platform".into())
+                    }
                 }
-                crate::stopping::SessionTarget::Unbound => {}
+                crate::stopping::SessionTarget::Unbound => {
+                    let _ = remaining;
+                    crate::stopping::SessionSignal::Unbound(
+                        "secondary process group cannot be signalled safely without a kernel-bound target".into(),
+                    )
+                }
             }
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
+        },
+    )
 }
 
 /// Whether the child has exited, leaving it unreaped (see `OwnedChild::terminate`).
@@ -1399,6 +1587,7 @@ fn capture_with(command: &mut Command, timeout: Duration, limit: usize, redactor
         exit_code: if piped.timed_out { None } else { child.status.and_then(|s| s.code()) },
         signal: if piped.timed_out { None } else { child.status.and_then(|s| s.signal()) },
         timed_out: piped.timed_out,
+        cleanup: child.cleanup.clone(),
         stdout_truncated: piped.stdout.truncated,
         stderr_truncated: piped.stderr.truncated,
         stdout_bytes: piped.stdout.total,
@@ -2164,7 +2353,7 @@ fn restore_dispositions(previous: &[(libc::c_int, libc::sigaction)]) {
 /// with the caller's signal mask. Returns the exit code (128 + the signal for a command a
 /// signal ended) and whether the deadline passed.
 #[cfg(unix)]
-pub fn run_with_deadline(command: &mut Command, timeout: Duration) -> io::Result<(Option<i32>, bool)> {
+pub fn run_with_deadline(command: &mut Command, timeout: Duration) -> io::Result<DeadlineRun> {
     use std::os::unix::process::CommandExt;
     forwarder()?;
     let held = forwarded_set();
@@ -2178,7 +2367,7 @@ pub fn run_with_deadline(command: &mut Command, timeout: Duration) -> io::Result
         timeout: Duration,
         held: &libc::sigset_t,
         caller_mask: libc::sigset_t,
-    ) -> io::Result<(Option<i32>, bool)> {
+    ) -> io::Result<DeadlineRun> {
         let pending = own_session(command)?;
         command.stdin(Stdio::null());
         // SAFETY: sigprocmask is async-signal-safe, as pre_exec requires.
@@ -2220,7 +2409,11 @@ pub fn run_with_deadline(command: &mut Command, timeout: Duration) -> io::Result
             use std::os::unix::process::ExitStatusExt;
             status.code().or_else(|| status.signal().map(|s| 128 + s))
         });
-        Ok((if timed_out { None } else { code }, timed_out))
+        Ok(DeadlineRun {
+            exit_code: if timed_out { None } else { code },
+            timed_out,
+            cleanup: child.cleanup.clone(),
+        })
     }
 }
 
@@ -2400,7 +2593,7 @@ pub fn run_detached(command: &mut Command, wait: Duration) -> io::Result<Option<
 }
 
 #[cfg(not(unix))]
-pub fn run_with_deadline(_: &mut Command, _: Duration) -> io::Result<(Option<i32>, bool)> {
+pub fn run_with_deadline(_: &mut Command, _: Duration) -> io::Result<DeadlineRun> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "command deadlines currently require Unix"))
 }
 
@@ -2992,8 +3185,8 @@ mod tests {
                 (out.signal, out.timed_out)
             }
             Watched::Deadline => {
-                let (code, timed_out) = run_with_deadline(&mut command, Duration::from_secs(40)).unwrap();
-                (code.map(|c| c - 128), timed_out)
+                let run = run_with_deadline(&mut command, Duration::from_secs(40)).unwrap();
+                (run.exit_code.map(|c| c - 128), run.timed_out)
             }
             Watched::Attached => (run_attached(&mut command).unwrap().signal(), false),
         };
@@ -3243,7 +3436,7 @@ mod tests {
         let mut command = Command::new("sh");
         command.args(["-c", &format!("{SCATTERS}\n{then}"), "sh"]).arg(dir.path());
         let timed_out = if deadline_run {
-            run_with_deadline(&mut command, timeout).unwrap().1
+            run_with_deadline(&mut command, timeout).unwrap().timed_out
         } else {
             capture_redacted(&mut command, timeout, 1024, None).unwrap().timed_out
         };
@@ -3349,10 +3542,13 @@ mod tests {
             let mut command = Command::new("sh");
             command.args(["-c", &script, "sh"]).arg(&dir_arg);
             if deadline_run {
-                run_with_deadline(&mut command, Duration::from_secs(30)).unwrap()
+                let run = run_with_deadline(&mut command, Duration::from_secs(30)).unwrap();
+                assert_eq!(run.cleanup, Cleanup::Confirmed);
+                (run.exit_code, run.timed_out)
             } else {
                 let out = capture_redacted(&mut command, Duration::from_secs(30), 1024, None).unwrap();
                 assert_eq!(out.exit_code, None);
+                assert_eq!(out.cleanup, Cleanup::Confirmed);
                 (out.signal.map(|s| 128 + s), out.timed_out)
             }
         });
@@ -3511,13 +3707,104 @@ mod tests {
         assert_eq!(err.raw_os_error(), Some(libc::ECHILD));
         assert!(!owned.waitable);
 
-        // Once waitability is lost, `terminate` must skip numeric group and session signalling.
+        // Once waitability is lost, `terminate` must skip numeric group and session signalling
+        // and report cleanup as unverifiable.
         owned.terminate();
+        assert!(matches!(owned.cleanup, Cleanup::Unverifiable { .. }), "{:?}", owned.cleanup);
         std::thread::sleep(Duration::from_millis(100));
         let survived = alive(sleeper_pid);
         // SAFETY: clean up the test's own sleeper.
         unsafe { libc::kill(sleeper_pid, libc::SIGKILL) };
         assert!(survived, "numeric group or session signal ran after waitability was lost");
+    }
+
+    #[test]
+    fn end_session_with_distinguishes_confirmed_unverifiable_still_running_and_fork_races() {
+        use crate::procinfo::Process;
+        use crate::stopping::SessionSignal;
+        let member = |pid: u32| Process { pid, parent: 100, group: pid, started: u64::from(pid) * 10 };
+
+        // 1. Requires two consecutive empty scans: a process appearing on the second scan (as if
+        //    forked during the initial kill) is caught and signalled, then confirmed after two
+        //    subsequent empty scans.
+        let mut scans = 0u32;
+        let mut signalled = Vec::new();
+        let outcome = end_session_with(
+            None,
+            Duration::from_secs(1),
+            || true,
+            || {
+                scans += 1;
+                match scans {
+                    1 => Ok(Vec::new()),            // first empty scan (raced a fork)
+                    2 => Ok(vec![member(201)]),     // newly forked member appears
+                    _ => Ok(Vec::new()),            // two consecutive empty scans confirm
+                }
+            },
+            |p, _| {
+                signalled.push(p.pid);
+                SessionSignal::Delivered
+            },
+        );
+        assert_eq!(outcome, Cleanup::Confirmed);
+        assert_eq!(signalled, vec![201]);
+        assert_eq!(scans, 4, "must confirm with two consecutive empty scans after catching the fork");
+
+        // 2. Unreadable enumeration (e.g. /proc PID namespace mismatch) reports Unverifiable.
+        let outcome = end_session_with(
+            None,
+            Duration::from_secs(1),
+            || true,
+            || Err("/proc does not match this process's PID namespace".into()),
+            |_, _| panic!("must not signal when enumeration failed"),
+        );
+        assert!(matches!(outcome, Cleanup::Unverifiable { ref reason, ref pids } if reason.contains("PID namespace") && pids.is_empty()), "{outcome:?}");
+
+        // 3. Unbound signalling (e.g. pidfd denied by seccomp) stops immediately and reports
+        //    Unverifiable with the surviving PIDs rather than spinning out the budget.
+        let start = Instant::now();
+        let outcome = end_session_with(
+            None,
+            Duration::from_secs(2),
+            || true,
+            || Ok(vec![member(301), member(302)]),
+            |_, _| SessionSignal::Unbound("pidfd_open refused (EPERM)".into()),
+        );
+        assert!(start.elapsed() < Duration::from_secs(1), "unbound cleanup spun out the budget: {:?}", start.elapsed());
+        assert_eq!(
+            outcome,
+            Cleanup::Unverifiable {
+                reason: "pidfd_open refused (EPERM)".into(),
+                pids: vec![301, 302],
+            }
+        );
+
+        // 4. Budget checked between members: a slow signalling step exhausts the budget before
+        //    remaining members are processed and reports StillRunning with the observed PIDs.
+        let mut called = 0usize;
+        let outcome = end_session_with(
+            None,
+            Duration::from_millis(25),
+            || true,
+            || Ok(vec![member(401), member(402), member(403)]),
+            |_, _| {
+                called += 1;
+                std::thread::sleep(Duration::from_millis(30));
+                SessionSignal::Delivered
+            },
+        );
+        assert_eq!(called, 1, "budget must be checked between members");
+        assert!(matches!(outcome, Cleanup::StillRunning { ref pids, .. } if pids == &[401, 402, 403]), "{outcome:?}");
+
+        // 5. Lost waitability stops without signalling and reports Unverifiable.
+        let outcome = end_session_with(
+            None,
+            Duration::from_secs(1),
+            || false,
+            || panic!("must not enumerate once waitability is lost"),
+            |_, _| panic!("must not signal once waitability is lost"),
+        );
+        assert!(matches!(outcome, Cleanup::Unverifiable { ref reason, .. } if reason.contains("waitable")), "{outcome:?}");
     }
 
     #[cfg(target_os = "linux")]
