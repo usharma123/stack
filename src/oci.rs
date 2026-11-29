@@ -491,8 +491,10 @@ impl<In: Transport, C: Connector<()>> Connector<In> for BoundedTcpConnector<C> {
         }
 
         // Preserve ureq's geometric series shares from the original budget and address count so
-        // address-specific failures keep the current weight, while capping every attempt by the
-        // live remaining budget.
+        // address-specific failures keep the current weight, while reserving a usable slice of the
+        // remaining budget for later addresses (at least ureq's 10 ms per-address socket floor
+        // when it fits) so a non-final attempt cannot consume the entire remainder.
+        const MIN_PER_ADDRESS_TIMEOUT: Duration = Duration::from_millis(10);
         let num_addrs = details.addrs.len();
         let total_weight = 2.0 * (1.0 - 0.5_f64.powi(num_addrs as i32));
         let mut weight = 1.0_f64;
@@ -503,12 +505,27 @@ impl<In: Transport, C: Connector<()>> Connector<In> for BoundedTcpConnector<C> {
             if let (UreqDuration::Exact(original), UreqDuration::Exact(remaining)) =
                 (initial_timeout.after, timeout.after)
             {
-                let per_addr = if index + 1 == num_addrs {
+                let remaining_after = num_addrs - index - 1;
+                let per_addr = if remaining_after == 0 {
                     remaining
                 } else {
                     let nominal =
-                        Duration::from_secs_f64(original.as_secs_f64() * weight / total_weight);
-                    nominal.min(remaining).max(Duration::from_nanos(1))
+                        Duration::try_from_secs_f64(original.as_secs_f64() * weight / total_weight)
+                            .unwrap_or(remaining);
+                    let tail_weight = (2.0
+                        * (0.5_f64.powi((index + 1) as i32) - 0.5_f64.powi(num_addrs as i32)))
+                    .max(0.0);
+                    let tail_reserve = Duration::try_from_secs_f64(
+                        original.as_secs_f64() * tail_weight / total_weight,
+                    )
+                    .unwrap_or(Duration::ZERO);
+                    let floor_reserve = MIN_PER_ADDRESS_TIMEOUT
+                        .saturating_mul(u32::try_from(remaining_after).unwrap_or(u32::MAX));
+                    let remaining_addrs = u32::try_from(remaining_after + 1).unwrap_or(u32::MAX);
+                    let max_reserve = remaining.saturating_sub(remaining / remaining_addrs);
+                    let reserve = tail_reserve.max(floor_reserve).min(max_reserve);
+                    let cap = remaining.saturating_sub(reserve);
+                    nominal.min(cap).max(Duration::from_nanos(1))
                 };
                 timeout.after = per_addr.into();
             }
@@ -2922,11 +2939,23 @@ mod tests {
         let a1: SocketAddr = "127.0.0.1:10101".parse().unwrap();
         let a2: SocketAddr = "127.0.0.1:10102".parse().unwrap();
         let a3: SocketAddr = "127.0.0.1:10103".parse().unwrap();
+        let a4: SocketAddr = "127.0.0.1:10104".parse().unwrap();
+        let a5: SocketAddr = "127.0.0.1:10105".parse().unwrap();
         let refused = || Err(ureq::Error::Io(io::Error::from(io::ErrorKind::ConnectionRefused)));
 
+        // 0. A single address still receives the full remaining budget.
+        let (res, seen, elapsed) = run(
+            &[a1],
+            Duration::from_millis(100),
+            vec![(Duration::from_millis(95), Ok(()))],
+        );
+        assert!(res.is_ok(), "single address should get full budget: {res:?}, seen={seen:?}");
+        assert_eq!(seen, vec![(a1, UreqDuration::from_millis(100))]);
+        assert_eq!(elapsed, Duration::from_millis(95));
+
         // 1. After an address-specific refusal at 30 ms of a 100 ms budget across 3 addresses,
-        // the geometric weight is preserved so the second address still gets ~57 ms (not 46.67 ms)
-        // and connects at 80 ms.
+        // the second address retains enough of its nominal share (>= 50 ms) to connect at 80 ms
+        // while still reserving a usable slice for the third address.
         let (res, seen, elapsed) = run(
             &[a1, a2, a3],
             Duration::from_millis(100),
@@ -2940,7 +2969,7 @@ mod tests {
         assert_eq!(seen.len(), 2, "third address should not be tried after second connects: {seen:?}");
         assert_eq!(seen[1].0, a2);
         assert!(*seen[1].1 >= Duration::from_millis(50), "a2 cap too small: {:?}", seen[1].1);
-        assert!(*seen[1].1 <= Duration::from_millis(70), "a2 cap exceeded remaining: {:?}", seen[1].1);
+        assert!(*seen[1].1 <= Duration::from_millis(60), "a2 must leave a reserve for a3: {:?}", seen[1].1);
         assert_eq!(elapsed, Duration::from_millis(80));
 
         // 2. When the first address times out at its share (~57 ms), the second still gets its
@@ -2959,21 +2988,92 @@ mod tests {
         assert_eq!(seen[1].0, a2);
         assert!(elapsed <= Duration::from_millis(100), "overran budget: {elapsed:?}");
 
-        // 3. Each nominal share (~57.14 ms) is still capped by actual remaining budget (50 ms) so
-        // an address needing 55 ms cannot overrun the 100 ms overall deadline.
+        // 3. A non-final address cannot consume the entire remaining budget and starve a viable
+        // third address: after a 50 ms refusal, a2 (needing 55 ms) is capped to leave >= 10 ms
+        // (ureq's socket floor) for a3, which connects within the 100 ms budget.
         let (res, seen, elapsed) = run(
             &[a1, a2, a3],
             Duration::from_millis(100),
             vec![
                 (Duration::from_millis(50), refused()),
                 (Duration::from_millis(55), Ok(())),
-                (Duration::ZERO, Ok(())),
+                (Duration::from_millis(5), Ok(())),
+            ],
+        );
+        assert!(res.is_ok(), "third viable address should connect: {res:?}, seen={seen:?}");
+        assert_eq!(seen.len(), 3, "all three addresses should be tried: {seen:?}");
+        assert_eq!(seen[2].0, a3);
+        assert!(*seen[1].1 <= Duration::from_millis(40), "a2 starved a3: {:?}", seen[1].1);
+        assert!(*seen[2].1 >= Duration::from_millis(10), "a3 reserve below ureq 10 ms floor: {:?}", seen[2].1);
+        assert!(elapsed <= Duration::from_millis(100), "overran budget: {elapsed:?}");
+
+        // 4. If all three addresses fail/stall, the third is still attempted and the overall
+        // 100 ms deadline is not exceeded.
+        let (res, seen, elapsed) = run(
+            &[a1, a2, a3],
+            Duration::from_millis(100),
+            vec![
+                (Duration::from_millis(50), refused()),
+                (Duration::from_millis(55), Ok(())),
+                (Duration::from_millis(20), Ok(())),
             ],
         );
         assert!(matches!(res, Err(ureq::Error::Timeout(ureq::Timeout::Global))), "{res:?}");
-        assert_eq!(seen.len(), 2, "a3 must not run after budget spent: {seen:?}");
-        assert_eq!(*seen[1].1, Duration::from_millis(50));
+        assert_eq!(seen.len(), 3, "third address should have been tried before timing out: {seen:?}");
         assert_eq!(elapsed, Duration::from_millis(100));
+
+        // 5. Production-scale multi-address fallback (4 addresses, 30 s budget): after a slow
+        // refusal and two stalled addresses, the fourth still gets a meaningful share and connects.
+        let (res, seen, elapsed) = run(
+            &[a1, a2, a3, a4],
+            Duration::from_secs(30),
+            vec![
+                (Duration::from_secs(15), refused()),
+                (Duration::from_secs(30), Ok(())),
+                (Duration::from_secs(30), Ok(())),
+                (Duration::from_millis(500), Ok(())),
+            ],
+        );
+        assert!(res.is_ok(), "fourth viable address should connect: {res:?}, seen={seen:?}");
+        assert_eq!(seen.len(), 4, "{seen:?}");
+        assert_eq!(seen[3].0, a4);
+        assert!(*seen[3].1 >= Duration::from_millis(500), "a4 reserve too small: {:?}", seen[3].1);
+        assert!(elapsed <= Duration::from_secs(30), "overran 30 s budget: {elapsed:?}");
+
+        // 6. Five addresses with 100 ms budget: even when a1 refuses at 30 ms and a2..a4 stall,
+        // reserving at least ureq's 10 ms floor per remaining address lets a5 connect in 5 ms.
+        let (res, seen, elapsed) = run(
+            &[a1, a2, a3, a4, a5],
+            Duration::from_millis(100),
+            vec![
+                (Duration::from_millis(30), refused()),
+                (Duration::from_millis(100), Ok(())),
+                (Duration::from_millis(100), Ok(())),
+                (Duration::from_millis(100), Ok(())),
+                (Duration::from_millis(5), Ok(())),
+            ],
+        );
+        assert!(res.is_ok(), "fifth viable address should connect: {res:?}, seen={seen:?}");
+        assert_eq!(seen.len(), 5, "{seen:?}");
+        for (addr, cap) in &seen[1..] {
+            assert!(**cap >= Duration::from_millis(10), "{addr} cap below 10 ms floor: {cap:?}");
+        }
+        assert!(elapsed <= Duration::from_millis(100), "overran budget: {elapsed:?}");
+
+        // 7. Full ureq resolver capacity (16 addresses) with a tight 100 ms budget where the
+        // first 15 stall: every address gets a bounded share and the 16th connects within 100 ms.
+        let sixteen: Vec<SocketAddr> = (0..16u16)
+            .map(|i| SocketAddr::from(([127, 0, 0, 1], 10200 + i)))
+            .collect();
+        let mut outcomes: Vec<_> = (0..15)
+            .map(|_| (Duration::from_millis(100), Ok(())))
+            .collect();
+        outcomes.push((Duration::from_millis(1), Ok(())));
+        let (res, seen, elapsed) = run(&sixteen, Duration::from_millis(100), outcomes);
+        assert!(res.is_ok(), "16th viable address should connect: {res:?}, seen={seen:?}");
+        assert_eq!(seen.len(), 16, "all 16 addresses should be tried: {seen:?}");
+        assert_eq!(seen[15].0, sixteen[15]);
+        assert!(elapsed <= Duration::from_millis(100), "overran budget: {elapsed:?}");
     }
 
     #[derive(Debug)]
