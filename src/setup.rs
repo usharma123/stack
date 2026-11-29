@@ -168,6 +168,9 @@ fn download(url: &str) -> Result<Vec<u8>> {
         .get(url)
         .call()
         .map_err(|e| fail(e.to_string()))?;
+    if !resp.status().is_success() {
+        return Err(fail(ureq::Error::StatusCode(resp.status().as_u16()).to_string()));
+    }
     let mut buf = Vec::new();
     resp.into_body().into_reader().take(MAX_ARCHIVE + 1).read_to_end(&mut buf).map_err(|e| fail(e.to_string()))?;
     if buf.len() as u64 > MAX_ARCHIVE {
@@ -306,5 +309,73 @@ mod tests {
     #[test]
     fn every_shipped_platform_has_a_pinned_build() {
         assert!(asset().is_some(), "stack ships for this platform, so setup must too");
+    }
+
+    #[test]
+    fn download_rejects_unsuccessful_status_codes_before_reading_the_body() {
+        use std::io::{BufRead, BufReader, Write};
+        // Return HTTP 600 with a declared body that is never sent: if download tried to read the
+        // body before checking the status, this would stall until the server closes the socket.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                line.clear();
+            }
+            let _ = write!(
+                stream,
+                "HTTP/1.1 600 Fixture\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n"
+            );
+            let _ = done_rx.recv_timeout(std::time::Duration::from_secs(2));
+        });
+        let start = std::time::Instant::now();
+        let err = download(&format!("http://{addr}/mise.tar.gz")).unwrap_err();
+        let elapsed = start.elapsed();
+        let _ = done_tx.send(());
+        handle.join().unwrap();
+        assert_eq!(err.code, "setup_failed", "{err:?}");
+        assert!(err.message.contains("http status: 600"), "{}", err.message);
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "download waited to read the body on status 600: {elapsed:?}"
+        );
+
+        // Unsuccessful 3xx (304) and 4xx (404) fail with setup_failed; 200 returns the body.
+        for (status, body, expected_ok) in [
+            (304u16, b"".as_slice(), false),
+            (404, b"missing".as_slice(), false),
+            (200, b"archive-bytes".as_slice(), true),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let body_vec = body.to_vec();
+            let handle = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                    line.clear();
+                }
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body_vec.len()
+                );
+                let _ = stream.write_all(&body_vec);
+            });
+            let result = download(&format!("http://{addr}/mise.tar.gz"));
+            handle.join().unwrap();
+            if expected_ok {
+                assert_eq!(result.unwrap(), body);
+            } else {
+                let err = result.unwrap_err();
+                assert_eq!(err.code, "setup_failed", "status {status}: {err:?}");
+                assert!(err.message.contains(&format!("http status: {status}")), "{}", err.message);
+            }
+        }
     }
 }

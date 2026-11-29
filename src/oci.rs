@@ -542,9 +542,6 @@ impl Client {
                 challenged = true;
                 continue;
             }
-            if status.is_client_error() || status.is_server_error() {
-                return Err(oci_status_err(&context(), &registry, resp));
-            }
             if [301, 302, 303, 307, 308].contains(&status.as_u16()) {
                 if redirects == 5 {
                     return Err(StackError::new("oci_failed", "too many registry redirects"));
@@ -557,6 +554,9 @@ impl Client {
                 redirects += 1;
                 challenged = false;
                 continue;
+            }
+            if !status.is_success() {
+                return Err(oci_status_err(&context(), &registry, resp));
             }
             return Ok(resp);
         }
@@ -614,10 +614,17 @@ impl Client {
             }
             // Auth requests never follow redirects, even to another approved origin.
             let resp = req.call().map_err(|e| auth_err(&realm, registry, e))?;
-            if resp.status() != StatusCode::OK {
+            if resp.status().is_redirection() {
                 return Err(StackError::new(
                     "oci_auth_untrusted",
                     "token service redirected authentication",
+                ));
+            }
+            if resp.status() != StatusCode::OK {
+                return Err(auth_err(
+                    &realm,
+                    registry,
+                    ureq::Error::StatusCode(resp.status().as_u16()),
                 ));
             }
             let bytes = Self::read_limited(resp)?;
@@ -2074,5 +2081,187 @@ mod tests {
             let after = seen.lock().unwrap()[requests..].to_vec();
             assert_eq!(after.len(), answered.max(usize::from(path == "body")), "{path}: {after:?}");
         }
+    }
+
+    type RequestLog = Arc<std::sync::Mutex<Vec<(String, String)>>>;
+
+    /// Minimal loopback HTTP server for status-handling tests: returns `(addr, requests)`.
+    fn status_server(
+        handler: impl Fn(SocketAddr, &str, &str) -> (u16, Vec<(String, String)>, Vec<u8>)
+            + Send
+            + Sync
+            + 'static,
+    ) -> (SocketAddr, RequestLog) {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen: RequestLog = Arc::default();
+        let log = seen.clone();
+        let handler = Arc::new(handler);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let (log, handler) = (log.clone(), handler.clone());
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let mut parts = line.split_whitespace();
+                    let method = parts.next().unwrap_or_default().to_string();
+                    let path = parts.next().unwrap_or_default().to_string();
+                    let mut content_length = 0usize;
+                    let mut header = String::new();
+                    while reader.read_line(&mut header).unwrap_or(0) > 0 && header != "\r\n" {
+                        if let Some((k, v)) = header.split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") {
+                                content_length = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                        header.clear();
+                    }
+                    if content_length > 0 {
+                        let mut discard = vec![0u8; content_length];
+                        let _ = reader.read_exact(&mut discard);
+                    }
+                    log.lock().unwrap().push((method.clone(), path.clone()));
+                    let (status, headers, body) = handler(addr, &method, &path);
+                    let mut head = format!(
+                        "HTTP/1.1 {status} Fixture\r\nConnection: close\r\nContent-Length: {}\r\n",
+                        body.len()
+                    );
+                    for (k, v) in headers {
+                        head.push_str(&format!("{k}: {v}\r\n"));
+                    }
+                    head.push_str("\r\n");
+                    let _ = stream.write_all(head.as_bytes());
+                    if method != "HEAD" {
+                        let _ = stream.write_all(&body);
+                    }
+                });
+            }
+        });
+        (addr, seen)
+    }
+
+    #[test]
+    fn non_success_status_codes_including_above_599_fail_all_registry_paths() {
+        // 1. Manifest GET returning 600 (and 304) must fail with oci_failed, not produce a digest.
+        for status in [600u16, 304] {
+            let (addr, _) = status_server(move |_, _, _| (status, Vec::new(), b"bad status".to_vec()));
+            let r = Reference::parse(&format!("{addr}/bundle:1")).unwrap();
+            let err = Client::default().resolve(&r).unwrap_err();
+            assert_eq!(err.code, "oci_failed", "status {status}: {err:?}");
+            assert!(err.message.contains(&format!("HTTP {status}")), "status {status}: {}", err.message);
+        }
+
+        // Normal 403, 404 and 500 mappings stay intact.
+        for (status, expected_code) in [(403u16, "oci_unauthorized"), (404, "oci_not_found"), (500, "oci_failed")] {
+            let (addr, _) = status_server(move |_, _, _| (status, Vec::new(), b"reply".to_vec()));
+            let r = Reference::parse(&format!("{addr}/bundle:1")).unwrap();
+            let err = Client::default().resolve(&r).unwrap_err();
+            assert_eq!(err.code, expected_code, "status {status}: {err:?}");
+            assert!(err.message.contains(&format!("HTTP {status}")), "status {status}: {}", err.message);
+            if status == 403 {
+                assert!(err.hint.is_some(), "403 should keep its credential hint");
+            }
+        }
+
+        // 2. Blob GET returning 600 must fail with oci_failed before digest verification.
+        let blob_bytes = files(&[4]);
+        let layer_digest = format!("sha256:{}", sha256_hex(&blob_bytes));
+        let manifest = serde_json::to_vec(&json!({
+            "schemaVersion": 2,
+            "mediaType": MANIFEST_TYPE,
+            "layers": [{ "mediaType": LAYER_TYPE, "digest": layer_digest, "size": blob_bytes.len() }],
+        }))
+        .unwrap();
+        let manifest_digest = format!("sha256:{}", sha256_hex(&manifest));
+        let manifest_body = manifest.clone();
+        let (addr, _) = status_server(move |_, _, path| {
+            if path.contains("/manifests/") {
+                (200, Vec::new(), manifest_body.clone())
+            } else {
+                (600, Vec::new(), b"blob error".to_vec())
+            }
+        });
+        let r = Reference::parse(&format!("{addr}/bundle@{manifest_digest}")).unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let err = Client::default()
+            .pull(&r, &manifest_digest, &dest.path().join("oci-x"))
+            .unwrap_err();
+        assert_eq!(err.code, "oci_failed", "{err:?}");
+        assert!(err.message.contains("HTTP 600"), "{}", err.message);
+
+        // 3. Blob HEAD returning 600 must not mark the blob present; manifest PUT returning 600
+        // must fail publish instead of reporting success.
+        let (addr, seen) = status_server(move |_, method, path| match (method, path) {
+            ("HEAD", p) if p.contains("/blobs/") => (600, Vec::new(), Vec::new()),
+            ("POST", p) if p.contains("/blobs/uploads/") => (
+                202,
+                vec![("Location".into(), "/v2/bundle/blobs/uploads/1".into())],
+                Vec::new(),
+            ),
+            ("PUT", p) if p.contains("/blobs/uploads/") => (201, Vec::new(), Vec::new()),
+            ("PUT", p) if p.contains("/manifests/") => (600, Vec::new(), b"manifest rejected".to_vec()),
+            _ => (404, Vec::new(), Vec::new()),
+        });
+        let dir = bundle_dir();
+        let r = Reference::parse(&format!("{addr}/bundle:1")).unwrap();
+        let err = Client::default().push(dir.path(), &r, "x", None, true).unwrap_err();
+        assert_eq!(err.code, "oci_failed", "{err:?}");
+        assert!(err.message.contains("HTTP 600"), "{}", err.message);
+        let requests = seen.lock().unwrap().clone();
+        assert!(
+            requests.iter().any(|(m, p)| m == "POST" && p.contains("/blobs/uploads/")),
+            "HEAD 600 wrongly treated blob as already present: {requests:?}"
+        );
+        assert!(
+            requests.iter().any(|(m, p)| m == "PUT" && p.contains("/manifests/")),
+            "expected manifest PUT to be attempted: {requests:?}"
+        );
+
+        // 4. Token reply returning 600 must map through auth_err (oci_failed, HTTP 600,
+        // without echoing realm path, query or reply), while 302 still reports redirect.
+        let (addr, _) = status_server(move |addr, _, path| {
+            if path.starts_with("/secret-token-path") {
+                (600, Vec::new(), b"secret-token-body".to_vec())
+            } else {
+                (
+                    401,
+                    vec![(
+                        "WWW-Authenticate".into(),
+                        format!("Bearer realm=\"http://{addr}/secret-token-path?scope=secret-scope\""),
+                    )],
+                    Vec::new(),
+                )
+            }
+        });
+        let r = Reference::parse(&format!("{addr}/bundle:1")).unwrap();
+        let err = Client::default().resolve(&r).unwrap_err();
+        assert_eq!(err.code, "oci_failed", "{err:?}");
+        assert!(err.message.contains("HTTP 600"), "{}", err.message);
+        for hidden in ["secret-token-path", "secret-scope", "secret-token-body"] {
+            assert!(!err.message.contains(hidden), "{hidden}: {}", err.message);
+        }
+
+        let (addr, _) = status_server(move |addr, _, path| {
+            if path.starts_with("/token") {
+                (302, vec![("Location".into(), "/elsewhere".into())], Vec::new())
+            } else {
+                (
+                    401,
+                    vec![(
+                        "WWW-Authenticate".into(),
+                        format!("Bearer realm=\"http://{addr}/token\""),
+                    )],
+                    Vec::new(),
+                )
+            }
+        });
+        let r = Reference::parse(&format!("{addr}/bundle:1")).unwrap();
+        let err = Client::default().resolve(&r).unwrap_err();
+        assert_eq!(err.code, "oci_auth_untrusted", "{err:?}");
     }
 }
