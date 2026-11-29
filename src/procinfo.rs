@@ -148,35 +148,143 @@ pub fn in_group(group: u32) -> Vec<Process> {
     imp::pids().into_iter().filter(|pid| *pid != me).filter_map(process).filter(|p| p.group == group).collect()
 }
 
-/// The session `pid` is in, or `None` when there is no such process. A session's number is its
-/// first process's PID, and a process joins one only by being forked inside it; `setsid` leaves.
-pub fn session(pid: u32) -> Option<u32> {
-    let pid = libc::pid_t::try_from(pid).ok().filter(|p| *p > 0)?;
+/// The session `pid` is in, or `Ok(None)` when no process has `pid` (`ESRCH`). Any other
+/// error (for example `EPERM` from a security module) is returned as `Err` so a session scan
+/// never mistakes an unreadable process for one outside the session.
+fn session_lookup(pid: u32) -> Result<Option<u32>, String> {
+    let Some(raw) = libc::pid_t::try_from(pid).ok().filter(|p| *p > 0) else {
+        return Ok(None);
+    };
     // SAFETY: getsid only reads.
-    u32::try_from(unsafe { libc::getsid(pid) }).ok().filter(|s| *s > 0)
+    let rc = unsafe { libc::getsid(raw) };
+    if rc > 0 {
+        return Ok(u32::try_from(rc).ok());
+    }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::ESRCH) {
+        Ok(None)
+    } else {
+        Err(format!("cannot read session of process {pid} ({err})"))
+    }
 }
 
-/// Every live process seen in `session` (other than this one). A zombie is no process.
-/// Returns `Err` when the process table cannot be read or verified (for example `/proc` does
-/// not match this process's PID namespace, or a live non-zombie process in `session` cannot be
-/// inspected).
-pub fn in_session(session: u32) -> Result<Vec<Process>, String> {
-    let me = std::process::id();
-    let within = |pid: u32| self::session(pid) == Some(session);
-    let mut members = Vec::new();
-    for pid in imp::try_pids()? {
-        if pid == me || pid <= 1 || !within(pid) {
+/// The session `pid` is in, or `None` when there is no such process or it cannot be read. A
+/// session's number is its first process's PID, and a process joins one only by being forked
+/// inside it; `setsid` leaves.
+pub fn session(pid: u32) -> Option<u32> {
+    session_lookup(pid).ok().flatten()
+}
+
+/// Result of one scan of a command's session: every live non-zombie process observed in it,
+/// plus any observation gap that prevents confirming the session is empty.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SessionScan {
+    pub members: Vec<Process>,
+    /// Set whenever any process's session or metadata could not be read reliably during the
+    /// scan; visible members are still returned so callers can signal what is bound.
+    pub incomplete: Option<String>,
+    /// PIDs observed in the session whose live process metadata could not be inspected.
+    pub unreadable_pids: Vec<u32>,
+}
+
+/// Core session scan parameterized for deterministic testing of incomplete observations.
+#[allow(clippy::too_many_arguments)]
+fn scan_session_with(
+    session: u32,
+    me: u32,
+    pids: Vec<u32>,
+    mut expired: impl FnMut() -> bool,
+    mut lookup_sid: impl FnMut(u32) -> Result<Option<u32>, String>,
+    mut inspect: impl FnMut(u32) -> Option<Process>,
+    mut is_zombie: impl FnMut(u32) -> Option<bool>,
+    mut check_liveness: impl FnMut(u32) -> Liveness,
+) -> Result<SessionScan, String> {
+    let mut scan = SessionScan::default();
+    let mut note_incomplete = |reason: String, pid: Option<u32>| {
+        if scan.incomplete.is_none() {
+            scan.incomplete = Some(reason);
+        }
+        if let Some(pid) = pid {
+            if !scan.unreadable_pids.contains(&pid) {
+                scan.unreadable_pids.push(pid);
+            }
+        }
+    };
+    for pid in pids {
+        if expired() {
+            return Err("cleanup budget elapsed during session enumeration".into());
+        }
+        if pid == me || pid <= 1 {
             continue;
         }
-        if let Some(p) = process(pid) {
-            if within(pid) {
-                members.push(p);
+        match lookup_sid(pid) {
+            Ok(Some(s)) if s == session => {}
+            Ok(_) => continue,
+            Err(reason) => {
+                note_incomplete(reason, None);
+                continue;
             }
-        } else if pid != session && within(pid) && imp::zombie(pid) != Some(true) && matches!(liveness(pid), Liveness::Running) {
-            return Err(format!("live process {pid} in session {session} could not be inspected"));
+        }
+        if let Some(p) = inspect(pid) {
+            match lookup_sid(pid) {
+                Ok(Some(s)) if s == session => scan.members.push(p),
+                Ok(_) => {}
+                Err(reason) => note_incomplete(reason, Some(pid)),
+            }
+        } else {
+            match lookup_sid(pid) {
+                Ok(Some(s)) if s == session => {
+                    if is_zombie(pid) == Some(true) {
+                        continue;
+                    }
+                    match check_liveness(pid) {
+                        Liveness::Gone => {}
+                        Liveness::Running => {
+                            note_incomplete(format!("live process {pid} in session {session} could not be inspected"), Some(pid));
+                        }
+                        Liveness::Unknown(why) => {
+                            note_incomplete(format!("process {pid} in session {session} could not be verified ({why})"), Some(pid));
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(reason) => note_incomplete(reason, Some(pid)),
+            }
         }
     }
-    Ok(members)
+    if expired() {
+        return Err("cleanup budget elapsed during session enumeration".into());
+    }
+    Ok(scan)
+}
+
+/// Every live process seen in `session` (other than this one), bounded by `deadline` when
+/// given. A zombie is no process. Returns `Err` when the process table cannot be read or
+/// verified (for example `/proc` does not match this process's PID namespace, `/proc` is
+/// mounted with `hidepid`, directory iteration failed, or `deadline` elapsed). When individual
+/// processes cannot be inspected, visible members are still returned with `incomplete` set so
+/// callers can signal what is bound without reporting confirmed cleanup.
+pub fn in_session_before(session: u32, deadline: Option<std::time::Instant>) -> Result<SessionScan, String> {
+    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        return Err("cleanup budget elapsed before session enumeration".into());
+    }
+    let pids = imp::try_pids_verified()?;
+    scan_session_with(
+        session,
+        std::process::id(),
+        pids,
+        || deadline.is_some_and(|d| std::time::Instant::now() >= d),
+        session_lookup,
+        process,
+        imp::zombie,
+        liveness,
+    )
+}
+
+/// [`in_session_before`] without an enumeration deadline.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn in_session(session: u32) -> Result<SessionScan, String> {
+    in_session_before(session, None)
 }
 
 /// This boot of the machine: the kernel's boot id on Linux (`/proc/sys/kernel/random/boot_id`),
@@ -248,6 +356,84 @@ fn parse_proc_self_pid(stat: &str) -> Option<u32> {
     stat.split(' ').next()?.parse().ok()
 }
 
+/// The `NSpid:` list from `/proc/self/status` (PIDs from `/proc`'s namespace down to this
+/// process's own PID namespace).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_nspid_line(status: &str) -> Option<Vec<u32>> {
+    let line = status.lines().find(|l| l.starts_with("NSpid:"))?;
+    let rest = line.strip_prefix("NSpid:")?.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    rest.split_whitespace().map(|s| s.parse::<u32>().ok()).collect()
+}
+
+/// Verify that `/proc` belongs to this exact PID namespace (not an ancestor namespace, even
+/// when the process happens to have the same numeric PID in both namespaces).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn verify_proc_namespace_fields(stat: &str, status: &str, actual_pid: u32, has_pid_ns: bool) -> Result<(), String> {
+    let proc_pid = parse_proc_self_pid(stat).ok_or_else(|| "cannot parse /proc/self/stat to verify PID namespace".to_string())?;
+    if proc_pid != actual_pid {
+        return Err(format!("/proc does not match this process's PID namespace (/proc/self reports PID {proc_pid}, expected {actual_pid})"));
+    }
+    match parse_nspid_line(status) {
+        Some(levels) => {
+            if levels.len() != 1 || levels[0] != actual_pid {
+                return Err(format!(
+                    "/proc does not match this process's PID namespace (/proc/self/status reports NSpid {levels:?}, expected [{actual_pid}])"
+                ));
+            }
+            Ok(())
+        }
+        None if has_pid_ns => Err("cannot verify /proc PID namespace (NSpid missing from /proc/self/status)".into()),
+        None => Ok(()),
+    }
+}
+
+/// Verify from `/proc/self/mountinfo` that the active `/proc` mount is the root procfs without
+/// `hidepid` visibility restrictions that could omit live members of a command's session.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn verify_proc_mountinfo(mountinfo: &str) -> Result<(), String> {
+    let mut active: Option<(&str, &str, &str, &str)> = None;
+    for line in mountinfo.lines() {
+        let Some((pre, post)) = line.split_once(" - ") else {
+            continue;
+        };
+        let pre_fields: Vec<&str> = pre.split_whitespace().collect();
+        let post_fields: Vec<&str> = post.split_whitespace().collect();
+        if pre_fields.len() < 6 || post_fields.len() < 3 {
+            continue;
+        }
+        let root = pre_fields[3];
+        let mount_point = pre_fields[4];
+        let mount_opts = pre_fields[5];
+        let fs_type = post_fields[0];
+        let super_opts = post_fields[2];
+        if mount_point == "/proc" {
+            active = Some((root, fs_type, mount_opts, super_opts));
+        }
+    }
+    let Some((root, fs_type, mount_opts, super_opts)) = active else {
+        return Err("cannot verify /proc mount in /proc/self/mountinfo".into());
+    };
+    if fs_type != "proc" {
+        return Err(format!("/proc is mounted as {fs_type}, not procfs"));
+    }
+    if root != "/" {
+        return Err(format!("/proc is not mounted from procfs root ({root})"));
+    }
+    for opt in mount_opts.split(',').chain(super_opts.split(',')) {
+        if let Some(val) = opt.strip_prefix("hidepid=") {
+            if val != "0" && val != "off" {
+                return Err(format!("/proc is mounted with visibility restriction ({opt})"));
+            }
+        } else if opt == "hidepid" {
+            return Err("/proc is mounted with visibility restriction (hidepid)".into());
+        }
+    }
+    Ok(())
+}
+
 /// The namespace number in a `/proc/<pid>/ns/pid` link's target, `pid:[4026531836]`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn parse_namespace(link: &str) -> Option<u64> {
@@ -276,7 +462,7 @@ mod imp {
         (!id.is_empty()).then(|| id.to_string())
     }
 
-    pub fn try_pids() -> Result<Vec<u32>, String> {
+    pub fn try_pids_verified() -> Result<Vec<u32>, String> {
         // SAFETY: with a null buffer proc_listallpids returns the count; then it writes at most
         // `size` bytes.
         unsafe {
@@ -304,7 +490,7 @@ mod imp {
     }
 
     pub fn pids() -> Vec<u32> {
-        try_pids().unwrap_or_default()
+        try_pids_verified().unwrap_or_default()
     }
 
     fn bsdinfo(pid: u32) -> Option<libc::proc_bsdinfo> {
@@ -449,26 +635,41 @@ mod imp {
         Some(id.trim().to_string()).filter(|i| !i.is_empty())
     }
 
-    /// Verify that `/proc` belongs to this process's PID namespace: its own entry there must
-    /// report `std::process::id()`.
-    fn verify_proc_namespace() -> Result<(), String> {
-        let me = std::fs::read_to_string("/proc/self/stat").map_err(|e| format!("cannot read /proc/self/stat ({e})"))?;
-        let proc_pid = super::parse_proc_self_pid(&me).ok_or_else(|| "cannot parse /proc/self/stat to verify PID namespace".to_string())?;
-        let actual = std::process::id();
-        if proc_pid != actual {
-            return Err(format!("/proc does not match this process's PID namespace (/proc/self reports PID {proc_pid}, expected {actual})"));
-        }
-        Ok(())
+    /// Verify that `/proc` belongs to this exact PID namespace and has no `hidepid` visibility
+    /// restriction that could omit processes in a command's session.
+    fn verify_proc_visibility() -> Result<(), String> {
+        let stat = std::fs::read_to_string("/proc/self/stat").map_err(|e| format!("cannot read /proc/self/stat ({e})"))?;
+        let status = std::fs::read_to_string("/proc/self/status").map_err(|e| format!("cannot read /proc/self/status ({e})"))?;
+        super::verify_proc_namespace_fields(&stat, &status, std::process::id(), pid_namespace().is_some())?;
+        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").map_err(|e| format!("cannot read /proc/self/mountinfo ({e})"))?;
+        super::verify_proc_mountinfo(&mountinfo)
     }
 
-    pub fn try_pids() -> Result<Vec<u32>, String> {
-        verify_proc_namespace()?;
+    /// Strict, verified PID enumeration for session cleanup confirmation: verifies `/proc`
+    /// namespace identity and mount visibility, and propagates directory iteration errors.
+    pub fn try_pids_verified() -> Result<Vec<u32>, String> {
+        verify_proc_visibility()?;
         let entries = std::fs::read_dir("/proc").map_err(|e| format!("cannot read /proc ({e})"))?;
-        Ok(entries.flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).collect())
+        let mut pids = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("cannot finish reading /proc ({e})"))?;
+            if let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse().ok()) {
+                pids.push(pid);
+            }
+        }
+        Ok(pids)
     }
 
+    /// Best-effort PID listing for callers outside session-cleanup confirmation (group and
+    /// environment searches), which must keep working even when `/proc` carries `hidepid`.
     pub fn pids() -> Vec<u32> {
-        try_pids().unwrap_or_default()
+        std::fs::read_dir("/proc")
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().to_str()?.parse().ok())
+            .collect()
     }
 
     pub fn process(pid: u32) -> Option<Process> {
@@ -534,7 +735,7 @@ mod imp {
         None
     }
 
-    pub fn try_pids() -> Result<Vec<u32>, String> {
+    pub fn try_pids_verified() -> Result<Vec<u32>, String> {
         Err("process enumeration is not supported on this platform".into())
     }
 
@@ -597,6 +798,77 @@ mod tests {
         assert!(pid_namespace().is_some(), "this process's own namespace is readable");
         #[cfg(not(target_os = "linux"))]
         assert_eq!((pid_namespace(), PID_NAMESPACES), (None, false));
+    }
+
+    #[test]
+    fn procfs_namespace_and_mountinfo_verification_rejects_incomplete_or_mismatched_views() {
+        // Matching single-level NSpid passes.
+        assert!(verify_proc_namespace_fields("42 (stack) R 1", "Name:\tstack\nNSpid:\t42\n", 42, true).is_ok());
+        // Ancestor namespace with different PID fails.
+        assert!(verify_proc_namespace_fields("100 (stack) R 1", "Name:\tstack\nNSpid:\t100\t42\n", 42, true).is_err());
+        // Same numeric PID in two nested namespaces (equal-number collision) fails via NSpid level count.
+        let err = verify_proc_namespace_fields("42 (stack) R 1", "Name:\tstack\nNSpid:\t42\t42\n", 42, true).unwrap_err();
+        assert!(err.contains("NSpid"), "{err}");
+        // Missing NSpid fails closed when PID namespaces are active.
+        assert!(verify_proc_namespace_fields("42 (stack) R 1", "Name:\tstack\nPid:\t42\n", 42, true).is_err());
+        assert!(verify_proc_namespace_fields("42 (stack) R 1", "Name:\tstack\nPid:\t42\n", 42, false).is_ok());
+
+        // Normal procfs mount and explicit hidepid=0 / hidepid=off pass.
+        assert!(verify_proc_mountinfo("25 1 0:21 / /proc rw,nosuid,nodev - proc proc rw\n").is_ok());
+        assert!(verify_proc_mountinfo("25 1 0:21 / /proc rw - proc proc rw,hidepid=0\n").is_ok());
+        assert!(verify_proc_mountinfo("25 1 0:21 / /proc rw - proc proc rw,hidepid=off\n").is_ok());
+        // Restricted hidepid options fail closed.
+        for opt in ["hidepid=1", "hidepid=2", "hidepid=4", "hidepid=invisible", "hidepid=noaccess", "hidepid=ptraceable"] {
+            let line = format!("25 1 0:21 / /proc rw - proc proc rw,{opt}\n");
+            let err = verify_proc_mountinfo(&line).unwrap_err();
+            assert!(err.contains("hidepid"), "{opt}: {err}");
+        }
+        // Stacked /proc mount: the last mount at /proc is active and governs visibility.
+        let stacked = "25 1 0:21 / /proc rw - proc proc rw\n26 25 0:22 / /proc rw - proc proc rw,hidepid=2\n";
+        assert!(verify_proc_mountinfo(stacked).is_err());
+        // Non-root bind mount or missing /proc mount fails closed.
+        assert!(verify_proc_mountinfo("25 1 0:21 /sub /proc rw - proc proc rw\n").is_err());
+        assert!(verify_proc_mountinfo("25 1 0:21 / /sys rw - sysfs sysfs rw\n").is_err());
+    }
+
+    #[test]
+    fn scan_session_with_propagates_unknown_sid_and_liveness_while_keeping_visible_members() {
+        let visible = Process { pid: 201, parent: 100, group: 201, started: 10 };
+        let scan = scan_session_with(
+            100,
+            999,
+            vec![201, 202, 203, 204],
+            || false,
+            |pid| match pid {
+                201 | 203 | 204 => Ok(Some(100)),
+                202 => Err("cannot read session of process 202 (EPERM)".into()),
+                _ => Ok(None),
+            },
+            |pid| (pid == 201).then(|| visible.clone()),
+            |pid| (pid == 204).then_some(true),
+            |pid| match pid {
+                203 => Liveness::Unknown("EIO".into()),
+                _ => Liveness::Gone,
+            },
+        )
+        .unwrap();
+        assert_eq!(scan.members, vec![visible], "visible bound members must still be returned");
+        assert!(scan.incomplete.is_some(), "unknown SID / unknown liveness must mark scan incomplete");
+        assert_eq!(scan.unreadable_pids, vec![203], "unreadable non-zombie member must be recorded");
+
+        // Deadline expiry aborts enumeration with Err rather than returning an empty scan.
+        let err = scan_session_with(
+            100,
+            999,
+            vec![201],
+            || true,
+            |_| Ok(Some(100)),
+            |_| None,
+            |_| None,
+            |_| Liveness::Gone,
+        )
+        .unwrap_err();
+        assert!(err.contains("budget elapsed"), "{err}");
     }
 
     /// A child to describe: this test binary (not a platform binary, whose environment macOS

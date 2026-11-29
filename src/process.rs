@@ -908,23 +908,27 @@ impl PendingSessionHelper {
     }
 
     /// Close the parent's copies of the helper's pipe ends, read `[helper_pid, helper_sid]`,
-    /// and verify that the helper lives in `leader_pid`'s session.
+    /// and verify that the helper lives in `leader_pid`'s session with a verified `Process`
+    /// identity (`pid` + `started`) so only that exact helper process is excluded from sweeps.
     fn finish(self, leader_pid: u32) -> SessionHelper {
         use std::os::fd::AsRawFd;
         let Self { _req_r, req_w, ack_r, _ack_w } = self;
         drop(_req_r);
         drop(_ack_w);
         let mut buf = [0u8; std::mem::size_of::<[libc::pid_t; 2]>()];
-        let pid = match read_exact_timeout(ack_r.as_raw_fd(), &mut buf, Duration::from_secs(2)) {
-            Ok(true) => validate_helper_handshake(&buf, leader_pid),
+        let identity = match read_exact_timeout(ack_r.as_raw_fd(), &mut buf, Duration::from_secs(2)) {
+            Ok(true) => validate_helper_handshake(&buf, leader_pid).and_then(|pid| {
+                let proc = crate::procinfo::process(pid)?;
+                (proc.pid == pid && proc.group == pid && crate::procinfo::session(pid) == Some(leader_pid)).then_some(proc)
+            }),
             _ => None,
         };
-        if pid.is_none() {
+        if identity.is_none() {
             drop(req_w);
             drop(ack_r);
-            return SessionHelper { pid: None, req_w: None, ack_r: None };
+            return SessionHelper { identity: None, req_w: None, ack_r: None };
         }
-        SessionHelper { pid, req_w: Some(req_w), ack_r: Some(ack_r) }
+        SessionHelper { identity, req_w: Some(req_w), ack_r: Some(ack_r) }
     }
 }
 
@@ -936,37 +940,42 @@ impl PendingSessionHelper {
 /// calls `kill(0, SIGKILL)` on its own pinned group.
 #[cfg(target_os = "macos")]
 struct SessionHelper {
-    pid: Option<u32>,
+    identity: Option<crate::procinfo::Process>,
     req_w: Option<std::os::fd::OwnedFd>,
     ack_r: Option<std::os::fd::OwnedFd>,
 }
 
 #[cfg(target_os = "macos")]
 impl SessionHelper {
+    #[cfg(test)]
     fn pid(&self) -> Option<u32> {
-        self.pid
+        self.identity.as_ref().map(|p| p.pid)
+    }
+
+    fn identity(&self) -> Option<&crate::procinfo::Process> {
+        self.identity.as_ref()
     }
 
     fn available(&self) -> bool {
-        self.pid.is_some() && self.req_w.is_some() && self.ack_r.is_some()
+        self.identity.is_some() && self.req_w.is_some() && self.ack_r.is_some()
     }
 
     fn invalidate(&mut self) {
-        self.pid = None;
+        self.identity = None;
         self.req_w = None;
         self.ack_r = None;
     }
 
     fn kill_group(&mut self, pgid: u32, budget: Duration) -> crate::stopping::SessionSignal {
         use std::os::fd::AsRawFd;
-        let (Some(helper_pid), Some(req_w_fd), Some(ack_r_fd)) = (
-            self.pid,
+        let (Some(helper_group), Some(req_w_fd), Some(ack_r_fd)) = (
+            self.identity.as_ref().map(|p| p.group),
             self.req_w.as_ref().map(AsRawFd::as_raw_fd),
             self.ack_r.as_ref().map(AsRawFd::as_raw_fd),
         ) else {
             return crate::stopping::SessionSignal::Unbound("in-session helper is unavailable".into());
         };
-        if pgid == helper_pid {
+        if pgid == helper_group {
             return crate::stopping::SessionSignal::Unbound("process shares the in-session helper's process group".into());
         }
         let Ok(raw_pgid) = libc::pid_t::try_from(pgid) else {
@@ -1312,18 +1321,19 @@ const SESSION_END_LIMIT: Duration = Duration::from_secs(2);
 
 /// Core bounded session sweep loop, parameterized by waitability, enumeration, and signalling
 /// so every outcome ([`Cleanup::Confirmed`], [`Cleanup::Unverifiable`], [`Cleanup::StillRunning`]),
-/// double-empty fork confirmation, and per-member budget enforcement can be tested directly.
+/// double-empty fork confirmation, incomplete-scan handling, and per-member budget enforcement
+/// can be tested directly.
 #[cfg(unix)]
 fn end_session_with(
-    helper_pid: Option<u32>,
+    helper: Option<&crate::procinfo::Process>,
     budget: Duration,
     mut waitable: impl FnMut() -> bool,
-    mut list: impl FnMut() -> Result<Vec<crate::procinfo::Process>, String>,
+    mut list: impl FnMut(Instant) -> Result<crate::procinfo::SessionScan, String>,
     mut signal: impl FnMut(&crate::procinfo::Process, Duration) -> crate::stopping::SessionSignal,
 ) -> Cleanup {
-    let start = Instant::now();
-    // Require two consecutive empty scans so a fork racing the initial kill or a prior pass's
-    // kill is not mistaken for an empty session.
+    let deadline = Instant::now() + budget;
+    // Require two consecutive complete empty scans so a fork racing the initial kill or a prior
+    // pass's kill is less likely to be mistaken for an empty session.
     let mut empty_passes: u8 = 0;
 
     loop {
@@ -1333,22 +1343,42 @@ fn end_session_with(
                 pids: Vec::new(),
             };
         }
-        let members: Vec<_> = match list() {
-            Ok(all) => all
-                .into_iter()
-                .filter(|m| Some(m.pid) != helper_pid && Some(m.group) != helper_pid)
-                .collect(),
+        if Instant::now() >= deadline {
+            return Cleanup::Unverifiable {
+                reason: format!("cleanup budget elapsed ({}s) before session cleanup could be confirmed", budget.as_secs()),
+                pids: Vec::new(),
+            };
+        }
+        let mut scan = match list(deadline) {
+            Ok(scan) => scan,
             Err(reason) => {
                 return Cleanup::Unverifiable { reason, pids: Vec::new() };
             }
         };
+        // Exclude ONLY the verified helper process itself (matching both PID and start time).
+        // Never exclude by numeric PID alone (protects against PID reuse if the helper exited)
+        // and never exclude other members that joined the helper's process group.
+        let members: Vec<_> = scan
+            .members
+            .into_iter()
+            .filter(|m| !helper.is_some_and(|h| h.same(m)))
+            .collect();
 
         if members.is_empty() {
+            if let Some(reason) = scan.incomplete {
+                return Cleanup::Unverifiable { reason, pids: scan.unreadable_pids };
+            }
             empty_passes += 1;
             if empty_passes >= 2 {
+                if Instant::now() >= deadline {
+                    return Cleanup::Unverifiable {
+                        reason: "cleanup budget elapsed before an empty session scan could be confirmed".into(),
+                        pids: Vec::new(),
+                    };
+                }
                 return Cleanup::Confirmed;
             }
-            if start.elapsed() >= budget {
+            if Instant::now() >= deadline {
                 return Cleanup::Unverifiable {
                     reason: "cleanup budget elapsed before an empty session scan could be confirmed".into(),
                     pids: Vec::new(),
@@ -1359,12 +1389,25 @@ fn end_session_with(
         }
 
         empty_passes = 0;
-        let pids = || members.iter().map(|m| m.pid).collect::<Vec<_>>();
+        let combined_pids = |extra: &[u32]| {
+            let mut pids: Vec<u32> = members.iter().map(|m| m.pid).collect();
+            for &pid in extra {
+                if !pids.contains(&pid) {
+                    pids.push(pid);
+                }
+            }
+            pids
+        };
 
-        if start.elapsed() >= budget {
-            return Cleanup::StillRunning {
-                pids: pids(),
-                reason: format!("processes remained in the command's session after {}s", budget.as_secs()),
+        if Instant::now() >= deadline {
+            let pids = combined_pids(&scan.unreadable_pids);
+            return if let Some(reason) = scan.incomplete {
+                Cleanup::Unverifiable { reason, pids }
+            } else {
+                Cleanup::StillRunning {
+                    pids,
+                    reason: format!("processes remained in the command's session after {}s", budget.as_secs()),
+                }
             };
         }
 
@@ -1373,16 +1416,21 @@ fn end_session_with(
         let mut unbound_reason: Option<String> = None;
 
         for member in &members {
-            let Some(remaining) = budget.checked_sub(start.elapsed()).filter(|r| !r.is_zero()) else {
-                return Cleanup::StillRunning {
-                    pids: pids(),
-                    reason: format!("cleanup budget elapsed while signalling session ({}s)", budget.as_secs()),
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()).filter(|r| !r.is_zero()) else {
+                let pids = combined_pids(&scan.unreadable_pids);
+                return if let Some(reason) = scan.incomplete {
+                    Cleanup::Unverifiable { reason, pids }
+                } else {
+                    Cleanup::StillRunning {
+                        pids,
+                        reason: format!("cleanup budget elapsed while signalling session ({}s)", budget.as_secs()),
+                    }
                 };
             };
             if !waitable() {
                 return Cleanup::Unverifiable {
                     reason: "leader process lost waitability during session cleanup".into(),
-                    pids: pids(),
+                    pids: combined_pids(&scan.unreadable_pids),
                 };
             }
             match signal(member, remaining) {
@@ -1397,18 +1445,27 @@ fn end_session_with(
         }
 
         // When every live member in this pass could not be signalled in a bound way (e.g. pidfd
-        // denied by seccomp, kernel < 5.3, missing helper, or permission denied on every member),
-        // stop at once and report unconfirmed cleanup instead of spinning out the full budget.
+        // denied by seccomp, kernel < 5.3, missing helper, helper-group member, or permission
+        // denied on every member), stop at once and report unconfirmed cleanup instead of
+        // spinning out the full budget.
         if !delivered_any && !gone_any {
-            if let Some(reason) = unbound_reason {
-                return Cleanup::Unverifiable { reason, pids: pids() };
+            if let Some(reason) = unbound_reason.or_else(|| scan.incomplete.take()) {
+                return Cleanup::Unverifiable {
+                    reason,
+                    pids: combined_pids(&scan.unreadable_pids),
+                };
             }
         }
 
-        if start.elapsed() >= budget {
-            return Cleanup::StillRunning {
-                pids: pids(),
-                reason: format!("processes remained in the command's session after {}s", budget.as_secs()),
+        if Instant::now() >= deadline {
+            let pids = combined_pids(&scan.unreadable_pids);
+            return if let Some(reason) = scan.incomplete {
+                Cleanup::Unverifiable { reason, pids }
+            } else {
+                Cleanup::StillRunning {
+                    pids,
+                    reason: format!("processes remained in the command's session after {}s", budget.as_secs()),
+                }
             };
         }
         std::thread::sleep(Duration::from_millis(1));
@@ -1416,18 +1473,19 @@ fn end_session_with(
 }
 
 /// Kill every process in the session `leader` leads, whatever group each moved to, until two
-/// consecutive scans confirm none is left. For an unreaped child started by [`own_session`]:
-/// until it is reaped its PID names no other session, and only processes forked inside a session
-/// are in it, so everything found there descends from the command, and none of it chose to leave.
-/// Each signal is bound to a process seen in the session (on Linux via pidfd; on macOS via the
-/// in-session helper's kernel-checked `setpgid` + `kill(0, SIGKILL)`). Stops immediately without
-/// signalling if the leader loses waitability, and bounds work by [`SESSION_END_LIMIT`].
+/// consecutive complete scans observe none left. For an unreaped child started by
+/// [`own_session`]: until it is reaped its PID names no other session, and only processes forked
+/// inside a session are in it, so everything found there descends from the command, and none of
+/// it chose to leave. Each signal is bound to a process seen in the session (on Linux via pidfd;
+/// on macOS via the in-session helper's verified `setpgid` + `kill(0, SIGKILL)`). Stops
+/// immediately without signalling if the leader loses waitability, and bounds enumeration and
+/// signalling by [`SESSION_END_LIMIT`].
 #[cfg(unix)]
 fn end_session(leader: u32, waitable: &mut bool, #[cfg(target_os = "macos")] mut helper: Option<&mut SessionHelper>) -> Cleanup {
     #[cfg(target_os = "macos")]
-    let helper_pid = helper.as_deref().and_then(SessionHelper::pid);
+    let helper_identity = helper.as_deref().and_then(SessionHelper::identity).cloned();
     #[cfg(not(target_os = "macos"))]
-    let helper_pid: Option<u32> = None;
+    let helper_identity: Option<crate::procinfo::Process> = None;
 
     // Cache secondary-group kill outcomes within a single scan pass on macOS so multiple
     // members in the same secondary PGID trigger one helper call per scan.
@@ -1435,7 +1493,7 @@ fn end_session(leader: u32, waitable: &mut bool, #[cfg(target_os = "macos")] mut
     let pass_cache: std::cell::RefCell<Vec<(u32, crate::stopping::SessionSignal)>> = std::cell::RefCell::new(Vec::new());
 
     end_session_with(
-        helper_pid,
+        helper_identity.as_ref(),
         SESSION_END_LIMIT,
         || {
             if !*waitable || !is_waitable_pid(leader) {
@@ -1445,10 +1503,10 @@ fn end_session(leader: u32, waitable: &mut bool, #[cfg(target_os = "macos")] mut
                 true
             }
         },
-        || {
+        |deadline| {
             #[cfg(target_os = "macos")]
             pass_cache.borrow_mut().clear();
-            crate::procinfo::in_session(leader)
+            crate::procinfo::in_session_before(leader, Some(deadline))
         },
         |member, remaining| {
             #[cfg(target_os = "macos")]
@@ -3973,9 +4031,10 @@ mod tests {
 
     #[test]
     fn end_session_with_distinguishes_confirmed_unverifiable_still_running_and_fork_races() {
-        use crate::procinfo::Process;
+        use crate::procinfo::{Process, SessionScan};
         use crate::stopping::SessionSignal;
         let member = |pid: u32| Process { pid, parent: 100, group: pid, started: u64::from(pid) * 10 };
+        let clean = |members: Vec<Process>| Ok(SessionScan { members, incomplete: None, unreadable_pids: Vec::new() });
 
         // 1. Requires two consecutive empty scans: a process appearing on the second scan (as if
         //    forked during the initial kill) is caught and signalled, then confirmed after two
@@ -3986,12 +4045,12 @@ mod tests {
             None,
             Duration::from_secs(1),
             || true,
-            || {
+            |_| {
                 scans += 1;
                 match scans {
-                    1 => Ok(Vec::new()),            // first empty scan (raced a fork)
-                    2 => Ok(vec![member(201)]),     // newly forked member appears
-                    _ => Ok(Vec::new()),            // two consecutive empty scans confirm
+                    1 => clean(Vec::new()),            // first empty scan (raced a fork)
+                    2 => clean(vec![member(201)]),     // newly forked member appears
+                    _ => clean(Vec::new()),            // two consecutive empty scans confirm
                 }
             },
             |p, _| {
@@ -4008,7 +4067,7 @@ mod tests {
             None,
             Duration::from_secs(1),
             || true,
-            || Err("/proc does not match this process's PID namespace".into()),
+            |_| Err("/proc does not match this process's PID namespace".into()),
             |_, _| panic!("must not signal when enumeration failed"),
         );
         assert!(matches!(outcome, Cleanup::Unverifiable { ref reason, ref pids } if reason.contains("PID namespace") && pids.is_empty()), "{outcome:?}");
@@ -4020,7 +4079,7 @@ mod tests {
             None,
             Duration::from_secs(2),
             || true,
-            || Ok(vec![member(301), member(302)]),
+            |_| clean(vec![member(301), member(302)]),
             |_, _| SessionSignal::Unbound("pidfd_open refused (EPERM)".into()),
         );
         assert!(start.elapsed() < Duration::from_secs(1), "unbound cleanup spun out the budget: {:?}", start.elapsed());
@@ -4039,7 +4098,7 @@ mod tests {
             None,
             Duration::from_millis(25),
             || true,
-            || Ok(vec![member(401), member(402), member(403)]),
+            |_| clean(vec![member(401), member(402), member(403)]),
             |_, _| {
                 called += 1;
                 std::thread::sleep(Duration::from_millis(30));
@@ -4054,10 +4113,93 @@ mod tests {
             None,
             Duration::from_secs(1),
             || false,
-            || panic!("must not enumerate once waitability is lost"),
+            |_| panic!("must not enumerate once waitability is lost"),
             |_, _| panic!("must not signal once waitability is lost"),
         );
         assert!(matches!(outcome, Cleanup::Unverifiable { ref reason, .. } if reason.contains("waitable")), "{outcome:?}");
+    }
+
+    #[test]
+    fn end_session_never_excludes_helper_group_descendants_or_reused_helper_pid() {
+        use crate::procinfo::{Process, SessionScan};
+        use crate::stopping::SessionSignal;
+        let helper = Process { pid: 500, parent: 1, group: 500, started: 1000 };
+        let descendant_in_helper_group = Process { pid: 501, parent: 100, group: 500, started: 1001 };
+        let reused_helper_pid = Process { pid: 500, parent: 100, group: 600, started: 2000 };
+        let clean = |members: Vec<Process>| Ok(SessionScan { members, incomplete: None, unreadable_pids: Vec::new() });
+
+        // 1. A descendant sharing the helper's process group is NOT excluded and reports Unverifiable.
+        let outcome = end_session_with(
+            Some(&helper),
+            Duration::from_secs(1),
+            || true,
+            |_| clean(vec![helper.clone(), descendant_in_helper_group.clone()]),
+            |p, _| {
+                assert_eq!(p.pid, 501);
+                SessionSignal::Unbound("process shares the in-session helper's process group".into())
+            },
+        );
+        assert!(
+            matches!(outcome, Cleanup::Unverifiable { ref pids, .. } if pids == &[501]),
+            "descendant in helper group was wrongly excluded and confirmed: {outcome:?}"
+        );
+
+        // 2. A live process reusing a dead helper's numeric PID (different start time) is NOT excluded.
+        let mut signalled = Vec::new();
+        let mut pass = 0;
+        let outcome = end_session_with(
+            Some(&helper),
+            Duration::from_secs(1),
+            || true,
+            |_| {
+                pass += 1;
+                if pass == 1 { clean(vec![reused_helper_pid.clone()]) } else { clean(Vec::new()) }
+            },
+            |p, _| {
+                signalled.push(p.pid);
+                SessionSignal::Delivered
+            },
+        );
+        assert_eq!(outcome, Cleanup::Confirmed);
+        assert_eq!(signalled, vec![500], "reused helper PID with different start time must be signalled");
+
+        // 3. The identified helper itself (same PID and start time) is excluded cleanly.
+        let outcome = end_session_with(
+            Some(&helper),
+            Duration::from_secs(1),
+            || true,
+            |_| clean(vec![helper.clone()]),
+            |_, _| panic!("identified helper must not be signalled"),
+        );
+        assert_eq!(outcome, Cleanup::Confirmed);
+
+        // 4. An incomplete scan still signals visible bound members, then reports Unverifiable
+        //    (never Confirmed) with the unreadable PID.
+        let visible_worker = Process { pid: 701, parent: 100, group: 701, started: 7010 };
+        let mut signalled = Vec::new();
+        let mut pass = 0;
+        let outcome = end_session_with(
+            None,
+            Duration::from_secs(1),
+            || true,
+            |_| {
+                pass += 1;
+                Ok(SessionScan {
+                    members: if pass == 1 { vec![visible_worker.clone()] } else { Vec::new() },
+                    incomplete: Some("live process 702 in session 100 could not be inspected".into()),
+                    unreadable_pids: vec![702],
+                })
+            },
+            |p, _| {
+                signalled.push(p.pid);
+                SessionSignal::Delivered
+            },
+        );
+        assert_eq!(signalled, vec![701], "visible bound member must still be signalled despite partial scan");
+        assert!(
+            matches!(outcome, Cleanup::Unverifiable { ref pids, ref reason } if pids == &[702] && reason.contains("702")),
+            "incomplete scan must report Unverifiable, not Confirmed: {outcome:?}"
+        );
     }
 
     #[cfg(target_os = "linux")]
