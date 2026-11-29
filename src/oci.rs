@@ -29,15 +29,15 @@ use std::io::{self, Read};
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 use ureq::http::{Request, Response, StatusCode, Uri};
 use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs};
 use ureq::unversioned::transport::time::{Duration as UreqDuration, Instant as UreqInstant};
 use ureq::unversioned::transport::{
-    ConnectProxyConnector, ConnectionDetails, Connector, Either, NextTimeout, RustlsConnector,
-    TcpConnector, Transport,
+    Buffers, ConnectProxyConnector, ConnectionDetails, Connector, Either, NextTimeout,
+    RustlsConnector, TcpConnector, Transport,
 };
 use url::Url;
 
@@ -238,15 +238,29 @@ impl Client {
 }
 
 /// Connector chain with `DefaultConnector`'s proxy, TCP and TLS behavior, guarded so an
-/// exhausted budget never starts a connection and each address attempt is capped by remaining
-/// time.
+/// exhausted budget never starts a connection, each address attempt is capped by remaining
+/// time, and HTTP(S) CONNECT negotiation cannot overrun the connect deadline.
 pub(crate) fn bounded_connector() -> impl Connector<()> {
     BoundedConnector(
         ()
-            .chain(ConnectProxyConnector::default())
+            .chain(BoundedConnectProxyConnector::new(
+                ConnectProxyConnector::default(),
+            ))
             .chain(BoundedTcpConnector::new(TcpConnector::default()))
             .chain(RustlsConnector::default()),
     )
+}
+
+fn remaining_duration(start: UreqInstant, limit: Duration, now: UreqInstant) -> Duration {
+    match (now, start) {
+        (UreqInstant::Exact(current), UreqInstant::Exact(start)) => {
+            limit.saturating_sub(current.saturating_duration_since(start))
+        }
+        (UreqInstant::NotHappening, _) | (UreqInstant::Exact(_), UreqInstant::AlreadyHappened) => {
+            Duration::ZERO
+        }
+        _ => limit,
+    }
 }
 
 /// Remaining connection budget at `details.current_time()`, failing immediately once spent.
@@ -264,20 +278,155 @@ fn remaining_timeout(
     let UreqDuration::Exact(after) = timeout.after else {
         return Ok((now, timeout));
     };
-    let remaining = match (now, details.now) {
-        (UreqInstant::Exact(current), UreqInstant::Exact(start)) => {
-            after.saturating_sub(current.saturating_duration_since(start))
-        }
-        (UreqInstant::NotHappening, _) | (UreqInstant::Exact(_), UreqInstant::AlreadyHappened) => {
-            Duration::ZERO
-        }
-        _ => after,
-    };
+    let remaining = remaining_duration(details.now, after, now);
     if remaining.is_zero() {
         return Err(ureq::Error::Timeout(timeout.reason));
     }
     timeout.after = remaining.into();
     Ok((now, timeout))
+}
+
+/// Wraps `ConnectProxyConnector` so the proxy tunnel's `CONNECT` writes and fragmented response
+/// reads share the original connect deadline, then releases that cap once the tunnel opens.
+///
+/// ureq 3.5.2's `ConnectProxyConnector` re-arms a fresh relative timeout after proxy DNS/TCP
+/// setup and passes the same relative timeout to each response read, allowing slow or fragmented
+/// proxy replies to overrun both the connect and global budgets.
+#[derive(Debug, Default)]
+struct BoundedConnectProxyConnector<C = ConnectProxyConnector> {
+    inner: C,
+}
+
+impl<C> BoundedConnectProxyConnector<C> {
+    fn new(inner: C) -> Self {
+        Self { inner }
+    }
+}
+
+struct ClearConnectDeadline(Arc<AtomicBool>);
+
+impl Drop for ClearConnectDeadline {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+struct ConnectDeadlineTransport {
+    inner: Box<dyn Transport>,
+    active: Arc<AtomicBool>,
+    started: UreqInstant,
+    budget: NextTimeout,
+    current_time: Arc<dyn Fn() -> UreqInstant + Send + Sync + 'static>,
+}
+
+impl std::fmt::Debug for ConnectDeadlineTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectDeadlineTransport")
+            .field("inner", &self.inner)
+            .field("active", &self.active.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl ConnectDeadlineTransport {
+    fn bound_timeout(
+        &self,
+        mut timeout: NextTimeout,
+    ) -> std::result::Result<NextTimeout, ureq::Error> {
+        if !self.active.load(Ordering::Acquire) {
+            return Ok(timeout);
+        }
+        let UreqDuration::Exact(limit) = self.budget.after else {
+            return Ok(timeout);
+        };
+        let remaining = remaining_duration(self.started, limit, (self.current_time)());
+        if remaining.is_zero() {
+            return Err(ureq::Error::Timeout(self.budget.reason));
+        }
+        let remaining = UreqDuration::Exact(remaining);
+        if remaining < timeout.after {
+            timeout.after = remaining;
+            timeout.reason = self.budget.reason;
+        }
+        Ok(timeout)
+    }
+}
+
+impl Transport for ConnectDeadlineTransport {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        self.inner.buffers()
+    }
+
+    fn transmit_output(
+        &mut self,
+        amount: usize,
+        timeout: NextTimeout,
+    ) -> std::result::Result<(), ureq::Error> {
+        let timeout = self.bound_timeout(timeout)?;
+        self.inner.transmit_output(amount, timeout)
+    }
+
+    fn await_input(&mut self, timeout: NextTimeout) -> std::result::Result<bool, ureq::Error> {
+        let timeout = self.bound_timeout(timeout)?;
+        self.inner.await_input(timeout)
+    }
+
+    fn is_open(&mut self) -> bool {
+        self.inner.is_open()
+    }
+
+    fn is_tls(&self) -> bool {
+        self.inner.is_tls()
+    }
+}
+
+impl<In: Transport, C: Connector<In>> Connector<In> for BoundedConnectProxyConnector<C> {
+    type Out = C::Out;
+
+    fn connect(
+        &self,
+        details: &ConnectionDetails,
+        chained: Option<In>,
+    ) -> std::result::Result<Option<Self::Out>, ureq::Error> {
+        if chained.is_some() || details.config.proxy().is_none() {
+            return self.inner.connect(details, chained);
+        }
+        let (started, budget) = remaining_timeout(details)?;
+        let active = Arc::new(AtomicBool::new(true));
+        let _clear = ClearConnectDeadline(active.clone());
+        let orig_run = details.run_connector.clone();
+        let current_time = details.current_time.clone();
+        let active_for_transport = active.clone();
+        let run_connector = Arc::new(move |proxy_details: &ConnectionDetails| {
+            let transport = (orig_run)(proxy_details)?;
+            Ok(Box::new(ConnectDeadlineTransport {
+                inner: transport,
+                active: active_for_transport.clone(),
+                started,
+                budget,
+                current_time: current_time.clone(),
+            }) as Box<dyn Transport>)
+        });
+        let mut addrs = details.resolver.empty();
+        for addr in &details.addrs {
+            if addrs.try_push(*addr).is_err() {
+                break;
+            }
+        }
+        let wrapped = ConnectionDetails {
+            uri: details.uri,
+            addrs,
+            config: details.config,
+            request_level: details.request_level,
+            resolver: details.resolver,
+            now: started,
+            timeout: budget,
+            current_time: details.current_time.clone(),
+            run_connector,
+            register_shutdown: details.register_shutdown.clone(),
+        };
+        self.inner.connect(&wrapped, None)
+    }
 }
 
 #[derive(Debug)]
@@ -2825,5 +2974,213 @@ mod tests {
         assert_eq!(seen.len(), 2, "a3 must not run after budget spent: {seen:?}");
         assert_eq!(*seen[1].1, Duration::from_millis(50));
         assert_eq!(elapsed, Duration::from_millis(100));
+    }
+
+    #[derive(Debug)]
+    struct ScriptedProxyState {
+        writes: Vec<NextTimeout>,
+        reads: Vec<NextTimeout>,
+        chunks: std::collections::VecDeque<(Duration, Vec<u8>)>,
+    }
+
+    struct ScriptedProxyTransport {
+        buffers: ureq::unversioned::transport::LazyBuffers,
+        clock: Arc<std::sync::Mutex<UreqInstant>>,
+        state: Arc<std::sync::Mutex<ScriptedProxyState>>,
+    }
+
+    impl std::fmt::Debug for ScriptedProxyTransport {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("ScriptedProxyTransport").finish_non_exhaustive()
+        }
+    }
+
+    impl Transport for ScriptedProxyTransport {
+        fn buffers(&mut self) -> &mut dyn ureq::unversioned::transport::Buffers {
+            &mut self.buffers
+        }
+
+        fn transmit_output(
+            &mut self,
+            _amount: usize,
+            timeout: NextTimeout,
+        ) -> std::result::Result<(), ureq::Error> {
+            self.state.lock().unwrap().writes.push(timeout);
+            if timeout.after.is_zero() {
+                return Err(ureq::Error::Timeout(timeout.reason));
+            }
+            Ok(())
+        }
+
+        fn await_input(&mut self, timeout: NextTimeout) -> std::result::Result<bool, ureq::Error> {
+            use ureq::unversioned::transport::Buffers as _;
+            self.state.lock().unwrap().reads.push(timeout);
+            if timeout.after.is_zero() {
+                return Err(ureq::Error::Timeout(timeout.reason));
+            }
+            let Some((delay, bytes)) = self.state.lock().unwrap().chunks.pop_front() else {
+                return Ok(false);
+            };
+            let mut now = self.clock.lock().unwrap();
+            if let UreqDuration::Exact(cap) = timeout.after {
+                if delay > cap {
+                    *now = *now + UreqDuration::from(cap);
+                    return Err(ureq::Error::Timeout(timeout.reason));
+                }
+            }
+            *now = *now + UreqDuration::from(delay);
+            drop(now);
+            let dst = self.buffers.input_append_buf();
+            dst[..bytes.len()].copy_from_slice(&bytes);
+            self.buffers.input_appended(bytes.len());
+            Ok(!bytes.is_empty())
+        }
+
+        fn is_open(&mut self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn bounded_connector_bounds_connect_proxy_writes_and_fragmented_replies_then_releases_limit() {
+        use std::collections::VecDeque;
+        use ureq::unversioned::resolver::Resolver as UreqResolver;
+
+        let run_connect = |budget: Duration,
+                           proxy_connect_delay: Duration,
+                           chunks: Vec<(Duration, Vec<u8>)>| {
+            let start = UreqInstant::now();
+            let clock = Arc::new(std::sync::Mutex::new(start));
+            let state = Arc::new(std::sync::Mutex::new(ScriptedProxyState {
+                writes: Vec::new(),
+                reads: Vec::new(),
+                chunks: VecDeque::from(chunks),
+            }));
+            let config = ureq::Agent::config_builder()
+                .proxy(Some(ureq::Proxy::new("http://127.0.0.1:8080").unwrap()))
+                .build();
+            let resolver = DefaultResolver::default();
+            let uri: Uri = "http://target.example/mise.tar.gz".parse().unwrap();
+            let current_time = {
+                let clock = clock.clone();
+                Arc::new(move || *clock.lock().unwrap())
+            };
+            let run_connector = {
+                let clock = clock.clone();
+                let state = state.clone();
+                Arc::new(move |_proxy_details: &ConnectionDetails| {
+                    let mut now = clock.lock().unwrap();
+                    *now = *now + UreqDuration::from(proxy_connect_delay);
+                    drop(now);
+                    Ok(Box::new(ScriptedProxyTransport {
+                        buffers: ureq::unversioned::transport::LazyBuffers::new(1024, 1024),
+                        clock: clock.clone(),
+                        state: state.clone(),
+                    }) as Box<dyn Transport>)
+                })
+            };
+            let details = ConnectionDetails {
+                uri: &uri,
+                addrs: resolver.empty(),
+                config: &config,
+                request_level: false,
+                resolver: &resolver,
+                now: start,
+                timeout: NextTimeout {
+                    after: budget.into(),
+                    reason: ureq::Timeout::Connect,
+                    ..NextTimeout::default()
+                },
+                current_time,
+                run_connector,
+                register_shutdown: Arc::new(|_| Ok(())),
+            };
+            let result = bounded_connector().connect(&details, None);
+            let elapsed = match (*clock.lock().unwrap(), start) {
+                (UreqInstant::Exact(end), UreqInstant::Exact(begin)) => {
+                    end.saturating_duration_since(begin)
+                }
+                _ => Duration::ZERO,
+            };
+            (result, state, clock, start, elapsed)
+        };
+
+        // 1. A fragmented CONNECT reply spaced at 120 ms intervals cannot exceed a 300 ms
+        // connect budget even though each individual fragment is shorter than 300 ms.
+        let fragments = vec![
+            (Duration::from_millis(120), b"HTTP/1.1 200 OK\r\n".to_vec()),
+            (Duration::from_millis(120), b"X-1: a\r\n".to_vec()),
+            (Duration::from_millis(120), b"X-2: b\r\n".to_vec()),
+            (Duration::from_millis(120), b"X-3: c\r\n".to_vec()),
+            (Duration::from_millis(120), b"X-4: d\r\n".to_vec()),
+            (Duration::from_millis(120), b"X-5: e\r\n\r\n".to_vec()),
+        ];
+        let (res, state, _, _, elapsed) =
+            run_connect(Duration::from_millis(300), Duration::ZERO, fragments);
+        assert!(
+            matches!(res, Err(ureq::Error::Timeout(ureq::Timeout::Connect))),
+            "fragmented CONNECT should time out at connect budget: {res:?}"
+        );
+        assert_eq!(elapsed, Duration::from_millis(300));
+        let state = state.lock().unwrap();
+        assert_eq!(state.reads.len(), 3, "only 3 reads fit in 300 ms: {:?}", state.reads);
+        assert_eq!(*state.reads[0].after, Duration::from_millis(300));
+        assert_eq!(*state.reads[1].after, Duration::from_millis(180));
+        assert_eq!(*state.reads[2].after, Duration::from_millis(60));
+        drop(state);
+
+        // 2. Time spent connecting to the proxy is deducted before writing CONNECT; once spent,
+        // no CONNECT write is attempted.
+        let (res, state, _, _, elapsed) = run_connect(
+            Duration::from_millis(300),
+            Duration::from_millis(300),
+            vec![(Duration::ZERO, b"HTTP/1.1 200 OK\r\n\r\n".to_vec())],
+        );
+        assert!(
+            matches!(res, Err(ureq::Error::Timeout(ureq::Timeout::Connect))),
+            "exhausted budget after proxy connect should stop before CONNECT write: {res:?}"
+        );
+        assert_eq!(elapsed, Duration::from_millis(300));
+        assert!(
+            state.lock().unwrap().writes.is_empty(),
+            "CONNECT write ran after connect budget expired"
+        );
+
+        // 3. After CONNECT succeeds within budget, the connect deadline is released so later
+        // HTTP request/body I/O uses ureq's request/global timeout instead of the connect limit.
+        let (res, state, clock, start, elapsed) = run_connect(
+            Duration::from_millis(300),
+            Duration::from_millis(100),
+            vec![
+                (Duration::from_millis(50), b"HTTP/1.1 200 OK\r\n\r\n".to_vec()),
+                (Duration::from_millis(10), b"HTTP/1.1 200 OK\r\n\r\n".to_vec()),
+            ],
+        );
+        let mut transport = res.expect("CONNECT should succeed").expect("tunnel transport");
+        assert_eq!(elapsed, Duration::from_millis(150));
+        {
+            let st = state.lock().unwrap();
+            assert!(!st.writes.is_empty());
+            for write_timeout in &st.writes {
+                assert!(
+                    *write_timeout.after <= Duration::from_millis(200),
+                    "CONNECT write did not deduct proxy connect delay: {write_timeout:?}"
+                );
+            }
+            assert_eq!(*st.reads[0].after, Duration::from_millis(200));
+        }
+        // Advance well past the original 300 ms connect deadline; subsequent request I/O must
+        // pass ureq's global timeout through untouched.
+        *clock.lock().unwrap() = start + UreqDuration::from(Duration::from_secs(1));
+        let global_timeout = NextTimeout {
+            after: Duration::from_secs(10).into(),
+            reason: ureq::Timeout::Global,
+            ..NextTimeout::default()
+        };
+        transport.transmit_output(0, global_timeout).unwrap();
+        assert!(transport.await_input(global_timeout).unwrap());
+        let st = state.lock().unwrap();
+        assert_eq!(*st.writes.last().unwrap(), global_timeout);
+        assert_eq!(*st.reads.last().unwrap(), global_timeout);
     }
 }
