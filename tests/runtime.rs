@@ -2423,6 +2423,92 @@ fn sigterm_to_the_mcp_server_stops_a_running_command_answers_and_ends_the_server
     drop(input);
 }
 
+#[test]
+fn sigterm_to_timed_json_or_mcp_exec_sweeps_a_secondary_group_worker() {
+    let fixture = Fixture::new();
+    let dir = fixture.dir.path();
+    let script_for = |tag: &str| {
+        let moved = dir.join(format!("moved-{tag}"));
+        let left = dir.join(format!("left-{tag}"));
+        let done = dir.join(format!("done-{tag}"));
+        format!(
+            r#"perl -e 'setpgrp(0, 0); $SIG{{TERM}} = "IGNORE"; exec @ARGV' sh -c 'echo $$ >"$1.tmp" && mv "$1.tmp" "$1"; sleep 1.5; echo done >"$2"; exec sleep 30' sh {} {} >/dev/null 2>&1 &
+perl -MPOSIX -e 'setsid(); exec @ARGV' sh -c 'echo $$ >"$1.tmp" && mv "$1.tmp" "$1"; exec sleep 60' sh {} >/dev/null 2>&1 &
+until [ -s {} ] && [ -s {} ]; do sleep 0.05; done
+exec sleep 60"#,
+            moved.display(),
+            done.display(),
+            left.display(),
+            moved.display(),
+            left.display(),
+        )
+    };
+    let wait_pid = |path: &Path| -> u32 {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(pid) = fs::read_to_string(path).ok().and_then(|s| s.trim().parse::<u32>().ok()) {
+                return pid;
+            }
+            assert!(Instant::now() < deadline, "never wrote {}", path.display());
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+    for (tag, args) in [
+        ("plain", vec!["exec", "--timeout", "60s", "--", "sh", "-c"]),
+        ("json", vec!["--json", "exec", "--timeout", "60s", "--", "sh", "-c"]),
+    ] {
+        let script = script_for(tag);
+        let mut full_args = args;
+        full_args.push(&script);
+        let mut stack = fixture.command(&full_args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+        let moved = wait_pid(&dir.join(format!("moved-{tag}")));
+        let left = wait_pid(&dir.join(format!("left-{tag}")));
+        let (status, _) = terminate(&mut stack, None);
+        let moved_gone = gone_soon(moved);
+        let left_alive = pid_alive(left);
+        unsafe {
+            libc::kill(moved as i32, libc::SIGKILL);
+            libc::kill(left as i32, libc::SIGKILL);
+        }
+        assert_eq!(status.code(), Some(143), "{tag}: {status:?}");
+        assert!(moved_gone, "{tag}: secondary-group worker {moved} survived forwarded SIGTERM");
+        assert!(left_alive, "{tag}: setsid worker {left} was killed");
+        assert!(!dir.join(format!("done-{tag}")).exists(), "{tag}: secondary-group worker finished its work");
+        if tag == "json" {
+            let mut stdout = String::new();
+            std::io::Read::read_to_string(stack.stdout.as_mut().unwrap(), &mut stdout).unwrap();
+            let result: Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout:?}"));
+            assert_eq!((result["ok"].clone(), result["data"]["exit_code"].clone(), result["data"]["signal"].clone()), (json!(true), Value::Null, json!(15)), "{result}");
+        }
+    }
+    // MCP stack_exec
+    let script = script_for("mcp");
+    let mut server = fixture.command(&["mcp"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"stack_exec","arguments":{"command":["sh","-c",script],"dir":dir.join("app")}}});
+    use std::io::Write;
+    let mut input = server.stdin.take().unwrap();
+    writeln!(input, "{call}").unwrap();
+    let moved = wait_pid(&dir.join("moved-mcp"));
+    let left = wait_pid(&dir.join("left-mcp"));
+    let (status, _) = terminate(&mut server, None);
+    let moved_gone = gone_soon(moved);
+    let left_alive = pid_alive(left);
+    unsafe {
+        libc::kill(moved as i32, libc::SIGKILL);
+        libc::kill(left as i32, libc::SIGKILL);
+    }
+    assert_eq!(status.code(), Some(143), "mcp: {status:?}");
+    assert!(moved_gone, "mcp: secondary-group worker {moved} survived forwarded SIGTERM");
+    assert!(left_alive, "mcp: setsid worker {left} was killed");
+    assert!(!dir.join("done-mcp").exists(), "mcp: secondary-group worker finished its work");
+    let mut stdout = String::new();
+    std::io::Read::read_to_string(server.stdout.as_mut().unwrap(), &mut stdout).unwrap();
+    let response: Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|e| panic!("{e}: {stdout:?}"));
+    assert_eq!(response["result"]["structuredContent"]["data"]["exit_code"], Value::Null, "{response}");
+    assert_eq!(response["result"]["structuredContent"]["data"]["signal"], json!(15), "{response}");
+    drop(input);
+}
+
 /// A supervisor stand-in for the fake Pitchfork: a Python process (whose environment macOS lets
 /// its owner read, unlike a platform binary's) running until killed, outside the test's own
 /// children so it is reaped when it ends, carrying `mark` as its owner mark when given.
