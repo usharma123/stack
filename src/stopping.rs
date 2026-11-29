@@ -65,9 +65,63 @@ enum Sent {
     Delivered,
     /// The process is gone, or is no longer the one observed.
     Gone,
-    /// It could not be signalled in a way bound to it (Linux without pidfd support).
+    /// It could not be signalled in a bound way (Linux without pidfd support).
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Unbound,
+}
+
+/// Outcome of attempting a kernel-bound kill of one process in a command's session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SessionSignal {
+    /// A signal bound to this process (or its in-session group) was delivered.
+    Delivered,
+    /// The process is already gone, or has left the session.
+    Gone,
+    /// Could not be signalled in a bound way (e.g. kernel without pidfd, seccomp
+    /// denying pidfd, permission denied, or no bound target available).
+    Unbound(String),
+}
+
+/// How a live member of a command's session may be signalled without risking a
+/// recycled numeric process-group ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionTarget {
+    /// The member is still in the session leader's own initial process group,
+    /// whose ID is pinned by the waitable direct child.
+    PinnedPrimaryGroup(u32),
+    /// Signalled through a kernel-bound per-process handle (Linux pidfd).
+    BoundProcess,
+    /// Signalled through an in-session helper whose disposable child joins the
+    /// secondary group via the kernel's same-session `setpgid` check, then sends
+    /// `kill(0, SIGKILL)` to its own pinned group (macOS).
+    InSessionGroupHelper(u32),
+    /// No kernel-bound target is available; must not send a numeric signal.
+    Unbound,
+}
+
+/// Decide how to signal `member` in `leader`'s session. Stack never sends a numeric
+/// group signal to a secondary process group whose ID is not pinned by the waitable
+/// direct child.
+pub(crate) fn choose_session_target(
+    member: &Process,
+    leader: u32,
+    leader_waitable: bool,
+    has_bound_process: bool,
+    has_group_helper: bool,
+) -> SessionTarget {
+    if !leader_waitable {
+        return SessionTarget::Unbound;
+    }
+    if member.group == leader {
+        return SessionTarget::PinnedPrimaryGroup(leader);
+    }
+    if has_bound_process {
+        SessionTarget::BoundProcess
+    } else if has_group_helper && member.group > 1 {
+        SessionTarget::InSessionGroupHelper(member.group)
+    } else {
+        SessionTarget::Unbound
+    }
 }
 
 /// A pidfd bound to an observed process: opened, then the process checked to still be the one
@@ -78,15 +132,17 @@ struct Bound(std::os::fd::OwnedFd);
 #[cfg(target_os = "linux")]
 impl Bound {
     /// `Ok(None)` when the process is gone or is no longer the one observed; `Err` when this
-    /// kernel cannot open a pidfd.
-    fn open(p: &Process) -> Result<Option<Bound>, ()> {
+    /// kernel or sandbox refuses `pidfd_open`.
+    fn open_reason(p: &Process) -> Result<Option<Bound>, String> {
         use std::os::fd::FromRawFd;
         // SAFETY: a raw pidfd_open on a pid; a descriptor returned is owned from here on.
         let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, p.pid as libc::pid_t, 0) } as libc::c_int;
         if fd < 0 {
-            return match std::io::Error::last_os_error().raw_os_error() {
+            let err = std::io::Error::last_os_error();
+            return match err.raw_os_error() {
                 Some(libc::ESRCH) => Ok(None),
-                _ => Err(()),
+                Some(libc::ENOSYS) => Err("this kernel does not support pidfd_open".into()),
+                _ => Err(format!("pidfd_open refused ({err})")),
             };
         }
         // SAFETY: `fd` was just returned by the kernel and is owned by nothing else.
@@ -96,13 +152,33 @@ impl Bound {
         Ok(p.current().map(|_| Bound(fd)))
     }
 
-    fn send(&self, sig: i32) -> Sent {
+    /// `Ok(None)` when the process is gone or is no longer the one observed; `Err` when this
+    /// kernel cannot open a pidfd.
+    fn open(p: &Process) -> Result<Option<Bound>, ()> {
+        Self::open_reason(p).map_err(|_| ())
+    }
+
+    fn send_reason(&self, sig: i32) -> SessionSignal {
         use std::os::fd::AsRawFd;
         // SAFETY: a raw pidfd_send_signal through a descriptor this value owns.
         match unsafe { libc::syscall(libc::SYS_pidfd_send_signal, self.0.as_raw_fd(), sig, std::ptr::null::<libc::siginfo_t>(), 0) } {
-            0 => Sent::Delivered,
-            _ if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) => Sent::Gone,
-            _ => Sent::Unbound,
+            0 => SessionSignal::Delivered,
+            _ => {
+                let err = std::io::Error::last_os_error();
+                match err.raw_os_error() {
+                    Some(libc::ESRCH) => SessionSignal::Gone,
+                    Some(libc::ENOSYS) => SessionSignal::Unbound("this kernel does not support pidfd_send_signal".into()),
+                    _ => SessionSignal::Unbound(format!("pidfd_send_signal refused ({err})")),
+                }
+            }
+        }
+    }
+
+    fn send(&self, sig: i32) -> Sent {
+        match self.send_reason(sig) {
+            SessionSignal::Delivered => Sent::Delivered,
+            SessionSignal::Gone => Sent::Gone,
+            SessionSignal::Unbound(_) => Sent::Unbound,
         }
     }
 }
@@ -130,22 +206,30 @@ fn signal_process(p: &Process, sig: i32) -> Sent {
 /// started can be in (see [`crate::process`]'s deadline runs). On Linux through a pidfd opened
 /// before the session is read again: the descriptor names `p`, or what took its pid, and
 /// whichever holds the pid when it is read is in the session, so the signal reaches a process
-/// of the session or none; without pidfd support nothing is sent. On macOS `p`'s group is
-/// killed by its number right after `p` was seen again in the session with that group: a group
-/// never spans sessions, and its number, unlike a pid, goes to another process only once that
-/// process makes itself a group leader, so the gap between check and signal (see the module
-/// documentation) is narrower than for a pid.
-pub(crate) fn kill_in_session(p: &Process, session: u32) {
-    let within = || crate::procinfo::session(p.pid) == Some(session);
+/// of the session or none; without pidfd support nothing is sent and [`SessionSignal::Unbound`]
+/// is returned. On platforms without a kernel-bound per-process handle (such as macOS), this
+/// function never sends a numeric signal to an unpinned secondary group: callers must use a
+/// kernel-bound in-session helper (see [`SessionTarget::InSessionGroupHelper`]) or report
+/// unconfirmed cleanup.
+pub(crate) fn kill_in_session(p: &Process, session: u32) -> SessionSignal {
     #[cfg(target_os = "linux")]
-    if let Ok(Some(bound)) = Bound::open(p).map(|bound| bound.filter(|_| within())) {
-        bound.send(libc::SIGKILL);
+    {
+        match Bound::open_reason(p) {
+            Ok(Some(bound)) => {
+                if crate::procinfo::session(p.pid) == Some(session) {
+                    bound.send_reason(libc::SIGKILL)
+                } else {
+                    SessionSignal::Gone
+                }
+            }
+            Ok(None) => SessionSignal::Gone,
+            Err(reason) => SessionSignal::Unbound(reason),
+        }
     }
     #[cfg(not(target_os = "linux"))]
-    // Never 0 or 1 as a group: negated, those would address this group or every process.
-    if p.group > 1 && p.current().is_some_and(|now| now.group == p.group) && within() {
-        // SAFETY: kill only sends a signal, to the group just observed in the caller's session.
-        unsafe { libc::kill(-(p.group as libc::pid_t), libc::SIGKILL) };
+    {
+        let _ = (p, session);
+        SessionSignal::Unbound("no kernel-bound per-process signalling handle is available on this platform".into())
     }
 }
 
@@ -605,6 +689,44 @@ mod tests {
         let left = stop_observing(std::slice::from_ref(&stray), &[], None, Duration::from_secs(5), &observe);
         assert!(left.is_empty(), "{left:?}");
         assert!(reaper.join().unwrap().signal().is_some());
+    }
+
+    #[test]
+    fn choose_session_target_never_allows_unpinned_numeric_group_signal() {
+        let primary = Process { pid: 101, parent: 100, group: 100, started: 10 };
+        let secondary = Process { pid: 200, parent: 100, group: 200, started: 20 };
+        let group_one = Process { pid: 201, parent: 100, group: 1, started: 21 };
+
+        // Primary group is pinned only while the direct child leader stays waitable.
+        assert_eq!(choose_session_target(&primary, 100, true, false, false), SessionTarget::PinnedPrimaryGroup(100));
+        assert_eq!(choose_session_target(&primary, 100, false, true, true), SessionTarget::Unbound);
+
+        // Secondary group with no kernel-bound per-process handle and no in-session helper is Unbound.
+        assert_eq!(choose_session_target(&secondary, 100, true, false, false), SessionTarget::Unbound);
+        assert_eq!(choose_session_target(&secondary, 100, false, true, true), SessionTarget::Unbound);
+
+        // With Linux pidfd or macOS in-session helper, the kernel-bound mechanism is selected.
+        assert_eq!(choose_session_target(&secondary, 100, true, true, false), SessionTarget::BoundProcess);
+        assert_eq!(choose_session_target(&secondary, 100, true, false, true), SessionTarget::InSessionGroupHelper(200));
+
+        // Never target group <= 1 through a group helper.
+        assert_eq!(choose_session_target(&group_one, 100, true, false, true), SessionTarget::Unbound);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn kill_in_session_never_sends_unpinned_numeric_group_signal() {
+        let mut worker = sleeper(true);
+        let seen = crate::procinfo::process(worker.id()).unwrap();
+        let session = crate::procinfo::session(worker.id()).unwrap();
+        assert_ne!(seen.group, session, "worker must be in a secondary group of our session");
+        let outcome = kill_in_session(&seen, session);
+        assert!(matches!(outcome, SessionSignal::Unbound(_)), "{outcome:?}");
+        std::thread::sleep(Duration::from_millis(100));
+        let survived = worker.try_wait().unwrap().is_none();
+        let _ = worker.kill();
+        let _ = worker.wait();
+        assert!(survived, "kill_in_session sent a numeric signal to an unpinned secondary group");
     }
 }
 

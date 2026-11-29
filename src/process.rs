@@ -499,16 +499,40 @@ struct OwnedChild {
     /// The child leads a session of its own (see [`own_session`]) and has not ended by itself:
     /// `terminate` ends that whole session, not only the child's group.
     session: bool,
+    #[cfg(target_os = "macos")]
+    helper: Option<SessionHelper>,
 }
 
 impl OwnedChild {
     fn new(child: Child) -> Self {
-        Self { child, terminated: false, status: None, session: false }
+        Self {
+            child,
+            terminated: false,
+            status: None,
+            session: false,
+            #[cfg(target_os = "macos")]
+            helper: None,
+        }
     }
 
     /// A child started by a command [`own_session`] prepared.
-    fn leading_session(child: Child) -> Self {
-        Self { child, terminated: false, status: None, session: true }
+    #[cfg(unix)]
+    fn leading_session(child: Child, #[cfg(target_os = "macos")] helper: Option<SessionHelper>) -> Self {
+        Self {
+            child,
+            terminated: false,
+            status: None,
+            session: true,
+            #[cfg(target_os = "macos")]
+            helper,
+        }
+    }
+
+    fn shutdown_helper(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let Some(helper) = self.helper.take() {
+            helper.shutdown();
+        }
     }
 
     /// Kill the child's process group, then reap the child. Callers observe exit with
@@ -527,9 +551,14 @@ impl OwnedChild {
                 libc::kill(-(self.child.id() as i32), libc::SIGKILL);
             }
             if self.session {
-                end_session(self.child.id());
+                end_session(
+                    self.child.id(),
+                    #[cfg(target_os = "macos")]
+                    self.helper.as_mut(),
+                );
             }
         }
+        self.shutdown_helper();
         let _ = self.child.kill();
         self.status = self.child.wait().ok();
     }
@@ -540,6 +569,7 @@ impl OwnedChild {
             return;
         }
         self.terminated = true;
+        self.shutdown_helper();
         let _ = self.child.kill();
         self.status = self.child.wait().ok();
     }
@@ -550,6 +580,7 @@ impl OwnedChild {
             return;
         }
         self.terminated = true;
+        self.shutdown_helper();
         self.status = self.child.wait().ok();
     }
 }
@@ -560,13 +591,365 @@ impl OwnedChild {
 /// with `setsid`, which a command calls to outlive what started it. So the session is what the
 /// command still runs in, and [`end_session`] ends it. Not combined with `process_group`: a
 /// group leader cannot start a session.
-#[cfg(unix)]
-fn own_session(command: &mut Command) {
+///
+/// On macOS, also prepares an in-session helper process (double-forked before `exec`, reparented
+/// to PID 1, in its own process group) so secondary process groups in the session can be ended
+/// using the kernel's same-session `setpgid` check without ever sending a numeric group signal
+/// to a potentially recycled PGID.
+#[cfg(target_os = "macos")]
+fn own_session(command: &mut Command) -> io::Result<PendingSessionHelper> {
+    PendingSessionHelper::prepare(command)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn own_session(command: &mut Command) -> io::Result<()> {
     use std::os::unix::process::CommandExt;
     // SAFETY: setsid is async-signal-safe, as pre_exec requires.
     unsafe {
         command.pre_exec(|| if libc::setsid() < 0 { Err(io::Error::last_os_error()) } else { Ok(()) });
     }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+const HELPER_KILLED: u8 = 1;
+#[cfg(target_os = "macos")]
+const HELPER_NOT_IN_SESSION: u8 = 2;
+#[cfg(target_os = "macos")]
+const HELPER_UNBOUND: u8 = 3;
+
+/// Pipes created before spawning a session-leading command on macOS. Dropped after `spawn()`
+/// returns (closing the parent's copies of the child's pipe ends) via [`finish`](Self::finish).
+#[cfg(target_os = "macos")]
+struct PendingSessionHelper {
+    _req_r: std::os::fd::OwnedFd,
+    req_w: std::os::fd::OwnedFd,
+    ack_r: std::os::fd::OwnedFd,
+    _ack_w: std::os::fd::OwnedFd,
+}
+
+#[cfg(target_os = "macos")]
+impl PendingSessionHelper {
+    fn prepare(command: &mut Command) -> io::Result<Self> {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::process::CommandExt;
+        let make_pipe = || -> io::Result<(OwnedFd, OwnedFd)> {
+            let mut fds = [0 as libc::c_int; 2];
+            // SAFETY: pipe writes two new descriptors into `fds`.
+            if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: descriptors just returned by pipe are owned solely here.
+            let r = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+            let w = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+            for fd in [r.as_raw_fd(), w.as_raw_fd()] {
+                // SAFETY: plain fcntl on descriptors owned here.
+                os_check(unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) })?;
+            }
+            Ok((r, w))
+        };
+        let (req_r, req_w) = make_pipe()?;
+        let (ack_r, ack_w) = make_pipe()?;
+        // Prevent SIGPIPE if the helper exits before Stack writes a request (sys/fcntl.h).
+        const F_SETNOSIGPIPE: libc::c_int = 73;
+        // SAFETY: F_SETNOSIGPIPE is a standard macOS fcntl on a live pipe descriptor.
+        let _ = unsafe { libc::fcntl(req_w.as_raw_fd(), F_SETNOSIGPIPE, 1) };
+        let req_r_raw = req_r.as_raw_fd();
+        let ack_w_raw = ack_w.as_raw_fd();
+        // SAFETY: pre_exec calls only raw syscalls (setsid, fork, waitpid, setpgid, signal,
+        // sigprocmask, proc_pidinfo, close, read, write, kill, _exit) with no heap allocation.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::setsid() < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                spawn_session_helper(req_r_raw, ack_w_raw);
+                Ok(())
+            });
+        }
+        Ok(Self { _req_r: req_r, req_w, ack_r, _ack_w: ack_w })
+    }
+
+    /// Close the parent's copies of the helper's pipe ends and read the helper's PID.
+    fn finish(self) -> SessionHelper {
+        use std::os::fd::AsRawFd;
+        let Self { _req_r, req_w, ack_r, _ack_w } = self;
+        drop(_req_r);
+        drop(_ack_w);
+        let mut buf = [0u8; std::mem::size_of::<libc::pid_t>()];
+        let pid = match read_exact_timeout(ack_r.as_raw_fd(), &mut buf, Duration::from_secs(2)) {
+            Ok(true) => u32::try_from(libc::pid_t::from_ne_bytes(buf)).ok().filter(|p| *p > 1),
+            _ => None,
+        };
+        SessionHelper { pid, req_w, ack_r }
+    }
+}
+
+/// A lightweight helper process living inside a command's session on macOS (in its own process
+/// group, reparented to PID 1). When Stack needs to end a secondary process group in that
+/// session, this helper forks a disposable child that joins the target group with
+/// `setpgid(0, pgid)` — which the XNU kernel allows only if that group currently exists in the
+/// same session — and then calls `kill(0, SIGKILL)` on its own pinned group.
+#[cfg(target_os = "macos")]
+struct SessionHelper {
+    pid: Option<u32>,
+    req_w: std::os::fd::OwnedFd,
+    ack_r: std::os::fd::OwnedFd,
+}
+
+#[cfg(target_os = "macos")]
+impl SessionHelper {
+    fn pid(&self) -> Option<u32> {
+        self.pid
+    }
+
+    fn available(&self) -> bool {
+        self.pid.is_some()
+    }
+
+    fn kill_group(&mut self, pgid: u32, budget: Duration) -> crate::stopping::SessionSignal {
+        use std::os::fd::AsRawFd;
+        if self.pid.is_none() {
+            return crate::stopping::SessionSignal::Unbound("in-session helper is unavailable".into());
+        }
+        let Ok(raw_pgid) = libc::pid_t::try_from(pgid) else {
+            return crate::stopping::SessionSignal::Gone;
+        };
+        let bytes = raw_pgid.to_ne_bytes();
+        if !write_all_fd(self.req_w.as_raw_fd(), &bytes) {
+            self.pid = None;
+            return crate::stopping::SessionSignal::Unbound("in-session helper exited before signalling".into());
+        }
+        let mut reply = [0u8; 1];
+        match read_exact_timeout(self.ack_r.as_raw_fd(), &mut reply, budget) {
+            Ok(true) => match reply[0] {
+                HELPER_KILLED => crate::stopping::SessionSignal::Delivered,
+                HELPER_NOT_IN_SESSION => crate::stopping::SessionSignal::Gone,
+                _ => crate::stopping::SessionSignal::Unbound("in-session helper could not bind secondary process group".into()),
+            },
+            Ok(false) => {
+                self.pid = None;
+                crate::stopping::SessionSignal::Unbound("in-session helper exited unexpectedly".into())
+            }
+            Err(reason) => crate::stopping::SessionSignal::Unbound(reason),
+        }
+    }
+
+    /// Close `req_w` so the helper exits on EOF, then wait briefly for `ack_r` EOF so the
+    /// helper is gone before the command's call returns.
+    fn shutdown(self) {
+        use std::os::fd::AsRawFd;
+        let Self { req_w, ack_r, .. } = self;
+        drop(req_w);
+        let mut buf = [0u8; 1];
+        let _ = read_exact_timeout(ack_r.as_raw_fd(), &mut buf, Duration::from_millis(500));
+        drop(ack_r);
+    }
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn spawn_session_helper(req_r: libc::c_int, ack_w: libc::c_int) {
+    let mid = libc::fork();
+    if mid < 0 {
+        return;
+    }
+    if mid > 0 {
+        // Reap the intermediate child before `exec` so the user command has no extra children.
+        let mut status: libc::c_int = 0;
+        while libc::waitpid(mid, &mut status, 0) < 0 {
+            if *errno_location() != libc::EINTR {
+                break;
+            }
+        }
+        return;
+    }
+    // Intermediate process: fork the helper and exit at once so the helper is reparented to PID 1.
+    let helper = libc::fork();
+    if helper != 0 {
+        libc::_exit(0);
+    }
+    run_session_helper(req_r, ack_w);
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn run_session_helper(req_r: libc::c_int, ack_w: libc::c_int) -> ! {
+    // Own process group inside the command's session, so signals to the primary group miss us.
+    if libc::setpgid(0, 0) != 0 {
+        libc::_exit(1);
+    }
+    for sig in [
+        libc::SIGINT,
+        libc::SIGTERM,
+        libc::SIGHUP,
+        libc::SIGPIPE,
+        libc::SIGTSTP,
+        libc::SIGTTIN,
+        libc::SIGTTOU,
+    ] {
+        libc::signal(sig, libc::SIG_IGN);
+    }
+    libc::signal(libc::SIGCHLD, libc::SIG_DFL);
+    let mut empty: libc::sigset_t = std::mem::zeroed();
+    libc::sigemptyset(&mut empty);
+    libc::sigprocmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
+
+    // Close every inherited fd (including std's CLOEXEC exec-error pipe, stdout/stderr, locks).
+    if !close_all_except(req_r, ack_w) {
+        libc::_exit(1);
+    }
+    let my_pid = libc::getpid();
+    if !write_all_raw(ack_w, &my_pid.to_ne_bytes()) {
+        libc::_exit(1);
+    }
+    let mut req = [0u8; std::mem::size_of::<libc::pid_t>()];
+    while read_exact_raw(req_r, &mut req) {
+        let pgid = libc::pid_t::from_ne_bytes(req);
+        let reply = if pgid <= 1 || pgid == my_pid {
+            HELPER_NOT_IN_SESSION
+        } else {
+            kill_secondary_group_in_session(pgid, my_pid)
+        };
+        if !write_all_raw(ack_w, &[reply]) {
+            break;
+        }
+    }
+    libc::_exit(0);
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn close_all_except(keep_a: libc::c_int, keep_b: libc::c_int) -> bool {
+    let pid = libc::getpid();
+    let mut buf = [std::mem::MaybeUninit::<libc::proc_fdinfo>::uninit(); 256];
+    let buf_bytes = std::mem::size_of_val(&buf) as libc::c_int;
+    let mut listed = false;
+    loop {
+        let n = libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, buf.as_mut_ptr().cast(), buf_bytes);
+        if n <= 0 {
+            return listed;
+        }
+        listed = true;
+        let count = (n as usize) / std::mem::size_of::<libc::proc_fdinfo>();
+        let mut closed_any = false;
+        for entry in &buf[..count] {
+            let fd = entry.assume_init().proc_fd;
+            if fd != keep_a && fd != keep_b && libc::close(fd) == 0 {
+                closed_any = true;
+            }
+        }
+        if !closed_any || count < buf.len() {
+            return true;
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn kill_secondary_group_in_session(pgid: libc::pid_t, helper_pid: libc::pid_t) -> u8 {
+    let child = libc::fork();
+    if child < 0 {
+        return HELPER_UNBOUND;
+    }
+    if child == 0 {
+        let my_pid = libc::getpid();
+        // Never create a brand-new group matching our own PID, and never touch the helper's group.
+        if pgid <= 1 || pgid == my_pid || pgid == helper_pid {
+            libc::_exit(2);
+        }
+        // Kernel same-session check: joins `pgid` only if `pgid` currently exists in this session.
+        // Once joined, this child pins `pgid` until it terminates.
+        if libc::setpgid(0, pgid) != 0 {
+            libc::_exit(3);
+        }
+        libc::kill(0, libc::SIGKILL);
+        libc::_exit(4);
+    }
+    let mut status: libc::c_int = 0;
+    while libc::waitpid(child, &mut status, 0) < 0 {
+        if *errno_location() != libc::EINTR {
+            return HELPER_UNBOUND;
+        }
+    }
+    if libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGKILL {
+        HELPER_KILLED
+    } else {
+        HELPER_NOT_IN_SESSION
+    }
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn write_all_raw(fd: libc::c_int, mut buf: &[u8]) -> bool {
+    while !buf.is_empty() {
+        let n = libc::write(fd, buf.as_ptr().cast(), buf.len());
+        if n > 0 {
+            buf = &buf[n as usize..];
+        } else if n < 0 && *errno_location() == libc::EINTR {
+            continue;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn read_exact_raw(fd: libc::c_int, mut buf: &mut [u8]) -> bool {
+    while !buf.is_empty() {
+        let n = libc::read(fd, buf.as_mut_ptr().cast(), buf.len());
+        if n > 0 {
+            buf = &mut buf[n as usize..];
+        } else if n < 0 && *errno_location() == libc::EINTR {
+            continue;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(target_os = "macos")]
+fn write_all_fd(fd: libc::c_int, buf: &[u8]) -> bool {
+    // SAFETY: fd is a live pipe owned by SessionHelper.
+    unsafe { write_all_raw(fd, buf) }
+}
+
+/// Read exactly `buf.len()` bytes from `fd` within `timeout`. Returns `Ok(true)` when filled,
+/// `Ok(false)` on EOF, or `Err(reason)` on timeout or I/O error.
+#[cfg(target_os = "macos")]
+fn read_exact_timeout(fd: libc::c_int, buf: &mut [u8], timeout: Duration) -> Result<bool, String> {
+    let deadline = Instant::now() + timeout;
+    let mut filled = 0;
+    while filled < buf.len() {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err("timed out waiting for in-session helper".into());
+        };
+        let millis = remaining.as_micros().div_ceil(1000).clamp(1, libc::c_int::MAX as u128) as libc::c_int;
+        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        // SAFETY: pfd points to a valid local pollfd.
+        let rc = unsafe { libc::poll(&mut pfd, 1, millis) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(format!("poll on in-session helper failed ({err})"));
+        }
+        if rc == 0 {
+            return Err("timed out waiting for in-session helper".into());
+        }
+        // SAFETY: reads into the unfilled rest of `buf`.
+        let n = unsafe { libc::read(fd, buf[filled..].as_mut_ptr().cast(), buf.len() - filled) };
+        if n > 0 {
+            filled += n as usize;
+        } else if n == 0 {
+            return Ok(false);
+        } else {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(format!("read from in-session helper failed ({err})"));
+        }
+    }
+    Ok(true)
 }
 
 /// Longest [`end_session`] keeps looking for processes that are still there.
@@ -578,18 +961,62 @@ const SESSION_END_LIMIT: Duration = Duration::from_secs(2);
 /// started by [`own_session`]: until it is reaped its PID names no other session, and only
 /// processes forked inside a session are in it, so everything found there descends from the
 /// command, and none of it chose to leave. Each signal is bound to a process seen in the
-/// session (see [`crate::stopping::kill_in_session`]). Gives up after [`SESSION_END_LIMIT`]: a
-/// process stack may not signal (another user's, after `sudo`) stays.
+/// session (on Linux via pidfd; on macOS via the in-session helper's kernel-checked `setpgid` +
+/// `kill(0, SIGKILL)`). Gives up after [`SESSION_END_LIMIT`].
 #[cfg(unix)]
-fn end_session(leader: u32) {
+fn end_session(leader: u32, #[cfg(target_os = "macos")] mut helper: Option<&mut SessionHelper>) {
     let start = Instant::now();
+    #[cfg(target_os = "macos")]
+    let helper_pid = helper.as_deref().and_then(SessionHelper::pid);
+    #[cfg(not(target_os = "macos"))]
+    let helper_pid: Option<u32> = None;
+
     loop {
-        let members = crate::procinfo::in_session(leader);
+        let members: Vec<_> = crate::procinfo::in_session(leader)
+            .into_iter()
+            .filter(|m| Some(m.pid) != helper_pid && Some(m.group) != helper_pid)
+            .collect();
         if members.is_empty() || start.elapsed() >= SESSION_END_LIMIT {
             return;
         }
+        #[cfg(target_os = "macos")]
+        let mut tried_groups: Vec<u32> = Vec::new();
         for member in &members {
-            crate::stopping::kill_in_session(member, leader);
+            if start.elapsed() >= SESSION_END_LIMIT {
+                return;
+            }
+            #[cfg(target_os = "macos")]
+            let has_group_helper = helper.as_deref().is_some_and(SessionHelper::available);
+            #[cfg(not(target_os = "macos"))]
+            let has_group_helper = false;
+            match crate::stopping::choose_session_target(
+                member,
+                leader,
+                true,
+                cfg!(target_os = "linux"),
+                has_group_helper,
+            ) {
+                crate::stopping::SessionTarget::PinnedPrimaryGroup(pgid) => {
+                    // SAFETY: `leader` is unreaped so its initial PGID is pinned.
+                    unsafe { libc::kill(-(pgid as libc::pid_t), libc::SIGKILL) };
+                }
+                crate::stopping::SessionTarget::BoundProcess => {
+                    let _ = crate::stopping::kill_in_session(member, leader);
+                }
+                crate::stopping::SessionTarget::InSessionGroupHelper(pgid) => {
+                    #[cfg(target_os = "macos")]
+                    if !tried_groups.contains(&pgid) {
+                        tried_groups.push(pgid);
+                        if let Some(h) = helper.as_deref_mut() {
+                            let rem = SESSION_END_LIMIT.saturating_sub(start.elapsed());
+                            let _ = h.kill_group(pgid, rem);
+                        }
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    let _ = pgid;
+                }
+                crate::stopping::SessionTarget::Unbound => {}
+            }
         }
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -775,17 +1202,33 @@ fn capture_with(command: &mut Command, timeout: Duration, limit: usize, redactor
     forwarder()?;
     let held = forwarded_set();
     let caller_mask = set_mask(libc::SIG_BLOCK, &held)?;
-    // As in `output_within`: blocked in this thread from before the spawn to after the reaping,
-    // so no signal can end stack while the command it should reach is not yet named.
-    // SAFETY: sigprocmask is async-signal-safe, as pre_exec requires.
-    unsafe {
-        command.pre_exec(move || os_check(libc::sigprocmask(libc::SIG_SETMASK, &caller_mask, std::ptr::null_mut())));
-    }
-    // A user's command leads a session, ended with it when it is cut short.
+    // A user's command leads a session, ended with it when it is cut short. Register
+    // `own_session` before restoring `caller_mask` so forwarded signals stay blocked while
+    // the session and helper are set up.
     let spawned = if passing {
-        own_session(command);
-        spawn_named(command, true, false, spawn_leading).map(|(child, passed)| (OwnedChild::leading_session(child), Some(passed)))
+        own_session(command).and_then(|pending| {
+            // As in `output_within`: blocked in this thread from before the spawn to after the
+            // reaping, so no signal can end stack while the command it should reach is not yet named.
+            // SAFETY: sigprocmask is async-signal-safe, as pre_exec requires.
+            unsafe {
+                command.pre_exec(move || os_check(libc::sigprocmask(libc::SIG_SETMASK, &caller_mask, std::ptr::null_mut())));
+            }
+            spawn_named(command, true, false, spawn_leading).map(|(child, passed)| {
+                #[cfg(target_os = "macos")]
+                let owned = OwnedChild::leading_session(child, Some(pending.finish()));
+                #[cfg(not(target_os = "macos"))]
+                let owned = {
+                    let () = pending;
+                    OwnedChild::leading_session(child)
+                };
+                (owned, Some(passed))
+            })
+        })
     } else {
+        // SAFETY: sigprocmask is async-signal-safe, as pre_exec requires.
+        unsafe {
+            command.pre_exec(move || os_check(libc::sigprocmask(libc::SIG_SETMASK, &caller_mask, std::ptr::null_mut())));
+        }
         spawn_named(command, false, false, spawn_piped).map(|(child, _)| (OwnedChild::new(child), None))
     };
     let (mut child, passed) = match spawned {
@@ -1499,14 +1942,20 @@ pub fn run_with_deadline(command: &mut Command, timeout: Duration) -> io::Result
         held: &libc::sigset_t,
         caller_mask: libc::sigset_t,
     ) -> io::Result<(Option<i32>, bool)> {
-        own_session(command);
+        let pending = own_session(command)?;
         command.stdin(Stdio::null());
         // SAFETY: sigprocmask is async-signal-safe, as pre_exec requires.
         unsafe {
             command.pre_exec(move || os_check(libc::sigprocmask(libc::SIG_SETMASK, &caller_mask, std::ptr::null_mut())));
         }
         let (child, mut passed) = spawn_named(command, true, false, Command::spawn)?;
-        let mut child = OwnedChild::leading_session(child);
+        #[cfg(target_os = "macos")]
+        let mut child = OwnedChild::leading_session(child, Some(pending.finish()));
+        #[cfg(not(target_os = "macos"))]
+        let mut child = {
+            let () = pending;
+            OwnedChild::leading_session(child)
+        };
         let mut watch = ExitWatch::new(&child.child);
         let waited = set_mask(libc::SIG_SETMASK, &caller_mask).and_then(|_| {
             let start = Instant::now();
@@ -2588,6 +3037,59 @@ mod tests {
             }
             assert!(!timed_out && kept, "deadline_run={deadline_run}");
         }
+    }
+
+    /// On macOS, the in-session helper uses the kernel's same-session `setpgid` check before
+    /// `kill(0, SIGKILL)`: asking it to target a live process group in another session (as if a
+    /// secondary PGID were recycled) is refused by XNU without delivering any signal, while a
+    /// secondary group inside the command's own session is killed, and shutting down the helper
+    /// leaves no helper process behind.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_session_helper_refuses_other_session_group_and_kills_same_session_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let moved_file = dir.path().join("moved");
+        let mut bystander = Sentinel::start();
+        let bystander_pgid = bystander.0.id();
+        let mut command = Command::new("sh");
+        let script = r#"
+            perl -e 'setpgrp(0, 0); $SIG{TERM} = "IGNORE"; exec @ARGV' sh -c 'echo $$ >"$1.tmp" && mv "$1.tmp" "$1"; exec sleep 60' sh "$1" >/dev/null 2>&1 &
+            until [ -s "$1" ]; do sleep 0.05; done
+            exec sleep 60
+        "#;
+        command.args(["-c", script, "sh"]).arg(&moved_file).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let pending = own_session(&mut command).unwrap();
+        let mut child = command.spawn().unwrap();
+        let mut helper = pending.finish();
+        let helper_pid = helper.pid().expect("in-session helper started");
+        assert_eq!(crate::procinfo::session(helper_pid), Some(child.id()));
+        wait_for("secondary-group worker to start", || moved_file.exists());
+        let worker_pid = pid_in(&moved_file).unwrap() as u32;
+        let worker = crate::procinfo::process(worker_pid).unwrap();
+        assert_eq!(crate::procinfo::session(worker_pid), Some(child.id()));
+        assert_ne!(worker.group, child.id());
+
+        // Attempting to target a live PGID in another session (simulating PGID reuse) is rejected
+        // by XNU's setpgid same-session check: bystander receives zero signals.
+        let refused = helper.kill_group(bystander_pgid, Duration::from_secs(2));
+        assert_eq!(refused, crate::stopping::SessionSignal::Gone);
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(bystander.alive(), "helper signalled a process group in another session");
+
+        // Targeting the secondary group inside the command's own session succeeds.
+        // Note: `child` (`exec sleep 60`) is still alive and does not reap `worker_pid`, so
+        // `worker_pid` transitions to a zombie; `procinfo::process` treats zombies as gone.
+        let killed = helper.kill_group(worker.group, Duration::from_secs(2));
+        assert_eq!(killed, crate::stopping::SessionSignal::Delivered);
+        wait_for("same-session worker to exit", || crate::procinfo::process(worker_pid).is_none());
+
+        // Shutting down the helper exits it promptly before the leader is reaped.
+        helper.shutdown();
+        assert!(ends_soon(helper_pid), "helper {helper_pid} lingered after shutdown");
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(ends_soon(worker_pid), "reparented worker zombie {worker_pid} was not reaped");
+        assert!(bystander.alive());
     }
 
     #[test]
