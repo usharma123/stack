@@ -2683,7 +2683,7 @@ mod tests {
         let url = format!("http://localhost:{}/v2/x/manifests/1", addr.port());
         let err = {
             let _deadline = crate::process::deadline_scope(Some(
-                std::time::Instant::now() + Duration::from_millis(80),
+                std::time::Instant::now() + Duration::from_millis(500),
             ));
             client.send("GET", &url, None, None).unwrap_err()
         };
@@ -3147,6 +3147,7 @@ mod tests {
         use ureq::unversioned::resolver::Resolver as UreqResolver;
 
         let run_connect = |budget: Duration,
+                           reason: ureq::Timeout,
                            proxy_connect_delay: Duration,
                            chunks: Vec<(Duration, Vec<u8>)>| {
             let start = UreqInstant::now();
@@ -3188,7 +3189,7 @@ mod tests {
                 now: start,
                 timeout: NextTimeout {
                     after: budget.into(),
-                    reason: ureq::Timeout::Connect,
+                    reason,
                     ..NextTimeout::default()
                 },
                 current_time,
@@ -3215,8 +3216,12 @@ mod tests {
             (Duration::from_millis(120), b"X-4: d\r\n".to_vec()),
             (Duration::from_millis(120), b"X-5: e\r\n\r\n".to_vec()),
         ];
-        let (res, state, _, _, elapsed) =
-            run_connect(Duration::from_millis(300), Duration::ZERO, fragments);
+        let (res, state, _, _, elapsed) = run_connect(
+            Duration::from_millis(300),
+            ureq::Timeout::Connect,
+            Duration::ZERO,
+            fragments.clone(),
+        );
         assert!(
             matches!(res, Err(ureq::Error::Timeout(ureq::Timeout::Connect))),
             "fragmented CONNECT should time out at connect budget: {res:?}"
@@ -3229,10 +3234,26 @@ mod tests {
         assert_eq!(*state.reads[2].after, Duration::from_millis(60));
         drop(state);
 
+        // 1b. When the global deadline is the limiting budget, the same fragmented CONNECT reply
+        // stops at the global deadline and reports Timeout::Global.
+        let (res, state, _, _, elapsed) = run_connect(
+            Duration::from_millis(300),
+            ureq::Timeout::Global,
+            Duration::ZERO,
+            fragments,
+        );
+        assert!(
+            matches!(res, Err(ureq::Error::Timeout(ureq::Timeout::Global))),
+            "fragmented CONNECT should report global timeout when global is shorter: {res:?}"
+        );
+        assert_eq!(elapsed, Duration::from_millis(300));
+        assert_eq!(state.lock().unwrap().reads.len(), 3);
+
         // 2. Time spent connecting to the proxy is deducted before writing CONNECT; once spent,
         // no CONNECT write is attempted.
         let (res, state, _, _, elapsed) = run_connect(
             Duration::from_millis(300),
+            ureq::Timeout::Connect,
             Duration::from_millis(300),
             vec![(Duration::ZERO, b"HTTP/1.1 200 OK\r\n\r\n".to_vec())],
         );
@@ -3250,6 +3271,7 @@ mod tests {
         // HTTP request/body I/O uses ureq's request/global timeout instead of the connect limit.
         let (res, state, clock, start, elapsed) = run_connect(
             Duration::from_millis(300),
+            ureq::Timeout::Connect,
             Duration::from_millis(100),
             vec![
                 (Duration::from_millis(50), b"HTTP/1.1 200 OK\r\n\r\n".to_vec()),

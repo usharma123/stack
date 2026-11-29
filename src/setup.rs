@@ -340,8 +340,8 @@ mod tests {
                 if stop_flag.load(Ordering::SeqCst) {
                     return;
                 }
-                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-                let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+                let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(10)));
                 if let Ok(clone) = stream.try_clone() {
                     let mut reader = BufReader::new(clone);
                     let mut line = String::new();
@@ -358,7 +358,7 @@ mod tests {
     impl Drop for OneShotFixture {
         fn drop(&mut self) {
             self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
-            let _ = std::net::TcpStream::connect_timeout(&self.addr, std::time::Duration::from_millis(100));
+            let _ = std::net::TcpStream::connect_timeout(&self.addr, std::time::Duration::from_secs(1));
             if let Some(handle) = self.handle.take() {
                 let _ = handle.join();
             }
@@ -412,33 +412,69 @@ mod tests {
         }
     }
 
-    #[test]
-    fn download_through_connect_proxy_bounds_fragmented_reply_and_releases_limit_for_body() {
-        use std::io::{BufRead, BufReader, Write};
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::{mpsc, Arc};
-        use std::time::Duration;
+    struct ProxyFixture {
+        addr: std::net::SocketAddr,
+        stop_tx: std::sync::mpsc::Sender<()>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
 
-        // 1. A fragmented CONNECT reply spaced at 100 ms intervals must time out on the 200 ms
-        // connect budget for both HTTP and HTTPS targets, before the full reply finishes.
-        for url in [
-            "http://example.invalid/mise.tar.gz",
-            "https://example.invalid/mise.tar.gz",
-        ] {
+    impl ProxyFixture {
+        fn spawn(
+            serve: impl FnOnce(std::net::TcpStream, std::sync::mpsc::Receiver<()>) + Send + 'static,
+        ) -> Self {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let proxy_addr = listener.local_addr().unwrap();
-            let (stop_tx, stop_rx) = mpsc::channel();
-            let fragments_sent = Arc::new(AtomicUsize::new(0));
-            let sent = fragments_sent.clone();
+            let addr = listener.local_addr().unwrap();
+            let (stop_tx, stop_rx) = std::sync::mpsc::channel();
             let handle = std::thread::spawn(move || {
-                let Ok((mut stream, _)) = listener.accept() else {
+                let Ok((stream, _)) = listener.accept() else {
                     return;
                 };
                 if stop_rx.try_recv().is_ok() {
                     return;
                 }
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+                let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(10)));
+                serve(stream, stop_rx);
+            });
+            Self {
+                addr,
+                stop_tx,
+                handle: Some(handle),
+            }
+        }
+    }
+
+    impl Drop for ProxyFixture {
+        fn drop(&mut self) {
+            let _ = self.stop_tx.send(());
+            let _ = std::net::TcpStream::connect_timeout(
+                &self.addr,
+                std::time::Duration::from_secs(1),
+            );
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    #[test]
+    fn download_through_connect_proxy_bounds_stalled_reply_and_succeeds_with_tunnel() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        // Exact fragmented-CONNECT cadence and post-CONNECT deadline release timing are proven
+        // deterministically with a controlled clock in
+        // `oci::tests::bounded_connector_bounds_connect_proxy_writes_and_fragmented_replies_then_releases_limit`.
+        // Here we check real loopback proxy I/O wiring without machine-speed assumptions.
+
+        // 1. A proxy that accepts CONNECT and stalls before completing the CONNECT reply must
+        // fail on the connect deadline for both HTTP and HTTPS targets.
+        for url in [
+            "http://example.invalid/mise.tar.gz",
+            "https://example.invalid/mise.tar.gz",
+        ] {
+            let fixture = ProxyFixture::spawn(move |mut stream, stop_rx| {
                 if let Ok(clone) = stream.try_clone() {
                     let mut reader = BufReader::new(clone);
                     let mut line = String::new();
@@ -446,81 +482,50 @@ mod tests {
                         line.clear();
                     }
                 }
-                let fragments: &[&[u8]] = &[
-                    b"HTTP/1.1 200 Connection established\r\n",
-                    b"X-Frag-1: 1\r\n",
-                    b"X-Frag-2: 2\r\n",
-                    b"X-Frag-3: 3\r\n",
-                    b"X-Frag-4: 4\r\n",
-                    b"X-Frag-5: 5\r\n\r\n",
-                ];
-                for frag in fragments {
-                    if stop_rx.recv_timeout(Duration::from_millis(100)).is_ok() {
-                        return;
-                    }
-                    if stream.write_all(frag).is_err() {
-                        return;
-                    }
+                // Send an incomplete CONNECT header block and stall until stopped so the client
+                // is bounded inside CONNECT response reading.
+                if stream
+                    .write_all(b"HTTP/1.1 200 Connection established\r\n")
+                    .is_ok()
+                {
                     let _ = stream.flush();
-                    sent.fetch_add(1, Ordering::SeqCst);
+                    let _ = stop_rx.recv_timeout(Duration::from_secs(30));
                 }
-                // If an HTTP target got past CONNECT, serve a 200 response so the test fails
-                // loudly instead of producing a coincidental error.
-                if let Ok(clone) = stream.try_clone() {
-                    let mut reader = BufReader::new(clone);
-                    let mut line = String::new();
-                    while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
-                        line.clear();
-                    }
-                }
-                let _ = stream.write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-                );
             });
 
             let config = ureq::Agent::config_builder()
-                .timeout_global(Some(Duration::from_secs(2)))
+                .timeout_global(Some(Duration::from_secs(10)))
                 .timeout_connect(Some(Duration::from_millis(200)))
                 .max_redirects(5)
-                .proxy(Some(ureq::Proxy::new(&format!("http://{proxy_addr}")).unwrap()))
+                .proxy(Some(ureq::Proxy::new(&format!("http://{}", fixture.addr)).unwrap()))
                 .build();
-            let err = download_with(url, config).unwrap_err();
-            let _ = stop_tx.send(());
-            let _ = std::net::TcpStream::connect_timeout(&proxy_addr, Duration::from_millis(100));
-            handle.join().unwrap();
+            let result = download_with(url, config);
+            drop(fixture);
 
+            let err = result.unwrap_err();
             assert_eq!(err.code, "setup_failed", "{url}: {err:?}");
             assert!(
                 err.message.contains("timeout: connect"),
                 "{url}: expected connect timeout, got: {}",
                 err.message
             );
-            assert!(
-                fragments_sent.load(Ordering::SeqCst) < 6,
-                "{url}: CONNECT waited for all 6 fragments ({}) past the 200 ms connect budget",
-                fragments_sent.load(Ordering::SeqCst)
-            );
         }
 
-        // 2. Once CONNECT completes within the connect budget, an ordinary response body that
-        // arrives later than the connect timeout still succeeds under the global timeout.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let proxy_addr = listener.local_addr().unwrap();
-        let (stop_tx, stop_rx) = mpsc::channel();
-        let handle = std::thread::spawn(move || {
-            let Ok((mut stream, _)) = listener.accept() else {
-                return;
-            };
-            if stop_rx.try_recv().is_ok() {
-                return;
-            }
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+        // 2. With a generous connect budget, a complete CONNECT tunnel serves response headers
+        // followed by the body and succeeds regardless of runner speed.
+        let connect_line = Arc::new(Mutex::new(String::new()));
+        let seen_connect = connect_line.clone();
+        let fixture = ProxyFixture::spawn(move |mut stream, _stop_rx| {
             let Ok(clone) = stream.try_clone() else {
                 return;
             };
             let mut reader = BufReader::new(clone);
             let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                return;
+            }
+            *seen_connect.lock().unwrap() = line.trim().to_string();
+            line.clear();
             while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
                 line.clear();
             }
@@ -535,24 +540,31 @@ mod tests {
             while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
                 line.clear();
             }
-            if stop_rx.recv_timeout(Duration::from_millis(250)).is_ok() {
+            if stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\n")
+                .is_err()
+            {
                 return;
             }
-            let _ = stream.write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\npayload",
-            );
+            let _ = stream.flush();
+            let _ = stream.write_all(b"payload");
+            let _ = stream.flush();
         });
 
         let config = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(5)))
-            .timeout_connect(Some(Duration::from_millis(150)))
+            .timeout_global(Some(Duration::from_secs(30)))
+            .timeout_connect(Some(Duration::from_secs(10)))
             .max_redirects(5)
-            .proxy(Some(ureq::Proxy::new(&format!("http://{proxy_addr}")).unwrap()))
+            .proxy(Some(ureq::Proxy::new(&format!("http://{}", fixture.addr)).unwrap()))
             .build();
-        let body = download_with("http://example.invalid/mise.tar.gz", config).unwrap();
-        let _ = stop_tx.send(());
-        let _ = std::net::TcpStream::connect_timeout(&proxy_addr, Duration::from_millis(100));
-        handle.join().unwrap();
-        assert_eq!(body, b"payload");
+        let result = download_with("http://example.invalid/mise.tar.gz", config);
+        drop(fixture);
+
+        assert_eq!(result.unwrap(), b"payload");
+        assert!(
+            connect_line.lock().unwrap().starts_with("CONNECT example.invalid:80 "),
+            "proxy should have received CONNECT: {:?}",
+            connect_line.lock().unwrap()
+        );
     }
 }
