@@ -6876,20 +6876,41 @@ fn a_killed_supervisor_leaves_nothing_down_cannot_stop_and_up_replaces_it() {
 /// what it depends on verified and is ready, and services of one wave start together.
 #[test]
 fn up_starts_each_wave_once_the_one_before_is_ready_and_a_wave_at_once() {
-    let slow = format!("sleep 1; {LISTEN}");
+    // Each service of the first wave marks that it started, and listens only once the other
+    // started too. Started one at a time, the first would wait alone: it gives up after roughly
+    // ten seconds (200 polls) and leaves a marker that says so. db then sleeps a second before
+    // listening so an api started before wave 0 is ready probes an unready port even if api's
+    // probe is briefly delayed.
+    let together = |me: &str, other: &str, after: &str| {
+        format!(
+            r#"touch "$REVIEW_FIXTURE/started-{me}"; n=0; while ! test -f "$REVIEW_FIXTURE/started-{other}"; do if test $n -ge 200; then echo "{other} did not start with {me}" >&2; touch "$REVIEW_FIXTURE/alone-{me}"; exit 1; fi; sleep 0.05; n=$((n + 1)); done; {after}{LISTEN}"#
+        )
+    };
+    let (db, cache) = (together("db", "cache", "sleep 1; "), together("cache", "db", ""));
     let check = r#"if "$REVIEW_PYTHON" -c 'import socket,sys; socket.create_connection(("127.0.0.1", int(sys.argv[1])), 1)' "$DB_PORT"; then echo up; else echo down; fi >"$REVIEW_FIXTURE/db-at-api-start"; "#;
     let fixture = Fixture::with_bundle(&format!(
-        "[bundle]\nname='test'\n[services.db]\nrun='''{slow}'''\n[services.cache]\nrun='''{slow}'''\n[services.api]\nrun='''{check}{LISTEN}'''\ndepends_on=['db', 'cache']\n"
+        "[bundle]\nname='test'\n[services.db]\nrun='''{db}'''\n[services.cache]\nrun='''{cache}'''\n[services.api]\nrun='''{check}{LISTEN}'''\ndepends_on=['db', 'cache']\n"
     ));
     let db = assigned_port(&fixture, "db");
     fixture.set_env(&[("DB_PORT", db.to_string())]);
-    let started = Instant::now();
-    let up = json_result(&fixture.ok(&["up", "--json"]));
-    let took = started.elapsed();
+    let out = fixture.command(&["up", "--json"]).output().unwrap();
+    for (name, peer) in [("db", "cache"), ("cache", "db")] {
+        assert!(
+            !fixture.dir.path().join(format!("alone-{name}")).exists(),
+            "{name} timed out waiting for {peer}'s start marker: {} {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+    }
+    assert!(
+        out.status.success(),
+        "up --json: {} {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let up = json_result(&out);
     assert!(up["data"]["checks"].as_array().unwrap().iter().all(|c| c["ready"] == true), "{up}");
     assert_eq!(fs::read_to_string(fixture.dir.path().join("db-at-api-start")).unwrap().trim(), "up", "api started before db was ready");
-    // db and cache took a second each, together.
-    assert!(took < Duration::from_millis(1900), "the first wave started one at a time: {took:?}");
     fixture.ok(&["down"]);
 }
 
