@@ -1784,7 +1784,7 @@ fn capture_with(command: &mut Command, timeout: Duration, limit: usize, redactor
     let piped = set_mask(libc::SIG_SETMASK, &caller_mask).and_then(|_| {
         collect(&mut child, bounded(timeout), limit, redactor, passed, |child, cut_short| {
             let _ = set_mask(libc::SIG_BLOCK, &held);
-            retire(child, cut_short, true);
+            retire(child, cut_short || cancelled(), true);
             retired = true;
         })
     });
@@ -1875,11 +1875,11 @@ fn collect(
         if err_open {
             err_open = drain(&mut stderr, &mut err)?;
         }
-        if child.check_exited()? {
-            break false;
-        }
         if cancelled() {
             break true;
+        }
+        if child.check_exited()? {
+            break cancelled();
         }
         if passed.as_mut().is_some_and(Passed::expired) {
             stopped = true;
@@ -1905,6 +1905,7 @@ fn collect(
             wait_readable(&open, EXIT_CHECK_INTERVAL.min(remaining))?;
         }
     };
+    let timed_out = timed_out || cancelled();
     finish(child, timed_out || stopped);
     // These reads never wait for EOF. A detached child cannot keep the server blocked.
     if out_open {
@@ -1933,10 +1934,10 @@ struct Registry {
 enum Phase {
     /// Actively running: signals with `arrival > since` are forwarded to `group`.
     Running,
-    /// Wait ended without an explicit cut-short; settling signals up to `until` outside the
-    /// lock while keeping the leader unreaped so queued signals still reach `group` and count
-    /// in `forwarded`.
-    Settling { until: u64 },
+    /// Wait ended without an explicit cut-short; settling in-flight signals outside the lock
+    /// while keeping the leader unreaped and eligible for new arrivals until the natural-exit
+    /// or sweep decision closes under `REGISTRY`.
+    Settling,
     /// Running the bounded session sweep outside the registry lock while the leader stays
     /// waitable. Signals arriving during the sweep still count as this command's (keeping a
     /// `passing` command from letting stack take the default action mid-sweep), without
@@ -1972,14 +1973,14 @@ struct Named {
 impl Named {
     fn received(&self, arrival: u64, signal: libc::c_int) -> bool {
         let in_window = match self.phase {
-            Phase::Running | Phase::Sweeping => self.since < arrival,
-            Phase::Settling { until } | Phase::Reaped { until } => self.since < arrival && arrival <= until,
+            Phase::Running | Phase::Settling | Phase::Sweeping => self.since < arrival,
+            Phase::Reaped { until } => self.since < arrival && arrival <= until,
         };
         in_window && (!self.leader || signal == libc::SIGTERM)
     }
 
     fn forwards(&self) -> bool {
-        matches!(self.phase, Phase::Running | Phase::Settling { .. })
+        matches!(self.phase, Phase::Running | Phase::Settling)
     }
 }
 
@@ -2047,6 +2048,12 @@ impl Passed {
 
 #[cfg(unix)]
 static REGISTRY: std::sync::Mutex<Registry> = std::sync::Mutex::new(Registry { commands: Vec::new() });
+
+/// Notified whenever a command leaves [`Phase::Sweeping`], so a default-action signal
+/// triggered by an overlapping non-passing provider command can wait for active sweeps to
+/// finish before ending stack.
+#[cfg(unix)]
+static SWEEP_DONE: std::sync::Condvar = std::sync::Condvar::new();
 
 #[cfg(unix)]
 fn registry() -> std::sync::MutexGuard<'static, Registry> {
@@ -2259,6 +2266,23 @@ fn forwarder() -> io::Result<()> {
                             SETTLED.1.notify_all();
                             continue;
                         }
+                        // Before taking the default action (e.g. an overlapping non-passing
+                        // provider command was running), let any active session sweep finish so
+                        // secondary-group workers are not abandoned mid-sweep. `HANDLED` does
+                        // not advance, so `admitted()` admits no new commands meanwhile.
+                        let sweep_deadline = Instant::now() + SESSION_END_LIMIT + Duration::from_secs(2);
+                        while registry.commands.iter().any(|c| c.phase == Phase::Sweeping) {
+                            let Some(remaining) = sweep_deadline.checked_duration_since(Instant::now()).filter(|r| !r.is_zero()) else {
+                                break;
+                            };
+                            let (guard, waited) = SWEEP_DONE
+                                .wait_timeout(registry, remaining)
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            registry = guard;
+                            if waited.timed_out() {
+                                break;
+                            }
+                        }
                         // SAFETY: restore the default action, unblock it here and raise it in
                         // this thread, which ends stack; the lock is held until then.
                         unsafe {
@@ -2395,36 +2419,59 @@ fn retire(child: &mut OwnedChild, cut_short: bool, kill_group: bool) {
     let mut registry = registry();
     let mut until = ARRIVALS.load(std::sync::atomic::Ordering::SeqCst);
     let mut leader = false;
+    let mut already_forwarded = false;
+    let mut needs_settle = false;
     if let Some(named) = registry.commands.iter_mut().find(|c| c.group == group && c.phase == Phase::Running) {
         leader = named.leader;
-        named.phase = if cut_short {
-            if child.session && !leader {
-                Phase::Sweeping
-            } else {
-                Phase::Reaped { until }
-            }
-        } else {
-            Phase::Settling { until }
-        };
-    }
-    let was_signalled = if cut_short {
-        false
-    } else {
-        // Waits without the lock, which handling takes; the unreaped leader keeps the group's ID.
-        drop(registry);
-        settle(until);
-        registry = self::registry();
-        let settling = registry.commands.iter_mut().find(|c| c.group == group && matches!(c.phase, Phase::Settling { .. }));
-        settling.is_some_and(|named| {
-            let signalled = named.forwarded > 0;
-            named.phase = if signalled && child.session && !leader {
+        already_forwarded = named.forwarded > 0;
+        if cut_short || already_forwarded {
+            named.phase = if child.session && !leader {
                 Phase::Sweeping
             } else {
                 Phase::Reaped { until }
             };
-            signalled
-        })
-    };
+        } else {
+            named.phase = Phase::Settling;
+            needs_settle = true;
+        }
+    }
+    let mut was_signalled = already_forwarded;
+    if needs_settle {
+        // Keep the command eligible for new arrivals in `Phase::Settling` until either a
+        // forwarded signal arrives for it or all in-flight arrivals have been handled under
+        // `REGISTRY`, closing the natural-exit vs sweep decision atomically under the lock.
+        loop {
+            let pending = ARRIVALS.load(std::sync::atomic::Ordering::SeqCst);
+            if HANDLED.load(std::sync::atomic::Ordering::SeqCst) >= pending {
+                until = pending;
+                if let Some(named) = registry.commands.iter_mut().find(|c| c.group == group && c.phase == Phase::Settling) {
+                    was_signalled = named.forwarded > 0;
+                    named.phase = if was_signalled && child.session && !leader {
+                        Phase::Sweeping
+                    } else {
+                        Phase::Reaped { until }
+                    };
+                }
+                break;
+            }
+            drop(registry);
+            settle(pending);
+            registry = self::registry();
+            let Some(named) = registry.commands.iter_mut().find(|c| c.group == group && c.phase == Phase::Settling) else {
+                break;
+            };
+            if named.forwarded > 0 {
+                was_signalled = true;
+                if child.session && !leader {
+                    named.phase = Phase::Sweeping;
+                } else {
+                    until = ARRIVALS.load(std::sync::atomic::Ordering::SeqCst);
+                    named.phase = Phase::Reaped { until };
+                }
+                break;
+            }
+        }
+    }
 
     let sweep_session = child.session && !leader && (cut_short || was_signalled);
     let kill_primary = kill_group || cut_short || was_signalled;
@@ -2444,6 +2491,7 @@ fn retire(child: &mut OwnedChild, cut_short: bool, kill_group: bool) {
             named.phase = Phase::Reaped { until };
         }
         forget_settled(&mut registry);
+        SWEEP_DONE.notify_all();
         drop(registry);
         child.shutdown_helper();
         settle(until);
@@ -2468,7 +2516,7 @@ fn retire(child: &mut OwnedChild, cut_short: bool, kill_group: bool) {
 fn forget_settled(registry: &mut Registry) {
     let handled = HANDLED.load(std::sync::atomic::Ordering::SeqCst);
     registry.commands.retain(|c| match c.phase {
-        Phase::Running | Phase::Settling { .. } | Phase::Sweeping => true,
+        Phase::Running | Phase::Settling | Phase::Sweeping => true,
         Phase::Reaped { until } => until > handled,
     });
 }
@@ -3044,11 +3092,14 @@ mod tests {
         // A user's command reaped as it exited, after the signal arrived for it: nothing is
         // signalled, but the signal was its, so stack goes on and owes the signal its end.
         assert_eq!(decide(&mut [named(50, true, 0, Phase::Reaped { until: 3 })], 3, term), (vec![], true));
-        // One settling, its leader not yet reaped, is still signalled, and counts it.
-        let mut held = [named(60, true, 0, Phase::Settling { until: 3 })];
+        // One settling, its leader not yet reaped and natural-exit decision still open, stays
+        // eligible for subsequent arrivals and forwards to its group until closed into Reaped.
+        let mut held = [named(60, true, 0, Phase::Settling)];
         assert_eq!(decide(&mut held, 3, term), (vec![(60, false)], true));
-        assert_eq!(decide(&mut held, 4, term), (vec![], false), "but not for a signal after it was unnamed");
-        assert_eq!(held[0].forwarded, 1);
+        assert_eq!(decide(&mut held, 4, term), (vec![(60, false)], true));
+        assert_eq!(held[0].forwarded, 2);
+        held[0].phase = Phase::Reaped { until: 4 };
+        assert_eq!(decide(&mut held, 5, term), (vec![], false), "once closed into Reaped, later arrivals are not its");
         // One sweeping its session outside the registry lock keeps stack from taking the default
         // action if a signal arrives during the sweep, without forwarding to its killed group.
         let mut sweeping = [named(70, true, 0, Phase::Sweeping)];
@@ -3909,6 +3960,179 @@ mod tests {
     #[ignore = "run by a_forwarded_sigterm_to_captured_run_sweeps_secondary_group_worker"]
     fn forwarded_sigterm_captured_run_worker() {
         forwarded_sigterm_sweeps_secondary_group(false);
+    }
+
+    /// S1 regression 1: a second SIGTERM arriving while a retiring session command is in
+    /// `Phase::Settling` (settling the first signal before transitioning to `Phase::Sweeping`)
+    /// must still be owned by that command instead of making the forwarder take the default
+    /// action and kill Stack before the session sweep runs.
+    #[test]
+    fn a_second_signal_during_settling_still_sweeps_the_session() {
+        passes_alone("second_signal_during_settling");
+    }
+
+    #[test]
+    #[ignore = "run by a_second_signal_during_settling_still_sweeps_the_session"]
+    fn second_signal_during_settling() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
+        forwarder().unwrap();
+        let moved_file = dir.join("moved");
+        let go = dir.join("go");
+        fifo(&go);
+        let gate = READER_GATE.lock().unwrap();
+        let waits = SETTLE_WAITS.load(SeqCst);
+        let script = r#"
+            perl -e 'setpgrp(0, 0); $SIG{TERM} = "IGNORE"; open my $f, ">", "$ARGV[0].tmp" or die; print $f "$$ ", getpgrp(0), " $ARGV[1]\n"; close $f; rename "$ARGV[0].tmp", $ARGV[0]; exec "sleep", "60"' "$1" "$$" >/dev/null 2>&1 &
+            until [ -s "$1" ]; do sleep 0.05; done
+            kill -TERM $PPID
+            read _ <"$2"
+            exit 0
+        "#;
+        let moved_arg = moved_file.clone();
+        let go_arg = go.clone();
+        let runner = std::thread::spawn(move || {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", script, "sh"]).arg(&moved_arg).arg(&go_arg);
+            capture_redacted(&mut cmd, Duration::from_secs(30), 1024, None).unwrap()
+        });
+        arrived(1);
+        std::fs::write(&go, "\n").unwrap();
+        wait_for("retire to enter settling wait", || SETTLE_WAITS.load(SeqCst) > waits);
+        // Second signal arrives while the command is in Phase::Settling (arrival 2 > until 1).
+        terminate_self(2);
+        drop(gate);
+        let out = runner.join().unwrap();
+        assert_eq!(out.exit_code, Some(0));
+        assert_eq!(out.cleanup, Cleanup::Confirmed);
+        assert_eq!(passed_on(), Some(libc::SIGTERM));
+        let line = std::fs::read_to_string(&moved_file).unwrap();
+        let nums: Vec<u32> = line.split_whitespace().map(|s| s.parse().unwrap()).collect();
+        assert_eq!(nums.len(), 3, "{line:?}");
+        assert_ne!(nums[1], nums[2], "worker must be in a secondary group (pgid != sid): {nums:?}");
+        let gone = ends_soon(nums[0]);
+        unsafe { libc::kill(nums[0] as i32, libc::SIGKILL) };
+        assert!(gone, "secondary-group worker {} survived second signal during Settling", nums[0]);
+    }
+
+    /// S1 regression 2: when a non-passing provider command overlaps with a user command actively
+    /// in `Phase::Sweeping`, a SIGTERM still forwards to the provider and ends Stack, but waits
+    /// for the active session sweep to finish before taking the default action so the swept
+    /// secondary-group worker is not abandoned.
+    #[test]
+    fn a_provider_signal_waits_for_an_active_sweep_before_ending_stack() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = run_alone("provider_signal_waits_for_active_sweep", dir.path());
+        let shown = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
+        let moved_pid = pid_in(&dir.path().join("moved"));
+        let provider_pid = pid_in(&dir.path().join("provider"));
+        let moved_gone = moved_pid.is_some_and(|p| ends_soon(p as u32));
+        let provider_gone = provider_pid.is_some_and(|p| ends_soon(p as u32));
+        if let Some(p) = moved_pid {
+            unsafe { libc::kill(p, libc::SIGKILL) };
+        }
+        if let Some(p) = provider_pid {
+            unsafe { libc::kill(p, libc::SIGKILL) };
+        }
+        assert_eq!((run.exit_code, run.signal), (None, Some(libc::SIGTERM)), "{shown}");
+        assert!(provider_gone, "provider command {provider_pid:?} survived\n{shown}");
+        assert!(moved_gone, "swept secondary-group worker {moved_pid:?} survived overlapping provider SIGTERM\n{shown}");
+    }
+
+    #[test]
+    #[ignore = "run by a_provider_signal_waits_for_an_active_sweep_before_ending_stack"]
+    fn provider_signal_waits_for_active_sweep() {
+        let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
+        forwarder().unwrap();
+        let moved_file = dir.join("moved");
+        let provider_file = dir.join("provider");
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *SWEEP_HOOK.lock().unwrap() = Some(Box::new(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+        }));
+        let moved_arg = moved_file.clone();
+        let script = r#"
+            perl -e 'setpgrp(0, 0); $SIG{TERM} = "IGNORE"; exec @ARGV' sh -c 'echo $$ >"$1.tmp" && mv "$1.tmp" "$1"; exec sleep 60' sh "$1" >/dev/null 2>&1 &
+            until [ -s "$1" ]; do sleep 0.05; done
+            exec sleep 60
+        "#;
+        let sweeping = std::thread::spawn(move || {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", script, "sh"]).arg(&moved_arg);
+            capture_redacted(&mut cmd, Duration::from_millis(300), 1024, None)
+        });
+        entered_rx.recv_timeout(Duration::from_secs(10)).expect("first command reached Sweeping");
+
+        // Start an overlapping non-passing provider command under a deadline.
+        let prov_arg = provider_file.clone();
+        let _provider = std::thread::spawn(move || {
+            let _deadline = deadline_scope(Some(Instant::now() + Duration::from_secs(30)));
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", STARTS, "sh"]).arg(&prov_arg);
+            output(&mut cmd)
+        });
+        wait_for("provider command to start", || provider_file.exists());
+
+        // Deliver SIGTERM: forwarder forwards to the provider and must wait for the sweep before
+        // taking the default action.
+        terminate_self(1);
+        let provider_pid = pid_in(&provider_file).unwrap() as u32;
+        wait_for("provider command to die from forwarded SIGTERM", || !alive(provider_pid as i32));
+        // Still alive because the sweep is held! Release the sweep so it kills `moved` and then
+        // forwarder takes the default action and terminates this test process.
+        let _ = release_tx.send(());
+        let _ = sweeping.join();
+        std::thread::sleep(Duration::from_secs(20));
+        panic!("still running after active sweep finished and default action should have ended stack");
+    }
+
+    /// S1 regression 3: when MCP/call cancellation is already fired as the wrapper exits,
+    /// `collect` must still take the cut-short sweep path and stop secondary-group workers.
+    #[test]
+    fn cancellation_already_fired_at_wrapper_exit_still_sweeps_secondary_group() {
+        passes_alone("cancel_racing_wrapper_exit");
+    }
+
+    #[test]
+    #[ignore = "run by cancellation_already_fired_at_wrapper_exit_still_sweeps_secondary_group"]
+    fn cancel_racing_wrapper_exit() {
+        let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
+        let moved_file = dir.join("moved");
+        let wrapper_done = dir.join("wrapper_done");
+        let cancel = Cancel::new();
+        let cancel_at_reg = cancel.clone();
+        let done_at_reg = wrapper_done.clone();
+        // Hold right after spawn (before `collect` starts polling) until the wrapper has already
+        // launched its secondary-group worker and exited 0, then fire `cancel`. Both
+        // `child.check_exited()` and `cancelled()` are now true on the very first poll!
+        at_stage(Stage::Registered, move || {
+            wait_for("wrapper to finish and mark done", || done_at_reg.exists());
+            std::thread::sleep(Duration::from_millis(50));
+            cancel_at_reg.cancel();
+        });
+        let script = r#"
+            perl -e 'setpgrp(0, 0); $SIG{TERM} = "IGNORE"; open my $f, ">", "$ARGV[0].tmp" or die; print $f "$$ ", getpgrp(0), " $ARGV[1]\n"; close $f; rename "$ARGV[0].tmp", $ARGV[0]; exec "sleep", "60"' "$1" "$$" >/dev/null 2>&1 &
+            until [ -s "$1" ]; do sleep 0.05; done
+            touch "$2"
+            exit 0
+        "#;
+        let out = {
+            let _scope = cancellation_scope(Some(cancel));
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", script, "sh"]).arg(&moved_file).arg(&wrapper_done);
+            capture_redacted(&mut cmd, Duration::from_secs(30), 1024, None).unwrap()
+        };
+        let line = std::fs::read_to_string(&moved_file).unwrap();
+        let nums: Vec<u32> = line.split_whitespace().map(|s| s.parse().unwrap()).collect();
+        assert_eq!(nums.len(), 3, "{line:?}");
+        assert_ne!(nums[1], nums[2], "worker must be in a secondary group: {nums:?}");
+        let gone = ends_soon(nums[0]);
+        unsafe { libc::kill(nums[0] as i32, libc::SIGKILL) };
+        assert!(out.timed_out, "cancelled capture should report timed_out/cut-short");
+        assert_eq!(out.cleanup, Cleanup::Confirmed);
+        assert!(gone, "secondary-group worker {} survived cancellation racing wrapper exit", nums[0]);
     }
 
     /// While one timed-out command is held in its bounded session sweep, an independent command
