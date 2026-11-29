@@ -2509,6 +2509,24 @@ exec sleep 60"#,
     drop(input);
 }
 
+#[test]
+fn exec_with_timeout_succeeds_when_stack_inherits_ignored_sigchld() {
+    use std::os::unix::process::CommandExt;
+    let fixture = Fixture::new();
+    let mut cmd = fixture.command(&["--json", "exec", "--timeout", "10s", "--", "sh", "-c", "echo ok"]);
+    // SAFETY: signal(SIGCHLD, SIG_IGN) is async-signal-safe; simulates a parent that ignores SIGCHLD.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::signal(libc::SIGCHLD, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let result = json_result(&out);
+    assert_eq!((result["ok"].clone(), result["data"]["exit_code"].clone(), result["data"]["stdout"].clone()), (json!(true), json!(0), json!("ok\n")), "{result}");
+}
+
 /// A supervisor stand-in for the fake Pitchfork: a Python process (whose environment macOS lets
 /// its owner read, unlike a platform binary's) running until killed, outside the test's own
 /// children so it is reaped when it ends, carrying `mark` as its owner mark when given.

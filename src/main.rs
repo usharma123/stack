@@ -462,6 +462,7 @@ fn main() -> ExitCode {
         Some(stack::supervisor::PRESET) => return ExitCode::from(stack::supervisor::main_preset(&args[2..]).clamp(0, 255) as u8),
         _ => {}
     }
+    stack::process::ensure_waitable_children();
     stack::setup::use_managed_tools();
     update_call(|_| {});
     let words: Vec<String> = args.iter().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();

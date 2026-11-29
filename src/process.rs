@@ -499,6 +499,10 @@ struct OwnedChild {
     /// The child leads a session of its own (see [`own_session`]) and has not ended by itself:
     /// `terminate` ends that whole session, not only the child's group.
     session: bool,
+    /// Whether the direct child is still waitable (its PID, primary PGID and SID are reserved
+    /// from reuse). Cleared if `waitid` ever fails with `ECHILD`; once false, Stack sends no
+    /// numeric group or session signals for this child.
+    waitable: bool,
     #[cfg(target_os = "macos")]
     helper: Option<SessionHelper>,
 }
@@ -510,6 +514,7 @@ impl OwnedChild {
             terminated: false,
             status: None,
             session: false,
+            waitable: true,
             #[cfg(target_os = "macos")]
             helper: None,
         }
@@ -523,6 +528,7 @@ impl OwnedChild {
             terminated: false,
             status: None,
             session: true,
+            waitable: true,
             #[cfg(target_os = "macos")]
             helper,
         }
@@ -535,15 +541,43 @@ impl OwnedChild {
         }
     }
 
+    /// Check whether the direct child has exited without reaping it; clears `waitable` if the
+    /// child can no longer be waited on (`ECHILD`).
+    #[cfg(unix)]
+    fn check_exited(&mut self) -> io::Result<bool> {
+        match exited(&self.child) {
+            Ok(done) => Ok(done),
+            Err(e) => {
+                if e.raw_os_error() == Some(libc::ECHILD) {
+                    self.waitable = false;
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Confirm the direct child is still waitable right before numeric signalling.
+    #[cfg(unix)]
+    fn confirm_waitable(&mut self) -> bool {
+        if !self.waitable {
+            return false;
+        }
+        if !is_waitable_pid(self.child.id()) {
+            self.waitable = false;
+            return false;
+        }
+        true
+    }
+
     /// Send SIGKILL to the child's initial process group (pinned while the direct child is
     /// waitable) and to the child itself, without sweeping secondary groups or reaping.
     #[cfg(unix)]
     fn kill_primary_group(&mut self) {
-        if self.terminated {
+        if self.terminated || !self.confirm_waitable() {
             return;
         }
-        // SAFETY: the child was launched into its own process group and is not reaped yet.
-        // Negative PID targets that owned group, including descendants that hold its pipes.
+        // SAFETY: the child was launched into its own process group and was just confirmed
+        // waitable (unreaped), so its PID/PGID cannot have been reused.
         unsafe {
             libc::kill(-(self.child.id() as i32), libc::SIGKILL);
         }
@@ -554,11 +588,12 @@ impl OwnedChild {
     /// direct child remains waitable (not yet reaped).
     #[cfg(unix)]
     fn sweep_session(&mut self) {
-        if self.terminated || !self.session {
+        if self.terminated || !self.session || !self.confirm_waitable() {
             return;
         }
         end_session(
             self.child.id(),
+            &mut self.waitable,
             #[cfg(target_os = "macos")]
             self.helper.as_mut(),
         );
@@ -570,7 +605,9 @@ impl OwnedChild {
             return;
         }
         self.terminated = true;
-        self.status = self.child.wait().ok();
+        if self.waitable {
+            self.status = self.child.wait().ok();
+        }
     }
 
     /// Kill the child's process group, then reap the child. Callers observe exit with
@@ -597,6 +634,10 @@ impl OwnedChild {
             return;
         }
         self.terminated = true;
+        #[cfg(unix)]
+        if !self.confirm_waitable() {
+            return;
+        }
         let _ = self.child.kill();
         self.status = self.child.wait().ok();
     }
@@ -607,7 +648,9 @@ impl OwnedChild {
             return;
         }
         self.terminated = true;
-        self.status = self.child.wait().ok();
+        if self.waitable {
+            self.status = self.child.wait().ok();
+        }
     }
 }
 
@@ -978,6 +1021,65 @@ fn read_exact_timeout(fd: libc::c_int, buf: &mut [u8], timeout: Duration) -> Res
     Ok(true)
 }
 
+/// Ensure children spawned by this process stay waitable rather than being auto-reaped by the
+/// kernel: if `SIGCHLD` was inherited as `SIG_IGN` or carries `SA_NOCLDWAIT`, reset it to
+/// `SIG_DFL`. Called at binary startup before spawning any child.
+#[cfg(unix)]
+pub fn ensure_waitable_children() {
+    // SAFETY: inspecting and resetting SIGCHLD to SIG_DFL has no preconditions.
+    unsafe {
+        let mut old: libc::sigaction = std::mem::zeroed();
+        if libc::sigaction(libc::SIGCHLD, std::ptr::null(), &mut old) == 0
+            && (old.sa_sigaction == libc::SIG_IGN || (old.sa_flags & libc::SA_NOCLDWAIT) != 0)
+        {
+            let mut dfl: libc::sigaction = std::mem::zeroed();
+            dfl.sa_sigaction = libc::SIG_DFL;
+            libc::sigemptyset(&mut dfl.sa_mask);
+            libc::sigaction(libc::SIGCHLD, &dfl, std::ptr::null_mut());
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub fn ensure_waitable_children() {}
+
+/// Whether the current `SIGCHLD` disposition lets the kernel auto-reap exited children
+/// (`SIG_IGN` or `SA_NOCLDWAIT`), which would let a child's PID, primary PGID and SID be reused
+/// before Stack finishes signalling or sweeping it.
+#[cfg(unix)]
+fn sigchld_auto_reaps() -> bool {
+    // SAFETY: reading the current SIGCHLD disposition into zeroed memory.
+    unsafe {
+        let mut old: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(libc::SIGCHLD, std::ptr::null(), &mut old) == 0
+            && (old.sa_sigaction == libc::SIG_IGN || (old.sa_flags & libc::SA_NOCLDWAIT) != 0)
+    }
+}
+
+/// Whether `pid` is still a waitable direct child of this process (running or unreaped zombie),
+/// reserving its PID, primary PGID and SID from reuse.
+#[cfg(unix)]
+fn is_waitable_pid(pid: u32) -> bool {
+    loop {
+        // SAFETY: waitid only writes the zeroed siginfo; WNOWAIT leaves the child waitable.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if rc == 0 {
+            return true;
+        }
+        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return false;
+        }
+    }
+}
+
 /// Longest [`end_session`] keeps looking for processes that are still there.
 #[cfg(unix)]
 const SESSION_END_LIMIT: Duration = Duration::from_secs(2);
@@ -988,9 +1090,10 @@ const SESSION_END_LIMIT: Duration = Duration::from_secs(2);
 /// processes forked inside a session are in it, so everything found there descends from the
 /// command, and none of it chose to leave. Each signal is bound to a process seen in the
 /// session (on Linux via pidfd; on macOS via the in-session helper's kernel-checked `setpgid` +
-/// `kill(0, SIGKILL)`). Gives up after [`SESSION_END_LIMIT`].
+/// `kill(0, SIGKILL)`). Stops immediately without signalling if the leader loses waitability,
+/// and gives up after [`SESSION_END_LIMIT`].
 #[cfg(unix)]
-fn end_session(leader: u32, #[cfg(target_os = "macos")] mut helper: Option<&mut SessionHelper>) {
+fn end_session(leader: u32, waitable: &mut bool, #[cfg(target_os = "macos")] mut helper: Option<&mut SessionHelper>) {
     let start = Instant::now();
     #[cfg(target_os = "macos")]
     let helper_pid = helper.as_deref().and_then(SessionHelper::pid);
@@ -998,6 +1101,10 @@ fn end_session(leader: u32, #[cfg(target_os = "macos")] mut helper: Option<&mut 
     let helper_pid: Option<u32> = None;
 
     loop {
+        if !*waitable || !is_waitable_pid(leader) {
+            *waitable = false;
+            return;
+        }
         let members: Vec<_> = crate::procinfo::in_session(leader)
             .into_iter()
             .filter(|m| Some(m.pid) != helper_pid && Some(m.group) != helper_pid)
@@ -1011,6 +1118,10 @@ fn end_session(leader: u32, #[cfg(target_os = "macos")] mut helper: Option<&mut 
             if start.elapsed() >= SESSION_END_LIMIT {
                 return;
             }
+            if !is_waitable_pid(leader) {
+                *waitable = false;
+                return;
+            }
             #[cfg(target_os = "macos")]
             let has_group_helper = helper.as_deref().is_some_and(SessionHelper::available);
             #[cfg(not(target_os = "macos"))]
@@ -1018,12 +1129,12 @@ fn end_session(leader: u32, #[cfg(target_os = "macos")] mut helper: Option<&mut 
             match crate::stopping::choose_session_target(
                 member,
                 leader,
-                true,
+                *waitable,
                 cfg!(target_os = "linux"),
                 has_group_helper,
             ) {
                 crate::stopping::SessionTarget::PinnedPrimaryGroup(pgid) => {
-                    // SAFETY: `leader` is unreaped so its initial PGID is pinned.
+                    // SAFETY: `leader` was just confirmed waitable, so its initial PGID is pinned.
                     unsafe { libc::kill(-(pgid as libc::pid_t), libc::SIGKILL) };
                 }
                 crate::stopping::SessionTarget::BoundProcess => {
@@ -1051,21 +1162,26 @@ fn end_session(leader: u32, #[cfg(target_os = "macos")] mut helper: Option<&mut 
 /// Whether the child has exited, leaving it unreaped (see `OwnedChild::terminate`).
 #[cfg(unix)]
 fn exited(child: &Child) -> io::Result<bool> {
-    // SAFETY: waitid only writes the zeroed siginfo; WNOWAIT leaves the child waitable.
-    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    let rc = unsafe {
-        libc::waitid(
-            libc::P_PID,
-            child.id() as libc::id_t,
-            &mut info,
-            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-        )
-    };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
+    loop {
+        // SAFETY: waitid only writes the zeroed siginfo; WNOWAIT leaves the child waitable.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                child.id() as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if rc == 0 {
+            // With WNOHANG and nothing to report, the zeroed siginfo is left unchanged.
+            return Ok(info.si_signo != 0);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
     }
-    // With WNOHANG and nothing to report, the zeroed siginfo is left unchanged.
-    Ok(info.si_signo != 0)
 }
 
 impl Drop for OwnedChild {
@@ -1358,7 +1474,7 @@ fn collect(
         if err_open {
             err_open = drain(&mut stderr, &mut err)?;
         }
-        if exited(&child.child)? {
+        if child.check_exited()? {
             break false;
         }
         if cancelled() {
@@ -1714,9 +1830,12 @@ fn forwarder() -> io::Result<()> {
                         let mut registry = registry();
                         let (targets, goes_on) = decide(&mut registry.commands, arrival, signal);
                         for (group, leader) in &targets {
-                            // SAFETY: the group (or a leader's PID) is that of a command whose
-                            // leader is not reaped yet, and cannot be while this lock is held.
-                            unsafe { libc::kill(if *leader { *group } else { -group }, signal) };
+                            if u32::try_from(*group).is_ok_and(is_waitable_pid) {
+                                // SAFETY: the group (or a leader's PID) is that of a command whose
+                                // leader was just confirmed waitable and cannot be reaped while
+                                // this lock is held.
+                                unsafe { libc::kill(if *leader { *group } else { -group }, signal) };
+                            }
                         }
                         // Stack still owes the signal its end once the command is done, also
                         // when the command was unnamed (it was exiting) before this was read:
@@ -1812,6 +1931,11 @@ impl Drop for SpawnHook {
 /// from its naming, not from when its run gets to watching.
 #[cfg(unix)]
 fn spawn_named(command: &mut Command, passing: bool, leader: bool, spawn: impl FnOnce(&mut Command) -> io::Result<Child>) -> io::Result<(Child, Passed)> {
+    if sigchld_auto_reaps() {
+        return Err(io::Error::other(
+            "SIGCHLD is set to SIG_IGN or SA_NOCLDWAIT, so child waitability cannot be guaranteed",
+        ));
+    }
     let (mut registry, since) = admitted();
     #[cfg(test)]
     stage(Stage::Admitted);
@@ -2074,7 +2198,7 @@ pub fn run_with_deadline(command: &mut Command, timeout: Duration) -> io::Result
         let waited = set_mask(libc::SIG_SETMASK, &caller_mask).and_then(|_| {
             let start = Instant::now();
             loop {
-                if exited(&child.child)? {
+                if child.check_exited()? {
                     break Ok((false, false));
                 }
                 if start.elapsed() >= timeout {
@@ -2137,7 +2261,7 @@ pub fn run_attached(command: &mut Command) -> io::Result<std::process::ExitStatu
     let mut watch = ExitWatch::new(&child.child);
     // Whether the command was stopped after a passed-on signal, rather than exiting.
     let waited = set_mask(libc::SIG_SETMASK, &caller_mask).and_then(|_| loop {
-        if exited(&child.child)? {
+        if child.check_exited()? {
             break Ok(false);
         }
         if passed.expired() {
@@ -3317,6 +3441,124 @@ mod tests {
         let first = sweeping.join().unwrap();
         assert!(first.timed_out);
         assert!(registry().commands.is_empty(), "commands stayed registered after sweep");
+    }
+
+    #[test]
+    fn sigchld_auto_reap_is_rejected_at_library_boundary_and_restored_by_ensure_waitable_children() {
+        passes_alone("sigchld_auto_reap_boundary");
+    }
+
+    #[test]
+    #[ignore = "run by sigchld_auto_reap_is_rejected_at_library_boundary_and_restored_by_ensure_waitable_children"]
+    fn sigchld_auto_reap_boundary() {
+        let Some(_dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
+        // SAFETY: sets SIGCHLD = SIG_IGN in this isolated test process.
+        unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
+        assert!(sigchld_auto_reaps());
+        let err = run_with_deadline(&mut Command::new("true"), Duration::from_secs(5)).unwrap_err();
+        assert!(err.to_string().contains("SIGCHLD"), "{err}");
+        let err = capture_redacted(&mut Command::new("true"), Duration::from_secs(5), 1024, None).err().unwrap();
+        assert!(err.to_string().contains("SIGCHLD"), "{err}");
+
+        // Also test SA_NOCLDWAIT with default handler.
+        // SAFETY: installs SIG_DFL + SA_NOCLDWAIT in this isolated test process.
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = libc::SIG_DFL;
+            sa.sa_flags = libc::SA_NOCLDWAIT;
+            libc::sigemptyset(&mut sa.sa_mask);
+            assert_eq!(libc::sigaction(libc::SIGCHLD, &sa, std::ptr::null_mut()), 0);
+        }
+        assert!(sigchld_auto_reaps());
+        assert!(capture_redacted(&mut Command::new("true"), Duration::from_secs(5), 1024, None).is_err());
+
+        // Restoring waitability makes spawning succeed normally.
+        ensure_waitable_children();
+        assert!(!sigchld_auto_reaps());
+        let out = capture_redacted(&mut Command::new("true"), Duration::from_secs(5), 1024, None).unwrap();
+        assert_eq!(out.exit_code, Some(0));
+    }
+
+    #[test]
+    fn lost_waitability_skips_numeric_group_and_session_signalling() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("sleeper");
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", r#"sleep 60 & echo $! >"$1.tmp" && mv "$1.tmp" "$1"; exit 0"#, "sh"])
+            .arg(&pid_file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let pending = own_session(&mut command).unwrap();
+        let child = command.spawn().unwrap();
+        #[cfg(target_os = "macos")]
+        let mut owned = OwnedChild::leading_session(child, Some(pending.finish()));
+        #[cfg(not(target_os = "macos"))]
+        let mut owned = {
+            let () = pending;
+            OwnedChild::leading_session(child)
+        };
+        wait_for("background sleeper pid", || pid_file.exists());
+        let sleeper_pid = pid_in(&pid_file).unwrap();
+        // Wait for the shell leader to exit, then reap it directly out-of-band (simulating
+        // auto-reap / ECHILD) so waitability is lost while the background sleeper still runs.
+        let mut status: libc::c_int = 0;
+        // SAFETY: waiting on our own child process.
+        let reaped = unsafe { libc::waitpid(owned.child.id() as libc::pid_t, &mut status, 0) };
+        assert_eq!(reaped, owned.child.id() as libc::pid_t);
+        let err = owned.check_exited().unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ECHILD));
+        assert!(!owned.waitable);
+
+        // Once waitability is lost, `terminate` must skip numeric group and session signalling.
+        owned.terminate();
+        std::thread::sleep(Duration::from_millis(100));
+        let survived = alive(sleeper_pid);
+        // SAFETY: clean up the test's own sleeper.
+        unsafe { libc::kill(sleeper_pid, libc::SIGKILL) };
+        assert!(survived, "numeric group or session signal ran after waitability was lost");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_sigchld_ignore_auto_reap_hits_echild_and_skips_signalling() {
+        passes_alone("linux_sigchld_auto_reap_echild");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "run by linux_sigchld_ignore_auto_reap_hits_echild_and_skips_signalling"]
+    fn linux_sigchld_auto_reap_echild() {
+        let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
+        let pid_file = dir.join("sleeper");
+        let go = dir.join("go");
+        fifo(&go);
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", r#"sleep 60 & echo $! >"$1.tmp" && mv "$1.tmp" "$1"; read _ <"$2"; exit 0"#, "sh"])
+            .arg(&pid_file)
+            .arg(&go)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let () = own_session(&mut command).unwrap();
+        let child = command.spawn().unwrap();
+        let mut owned = OwnedChild::leading_session(child);
+        wait_for("background sleeper pid", || pid_file.exists());
+        let sleeper_pid = pid_in(&pid_file).unwrap();
+        // Set SIGCHLD = SIG_IGN after spawn so Linux auto-reaps the leader as soon as it exits.
+        // SAFETY: isolated child test process.
+        unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
+        std::fs::write(&go, "\n").unwrap();
+        wait_for("auto-reaped leader to hit ECHILD", || matches!(owned.check_exited(), Err(ref e) if e.raw_os_error() == Some(libc::ECHILD)));
+        assert!(!owned.waitable);
+        owned.terminate();
+        std::thread::sleep(Duration::from_millis(100));
+        let survived = alive(sleeper_pid);
+        // SAFETY: clean up the test's own sleeper.
+        unsafe { libc::kill(sleeper_pid, libc::SIGKILL) };
+        assert!(survived, "numeric group or session signal ran after Linux auto-reap ECHILD");
     }
 
     #[test]
