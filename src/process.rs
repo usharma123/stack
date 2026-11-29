@@ -571,7 +571,11 @@ impl OwnedChild {
 
     /// A child started by a command [`own_session`] prepared.
     #[cfg(unix)]
-    fn leading_session(child: Child, #[cfg(target_os = "macos")] helper: Option<SessionHelper>) -> Self {
+    fn leading_session(child: Child, pending: PendingSessionHelper) -> Self {
+        #[cfg(target_os = "macos")]
+        let helper = Some(pending.finish());
+        #[cfg(not(target_os = "macos"))]
+        let _ = pending;
         Self {
             child,
             terminated: false,
@@ -735,13 +739,16 @@ fn own_session(command: &mut Command) -> io::Result<PendingSessionHelper> {
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn own_session(command: &mut Command) -> io::Result<()> {
+struct PendingSessionHelper;
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn own_session(command: &mut Command) -> io::Result<PendingSessionHelper> {
     use std::os::unix::process::CommandExt;
     // SAFETY: setsid is async-signal-safe, as pre_exec requires.
     unsafe {
         command.pre_exec(|| if libc::setsid() < 0 { Err(io::Error::last_os_error()) } else { Ok(()) });
     }
-    Ok(())
+    Ok(PendingSessionHelper)
 }
 
 #[cfg(target_os = "macos")]
@@ -1543,16 +1550,8 @@ fn capture_with(command: &mut Command, timeout: Duration, limit: usize, redactor
             unsafe {
                 command.pre_exec(move || os_check(libc::sigprocmask(libc::SIG_SETMASK, &caller_mask, std::ptr::null_mut())));
             }
-            spawn_named(command, true, false, spawn_leading).map(|(child, passed)| {
-                #[cfg(target_os = "macos")]
-                let owned = OwnedChild::leading_session(child, Some(pending.finish()));
-                #[cfg(not(target_os = "macos"))]
-                let owned = {
-                    let () = pending;
-                    OwnedChild::leading_session(child)
-                };
-                (owned, Some(passed))
-            })
+            spawn_named(command, true, false, spawn_leading)
+                .map(|(child, passed)| (OwnedChild::leading_session(child, pending), Some(passed)))
         })
     } else {
         // SAFETY: sigprocmask is async-signal-safe, as pre_exec requires.
@@ -2375,13 +2374,7 @@ pub fn run_with_deadline(command: &mut Command, timeout: Duration) -> io::Result
             command.pre_exec(move || os_check(libc::sigprocmask(libc::SIG_SETMASK, &caller_mask, std::ptr::null_mut())));
         }
         let (child, mut passed) = spawn_named(command, true, false, Command::spawn)?;
-        #[cfg(target_os = "macos")]
-        let mut child = OwnedChild::leading_session(child, Some(pending.finish()));
-        #[cfg(not(target_os = "macos"))]
-        let mut child = {
-            let () = pending;
-            OwnedChild::leading_session(child)
-        };
+        let mut child = OwnedChild::leading_session(child, pending);
         let mut watch = ExitWatch::new(&child.child);
         // Returns Ok((timed_out, cut_short)).
         let waited = set_mask(libc::SIG_SETMASK, &caller_mask).and_then(|_| {
@@ -2968,7 +2961,7 @@ mod tests {
     }
 
     /// Wait until `done`, bounded so a schedule that never gets there fails.
-    fn wait_for(what: &str, done: impl Fn() -> bool) {
+    fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
         let until = Instant::now() + Duration::from_secs(20);
         while !done() {
             assert!(Instant::now() < until, "timed out waiting for {what}");
@@ -3688,13 +3681,7 @@ mod tests {
             .stderr(Stdio::null());
         let pending = own_session(&mut command).unwrap();
         let child = command.spawn().unwrap();
-        #[cfg(target_os = "macos")]
-        let mut owned = OwnedChild::leading_session(child, Some(pending.finish()));
-        #[cfg(not(target_os = "macos"))]
-        let mut owned = {
-            let () = pending;
-            OwnedChild::leading_session(child)
-        };
+        let mut owned = OwnedChild::leading_session(child, pending);
         wait_for("background sleeper pid", || pid_file.exists());
         let sleeper_pid = pid_in(&pid_file).unwrap();
         // Wait for the shell leader to exit, then reap it directly out-of-band (simulating
@@ -3829,9 +3816,9 @@ mod tests {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let () = own_session(&mut command).unwrap();
+        let pending = own_session(&mut command).unwrap();
         let child = command.spawn().unwrap();
-        let mut owned = OwnedChild::leading_session(child);
+        let mut owned = OwnedChild::leading_session(child, pending);
         wait_for("background sleeper pid", || pid_file.exists());
         let sleeper_pid = pid_in(&pid_file).unwrap();
         // Set SIGCHLD = SIG_IGN after spawn so Linux auto-reaps the leader as soon as it exits.
