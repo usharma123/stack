@@ -109,19 +109,34 @@ the lease is kept and `owner_unknown` says
   instant, would receive the signal instead. A group is signalled by its number on macOS only
   right after its leader was checked again, with the same gap.
 - **A command cut short does nothing more, unless it left its session.** `exec` and `run`
-  with `--timeout`, `--json` or over MCP start the command in a session of its own. When
-  the deadline passes, the call is cancelled, or the grace after a passed-on signal ends, Stack
-  kills the command's process group and then every process still in that session, whatever
-  group it moved to, before it reports `timed_out`; a `mise run` task, which mise puts in a
-  group of its own, ends with the call. Only what was forked inside a session is in it, so
-  nothing else is signalled. A process that called `setsid` left the session and is not
-  stopped: a daemon, a service `stack up` started, a nested `stack run --timeout`'s command.
-  Nor is one Stack may not signal (another user's, after `sudo`); Stack looks for two seconds.
-  Linux signals each process through a pidfd opened before its session is read again, so it
-  reaches a process of the session or none, and a kernel without pidfds (before 5.3) gets only
-  the group signal. macOS signals each process's group by its number right after seeing the
-  process in the session, with the gap described under stopping. A command that ends by
-  itself in time keeps what it started outside its own group, as before.
+  with `--timeout`, `--json` (even without `--timeout`) or over MCP start the command in a
+  session of its own, so it has no controlling terminal (opening `/dev/tty` fails with `ENXIO`,
+  and stdin is `/dev/null`; plain `exec`/`run --timeout` still inherits stdout and stderr even
+  when they are TTYs). When the deadline passes, the call is cancelled, a forwarded
+  `SIGTERM`/`SIGINT`/`SIGHUP` interrupts the command (even if the wrapper exits promptly on the
+  first signal), or the grace after a forwarded signal ends, Stack kills the command's primary
+  process group while the direct child stays waitable and then sweeps every process still in
+  that session, whatever secondary process group it moved to (confirming with two consecutive
+  empty scans) before returning; a `mise run` task, which mise puts in a group of its own, ends
+  with the call. Stack never sends a numeric group signal to an unpinned secondary process
+  group: on Linux each secondary process is signalled individually through a `pidfd` opened
+  before its session is read again, after verifying `/proc` matches this PID namespace; on
+  macOS an in-session helper (reparented to PID 1, in its own group) forks a disposable child
+  to join each secondary group via the kernel's same-session `setpgid` check before sending
+  `kill(0, SIGKILL)` to its own pinned group. Only what was forked inside the session is in it,
+  so nothing else is signalled. A process that called `setsid` left the session and is not
+  stopped: a daemon, a service `stack up` started, or a nested timed command. Stack skips
+  numeric group and session signalling whenever waitability of the direct child is lost
+  (`ECHILD`; the `stack` binary resets inherited ignored `SIGCHLD` to default at startup).
+  **Limits:** cleanup is bounded to two seconds and cannot be confirmed on Linux kernels without
+  pidfds (before 5.3), in restricted containers where seccomp denies `pidfd_open` or
+  `pidfd_send_signal` or `/proc` belongs to another PID namespace, for processes Stack lacks
+  permission to kill (another user's, after `sudo`), or if the macOS in-session helper is
+  unavailable. In those cases Stack does not claim the command was killed: timeouts keep exit
+  124 (`timed_out`) and report `cleanup.status` as `"unverifiable"` or `"still_running"` (with
+  `reason` and any observed `pids`) in `error.details[0].cleanup` and in the plain CLI
+  diagnostic. A command that ends by itself in time (with no deadline expiry, cancellation or
+  forwarded signal) keeps what it started outside its primary group, as before.
 - **`down` confirms only what is gone.** `down` reports a checkout confirmed only once its
   services' processes are gone, their ports closed, and no command Stack started for it
   (`exec`, `run`, an MCP call) still runs, or could be shown to. `down` itself signals no such

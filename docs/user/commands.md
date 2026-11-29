@@ -358,24 +358,36 @@ neither mark, and `[env]` cannot set it.
   reaching another server. `--require <service>` or `--require-all` refuses to run instead
   (`service_unavailable`). Repeat `--require` for several services (`--require postgres
   --require redis`); `--require postgres,redis` names one service called `postgres,redis`.
-- `--timeout` counts from the call. When it expires the command is killed with everything it
-  started that is still in its session, whatever process group that moved to (mise gives each
-  task its own), and Stack exits 124 (`timed_out`). What called `setsid` to outlive the command
-  (a daemon, a `stack up` service) is left running.
+- `--timeout` counts from the call. The command starts in a session of its own with stdin set
+  to `/dev/null` and no controlling terminal (opening `/dev/tty` returns `ENXIO`; inherited
+  stdout and stderr can still be TTYs). When the deadline expires, Stack kills the command's
+  primary group and sweeps everything it started that is still in its session, whatever process
+  group that moved to (mise gives each task its own), and exits 124 (`timed_out`). When
+  cleanup cannot be confirmed (for example an unsupported kernel, a restricted container or
+  another user's process), the diagnostic and `details[0].cleanup` say so instead of claiming
+  the command was killed; see [guarantees](guarantees.md). What called `setsid` to outlive the
+  command (a daemon, a `stack up` service) is left running.
 - Several `exec` calls in one checkout plan at the same time, so a test runner that fans out
   does not queue behind itself. `up`, `restart`, `down`, `compile` and `gc` still run alone:
   they wait for commands that are being planned, and new ones wait for them. `run`, and `exec`
   with `--up` or `--install` while it starts or installs, run alone too.
 - With `--json`, at most 64 KiB of each output stream is captured into the result (the end is
   kept; `stdout_truncated`, `stderr_truncated`, `stdout_bytes` and `stderr_bytes` say what was
-  dropped), and Stack exits with the command's exit code. A command a signal ended has `exit_code: null` and
-  `signal: <number>`, and Stack exits 128 plus the signal, with or without `--json`.
+  dropped), and Stack exits with the command's exit code. Captured commands (`--json`, even
+  without `--timeout`, and MCP) also run in a session of their own with stdin `/dev/null` and
+  no controlling terminal (`/dev/tty` returns `ENXIO`); plain interactive `stack exec` and
+  `stack run` without `--timeout` or `--json` keep the terminal's foreground group and
+  `/dev/tty`. A command a signal ended has `exit_code: null` and `signal: <number>`, and Stack
+  exits 128 plus the signal, with or without `--json`.
 - **Cancelling.** SIGINT, SIGTERM or SIGHUP sent to Stack is passed on to the command, and Stack
   waits for it rather than exit and leave it running. A command still running 10 seconds later,
-  or when a second signal comes, is killed with its process group. Without a terminal (an agent
-  or CI runner) the command has its own process group, so each signal reaches everything it
-  started, and whatever is left of the group once it ends is killed. On a terminal the command
-  stays in the terminal's foreground group (so it can read the terminal and gets Ctrl-C
+  or when a second signal comes, is killed with its process group. For `--timeout`, `--json`
+  and MCP calls, any forwarded interruption also sweeps remaining processes in secondary groups
+  of the command's session — even if the wrapper exits promptly on the first signal — while
+  leaving processes that called `setsid` running. Without a terminal (an agent or CI runner)
+  an untimed command has its own process group, so each signal reaches everything it started,
+  and whatever is left of the group once it ends is killed. On a terminal an untimed plain
+  command stays in the terminal's foreground group (so it can read the terminal and gets Ctrl-C
   directly), and a SIGTERM sent to Stack alone is passed on to the command itself. `run` behaves
   the same. A SIGKILL cannot be passed on.
 - `--secret KEY` (repeatable) grants a named fnox secret. See [secrets](secrets.md).
