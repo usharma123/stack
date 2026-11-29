@@ -38,11 +38,19 @@ diagnose() {
   done
   return 0
 }
-# Whether a process a task recorded is still running.
+# Whether a process a task recorded is still running. Zombies have exited and cannot write the
+# final marker, so a container whose PID 1 delays reaping must not fail this check.
 task_runs() {
-  local pid when
+  local pid when stat rest words=()
   while read -r pid when; do
-    if alive "$pid" "$when"; then return 0; fi
+    [[ -n "$when" ]] || continue
+    words=()
+    read -r -a words <<<"$(ps -o stat=,lstart= -p "$pid" 2>/dev/null || true)"
+    if [[ -n "${words[1]+x}" ]]; then
+      stat="${words[0]}"
+      rest="${words[*]:1}"
+      if [[ "$rest" == "$when" && "${stat:0:1}" != Z ]]; then return 0; fi
+    fi
   done <"$started"
   return 1
 }
