@@ -199,6 +199,8 @@ pub struct Client {
     agent: ureq::Agent,
     token: RefCell<Option<(String, String)>>,
     credential_origin: RefCell<Option<String>>,
+    #[cfg(test)]
+    credentials: Option<CredentialEnv>,
 }
 
 impl Default for Client {
@@ -223,7 +225,15 @@ impl Client {
             agent: ureq::Agent::with_parts(config, bounded_connector(), resolver),
             token: RefCell::new(None),
             credential_origin: RefCell::new(None),
+            #[cfg(test)]
+            credentials: None,
         }
+    }
+
+    #[cfg(test)]
+    fn with_credentials(mut self, credentials: CredentialEnv) -> Self {
+        self.credentials = Some(credentials);
+        self
     }
 }
 
@@ -746,6 +756,10 @@ impl Client {
     /// Credentials go only to the origin the operator bound them to (see [`CredentialEnv`]),
     /// and through it only to its own or an approved token service.
     fn authenticate(&self, challenge: &str, challenged: &Url, registry: &str) -> Result<()> {
+        #[cfg(test)]
+        if let Some(credentials) = &self.credentials {
+            return self.authenticate_with(challenge, challenged, registry, credentials);
+        }
         self.authenticate_with(challenge, challenged, registry, &CredentialEnv::from_env())
     }
 
@@ -1503,7 +1517,13 @@ mod tests {
         let port = closed.local_addr().unwrap().port();
         drop(closed);
         let realm = Url::parse(&format!("http://127.0.0.1:{port}/realm-path?scope=dummy-scope")).unwrap();
-        let transport = ureq::get(realm.as_str()).call().unwrap_err();
+        let transport = ureq::Agent::config_builder()
+            .proxy(None)
+            .build()
+            .new_agent()
+            .get(realm.as_str())
+            .call()
+            .unwrap_err();
         let err = auth_err(&realm, "http://127.0.0.1", transport);
         assert_eq!(err.code, "oci_unreachable");
         assert!(!err.message.contains("realm-path") && !err.message.contains("dummy-scope"), "{}", err.message);
@@ -2241,7 +2261,8 @@ mod tests {
             ("body", 1, "timeout: global"),
         ] {
             let lookups = StalledLookups::new();
-            let client = Client::with_resolver(lookups.resolver(answered, addr, MAX_LOOKUPS));
+            let client = Client::with_resolver(lookups.resolver(answered, addr, MAX_LOOKUPS))
+                .with_credentials(env(None, None, None));
             let url = format!("http://localhost:{port}/v2/x/manifests/{path}");
             let requests = seen.lock().unwrap().len();
             let start = std::time::Instant::now();
@@ -2419,7 +2440,10 @@ mod tests {
             }
         });
         let r = Reference::parse(&format!("{addr}/bundle:1")).unwrap();
-        let err = Client::default().resolve(&r).unwrap_err();
+        let err = Client::default()
+            .with_credentials(env(None, None, None))
+            .resolve(&r)
+            .unwrap_err();
         assert_eq!(err.code, "oci_failed", "{err:?}");
         assert!(err.message.contains("HTTP 600"), "{}", err.message);
         for hidden in ["secret-token-path", "secret-scope", "secret-token-body"] {
@@ -2441,7 +2465,10 @@ mod tests {
             }
         });
         let r = Reference::parse(&format!("{addr}/bundle:1")).unwrap();
-        let err = Client::default().resolve(&r).unwrap_err();
+        let err = Client::default()
+            .with_credentials(env(None, None, None))
+            .resolve(&r)
+            .unwrap_err();
         assert_eq!(err.code, "oci_auth_untrusted", "{err:?}");
     }
 

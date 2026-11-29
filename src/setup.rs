@@ -156,14 +156,18 @@ fn version(mise: &Path) -> Option<String> {
 }
 
 fn download(url: &str) -> Result<Vec<u8>> {
-    let fail = |why: String| {
-        StackError::new("setup_failed", format!("cannot download {url}: {why}")).hint(MISE_INSTALL_HINT)
-    };
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(DOWNLOAD_TIMEOUT))
         .timeout_connect(Some(std::time::Duration::from_secs(30)))
         .max_redirects(5)
         .build();
+    download_with(url, config)
+}
+
+fn download_with(url: &str, config: ureq::config::Config) -> Result<Vec<u8>> {
+    let fail = |why: String| {
+        StackError::new("setup_failed", format!("cannot download {url}: {why}")).hint(MISE_INSTALL_HINT)
+    };
     let resp = ureq::Agent::with_parts(
         config,
         crate::oci::bounded_connector(),
@@ -315,38 +319,73 @@ mod tests {
         assert!(asset().is_some(), "stack ships for this platform, so setup must too");
     }
 
+    struct OneShotFixture {
+        addr: std::net::SocketAddr,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl OneShotFixture {
+        fn spawn(response: Vec<u8>) -> Self {
+            use std::io::{BufRead, BufReader, Write};
+            use std::sync::atomic::{AtomicBool, Ordering};
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let stop = std::sync::Arc::new(AtomicBool::new(false));
+            let stop_flag = stop.clone();
+            let handle = std::thread::spawn(move || {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                if stop_flag.load(Ordering::SeqCst) {
+                    return;
+                }
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
+                if let Ok(clone) = stream.try_clone() {
+                    let mut reader = BufReader::new(clone);
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                        line.clear();
+                    }
+                }
+                let _ = stream.write_all(&response);
+            });
+            Self { addr, stop, handle: Some(handle) }
+        }
+    }
+
+    impl Drop for OneShotFixture {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = std::net::TcpStream::connect_timeout(&self.addr, std::time::Duration::from_millis(100));
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn direct_download_config() -> ureq::config::Config {
+        ureq::Agent::config_builder()
+            .timeout_global(Some(DOWNLOAD_TIMEOUT))
+            .timeout_connect(Some(std::time::Duration::from_secs(30)))
+            .max_redirects(5)
+            .proxy(None)
+            .build()
+    }
+
     #[test]
     fn download_rejects_unsuccessful_status_codes_before_reading_the_body() {
-        use std::io::{BufRead, BufReader, Write};
-        // Return HTTP 600 with a declared body that is never sent: if download tried to read the
-        // body before checking the status, this would stall until the server closes the socket.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        let handle = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut line = String::new();
-            while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
-                line.clear();
-            }
-            let _ = write!(
-                stream,
-                "HTTP/1.1 600 Fixture\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n"
-            );
-            let _ = done_rx.recv_timeout(std::time::Duration::from_secs(2));
-        });
-        let start = std::time::Instant::now();
-        let err = download(&format!("http://{addr}/mise.tar.gz")).unwrap_err();
-        let elapsed = start.elapsed();
-        let _ = done_tx.send(());
-        handle.join().unwrap();
+        // Return HTTP 600 with a positive Content-Length and immediately close with an empty body:
+        // attempting to read the body before checking the status produces premature EOF instead of
+        // `http status: 600`.
+        let fixture = OneShotFixture::spawn(
+            b"HTTP/1.1 600 Fixture\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n".to_vec(),
+        );
+        let err = download_with(&format!("http://{}/mise.tar.gz", fixture.addr), direct_download_config()).unwrap_err();
+        drop(fixture);
         assert_eq!(err.code, "setup_failed", "{err:?}");
         assert!(err.message.contains("http status: 600"), "{}", err.message);
-        assert!(
-            elapsed < std::time::Duration::from_secs(1),
-            "download waited to read the body on status 600: {elapsed:?}"
-        );
 
         // Unsuccessful 3xx (304) and 4xx (404) fail with setup_failed; 200 returns the body.
         for (status, body, expected_ok) in [
@@ -354,25 +393,15 @@ mod tests {
             (404, b"missing".as_slice(), false),
             (200, b"archive-bytes".as_slice(), true),
         ] {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let addr = listener.local_addr().unwrap();
-            let body_vec = body.to_vec();
-            let handle = std::thread::spawn(move || {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut line = String::new();
-                while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
-                    line.clear();
-                }
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body_vec.len()
-                );
-                let _ = stream.write_all(&body_vec);
-            });
-            let result = download(&format!("http://{addr}/mise.tar.gz"));
-            handle.join().unwrap();
+            let mut response = format!(
+                "HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            response.extend_from_slice(body);
+            let fixture = OneShotFixture::spawn(response);
+            let result = download_with(&format!("http://{}/mise.tar.gz", fixture.addr), direct_download_config());
+            drop(fixture);
             if expected_ok {
                 assert_eq!(result.unwrap(), body);
             } else {
