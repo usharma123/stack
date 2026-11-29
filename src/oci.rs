@@ -336,23 +336,30 @@ impl<In: Transport, C: Connector<()>> Connector<In> for BoundedTcpConnector<C> {
         if let Some(transport) = chained {
             return Ok(Some(Either::A(transport)));
         }
-        remaining_timeout(details)?;
+        let (_, initial_timeout) = remaining_timeout(details)?;
         if details.addrs.is_empty() {
             return self.inner.connect(details, None).map(|t| t.map(Either::B));
         }
 
+        // Preserve ureq's geometric series shares from the original budget and address count so
+        // address-specific failures keep the current weight, while capping every attempt by the
+        // live remaining budget.
+        let num_addrs = details.addrs.len();
+        let total_weight = 2.0 * (1.0 - 0.5_f64.powi(num_addrs as i32));
+        let mut weight = 1.0_f64;
+
         let mut last_err: Option<ureq::Error> = None;
         for (index, addr) in details.addrs.iter().enumerate() {
             let (now, mut timeout) = remaining_timeout(details)?;
-            let remaining_addrs = details.addrs.len() - index;
-            if let UreqDuration::Exact(remaining) = timeout.after {
-                let per_addr = if remaining_addrs == 1 {
+            if let (UreqDuration::Exact(original), UreqDuration::Exact(remaining)) =
+                (initial_timeout.after, timeout.after)
+            {
+                let per_addr = if index + 1 == num_addrs {
                     remaining
                 } else {
-                    let total_weight = 2.0 * (1.0 - 0.5_f64.powi(remaining_addrs as i32));
-                    Duration::from_secs_f64(remaining.as_secs_f64() / total_weight)
-                        .min(remaining)
-                        .max(Duration::from_nanos(1))
+                    let nominal =
+                        Duration::from_secs_f64(original.as_secs_f64() * weight / total_weight);
+                    nominal.min(remaining).max(Duration::from_nanos(1))
                 };
                 timeout.after = per_addr.into();
             }
@@ -377,10 +384,12 @@ impl<In: Transport, C: Connector<()>> Connector<In> for BoundedTcpConnector<C> {
                 Ok(None) => continue,
                 Err(ureq::Error::Io(e)) if is_addr_specific_error(&e) => {
                     last_err = Some(ureq::Error::Io(e));
+                    continue;
                 }
                 Err(ureq::Error::Timeout(_)) => {
                     remaining_timeout(details)?;
                     last_err = Some(ureq::Error::Timeout(ureq::Timeout::Connect));
+                    weight /= 2.0;
                 }
                 Err(e) => return Err(e),
             }
@@ -2668,5 +2677,153 @@ mod tests {
         assert!(res.is_ok(), "{res:?}");
         assert_eq!(seen.len(), 2);
         assert_eq!(seen[1], (a2, UreqDuration::from_millis(80)));
+    }
+
+    /// Inner connector whose scripted attempts time out at the assigned per-address cap.
+    #[derive(Debug)]
+    struct CappedConnector {
+        clock: Arc<std::sync::Mutex<UreqInstant>>,
+        attempts: Arc<std::sync::Mutex<Vec<(SocketAddr, UreqDuration)>>>,
+        outcomes: std::sync::Mutex<
+            std::collections::VecDeque<(Duration, std::result::Result<(), ureq::Error>)>,
+        >,
+    }
+
+    impl Connector<()> for CappedConnector {
+        type Out = ();
+
+        fn connect(
+            &self,
+            details: &ConnectionDetails,
+            _chained: Option<()>,
+        ) -> std::result::Result<Option<Self::Out>, ureq::Error> {
+            assert_eq!(details.addrs.len(), 1, "each attempt tries one address");
+            self.attempts
+                .lock()
+                .unwrap()
+                .push((details.addrs[0], details.timeout.after));
+            let (needed, outcome) = self.outcomes.lock().unwrap().pop_front().unwrap();
+            let mut now = self.clock.lock().unwrap();
+            if let UreqDuration::Exact(cap) = details.timeout.after {
+                if needed > cap {
+                    *now = *now + UreqDuration::from(cap);
+                    return Err(ureq::Error::Timeout(ureq::Timeout::Connect));
+                }
+            }
+            *now = *now + UreqDuration::from(needed);
+            drop(now);
+            outcome.map(|()| Some(()))
+        }
+    }
+
+    #[test]
+    fn bounded_tcp_connector_preserves_address_fallback_shares_within_budget() {
+        use std::collections::VecDeque;
+        use ureq::unversioned::resolver::Resolver as UreqResolver;
+
+        let run = |addrs: &[SocketAddr],
+                   budget: Duration,
+                   outcomes: Vec<(Duration, std::result::Result<(), ureq::Error>)>| {
+            let start = UreqInstant::now();
+            let clock = Arc::new(std::sync::Mutex::new(start));
+            let attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let connector = BoundedTcpConnector::new(CappedConnector {
+                clock: clock.clone(),
+                attempts: attempts.clone(),
+                outcomes: std::sync::Mutex::new(VecDeque::from(outcomes)),
+            });
+            let resolver = DefaultResolver::default();
+            let mut resolved = resolver.empty();
+            for addr in addrs {
+                resolved.push(*addr);
+            }
+            let uri: Uri = "http://registry.example/v2/x/manifests/1".parse().unwrap();
+            let config = ureq::Agent::config_builder().build();
+            let current_time = {
+                let clock = clock.clone();
+                Arc::new(move || *clock.lock().unwrap())
+            };
+            let details = ConnectionDetails {
+                uri: &uri,
+                addrs: resolved,
+                config: &config,
+                request_level: false,
+                resolver: &resolver,
+                now: start,
+                timeout: NextTimeout {
+                    after: budget.into(),
+                    reason: ureq::Timeout::Global,
+                    ..NextTimeout::default()
+                },
+                current_time,
+                run_connector: Arc::new(|_| Err(ureq::Error::ConnectionFailed)),
+                register_shutdown: Arc::new(|_| Ok(())),
+            };
+            let result = connector.connect(&details, None::<()>);
+            let seen = attempts.lock().unwrap().clone();
+            let elapsed = match (*clock.lock().unwrap(), start) {
+                (UreqInstant::Exact(end), UreqInstant::Exact(begin)) => {
+                    end.saturating_duration_since(begin)
+                }
+                _ => Duration::ZERO,
+            };
+            (result, seen, elapsed)
+        };
+
+        let a1: SocketAddr = "127.0.0.1:10101".parse().unwrap();
+        let a2: SocketAddr = "127.0.0.1:10102".parse().unwrap();
+        let a3: SocketAddr = "127.0.0.1:10103".parse().unwrap();
+        let refused = || Err(ureq::Error::Io(io::Error::from(io::ErrorKind::ConnectionRefused)));
+
+        // 1. After an address-specific refusal at 30 ms of a 100 ms budget across 3 addresses,
+        // the geometric weight is preserved so the second address still gets ~57 ms (not 46.67 ms)
+        // and connects at 80 ms.
+        let (res, seen, elapsed) = run(
+            &[a1, a2, a3],
+            Duration::from_millis(100),
+            vec![
+                (Duration::from_millis(30), refused()),
+                (Duration::from_millis(50), Ok(())),
+                (Duration::ZERO, refused()),
+            ],
+        );
+        assert!(res.is_ok(), "second viable address should connect: {res:?}, seen={seen:?}");
+        assert_eq!(seen.len(), 2, "third address should not be tried after second connects: {seen:?}");
+        assert_eq!(seen[1].0, a2);
+        assert!(*seen[1].1 >= Duration::from_millis(50), "a2 cap too small: {:?}", seen[1].1);
+        assert!(*seen[1].1 <= Duration::from_millis(70), "a2 cap exceeded remaining: {:?}", seen[1].1);
+        assert_eq!(elapsed, Duration::from_millis(80));
+
+        // 2. When the first address times out at its share (~57 ms), the second still gets its
+        // halved nominal share (~28.5 ms) and connects if viable within remaining budget.
+        let (res, seen, elapsed) = run(
+            &[a1, a2, a3],
+            Duration::from_millis(100),
+            vec![
+                (Duration::from_millis(200), Ok(())),
+                (Duration::from_millis(25), Ok(())),
+                (Duration::ZERO, refused()),
+            ],
+        );
+        assert!(res.is_ok(), "fallback after timeout should connect: {res:?}, seen={seen:?}");
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert_eq!(seen[1].0, a2);
+        assert!(elapsed <= Duration::from_millis(100), "overran budget: {elapsed:?}");
+
+        // 3. Each nominal share (~57.14 ms) is still capped by actual remaining budget (50 ms) so
+        // an address needing 55 ms cannot overrun the 100 ms overall deadline.
+        let (res, seen, elapsed) = run(
+            &[a1, a2, a3],
+            Duration::from_millis(100),
+            vec![
+                (Duration::from_millis(50), refused()),
+                (Duration::from_millis(55), Ok(())),
+                (Duration::ZERO, Ok(())),
+            ],
+        );
+        assert!(matches!(res, Err(ureq::Error::Timeout(ureq::Timeout::Global))), "{res:?}");
+        assert_eq!(seen.len(), 2, "a3 must not run after budget spent: {seen:?}");
+        assert_eq!(*seen[1].1, Duration::from_millis(50));
+        assert_eq!(elapsed, Duration::from_millis(100));
     }
 }
