@@ -34,7 +34,15 @@ thread_local! {
 /// what was launched is still recorded within a [`grace_scope`]. Cancelling is the deadline
 /// path, not a separate one.
 #[derive(Clone, Debug, Default)]
-pub struct Cancel(std::sync::Arc<std::sync::OnceLock<Instant>>);
+pub struct Cancel(std::sync::Arc<CancelState>);
+
+#[derive(Debug, Default)]
+struct CancelState {
+    fired: std::sync::OnceLock<Instant>,
+    /// Whether deferred signal shutdown took ownership of an unconfirmed cleanup report from a
+    /// command in this call, so MCP cancellation suppresses its duplicate stderr warning.
+    shutdown_owned_report: std::sync::atomic::AtomicBool,
+}
 
 impl Cancel {
     pub fn new() -> Self {
@@ -43,16 +51,32 @@ impl Cancel {
 
     /// Fire it; the first call fixes when.
     pub fn cancel(&self) {
-        let _ = self.0.set(Instant::now());
+        let _ = self.0.fired.set(Instant::now());
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.0.get().is_some()
+        self.0.fired.get().is_some()
     }
 
     fn fired_at(&self) -> Option<Instant> {
-        self.0.get().copied()
+        self.0.fired.get().copied()
     }
+
+    #[cfg(unix)]
+    fn mark_shutdown_owned_report(&self) {
+        self.0.shutdown_owned_report.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether deferred signal shutdown has taken ownership of this call's unconfirmed cleanup
+    /// report (either directly during retirement or by draining its saved `Reaped` diagnostic).
+    pub fn shutdown_owned_report(&self) -> bool {
+        self.0.shutdown_owned_report.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[cfg(unix)]
+fn current_call() -> Option<Cancel> {
+    CALL.with(|c| c.borrow().clone())
 }
 
 /// Restores the enclosing deadline (and the call's [`Cancel`], where the scope replaced it)
@@ -2390,8 +2414,9 @@ struct Named {
     leader: bool,
     forwarded: u32,
     /// Unconfirmed cleanup diagnostic captured when a `passing` user command retires before
-    /// deferred shutdown starts, kept on `Phase::Reaped { until }` until `HANDLED >= until`.
-    unconfirmed: Option<String>,
+    /// deferred shutdown starts, kept on `Phase::Reaped { until }` until `HANDLED >= until`,
+    /// paired with the owning call's [`Cancel`] so ownership transfer is tracked per command.
+    unconfirmed: Option<(String, Option<Cancel>)>,
 }
 
 #[cfg(unix)]
@@ -2800,15 +2825,9 @@ pub fn wait_for_deferred_shutdown() {
 #[cfg(not(unix))]
 pub fn wait_for_deferred_shutdown() {}
 
-/// Whether deferred signal shutdown has claimed process termination and stderr reporting.
-#[cfg(unix)]
-pub fn deferred_shutdown_active() -> bool {
+#[cfg(all(unix, test))]
+pub(crate) fn deferred_shutdown_claimed_for_test() -> bool {
     registry().shutting_down.is_some()
-}
-
-#[cfg(not(unix))]
-pub fn deferred_shutdown_active() -> bool {
-    false
 }
 
 /// Write `bytes` best-effort to stderr within `budget`, without holding `REGISTRY` or Rust's
@@ -3272,7 +3291,10 @@ fn forwarder() -> io::Result<()> {
                             let mut pending_diags = Vec::new();
                             for command in registry.commands.iter_mut() {
                                 if command.passing && command.eligible_for_signal(signal) {
-                                    if let Some(diag) = command.unconfirmed.take() {
+                                    if let Some((diag, call)) = command.unconfirmed.take() {
+                                        if let Some(call) = call {
+                                            call.mark_shutdown_owned_report();
+                                        }
                                         pending_diags.push(diag);
                                     }
                                 }
@@ -3601,10 +3623,14 @@ fn retire(child: &mut OwnedChild, cut_short: bool, kill_group: bool) {
     if let Some(named) = registry.commands.iter_mut().find(|c| c.group == group && c.phase == Phase::Sweeping) {
         if named.passing && !child.cleanup.confirmed() {
             if let Some(diag) = format_shutdown_diagnostic(&named.program, named.group, &child.cleanup, child.reap_error.as_deref()) {
+                let call = current_call();
                 if shutting_down {
+                    if let Some(call) = call {
+                        call.mark_shutdown_owned_report();
+                    }
                     immediate_diagnostic = Some(diag);
                 } else {
-                    named.unconfirmed = Some(diag);
+                    named.unconfirmed = Some((diag, call));
                 }
             }
         }
@@ -6448,7 +6474,11 @@ mod tests {
                     .any(|c| c.passing && c.group == user_pid && matches!(c.phase, Phase::Reaped { until: 1 }))
         });
         // Now dispatch SIGTERM after the unconfirmed user command is already `Phase::Reaped`.
+        assert!(!cancel.shutdown_owned_report(), "ownership must not transfer before dispatcher drains the report");
         drop(gate);
+        wait_for("dispatcher to transfer saved unconfirmed report ownership", || {
+            cancel.shutdown_owned_report()
+        });
         std::thread::sleep(Duration::from_secs(10));
         panic!("still running after deferred shutdown should have reported and terminated");
     }
@@ -6585,6 +6615,10 @@ mod tests {
         let _ = user_cmd.join().unwrap();
         let _ = provider.join().unwrap();
         assert_eq!(passed_on(), Some(libc::SIGTERM));
+        assert!(
+            cancel.shutdown_owned_report(),
+            "retiring under active deferred shutdown must mark the call's report as dispatcher-owned"
+        );
 
         // Entering `wait_for_deferred_shutdown()` fires `SHUTDOWN_EXIT_WAIT_HOOK`, starting the
         // diagnostic writer budget and releasing the sink only after main is in the exit wait.
