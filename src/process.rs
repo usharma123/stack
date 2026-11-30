@@ -1,4 +1,17 @@
 //! Bounded command capture with process-group cleanup on Unix, and operation deadlines.
+//!
+//! # Preconditions for callers on Unix
+//!
+//! Numeric primary-group signalling and session sweeping rely on keeping each spawned direct child
+//! waitable (unreaped) until retirement finishes, which reserves its PID, primary PGID, and SID
+//! from kernel reuse. Library callers must ensure:
+//!
+//! - **Exclusive wait ownership:** no external waiter (`wait`, `waitpid`, `waitid`, or a signal
+//!   handler reaping children) reaps children spawned through this module.
+//! - **Stable `SIGCHLD` disposition:** `SIGCHLD` is not set to `SIG_IGN` and does not carry
+//!   `SA_NOCLDWAIT`, and is not changed to auto-reap while commands are running. The `stack`
+//!   binary establishes this at startup via [`ensure_waitable_children`]; spawning fails closed if
+//!   the current disposition auto-reaps or cannot be inspected.
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -1397,39 +1410,66 @@ fn read_exact_timeout(fd: libc::c_int, buf: &mut [u8], timeout: Duration) -> Res
     Ok(true)
 }
 
+/// Pure check of a `sigaction(SIGCHLD, NULL, &old)` result: fails closed on syscall error as well
+/// as on `SIG_IGN` or `SA_NOCLDWAIT`.
+#[cfg(unix)]
+fn sigchld_disposition_allows_wait(
+    rc: libc::c_int,
+    sa_sigaction: libc::sighandler_t,
+    sa_flags: libc::c_int,
+) -> Result<(), &'static str> {
+    if rc != 0 {
+        return Err("cannot inspect SIGCHLD disposition, so child waitability cannot be guaranteed");
+    }
+    if sa_sigaction == libc::SIG_IGN || (sa_flags & libc::SA_NOCLDWAIT) != 0 {
+        return Err("SIGCHLD is set to SIG_IGN or SA_NOCLDWAIT, so child waitability cannot be guaranteed");
+    }
+    Ok(())
+}
+
 /// Ensure children spawned by this process stay waitable rather than being auto-reaped by the
 /// kernel: if `SIGCHLD` was inherited as `SIG_IGN` or carries `SA_NOCLDWAIT`, reset it to
-/// `SIG_DFL`. Called at binary startup before spawning any child.
+/// `SIG_DFL`. Called at binary startup before spawning any child; fails closed if `SIGCHLD`
+/// cannot be inspected or reset.
 #[cfg(unix)]
-pub fn ensure_waitable_children() {
+pub fn ensure_waitable_children() -> io::Result<()> {
     // SAFETY: inspecting and resetting SIGCHLD to SIG_DFL has no preconditions.
     unsafe {
         let mut old: libc::sigaction = std::mem::zeroed();
-        if libc::sigaction(libc::SIGCHLD, std::ptr::null(), &mut old) == 0
-            && (old.sa_sigaction == libc::SIG_IGN || (old.sa_flags & libc::SA_NOCLDWAIT) != 0)
-        {
+        os_check(libc::sigaction(libc::SIGCHLD, std::ptr::null(), &mut old))?;
+        if old.sa_sigaction == libc::SIG_IGN || (old.sa_flags & libc::SA_NOCLDWAIT) != 0 {
             let mut dfl: libc::sigaction = std::mem::zeroed();
             dfl.sa_sigaction = libc::SIG_DFL;
             libc::sigemptyset(&mut dfl.sa_mask);
-            libc::sigaction(libc::SIGCHLD, &dfl, std::ptr::null_mut());
+            os_check(libc::sigaction(libc::SIGCHLD, &dfl, std::ptr::null_mut()))?;
         }
     }
+    check_sigchld_waitable()
 }
 
 #[cfg(not(unix))]
-pub fn ensure_waitable_children() {}
+pub fn ensure_waitable_children() -> io::Result<()> {
+    Ok(())
+}
 
-/// Whether the current `SIGCHLD` disposition lets the kernel auto-reap exited children
-/// (`SIG_IGN` or `SA_NOCLDWAIT`), which would let a child's PID, primary PGID and SID be reused
-/// before Stack finishes signalling or sweeping it.
+/// Verify the current `SIGCHLD` disposition does not let the kernel auto-reap exited children
+/// (`SIG_IGN` or `SA_NOCLDWAIT`), failing closed if the disposition cannot be inspected.
 #[cfg(unix)]
-fn sigchld_auto_reaps() -> bool {
+fn check_sigchld_waitable() -> io::Result<()> {
     // SAFETY: reading the current SIGCHLD disposition into zeroed memory.
-    unsafe {
+    let (rc, old) = unsafe {
         let mut old: libc::sigaction = std::mem::zeroed();
-        libc::sigaction(libc::SIGCHLD, std::ptr::null(), &mut old) == 0
-            && (old.sa_sigaction == libc::SIG_IGN || (old.sa_flags & libc::SA_NOCLDWAIT) != 0)
-    }
+        let rc = libc::sigaction(libc::SIGCHLD, std::ptr::null(), &mut old);
+        (rc, old)
+    };
+    sigchld_disposition_allows_wait(rc, old.sa_sigaction, old.sa_flags).map_err(|msg| {
+        if rc != 0 {
+            let os = io::Error::last_os_error();
+            io::Error::new(os.kind(), format!("{msg}: {os}"))
+        } else {
+            io::Error::other(msg)
+        }
+    })
 }
 
 /// Whether `pid` is still a waitable direct child of this process (running or unreaped zombie),
@@ -2527,11 +2567,7 @@ fn spawn_named_session(
     spawn: impl FnOnce(&mut Command) -> io::Result<Child>,
 ) -> io::Result<(Child, Passed, PendingSessionHelper)> {
     use std::os::unix::process::CommandExt;
-    if sigchld_auto_reaps() {
-        return Err(io::Error::other(
-            "SIGCHLD is set to SIG_IGN or SA_NOCLDWAIT, so child waitability cannot be guaranteed",
-        ));
-    }
+    check_sigchld_waitable()?;
     let (mut registry, since) = admitted();
     #[cfg(test)]
     stage(Stage::Admitted);
@@ -2556,11 +2592,7 @@ fn spawn_named_session(
 
 #[cfg(unix)]
 fn spawn_named(command: &mut Command, passing: bool, leader: bool, spawn: impl FnOnce(&mut Command) -> io::Result<Child>) -> io::Result<(Child, Passed)> {
-    if sigchld_auto_reaps() {
-        return Err(io::Error::other(
-            "SIGCHLD is set to SIG_IGN or SA_NOCLDWAIT, so child waitability cannot be guaranteed",
-        ));
-    }
+    check_sigchld_waitable()?;
     let (mut registry, since) = admitted();
     #[cfg(test)]
     stage(Stage::Admitted);
@@ -4465,6 +4497,15 @@ mod tests {
     }
 
     #[test]
+    fn sigchld_disposition_check_fails_closed_on_auto_reap_and_syscall_error() {
+        assert!(sigchld_disposition_allows_wait(0, libc::SIG_DFL, 0).is_ok());
+        assert!(sigchld_disposition_allows_wait(0, libc::SIG_IGN, 0).is_err());
+        assert!(sigchld_disposition_allows_wait(0, libc::SIG_DFL, libc::SA_NOCLDWAIT).is_err());
+        let err = sigchld_disposition_allows_wait(-1, libc::SIG_DFL, 0).unwrap_err();
+        assert!(err.contains("cannot inspect SIGCHLD"), "{err}");
+    }
+
+    #[test]
     fn sigchld_auto_reap_is_rejected_at_library_boundary_and_restored_by_ensure_waitable_children() {
         passes_alone("sigchld_auto_reap_boundary");
     }
@@ -4475,7 +4516,7 @@ mod tests {
         let Some(_dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
         // SAFETY: sets SIGCHLD = SIG_IGN in this isolated test process.
         unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
-        assert!(sigchld_auto_reaps());
+        assert!(check_sigchld_waitable().is_err());
         let err = run_with_deadline(&mut Command::new("true"), Duration::from_secs(5)).unwrap_err();
         assert!(err.to_string().contains("SIGCHLD"), "{err}");
         let err = capture_redacted(&mut Command::new("true"), Duration::from_secs(5), 1024, None).err().unwrap();
@@ -4490,14 +4531,72 @@ mod tests {
             libc::sigemptyset(&mut sa.sa_mask);
             assert_eq!(libc::sigaction(libc::SIGCHLD, &sa, std::ptr::null_mut()), 0);
         }
-        assert!(sigchld_auto_reaps());
+        assert!(check_sigchld_waitable().is_err());
         assert!(capture_redacted(&mut Command::new("true"), Duration::from_secs(5), 1024, None).is_err());
 
         // Restoring waitability makes spawning succeed normally.
-        ensure_waitable_children();
-        assert!(!sigchld_auto_reaps());
+        ensure_waitable_children().unwrap();
+        assert!(check_sigchld_waitable().is_ok());
         let out = capture_redacted(&mut Command::new("true"), Duration::from_secs(5), 1024, None).unwrap();
         assert_eq!(out.exit_code, Some(0));
+    }
+
+    /// S3 regression: once a registered command's direct child loses waitability (reaped out of
+    /// band -> `ECHILD`), the registry's `forwarder` must skip sending numeric `kill(-group, sig)`
+    /// even though `decide()` still accounts for the signal under the command's entry.
+    #[test]
+    fn forwarder_skips_numeric_group_signal_after_loss_of_waitability() {
+        passes_alone("forwarder_after_lost_waitability");
+    }
+
+    #[test]
+    #[ignore = "run by forwarder_skips_numeric_group_signal_after_loss_of_waitability"]
+    fn forwarder_after_lost_waitability() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
+        forwarder().unwrap();
+        let pid_file = dir.join("sleeper");
+        let gate = READER_GATE.lock().unwrap();
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", r#"sleep 60 & echo $! >"$1.tmp" && mv "$1.tmp" "$1"; exit 0"#, "sh"])
+            .arg(&pid_file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let (child, _passed) = spawn_named(&mut command, true, false, |c| {
+            use std::os::unix::process::CommandExt;
+            c.process_group(0).spawn()
+        })
+        .unwrap();
+        let leader_pid = child.id();
+        let mut owned = OwnedChild::new(child);
+        wait_for("same-group sleeper to record PID", || pid_file.exists());
+        let sleeper_pid = pid_in(&pid_file).unwrap();
+        let sleeper_proc = crate::procinfo::process(sleeper_pid as u32).unwrap();
+        assert_eq!(sleeper_proc.group, leader_pid, "sleeper must remain in the leader's primary group");
+
+        // Reap the direct child out-of-band while its registry entry is still `Phase::Running`.
+        let mut status: libc::c_int = 0;
+        // SAFETY: waiting on our own child process to simulate loss of waitability.
+        let reaped = unsafe { libc::waitpid(leader_pid as libc::pid_t, &mut status, 0) };
+        assert_eq!(reaped, leader_pid as libc::pid_t);
+        assert!(!is_waitable_pid(leader_pid));
+
+        // Deliver SIGTERM and release the forwarder: it handles the signal (`HANDLED` advances,
+        // `passed_on()` records SIGTERM), but skips `libc::kill(-group, SIGTERM)` because
+        // `is_waitable_pid(leader_pid)` is false, leaving the same-group sleeper untouched.
+        terminate_self(1);
+        drop(gate);
+        wait_for("forwarder to handle SIGTERM", || HANDLED.load(SeqCst) >= 1);
+        assert_eq!(passed_on(), Some(libc::SIGTERM));
+        std::thread::sleep(Duration::from_millis(50));
+        let survived = crate::procinfo::process(sleeper_pid as u32).is_some();
+        // Clean up the registry entry and sleeper.
+        retire(&mut owned, true, true);
+        // SAFETY: killing the test's own sleeper.
+        unsafe { libc::kill(sleeper_pid, libc::SIGKILL) };
+        assert!(survived, "forwarder sent numeric kill(-group, SIGTERM) after waitability was lost");
     }
 
     #[test]

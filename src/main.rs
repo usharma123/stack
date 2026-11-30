@@ -462,9 +462,14 @@ fn main() -> ExitCode {
         Some(stack::supervisor::PRESET) => return ExitCode::from(stack::supervisor::main_preset(&args[2..]).clamp(0, 255) as u8),
         _ => {}
     }
-    stack::process::ensure_waitable_children();
-    stack::setup::use_managed_tools();
     update_call(|_| {});
+    if let Err(e) = stack::process::ensure_waitable_children() {
+        return fail(
+            json_requested(),
+            StackError::new("exec_failed", format!("cannot establish waitable SIGCHLD disposition: {e}")),
+        );
+    }
+    stack::setup::use_managed_tools();
     let words: Vec<String> = args.iter().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     if let Some(e) = project_spelling(&words) {
         return fail(json_requested(), e);
