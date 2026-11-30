@@ -1941,16 +1941,16 @@ fn end_session(leader: u32, waitable: &mut bool, #[cfg(target_os = "macos")] mut
     )
 }
 
-/// Whether the child has exited, leaving it unreaped (see `OwnedChild::terminate`).
+/// Whether the child `pid` has exited, leaving it unreaped (`WNOWAIT`).
 #[cfg(unix)]
-fn exited(child: &Child) -> io::Result<bool> {
+fn exited_pid(pid: u32) -> io::Result<bool> {
     loop {
         // SAFETY: waitid only writes the zeroed siginfo; WNOWAIT leaves the child waitable.
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
         let rc = unsafe {
             libc::waitid(
                 libc::P_PID,
-                child.id() as libc::id_t,
+                pid as libc::id_t,
                 &mut info,
                 libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
             )
@@ -1964,6 +1964,12 @@ fn exited(child: &Child) -> io::Result<bool> {
             return Err(err);
         }
     }
+}
+
+/// Whether the child has exited, leaving it unreaped (see `OwnedChild::terminate`).
+#[cfg(unix)]
+fn exited(child: &Child) -> io::Result<bool> {
+    exited_pid(child.id())
 }
 
 impl Drop for OwnedChild {
@@ -2576,6 +2582,21 @@ fn stage(reached: Stage) {
     }
 }
 
+/// One-shot hook invoked outside `REGISTRY` right after `settle(pending)` returns in
+/// `retire`'s `Phase::Settling` loop and before reacquiring `REGISTRY`, so concurrency tests
+/// can guarantee a second signal is dispatched while the entry is still in `Phase::Settling`.
+#[cfg(all(unix, test))]
+#[allow(clippy::type_complexity)]
+static AFTER_SETTLE_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> = std::sync::Mutex::new(None);
+
+#[cfg(all(unix, test))]
+fn on_after_settle() {
+    let hook = AFTER_SETTLE_HOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 /// One-shot hook invoked outside both `REGISTRY` and its own mutex just before a command runs
 /// its bounded session sweep, so a concurrency test can hold the sweep while other threads
 /// spawn commands and handle signals.
@@ -2989,6 +3010,8 @@ fn retire(child: &mut OwnedChild, cut_short: bool, kill_group: bool) {
             }
             drop(registry);
             settle(pending);
+            #[cfg(test)]
+            on_after_settle();
             registry = self::registry();
             let Some(named) = registry.commands.iter_mut().find(|c| c.group == group && c.phase == Phase::Settling) else {
                 break;
@@ -4541,6 +4564,15 @@ mod tests {
         fifo(&go);
         let gate = READER_GATE.lock().unwrap();
         let waits = SETTLE_WAITS.load(SeqCst);
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        // Hold `retire` after `settle(1)` before it reacquires `REGISTRY` and transitions from
+        // `Phase::Settling` to `Phase::Sweeping`, guaranteeing signal 2 is dispatched while the
+        // command is STILL in `Phase::Settling`.
+        *AFTER_SETTLE_HOOK.lock().unwrap() = Some(Box::new(move || {
+            resume_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("AFTER_SETTLE_HOOK watchdog expired before test verified Settling dispatch");
+        }));
         let script = r#"
             perl -e 'setpgrp(0, 0); $SIG{TERM} = "IGNORE"; open my $f, ">", "$ARGV[0].tmp" or die; print $f "$$ ", getpgrp(0), " $ARGV[1]\n"; close $f; rename "$ARGV[0].tmp", $ARGV[0]; exec "sleep", "60"' "$1" "$$" >/dev/null 2>&1 &
             until [ -s "$1" ]; do sleep 0.05; done
@@ -4558,9 +4590,21 @@ mod tests {
         arrived(1);
         std::fs::write(&go, "\n").unwrap();
         wait_for("retire to enter settling wait", || SETTLE_WAITS.load(SeqCst) > waits);
-        // Second signal arrives while the command is in Phase::Settling (arrival 2 > until 1).
+        // Second signal arrives while the command is in Phase::Settling (arrival 2 > pending 1).
         terminate_self(2);
         drop(gate);
+        // Wait until forwarder has dispatched BOTH signal 1 and signal 2 before letting retire
+        // transition out of Phase::Settling.
+        wait_for("forwarder to handle both signals during Settling", || HANDLED.load(SeqCst) >= 2);
+        {
+            let reg = registry();
+            let entry = reg.commands.iter().find(|c| c.passing).expect("command still registered in Settling");
+            assert_eq!(entry.phase, Phase::Settling, "second signal must be dispatched while command is still in Phase::Settling");
+            assert_eq!(entry.forwarded, 2, "both signals must have been forwarded in Phase::Settling");
+        }
+        resume_tx
+            .send(())
+            .expect("AFTER_SETTLE_HOOK exited before test released retirement transition");
         let out = runner.join().unwrap();
         assert_eq!(out.exit_code, Some(0));
         assert_eq!(out.cleanup, Cleanup::Confirmed);
@@ -4608,9 +4652,13 @@ mod tests {
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         *SWEEP_HOOK.lock().unwrap() = Some(Box::new(move || {
-            let _ = entered_tx.send(());
-            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+            entered_tx.send(()).expect("entered_rx dropped");
+            release_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("SWEEP_HOOK watchdog expired before test released active sweep");
         }));
+        let cancel = Cancel::new();
+        let cancel_runner = cancel.clone();
         let moved_arg = moved_file.clone();
         let script = r#"
             perl -e 'setpgrp(0, 0); $SIG{TERM} = "IGNORE"; exec @ARGV' sh -c 'echo $$ >"$1.tmp" && mv "$1.tmp" "$1"; exec sleep 60' sh "$1" >/dev/null 2>&1 &
@@ -4618,10 +4666,14 @@ mod tests {
             exec sleep 60
         "#;
         let sweeping = std::thread::spawn(move || {
+            let _scope = cancellation_scope(Some(cancel_runner));
             let mut cmd = Command::new("sh");
             cmd.args(["-c", script, "sh"]).arg(&moved_arg);
-            capture_redacted(&mut cmd, Duration::from_millis(300), 1024, None)
+            capture_redacted(&mut cmd, Duration::from_secs(30), 1024, None)
         });
+        // Gate worker startup before driving the command into Phase::Sweeping (no fixed-ms race).
+        wait_for("moved worker to start before cancelling", || moved_file.exists());
+        cancel.cancel();
         entered_rx.recv_timeout(Duration::from_secs(10)).expect("first command reached Sweeping");
 
         // Start an overlapping non-passing provider command under a deadline.
@@ -4640,8 +4692,8 @@ mod tests {
         let provider_pid = pid_in(&provider_file).unwrap() as u32;
         wait_for("provider command to die from forwarded SIGTERM", || !alive(provider_pid as i32));
         // Still alive because the sweep is held! Release the sweep so it kills `moved` and then
-        // forwarder takes the default action and terminates this test process.
-        let _ = release_tx.send(());
+        // deferred shutdown takes the default action and terminates this test process.
+        release_tx.send(()).expect("SWEEP_HOOK exited before test sent release");
         let _ = sweeping.join();
         std::thread::sleep(Duration::from_secs(20));
         panic!("still running after active sweep finished and default action should have ended stack");
@@ -4832,28 +4884,29 @@ mod tests {
     fn cancel_racing_wrapper_exit() {
         let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
         let moved_file = dir.join("moved");
-        let wrapper_done = dir.join("wrapper_done");
         let cancel = Cancel::new();
         let cancel_at_reg = cancel.clone();
-        let done_at_reg = wrapper_done.clone();
-        // Hold right after spawn (before `collect` starts polling) until the wrapper has already
-        // launched its secondary-group worker and exited 0, then fire `cancel`. Both
-        // `child.check_exited()` and `cancelled()` are now true on the very first poll!
+        let moved_at_reg = moved_file.clone();
+        // Hold right after spawn (before `collect` starts polling) until the wrapper has launched
+        // its secondary-group worker AND actually exited as an unreaped zombie (observed directly
+        // via `waitid(WNOWAIT)`, never a fixed sleep), then fire `cancel`. Both
+        // `child.check_exited()` and `cancelled()` are now deterministically true on the first poll!
         at_stage(Stage::Registered, move || {
-            wait_for("wrapper to finish and mark done", || done_at_reg.exists());
-            std::thread::sleep(Duration::from_millis(50));
+            wait_for("worker to report PID/PGID/leader SID", || moved_at_reg.exists());
+            let (_, _, leader_pid) = parse_pid_pgid_sid(&moved_at_reg);
+            wait_for("wrapper to exit without reaping it", || exited_pid(leader_pid).unwrap_or(false));
+            assert!(exited_pid(leader_pid).unwrap(), "wrapper must have exited before cancel fires");
             cancel_at_reg.cancel();
         });
         let script = r#"
             perl -e 'setpgrp(0, 0); $SIG{TERM} = "IGNORE"; open my $f, ">", "$ARGV[0].tmp" or die; print $f "$$ ", getpgrp(0), " $ARGV[1]\n"; close $f; rename "$ARGV[0].tmp", $ARGV[0]; exec "sleep", "60"' "$1" "$$" >/dev/null 2>&1 &
             until [ -s "$1" ]; do sleep 0.05; done
-            touch "$2"
             exit 0
         "#;
         let out = {
             let _scope = cancellation_scope(Some(cancel));
             let mut cmd = Command::new("sh");
-            cmd.args(["-c", script, "sh"]).arg(&moved_file).arg(&wrapper_done);
+            cmd.args(["-c", script, "sh"]).arg(&moved_file);
             capture_redacted(&mut cmd, Duration::from_secs(30), 1024, None).unwrap()
         };
         let line = std::fs::read_to_string(&moved_file).unwrap();
@@ -4884,8 +4937,10 @@ mod tests {
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         *SWEEP_HOOK.lock().unwrap() = Some(Box::new(move || {
-            let _ = entered_tx.send(());
-            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+            entered_tx.send(()).expect("entered_rx dropped");
+            release_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("SWEEP_HOOK watchdog expired before test sent release (REGISTRY held across sweep?)");
         }));
 
         let sweeping = std::thread::spawn(|| {
@@ -4904,7 +4959,7 @@ mod tests {
         wait_for("signal during sweep to be handled", || HANDLED.load(SeqCst) >= 1);
         assert_eq!(passed_on(), Some(libc::SIGTERM));
 
-        let _ = release_tx.send(());
+        release_tx.send(()).expect("SWEEP_HOOK exited before test sent release");
         let first = sweeping.join().unwrap();
         assert!(first.timed_out);
         assert!(registry().commands.is_empty(), "commands stayed registered after sweep");
@@ -4929,8 +4984,10 @@ mod tests {
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         *HELPER_SHUTDOWN_HOOK.lock().unwrap() = Some(Box::new(move || {
-            let _ = entered_tx.send(());
-            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+            entered_tx.send(()).expect("entered_rx dropped");
+            release_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("HELPER_SHUTDOWN_HOOK watchdog expired before test sent release (REGISTRY held across helper shutdown?)");
         }));
         let retiring = std::thread::spawn(|| {
             capture_redacted(&mut Command::new("true"), Duration::from_secs(10), 1024, None).unwrap()
@@ -4939,7 +4996,7 @@ mod tests {
         // Proves REGISTRY is NOT held during helper shutdown: this spawns and completes before release_tx.
         let independent = capture_redacted(Command::new("sh").args(["-c", "echo free"]), Duration::from_secs(10), 1024, None).unwrap();
         assert_eq!((independent.exit_code, independent.stdout.trim()), (Some(0), "free"));
-        let _ = release_tx.send(());
+        release_tx.send(()).expect("HELPER_SHUTDOWN_HOOK exited before test sent release");
         let first = retiring.join().unwrap();
         assert_eq!(first.exit_code, Some(0));
     }
@@ -4957,8 +5014,10 @@ mod tests {
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         *REAP_WAIT_HOOK.lock().unwrap() = Some(Box::new(move || {
-            let _ = entered_tx.send(());
-            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+            entered_tx.send(()).expect("entered_rx dropped");
+            release_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("REAP_WAIT_HOOK watchdog expired before test sent release (REGISTRY held across reap wait?)");
         }));
         // Use a live child whose `retire` kills its primary group and enters `wait_exited_unreaped`
         // if `try_reap` sees it still exiting — or exercise `retire` directly on an unkilled live
@@ -4983,7 +5042,7 @@ mod tests {
         assert_eq!((independent.exit_code, independent.stdout.trim()), (Some(0), "unblocked"));
         // Release the hook: `sleep 30` still won't exit within `REAP_LIMIT`, so `handoff_reaper`
         // takes it and reports `StillRunning` with `child_pid` (never `Confirmed`).
-        let _ = release_tx.send(());
+        release_tx.send(()).expect("REAP_WAIT_HOOK exited before test sent release");
         let cleanup = retiring.join().unwrap();
         // Clean up the sleeper so the background reaper thread finishes promptly.
         // SAFETY: killing the test's own sleeper child.
