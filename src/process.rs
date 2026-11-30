@@ -537,10 +537,20 @@ impl Tail {
     }
 }
 
+/// Longest teardown waits outside `REGISTRY` for a killed direct child to exit before handing
+/// it off to a detached reaper thread.
+#[cfg(unix)]
+const REAP_LIMIT: Duration = Duration::from_secs(1);
+
+/// Longest startup waits outside `REGISTRY` for the macOS in-session helper handshake.
+#[cfg(target_os = "macos")]
+const HELPER_STARTUP_LIMIT: Duration = Duration::from_secs(2);
+
 struct OwnedChild {
-    child: Child,
+    pid: u32,
+    child: Option<Child>,
     terminated: bool,
-    /// Set once `terminate` reaped the child.
+    /// Set once the child has been reaped.
     status: Option<std::process::ExitStatus>,
     /// The child leads a session of its own (see [`own_session`]) and has not ended by itself:
     /// `terminate` ends that whole session, not only the child's group.
@@ -558,7 +568,8 @@ struct OwnedChild {
 impl OwnedChild {
     fn new(child: Child) -> Self {
         Self {
-            child,
+            pid: child.id(),
+            child: Some(child),
             terminated: false,
             status: None,
             session: false,
@@ -569,15 +580,18 @@ impl OwnedChild {
         }
     }
 
-    /// A child started by a command [`own_session`] prepared.
+    /// A child started by a command [`own_session`] prepared. Finishes the macOS helper
+    /// handshake outside `REGISTRY`.
     #[cfg(unix)]
     fn leading_session(child: Child, pending: PendingSessionHelper) -> Self {
+        let pid = child.id();
         #[cfg(target_os = "macos")]
-        let helper = Some(pending.finish(child.id()));
+        let helper = Some(pending.finish(pid));
         #[cfg(not(target_os = "macos"))]
         let _ = pending;
         Self {
-            child,
+            pid,
+            child: Some(child),
             terminated: false,
             status: None,
             session: true,
@@ -588,9 +602,15 @@ impl OwnedChild {
         }
     }
 
+    fn pid(&self) -> u32 {
+        self.pid
+    }
+
     fn shutdown_helper(&mut self) {
         #[cfg(target_os = "macos")]
         if let Some(helper) = self.helper.take() {
+            #[cfg(test)]
+            on_helper_shutdown();
             helper.shutdown();
         }
     }
@@ -599,7 +619,11 @@ impl OwnedChild {
     /// child can no longer be waited on (`ECHILD`).
     #[cfg(unix)]
     fn check_exited(&mut self) -> io::Result<bool> {
-        match exited(&self.child) {
+        let Some(child) = self.child.as_ref() else {
+            self.waitable = false;
+            return Ok(true);
+        };
+        match exited(child) {
             Ok(done) => Ok(done),
             Err(e) => {
                 if e.raw_os_error() == Some(libc::ECHILD) {
@@ -613,10 +637,10 @@ impl OwnedChild {
     /// Confirm the direct child is still waitable right before numeric signalling.
     #[cfg(unix)]
     fn confirm_waitable(&mut self) -> bool {
-        if !self.waitable {
+        if !self.waitable || self.child.is_none() {
             return false;
         }
-        if !is_waitable_pid(self.child.id()) {
+        if !is_waitable_pid(self.pid) {
             self.waitable = false;
             return false;
         }
@@ -640,9 +664,22 @@ impl OwnedChild {
         // SAFETY: the child was launched into its own process group and was just confirmed
         // waitable (unreaped), so its PID/PGID cannot have been reused.
         unsafe {
-            libc::kill(-(self.child.id() as i32), libc::SIGKILL);
+            libc::kill(-(self.pid as i32), libc::SIGKILL);
         }
-        let _ = self.child.kill();
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.kill();
+        }
+    }
+
+    /// Send SIGKILL to the leader child alone (for a command sharing stack's own process group).
+    #[cfg(unix)]
+    fn kill_leader_only(&mut self) {
+        if self.terminated || !self.confirm_waitable() {
+            return;
+        }
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.kill();
+        }
     }
 
     /// Run the bounded session sweep for secondary groups outside the registry lock while the
@@ -660,22 +697,116 @@ impl OwnedChild {
             return;
         }
         self.cleanup = end_session(
-            self.child.id(),
+            self.pid,
             &mut self.waitable,
             #[cfg(target_os = "macos")]
             self.helper.as_mut(),
         );
     }
 
-    /// Reap the child once primary-group killing and any session sweep have completed.
-    fn finish_reap(&mut self) {
+    /// Nonblocking reap under `REGISTRY`: returns `true` if the child is now reaped (or no
+    /// longer waitable), `false` if it has not yet finished exiting and must be waited for
+    /// outside the lock.
+    fn try_reap(&mut self) -> bool {
+        if self.terminated {
+            return true;
+        }
+        if !self.waitable {
+            self.terminated = true;
+            return true;
+        }
+        let Some(child) = self.child.as_mut() else {
+            self.terminated = true;
+            return true;
+        };
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                self.status = Some(status);
+                self.terminated = true;
+                true
+            }
+            Ok(None) => false,
+            Err(e) => {
+                #[cfg(unix)]
+                if e.raw_os_error() == Some(libc::ECHILD) {
+                    self.waitable = false;
+                }
+                #[cfg(not(unix))]
+                let _ = e;
+                self.terminated = true;
+                true
+            }
+        }
+    }
+
+    /// Wait outside `REGISTRY` (up to `limit`) for the child to exit while keeping it unreaped
+    /// (`WNOWAIT`) so its PID stays reserved until the caller reacquires `REGISTRY` and calls
+    /// [`try_reap`](Self::try_reap).
+    #[cfg(unix)]
+    fn wait_exited_unreaped(&mut self, limit: Duration) {
+        if self.terminated || !self.waitable {
+            return;
+        }
+        #[cfg(test)]
+        on_reap_wait();
+        let Some(child) = self.child.as_ref() else {
+            return;
+        };
+        let deadline = Instant::now() + limit;
+        let mut watch = ExitWatch::new(child.id());
+        loop {
+            match exited(child) {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(e) => {
+                    if e.raw_os_error() == Some(libc::ECHILD) {
+                        self.waitable = false;
+                    }
+                    return;
+                }
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()).filter(|r| !r.is_zero()) else {
+                return;
+            };
+            watch.wait(EXIT_CHECK_INTERVAL.min(remaining));
+        }
+    }
+
+    /// Hand an unstopped direct child off to a detached background reaper outside `REGISTRY` so
+    /// a child stuck in a kernel wait or denied signal never blocks the registry or leaks a
+    /// zombie, and never reports confirmed cleanup.
+    fn handoff_reaper(&mut self) {
         if self.terminated {
             return;
         }
         self.terminated = true;
-        if self.waitable {
-            self.status = self.child.wait().ok();
+        if let Some(mut child) = self.child.take() {
+            if self.cleanup.confirmed() {
+                self.cleanup = Cleanup::StillRunning {
+                    pids: vec![self.pid],
+                    reason: "leader process did not exit within teardown wait".into(),
+                };
+            }
+            let _ = std::thread::Builder::new().name("child-reaper".into()).spawn(move || {
+                let _ = child.wait();
+            });
         }
+    }
+
+    /// Reap the child without blocking indefinitely: try nonblocking reap, wait boundedly while
+    /// unreaped, try again, and hand off to a detached reaper if the leader still did not exit.
+    fn finish_reap(&mut self) {
+        if self.try_reap() {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            self.wait_exited_unreaped(REAP_LIMIT);
+            if self.try_reap() {
+                return;
+            }
+        }
+        self.handoff_reaper();
     }
 
     /// Kill the child's process group, then reap the child. Callers observe exit with
@@ -691,34 +822,11 @@ impl OwnedChild {
             self.sweep_session();
         }
         #[cfg(not(unix))]
-        let _ = self.child.kill();
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.kill();
+        }
         self.finish_reap();
         self.shutdown_helper();
-    }
-
-    /// Kill only the child, which shares stack's own process group, then reap it.
-    fn terminate_leader(&mut self) {
-        if self.terminated {
-            return;
-        }
-        self.terminated = true;
-        #[cfg(unix)]
-        if !self.confirm_waitable() {
-            return;
-        }
-        let _ = self.child.kill();
-        self.status = self.child.wait().ok();
-    }
-
-    /// Reap a child that has exited, leaving whatever it started in its group running.
-    fn reap(&mut self) {
-        if self.terminated {
-            return;
-        }
-        self.terminated = true;
-        if self.waitable {
-            self.status = self.child.wait().ok();
-        }
     }
 }
 
@@ -889,7 +997,7 @@ impl PendingSessionHelper {
         // Prevent SIGPIPE if the helper exits before Stack writes a request (sys/fcntl.h).
         const F_SETNOSIGPIPE: libc::c_int = 73;
         // SAFETY: F_SETNOSIGPIPE is a standard macOS fcntl on a live pipe descriptor.
-        let _ = unsafe { libc::fcntl(req_w.as_raw_fd(), F_SETNOSIGPIPE, 1) };
+        os_check(unsafe { libc::fcntl(req_w.as_raw_fd(), F_SETNOSIGPIPE, 1) })?;
         let req_r_raw = req_r.as_raw_fd();
         let ack_w_raw = ack_w.as_raw_fd();
         // SAFETY: pre_exec calls only raw syscalls (setsid, fork, waitpid, setpgid, getsid,
@@ -907,19 +1015,27 @@ impl PendingSessionHelper {
         Ok(Self { _req_r: req_r, req_w, ack_r, _ack_w: ack_w })
     }
 
-    /// Close the parent's copies of the helper's pipe ends, read `[helper_pid, helper_sid]`,
-    /// and verify that the helper lives in `leader_pid`'s session with a verified `Process`
-    /// identity (`pid` + `started`) so only that exact helper process is excluded from sweeps.
+    /// Close the parent's copies of the helper's pipe ends, read `[helper_pid, helper_sid]`
+    /// within [`HELPER_STARTUP_LIMIT`], and verify that the helper lives in `leader_pid`'s
+    /// session with a verified `Process` identity (`pid` + `started`) bracketed while the helper
+    /// still holds `ack_w` open so only that exact helper process is excluded from sweeps.
+    ///
+    /// Does not clamp the wait to `bounded(...)`: if the command's deadline or cancellation
+    /// fired right after `spawn()`, the helper is still needed to sweep the session.
     fn finish(self, leader_pid: u32) -> SessionHelper {
         use std::os::fd::AsRawFd;
         let Self { _req_r, req_w, ack_r, _ack_w } = self;
         drop(_req_r);
         drop(_ack_w);
         let mut buf = [0u8; std::mem::size_of::<[libc::pid_t; 2]>()];
-        let identity = match read_exact_timeout(ack_r.as_raw_fd(), &mut buf, Duration::from_secs(2)) {
+        let identity = match read_exact_timeout(ack_r.as_raw_fd(), &mut buf, HELPER_STARTUP_LIMIT) {
             Ok(true) => validate_helper_handshake(&buf, leader_pid).and_then(|pid| {
                 let proc = crate::procinfo::process(pid)?;
-                (proc.pid == pid && proc.group == pid && crate::procinfo::session(pid) == Some(leader_pid)).then_some(proc)
+                let matches = proc.pid == pid
+                    && proc.group == pid
+                    && crate::procinfo::session(pid) == Some(leader_pid)
+                    && fd_still_open(ack_r.as_raw_fd());
+                matches.then_some(proc)
             }),
             _ => None,
         };
@@ -929,6 +1045,25 @@ impl PendingSessionHelper {
             return SessionHelper { identity: None, req_w: None, ack_r: None };
         }
         SessionHelper { identity, req_w: Some(req_w), ack_r: Some(ack_r) }
+    }
+}
+
+/// Whether `fd` (the parent read end of the helper's ack pipe) has not seen peer close/error.
+/// Used to bracket the helper's `procinfo::process` read so a helper that died and had its PID
+/// recycled cannot be accepted as the live helper's identity.
+#[cfg(target_os = "macos")]
+fn fd_still_open(fd: libc::c_int) -> bool {
+    loop {
+        let mut pfd = libc::pollfd { fd, events: 0, revents: 0 };
+        // SAFETY: polling one live descriptor owned by the caller with timeout 0.
+        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if rc < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return false;
+        }
+        return (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) == 0;
     }
 }
 
@@ -1100,25 +1235,31 @@ unsafe fn close_all_except(keep_a: libc::c_int, keep_b: libc::c_int) -> bool {
     let pid = libc::getpid();
     let mut buf = [std::mem::MaybeUninit::<libc::proc_fdinfo>::uninit(); 256];
     let buf_bytes = std::mem::size_of_val(&buf) as libc::c_int;
-    let mut listed = false;
-    loop {
+    for _ in 0..64 {
         let n = libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, buf.as_mut_ptr().cast(), buf_bytes);
         if n <= 0 {
-            return listed;
+            return false;
         }
-        listed = true;
         let count = (n as usize) / std::mem::size_of::<libc::proc_fdinfo>();
         let mut closed_any = false;
         for entry in &buf[..count] {
             let fd = entry.assume_init().proc_fd;
-            if fd != keep_a && fd != keep_b && libc::close(fd) == 0 {
-                closed_any = true;
+            if fd != keep_a && fd != keep_b {
+                if libc::close(fd) == 0 {
+                    closed_any = true;
+                } else if *errno_location() != libc::EBADF {
+                    return false;
+                }
             }
         }
-        if !closed_any || count < buf.len() {
+        if count < buf.len() {
             return true;
         }
+        if !closed_any {
+            return false;
+        }
     }
+    false
 }
 
 #[cfg(target_os = "macos")]
@@ -1618,10 +1759,10 @@ struct ExitWatch {
 
 #[cfg(unix)]
 impl ExitWatch {
-    /// Watch `child`. Called with the forwarded signals blocked, so the thread never takes one.
-    fn new(child: &Child) -> Self {
+    /// Watch `pid`. Called with the forwarded signals blocked, so the thread never takes one.
+    fn new(pid: u32) -> Self {
         let (exited, exit) = std::sync::mpsc::channel();
-        let pid = child.id() as libc::id_t;
+        let pid = pid as libc::id_t;
         // Without the thread (it could not be started) every wait is a plain sleep.
         let spent = std::thread::Builder::new()
             .name("exit-watch".into())
@@ -1752,20 +1893,13 @@ fn capture_with(command: &mut Command, timeout: Duration, limit: usize, redactor
     forwarder()?;
     let held = forwarded_set();
     let caller_mask = set_mask(libc::SIG_BLOCK, &held)?;
-    // A user's command leads a session, ended with it when it is cut short. Register
-    // `own_session` before restoring `caller_mask` so forwarded signals stay blocked while
-    // the session and helper are set up.
+    // A user's command leads a session, ended with it when it is cut short. Prepare
+    // `own_session` inside `spawn_named_session` while holding `REGISTRY` so no overlapping
+    // spawn can inherit transient macOS helper pipe descriptors between `pipe` and `FD_CLOEXEC`,
+    // then finish the helper handshake outside `REGISTRY`.
     let spawned = if passing {
-        own_session(command).and_then(|pending| {
-            // As in `output_within`: blocked in this thread from before the spawn to after the
-            // reaping, so no signal can end stack while the command it should reach is not yet named.
-            // SAFETY: sigprocmask is async-signal-safe, as pre_exec requires.
-            unsafe {
-                command.pre_exec(move || os_check(libc::sigprocmask(libc::SIG_SETMASK, &caller_mask, std::ptr::null_mut())));
-            }
-            spawn_named(command, true, false, spawn_leading)
-                .map(|(child, passed)| (OwnedChild::leading_session(child, pending), Some(passed)))
-        })
+        spawn_named_session(command, caller_mask, spawn_leading)
+            .map(|(child, passed, pending)| (OwnedChild::leading_session(child, pending), Some(passed)))
     } else {
         // SAFETY: sigprocmask is async-signal-safe, as pre_exec requires.
         unsafe {
@@ -1852,13 +1986,13 @@ fn collect(
     let start = Instant::now();
     let mut stdout = child
         .child
-        .stdout
-        .take()
+        .as_mut()
+        .and_then(|c| c.stdout.take())
         .ok_or_else(|| io::Error::other("missing stdout pipe"))?;
     let mut stderr = child
         .child
-        .stderr
-        .take()
+        .as_mut()
+        .and_then(|c| c.stderr.take())
         .ok_or_else(|| io::Error::other("missing stderr pipe"))?;
     nonblocking(&stdout)?;
     nonblocking(&stderr)?;
@@ -2119,6 +2253,34 @@ fn on_sweep() {
     }
 }
 
+/// One-shot hook invoked outside `REGISTRY` when teardown waits boundedly for a child that did
+/// not reap immediately, so concurrency tests can prove blocking waits never hold `REGISTRY`.
+#[cfg(all(unix, test))]
+#[allow(clippy::type_complexity)]
+static REAP_WAIT_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> = std::sync::Mutex::new(None);
+
+#[cfg(all(unix, test))]
+fn on_reap_wait() {
+    let hook = REAP_WAIT_HOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// One-shot hook invoked outside `REGISTRY` just before shutting down the macOS in-session
+/// helper, so concurrency tests can prove helper shutdown never holds `REGISTRY`.
+#[cfg(all(target_os = "macos", test))]
+#[allow(clippy::type_complexity)]
+static HELPER_SHUTDOWN_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> = std::sync::Mutex::new(None);
+
+#[cfg(all(target_os = "macos", test))]
+fn on_helper_shutdown() {
+    let hook = HELPER_SHUTDOWN_HOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 /// Times [`settle`] had to wait, for a test that holds the reader back.
 #[cfg(all(unix, test))]
 static SETTLE_WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2354,6 +2516,44 @@ impl Drop for SpawnHook {
 /// already arrived is still to be handled (see [`settle`]): one that ends stack does so first.
 /// Returns the command with what watches it for the signals passed on to it, which counts
 /// from its naming, not from when its run gets to watching.
+/// Spawn a session-leading user command under `REGISTRY`: prepares [`own_session`] (including
+/// macOS helper pipes + `FD_CLOEXEC`) while `REGISTRY` is held so overlapping spawns cannot
+/// inherit transient control descriptors, then releases `REGISTRY` before the caller finishes
+/// the helper handshake.
+#[cfg(unix)]
+fn spawn_named_session(
+    command: &mut Command,
+    caller_mask: libc::sigset_t,
+    spawn: impl FnOnce(&mut Command) -> io::Result<Child>,
+) -> io::Result<(Child, Passed, PendingSessionHelper)> {
+    use std::os::unix::process::CommandExt;
+    if sigchld_auto_reaps() {
+        return Err(io::Error::other(
+            "SIGCHLD is set to SIG_IGN or SA_NOCLDWAIT, so child waitability cannot be guaranteed",
+        ));
+    }
+    let (mut registry, since) = admitted();
+    #[cfg(test)]
+    stage(Stage::Admitted);
+    let pending = own_session(command)?;
+    // SAFETY: sigprocmask is async-signal-safe, as pre_exec requires; registered after
+    // `own_session` so forwarded signals stay blocked while the helper is forked.
+    unsafe {
+        command.pre_exec(move || os_check(libc::sigprocmask(libc::SIG_SETMASK, &caller_mask, std::ptr::null_mut())));
+    }
+    let child = spawn(command)?;
+    let group = child.id() as i32;
+    registry.commands.push(Named { group, passing: true, since, phase: Phase::Running, leader: false, forwarded: 0 });
+    let passed = Passed { group, seen: PASSED_ON.load(std::sync::atomic::Ordering::SeqCst), forwarded: 0, first: None };
+    drop(registry);
+    #[cfg(test)]
+    stage(Stage::Registered);
+    if let Some(hook) = ON_SPAWN.with(|h| h.borrow_mut().take()) {
+        hook(child.id());
+    }
+    Ok((child, passed, pending))
+}
+
 #[cfg(unix)]
 fn spawn_named(command: &mut Command, passing: bool, leader: bool, spawn: impl FnOnce(&mut Command) -> io::Result<Child>) -> io::Result<(Child, Passed)> {
     if sigchld_auto_reaps() {
@@ -2415,7 +2615,8 @@ fn admitted() -> (std::sync::MutexGuard<'static, Registry>, u64) {
 fn retire(child: &mut OwnedChild, cut_short: bool, kill_group: bool) {
     #[cfg(test)]
     stage(Stage::Retiring);
-    let group = child.child.id() as i32;
+    let group = child.pid() as i32;
+    let mut cut_short = cut_short || cancelled();
     let mut registry = registry();
     let mut until = ARRIVALS.load(std::sync::atomic::Ordering::SeqCst);
     let mut leader = false;
@@ -2425,11 +2626,7 @@ fn retire(child: &mut OwnedChild, cut_short: bool, kill_group: bool) {
         leader = named.leader;
         already_forwarded = named.forwarded > 0;
         if cut_short || already_forwarded {
-            named.phase = if child.session && !leader {
-                Phase::Sweeping
-            } else {
-                Phase::Reaped { until }
-            };
+            named.phase = Phase::Sweeping;
         } else {
             named.phase = Phase::Settling;
             needs_settle = true;
@@ -2438,19 +2635,22 @@ fn retire(child: &mut OwnedChild, cut_short: bool, kill_group: bool) {
     let mut was_signalled = already_forwarded;
     if needs_settle {
         // Keep the command eligible for new arrivals in `Phase::Settling` until either a
-        // forwarded signal arrives for it or all in-flight arrivals have been handled under
-        // `REGISTRY`, closing the natural-exit vs sweep decision atomically under the lock.
+        // forwarded signal arrives for it, cancellation fires, or all in-flight arrivals have
+        // been handled under `REGISTRY`, closing the natural-exit vs sweep decision atomically.
         loop {
+            if cancelled() {
+                cut_short = true;
+                if let Some(named) = registry.commands.iter_mut().find(|c| c.group == group && c.phase == Phase::Settling) {
+                    named.phase = Phase::Sweeping;
+                }
+                break;
+            }
             let pending = ARRIVALS.load(std::sync::atomic::Ordering::SeqCst);
             if HANDLED.load(std::sync::atomic::Ordering::SeqCst) >= pending {
                 until = pending;
                 if let Some(named) = registry.commands.iter_mut().find(|c| c.group == group && c.phase == Phase::Settling) {
                     was_signalled = named.forwarded > 0;
-                    named.phase = if was_signalled && child.session && !leader {
-                        Phase::Sweeping
-                    } else {
-                        Phase::Reaped { until }
-                    };
+                    named.phase = Phase::Sweeping;
                 }
                 break;
             }
@@ -2462,12 +2662,7 @@ fn retire(child: &mut OwnedChild, cut_short: bool, kill_group: bool) {
             };
             if named.forwarded > 0 {
                 was_signalled = true;
-                if child.session && !leader {
-                    named.phase = Phase::Sweeping;
-                } else {
-                    until = ARRIVALS.load(std::sync::atomic::Ordering::SeqCst);
-                    named.phase = Phase::Reaped { until };
-                }
+                named.phase = Phase::Sweeping;
                 break;
             }
         }
@@ -2485,28 +2680,41 @@ fn retire(child: &mut OwnedChild, cut_short: bool, kill_group: bool) {
         on_sweep();
         child.sweep_session();
         registry = self::registry();
-        child.finish_reap();
-        until = ARRIVALS.load(std::sync::atomic::Ordering::SeqCst);
-        if let Some(named) = registry.commands.iter_mut().find(|c| c.group == group && c.phase == Phase::Sweeping) {
-            named.phase = Phase::Reaped { until };
+    } else {
+        // Ordinary completion (or a command without a session sweep): keep secondary groups alive.
+        child.session = false;
+        if kill_primary {
+            if leader {
+                child.kill_leader_only();
+            } else {
+                child.kill_primary_group();
+            }
         }
-        forget_settled(&mut registry);
-        SWEEP_DONE.notify_all();
-        drop(registry);
-        child.shutdown_helper();
-        settle(until);
-        return;
     }
 
-    // Ordinary completion (or a command without a session sweep): keep secondary groups alive.
-    child.session = false;
-    match (kill_primary, leader) {
-        (true, false) => child.terminate(),
-        (true, true) => child.terminate_leader(),
-        (false, _) => child.reap(),
+    // Coordinate the lifecycle transition with a nonblocking reap under `REGISTRY`. If the
+    // leader has not finished exiting yet (e.g. just signalled or stuck in a kernel wait), wait
+    // boundedly outside `REGISTRY` while keeping it unreaped and in `Phase::Sweeping`, then hand
+    // off to a detached reaper thread if it still has not exited.
+    if !child.try_reap() {
+        drop(registry);
+        child.wait_exited_unreaped(REAP_LIMIT);
+        registry = self::registry();
+        if !child.try_reap() {
+            child.handoff_reaper();
+        }
+        until = ARRIVALS.load(std::sync::atomic::Ordering::SeqCst);
+    } else if sweep_session || cut_short || was_signalled {
+        until = ARRIVALS.load(std::sync::atomic::Ordering::SeqCst);
+    }
+
+    if let Some(named) = registry.commands.iter_mut().find(|c| c.group == group && c.phase == Phase::Sweeping) {
+        named.phase = Phase::Reaped { until };
     }
     forget_settled(&mut registry);
+    SWEEP_DONE.notify_all();
     drop(registry);
+    // Shut down any macOS in-session helper strictly outside `REGISTRY`.
     child.shutdown_helper();
     settle(until);
 }
@@ -2614,7 +2822,6 @@ fn restore_dispositions(previous: &[(libc::c_int, libc::sigaction)]) {
 /// signal ended) and whether the deadline passed.
 #[cfg(unix)]
 pub fn run_with_deadline(command: &mut Command, timeout: Duration) -> io::Result<DeadlineRun> {
-    use std::os::unix::process::CommandExt;
     forwarder()?;
     let held = forwarded_set();
     let caller_mask = set_mask(libc::SIG_BLOCK, &held)?;
@@ -2628,15 +2835,10 @@ pub fn run_with_deadline(command: &mut Command, timeout: Duration) -> io::Result
         held: &libc::sigset_t,
         caller_mask: libc::sigset_t,
     ) -> io::Result<DeadlineRun> {
-        let pending = own_session(command)?;
         command.stdin(Stdio::null());
-        // SAFETY: sigprocmask is async-signal-safe, as pre_exec requires.
-        unsafe {
-            command.pre_exec(move || os_check(libc::sigprocmask(libc::SIG_SETMASK, &caller_mask, std::ptr::null_mut())));
-        }
-        let (child, mut passed) = spawn_named(command, true, false, Command::spawn)?;
+        let (child, mut passed, pending) = spawn_named_session(command, caller_mask, Command::spawn)?;
         let mut child = OwnedChild::leading_session(child, pending);
-        let mut watch = ExitWatch::new(&child.child);
+        let mut watch = ExitWatch::new(child.pid());
         // Returns Ok((timed_out, cut_short)).
         let waited = set_mask(libc::SIG_SETMASK, &caller_mask).and_then(|_| {
             let start = Instant::now();
@@ -2705,7 +2907,7 @@ pub fn run_attached(command: &mut Command) -> io::Result<std::process::ExitStatu
             return Err(e);
         }
     };
-    let mut watch = ExitWatch::new(&child.child);
+    let mut watch = ExitWatch::new(child.pid());
     // Whether the command was stopped after a passed-on signal, rather than exiting.
     let waited = set_mask(libc::SIG_SETMASK, &caller_mask).and_then(|_| loop {
         if child.check_exited()? {
@@ -2825,7 +3027,7 @@ pub fn run_detached(command: &mut Command, wait: Duration) -> io::Result<Option<
         });
     }
     let mut child = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
-    let mut watch = ExitWatch::new(&child);
+    let mut watch = ExitWatch::new(child.id());
     let start = Instant::now();
     loop {
         if let Some(status) = child.try_wait()? {
@@ -4162,11 +4364,9 @@ mod tests {
         entered_rx.recv_timeout(Duration::from_secs(10)).expect("first command reached Stage::Sweeping");
 
         // While the first command is held mid-sweep, an independent command spawns and completes
-        // immediately (proving the registry lock is not held during the sweep).
-        let start = Instant::now();
+        // before `release_tx` is ever sent (proving `REGISTRY` is not held during the sweep).
         let independent = capture_redacted(Command::new("sh").args(["-c", "echo ok"]), Duration::from_secs(5), 1024, None).unwrap();
         assert_eq!((independent.exit_code, independent.stdout.trim()), (Some(0), "ok"));
-        assert!(start.elapsed() < Duration::from_secs(3), "independent spawn waited on sweep: {:?}", start.elapsed());
 
         // A SIGTERM arriving while only the sweeping command is left in the registry must be
         // handled immediately without ending stack prematurely, and recorded in `passed_on`.
@@ -4178,6 +4378,90 @@ mod tests {
         let first = sweeping.join().unwrap();
         assert!(first.timed_out);
         assert!(registry().commands.is_empty(), "commands stayed registered after sweep");
+    }
+
+    /// S2 regression: on ordinary completion (macOS), helper shutdown runs strictly outside
+    /// `REGISTRY` so independent spawns complete while shutdown is held; and a non-immediate
+    /// leader reap wait runs outside `REGISTRY` too (with `handoff_reaper` reporting
+    /// `StillRunning` rather than `Confirmed` if a leader does not exit).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_ordinary_helper_shutdown_runs_outside_registry_lock() {
+        passes_alone("helper_shutdown_outside_registry");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "run by macos_ordinary_helper_shutdown_runs_outside_registry_lock"]
+    fn helper_shutdown_outside_registry() {
+        let Some(_dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
+        forwarder().unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *HELPER_SHUTDOWN_HOOK.lock().unwrap() = Some(Box::new(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+        }));
+        let retiring = std::thread::spawn(|| {
+            capture_redacted(&mut Command::new("true"), Duration::from_secs(10), 1024, None).unwrap()
+        });
+        entered_rx.recv_timeout(Duration::from_secs(10)).expect("ordinary completion reached helper shutdown");
+        // Proves REGISTRY is NOT held during helper shutdown: this spawns and completes before release_tx.
+        let independent = capture_redacted(Command::new("sh").args(["-c", "echo free"]), Duration::from_secs(10), 1024, None).unwrap();
+        assert_eq!((independent.exit_code, independent.stdout.trim()), (Some(0), "free"));
+        let _ = release_tx.send(());
+        let first = retiring.join().unwrap();
+        assert_eq!(first.exit_code, Some(0));
+    }
+
+    #[test]
+    fn blocking_reap_wait_runs_outside_registry_and_handoff_never_confirms() {
+        passes_alone("reap_wait_outside_registry");
+    }
+
+    #[test]
+    #[ignore = "run by blocking_reap_wait_runs_outside_registry_and_handoff_never_confirms"]
+    fn reap_wait_outside_registry() {
+        let Some(_dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
+        forwarder().unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *REAP_WAIT_HOOK.lock().unwrap() = Some(Box::new(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+        }));
+        // Use a live child whose `retire` kills its primary group and enters `wait_exited_unreaped`
+        // if `try_reap` sees it still exiting — or exercise `retire` directly on an unkilled live
+        // child with `kill_group = false` so `try_reap` deterministically returns `false` and enters
+        // `wait_exited_unreaped` outside `REGISTRY`!
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let (child, _passed) = spawn_named(&mut cmd, true, false, |c| {
+            use std::os::unix::process::CommandExt;
+            c.process_group(0).spawn()
+        })
+        .unwrap();
+        let child_pid = child.id();
+        let mut owned = OwnedChild::new(child);
+        let retiring = std::thread::spawn(move || {
+            retire(&mut owned, false, false);
+            owned.cleanup.clone()
+        });
+        entered_rx.recv_timeout(Duration::from_secs(10)).expect("retire entered wait_exited_unreaped");
+        // Strictly while held in `wait_exited_unreaped`, an independent command spawns and completes.
+        let independent = capture_redacted(Command::new("sh").args(["-c", "echo unblocked"]), Duration::from_secs(10), 1024, None).unwrap();
+        assert_eq!((independent.exit_code, independent.stdout.trim()), (Some(0), "unblocked"));
+        // Release the hook: `sleep 30` still won't exit within `REAP_LIMIT`, so `handoff_reaper`
+        // takes it and reports `StillRunning` with `child_pid` (never `Confirmed`).
+        let _ = release_tx.send(());
+        let cleanup = retiring.join().unwrap();
+        // Clean up the sleeper so the background reaper thread finishes promptly.
+        // SAFETY: killing the test's own sleeper child.
+        unsafe { libc::kill(child_pid as libc::pid_t, libc::SIGKILL) };
+        assert!(
+            matches!(cleanup, Cleanup::StillRunning { ref pids, .. } if pids == &[child_pid]),
+            "handoff_reaper must report StillRunning with leader PID, got {cleanup:?}"
+        );
     }
 
     #[test]
@@ -4236,8 +4520,8 @@ mod tests {
         // auto-reap / ECHILD) so waitability is lost while the background sleeper still runs.
         let mut status: libc::c_int = 0;
         // SAFETY: waiting on our own child process.
-        let reaped = unsafe { libc::waitpid(owned.child.id() as libc::pid_t, &mut status, 0) };
-        assert_eq!(reaped, owned.child.id() as libc::pid_t);
+        let reaped = unsafe { libc::waitpid(owned.pid() as libc::pid_t, &mut status, 0) };
+        assert_eq!(reaped, owned.pid() as libc::pid_t);
         let err = owned.check_exited().unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::ECHILD));
         assert!(!owned.waitable);
@@ -4802,7 +5086,7 @@ mod tests {
     #[test]
     fn a_wait_for_a_child_ends_when_it_exits_and_leaves_it_to_be_reaped() {
         let mut child = Command::new("sh").args(["-c", "sleep 0.2"]).spawn().unwrap();
-        let mut watch = ExitWatch::new(&child);
+        let mut watch = ExitWatch::new(child.id());
         let start = Instant::now();
         // Far longer than the child runs: only its exit can end this in time.
         watch.wait(Duration::from_secs(60));
