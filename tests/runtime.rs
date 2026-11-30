@@ -2431,24 +2431,40 @@ fn sigterm_to_timed_json_or_mcp_exec_sweeps_a_secondary_group_worker() {
         let moved = dir.join(format!("moved-{tag}"));
         let left = dir.join(format!("left-{tag}"));
         let check = dir.join(format!("check-{tag}"));
+        let release_left = dir.join(format!("release-left-{tag}"));
         let done = dir.join(format!("done-{tag}"));
-        // The secondary-group worker gates its marker write on `check-{tag}`, which the test
-        // creates only after sending SIGTERM and observing Stack exit, with a 60s outer watchdog.
-        // That eliminates any wall-clock race on slow runners while still failing if the worker
-        // survived SIGTERM.
+        // Both workers stay gated until after Stack exits and liveness is checked, with a 60s
+        // outer watchdog, so survivors exit on gate release with zero PID-based teardown signals.
         format!(
             r#"perl -e 'setpgrp(0, 0); $SIG{{TERM}} = "IGNORE"; open my $f, ">", "$ARGV[0].tmp" or die; print $f "$$ ", getpgrp(0), " $ARGV[1]\n"; close $f; rename "$ARGV[0].tmp", $ARGV[0]; my $end = time + 60; while (time < $end) {{ if (-e $ARGV[2]) {{ open my $d, ">", $ARGV[3] or die; print $d "done\n"; close $d; last; }} select undef, undef, undef, 0.02; }}' {} "$$" {} {} >/dev/null 2>&1 &
-perl -MPOSIX -e 'setsid(); open my $f, ">", "$ARGV[0].tmp" or die; print $f "$$ ", getpgrp(0), " $ARGV[1]\n"; close $f; rename "$ARGV[0].tmp", $ARGV[0]; exec "sleep", "60"' {} "$$" >/dev/null 2>&1 &
+perl -MPOSIX -e 'setsid(); open my $f, ">", "$ARGV[0].tmp" or die; print $f "$$ ", getpgrp(0), " $ARGV[1]\n"; close $f; rename "$ARGV[0].tmp", $ARGV[0]; my $end = time + 60; while (!-e $ARGV[2] && time < $end) {{ select undef, undef, undef, 0.02; }}' {} "$$" {} >/dev/null 2>&1 &
 until [ -s {} ] && [ -s {} ]; do sleep 0.05; done
 exec sleep 60"#,
             moved.display(),
             check.display(),
             done.display(),
             left.display(),
+            release_left.display(),
             moved.display(),
             left.display(),
         )
     };
+    struct ReleaseFilesOnDrop(Vec<std::path::PathBuf>);
+    impl Drop for ReleaseFilesOnDrop {
+        fn drop(&mut self) {
+            for path in &self.0 {
+                let _ = fs::write(path, "go\n");
+            }
+        }
+    }
+    let _release_guard = ReleaseFilesOnDrop(vec![
+        dir.join("check-plain"),
+        dir.join("release-left-plain"),
+        dir.join("check-json"),
+        dir.join("release-left-json"),
+        dir.join("check-mcp"),
+        dir.join("release-left-mcp"),
+    ]);
     let wait_triple = |path: &Path| -> (u32, u32, u32) {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
@@ -2483,14 +2499,14 @@ exec sleep 60"#,
         assert_membership(tag, moved_info, left_info);
         let (moved, left) = (moved_info.0, left_info.0);
         let (status, _) = terminate(&mut stack, None);
-        // Gate opens only after Stack exited: a surviving worker would write `done-{tag}` promptly.
-        fs::write(dir.join(format!("check-{tag}")), "go\n").unwrap();
+        // Check disappearance and survival BEFORE releasing the gates so a surviving worker cannot
+        // exit on its own beforehand, and never send SIGKILL to a recorded PID.
         let moved_gone = gone_soon(moved);
-        thread::sleep(Duration::from_millis(100));
         let left_alive = pid_alive(left);
-        unsafe {
-            libc::kill(moved as i32, libc::SIGKILL);
-            libc::kill(left as i32, libc::SIGKILL);
+        fs::write(dir.join(format!("check-{tag}")), "go\n").unwrap();
+        fs::write(dir.join(format!("release-left-{tag}")), "go\n").unwrap();
+        if !moved_gone {
+            thread::sleep(Duration::from_millis(150));
         }
         assert_eq!(status.code(), Some(143), "{tag}: {status:?}");
         assert!(moved_gone, "{tag}: secondary-group worker {moved} survived forwarded SIGTERM");
@@ -2515,13 +2531,12 @@ exec sleep 60"#,
     assert_membership("mcp", moved_info, left_info);
     let (moved, left) = (moved_info.0, left_info.0);
     let (status, _) = terminate(&mut server, None);
-    fs::write(dir.join("check-mcp"), "go\n").unwrap();
     let moved_gone = gone_soon(moved);
-    thread::sleep(Duration::from_millis(100));
     let left_alive = pid_alive(left);
-    unsafe {
-        libc::kill(moved as i32, libc::SIGKILL);
-        libc::kill(left as i32, libc::SIGKILL);
+    fs::write(dir.join("check-mcp"), "go\n").unwrap();
+    fs::write(dir.join("release-left-mcp"), "go\n").unwrap();
+    if !moved_gone {
+        thread::sleep(Duration::from_millis(150));
     }
     assert_eq!(status.code(), Some(143), "mcp: {status:?}");
     assert!(moved_gone, "mcp: secondary-group worker {moved} survived forwarded SIGTERM");

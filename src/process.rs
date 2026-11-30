@@ -4675,12 +4675,13 @@ mod tests {
         assert_eq!(quick.and_then(|s| s.code()), Some(4));
     }
 
-    /// Starts `sleep 60` twice, once moved to a process group of its own (as `mise run` moves a
-    /// task) and ignoring SIGTERM, once in a session of its own, and records `pid pgid leader_sid`
-    /// in `$1/moved` and `$1/left` so callers can assert process-group membership directly.
+    /// Starts two gated workers (each polling `$1/release` with a 60s outer watchdog so survivors
+    /// exit on gate release without PID-based teardown signals): one moved to a secondary process
+    /// group of its own (as `mise run` moves a task) and ignoring SIGTERM, and one detached in a
+    /// session of its own. Records `pid pgid leader_sid` in `$1/moved` and `$1/left`.
     const SCATTERS: &str = r#"
-        perl -e 'setpgrp(0, 0); $SIG{TERM} = "IGNORE"; open my $f, ">", "$ARGV[0].tmp" or die; print $f "$$ ", getpgrp(0), " $ARGV[1]\n"; close $f; rename "$ARGV[0].tmp", $ARGV[0]; exec "sleep", "60"' "$1/moved" "$$" >/dev/null 2>&1 &
-        perl -MPOSIX -e 'setsid(); open my $f, ">", "$ARGV[0].tmp" or die; print $f "$$ ", getpgrp(0), " $ARGV[1]\n"; close $f; rename "$ARGV[0].tmp", $ARGV[0]; exec "sleep", "60"' "$1/left" "$$" >/dev/null 2>&1 &
+        perl -e 'setpgrp(0, 0); $SIG{TERM} = "IGNORE"; open my $f, ">", "$ARGV[0].tmp" or die; print $f "$$ ", getpgrp(0), " $ARGV[1]\n"; close $f; rename "$ARGV[0].tmp", $ARGV[0]; my $end = time() + 60; while (!-e $ARGV[2] && time() < $end) { select(undef, undef, undef, 0.02); }' "$1/moved" "$$" "$1/release" >/dev/null 2>&1 &
+        perl -MPOSIX -e 'setsid(); open my $f, ">", "$ARGV[0].tmp" or die; print $f "$$ ", getpgrp(0), " $ARGV[1]\n"; close $f; rename "$ARGV[0].tmp", $ARGV[0]; my $end = time() + 60; while (!-e $ARGV[2] && time() < $end) { select(undef, undef, undef, 0.02); }' "$1/left" "$$" "$1/release" >/dev/null 2>&1 &
         until [ -s "$1/moved" ] && [ -s "$1/left" ]; do sleep 0.05; done
     "#;
 
@@ -4694,8 +4695,9 @@ mod tests {
 
     /// Run [`SCATTERS`], then `then`, under each kind of deadline run; asserts `moved` actually
     /// joined a secondary group (`pgid == pid != leader_sid`) and `left` started its own group,
-    /// returning whether it timed out and the two PIDs.
-    fn scatter(deadline_run: bool, then: &str, timeout: Duration) -> (bool, u32, u32) {
+    /// returning the temp directory (keeping `$1/release` valid until drop), whether it timed out,
+    /// and the two PIDs.
+    fn scatter(deadline_run: bool, then: &str, timeout: Duration) -> (tempfile::TempDir, bool, u32, u32) {
         let dir = tempfile::tempdir().unwrap();
         let mut command = Command::new("sh");
         command.args(["-c", &format!("{SCATTERS}\n{then}"), "sh"]).arg(dir.path());
@@ -4710,20 +4712,26 @@ mod tests {
         assert_ne!(moved_pgid, moved_sid, "moved worker stayed in leader's primary group");
         assert_eq!(left_pgid, left_pid, "detached worker did not start its own group");
         assert_ne!(left_pid, left_leader);
-        (timed_out, moved_pid, left_pid)
+        (dir, timed_out, moved_pid, left_pid)
     }
 
     #[test]
     fn a_users_command_cut_short_ends_what_moved_to_another_group_but_not_what_left_its_session() {
+        struct ReleaseOnDrop(std::path::PathBuf);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.0, "go\n");
+            }
+        }
         let mut sentinel = Sentinel::start();
         for deadline_run in [false, true] {
             let start = Instant::now();
-            let (timed_out, moved, left) = scatter(deadline_run, "wait", Duration::from_secs(2));
+            let (dir, timed_out, moved, left) = scatter(deadline_run, "wait", Duration::from_secs(2));
+            let _release = ReleaseOnDrop(dir.path().join("release"));
             assert!(timed_out && start.elapsed() < Duration::from_secs(8), "deadline_run={deadline_run}");
             assert!(ends_soon(moved), "deadline_run={deadline_run}: {moved} moved to another group and survived");
             let detached = alive(left as i32);
-            // SAFETY: kills the test's own detached sleeper.
-            unsafe { libc::kill(left as i32, libc::SIGKILL) };
+            let _ = std::fs::write(dir.path().join("release"), "go\n");
             assert!(detached, "deadline_run={deadline_run}: {left} left the session and was killed");
         }
         assert!(sentinel.alive(), "an unrelated process was signalled");
@@ -4731,14 +4739,17 @@ mod tests {
 
     #[test]
     fn a_users_command_that_ends_in_time_leaves_what_moved_to_another_group() {
-        for deadline_run in [false, true] {
-            let (timed_out, moved, left) = scatter(deadline_run, "exit 0", Duration::from_secs(30));
-            let kept = alive(moved as i32) && alive(left as i32);
-            // SAFETY: kills the test's own sleepers.
-            unsafe {
-                libc::kill(moved as i32, libc::SIGKILL);
-                libc::kill(left as i32, libc::SIGKILL);
+        struct ReleaseOnDrop(std::path::PathBuf);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.0, "go\n");
             }
+        }
+        for deadline_run in [false, true] {
+            let (dir, timed_out, moved, left) = scatter(deadline_run, "exit 0", Duration::from_secs(30));
+            let _release = ReleaseOnDrop(dir.path().join("release"));
+            let kept = alive(moved as i32) && alive(left as i32);
+            let _ = std::fs::write(dir.path().join("release"), "go\n");
             assert!(!timed_out && kept, "deadline_run={deadline_run}");
         }
     }
@@ -4916,6 +4927,14 @@ mod tests {
         let mut sentinel = Sentinel::start();
         let moved_file = dir.join("moved");
         let left_file = dir.join("left");
+        let release_file = dir.join("release");
+        struct ReleaseOnDrop(std::path::PathBuf);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.0, "go\n");
+            }
+        }
+        let _release_guard = ReleaseOnDrop(release_file.clone());
         let dir_arg = dir.clone();
         let script = format!("{SCATTERS}\nexec sleep 60");
         let runner = std::thread::spawn(move || {
@@ -4943,13 +4962,10 @@ mod tests {
         assert_ne!(left, leader_sid);
         terminate_self(1);
         let (code, timed_out) = runner.join().unwrap();
+        // Check disappearance and survival while both workers remain gated (no PID-based SIGKILL).
         let moved_gone = ends_soon(moved);
         let detached_kept = alive(left as i32);
-        // SAFETY: clean up the test's own sleepers.
-        unsafe {
-            libc::kill(moved as i32, libc::SIGKILL);
-            libc::kill(left as i32, libc::SIGKILL);
-        }
+        let _ = std::fs::write(&release_file, "go\n");
         assert!(!timed_out, "deadline_run={deadline_run}: should not report timed_out");
         assert_eq!(code, Some(128 + libc::SIGTERM), "deadline_run={deadline_run}: wrapper SIGTERM status lost");
         assert_eq!(passed_on(), Some(libc::SIGTERM));
@@ -6700,8 +6716,25 @@ mod tests {
         // if `try_reap` sees it still exiting — or exercise `retire` directly on an unkilled live
         // child with `kill_group = false` so `try_reap` deterministically returns `false` and enters
         // `wait_exited_unreaped` outside `REGISTRY`!
-        let mut cmd = Command::new("sleep");
-        cmd.arg("30").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let dir = tempfile::tempdir().unwrap();
+        let release = dir.path().join("release");
+        struct ReleaseOnDrop(std::path::PathBuf);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.0, "go\n");
+            }
+        }
+        let _release_guard = ReleaseOnDrop(release.clone());
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            r#"i=0; while [ ! -e "$1" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done"#,
+            "sh",
+        ])
+        .arg(&release)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
         let (child, _passed) = spawn_named(&mut cmd, true, false, |c| {
             use std::os::unix::process::CommandExt;
             c.process_group(0).spawn()
@@ -6717,13 +6750,12 @@ mod tests {
         // Strictly while held in `wait_exited_unreaped`, an independent command spawns and completes.
         let independent = capture_redacted(Command::new("sh").args(["-c", "echo unblocked"]), Duration::from_secs(10), 1024, None).unwrap();
         assert_eq!((independent.exit_code, independent.stdout.trim()), (Some(0), "unblocked"));
-        // Release the hook: `sleep 30` still won't exit within `REAP_LIMIT`, so `handoff_reaper`
-        // takes it and reports `StillRunning` with `child_pid` (never `Confirmed`).
+        // Release the hook: the gated sleeper still won't exit within `REAP_LIMIT`, so
+        // `handoff_reaper` takes it and reports `StillRunning` with `child_pid` (never `Confirmed`).
         release_tx.send(()).expect("REAP_WAIT_HOOK exited before test sent release");
         let cleanup = retiring.join().unwrap();
-        // Clean up the sleeper so the background reaper thread finishes promptly.
-        // SAFETY: killing the test's own sleeper child.
-        unsafe { libc::kill(child_pid as libc::pid_t, libc::SIGKILL) };
+        // Release the gate so the sleeper exits cleanly and the background reaper finishes promptly.
+        let _ = std::fs::write(&release, "go\n");
         assert!(
             matches!(cleanup, Cleanup::StillRunning { ref pids, .. } if pids == &[child_pid]),
             "handoff_reaper must report StillRunning with leader PID, got {cleanup:?}"
@@ -6790,11 +6822,24 @@ mod tests {
         let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
         forwarder().unwrap();
         let pid_file = dir.join("sleeper");
+        let release = dir.join("release");
+        struct ReleaseOnDrop(std::path::PathBuf);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.0, "go\n");
+            }
+        }
+        let _release_guard = ReleaseOnDrop(release.clone());
         let gate = READER_GATE.lock().unwrap();
         let mut command = Command::new("sh");
         command
-            .args(["-c", r#"sleep 60 & echo $! >"$1.tmp" && mv "$1.tmp" "$1"; exit 0"#, "sh"])
+            .args([
+                "-c",
+                r#"(i=0; while [ ! -e "$2" ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done) & echo $! >"$1.tmp" && mv "$1.tmp" "$1"; exit 0"#,
+                "sh",
+            ])
             .arg(&pid_file)
+            .arg(&release)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -6826,10 +6871,9 @@ mod tests {
         assert_eq!(passed_on(), Some(libc::SIGTERM));
         std::thread::sleep(Duration::from_millis(50));
         let survived = crate::procinfo::process(sleeper_pid as u32).is_some();
-        // Clean up the registry entry and sleeper.
+        // Clean up the registry entry and release the sleeper gate.
         retire(&mut owned, true, true);
-        // SAFETY: killing the test's own sleeper.
-        unsafe { libc::kill(sleeper_pid, libc::SIGKILL) };
+        let _ = std::fs::write(&release, "go\n");
         assert!(survived, "forwarder sent numeric kill(-group, SIGTERM) after waitability was lost");
     }
 
@@ -6837,10 +6881,23 @@ mod tests {
     fn lost_waitability_skips_numeric_group_and_session_signalling() {
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("sleeper");
+        let release = dir.path().join("release");
+        struct ReleaseOnDrop(std::path::PathBuf);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.0, "go\n");
+            }
+        }
+        let _release_guard = ReleaseOnDrop(release.clone());
         let mut command = Command::new("sh");
         command
-            .args(["-c", r#"sleep 60 & echo $! >"$1.tmp" && mv "$1.tmp" "$1"; exit 0"#, "sh"])
+            .args([
+                "-c",
+                r#"(i=0; while [ ! -e "$2" ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done) & echo $! >"$1.tmp" && mv "$1.tmp" "$1"; exit 0"#,
+                "sh",
+            ])
             .arg(&pid_file)
+            .arg(&release)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -6865,8 +6922,7 @@ mod tests {
         assert!(matches!(owned.cleanup, Cleanup::Unverifiable { .. }), "{:?}", owned.cleanup);
         std::thread::sleep(Duration::from_millis(100));
         let survived = alive(sleeper_pid);
-        // SAFETY: clean up the test's own sleeper.
-        unsafe { libc::kill(sleeper_pid, libc::SIGKILL) };
+        let _ = std::fs::write(&release, "go\n");
         assert!(survived, "numeric group or session signal ran after waitability was lost");
     }
 
@@ -7309,11 +7365,24 @@ mod tests {
         let pid_file = dir.join("sleeper");
         let go = dir.join("go");
         fifo(&go);
+        let release = dir.join("release");
+        struct ReleaseOnDrop(std::path::PathBuf);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.0, "go\n");
+            }
+        }
+        let _release_guard = ReleaseOnDrop(release.clone());
         let mut command = Command::new("sh");
         command
-            .args(["-c", r#"sleep 60 & echo $! >"$1.tmp" && mv "$1.tmp" "$1"; read _ <"$2"; exit 0"#, "sh"])
+            .args([
+                "-c",
+                r#"(i=0; while [ ! -e "$3" ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done) & echo $! >"$1.tmp" && mv "$1.tmp" "$1"; read _ <"$2"; exit 0"#,
+                "sh",
+            ])
             .arg(&pid_file)
             .arg(&go)
+            .arg(&release)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -7331,8 +7400,7 @@ mod tests {
         owned.terminate();
         std::thread::sleep(Duration::from_millis(100));
         let survived = alive(sleeper_pid);
-        // SAFETY: clean up the test's own sleeper.
-        unsafe { libc::kill(sleeper_pid, libc::SIGKILL) };
+        let _ = std::fs::write(&release, "go\n");
         assert!(survived, "numeric group or session signal ran after Linux auto-reap ECHILD");
     }
 
