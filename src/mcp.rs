@@ -1072,9 +1072,11 @@ pub fn unconfirmed_cleanup_message(cleanup: &crate::process::Cleanup) -> String 
 
 /// A command stack cut short at its deadline did not do its job: `timed_out`, with the captured
 /// result (output so far, checks, cleanup status) as the error's only detail. Never claims the
-/// command was killed when cleanup could not be confirmed.
+/// command was killed when cleanup could not be confirmed, and defaults missing or unrecognized
+/// cleanup status to `Unverifiable` (fail-closed).
 pub fn timed_out(timeout: Duration, result: Value, raise: &str) -> StackError {
     let cleanup = match result["cleanup"]["status"].as_str() {
+        Some("confirmed") => crate::process::Cleanup::Confirmed,
         Some("unverifiable") => crate::process::Cleanup::Unverifiable {
             reason: result["cleanup"]["reason"].as_str().unwrap_or("cleanup could not be confirmed").into(),
             pids: result["cleanup"]["pids"]
@@ -1089,7 +1091,13 @@ pub fn timed_out(timeout: Duration, result: Value, raise: &str) -> StackError {
                 .unwrap_or_default(),
             reason: result["cleanup"]["reason"].as_str().unwrap_or("processes remained in its session").into(),
         },
-        _ => crate::process::Cleanup::Confirmed,
+        other => crate::process::Cleanup::Unverifiable {
+            reason: match other {
+                Some(status) => format!("unrecognized cleanup status `{status}`"),
+                None => "cleanup status was not reported".into(),
+            },
+            pids: Vec::new(),
+        },
     };
     let message = timed_out_message(timeout, &cleanup);
     let hint = match cleanup {
@@ -1102,6 +1110,23 @@ pub fn timed_out(timeout: Duration, result: Value, raise: &str) -> StackError {
         }
     };
     StackError::new("timed_out", message).hint(hint).details(vec![result])
+}
+
+/// Format an `exec_failed` error from a process run, preserving teardown cleanup status and any
+/// observed exit status when a wait/drain error occurred after spawn.
+pub fn exec_failed(program: &std::path::Path, verb: &str, err: std::io::Error) -> StackError {
+    let mut stack_err = StackError::new("exec_failed", format!("cannot {verb} {}: {err}", program.display()));
+    if let Some(detail) = crate::process::wait_error_detail(&err) {
+        let mut info = json!({ "cleanup": detail.cleanup.json() });
+        if let Some(code) = detail.exit_code {
+            info["exit_code"] = json!(code);
+        }
+        if let Some(signal) = detail.signal {
+            info["signal"] = json!(signal);
+        }
+        stack_err = stack_err.details(vec![info]);
+    }
+    stack_err
 }
 
 /// Run a planned command with bounded output capture; MCP and `stack exec --json` call it
@@ -1124,12 +1149,7 @@ pub fn run_captured(ctx: &Ctx, plan: &session::ExecPlan, timeout: Duration) -> R
         OUTPUT_LIMIT,
         Some(&plan.redactor),
     )
-    .map_err(|e| {
-        StackError::new(
-            "exec_failed",
-            format!("cannot execute {}: {e}", plan.program.display()),
-        )
-    })?;
+    .map_err(|e| exec_failed(&plan.program, "execute", e))?;
     let mut result = json!({
         "exit_code": output.exit_code,
         "timed_out": output.timed_out,
@@ -1645,6 +1665,39 @@ mod tests {
         assert!(still_running.message.contains("7777"), "{}", still_running.message);
         assert_eq!(still_running.details[0]["cleanup"]["status"], "still_running");
         assert_eq!(still_running.details[0]["cleanup"]["pids"], json!([7777]));
+
+        // Missing or unrecognized cleanup status fails closed to Unverifiable (never claims killed).
+        let missing = timed_out(timeout, json!({ "timed_out": true }), "raise --timeout");
+        assert_eq!(missing.code, "timed_out");
+        assert!(!missing.message.contains("was killed"), "{}", missing.message);
+        assert!(missing.message.contains("cleanup could not be confirmed"), "{}", missing.message);
+
+        let unknown = timed_out(
+            timeout,
+            json!({ "timed_out": true, "cleanup": { "status": "mystery" } }),
+            "raise --timeout",
+        );
+        assert_eq!(unknown.code, "timed_out");
+        assert!(!unknown.message.contains("was killed"), "{}", unknown.message);
+        assert!(unknown.message.contains("unrecognized cleanup status"), "{}", unknown.message);
+
+        // Wait-error teardown surfacing retains `exec_failed` code and attaches cleanup + exit status.
+        let wait_io = std::io::Error::other(crate::process::WaitError {
+            source: std::io::Error::other("wait failed"),
+            cleanup: crate::process::Cleanup::Unverifiable {
+                reason: "leader process is no longer waitable".into(),
+                pids: vec![5555],
+            },
+            exit_code: None,
+            signal: Some(15),
+        });
+        let surfaced = exec_failed(std::path::Path::new("/bin/sh"), "execute", wait_io);
+        assert_eq!(surfaced.code, "exec_failed");
+        assert!(surfaced.message.contains("cleanup could not be confirmed"), "{}", surfaced.message);
+        assert_eq!(surfaced.details.len(), 1, "{:?}", surfaced.details);
+        assert_eq!(surfaced.details[0]["cleanup"]["status"], "unverifiable");
+        assert_eq!(surfaced.details[0]["cleanup"]["pids"], json!([5555]));
+        assert_eq!(surfaced.details[0]["signal"], json!(15));
 
         // Plain CLI diagnostic uses the same helper and never says "was killed" when unconfirmed.
         let plain_unverifiable = timed_out_message(

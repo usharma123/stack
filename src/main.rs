@@ -1293,7 +1293,7 @@ fn exec(ctx: &Ctx, plan: session::ExecPlan, timeout: Option<Duration>) -> Result
         command.env_remove(var);
     }
     command.args(&plan.args).envs(&plan.env).current_dir(plan.dir.as_deref().unwrap_or(&ctx.root));
-    let start_error = |e: std::io::Error| StackError::new("exec_failed", format!("cannot start {}: {e}", plan.program.display()));
+    let start_error = |e: std::io::Error| mcp::exec_failed(&plan.program, "start", e);
     let _recorded = plan.record_spawn();
     let code = match timeout {
         None => {

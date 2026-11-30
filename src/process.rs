@@ -219,6 +219,67 @@ pub struct DeadlineRun {
     pub cleanup: Cleanup,
 }
 
+/// Error returned when waiting on or draining a spawned command fails after teardown has run,
+/// preserving the teardown [`Cleanup`] status and any observed exit status alongside the
+/// underlying I/O error.
+#[derive(Debug)]
+pub struct WaitError {
+    pub source: io::Error,
+    pub cleanup: Cleanup,
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+}
+
+impl std::fmt::Display for WaitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.source)?;
+        match &self.cleanup {
+            Cleanup::Confirmed => Ok(()),
+            Cleanup::Unverifiable { reason, pids } => {
+                if pids.is_empty() {
+                    write!(f, "; cleanup could not be confirmed ({reason})")
+                } else {
+                    write!(f, "; cleanup could not be confirmed for pids {pids:?} ({reason})")
+                }
+            }
+            Cleanup::StillRunning { pids, reason } => {
+                write!(f, "; processes still running: {pids:?} ({reason})")
+            }
+        }
+    }
+}
+
+impl std::error::Error for WaitError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+/// Extract structured teardown context from a wait/drain [`io::Error`], when present.
+pub fn wait_error_detail(err: &io::Error) -> Option<&WaitError> {
+    err.get_ref()?.downcast_ref::<WaitError>()
+}
+
+#[cfg(unix)]
+fn wrap_wait_error(err: io::Error, child: &OwnedChild) -> io::Error {
+    use std::os::unix::process::ExitStatusExt;
+    let exit_code = child.status.and_then(|s| s.code());
+    let signal = child.status.and_then(|s| s.signal());
+    if !child.cleanup.confirmed() || exit_code.is_some() || signal.is_some() {
+        io::Error::new(
+            err.kind(),
+            WaitError {
+                source: err,
+                cleanup: child.cleanup.clone(),
+                exit_code,
+                signal,
+            },
+        )
+    } else {
+        err
+    }
+}
+
 pub struct Captured {
     pub exit_code: Option<i32>,
     /// The signal that ended the command, when one did and it was not cut short by the deadline.
@@ -1500,19 +1561,20 @@ fn is_waitable_pid(pid: u32) -> bool {
 #[cfg(unix)]
 const SESSION_END_LIMIT: Duration = Duration::from_secs(2);
 
-/// Core bounded session sweep loop, parameterized by waitability, enumeration, and signalling
-/// so every outcome ([`Cleanup::Confirmed`], [`Cleanup::Unverifiable`], [`Cleanup::StillRunning`]),
-/// double-empty fork confirmation, incomplete-scan handling, and per-member budget enforcement
-/// can be tested directly.
+/// Core bounded session sweep loop, parameterized by clock, waitability, enumeration, and
+/// signalling so every outcome ([`Cleanup::Confirmed`], [`Cleanup::Unverifiable`],
+/// [`Cleanup::StillRunning`]), double-empty fork confirmation, incomplete-scan handling,
+/// post-send budget expiry, and per-member budget enforcement can be tested deterministically.
 #[cfg(unix)]
-fn end_session_with(
+fn end_session_with_clock(
     helper: Option<&crate::procinfo::Process>,
     budget: Duration,
+    mut now: impl FnMut() -> Instant,
     mut waitable: impl FnMut() -> bool,
     mut list: impl FnMut(Instant) -> Result<crate::procinfo::SessionScan, String>,
     mut signal: impl FnMut(&crate::procinfo::Process, Duration) -> crate::stopping::SessionSignal,
 ) -> Cleanup {
-    let deadline = Instant::now() + budget;
+    let deadline = now() + budget;
     // Require two consecutive complete empty scans so a fork racing the initial kill or a prior
     // pass's kill is less likely to be mistaken for an empty session.
     let mut empty_passes: u8 = 0;
@@ -1524,7 +1586,7 @@ fn end_session_with(
                 pids: Vec::new(),
             };
         }
-        if Instant::now() >= deadline {
+        if now() >= deadline {
             return Cleanup::Unverifiable {
                 reason: format!("cleanup budget elapsed ({}s) before session cleanup could be confirmed", budget.as_secs()),
                 pids: Vec::new(),
@@ -1551,7 +1613,7 @@ fn end_session_with(
             }
             empty_passes += 1;
             if empty_passes >= 2 {
-                if Instant::now() >= deadline {
+                if now() >= deadline {
                     return Cleanup::Unverifiable {
                         reason: "cleanup budget elapsed before an empty session scan could be confirmed".into(),
                         pids: Vec::new(),
@@ -1559,7 +1621,7 @@ fn end_session_with(
                 }
                 return Cleanup::Confirmed;
             }
-            if Instant::now() >= deadline {
+            if now() >= deadline {
                 return Cleanup::Unverifiable {
                     reason: "cleanup budget elapsed before an empty session scan could be confirmed".into(),
                     pids: Vec::new(),
@@ -1570,8 +1632,12 @@ fn end_session_with(
         }
 
         empty_passes = 0;
-        let combined_pids = |extra: &[u32]| {
-            let mut pids: Vec<u32> = members.iter().map(|m| m.pid).collect();
+        let combined_pids = |gone: &[u32], extra: &[u32]| {
+            let mut pids: Vec<u32> = members
+                .iter()
+                .map(|m| m.pid)
+                .filter(|pid| !gone.contains(pid))
+                .collect();
             for &pid in extra {
                 if !pids.contains(&pid) {
                     pids.push(pid);
@@ -1580,8 +1646,8 @@ fn end_session_with(
             pids
         };
 
-        if Instant::now() >= deadline {
-            let pids = combined_pids(&scan.unreadable_pids);
+        if now() >= deadline {
+            let pids = combined_pids(&[], &scan.unreadable_pids);
             return if let Some(reason) = scan.incomplete {
                 Cleanup::Unverifiable { reason, pids }
             } else {
@@ -1594,13 +1660,22 @@ fn end_session_with(
 
         let mut delivered_any = false;
         let mut gone_any = false;
+        let mut gone_pids: Vec<u32> = Vec::new();
         let mut unbound_reason: Option<String> = None;
 
-        for member in &members {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()).filter(|r| !r.is_zero()) else {
-                let pids = combined_pids(&scan.unreadable_pids);
+        for (idx, member) in members.iter().enumerate() {
+            let Some(remaining) = deadline.checked_duration_since(now()).filter(|r| !r.is_zero()) else {
+                let pids = combined_pids(&gone_pids, &scan.unreadable_pids);
                 return if let Some(reason) = scan.incomplete {
                     Cleanup::Unverifiable { reason, pids }
+                } else if idx > 0 && (delivered_any || gone_any) {
+                    Cleanup::Unverifiable {
+                        reason: format!(
+                            "cleanup budget elapsed ({}s) after signalling; survival of previously observed processes could not be confirmed",
+                            budget.as_secs()
+                        ),
+                        pids,
+                    }
                 } else {
                     Cleanup::StillRunning {
                         pids,
@@ -1611,12 +1686,15 @@ fn end_session_with(
             if !waitable() {
                 return Cleanup::Unverifiable {
                     reason: "leader process lost waitability during session cleanup".into(),
-                    pids: combined_pids(&scan.unreadable_pids),
+                    pids: combined_pids(&gone_pids, &scan.unreadable_pids),
                 };
             }
             match signal(member, remaining) {
                 crate::stopping::SessionSignal::Delivered => delivered_any = true,
-                crate::stopping::SessionSignal::Gone => gone_any = true,
+                crate::stopping::SessionSignal::Gone => {
+                    gone_any = true;
+                    gone_pids.push(member.pid);
+                }
                 crate::stopping::SessionSignal::Unbound(reason) => {
                     if unbound_reason.is_none() {
                         unbound_reason = Some(reason);
@@ -1633,15 +1711,23 @@ fn end_session_with(
             if let Some(reason) = unbound_reason.or_else(|| scan.incomplete.take()) {
                 return Cleanup::Unverifiable {
                     reason,
-                    pids: combined_pids(&scan.unreadable_pids),
+                    pids: combined_pids(&gone_pids, &scan.unreadable_pids),
                 };
             }
         }
 
-        if Instant::now() >= deadline {
-            let pids = combined_pids(&scan.unreadable_pids);
+        if now() >= deadline {
+            let pids = combined_pids(&gone_pids, &scan.unreadable_pids);
             return if let Some(reason) = scan.incomplete {
                 Cleanup::Unverifiable { reason, pids }
+            } else if delivered_any || gone_any {
+                Cleanup::Unverifiable {
+                    reason: format!(
+                        "cleanup budget elapsed ({}s) after signalling; survival of previously observed processes could not be confirmed",
+                        budget.as_secs()
+                    ),
+                    pids,
+                }
             } else {
                 Cleanup::StillRunning {
                     pids,
@@ -1651,6 +1737,17 @@ fn end_session_with(
         }
         std::thread::sleep(Duration::from_millis(1));
     }
+}
+
+#[cfg(unix)]
+fn end_session_with(
+    helper: Option<&crate::procinfo::Process>,
+    budget: Duration,
+    waitable: impl FnMut() -> bool,
+    list: impl FnMut(Instant) -> Result<crate::procinfo::SessionScan, String>,
+    signal: impl FnMut(&crate::procinfo::Process, Duration) -> crate::stopping::SessionSignal,
+) -> Cleanup {
+    end_session_with_clock(helper, budget, Instant::now, waitable, list, signal)
 }
 
 /// Kill every process in the session `leader` leads, whatever group each moved to, until two
@@ -1967,7 +2064,7 @@ fn capture_with(command: &mut Command, timeout: Duration, limit: usize, redactor
         retire(&mut child, true, true);
     }
     let _ = set_mask(libc::SIG_SETMASK, &caller_mask);
-    let piped = piped?;
+    let piped = piped.map_err(|e| wrap_wait_error(e, &child))?;
     use std::os::unix::process::ExitStatusExt;
     Ok(Captured {
         exit_code: if piped.timed_out { None } else { child.status.and_then(|s| s.code()) },
@@ -2891,7 +2988,7 @@ pub fn run_with_deadline(command: &mut Command, timeout: Duration) -> io::Result
         let _ = set_mask(libc::SIG_BLOCK, held);
         let cut_short = !matches!(waited, Ok((false, false)));
         retire(&mut child, cut_short, true);
-        let (timed_out, _) = waited?;
+        let (timed_out, _) = waited.map_err(|e| wrap_wait_error(e, &child))?;
         // Like a shell: a command ended by a signal reports 128 + its number.
         let code = child.status.and_then(|status| {
             use std::os::unix::process::ExitStatusExt;
@@ -3032,7 +3129,7 @@ fn output_within(command: &mut Command, timeout: Duration) -> io::Result<Output>
         retire(&mut child, true, false);
     }
     let _ = set_mask(libc::SIG_SETMASK, &caller_mask);
-    let piped = piped?;
+    let piped = piped.map_err(|e| wrap_wait_error(e, &child))?;
     Ok(Output {
         // A child whose status could not be read was killed at the latest by `terminate`.
         status: child.status.unwrap_or_else(|| std::process::ExitStatus::from_raw(libc::SIGKILL)),
@@ -4698,22 +4795,72 @@ mod tests {
             }
         );
 
-        // 4. Budget checked between members: a slow signalling step exhausts the budget before
-        //    remaining members are processed and reports StillRunning with the observed PIDs.
-        let mut called = 0usize;
-        let outcome = end_session_with(
+        // 4. Budget checked between members with a deterministic clock (no wall-clock sleeps):
+        //    (a) mid-pass expiry AFTER sending to 401 (Gone) and 402 (Delivered) reports
+        //        Unverifiable (survival unknown after signalling), excludes Gone 401, and stops
+        //        before 403.
+        let base = Instant::now();
+        let clock = std::cell::Cell::new(base);
+        let mut called = Vec::new();
+        let outcome = end_session_with_clock(
             None,
-            Duration::from_millis(25),
+            Duration::from_secs(2),
+            || clock.get(),
             || true,
             |_| clean(vec![member(401), member(402), member(403)]),
-            |_, _| {
-                called += 1;
-                std::thread::sleep(Duration::from_millis(30));
-                SessionSignal::Delivered
+            |m, _| {
+                called.push(m.pid);
+                if m.pid == 401 {
+                    SessionSignal::Gone
+                } else {
+                    clock.set(base + Duration::from_secs(3));
+                    SessionSignal::Delivered
+                }
             },
         );
-        assert_eq!(called, 1, "budget must be checked between members");
-        assert!(matches!(outcome, Cleanup::StillRunning { ref pids, .. } if pids == &[401, 402, 403]), "{outcome:?}");
+        assert_eq!(called, vec![401, 402], "budget must be checked between members");
+        assert!(
+            matches!(outcome, Cleanup::Unverifiable { ref pids, ref reason } if pids == &[402, 403] && reason.contains("after signalling")),
+            "post-send budget expiry must report Unverifiable excluding Gone PIDs: {outcome:?}"
+        );
+
+        //    (b) fresh scan observing live members right as the budget expires (before any send
+        //        in that pass) accurately reports StillRunning with the freshly observed PIDs.
+        let clock = std::cell::Cell::new(base);
+        let outcome = end_session_with_clock(
+            None,
+            Duration::from_secs(2),
+            || clock.get(),
+            || true,
+            |_| {
+                clock.set(base + Duration::from_secs(2));
+                clean(vec![member(411), member(412)])
+            },
+            |_, _| panic!("must not signal once budget elapsed during scan"),
+        );
+        assert!(
+            matches!(outcome, Cleanup::StillRunning { ref pids, .. } if pids == &[411, 412]),
+            "fresh scan at expiry must report StillRunning: {outcome:?}"
+        );
+
+        //    (c) late second empty scan after budget expiry never confirms.
+        let clock = std::cell::Cell::new(base);
+        let mut empty_scans = 0;
+        let outcome = end_session_with_clock(
+            None,
+            Duration::from_secs(2),
+            || clock.get(),
+            || true,
+            |_| {
+                empty_scans += 1;
+                if empty_scans == 2 {
+                    clock.set(base + Duration::from_secs(2));
+                }
+                clean(Vec::new())
+            },
+            |_, _| panic!("no members to signal"),
+        );
+        assert!(matches!(outcome, Cleanup::Unverifiable { .. }), "late second empty scan must not confirm: {outcome:?}");
 
         // 5. Lost waitability stops without signalling and reports Unverifiable.
         let outcome = end_session_with(
@@ -4724,6 +4871,21 @@ mod tests {
             |_, _| panic!("must not signal once waitability is lost"),
         );
         assert!(matches!(outcome, Cleanup::Unverifiable { ref reason, .. } if reason.contains("waitable")), "{outcome:?}");
+
+        // 6. WaitError preserves teardown Cleanup and exit status across io::Error boundaries.
+        let wrapped = io::Error::other(WaitError {
+            source: io::Error::from_raw_os_error(libc::ECHILD),
+            cleanup: Cleanup::Unverifiable {
+                reason: "leader process is no longer waitable".into(),
+                pids: vec![901],
+            },
+            exit_code: Some(0),
+            signal: None,
+        });
+        let detail = wait_error_detail(&wrapped).expect("WaitError must downcast");
+        assert_eq!(detail.exit_code, Some(0));
+        assert!(matches!(detail.cleanup, Cleanup::Unverifiable { ref pids, .. } if pids == &[901]));
+        assert!(wrapped.to_string().contains("cleanup could not be confirmed"), "{wrapped}");
     }
 
     #[test]
