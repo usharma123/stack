@@ -252,13 +252,18 @@ cancels the command: Stack passes the signal on to the command's process group, 
 seconds, then kills the group; a second signal kills it at once. For timed, `--json` and MCP
 runs, forwarding the signal also sweeps secondary process groups in the command's session even
 if the wrapper exits promptly on the first signal (while leaving processes that completed
-`setsid` running); if cleanup is unconfirmed, `--json` and MCP add `data.cleanup` and plain
-CLI writes to stderr. Untimed plain no-TTY runs forward to and clean up their original process
-group. With `--json` the result is still printed (`exit_code: null` and `signal` for a command
-the signal ended). `stack mcp` does the same for the commands its calls are running, answers
-those calls, starts nothing more, then exits; MCP `notifications/cancelled` sweeps the
-command's session when received before retirement and has no response. Send SIGTERM, not
-SIGKILL: Stack cannot pass a SIGKILL on.
+`setsid` before targeting running); if cleanup is unconfirmed, `--json` and MCP add
+`data.cleanup` and plain CLI writes to stderr. Untimed plain no-TTY runs forward to and clean
+up their original process group. With `--json` the result is still printed (`exit_code: null`
+and `signal` for a command the signal ended). When only user commands are running, `stack mcp`
+does the same, answers those calls, starts nothing more, and exits `128 + signal`; if a
+non-passing provider command (such as `stack_doctor`) overlaps a running user command when the
+signal arrives, Stack closes new admissions, defers its default termination until active user
+commands finish sweeping their sessions (or the shutdown wait limit elapses), writes any
+unconfirmed cleanup to stderr, and terminates with that signal without waiting to emit MCP
+replies. MCP `notifications/cancelled` sweeps the command's session when received before the
+retirement decision closes and has no response. Send SIGTERM, not SIGKILL: Stack cannot pass a
+SIGKILL on.
 A signal that comes while `up` or `restart` runs a service's `setup` cancels the start, even
 when the setup handles it and exits 0: no further setup runs and nothing more is started. The
 result is `cancelled` (CLI exit 128 plus the signal), and anything launched before stays
