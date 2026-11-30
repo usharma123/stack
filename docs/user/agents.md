@@ -235,7 +235,10 @@ installing comes out of the command's share. On the CLI they have no default; ov
 default to 10 minutes, so an unattended call is always bounded. `up` and `restart` default to
 10 minutes everywhere. Over MCP, give either `timeout`, a duration like the CLI's (`"90s"`,
 `"5m"`), or `timeout_secs`, a whole number of seconds, but not both. When a deadline passes, Stack kills the command's process group and returns
-`timed_out` (CLI exit 124), with the output so far in `error.details`.
+`timed_out` (CLI exit 124), with the output so far in `error.details`. Outgoing HTTP connections
+(OCI registry requests and `stack setup` downloads) share the remaining deadline across resolved
+addresses, except that each started TCP connect attempt uses at least a 10 ms socket timeout, so a
+tight budget may stop after fewer addresses or overrun a sub-10 ms remainder by up to 10 ms.
 
 A runner that cancels Stack with SIGTERM (or SIGINT, SIGHUP) cancels the command: Stack passes
 the signal on to the command's process group, waits up to 10 seconds, then kills the group; a

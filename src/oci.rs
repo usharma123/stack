@@ -491,9 +491,26 @@ impl<In: Transport, C: Connector<()>> Connector<In> for BoundedTcpConnector<C> {
         }
 
         // Preserve ureq's geometric series shares from the original budget and address count so
-        // address-specific failures keep the current weight, while reserving a usable slice of the
-        // remaining budget for later addresses (at least ureq's 10 ms per-address socket floor
-        // when it fits) so a non-final attempt cannot consume the entire remainder.
+        // address-specific failures keep the current weight, while accounting for ureq 3.5.2's
+        // single-address `TcpConnector::try_connect_with` policy: every positive timeout is
+        // truncated to whole milliseconds and clamped up to `MIN_PER_ADDRESS_TIMEOUT` (10 ms).
+        //
+        // Within `remaining` time, at most `floor(remaining / 10 ms)` stalled attempts can fit:
+        // - Only `fundable_after = min(remaining_after, max_slots - 1)` later addresses can be
+        //   guaranteed a 10 ms slot after the current attempt. `floor_reserve` reserves 10 ms
+        //   per fundable later address instead of pretending a tight budget can be split into
+        //   sub-10 ms slices. When `fundable_after == 0` (`remaining < 20 ms`, or this is the
+        //   last address), the current attempt gets the full `remaining` budget so we do not
+        //   carve out an unfunded sub-10 ms tail. Fast failures (e.g. immediate ECONNREFUSED)
+        //   leave `remaining` intact and can still reach later addresses; stalled attempts stop
+        //   once `remaining` hits zero, leaving any unfunded addresses untried.
+        // - Whenever `remaining >= 10 ms`, we clamp `per_addr` up to `MIN_PER_ADDRESS_TIMEOUT`
+        //   so the passed cap matches ureq's effective minimum rather than passing sub-10 ms
+        //   values that ureq silently raises to 10 ms.
+        // - Tradeoff on a positive remainder under 10 ms: we still pass that remainder to ureq
+        //   rather than failing early so a fast peer can connect within the deadline; if it
+        //   stalls, ureq's 10 ms minimum can extend that final socket wait by up to 10 ms past
+        //   the deadline before the post-attempt `remaining_timeout` check returns `Timeout`.
         const MIN_PER_ADDRESS_TIMEOUT: Duration = Duration::from_millis(10);
         let num_addrs = details.addrs.len();
         let total_weight = 2.0 * (1.0 - 0.5_f64.powi(num_addrs as i32));
@@ -506,9 +523,15 @@ impl<In: Transport, C: Connector<()>> Connector<In> for BoundedTcpConnector<C> {
                 (initial_timeout.after, timeout.after)
             {
                 let remaining_after = num_addrs - index - 1;
-                let per_addr = if remaining_after == 0 {
+                let max_slots = usize::try_from(
+                    remaining.as_millis() / MIN_PER_ADDRESS_TIMEOUT.as_millis(),
+                )
+                .unwrap_or(usize::MAX);
+                let fundable_after = remaining_after.min(max_slots.saturating_sub(1));
+                let per_addr = if fundable_after == 0 {
                     remaining
                 } else {
+                    let effective_floor = MIN_PER_ADDRESS_TIMEOUT.min(remaining);
                     let nominal =
                         Duration::try_from_secs_f64(original.as_secs_f64() * weight / total_weight)
                             .unwrap_or(remaining);
@@ -520,12 +543,11 @@ impl<In: Transport, C: Connector<()>> Connector<In> for BoundedTcpConnector<C> {
                     )
                     .unwrap_or(Duration::ZERO);
                     let floor_reserve = MIN_PER_ADDRESS_TIMEOUT
-                        .saturating_mul(u32::try_from(remaining_after).unwrap_or(u32::MAX));
-                    let remaining_addrs = u32::try_from(remaining_after + 1).unwrap_or(u32::MAX);
-                    let max_reserve = remaining.saturating_sub(remaining / remaining_addrs);
+                        .saturating_mul(u32::try_from(fundable_after).unwrap_or(u32::MAX));
+                    let max_reserve = remaining.saturating_sub(effective_floor);
                     let reserve = tail_reserve.max(floor_reserve).min(max_reserve);
                     let cap = remaining.saturating_sub(reserve);
-                    nominal.min(cap).max(Duration::from_nanos(1))
+                    nominal.min(cap).max(effective_floor)
                 };
                 timeout.after = per_addr.into();
             }
@@ -2845,7 +2867,9 @@ mod tests {
         assert_eq!(seen[1], (a2, UreqDuration::from_millis(80)));
     }
 
-    /// Inner connector whose scripted attempts time out at the assigned per-address cap.
+    /// Inner connector modeling locked ureq 3.5.2's single-address `TcpConnector::try_connect_with`
+    /// socket timeout policy: zero becomes 1 s (`not_zero`), and any positive cap is truncated to
+    /// whole milliseconds and clamped up to `MIN_PER_ADDRESS_TIMEOUT` (10 ms).
     #[derive(Debug)]
     struct CappedConnector {
         clock: Arc<std::sync::Mutex<UreqInstant>>,
@@ -2871,8 +2895,14 @@ mod tests {
             let (needed, outcome) = self.outcomes.lock().unwrap().pop_front().unwrap();
             let mut now = self.clock.lock().unwrap();
             if let UreqDuration::Exact(cap) = details.timeout.after {
-                if needed > cap {
-                    *now = *now + UreqDuration::from(cap);
+                let effective = if cap.is_zero() {
+                    Duration::from_secs(1)
+                } else {
+                    Duration::from_millis((cap.as_secs_f64() * 1000.0) as u64)
+                        .max(Duration::from_millis(10))
+                };
+                if needed > effective {
+                    *now = *now + UreqDuration::from(effective);
                     return Err(ureq::Error::Timeout(ureq::Timeout::Connect));
                 }
             }
@@ -3060,20 +3090,96 @@ mod tests {
         }
         assert!(elapsed <= Duration::from_millis(100), "overran budget: {elapsed:?}");
 
-        // 7. Full ureq resolver capacity (16 addresses) with a tight 100 ms budget where the
-        // first 15 stall: every address gets a bounded share and the 16th connects within 100 ms.
+        // 7. Full ureq resolver capacity (16 addresses) with a 100 ms budget where every attempt
+        // stalls: ureq's 10 ms socket floor funds at most 10 stalled attempts, so the allocator
+        // gives each of the first 10 addresses 10 ms, exhausts the 100 ms budget, and stops
+        // without trying the remaining 6 unfunded addresses.
         let sixteen: Vec<SocketAddr> = (0..16u16)
             .map(|i| SocketAddr::from(([127, 0, 0, 1], 10200 + i)))
             .collect();
-        let mut outcomes: Vec<_> = (0..15)
-            .map(|_| (Duration::from_millis(100), Ok(())))
-            .collect();
-        outcomes.push((Duration::from_millis(1), Ok(())));
-        let (res, seen, elapsed) = run(&sixteen, Duration::from_millis(100), outcomes);
-        assert!(res.is_ok(), "16th viable address should connect: {res:?}, seen={seen:?}");
+        let stalled_16 = || {
+            let mut outcomes: Vec<_> = (0..15)
+                .map(|_| (Duration::from_millis(100), Ok(())))
+                .collect();
+            outcomes.push((Duration::from_millis(1), Ok(())));
+            outcomes
+        };
+        let (res, seen, elapsed) = run(&sixteen, Duration::from_millis(100), stalled_16());
+        assert!(
+            matches!(res, Err(ureq::Error::Timeout(ureq::Timeout::Global))),
+            "100 ms funds at most 10 stalled 10 ms attempts: {res:?}, seen={seen:?}"
+        );
+        assert_eq!(seen.len(), 10, "expected exactly 10 funded stalled attempts: {seen:?}");
+        for (addr, cap) in &seen {
+            assert_eq!(*cap, UreqDuration::from_millis(10), "{addr} cap should match 10 ms floor");
+        }
+        assert_eq!(elapsed, Duration::from_millis(100));
+
+        // 8. When earlier addresses fail fast (0 ms refusal) within 100 ms, they do not consume
+        // funded 10 ms slots, so all 16 addresses are tried and the 16th connects within 100 ms.
+        let mut fast_then_stalled: Vec<_> = (0..6).map(|_| (Duration::ZERO, refused())).collect();
+        fast_then_stalled.extend((0..9).map(|_| (Duration::from_millis(100), Ok(()))));
+        fast_then_stalled.push((Duration::from_millis(1), Ok(())));
+        let (res, seen, elapsed) = run(&sixteen, Duration::from_millis(100), fast_then_stalled);
+        assert!(res.is_ok(), "fast refusals should leave slots to reach 16th address: {res:?}, seen={seen:?}");
         assert_eq!(seen.len(), 16, "all 16 addresses should be tried: {seen:?}");
         assert_eq!(seen[15].0, sixteen[15]);
-        assert!(elapsed <= Duration::from_millis(100), "overran budget: {elapsed:?}");
+        assert_eq!(elapsed, Duration::from_millis(91));
+
+        // 9. With a 200 ms budget that funds 16 effective 10 ms socket attempts, all 16 addresses
+        // are tried, every passed cap is >= 10 ms (never fictional sub-10 ms caps), and the 16th
+        // connects at 191 ms within the 200 ms budget.
+        let (res, seen, elapsed) = run(&sixteen, Duration::from_millis(200), stalled_16());
+        assert!(res.is_ok(), "16th viable address should connect within 200 ms: {res:?}, seen={seen:?}");
+        assert_eq!(seen.len(), 16, "all 16 addresses should be tried: {seen:?}");
+        assert_eq!(seen[15].0, sixteen[15]);
+        for (addr, cap) in &seen {
+            assert!(**cap >= Duration::from_millis(10), "{addr} cap below 10 ms floor: {cap:?}");
+        }
+        assert_eq!(elapsed, Duration::from_millis(191));
+
+        // 10. With two stalled addresses and 15 ms overall, only one stalled 10 ms attempt fits
+        // (`fundable_after == 0`), so a1 gets the full 15 ms and exhausts the deadline cleanly at
+        // 15 ms without starting an unfunded second stalled attempt.
+        let (res, seen, elapsed) = run(
+            &[a1, a2],
+            Duration::from_millis(15),
+            vec![
+                (Duration::from_millis(50), Ok(())),
+                (Duration::from_millis(50), Ok(())),
+            ],
+        );
+        assert!(matches!(res, Err(ureq::Error::Timeout(ureq::Timeout::Global))), "{res:?}");
+        assert_eq!(seen, vec![(a1, UreqDuration::from_millis(15))]);
+        assert_eq!(elapsed, Duration::from_millis(15));
+
+        // 11. Documented sub-10 ms positive-remainder tradeoff: after a1 refuses at 10 ms of a
+        // 15 ms budget leaving 5 ms, a2 is still attempted with that 5 ms remainder so a fast peer
+        // connects within the 15 ms budget; if a2 stalls, ureq's 10 ms floor extends that final
+        // socket wait to 20 ms before remaining_timeout returns Timeout(Global).
+        let (res, seen, elapsed) = run(
+            &[a1, a2],
+            Duration::from_millis(15),
+            vec![
+                (Duration::from_millis(10), refused()),
+                (Duration::from_millis(3), Ok(())),
+            ],
+        );
+        assert!(res.is_ok(), "fast peer within sub-10 ms remainder should connect: {res:?}");
+        assert_eq!(seen[1], (a2, UreqDuration::from_millis(5)));
+        assert_eq!(elapsed, Duration::from_millis(13));
+
+        let (res, seen, elapsed) = run(
+            &[a1, a2],
+            Duration::from_millis(15),
+            vec![
+                (Duration::from_millis(10), refused()),
+                (Duration::from_millis(20), Ok(())),
+            ],
+        );
+        assert!(matches!(res, Err(ureq::Error::Timeout(ureq::Timeout::Global))), "{res:?}");
+        assert_eq!(seen[1], (a2, UreqDuration::from_millis(5)));
+        assert_eq!(elapsed, Duration::from_millis(20));
     }
 
     #[derive(Debug)]
