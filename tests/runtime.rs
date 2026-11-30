@@ -2536,6 +2536,150 @@ exec sleep 60"#,
 }
 
 #[test]
+fn mcp_sigterm_during_provider_overlap_sweeps_user_command_secondary_worker() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::ExitStatusExt;
+
+    let fixture = Fixture::new();
+    let dir = fixture.dir.path();
+    let exec_dir = dir.join("app");
+    let doctor_dir = dir.join("doctor-app");
+    fs::create_dir_all(&doctor_dir).unwrap();
+    fs::write(doctor_dir.join("stack.toml"), "# empty checkout\n").unwrap();
+    let compile_doctor = fixture.command_at(&doctor_dir, &["compile"]).output().unwrap();
+    assert!(compile_doctor.status.success(), "{}", String::from_utf8_lossy(&compile_doctor.stderr));
+
+    // Place a fake `stack` ahead of PATH so `stack_doctor` blocks inside its own non-passing
+    // provider `stack --version` check while `stack_exec` is running on the first checkout.
+    let bin_dir = dir.join("fake-bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let provider_ready = dir.join("provider-ready");
+    let fake_stack = bin_dir.join("stack");
+    fs::write(
+        &fake_stack,
+        "#!/bin/sh\n[ \"$1\" = \"--version\" ] || exit 2\nprintf 'ready\\n' > \"$STACK_TEST_PROVIDER_READY\"\nexec sleep 30\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake_stack, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let moved_file = dir.join("moved");
+    let release_file = dir.join("release");
+    let marker_file = dir.join("marker");
+    let script = format!(
+        r#"perl -e '
+            setpgrp(0, 0);
+            $SIG{{TERM}} = "IGNORE";
+            open my $f, ">", "{moved}.tmp" or die;
+            print $f "$$ ", getpgrp(0), " $ARGV[0]\n";
+            close $f;
+            rename "{moved}.tmp", "{moved}";
+            my $deadline = time() + 60;
+            while (!-e "{release}" && time() < $deadline) {{ select(undef, undef, undef, 0.02); }}
+            if (-e "{release}") {{
+                open my $m, ">", "{marker}" or die;
+                print $m "wrote\n";
+                close $m;
+            }}
+        ' "$$" </dev/null >/dev/null 2>&1 &
+        until [ -s "{moved}" ]; do sleep 0.02; done
+        exec sleep 30"#,
+        moved = moved_file.display(),
+        release = release_file.display(),
+        marker = marker_file.display(),
+    );
+
+    let mut cmd = fixture.command(&["mcp"]);
+    let path_env = format!("{}:{}", bin_dir.display(), std::env::var("PATH").unwrap_or_default());
+    let mut server = cmd
+        .env("PATH", path_env)
+        .env("STACK_TEST_PROVIDER_READY", &provider_ready)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut input = server.stdin.take().unwrap();
+    let call_exec = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "stack_exec",
+            "arguments": {
+                "dir": exec_dir,
+                "timeout_secs": 30,
+                "command": ["sh", "-c", script],
+            }
+        }
+    });
+    writeln!(input, "{call_exec}").unwrap();
+    input.flush().unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !moved_file.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    let line = fs::read_to_string(&moved_file).expect("secondary-group worker never became ready");
+    let nums: Vec<u32> = line.split_whitespace().map(|s| s.parse().unwrap()).collect();
+    assert_eq!(nums.len(), 3, "{line:?}");
+    let (worker_pid, worker_pgid, leader_sid) = (nums[0], nums[1], nums[2]);
+    assert_eq!(worker_pgid, worker_pid, "worker must lead its own secondary group");
+    assert_ne!(worker_pgid, leader_sid, "worker must be outside leader's primary group");
+    assert_eq!(stack::procinfo::session(worker_pid), Some(leader_sid));
+
+    let call_doctor = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "stack_doctor",
+            "arguments": { "dir": doctor_dir }
+        }
+    });
+    writeln!(input, "{call_doctor}").unwrap();
+    input.flush().unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !provider_ready.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(provider_ready.exists(), "overlapping stack_doctor provider call never became ready");
+
+    // Send the FIRST SIGTERM while both `stack_exec` and `stack_doctor` are Running.
+    unsafe { libc::kill(server.id() as libc::pid_t, libc::SIGTERM) };
+    let wait_deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = server.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < wait_deadline, "MCP server did not terminate on SIGTERM");
+        thread::sleep(Duration::from_millis(20));
+    };
+
+    // Release the worker gate AFTER the MCP server exited: it must already be dead.
+    let worker_gone = {
+        let end = Instant::now() + Duration::from_secs(2);
+        while stack::procinfo::liveness(worker_pid) != stack::procinfo::Liveness::Gone && Instant::now() < end {
+            thread::sleep(Duration::from_millis(20));
+        }
+        stack::procinfo::liveness(worker_pid) == stack::procinfo::Liveness::Gone
+    };
+    fs::write(&release_file, "go\n").unwrap();
+    if !worker_gone {
+        thread::sleep(Duration::from_millis(150));
+    }
+    let marker_written = marker_file.exists();
+    unsafe { libc::kill(worker_pid as libc::pid_t, libc::SIGKILL) };
+
+    assert_eq!(status.signal(), Some(libc::SIGTERM), "server must preserve SIGTERM termination: {status:?}");
+    assert!(worker_gone, "secondary-group worker {worker_pid} survived overlapping provider SIGTERM in MCP");
+    assert!(!marker_written, "secondary-group worker {worker_pid} wrote marker after MCP server exit");
+    drop(input);
+}
+
+#[test]
 fn exec_with_timeout_succeeds_when_stack_inherits_ignored_sigchld() {
     use std::os::unix::process::CommandExt;
     let fixture = Fixture::new();

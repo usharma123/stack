@@ -193,6 +193,23 @@ impl Cleanup {
         matches!(self, Self::Confirmed)
     }
 
+    /// Human-readable summary when cleanup could not be confirmed (`None` when confirmed).
+    pub fn unconfirmed_summary(&self) -> Option<String> {
+        match self {
+            Self::Confirmed => None,
+            Self::Unverifiable { reason, pids } => {
+                if pids.is_empty() {
+                    Some(format!("cleanup could not be confirmed ({reason})"))
+                } else {
+                    Some(format!("cleanup could not be confirmed for pids {pids:?} ({reason})"))
+                }
+            }
+            Self::StillRunning { pids, reason } => {
+                Some(format!("processes last observed running: {pids:?} ({reason})"))
+            }
+        }
+    }
+
     /// Structured representation for command timeout / unconfirmed-cleanup details.
     pub fn json(&self) -> serde_json::Value {
         match self {
@@ -2197,6 +2214,12 @@ fn collect(
 #[cfg(unix)]
 struct Registry {
     commands: Vec<Named>,
+    /// Set once a non-passing signal triggers Stack's default termination action while live
+    /// `passing` user commands are retiring. Closes admissions independently of `HANDLED`.
+    shutting_down: Option<libc::c_int>,
+    /// Unconfirmed cleanup diagnostics recorded by retiring user commands while deferred
+    /// default-action shutdown is waiting, flushed to stderr before taking the default action.
+    shutdown_unconfirmed: Vec<String>,
 }
 
 /// Lifecycle phase of a [`Named`] command in the process-wide signal registry.
@@ -2318,7 +2341,106 @@ impl Passed {
 }
 
 #[cfg(unix)]
-static REGISTRY: std::sync::Mutex<Registry> = std::sync::Mutex::new(Registry { commands: Vec::new() });
+static REGISTRY: std::sync::Mutex<Registry> = std::sync::Mutex::new(Registry {
+    commands: Vec::new(),
+    shutting_down: None,
+    shutdown_unconfirmed: Vec::new(),
+});
+
+/// Longest deferred default-action shutdown waits for affected `passing` user commands to finish
+/// retiring and sweeping their sessions (covering startup handshake, `CANCEL_GRACE`,
+/// `SESSION_END_LIMIT`, `REAP_LIMIT`, and scheduling margin) before reporting unconfirmed cleanup
+/// on stderr and terminating Stack with the received signal.
+#[cfg(unix)]
+const SHUTDOWN_WAIT_LIMIT: Duration = Duration::from_secs(17);
+
+#[cfg(all(unix, test))]
+static SHUTDOWN_LIMIT_OVERRIDE: std::sync::Mutex<Option<Duration>> = std::sync::Mutex::new(None);
+
+#[cfg(unix)]
+fn shutdown_wait_limit() -> Duration {
+    #[cfg(test)]
+    if let Some(limit) = *SHUTDOWN_LIMIT_OVERRIDE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+        return limit;
+    }
+    SHUTDOWN_WAIT_LIMIT
+}
+
+/// Restore `signal`'s default action, unblock it in the calling thread, and raise it to end Stack
+/// with that signal's termination status.
+#[cfg(unix)]
+fn take_default_signal_action(signal: libc::c_int) {
+    // SAFETY: restore the default action, unblock it here and raise it in this thread.
+    unsafe {
+        libc::signal(signal, libc::SIG_DFL);
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, signal);
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+        libc::raise(signal);
+    }
+}
+
+/// Wait for all live `passing` user commands (whether `Running`, `Settling`, or `Sweeping`) to
+/// reach `Phase::Reaped` or for [`shutdown_wait_limit`] to elapse, explicitly report any
+/// unconfirmed cleanup or unretired commands to stderr, then terminate Stack with `signal`.
+#[cfg(unix)]
+fn wait_and_take_default_action(signal: libc::c_int) {
+    let deadline = Instant::now() + shutdown_wait_limit();
+    let mut registry = registry();
+    while registry
+        .commands
+        .iter()
+        .any(|c| c.passing && !matches!(c.phase, Phase::Reaped { .. }))
+    {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()).filter(|r| !r.is_zero()) else {
+            break;
+        };
+        let (guard, waited) = SWEEP_DONE
+            .wait_timeout(registry, remaining)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        registry = guard;
+        if waited.timed_out() {
+            break;
+        }
+    }
+    let mut stderr = io::stderr();
+    for msg in registry.shutdown_unconfirmed.drain(..) {
+        let _ = io::Write::write_all(&mut stderr, format!("stack: {msg}\n").as_bytes());
+    }
+    let unretired: Vec<i32> = registry
+        .commands
+        .iter()
+        .filter(|c| c.passing && !matches!(c.phase, Phase::Reaped { .. }))
+        .map(|c| c.group)
+        .collect();
+    if !unretired.is_empty() {
+        let _ = io::Write::write_all(
+            &mut stderr,
+            format!(
+                "stack: shutdown limit elapsed after signal {signal}; cleanup could not be confirmed for running command(s) {unretired:?}\n"
+            )
+            .as_bytes(),
+        );
+    }
+    let _ = io::Write::flush(&mut stderr);
+    take_default_signal_action(signal);
+    drop(registry);
+}
+
+/// Spawn a dedicated waiter thread for deferred default-action shutdown so [`forwarder`] keeps
+/// reading and dispatching subsequent signals (e.g. a second SIGTERM that ends `CANCEL_GRACE`).
+/// Falls back to waiting inline if spawning the waiter thread fails.
+#[cfg(unix)]
+fn spawn_deferred_default_action(signal: libc::c_int) {
+    if std::thread::Builder::new()
+        .name("stack-shutdown".into())
+        .spawn(move || wait_and_take_default_action(signal))
+        .is_err()
+    {
+        wait_and_take_default_action(signal);
+    }
+}
 
 /// Notified whenever a command leaves [`Phase::Sweeping`], so a default-action signal
 /// triggered by an overlapping non-passing provider command can wait for active sweeps to
@@ -2547,13 +2669,31 @@ fn forwarder() -> io::Result<()> {
                         // Stack still owes the signal its end once the command is done, also
                         // when the command was unnamed (it was exiting) before this was read:
                         // what runs it must not take the command's own exit as the outcome.
-                        if goes_on {
-                            let _ = TERMINATION.compare_exchange(0, signal, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst);
-                        }
-                        if goes_on && !targets.is_empty() {
-                            PASSED_ON.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        }
-                        if goes_on {
+                        let already_shutting_down = registry.shutting_down.is_some();
+                        let has_live_passing = registry
+                            .commands
+                            .iter()
+                            .any(|c| c.passing && !matches!(c.phase, Phase::Reaped { .. }));
+                        let defer_default = !goes_on && (has_live_passing || already_shutting_down);
+                        if goes_on || defer_default {
+                            if goes_on || has_live_passing {
+                                let _ = TERMINATION.compare_exchange(
+                                    0,
+                                    signal,
+                                    std::sync::atomic::Ordering::SeqCst,
+                                    std::sync::atomic::Ordering::SeqCst,
+                                );
+                                if !targets.is_empty() {
+                                    PASSED_ON.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                }
+                            }
+                            let start_shutdown_waiter = defer_default && !already_shutting_down;
+                            if start_shutdown_waiter {
+                                // Close new command admissions independently of `HANDLED`, then
+                                // advance `HANDLED` so retiring/settling commands make progress
+                                // and subsequent signals (e.g. a second SIGTERM) are still read.
+                                registry.shutting_down = Some(signal);
+                            }
                             ahead.insert(arrival);
                             let mut boundary = HANDLED.load(std::sync::atomic::Ordering::SeqCst);
                             while ahead.remove(&(boundary + 1)) {
@@ -2563,35 +2703,14 @@ fn forwarder() -> io::Result<()> {
                             forget_settled(&mut registry);
                             let _waiting = SETTLED.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                             SETTLED.1.notify_all();
+                            drop(_waiting);
+                            drop(registry);
+                            if start_shutdown_waiter {
+                                spawn_deferred_default_action(signal);
+                            }
                             continue;
                         }
-                        // Before taking the default action (e.g. an overlapping non-passing
-                        // provider command was running), let any active session sweep finish so
-                        // secondary-group workers are not abandoned mid-sweep. `HANDLED` does
-                        // not advance, so `admitted()` admits no new commands meanwhile.
-                        let sweep_deadline = Instant::now() + SESSION_END_LIMIT + Duration::from_secs(2);
-                        while registry.commands.iter().any(|c| c.phase == Phase::Sweeping) {
-                            let Some(remaining) = sweep_deadline.checked_duration_since(Instant::now()).filter(|r| !r.is_zero()) else {
-                                break;
-                            };
-                            let (guard, waited) = SWEEP_DONE
-                                .wait_timeout(registry, remaining)
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            registry = guard;
-                            if waited.timed_out() {
-                                break;
-                            }
-                        }
-                        // SAFETY: restore the default action, unblock it here and raise it in
-                        // this thread, which ends stack; the lock is held until then.
-                        unsafe {
-                            libc::signal(signal, libc::SIG_DFL);
-                            let mut set: libc::sigset_t = std::mem::zeroed();
-                            libc::sigemptyset(&mut set);
-                            libc::sigaddset(&mut set, signal);
-                            libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
-                            libc::raise(signal);
-                        }
+                        take_default_signal_action(signal);
                         drop(registry);
                     }
                 })
@@ -2665,7 +2784,7 @@ fn spawn_named_session(
 ) -> io::Result<(Child, Passed, PendingSessionHelper)> {
     use std::os::unix::process::CommandExt;
     check_sigchld_waitable()?;
-    let (mut registry, since) = admitted();
+    let (mut registry, since) = admitted()?;
     #[cfg(test)]
     stage(Stage::Admitted);
     let pending = own_session(command)?;
@@ -2690,7 +2809,7 @@ fn spawn_named_session(
 #[cfg(unix)]
 fn spawn_named(command: &mut Command, passing: bool, leader: bool, spawn: impl FnOnce(&mut Command) -> io::Result<Child>) -> io::Result<(Child, Passed)> {
     check_sigchld_waitable()?;
-    let (mut registry, since) = admitted();
+    let (mut registry, since) = admitted()?;
     #[cfg(test)]
     stage(Stage::Admitted);
     let child = spawn(command)?;
@@ -2712,14 +2831,20 @@ fn spawn_named(command: &mut Command, passing: bool, leader: bool, spawn: impl F
 /// and [`HANDLED`] moves only under it, so until it is released no report handled meanwhile
 /// can change the decision. Settling waits without the lock, then decides again.
 #[cfg(unix)]
-fn admitted() -> (std::sync::MutexGuard<'static, Registry>, u64) {
+fn admitted() -> io::Result<(std::sync::MutexGuard<'static, Registry>, u64)> {
     loop {
         #[cfg(test)]
         stage(Stage::Deciding);
         let registry = registry();
+        if let Some(signal) = registry.shutting_down {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                format!("process is shutting down after signal {signal}"),
+            ));
+        }
         let arrival = ARRIVALS.load(std::sync::atomic::Ordering::SeqCst);
         if HANDLED.load(std::sync::atomic::Ordering::SeqCst) >= arrival {
-            return (registry, arrival);
+            return Ok((registry, arrival));
         }
         drop(registry);
         settle(arrival);
@@ -2837,6 +2962,11 @@ fn retire(child: &mut OwnedChild, cut_short: bool, kill_group: bool) {
         until = ARRIVALS.load(std::sync::atomic::Ordering::SeqCst);
     }
 
+    if registry.shutting_down.is_some() && !child.cleanup.confirmed() {
+        if let Some(summary) = child.cleanup.unconfirmed_summary() {
+            registry.shutdown_unconfirmed.push(summary);
+        }
+    }
     if let Some(named) = registry.commands.iter_mut().find(|c| c.group == group && c.phase == Phase::Sweeping) {
         named.phase = Phase::Reaped { until };
     }
@@ -4436,6 +4566,179 @@ mod tests {
         let _ = sweeping.join();
         std::thread::sleep(Duration::from_secs(20));
         panic!("still running after active sweep finished and default action should have ended stack");
+    }
+
+    /// B1 regression: when the first SIGTERM arrives while BOTH a passing user command (with a
+    /// secondary-group worker ignoring SIGTERM) and an overlapping non-passing provider command
+    /// are in `Phase::Running`, Stack must defer its default SIGTERM termination until the user
+    /// command finishes sweeping its session, then still exit by SIGTERM.
+    #[test]
+    fn a_provider_signal_while_user_command_is_running_sweeps_secondary_group_before_ending_stack() {
+        let dir = tempfile::tempdir().unwrap();
+        let release = dir.path().join("release");
+        let marker = dir.path().join("marker");
+        let run = run_alone("provider_signal_while_user_command_running", dir.path());
+        let shown = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
+        let moved_line = std::fs::read_to_string(dir.path().join("moved")).unwrap_or_default();
+        let moved_pid = moved_line.split_whitespace().next().and_then(|s| s.parse::<i32>().ok());
+        let provider_pid = pid_in(&dir.path().join("provider"));
+        let moved_gone = moved_pid.is_some_and(|p| ends_soon(p as u32));
+        let provider_gone = provider_pid.is_some_and(|p| ends_soon(p as u32));
+        // Release the worker's gate after the Stack process has exited: if the worker survived
+        // Stack's exit, it will write the marker now.
+        let _ = std::fs::write(&release, "go\n");
+        if !moved_gone {
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        let marker_written = marker.exists();
+        if let Some(p) = moved_pid {
+            unsafe { libc::kill(p, libc::SIGKILL) };
+        }
+        if let Some(p) = provider_pid {
+            unsafe { libc::kill(p, libc::SIGKILL) };
+        }
+        assert_eq!((run.exit_code, run.signal), (None, Some(libc::SIGTERM)), "{shown}");
+        assert!(provider_gone, "provider command {provider_pid:?} survived\n{shown}");
+        assert!(moved_gone, "secondary-group worker {moved_pid:?} survived overlapping provider SIGTERM (marker_written={marker_written})\n{shown}");
+        assert!(!marker_written, "secondary-group worker wrote marker after Stack exited\n{shown}");
+    }
+
+    #[test]
+    #[ignore = "run by a_provider_signal_while_user_command_is_running_sweeps_secondary_group_before_ending_stack"]
+    fn provider_signal_while_user_command_running() {
+        let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
+        forwarder().unwrap();
+        let moved_file = dir.join("moved");
+        let release_file = dir.join("release");
+        let marker_file = dir.join("marker");
+        let provider_file = dir.join("provider");
+        let script = r#"
+            perl -e '
+                setpgrp(0, 0);
+                $SIG{TERM} = "IGNORE";
+                open my $f, ">", "$ARGV[0].tmp" or die;
+                print $f "$$ ", getpgrp(0), " $ARGV[3]\n";
+                close $f;
+                rename "$ARGV[0].tmp", $ARGV[0];
+                my $deadline = time() + 60;
+                while (!-e $ARGV[1] && time() < $deadline) { select(undef, undef, undef, 0.02); }
+                if (-e $ARGV[1]) {
+                    open my $m, ">", $ARGV[2] or die;
+                    print $m "wrote\n";
+                    close $m;
+                }
+            ' "$1" "$2" "$3" "$$" >/dev/null 2>&1 &
+            until [ -s "$1" ]; do sleep 0.02; done
+            exec sleep 60
+        "#;
+        let moved_arg = moved_file.clone();
+        let release_arg = release_file.clone();
+        let marker_arg = marker_file.clone();
+        let _user_cmd = std::thread::spawn(move || {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", script, "sh"]).arg(&moved_arg).arg(&release_arg).arg(&marker_arg);
+            capture_redacted(&mut cmd, Duration::from_secs(30), 1024, None)
+        });
+        wait_for("secondary-group worker to report PID/PGID/SID", || moved_file.exists());
+        let (moved_pid, moved_pgid, leader_sid) = parse_pid_pgid_sid(&moved_file);
+        assert_eq!(moved_pgid, moved_pid, "worker must lead its own secondary group");
+        assert_ne!(moved_pgid, leader_sid, "worker must be outside leader's primary group");
+        assert_eq!(crate::procinfo::session(moved_pid), Some(leader_sid));
+
+        let prov_arg = provider_file.clone();
+        let _provider = std::thread::spawn(move || {
+            let _deadline = deadline_scope(Some(Instant::now() + Duration::from_secs(30)));
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", STARTS, "sh"]).arg(&prov_arg);
+            output(&mut cmd)
+        });
+        wait_for("provider command to start", || provider_file.exists());
+
+        // Deliver the FIRST SIGTERM while BOTH commands are actively Running.
+        terminate_self(1);
+        std::thread::sleep(Duration::from_secs(20));
+        panic!("still running after deferred default action should have ended stack");
+    }
+
+    /// B1 regression: deferred default-action shutdown closes new admissions immediately
+    /// (independently of `HANDLED`) and, if a live user command does not retire within the
+    /// shutdown wait limit, explicitly reports unconfirmed cleanup on stderr before terminating
+    /// Stack with the received signal.
+    #[test]
+    fn deferred_shutdown_closes_admissions_and_reports_limit_overrun_on_stderr() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = run_alone("deferred_shutdown_limit_overrun", dir.path());
+        let shown = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
+        let moved_pid = pid_in(&dir.path().join("moved"));
+        let provider_pid = pid_in(&dir.path().join("provider"));
+        if let Some(p) = moved_pid {
+            unsafe { libc::kill(p, libc::SIGKILL) };
+        }
+        if let Some(p) = provider_pid {
+            unsafe { libc::kill(p, libc::SIGKILL) };
+        }
+        assert_eq!((run.exit_code, run.signal), (None, Some(libc::SIGTERM)), "{shown}");
+        assert!(
+            dir.path().join("admission_rejected").exists(),
+            "new command admission must fail immediately once deferred shutdown begins\n{shown}"
+        );
+        assert!(
+            run.stderr.contains("shutdown limit elapsed") && run.stderr.contains("cleanup could not be confirmed"),
+            "stderr must explicitly report unconfirmed cleanup when shutdown limit elapses\n{shown}"
+        );
+    }
+
+    #[test]
+    #[ignore = "run by deferred_shutdown_closes_admissions_and_reports_limit_overrun_on_stderr"]
+    fn deferred_shutdown_limit_overrun() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
+        forwarder().unwrap();
+        *SHUTDOWN_LIMIT_OVERRIDE.lock().unwrap() = Some(Duration::from_millis(300));
+        let moved_file = dir.join("moved");
+        let provider_file = dir.join("provider");
+        let rejected_file = dir.join("admission_rejected");
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        // Hold the sweep longer than the overridden 300ms shutdown limit so the limit expires.
+        *SWEEP_HOOK.lock().unwrap() = Some(Box::new(move || {
+            let _ = entered_tx.send(());
+            std::thread::sleep(Duration::from_secs(10));
+        }));
+        let cancel = Cancel::new();
+        let cancel_runner = cancel.clone();
+        let moved_arg = moved_file.clone();
+        let script = r#"
+            perl -e 'setpgrp(0, 0); $SIG{TERM} = "IGNORE"; exec @ARGV' sh -c 'echo $$ >"$1.tmp" && mv "$1.tmp" "$1"; exec sleep 60' sh "$1" >/dev/null 2>&1 &
+            until [ -s "$1" ]; do sleep 0.02; done
+            exec sleep 60
+        "#;
+        let _sweeping = std::thread::spawn(move || {
+            let _scope = cancellation_scope(Some(cancel_runner));
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", script, "sh"]).arg(&moved_arg);
+            capture_redacted(&mut cmd, Duration::from_secs(30), 1024, None)
+        });
+        wait_for("moved worker to start", || moved_file.exists());
+        cancel.cancel();
+        entered_rx.recv_timeout(Duration::from_secs(10)).expect("user command entered Sweeping");
+
+        let prov_arg = provider_file.clone();
+        let _provider = std::thread::spawn(move || {
+            let _deadline = deadline_scope(Some(Instant::now() + Duration::from_secs(30)));
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", STARTS, "sh"]).arg(&prov_arg);
+            output(&mut cmd)
+        });
+        wait_for("provider command to start", || provider_file.exists());
+
+        terminate_self(1);
+        wait_for("forwarder to advance HANDLED during deferred shutdown", || HANDLED.load(SeqCst) >= 1);
+        // Even though HANDLED advanced, admissions MUST be closed independently via shutting_down.
+        let err = capture_redacted(&mut Command::new("true"), Duration::from_secs(5), 1024, None).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted, "unexpected error: {err}");
+        std::fs::write(&rejected_file, "rejected\n").unwrap();
+        std::thread::sleep(Duration::from_secs(10));
+        panic!("still running after shutdown limit elapsed");
     }
 
     /// S1 regression 3: when MCP/call cancellation is already fired as the wrapper exits,
