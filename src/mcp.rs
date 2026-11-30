@@ -1046,7 +1046,7 @@ pub fn timed_out_message(timeout: Duration, cleanup: &crate::process::Cleanup) -
         }
         crate::process::Cleanup::StillRunning { pids, reason } => {
             format!(
-                "command did not finish within {}s; processes still running in its session: {pids:?} ({reason})",
+                "command did not finish within {}s; processes last observed running in its session: {pids:?} ({reason})",
                 timeout.as_secs()
             )
         }
@@ -1065,16 +1065,17 @@ pub fn unconfirmed_cleanup_message(cleanup: &crate::process::Cleanup) -> String 
             }
         }
         crate::process::Cleanup::StillRunning { pids, reason } => {
-            format!("processes still running after interruption: {pids:?} ({reason})")
+            format!("processes last observed running after interruption: {pids:?} ({reason})")
         }
     }
 }
 
 /// A command stack cut short at its deadline did not do its job: `timed_out`, with the captured
 /// result (output so far, checks, cleanup status) as the error's only detail. Never claims the
-/// command was killed when cleanup could not be confirmed, and defaults missing or unrecognized
-/// cleanup status to `Unverifiable` (fail-closed).
-pub fn timed_out(timeout: Duration, result: Value, raise: &str) -> StackError {
+/// command was killed when cleanup could not be confirmed, and normalizes missing or unrecognized
+/// cleanup status to `Unverifiable` in both the prose and structured detail (fail-closed).
+pub fn timed_out(timeout: Duration, mut result: Value, raise: &str) -> StackError {
+    let mut normalized = false;
     let cleanup = match result["cleanup"]["status"].as_str() {
         Some("confirmed") => crate::process::Cleanup::Confirmed,
         Some("unverifiable") => crate::process::Cleanup::Unverifiable {
@@ -1089,16 +1090,24 @@ pub fn timed_out(timeout: Duration, result: Value, raise: &str) -> StackError {
                 .as_array()
                 .map(|a| a.iter().filter_map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok())).collect())
                 .unwrap_or_default(),
-            reason: result["cleanup"]["reason"].as_str().unwrap_or("processes remained in its session").into(),
+            reason: result["cleanup"]["reason"].as_str().unwrap_or("processes were last observed running in its session").into(),
         },
-        other => crate::process::Cleanup::Unverifiable {
-            reason: match other {
-                Some(status) => format!("unrecognized cleanup status `{status}`"),
-                None => "cleanup status was not reported".into(),
-            },
-            pids: Vec::new(),
-        },
+        other => {
+            normalized = true;
+            crate::process::Cleanup::Unverifiable {
+                reason: match other {
+                    Some(status) => format!("unrecognized cleanup status `{status}`"),
+                    None => "cleanup status was not reported".into(),
+                },
+                pids: Vec::new(),
+            }
+        }
     };
+    if normalized {
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert("cleanup".into(), cleanup.json());
+        }
+    }
     let message = timed_out_message(timeout, &cleanup);
     let hint = match cleanup {
         crate::process::Cleanup::Confirmed => format!("{raise} if it needs longer; its output so far is in details"),
@@ -1106,27 +1115,34 @@ pub fn timed_out(timeout: Duration, result: Value, raise: &str) -> StackError {
             format!("check whether processes from the command are still running before retrying; {raise} if it needs longer; its output so far is in details")
         }
         crate::process::Cleanup::StillRunning { .. } => {
-            format!("check the PIDs in details[0].cleanup.pids before retrying; {raise} if it needs longer; its output so far is in details")
+            format!("check the last-observed PIDs in details[0].cleanup.pids before retrying; {raise} if it needs longer; its output so far is in details")
         }
     };
     StackError::new("timed_out", message).hint(hint).details(vec![result])
 }
 
-/// Format an `exec_failed` error from a process run, preserving teardown cleanup status and any
-/// observed exit status when a wait/drain error occurred after spawn.
+/// Format an `exec_failed` error from a process run, preserving any teardown cleanup status
+/// (omitted when no session sweep ran), observed exit status, and reap error when a wait/drain
+/// error occurred after spawn.
 pub fn exec_failed(program: &std::path::Path, verb: &str, err: std::io::Error) -> StackError {
-    let mut stack_err = StackError::new("exec_failed", format!("cannot {verb} {}: {err}", program.display()));
     if let Some(detail) = crate::process::wait_error_detail(&err) {
-        let mut info = json!({ "cleanup": detail.cleanup.json() });
+        let mut info = json!({});
+        if let Some(cleanup) = &detail.cleanup {
+            info["cleanup"] = cleanup.json();
+        }
         if let Some(code) = detail.exit_code {
             info["exit_code"] = json!(code);
         }
         if let Some(signal) = detail.signal {
             info["signal"] = json!(signal);
         }
-        stack_err = stack_err.details(vec![info]);
+        if let Some(reap_err) = &detail.reap_error {
+            info["reap_error"] = json!(reap_err);
+        }
+        StackError::new("exec_failed", format!("command {} failed after starting: {err}", program.display())).details(vec![info])
+    } else {
+        StackError::new("exec_failed", format!("cannot {verb} {}: {err}", program.display()))
     }
-    stack_err
 }
 
 /// Run a planned command with bounded output capture; MCP and `stack exec --json` call it
@@ -1666,11 +1682,13 @@ mod tests {
         assert_eq!(still_running.details[0]["cleanup"]["status"], "still_running");
         assert_eq!(still_running.details[0]["cleanup"]["pids"], json!([7777]));
 
-        // Missing or unrecognized cleanup status fails closed to Unverifiable (never claims killed).
+        // Missing or unrecognized cleanup status fails closed to Unverifiable (never claims killed)
+        // AND normalizes the structured detail alongside the prose.
         let missing = timed_out(timeout, json!({ "timed_out": true }), "raise --timeout");
         assert_eq!(missing.code, "timed_out");
         assert!(!missing.message.contains("was killed"), "{}", missing.message);
         assert!(missing.message.contains("cleanup could not be confirmed"), "{}", missing.message);
+        assert_eq!(missing.details[0]["cleanup"]["status"], "unverifiable", "{:?}", missing.details);
 
         let unknown = timed_out(
             timeout,
@@ -1680,24 +1698,50 @@ mod tests {
         assert_eq!(unknown.code, "timed_out");
         assert!(!unknown.message.contains("was killed"), "{}", unknown.message);
         assert!(unknown.message.contains("unrecognized cleanup status"), "{}", unknown.message);
+        assert_eq!(unknown.details[0]["cleanup"]["status"], "unverifiable", "{:?}", unknown.details);
 
-        // Wait-error teardown surfacing retains `exec_failed` code and attaches cleanup + exit status.
+        // Wait-error teardown surfacing retains `exec_failed` code, uses post-spawn wording,
+        // attaches cleanup + exit status + reap_error, and omits cleanup when no sweep ran.
         let wait_io = std::io::Error::other(crate::process::WaitError {
             source: std::io::Error::other("wait failed"),
-            cleanup: crate::process::Cleanup::Unverifiable {
+            cleanup: Some(crate::process::Cleanup::Unverifiable {
                 reason: "leader process is no longer waitable".into(),
                 pids: vec![5555],
-            },
+            }),
             exit_code: None,
             signal: Some(15),
+            reap_error: Some("Invalid argument (os error 22)".into()),
         });
-        let surfaced = exec_failed(std::path::Path::new("/bin/sh"), "execute", wait_io);
+        let surfaced = exec_failed(std::path::Path::new("/bin/sh"), "start", wait_io);
         assert_eq!(surfaced.code, "exec_failed");
+        assert!(surfaced.message.contains("failed after starting"), "{}", surfaced.message);
+        assert!(!surfaced.message.contains("cannot start"), "{}", surfaced.message);
         assert!(surfaced.message.contains("cleanup could not be confirmed"), "{}", surfaced.message);
         assert_eq!(surfaced.details.len(), 1, "{:?}", surfaced.details);
         assert_eq!(surfaced.details[0]["cleanup"]["status"], "unverifiable");
         assert_eq!(surfaced.details[0]["cleanup"]["pids"], json!([5555]));
         assert_eq!(surfaced.details[0]["signal"], json!(15));
+        assert_eq!(surfaced.details[0]["reap_error"], json!("Invalid argument (os error 22)"));
+
+        // Post-retirement pipe error with skipped sweep omits `cleanup` instead of claiming Confirmed.
+        let skipped_sweep_io = std::io::Error::other(crate::process::WaitError {
+            source: std::io::Error::other("pipe read failed"),
+            cleanup: None,
+            exit_code: Some(0),
+            signal: None,
+            reap_error: None,
+        });
+        let skipped = exec_failed(std::path::Path::new("/bin/sh"), "execute", skipped_sweep_io);
+        assert_eq!(skipped.code, "exec_failed");
+        assert!(skipped.message.contains("failed after starting"), "{}", skipped.message);
+        assert_eq!(skipped.details[0].get("cleanup"), None, "{:?}", skipped.details);
+        assert_eq!(skipped.details[0]["exit_code"], json!(0));
+
+        // Pre-spawn failure keeps the "cannot <verb>" wording and no WaitError detail.
+        let launch_err = exec_failed(std::path::Path::new("/bin/missing"), "start", std::io::Error::from_raw_os_error(libc::ENOENT));
+        assert_eq!(launch_err.code, "exec_failed");
+        assert!(launch_err.message.starts_with("cannot start /bin/missing:"), "{}", launch_err.message);
+        assert!(launch_err.details.is_empty());
 
         // Plain CLI diagnostic uses the same helper and never says "was killed" when unconfirmed.
         let plain_unverifiable = timed_out_message(

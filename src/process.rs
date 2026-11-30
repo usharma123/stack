@@ -236,33 +236,28 @@ pub struct DeadlineRun {
     pub cleanup: Cleanup,
 }
 
-/// Error returned when waiting on or draining a spawned command fails after teardown has run,
-/// preserving the teardown [`Cleanup`] status and any observed exit status alongside the
-/// underlying I/O error.
+/// Error returned when waiting on or draining a spawned command fails after spawn, preserving any
+/// teardown [`Cleanup`] status (omitted when no session sweep ran), observed exit status, and reap
+/// error alongside the underlying I/O error.
 #[derive(Debug)]
 pub struct WaitError {
     pub source: io::Error,
-    pub cleanup: Cleanup,
+    pub cleanup: Option<Cleanup>,
     pub exit_code: Option<i32>,
     pub signal: Option<i32>,
+    pub reap_error: Option<String>,
 }
 
 impl std::fmt::Display for WaitError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.source)?;
-        match &self.cleanup {
-            Cleanup::Confirmed => Ok(()),
-            Cleanup::Unverifiable { reason, pids } => {
-                if pids.is_empty() {
-                    write!(f, "; cleanup could not be confirmed ({reason})")
-                } else {
-                    write!(f, "; cleanup could not be confirmed for pids {pids:?} ({reason})")
-                }
-            }
-            Cleanup::StillRunning { pids, reason } => {
-                write!(f, "; processes still running: {pids:?} ({reason})")
-            }
+        if let Some(summary) = self.cleanup.as_ref().and_then(Cleanup::unconfirmed_summary) {
+            write!(f, "; {summary}")?;
         }
+        if let Some(reap_err) = &self.reap_error {
+            write!(f, "; child reap failed ({reap_err})")?;
+        }
+        Ok(())
     }
 }
 
@@ -282,14 +277,17 @@ fn wrap_wait_error(err: io::Error, child: &OwnedChild) -> io::Error {
     use std::os::unix::process::ExitStatusExt;
     let exit_code = child.status.and_then(|s| s.code());
     let signal = child.status.and_then(|s| s.signal());
-    if !child.cleanup.confirmed() || exit_code.is_some() || signal.is_some() {
+    let cleanup = (child.cleanup_ran || !child.cleanup.confirmed()).then(|| child.cleanup.clone());
+    let reap_error = child.reap_error.clone();
+    if cleanup.is_some() || exit_code.is_some() || signal.is_some() || reap_error.is_some() {
         io::Error::new(
             err.kind(),
             WaitError {
                 source: err,
-                cleanup: child.cleanup.clone(),
+                cleanup,
                 exit_code,
                 signal,
+                reap_error,
             },
         )
     } else {
@@ -652,6 +650,11 @@ struct OwnedChild {
     waitable: bool,
     /// Outcome of any session cleanup performed during retirement.
     cleanup: Cleanup,
+    /// Whether a session sweep or teardown cleanup check actually ran (so a skipped sweep on
+    /// ordinary completion is never misreported as `cleanup.status = "confirmed"`).
+    cleanup_ran: bool,
+    /// Error from reaping the direct child when exit status could not be observed.
+    reap_error: Option<String>,
     #[cfg(target_os = "macos")]
     helper: Option<SessionHelper>,
 }
@@ -666,6 +669,8 @@ impl OwnedChild {
             session: false,
             waitable: true,
             cleanup: Cleanup::Confirmed,
+            cleanup_ran: false,
+            reap_error: None,
             #[cfg(target_os = "macos")]
             helper: None,
         }
@@ -688,6 +693,8 @@ impl OwnedChild {
             session: true,
             waitable: true,
             cleanup: Cleanup::Confirmed,
+            cleanup_ran: false,
+            reap_error: None,
             #[cfg(target_os = "macos")]
             helper,
         }
@@ -725,17 +732,39 @@ impl OwnedChild {
         }
     }
 
-    /// Confirm the direct child is still waitable right before numeric signalling.
+    /// Confirm the direct child is still waitable right before numeric signalling. Only `ECHILD`
+    /// (`Waitability::Lost`) clears `self.waitable`; an unrelated `waitid` failure
+    /// (`Waitability::InspectionFailed`) skips numeric signalling without suppressing reaping.
     #[cfg(unix)]
-    fn confirm_waitable(&mut self) -> bool {
+    fn confirm_waitable(&mut self) -> Waitability {
         if !self.waitable || self.child.is_none() {
-            return false;
+            return Waitability::Lost;
         }
-        if !is_waitable_pid(self.pid) {
-            self.waitable = false;
-            return false;
+        match inspect_waitable_pid(self.pid) {
+            Waitability::Waitable => Waitability::Waitable,
+            Waitability::Lost => {
+                self.waitable = false;
+                Waitability::Lost
+            }
+            Waitability::InspectionFailed(why) => Waitability::InspectionFailed(why),
         }
-        true
+    }
+
+    /// Record unconfirmed cleanup from a waitability check failure.
+    #[cfg(unix)]
+    fn record_waitability_failure(&mut self, waitability: Waitability) {
+        self.cleanup_ran = true;
+        self.cleanup = match waitability {
+            Waitability::Waitable => return,
+            Waitability::Lost => Cleanup::Unverifiable {
+                reason: "leader process is no longer waitable; numeric group and session signalling skipped".into(),
+                pids: Vec::new(),
+            },
+            Waitability::InspectionFailed(why) => Cleanup::Unverifiable {
+                reason: format!("cannot inspect leader waitability ({why}); numeric group and session signalling skipped"),
+                pids: vec![self.pid],
+            },
+        };
     }
 
     /// Send SIGKILL to the child's initial process group (pinned while the direct child is
@@ -745,12 +774,12 @@ impl OwnedChild {
         if self.terminated {
             return;
         }
-        if !self.confirm_waitable() {
-            self.cleanup = Cleanup::Unverifiable {
-                reason: "leader process is no longer waitable; numeric group and session signalling skipped".into(),
-                pids: Vec::new(),
-            };
-            return;
+        match self.confirm_waitable() {
+            Waitability::Waitable => {}
+            other => {
+                self.record_waitability_failure(other);
+                return;
+            }
         }
         // SAFETY: the child was launched into its own process group and was just confirmed
         // waitable (unreaped), so its PID/PGID cannot have been reused.
@@ -765,7 +794,7 @@ impl OwnedChild {
     /// Send SIGKILL to the leader child alone (for a command sharing stack's own process group).
     #[cfg(unix)]
     fn kill_leader_only(&mut self) {
-        if self.terminated || !self.confirm_waitable() {
+        if self.terminated || self.confirm_waitable() != Waitability::Waitable {
             return;
         }
         if let Some(child) = self.child.as_mut() {
@@ -780,12 +809,13 @@ impl OwnedChild {
         if self.terminated || !self.session {
             return;
         }
-        if !self.confirm_waitable() {
-            self.cleanup = Cleanup::Unverifiable {
-                reason: "leader process is no longer waitable; numeric group and session signalling skipped".into(),
-                pids: Vec::new(),
-            };
-            return;
+        self.cleanup_ran = true;
+        match self.confirm_waitable() {
+            Waitability::Waitable => {}
+            other => {
+                self.record_waitability_failure(other);
+                return;
+            }
         }
         self.cleanup = end_session(
             self.pid,
@@ -797,7 +827,7 @@ impl OwnedChild {
 
     /// Nonblocking reap under `REGISTRY`: returns `true` if the child is now reaped (or no
     /// longer waitable), `false` if it has not yet finished exiting and must be waited for
-    /// outside the lock.
+    /// outside the lock. Preserves any nonblocking reap error rather than silently discarding it.
     fn try_reap(&mut self) -> bool {
         if self.terminated {
             return true;
@@ -818,15 +848,30 @@ impl OwnedChild {
             }
             Ok(None) => false,
             Err(e) => {
-                #[cfg(unix)]
-                if e.raw_os_error() == Some(libc::ECHILD) {
-                    self.waitable = false;
-                }
-                #[cfg(not(unix))]
-                let _ = e;
+                self.record_reap_error(&e);
                 self.terminated = true;
                 true
             }
+        }
+    }
+
+    /// Record a failed nonblocking reap, marking cleanup unverifiable when no prior unconfirmed
+    /// status was already recorded so reap failures are never lost or misreported as confirmed.
+    fn record_reap_error(&mut self, err: &io::Error) {
+        #[cfg(unix)]
+        let is_echild = err.raw_os_error() == Some(libc::ECHILD);
+        #[cfg(not(unix))]
+        let is_echild = false;
+        if is_echild {
+            self.waitable = false;
+        }
+        self.reap_error = Some(err.to_string());
+        if self.cleanup.confirmed() {
+            self.cleanup_ran = true;
+            self.cleanup = Cleanup::Unverifiable {
+                reason: format!("failed to reap leader process {} ({err})", self.pid),
+                pids: if is_echild { Vec::new() } else { vec![self.pid] },
+            };
         }
     }
 
@@ -873,9 +918,10 @@ impl OwnedChild {
         self.terminated = true;
         if let Some(mut child) = self.child.take() {
             if self.cleanup.confirmed() {
+                self.cleanup_ran = true;
                 self.cleanup = Cleanup::StillRunning {
                     pids: vec![self.pid],
-                    reason: "leader process did not exit within teardown wait".into(),
+                    reason: "leader process was last observed running when teardown wait expired".into(),
                 };
             }
             let _ = std::thread::Builder::new().name("child-reaper".into()).spawn(move || {
@@ -1550,10 +1596,32 @@ fn check_sigchld_waitable() -> io::Result<()> {
     })
 }
 
-/// Whether `pid` is still a waitable direct child of this process (running or unreaped zombie),
-/// reserving its PID, primary PGID and SID from reuse.
+/// Result of inspecting whether a direct child PID is still owned and waitable without reaping.
 #[cfg(unix)]
-fn is_waitable_pid(pid: u32) -> bool {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Waitability {
+    /// `waitid(P_PID, pid, WEXITED | WNOHANG | WNOWAIT)` succeeded: direct child is owned and unreaped.
+    Waitable,
+    /// `waitid` returned `ECHILD`: this process no longer owns an unreaped direct child with `pid`.
+    Lost,
+    /// `waitid` failed with another errno: waitability could not be inspected, so numeric
+    /// signalling must be skipped without concluding the child was already reaped.
+    InspectionFailed(String),
+}
+
+#[cfg(unix)]
+fn classify_waitid_error(err: &io::Error) -> Waitability {
+    if err.raw_os_error() == Some(libc::ECHILD) {
+        Waitability::Lost
+    } else {
+        Waitability::InspectionFailed(err.to_string())
+    }
+}
+
+/// Inspect whether `pid` is still a waitable direct child of this process (running or unreaped
+/// zombie), reserving its PID, primary PGID and SID from reuse.
+#[cfg(unix)]
+fn inspect_waitable_pid(pid: u32) -> Waitability {
     loop {
         // SAFETY: waitid only writes the zeroed siginfo; WNOWAIT leaves the child waitable.
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
@@ -1566,12 +1634,18 @@ fn is_waitable_pid(pid: u32) -> bool {
             )
         };
         if rc == 0 {
-            return true;
+            return Waitability::Waitable;
         }
-        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-            return false;
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return classify_waitid_error(&err);
         }
     }
+}
+
+#[cfg(all(unix, test))]
+fn is_waitable_pid(pid: u32) -> bool {
+    inspect_waitable_pid(pid) == Waitability::Waitable
 }
 
 /// Longest [`end_session`] keeps looking for processes that are still there.
@@ -1670,7 +1744,7 @@ fn end_session_with_clock(
             } else {
                 Cleanup::StillRunning {
                     pids,
-                    reason: format!("processes remained in the command's session after {}s", budget.as_secs()),
+                    reason: format!("processes were last observed running in the command's session after {}s", budget.as_secs()),
                 }
             };
         }
@@ -1696,7 +1770,7 @@ fn end_session_with_clock(
                 } else {
                     Cleanup::StillRunning {
                         pids,
-                        reason: format!("cleanup budget elapsed while signalling session ({}s)", budget.as_secs()),
+                        reason: format!("cleanup budget elapsed while signalling session ({}s); processes were last observed running", budget.as_secs()),
                     }
                 };
             };
@@ -1748,7 +1822,7 @@ fn end_session_with_clock(
             } else {
                 Cleanup::StillRunning {
                     pids,
-                    reason: format!("processes remained in the command's session after {}s", budget.as_secs()),
+                    reason: format!("processes were last observed running in the command's session after {}s", budget.as_secs()),
                 }
             };
         }
@@ -1791,11 +1865,16 @@ fn end_session(leader: u32, waitable: &mut bool, #[cfg(target_os = "macos")] mut
         helper_identity.as_ref(),
         SESSION_END_LIMIT,
         || {
-            if !*waitable || !is_waitable_pid(leader) {
-                *waitable = false;
-                false
-            } else {
-                true
+            if !*waitable {
+                return false;
+            }
+            match inspect_waitable_pid(leader) {
+                Waitability::Waitable => true,
+                Waitability::Lost => {
+                    *waitable = false;
+                    false
+                }
+                Waitability::InspectionFailed(_) => false,
             }
         },
         |deadline| {
@@ -2659,7 +2738,7 @@ fn forwarder() -> io::Result<()> {
                         let mut registry = registry();
                         let (targets, goes_on) = decide(&mut registry.commands, arrival, signal);
                         for (group, leader) in &targets {
-                            if u32::try_from(*group).is_ok_and(is_waitable_pid) {
+                            if u32::try_from(*group).is_ok_and(|pid| inspect_waitable_pid(pid) == Waitability::Waitable) {
                                 // SAFETY: the group (or a leader's PID) is that of a command whose
                                 // leader was just confirmed waitable and cannot be reaped while
                                 // this lock is held.
@@ -5194,20 +5273,62 @@ mod tests {
         );
         assert!(matches!(outcome, Cleanup::Unverifiable { ref reason, .. } if reason.contains("waitable")), "{outcome:?}");
 
-        // 6. WaitError preserves teardown Cleanup and exit status across io::Error boundaries.
+        // 6. WaitError preserves teardown Cleanup, exit status, and reap_error across io::Error
+        //    boundaries, and omits cleanup when no session sweep ran.
         let wrapped = io::Error::other(WaitError {
             source: io::Error::from_raw_os_error(libc::ECHILD),
-            cleanup: Cleanup::Unverifiable {
+            cleanup: Some(Cleanup::Unverifiable {
                 reason: "leader process is no longer waitable".into(),
                 pids: vec![901],
-            },
+            }),
             exit_code: Some(0),
             signal: None,
+            reap_error: Some("No child processes (os error 10)".into()),
         });
         let detail = wait_error_detail(&wrapped).expect("WaitError must downcast");
         assert_eq!(detail.exit_code, Some(0));
-        assert!(matches!(detail.cleanup, Cleanup::Unverifiable { ref pids, .. } if pids == &[901]));
+        assert!(matches!(detail.cleanup, Some(Cleanup::Unverifiable { ref pids, .. }) if pids == &[901]));
+        assert!(detail.reap_error.as_deref().is_some_and(|r| r.contains("No child processes")));
         assert!(wrapped.to_string().contains("cleanup could not be confirmed"), "{wrapped}");
+        assert!(wrapped.to_string().contains("child reap failed"), "{wrapped}");
+
+        // 7. S2: skipped sweep on ordinary exit omits cleanup from WaitError; nonblocking reap
+        //    error is retained and marks cleanup Unverifiable; waitid inspection error (non-ECHILD)
+        //    skips numeric signalling without clearing waitable or suppressing reap.
+        assert_eq!(classify_waitid_error(&io::Error::from_raw_os_error(libc::ECHILD)), Waitability::Lost);
+        assert!(matches!(
+            classify_waitid_error(&io::Error::from_raw_os_error(libc::EINVAL)),
+            Waitability::InspectionFailed(_)
+        ));
+        let child = Command::new("true").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let mut owned = OwnedChild::new(child);
+        owned.finish_reap();
+        assert!(owned.status.is_some(), "ordinary child should reap cleanly");
+        assert!(!owned.cleanup_ran, "ordinary completion without sweep must not mark cleanup_ran");
+        let pipe_err = wrap_wait_error(io::Error::other("pipe read failed"), &owned);
+        let pipe_detail = wait_error_detail(&pipe_err).expect("exit status preserved in WaitError");
+        assert_eq!(pipe_detail.exit_code, Some(0));
+        assert_eq!(pipe_detail.cleanup, None, "skipped sweep must omit cleanup rather than claim Confirmed");
+        assert_eq!(pipe_detail.reap_error, None);
+
+        let child2 = Command::new("true").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let mut owned2 = OwnedChild::new(child2);
+        owned2.record_waitability_failure(Waitability::InspectionFailed("EINVAL".into()));
+        assert!(owned2.waitable, "waitid inspection error must NOT clear waitable or suppress reaping");
+        assert!(matches!(owned2.cleanup, Cleanup::Unverifiable { ref pids, .. } if pids == &[owned2.pid]));
+        owned2.finish_reap();
+        assert!(owned2.status.is_some(), "child must still be reaped after waitid inspection failure");
+
+        let child3 = Command::new("true").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let mut owned3 = OwnedChild::new(child3);
+        owned3.record_reap_error(&io::Error::from_raw_os_error(libc::EINVAL));
+        assert!(owned3.reap_error.is_some(), "reap error must be retained");
+        assert!(matches!(owned3.cleanup, Cleanup::Unverifiable { ref pids, .. } if pids == &[owned3.pid]));
+        let reap_wrapped = wrap_wait_error(io::Error::other("wait failed"), &owned3);
+        let reap_detail = wait_error_detail(&reap_wrapped).unwrap();
+        assert!(reap_detail.reap_error.is_some());
+        assert!(matches!(reap_detail.cleanup, Some(Cleanup::Unverifiable { .. })));
+        owned3.finish_reap();
     }
 
     #[test]

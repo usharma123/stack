@@ -204,8 +204,8 @@ codes! {
         "Fix each failing check as its hint in details says, then run `stack doctor` again.";
     "duplicate_bundle", false, [], "Two `[[use]]` entries resolve to bundles with the same name.",
         "Remove one of the `[[use]]` entries in stack.toml.";
-    "exec_failed", false, [], "The command could not be started at all.",
-        "Check that the program exists and is executable (`stack exec -- which <program>`).";
+    "exec_failed", false, [], "The command could not be started, or waiting for or reading from it failed after start.",
+        "Check that the program exists and is executable (`stack exec -- which <program>`); if it failed after starting, check `details[0]` for any recorded exit status, reap error or cleanup status.";
     "gc_incomplete", true, [], "Some sessions of deleted checkouts could not be confirmed stopped; their records are kept.",
         "For each service in details, run `recovery.inspect`, stop it only if the PID still matches, then run `stack gc` again.";
     "git_failed", true, [], "A git command failed while fetching a bundle.",
