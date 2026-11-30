@@ -112,31 +112,55 @@ the lease is kept and `owner_unknown` says
   with `--timeout`, `--json` (even without `--timeout`) or over MCP start the command in a
   session of its own, so it has no controlling terminal (opening `/dev/tty` fails with `ENXIO`,
   and stdin is `/dev/null`; plain `exec`/`run --timeout` still inherits stdout and stderr even
-  when they are TTYs). When the deadline passes, the call is cancelled, a forwarded
-  `SIGTERM`/`SIGINT`/`SIGHUP` interrupts the command (even if the wrapper exits promptly on the
-  first signal), or the grace after a forwarded signal ends, Stack kills the command's primary
-  process group while the direct child stays waitable and then sweeps every process still in
-  that session, whatever secondary process group it moved to (confirming with two consecutive
-  empty scans) before returning; a `mise run` task, which mise puts in a group of its own, ends
-  with the call. Stack never sends a numeric group signal to an unpinned secondary process
-  group: on Linux each secondary process is signalled individually through a `pidfd` opened
-  before its session is read again, after verifying `/proc` matches this PID namespace; on
-  macOS an in-session helper (reparented to PID 1, in its own group) forks a disposable child
-  to join each secondary group via the kernel's same-session `setpgid` check before sending
-  `kill(0, SIGKILL)` to its own pinned group. Only what was forked inside the session is in it,
-  so nothing else is signalled. A process that called `setsid` left the session and is not
-  stopped: a daemon, a service `stack up` started, or a nested timed command. Stack skips
-  numeric group and session signalling whenever waitability of the direct child is lost
-  (`ECHILD`; the `stack` binary resets inherited ignored `SIGCHLD` to default at startup).
-  **Limits:** cleanup is bounded to two seconds and cannot be confirmed on Linux kernels without
-  pidfds (before 5.3), in restricted containers where seccomp denies `pidfd_open` or
-  `pidfd_send_signal` or `/proc` belongs to another PID namespace, for processes Stack lacks
-  permission to kill (another user's, after `sudo`), or if the macOS in-session helper is
-  unavailable. In those cases Stack does not claim the command was killed: timeouts keep exit
-  124 (`timed_out`) and report `cleanup.status` as `"unverifiable"` or `"still_running"` (with
-  `reason` and any observed `pids`) in `error.details[0].cleanup` and in the plain CLI
-  diagnostic. A command that ends by itself in time (with no deadline expiry, cancellation or
-  forwarded signal) keeps what it started outside its primary group, as before.
+  when they are TTYs). When the deadline passes, the call is cancelled before retirement, a
+  forwarded `SIGTERM`/`SIGINT`/`SIGHUP` interrupts the command (even if the wrapper exits
+  promptly on the first signal), or the grace after a forwarded signal ends, Stack kills the
+  command's primary process group while the direct child stays waitable and then sweeps visible
+  processes still in that session, whatever secondary process group they moved to, before
+  returning; a `mise run` task that moved to a secondary group ends with the call. Stack never
+  sends a numeric group signal to an unpinned secondary process group: on Linux each secondary
+  process is signalled individually through a `pidfd` opened before its identity and session
+  are rechecked, after verifying `/proc` matches this exact PID namespace (`/proc/self/stat`
+  and `/proc/self/status` `NSpid`); on macOS an in-session helper (reparented to PID 1, in its
+  own group) forks a single-threaded disposable child that joins each secondary group with
+  `setpgid(0, pgid)`, verifies afterwards via its own kernel-reported `getpgrp()` and
+  `getsid(0)` that the now-pinned group still belongs to the command's session, and only then
+  calls `kill(0, SIGKILL)` on its own pinned group. Only the identified helper itself (matched
+  by PID and start time while its pipe stays open) is excluded from sweeps; any descendant that
+  joined the helper's process group is never excluded and is reported as `unverifiable`. A
+  process that completed `setsid` before targeting left the session and is not signalled: a
+  daemon, a service `stack up` started, or a nested timed command. Concurrent detachment right
+  as a signal is delivered cannot be ruled out by user-space process primitives (a process that
+  calls `setsid` between Linux's final session check and `pidfd_send_signal`, or between XNU's
+  group-member check and `psignal`, can still receive the signal; the same applies to the
+  primary group). Stack assumes exclusive wait ownership of the children it spawns and a stable
+  non-auto-reaping `SIGCHLD` disposition (the `stack` binary resets inherited ignored `SIGCHLD`
+  to default at startup and fails closed if it cannot; library callers fail closed if `SIGCHLD`
+  auto-reaps or cannot be inspected, and skip numeric signalling if waitability is lost with
+  `ECHILD`).
+  **Limits:** `cleanup.status: "confirmed"` means two consecutive complete scans of the process
+  table observed no remaining live members in the session within the sweep's limits (reducing a
+  fork race, though a secondary worker that forks and exits after a pass captures its PID list
+  cannot be ruled out without kernel containment). The session sweep itself is bounded to two
+  seconds; leader reaping waits up to one second outside the process registry before handing an
+  unstopped leader to a background reaper thread and reporting `still_running`; macOS helper
+  startup (up to two seconds) and shutdown (up to 500 ms) have separate bounds. Cleanup is
+  reported as `unverifiable` (never `confirmed`) whenever observation is incomplete — a
+  mismatched `/proc` PID namespace, `/proc` mounted with `hidepid` or unreadable `mountinfo`,
+  directory iteration errors, or unreadable live processes (Stack still signals visible bound
+  members when safe) — when a secondary-group process needs a `pidfd` on a Linux kernel before
+  5.3 or under a seccomp policy denying `pidfd_open`/`pidfd_send_signal`, when a secondary
+  group on macOS needs an unavailable in-session helper or shares the helper's group, when
+  waitability is lost, or when the sweep budget expires after signals were sent before survival
+  could be re-observed. Processes Stack lacks permission to kill (another user's, after `sudo`)
+  persist and are reported as `still_running` or `unverifiable`. When cleanup is not confirmed,
+  Stack never claims the command was killed: timeouts keep exit 124 (`timed_out`) and report
+  `cleanup` (`"confirmed"`, `"unverifiable"`, or `"still_running"`, with `reason` and observed
+  `pids`) in `error.details[0].cleanup` for captured timeouts after command start and on stderr
+  for plain CLI; unconfirmed interruptions add `data.cleanup` in `--json`/MCP results and write
+  to stderr on plain CLI; wait errors after spawn retain `exec_failed` while surfacing teardown
+  cleanup status. A command that ends by itself in time (with no deadline expiry, cancellation
+  or forwarded signal) keeps what it started outside its primary group, as before.
 - **`down` confirms only what is gone.** `down` reports a checkout confirmed only once its
   services' processes are gone, their ports closed, and no command Stack started for it
   (`exec`, `run`, an MCP call) still runs, or could be shown to. `down` itself signals no such

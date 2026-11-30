@@ -236,23 +236,29 @@ default to 10 minutes, so an unattended call is always bounded. `up` and `restar
 10 minutes everywhere. Over MCP, give either `timeout`, a duration like the CLI's (`"90s"`,
 `"5m"`), or `timeout_secs`, a whole number of seconds, but not both. Timed, `--json` (even
 without `--timeout`) and MCP commands start in a session of their own with no controlling
-terminal (`/dev/tty` returns `ENXIO`). When a deadline passes, Stack stops the command and
-sweeps everything it started that is still in its session (see [guarantees](guarantees.md)) and
-returns `timed_out` (CLI exit 124), with the output so far and `cleanup` status (`confirmed`,
-`unverifiable`, or `still_running`) in `error.details[0]`; when cleanup cannot be confirmed,
-the error says so instead of claiming the command was killed. Outgoing HTTP connections
+terminal (`/dev/tty` returns `ENXIO`). When a deadline passes after command start, Stack stops
+the command and sweeps everything it started that is still in its session (see
+[guarantees](guarantees.md)) and returns `timed_out` (CLI exit 124), with the output so far
+and `cleanup` status (`confirmed`, `unverifiable`, or `still_running`) in
+`error.details[0].cleanup` for captured timeouts (`--json` and MCP; plain CLI prints the
+diagnostic to stderr); when cleanup cannot be confirmed, the error says so instead of claiming
+the command was killed. Outgoing HTTP connections
 (OCI registry requests and `stack setup` downloads) share the remaining deadline across resolved
 addresses, except that each started TCP connect attempt uses at least a 10 ms socket timeout, so a
 tight budget may stop after fewer addresses or overrun a sub-10 ms remainder by up to 10 ms.
 
-A runner that cancels Stack with SIGTERM (or SIGINT, SIGHUP) cancels the command: Stack passes
-the signal on to the command's process group, waits up to 10 seconds, then kills the group; a
-second signal kills it at once. For timed, `--json` and MCP runs, forwarding the signal also
-sweeps secondary process groups in the command's session even if the wrapper exits promptly on
-the first signal (while leaving `setsid` processes running). With `--json` the result is still
-printed (`exit_code: null` and `signal` for a command the signal ended). `stack mcp` does the
-same for the commands its calls are running, answers those calls, starts nothing more, then
-exits. Send SIGTERM, not SIGKILL: Stack cannot pass a SIGKILL on.
+A runner that cancels Stack with SIGTERM (or SIGINT, SIGHUP, unless inherited as ignored)
+cancels the command: Stack passes the signal on to the command's process group, waits up to 10
+seconds, then kills the group; a second signal kills it at once. For timed, `--json` and MCP
+runs, forwarding the signal also sweeps secondary process groups in the command's session even
+if the wrapper exits promptly on the first signal (while leaving processes that completed
+`setsid` running); if cleanup is unconfirmed, `--json` and MCP add `data.cleanup` and plain
+CLI writes to stderr. Untimed plain no-TTY runs forward to and clean up their original process
+group. With `--json` the result is still printed (`exit_code: null` and `signal` for a command
+the signal ended). `stack mcp` does the same for the commands its calls are running, answers
+those calls, starts nothing more, then exits; MCP `notifications/cancelled` sweeps the
+command's session when received before retirement and has no response. Send SIGTERM, not
+SIGKILL: Stack cannot pass a SIGKILL on.
 A signal that comes while `up` or `restart` runs a service's `setup` cancels the start, even
 when the setup handles it and exits 0: no further setup runs and nothing more is started. The
 result is `cancelled` (CLI exit 128 plus the signal), and anything launched before stays
