@@ -156,18 +156,31 @@ fn version(mise: &Path) -> Option<String> {
 }
 
 fn download(url: &str) -> Result<Vec<u8>> {
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(DOWNLOAD_TIMEOUT))
+        .timeout_connect(Some(std::time::Duration::from_secs(30)))
+        .max_redirects(5)
+        .build();
+    download_with(url, config)
+}
+
+fn download_with(url: &str, config: ureq::config::Config) -> Result<Vec<u8>> {
     let fail = |why: String| {
         StackError::new("setup_failed", format!("cannot download {url}: {why}")).hint(MISE_INSTALL_HINT)
     };
-    let resp = ureq::AgentBuilder::new()
-        .timeout(DOWNLOAD_TIMEOUT)
-        .try_proxy_from_env(true)
-        .build()
-        .get(url)
-        .call()
-        .map_err(|e| fail(e.to_string()))?;
+    let resp = ureq::Agent::with_parts(
+        config,
+        crate::oci::bounded_connector(),
+        ureq::unversioned::resolver::DefaultResolver::default(),
+    )
+    .get(url)
+    .call()
+    .map_err(|e| fail(e.to_string()))?;
+    if !resp.status().is_success() {
+        return Err(fail(ureq::Error::StatusCode(resp.status().as_u16()).to_string()));
+    }
     let mut buf = Vec::new();
-    resp.into_reader().take(MAX_ARCHIVE + 1).read_to_end(&mut buf).map_err(|e| fail(e.to_string()))?;
+    resp.into_body().into_reader().take(MAX_ARCHIVE + 1).read_to_end(&mut buf).map_err(|e| fail(e.to_string()))?;
     if buf.len() as u64 > MAX_ARCHIVE {
         return Err(fail("archive exceeds 256 MiB".into()));
     }
@@ -304,5 +317,254 @@ mod tests {
     #[test]
     fn every_shipped_platform_has_a_pinned_build() {
         assert!(asset().is_some(), "stack ships for this platform, so setup must too");
+    }
+
+    struct OneShotFixture {
+        addr: std::net::SocketAddr,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl OneShotFixture {
+        fn spawn(response: Vec<u8>) -> Self {
+            use std::io::{BufRead, BufReader, Write};
+            use std::sync::atomic::{AtomicBool, Ordering};
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let stop = std::sync::Arc::new(AtomicBool::new(false));
+            let stop_flag = stop.clone();
+            let handle = std::thread::spawn(move || {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                if stop_flag.load(Ordering::SeqCst) {
+                    return;
+                }
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+                let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(10)));
+                if let Ok(clone) = stream.try_clone() {
+                    let mut reader = BufReader::new(clone);
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                        line.clear();
+                    }
+                }
+                let _ = stream.write_all(&response);
+            });
+            Self { addr, stop, handle: Some(handle) }
+        }
+    }
+
+    impl Drop for OneShotFixture {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = std::net::TcpStream::connect_timeout(&self.addr, std::time::Duration::from_secs(1));
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn direct_download_config() -> ureq::config::Config {
+        ureq::Agent::config_builder()
+            .timeout_global(Some(DOWNLOAD_TIMEOUT))
+            .timeout_connect(Some(std::time::Duration::from_secs(30)))
+            .max_redirects(5)
+            .proxy(None)
+            .build()
+    }
+
+    #[test]
+    fn download_rejects_unsuccessful_status_codes_before_reading_the_body() {
+        // Return HTTP 600 with a positive Content-Length and immediately close with an empty body:
+        // attempting to read the body before checking the status produces premature EOF instead of
+        // `http status: 600`.
+        let fixture = OneShotFixture::spawn(
+            b"HTTP/1.1 600 Fixture\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n".to_vec(),
+        );
+        let err = download_with(&format!("http://{}/mise.tar.gz", fixture.addr), direct_download_config()).unwrap_err();
+        drop(fixture);
+        assert_eq!(err.code, "setup_failed", "{err:?}");
+        assert!(err.message.contains("http status: 600"), "{}", err.message);
+
+        // Unsuccessful 3xx (304) and 4xx (404) fail with setup_failed; 200 returns the body.
+        for (status, body, expected_ok) in [
+            (304u16, b"".as_slice(), false),
+            (404, b"missing".as_slice(), false),
+            (200, b"archive-bytes".as_slice(), true),
+        ] {
+            let mut response = format!(
+                "HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            response.extend_from_slice(body);
+            let fixture = OneShotFixture::spawn(response);
+            let result = download_with(&format!("http://{}/mise.tar.gz", fixture.addr), direct_download_config());
+            drop(fixture);
+            if expected_ok {
+                assert_eq!(result.unwrap(), body);
+            } else {
+                let err = result.unwrap_err();
+                assert_eq!(err.code, "setup_failed", "status {status}: {err:?}");
+                assert!(err.message.contains(&format!("http status: {status}")), "{}", err.message);
+            }
+        }
+    }
+
+    struct ProxyFixture {
+        addr: std::net::SocketAddr,
+        stop_tx: std::sync::mpsc::Sender<()>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl ProxyFixture {
+        fn spawn(
+            serve: impl FnOnce(std::net::TcpStream, std::sync::mpsc::Receiver<()>) + Send + 'static,
+        ) -> Self {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (stop_tx, stop_rx) = std::sync::mpsc::channel();
+            let handle = std::thread::spawn(move || {
+                let Ok((stream, _)) = listener.accept() else {
+                    return;
+                };
+                if stop_rx.try_recv().is_ok() {
+                    return;
+                }
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+                let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(10)));
+                serve(stream, stop_rx);
+            });
+            Self {
+                addr,
+                stop_tx,
+                handle: Some(handle),
+            }
+        }
+    }
+
+    impl Drop for ProxyFixture {
+        fn drop(&mut self) {
+            let _ = self.stop_tx.send(());
+            let _ = std::net::TcpStream::connect_timeout(
+                &self.addr,
+                std::time::Duration::from_secs(1),
+            );
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    #[test]
+    fn download_through_connect_proxy_bounds_stalled_reply_and_succeeds_with_tunnel() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        // Exact fragmented-CONNECT cadence and post-CONNECT deadline release timing are proven
+        // deterministically with a controlled clock in
+        // `oci::tests::bounded_connector_bounds_connect_proxy_writes_and_fragmented_replies_then_releases_limit`.
+        // Here we check real loopback proxy I/O wiring without machine-speed assumptions.
+
+        // 1. A proxy that accepts CONNECT and stalls before completing the CONNECT reply must
+        // fail on the connect deadline for both HTTP and HTTPS targets.
+        for url in [
+            "http://example.invalid/mise.tar.gz",
+            "https://example.invalid/mise.tar.gz",
+        ] {
+            let fixture = ProxyFixture::spawn(move |mut stream, stop_rx| {
+                if let Ok(clone) = stream.try_clone() {
+                    let mut reader = BufReader::new(clone);
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                        line.clear();
+                    }
+                }
+                // Send an incomplete CONNECT header block and stall until stopped so the client
+                // is bounded inside CONNECT response reading.
+                if stream
+                    .write_all(b"HTTP/1.1 200 Connection established\r\n")
+                    .is_ok()
+                {
+                    let _ = stream.flush();
+                    let _ = stop_rx.recv_timeout(Duration::from_secs(30));
+                }
+            });
+
+            let config = ureq::Agent::config_builder()
+                .timeout_global(Some(Duration::from_secs(10)))
+                .timeout_connect(Some(Duration::from_millis(200)))
+                .max_redirects(5)
+                .proxy(Some(ureq::Proxy::new(&format!("http://{}", fixture.addr)).unwrap()))
+                .build();
+            let result = download_with(url, config);
+            drop(fixture);
+
+            let err = result.unwrap_err();
+            assert_eq!(err.code, "setup_failed", "{url}: {err:?}");
+            assert!(
+                err.message.contains("timeout: connect"),
+                "{url}: expected connect timeout, got: {}",
+                err.message
+            );
+        }
+
+        // 2. With a generous connect budget, a complete CONNECT tunnel serves response headers
+        // followed by the body and succeeds regardless of runner speed.
+        let connect_line = Arc::new(Mutex::new(String::new()));
+        let seen_connect = connect_line.clone();
+        let fixture = ProxyFixture::spawn(move |mut stream, _stop_rx| {
+            let Ok(clone) = stream.try_clone() else {
+                return;
+            };
+            let mut reader = BufReader::new(clone);
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                return;
+            }
+            *seen_connect.lock().unwrap() = line.trim().to_string();
+            line.clear();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                line.clear();
+            }
+            if stream
+                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .is_err()
+            {
+                return;
+            }
+            let _ = stream.flush();
+            line.clear();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                line.clear();
+            }
+            if stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\n")
+                .is_err()
+            {
+                return;
+            }
+            let _ = stream.flush();
+            let _ = stream.write_all(b"payload");
+            let _ = stream.flush();
+        });
+
+        let config = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(30)))
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .max_redirects(5)
+            .proxy(Some(ureq::Proxy::new(&format!("http://{}", fixture.addr)).unwrap()))
+            .build();
+        let result = download_with("http://example.invalid/mise.tar.gz", config);
+        drop(fixture);
+
+        assert_eq!(result.unwrap(), b"payload");
+        assert!(
+            connect_line.lock().unwrap().starts_with("CONNECT example.invalid:80 "),
+            "proxy should have received CONNECT: {:?}",
+            connect_line.lock().unwrap()
+        );
     }
 }

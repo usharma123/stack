@@ -29,9 +29,16 @@ use std::io::{self, Read};
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
+use ureq::http::{Request, Response, StatusCode, Uri};
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs};
+use ureq::unversioned::transport::time::{Duration as UreqDuration, Instant as UreqInstant};
+use ureq::unversioned::transport::{
+    Buffers, ConnectProxyConnector, ConnectionDetails, Connector, Either, NextTimeout,
+    RustlsConnector, TcpConnector, Transport,
+};
 use url::Url;
 
 pub const ARTIFACT_TYPE: &str = "application/vnd.stack.bundle.v1";
@@ -192,6 +199,8 @@ pub struct Client {
     agent: ureq::Agent,
     token: RefCell<Option<(String, String)>>,
     credential_origin: RefCell<Option<String>>,
+    #[cfg(test)]
+    credentials: Option<CredentialEnv>,
 }
 
 impl Default for Client {
@@ -205,18 +214,400 @@ impl Default for Client {
 }
 
 impl Client {
-    fn with_resolver(resolver: Resolver) -> Self {
+    fn with_resolver(resolver: impl ureq::unversioned::resolver::Resolver) -> Self {
+        // Handle redirects explicitly so they cannot carry auth to another origin.
+        let config = ureq::Agent::config_builder()
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .proxy(None)
+            .build();
         Self {
-            // Redirects are handled explicitly so they cannot carry auth to another origin.
-            agent: ureq::AgentBuilder::new()
-                .redirects(0)
-                .timeout(REQUEST_TIMEOUT)
-                .resolver(resolver)
-                .build(),
+            agent: ureq::Agent::with_parts(config, bounded_connector(), resolver),
             token: RefCell::new(None),
             credential_origin: RefCell::new(None),
+            #[cfg(test)]
+            credentials: None,
         }
     }
+
+    #[cfg(test)]
+    fn with_credentials(mut self, credentials: CredentialEnv) -> Self {
+        self.credentials = Some(credentials);
+        self
+    }
+}
+
+/// Connector chain with `DefaultConnector`'s proxy, TCP and TLS behavior, guarded so an
+/// exhausted budget never starts a connection, each address attempt is capped by remaining
+/// time, and HTTP(S) CONNECT negotiation cannot overrun the connect deadline.
+pub(crate) fn bounded_connector() -> impl Connector<()> {
+    BoundedConnector(
+        ()
+            .chain(BoundedConnectProxyConnector::new(
+                ConnectProxyConnector::default(),
+            ))
+            .chain(BoundedTcpConnector::new(TcpConnector::default()))
+            .chain(RustlsConnector::default()),
+    )
+}
+
+fn remaining_duration(start: UreqInstant, limit: Duration, now: UreqInstant) -> Duration {
+    match (now, start) {
+        (UreqInstant::Exact(current), UreqInstant::Exact(start)) => {
+            limit.saturating_sub(current.saturating_duration_since(start))
+        }
+        (UreqInstant::NotHappening, _) | (UreqInstant::Exact(_), UreqInstant::AlreadyHappened) => {
+            Duration::ZERO
+        }
+        _ => limit,
+    }
+}
+
+/// Remaining connection budget at `details.current_time()`, failing immediately once spent.
+///
+/// ureq 3.5.2's `TcpConnector` calls `NextTimeout::not_zero()`, which turns a zero budget into
+/// one second and continues past address-specific errors without re-checking elapsed time.
+/// Checking the clock before connecting and before each address prevents expired-budget and
+/// multi-address overruns. (ureq's `TcpConnector` still enforces an internal 10 ms minimum on a
+/// single positive-budget socket connect.)
+fn remaining_timeout(
+    details: &ConnectionDetails,
+) -> std::result::Result<(UreqInstant, NextTimeout), ureq::Error> {
+    let now = (details.current_time)();
+    let mut timeout = details.timeout;
+    let UreqDuration::Exact(after) = timeout.after else {
+        return Ok((now, timeout));
+    };
+    let remaining = remaining_duration(details.now, after, now);
+    if remaining.is_zero() {
+        return Err(ureq::Error::Timeout(timeout.reason));
+    }
+    timeout.after = remaining.into();
+    Ok((now, timeout))
+}
+
+/// Wraps `ConnectProxyConnector` so the proxy tunnel's `CONNECT` writes and fragmented response
+/// reads share the original connect deadline, then releases that cap once the tunnel opens.
+///
+/// ureq 3.5.2's `ConnectProxyConnector` re-arms a fresh relative timeout after proxy DNS/TCP
+/// setup and passes the same relative timeout to each response read, allowing slow or fragmented
+/// proxy replies to overrun both the connect and global budgets.
+#[derive(Debug, Default)]
+struct BoundedConnectProxyConnector<C = ConnectProxyConnector> {
+    inner: C,
+}
+
+impl<C> BoundedConnectProxyConnector<C> {
+    fn new(inner: C) -> Self {
+        Self { inner }
+    }
+}
+
+struct ClearConnectDeadline(Arc<AtomicBool>);
+
+impl Drop for ClearConnectDeadline {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+struct ConnectDeadlineTransport {
+    inner: Box<dyn Transport>,
+    active: Arc<AtomicBool>,
+    started: UreqInstant,
+    budget: NextTimeout,
+    current_time: Arc<dyn Fn() -> UreqInstant + Send + Sync + 'static>,
+}
+
+impl std::fmt::Debug for ConnectDeadlineTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectDeadlineTransport")
+            .field("inner", &self.inner)
+            .field("active", &self.active.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl ConnectDeadlineTransport {
+    fn bound_timeout(
+        &self,
+        mut timeout: NextTimeout,
+    ) -> std::result::Result<NextTimeout, ureq::Error> {
+        if !self.active.load(Ordering::Acquire) {
+            return Ok(timeout);
+        }
+        let UreqDuration::Exact(limit) = self.budget.after else {
+            return Ok(timeout);
+        };
+        let remaining = remaining_duration(self.started, limit, (self.current_time)());
+        if remaining.is_zero() {
+            return Err(ureq::Error::Timeout(self.budget.reason));
+        }
+        let remaining = UreqDuration::Exact(remaining);
+        if remaining < timeout.after {
+            timeout.after = remaining;
+            timeout.reason = self.budget.reason;
+        }
+        Ok(timeout)
+    }
+}
+
+impl Transport for ConnectDeadlineTransport {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        self.inner.buffers()
+    }
+
+    fn transmit_output(
+        &mut self,
+        amount: usize,
+        timeout: NextTimeout,
+    ) -> std::result::Result<(), ureq::Error> {
+        let timeout = self.bound_timeout(timeout)?;
+        self.inner.transmit_output(amount, timeout)
+    }
+
+    fn await_input(&mut self, timeout: NextTimeout) -> std::result::Result<bool, ureq::Error> {
+        let timeout = self.bound_timeout(timeout)?;
+        self.inner.await_input(timeout)
+    }
+
+    fn is_open(&mut self) -> bool {
+        self.inner.is_open()
+    }
+
+    fn is_tls(&self) -> bool {
+        self.inner.is_tls()
+    }
+}
+
+impl<In: Transport, C: Connector<In>> Connector<In> for BoundedConnectProxyConnector<C> {
+    type Out = C::Out;
+
+    fn connect(
+        &self,
+        details: &ConnectionDetails,
+        chained: Option<In>,
+    ) -> std::result::Result<Option<Self::Out>, ureq::Error> {
+        if chained.is_some() || details.config.proxy().is_none() {
+            return self.inner.connect(details, chained);
+        }
+        let (started, budget) = remaining_timeout(details)?;
+        let active = Arc::new(AtomicBool::new(true));
+        let _clear = ClearConnectDeadline(active.clone());
+        let orig_run = details.run_connector.clone();
+        let current_time = details.current_time.clone();
+        let active_for_transport = active.clone();
+        let run_connector = Arc::new(move |proxy_details: &ConnectionDetails| {
+            let transport = (orig_run)(proxy_details)?;
+            Ok(Box::new(ConnectDeadlineTransport {
+                inner: transport,
+                active: active_for_transport.clone(),
+                started,
+                budget,
+                current_time: current_time.clone(),
+            }) as Box<dyn Transport>)
+        });
+        let mut addrs = details.resolver.empty();
+        for addr in &details.addrs {
+            if addrs.try_push(*addr).is_err() {
+                break;
+            }
+        }
+        let wrapped = ConnectionDetails {
+            uri: details.uri,
+            addrs,
+            config: details.config,
+            request_level: details.request_level,
+            resolver: details.resolver,
+            now: started,
+            timeout: budget,
+            current_time: details.current_time.clone(),
+            run_connector,
+            register_shutdown: details.register_shutdown.clone(),
+        };
+        self.inner.connect(&wrapped, None)
+    }
+}
+
+#[derive(Debug)]
+struct BoundedConnector<C>(C);
+
+impl<C: Connector<()>> Connector<()> for BoundedConnector<C> {
+    type Out = C::Out;
+
+    fn connect(
+        &self,
+        details: &ConnectionDetails,
+        chained: Option<()>,
+    ) -> std::result::Result<Option<Self::Out>, ureq::Error> {
+        let (now, timeout) = remaining_timeout(details)?;
+        let mut addrs = details.resolver.empty();
+        for addr in &details.addrs {
+            if addrs.try_push(*addr).is_err() {
+                break;
+            }
+        }
+        let bounded = ConnectionDetails {
+            uri: details.uri,
+            addrs,
+            config: details.config,
+            request_level: details.request_level,
+            resolver: details.resolver,
+            now,
+            timeout,
+            current_time: details.current_time.clone(),
+            run_connector: details.run_connector.clone(),
+            register_shutdown: details.register_shutdown.clone(),
+        };
+        self.0.connect(&bounded, chained)
+    }
+}
+
+#[derive(Debug, Default)]
+struct BoundedTcpConnector<C = TcpConnector> {
+    inner: C,
+}
+
+impl<C> BoundedTcpConnector<C> {
+    fn new(inner: C) -> Self {
+        Self { inner }
+    }
+}
+
+impl<In: Transport, C: Connector<()>> Connector<In> for BoundedTcpConnector<C> {
+    type Out = Either<In, C::Out>;
+
+    fn connect(
+        &self,
+        details: &ConnectionDetails,
+        chained: Option<In>,
+    ) -> std::result::Result<Option<Self::Out>, ureq::Error> {
+        if let Some(transport) = chained {
+            return Ok(Some(Either::A(transport)));
+        }
+        let (_, initial_timeout) = remaining_timeout(details)?;
+        if details.addrs.is_empty() {
+            return self.inner.connect(details, None).map(|t| t.map(Either::B));
+        }
+
+        // Preserve ureq's geometric series shares from the original budget and address count so
+        // address-specific failures keep the current weight, while accounting for ureq 3.5.2's
+        // single-address `TcpConnector::try_connect_with` policy: every positive timeout is
+        // truncated to whole milliseconds and clamped up to `MIN_PER_ADDRESS_TIMEOUT` (10 ms).
+        //
+        // Within `remaining` time, at most `floor(remaining / 10 ms)` stalled attempts can fit:
+        // - Only `fundable_after = min(remaining_after, max_slots - 1)` later addresses can be
+        //   guaranteed a 10 ms slot after the current attempt. `floor_reserve` reserves 10 ms
+        //   per fundable later address instead of pretending a tight budget can be split into
+        //   sub-10 ms slices. When `fundable_after == 0` (`remaining < 20 ms`, or this is the
+        //   last address), the current attempt gets the full `remaining` budget so we do not
+        //   carve out an unfunded sub-10 ms tail. Fast failures (e.g. immediate ECONNREFUSED)
+        //   leave `remaining` intact and can still reach later addresses; stalled attempts stop
+        //   once `remaining` hits zero, leaving any unfunded addresses untried.
+        // - Whenever `remaining >= 10 ms`, we clamp `per_addr` up to `MIN_PER_ADDRESS_TIMEOUT`
+        //   so the passed cap matches ureq's effective minimum rather than passing sub-10 ms
+        //   values that ureq silently raises to 10 ms.
+        // - Tradeoff on a positive remainder under 10 ms: we still pass that remainder to ureq
+        //   rather than failing early so a fast peer can connect within the deadline; if it
+        //   stalls, ureq's 10 ms minimum can extend that final socket wait by up to 10 ms past
+        //   the deadline before the post-attempt `remaining_timeout` check returns `Timeout`.
+        const MIN_PER_ADDRESS_TIMEOUT: Duration = Duration::from_millis(10);
+        let num_addrs = details.addrs.len();
+        let total_weight = 2.0 * (1.0 - 0.5_f64.powi(num_addrs as i32));
+        let mut weight = 1.0_f64;
+
+        let mut last_err: Option<ureq::Error> = None;
+        for (index, addr) in details.addrs.iter().enumerate() {
+            let (now, mut timeout) = remaining_timeout(details)?;
+            if let (UreqDuration::Exact(original), UreqDuration::Exact(remaining)) =
+                (initial_timeout.after, timeout.after)
+            {
+                let remaining_after = num_addrs - index - 1;
+                let max_slots = usize::try_from(
+                    remaining.as_millis() / MIN_PER_ADDRESS_TIMEOUT.as_millis(),
+                )
+                .unwrap_or(usize::MAX);
+                let fundable_after = remaining_after.min(max_slots.saturating_sub(1));
+                let per_addr = if fundable_after == 0 {
+                    remaining
+                } else {
+                    let effective_floor = MIN_PER_ADDRESS_TIMEOUT.min(remaining);
+                    let nominal =
+                        Duration::try_from_secs_f64(original.as_secs_f64() * weight / total_weight)
+                            .unwrap_or(remaining);
+                    let tail_weight = (2.0
+                        * (0.5_f64.powi((index + 1) as i32) - 0.5_f64.powi(num_addrs as i32)))
+                    .max(0.0);
+                    let tail_reserve = Duration::try_from_secs_f64(
+                        original.as_secs_f64() * tail_weight / total_weight,
+                    )
+                    .unwrap_or(Duration::ZERO);
+                    let floor_reserve = MIN_PER_ADDRESS_TIMEOUT
+                        .saturating_mul(u32::try_from(fundable_after).unwrap_or(u32::MAX));
+                    let max_reserve = remaining.saturating_sub(effective_floor);
+                    let reserve = tail_reserve.max(floor_reserve).min(max_reserve);
+                    let cap = remaining.saturating_sub(reserve);
+                    nominal.min(cap).max(effective_floor)
+                };
+                timeout.after = per_addr.into();
+            }
+
+            let mut single = details.resolver.empty();
+            single.push(*addr);
+            let attempt = ConnectionDetails {
+                uri: details.uri,
+                addrs: single,
+                config: details.config,
+                request_level: details.request_level,
+                resolver: details.resolver,
+                now,
+                timeout,
+                current_time: details.current_time.clone(),
+                run_connector: details.run_connector.clone(),
+                register_shutdown: details.register_shutdown.clone(),
+            };
+
+            match self.inner.connect(&attempt, None) {
+                Ok(Some(transport)) => return Ok(Some(Either::B(transport))),
+                Ok(None) => continue,
+                Err(ureq::Error::Io(e)) if is_addr_specific_error(&e) => {
+                    last_err = Some(ureq::Error::Io(e));
+                    continue;
+                }
+                Err(ureq::Error::Timeout(_)) => {
+                    remaining_timeout(details)?;
+                    last_err = Some(ureq::Error::Timeout(ureq::Timeout::Connect));
+                    weight /= 2.0;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| {
+            ureq::Error::Io(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                "Connection refused",
+            ))
+        }))
+    }
+}
+
+fn is_addr_specific_error(e: &io::Error) -> bool {
+    #[cfg(windows)]
+    const WSAEACCES: i32 = 10013;
+    #[cfg(windows)]
+    if e.raw_os_error() == Some(WSAEACCES) {
+        return true;
+    }
+
+    matches!(
+        e.kind(),
+        io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::NetworkDown
+            | io::ErrorKind::AddrNotAvailable
+    )
 }
 
 type Lookup = dyn Fn(&str) -> io::Result<Vec<SocketAddr>> + Send + Sync;
@@ -234,10 +625,33 @@ struct Resolver {
     max: usize,
 }
 
-impl ureq::Resolver for Resolver {
-    // ureq calls this on the requesting thread, whose deadline it therefore sees.
-    fn resolve(&self, netloc: &str) -> io::Result<Vec<SocketAddr>> {
-        self.resolve_within(netloc, crate::process::bounded(REQUEST_TIMEOUT))
+impl std::fmt::Debug for Resolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Resolver").field("max", &self.max).finish_non_exhaustive()
+    }
+}
+
+impl ureq::unversioned::resolver::Resolver for Resolver {
+    fn resolve(
+        &self,
+        uri: &Uri,
+        _config: &ureq::config::Config,
+        timeout: NextTimeout,
+    ) -> std::result::Result<ResolvedSocketAddrs, ureq::Error> {
+        let netloc = uri.scheme().zip(uri.authority())
+            .and_then(|(scheme, authority)| DefaultResolver::host_and_port(scheme, authority))
+            .ok_or(ureq::Error::HostNotFound)?;
+        let addresses = self.resolve_within(&netloc, *timeout.after)?;
+        let mut resolved = self.empty();
+        for address in addresses {
+            if resolved.try_push(address).is_err() {
+                break;
+            }
+        }
+        if resolved.is_empty() {
+            return Err(ureq::Error::HostNotFound);
+        }
+        Ok(resolved)
     }
 }
 
@@ -401,13 +815,12 @@ fn basic(user: &str, pass: &str) -> String {
     out
 }
 
-/// `req` bounded by REQUEST_TIMEOUT and by the caller's deadline, if any (as within `stack up`):
-/// host lookup, connection, and reading the response body all end by then.
-fn bounded(req: ureq::Request) -> Result<ureq::Request> {
+/// Bound DNS, connection and response body reads by the caller's remaining time.
+fn request_timeout(method: &str) -> Result<Duration> {
     if crate::process::expired() {
-        return Err(StackError::new("timed_out", format!("the deadline passed before a registry {} request", req.method())));
+        return Err(StackError::new("timed_out", format!("the deadline passed before a registry {method} request")));
     }
-    Ok(req.timeout(crate::process::bounded(REQUEST_TIMEOUT)))
+    Ok(crate::process::bounded(REQUEST_TIMEOUT))
 }
 
 /// A failed request to a token service at `realm`, said by its origin alone: the realm (its
@@ -416,7 +829,7 @@ fn bounded(req: ureq::Request) -> Result<ureq::Request> {
 fn auth_err(realm: &Url, registry: &str, e: ureq::Error) -> StackError {
     let at = realm.origin().ascii_serialization();
     match e {
-        ureq::Error::Status(code, _) => {
+        ureq::Error::StatusCode(code) => {
             let mut err = StackError::new(
                 if code == 401 || code == 403 { "oci_unauthorized" } else { "oci_failed" },
                 format!("authenticate at the token service {at}: HTTP {code}"),
@@ -428,43 +841,44 @@ fn auth_err(realm: &Url, registry: &str, e: ureq::Error) -> StackError {
             }
             err
         }
-        // Its kind and the underlying I/O error (a lookup or connection naming the host and
-        // port at most), never the URL ureq attaches.
-        ureq::Error::Transport(t) => {
-            let cause = std::error::Error::source(&t).map(|c| format!(" ({c})")).unwrap_or_default();
-            StackError::new("oci_unreachable", format!("authenticate at the token service {at}: {}{cause}", t.kind()))
+        // Report transport failures without displaying the URL or the underlying error.
+        other => {
+            let reason = match other {
+                ureq::Error::Io(e) if e.kind() == io::ErrorKind::TimedOut => "request did not finish in time".into(),
+                ureq::Error::Io(e) => e.kind().to_string(),
+                ureq::Error::Timeout(_) => "request timed out".into(),
+                ureq::Error::HostNotFound => "host not found".into(),
+                _ => "HTTP transport error".into(),
+            };
+            StackError::new("oci_unreachable", format!("authenticate at the token service {at}: {reason}"))
         }
     }
 }
 
-/// `registry` is the origin whose credentials would apply, named in the hint for 401 and 403.
-fn oci_err(context: &str, registry: &str, e: ureq::Error) -> StackError {
-    match e {
-        ureq::Error::Status(code, resp) => {
-            let body = resp.into_string().unwrap_or_default();
-            let code_name = if code == 404 {
-                "oci_not_found"
-            } else if code == 401 || code == 403 {
-                "oci_unauthorized"
-            } else {
-                "oci_failed"
-            };
-            let mut err = StackError::new(
-                code_name,
-                format!(
-                    "{context}: HTTP {code} {}",
-                    body.chars().take(200).collect::<String>()
-                ),
-            );
-            if code == 401 || code == 403 {
-                err = err.hint(format!(
-                    "if you trust {registry}, set STACK_OCI_USERNAME and STACK_OCI_PASSWORD for it with STACK_OCI_REGISTRY={registry}; credentials are sent only to that origin"
-                ));
-            }
-            err
-        }
-        other => StackError::new("oci_unreachable", format!("{context}: {other}")),
+fn oci_status_err(context: &str, registry: &str, mut resp: Response<ureq::Body>) -> StackError {
+    let code = resp.status().as_u16();
+    let body = resp.body_mut().read_to_string().unwrap_or_default();
+    let code_name = if code == 404 {
+        "oci_not_found"
+    } else if code == 401 || code == 403 {
+        "oci_unauthorized"
+    } else {
+        "oci_failed"
+    };
+    let mut err = StackError::new(
+        code_name,
+        format!("{context}: HTTP {code} {}", body.chars().take(200).collect::<String>()),
+    );
+    if code == 401 || code == 403 {
+        err = err.hint(format!(
+            "if you trust {registry}, set STACK_OCI_USERNAME and STACK_OCI_PASSWORD for it with STACK_OCI_REGISTRY={registry}; credentials are sent only to that origin"
+        ));
     }
+    err
+}
+
+fn response_header<'a>(resp: &'a Response<ureq::Body>, name: &str) -> Option<&'a str> {
+    resp.headers().get(name)?.to_str().ok()
 }
 
 impl Client {
@@ -475,7 +889,7 @@ impl Client {
         url: &str,
         accept: Option<&str>,
         body: Option<(&[u8], &str)>,
-    ) -> Result<ureq::Response> {
+    ) -> Result<Response<ureq::Body>> {
         let mut target = parse_url(url)?;
         let origin = target.origin().ascii_serialization();
         let registry = self
@@ -488,35 +902,38 @@ impl Client {
         loop {
             validate_transport(&target, &registry)?;
             let target_origin = target.origin().ascii_serialization();
-            let mut req = bounded(self.agent.request(method, target.as_str()))?;
+            let timeout = request_timeout(method)?;
+            let mut req = Request::builder().method(method).uri(target.as_str());
             if let Some(a) = accept {
-                req = req.set("Accept", a);
+                req = req.header("Accept", a);
             }
             if let Some((origin, token)) = self.token.borrow().as_ref() {
                 if origin == &target_origin {
-                    req = req.set("Authorization", token);
+                    req = req.header("Authorization", token.as_str());
                 }
             }
-            let response = match body {
-                Some((bytes, ct)) => req.set("Content-Type", ct).send_bytes(bytes),
-                None => req.call(),
-            };
-            let resp = match response {
-                Err(ureq::Error::Status(401, resp)) if !challenged => {
-                    let challenge = resp.header("WWW-Authenticate").unwrap_or_default();
-                    self.authenticate(challenge, &target, &registry)?;
-                    challenged = true;
-                    continue;
-                }
-                Err(e) => return Err(oci_err(&format!("{method} {}", target.as_str()), &registry, e)),
-                Ok(resp) => resp,
-            };
-            if [301, 302, 303, 307, 308].contains(&resp.status()) {
+            if let Some((_, ct)) = body {
+                req = req.header("Content-Type", ct);
+            }
+            let context = || format!("{method} {}", target.as_str());
+            let req = req.body(()).map_err(|e| StackError::new("oci_failed", format!("{}: {e}", context())))?;
+            let req = self.agent.configure_request(req).timeout_global(Some(timeout)).build();
+            let resp = match body {
+                Some((bytes, _)) => self.agent.run(req.map(|()| bytes)),
+                None => self.agent.run(req),
+            }.map_err(|e| StackError::new("oci_unreachable", format!("{}: {e}", context())))?;
+            let status = resp.status();
+            if status == StatusCode::UNAUTHORIZED && !challenged {
+                let challenge = response_header(&resp, "WWW-Authenticate").unwrap_or_default();
+                self.authenticate(challenge, &target, &registry)?;
+                challenged = true;
+                continue;
+            }
+            if [301, 302, 303, 307, 308].contains(&status.as_u16()) {
                 if redirects == 5 {
                     return Err(StackError::new("oci_failed", "too many registry redirects"));
                 }
-                let location = resp
-                    .header("Location")
+                let location = response_header(&resp, "Location")
                     .ok_or_else(|| StackError::new("oci_failed", "redirect has no location"))?;
                 target = target
                     .join(location)
@@ -524,6 +941,9 @@ impl Client {
                 redirects += 1;
                 challenged = false;
                 continue;
+            }
+            if !status.is_success() {
+                return Err(oci_status_err(&context(), &registry, resp));
             }
             return Ok(resp);
         }
@@ -533,6 +953,10 @@ impl Client {
     /// Credentials go only to the origin the operator bound them to (see [`CredentialEnv`]),
     /// and through it only to its own or an approved token service.
     fn authenticate(&self, challenge: &str, challenged: &Url, registry: &str) -> Result<()> {
+        #[cfg(test)]
+        if let Some(credentials) = &self.credentials {
+            return self.authenticate_with(challenge, challenged, registry, credentials);
+        }
         self.authenticate_with(challenge, challenged, registry, &CredentialEnv::from_env())
     }
 
@@ -565,21 +989,33 @@ impl Client {
                     .hint("approve the registry's token service origin in STACK_OCI_AUTH_REALMS (comma-separated origins)"));
             }
             let grant = credentials.grant(registry)?;
-            let mut req = bounded(self.agent.get(realm.as_str()))?;
+            let timeout = request_timeout("GET")?;
+            let mut token_url = realm.clone();
             for k in ["service", "scope"] {
                 if let Some(v) = field(k) {
-                    req = req.query(k, &v);
+                    token_url.query_pairs_mut().append_pair(k, &v);
                 }
             }
+            let mut req = self.agent.get(token_url.as_str()).config()
+                .timeout_global(Some(timeout))
+                .http_status_as_error(true)
+                .build();
             if let Grant::Credentials(u, p) = &grant {
-                req = req.set("Authorization", &basic(u, p));
+                req = req.header("Authorization", basic(u, p));
             }
             // Auth requests never follow redirects, even to another approved origin.
             let resp = req.call().map_err(|e| auth_err(&realm, registry, e))?;
-            if resp.status() != 200 {
+            if resp.status().is_redirection() {
                 return Err(StackError::new(
                     "oci_auth_untrusted",
                     "token service redirected authentication",
+                ));
+            }
+            if resp.status() != StatusCode::OK {
+                return Err(auth_err(
+                    &realm,
+                    registry,
+                    ureq::Error::StatusCode(resp.status().as_u16()),
                 ));
             }
             let bytes = Self::read_limited(resp)?;
@@ -614,9 +1050,9 @@ impl Client {
         }
     }
 
-    fn read_limited(resp: ureq::Response) -> Result<Vec<u8>> {
+    fn read_limited(resp: Response<ureq::Body>) -> Result<Vec<u8>> {
         let mut buf = Vec::new();
-        resp.into_reader()
+        resp.into_body().into_reader()
             .take(MAX_BLOB + 1)
             .read_to_end(&mut buf)
             .map_err(|e| io_error("registry response", e))?;
@@ -784,8 +1220,7 @@ impl Client {
             None,
             Some((&[], "application/octet-stream")),
         )?;
-        let location = resp
-            .header("Location")
+        let location = response_header(&resp, "Location")
             .ok_or_else(|| StackError::new("oci_failed", "registry gave no upload location"))?;
         let start_url = parse_url(&start)?;
         let mut put = start_url
@@ -1267,7 +1702,7 @@ mod tests {
     #[test]
     fn token_service_failures_never_echo_the_realm_or_the_reply() {
         let realm = Url::parse("https://auth.example/realm-path/x?service=s&scope=dummy-scope").unwrap();
-        let status = ureq::Error::Status(403, ureq::Response::new(403, "Forbidden", "dummy-reply-body").unwrap());
+        let status = ureq::Error::StatusCode(403);
         let err = auth_err(&realm, "https://registry.example", status);
         assert_eq!(err.code, "oci_unauthorized");
         assert!(err.message.contains("https://auth.example") && err.message.contains("HTTP 403"), "{}", err.message);
@@ -1279,7 +1714,13 @@ mod tests {
         let port = closed.local_addr().unwrap().port();
         drop(closed);
         let realm = Url::parse(&format!("http://127.0.0.1:{port}/realm-path?scope=dummy-scope")).unwrap();
-        let transport = ureq::get(realm.as_str()).call().unwrap_err();
+        let transport = ureq::Agent::config_builder()
+            .proxy(None)
+            .build()
+            .new_agent()
+            .get(realm.as_str())
+            .call()
+            .unwrap_err();
         let err = auth_err(&realm, "http://127.0.0.1", transport);
         assert_eq!(err.code, "oci_unreachable");
         assert!(!err.message.contains("realm-path") && !err.message.contains("dummy-scope"), "{}", err.message);
@@ -2014,10 +2455,11 @@ mod tests {
             ("latest", 0, "did not finish in time"),
             ("auth", 1, "did not finish in time"),
             ("redirect", 1, "did not finish in time"),
-            ("body", 1, "timed out"),
+            ("body", 1, "timeout: global"),
         ] {
             let lookups = StalledLookups::new();
-            let client = Client::with_resolver(lookups.resolver(answered, addr, MAX_LOOKUPS));
+            let client = Client::with_resolver(lookups.resolver(answered, addr, MAX_LOOKUPS))
+                .with_credentials(env(None, None, None));
             let url = format!("http://localhost:{port}/v2/x/manifests/{path}");
             let requests = seen.lock().unwrap().len();
             let start = std::time::Instant::now();
@@ -2037,5 +2479,989 @@ mod tests {
             let after = seen.lock().unwrap()[requests..].to_vec();
             assert_eq!(after.len(), answered.max(usize::from(path == "body")), "{path}: {after:?}");
         }
+    }
+
+    type RequestLog = Arc<std::sync::Mutex<Vec<(String, String)>>>;
+
+    /// Minimal loopback HTTP server for status-handling tests: returns `(addr, requests)`.
+    fn status_server(
+        handler: impl Fn(SocketAddr, &str, &str) -> (u16, Vec<(String, String)>, Vec<u8>)
+            + Send
+            + Sync
+            + 'static,
+    ) -> (SocketAddr, RequestLog) {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen: RequestLog = Arc::default();
+        let log = seen.clone();
+        let handler = Arc::new(handler);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let (log, handler) = (log.clone(), handler.clone());
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let mut parts = line.split_whitespace();
+                    let method = parts.next().unwrap_or_default().to_string();
+                    let path = parts.next().unwrap_or_default().to_string();
+                    let mut content_length = 0usize;
+                    let mut header = String::new();
+                    while reader.read_line(&mut header).unwrap_or(0) > 0 && header != "\r\n" {
+                        if let Some((k, v)) = header.split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") {
+                                content_length = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                        header.clear();
+                    }
+                    if content_length > 0 {
+                        let mut discard = vec![0u8; content_length];
+                        let _ = reader.read_exact(&mut discard);
+                    }
+                    log.lock().unwrap().push((method.clone(), path.clone()));
+                    let (status, headers, body) = handler(addr, &method, &path);
+                    let mut head = format!(
+                        "HTTP/1.1 {status} Fixture\r\nConnection: close\r\nContent-Length: {}\r\n",
+                        body.len()
+                    );
+                    for (k, v) in headers {
+                        head.push_str(&format!("{k}: {v}\r\n"));
+                    }
+                    head.push_str("\r\n");
+                    let _ = stream.write_all(head.as_bytes());
+                    if method != "HEAD" {
+                        let _ = stream.write_all(&body);
+                    }
+                });
+            }
+        });
+        (addr, seen)
+    }
+
+    #[test]
+    fn non_success_status_codes_including_above_599_fail_all_registry_paths() {
+        // 1. Manifest GET returning 600 (and 304) must fail with oci_failed, not produce a digest.
+        for status in [600u16, 304] {
+            let (addr, _) = status_server(move |_, _, _| (status, Vec::new(), b"bad status".to_vec()));
+            let r = Reference::parse(&format!("{addr}/bundle:1")).unwrap();
+            let err = Client::default().resolve(&r).unwrap_err();
+            assert_eq!(err.code, "oci_failed", "status {status}: {err:?}");
+            assert!(err.message.contains(&format!("HTTP {status}")), "status {status}: {}", err.message);
+        }
+
+        // Normal 403, 404 and 500 mappings stay intact.
+        for (status, expected_code) in [(403u16, "oci_unauthorized"), (404, "oci_not_found"), (500, "oci_failed")] {
+            let (addr, _) = status_server(move |_, _, _| (status, Vec::new(), b"reply".to_vec()));
+            let r = Reference::parse(&format!("{addr}/bundle:1")).unwrap();
+            let err = Client::default().resolve(&r).unwrap_err();
+            assert_eq!(err.code, expected_code, "status {status}: {err:?}");
+            assert!(err.message.contains(&format!("HTTP {status}")), "status {status}: {}", err.message);
+            if status == 403 {
+                assert!(err.hint.is_some(), "403 should keep its credential hint");
+            }
+        }
+
+        // 2. Blob GET returning 600 must fail with oci_failed before digest verification.
+        let blob_bytes = files(&[4]);
+        let layer_digest = format!("sha256:{}", sha256_hex(&blob_bytes));
+        let manifest = serde_json::to_vec(&json!({
+            "schemaVersion": 2,
+            "mediaType": MANIFEST_TYPE,
+            "layers": [{ "mediaType": LAYER_TYPE, "digest": layer_digest, "size": blob_bytes.len() }],
+        }))
+        .unwrap();
+        let manifest_digest = format!("sha256:{}", sha256_hex(&manifest));
+        let manifest_body = manifest.clone();
+        let (addr, _) = status_server(move |_, _, path| {
+            if path.contains("/manifests/") {
+                (200, Vec::new(), manifest_body.clone())
+            } else {
+                (600, Vec::new(), b"blob error".to_vec())
+            }
+        });
+        let r = Reference::parse(&format!("{addr}/bundle@{manifest_digest}")).unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let err = Client::default()
+            .pull(&r, &manifest_digest, &dest.path().join("oci-x"))
+            .unwrap_err();
+        assert_eq!(err.code, "oci_failed", "{err:?}");
+        assert!(err.message.contains("HTTP 600"), "{}", err.message);
+
+        // 3. Blob HEAD returning 600 must not mark the blob present; manifest PUT returning 600
+        // must fail publish instead of reporting success.
+        let (addr, seen) = status_server(move |_, method, path| match (method, path) {
+            ("HEAD", p) if p.contains("/blobs/") => (600, Vec::new(), Vec::new()),
+            ("POST", p) if p.contains("/blobs/uploads/") => (
+                202,
+                vec![("Location".into(), "/v2/bundle/blobs/uploads/1".into())],
+                Vec::new(),
+            ),
+            ("PUT", p) if p.contains("/blobs/uploads/") => (201, Vec::new(), Vec::new()),
+            ("PUT", p) if p.contains("/manifests/") => (600, Vec::new(), b"manifest rejected".to_vec()),
+            _ => (404, Vec::new(), Vec::new()),
+        });
+        let dir = bundle_dir();
+        let r = Reference::parse(&format!("{addr}/bundle:1")).unwrap();
+        let err = Client::default().push(dir.path(), &r, "x", None, true).unwrap_err();
+        assert_eq!(err.code, "oci_failed", "{err:?}");
+        assert!(err.message.contains("HTTP 600"), "{}", err.message);
+        let requests = seen.lock().unwrap().clone();
+        assert!(
+            requests.iter().any(|(m, p)| m == "POST" && p.contains("/blobs/uploads/")),
+            "HEAD 600 wrongly treated blob as already present: {requests:?}"
+        );
+        assert!(
+            requests.iter().any(|(m, p)| m == "PUT" && p.contains("/manifests/")),
+            "expected manifest PUT to be attempted: {requests:?}"
+        );
+
+        // 4. Token reply returning 600 must map through auth_err (oci_failed, HTTP 600,
+        // without echoing realm path, query or reply), while 302 still reports redirect.
+        let (addr, _) = status_server(move |addr, _, path| {
+            if path.starts_with("/secret-token-path") {
+                (600, Vec::new(), b"secret-token-body".to_vec())
+            } else {
+                (
+                    401,
+                    vec![(
+                        "WWW-Authenticate".into(),
+                        format!("Bearer realm=\"http://{addr}/secret-token-path?scope=secret-scope\""),
+                    )],
+                    Vec::new(),
+                )
+            }
+        });
+        let r = Reference::parse(&format!("{addr}/bundle:1")).unwrap();
+        let err = Client::default()
+            .with_credentials(env(None, None, None))
+            .resolve(&r)
+            .unwrap_err();
+        assert_eq!(err.code, "oci_failed", "{err:?}");
+        assert!(err.message.contains("HTTP 600"), "{}", err.message);
+        for hidden in ["secret-token-path", "secret-scope", "secret-token-body"] {
+            assert!(!err.message.contains(hidden), "{hidden}: {}", err.message);
+        }
+
+        let (addr, _) = status_server(move |addr, _, path| {
+            if path.starts_with("/token") {
+                (302, vec![("Location".into(), "/elsewhere".into())], Vec::new())
+            } else {
+                (
+                    401,
+                    vec![(
+                        "WWW-Authenticate".into(),
+                        format!("Bearer realm=\"http://{addr}/token\""),
+                    )],
+                    Vec::new(),
+                )
+            }
+        });
+        let r = Reference::parse(&format!("{addr}/bundle:1")).unwrap();
+        let err = Client::default()
+            .with_credentials(env(None, None, None))
+            .resolve(&r)
+            .unwrap_err();
+        assert_eq!(err.code, "oci_auth_untrusted", "{err:?}");
+    }
+
+    #[test]
+    fn expired_budget_after_dns_starts_no_tcp_connect() {
+        use ureq::unversioned::resolver::Resolver as UreqResolver;
+
+        let listeners = [
+            std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
+            std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
+        ];
+        for listener in &listeners {
+            listener.set_nonblocking(true).unwrap();
+        }
+        let addrs: Vec<SocketAddr> = listeners
+            .iter()
+            .map(|listener| listener.local_addr().unwrap())
+            .collect();
+        let uri: Uri = format!("http://localhost:{}/v2/x/manifests/1", addrs[0].port())
+            .parse()
+            .unwrap();
+        let config = ureq::Agent::config_builder().proxy(None).build();
+        let resolver = DefaultResolver::default();
+        let connector = bounded_connector();
+
+        // Exercise the production `bounded_connector()` (wrapping real `TcpConnector`) with an
+        // injected clock and resolved loopback listeners so the test has zero wall-clock or
+        // scheduler dependence: both zero initial budgets and budgets spent between resolution
+        // and connector entry must return the original timeout reason and open zero sockets.
+        for (label, budget, elapsed, reason) in [
+            ("zero global budget", Duration::ZERO, Duration::ZERO, ureq::Timeout::Global),
+            ("zero connect budget", Duration::ZERO, Duration::ZERO, ureq::Timeout::Connect),
+            (
+                "global budget elapsed at connector entry",
+                Duration::from_millis(500),
+                Duration::from_millis(500),
+                ureq::Timeout::Global,
+            ),
+            (
+                "connect budget overrun after resolution",
+                Duration::from_millis(500),
+                Duration::from_millis(520),
+                ureq::Timeout::Connect,
+            ),
+        ] {
+            let start = UreqInstant::now();
+            let current = start + UreqDuration::from(elapsed);
+            let mut resolved = resolver.empty();
+            for addr in &addrs {
+                resolved.push(*addr);
+            }
+            let details = ConnectionDetails {
+                uri: &uri,
+                addrs: resolved,
+                config: &config,
+                request_level: false,
+                resolver: &resolver,
+                now: start,
+                timeout: NextTimeout {
+                    after: budget.into(),
+                    reason,
+                    ..NextTimeout::default()
+                },
+                current_time: Arc::new(move || current),
+                run_connector: Arc::new(|_| Err(ureq::Error::ConnectionFailed)),
+                register_shutdown: Arc::new(|_| Ok(())),
+            };
+            let res = connector.connect(&details, None);
+            assert!(
+                matches!(res, Err(ureq::Error::Timeout(actual)) if actual == reason),
+                "{label}: expected Timeout({reason:?}), got {res:?}"
+            );
+            for (idx, listener) in listeners.iter().enumerate() {
+                let accepted = match listener.accept() {
+                    Ok(_) => true,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => false,
+                    Err(e) => panic!("{label}: accept on listener {idx}: {e}"),
+                };
+                assert!(
+                    !accepted,
+                    "{label}: TCP connector started a connection on listener {idx} after budget expired"
+                );
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct RecordingConnector {
+        clock: Arc<std::sync::Mutex<UreqInstant>>,
+        attempts: Arc<std::sync::Mutex<Vec<(SocketAddr, UreqDuration)>>>,
+        outcomes: std::sync::Mutex<
+            std::collections::VecDeque<(Duration, std::result::Result<(), ureq::Error>)>,
+        >,
+    }
+
+    impl Connector<()> for RecordingConnector {
+        type Out = ();
+
+        fn connect(
+            &self,
+            details: &ConnectionDetails,
+            _chained: Option<()>,
+        ) -> std::result::Result<Option<Self::Out>, ureq::Error> {
+            assert_eq!(details.addrs.len(), 1, "each attempt tries one address");
+            self.attempts
+                .lock()
+                .unwrap()
+                .push((details.addrs[0], details.timeout.after));
+            let (advance, outcome) = self.outcomes.lock().unwrap().pop_front().unwrap();
+            let mut now = self.clock.lock().unwrap();
+            *now = *now + UreqDuration::from(advance);
+            drop(now);
+            outcome.map(|()| Some(()))
+        }
+    }
+
+    #[test]
+    fn bounded_tcp_connector_rejects_exhausted_budgets_and_caps_each_address_by_remaining_time() {
+        use std::collections::VecDeque;
+        use ureq::unversioned::resolver::Resolver as UreqResolver;
+
+        let run_script = |addrs: &[SocketAddr],
+                          budget: Duration,
+                          pre_elapsed: Duration,
+                          outcomes: Vec<(Duration, std::result::Result<(), ureq::Error>)>| {
+            let start = UreqInstant::now();
+            let clock = Arc::new(std::sync::Mutex::new(start + UreqDuration::from(pre_elapsed)));
+            let attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let connector = BoundedTcpConnector::new(RecordingConnector {
+                clock: clock.clone(),
+                attempts: attempts.clone(),
+                outcomes: std::sync::Mutex::new(VecDeque::from(outcomes)),
+            });
+            let resolver = DefaultResolver::default();
+            let mut resolved = resolver.empty();
+            for addr in addrs {
+                resolved.push(*addr);
+            }
+            let uri: Uri = "http://registry.example/v2/x/manifests/1".parse().unwrap();
+            let config = ureq::Agent::config_builder().build();
+            let current_time = {
+                let clock = clock.clone();
+                Arc::new(move || *clock.lock().unwrap())
+            };
+            let details = ConnectionDetails {
+                uri: &uri,
+                addrs: resolved,
+                config: &config,
+                request_level: false,
+                resolver: &resolver,
+                now: start,
+                timeout: NextTimeout {
+                    after: budget.into(),
+                    reason: ureq::Timeout::Global,
+                    ..NextTimeout::default()
+                },
+                current_time,
+                run_connector: Arc::new(|_| Err(ureq::Error::ConnectionFailed)),
+                register_shutdown: Arc::new(|_| Ok(())),
+            };
+            let result = connector.connect(&details, None::<()>);
+            let seen = attempts.lock().unwrap().clone();
+            (result, seen)
+        };
+
+        let a1: SocketAddr = "127.0.0.1:10001".parse().unwrap();
+        let a2: SocketAddr = "127.0.0.1:10002".parse().unwrap();
+        let a3: SocketAddr = "127.0.0.1:10003".parse().unwrap();
+
+        // 1. Zero budget is rejected before any connect attempt starts.
+        let (res, seen) = run_script(&[a1, a2], Duration::ZERO, Duration::ZERO, vec![]);
+        assert!(matches!(res, Err(ureq::Error::Timeout(ureq::Timeout::Global))), "{res:?}");
+        assert!(seen.is_empty(), "zero budget started attempts: {seen:?}");
+
+        // 2. Budget already elapsed between details.now and connect() starts no attempt.
+        let (res, seen) = run_script(
+            &[a1, a2],
+            Duration::from_millis(100),
+            Duration::from_millis(100),
+            vec![],
+        );
+        assert!(matches!(res, Err(ureq::Error::Timeout(ureq::Timeout::Global))), "{res:?}");
+        assert!(seen.is_empty(), "elapsed budget started attempts: {seen:?}");
+
+        // 3. Multi-address timeouts cap the next attempt by remaining time and stop once spent.
+        let (res, seen) = run_script(
+            &[a1, a2, a3],
+            Duration::from_millis(500),
+            Duration::ZERO,
+            vec![
+                (Duration::from_millis(450), Err(ureq::Error::Timeout(ureq::Timeout::Connect))),
+                (Duration::from_millis(50), Err(ureq::Error::Timeout(ureq::Timeout::Connect))),
+            ],
+        );
+        assert!(matches!(res, Err(ureq::Error::Timeout(ureq::Timeout::Global))), "{res:?}");
+        assert_eq!(seen.len(), 2, "third address must not be tried after budget spent: {seen:?}");
+        assert_eq!(seen[0].0, a1);
+        assert_eq!(seen[1].0, a2);
+        assert!(*seen[0].1 <= Duration::from_millis(500), "{:?}", seen[0].1);
+        assert!(*seen[1].1 <= Duration::from_millis(50), "attempt 2 exceeded remaining 50ms: {:?}", seen[1].1);
+
+        // 4. An address-specific error after budget exhaustion stops instead of trying next addr.
+        let (res, seen) = run_script(
+            &[a1, a2],
+            Duration::from_millis(100),
+            Duration::ZERO,
+            vec![(
+                Duration::from_millis(100),
+                Err(ureq::Error::Io(io::Error::from(io::ErrorKind::ConnectionRefused))),
+            )],
+        );
+        assert!(matches!(res, Err(ureq::Error::Timeout(ureq::Timeout::Global))), "{res:?}");
+        assert_eq!(seen.len(), 1, "second address must not run after budget spent: {seen:?}");
+
+        // 5. With budget left after ConnectionRefused, the next address gets the remaining time.
+        let (res, seen) = run_script(
+            &[a1, a2],
+            Duration::from_millis(100),
+            Duration::ZERO,
+            vec![
+                (
+                    Duration::from_millis(20),
+                    Err(ureq::Error::Io(io::Error::from(io::ErrorKind::ConnectionRefused))),
+                ),
+                (Duration::from_millis(5), Ok(())),
+            ],
+        );
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[1], (a2, UreqDuration::from_millis(80)));
+    }
+
+    /// Inner connector modeling locked ureq 3.5.2's single-address `TcpConnector::try_connect_with`
+    /// socket timeout policy: zero becomes 1 s (`not_zero`), and any positive cap is truncated to
+    /// whole milliseconds and clamped up to `MIN_PER_ADDRESS_TIMEOUT` (10 ms).
+    #[derive(Debug)]
+    struct CappedConnector {
+        clock: Arc<std::sync::Mutex<UreqInstant>>,
+        attempts: Arc<std::sync::Mutex<Vec<(SocketAddr, UreqDuration)>>>,
+        outcomes: std::sync::Mutex<
+            std::collections::VecDeque<(Duration, std::result::Result<(), ureq::Error>)>,
+        >,
+    }
+
+    impl Connector<()> for CappedConnector {
+        type Out = ();
+
+        fn connect(
+            &self,
+            details: &ConnectionDetails,
+            _chained: Option<()>,
+        ) -> std::result::Result<Option<Self::Out>, ureq::Error> {
+            assert_eq!(details.addrs.len(), 1, "each attempt tries one address");
+            self.attempts
+                .lock()
+                .unwrap()
+                .push((details.addrs[0], details.timeout.after));
+            let (needed, outcome) = self.outcomes.lock().unwrap().pop_front().unwrap();
+            let mut now = self.clock.lock().unwrap();
+            if let UreqDuration::Exact(cap) = details.timeout.after {
+                let effective = if cap.is_zero() {
+                    Duration::from_secs(1)
+                } else {
+                    Duration::from_millis((cap.as_secs_f64() * 1000.0) as u64)
+                        .max(Duration::from_millis(10))
+                };
+                if needed > effective {
+                    *now = *now + UreqDuration::from(effective);
+                    return Err(ureq::Error::Timeout(ureq::Timeout::Connect));
+                }
+            }
+            *now = *now + UreqDuration::from(needed);
+            drop(now);
+            outcome.map(|()| Some(()))
+        }
+    }
+
+    #[test]
+    fn bounded_tcp_connector_preserves_address_fallback_shares_within_budget() {
+        use std::collections::VecDeque;
+        use ureq::unversioned::resolver::Resolver as UreqResolver;
+
+        let run = |addrs: &[SocketAddr],
+                   budget: Duration,
+                   outcomes: Vec<(Duration, std::result::Result<(), ureq::Error>)>| {
+            let start = UreqInstant::now();
+            let clock = Arc::new(std::sync::Mutex::new(start));
+            let attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let connector = BoundedTcpConnector::new(CappedConnector {
+                clock: clock.clone(),
+                attempts: attempts.clone(),
+                outcomes: std::sync::Mutex::new(VecDeque::from(outcomes)),
+            });
+            let resolver = DefaultResolver::default();
+            let mut resolved = resolver.empty();
+            for addr in addrs {
+                resolved.push(*addr);
+            }
+            let uri: Uri = "http://registry.example/v2/x/manifests/1".parse().unwrap();
+            let config = ureq::Agent::config_builder().build();
+            let current_time = {
+                let clock = clock.clone();
+                Arc::new(move || *clock.lock().unwrap())
+            };
+            let details = ConnectionDetails {
+                uri: &uri,
+                addrs: resolved,
+                config: &config,
+                request_level: false,
+                resolver: &resolver,
+                now: start,
+                timeout: NextTimeout {
+                    after: budget.into(),
+                    reason: ureq::Timeout::Global,
+                    ..NextTimeout::default()
+                },
+                current_time,
+                run_connector: Arc::new(|_| Err(ureq::Error::ConnectionFailed)),
+                register_shutdown: Arc::new(|_| Ok(())),
+            };
+            let result = connector.connect(&details, None::<()>);
+            let seen = attempts.lock().unwrap().clone();
+            let elapsed = match (*clock.lock().unwrap(), start) {
+                (UreqInstant::Exact(end), UreqInstant::Exact(begin)) => {
+                    end.saturating_duration_since(begin)
+                }
+                _ => Duration::ZERO,
+            };
+            (result, seen, elapsed)
+        };
+
+        let a1: SocketAddr = "127.0.0.1:10101".parse().unwrap();
+        let a2: SocketAddr = "127.0.0.1:10102".parse().unwrap();
+        let a3: SocketAddr = "127.0.0.1:10103".parse().unwrap();
+        let a4: SocketAddr = "127.0.0.1:10104".parse().unwrap();
+        let a5: SocketAddr = "127.0.0.1:10105".parse().unwrap();
+        let refused = || Err(ureq::Error::Io(io::Error::from(io::ErrorKind::ConnectionRefused)));
+
+        // 0. A single address still receives the full remaining budget.
+        let (res, seen, elapsed) = run(
+            &[a1],
+            Duration::from_millis(100),
+            vec![(Duration::from_millis(95), Ok(()))],
+        );
+        assert!(res.is_ok(), "single address should get full budget: {res:?}, seen={seen:?}");
+        assert_eq!(seen, vec![(a1, UreqDuration::from_millis(100))]);
+        assert_eq!(elapsed, Duration::from_millis(95));
+
+        // 1. After an address-specific refusal at 30 ms of a 100 ms budget across 3 addresses,
+        // the second address retains enough of its nominal share (>= 50 ms) to connect at 80 ms
+        // while still reserving a usable slice for the third address.
+        let (res, seen, elapsed) = run(
+            &[a1, a2, a3],
+            Duration::from_millis(100),
+            vec![
+                (Duration::from_millis(30), refused()),
+                (Duration::from_millis(50), Ok(())),
+                (Duration::ZERO, refused()),
+            ],
+        );
+        assert!(res.is_ok(), "second viable address should connect: {res:?}, seen={seen:?}");
+        assert_eq!(seen.len(), 2, "third address should not be tried after second connects: {seen:?}");
+        assert_eq!(seen[1].0, a2);
+        assert!(*seen[1].1 >= Duration::from_millis(50), "a2 cap too small: {:?}", seen[1].1);
+        assert!(*seen[1].1 <= Duration::from_millis(60), "a2 must leave a reserve for a3: {:?}", seen[1].1);
+        assert_eq!(elapsed, Duration::from_millis(80));
+
+        // 2. When the first address times out at its share (~57 ms), the second still gets its
+        // halved nominal share (~28.5 ms) and connects if viable within remaining budget.
+        let (res, seen, elapsed) = run(
+            &[a1, a2, a3],
+            Duration::from_millis(100),
+            vec![
+                (Duration::from_millis(200), Ok(())),
+                (Duration::from_millis(25), Ok(())),
+                (Duration::ZERO, refused()),
+            ],
+        );
+        assert!(res.is_ok(), "fallback after timeout should connect: {res:?}, seen={seen:?}");
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert_eq!(seen[1].0, a2);
+        assert!(elapsed <= Duration::from_millis(100), "overran budget: {elapsed:?}");
+
+        // 3. A non-final address cannot consume the entire remaining budget and starve a viable
+        // third address: after a 50 ms refusal, a2 (needing 55 ms) is capped to leave >= 10 ms
+        // (ureq's socket floor) for a3, which connects within the 100 ms budget.
+        let (res, seen, elapsed) = run(
+            &[a1, a2, a3],
+            Duration::from_millis(100),
+            vec![
+                (Duration::from_millis(50), refused()),
+                (Duration::from_millis(55), Ok(())),
+                (Duration::from_millis(5), Ok(())),
+            ],
+        );
+        assert!(res.is_ok(), "third viable address should connect: {res:?}, seen={seen:?}");
+        assert_eq!(seen.len(), 3, "all three addresses should be tried: {seen:?}");
+        assert_eq!(seen[2].0, a3);
+        assert!(*seen[1].1 <= Duration::from_millis(40), "a2 starved a3: {:?}", seen[1].1);
+        assert!(*seen[2].1 >= Duration::from_millis(10), "a3 reserve below ureq 10 ms floor: {:?}", seen[2].1);
+        assert!(elapsed <= Duration::from_millis(100), "overran budget: {elapsed:?}");
+
+        // 4. If all three addresses fail/stall, the third is still attempted and the overall
+        // 100 ms deadline is not exceeded.
+        let (res, seen, elapsed) = run(
+            &[a1, a2, a3],
+            Duration::from_millis(100),
+            vec![
+                (Duration::from_millis(50), refused()),
+                (Duration::from_millis(55), Ok(())),
+                (Duration::from_millis(20), Ok(())),
+            ],
+        );
+        assert!(matches!(res, Err(ureq::Error::Timeout(ureq::Timeout::Global))), "{res:?}");
+        assert_eq!(seen.len(), 3, "third address should have been tried before timing out: {seen:?}");
+        assert_eq!(elapsed, Duration::from_millis(100));
+
+        // 5. Production-scale multi-address fallback (4 addresses, 30 s budget): after a slow
+        // refusal and two stalled addresses, the fourth still gets a meaningful share and connects.
+        let (res, seen, elapsed) = run(
+            &[a1, a2, a3, a4],
+            Duration::from_secs(30),
+            vec![
+                (Duration::from_secs(15), refused()),
+                (Duration::from_secs(30), Ok(())),
+                (Duration::from_secs(30), Ok(())),
+                (Duration::from_millis(500), Ok(())),
+            ],
+        );
+        assert!(res.is_ok(), "fourth viable address should connect: {res:?}, seen={seen:?}");
+        assert_eq!(seen.len(), 4, "{seen:?}");
+        assert_eq!(seen[3].0, a4);
+        assert!(*seen[3].1 >= Duration::from_millis(500), "a4 reserve too small: {:?}", seen[3].1);
+        assert!(elapsed <= Duration::from_secs(30), "overran 30 s budget: {elapsed:?}");
+
+        // 6. Five addresses with 100 ms budget: even when a1 refuses at 30 ms and a2..a4 stall,
+        // reserving at least ureq's 10 ms floor per remaining address lets a5 connect in 5 ms.
+        let (res, seen, elapsed) = run(
+            &[a1, a2, a3, a4, a5],
+            Duration::from_millis(100),
+            vec![
+                (Duration::from_millis(30), refused()),
+                (Duration::from_millis(100), Ok(())),
+                (Duration::from_millis(100), Ok(())),
+                (Duration::from_millis(100), Ok(())),
+                (Duration::from_millis(5), Ok(())),
+            ],
+        );
+        assert!(res.is_ok(), "fifth viable address should connect: {res:?}, seen={seen:?}");
+        assert_eq!(seen.len(), 5, "{seen:?}");
+        for (addr, cap) in &seen[1..] {
+            assert!(**cap >= Duration::from_millis(10), "{addr} cap below 10 ms floor: {cap:?}");
+        }
+        assert!(elapsed <= Duration::from_millis(100), "overran budget: {elapsed:?}");
+
+        // 7. Full ureq resolver capacity (16 addresses) with a 100 ms budget where every attempt
+        // stalls: ureq's 10 ms socket floor funds at most 10 stalled attempts, so the allocator
+        // gives each of the first 10 addresses 10 ms, exhausts the 100 ms budget, and stops
+        // without trying the remaining 6 unfunded addresses.
+        let sixteen: Vec<SocketAddr> = (0..16u16)
+            .map(|i| SocketAddr::from(([127, 0, 0, 1], 10200 + i)))
+            .collect();
+        let stalled_16 = || {
+            let mut outcomes: Vec<_> = (0..15)
+                .map(|_| (Duration::from_millis(100), Ok(())))
+                .collect();
+            outcomes.push((Duration::from_millis(1), Ok(())));
+            outcomes
+        };
+        let (res, seen, elapsed) = run(&sixteen, Duration::from_millis(100), stalled_16());
+        assert!(
+            matches!(res, Err(ureq::Error::Timeout(ureq::Timeout::Global))),
+            "100 ms funds at most 10 stalled 10 ms attempts: {res:?}, seen={seen:?}"
+        );
+        assert_eq!(seen.len(), 10, "expected exactly 10 funded stalled attempts: {seen:?}");
+        for (addr, cap) in &seen {
+            assert_eq!(*cap, UreqDuration::from_millis(10), "{addr} cap should match 10 ms floor");
+        }
+        assert_eq!(elapsed, Duration::from_millis(100));
+
+        // 8. When earlier addresses fail fast (0 ms refusal) within 100 ms, they do not consume
+        // funded 10 ms slots, so all 16 addresses are tried and the 16th connects within 100 ms.
+        let mut fast_then_stalled: Vec<_> = (0..6).map(|_| (Duration::ZERO, refused())).collect();
+        fast_then_stalled.extend((0..9).map(|_| (Duration::from_millis(100), Ok(()))));
+        fast_then_stalled.push((Duration::from_millis(1), Ok(())));
+        let (res, seen, elapsed) = run(&sixteen, Duration::from_millis(100), fast_then_stalled);
+        assert!(res.is_ok(), "fast refusals should leave slots to reach 16th address: {res:?}, seen={seen:?}");
+        assert_eq!(seen.len(), 16, "all 16 addresses should be tried: {seen:?}");
+        assert_eq!(seen[15].0, sixteen[15]);
+        assert_eq!(elapsed, Duration::from_millis(91));
+
+        // 9. With a 200 ms budget that funds 16 effective 10 ms socket attempts, all 16 addresses
+        // are tried, every passed cap is >= 10 ms (never fictional sub-10 ms caps), and the 16th
+        // connects at 191 ms within the 200 ms budget.
+        let (res, seen, elapsed) = run(&sixteen, Duration::from_millis(200), stalled_16());
+        assert!(res.is_ok(), "16th viable address should connect within 200 ms: {res:?}, seen={seen:?}");
+        assert_eq!(seen.len(), 16, "all 16 addresses should be tried: {seen:?}");
+        assert_eq!(seen[15].0, sixteen[15]);
+        for (addr, cap) in &seen {
+            assert!(**cap >= Duration::from_millis(10), "{addr} cap below 10 ms floor: {cap:?}");
+        }
+        assert_eq!(elapsed, Duration::from_millis(191));
+
+        // 10. With two stalled addresses and 15 ms overall, only one stalled 10 ms attempt fits
+        // (`fundable_after == 0`), so a1 gets the full 15 ms and exhausts the deadline cleanly at
+        // 15 ms without starting an unfunded second stalled attempt.
+        let (res, seen, elapsed) = run(
+            &[a1, a2],
+            Duration::from_millis(15),
+            vec![
+                (Duration::from_millis(50), Ok(())),
+                (Duration::from_millis(50), Ok(())),
+            ],
+        );
+        assert!(matches!(res, Err(ureq::Error::Timeout(ureq::Timeout::Global))), "{res:?}");
+        assert_eq!(seen, vec![(a1, UreqDuration::from_millis(15))]);
+        assert_eq!(elapsed, Duration::from_millis(15));
+
+        // 11. Documented sub-10 ms positive-remainder tradeoff: after a1 refuses at 10 ms of a
+        // 15 ms budget leaving 5 ms, a2 is still attempted with that 5 ms remainder so a fast peer
+        // connects within the 15 ms budget; if a2 stalls, ureq's 10 ms floor extends that final
+        // socket wait to 20 ms before remaining_timeout returns Timeout(Global).
+        let (res, seen, elapsed) = run(
+            &[a1, a2],
+            Duration::from_millis(15),
+            vec![
+                (Duration::from_millis(10), refused()),
+                (Duration::from_millis(3), Ok(())),
+            ],
+        );
+        assert!(res.is_ok(), "fast peer within sub-10 ms remainder should connect: {res:?}");
+        assert_eq!(seen[1], (a2, UreqDuration::from_millis(5)));
+        assert_eq!(elapsed, Duration::from_millis(13));
+
+        let (res, seen, elapsed) = run(
+            &[a1, a2],
+            Duration::from_millis(15),
+            vec![
+                (Duration::from_millis(10), refused()),
+                (Duration::from_millis(20), Ok(())),
+            ],
+        );
+        assert!(matches!(res, Err(ureq::Error::Timeout(ureq::Timeout::Global))), "{res:?}");
+        assert_eq!(seen[1], (a2, UreqDuration::from_millis(5)));
+        assert_eq!(elapsed, Duration::from_millis(20));
+    }
+
+    #[derive(Debug)]
+    struct ScriptedProxyState {
+        writes: Vec<NextTimeout>,
+        reads: Vec<NextTimeout>,
+        chunks: std::collections::VecDeque<(Duration, Vec<u8>)>,
+    }
+
+    struct ScriptedProxyTransport {
+        buffers: ureq::unversioned::transport::LazyBuffers,
+        clock: Arc<std::sync::Mutex<UreqInstant>>,
+        state: Arc<std::sync::Mutex<ScriptedProxyState>>,
+    }
+
+    impl std::fmt::Debug for ScriptedProxyTransport {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("ScriptedProxyTransport").finish_non_exhaustive()
+        }
+    }
+
+    impl Transport for ScriptedProxyTransport {
+        fn buffers(&mut self) -> &mut dyn ureq::unversioned::transport::Buffers {
+            &mut self.buffers
+        }
+
+        fn transmit_output(
+            &mut self,
+            _amount: usize,
+            timeout: NextTimeout,
+        ) -> std::result::Result<(), ureq::Error> {
+            self.state.lock().unwrap().writes.push(timeout);
+            if timeout.after.is_zero() {
+                return Err(ureq::Error::Timeout(timeout.reason));
+            }
+            Ok(())
+        }
+
+        fn await_input(&mut self, timeout: NextTimeout) -> std::result::Result<bool, ureq::Error> {
+            use ureq::unversioned::transport::Buffers as _;
+            self.state.lock().unwrap().reads.push(timeout);
+            if timeout.after.is_zero() {
+                return Err(ureq::Error::Timeout(timeout.reason));
+            }
+            let Some((delay, bytes)) = self.state.lock().unwrap().chunks.pop_front() else {
+                return Ok(false);
+            };
+            let mut now = self.clock.lock().unwrap();
+            if let UreqDuration::Exact(cap) = timeout.after {
+                if delay > cap {
+                    *now = *now + UreqDuration::from(cap);
+                    return Err(ureq::Error::Timeout(timeout.reason));
+                }
+            }
+            *now = *now + UreqDuration::from(delay);
+            drop(now);
+            let dst = self.buffers.input_append_buf();
+            dst[..bytes.len()].copy_from_slice(&bytes);
+            self.buffers.input_appended(bytes.len());
+            Ok(!bytes.is_empty())
+        }
+
+        fn is_open(&mut self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn bounded_connector_bounds_connect_proxy_writes_and_fragmented_replies_then_releases_limit() {
+        use std::collections::VecDeque;
+        use ureq::unversioned::resolver::Resolver as UreqResolver;
+
+        #[derive(Debug)]
+        struct FixedResolver(SocketAddr);
+
+        impl UreqResolver for FixedResolver {
+            fn resolve(
+                &self,
+                _uri: &Uri,
+                _config: &ureq::config::Config,
+                _timeout: NextTimeout,
+            ) -> std::result::Result<ResolvedSocketAddrs, ureq::Error> {
+                let mut resolved = self.empty();
+                resolved.push(self.0);
+                Ok(resolved)
+            }
+        }
+
+        let proxy_addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+
+        let run_connect = |budget: Duration,
+                           reason: ureq::Timeout,
+                           proxy_connect_delay: Duration,
+                           chunks: Vec<(Duration, Vec<u8>)>| {
+            let start = UreqInstant::now();
+            let clock = Arc::new(std::sync::Mutex::new(start));
+            let state = Arc::new(std::sync::Mutex::new(ScriptedProxyState {
+                writes: Vec::new(),
+                reads: Vec::new(),
+                chunks: VecDeque::from(chunks),
+            }));
+            let config = ureq::Agent::config_builder()
+                .proxy(Some(ureq::Proxy::new(&format!("http://{proxy_addr}")).unwrap()))
+                .build();
+            // Resolve the proxy address synchronously so this controlled-clock test does not
+            // depend on ureq's `DefaultResolver` thread scheduling or real `recv_timeout`.
+            let resolver = FixedResolver(proxy_addr);
+            let uri: Uri = "http://target.example/mise.tar.gz".parse().unwrap();
+            let current_time = {
+                let clock = clock.clone();
+                Arc::new(move || *clock.lock().unwrap())
+            };
+            let run_connector = {
+                let clock = clock.clone();
+                let state = state.clone();
+                Arc::new(move |proxy_details: &ConnectionDetails| {
+                    assert_eq!(proxy_details.addrs.len(), 1);
+                    assert_eq!(proxy_details.addrs[0], proxy_addr);
+                    let mut now = clock.lock().unwrap();
+                    *now = *now + UreqDuration::from(proxy_connect_delay);
+                    drop(now);
+                    Ok(Box::new(ScriptedProxyTransport {
+                        buffers: ureq::unversioned::transport::LazyBuffers::new(1024, 1024),
+                        clock: clock.clone(),
+                        state: state.clone(),
+                    }) as Box<dyn Transport>)
+                })
+            };
+            let details = ConnectionDetails {
+                uri: &uri,
+                addrs: resolver.empty(),
+                config: &config,
+                request_level: false,
+                resolver: &resolver,
+                now: start,
+                timeout: NextTimeout {
+                    after: budget.into(),
+                    reason,
+                    ..NextTimeout::default()
+                },
+                current_time,
+                run_connector,
+                register_shutdown: Arc::new(|_| Ok(())),
+            };
+            let result = bounded_connector().connect(&details, None);
+            let elapsed = match (*clock.lock().unwrap(), start) {
+                (UreqInstant::Exact(end), UreqInstant::Exact(begin)) => {
+                    end.saturating_duration_since(begin)
+                }
+                _ => Duration::ZERO,
+            };
+            (result, state, clock, start, elapsed)
+        };
+
+        // 1. A fragmented CONNECT reply spaced at 120 ms intervals cannot exceed a 300 ms
+        // connect budget even though each individual fragment is shorter than 300 ms.
+        let fragments = vec![
+            (Duration::from_millis(120), b"HTTP/1.1 200 OK\r\n".to_vec()),
+            (Duration::from_millis(120), b"X-1: a\r\n".to_vec()),
+            (Duration::from_millis(120), b"X-2: b\r\n".to_vec()),
+            (Duration::from_millis(120), b"X-3: c\r\n".to_vec()),
+            (Duration::from_millis(120), b"X-4: d\r\n".to_vec()),
+            (Duration::from_millis(120), b"X-5: e\r\n\r\n".to_vec()),
+        ];
+        let (res, state, _, _, elapsed) = run_connect(
+            Duration::from_millis(300),
+            ureq::Timeout::Connect,
+            Duration::ZERO,
+            fragments.clone(),
+        );
+        assert!(
+            matches!(res, Err(ureq::Error::Timeout(ureq::Timeout::Connect))),
+            "fragmented CONNECT should time out at connect budget: {res:?}"
+        );
+        assert_eq!(elapsed, Duration::from_millis(300));
+        let state = state.lock().unwrap();
+        assert_eq!(state.reads.len(), 3, "only 3 reads fit in 300 ms: {:?}", state.reads);
+        assert_eq!(*state.reads[0].after, Duration::from_millis(300));
+        assert_eq!(*state.reads[1].after, Duration::from_millis(180));
+        assert_eq!(*state.reads[2].after, Duration::from_millis(60));
+        drop(state);
+
+        // 1b. When the global deadline is the limiting budget, the same fragmented CONNECT reply
+        // stops at the global deadline and reports Timeout::Global.
+        let (res, state, _, _, elapsed) = run_connect(
+            Duration::from_millis(300),
+            ureq::Timeout::Global,
+            Duration::ZERO,
+            fragments,
+        );
+        assert!(
+            matches!(res, Err(ureq::Error::Timeout(ureq::Timeout::Global))),
+            "fragmented CONNECT should report global timeout when global is shorter: {res:?}"
+        );
+        assert_eq!(elapsed, Duration::from_millis(300));
+        assert_eq!(state.lock().unwrap().reads.len(), 3);
+
+        // 2. Time spent connecting to the proxy is deducted before writing CONNECT; once spent,
+        // no CONNECT write is attempted.
+        let (res, state, _, _, elapsed) = run_connect(
+            Duration::from_millis(300),
+            ureq::Timeout::Connect,
+            Duration::from_millis(300),
+            vec![(Duration::ZERO, b"HTTP/1.1 200 OK\r\n\r\n".to_vec())],
+        );
+        assert!(
+            matches!(res, Err(ureq::Error::Timeout(ureq::Timeout::Connect))),
+            "exhausted budget after proxy connect should stop before CONNECT write: {res:?}"
+        );
+        assert_eq!(elapsed, Duration::from_millis(300));
+        assert!(
+            state.lock().unwrap().writes.is_empty(),
+            "CONNECT write ran after connect budget expired"
+        );
+
+        // 3. After CONNECT succeeds within budget, the connect deadline is released so later
+        // HTTP request/body I/O uses ureq's request/global timeout instead of the connect limit.
+        let (res, state, clock, start, elapsed) = run_connect(
+            Duration::from_millis(300),
+            ureq::Timeout::Connect,
+            Duration::from_millis(100),
+            vec![
+                (Duration::from_millis(50), b"HTTP/1.1 200 OK\r\n\r\n".to_vec()),
+                (Duration::from_millis(10), b"HTTP/1.1 200 OK\r\n\r\n".to_vec()),
+            ],
+        );
+        let mut transport = res.expect("CONNECT should succeed").expect("tunnel transport");
+        assert_eq!(elapsed, Duration::from_millis(150));
+        {
+            let st = state.lock().unwrap();
+            assert!(!st.writes.is_empty());
+            for write_timeout in &st.writes {
+                assert!(
+                    *write_timeout.after <= Duration::from_millis(200),
+                    "CONNECT write did not deduct proxy connect delay: {write_timeout:?}"
+                );
+            }
+            assert_eq!(*st.reads[0].after, Duration::from_millis(200));
+        }
+        // Advance well past the original 300 ms connect deadline; subsequent request I/O must
+        // pass ureq's global timeout through untouched.
+        *clock.lock().unwrap() = start + UreqDuration::from(Duration::from_secs(1));
+        let global_timeout = NextTimeout {
+            after: Duration::from_secs(10).into(),
+            reason: ureq::Timeout::Global,
+            ..NextTimeout::default()
+        };
+        transport.transmit_output(0, global_timeout).unwrap();
+        assert!(transport.await_input(global_timeout).unwrap());
+        let st = state.lock().unwrap();
+        assert_eq!(*st.writes.last().unwrap(), global_timeout);
+        assert_eq!(*st.reads.last().unwrap(), global_timeout);
     }
 }
