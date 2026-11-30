@@ -124,6 +124,26 @@ pub(crate) fn choose_session_target(
     }
 }
 
+/// Classify an error from `pidfd_open` (`Ok(None)` for `ESRCH`, `Err(reason)` otherwise).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn classify_pidfd_open_error(err: &std::io::Error) -> Result<(), String> {
+    match err.raw_os_error() {
+        Some(libc::ESRCH) => Ok(()),
+        Some(libc::ENOSYS) => Err("this kernel does not support pidfd_open".into()),
+        _ => Err(format!("pidfd_open refused ({err})")),
+    }
+}
+
+/// Classify an error from `pidfd_send_signal`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn classify_pidfd_send_error(err: &std::io::Error) -> SessionSignal {
+    match err.raw_os_error() {
+        Some(libc::ESRCH) => SessionSignal::Gone,
+        Some(libc::ENOSYS) => SessionSignal::Unbound("this kernel does not support pidfd_send_signal".into()),
+        _ => SessionSignal::Unbound(format!("pidfd_send_signal refused ({err})")),
+    }
+}
+
 /// A pidfd bound to an observed process: opened, then the process checked to still be the one
 /// observed, so the descriptor can only ever reach that process. Closed when dropped.
 #[cfg(target_os = "linux")]
@@ -139,11 +159,7 @@ impl Bound {
         let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, p.pid as libc::pid_t, 0) } as libc::c_int;
         if fd < 0 {
             let err = std::io::Error::last_os_error();
-            return match err.raw_os_error() {
-                Some(libc::ESRCH) => Ok(None),
-                Some(libc::ENOSYS) => Err("this kernel does not support pidfd_open".into()),
-                _ => Err(format!("pidfd_open refused ({err})")),
-            };
+            return classify_pidfd_open_error(&err).map(|()| None);
         }
         // SAFETY: `fd` was just returned by the kernel and is owned by nothing else.
         let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
@@ -163,14 +179,7 @@ impl Bound {
         // SAFETY: a raw pidfd_send_signal through a descriptor this value owns.
         match unsafe { libc::syscall(libc::SYS_pidfd_send_signal, self.0.as_raw_fd(), sig, std::ptr::null::<libc::siginfo_t>(), 0) } {
             0 => SessionSignal::Delivered,
-            _ => {
-                let err = std::io::Error::last_os_error();
-                match err.raw_os_error() {
-                    Some(libc::ESRCH) => SessionSignal::Gone,
-                    Some(libc::ENOSYS) => SessionSignal::Unbound("this kernel does not support pidfd_send_signal".into()),
-                    _ => SessionSignal::Unbound(format!("pidfd_send_signal refused ({err})")),
-                }
-            }
+            _ => classify_pidfd_send_error(&std::io::Error::last_os_error()),
         }
     }
 
@@ -711,6 +720,114 @@ mod tests {
 
         // Never target group <= 1 through a group helper.
         assert_eq!(choose_session_target(&group_one, 100, true, false, true), SessionTarget::Unbound);
+    }
+
+    #[test]
+    fn pidfd_error_classification_distinguishes_gone_nosys_and_refused() {
+        assert!(classify_pidfd_open_error(&std::io::Error::from_raw_os_error(libc::ESRCH)).is_ok());
+        assert!(classify_pidfd_open_error(&std::io::Error::from_raw_os_error(libc::ENOSYS)).unwrap_err().contains("does not support"));
+        assert!(classify_pidfd_open_error(&std::io::Error::from_raw_os_error(libc::EPERM)).unwrap_err().contains("refused"));
+
+        assert_eq!(classify_pidfd_send_error(&std::io::Error::from_raw_os_error(libc::ESRCH)), SessionSignal::Gone);
+        assert!(matches!(
+            classify_pidfd_send_error(&std::io::Error::from_raw_os_error(libc::ENOSYS)),
+            SessionSignal::Unbound(ref r) if r.contains("does not support")
+        ));
+        assert!(matches!(
+            classify_pidfd_send_error(&std::io::Error::from_raw_os_error(libc::EPERM)),
+            SessionSignal::Unbound(ref r) if r.contains("refused")
+        ));
+    }
+
+    /// Real Linux seccomp fallback regression: independently denying `pidfd_open` (`EPERM` and
+    /// `ENOSYS`) and `pidfd_send_signal` (`EPERM`) returns `SessionSignal::Unbound`, sends no
+    /// numeric fallback signal, and leaves the secondary-group worker alive.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_seccomp_pidfd_denial_returns_unbound_without_numeric_fallback() {
+        let exe = std::env::current_exe().unwrap();
+        for case in ["open_eperm", "open_enosys", "send_eperm"] {
+            let out = std::process::Command::new(&exe)
+                .args(["--exact", "stopping::tests::linux_seccomp_pidfd_child", "--ignored", "--nocapture"])
+                .env("STACK_TEST_SECCOMP_CASE", case)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "seccomp case {case} failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "run by linux_seccomp_pidfd_denial_returns_unbound_without_numeric_fallback"]
+    fn linux_seccomp_pidfd_child() {
+        let Ok(case) = std::env::var("STACK_TEST_SECCOMP_CASE") else { return };
+        let (syscall_nr, errno) = match case.as_str() {
+            "open_eperm" => (libc::SYS_pidfd_open as u32, libc::EPERM as u32),
+            "open_enosys" => (libc::SYS_pidfd_open as u32, libc::ENOSYS as u32),
+            "send_eperm" => (libc::SYS_pidfd_send_signal as u32, libc::EPERM as u32),
+            other => panic!("unexpected seccomp case: {other}"),
+        };
+
+        let mut worker = sleeper(true);
+        let seen = crate::procinfo::process(worker.id()).unwrap();
+        let session = crate::procinfo::session(worker.id()).unwrap();
+        assert_ne!(seen.group, session, "worker must be in a secondary group of our session");
+
+        #[repr(C)]
+        struct SockFilter {
+            code: u16,
+            jt: u8,
+            jf: u8,
+            k: u32,
+        }
+        #[repr(C)]
+        struct SockFprog {
+            len: u16,
+            filter: *const SockFilter,
+        }
+        const BPF_LD_W_ABS: u16 = 0x20;
+        const BPF_JMP_JEQ_K: u16 = 0x15;
+        const BPF_RET_K: u16 = 0x06;
+        const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+        const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+        let filter = [
+            SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: 0 },
+            SockFilter { code: BPF_JMP_JEQ_K, jt: 0, jf: 1, k: syscall_nr },
+            SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ERRNO | (errno & 0xffff) },
+            SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ALLOW },
+        ];
+        let prog = SockFprog { len: filter.len() as u16, filter: filter.as_ptr() };
+        // SAFETY: installs a read-only seccomp BPF filter for this isolated child process only.
+        let rc_nnp = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+        let rc_seccomp = if rc_nnp == 0 {
+            unsafe { libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &prog as *const SockFprog) }
+        } else {
+            -1
+        };
+        if rc_nnp != 0 || rc_seccomp != 0 {
+            let _ = worker.kill();
+            let _ = worker.wait();
+            panic!("failed to install seccomp filter for {case}: {}", std::io::Error::last_os_error());
+        }
+
+        let outcome = kill_in_session(&seen, session);
+        std::thread::sleep(Duration::from_millis(50));
+        let survived = worker.try_wait().unwrap().is_none();
+        let _ = worker.kill();
+        let _ = worker.wait();
+
+        assert!(survived, "{case}: worker was killed despite denied pidfd syscall");
+        match case.as_str() {
+            "open_eperm" => assert!(matches!(outcome, SessionSignal::Unbound(ref r) if r.contains("pidfd_open refused")), "{outcome:?}"),
+            "open_enosys" => assert!(matches!(outcome, SessionSignal::Unbound(ref r) if r.contains("does not support pidfd_open")), "{outcome:?}"),
+            "send_eperm" => assert!(matches!(outcome, SessionSignal::Unbound(ref r) if r.contains("pidfd_send_signal refused")), "{outcome:?}"),
+            _ => unreachable!(),
+        }
     }
 
     #[cfg(not(target_os = "linux"))]

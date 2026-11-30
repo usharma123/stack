@@ -3200,17 +3200,17 @@ mod tests {
     use super::*;
 
     /// Whether `pid` still runs, as [`ends_soon`] judges it: a process that exited but is not yet
-    /// reaped (a zombie, which `kill(pid, 0)` still finds) runs no more, so it does not count.
+    /// reaped (a zombie, which `kill(pid, 0)` still finds) runs no more, so it does not count on
+    /// either Linux or Darwin.
     fn alive(pid: i32) -> bool {
-        u32::try_from(pid).is_ok_and(crate::state::pid_alive)
+        u32::try_from(pid).is_ok_and(|p| crate::procinfo::process(p).is_some())
     }
 
-    /// Whether `pid` ends within a second. A killed process finishes exiting after the signal is
-    /// sent, and one that was orphaned then stays a zombie until its new parent reaps it. Neither
-    /// runs again: on Linux `pid_alive` counts a zombie as gone; elsewhere this waits for the reap.
+    /// Whether `pid` ends within a second (treating zombies as already ended on both Linux and
+    /// Darwin so tests never wait on external reaping).
     fn ends_soon(pid: u32) -> bool {
         let deadline = Instant::now() + Duration::from_secs(1);
-        while crate::state::pid_alive(pid) {
+        while crate::procinfo::process(pid).is_some() {
             if Instant::now() >= deadline {
                 return false;
             }
@@ -4008,17 +4008,25 @@ mod tests {
     }
 
     /// Starts `sleep 60` twice, once moved to a process group of its own (as `mise run` moves a
-    /// task) and ignoring SIGTERM, once in a session of its own, and records their PIDs in
-    /// `$1/moved` and `$1/left`.
+    /// task) and ignoring SIGTERM, once in a session of its own, and records `pid pgid leader_sid`
+    /// in `$1/moved` and `$1/left` so callers can assert process-group membership directly.
     const SCATTERS: &str = r#"
-        record='echo $$ >"$1.tmp" && mv "$1.tmp" "$1"; exec sleep 60'
-        perl -e 'setpgrp(0, 0); $SIG{TERM} = "IGNORE"; exec @ARGV' sh -c "$record" sh "$1/moved" >/dev/null 2>&1 &
-        perl -MPOSIX -e 'setsid(); exec @ARGV' sh -c "$record" sh "$1/left" >/dev/null 2>&1 &
+        perl -e 'setpgrp(0, 0); $SIG{TERM} = "IGNORE"; open my $f, ">", "$ARGV[0].tmp" or die; print $f "$$ ", getpgrp(0), " $ARGV[1]\n"; close $f; rename "$ARGV[0].tmp", $ARGV[0]; exec "sleep", "60"' "$1/moved" "$$" >/dev/null 2>&1 &
+        perl -MPOSIX -e 'setsid(); open my $f, ">", "$ARGV[0].tmp" or die; print $f "$$ ", getpgrp(0), " $ARGV[1]\n"; close $f; rename "$ARGV[0].tmp", $ARGV[0]; exec "sleep", "60"' "$1/left" "$$" >/dev/null 2>&1 &
         until [ -s "$1/moved" ] && [ -s "$1/left" ]; do sleep 0.05; done
     "#;
 
-    /// Run [`SCATTERS`], then `then`, under each kind of deadline run; returns whether it timed
-    /// out, and the two PIDs.
+    /// Parse a `pid pgid leader_sid` record written by [`SCATTERS`].
+    fn parse_pid_pgid_sid(path: &std::path::Path) -> (u32, u32, u32) {
+        let raw = std::fs::read_to_string(path).unwrap();
+        let nums: Vec<u32> = raw.split_whitespace().map(|s| s.parse().unwrap()).collect();
+        assert_eq!(nums.len(), 3, "expected pid pgid sid in {}: {raw:?}", path.display());
+        (nums[0], nums[1], nums[2])
+    }
+
+    /// Run [`SCATTERS`], then `then`, under each kind of deadline run; asserts `moved` actually
+    /// joined a secondary group (`pgid == pid != leader_sid`) and `left` started its own group,
+    /// returning whether it timed out and the two PIDs.
     fn scatter(deadline_run: bool, then: &str, timeout: Duration) -> (bool, u32, u32) {
         let dir = tempfile::tempdir().unwrap();
         let mut command = Command::new("sh");
@@ -4028,8 +4036,13 @@ mod tests {
         } else {
             capture_redacted(&mut command, timeout, 1024, None).unwrap().timed_out
         };
-        let pid = |name: &str| std::fs::read_to_string(dir.path().join(name)).unwrap().trim().parse::<u32>().unwrap();
-        (timed_out, pid("moved"), pid("left"))
+        let (moved_pid, moved_pgid, moved_sid) = parse_pid_pgid_sid(&dir.path().join("moved"));
+        let (left_pid, left_pgid, left_leader) = parse_pid_pgid_sid(&dir.path().join("left"));
+        assert_eq!(moved_pgid, moved_pid, "moved worker did not enter its own process group");
+        assert_ne!(moved_pgid, moved_sid, "moved worker stayed in leader's primary group");
+        assert_eq!(left_pgid, left_pid, "detached worker did not start its own group");
+        assert_ne!(left_pid, left_leader);
+        (timed_out, moved_pid, left_pid)
     }
 
     #[test]
@@ -4252,10 +4265,16 @@ mod tests {
             }
         });
         wait_for("workers to start", || moved_file.exists() && left_file.exists());
+        let (moved, moved_pgid, leader_sid) = parse_pid_pgid_sid(&moved_file);
+        let (left, left_pgid, _) = parse_pid_pgid_sid(&left_file);
+        assert_eq!(moved_pgid, moved, "worker did not move to its own process group");
+        assert_ne!(moved_pgid, leader_sid, "worker stayed in primary group");
+        assert_eq!(crate::procinfo::session(moved), Some(leader_sid), "moved worker must be in leader's session");
+        assert_eq!(left_pgid, left, "detached worker must lead its own group");
+        assert_eq!(crate::procinfo::session(left), Some(left), "detached worker must lead its own session");
+        assert_ne!(left, leader_sid);
         terminate_self(1);
         let (code, timed_out) = runner.join().unwrap();
-        let moved = pid_in(&moved_file).unwrap() as u32;
-        let left = pid_in(&left_file).unwrap() as u32;
         let moved_gone = ends_soon(moved);
         let detached_kept = alive(left as i32);
         // SAFETY: clean up the test's own sleepers.

@@ -2430,28 +2430,45 @@ fn sigterm_to_timed_json_or_mcp_exec_sweeps_a_secondary_group_worker() {
     let script_for = |tag: &str| {
         let moved = dir.join(format!("moved-{tag}"));
         let left = dir.join(format!("left-{tag}"));
+        let check = dir.join(format!("check-{tag}"));
         let done = dir.join(format!("done-{tag}"));
+        // The secondary-group worker gates its marker write on `check-{tag}`, which the test
+        // creates only after sending SIGTERM and observing Stack exit, with a 60s outer watchdog.
+        // That eliminates any wall-clock race on slow runners while still failing if the worker
+        // survived SIGTERM.
         format!(
-            r#"perl -e 'setpgrp(0, 0); $SIG{{TERM}} = "IGNORE"; exec @ARGV' sh -c 'echo $$ >"$1.tmp" && mv "$1.tmp" "$1"; sleep 1.5; echo done >"$2"; exec sleep 30' sh {} {} >/dev/null 2>&1 &
-perl -MPOSIX -e 'setsid(); exec @ARGV' sh -c 'echo $$ >"$1.tmp" && mv "$1.tmp" "$1"; exec sleep 60' sh {} >/dev/null 2>&1 &
+            r#"perl -e 'setpgrp(0, 0); $SIG{{TERM}} = "IGNORE"; open my $f, ">", "$ARGV[0].tmp" or die; print $f "$$ ", getpgrp(0), " $ARGV[1]\n"; close $f; rename "$ARGV[0].tmp", $ARGV[0]; my $end = time + 60; while (time < $end) {{ if (-e $ARGV[2]) {{ open my $d, ">", $ARGV[3] or die; print $d "done\n"; close $d; last; }} select undef, undef, undef, 0.02; }}' {} "$$" {} {} >/dev/null 2>&1 &
+perl -MPOSIX -e 'setsid(); open my $f, ">", "$ARGV[0].tmp" or die; print $f "$$ ", getpgrp(0), " $ARGV[1]\n"; close $f; rename "$ARGV[0].tmp", $ARGV[0]; exec "sleep", "60"' {} "$$" >/dev/null 2>&1 &
 until [ -s {} ] && [ -s {} ]; do sleep 0.05; done
 exec sleep 60"#,
             moved.display(),
+            check.display(),
             done.display(),
             left.display(),
             moved.display(),
             left.display(),
         )
     };
-    let wait_pid = |path: &Path| -> u32 {
+    let wait_triple = |path: &Path| -> (u32, u32, u32) {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
-            if let Some(pid) = fs::read_to_string(path).ok().and_then(|s| s.trim().parse::<u32>().ok()) {
-                return pid;
+            if let Ok(raw) = fs::read_to_string(path) {
+                let nums: Vec<u32> = raw.split_whitespace().filter_map(|s| s.parse::<u32>().ok()).collect();
+                if nums.len() == 3 {
+                    return (nums[0], nums[1], nums[2]);
+                }
             }
-            assert!(Instant::now() < deadline, "never wrote {}", path.display());
+            assert!(Instant::now() < deadline, "never wrote pid/pgid/sid to {}", path.display());
             thread::sleep(Duration::from_millis(20));
         }
+    };
+    let assert_membership = |tag: &str, moved: (u32, u32, u32), left: (u32, u32, u32)| {
+        assert_eq!(moved.1, moved.0, "{tag}: moved worker did not enter its own process group: {moved:?}");
+        assert_ne!(moved.1, moved.2, "{tag}: moved worker stayed in leader's primary group: {moved:?}");
+        assert_eq!(stack::procinfo::session(moved.0), Some(moved.2), "{tag}: moved worker not in leader's session");
+        assert_eq!(left.1, left.0, "{tag}: detached worker did not lead its own group: {left:?}");
+        assert_eq!(stack::procinfo::session(left.0), Some(left.0), "{tag}: detached worker did not lead its own session");
+        assert_ne!(left.0, moved.2, "{tag}: detached worker stayed in leader's session");
     };
     for (tag, args) in [
         ("plain", vec!["exec", "--timeout", "60s", "--", "sh", "-c"]),
@@ -2461,10 +2478,15 @@ exec sleep 60"#,
         let mut full_args = args;
         full_args.push(&script);
         let mut stack = fixture.command(&full_args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
-        let moved = wait_pid(&dir.join(format!("moved-{tag}")));
-        let left = wait_pid(&dir.join(format!("left-{tag}")));
+        let moved_info = wait_triple(&dir.join(format!("moved-{tag}")));
+        let left_info = wait_triple(&dir.join(format!("left-{tag}")));
+        assert_membership(tag, moved_info, left_info);
+        let (moved, left) = (moved_info.0, left_info.0);
         let (status, _) = terminate(&mut stack, None);
+        // Gate opens only after Stack exited: a surviving worker would write `done-{tag}` promptly.
+        fs::write(dir.join(format!("check-{tag}")), "go\n").unwrap();
         let moved_gone = gone_soon(moved);
+        thread::sleep(Duration::from_millis(100));
         let left_alive = pid_alive(left);
         unsafe {
             libc::kill(moved as i32, libc::SIGKILL);
@@ -2488,10 +2510,14 @@ exec sleep 60"#,
     use std::io::Write;
     let mut input = server.stdin.take().unwrap();
     writeln!(input, "{call}").unwrap();
-    let moved = wait_pid(&dir.join("moved-mcp"));
-    let left = wait_pid(&dir.join("left-mcp"));
+    let moved_info = wait_triple(&dir.join("moved-mcp"));
+    let left_info = wait_triple(&dir.join("left-mcp"));
+    assert_membership("mcp", moved_info, left_info);
+    let (moved, left) = (moved_info.0, left_info.0);
     let (status, _) = terminate(&mut server, None);
+    fs::write(dir.join("check-mcp"), "go\n").unwrap();
     let moved_gone = gone_soon(moved);
+    thread::sleep(Duration::from_millis(100));
     let left_alive = pid_alive(left);
     unsafe {
         libc::kill(moved as i32, libc::SIGKILL);
@@ -4357,7 +4383,7 @@ fn down_during_a_changed_generation_stops_the_old_service_and_reports_the_new_po
 }
 
 fn pid_alive(pid: u32) -> bool {
-    Command::new("kill").args(["-0", &pid.to_string()]).stdout(Stdio::null()).stderr(Stdio::null()).status().unwrap().success()
+    stack::procinfo::process(pid).is_some()
 }
 
 #[test]
