@@ -2688,16 +2688,23 @@ static SHUTDOWN_DONE: (std::sync::Mutex<bool>, std::sync::Condvar) =
 #[cfg(unix)]
 pub fn wait_for_deferred_shutdown() {
     use std::sync::atomic::Ordering::SeqCst;
-    let arrival = ARRIVALS.load(SeqCst);
-    if arrival > HANDLED.load(SeqCst) {
-        settle(arrival);
-    }
-    if registry().shutting_down.is_some() {
+    let wait_done = || {
         let (lock, cv) = &SHUTDOWN_DONE;
         let mut done = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         while !*done {
             done = cv.wait(done).unwrap_or_else(std::sync::PoisonError::into_inner);
         }
+    };
+    if registry().shutting_down.is_some() {
+        wait_done();
+        return;
+    }
+    let arrival = ARRIVALS.load(SeqCst);
+    if arrival > HANDLED.load(SeqCst) {
+        settle(arrival);
+    }
+    if registry().shutting_down.is_some() {
+        wait_done();
     }
 }
 
@@ -2744,6 +2751,8 @@ fn finalize_deferred_shutdown(signal: libc::c_int, diag_budget: Duration) {
     let (lock, cv) = &SHUTDOWN_DONE;
     *lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
     cv.notify_all();
+    let _settled = SETTLED.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    SETTLED.1.notify_all();
 }
 
 /// Nonblocking write end of the wakeup pipe notified when a command retires during deferred
@@ -3084,13 +3093,14 @@ fn forwarder() -> io::Result<()> {
                             .iter()
                             .any(|c| c.passing && !matches!(c.phase, Phase::Reaped { .. }));
                         // When this signal ends Stack (`!goes_on`), collect any unconfirmed
-                        // cleanup reports saved on `passing` commands that received this arrival
-                        // (including `Phase::Reaped { until }` entries retiring ahead of dispatch)
-                        // before `forget_settled` can remove them.
+                        // cleanup reports saved on `passing` commands still waiting in the
+                        // registry (including `Phase::Reaped { until }` entries retiring ahead of
+                        // dispatch, even if reports arrive out of order) before `forget_settled`
+                        // can remove them or Stack terminates.
                         if !goes_on {
                             let mut pending_diags = Vec::new();
                             for command in registry.commands.iter_mut() {
-                                if command.passing && command.received(arrival, signal) {
+                                if command.passing {
                                     if let Some(diag) = command.unconfirmed.take() {
                                         pending_diags.push(diag);
                                     }
