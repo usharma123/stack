@@ -2711,6 +2711,124 @@ fn exec_with_timeout_succeeds_when_stack_inherits_ignored_sigchld() {
     assert_eq!((result["ok"].clone(), result["data"]["exit_code"].clone(), result["data"]["stdout"].clone()), (json!(true), json!(0), json!("ok\n")), "{result}");
 }
 
+/// B2 regression: plain untimed `stack exec` attached to a TTY does not forward SIGHUP or SIGINT
+/// (the terminal foreground job receives those directly). Sending SIGHUP or SIGINT to Stack must
+/// take the immediate default signal action, matching `origin/main`, rather than deferring for
+/// ~17 seconds and printing an unconfirmed-cleanup warning.
+#[test]
+fn attached_tty_exec_takes_immediate_default_action_on_sighup_and_sigint() {
+    use std::ffi::CStr;
+    use std::io::Read;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::process::ExitStatusExt;
+
+    let fixture = Fixture::new();
+    let dir = fixture.dir.path();
+    for (label, sig) in [("sighup", libc::SIGHUP), ("sigint", libc::SIGINT)] {
+        let ready = dir.join(format!("ready-{label}"));
+        let release = dir.join(format!("release-{label}"));
+        struct ReleaseOnDrop(std::path::PathBuf);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let _ = fs::write(&self.0, "go\n");
+            }
+        }
+        let _release_guard = ReleaseOnDrop(release.clone());
+
+        // Open a real POSIX PTY pair (works on macOS, Linux glibc, and Linux musl without -lutil).
+        // SAFETY: standard POSIX PTY setup on owned descriptors.
+        let (master_fd, slave_fd) = unsafe {
+            let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+            assert!(master >= 0, "{label}: posix_openpt failed: {}", std::io::Error::last_os_error());
+            assert_eq!(libc::grantpt(master), 0, "{label}: grantpt failed: {}", std::io::Error::last_os_error());
+            assert_eq!(libc::unlockpt(master), 0, "{label}: unlockpt failed: {}", std::io::Error::last_os_error());
+            let flags = libc::fcntl(master, libc::F_GETFL);
+            assert!(flags >= 0);
+            assert_eq!(libc::fcntl(master, libc::F_SETFL, flags | libc::O_NONBLOCK), 0);
+            let name_ptr = libc::ptsname(master);
+            assert!(!name_ptr.is_null(), "{label}: ptsname failed");
+            let name = CStr::from_ptr(name_ptr).to_owned();
+            let slave = libc::open(name.as_ptr(), libc::O_RDWR | libc::O_NOCTTY);
+            assert!(slave >= 0, "{label}: open({name:?}) failed: {}", std::io::Error::last_os_error());
+            (master, slave)
+        };
+        // SAFETY: we own both descriptors; slave is duplicated for stdin/stdout/stderr.
+        let mut master_file = unsafe { fs::File::from_raw_fd(master_fd) };
+        let slave_in = unsafe { fs::File::from_raw_fd(slave_fd) };
+        let slave_out = slave_in.try_clone().unwrap();
+        let slave_err = slave_in.try_clone().unwrap();
+
+        let script = format!(
+            r#"trap '' HUP INT; printf 'ready\n' >"{ready}.tmp" && mv "{ready}.tmp" "{ready}"; i=0; while [ ! -e "{release}" ] && [ $i -lt 300 ]; do sleep 0.05; i=$((i+1)); done"#,
+            ready = ready.display(),
+            release = release.display(),
+        );
+        let mut cmd = fixture.command(&["exec", "--", "sh", "-c", &script]);
+        cmd.stdin(Stdio::from(slave_in))
+            .stdout(Stdio::from(slave_out))
+            .stderr(Stdio::from(slave_err));
+        // Ensure inherited SIG_IGN (e.g. from nohup or CI/agent runners) does not mask SIGHUP/SIGINT.
+        // SAFETY: libc::signal is async-signal-safe, as pre_exec requires.
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            cmd.pre_exec(|| {
+                libc::signal(libc::SIGHUP, libc::SIG_DFL);
+                libc::signal(libc::SIGINT, libc::SIG_DFL);
+                libc::signal(libc::SIGTERM, libc::SIG_DFL);
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
+        drop(cmd);
+
+        let start_ready = Instant::now();
+        while !ready.exists() && start_ready.elapsed() < Duration::from_secs(10) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(ready.exists(), "{label}: attached child never became ready");
+
+        let sent = Instant::now();
+        // SAFETY: signalling our own spawned `stack` child.
+        unsafe { libc::kill(child.id() as libc::pid_t, sig) };
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break Some(status);
+            }
+            if sent.elapsed() >= Duration::from_secs(4) {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        let elapsed = sent.elapsed();
+        let _ = fs::write(&release, "go\n");
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            match master_file.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => break,
+            }
+        }
+        let output = String::from_utf8_lossy(&buf).into_owned();
+        let status = status.unwrap_or_else(|| {
+            panic!("{label}: attached TTY `stack exec` deferred past 4s instead of taking immediate default action\npty:\n{output}")
+        });
+        assert_eq!(
+            (status.code(), status.signal()),
+            (None, Some(sig)),
+            "{label}: must terminate immediately by signal {sig} (elapsed {elapsed:?})\npty:\n{output}"
+        );
+        assert!(
+            !output.contains("shutdown limit elapsed"),
+            "{label}: must not emit deferred-shutdown warning\npty:\n{output}"
+        );
+    }
+}
+
 /// A supervisor stand-in for the fake Pitchfork: a Python process (whose environment macOS lets
 /// its owner read, unlike a platform binary's) running until killed, outside the test's own
 /// children so it is reaped when it ends, carrying `mark` as its owner mark when given.
