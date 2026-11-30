@@ -148,24 +148,36 @@ pub fn in_group(group: u32) -> Vec<Process> {
     imp::pids().into_iter().filter(|pid| *pid != me).filter_map(process).filter(|p| p.group == group).collect()
 }
 
-/// The session `pid` is in, or `Ok(None)` when no process has `pid` (`ESRCH`). Any other
-/// error (for example `EPERM` from a security module) is returned as `Err` so a session scan
-/// never mistakes an unreadable process for one outside the session.
+fn classify_getsid_result(pid: u32, rc: libc::pid_t, last_error: impl FnOnce() -> std::io::Error) -> Result<Option<u32>, String> {
+    if rc > 0 {
+        return Ok(u32::try_from(rc).ok());
+    }
+    if rc == 0 {
+        // Valid kernel return (e.g. Linux kernel thread or process whose session leader is
+        // outside this PID namespace): never belongs to a Stack-created session, and errno was
+        // not set by getsid().
+        return Ok(None);
+    }
+    let err = last_error();
+    if err.raw_os_error() == Some(libc::ESRCH) {
+        Ok(None)
+    } else {
+        Err(format!("cannot read session of process {pid} ({err})"))
+    }
+}
+
+/// The session `pid` is in, or `Ok(None)` when no process has `pid` (`ESRCH`) or the kernel
+/// reports session 0 (e.g. a Linux kernel thread or process whose session leader is outside
+/// this PID namespace). Any syscall error other than `ESRCH` (for example `EPERM` from a
+/// security module) is returned as `Err` so a session scan never mistakes an unreadable process
+/// for one outside the session.
 fn session_lookup(pid: u32) -> Result<Option<u32>, String> {
     let Some(raw) = libc::pid_t::try_from(pid).ok().filter(|p| *p > 0) else {
         return Ok(None);
     };
     // SAFETY: getsid only reads.
     let rc = unsafe { libc::getsid(raw) };
-    if rc > 0 {
-        return Ok(u32::try_from(rc).ok());
-    }
-    let err = std::io::Error::last_os_error();
-    if err.raw_os_error() == Some(libc::ESRCH) {
-        Ok(None)
-    } else {
-        Err(format!("cannot read session of process {pid} ({err})"))
-    }
+    classify_getsid_result(pid, rc, std::io::Error::last_os_error)
 }
 
 /// The session `pid` is in, or `None` when there is no such process or it cannot be read. A
@@ -849,6 +861,33 @@ mod tests {
         // Non-root bind mount or missing /proc mount fails closed.
         assert!(verify_proc_mountinfo("25 1 0:21 /sub /proc rw - proc proc rw\n").is_err());
         assert!(verify_proc_mountinfo("25 1 0:21 / /sys rw - sysfs sysfs rw\n").is_err());
+    }
+
+    #[test]
+    fn session_lookup_handles_zero_without_reading_stale_errno() {
+        // Linux returns 0 from getsid() for kernel threads (e.g. PID 2 kthreadd) and processes
+        // whose session leader is outside the visible PID namespace. Zero is a valid return,
+        // never a syscall error, and must not read stale errno.
+        assert_eq!(
+            classify_getsid_result(2, 0, || std::io::Error::from_raw_os_error(0)),
+            Ok(None),
+            "getsid returning 0 with stale errno 0 must be outside any Stack session"
+        );
+        assert_eq!(
+            classify_getsid_result(2, 0, || std::io::Error::from_raw_os_error(libc::EPERM)),
+            Ok(None),
+            "getsid returning 0 must not inspect stale errno"
+        );
+        assert_eq!(
+            classify_getsid_result(42, 42, || panic!("positive getsid must not read errno")),
+            Ok(Some(42))
+        );
+        assert_eq!(
+            classify_getsid_result(42, -1, || std::io::Error::from_raw_os_error(libc::ESRCH)),
+            Ok(None)
+        );
+        let err = classify_getsid_result(42, -1, || std::io::Error::from_raw_os_error(libc::EPERM)).unwrap_err();
+        assert!(err.contains("cannot read session of process 42"), "{err}");
     }
 
     #[test]
