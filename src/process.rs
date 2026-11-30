@@ -2341,11 +2341,15 @@ enum Phase {
 #[cfg(unix)]
 struct Named {
     group: i32,
+    program: String,
     passing: bool,
     since: u64,
     phase: Phase,
     leader: bool,
     forwarded: u32,
+    /// Unconfirmed cleanup diagnostic captured when a `passing` user command retires before
+    /// deferred shutdown starts, kept on `Phase::Reaped { until }` until `HANDLED >= until`.
+    unconfirmed: Option<String>,
 }
 
 #[cfg(unix)]
@@ -2601,6 +2605,51 @@ fn write_shutdown_diagnostics(bytes: &[u8], budget: Duration) {
     }
 }
 
+/// Format an unconfirmed cleanup diagnostic associated with its user command (`program` and
+/// leader PID) so stderr carries the same evidence even when `cleanup.pids` is empty.
+#[cfg(unix)]
+fn format_shutdown_diagnostic(program: &str, pid: i32, cleanup: &Cleanup, reap_error: Option<&str>) -> Option<String> {
+    let summary = cleanup.unconfirmed_summary()?;
+    let label = if program.is_empty() {
+        format!("command (pid {pid})")
+    } else {
+        format!("command {program} (pid {pid})")
+    };
+    if let Some(reap_err) = reap_error.filter(|err| !summary.contains(err)) {
+        Some(format!("{label}: {summary}; child reap failed ({reap_err})"))
+    } else {
+        Some(format!("{label}: {summary}"))
+    }
+}
+
+/// Signalled after [`finalize_deferred_shutdown`] calls [`take_default_signal_action`] as a safety
+/// net if the OS ever returns from raising the default signal.
+#[cfg(unix)]
+static SHUTDOWN_DONE: (std::sync::Mutex<bool>, std::sync::Condvar) =
+    (std::sync::Mutex::new(false), std::sync::Condvar::new());
+
+/// Route CLI and MCP returns through the single deferred-shutdown owner when deferred shutdown
+/// has claimed process termination, preventing `main` from exiting normally (e.g. code 143)
+/// before shutdown diagnostics are flushed and Stack terminates with the original signal.
+#[cfg(unix)]
+pub fn wait_for_deferred_shutdown() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let arrival = ARRIVALS.load(SeqCst);
+    if arrival > HANDLED.load(SeqCst) {
+        settle(arrival);
+    }
+    if registry().shutting_down.is_some() {
+        let (lock, cv) = &SHUTDOWN_DONE;
+        let mut done = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        while !*done {
+            done = cv.wait(done).unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub fn wait_for_deferred_shutdown() {}
+
 /// Snapshot unconfirmed cleanup diagnostics and any still-unretired `passing` commands under
 /// `REGISTRY`, release `REGISTRY`, write diagnostics with a bounded budget, and terminate Stack
 /// with `signal`.
@@ -2609,11 +2658,17 @@ fn finalize_deferred_shutdown(signal: libc::c_int, diag_budget: Duration) {
     let (diagnostics, unretired) = {
         let mut registry = registry();
         let diagnostics: Vec<String> = registry.shutdown_unconfirmed.drain(..).collect();
-        let unretired: Vec<i32> = registry
+        let unretired: Vec<String> = registry
             .commands
             .iter()
             .filter(|c| c.passing && !matches!(c.phase, Phase::Reaped { .. }))
-            .map(|c| c.group)
+            .map(|c| {
+                if c.program.is_empty() {
+                    format!("pid {}", c.group)
+                } else {
+                    format!("{} (pid {})", c.program, c.group)
+                }
+            })
             .collect();
         (diagnostics, unretired)
     };
@@ -2625,12 +2680,16 @@ fn finalize_deferred_shutdown(signal: libc::c_int, diag_budget: Duration) {
         let _ = io::Write::write_fmt(
             &mut buf,
             format_args!(
-                "stack: shutdown limit elapsed after signal {signal}; cleanup could not be confirmed for running command(s) {unretired:?}\n"
+                "stack: shutdown limit elapsed after signal {signal}; cleanup could not be confirmed for running command(s) {}\n",
+                unretired.join(", ")
             ),
         );
     }
     write_shutdown_diagnostics(&buf, diag_budget);
     take_default_signal_action(signal);
+    let (lock, cv) = &SHUTDOWN_DONE;
+    *lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+    cv.notify_all();
 }
 
 /// Nonblocking write end of the wakeup pipe notified when a command retires during deferred
@@ -2954,9 +3013,25 @@ fn forwarder() -> io::Result<()> {
                             .commands
                             .iter()
                             .any(|c| c.passing && !matches!(c.phase, Phase::Reaped { .. }));
-                        let defer_default = !goes_on && (has_live_passing || already_shutting_down);
+                        // When this signal ends Stack (`!goes_on`), collect any unconfirmed
+                        // cleanup reports saved on `passing` commands that received this arrival
+                        // (including `Phase::Reaped { until }` entries retiring ahead of dispatch)
+                        // before `forget_settled` can remove them.
+                        if !goes_on {
+                            let mut pending_diags = Vec::new();
+                            for command in registry.commands.iter_mut() {
+                                if command.passing && command.received(arrival, signal) {
+                                    if let Some(diag) = command.unconfirmed.take() {
+                                        pending_diags.push(diag);
+                                    }
+                                }
+                            }
+                            registry.shutdown_unconfirmed.extend(pending_diags);
+                        }
+                        let has_pending_reports = !registry.shutdown_unconfirmed.is_empty();
+                        let defer_default = !goes_on && (has_live_passing || already_shutting_down || has_pending_reports);
                         if goes_on || defer_default {
-                            if goes_on || has_live_passing {
+                            if goes_on || has_live_passing || has_pending_reports {
                                 let _ = TERMINATION.compare_exchange(
                                     0,
                                     signal,
@@ -3079,9 +3154,19 @@ fn spawn_named_session(
     unsafe {
         command.pre_exec(move || os_check(libc::sigprocmask(libc::SIG_SETMASK, &caller_mask, std::ptr::null_mut())));
     }
+    let program = command.get_program().to_string_lossy().into_owned();
     let child = spawn(command)?;
     let group = child.id() as i32;
-    registry.commands.push(Named { group, passing: true, since, phase: Phase::Running, leader: false, forwarded: 0 });
+    registry.commands.push(Named {
+        group,
+        program,
+        passing: true,
+        since,
+        phase: Phase::Running,
+        leader: false,
+        forwarded: 0,
+        unconfirmed: None,
+    });
     let passed = Passed { group, seen: PASSED_ON.load(std::sync::atomic::Ordering::SeqCst), forwarded: 0, first: None };
     drop(registry);
     #[cfg(test)]
@@ -3098,9 +3183,19 @@ fn spawn_named(command: &mut Command, passing: bool, leader: bool, spawn: impl F
     let (mut registry, since) = admitted()?;
     #[cfg(test)]
     stage(Stage::Admitted);
+    let program = command.get_program().to_string_lossy().into_owned();
     let child = spawn(command)?;
     let group = child.id() as i32;
-    registry.commands.push(Named { group, passing, since, phase: Phase::Running, leader, forwarded: 0 });
+    registry.commands.push(Named {
+        group,
+        program,
+        passing,
+        since,
+        phase: Phase::Running,
+        leader,
+        forwarded: 0,
+        unconfirmed: None,
+    });
     let passed = Passed { group, seen: PASSED_ON.load(std::sync::atomic::Ordering::SeqCst), forwarded: 0, first: None };
     drop(registry);
     #[cfg(test)]
@@ -3246,17 +3341,26 @@ fn retire(child: &mut OwnedChild, cut_short: bool, kill_group: bool) {
             child.handoff_reaper();
         }
         until = ARRIVALS.load(std::sync::atomic::Ordering::SeqCst);
-    } else if sweep_session || cut_short || was_signalled {
+    } else if sweep_session || cut_short || was_signalled || !child.cleanup.confirmed() {
         until = ARRIVALS.load(std::sync::atomic::Ordering::SeqCst);
     }
 
-    if registry.shutting_down.is_some() && !child.cleanup.confirmed() {
-        if let Some(summary) = child.cleanup.unconfirmed_summary() {
-            registry.shutdown_unconfirmed.push(summary);
-        }
-    }
+    let shutting_down = registry.shutting_down.is_some();
+    let mut immediate_diagnostic = None;
     if let Some(named) = registry.commands.iter_mut().find(|c| c.group == group && c.phase == Phase::Sweeping) {
+        if named.passing && !child.cleanup.confirmed() {
+            if let Some(diag) = format_shutdown_diagnostic(&named.program, named.group, &child.cleanup, child.reap_error.as_deref()) {
+                if shutting_down {
+                    immediate_diagnostic = Some(diag);
+                } else {
+                    named.unconfirmed = Some(diag);
+                }
+            }
+        }
         named.phase = Phase::Reaped { until };
+    }
+    if let Some(diag) = immediate_diagnostic {
+        registry.shutdown_unconfirmed.push(diag);
     }
     let notify_shutdown = registry.shutting_down.is_some();
     forget_settled(&mut registry);
@@ -3828,7 +3932,16 @@ mod tests {
 
     #[test]
     fn a_signal_is_decided_by_the_commands_named_when_it_arrived() {
-        let named = |group, passing, since, phase| Named { group, passing, since, phase, leader: false, forwarded: 0 };
+        let named = |group, passing, since, phase| Named {
+            group,
+            program: String::new(),
+            passing,
+            since,
+            phase,
+            leader: false,
+            forwarded: 0,
+            unconfirmed: None,
+        };
         let term = libc::SIGTERM;
         // exec's command (passing) and a provider command, both named from arrival 0.
         let mut commands = vec![named(10, true, 0, Phase::Running), named(20, false, 0, Phase::Running)];
@@ -5244,6 +5357,234 @@ mod tests {
         terminate_self(1);
         std::thread::sleep(Duration::from_secs(10));
         panic!("still running after stalled diagnostic sink budget elapsed");
+    }
+
+    /// B2 regression 1: if SIGTERM arrives during provider overlap and signal dispatch is delayed
+    /// until an unconfirmed user command has already transitioned to `Phase::Reaped { until }`,
+    /// deferred shutdown must still deliver that command's unconfirmed cleanup diagnostic (with
+    /// command identity even when `pids` is empty) on stderr before terminating by SIGTERM.
+    #[test]
+    fn deferred_shutdown_preserves_unconfirmed_report_when_dispatch_delayed_past_reap() {
+        let dir = tempfile::tempdir().unwrap();
+        let release = dir.path().join("release");
+        struct ReleaseOnDrop(std::path::PathBuf);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.0, "go\n");
+            }
+        }
+        let _release_guard = ReleaseOnDrop(release);
+        let run = run_alone("deferred_shutdown_delayed_dispatch_past_reap", dir.path());
+        let shown = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
+        let user_pid = pid_in(&dir.path().join("user_pid")).expect("user pid recorded");
+        assert_eq!((run.exit_code, run.signal), (None, Some(libc::SIGTERM)), "{shown}");
+        assert!(
+            run.stderr.contains("cleanup could not be confirmed") && run.stderr.contains("no longer waitable"),
+            "stderr must preserve the unconfirmed cleanup report when dispatch is delayed past Reaped\n{shown}"
+        );
+        assert!(
+            run.stderr.contains("sh") && run.stderr.contains(&user_pid.to_string()),
+            "stderr diagnostic must identify the user command (sh / pid {user_pid}) even when pids is empty\n{shown}"
+        );
+    }
+
+    #[test]
+    #[ignore = "run by deferred_shutdown_preserves_unconfirmed_report_when_dispatch_delayed_past_reap"]
+    fn deferred_shutdown_delayed_dispatch_past_reap() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
+        forwarder().unwrap();
+        let user_pid_file = dir.join("user_pid");
+        let provider_file = dir.join("provider");
+        let release_file = dir.join("release");
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_sweep_tx, release_sweep_rx) = std::sync::mpsc::channel();
+        *SWEEP_HOOK.lock().unwrap() = Some(Box::new(move || {
+            entered_tx.send(()).expect("entered_rx dropped");
+            release_sweep_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("SWEEP_HOOK watchdog expired");
+        }));
+
+        let cancel = Cancel::new();
+        let cancel_runner = cancel.clone();
+        let user_pid_arg = user_pid_file.clone();
+        let _user_cmd = std::thread::spawn(move || {
+            let _scope = cancellation_scope(Some(cancel_runner));
+            let _hook = on_next_spawn(Box::new(move |pid| {
+                let tmp = user_pid_arg.with_extension("tmp");
+                std::fs::write(&tmp, format!("{pid}\n")).unwrap();
+                std::fs::rename(&tmp, &user_pid_arg).unwrap();
+            }));
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", "exec sleep 30"]);
+            capture_redacted(&mut cmd, Duration::from_secs(30), 1024, None)
+        });
+        wait_for("user command pid to be recorded", || user_pid_file.exists());
+        let user_pid = pid_in(&user_pid_file).unwrap();
+
+        let prov_arg = provider_file.clone();
+        let prov_release = release_file.clone();
+        let _provider = std::thread::spawn(move || {
+            let _deadline = deadline_scope(Some(Instant::now() + Duration::from_secs(30)));
+            let mut cmd = Command::new("sh");
+            cmd.args([
+                "-c",
+                r#"echo $$ > "$1.tmp" && mv "$1.tmp" "$1"; i=0; while [ ! -e "$2" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done"#,
+                "sh",
+            ])
+            .arg(&prov_arg)
+            .arg(&prov_release);
+            output(&mut cmd)
+        });
+        wait_for("provider command to start", || provider_file.exists());
+
+        // Drive the user command into Phase::Sweeping and hold it at SWEEP_HOOK.
+        cancel.cancel();
+        entered_rx.recv_timeout(Duration::from_secs(10)).expect("user command reached Sweeping");
+
+        // Hold signal dispatch, deliver SIGTERM (arrival 1), induce unconfirmed cleanup (ECHILD
+        // waitability loss with empty pids), and let the user command finish retiring to
+        // `Phase::Reaped { until: 1 }` BEFORE releasing `READER_GATE`.
+        let gate = READER_GATE.lock().unwrap();
+        let waits = SETTLE_WAITS.load(SeqCst);
+        terminate_self(1);
+        let mut raw_status: libc::c_int = 0;
+        // SAFETY: reaping our own already-killed test child out-of-band to force Unverifiable.
+        let reaped = unsafe { libc::waitpid(user_pid, &mut raw_status, 0) };
+        assert_eq!(reaped, user_pid, "expected out-of-band reap of killed leader {user_pid}");
+        release_sweep_tx.send(()).expect("SWEEP_HOOK exited early");
+        wait_for("user command to reach Phase::Reaped and enter settle(1)", || {
+            SETTLE_WAITS.load(SeqCst) > waits
+                && registry()
+                    .commands
+                    .iter()
+                    .any(|c| c.passing && c.group == user_pid && matches!(c.phase, Phase::Reaped { until: 1 }))
+        });
+        // Now dispatch SIGTERM after the unconfirmed user command is already `Phase::Reaped`.
+        drop(gate);
+        std::thread::sleep(Duration::from_secs(10));
+        panic!("still running after deferred shutdown should have reported and terminated");
+    }
+
+    /// B2 regression 2: when worker commands (user + provider, as in MCP) finish ahead of the
+    /// deferred-shutdown diagnostic flush, routing process return through
+    /// `wait_for_deferred_shutdown()` must keep Stack from exiting normally with code 143 so the
+    /// diagnostic flushes and Stack terminates by SIGTERM.
+    #[test]
+    fn deferred_shutdown_prevents_normal_exit_before_diagnostics_and_signal_termination() {
+        let dir = tempfile::tempdir().unwrap();
+        let release = dir.path().join("release");
+        struct ReleaseOnDrop(std::path::PathBuf);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.0, "go\n");
+            }
+        }
+        let _release_guard = ReleaseOnDrop(release);
+        let run = run_alone("deferred_shutdown_workers_finish_ahead_of_reporter", dir.path());
+        let shown = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
+        assert_eq!((run.exit_code, run.signal), (None, Some(libc::SIGTERM)), "{shown}");
+        assert!(
+            dir.path().join("diagnostic_flushed").exists(),
+            "deferred shutdown diagnostic must flush before termination\n{shown}"
+        );
+        assert!(
+            !dir.path().join("exited_early_143").exists(),
+            "main return path must not exit 143 ahead of deferred shutdown\n{shown}"
+        );
+    }
+
+    #[test]
+    #[ignore = "run by deferred_shutdown_prevents_normal_exit_before_diagnostics_and_signal_termination"]
+    fn deferred_shutdown_workers_finish_ahead_of_reporter() {
+        let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
+        forwarder().unwrap();
+        let user_pid_file = dir.join("user_pid");
+        let provider_file = dir.join("provider");
+        let release_file = dir.join("release");
+        let flushed_file = dir.join("diagnostic_flushed");
+        let early_exit_file = dir.join("exited_early_143");
+
+        // Hold the diagnostic sink until the main thread has joined BOTH workers and is about to
+        // call `wait_for_deferred_shutdown()`, proving the main thread cannot race ahead to exit
+        // 143 while diagnostics are still flushing.
+        let (sink_release_tx, sink_release_rx) = std::sync::mpsc::channel();
+        let sink_release_rx = std::sync::Mutex::new(sink_release_rx);
+        let flushed_in_sink = flushed_file.clone();
+        *SHUTDOWN_DIAGNOSTIC_SINK.lock().unwrap() = Some(std::sync::Arc::new(move |bytes: &[u8]| {
+            let text = std::str::from_utf8(bytes).unwrap_or("");
+            assert!(text.contains("cleanup could not be confirmed"), "unexpected diagnostic: {text:?}");
+            let _ = sink_release_rx.lock().unwrap().recv_timeout(Duration::from_secs(10));
+            std::fs::write(&flushed_in_sink, text).unwrap();
+        }));
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_sweep_tx, release_sweep_rx) = std::sync::mpsc::channel();
+        *SWEEP_HOOK.lock().unwrap() = Some(Box::new(move || {
+            entered_tx.send(()).expect("entered_rx dropped");
+            release_sweep_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("SWEEP_HOOK watchdog expired");
+        }));
+
+        let cancel = Cancel::new();
+        let cancel_runner = cancel.clone();
+        let user_pid_arg = user_pid_file.clone();
+        let user_cmd = std::thread::spawn(move || {
+            let _scope = cancellation_scope(Some(cancel_runner));
+            let _hook = on_next_spawn(Box::new(move |pid| {
+                let tmp = user_pid_arg.with_extension("tmp");
+                std::fs::write(&tmp, format!("{pid}\n")).unwrap();
+                std::fs::rename(&tmp, &user_pid_arg).unwrap();
+            }));
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", "exec sleep 30"]);
+            capture_redacted(&mut cmd, Duration::from_secs(30), 1024, None)
+        });
+        wait_for("user command pid to be recorded", || user_pid_file.exists());
+        let user_pid = pid_in(&user_pid_file).unwrap();
+
+        let prov_arg = provider_file.clone();
+        let prov_release = release_file.clone();
+        let provider = std::thread::spawn(move || {
+            let _deadline = deadline_scope(Some(Instant::now() + Duration::from_secs(30)));
+            let mut cmd = Command::new("sh");
+            cmd.args([
+                "-c",
+                r#"echo $$ > "$1.tmp" && mv "$1.tmp" "$1"; i=0; while [ ! -e "$2" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done"#,
+                "sh",
+            ])
+            .arg(&prov_arg)
+            .arg(&prov_release);
+            output(&mut cmd)
+        });
+        wait_for("provider command to start", || provider_file.exists());
+
+        cancel.cancel();
+        entered_rx.recv_timeout(Duration::from_secs(10)).expect("user command reached Sweeping");
+        terminate_self(1);
+        wait_for("deferred shutdown to claim shutting_down", || registry().shutting_down == Some(libc::SIGTERM));
+
+        // Force unconfirmed cleanup on the retiring user command, then let both workers finish
+        // completely while the shutdown reporter is still held in the diagnostic sink.
+        let mut raw_status: libc::c_int = 0;
+        // SAFETY: reaping our own already-killed test child out-of-band.
+        assert_eq!(unsafe { libc::waitpid(user_pid, &mut raw_status, 0) }, user_pid);
+        release_sweep_tx.send(()).expect("SWEEP_HOOK exited early");
+        let _ = user_cmd.join().unwrap();
+        let _ = provider.join().unwrap();
+        assert_eq!(passed_on(), Some(libc::SIGTERM));
+
+        // Release the diagnostic sink from a side thread just after the main thread enters
+        // `wait_for_deferred_shutdown()`, proving main does not return and exit 143.
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            let _ = sink_release_tx.send(());
+        });
+        wait_for_deferred_shutdown();
+        std::fs::write(&early_exit_file, "143\n").unwrap();
+        std::process::exit(143);
     }
 
     #[test]

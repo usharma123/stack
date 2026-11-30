@@ -484,7 +484,9 @@ fn main() -> ExitCode {
     };
     update_call(|c| c.command = matches.subcommand_name().unwrap_or_default().to_string());
     if let Cmd::Mcp { profile, allow_host_purge } = cli.cmd {
-        return match mcp::serve(profile, mcp::Policy { host_purge: allow_host_purge }) {
+        let outcome = mcp::serve(profile, mcp::Policy { host_purge: allow_host_purge });
+        stack::process::wait_for_deferred_shutdown();
+        return match outcome {
             Ok(()) => stack::process::passed_on().map_or(ExitCode::SUCCESS, |signal| ExitCode::from(contract::child_exit(None, Some(signal.into())))),
             Err(e) => fail(false, StackError::new("io", e.to_string())),
         };
@@ -859,6 +861,7 @@ fn main() -> ExitCode {
         Some(d) => d.explain(e),
         None => e,
     });
+    stack::process::wait_for_deferred_shutdown();
     match result {
         Ok(code) => code,
         // `fail` gives `timed_out` 124, like `timeout(1)` and `exec --timeout`.
