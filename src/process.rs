@@ -2442,6 +2442,30 @@ const SHUTDOWN_WAIT_LIMIT: Duration = Duration::from_secs(17);
 #[cfg(all(unix, test))]
 static SHUTDOWN_LIMIT_OVERRIDE: std::sync::Mutex<Option<Duration>> = std::sync::Mutex::new(None);
 
+/// Optional test hook invoked strictly outside `REGISTRY` right after deferred shutdown claims
+/// `registry.shutting_down` and advances `HANDLED`, before the shutdown wait clock starts.
+#[cfg(all(unix, test))]
+#[allow(clippy::type_complexity)]
+static SHUTDOWN_WAIT_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> = std::sync::Mutex::new(None);
+
+#[cfg(all(unix, test))]
+fn on_shutdown_wait_start() {
+    let hook = SHUTDOWN_WAIT_HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Optional test diagnostic sink replacing direct `STDERR_FILENO` writes during deferred shutdown
+/// so tests can prove `REGISTRY` is released and stalled sinks are bounded independently.
+#[cfg(all(unix, test))]
+#[allow(clippy::type_complexity)]
+static SHUTDOWN_DIAGNOSTIC_SINK: std::sync::Mutex<Option<std::sync::Arc<dyn Fn(&[u8]) + Send + Sync>>> =
+    std::sync::Mutex::new(None);
+
 #[cfg(unix)]
 fn shutdown_wait_limit() -> Duration {
     #[cfg(test)]
@@ -2449,6 +2473,15 @@ fn shutdown_wait_limit() -> Duration {
         return limit;
     }
     SHUTDOWN_WAIT_LIMIT
+}
+
+/// Portion of [`shutdown_wait_limit`] reserved for best-effort stderr diagnostic flushing so
+/// `wait_deadline + diag_budget <= shutdown_wait_limit`.
+#[cfg(unix)]
+fn shutdown_diagnostic_budget(total: Duration) -> Duration {
+    (total / 4)
+        .min(Duration::from_millis(500))
+        .max(Duration::from_millis(50).min(total))
 }
 
 /// Restore `signal`'s default action, unblock it in the calling thread, and raise it to end Stack
@@ -2466,72 +2499,166 @@ fn take_default_signal_action(signal: libc::c_int) {
     }
 }
 
-/// Wait for all live `passing` user commands (whether `Running`, `Settling`, or `Sweeping`) to
-/// reach `Phase::Reaped` or for [`shutdown_wait_limit`] to elapse, explicitly report any
-/// unconfirmed cleanup or unretired commands to stderr, then terminate Stack with `signal`.
+/// Write `bytes` directly to `STDERR_FILENO` without acquiring Rust's global `StderrLock` so a
+/// blocked `eprintln!` on another thread cannot stall shutdown diagnostics.
 #[cfg(unix)]
-fn wait_and_take_default_action(signal: libc::c_int) {
-    let deadline = Instant::now() + shutdown_wait_limit();
-    let mut registry = registry();
-    while registry
-        .commands
-        .iter()
-        .any(|c| c.passing && !matches!(c.phase, Phase::Reaped { .. }))
-    {
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()).filter(|r| !r.is_zero()) else {
-            break;
-        };
-        let (guard, waited) = SWEEP_DONE
-            .wait_timeout(registry, remaining)
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        registry = guard;
-        if waited.timed_out() {
+fn write_stderr_direct(mut bytes: &[u8]) {
+    while !bytes.is_empty() {
+        // SAFETY: writing from a valid byte slice to standard error.
+        let n = unsafe { libc::write(libc::STDERR_FILENO, bytes.as_ptr().cast(), bytes.len()) };
+        if n > 0 {
+            bytes = &bytes[n as usize..];
+        } else if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        } else {
             break;
         }
     }
-    let mut stderr = io::stderr();
-    for msg in registry.shutdown_unconfirmed.drain(..) {
-        let _ = io::Write::write_all(&mut stderr, format!("stack: {msg}\n").as_bytes());
+}
+
+/// Fallback best-effort stderr write when spawning the bounded writer thread fails: polls
+/// `STDERR_FILENO` for `POLLOUT` up to `budget` and writes in chunks `<= 512` bytes (`PIPE_BUF`).
+#[cfg(unix)]
+fn write_stderr_polled(mut bytes: &[u8], budget: Duration) {
+    let deadline = Instant::now() + budget;
+    while !bytes.is_empty() {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()).filter(|r| !r.is_zero()) else {
+            break;
+        };
+        let timeout_ms = remaining.as_millis().min(i32::MAX as u128).max(1) as libc::c_int;
+        let mut pfd = libc::pollfd {
+            fd: libc::STDERR_FILENO,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        // SAFETY: polling a single valid pollfd struct.
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if rc < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if rc == 0 || (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 || (pfd.revents & libc::POLLOUT) == 0 {
+            break;
+        }
+        let chunk = &bytes[..bytes.len().min(512)];
+        // SAFETY: writing a small chunk to writable stderr.
+        let n = unsafe { libc::write(libc::STDERR_FILENO, chunk.as_ptr().cast(), chunk.len()) };
+        if n > 0 {
+            bytes = &bytes[n as usize..];
+        } else if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        } else {
+            break;
+        }
     }
-    let unretired: Vec<i32> = registry
-        .commands
-        .iter()
-        .filter(|c| c.passing && !matches!(c.phase, Phase::Reaped { .. }))
-        .map(|c| c.group)
-        .collect();
+}
+
+/// Best-effort diagnostic write bounded by `budget` independently of the sink (pipe, TTY, or test
+/// hook). Never holds `REGISTRY`.
+#[cfg(unix)]
+fn write_shutdown_diagnostics(bytes: &[u8], budget: Duration) {
+    if bytes.is_empty() || budget.is_zero() {
+        return;
+    }
+    #[cfg(test)]
+    let test_sink = SHUTDOWN_DIAGNOSTIC_SINK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let payload = bytes.to_vec();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("stack-shutdown-stderr".into())
+        .spawn(move || {
+            #[cfg(test)]
+            if let Some(sink) = test_sink {
+                sink(&payload);
+                let _ = done_tx.send(());
+                return;
+            }
+            write_stderr_direct(&payload);
+            let _ = done_tx.send(());
+        });
+    match spawned {
+        Ok(_) => {
+            let _ = done_rx.recv_timeout(budget);
+        }
+        Err(_) => {
+            #[cfg(test)]
+            {
+                let has_sink = SHUTDOWN_DIAGNOSTIC_SINK
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_some();
+                if has_sink {
+                    return;
+                }
+            }
+            write_stderr_polled(bytes, budget);
+        }
+    }
+}
+
+/// Snapshot unconfirmed cleanup diagnostics and any still-unretired `passing` commands under
+/// `REGISTRY`, release `REGISTRY`, write diagnostics with a bounded budget, and terminate Stack
+/// with `signal`.
+#[cfg(unix)]
+fn finalize_deferred_shutdown(signal: libc::c_int, diag_budget: Duration) {
+    let (diagnostics, unretired) = {
+        let mut registry = registry();
+        let diagnostics: Vec<String> = registry.shutdown_unconfirmed.drain(..).collect();
+        let unretired: Vec<i32> = registry
+            .commands
+            .iter()
+            .filter(|c| c.passing && !matches!(c.phase, Phase::Reaped { .. }))
+            .map(|c| c.group)
+            .collect();
+        (diagnostics, unretired)
+    };
+    let mut buf = Vec::new();
+    for msg in diagnostics {
+        let _ = io::Write::write_fmt(&mut buf, format_args!("stack: {msg}\n"));
+    }
     if !unretired.is_empty() {
-        let _ = io::Write::write_all(
-            &mut stderr,
-            format!(
+        let _ = io::Write::write_fmt(
+            &mut buf,
+            format_args!(
                 "stack: shutdown limit elapsed after signal {signal}; cleanup could not be confirmed for running command(s) {unretired:?}\n"
-            )
-            .as_bytes(),
+            ),
         );
     }
-    let _ = io::Write::flush(&mut stderr);
+    write_shutdown_diagnostics(&buf, diag_budget);
     take_default_signal_action(signal);
-    drop(registry);
 }
 
-/// Spawn a dedicated waiter thread for deferred default-action shutdown so [`forwarder`] keeps
-/// reading and dispatching subsequent signals (e.g. a second SIGTERM that ends `CANCEL_GRACE`).
-/// Falls back to waiting inline if spawning the waiter thread fails.
+/// Nonblocking write end of the wakeup pipe notified when a command retires during deferred
+/// shutdown so [`forwarder`]'s poll loop re-evaluates shutdown completion immediately.
 #[cfg(unix)]
-fn spawn_deferred_default_action(signal: libc::c_int) {
-    if std::thread::Builder::new()
-        .name("stack-shutdown".into())
-        .spawn(move || wait_and_take_default_action(signal))
-        .is_err()
-    {
-        wait_and_take_default_action(signal);
+static SHUTDOWN_WAKE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+#[cfg(unix)]
+fn notify_shutdown_waiter() {
+    let fd = SHUTDOWN_WAKE.load(std::sync::atomic::Ordering::SeqCst);
+    if fd >= 0 {
+        let byte = 1u8;
+        // SAFETY: single-byte nonblocking wakeup write to owned pipe fd.
+        let _ = unsafe { libc::write(fd, std::ptr::addr_of!(byte).cast(), 1) };
     }
 }
 
-/// Notified whenever a command leaves [`Phase::Sweeping`], so a default-action signal
-/// triggered by an overlapping non-passing provider command can wait for active sweeps to
-/// finish before ending stack.
 #[cfg(unix)]
-static SWEEP_DONE: std::sync::Condvar = std::sync::Condvar::new();
+fn drain_nonblocking_pipe(fd: libc::c_int) {
+    let mut scratch = [0u8; 64];
+    loop {
+        // SAFETY: draining owned nonblocking pipe into local buffer.
+        let n = unsafe { libc::read(fd, scratch.as_mut_ptr().cast(), scratch.len()) };
+        if n <= 0 {
+            break;
+        }
+    }
+}
 
 #[cfg(unix)]
 fn registry() -> std::sync::MutexGuard<'static, Registry> {
@@ -2724,15 +2851,25 @@ fn forwarder() -> io::Result<()> {
             if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
                 return Err(io::Error::last_os_error().to_string());
             }
-            for fd in fds {
-                // SAFETY: plain fcntl on descriptors this function owns.
-                unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+            let mut wake_fds = [0; 2];
+            // SAFETY: pipe writes two descriptors into the array.
+            if unsafe { libc::pipe(wake_fds.as_mut_ptr()) } != 0 {
+                let err = io::Error::last_os_error().to_string();
+                unsafe {
+                    libc::close(fds[0]);
+                    libc::close(fds[1]);
+                }
+                return Err(err);
             }
-            // A full pipe fails the handler's write rather than blocking it (see
-            // `report_signal`).
-            // SAFETY: as above.
-            unsafe { libc::fcntl(fds[1], libc::F_SETFL, libc::O_NONBLOCK) };
-            let read = fds[0];
+            for fd in [fds[0], fds[1], wake_fds[0], wake_fds[1]] {
+                // SAFETY: plain fcntl on descriptors this function owns.
+                unsafe {
+                    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                    libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK);
+                }
+            }
+            let sig_read = fds[0];
+            let wake_read = wake_fds[0];
             std::thread::Builder::new()
                 .name("stack-signals".into())
                 .spawn(move || {
@@ -2741,9 +2878,52 @@ fn forwarder() -> io::Result<()> {
                     // Reports handled beyond the contiguous boundary: they may be read out of
                     // order, as a handler can be paused between taking its number and writing.
                     let mut ahead = std::collections::BTreeSet::new();
+                    // Active deferred default-action shutdown owned directly by this loop so
+                    // signal dispatch stays active without requiring a second shutdown thread:
+                    // `(signal, wait_deadline, diag_budget)`.
+                    let mut shutdown: Option<(libc::c_int, Instant, Duration)> = None;
                     loop {
-                        // SAFETY: reads into the unfilled rest of a local buffer.
-                        let n = unsafe { libc::read(read, record[filled..].as_mut_ptr().cast(), REPORT_SIZE - filled) };
+                        if let Some((sig, wait_deadline, diag_budget)) = shutdown {
+                            let has_live_passing = {
+                                let reg = registry();
+                                reg.commands
+                                    .iter()
+                                    .any(|c| c.passing && !matches!(c.phase, Phase::Reaped { .. }))
+                            };
+                            if !has_live_passing || Instant::now() >= wait_deadline {
+                                finalize_deferred_shutdown(sig, diag_budget);
+                                continue;
+                            }
+                        }
+
+                        let mut pfds = [
+                            libc::pollfd { fd: sig_read, events: libc::POLLIN, revents: 0 },
+                            libc::pollfd { fd: wake_read, events: libc::POLLIN, revents: 0 },
+                        ];
+                        let (nfds, timeout_ms) = match shutdown {
+                            None => (1, -1),
+                            Some((_, wait_deadline, _)) => {
+                                let rem = wait_deadline.saturating_duration_since(Instant::now());
+                                if rem.is_zero() {
+                                    continue;
+                                }
+                                (2, rem.as_millis().min(i32::MAX as u128).max(1) as libc::c_int)
+                            }
+                        };
+                        // SAFETY: polling owned pipe descriptors.
+                        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms) };
+                        if rc <= 0 {
+                            continue;
+                        }
+                        if nfds == 2 && (pfds[1].revents & libc::POLLIN) != 0 {
+                            drain_nonblocking_pipe(wake_read);
+                        }
+                        if (pfds[0].revents & libc::POLLIN) == 0 {
+                            continue;
+                        }
+
+                        // SAFETY: reads into the unfilled rest of a local buffer from a nonblocking pipe.
+                        let n = unsafe { libc::read(sig_read, record[filled..].as_mut_ptr().cast(), REPORT_SIZE - filled) };
                         if n <= 0 {
                             continue;
                         }
@@ -2806,16 +2986,22 @@ fn forwarder() -> io::Result<()> {
                             drop(_waiting);
                             drop(registry);
                             if start_shutdown_waiter {
-                                spawn_deferred_default_action(signal);
+                                #[cfg(test)]
+                                on_shutdown_wait_start();
+                                let total = shutdown_wait_limit();
+                                let diag_budget = shutdown_diagnostic_budget(total);
+                                let wait_deadline = Instant::now() + total.saturating_sub(diag_budget);
+                                shutdown = Some((signal, wait_deadline, diag_budget));
                             }
                             continue;
                         }
-                        take_default_signal_action(signal);
                         drop(registry);
+                        take_default_signal_action(signal);
                     }
                 })
                 .map_err(|e| e.to_string())?;
             WAKE.store(fds[1], std::sync::atomic::Ordering::SeqCst);
+            SHUTDOWN_WAKE.store(wake_fds[1], std::sync::atomic::Ordering::SeqCst);
             install_forwarding(report_signal).map(|_| ()).map_err(|e| e.to_string())
         })
         .clone()
@@ -3072,9 +3258,12 @@ fn retire(child: &mut OwnedChild, cut_short: bool, kill_group: bool) {
     if let Some(named) = registry.commands.iter_mut().find(|c| c.group == group && c.phase == Phase::Sweeping) {
         named.phase = Phase::Reaped { until };
     }
+    let notify_shutdown = registry.shutting_down.is_some();
     forget_settled(&mut registry);
-    SWEEP_DONE.notify_all();
     drop(registry);
+    if notify_shutdown {
+        notify_shutdown_waiter();
+    }
     // Shut down any macOS in-session helper strictly outside `REGISTRY`.
     child.shutdown_helper();
     settle(until);
@@ -4817,6 +5006,244 @@ mod tests {
             run.stderr.contains("shutdown limit elapsed") && run.stderr.contains("cleanup could not be confirmed"),
             "stderr must explicitly report unconfirmed cleanup when shutdown limit elapses\n{shown}"
         );
+    }
+
+    /// B1 regression: a full, unread stderr pipe must never make deferred shutdown hang past its
+    /// documented limit or deadlock `REGISTRY`.
+    #[test]
+    fn deferred_shutdown_bounds_full_stderr_pipe_without_blocking() {
+        use std::os::fd::FromRawFd;
+        use std::os::unix::process::ExitStatusExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let release = dir.path().join("release");
+        struct ReleaseOnDrop(std::path::PathBuf);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.0, "go\n");
+            }
+        }
+        let _release_guard = ReleaseOnDrop(release.clone());
+
+        // Create a real blocking pipe and fill its kernel buffer completely before spawning the
+        // child so any blocking write to stderr stalls until the parent drains the read end.
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: pipe writes two descriptors into fds.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: we own both descriptors.
+        let _read_end = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+        let write_end = unsafe { std::fs::File::from_raw_fd(fds[1]) };
+        // SAFETY: toggle O_NONBLOCK to fill the pipe buffer, then restore blocking mode.
+        unsafe {
+            let flags = libc::fcntl(fds[1], libc::F_GETFL);
+            assert!(flags >= 0);
+            assert_eq!(libc::fcntl(fds[1], libc::F_SETFL, flags | libc::O_NONBLOCK), 0);
+            let chunk = [b'x'; 4096];
+            loop {
+                let n = libc::write(fds[1], chunk.as_ptr().cast(), chunk.len());
+                if n <= 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::WouldBlock {
+                        break;
+                    }
+                    panic!("unexpected pipe fill error: {err}");
+                }
+            }
+            assert_eq!(libc::fcntl(fds[1], libc::F_SETFL, flags), 0);
+        }
+
+        let name = format!("{}::deferred_shutdown_stalled_stderr_child", module_path!().split_once("::").unwrap().1);
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([name.as_str(), "--exact", "--ignored", "--test-threads=1", "--nocapture"])
+            .env(ALONE, dir.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(write_end));
+        let mut child = command.spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break Some(status);
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let status = status.expect("deferred shutdown hung past limit when stderr pipe was full");
+        assert_eq!(status.signal(), Some(libc::SIGTERM), "child must still terminate by SIGTERM: {status:?}");
+    }
+
+    #[test]
+    #[ignore = "run by deferred_shutdown_bounds_full_stderr_pipe_without_blocking"]
+    fn deferred_shutdown_stalled_stderr_child() {
+        let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
+        forwarder().unwrap();
+        *SHUTDOWN_LIMIT_OVERRIDE.lock().unwrap() = Some(Duration::from_millis(400));
+        let moved_file = dir.join("moved");
+        let release_file = dir.join("release");
+        let provider_file = dir.join("provider");
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        *SWEEP_HOOK.lock().unwrap() = Some(Box::new(move || {
+            let _ = entered_tx.send(());
+            std::thread::sleep(Duration::from_secs(30));
+        }));
+        let cancel = Cancel::new();
+        let cancel_runner = cancel.clone();
+        let moved_arg = moved_file.clone();
+        let release_arg = release_file.clone();
+        let script = r#"
+            perl -e '
+                setpgrp(0, 0);
+                $SIG{TERM} = "IGNORE";
+                open my $f, ">", "$ARGV[0].tmp" or die;
+                print $f "$$\n";
+                close $f;
+                rename "$ARGV[0].tmp", $ARGV[0];
+                my $deadline = time() + 30;
+                while (!-e $ARGV[1] && time() < $deadline) { select(undef, undef, undef, 0.02); }
+            ' "$1" "$2" >/dev/null 2>&1 &
+            until [ -s "$1" ]; do sleep 0.02; done
+            exec sleep 30
+        "#;
+        let _sweeping = std::thread::spawn(move || {
+            let _scope = cancellation_scope(Some(cancel_runner));
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", script, "sh"]).arg(&moved_arg).arg(&release_arg);
+            capture_redacted(&mut cmd, Duration::from_secs(30), 1024, None)
+        });
+        wait_for("moved worker to start", || moved_file.exists());
+        cancel.cancel();
+        entered_rx.recv_timeout(Duration::from_secs(10)).expect("user command entered Sweeping");
+
+        let prov_arg = provider_file.clone();
+        let prov_release = release_file.clone();
+        let _provider = std::thread::spawn(move || {
+            let _deadline = deadline_scope(Some(Instant::now() + Duration::from_secs(30)));
+            let mut cmd = Command::new("sh");
+            cmd.args([
+                "-c",
+                r#"echo $$ > "$1.tmp" && mv "$1.tmp" "$1"; i=0; while [ ! -e "$2" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done"#,
+                "sh",
+            ])
+            .arg(&prov_arg)
+            .arg(&prov_release);
+            output(&mut cmd)
+        });
+        wait_for("provider command to start", || provider_file.exists());
+
+        terminate_self(1);
+        std::thread::sleep(Duration::from_secs(10));
+        panic!("still running after shutdown limit elapsed with full stderr pipe");
+    }
+
+    /// B1 regression: deferred shutdown must release `REGISTRY` before writing diagnostics and
+    /// bound a stalled diagnostic sink so Stack still takes the signal's default action.
+    #[test]
+    fn deferred_shutdown_releases_registry_and_bounds_stalled_diagnostic_sink() {
+        let dir = tempfile::tempdir().unwrap();
+        let release = dir.path().join("release");
+        struct ReleaseOnDrop(std::path::PathBuf);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.0, "go\n");
+            }
+        }
+        let _release_guard = ReleaseOnDrop(release);
+        let run = run_alone("deferred_shutdown_stalled_sink_child", dir.path());
+        let shown = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
+        assert_eq!((run.exit_code, run.signal), (None, Some(libc::SIGTERM)), "{shown}");
+        assert!(
+            dir.path().join("registry_unlocked_during_sink").exists(),
+            "REGISTRY must be released before writing shutdown diagnostics\n{shown}"
+        );
+    }
+
+    #[test]
+    #[ignore = "run by deferred_shutdown_releases_registry_and_bounds_stalled_diagnostic_sink"]
+    fn deferred_shutdown_stalled_sink_child() {
+        let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
+        forwarder().unwrap();
+        *SHUTDOWN_LIMIT_OVERRIDE.lock().unwrap() = Some(Duration::from_millis(400));
+        let moved_file = dir.join("moved");
+        let release_file = dir.join("release");
+        let provider_file = dir.join("provider");
+        let unlocked_proof = dir.join("registry_unlocked_during_sink");
+        let unlocked_in_sink = unlocked_proof.clone();
+        let (_stall_tx, stall_rx) = std::sync::mpsc::channel::<()>();
+        let stall_rx = std::sync::Mutex::new(stall_rx);
+        *SHUTDOWN_DIAGNOSTIC_SINK.lock().unwrap() = Some(std::sync::Arc::new(move |bytes: &[u8]| {
+            assert!(
+                std::str::from_utf8(bytes).unwrap_or("").contains("shutdown limit elapsed"),
+                "expected overrun diagnostic payload"
+            );
+            // Prove `REGISTRY` is NOT held while diagnostics are being written: if `forwarder`
+            // held `REGISTRY` across `write_shutdown_diagnostics`, `try_lock()` would fail.
+            let reg = REGISTRY
+                .try_lock()
+                .expect("REGISTRY must not be held while writing shutdown diagnostics");
+            assert_eq!(reg.shutting_down, Some(libc::SIGTERM));
+            drop(reg);
+            std::fs::write(&unlocked_in_sink, "ok\n").unwrap();
+            // Now stall far longer than `shutdown_wait_limit()` to prove the shutdown waiter
+            // bounds the sink and still terminates Stack by SIGTERM.
+            let _ = stall_rx.lock().unwrap().recv_timeout(Duration::from_secs(30));
+        }));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        *SWEEP_HOOK.lock().unwrap() = Some(Box::new(move || {
+            let _ = entered_tx.send(());
+            std::thread::sleep(Duration::from_secs(30));
+        }));
+        let cancel = Cancel::new();
+        let cancel_runner = cancel.clone();
+        let moved_arg = moved_file.clone();
+        let release_arg = release_file.clone();
+        let script = r#"
+            perl -e '
+                setpgrp(0, 0);
+                $SIG{TERM} = "IGNORE";
+                open my $f, ">", "$ARGV[0].tmp" or die;
+                print $f "$$\n";
+                close $f;
+                rename "$ARGV[0].tmp", $ARGV[0];
+                my $deadline = time() + 30;
+                while (!-e $ARGV[1] && time() < $deadline) { select(undef, undef, undef, 0.02); }
+            ' "$1" "$2" >/dev/null 2>&1 &
+            until [ -s "$1" ]; do sleep 0.02; done
+            exec sleep 30
+        "#;
+        let _sweeping = std::thread::spawn(move || {
+            let _scope = cancellation_scope(Some(cancel_runner));
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", script, "sh"]).arg(&moved_arg).arg(&release_arg);
+            capture_redacted(&mut cmd, Duration::from_secs(30), 1024, None)
+        });
+        wait_for("moved worker to start", || moved_file.exists());
+        cancel.cancel();
+        entered_rx.recv_timeout(Duration::from_secs(10)).expect("user command entered Sweeping");
+
+        let prov_arg = provider_file.clone();
+        let prov_release = release_file.clone();
+        let _provider = std::thread::spawn(move || {
+            let _deadline = deadline_scope(Some(Instant::now() + Duration::from_secs(30)));
+            let mut cmd = Command::new("sh");
+            cmd.args([
+                "-c",
+                r#"echo $$ > "$1.tmp" && mv "$1.tmp" "$1"; i=0; while [ ! -e "$2" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done"#,
+                "sh",
+            ])
+            .arg(&prov_arg)
+            .arg(&prov_release);
+            output(&mut cmd)
+        });
+        wait_for("provider command to start", || provider_file.exists());
+
+        terminate_self(1);
+        std::thread::sleep(Duration::from_secs(10));
+        panic!("still running after stalled diagnostic sink budget elapsed");
     }
 
     #[test]
