@@ -2590,7 +2590,12 @@ fn mcp_sigterm_during_provider_overlap_sweeps_user_command_secondary_worker() {
     );
 
     let mut cmd = fixture.command(&["mcp"]);
-    let path_env = format!("{}:{}", bin_dir.display(), std::env::var("PATH").unwrap_or_default());
+    let path_env = format!(
+        "{}:{}:{}",
+        bin_dir.display(),
+        dir.join("bin").display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
     let mut server = cmd
         .env("PATH", path_env)
         .env("STACK_TEST_PROVIDER_READY", &provider_ready)

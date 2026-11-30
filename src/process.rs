@@ -5521,7 +5521,17 @@ mod tests {
         let Some(ready) = std::env::var_os("STACK_ZOMBIE_WORKER_READY").map(std::path::PathBuf::from) else { return };
         let release = std::path::PathBuf::from(std::env::var_os("STACK_ZOMBIE_WORKER_RELEASE").unwrap());
         let marker = std::path::PathBuf::from(std::env::var_os("STACK_ZOMBIE_WORKER_MARKER").unwrap());
-        // SAFETY: isolated test helper moving itself to its own secondary group in the command's session.
+        // `libtest` runs tests on a worker thread rather than the process's thread-group leader;
+        // fork once so the child is single-threaded with `gettid() == getpid()`, then move to a
+        // secondary group, spawn a gated sibling thread, and exit ONLY the leader thread.
+        // SAFETY: isolated test helper binary with main thread parked in libtest.
+        let forked = unsafe { libc::fork() };
+        assert!(forked >= 0, "fork failed: {}", io::Error::last_os_error());
+        if forked > 0 {
+            // SAFETY: exit parent helper without disturbing the forked worker.
+            unsafe { libc::_exit(0) };
+        }
+        // SAFETY: child is single-threaded and moving itself to its own secondary group in the command's session.
         unsafe {
             assert_eq!(libc::setpgid(0, 0), 0);
             libc::signal(libc::SIGTERM, libc::SIG_IGN);
@@ -5529,7 +5539,7 @@ mod tests {
         let pid = std::process::id();
         // SAFETY: gettid has no preconditions.
         let tid = unsafe { libc::syscall(libc::SYS_gettid) };
-        assert_eq!(tid as u32, pid, "helper must run on thread-group leader");
+        assert_eq!(tid as u32, pid, "forked helper must run on thread-group leader");
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _ = started_tx.send(());
