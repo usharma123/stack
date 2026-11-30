@@ -241,15 +241,16 @@ the command and sweeps everything it started that is still in its session (see
 [guarantees](guarantees.md)) and returns `timed_out` (CLI exit 124), with the output so far
 and `cleanup` status (`confirmed`, `unverifiable`, or `still_running`) in
 `error.details[0].cleanup` for captured timeouts (`--json` and MCP; plain CLI prints the
-diagnostic to stderr); when cleanup cannot be confirmed, the error says so instead of claiming
-the command was killed. Outgoing HTTP connections
+diagnostic to stderr); when cleanup cannot be confirmed, the error says so instead of confirming
+session cleanup. Outgoing HTTP connections
 (OCI registry requests and `stack setup` downloads) share the remaining deadline across resolved
 addresses, except that each started TCP connect attempt uses at least a 10 ms socket timeout, so a
 tight budget may stop after fewer addresses or overrun a sub-10 ms remainder by up to 10 ms.
 
 A runner that cancels Stack with SIGTERM (or SIGINT, SIGHUP, unless inherited as ignored)
-cancels the command: Stack passes the signal on to the command's process group, waits up to 10
-seconds, then kills the group; a second signal kills it at once. For timed, `--json` and MCP
+cancels the command: Stack passes the signal on to the command's process group, begins a
+10-second grace when the waiter observes the first forward, and triggers group cleanup at the
+next wait check if a second signal comes or the grace expires. For timed, `--json` and MCP
 runs, forwarding the signal also sweeps secondary process groups in the command's session even
 if the wrapper exits promptly on the first signal (while leaving processes that completed
 `setsid` before targeting running); if cleanup is unconfirmed, `--json` and MCP add
@@ -258,9 +259,9 @@ up their original process group. With `--json` the result is still printed (`exi
 and `signal` for a command the signal ended). When only user commands are running, `stack mcp`
 does the same, answers those calls, starts nothing more, and exits `128 + signal`; if a
 non-passing provider command (such as `stack_doctor`) overlaps a running user command when the
-signal arrives, Stack closes new admissions, defers its default termination until active user
-commands finish sweeping their sessions (or the shutdown wait limit elapses), writes any
-unconfirmed cleanup to stderr, and terminates with that signal without waiting to emit MCP
+signal arrives, Stack closes new admissions, defers its default termination for a cooperative
+retirement wait (bounded at 17 seconds, including a bounded best-effort stderr flush for any
+unconfirmed cleanup reports), and terminates with that signal without waiting to emit MCP
 replies. MCP `notifications/cancelled` sweeps the command's session when received before the
 retirement decision closes and has no response. Send SIGTERM, not SIGKILL: Stack cannot pass a
 SIGKILL on.
@@ -281,10 +282,13 @@ checkouts are answered meanwhile. Calls on the same checkout run one at a time, 
 they arrived. At most 16 calls run at once; others wait their turn without holding a thread, and
 once 256 calls are waiting a new `tools/call` is refused at once with JSON-RPC error `-32000`
 (`data.retryable: true`): retry it once some finish. When the client closes the server's input,
-every call it already accepted still runs and is answered before the server exits. A signal
-that ends the server (one passed on to a call's command) lets the calls running finish and be
-answered; calls still waiting then never start and are not answered, and a batch they were in
-still gets its other responses. A call counts as running once its tool is about to be called and
+every call it already accepted still runs and is answered before the server exits. When only user
+commands are named, a signal that ends the server (one passed on to a call's command) lets the
+calls running finish and be answered; calls still waiting then never start and are not answered,
+and a batch they were in still gets its other responses. If a non-passing provider command
+overlaps a running user command when the signal arrives, deferred shutdown sweeps active user
+commands and can terminate the transport before replies are written (see
+[Timeouts](#timeouts)). A call counts as running once its tool is about to be called and
 no such signal has been seen: one given a thread just before the signal is dropped the same way. One message (or batch) is one line of at most 4 MiB: a longer
 line is skipped unread and answered with JSON-RPC error `-32600` (`id: null`,
 `data.limit`), and the session goes on as before. At most 16 lines read wait to be handled;

@@ -97,7 +97,7 @@ echo 'stack run --timeout ends the task with the call'
 status=0
 PROBE=plain within "$calls" stack run --timeout 3s probe >"$T/deadline-plain.out" 2>&1 || status=$?
 [[ "$status" == 124 ]] || fail "plain: exit $status: $(cat "$T/deadline-plain.out")"
-grep -q 'was killed' "$T/deadline-plain.out" || fail "plain: expected confirmed cleanup diagnostic: $(cat "$T/deadline-plain.out")"
+grep -q 'session cleanup confirmed' "$T/deadline-plain.out" || fail "plain: expected confirmed cleanup diagnostic: $(cat "$T/deadline-plain.out")"
 cut_short plain
 
 echo 'stack run --json --timeout ends the task with the call'

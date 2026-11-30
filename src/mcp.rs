@@ -1027,12 +1027,12 @@ fn reported(outcome: Result<Value>, released: Result<()>) -> Result<Value> {
     }
 }
 
-/// Human-readable summary for a command that hit its deadline, never claiming the command
-/// was killed unless session cleanup was confirmed.
+/// Human-readable summary for a command that hit its deadline, describing what cleanup
+/// observations established rather than claiming the wrapper was killed.
 pub fn timed_out_message(timeout: Duration, cleanup: &crate::process::Cleanup) -> String {
     match cleanup {
         crate::process::Cleanup::Confirmed => {
-            format!("command did not finish within {}s and was killed", timeout.as_secs())
+            format!("command did not finish within {}s; session cleanup confirmed", timeout.as_secs())
         }
         crate::process::Cleanup::Unverifiable { reason, pids } => {
             if pids.is_empty() {
@@ -1652,7 +1652,7 @@ mod tests {
             "raise --timeout",
         );
         assert_eq!(confirmed.code, "timed_out");
-        assert!(confirmed.message.contains("and was killed"), "{}", confirmed.message);
+        assert!(confirmed.message.contains("session cleanup confirmed"), "{}", confirmed.message);
         assert_eq!(confirmed.details[0]["cleanup"]["status"], "confirmed");
 
         let unverifiable = timed_out(

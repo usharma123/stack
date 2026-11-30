@@ -148,23 +148,31 @@ the lease is kept and `owner_unknown` says
   attempt reaping on inspection errors). When `SIGTERM`/`SIGINT`/`SIGHUP` arrives while a user
   command overlaps one of Stack's own non-passing provider commands (such as `stack_doctor`
   alongside `stack_exec` over MCP), Stack closes new command admissions and defers its default
-  termination action until active user commands finish retiring and sweeping their sessions (or
-  a 17-second shutdown wait limit elapses), writing any unconfirmed cleanup or shutdown-limit
-  overrun to stderr before terminating with that signal.
+  termination action for a cooperative 17-second retirement wait (starting when the shutdown
+  waiter begins) until active user commands finish retiring and sweeping their sessions, while
+  keeping signal dispatch active for subsequent signals. Unconfirmed cleanup reports from
+  retiring user commands are preserved through each command's signal-arrival boundary (identified
+  by command name and PID), written best-effort to stderr outside the process registry within a
+  bounded portion of that 17-second limit so a blocked stderr pipe cannot hang shutdown, and CLI
+  and MCP return paths yield to the deferred-shutdown owner so Stack terminates with the original
+  signal rather than exiting normally.
   **Limits:** `cleanup.status: "confirmed"` means two consecutive complete scans of the process
-  table observed no remaining live processes or thread groups in the session within the sweep's
-  limits (reducing a fork race, though two clean observations alone cannot atomically prove a
-  secondary worker did not fork and exit behind a pass's PID snapshot without kernel
-  containment). The two-second session sweep limit is a cooperative deadline checked between
-  scans, during enumeration and between member signals (blocking syscalls or directory reads can
-  overrun slightly); leader reaping waits up to one second outside the process registry before
-  handing an unstopped leader to a background reaper thread and reporting `still_running` (as
-  last observed) only if cleanup was otherwise confirmed (any earlier `unverifiable` status is
-  retained); on macOS, the two-second helper startup limit bounds the post-spawn handshake after
-  `spawn()` returns (pre-exec setup runs during spawn under the registry lock), and the 500 ms
-  helper shutdown limit bounds waiting for EOF on the helper's acknowledgement pipe rather than
-  waiting for helper process exit. On plain `--timeout`, the command's computed wait begins after
-  spawn and macOS helper setup return, so startup overhead can consume time outside that wait.
+  table (assuming a stable `/proc` view on Linux) observed no remaining live processes or thread
+  groups in the session within the sweep's limits (reducing a fork race, though two clean
+  observations alone cannot atomically prove a secondary worker did not fork and exit behind a
+  pass's PID snapshot without kernel containment; an incomplete or unbound result on an earlier
+  pass can clear if two clean passes follow before the budget expires). The two-second session
+  sweep limit is a cooperative deadline checked between scans, during per-PID enumeration and
+  between member signals (blocking syscalls or directory reads precede per-PID budget checks and
+  can overrun without a known maximum); leader reaping waits up to one second outside the process
+  registry before handing an unstopped leader to a background reaper thread and reporting
+  `still_running` (last observed) only if cleanup was otherwise confirmed (any earlier
+  `unverifiable` status is retained); on macOS, the two-second helper startup limit bounds the
+  post-spawn handshake after `spawn()` returns (pre-exec setup runs during spawn under the
+  registry lock), and the 500 ms helper shutdown limit bounds waiting for EOF on the helper's
+  acknowledgement pipe rather than waiting for helper process exit. On plain `--timeout`, the
+  command's computed wait begins after spawn and macOS helper setup return, so startup overhead
+  can consume time outside that wait.
   Cleanup is reported as `unverifiable` (never `confirmed`) whenever observation is incomplete —
   a mismatched `/proc` PID namespace, `/proc` mounted with `hidepid`, ambiguous stacked `/proc`
   mounts or unreadable `mountinfo`, directory iteration errors, or unreadable live processes or
@@ -175,15 +183,16 @@ the lease is kept and `owner_unknown` says
   nonblocking reaping fails, or when the sweep budget expires after signals were sent before
   survival could be re-observed. Processes Stack lacks permission to kill (another user's, after
   `sudo`) persist and are reported as `still_running` (last observed) or `unverifiable`. When
-  cleanup is not confirmed, Stack never claims the command was killed: timeouts keep exit 124
-  (`timed_out`) and report `cleanup` (`"confirmed"`, `"unverifiable"`, or `"still_running"`, with
-  `reason` and last-observed `pids`) in `error.details[0].cleanup` for captured timeouts after
-  command start and on stderr for plain CLI; unconfirmed interruptions add `data.cleanup` in
-  `--json`/MCP results and write to stderr on plain CLI; wait or pipe-read errors after spawn
+  cleanup is not confirmed, Stack reports that instead of confirming session cleanup: timeouts
+  keep exit 124 (`timed_out`) and report `cleanup` (`"confirmed"`, `"unverifiable"`, or
+  `"still_running"`, with `reason` and last-observed `pids`, plus `reap_error` if leader reaping
+  also failed) in `error.details[0]` for captured timeouts after command start and on stderr for
+  plain CLI; unconfirmed interruptions add `data.cleanup` in `--json`/MCP results and write to
+  stderr on plain CLI; wait, pipe-read, or standalone consuming-wait/reap failures after spawn
   retain `exec_failed` while surfacing any observed exit status, reap error and teardown cleanup
-  status (omitting `cleanup` when no session sweep ran). A command that ends by itself in time
-  (with no deadline expiry, cancellation or forwarded signal) keeps what it started outside its
-  primary group, as before.
+  status (omitting `cleanup` when no cleanup outcome was recorded). A command that ends by itself
+  in time (with no deadline expiry, cancellation or forwarded signal) keeps what it started
+  outside its primary group, as before.
 - **`down` confirms only what is gone.** `down` reports a checkout confirmed only once its
   services' processes are gone, their ports closed, and no command Stack started for it
   (`exec`, `run`, an MCP call) still runs, or could be shown to. `down` itself signals no such
