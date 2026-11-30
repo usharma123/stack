@@ -2642,11 +2642,67 @@ fn write_stderr_direct(mut bytes: &[u8]) {
     }
 }
 
+/// Maximum concurrent best-effort stderr writer threads for explicit MCP cancellation warnings.
+/// Kept at 1 so an unread stderr pipe cannot accumulate blocked threads across repeated
+/// cancellations; additional warnings while that writer is occupied are dropped and counted.
+#[cfg(unix)]
+const MAX_BEST_EFFORT_STDERR_WRITERS: usize = 1;
+
+#[cfg(unix)]
+static BEST_EFFORT_STDERR_IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(unix)]
+static BEST_EFFORT_STDERR_DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(unix)]
+struct BestEffortWriterSlot;
+
+#[cfg(unix)]
+impl BestEffortWriterSlot {
+    fn try_acquire() -> Option<Self> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let mut current = BEST_EFFORT_STDERR_IN_FLIGHT.load(SeqCst);
+        loop {
+            if current >= MAX_BEST_EFFORT_STDERR_WRITERS {
+                return None;
+            }
+            match BEST_EFFORT_STDERR_IN_FLIGHT.compare_exchange_weak(current, current + 1, SeqCst, SeqCst) {
+                Ok(_) => return Some(Self),
+                Err(next) => current = next,
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for BestEffortWriterSlot {
+    fn drop(&mut self) {
+        BEST_EFFORT_STDERR_IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Number of best-effort cancellation stderr warnings dropped because the single bounded writer
+/// slot was already occupied (or its thread could not be spawned).
+#[cfg(unix)]
+pub fn best_effort_stderr_dropped() -> u64 {
+    BEST_EFFORT_STDERR_DROPPED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(not(unix))]
+pub fn best_effort_stderr_dropped() -> u64 {
+    0
+}
+
 /// Best-effort diagnostic write bounded by `budget` independently of the sink (pipe, TTY, or test
 /// hook). Never holds `REGISTRY`. If the bounded writer thread cannot be spawned, the write is
 /// skipped immediately rather than risking a blocking write on `STDERR_FILENO`.
 #[cfg(unix)]
 fn write_shutdown_diagnostics(bytes: &[u8], budget: Duration) {
+    write_bounded_stderr(bytes, budget, None);
+}
+
+#[cfg(unix)]
+fn write_bounded_stderr(bytes: &[u8], budget: Duration, slot: Option<BestEffortWriterSlot>) {
     if bytes.is_empty() || budget.is_zero() {
         return;
     }
@@ -2656,6 +2712,7 @@ fn write_shutdown_diagnostics(bytes: &[u8], budget: Duration) {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
     let payload = bytes.to_vec();
+    let counted = slot.is_some();
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let spawned = {
         #[cfg(test)]
@@ -2663,11 +2720,13 @@ fn write_shutdown_diagnostics(bytes: &[u8], budget: Duration) {
         #[cfg(not(test))]
         let force_fail = false;
         if force_fail {
+            drop(slot);
             Err(io::Error::new(io::ErrorKind::WouldBlock, "injected thread spawn failure"))
         } else {
             std::thread::Builder::new()
                 .name("stack-shutdown-stderr".into())
                 .spawn(move || {
+                    let _slot = slot;
                     #[cfg(test)]
                     if let Some(sink) = test_sink {
                         sink(&payload);
@@ -2683,6 +2742,8 @@ fn write_shutdown_diagnostics(bytes: &[u8], budget: Duration) {
         #[cfg(test)]
         on_shutdown_diag_budget_start();
         let _ = done_rx.recv_timeout(budget);
+    } else if counted {
+        BEST_EFFORT_STDERR_DROPPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -2751,11 +2812,20 @@ pub fn deferred_shutdown_active() -> bool {
 }
 
 /// Write `bytes` best-effort to stderr within `budget`, without holding `REGISTRY` or Rust's
-/// global `StderrLock`. If the bounded writer thread cannot be spawned, the write is skipped
-/// immediately rather than blocking.
+/// global `StderrLock`. At most [`MAX_BEST_EFFORT_STDERR_WRITERS`] (1) writer thread may be
+/// outstanding at a time so an unread stderr pipe cannot accumulate blocked threads; additional
+/// warnings while that slot is occupied (or if the writer thread cannot spawn) are dropped and
+/// counted in [`best_effort_stderr_dropped`].
 #[cfg(unix)]
 pub fn write_best_effort_stderr(bytes: &[u8], budget: Duration) {
-    write_shutdown_diagnostics(bytes, budget);
+    if bytes.is_empty() || budget.is_zero() {
+        return;
+    }
+    let Some(slot) = BestEffortWriterSlot::try_acquire() else {
+        BEST_EFFORT_STDERR_DROPPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        return;
+    };
+    write_bounded_stderr(bytes, budget, Some(slot));
 }
 
 #[cfg(not(unix))]
@@ -6652,6 +6722,96 @@ mod tests {
 
         wait_for_deferred_shutdown();
         std::process::exit(143);
+    }
+
+    /// S1 regression: explicit MCP cancellation stderr warnings cap outstanding blocked writers at
+    /// one, drop and count additional warnings while that writer is occupied, and accept new
+    /// warnings again once the writer finishes.
+    #[test]
+    fn best_effort_stderr_caps_concurrent_writers_and_counts_drops() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = run_alone("best_effort_stderr_caps_writers_child", dir.path());
+        let shown = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
+        assert_eq!((run.exit_code, run.signal), (Some(0), None), "{shown}");
+    }
+
+    #[test]
+    #[ignore = "run by best_effort_stderr_caps_concurrent_writers_and_counts_drops"]
+    fn best_effort_stderr_caps_writers_child() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        if std::env::var_os(ALONE).is_none() {
+            return;
+        }
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let (first_entered_tx, first_entered_rx) = std::sync::mpsc::channel();
+        let (release_first_tx, release_first_rx) = std::sync::mpsc::channel();
+        let (after_release_tx, after_release_rx) = std::sync::mpsc::channel();
+        let first_entered_tx = std::sync::Mutex::new(Some(first_entered_tx));
+        let release_first_rx = std::sync::Mutex::new(release_first_rx);
+        let after_release_tx = std::sync::Mutex::new(after_release_tx);
+        let calls_in_sink = std::sync::Arc::clone(&calls);
+
+        *SHUTDOWN_DIAGNOSTIC_SINK.lock().unwrap() = Some(std::sync::Arc::new(move |bytes: &[u8]| {
+            let n = calls_in_sink.fetch_add(1, SeqCst) + 1;
+            if n == 1 {
+                if let Some(tx) = first_entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                release_first_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(30))
+                    .expect("first writer release watchdog expired");
+            } else {
+                let text = String::from_utf8_lossy(bytes).into_owned();
+                let _ = after_release_tx.lock().unwrap().send(text);
+            }
+        }));
+
+        // First call starts the single writer and returns after its short budget while writer #1
+        // remains stalled in the sink.
+        let (budget_ready_tx, budget_ready_rx) = std::sync::mpsc::channel();
+        let wait_started = std::thread::spawn(move || {
+            first_entered_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("first writer entered sink");
+            budget_ready_tx.send(()).expect("budget gate dropped");
+        });
+        *SHUTDOWN_DIAG_BUDGET_GATE.lock().unwrap() = Some(Box::new(move || {
+            budget_ready_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("first writer did not enter sink before budget started");
+        }));
+        write_best_effort_stderr(b"first warning\n", Duration::from_millis(50));
+        wait_started.join().unwrap();
+        assert_eq!(calls.load(SeqCst), 1, "first writer must have started");
+
+        // Additional calls while the slot is occupied must not spawn more writers and must be counted.
+        write_best_effort_stderr(b"dropped-1\n", Duration::from_millis(50));
+        write_best_effort_stderr(b"dropped-2\n", Duration::from_millis(50));
+        assert_eq!(
+            calls.load(SeqCst),
+            1,
+            "capped best-effort writer must drop extra warnings instead of spawning more threads"
+        );
+        assert_eq!(
+            best_effort_stderr_dropped(),
+            2,
+            "dropped warnings while the writer slot is occupied must be counted"
+        );
+
+        // Once the first writer completes and releases the slot, a subsequent warning is written.
+        release_first_tx.send(()).expect("first writer exited early");
+        wait_for("first writer slot to be released", || BEST_EFFORT_STDERR_IN_FLIGHT.load(SeqCst) == 0);
+        write_best_effort_stderr(b"after-release\n", Duration::from_secs(5));
+        assert_eq!(
+            after_release_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("subsequent warning written after slot release"),
+            "after-release\n"
+        );
+        assert_eq!(calls.load(SeqCst), 2, "writer slot must be reusable after release");
+        assert_eq!(best_effort_stderr_dropped(), 2, "no further drops after slot release");
     }
 
     #[test]
