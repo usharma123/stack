@@ -2722,14 +2722,16 @@ pub fn wait_for_deferred_shutdown() {
             std::thread::park_timeout(rem);
         }
     };
-    if let Some(signal) = registry().shutting_down {
+    let shutting_down = registry().shutting_down;
+    if let Some(signal) = shutting_down {
         park_for_shutdown(signal);
     }
     let arrival = ARRIVALS.load(SeqCst);
     if arrival > HANDLED.load(SeqCst) {
         settle(arrival);
     }
-    if let Some(signal) = registry().shutting_down {
+    let shutting_down = registry().shutting_down;
+    if let Some(signal) = shutting_down {
         park_for_shutdown(signal);
     }
 }
@@ -2845,6 +2847,34 @@ fn drain_nonblocking_pipe(fd: libc::c_int) {
 #[cfg(unix)]
 fn registry() -> std::sync::MutexGuard<'static, Registry> {
     REGISTRY.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(unix)]
+fn try_lock_registry() -> Option<std::sync::MutexGuard<'static, Registry>> {
+    match REGISTRY.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+#[cfg(unix)]
+fn try_lock_registry_until(deadline: Instant) -> Option<std::sync::MutexGuard<'static, Registry>> {
+    if let Some(guard) = try_lock_registry() {
+        return Some(guard);
+    }
+    let mut step = Duration::from_millis(1);
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return try_lock_registry();
+        }
+        std::thread::sleep(step.min(rem));
+        if let Some(guard) = try_lock_registry() {
+            return Some(guard);
+        }
+        step = (step * 2).min(Duration::from_millis(10));
+    }
 }
 
 /// Signals reported so far: each report carries its number, taken as the handler's first act.
@@ -3081,26 +3111,22 @@ fn forwarder() -> io::Result<()> {
                     let mut shutdown: Option<(libc::c_int, Instant, Duration)> = None;
                     loop {
                         if let Some((sig, wait_deadline, diag_budget)) = shutdown {
+                            // Never block on `REGISTRY` past `wait_deadline` if another thread
+                            // stalls while holding it.
+                            let Some(mut reg) = try_lock_registry_until(wait_deadline) else {
+                                finalize_deferred_shutdown(sig, diag_budget, Vec::new(), Vec::new(), true);
+                            };
                             if Instant::now() >= wait_deadline {
-                                // Deadline reached: never block on `REGISTRY` if another thread
-                                // holds it.
-                                match REGISTRY.try_lock() {
-                                    Ok(mut reg) => {
-                                        let (diagnostics, unretired) = snapshot_shutdown_state(&mut reg, sig);
-                                        drop(reg);
-                                        finalize_deferred_shutdown(sig, diag_budget, diagnostics, unretired, false);
-                                    }
-                                    Err(_) => {
-                                        finalize_deferred_shutdown(sig, diag_budget, Vec::new(), Vec::new(), true);
-                                    }
-                                }
+                                let (diagnostics, unretired) = snapshot_shutdown_state(&mut reg, sig);
+                                drop(reg);
+                                finalize_deferred_shutdown(sig, diag_budget, diagnostics, unretired, false);
                             }
-                            let mut reg = registry();
                             if !reg.commands.iter().any(|c| c.is_live_eligible(sig)) {
                                 let diagnostics: Vec<String> = reg.shutdown_unconfirmed.drain(..).collect();
                                 drop(reg);
                                 finalize_deferred_shutdown(sig, diag_budget, diagnostics, Vec::new(), false);
                             }
+                            drop(reg);
                         }
 
                         let mut pfds = [
@@ -3143,7 +3169,13 @@ fn forwarder() -> io::Result<()> {
                         drop(READER_GATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
                         let signal = libc::c_int::from(record[0]);
                         let arrival = u64::from_ne_bytes(record[8..].try_into().expect("eight bytes"));
-                        let mut registry = registry();
+                        let mut registry = match shutdown {
+                            Some((shutdown_sig, wait_deadline, diag_budget)) => match try_lock_registry_until(wait_deadline) {
+                                Some(reg) => reg,
+                                None => finalize_deferred_shutdown(shutdown_sig, diag_budget, Vec::new(), Vec::new(), true),
+                            },
+                            None => registry(),
+                        };
                         let (targets, goes_on) = decide(&mut registry.commands, arrival, signal);
                         for (group, leader) in &targets {
                             if u32::try_from(*group).is_ok_and(|pid| inspect_waitable_pid(pid) == Waitability::Waitable) {
@@ -6488,6 +6520,137 @@ mod tests {
         // diagnostic writer budget and releasing the sink only after main is in the exit wait.
         wait_for_deferred_shutdown();
         std::fs::write(&early_exit_file, "143\n").unwrap();
+        std::process::exit(143);
+    }
+
+    /// B1 regression: `wait_for_deferred_shutdown` must release `REGISTRY` before parking so the
+    /// signal dispatcher can still acquire `REGISTRY`, deliver saved unconfirmed warnings, and
+    /// terminate Stack within its shutdown bound even when main enters the exit wait before the
+    /// dispatcher takes its next registry snapshot.
+    #[test]
+    fn deferred_shutdown_exit_waiter_releases_registry_before_parking() {
+        let dir = tempfile::tempdir().unwrap();
+        let release = dir.path().join("release");
+        struct ReleaseOnDrop(std::path::PathBuf);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.0, "go\n");
+            }
+        }
+        let _release_guard = ReleaseOnDrop(release);
+        let run = run_alone("deferred_shutdown_exit_waiter_releases_registry_child", dir.path());
+        let shown = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
+        assert_eq!((run.exit_code, run.signal), (None, Some(libc::SIGTERM)), "{shown}");
+        assert!(
+            dir.path().join("entered_exit_wait").exists(),
+            "main thread must have entered wait_for_deferred_shutdown before releasing dispatcher\n{shown}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("registry_state")).unwrap_or_default().trim(),
+            "unlocked",
+            "wait_for_deferred_shutdown must not hold REGISTRY while parked\n{shown}"
+        );
+        assert!(
+            run.stderr.contains("cleanup could not be confirmed") && run.stderr.contains("no longer waitable"),
+            "dispatcher must acquire REGISTRY and deliver the saved unconfirmed warning\n{shown}"
+        );
+    }
+
+    #[test]
+    #[ignore = "run by deferred_shutdown_exit_waiter_releases_registry_before_parking"]
+    fn deferred_shutdown_exit_waiter_releases_registry_child() {
+        let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
+        forwarder().unwrap();
+        *SHUTDOWN_LIMIT_OVERRIDE.lock().unwrap() = Some(Duration::from_millis(600));
+        let user_pid_file = dir.join("user_pid");
+        let provider_file = dir.join("provider");
+        let release_file = dir.join("release");
+        let entered_wait_file = dir.join("entered_exit_wait");
+        let registry_state_file = dir.join("registry_state");
+
+        // Pause the dispatcher right after it claims `registry.shutting_down` and drops `REGISTRY`
+        // (before it enters the shutdown loop's registry snapshot), and release it only after main
+        // has entered `wait_for_deferred_shutdown()`'s park.
+        let (release_disp_tx, release_disp_rx) = std::sync::mpsc::channel();
+        *SHUTDOWN_WAIT_HOOK.lock().unwrap() = Some(Box::new(move || {
+            release_disp_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("SHUTDOWN_WAIT_HOOK watchdog expired before exit wait entered");
+        }));
+        let entered_in_hook = entered_wait_file.clone();
+        let state_in_hook = registry_state_file.clone();
+        *SHUTDOWN_EXIT_WAIT_HOOK.lock().unwrap() = Some(Box::new(move || {
+            let state = match REGISTRY.try_lock() {
+                Ok(guard) => {
+                    drop(guard);
+                    "unlocked\n"
+                }
+                Err(_) => "locked\n",
+            };
+            std::fs::write(&state_in_hook, state).unwrap();
+            std::fs::write(&entered_in_hook, "waiting\n").unwrap();
+            release_disp_tx
+                .send(())
+                .expect("SHUTDOWN_WAIT_HOOK dropped before exit wait");
+        }));
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_sweep_tx, release_sweep_rx) = std::sync::mpsc::channel();
+        *SWEEP_HOOK.lock().unwrap() = Some(Box::new(move || {
+            entered_tx.send(()).expect("entered_rx dropped");
+            release_sweep_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("SWEEP_HOOK watchdog expired");
+        }));
+
+        let cancel = Cancel::new();
+        let cancel_runner = cancel.clone();
+        let user_pid_arg = user_pid_file.clone();
+        let user_cmd = std::thread::spawn(move || {
+            let _scope = cancellation_scope(Some(cancel_runner));
+            let _hook = on_next_spawn(Box::new(move |pid| {
+                let tmp = user_pid_arg.with_extension("tmp");
+                std::fs::write(&tmp, format!("{pid}\n")).unwrap();
+                std::fs::rename(&tmp, &user_pid_arg).unwrap();
+            }));
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", "exec sleep 30"]);
+            capture_redacted(&mut cmd, Duration::from_secs(30), 1024, None)
+        });
+        wait_for("user command pid to be recorded", || user_pid_file.exists());
+        let user_pid = pid_in(&user_pid_file).unwrap();
+
+        let prov_arg = provider_file.clone();
+        let prov_release = release_file.clone();
+        let provider = std::thread::spawn(move || {
+            let _deadline = deadline_scope(Some(Instant::now() + Duration::from_secs(30)));
+            let mut cmd = Command::new("sh");
+            cmd.args([
+                "-c",
+                r#"echo $$ > "$1.tmp" && mv "$1.tmp" "$1"; i=0; while [ ! -e "$2" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done"#,
+                "sh",
+            ])
+            .arg(&prov_arg)
+            .arg(&prov_release);
+            output(&mut cmd)
+        });
+        wait_for("provider command to start", || provider_file.exists());
+
+        cancel.cancel();
+        entered_rx.recv_timeout(Duration::from_secs(10)).expect("user command reached Sweeping");
+        terminate_self(1);
+        wait_for("deferred shutdown to claim shutting_down", || registry().shutting_down == Some(libc::SIGTERM));
+
+        // Force unconfirmed cleanup on the retiring user command, then let both workers finish
+        // while the dispatcher is still paused before its shutdown snapshot.
+        let mut raw_status: libc::c_int = 0;
+        // SAFETY: reaping our own already-killed test child out-of-band.
+        assert_eq!(unsafe { libc::waitpid(user_pid, &mut raw_status, 0) }, user_pid);
+        release_sweep_tx.send(()).expect("SWEEP_HOOK exited early");
+        let _ = user_cmd.join().unwrap();
+        let _ = provider.join().unwrap();
+
+        wait_for_deferred_shutdown();
         std::process::exit(143);
     }
 
