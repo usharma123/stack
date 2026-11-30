@@ -2536,6 +2536,42 @@ fn on_shutdown_wait_start() {
 static SHUTDOWN_DIAGNOSTIC_SINK: std::sync::Mutex<Option<std::sync::Arc<dyn Fn(&[u8]) + Send + Sync>>> =
     std::sync::Mutex::new(None);
 
+/// Optional test hook invoked in [`write_shutdown_diagnostics`] after spawning the writer thread
+/// and before starting `done_rx.recv_timeout(budget)`, so tests can establish ordering before the
+/// diagnostic budget clock begins.
+#[cfg(all(unix, test))]
+#[allow(clippy::type_complexity)]
+static SHUTDOWN_DIAG_BUDGET_GATE: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> = std::sync::Mutex::new(None);
+
+#[cfg(all(unix, test))]
+fn on_shutdown_diag_budget_start() {
+    let hook = SHUTDOWN_DIAG_BUDGET_GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Optional test hook invoked in [`wait_for_deferred_shutdown`] right as a returning caller enters
+/// the deferred-shutdown park, proving it actually reached the exit wait before a diagnostic sink
+/// is released.
+#[cfg(all(unix, test))]
+#[allow(clippy::type_complexity)]
+static SHUTDOWN_EXIT_WAIT_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> = std::sync::Mutex::new(None);
+
+#[cfg(all(unix, test))]
+fn on_enter_deferred_shutdown_wait() {
+    let hook = SHUTDOWN_EXIT_WAIT_HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 #[cfg(unix)]
 fn shutdown_wait_limit() -> Duration {
     #[cfg(test)]
@@ -2644,6 +2680,8 @@ fn write_shutdown_diagnostics(bytes: &[u8], budget: Duration) {
         }
     };
     if spawned.is_ok() {
+        #[cfg(test)]
+        on_shutdown_diag_budget_start();
         let _ = done_rx.recv_timeout(budget);
     }
 }
@@ -2674,6 +2712,8 @@ fn format_shutdown_diagnostic(program: &str, pid: i32, cleanup: &Cleanup, reap_e
 pub fn wait_for_deferred_shutdown() {
     use std::sync::atomic::Ordering::SeqCst;
     let park_for_shutdown = |signal: libc::c_int| -> ! {
+        #[cfg(test)]
+        on_enter_deferred_shutdown_wait();
         let deadline = Instant::now() + shutdown_wait_limit() + Duration::from_secs(2);
         loop {
             let Some(rem) = deadline.checked_duration_since(Instant::now()).filter(|r| !r.is_zero()) else {
@@ -5262,6 +5302,10 @@ mod tests {
         }
         let marker_written = marker.exists();
         assert_eq!((run.exit_code, run.signal), (None, Some(libc::SIGTERM)), "{shown}");
+        assert!(
+            dir.path().join("survived_first_signal").exists(),
+            "child must prove the ignoring wrapper remained alive and Running after first SIGTERM before sending the second\n{shown}"
+        );
         assert!(elapsed < Duration::from_secs(20), "second signal did not release before 60s grace ({elapsed:?})\n{shown}");
         assert!(provider_gone, "provider command {provider_pid:?} survived\n{shown}");
         assert!(moved_gone, "secondary-group worker {moved_pid:?} survived second signal during provider overlap\n{shown}");
@@ -5281,6 +5325,7 @@ mod tests {
         let release_file = dir.join("release");
         let marker_file = dir.join("marker");
         let provider_file = dir.join("provider");
+        let survived_file = dir.join("survived_first_signal");
         let script = r#"
             trap '' TERM
             exec perl -e '
@@ -5338,12 +5383,21 @@ mod tests {
         let provider_pid = pid_in(&provider_file).unwrap();
 
         // First SIGTERM starts deferred shutdown and kills the provider, while the ignoring
-        // wrapper stays in Phase::Running waiting on the 60s grace.
+        // wrapper stays alive and in Phase::Running waiting on the 60s grace.
         terminate_self(1);
         wait_for("first SIGTERM handled and provider dead", || {
             HANDLED.load(SeqCst) >= 1 && !alive(provider_pid) && registry().shutting_down == Some(libc::SIGTERM)
         });
-        assert!(alive(moved_pid as i32), "ignoring wrapper/worker must still be alive after first SIGTERM");
+        assert!(alive(leader_sid as i32), "ignoring session leader {leader_sid} must still be alive after first SIGTERM");
+        assert!(alive(moved_pid as i32), "secondary-group worker {moved_pid} must still be alive after first SIGTERM");
+        assert!(
+            registry()
+                .commands
+                .iter()
+                .any(|c| c.passing && c.group == leader_sid as i32 && c.phase == Phase::Running && c.forwarded == 1),
+            "ignoring wrapper must still be in Phase::Running with forwarded == 1 before second SIGTERM"
+        );
+        std::fs::write(&survived_file, "ok\n").unwrap();
         // Second SIGTERM during deferred shutdown must immediately expire grace and sweep.
         terminate_self(2);
         std::thread::sleep(Duration::from_secs(20));
@@ -5378,6 +5432,10 @@ mod tests {
         }
         let marker_written = marker.exists();
         assert_eq!((run.exit_code, run.signal), (None, Some(libc::SIGTERM)), "{shown}");
+        assert!(
+            dir.path().join("survived_first_signal").exists(),
+            "child must prove the ignoring wrapper survived first SIGTERM and stayed Running before advancing grace\n{shown}"
+        );
         assert!(provider_gone, "provider command {provider_pid:?} survived\n{shown}");
         assert!(moved_gone, "secondary-group worker {moved_pid:?} survived grace expiry during provider overlap\n{shown}");
         assert!(!marker_written, "secondary-group worker wrote marker after Stack exited\n{shown}");
@@ -5389,11 +5447,15 @@ mod tests {
         use std::sync::atomic::Ordering::SeqCst;
         let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
         forwarder().unwrap();
-        *CANCEL_GRACE_OVERRIDE.lock().unwrap() = Some(Duration::from_millis(400));
+        // Hold grace open until this test has explicitly proven the wrapper survived the first
+        // SIGTERM and is still in Phase::Running, then expire the grace clock with no second signal.
+        *CANCEL_GRACE_OVERRIDE.lock().unwrap() = Some(Duration::from_secs(60));
+        *SHUTDOWN_LIMIT_OVERRIDE.lock().unwrap() = Some(Duration::from_secs(65));
         let moved_file = dir.join("moved");
         let release_file = dir.join("release");
         let marker_file = dir.join("marker");
         let provider_file = dir.join("provider");
+        let survived_file = dir.join("survived_first_signal");
         let script = r#"
             trap '' TERM
             exec perl -e '
@@ -5426,7 +5488,7 @@ mod tests {
         let _user_cmd = std::thread::spawn(move || {
             let mut cmd = Command::new("sh");
             cmd.args(["-c", script, "sh"]).arg(&moved_arg).arg(&release_arg).arg(&marker_arg);
-            capture_redacted(&mut cmd, Duration::from_secs(30), 1024, None)
+            capture_redacted(&mut cmd, Duration::from_secs(60), 1024, None)
         });
         wait_for("secondary-group worker to report PID/PGID/SID", || moved_file.exists());
         let (moved_pid, moved_pgid, leader_sid) = parse_pid_pgid_sid(&moved_file);
@@ -5436,7 +5498,7 @@ mod tests {
         let prov_arg = provider_file.clone();
         let prov_release = release_file.clone();
         let _provider = std::thread::spawn(move || {
-            let _deadline = deadline_scope(Some(Instant::now() + Duration::from_secs(30)));
+            let _deadline = deadline_scope(Some(Instant::now() + Duration::from_secs(60)));
             let mut cmd = Command::new("sh");
             cmd.args([
                 "-c",
@@ -5450,13 +5512,24 @@ mod tests {
         wait_for("provider command to start", || provider_file.exists());
         let provider_pid = pid_in(&provider_file).unwrap();
 
-        // Deliver ONLY ONE SIGTERM: grace expiry alone must end the ignoring wrapper and sweep.
+        // Deliver ONLY ONE SIGTERM: verify wrapper and worker survive and stay Running, then
+        // advance the test grace clock to 0 with no second signal.
         terminate_self(1);
         wait_for("first SIGTERM handled and provider dead", || {
             HANDLED.load(SeqCst) >= 1 && !alive(provider_pid) && registry().shutting_down == Some(libc::SIGTERM)
         });
-        assert!(alive(moved_pid as i32), "ignoring wrapper/worker must survive first SIGTERM until grace expires");
+        assert!(alive(leader_sid as i32), "ignoring session leader {leader_sid} must survive first SIGTERM until grace expires");
+        assert!(alive(moved_pid as i32), "secondary-group worker {moved_pid} must survive first SIGTERM until grace expires");
+        assert!(
+            registry()
+                .commands
+                .iter()
+                .any(|c| c.passing && c.group == leader_sid as i32 && c.phase == Phase::Running && c.forwarded == 1),
+            "ignoring wrapper must still be in Phase::Running with forwarded == 1 before grace expires"
+        );
         assert_eq!(ARRIVALS.load(SeqCst), 1, "only one signal should be sent");
+        std::fs::write(&survived_file, "ok\n").unwrap();
+        *CANCEL_GRACE_OVERRIDE.lock().unwrap() = Some(Duration::ZERO);
         std::thread::sleep(Duration::from_secs(20));
         panic!("still running after grace expiry should have swept and ended stack");
     }
@@ -5542,19 +5615,31 @@ mod tests {
             .stdout(Stdio::piped())
             .stderr(Stdio::from(write_end));
         let mut child = command.spawn().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(6);
+        let signal_sent = dir.path().join("signal_sent");
+        let startup_deadline = Instant::now() + Duration::from_secs(20);
+        let mut shutdown_deadline: Option<Instant> = None;
         let status = loop {
             if let Some(status) = child.try_wait().unwrap() {
-                break Some(status);
+                break Ok(status);
             }
-            if Instant::now() >= deadline {
+            if shutdown_deadline.is_none() && signal_sent.exists() {
+                // Start the shutdown bound clock only after the fixture has started and sent SIGTERM.
+                shutdown_deadline = Some(Instant::now() + Duration::from_secs(6));
+            }
+            if let Some(deadline) = shutdown_deadline {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err("deferred shutdown hung past limit when stderr pipe was full");
+                }
+            } else if Instant::now() >= startup_deadline {
                 let _ = child.kill();
                 let _ = child.wait();
-                break None;
+                break Err("full-stderr child fixture did not reach SIGTERM within 20s");
             }
             std::thread::sleep(Duration::from_millis(20));
         };
-        let status = status.expect("deferred shutdown hung past limit when stderr pipe was full");
+        let status = status.unwrap_or_else(|msg| panic!("{msg}"));
         assert_eq!(status.signal(), Some(libc::SIGTERM), "child must still terminate by SIGTERM: {status:?}");
     }
 
@@ -5567,6 +5652,7 @@ mod tests {
         let moved_file = dir.join("moved");
         let release_file = dir.join("release");
         let provider_file = dir.join("provider");
+        let signal_sent = dir.join("signal_sent");
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         *SWEEP_HOOK.lock().unwrap() = Some(Box::new(move || {
             let _ = entered_tx.send(());
@@ -5616,6 +5702,7 @@ mod tests {
         });
         wait_for("provider command to start", || provider_file.exists());
 
+        std::fs::write(&signal_sent, "sent\n").unwrap();
         terminate_self(1);
         std::thread::sleep(Duration::from_secs(10));
         panic!("still running after shutdown limit elapsed with full stderr pipe");
@@ -6243,6 +6330,10 @@ mod tests {
         let shown = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
         assert_eq!((run.exit_code, run.signal), (None, Some(libc::SIGTERM)), "{shown}");
         assert!(
+            dir.path().join("entered_exit_wait").exists(),
+            "main thread must have entered wait_for_deferred_shutdown before releasing diagnostic sink\n{shown}"
+        );
+        assert!(
             dir.path().join("diagnostic_flushed").exists(),
             "deferred shutdown diagnostic must flush before termination\n{shown}"
         );
@@ -6260,20 +6351,40 @@ mod tests {
         let user_pid_file = dir.join("user_pid");
         let provider_file = dir.join("provider");
         let release_file = dir.join("release");
+        let entered_wait_file = dir.join("entered_exit_wait");
         let flushed_file = dir.join("diagnostic_flushed");
         let early_exit_file = dir.join("exited_early_143");
 
-        // Hold the diagnostic sink until the main thread has joined BOTH workers and is about to
-        // call `wait_for_deferred_shutdown()`, proving the main thread cannot race ahead to exit
-        // 143 while diagnostics are still flushing.
+        // Hold both the diagnostic sink AND the start of its writer budget until the main thread
+        // has joined BOTH workers and acknowledged entering `wait_for_deferred_shutdown()`.
         let (sink_release_tx, sink_release_rx) = std::sync::mpsc::channel();
+        let (budget_start_tx, budget_start_rx) = std::sync::mpsc::channel();
         let sink_release_rx = std::sync::Mutex::new(sink_release_rx);
         let flushed_in_sink = flushed_file.clone();
         *SHUTDOWN_DIAGNOSTIC_SINK.lock().unwrap() = Some(std::sync::Arc::new(move |bytes: &[u8]| {
             let text = std::str::from_utf8(bytes).unwrap_or("");
             assert!(text.contains("cleanup could not be confirmed"), "unexpected diagnostic: {text:?}");
-            let _ = sink_release_rx.lock().unwrap().recv_timeout(Duration::from_secs(10));
+            sink_release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(30))
+                .expect("SHUTDOWN_DIAGNOSTIC_SINK watchdog expired before exit wait acknowledged");
             std::fs::write(&flushed_in_sink, text).unwrap();
+        }));
+        *SHUTDOWN_DIAG_BUDGET_GATE.lock().unwrap() = Some(Box::new(move || {
+            budget_start_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("SHUTDOWN_DIAG_BUDGET_GATE watchdog expired before exit wait acknowledged");
+        }));
+        let entered_wait_in_hook = entered_wait_file.clone();
+        *SHUTDOWN_EXIT_WAIT_HOOK.lock().unwrap() = Some(Box::new(move || {
+            std::fs::write(&entered_wait_in_hook, "waiting\n").unwrap();
+            budget_start_tx
+                .send(())
+                .expect("SHUTDOWN_DIAG_BUDGET_GATE dropped before exit wait");
+            sink_release_tx
+                .send(())
+                .expect("SHUTDOWN_DIAGNOSTIC_SINK dropped before exit wait");
         }));
 
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
@@ -6333,12 +6444,8 @@ mod tests {
         let _ = provider.join().unwrap();
         assert_eq!(passed_on(), Some(libc::SIGTERM));
 
-        // Release the diagnostic sink from a side thread just after the main thread enters
-        // `wait_for_deferred_shutdown()`, proving main does not return and exit 143.
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(50));
-            let _ = sink_release_tx.send(());
-        });
+        // Entering `wait_for_deferred_shutdown()` fires `SHUTDOWN_EXIT_WAIT_HOOK`, starting the
+        // diagnostic writer budget and releasing the sink only after main is in the exit wait.
         wait_for_deferred_shutdown();
         std::fs::write(&early_exit_file, "143\n").unwrap();
         std::process::exit(143);
