@@ -193,13 +193,18 @@ fn scan_session_with(
     session: u32,
     me: u32,
     pids: Vec<u32>,
+    initial_incomplete: Option<String>,
     mut expired: impl FnMut() -> bool,
     mut lookup_sid: impl FnMut(u32) -> Result<Option<u32>, String>,
     mut inspect: impl FnMut(u32) -> Option<Process>,
     mut is_zombie: impl FnMut(u32) -> Option<bool>,
     mut check_liveness: impl FnMut(u32) -> Liveness,
 ) -> Result<SessionScan, String> {
-    let mut scan = SessionScan::default();
+    let mut scan = SessionScan {
+        members: Vec::new(),
+        incomplete: initial_incomplete,
+        unreadable_pids: Vec::new(),
+    };
     let mut note_incomplete = |reason: String, pid: Option<u32>| {
         if scan.incomplete.is_none() {
             scan.incomplete = Some(reason);
@@ -259,20 +264,21 @@ fn scan_session_with(
 }
 
 /// Every live process seen in `session` (other than this one), bounded by `deadline` when
-/// given. A zombie is no process. Returns `Err` when the process table cannot be read or
-/// verified (for example `/proc` does not match this process's PID namespace, `/proc` is
-/// mounted with `hidepid`, directory iteration failed, or `deadline` elapsed). When individual
-/// processes cannot be inspected, visible members are still returned with `incomplete` set so
-/// callers can signal what is bound without reporting confirmed cleanup.
+/// given. A zombie is no process. Returns `Err` when the process table cannot be read or does
+/// not match this PID namespace, or `deadline` elapsed. When `/proc` matches this PID namespace
+/// but has visibility restrictions (`hidepid`), directory iteration errors, or individual
+/// unreadable processes, visible members are still returned with `incomplete` set so callers can
+/// signal what is bound without reporting confirmed cleanup.
 pub fn in_session_before(session: u32, deadline: Option<std::time::Instant>) -> Result<SessionScan, String> {
     if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
         return Err("cleanup budget elapsed before session enumeration".into());
     }
-    let pids = imp::try_pids_verified()?;
+    let (pids, initial_incomplete) = imp::try_pids_verified()?;
     scan_session_with(
         session,
         std::process::id(),
         pids,
+        initial_incomplete,
         || deadline.is_some_and(|d| std::time::Instant::now() >= d),
         session_lookup,
         process,
@@ -462,7 +468,7 @@ mod imp {
         (!id.is_empty()).then(|| id.to_string())
     }
 
-    pub fn try_pids_verified() -> Result<Vec<u32>, String> {
+    pub fn try_pids_verified() -> Result<(Vec<u32>, Option<String>), String> {
         // SAFETY: with a null buffer proc_listallpids returns the count; then it writes at most
         // `size` bytes.
         unsafe {
@@ -481,7 +487,7 @@ mod imp {
                 let n = n as usize;
                 if n < pids.len() {
                     pids.truncate(n);
-                    return Ok(pids.into_iter().filter_map(|p| u32::try_from(p).ok()).collect());
+                    return Ok((pids.into_iter().filter_map(|p| u32::try_from(p).ok()).collect(), None));
                 }
                 cap = cap.saturating_mul(4);
             }
@@ -490,7 +496,7 @@ mod imp {
     }
 
     pub fn pids() -> Vec<u32> {
-        try_pids_verified().unwrap_or_default()
+        try_pids_verified().map(|(pids, _)| pids).unwrap_or_default()
     }
 
     fn bsdinfo(pid: u32) -> Option<libc::proc_bsdinfo> {
@@ -635,29 +641,45 @@ mod imp {
         Some(id.trim().to_string()).filter(|i| !i.is_empty())
     }
 
-    /// Verify that `/proc` belongs to this exact PID namespace and has no `hidepid` visibility
-    /// restriction that could omit processes in a command's session.
-    fn verify_proc_visibility() -> Result<(), String> {
+    /// Verify that `/proc` belongs to this exact PID namespace.
+    fn verify_proc_namespace() -> Result<(), String> {
         let stat = std::fs::read_to_string("/proc/self/stat").map_err(|e| format!("cannot read /proc/self/stat ({e})"))?;
         let status = std::fs::read_to_string("/proc/self/status").map_err(|e| format!("cannot read /proc/self/status ({e})"))?;
-        super::verify_proc_namespace_fields(&stat, &status, std::process::id(), pid_namespace().is_some())?;
-        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").map_err(|e| format!("cannot read /proc/self/mountinfo ({e})"))?;
-        super::verify_proc_mountinfo(&mountinfo)
+        super::verify_proc_namespace_fields(&stat, &status, std::process::id(), pid_namespace().is_some())
     }
 
-    /// Strict, verified PID enumeration for session cleanup confirmation: verifies `/proc`
-    /// namespace identity and mount visibility, and propagates directory iteration errors.
-    pub fn try_pids_verified() -> Result<Vec<u32>, String> {
-        verify_proc_visibility()?;
+    /// Check `/proc/self/mountinfo` for visibility restrictions (`hidepid`, non-root mount).
+    fn check_proc_mountinfo() -> Option<String> {
+        match std::fs::read_to_string("/proc/self/mountinfo") {
+            Ok(mountinfo) => super::verify_proc_mountinfo(&mountinfo).err(),
+            Err(e) => Some(format!("cannot read /proc/self/mountinfo ({e})")),
+        }
+    }
+
+    /// Verified PID enumeration for session cleanup: requires `/proc` to match this exact PID
+    /// namespace, checks `/proc/self/mountinfo` visibility, and records any visibility
+    /// restriction or directory iteration error as `incomplete` while still returning visible
+    /// PIDs so callers can signal bound members without ever confirming an incomplete view.
+    pub fn try_pids_verified() -> Result<(Vec<u32>, Option<String>), String> {
+        verify_proc_namespace()?;
+        let mut incomplete = check_proc_mountinfo();
         let entries = std::fs::read_dir("/proc").map_err(|e| format!("cannot read /proc ({e})"))?;
         let mut pids = Vec::new();
         for entry in entries {
-            let entry = entry.map_err(|e| format!("cannot finish reading /proc ({e})"))?;
-            if let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse().ok()) {
-                pids.push(pid);
+            match entry {
+                Ok(entry) => {
+                    if let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse().ok()) {
+                        pids.push(pid);
+                    }
+                }
+                Err(e) => {
+                    if incomplete.is_none() {
+                        incomplete = Some(format!("cannot finish reading /proc ({e})"));
+                    }
+                }
             }
         }
-        Ok(pids)
+        Ok((pids, incomplete))
     }
 
     /// Best-effort PID listing for callers outside session-cleanup confirmation (group and
@@ -687,12 +709,10 @@ mod imp {
         })
     }
 
-    /// Whether `pid` is a zombie, from its `/proc` status, provided `/proc` is this process's
-    /// PID namespace's (its own entry there has its own PID): another namespace's `/proc` would
-    /// describe another process with that number.
+    /// Whether `pid` is a zombie, from its `/proc` status, provided `/proc` matches this exact
+    /// PID namespace: another namespace's `/proc` would describe another process with that number.
     pub fn zombie(pid: u32) -> Option<bool> {
-        let me = std::fs::read_to_string("/proc/self/stat").ok()?;
-        if me.split(' ').next()?.parse::<u32>().ok()? != std::process::id() {
+        if verify_proc_namespace().is_err() {
             return None;
         }
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
@@ -735,7 +755,7 @@ mod imp {
         None
     }
 
-    pub fn try_pids_verified() -> Result<Vec<u32>, String> {
+    pub fn try_pids_verified() -> Result<(Vec<u32>, Option<String>), String> {
         Err("process enumeration is not supported on this platform".into())
     }
 
@@ -838,6 +858,7 @@ mod tests {
             100,
             999,
             vec![201, 202, 203, 204],
+            None,
             || false,
             |pid| match pid {
                 201 | 203 | 204 => Ok(Some(100)),
@@ -852,15 +873,33 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(scan.members, vec![visible], "visible bound members must still be returned");
+        assert_eq!(scan.members, vec![visible.clone()], "visible bound members must still be returned");
         assert!(scan.incomplete.is_some(), "unknown SID / unknown liveness must mark scan incomplete");
         assert_eq!(scan.unreadable_pids, vec![203], "unreadable non-zombie member must be recorded");
+
+        // Initial visibility restriction (e.g. hidepid=2) keeps returning visible members so
+        // callers can still signal what is bound while preventing confirmation.
+        let restricted = scan_session_with(
+            100,
+            999,
+            vec![201],
+            Some("/proc is mounted with visibility restriction (hidepid=2)".into()),
+            || false,
+            |_| Ok(Some(100)),
+            |_| Some(visible.clone()),
+            |_| Some(false),
+            |_| Liveness::Running,
+        )
+        .unwrap();
+        assert_eq!(restricted.members, vec![visible]);
+        assert!(restricted.incomplete.as_deref().is_some_and(|r| r.contains("hidepid=2")));
 
         // Deadline expiry aborts enumeration with Err rather than returning an empty scan.
         let err = scan_session_with(
             100,
             999,
             vec![201],
+            None,
             || true,
             |_| Ok(Some(100)),
             |_| None,
