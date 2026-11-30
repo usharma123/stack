@@ -5277,7 +5277,8 @@ mod tests {
         let marker_file = dir.join("marker");
         let provider_file = dir.join("provider");
         let script = r#"
-            perl -e '
+            trap '' TERM
+            exec perl -e '
                 $SIG{TERM} = "IGNORE";
                 my $pid = fork();
                 die unless defined $pid;
@@ -5389,7 +5390,8 @@ mod tests {
         let marker_file = dir.join("marker");
         let provider_file = dir.join("provider");
         let script = r#"
-            perl -e '
+            trap '' TERM
+            exec perl -e '
                 $SIG{TERM} = "IGNORE";
                 my $pid = fork();
                 die unless defined $pid;
@@ -5448,6 +5450,7 @@ mod tests {
         wait_for("first SIGTERM handled and provider dead", || {
             HANDLED.load(SeqCst) >= 1 && !alive(provider_pid) && registry().shutting_down == Some(libc::SIGTERM)
         });
+        assert!(alive(moved_pid as i32), "ignoring wrapper/worker must survive first SIGTERM until grace expires");
         assert_eq!(ARRIVALS.load(SeqCst), 1, "only one signal should be sent");
         std::thread::sleep(Duration::from_secs(20));
         panic!("still running after grace expiry should have swept and ended stack");
