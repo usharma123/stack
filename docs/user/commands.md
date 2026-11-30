@@ -398,13 +398,15 @@ neither mark, and `[env]` cannot set it.
   overlaps one of Stack's own non-passing provider commands (for example over MCP), Stack closes
   new admissions, defers its default termination action for a cooperative retirement wait (bounded
   at 17 seconds from when the dispatcher claims shutdown, including a bounded best-effort stderr
-  flush that is skipped if its writer thread cannot start), and terminates with that signal — or
+  flush that is skipped if its writer thread cannot start, or a generic unconfirmed-cleanup warning
+  if the process registry cannot be snapshotted before the cutoff), and terminates with that signal — or
   exits `128 + signal` without a stdio flush if raising the default signal returns (for example as
   Linux PID 1). Over MCP, `notifications/cancelled` sweeps the command's session when received
   before the retirement decision closes, produces no JSON-RPC response, and attempts a bounded
   best-effort stderr warning if cleanup was unconfirmed and deferred signal shutdown did not take
   ownership of that command's report (at most one cancelled-call stderr writer runs at a time;
-  further warnings while it is occupied are dropped and counted). Without a terminal (an agent or CI runner)
+  further warnings while it is occupied, or if its writer thread cannot start, are dropped and
+  counted internally and are not shown in CLI or MCP results). Without a terminal (an agent or CI runner)
   an untimed plain command has its own process group, so each signal reaches its original
   process group, and whatever is left of that original group once it ends is killed. On a
   terminal an untimed plain command stays in the terminal's foreground group (so it can read the
