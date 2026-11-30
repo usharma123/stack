@@ -161,8 +161,10 @@ the lease is kept and `owner_unknown` says
   terminal commands that do not accept forwarded `SIGINT`/`SIGHUP` never claim deferred shutdown
   for those signals and take Stack's immediate default action. When an explicit MCP
   `notifications/cancelled` discards a call result whose session cleanup was unconfirmed and
-  deferred shutdown has not claimed reporting, Stack still sends no JSON-RPC reply and attempts a
-  bounded best-effort warning to stderr (likewise skipped if the writer thread cannot start).
+  deferred shutdown did not take ownership of that command's report, Stack still sends no JSON-RPC
+  reply and attempts a bounded best-effort warning to stderr; at most one cancelled-call stderr
+  writer runs at a time, and additional warnings while that writer is occupied (or if its thread
+  cannot start) are dropped and counted rather than accumulating blocked threads.
   Outside deferred shutdown and cancelled-call warnings, normal CLI stderr diagnostics and
   stdout/MCP responses assume writable output streams.
   **Limits:** `cleanup.status: "confirmed"` means two consecutive complete scans of the process

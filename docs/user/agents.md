@@ -267,8 +267,10 @@ cleanup reports that is skipped if its writer thread cannot start), and terminat
 signal — or exits `128 + signal` without a stdio flush if raising the default signal returns (for
 example as Linux PID 1) — without waiting to emit MCP replies. MCP `notifications/cancelled`
 sweeps the command's session when received before the retirement decision closes, has no JSON-RPC
-response, and attempts a bounded best-effort stderr warning if cleanup was unconfirmed (unless
-deferred signal shutdown has claimed reporting). Send SIGTERM, not SIGKILL: Stack cannot pass a
+response, and attempts a bounded best-effort stderr warning if cleanup was unconfirmed and
+deferred signal shutdown did not take ownership of that command's report (at most one
+cancelled-call stderr writer runs at a time; further warnings while it is occupied are dropped and
+counted). Send SIGTERM, not SIGKILL: Stack cannot pass a
 SIGKILL on.
 A signal that comes while `up` or `restart` runs a service's `setup` cancels the start, even
 when the setup handles it and exits 0: no further setup runs and nothing more is started. The

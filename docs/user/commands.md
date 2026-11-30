@@ -402,8 +402,9 @@ neither mark, and `[env]` cannot set it.
   exits `128 + signal` without a stdio flush if raising the default signal returns (for example as
   Linux PID 1). Over MCP, `notifications/cancelled` sweeps the command's session when received
   before the retirement decision closes, produces no JSON-RPC response, and attempts a bounded
-  best-effort stderr warning if cleanup was unconfirmed (unless deferred signal shutdown has
-  claimed reporting). Without a terminal (an agent or CI runner)
+  best-effort stderr warning if cleanup was unconfirmed and deferred signal shutdown did not take
+  ownership of that command's report (at most one cancelled-call stderr writer runs at a time;
+  further warnings while it is occupied are dropped and counted). Without a terminal (an agent or CI runner)
   an untimed plain command has its own process group, so each signal reaches its original
   process group, and whatever is left of that original group once it ends is killed. On a
   terminal an untimed plain command stays in the terminal's foreground group (so it can read the
