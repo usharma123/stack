@@ -408,11 +408,69 @@ fn verify_proc_namespace_fields(stat: &str, status: &str, actual_pid: u32, has_p
     }
 }
 
+/// Parse the fields of `/proc/<pid>/stat` that determine thread-group identity and liveness:
+/// `(state, ppid, pgrp, num_threads, starttime)`.
+/// The command name is parenthesized and may contain anything, so fields follow the last `) `.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_linux_stat(stat: &str) -> Option<(&str, u32, u32, u64, u64)> {
+    let fields: Vec<&str> = stat.get(stat.rfind(')')? + 2..)?.split(' ').collect();
+    let state = *fields.first()?;
+    let parent = fields.get(1)?.parse().ok()?;
+    let group = fields.get(2)?.parse().ok()?;
+    let num_threads = fields.get(17)?.parse().ok()?;
+    let started = fields.get(19)?.parse().ok()?;
+    Some((state, parent, group, num_threads, started))
+}
+
+/// Build a [`Process`] from `/proc/<pid>/stat`, treating a zombie thread-group leader (`Z`/`X`)
+/// with live sibling threads (`num_threads > 1`) as a live thread group rather than exited.
+/// A `Z`/`X` leader with `num_threads == 0` returns `None` so callers fail closed.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_linux_stat_process(pid: u32, stat: &str) -> Option<Process> {
+    let (state, parent, group, num_threads, started) = parse_linux_stat(stat)?;
+    if matches!(state, "Z" | "X" | "x") && num_threads <= 1 {
+        return None;
+    }
+    Some(Process { pid, parent, group, started })
+}
+
+/// Whether `/proc/<pid>/stat` describes a fully dead zombie thread group (state `Z`/`X` with
+/// `num_threads == 1`, meaning no live sibling threads remain). Returns `Some(false)` if the
+/// leader is live OR has live sibling threads (`num_threads > 1`), and `None` when the stat
+/// record or thread count cannot be verified (failing closed).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_linux_stat_is_dead_zombie(stat: &str) -> Option<bool> {
+    let (state, _, _, num_threads, _) = parse_linux_stat(stat)?;
+    if matches!(state, "Z" | "X" | "x") {
+        if num_threads == 1 {
+            Some(true)
+        } else if num_threads > 1 {
+            Some(false)
+        } else {
+            None
+        }
+    } else {
+        Some(false)
+    }
+}
+
+/// Extract `mnt_id:` from `/proc/self/fdinfo/<fd>`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_fdinfo_mnt_id(fdinfo: &str) -> Option<u64> {
+    let line = fdinfo.lines().find(|l| l.starts_with("mnt_id:"))?;
+    line.strip_prefix("mnt_id:")?.trim().parse().ok()
+}
+
 /// Verify from `/proc/self/mountinfo` that the active `/proc` mount is the root procfs without
 /// `hidepid` visibility restrictions that could omit live members of a command's session.
+///
+/// Linux lists `/proc/self/mountinfo` by mount ID, which can disagree with stack ancestry when
+/// `/proc` is overmounted. When `opened_mnt_id` is supplied (from `/proc/self/fdinfo/<fd>` of the
+/// opened `/proc` directory), that exact mount row is checked; otherwise multiple `/proc` rows are
+/// rejected as ambiguous rather than trusting the last row.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn verify_proc_mountinfo(mountinfo: &str) -> Result<(), String> {
-    let mut active: Option<(&str, &str, &str, &str)> = None;
+fn verify_proc_mountinfo(mountinfo: &str, opened_mnt_id: Option<u64>) -> Result<(), String> {
+    let mut rows: Vec<(u64, &str, &str, &str, &str)> = Vec::new();
     for line in mountinfo.lines() {
         let Some((pre, post)) = line.split_once(" - ") else {
             continue;
@@ -422,17 +480,32 @@ fn verify_proc_mountinfo(mountinfo: &str) -> Result<(), String> {
         if pre_fields.len() < 6 || post_fields.len() < 3 {
             continue;
         }
+        let Ok(mount_id) = pre_fields[0].parse::<u64>() else {
+            continue;
+        };
         let root = pre_fields[3];
         let mount_point = pre_fields[4];
         let mount_opts = pre_fields[5];
         let fs_type = post_fields[0];
         let super_opts = post_fields[2];
         if mount_point == "/proc" {
-            active = Some((root, fs_type, mount_opts, super_opts));
+            rows.push((mount_id, root, fs_type, mount_opts, super_opts));
         }
     }
-    let Some((root, fs_type, mount_opts, super_opts)) = active else {
+    if rows.is_empty() {
         return Err("cannot verify /proc mount in /proc/self/mountinfo".into());
+    }
+    let (_, root, fs_type, mount_opts, super_opts) = match opened_mnt_id {
+        Some(target_id) => rows
+            .into_iter()
+            .find(|(id, _, _, _, _)| *id == target_id)
+            .ok_or_else(|| format!("opened /proc mount id {target_id} not found in /proc/self/mountinfo"))?,
+        None => {
+            if rows.len() > 1 {
+                return Err("multiple /proc mounts in /proc/self/mountinfo and opened /proc mount id could not be verified".into());
+            }
+            rows[0]
+        }
     };
     if fs_type != "proc" {
         return Err(format!("/proc is mounted as {fs_type}, not procfs"));
@@ -660,12 +733,23 @@ mod imp {
         super::verify_proc_namespace_fields(&stat, &status, std::process::id(), pid_namespace().is_some())
     }
 
-    /// Check `/proc/self/mountinfo` for visibility restrictions (`hidepid`, non-root mount).
+    /// Check `/proc/self/mountinfo` for visibility restrictions (`hidepid`, non-root mount),
+    /// matching the opened `/proc` directory's mount ID from `/proc/self/fdinfo/<fd>`.
     fn check_proc_mountinfo() -> Option<String> {
-        match std::fs::read_to_string("/proc/self/mountinfo") {
-            Ok(mountinfo) => super::verify_proc_mountinfo(&mountinfo).err(),
-            Err(e) => Some(format!("cannot read /proc/self/mountinfo ({e})")),
-        }
+        use std::os::fd::AsRawFd;
+        let proc_dir = match std::fs::File::open("/proc") {
+            Ok(dir) => dir,
+            Err(e) => return Some(format!("cannot open /proc ({e})")),
+        };
+        let opened_mnt_id = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", proc_dir.as_raw_fd()))
+            .ok()
+            .and_then(|info| super::parse_fdinfo_mnt_id(&info));
+        let mountinfo = match std::fs::read_to_string("/proc/self/mountinfo") {
+            Ok(m) => m,
+            Err(e) => return Some(format!("cannot read /proc/self/mountinfo ({e})")),
+        };
+        drop(proc_dir);
+        super::verify_proc_mountinfo(&mountinfo, opened_mnt_id).err()
     }
 
     /// Verified PID enumeration for session cleanup: requires `/proc` to match this exact PID
@@ -708,27 +792,19 @@ mod imp {
 
     pub fn process(pid: u32) -> Option<Process> {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        // The command name is parenthesized and may contain anything, so fields follow the last `)`.
-        let fields: Vec<&str> = stat.get(stat.rfind(')')? + 2..)?.split(' ').collect();
-        if fields.first() == Some(&"Z") {
-            return None;
-        }
-        Some(Process {
-            pid,
-            parent: fields.get(1)?.parse().ok()?,
-            group: fields.get(2)?.parse().ok()?,
-            started: fields.get(19)?.parse().ok()?,
-        })
+        super::parse_linux_stat_process(pid, &stat)
     }
 
-    /// Whether `pid` is a zombie, from its `/proc` status, provided `/proc` matches this exact
-    /// PID namespace: another namespace's `/proc` would describe another process with that number.
+    /// Whether `pid` is a fully dead zombie thread group (state `Z`/`X` with a single thread
+    /// remaining), from its `/proc` status, provided `/proc` matches this exact PID namespace:
+    /// another namespace's `/proc` would describe another process with that number, and a zombie
+    /// leader with live sibling threads (`num_threads > 1`) is still live.
     pub fn zombie(pid: u32) -> Option<bool> {
         if verify_proc_namespace().is_err() {
             return None;
         }
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        Some(stat.get(stat.rfind(')')? + 2..)?.starts_with('Z'))
+        super::parse_linux_stat_is_dead_zombie(&stat)
     }
 
     pub fn environ(pid: u32) -> Option<Vec<Vec<u8>>> {
@@ -845,22 +921,80 @@ mod tests {
         assert!(verify_proc_namespace_fields("42 (stack) R 1", "Name:\tstack\nPid:\t42\n", 42, true).is_err());
         assert!(verify_proc_namespace_fields("42 (stack) R 1", "Name:\tstack\nPid:\t42\n", 42, false).is_ok());
 
-        // Normal procfs mount and explicit hidepid=0 / hidepid=off pass.
-        assert!(verify_proc_mountinfo("25 1 0:21 / /proc rw,nosuid,nodev - proc proc rw\n").is_ok());
-        assert!(verify_proc_mountinfo("25 1 0:21 / /proc rw - proc proc rw,hidepid=0\n").is_ok());
-        assert!(verify_proc_mountinfo("25 1 0:21 / /proc rw - proc proc rw,hidepid=off\n").is_ok());
+        // Normal procfs mount and explicit hidepid=0 / hidepid=off pass (with or without mnt_id).
+        assert!(verify_proc_mountinfo("25 1 0:21 / /proc rw,nosuid,nodev - proc proc rw\n", Some(25)).is_ok());
+        assert!(verify_proc_mountinfo("25 1 0:21 / /proc rw,nosuid,nodev - proc proc rw\n", None).is_ok());
+        assert!(verify_proc_mountinfo("25 1 0:21 / /proc rw - proc proc rw,hidepid=0\n", Some(25)).is_ok());
+        assert!(verify_proc_mountinfo("25 1 0:21 / /proc rw - proc proc rw,hidepid=off\n", Some(25)).is_ok());
         // Restricted hidepid options fail closed.
         for opt in ["hidepid=1", "hidepid=2", "hidepid=4", "hidepid=invisible", "hidepid=noaccess", "hidepid=ptraceable"] {
             let line = format!("25 1 0:21 / /proc rw - proc proc rw,{opt}\n");
-            let err = verify_proc_mountinfo(&line).unwrap_err();
+            let err = verify_proc_mountinfo(&line, Some(25)).unwrap_err();
             assert!(err.contains("hidepid"), "{opt}: {err}");
         }
-        // Stacked /proc mount: the last mount at /proc is active and governs visibility.
-        let stacked = "25 1 0:21 / /proc rw - proc proc rw\n26 25 0:22 / /proc rw - proc proc rw,hidepid=2\n";
-        assert!(verify_proc_mountinfo(stacked).is_err());
+        // Stacked /proc mount: mount IDs can disagree with stack ancestry, so an upper
+        // restricted mount (id 25, parent 40) listed BEFORE a lower unrestricted mount (id 40,
+        // parent 1) must fail when opened_mnt_id is 25 OR when opened_mnt_id is unknown (None).
+        let out_of_order_stacked = "25 40 0:22 / /proc rw - proc proc rw,hidepid=2\n40 1 0:21 / /proc rw - proc proc rw\n";
+        let err = verify_proc_mountinfo(out_of_order_stacked, Some(25)).unwrap_err();
+        assert!(err.contains("hidepid=2"), "{err}");
+        assert!(
+            verify_proc_mountinfo(out_of_order_stacked, None).is_err(),
+            "ambiguous stacked /proc without opened mount id must fail closed"
+        );
+        // When the opened /proc directory's mount ID matches an unrestricted upper mount, it passes.
+        assert!(verify_proc_mountinfo(out_of_order_stacked, Some(40)).is_ok());
+        // Missing opened mount id fails closed.
+        assert!(verify_proc_mountinfo("25 1 0:21 / /proc rw - proc proc rw\n", Some(99)).is_err());
         // Non-root bind mount or missing /proc mount fails closed.
-        assert!(verify_proc_mountinfo("25 1 0:21 /sub /proc rw - proc proc rw\n").is_err());
-        assert!(verify_proc_mountinfo("25 1 0:21 / /sys rw - sysfs sysfs rw\n").is_err());
+        assert!(verify_proc_mountinfo("25 1 0:21 /sub /proc rw - proc proc rw\n", Some(25)).is_err());
+        assert!(verify_proc_mountinfo("25 1 0:21 / /sys rw - sysfs sysfs rw\n", None).is_err());
+        assert_eq!(parse_fdinfo_mnt_id("pos:\t0\nflags:\t02100000\nmnt_id:\t25\nino:\t1\n"), Some(25));
+        assert_eq!(parse_fdinfo_mnt_id("pos:\t0\nflags:\t02100000\n"), None);
+    }
+
+    #[test]
+    fn linux_stat_zombie_requires_single_thread_and_fails_closed_when_count_unavailable() {
+        // Synthetic /proc/<pid>/stat with 22 standard fields (indices 0..=19 after `) `).
+        let make_stat = |state: &str, num_threads: &str| {
+            format!("73 (worker (1)) {state} 72 73 72 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 {num_threads} 0 12345 0 0")
+        };
+
+        // Live sleeping process: live Process, not a dead zombie.
+        let running = make_stat("S", "1");
+        assert_eq!(
+            parse_linux_stat_process(73, &running),
+            Some(Process { pid: 73, parent: 72, group: 73, started: 12345 })
+        );
+        assert_eq!(parse_linux_stat_is_dead_zombie(&running), Some(false));
+
+        // Single-threaded zombie: dead (None process, Some(true) zombie).
+        let dead_zombie = make_stat("Z", "1");
+        assert_eq!(parse_linux_stat_process(73, &dead_zombie), None);
+        assert_eq!(parse_linux_stat_is_dead_zombie(&dead_zombie), Some(true));
+
+        // Zombie leader with a live sibling thread (num_threads = 2): MUST remain live!
+        let live_thread_group = make_stat("Z", "2");
+        assert_eq!(
+            parse_linux_stat_process(73, &live_thread_group),
+            Some(Process { pid: 73, parent: 72, group: 73, started: 12345 }),
+            "zombie leader with live sibling thread must not be dropped as dead"
+        );
+        assert_eq!(
+            parse_linux_stat_is_dead_zombie(&live_thread_group),
+            Some(false),
+            "zombie leader with live sibling thread must not be counted as a dead zombie"
+        );
+
+        // Zombie leader with zero or unavailable thread count: fail closed (None from both) so
+        // session scan retains PID as unreadable and never confirms cleanup.
+        let zero_threads = make_stat("Z", "0");
+        assert_eq!(parse_linux_stat_process(73, &zero_threads), None);
+        assert_eq!(parse_linux_stat_is_dead_zombie(&zero_threads), None);
+
+        let truncated = "73 (worker) Z 72 73 72";
+        assert_eq!(parse_linux_stat_process(73, truncated), None);
+        assert_eq!(parse_linux_stat_is_dead_zombie(truncated), None);
     }
 
     #[test]

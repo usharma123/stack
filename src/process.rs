@@ -5031,6 +5031,116 @@ mod tests {
         assert!(survived, "numeric group or session signal ran after Linux auto-reap ECHILD");
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "worker helper spawned by linux_zombie_leader_with_live_sibling_thread_is_killed_on_timeout"]
+    fn linux_zombie_leader_worker_helper() {
+        let Some(ready) = std::env::var_os("STACK_ZOMBIE_WORKER_READY").map(std::path::PathBuf::from) else { return };
+        let release = std::path::PathBuf::from(std::env::var_os("STACK_ZOMBIE_WORKER_RELEASE").unwrap());
+        let marker = std::path::PathBuf::from(std::env::var_os("STACK_ZOMBIE_WORKER_MARKER").unwrap());
+        // SAFETY: isolated test helper moving itself to its own secondary group in the command's session.
+        unsafe {
+            assert_eq!(libc::setpgid(0, 0), 0);
+            libc::signal(libc::SIGTERM, libc::SIG_IGN);
+        }
+        let pid = std::process::id();
+        // SAFETY: gettid has no preconditions.
+        let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+        assert_eq!(tid as u32, pid, "helper must run on thread-group leader");
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = started_tx.send(());
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !release.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if release.exists() {
+                let _ = std::fs::write(&marker, "wrote\n");
+            }
+            std::process::exit(0);
+        });
+        started_rx.recv_timeout(Duration::from_secs(5)).expect("sibling thread started");
+        // SAFETY: getpgrp/getsid only read.
+        let pgid = unsafe { libc::getpgrp() };
+        let sid = unsafe { libc::getsid(0) };
+        let tmp = ready.with_extension("tmp");
+        std::fs::write(&tmp, format!("{pid} {pgid} {sid}\n")).unwrap();
+        std::fs::rename(&tmp, &ready).unwrap();
+        // Exit ONLY the thread-group leader thread so `/proc/<pid>/stat` shows state `Z` while
+        // the sibling thread stays alive (`num_threads >= 2`).
+        // SAFETY: SYS_exit terminates only this thread.
+        unsafe {
+            libc::syscall(libc::SYS_exit, 0);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_zombie_leader_with_live_sibling_thread_is_killed_on_timeout() {
+        passes_alone("linux_zombie_leader_live_sibling_outer");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "run by linux_zombie_leader_with_live_sibling_thread_is_killed_on_timeout"]
+    fn linux_zombie_leader_live_sibling_outer() {
+        let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
+        let ready = dir.join("ready");
+        let release = dir.join("release");
+        let marker = dir.join("marker");
+        let exe = std::env::current_exe().unwrap();
+        let cancel = Cancel::new();
+        let cancel_runner = cancel.clone();
+        let ready_arg = ready.clone();
+        let release_arg = release.clone();
+        let marker_arg = marker.clone();
+        let runner = std::thread::spawn(move || {
+            let _scope = cancellation_scope(Some(cancel_runner));
+            let mut cmd = Command::new("sh");
+            cmd.args([
+                "-c",
+                r#""$1" --exact process::tests::linux_zombie_leader_worker_helper --ignored --test-threads 1 </dev/null >/dev/null 2>&1 & exec sleep 30"#,
+                "sh",
+            ])
+            .arg(&exe)
+            .env("STACK_ZOMBIE_WORKER_READY", &ready_arg)
+            .env("STACK_ZOMBIE_WORKER_RELEASE", &release_arg)
+            .env("STACK_ZOMBIE_WORKER_MARKER", &marker_arg);
+            capture_redacted(&mut cmd, Duration::from_secs(30), 1024, None).unwrap()
+        });
+        wait_for("threaded worker to report PID/PGID/SID", || ready.exists());
+        let (worker_pid, worker_pgid, leader_sid) = parse_pid_pgid_sid(&ready);
+        assert_eq!(worker_pgid, worker_pid, "worker must lead its own secondary group");
+        assert_ne!(worker_pgid, leader_sid, "worker must be outside leader's primary group");
+        // Wait until the main thread has actually entered state Z while its sibling thread lives.
+        wait_for("thread-group leader to enter state Z with live sibling thread", || {
+            let Ok(stat) = std::fs::read_to_string(format!("/proc/{worker_pid}/stat")) else {
+                return false;
+            };
+            let Some(after) = stat.rfind(')').and_then(|i| stat.get(i + 2..)) else {
+                return false;
+            };
+            let fields: Vec<&str> = after.split(' ').collect();
+            fields.first() == Some(&"Z") && fields.get(17).and_then(|s| s.parse::<u64>().ok()).is_some_and(|n| n >= 2)
+        });
+        // While the sibling thread lives behind the zombie leader, procinfo MUST see it as live.
+        assert!(crate::procinfo::process(worker_pid).is_some(), "zombie leader with live sibling thread must not be dropped by procinfo::process");
+        assert_eq!(crate::procinfo::liveness(worker_pid), crate::procinfo::Liveness::Running);
+        // Trigger cancellation/sweep while the zombie leader + live sibling thread is active.
+        cancel.cancel();
+        let out = runner.join().unwrap();
+        assert!(out.timed_out, "cancelled run should report timed_out");
+        assert_eq!(out.cleanup, Cleanup::Confirmed, "session sweep should kill the live thread group before confirming");
+        assert!(!marker.exists(), "marker written before gate release");
+        std::fs::write(&release, "go\n").unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        let marker_written = marker.exists();
+        // SAFETY: ensure no stray helper survives if assertion fails.
+        unsafe { libc::kill(worker_pid as libc::pid_t, libc::SIGKILL) };
+        assert!(!marker_written, "live sibling thread behind zombie leader survived sweep and wrote marker after response");
+        assert_eq!(crate::procinfo::liveness(worker_pid), crate::procinfo::Liveness::Gone);
+    }
+
     #[test]
     fn timeout_terminates_descendants_without_waiting_for_their_pipes() {
         let start = Instant::now();
