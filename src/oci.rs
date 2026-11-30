@@ -2669,56 +2669,87 @@ mod tests {
         assert_eq!(err.code, "oci_auth_untrusted", "{err:?}");
     }
 
-    /// A resolver that delivers `addr` just after the request's budget expires, simulating a
-    /// thread resuming after DNS past its deadline.
-    #[derive(Debug)]
-    struct LateResolver {
-        addr: SocketAddr,
-        called: Arc<AtomicUsize>,
-    }
-
-    impl ureq::unversioned::resolver::Resolver for LateResolver {
-        fn resolve(
-            &self,
-            _uri: &Uri,
-            _config: &ureq::config::Config,
-            timeout: NextTimeout,
-        ) -> std::result::Result<ResolvedSocketAddrs, ureq::Error> {
-            self.called.fetch_add(1, Ordering::SeqCst);
-            std::thread::sleep(*timeout.after + Duration::from_millis(20));
-            let mut addrs = self.empty();
-            addrs.push(self.addr);
-            Ok(addrs)
-        }
-    }
-
     #[test]
     fn expired_budget_after_dns_starts_no_tcp_connect() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let addr = listener.local_addr().unwrap();
-        let called = Arc::new(AtomicUsize::new(0));
-        let client = Client::with_resolver(LateResolver {
-            addr,
-            called: called.clone(),
-        });
-        let url = format!("http://localhost:{}/v2/x/manifests/1", addr.port());
-        let err = {
-            let _deadline = crate::process::deadline_scope(Some(
-                std::time::Instant::now() + Duration::from_millis(500),
-            ));
-            client.send("GET", &url, None, None).unwrap_err()
-        };
-        assert_eq!(called.load(Ordering::SeqCst), 1, "resolver should have run");
-        assert_eq!(err.code, "oci_unreachable", "{err:?}");
-        assert!(err.message.contains("timeout: global"), "{}", err.message);
-        // No TCP connection may be established once the budget is already zero.
-        let accepted = match listener.accept() {
-            Ok(_) => true,
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => false,
-            Err(e) => panic!("accept: {e}"),
-        };
-        assert!(!accepted, "TCP connector started a connection after the deadline expired");
+        use ureq::unversioned::resolver::Resolver as UreqResolver;
+
+        let listeners = [
+            std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
+            std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
+        ];
+        for listener in &listeners {
+            listener.set_nonblocking(true).unwrap();
+        }
+        let addrs: Vec<SocketAddr> = listeners
+            .iter()
+            .map(|listener| listener.local_addr().unwrap())
+            .collect();
+        let uri: Uri = format!("http://localhost:{}/v2/x/manifests/1", addrs[0].port())
+            .parse()
+            .unwrap();
+        let config = ureq::Agent::config_builder().proxy(None).build();
+        let resolver = DefaultResolver::default();
+        let connector = bounded_connector();
+
+        // Exercise the production `bounded_connector()` (wrapping real `TcpConnector`) with an
+        // injected clock and resolved loopback listeners so the test has zero wall-clock or
+        // scheduler dependence: both zero initial budgets and budgets spent between resolution
+        // and connector entry must return the original timeout reason and open zero sockets.
+        for (label, budget, elapsed, reason) in [
+            ("zero global budget", Duration::ZERO, Duration::ZERO, ureq::Timeout::Global),
+            ("zero connect budget", Duration::ZERO, Duration::ZERO, ureq::Timeout::Connect),
+            (
+                "global budget elapsed at connector entry",
+                Duration::from_millis(500),
+                Duration::from_millis(500),
+                ureq::Timeout::Global,
+            ),
+            (
+                "connect budget overrun after resolution",
+                Duration::from_millis(500),
+                Duration::from_millis(520),
+                ureq::Timeout::Connect,
+            ),
+        ] {
+            let start = UreqInstant::now();
+            let current = start + UreqDuration::from(elapsed);
+            let mut resolved = resolver.empty();
+            for addr in &addrs {
+                resolved.push(*addr);
+            }
+            let details = ConnectionDetails {
+                uri: &uri,
+                addrs: resolved,
+                config: &config,
+                request_level: false,
+                resolver: &resolver,
+                now: start,
+                timeout: NextTimeout {
+                    after: budget.into(),
+                    reason,
+                    ..NextTimeout::default()
+                },
+                current_time: Arc::new(move || current),
+                run_connector: Arc::new(|_| Err(ureq::Error::ConnectionFailed)),
+                register_shutdown: Arc::new(|_| Ok(())),
+            };
+            let res = connector.connect(&details, None);
+            assert!(
+                matches!(res, Err(ureq::Error::Timeout(actual)) if actual == reason),
+                "{label}: expected Timeout({reason:?}), got {res:?}"
+            );
+            for (idx, listener) in listeners.iter().enumerate() {
+                let accepted = match listener.accept() {
+                    Ok(_) => true,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => false,
+                    Err(e) => panic!("{label}: accept on listener {idx}: {e}"),
+                };
+                assert!(
+                    !accepted,
+                    "{label}: TCP connector started a connection on listener {idx} after budget expired"
+                );
+            }
+        }
     }
 
     #[derive(Debug)]
