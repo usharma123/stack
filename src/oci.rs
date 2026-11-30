@@ -3283,6 +3283,24 @@ mod tests {
         use std::collections::VecDeque;
         use ureq::unversioned::resolver::Resolver as UreqResolver;
 
+        #[derive(Debug)]
+        struct FixedResolver(SocketAddr);
+
+        impl UreqResolver for FixedResolver {
+            fn resolve(
+                &self,
+                _uri: &Uri,
+                _config: &ureq::config::Config,
+                _timeout: NextTimeout,
+            ) -> std::result::Result<ResolvedSocketAddrs, ureq::Error> {
+                let mut resolved = self.empty();
+                resolved.push(self.0);
+                Ok(resolved)
+            }
+        }
+
+        let proxy_addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+
         let run_connect = |budget: Duration,
                            reason: ureq::Timeout,
                            proxy_connect_delay: Duration,
@@ -3295,9 +3313,11 @@ mod tests {
                 chunks: VecDeque::from(chunks),
             }));
             let config = ureq::Agent::config_builder()
-                .proxy(Some(ureq::Proxy::new("http://127.0.0.1:8080").unwrap()))
+                .proxy(Some(ureq::Proxy::new(&format!("http://{proxy_addr}")).unwrap()))
                 .build();
-            let resolver = DefaultResolver::default();
+            // Resolve the proxy address synchronously so this controlled-clock test does not
+            // depend on ureq's `DefaultResolver` thread scheduling or real `recv_timeout`.
+            let resolver = FixedResolver(proxy_addr);
             let uri: Uri = "http://target.example/mise.tar.gz".parse().unwrap();
             let current_time = {
                 let clock = clock.clone();
@@ -3306,7 +3326,9 @@ mod tests {
             let run_connector = {
                 let clock = clock.clone();
                 let state = state.clone();
-                Arc::new(move |_proxy_details: &ConnectionDetails| {
+                Arc::new(move |proxy_details: &ConnectionDetails| {
+                    assert_eq!(proxy_details.addrs.len(), 1);
+                    assert_eq!(proxy_details.addrs[0], proxy_addr);
                     let mut now = clock.lock().unwrap();
                     *now = *now + UreqDuration::from(proxy_connect_delay);
                     drop(now);
