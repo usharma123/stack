@@ -39,6 +39,8 @@ pub const LAYER_TYPE: &str = "application/vnd.stack.bundle.layer.v1.tar+gzip";
 const MANIFEST_TYPE: &str = "application/vnd.oci.image.manifest.v1+json";
 const EMPTY_TYPE: &str = "application/vnd.oci.empty.v1+json";
 const MAX_BLOB: u64 = 256 * 1024 * 1024;
+/// Only this much of an untrusted registry error body is read for a diagnostic.
+const MAX_ERROR_BODY: u64 = 1024;
 /// Longest one registry request may take, host lookup and body included.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Most registry host lookups running at once in this process, abandoned ones included.
@@ -441,7 +443,10 @@ fn auth_err(realm: &Url, registry: &str, e: ureq::Error) -> StackError {
 fn oci_err(context: &str, registry: &str, e: ureq::Error) -> StackError {
     match e {
         ureq::Error::Status(code, resp) => {
-            let body = resp.into_string().unwrap_or_default();
+            let mut body = Vec::new();
+            let _ = resp.into_reader().take(MAX_ERROR_BODY).read_to_end(&mut body);
+            let preview: String = String::from_utf8_lossy(&body).chars().take(200).collect();
+            let preview = preview.escape_debug();
             let code_name = if code == 404 {
                 "oci_not_found"
             } else if code == 401 || code == 403 {
@@ -453,7 +458,7 @@ fn oci_err(context: &str, registry: &str, e: ureq::Error) -> StackError {
                 code_name,
                 format!(
                     "{context}: HTTP {code} {}",
-                    body.chars().take(200).collect::<String>()
+                    preview
                 ),
             );
             if code == 401 || code == 403 {
@@ -1283,6 +1288,17 @@ mod tests {
         let err = auth_err(&realm, "http://127.0.0.1", transport);
         assert_eq!(err.code, "oci_unreachable");
         assert!(!err.message.contains("realm-path") && !err.message.contains("dummy-scope"), "{}", err.message);
+    }
+
+    #[test]
+    fn registry_errors_show_only_a_bounded_terminal_safe_preview() {
+        let body = format!("bad\n\x1b]52;c;clipboard\x07{}hidden-after-limit", "x".repeat(2048));
+        let status = ureq::Error::Status(500, ureq::Response::new(500, "Error", &body).unwrap());
+        let err = oci_err("GET https://registry.example/v2/x", "https://registry.example", status);
+        assert_eq!(err.code, "oci_failed");
+        assert!(err.message.contains("HTTP 500 bad\\n\\u{1b}]52;c;clipboard\\u{7}"), "{}", err.message);
+        assert!(!err.message.contains(['\n', '\x1b', '\x07']));
+        assert!(!err.message.contains("hidden-after-limit"));
     }
 
     #[test]
