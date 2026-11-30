@@ -6186,22 +6186,50 @@ mod tests {
     fn linux_pid1_launcher() {
         use std::os::unix::process::ExitStatusExt;
         let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
-        // Try `CLONE_NEWPID` directly (works as root in Docker); fall back to unprivileged
-        // `CLONE_NEWUSER | CLONE_NEWPID` with single-entry uid/gid map.
-        // SAFETY: isolated launcher process with no other threads started by us.
+        if std::env::var_os("STACK_PID1_IN_USERNS").is_some() {
+            let _ = std::fs::write(dir.join("in_userns"), "1\n");
+        }
+        // Try `CLONE_NEWPID` directly (works as root or once inside our own user namespace). If
+        // unprivileged, `libtest` is already multi-threaded so `unshare(CLONE_NEWUSER)` would
+        // return `EINVAL`; re-exec this launcher once inside a single-threaded `unshare -r` user
+        // namespace so `CLONE_NEWPID` succeeds and we still inspect the PID 1 child's raw wait
+        // status directly.
+        // SAFETY: `unshare(CLONE_NEWPID)` is safe in an isolated launcher process.
         let unshared = unsafe { libc::unshare(libc::CLONE_NEWPID) } == 0;
         if !unshared {
             let e1 = io::Error::last_os_error();
-            let uid = unsafe { libc::geteuid() };
-            let gid = unsafe { libc::getegid() };
-            if unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWPID) } != 0 {
-                let e2 = io::Error::last_os_error();
-                eprintln!("unshare(CLONE_NEWPID) failed ({e1}); unshare(CLONE_NEWUSER|CLONE_NEWPID) failed ({e2})");
-                std::process::exit(77);
+            if std::env::var_os("STACK_PID1_IN_USERNS").is_none() {
+                let name = format!("{}::linux_pid1_launcher", module_path!().split_once("::").unwrap().1);
+                match Command::new("unshare")
+                    .arg("-r")
+                    .arg(std::env::current_exe().unwrap())
+                    .args([name.as_str(), "--exact", "--ignored", "--test-threads=1", "--nocapture"])
+                    .env(ALONE, &dir)
+                    .env("STACK_PID1_IN_USERNS", "1")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::inherit())
+                    .stderr(Stdio::inherit())
+                    .status()
+                {
+                    Ok(s) if dir.join("in_userns").exists() => match (s.code(), s.signal()) {
+                        (Some(code), None) => std::process::exit(code),
+                        (code, sig) => {
+                            eprintln!("inner PID 1 launcher ended unexpectedly (code={code:?}, signal={sig:?})");
+                            std::process::exit(98);
+                        }
+                    },
+                    Ok(s) => {
+                        eprintln!("unshare(CLONE_NEWPID) failed ({e1}); `unshare -r` failed before entering user namespace ({s})");
+                        std::process::exit(77);
+                    }
+                    Err(e2) => {
+                        eprintln!("unshare(CLONE_NEWPID) failed ({e1}); spawning `unshare -r` failed ({e2})");
+                        std::process::exit(77);
+                    }
+                }
             }
-            let _ = std::fs::write("/proc/self/setgroups", "deny\n");
-            let _ = std::fs::write("/proc/self/uid_map", format!("{uid} {uid} 1\n"));
-            let _ = std::fs::write("/proc/self/gid_map", format!("{gid} {gid} 1\n"));
+            eprintln!("unshare(CLONE_NEWPID) failed inside user namespace ({e1})");
+            std::process::exit(77);
         }
         // First child spawned after `unshare(CLONE_NEWPID)` becomes genuine PID 1 in the new namespace.
         let name = format!("{}::linux_pid1_deferred_shutdown_child", module_path!().split_once("::").unwrap().1);
