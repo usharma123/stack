@@ -1139,7 +1139,12 @@ pub fn exec_failed(program: &std::path::Path, verb: &str, err: std::io::Error) -
         if let Some(reap_err) = &detail.reap_error {
             info["reap_error"] = json!(reap_err);
         }
-        StackError::new("exec_failed", format!("command {} failed after starting: {err}", program.display())).details(vec![info])
+        let error = StackError::new("exec_failed", format!("command {} failed after starting: {err}", program.display()));
+        if info.as_object().is_some_and(|m| !m.is_empty()) {
+            error.details(vec![info])
+        } else {
+            error
+        }
     } else {
         StackError::new("exec_failed", format!("cannot {verb} {}: {err}", program.display()))
     }
@@ -1189,6 +1194,9 @@ pub fn run_captured(ctx: &Ctx, plan: &session::ExecPlan, timeout: Duration) -> R
     // Only on timeout or when session cleanup could not be confirmed, so other results keep their shape.
     if output.timed_out || !output.cleanup.confirmed() {
         result["cleanup"] = output.cleanup.json();
+    }
+    if let Some(reap_err) = &output.reap_error {
+        result["reap_error"] = json!(reap_err);
     }
     // Names only, and only for commands granted secrets, so other results keep their shape.
     if !plan.secrets.is_empty() {
@@ -1742,6 +1750,37 @@ mod tests {
         assert_eq!(launch_err.code, "exec_failed");
         assert!(launch_err.message.starts_with("cannot start /bin/missing:"), "{}", launch_err.message);
         assert!(launch_err.details.is_empty());
+
+        // Post-spawn wait failure without extra detail fields still uses post-spawn wording
+        // without emitting an empty detail object.
+        let bare_wait = std::io::Error::other(crate::process::WaitError {
+            source: std::io::Error::other("waitid failed"),
+            cleanup: None,
+            exit_code: None,
+            signal: None,
+            reap_error: None,
+        });
+        let bare_err = exec_failed(std::path::Path::new("/bin/sh"), "start", bare_wait);
+        assert_eq!(bare_err.code, "exec_failed");
+        assert!(bare_err.message.contains("failed after starting"), "{}", bare_err.message);
+        assert!(bare_err.details.is_empty(), "{:?}", bare_err.details);
+
+        // Timed-out result carrying both an earlier unconfirmed cleanup and a reap_error keeps both.
+        let timed_with_reap = timed_out(
+            timeout,
+            json!({
+                "timed_out": true,
+                "cleanup": crate::process::Cleanup::StillRunning {
+                    pids: vec![7777],
+                    reason: "processes were last observed running in the command's session after 2s".into(),
+                }.json(),
+                "reap_error": "Invalid argument (os error 22)",
+            }),
+            "raise --timeout",
+        );
+        assert_eq!(timed_with_reap.code, "timed_out");
+        assert_eq!(timed_with_reap.details[0]["cleanup"]["status"], "still_running");
+        assert_eq!(timed_with_reap.details[0]["reap_error"], json!("Invalid argument (os error 22)"));
 
         // Plain CLI diagnostic uses the same helper and never says "was killed" when unconfirmed.
         let plain_unverifiable = timed_out_message(

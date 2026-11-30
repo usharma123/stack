@@ -1310,6 +1310,11 @@ fn exec(ctx: &Ctx, plan: session::ExecPlan, timeout: Option<Duration>) -> Result
             let run = stack::process::run_with_deadline(&mut command, stack::process::bounded(timeout)).map_err(start_error)?;
             if run.timed_out {
                 eprintln!("stack: {}", mcp::timed_out_message(timeout, &run.cleanup));
+                if let Some(reap_err) = &run.reap_error {
+                    if !run.cleanup.unconfirmed_summary().is_some_and(|s| s.contains(reap_err)) {
+                        eprintln!("stack: child reap failed ({reap_err})");
+                    }
+                }
                 return Ok(ExitCode::from(contract::exit::TIMED_OUT));
             }
             if !run.cleanup.confirmed() {

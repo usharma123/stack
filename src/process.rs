@@ -234,6 +234,7 @@ pub struct DeadlineRun {
     pub exit_code: Option<i32>,
     pub timed_out: bool,
     pub cleanup: Cleanup,
+    pub reap_error: Option<String>,
 }
 
 /// Error returned when waiting on or draining a spawned command fails after spawn, preserving any
@@ -279,19 +280,24 @@ fn wrap_wait_error(err: io::Error, child: &OwnedChild) -> io::Error {
     let signal = child.status.and_then(|s| s.signal());
     let cleanup = (child.cleanup_ran || !child.cleanup.confirmed()).then(|| child.cleanup.clone());
     let reap_error = child.reap_error.clone();
-    if cleanup.is_some() || exit_code.is_some() || signal.is_some() || reap_error.is_some() {
-        io::Error::new(
-            err.kind(),
-            WaitError {
-                source: err,
-                cleanup,
-                exit_code,
-                signal,
-                reap_error,
-            },
-        )
+    io::Error::new(
+        err.kind(),
+        WaitError {
+            source: err,
+            cleanup,
+            exit_code,
+            signal,
+            reap_error,
+        },
+    )
+}
+
+#[cfg(unix)]
+fn missing_exit_status_error(child: &OwnedChild) -> io::Error {
+    if child.reap_error.is_some() {
+        io::Error::other(format!("cannot reap child process {}", child.pid))
     } else {
-        err
+        io::Error::other(format!("child process {} exited without a wait status", child.pid))
     }
 }
 
@@ -301,6 +307,7 @@ pub struct Captured {
     pub signal: Option<i32>,
     pub timed_out: bool,
     pub cleanup: Cleanup,
+    pub reap_error: Option<String>,
     pub stdout: String,
     pub stderr: String,
     /// More than `limit` bytes were written; `stdout` holds only the tail.
@@ -826,9 +833,17 @@ impl OwnedChild {
     }
 
     /// Nonblocking reap under `REGISTRY`: returns `true` if the child is now reaped (or no
-    /// longer waitable), `false` if it has not yet finished exiting and must be waited for
-    /// outside the lock. Preserves any nonblocking reap error rather than silently discarding it.
+    /// longer waitable after `ECHILD`), `false` if it has not yet finished exiting or failed with
+    /// a non-`ECHILD` error so the caller keeps the handle for bounded retry or reaper handoff.
     fn try_reap(&mut self) -> bool {
+        #[cfg(all(unix, test))]
+        if let Some(err) = take_test_reap_error() {
+            return self.try_reap_with(|_| Err(err));
+        }
+        self.try_reap_with(Child::try_wait)
+    }
+
+    fn try_reap_with(&mut self, wait: impl FnOnce(&mut Child) -> io::Result<Option<std::process::ExitStatus>>) -> bool {
         if self.terminated {
             return true;
         }
@@ -840,17 +855,22 @@ impl OwnedChild {
             self.terminated = true;
             return true;
         };
-        match child.try_wait() {
+        match wait(child) {
             Ok(Some(status)) => {
                 self.status = Some(status);
+                self.reap_error = None;
                 self.terminated = true;
                 true
             }
             Ok(None) => false,
             Err(e) => {
                 self.record_reap_error(&e);
-                self.terminated = true;
-                true
+                if !self.waitable {
+                    self.terminated = true;
+                    true
+                } else {
+                    false
+                }
             }
         }
     }
@@ -1661,7 +1681,7 @@ fn end_session_with_clock(
     helper: Option<&crate::procinfo::Process>,
     budget: Duration,
     mut now: impl FnMut() -> Instant,
-    mut waitable: impl FnMut() -> bool,
+    mut waitable: impl FnMut() -> Waitability,
     mut list: impl FnMut(Instant) -> Result<crate::procinfo::SessionScan, String>,
     mut signal: impl FnMut(&crate::procinfo::Process, Duration) -> crate::stopping::SessionSignal,
 ) -> Cleanup {
@@ -1671,11 +1691,20 @@ fn end_session_with_clock(
     let mut empty_passes: u8 = 0;
 
     loop {
-        if !waitable() {
-            return Cleanup::Unverifiable {
-                reason: "leader process is no longer waitable; numeric group and session signalling skipped".into(),
-                pids: Vec::new(),
-            };
+        match waitable() {
+            Waitability::Waitable => {}
+            Waitability::Lost => {
+                return Cleanup::Unverifiable {
+                    reason: "leader process is no longer waitable; numeric group and session signalling skipped".into(),
+                    pids: Vec::new(),
+                };
+            }
+            Waitability::InspectionFailed(why) => {
+                return Cleanup::Unverifiable {
+                    reason: format!("cannot inspect leader waitability ({why}); numeric group and session signalling skipped"),
+                    pids: Vec::new(),
+                };
+            }
         }
         if now() >= deadline {
             return Cleanup::Unverifiable {
@@ -1774,11 +1803,20 @@ fn end_session_with_clock(
                     }
                 };
             };
-            if !waitable() {
-                return Cleanup::Unverifiable {
-                    reason: "leader process lost waitability during session cleanup".into(),
-                    pids: combined_pids(&gone_pids, &scan.unreadable_pids),
-                };
+            match waitable() {
+                Waitability::Waitable => {}
+                Waitability::Lost => {
+                    return Cleanup::Unverifiable {
+                        reason: "leader process lost waitability during session cleanup".into(),
+                        pids: combined_pids(&gone_pids, &scan.unreadable_pids),
+                    };
+                }
+                Waitability::InspectionFailed(why) => {
+                    return Cleanup::Unverifiable {
+                        reason: format!("cannot inspect leader waitability during session cleanup ({why}); numeric group and session signalling skipped"),
+                        pids: combined_pids(&gone_pids, &scan.unreadable_pids),
+                    };
+                }
             }
             match signal(member, remaining) {
                 crate::stopping::SessionSignal::Delivered => delivered_any = true,
@@ -1834,7 +1872,7 @@ fn end_session_with_clock(
 fn end_session_with(
     helper: Option<&crate::procinfo::Process>,
     budget: Duration,
-    waitable: impl FnMut() -> bool,
+    waitable: impl FnMut() -> Waitability,
     list: impl FnMut(Instant) -> Result<crate::procinfo::SessionScan, String>,
     signal: impl FnMut(&crate::procinfo::Process, Duration) -> crate::stopping::SessionSignal,
 ) -> Cleanup {
@@ -1866,15 +1904,15 @@ fn end_session(leader: u32, waitable: &mut bool, #[cfg(target_os = "macos")] mut
         SESSION_END_LIMIT,
         || {
             if !*waitable {
-                return false;
+                return Waitability::Lost;
             }
             match inspect_waitable_pid(leader) {
-                Waitability::Waitable => true,
+                Waitability::Waitable => Waitability::Waitable,
                 Waitability::Lost => {
                     *waitable = false;
-                    false
+                    Waitability::Lost
                 }
-                Waitability::InspectionFailed(_) => false,
+                Waitability::InspectionFailed(why) => Waitability::InspectionFailed(why),
             }
         },
         |deadline| {
@@ -2167,12 +2205,16 @@ fn capture_with(command: &mut Command, timeout: Duration, limit: usize, redactor
     }
     let _ = set_mask(libc::SIG_SETMASK, &caller_mask);
     let piped = piped.map_err(|e| wrap_wait_error(e, &child))?;
+    if !piped.timed_out && child.status.is_none() {
+        return Err(wrap_wait_error(missing_exit_status_error(&child), &child));
+    }
     use std::os::unix::process::ExitStatusExt;
     Ok(Captured {
         exit_code: if piped.timed_out { None } else { child.status.and_then(|s| s.code()) },
         signal: if piped.timed_out { None } else { child.status.and_then(|s| s.signal()) },
         timed_out: piped.timed_out,
         cleanup: child.cleanup.clone(),
+        reap_error: child.reap_error.clone(),
         stdout_truncated: piped.stdout.truncated,
         stderr_truncated: piped.stderr.truncated,
         stdout_bytes: piped.stdout.total,
@@ -2796,6 +2838,22 @@ fn on_sweep() {
     if let Some(hook) = hook {
         hook();
     }
+}
+
+/// Optional queue of synthetic reap errors injected into `OwnedChild::try_reap` by unit tests so
+/// standalone consuming-wait failures and non-`ECHILD` ownership can be tested at the real
+/// `capture_redacted`, `run_with_deadline`, and `run_attached` boundaries.
+#[cfg(all(unix, test))]
+static TEST_REAP_ERRORS: std::sync::Mutex<std::collections::VecDeque<libc::c_int>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+#[cfg(all(unix, test))]
+fn take_test_reap_error() -> Option<io::Error> {
+    TEST_REAP_ERRORS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .pop_front()
+        .map(io::Error::from_raw_os_error)
 }
 
 /// One-shot hook invoked outside `REGISTRY` when teardown waits boundedly for a child that did
@@ -3514,6 +3572,9 @@ pub fn run_with_deadline(command: &mut Command, timeout: Duration) -> io::Result
         let cut_short = !matches!(waited, Ok((false, false)));
         retire(&mut child, cut_short, true);
         let (timed_out, _) = waited.map_err(|e| wrap_wait_error(e, &child))?;
+        if !timed_out && child.status.is_none() {
+            return Err(wrap_wait_error(missing_exit_status_error(&child), &child));
+        }
         // Like a shell: a command ended by a signal reports 128 + its number.
         let code = child.status.and_then(|status| {
             use std::os::unix::process::ExitStatusExt;
@@ -3523,6 +3584,7 @@ pub fn run_with_deadline(command: &mut Command, timeout: Duration) -> io::Result
             exit_code: if timed_out { None } else { code },
             timed_out,
             cleanup: child.cleanup.clone(),
+            reap_error: child.reap_error.clone(),
         })
     }
 }
@@ -3541,7 +3603,7 @@ pub fn run_with_deadline(command: &mut Command, timeout: Duration) -> io::Result
 /// interrupts directly; a SIGTERM sent to stack alone is passed on to the command itself.
 #[cfg(unix)]
 pub fn run_attached(command: &mut Command) -> io::Result<std::process::ExitStatus> {
-    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::os::unix::process::CommandExt;
     forwarder()?;
     // SAFETY: isatty only inspects the descriptor.
     let terminal = [libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO].into_iter().any(|fd| unsafe { libc::isatty(fd) } == 1);
@@ -3576,9 +3638,10 @@ pub fn run_attached(command: &mut Command) -> io::Result<std::process::ExitStatu
     // One that exited keeps what it started unless a signal was its, which `retire` decides.
     retire(&mut child, !matches!(waited, Ok(false)), false);
     let _ = set_mask(libc::SIG_SETMASK, &caller_mask);
-    waited?;
-    // A child whose status could not be read was killed at the latest by `terminate`.
-    Ok(child.status.unwrap_or_else(|| std::process::ExitStatus::from_raw(libc::SIGKILL)))
+    let _ = waited.map_err(|e| wrap_wait_error(e, &child))?;
+    child
+        .status
+        .ok_or_else(|| wrap_wait_error(missing_exit_status_error(&child), &child))
 }
 
 #[cfg(not(unix))]
@@ -3655,8 +3718,12 @@ fn output_within(command: &mut Command, timeout: Duration) -> io::Result<Output>
     }
     let _ = set_mask(libc::SIG_SETMASK, &caller_mask);
     let piped = piped.map_err(|e| wrap_wait_error(e, &child))?;
+    if !piped.timed_out && child.status.is_none() {
+        return Err(wrap_wait_error(missing_exit_status_error(&child), &child));
+    }
     Ok(Output {
-        // A child whose status could not be read was killed at the latest by `terminate`.
+        // When timed out and handed off to a background reaper without an immediate exit status,
+        // represent the cut-short provider as SIGKILLed.
         status: child.status.unwrap_or_else(|| std::process::ExitStatus::from_raw(libc::SIGKILL)),
         stdout: piped.stdout.into_bytes(),
         stderr: piped.stderr.into_bytes(),
@@ -5976,7 +6043,7 @@ mod tests {
         let outcome = end_session_with(
             None,
             Duration::from_secs(1),
-            || true,
+            || Waitability::Waitable,
             |_| {
                 scans += 1;
                 match scans {
@@ -5998,7 +6065,7 @@ mod tests {
         let outcome = end_session_with(
             None,
             Duration::from_secs(1),
-            || true,
+            || Waitability::Waitable,
             |_| Err("/proc does not match this process's PID namespace".into()),
             |_, _| panic!("must not signal when enumeration failed"),
         );
@@ -6010,7 +6077,7 @@ mod tests {
         let outcome = end_session_with(
             None,
             Duration::from_secs(2),
-            || true,
+            || Waitability::Waitable,
             |_| clean(vec![member(301), member(302)]),
             |_, _| SessionSignal::Unbound("pidfd_open refused (EPERM)".into()),
         );
@@ -6034,7 +6101,7 @@ mod tests {
             None,
             Duration::from_secs(2),
             || clock.get(),
-            || true,
+            || Waitability::Waitable,
             |_| clean(vec![member(401), member(402), member(403)]),
             |m, _| {
                 called.push(m.pid);
@@ -6059,7 +6126,7 @@ mod tests {
             None,
             Duration::from_secs(2),
             || clock.get(),
-            || true,
+            || Waitability::Waitable,
             |_| {
                 clock.set(base + Duration::from_secs(2));
                 clean(vec![member(411), member(412)])
@@ -6078,7 +6145,7 @@ mod tests {
             None,
             Duration::from_secs(2),
             || clock.get(),
-            || true,
+            || Waitability::Waitable,
             |_| {
                 empty_scans += 1;
                 if empty_scans == 2 {
@@ -6090,15 +6157,28 @@ mod tests {
         );
         assert!(matches!(outcome, Cleanup::Unverifiable { .. }), "late second empty scan must not confirm: {outcome:?}");
 
-        // 5. Lost waitability stops without signalling and reports Unverifiable.
+        // 5. Lost waitability stops without signalling and reports Unverifiable; a failed
+        //    waitability inspection preserves the original inspection error reason.
         let outcome = end_session_with(
             None,
             Duration::from_secs(1),
-            || false,
+            || Waitability::Lost,
             |_| panic!("must not enumerate once waitability is lost"),
             |_, _| panic!("must not signal once waitability is lost"),
         );
         assert!(matches!(outcome, Cleanup::Unverifiable { ref reason, .. } if reason.contains("waitable")), "{outcome:?}");
+
+        let outcome = end_session_with(
+            None,
+            Duration::from_secs(1),
+            || Waitability::InspectionFailed("synthetic waitid EPERM".into()),
+            |_| panic!("must not enumerate when waitability inspection fails"),
+            |_, _| panic!("must not signal when waitability inspection fails"),
+        );
+        assert!(
+            matches!(outcome, Cleanup::Unverifiable { ref reason, .. } if reason.contains("synthetic waitid EPERM") && !reason.contains("no longer waitable")),
+            "failed waitability inspection must preserve original reason: {outcome:?}"
+        );
 
         // 6. WaitError preserves teardown Cleanup, exit status, and reap_error across io::Error
         //    boundaries, and omits cleanup when no session sweep ran.
@@ -6148,7 +6228,10 @@ mod tests {
 
         let child3 = Command::new("true").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
         let mut owned3 = OwnedChild::new(child3);
-        owned3.record_reap_error(&io::Error::from_raw_os_error(libc::EINVAL));
+        let reaped = owned3.try_reap_with(|_| Err(io::Error::from_raw_os_error(libc::EINVAL)));
+        assert!(!reaped, "non-ECHILD reap error must return false so retry/handoff runs");
+        assert!(!owned3.terminated, "non-ECHILD reap error must not mark child terminated");
+        assert!(owned3.child.is_some(), "non-ECHILD reap error must keep child handle owned");
         assert!(owned3.reap_error.is_some(), "reap error must be retained");
         assert!(matches!(owned3.cleanup, Cleanup::Unverifiable { ref pids, .. } if pids == &[owned3.pid]));
         let reap_wrapped = wrap_wait_error(io::Error::other("wait failed"), &owned3);
@@ -6156,6 +6239,7 @@ mod tests {
         assert!(reap_detail.reap_error.is_some());
         assert!(matches!(reap_detail.cleanup, Some(Cleanup::Unverifiable { .. })));
         owned3.finish_reap();
+        assert!(owned3.status.is_some(), "retained child handle must still be reapable on retry");
     }
 
     #[test]
@@ -6171,7 +6255,7 @@ mod tests {
         let outcome = end_session_with(
             Some(&helper),
             Duration::from_secs(1),
-            || true,
+            || Waitability::Waitable,
             |_| clean(vec![helper.clone(), descendant_in_helper_group.clone()]),
             |p, _| {
                 assert_eq!(p.pid, 501);
@@ -6189,7 +6273,7 @@ mod tests {
         let outcome = end_session_with(
             Some(&helper),
             Duration::from_secs(1),
-            || true,
+            || Waitability::Waitable,
             |_| {
                 pass += 1;
                 if pass == 1 { clean(vec![reused_helper_pid.clone()]) } else { clean(Vec::new()) }
@@ -6206,7 +6290,7 @@ mod tests {
         let outcome = end_session_with(
             Some(&helper),
             Duration::from_secs(1),
-            || true,
+            || Waitability::Waitable,
             |_| clean(vec![helper.clone()]),
             |_, _| panic!("identified helper must not be signalled"),
         );
@@ -6220,7 +6304,7 @@ mod tests {
         let outcome = end_session_with(
             None,
             Duration::from_secs(1),
-            || true,
+            || Waitability::Waitable,
             |_| {
                 pass += 1;
                 Ok(SessionScan {
@@ -6239,6 +6323,134 @@ mod tests {
             matches!(outcome, Cleanup::Unverifiable { ref pids, ref reason } if pids == &[702] && reason.contains("702")),
             "incomplete scan must report Unverifiable, not Confirmed: {outcome:?}"
         );
+    }
+
+    /// S1 regression: standalone missing exit status / reap failure must propagate as a wrapped
+    /// post-spawn `WaitError` on `capture_redacted`, `run_with_deadline`, and `run_attached`
+    /// (never returning `Ok` with `exit_code: None, signal: None` or a fake `SIGKILL`), while
+    /// retaining `timed_out: true` when the deadline had already fired.
+    #[test]
+    fn standalone_reap_failure_propagates_as_wait_error_across_capture_deadline_and_attached() {
+        passes_alone("standalone_reap_failure_boundaries");
+    }
+
+    #[test]
+    #[ignore = "run by standalone_reap_failure_propagates_as_wait_error_across_capture_deadline_and_attached"]
+    fn standalone_reap_failure_boundaries() {
+        let Some(_dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
+        forwarder().unwrap();
+
+        // 1. `capture_redacted`: wrapper exits cleanly, then loses waitability before consuming
+        //    reap -> MUST return `Err` with `WaitError` (never `Ok` with `exit_code: None`).
+        let pid_slot = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let pid_for_spawn = pid_slot.clone();
+        let pid_for_retire = pid_slot.clone();
+        at_stage(Stage::Retiring, move || {
+            let pid = pid_for_retire.load(std::sync::atomic::Ordering::SeqCst) as libc::pid_t;
+            let mut raw = 0;
+            // SAFETY: reaping our own already-exited test child out-of-band before retire().
+            assert_eq!(unsafe { libc::waitpid(pid, &mut raw, 0) }, pid);
+        });
+        let captured = {
+            let _hook = on_next_spawn(Box::new(move |pid| {
+                pid_for_spawn.store(pid, std::sync::atomic::Ordering::SeqCst);
+            }));
+            capture_redacted(&mut Command::new("true"), Duration::from_secs(10), 1024, None)
+        };
+        let err = captured.err().expect("capture_redacted must not return Ok when exit status is missing");
+        let detail = wait_error_detail(&err).expect("capture_redacted reap failure must be wrapped in WaitError");
+        assert!(detail.cleanup.as_ref().is_some_and(|c| !c.confirmed()), "{detail:?}");
+
+        // 2. `run_with_deadline`: wrapper exits cleanly, then loses waitability before consuming
+        //    reap -> MUST return `Err` with `WaitError`.
+        let pid_slot = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let pid_for_spawn = pid_slot.clone();
+        let pid_for_retire = pid_slot.clone();
+        at_stage(Stage::Retiring, move || {
+            let pid = pid_for_retire.load(std::sync::atomic::Ordering::SeqCst) as libc::pid_t;
+            let mut raw = 0;
+            // SAFETY: reaping our own already-exited test child out-of-band before retire().
+            assert_eq!(unsafe { libc::waitpid(pid, &mut raw, 0) }, pid);
+        });
+        let deadline_run = {
+            let _hook = on_next_spawn(Box::new(move |pid| {
+                pid_for_spawn.store(pid, std::sync::atomic::Ordering::SeqCst);
+            }));
+            run_with_deadline(&mut Command::new("true"), Duration::from_secs(10))
+        };
+        let err = deadline_run.expect_err("run_with_deadline must not return Ok when exit status is missing");
+        let detail = wait_error_detail(&err).expect("run_with_deadline reap failure must be wrapped in WaitError");
+        assert!(detail.cleanup.as_ref().is_some_and(|c| !c.confirmed()), "{detail:?}");
+
+        // 3. `run_attached`: wrapper exits cleanly, then loses waitability before consuming reap
+        //    -> MUST return `Err` with `WaitError` (never fabricate `SIGKILL`).
+        let pid_slot = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let pid_for_spawn = pid_slot.clone();
+        let pid_for_retire = pid_slot.clone();
+        at_stage(Stage::Retiring, move || {
+            let pid = pid_for_retire.load(std::sync::atomic::Ordering::SeqCst) as libc::pid_t;
+            let mut raw = 0;
+            // SAFETY: reaping our own already-exited test child out-of-band before retire().
+            assert_eq!(unsafe { libc::waitpid(pid, &mut raw, 0) }, pid);
+        });
+        let attached = {
+            let _hook = on_next_spawn(Box::new(move |pid| {
+                pid_for_spawn.store(pid, std::sync::atomic::Ordering::SeqCst);
+            }));
+            run_attached(&mut Command::new("true"))
+        };
+        let err = attached.expect_err("run_attached must not fabricate SIGKILL when exit status is missing");
+        assert!(wait_error_detail(&err).is_some(), "run_attached post-spawn failure must be wrapped in WaitError: {err}");
+
+        // 4. Standalone consuming-wait (`try_reap`) non-ECHILD failure on both attempts hands the
+        //    child off to the background reaper and propagates post-spawn `WaitError` with
+        //    `reap_error` on `capture_redacted` and `run_with_deadline`.
+        {
+            let mut q = TEST_REAP_ERRORS.lock().unwrap();
+            q.push_back(libc::EINVAL);
+            q.push_back(libc::EINVAL);
+        }
+        let err = capture_redacted(&mut Command::new("true"), Duration::from_secs(10), 1024, None)
+            .err()
+            .expect("standalone try_reap error must fail capture_redacted as WaitError");
+        let detail = wait_error_detail(&err).expect("standalone reap error must be wrapped in WaitError");
+        assert!(detail.reap_error.is_some(), "reap_error must be attached: {detail:?}");
+        assert!(detail.cleanup.as_ref().is_some_and(|c| !c.confirmed()), "{detail:?}");
+
+        {
+            let mut q = TEST_REAP_ERRORS.lock().unwrap();
+            q.push_back(libc::EINVAL);
+            q.push_back(libc::EINVAL);
+        }
+        let err = run_with_deadline(&mut Command::new("true"), Duration::from_secs(10))
+            .expect_err("standalone try_reap error must fail run_with_deadline as WaitError");
+        let detail = wait_error_detail(&err).expect("standalone reap error must be wrapped in WaitError");
+        assert!(detail.reap_error.is_some(), "reap_error must be attached: {detail:?}");
+        assert!(detail.cleanup.as_ref().is_some_and(|c| !c.confirmed()), "{detail:?}");
+
+        // 5. When the deadline already fired, retain `timed_out: true` and carry `reap_error`
+        //    alongside `cleanup` on both `capture_redacted` and `run_with_deadline`.
+        {
+            let mut q = TEST_REAP_ERRORS.lock().unwrap();
+            q.push_back(libc::EINVAL);
+            q.push_back(libc::EINVAL);
+        }
+        let timed_cap = capture_redacted(Command::new("sleep").arg("30"), Duration::from_millis(50), 1024, None)
+            .expect("timed-out capture with reap failure must retain timed_out");
+        assert!(timed_cap.timed_out);
+        assert!(timed_cap.reap_error.is_some(), "timed-out capture must carry reap_error");
+        assert!(!timed_cap.cleanup.confirmed(), "{:?}", timed_cap.cleanup);
+
+        {
+            let mut q = TEST_REAP_ERRORS.lock().unwrap();
+            q.push_back(libc::EINVAL);
+            q.push_back(libc::EINVAL);
+        }
+        let timed_dl = run_with_deadline(Command::new("sleep").arg("30"), Duration::from_millis(50))
+            .expect("timed-out run_with_deadline with reap failure must retain timed_out");
+        assert!(timed_dl.timed_out);
+        assert!(timed_dl.reap_error.is_some(), "timed-out run_with_deadline must carry reap_error");
+        assert!(!timed_dl.cleanup.confirmed(), "{:?}", timed_dl.cleanup);
     }
 
     #[cfg(target_os = "linux")]

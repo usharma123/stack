@@ -712,7 +712,7 @@ mod tests {
     }
 
     fn captured(stdout: &str, exit_code: Option<i32>) -> Captured {
-        Captured { exit_code, signal: None, timed_out: false, cleanup: crate::process::Cleanup::Confirmed, stdout: stdout.into(), stderr: "SENTINEL-STDERR quoted line".into(), stdout_truncated: false, stderr_truncated: false, stdout_bytes: 0, stderr_bytes: 0 }
+        Captured { exit_code, signal: None, timed_out: false, cleanup: crate::process::Cleanup::Confirmed, reap_error: None, stdout: stdout.into(), stderr: "SENTINEL-STDERR quoted line".into(), stdout_truncated: false, stderr_truncated: false, stdout_bytes: 0, stderr_bytes: 0 }
     }
 
     fn assert_clean(e: &StackError) {
