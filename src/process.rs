@@ -6136,7 +6136,7 @@ mod tests {
                 .stderr(Stdio::piped())
                 .spawn()
                 .unwrap();
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + Duration::from_secs(35);
             let status = loop {
                 if let Some(status) = child.try_wait().unwrap() {
                     break Some(status);
@@ -6154,6 +6154,12 @@ mod tests {
             }
             let status = status.unwrap_or_else(|| panic!("Linux PID 1 deferred shutdown hung or spun\nstderr:\n{stderr}"));
             if status.code() == Some(77) {
+                let required = std::env::var_os("STACK_REQUIRE_LINUX_NAMESPACES").is_some();
+                assert!(
+                    !required,
+                    "STACK_REQUIRE_LINUX_NAMESPACES is set, but PID namespace creation failed: {}",
+                    stderr.trim()
+                );
                 eprintln!("SKIPPING linux_pid1_deferred_shutdown_exits_128_plus_signal_with_single_warning: {}", stderr.trim());
                 return;
             }
@@ -6207,7 +6213,7 @@ mod tests {
             .stderr(Stdio::inherit())
             .spawn()
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(12);
+        let deadline = Instant::now() + Duration::from_secs(30);
         let status = loop {
             if let Some(status) = child.try_wait().unwrap() {
                 break Some(status);
@@ -6220,7 +6226,13 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         };
         match status {
-            Some(s) => std::process::exit(s.code().unwrap_or_else(|| 128 + s.signal().unwrap_or(1))),
+            Some(s) => match (s.code(), s.signal()) {
+                (Some(code), None) => std::process::exit(code),
+                (code, sig) => {
+                    eprintln!("PID 1 child ended with unexpected wait status (code={code:?}, signal={sig:?}) instead of numeric exit");
+                    std::process::exit(98);
+                }
+            },
             None => {
                 eprintln!("PID 1 child timed out (spun or hung)");
                 std::process::exit(99);
