@@ -232,7 +232,8 @@ and `duration_ms` how long the call took:
 
 `exec` and `run` take `--timeout`, counted from the call, so time spent compiling or
 installing comes out of the command's share. On the CLI they have no default; over MCP they
-default to 10 minutes, so an unattended call is always bounded. `up` and `restart` default to
+default to 600 seconds (10 minutes), giving an unattended call a default command budget subject to
+the cooperative teardown limits in [guarantees](guarantees.md). `up` and `restart` default to
 10 minutes everywhere. Over MCP, give either `timeout`, a duration like the CLI's (`"90s"`,
 `"5m"`), or `timeout_secs`, a whole number of seconds, but not both. Timed, `--json` (even
 without `--timeout`) and MCP commands start in a session of their own with no controlling
@@ -241,8 +242,8 @@ the command and sweeps everything it started that is still in its session (see
 [guarantees](guarantees.md)) and returns `timed_out` (CLI exit 124), with the output so far
 and `cleanup` status (`confirmed`, `unverifiable`, or `still_running`) in
 `error.details[0].cleanup` for captured timeouts (`--json` and MCP; plain CLI prints the
-diagnostic to stderr); when cleanup cannot be confirmed, the error says so instead of confirming
-session cleanup. Outgoing HTTP connections
+diagnostic to stderr when stderr is writable); when cleanup cannot be confirmed, the error says so
+instead of confirming session cleanup. Outgoing HTTP connections
 (OCI registry requests and `stack setup` downloads) share the remaining deadline across resolved
 addresses, except that each started TCP connect attempt uses at least a 10 ms socket timeout, so a
 tight budget may stop after fewer addresses or overrun a sub-10 ms remainder by up to 10 ms.
@@ -256,14 +257,18 @@ if the wrapper exits promptly on the first signal (while leaving processes that 
 `setsid` before targeting running); if cleanup is unconfirmed, `--json` and MCP add
 `data.cleanup` and plain CLI writes to stderr. Untimed plain no-TTY runs forward to and clean
 up their original process group. With `--json` the result is still printed (`exit_code: null`
-and `signal` for a command the signal ended). When only user commands are running, `stack mcp`
-does the same, answers those calls, starts nothing more, and exits `128 + signal`; if a
-non-passing provider command (such as `stack_doctor`) overlaps a running user command when the
-signal arrives, Stack closes new admissions, defers its default termination for a cooperative
-retirement wait (bounded at 17 seconds, including a bounded best-effort stderr flush for any
-unconfirmed cleanup reports), and terminates with that signal without waiting to emit MCP
-replies. MCP `notifications/cancelled` sweeps the command's session when received before the
-retirement decision closes and has no response. Send SIGTERM, not SIGKILL: Stack cannot pass a
+and `signal` for a command the signal ended). When only user commands are running and the MCP
+output transport stays writable, `stack mcp` does the same, answers those calls, starts nothing
+more, and exits `128 + signal`; if a non-passing provider command (such as `stack_doctor`)
+overlaps a running user command when the signal arrives, Stack closes new admissions, defers its
+default termination for a cooperative retirement wait (bounded at 17 seconds from when the
+dispatcher claims shutdown, including a bounded best-effort stderr flush for any unconfirmed
+cleanup reports that is skipped if its writer thread cannot start), and terminates with that
+signal — or exits `128 + signal` without a stdio flush if raising the default signal returns (for
+example as Linux PID 1) — without waiting to emit MCP replies. MCP `notifications/cancelled`
+sweeps the command's session when received before the retirement decision closes, has no JSON-RPC
+response, and attempts a bounded best-effort stderr warning if cleanup was unconfirmed (unless
+deferred signal shutdown has claimed reporting). Send SIGTERM, not SIGKILL: Stack cannot pass a
 SIGKILL on.
 A signal that comes while `up` or `restart` runs a service's `setup` cancels the start, even
 when the setup handles it and exits 0: no further setup runs and nothing more is started. The
@@ -283,8 +288,9 @@ they arrived. At most 16 calls run at once; others wait their turn without holdi
 once 256 calls are waiting a new `tools/call` is refused at once with JSON-RPC error `-32000`
 (`data.retryable: true`): retry it once some finish. When the client closes the server's input,
 every call it already accepted still runs and is answered before the server exits. When only user
-commands are named, a signal that ends the server (one passed on to a call's command) lets the
-calls running finish and be answered; calls still waiting then never start and are not answered,
+commands are named and the transport stays writable, a signal that ends the server (one passed on
+to a call's command) lets the calls running finish and be answered before exiting `128 + signal`;
+calls still waiting then never start and are not answered,
 and a batch they were in still gets its other responses. If a non-passing provider command
 overlaps a running user command when the signal arrives, deferred shutdown sweeps active user
 commands and can terminate the transport before replies are written (see
@@ -296,8 +302,10 @@ past that the server stops reading until it catches up, so a client writing fast
 blocks rather than growing the server.
 
 - **Cancelling.** `notifications/cancelled` for a running call stops it the way its timeout
-  would: its commands are killed with their process groups and no response is sent. A
-  cancelled `stack_up` or `stack_restart` leaves what a timed-out one leaves: anything it
+  would: its commands are killed with their process groups (and session for `stack_exec` /
+  `stack_run`) and no JSON-RPC response is sent; if session cleanup was unconfirmed and deferred
+  signal shutdown has not claimed reporting, Stack attempts a bounded best-effort warning on
+  stderr. A cancelled `stack_up` or `stack_restart` leaves what a timed-out one leaves: anything it
   launched stays recorded, so `stack_status` shows it, `stack_down` stops it and a retried
   `stack_up` keeps waiting for it. A call cancelled while it waits for its turn never runs.
 - **Progress.** A call whose request carries `_meta.progressToken` gets

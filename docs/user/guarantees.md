@@ -145,17 +145,26 @@ the lease is kept and `owner_unknown` says
   `stack` binary resets inherited ignored `SIGCHLD` to default at startup and fails closed if it
   cannot; library callers fail closed if `SIGCHLD` auto-reaps or cannot be inspected, skip
   numeric signalling if waitability is lost with `ECHILD` or cannot be inspected, and still
-  attempt reaping on inspection errors). When `SIGTERM`/`SIGINT`/`SIGHUP` arrives while a user
-  command overlaps one of Stack's own non-passing provider commands (such as `stack_doctor`
-  alongside `stack_exec` over MCP), Stack closes new command admissions and defers its default
-  termination action for a cooperative 17-second retirement wait (starting when the shutdown
-  waiter begins) until active user commands finish retiring and sweeping their sessions, while
-  keeping signal dispatch active for subsequent signals. Unconfirmed cleanup reports from
-  retiring user commands are preserved through each command's signal-arrival boundary (identified
-  by command name and PID), written best-effort to stderr outside the process registry within a
-  bounded portion of that 17-second limit so a blocked stderr pipe cannot hang shutdown, and CLI
-  and MCP return paths yield to the deferred-shutdown owner so Stack terminates with the original
-  signal rather than exiting normally.
+  attempt reaping on inspection errors). When `SIGTERM`/`SIGINT`/`SIGHUP` arrives while an
+  eligible user command overlaps one of Stack's own non-passing provider commands (such as
+  `stack_doctor` alongside `stack_exec` over MCP), Stack closes new command admissions and defers
+  its default termination action for a cooperative 17-second retirement wait (starting when the
+  dispatcher claims deferred shutdown) until eligible active user commands finish retiring and
+  sweeping their sessions, while keeping signal dispatch active for subsequent signals.
+  Unconfirmed cleanup reports from retiring user commands are preserved through each command's
+  signal-arrival boundary (identified by command name and PID), written best-effort to stderr
+  outside the process registry within a bounded portion of that 17-second limit (skipped
+  immediately if the bounded writer thread cannot start so a blocked stderr pipe cannot hang
+  shutdown), and CLI and MCP return paths yield to the deferred-shutdown owner so Stack terminates
+  with the original signal rather than exiting normally — or exits with `128 + signal` without a
+  stdio flush if raising the default signal returns (for example as Linux PID 1). Attached
+  terminal commands that do not accept forwarded `SIGINT`/`SIGHUP` never claim deferred shutdown
+  for those signals and take Stack's immediate default action. When an explicit MCP
+  `notifications/cancelled` discards a call result whose session cleanup was unconfirmed and
+  deferred shutdown has not claimed reporting, Stack still sends no JSON-RPC reply and attempts a
+  bounded best-effort warning to stderr (likewise skipped if the writer thread cannot start).
+  Outside deferred shutdown and cancelled-call warnings, normal CLI stderr diagnostics and
+  stdout/MCP responses assume writable output streams.
   **Limits:** `cleanup.status: "confirmed"` means two consecutive complete scans of the process
   table (assuming a stable `/proc` view on Linux) observed no remaining live processes or thread
   groups in the session within the sweep's limits (reducing a fork race, though two clean

@@ -366,7 +366,8 @@ neither mark, and `[env]` cannot set it.
   visible live processes and thread groups still in its session, whatever process group they
   moved to (mise can give each task its own), and exits 124 (`timed_out`). For captured timeouts
   after command start (`--json` and MCP), `error.details[0].cleanup` reports the cleanup status
-  (`confirmed`, `unverifiable`, or `still_running`); plain CLI prints the diagnostic to stderr.
+  (`confirmed`, `unverifiable`, or `still_running`); plain CLI prints the diagnostic to stderr
+  (assuming a writable stderr stream).
   When cleanup cannot be confirmed (for example an unsupported kernel, restricted `/proc` or
   seccomp, an unavailable macOS helper, or another user's process), Stack says so instead of
   confirming session cleanup; see [guarantees](guarantees.md). What completed `setsid`
@@ -392,18 +393,23 @@ neither mark, and `[env]` cannot set it.
   interruption also sweeps remaining processes in secondary groups of the command's session —
   even if the wrapper exits promptly on the first signal — while leaving processes that
   completed `setsid` before targeting running; if cleanup after an interruption is not
-  confirmed, `--json` and MCP add `data.cleanup` and plain CLI prints the diagnostic to stderr.
-  When a signal arrives while a user command overlaps one of Stack's own non-passing provider
-  commands (for example over MCP), Stack closes new admissions, defers its default termination
-  action for a cooperative retirement wait (bounded at 17 seconds, including a bounded
-  best-effort stderr flush for any unconfirmed cleanup reports), and terminates with that signal. Over MCP,
-  `notifications/cancelled` sweeps the command's session when received before the retirement
-  decision closes and produces no JSON-RPC response. Without a terminal (an agent or CI runner)
+  confirmed, `--json` and MCP add `data.cleanup` and plain CLI prints the diagnostic to stderr
+  (assuming a writable stderr stream). When a signal arrives while an eligible user command
+  overlaps one of Stack's own non-passing provider commands (for example over MCP), Stack closes
+  new admissions, defers its default termination action for a cooperative retirement wait (bounded
+  at 17 seconds from when the dispatcher claims shutdown, including a bounded best-effort stderr
+  flush that is skipped if its writer thread cannot start), and terminates with that signal — or
+  exits `128 + signal` without a stdio flush if raising the default signal returns (for example as
+  Linux PID 1). Over MCP, `notifications/cancelled` sweeps the command's session when received
+  before the retirement decision closes, produces no JSON-RPC response, and attempts a bounded
+  best-effort stderr warning if cleanup was unconfirmed (unless deferred signal shutdown has
+  claimed reporting). Without a terminal (an agent or CI runner)
   an untimed plain command has its own process group, so each signal reaches its original
   process group, and whatever is left of that original group once it ends is killed. On a
   terminal an untimed plain command stays in the terminal's foreground group (so it can read the
-  terminal and gets Ctrl-C directly), and a SIGTERM sent to Stack alone is passed on to the
-  command itself. `run` behaves the same. A SIGKILL cannot be passed on.
+  terminal and gets Ctrl-C and SIGHUP directly, while Stack takes its immediate default action on
+  SIGINT or SIGHUP), and a SIGTERM sent to Stack alone is passed on to the command itself. `run`
+  behaves the same. A SIGKILL cannot be passed on.
 - `--secret KEY` (repeatable) grants a named fnox secret. See [secrets](secrets.md).
 - `--up` runs `stack up` first when there is no session, or it is stale (the configuration
   changed), expired, incomplete or has a service that does not verify. Otherwise it does
