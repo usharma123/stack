@@ -2413,6 +2413,18 @@ impl Named {
 /// hangup signal, before its whole process group is killed. A second such signal kills it at once.
 pub const CANCEL_GRACE: Duration = Duration::from_secs(10);
 
+#[cfg(all(unix, test))]
+static CANCEL_GRACE_OVERRIDE: std::sync::Mutex<Option<Duration>> = std::sync::Mutex::new(None);
+
+#[cfg(unix)]
+fn cancel_grace() -> Duration {
+    #[cfg(test)]
+    if let Some(grace) = *CANCEL_GRACE_OVERRIDE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+        return grace;
+    }
+    CANCEL_GRACE
+}
+
 /// Signals passed on to `passing` commands so far, so a waiting command looks itself up in the
 /// registry only when one came.
 #[cfg(unix)]
@@ -2467,7 +2479,7 @@ impl Passed {
                 self.first = Some(Instant::now());
             }
         }
-        self.forwarded >= 2 || self.first.is_some_and(|first| first.elapsed() >= CANCEL_GRACE)
+        self.forwarded >= 2 || self.first.is_some_and(|first| first.elapsed() >= cancel_grace())
     }
 }
 
@@ -4929,6 +4941,14 @@ mod tests {
         let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
         forwarder().unwrap();
         let moved_file = dir.join("moved");
+        let release_file = dir.join("release");
+        struct ReleaseOnDrop(std::path::PathBuf);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.0, "go\n");
+            }
+        }
+        let _release_guard = ReleaseOnDrop(release_file.clone());
         let go = dir.join("go");
         fifo(&go);
         let gate = READER_GATE.lock().unwrap();
@@ -4939,11 +4959,20 @@ mod tests {
         // command is STILL in `Phase::Settling`.
         *AFTER_SETTLE_HOOK.lock().unwrap() = Some(Box::new(move || {
             resume_rx
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(Duration::from_secs(30))
                 .expect("AFTER_SETTLE_HOOK watchdog expired before test verified Settling dispatch");
         }));
         let script = r#"
-            perl -e 'setpgrp(0, 0); $SIG{TERM} = "IGNORE"; open my $f, ">", "$ARGV[0].tmp" or die; print $f "$$ ", getpgrp(0), " $ARGV[1]\n"; close $f; rename "$ARGV[0].tmp", $ARGV[0]; exec "sleep", "60"' "$1" "$$" >/dev/null 2>&1 &
+            perl -e '
+                setpgrp(0, 0);
+                $SIG{TERM} = "IGNORE";
+                open my $f, ">", "$ARGV[0].tmp" or die;
+                print $f "$$ ", getpgrp(0), " $ARGV[1]\n";
+                close $f;
+                rename "$ARGV[0].tmp", $ARGV[0];
+                my $deadline = time() + 60;
+                while (!-e $ARGV[2] && time() < $deadline) { select(undef, undef, undef, 0.02); }
+            ' "$1" "$$" "$3" >/dev/null 2>&1 &
             until [ -s "$1" ]; do sleep 0.05; done
             kill -TERM $PPID
             read _ <"$2"
@@ -4951,9 +4980,10 @@ mod tests {
         "#;
         let moved_arg = moved_file.clone();
         let go_arg = go.clone();
+        let release_arg = release_file.clone();
         let runner = std::thread::spawn(move || {
             let mut cmd = Command::new("sh");
-            cmd.args(["-c", script, "sh"]).arg(&moved_arg).arg(&go_arg);
+            cmd.args(["-c", script, "sh"]).arg(&moved_arg).arg(&go_arg).arg(&release_arg);
             capture_redacted(&mut cmd, Duration::from_secs(30), 1024, None).unwrap()
         });
         arrived(1);
@@ -4983,7 +5013,6 @@ mod tests {
         assert_eq!(nums.len(), 3, "{line:?}");
         assert_ne!(nums[1], nums[2], "worker must be in a secondary group (pgid != sid): {nums:?}");
         let gone = ends_soon(nums[0]);
-        unsafe { libc::kill(nums[0] as i32, libc::SIGKILL) };
         assert!(gone, "secondary-group worker {} survived second signal during Settling", nums[0]);
     }
 
@@ -4994,18 +5023,20 @@ mod tests {
     #[test]
     fn a_provider_signal_waits_for_an_active_sweep_before_ending_stack() {
         let dir = tempfile::tempdir().unwrap();
+        let release = dir.path().join("release");
+        struct ReleaseOnDrop(std::path::PathBuf);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.0, "go\n");
+            }
+        }
+        let _release_guard = ReleaseOnDrop(release);
         let run = run_alone("provider_signal_waits_for_active_sweep", dir.path());
         let shown = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
         let moved_pid = pid_in(&dir.path().join("moved"));
         let provider_pid = pid_in(&dir.path().join("provider"));
         let moved_gone = moved_pid.is_some_and(|p| ends_soon(p as u32));
         let provider_gone = provider_pid.is_some_and(|p| ends_soon(p as u32));
-        if let Some(p) = moved_pid {
-            unsafe { libc::kill(p, libc::SIGKILL) };
-        }
-        if let Some(p) = provider_pid {
-            unsafe { libc::kill(p, libc::SIGKILL) };
-        }
         assert_eq!((run.exit_code, run.signal), (None, Some(libc::SIGTERM)), "{shown}");
         assert!(provider_gone, "provider command {provider_pid:?} survived\n{shown}");
         assert!(moved_gone, "swept secondary-group worker {moved_pid:?} survived overlapping provider SIGTERM\n{shown}");
@@ -5017,40 +5048,58 @@ mod tests {
         let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
         forwarder().unwrap();
         let moved_file = dir.join("moved");
+        let release_file = dir.join("release");
         let provider_file = dir.join("provider");
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         *SWEEP_HOOK.lock().unwrap() = Some(Box::new(move || {
             entered_tx.send(()).expect("entered_rx dropped");
             release_rx
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(Duration::from_secs(30))
                 .expect("SWEEP_HOOK watchdog expired before test released active sweep");
         }));
         let cancel = Cancel::new();
         let cancel_runner = cancel.clone();
         let moved_arg = moved_file.clone();
+        let release_arg = release_file.clone();
         let script = r#"
-            perl -e 'setpgrp(0, 0); $SIG{TERM} = "IGNORE"; exec @ARGV' sh -c 'echo $$ >"$1.tmp" && mv "$1.tmp" "$1"; exec sleep 60' sh "$1" >/dev/null 2>&1 &
+            perl -e '
+                setpgrp(0, 0);
+                $SIG{TERM} = "IGNORE";
+                open my $f, ">", "$ARGV[0].tmp" or die;
+                print $f "$$\n";
+                close $f;
+                rename "$ARGV[0].tmp", $ARGV[0];
+                my $deadline = time() + 60;
+                while (!-e $ARGV[1] && time() < $deadline) { select(undef, undef, undef, 0.02); }
+            ' "$1" "$2" >/dev/null 2>&1 &
             until [ -s "$1" ]; do sleep 0.05; done
             exec sleep 60
         "#;
         let sweeping = std::thread::spawn(move || {
             let _scope = cancellation_scope(Some(cancel_runner));
             let mut cmd = Command::new("sh");
-            cmd.args(["-c", script, "sh"]).arg(&moved_arg);
+            cmd.args(["-c", script, "sh"]).arg(&moved_arg).arg(&release_arg);
             capture_redacted(&mut cmd, Duration::from_secs(30), 1024, None)
         });
         // Gate worker startup before driving the command into Phase::Sweeping (no fixed-ms race).
         wait_for("moved worker to start before cancelling", || moved_file.exists());
         cancel.cancel();
-        entered_rx.recv_timeout(Duration::from_secs(10)).expect("first command reached Sweeping");
+        entered_rx.recv_timeout(Duration::from_secs(20)).expect("first command reached Sweeping");
 
         // Start an overlapping non-passing provider command under a deadline.
         let prov_arg = provider_file.clone();
+        let prov_release = release_file.clone();
         let _provider = std::thread::spawn(move || {
             let _deadline = deadline_scope(Some(Instant::now() + Duration::from_secs(30)));
             let mut cmd = Command::new("sh");
-            cmd.args(["-c", STARTS, "sh"]).arg(&prov_arg);
+            cmd.args([
+                "-c",
+                r#"echo $$ > "$1.tmp" && mv "$1.tmp" "$1"; i=0; while [ ! -e "$2" ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done"#,
+                "sh",
+            ])
+            .arg(&prov_arg)
+            .arg(&prov_release);
             output(&mut cmd)
         });
         wait_for("provider command to start", || provider_file.exists());
@@ -5077,6 +5126,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let release = dir.path().join("release");
         let marker = dir.path().join("marker");
+        struct ReleaseOnDrop(std::path::PathBuf);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.0, "go\n");
+            }
+        }
+        let _release_guard = ReleaseOnDrop(release.clone());
         let run = run_alone("provider_signal_while_user_command_running", dir.path());
         let shown = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
         let moved_line = std::fs::read_to_string(dir.path().join("moved")).unwrap_or_default();
@@ -5084,19 +5140,13 @@ mod tests {
         let provider_pid = pid_in(&dir.path().join("provider"));
         let moved_gone = moved_pid.is_some_and(|p| ends_soon(p as u32));
         let provider_gone = provider_pid.is_some_and(|p| ends_soon(p as u32));
-        // Release the worker's gate after the Stack process has exited: if the worker survived
-        // Stack's exit, it will write the marker now.
+        // Release the worker's gate AFTER observing disappearance: any survivor writes the marker
+        // and exits cleanly on its own without sending SIGKILL to a possibly recycled PID.
         let _ = std::fs::write(&release, "go\n");
         if !moved_gone {
             std::thread::sleep(Duration::from_millis(150));
         }
         let marker_written = marker.exists();
-        if let Some(p) = moved_pid {
-            unsafe { libc::kill(p, libc::SIGKILL) };
-        }
-        if let Some(p) = provider_pid {
-            unsafe { libc::kill(p, libc::SIGKILL) };
-        }
         assert_eq!((run.exit_code, run.signal), (None, Some(libc::SIGTERM)), "{shown}");
         assert!(provider_gone, "provider command {provider_pid:?} survived\n{shown}");
         assert!(moved_gone, "secondary-group worker {moved_pid:?} survived overlapping provider SIGTERM (marker_written={marker_written})\n{shown}");
@@ -5146,10 +5196,17 @@ mod tests {
         assert_eq!(crate::procinfo::session(moved_pid), Some(leader_sid));
 
         let prov_arg = provider_file.clone();
+        let prov_release = release_file.clone();
         let _provider = std::thread::spawn(move || {
             let _deadline = deadline_scope(Some(Instant::now() + Duration::from_secs(30)));
             let mut cmd = Command::new("sh");
-            cmd.args(["-c", STARTS, "sh"]).arg(&prov_arg);
+            cmd.args([
+                "-c",
+                r#"echo $$ > "$1.tmp" && mv "$1.tmp" "$1"; i=0; while [ ! -e "$2" ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done"#,
+                "sh",
+            ])
+            .arg(&prov_arg)
+            .arg(&prov_release);
             output(&mut cmd)
         });
         wait_for("provider command to start", || provider_file.exists());
@@ -5160,6 +5217,232 @@ mod tests {
         panic!("still running after deferred default action should have ended stack");
     }
 
+    /// S3 regression: during provider overlap with a wrapper that ignores SIGTERM, a second
+    /// SIGTERM must release the wrapper well before `CANCEL_GRACE`, sweep its secondary-group
+    /// worker, and terminate Stack by SIGTERM.
+    #[test]
+    fn a_second_signal_during_provider_overlap_releases_ignoring_wrapper_before_grace() {
+        let dir = tempfile::tempdir().unwrap();
+        let release = dir.path().join("release");
+        let marker = dir.path().join("marker");
+        struct ReleaseOnDrop(std::path::PathBuf);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.0, "go\n");
+            }
+        }
+        let _release_guard = ReleaseOnDrop(release.clone());
+        let start = Instant::now();
+        let run = run_alone("provider_overlap_ignoring_wrapper_second_signal", dir.path());
+        let elapsed = start.elapsed();
+        let shown = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
+        let moved_line = std::fs::read_to_string(dir.path().join("moved")).unwrap_or_default();
+        let moved_pid = moved_line.split_whitespace().next().and_then(|s| s.parse::<u32>().ok());
+        let provider_pid = pid_in(&dir.path().join("provider"));
+        let moved_gone = moved_pid.is_some_and(ends_soon);
+        let provider_gone = provider_pid.is_some_and(|p| ends_soon(p as u32));
+        let _ = std::fs::write(&release, "go\n");
+        if !moved_gone {
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        let marker_written = marker.exists();
+        assert_eq!((run.exit_code, run.signal), (None, Some(libc::SIGTERM)), "{shown}");
+        assert!(elapsed < Duration::from_secs(20), "second signal did not release before 60s grace ({elapsed:?})\n{shown}");
+        assert!(provider_gone, "provider command {provider_pid:?} survived\n{shown}");
+        assert!(moved_gone, "secondary-group worker {moved_pid:?} survived second signal during provider overlap\n{shown}");
+        assert!(!marker_written, "secondary-group worker wrote marker after Stack exited\n{shown}");
+    }
+
+    #[test]
+    #[ignore = "run by a_second_signal_during_provider_overlap_releases_ignoring_wrapper_before_grace"]
+    fn provider_overlap_ignoring_wrapper_second_signal() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
+        forwarder().unwrap();
+        // Set grace far longer than the outer assertion so ONLY the second signal can end it.
+        *CANCEL_GRACE_OVERRIDE.lock().unwrap() = Some(Duration::from_secs(60));
+        *SHUTDOWN_LIMIT_OVERRIDE.lock().unwrap() = Some(Duration::from_secs(65));
+        let moved_file = dir.join("moved");
+        let release_file = dir.join("release");
+        let marker_file = dir.join("marker");
+        let provider_file = dir.join("provider");
+        let script = r#"
+            perl -e '
+                $SIG{TERM} = "IGNORE";
+                my $pid = fork();
+                die unless defined $pid;
+                if ($pid == 0) {
+                    setpgrp(0, 0);
+                    $SIG{TERM} = "IGNORE";
+                    open my $f, ">", "$ARGV[0].tmp" or die;
+                    print $f "$$ ", getpgrp(0), " $ARGV[3]\n";
+                    close $f;
+                    rename "$ARGV[0].tmp", $ARGV[0];
+                    my $deadline = time() + 60;
+                    while (!-e $ARGV[1] && time() < $deadline) { select(undef, undef, undef, 0.02); }
+                    if (-e $ARGV[1]) {
+                        open my $m, ">", $ARGV[2] or die;
+                        print $m "wrote\n";
+                        close $m;
+                    }
+                    exit 0;
+                }
+                my $deadline = time() + 60;
+                while (!-e $ARGV[1] && time() < $deadline) { select(undef, undef, undef, 0.02); }
+            ' "$1" "$2" "$3" "$$" >/dev/null 2>&1
+        "#;
+        let moved_arg = moved_file.clone();
+        let release_arg = release_file.clone();
+        let marker_arg = marker_file.clone();
+        let _user_cmd = std::thread::spawn(move || {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", script, "sh"]).arg(&moved_arg).arg(&release_arg).arg(&marker_arg);
+            capture_redacted(&mut cmd, Duration::from_secs(60), 1024, None)
+        });
+        wait_for("secondary-group worker to report PID/PGID/SID", || moved_file.exists());
+        let (moved_pid, moved_pgid, leader_sid) = parse_pid_pgid_sid(&moved_file);
+        assert_eq!(moved_pgid, moved_pid);
+        assert_ne!(moved_pgid, leader_sid);
+
+        let prov_arg = provider_file.clone();
+        let prov_release = release_file.clone();
+        let _provider = std::thread::spawn(move || {
+            let _deadline = deadline_scope(Some(Instant::now() + Duration::from_secs(60)));
+            let mut cmd = Command::new("sh");
+            cmd.args([
+                "-c",
+                r#"echo $$ > "$1.tmp" && mv "$1.tmp" "$1"; i=0; while [ ! -e "$2" ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done"#,
+                "sh",
+            ])
+            .arg(&prov_arg)
+            .arg(&prov_release);
+            output(&mut cmd)
+        });
+        wait_for("provider command to start", || provider_file.exists());
+        let provider_pid = pid_in(&provider_file).unwrap();
+
+        // First SIGTERM starts deferred shutdown and kills the provider, while the ignoring
+        // wrapper stays in Phase::Running waiting on the 60s grace.
+        terminate_self(1);
+        wait_for("first SIGTERM handled and provider dead", || {
+            HANDLED.load(SeqCst) >= 1 && !alive(provider_pid) && registry().shutting_down == Some(libc::SIGTERM)
+        });
+        assert!(alive(moved_pid as i32), "ignoring wrapper/worker must still be alive after first SIGTERM");
+        // Second SIGTERM during deferred shutdown must immediately expire grace and sweep.
+        terminate_self(2);
+        std::thread::sleep(Duration::from_secs(20));
+        panic!("still running after second SIGTERM should have swept and ended stack");
+    }
+
+    /// S3 regression: during provider overlap with a wrapper that ignores SIGTERM, expiry of
+    /// `CANCEL_GRACE` alone (without a second signal) must still sweep the secondary-group worker
+    /// and terminate Stack by SIGTERM.
+    #[test]
+    fn grace_expiry_during_provider_overlap_sweeps_ignoring_wrapper_and_secondary_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let release = dir.path().join("release");
+        let marker = dir.path().join("marker");
+        struct ReleaseOnDrop(std::path::PathBuf);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.0, "go\n");
+            }
+        }
+        let _release_guard = ReleaseOnDrop(release.clone());
+        let run = run_alone("provider_overlap_ignoring_wrapper_grace_expiry", dir.path());
+        let shown = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
+        let moved_line = std::fs::read_to_string(dir.path().join("moved")).unwrap_or_default();
+        let moved_pid = moved_line.split_whitespace().next().and_then(|s| s.parse::<u32>().ok());
+        let provider_pid = pid_in(&dir.path().join("provider"));
+        let moved_gone = moved_pid.is_some_and(ends_soon);
+        let provider_gone = provider_pid.is_some_and(|p| ends_soon(p as u32));
+        let _ = std::fs::write(&release, "go\n");
+        if !moved_gone {
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        let marker_written = marker.exists();
+        assert_eq!((run.exit_code, run.signal), (None, Some(libc::SIGTERM)), "{shown}");
+        assert!(provider_gone, "provider command {provider_pid:?} survived\n{shown}");
+        assert!(moved_gone, "secondary-group worker {moved_pid:?} survived grace expiry during provider overlap\n{shown}");
+        assert!(!marker_written, "secondary-group worker wrote marker after Stack exited\n{shown}");
+    }
+
+    #[test]
+    #[ignore = "run by grace_expiry_during_provider_overlap_sweeps_ignoring_wrapper_and_secondary_worker"]
+    fn provider_overlap_ignoring_wrapper_grace_expiry() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
+        forwarder().unwrap();
+        *CANCEL_GRACE_OVERRIDE.lock().unwrap() = Some(Duration::from_millis(400));
+        let moved_file = dir.join("moved");
+        let release_file = dir.join("release");
+        let marker_file = dir.join("marker");
+        let provider_file = dir.join("provider");
+        let script = r#"
+            perl -e '
+                $SIG{TERM} = "IGNORE";
+                my $pid = fork();
+                die unless defined $pid;
+                if ($pid == 0) {
+                    setpgrp(0, 0);
+                    $SIG{TERM} = "IGNORE";
+                    open my $f, ">", "$ARGV[0].tmp" or die;
+                    print $f "$$ ", getpgrp(0), " $ARGV[3]\n";
+                    close $f;
+                    rename "$ARGV[0].tmp", $ARGV[0];
+                    my $deadline = time() + 60;
+                    while (!-e $ARGV[1] && time() < $deadline) { select(undef, undef, undef, 0.02); }
+                    if (-e $ARGV[1]) {
+                        open my $m, ">", $ARGV[2] or die;
+                        print $m "wrote\n";
+                        close $m;
+                    }
+                    exit 0;
+                }
+                my $deadline = time() + 60;
+                while (!-e $ARGV[1] && time() < $deadline) { select(undef, undef, undef, 0.02); }
+            ' "$1" "$2" "$3" "$$" >/dev/null 2>&1
+        "#;
+        let moved_arg = moved_file.clone();
+        let release_arg = release_file.clone();
+        let marker_arg = marker_file.clone();
+        let _user_cmd = std::thread::spawn(move || {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", script, "sh"]).arg(&moved_arg).arg(&release_arg).arg(&marker_arg);
+            capture_redacted(&mut cmd, Duration::from_secs(30), 1024, None)
+        });
+        wait_for("secondary-group worker to report PID/PGID/SID", || moved_file.exists());
+        let (moved_pid, moved_pgid, leader_sid) = parse_pid_pgid_sid(&moved_file);
+        assert_eq!(moved_pgid, moved_pid);
+        assert_ne!(moved_pgid, leader_sid);
+
+        let prov_arg = provider_file.clone();
+        let prov_release = release_file.clone();
+        let _provider = std::thread::spawn(move || {
+            let _deadline = deadline_scope(Some(Instant::now() + Duration::from_secs(30)));
+            let mut cmd = Command::new("sh");
+            cmd.args([
+                "-c",
+                r#"echo $$ > "$1.tmp" && mv "$1.tmp" "$1"; i=0; while [ ! -e "$2" ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done"#,
+                "sh",
+            ])
+            .arg(&prov_arg)
+            .arg(&prov_release);
+            output(&mut cmd)
+        });
+        wait_for("provider command to start", || provider_file.exists());
+        let provider_pid = pid_in(&provider_file).unwrap();
+
+        // Deliver ONLY ONE SIGTERM: grace expiry alone must end the ignoring wrapper and sweep.
+        terminate_self(1);
+        wait_for("first SIGTERM handled and provider dead", || {
+            HANDLED.load(SeqCst) >= 1 && !alive(provider_pid) && registry().shutting_down == Some(libc::SIGTERM)
+        });
+        assert_eq!(ARRIVALS.load(SeqCst), 1, "only one signal should be sent");
+        std::thread::sleep(Duration::from_secs(20));
+        panic!("still running after grace expiry should have swept and ended stack");
+    }
+
     /// B1 regression: deferred default-action shutdown closes new admissions immediately
     /// (independently of `HANDLED`) and, if a live user command does not retire within the
     /// shutdown wait limit, explicitly reports unconfirmed cleanup on stderr before terminating
@@ -5167,16 +5450,16 @@ mod tests {
     #[test]
     fn deferred_shutdown_closes_admissions_and_reports_limit_overrun_on_stderr() {
         let dir = tempfile::tempdir().unwrap();
+        let release = dir.path().join("release");
+        struct ReleaseOnDrop(std::path::PathBuf);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.0, "go\n");
+            }
+        }
+        let _release_guard = ReleaseOnDrop(release);
         let run = run_alone("deferred_shutdown_limit_overrun", dir.path());
         let shown = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
-        let moved_pid = pid_in(&dir.path().join("moved"));
-        let provider_pid = pid_in(&dir.path().join("provider"));
-        if let Some(p) = moved_pid {
-            unsafe { libc::kill(p, libc::SIGKILL) };
-        }
-        if let Some(p) = provider_pid {
-            unsafe { libc::kill(p, libc::SIGKILL) };
-        }
         assert_eq!((run.exit_code, run.signal), (None, Some(libc::SIGTERM)), "{shown}");
         assert!(
             dir.path().join("admission_rejected").exists(),
@@ -5662,37 +5945,63 @@ mod tests {
         forwarder().unwrap();
         *SHUTDOWN_LIMIT_OVERRIDE.lock().unwrap() = Some(Duration::from_millis(300));
         let moved_file = dir.join("moved");
+        let release_file = dir.join("release");
         let provider_file = dir.join("provider");
         let rejected_file = dir.join("admission_rejected");
+        // Gate the 300ms shutdown clock until the admission-rejection check has run and written
+        // its proof file, eliminating any scheduling race on slow runners.
+        let (start_clock_tx, start_clock_rx) = std::sync::mpsc::channel();
+        *SHUTDOWN_WAIT_HOOK.lock().unwrap() = Some(Box::new(move || {
+            start_clock_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("SHUTDOWN_WAIT_HOOK watchdog expired before admission check completed");
+        }));
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         // Hold the sweep longer than the overridden 300ms shutdown limit so the limit expires.
         *SWEEP_HOOK.lock().unwrap() = Some(Box::new(move || {
             let _ = entered_tx.send(());
-            std::thread::sleep(Duration::from_secs(10));
+            std::thread::sleep(Duration::from_secs(30));
         }));
         let cancel = Cancel::new();
         let cancel_runner = cancel.clone();
         let moved_arg = moved_file.clone();
+        let release_arg = release_file.clone();
         let script = r#"
-            perl -e 'setpgrp(0, 0); $SIG{TERM} = "IGNORE"; exec @ARGV' sh -c 'echo $$ >"$1.tmp" && mv "$1.tmp" "$1"; exec sleep 60' sh "$1" >/dev/null 2>&1 &
+            perl -e '
+                setpgrp(0, 0);
+                $SIG{TERM} = "IGNORE";
+                open my $f, ">", "$ARGV[0].tmp" or die;
+                print $f "$$\n";
+                close $f;
+                rename "$ARGV[0].tmp", $ARGV[0];
+                my $deadline = time() + 60;
+                while (!-e $ARGV[1] && time() < $deadline) { select(undef, undef, undef, 0.02); }
+            ' "$1" "$2" >/dev/null 2>&1 &
             until [ -s "$1" ]; do sleep 0.02; done
             exec sleep 60
         "#;
         let _sweeping = std::thread::spawn(move || {
             let _scope = cancellation_scope(Some(cancel_runner));
             let mut cmd = Command::new("sh");
-            cmd.args(["-c", script, "sh"]).arg(&moved_arg);
+            cmd.args(["-c", script, "sh"]).arg(&moved_arg).arg(&release_arg);
             capture_redacted(&mut cmd, Duration::from_secs(30), 1024, None)
         });
         wait_for("moved worker to start", || moved_file.exists());
         cancel.cancel();
-        entered_rx.recv_timeout(Duration::from_secs(10)).expect("user command entered Sweeping");
+        entered_rx.recv_timeout(Duration::from_secs(20)).expect("user command entered Sweeping");
 
         let prov_arg = provider_file.clone();
+        let prov_release = release_file.clone();
         let _provider = std::thread::spawn(move || {
             let _deadline = deadline_scope(Some(Instant::now() + Duration::from_secs(30)));
             let mut cmd = Command::new("sh");
-            cmd.args(["-c", STARTS, "sh"]).arg(&prov_arg);
+            cmd.args([
+                "-c",
+                r#"echo $$ > "$1.tmp" && mv "$1.tmp" "$1"; i=0; while [ ! -e "$2" ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done"#,
+                "sh",
+            ])
+            .arg(&prov_arg)
+            .arg(&prov_release);
             output(&mut cmd)
         });
         wait_for("provider command to start", || provider_file.exists());
@@ -5703,6 +6012,9 @@ mod tests {
         let err = capture_redacted(&mut Command::new("true"), Duration::from_secs(5), 1024, None).err().unwrap();
         assert_eq!(err.kind(), io::ErrorKind::Interrupted, "unexpected error: {err}");
         std::fs::write(&rejected_file, "rejected\n").unwrap();
+        start_clock_tx
+            .send(())
+            .expect("SHUTDOWN_WAIT_HOOK exited before test released shutdown clock");
         std::thread::sleep(Duration::from_secs(10));
         panic!("still running after shutdown limit elapsed");
     }
@@ -5719,6 +6031,14 @@ mod tests {
     fn cancel_racing_wrapper_exit() {
         let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
         let moved_file = dir.join("moved");
+        let release_file = dir.join("release");
+        struct ReleaseOnDrop(std::path::PathBuf);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.0, "go\n");
+            }
+        }
+        let _release_guard = ReleaseOnDrop(release_file.clone());
         let cancel = Cancel::new();
         let cancel_at_reg = cancel.clone();
         let moved_at_reg = moved_file.clone();
@@ -5734,14 +6054,23 @@ mod tests {
             cancel_at_reg.cancel();
         });
         let script = r#"
-            perl -e 'setpgrp(0, 0); $SIG{TERM} = "IGNORE"; open my $f, ">", "$ARGV[0].tmp" or die; print $f "$$ ", getpgrp(0), " $ARGV[1]\n"; close $f; rename "$ARGV[0].tmp", $ARGV[0]; exec "sleep", "60"' "$1" "$$" >/dev/null 2>&1 &
+            perl -e '
+                setpgrp(0, 0);
+                $SIG{TERM} = "IGNORE";
+                open my $f, ">", "$ARGV[0].tmp" or die;
+                print $f "$$ ", getpgrp(0), " $ARGV[1]\n";
+                close $f;
+                rename "$ARGV[0].tmp", $ARGV[0];
+                my $deadline = time() + 60;
+                while (!-e $ARGV[2] && time() < $deadline) { select(undef, undef, undef, 0.02); }
+            ' "$1" "$$" "$2" >/dev/null 2>&1 &
             until [ -s "$1" ]; do sleep 0.05; done
             exit 0
         "#;
         let out = {
             let _scope = cancellation_scope(Some(cancel));
             let mut cmd = Command::new("sh");
-            cmd.args(["-c", script, "sh"]).arg(&moved_file);
+            cmd.args(["-c", script, "sh"]).arg(&moved_file).arg(&release_file);
             capture_redacted(&mut cmd, Duration::from_secs(30), 1024, None).unwrap()
         };
         let line = std::fs::read_to_string(&moved_file).unwrap();
@@ -5749,7 +6078,6 @@ mod tests {
         assert_eq!(nums.len(), 3, "{line:?}");
         assert_ne!(nums[1], nums[2], "worker must be in a secondary group: {nums:?}");
         let gone = ends_soon(nums[0]);
-        unsafe { libc::kill(nums[0] as i32, libc::SIGKILL) };
         assert!(out.timed_out, "cancelled capture should report timed_out/cut-short");
         assert_eq!(out.cleanup, Cleanup::Confirmed);
         assert!(gone, "secondary-group worker {} survived cancellation racing wrapper exit", nums[0]);
@@ -5774,14 +6102,14 @@ mod tests {
         *SWEEP_HOOK.lock().unwrap() = Some(Box::new(move || {
             entered_tx.send(()).expect("entered_rx dropped");
             release_rx
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(Duration::from_secs(30))
                 .expect("SWEEP_HOOK watchdog expired before test sent release (REGISTRY held across sweep?)");
         }));
 
         let sweeping = std::thread::spawn(|| {
             capture_redacted(Command::new("sleep").arg("30"), Duration::from_millis(150), 1024, None).unwrap()
         });
-        entered_rx.recv_timeout(Duration::from_secs(10)).expect("first command reached Stage::Sweeping");
+        entered_rx.recv_timeout(Duration::from_secs(20)).expect("first command reached Stage::Sweeping");
 
         // While the first command is held mid-sweep, an independent command spawns and completes
         // before `release_tx` is ever sent (proving `REGISTRY` is not held during the sweep).
@@ -5821,13 +6149,13 @@ mod tests {
         *HELPER_SHUTDOWN_HOOK.lock().unwrap() = Some(Box::new(move || {
             entered_tx.send(()).expect("entered_rx dropped");
             release_rx
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(Duration::from_secs(30))
                 .expect("HELPER_SHUTDOWN_HOOK watchdog expired before test sent release (REGISTRY held across helper shutdown?)");
         }));
         let retiring = std::thread::spawn(|| {
             capture_redacted(&mut Command::new("true"), Duration::from_secs(10), 1024, None).unwrap()
         });
-        entered_rx.recv_timeout(Duration::from_secs(10)).expect("ordinary completion reached helper shutdown");
+        entered_rx.recv_timeout(Duration::from_secs(20)).expect("ordinary completion reached helper shutdown");
         // Proves REGISTRY is NOT held during helper shutdown: this spawns and completes before release_tx.
         let independent = capture_redacted(Command::new("sh").args(["-c", "echo free"]), Duration::from_secs(10), 1024, None).unwrap();
         assert_eq!((independent.exit_code, independent.stdout.trim()), (Some(0), "free"));
@@ -5851,7 +6179,7 @@ mod tests {
         *REAP_WAIT_HOOK.lock().unwrap() = Some(Box::new(move || {
             entered_tx.send(()).expect("entered_rx dropped");
             release_rx
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(Duration::from_secs(30))
                 .expect("REAP_WAIT_HOOK watchdog expired before test sent release (REGISTRY held across reap wait?)");
         }));
         // Use a live child whose `retire` kills its primary group and enters `wait_exited_unreaped`
@@ -6494,55 +6822,145 @@ mod tests {
         assert!(survived, "numeric group or session signal ran after Linux auto-reap ECHILD");
     }
 
+    /// Freshly `exec`'d Linux main-thread constructor for the zombie-leader + live-sibling-thread
+    /// fixture: runs on the real thread-group leader (`gettid() == getpid()`) before `main()` or
+    /// `libtest` creates any threads, using only `libc` calls (no `fork()` from a multithreaded
+    /// test harness). Returns immediately unless `STACK_ZOMBIE_WORKER_READY` is set.
     #[cfg(target_os = "linux")]
-    #[test]
-    #[ignore = "worker helper spawned by linux_zombie_leader_with_live_sibling_thread_is_killed_on_timeout"]
-    fn linux_zombie_leader_worker_helper() {
-        let Some(ready) = std::env::var_os("STACK_ZOMBIE_WORKER_READY").map(std::path::PathBuf::from) else { return };
-        let release = std::path::PathBuf::from(std::env::var_os("STACK_ZOMBIE_WORKER_RELEASE").unwrap());
-        let marker = std::path::PathBuf::from(std::env::var_os("STACK_ZOMBIE_WORKER_MARKER").unwrap());
-        // `libtest` runs tests on a worker thread rather than the process's thread-group leader;
-        // fork once so the child is single-threaded with `gettid() == getpid()`, then move to a
-        // secondary group, spawn a gated sibling thread, and exit ONLY the leader thread.
-        // SAFETY: isolated test helper binary with main thread parked in libtest.
-        let forked = unsafe { libc::fork() };
-        assert!(forked >= 0, "fork failed: {}", io::Error::last_os_error());
-        if forked > 0 {
-            // SAFETY: exit parent helper without disturbing the forked worker.
-            unsafe { libc::_exit(0) };
-        }
-        // SAFETY: child is single-threaded and moving itself to its own secondary group in the command's session.
+    #[used]
+    #[link_section = ".init_array"]
+    static LINUX_ZOMBIE_WORKER_CTOR: extern "C" fn() = linux_zombie_leader_worker_ctor;
+
+    #[cfg(target_os = "linux")]
+    static ZOMBIE_SIBLING_RELEASE: std::sync::atomic::AtomicPtr<libc::c_char> =
+        std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+    #[cfg(target_os = "linux")]
+    static ZOMBIE_SIBLING_MARKER: std::sync::atomic::AtomicPtr<libc::c_char> =
+        std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+    #[cfg(target_os = "linux")]
+    static ZOMBIE_SIBLING_PIPE_W: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+    #[cfg(target_os = "linux")]
+    extern "C" fn linux_zombie_sibling_entry(_: *mut libc::c_void) -> *mut libc::c_void {
+        use std::sync::atomic::Ordering::SeqCst;
+        let wfd = ZOMBIE_SIBLING_PIPE_W.load(SeqCst);
+        let release = ZOMBIE_SIBLING_RELEASE.load(SeqCst);
+        let marker = ZOMBIE_SIBLING_MARKER.load(SeqCst);
+        // SAFETY: pure libc calls in dedicated freshly exec'd helper process.
         unsafe {
-            assert_eq!(libc::setpgid(0, 0), 0);
+            let b = 1u8;
+            let _ = libc::write(wfd, std::ptr::addr_of!(b).cast(), 1);
+            libc::close(wfd);
+            let mut start: libc::timespec = std::mem::zeroed();
+            libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut start);
+            let step = libc::timespec { tv_sec: 0, tv_nsec: 10_000_000 };
+            loop {
+                if libc::access(release, libc::F_OK) == 0 {
+                    let fd = libc::open(marker, libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC, 0o644);
+                    if fd >= 0 {
+                        let msg = b"wrote\n";
+                        let _ = libc::write(fd, msg.as_ptr().cast(), msg.len());
+                        libc::close(fd);
+                    }
+                    break;
+                }
+                let mut now: libc::timespec = std::mem::zeroed();
+                libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now);
+                if now.tv_sec.saturating_sub(start.tv_sec) >= 60 {
+                    break;
+                }
+                libc::nanosleep(&step, std::ptr::null_mut());
+            }
+            libc::_exit(0);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    extern "C" fn linux_zombie_leader_worker_ctor() {
+        use std::sync::atomic::Ordering::SeqCst;
+        // SAFETY: pure libc initialization check; returns immediately unless env vars are set.
+        unsafe {
+            let ready = libc::getenv(c"STACK_ZOMBIE_WORKER_READY".as_ptr());
+            if ready.is_null() {
+                return;
+            }
+            let release = libc::getenv(c"STACK_ZOMBIE_WORKER_RELEASE".as_ptr());
+            let marker = libc::getenv(c"STACK_ZOMBIE_WORKER_MARKER".as_ptr());
+            let ready_tmp = libc::getenv(c"STACK_ZOMBIE_WORKER_READY_TMP".as_ptr());
+            if release.is_null() || marker.is_null() || ready_tmp.is_null() {
+                libc::_exit(90);
+            }
+            if libc::setpgid(0, 0) != 0 {
+                libc::_exit(91);
+            }
             libc::signal(libc::SIGTERM, libc::SIG_IGN);
-        }
-        let pid = std::process::id();
-        // SAFETY: gettid has no preconditions.
-        let tid = unsafe { libc::syscall(libc::SYS_gettid) };
-        assert_eq!(tid as u32, pid, "forked helper must run on thread-group leader");
-        let (started_tx, started_rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = started_tx.send(());
-            let deadline = Instant::now() + Duration::from_secs(60);
-            while !release.exists() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(10));
+            let pid = libc::getpid();
+            let tid = libc::syscall(libc::SYS_gettid) as libc::pid_t;
+            if tid != pid {
+                libc::_exit(92);
             }
-            if release.exists() {
-                let _ = std::fs::write(&marker, "wrote\n");
+            let mut fds = [0 as libc::c_int; 2];
+            if libc::pipe(fds.as_mut_ptr()) != 0 {
+                libc::_exit(93);
             }
-            std::process::exit(0);
-        });
-        started_rx.recv_timeout(Duration::from_secs(5)).expect("sibling thread started");
-        // SAFETY: getpgrp/getsid only read.
-        let pgid = unsafe { libc::getpgrp() };
-        let sid = unsafe { libc::getsid(0) };
-        let tmp = ready.with_extension("tmp");
-        std::fs::write(&tmp, format!("{pid} {pgid} {sid}\n")).unwrap();
-        std::fs::rename(&tmp, &ready).unwrap();
-        // Exit ONLY the thread-group leader thread so `/proc/<pid>/stat` shows state `Z` while
-        // the sibling thread stays alive (`num_threads >= 2`).
-        // SAFETY: SYS_exit terminates only this thread.
-        unsafe {
+            ZOMBIE_SIBLING_RELEASE.store(release, SeqCst);
+            ZOMBIE_SIBLING_MARKER.store(marker, SeqCst);
+            ZOMBIE_SIBLING_PIPE_W.store(fds[1], SeqCst);
+            let mut thread: libc::pthread_t = std::mem::zeroed();
+            if libc::pthread_create(&mut thread, std::ptr::null(), linux_zombie_sibling_entry, std::ptr::null_mut()) != 0 {
+                libc::_exit(94);
+            }
+            let mut byte = 0u8;
+            let _ = libc::read(fds[0], std::ptr::addr_of_mut!(byte).cast(), 1);
+            libc::close(fds[0]);
+
+            // Format "<pid> <pgid> <sid>\n" on the stack without touching Rust's allocator.
+            fn push_i32(buf: &mut [u8], pos: &mut usize, mut n: i32) {
+                if n < 0 {
+                    buf[*pos] = b'-';
+                    *pos += 1;
+                    n = -n;
+                }
+                let mut tmp = [0u8; 16];
+                let mut len = 0;
+                if n == 0 {
+                    tmp[0] = b'0';
+                    len = 1;
+                } else {
+                    while n > 0 {
+                        tmp[len] = b'0' + (n % 10) as u8;
+                        n /= 10;
+                        len += 1;
+                    }
+                }
+                while len > 0 {
+                    len -= 1;
+                    buf[*pos] = tmp[len];
+                    *pos += 1;
+                }
+            }
+            let mut line = [0u8; 64];
+            let mut pos = 0;
+            push_i32(&mut line, &mut pos, pid);
+            line[pos] = b' ';
+            pos += 1;
+            push_i32(&mut line, &mut pos, libc::getpgrp());
+            line[pos] = b' ';
+            pos += 1;
+            push_i32(&mut line, &mut pos, libc::getsid(0));
+            line[pos] = b'\n';
+            pos += 1;
+            let fd = libc::open(ready_tmp, libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC, 0o644);
+            if fd < 0 {
+                libc::_exit(95);
+            }
+            let _ = libc::write(fd, line.as_ptr().cast(), pos);
+            libc::close(fd);
+            if libc::rename(ready_tmp, ready) != 0 {
+                libc::_exit(96);
+            }
+            // Exit ONLY the thread-group leader thread so `/proc/<pid>/stat` shows state `Z`
+            // while the sibling thread remains alive (`num_threads >= 2`).
             libc::syscall(libc::SYS_exit, 0);
         }
     }
@@ -6559,26 +6977,32 @@ mod tests {
     fn linux_zombie_leader_live_sibling_outer() {
         let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
         let ready = dir.join("ready");
+        let ready_tmp = dir.join("ready.tmp");
         let release = dir.join("release");
         let marker = dir.join("marker");
+        struct ReleaseOnDrop(std::path::PathBuf);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.0, "go\n");
+            }
+        }
+        let _release_guard = ReleaseOnDrop(release.clone());
         let exe = std::env::current_exe().unwrap();
         let cancel = Cancel::new();
         let cancel_runner = cancel.clone();
         let ready_arg = ready.clone();
+        let ready_tmp_arg = ready_tmp.clone();
         let release_arg = release.clone();
         let marker_arg = marker.clone();
         let runner = std::thread::spawn(move || {
             let _scope = cancellation_scope(Some(cancel_runner));
             let mut cmd = Command::new("sh");
-            cmd.args([
-                "-c",
-                r#""$1" --exact process::tests::linux_zombie_leader_worker_helper --ignored --test-threads 1 </dev/null >/dev/null 2>&1 & exec sleep 30"#,
-                "sh",
-            ])
-            .arg(&exe)
-            .env("STACK_ZOMBIE_WORKER_READY", &ready_arg)
-            .env("STACK_ZOMBIE_WORKER_RELEASE", &release_arg)
-            .env("STACK_ZOMBIE_WORKER_MARKER", &marker_arg);
+            cmd.args(["-c", r#""$1" </dev/null >/dev/null 2>&1 & exec sleep 30"#, "sh"])
+                .arg(&exe)
+                .env("STACK_ZOMBIE_WORKER_READY", &ready_arg)
+                .env("STACK_ZOMBIE_WORKER_READY_TMP", &ready_tmp_arg)
+                .env("STACK_ZOMBIE_WORKER_RELEASE", &release_arg)
+                .env("STACK_ZOMBIE_WORKER_MARKER", &marker_arg);
             capture_redacted(&mut cmd, Duration::from_secs(30), 1024, None).unwrap()
         });
         wait_for("threaded worker to report PID/PGID/SID", || ready.exists());
@@ -6604,14 +7028,24 @@ mod tests {
         let out = runner.join().unwrap();
         assert!(out.timed_out, "cancelled run should report timed_out");
         assert_eq!(out.cleanup, Cleanup::Confirmed, "session sweep should kill the live thread group before confirming");
+        // Check disappearance BEFORE releasing the survivor gate (never kill a recorded PID).
+        let liveness_before_release = crate::procinfo::liveness(worker_pid);
         assert!(!marker.exists(), "marker written before gate release");
         std::fs::write(&release, "go\n").unwrap();
-        std::thread::sleep(Duration::from_millis(150));
+        if liveness_before_release != crate::procinfo::Liveness::Gone {
+            // Give a surviving sibling thread a chance to write its marker and exit cleanly.
+            let end = Instant::now() + Duration::from_secs(2);
+            while !marker.exists() && crate::procinfo::liveness(worker_pid) != crate::procinfo::Liveness::Gone && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
         let marker_written = marker.exists();
-        // SAFETY: ensure no stray helper survives if assertion fails.
-        unsafe { libc::kill(worker_pid as libc::pid_t, libc::SIGKILL) };
+        assert_eq!(
+            liveness_before_release,
+            crate::procinfo::Liveness::Gone,
+            "live sibling thread behind zombie leader survived sweep (marker_written={marker_written})"
+        );
         assert!(!marker_written, "live sibling thread behind zombie leader survived sweep and wrote marker after response");
-        assert_eq!(crate::procinfo::liveness(worker_pid), crate::procinfo::Liveness::Gone);
     }
 
     #[test]

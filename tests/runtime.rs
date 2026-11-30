@@ -2556,16 +2556,25 @@ fn mcp_sigterm_during_provider_overlap_sweeps_user_command_secondary_worker() {
     fs::create_dir_all(&bin_dir).unwrap();
     let provider_ready = dir.join("provider-ready");
     let fake_stack = bin_dir.join("stack");
-    fs::write(
-        &fake_stack,
-        "#!/bin/sh\n[ \"$1\" = \"--version\" ] || exit 2\nprintf 'ready\\n' > \"$STACK_TEST_PROVIDER_READY\"\nexec sleep 30\n",
-    )
-    .unwrap();
-    fs::set_permissions(&fake_stack, fs::Permissions::from_mode(0o755)).unwrap();
-
     let moved_file = dir.join("moved");
     let release_file = dir.join("release");
     let marker_file = dir.join("marker");
+    struct ReleaseOnDrop(std::path::PathBuf);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let _ = fs::write(&self.0, "go\n");
+        }
+    }
+    let _release_guard = ReleaseOnDrop(release_file.clone());
+    fs::write(
+        &fake_stack,
+        format!(
+            "#!/bin/sh\n[ \"$1\" = \"--version\" ] || exit 2\nprintf 'ready\\n' > \"$STACK_TEST_PROVIDER_READY\"\ni=0\nwhile [ ! -e \"{}\" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done\n",
+            release_file.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_stack, fs::Permissions::from_mode(0o755)).unwrap();
     let script = format!(
         r#"perl -e '
             setpgrp(0, 0);
@@ -2663,7 +2672,8 @@ fn mcp_sigterm_during_provider_overlap_sweeps_user_command_secondary_worker() {
         thread::sleep(Duration::from_millis(20));
     };
 
-    // Release the worker gate AFTER the MCP server exited: it must already be dead.
+    // Check disappearance BEFORE releasing the survivor gate (never signal a recorded PID that
+    // may already have exited and been recycled).
     let worker_gone = {
         let end = Instant::now() + Duration::from_secs(2);
         while stack::procinfo::liveness(worker_pid) != stack::procinfo::Liveness::Gone && Instant::now() < end {
@@ -2676,7 +2686,6 @@ fn mcp_sigterm_during_provider_overlap_sweeps_user_command_secondary_worker() {
         thread::sleep(Duration::from_millis(150));
     }
     let marker_written = marker_file.exists();
-    unsafe { libc::kill(worker_pid as libc::pid_t, libc::SIGKILL) };
 
     assert_eq!(status.signal(), Some(libc::SIGTERM), "server must preserve SIGTERM termination: {status:?}");
     assert!(worker_gone, "secondary-group worker {worker_pid} survived overlapping provider SIGTERM in MCP");
