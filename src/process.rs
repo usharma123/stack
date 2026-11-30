@@ -2737,6 +2737,30 @@ pub fn wait_for_deferred_shutdown() {
 #[cfg(not(unix))]
 pub fn wait_for_deferred_shutdown() {}
 
+/// Whether deferred signal shutdown has claimed process termination and stderr reporting.
+#[cfg(unix)]
+pub fn deferred_shutdown_active() -> bool {
+    registry().shutting_down.is_some()
+}
+
+#[cfg(not(unix))]
+pub fn deferred_shutdown_active() -> bool {
+    false
+}
+
+/// Write `bytes` best-effort to stderr within `budget`, without holding `REGISTRY` or Rust's
+/// global `StderrLock`. If the bounded writer thread cannot be spawned, the write is skipped
+/// immediately rather than blocking.
+#[cfg(unix)]
+pub fn write_best_effort_stderr(bytes: &[u8], budget: Duration) {
+    write_shutdown_diagnostics(bytes, budget);
+}
+
+#[cfg(not(unix))]
+pub fn write_best_effort_stderr(bytes: &[u8], _budget: Duration) {
+    let _ = io::Write::write_all(&mut io::stderr(), bytes);
+}
+
 /// Drain saved unconfirmed diagnostics and list any still-unretired eligible `passing` commands
 /// under an already-held `REGISTRY` lock.
 #[cfg(unix)]

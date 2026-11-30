@@ -342,6 +342,11 @@ struct Server {
     /// Run on a call's worker just before its admission point (see [`Server::start`]).
     #[cfg(test)]
     before_admission: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Captures bounded stderr warnings emitted when an explicit cancellation discards an
+    /// unconfirmed cleanup result (instead of writing to process stderr in unit tests).
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    on_cancelled_warning: Option<Arc<dyn Fn(&str) + Send + Sync>>,
 }
 
 impl Server {
@@ -366,6 +371,8 @@ impl Server {
             stopped: false,
             #[cfg(test)]
             before_admission: None,
+            #[cfg(test)]
+            on_cancelled_warning: None,
         }
     }
 
@@ -671,6 +678,8 @@ impl Server {
         let (out, caller, inflight, signalled) = (self.out.clone(), self.caller.clone(), self.inflight.clone(), self.signalled.clone());
         #[cfg(test)]
         let before_admission = self.before_admission.clone();
+        #[cfg(test)]
+        let on_cancelled_warning = self.on_cancelled_warning.clone();
         let ended = Ended { events: self.events.clone(), project: project.clone() };
         self.workers.retain(|w| !w.is_finished());
         let failed_reply = reply.clone();
@@ -697,8 +706,29 @@ impl Server {
             });
             inflight.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&key);
             match outcome {
-                // Cancelled, or dropped for a signal at its admission: no response.
-                _ if cancel.is_cancelled() => reply.skip(),
+                // Cancelled, or dropped for a signal at its admission: no response. If a running
+                // call finished with unconfirmed session cleanup and deferred signal shutdown has
+                // not claimed stderr reporting, emit a bounded best-effort warning before
+                // discarding the result.
+                _ if cancel.is_cancelled() => {
+                    if let Some(Ok(result)) = &outcome {
+                        let tool = params["name"].as_str().unwrap_or("tool");
+                        if let Some(warning) = super::cancelled_unconfirmed_warning(tool, result) {
+                            if !crate::process::deferred_shutdown_active() {
+                                let line = format!("stack: {warning}\n");
+                                #[cfg(test)]
+                                if let Some(sink) = &on_cancelled_warning {
+                                    sink(&line);
+                                } else {
+                                    crate::process::write_best_effort_stderr(line.as_bytes(), Duration::from_millis(500));
+                                }
+                                #[cfg(not(test))]
+                                crate::process::write_best_effort_stderr(line.as_bytes(), Duration::from_millis(500));
+                            }
+                        }
+                    }
+                    reply.skip();
+                }
                 Some(Ok(result)) => reply.ok(&id, result),
                 Some(Err(_)) => reply.error(&id, -32603, "internal error: the call panicked"),
                 None => reply.skip(),
@@ -1107,6 +1137,122 @@ mod tests {
         let rest = session.close();
         assert!(cancelled_at.elapsed() < Duration::from_secs(10), "the command was not stopped");
         assert!(rest.iter().all(|m| m["id"] != 1), "a cancelled call was answered: {rest:?}");
+    }
+
+    /// S3 regression: when an explicit `notifications/cancelled` discards a `stack_exec` or
+    /// `stack_run` result whose session cleanup was `unverifiable` or `still_running`, the server
+    /// must still send no JSON-RPC reply AND emit a bounded best-effort warning. A `confirmed`
+    /// cleanup emits no warning.
+    #[test]
+    fn a_cancelled_call_with_unconfirmed_cleanup_warns_without_replying() {
+        let warnings: Arc<Mutex<Vec<String>>> = Arc::default();
+        let warnings_sink = Arc::clone(&warnings);
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let entered_tx = Mutex::new(entered_tx);
+        let caller: Caller = Arc::new(move |params: &Value, _: Option<&[PathBuf]>| {
+            let mode = params["arguments"]["mode"].as_str().unwrap_or("unverifiable");
+            let _ = entered_tx.lock().unwrap().send(mode.to_string());
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !crate::process::cancelled() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let envelope = match mode {
+                "unverifiable" => json!({
+                    "ok": false,
+                    "error": {
+                        "code": "timed_out",
+                        "message": "command did not finish within 600s; cleanup could not be confirmed",
+                        "details": [{
+                            "timed_out": true,
+                            "cleanup": { "status": "unverifiable", "reason": "pidfd_open denied (EPERM)", "pids": [4242] },
+                            "reap_error": "wait failed (EINVAL)"
+                        }]
+                    }
+                }),
+                "still_running" => json!({
+                    "ok": true,
+                    "data": {
+                        "exit_code": null,
+                        "signal": 15,
+                        "cleanup": { "status": "still_running", "reason": "cleanup budget elapsed", "pids": [5151] }
+                    }
+                }),
+                _ => json!({
+                    "ok": false,
+                    "error": {
+                        "code": "timed_out",
+                        "details": [{
+                            "timed_out": true,
+                            "cleanup": { "status": "confirmed" }
+                        }]
+                    }
+                }),
+            };
+            json!({
+                "content": [{ "type": "text", "text": envelope.to_string() }],
+                "structuredContent": envelope,
+                "isError": envelope["ok"] == false,
+            })
+        });
+
+        let (events, received) = mpsc::channel();
+        let written: Arc<Mutex<Vec<u8>>> = Arc::default();
+        struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+        impl Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut server = Server::new(Arc::new(Out(Mutex::new(Box::new(SharedBuf(Arc::clone(&written)))))), caller, events, Profile::Full);
+        server.on_cancelled_warning = Some(Arc::new(move |line: &str| {
+            warnings_sink.lock().unwrap().push(line.to_string());
+        }));
+
+        for (id, mode) in [(1, "unverifiable"), (2, "still_running"), (3, "confirmed")] {
+            server.line(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": "stack_exec", "arguments": { "dir": "/", "mode": mode } }
+            }).to_string());
+            let seen = entered_rx.recv_timeout(Duration::from_secs(5)).expect("worker entered");
+            assert_eq!(seen, mode);
+            server.line(&json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": { "requestId": id, "reason": "client cancelled" }
+            }).to_string());
+            // Drain the single worker's Done event before starting the next.
+            match received.recv_timeout(Duration::from_secs(5)).expect("worker finished") {
+                Event::Done(p) => server.done(p),
+                other => panic!("unexpected event: {:?}", std::mem::discriminant(&other)),
+            }
+        }
+        server.finish(&received);
+
+        let raw_out = String::from_utf8(written.lock().unwrap().clone()).unwrap();
+        assert!(raw_out.trim().is_empty(), "cancelled calls must produce no JSON-RPC reply, got: {raw_out:?}");
+        let emitted = warnings.lock().unwrap();
+        assert_eq!(emitted.len(), 2, "expected warnings only for unverifiable and still_running, got: {emitted:?}");
+        assert!(
+            emitted[0].contains("cancelled stack_exec")
+                && emitted[0].contains("4242")
+                && emitted[0].contains("pidfd_open denied")
+                && emitted[0].contains("child reap failed (wait failed (EINVAL))"),
+            "unexpected unverifiable warning: {:?}",
+            emitted[0]
+        );
+        assert!(
+            emitted[1].contains("cancelled stack_exec")
+                && emitted[1].contains("5151")
+                && emitted[1].contains("last observed running"),
+            "unexpected still_running warning: {:?}",
+            emitted[1]
+        );
     }
 
     #[test]

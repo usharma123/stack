@@ -1070,6 +1070,47 @@ pub fn unconfirmed_cleanup_message(cleanup: &crate::process::Cleanup) -> String 
     }
 }
 
+/// Extract a stderr warning from an MCP tool result whose session cleanup was not confirmed
+/// (`unverifiable` or `still_running`), used before an explicit `notifications/cancelled`
+/// discards the reply so the client/operator does not lose the only survivor notice.
+pub(super) fn cancelled_unconfirmed_warning(tool: &str, result: &Value) -> Option<String> {
+    let envelope = result.get("structuredContent").unwrap_or(result);
+    let container = envelope
+        .get("error")
+        .and_then(|e| e.get("details"))
+        .and_then(Value::as_array)
+        .and_then(|d| d.first())
+        .filter(|detail| detail.get("cleanup").is_some())
+        .or_else(|| envelope.get("data").filter(|data| data.get("cleanup").is_some()))?;
+    let cleanup = container.get("cleanup")?;
+    let status = cleanup.get("status").and_then(Value::as_str)?;
+    if status == "confirmed" {
+        return None;
+    }
+    let reason = cleanup.get("reason").and_then(Value::as_str).unwrap_or("cleanup could not be confirmed");
+    let pids: Vec<u32> = cleanup
+        .get("pids")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok())).collect())
+        .unwrap_or_default();
+    let mut msg = match status {
+        "still_running" => format!("cancelled {tool}: processes last observed running in its session: {pids:?} ({reason})"),
+        _ => {
+            if pids.is_empty() {
+                format!("cancelled {tool}: cleanup could not be confirmed ({reason})")
+            } else {
+                format!("cancelled {tool}: cleanup could not be confirmed for pids {pids:?} ({reason})")
+            }
+        }
+    };
+    if let Some(reap_err) = container.get("reap_error").and_then(Value::as_str) {
+        if !msg.contains(reap_err) {
+            msg.push_str(&format!("; child reap failed ({reap_err})"));
+        }
+    }
+    Some(msg)
+}
+
 /// A command stack cut short at its deadline did not do its job: `timed_out`, with the captured
 /// result (output so far, checks, cleanup status) as the error's only detail. Never claims the
 /// command was killed when cleanup could not be confirmed, and normalizes missing or unrecognized
