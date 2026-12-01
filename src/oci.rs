@@ -46,6 +46,9 @@ pub const LAYER_TYPE: &str = "application/vnd.stack.bundle.layer.v1.tar+gzip";
 const MANIFEST_TYPE: &str = "application/vnd.oci.image.manifest.v1+json";
 const EMPTY_TYPE: &str = "application/vnd.oci.empty.v1+json";
 const MAX_BLOB: u64 = 256 * 1024 * 1024;
+/// Only this much of an untrusted registry error body is read for a diagnostic.
+/// This 1 KiB limit applies to the decoded bytes (after any gzip decoding by ureq).
+const MAX_ERROR_BODY: u64 = 1024;
 /// Longest one registry request may take, host lookup and body included.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Most registry host lookups running at once in this process, abandoned ones included.
@@ -855,9 +858,17 @@ fn auth_err(realm: &Url, registry: &str, e: ureq::Error) -> StackError {
     }
 }
 
-fn oci_status_err(context: &str, registry: &str, mut resp: Response<ureq::Body>) -> StackError {
+/// `registry` is the origin whose credentials would apply, named in the hint for 401 and 403.
+fn oci_status_err(context: &str, registry: &str, resp: Response<ureq::Body>) -> StackError {
     let code = resp.status().as_u16();
-    let body = resp.body_mut().read_to_string().unwrap_or_default();
+    let mut body = Vec::new();
+    let _ = resp
+        .into_body()
+        .into_reader()
+        .take(MAX_ERROR_BODY)
+        .read_to_end(&mut body);
+    let preview: String = String::from_utf8_lossy(&body).chars().take(200).collect();
+    let preview = preview.escape_debug();
     let code_name = if code == 404 {
         "oci_not_found"
     } else if code == 401 || code == 403 {
@@ -865,10 +876,7 @@ fn oci_status_err(context: &str, registry: &str, mut resp: Response<ureq::Body>)
     } else {
         "oci_failed"
     };
-    let mut err = StackError::new(
-        code_name,
-        format!("{context}: HTTP {code} {}", body.chars().take(200).collect::<String>()),
-    );
+    let mut err = StackError::new(code_name, format!("{context}: HTTP {code} {preview}"));
     if code == 401 || code == 403 {
         err = err.hint(format!(
             "if you trust {registry}, set STACK_OCI_USERNAME and STACK_OCI_PASSWORD for it with STACK_OCI_REGISTRY={registry}; credentials are sent only to that origin"
@@ -1724,6 +1732,279 @@ mod tests {
         let err = auth_err(&realm, "http://127.0.0.1", transport);
         assert_eq!(err.code, "oci_unreachable");
         assert!(!err.message.contains("realm-path") && !err.message.contains("dummy-scope"), "{}", err.message);
+    }
+
+    #[test]
+    fn registry_errors_show_only_a_bounded_terminal_safe_preview() {
+        use std::io::{BufRead, BufReader, Cursor, Write};
+
+        let payload = format!(
+            "bad\n\x1b]52;c;clipboard\x07{}hidden-after-limit",
+            "x".repeat(2048)
+        );
+
+        // 1. Direct proof that `oci_status_err` reads at most MAX_ERROR_BODY (1 KiB) from the
+        // response body reader and escapes terminal control characters in the 200-char preview.
+        struct CountingReader {
+            inner: Cursor<Vec<u8>>,
+            read: Arc<AtomicUsize>,
+        }
+
+        impl Read for CountingReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let n = self.inner.read(buf)?;
+                self.read.fetch_add(n, Ordering::SeqCst);
+                Ok(n)
+            }
+        }
+
+        let bytes_read = Arc::new(AtomicUsize::new(0));
+        let resp = Response::builder()
+            .status(500)
+            .body(
+                ureq::Body::builder().reader(CountingReader {
+                    inner: Cursor::new(payload.as_bytes().to_vec()),
+                    read: bytes_read.clone(),
+                }),
+            )
+            .unwrap();
+        let err = oci_status_err(
+            "GET https://registry.example/v2/x",
+            "https://registry.example",
+            resp,
+        );
+        assert_eq!(err.code, "oci_failed");
+        assert_eq!(bytes_read.load(Ordering::SeqCst), MAX_ERROR_BODY as usize);
+        assert!(
+            err.message
+                .contains("HTTP 500 bad\\n\\u{1b}]52;c;clipboard\\u{7}"),
+            "{}",
+            err.message
+        );
+        assert!(!err.message.contains(['\n', '\x1b', '\x07']));
+        assert!(!err.message.contains("hidden-after-limit"));
+        assert!(!err.message.contains(&"x".repeat(180)));
+
+        // 2. End-to-end loopback HTTP fixtures (proxy disabled by Client, credentials isolated via
+        // `with_credentials`) declaring a 10 MiB error body and stalling after the first ~2 KiB:
+        // an unbounded reader would block until deadline and lose the preview.
+        struct StalledServer {
+            addr: SocketAddr,
+            stop: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+            handle: Option<std::thread::JoinHandle<()>>,
+        }
+
+        impl StalledServer {
+            fn spawn(
+                handler: impl Fn(SocketAddr, &str) -> (u16, Vec<(String, String)>, Option<usize>, Vec<u8>)
+                    + Send
+                    + Sync
+                    + 'static,
+            ) -> Self {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+                let stop = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+                let stop_flag = stop.clone();
+                let handler = Arc::new(handler);
+                let handle = std::thread::spawn(move || {
+                    let mut workers = Vec::new();
+                    for stream in listener.incoming() {
+                        let Ok(mut stream) = stream else { break };
+                        if *stop_flag.0.lock().unwrap() {
+                            break;
+                        }
+                        let (handler, stop_flag) = (handler.clone(), stop_flag.clone());
+                        workers.push(std::thread::spawn(move || {
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+                            let Ok(clone) = stream.try_clone() else { return };
+                            let mut reader = BufReader::new(clone);
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                                return;
+                            }
+                            let path = line
+                                .split_whitespace()
+                                .nth(1)
+                                .unwrap_or_default()
+                                .to_string();
+                            let mut header = String::new();
+                            while reader.read_line(&mut header).unwrap_or(0) > 0
+                                && header != "\r\n"
+                            {
+                                header.clear();
+                            }
+                            let (status, headers, declared_len, body) = handler(addr, &path);
+                            let content_len = declared_len.unwrap_or(body.len());
+                            let mut head = format!(
+                                "HTTP/1.1 {status} Fixture\r\nConnection: close\r\nContent-Length: {content_len}\r\n"
+                            );
+                            for (k, v) in headers {
+                                head.push_str(&format!("{k}: {v}\r\n"));
+                            }
+                            head.push_str("\r\n");
+                            if stream.write_all(head.as_bytes()).is_ok()
+                                && stream.write_all(&body).is_ok()
+                            {
+                                let _ = stream.flush();
+                                if declared_len.is_some() {
+                                    let (lock, cvar) = &*stop_flag;
+                                    let guard = lock.lock().unwrap();
+                                    let _ = cvar.wait_timeout_while(
+                                        guard,
+                                        Duration::from_secs(30),
+                                        |stopped| !*stopped,
+                                    );
+                                }
+                            }
+                        }));
+                    }
+                    for worker in workers {
+                        let _ = worker.join();
+                    }
+                });
+                Self {
+                    addr,
+                    stop,
+                    handle: Some(handle),
+                }
+            }
+        }
+
+        impl Drop for StalledServer {
+            fn drop(&mut self) {
+                *self.stop.0.lock().unwrap() = true;
+                self.stop.1.notify_all();
+                let _ = std::net::TcpStream::connect_timeout(&self.addr, Duration::from_secs(1));
+                if let Some(handle) = self.handle.take() {
+                    let _ = handle.join();
+                }
+            }
+        }
+
+        let declared = Some(10 * 1024 * 1024);
+        let body_bytes = payload.as_bytes().to_vec();
+
+        // 2a. Manifest GET returning 500 and 403, plus PR #48's status > 599 (600) on a redirect
+        // target, all route through `oci_status_err` with bounded reads and escaped previews.
+        for (tag, expected_code, expected_status, expect_hint) in [
+            ("err500", "oci_failed", 500u16, false),
+            ("err403", "oci_unauthorized", 403, true),
+            ("redir600", "oci_failed", 600, false),
+        ] {
+            let body_bytes = body_bytes.clone();
+            let server = StalledServer::spawn(move |_, path| {
+                if path.ends_with("/err500") {
+                    (500, Vec::new(), declared, body_bytes.clone())
+                } else if path.ends_with("/err403") {
+                    (403, Vec::new(), declared, body_bytes.clone())
+                } else if path.ends_with("/redir600") {
+                    (
+                        307,
+                        vec![("Location".into(), "/v2/x/manifests/target600".into())],
+                        None,
+                        Vec::new(),
+                    )
+                } else {
+                    (600, Vec::new(), declared, body_bytes.clone())
+                }
+            });
+            let r = Reference::parse(&format!("{}/x:{tag}", server.addr)).unwrap();
+            let _deadline = crate::process::deadline_scope(Some(
+                std::time::Instant::now() + Duration::from_secs(5),
+            ));
+            let err = Client::default()
+                .with_credentials(env(None, None, None))
+                .resolve(&r)
+                .unwrap_err();
+            drop(server);
+            assert_eq!(err.code, expected_code, "{tag}: {err:?}");
+            assert_eq!(err.hint.is_some(), expect_hint, "{tag}: {err:?}");
+            assert!(
+                err.message.contains(&format!(
+                    "HTTP {expected_status} bad\\n\\u{{1b}}]52;c;clipboard\\u{{7}}"
+                )),
+                "{tag}: {}",
+                err.message
+            );
+            assert!(!err.message.contains(['\n', '\x1b', '\x07']), "{tag}: {}", err.message);
+            assert!(!err.message.contains("hidden-after-limit"), "{tag}: {}", err.message);
+        }
+
+        // 2b. PR #48's token error path (status > 599 with stalled 10 MiB OSC-52 body) maps
+        // through `auth_err` without reading or echoing the response body.
+        let token_body = body_bytes.clone();
+        let server = StalledServer::spawn(move |addr, path| {
+            if path.starts_with("/secret-token-path") {
+                (600, Vec::new(), declared, token_body.clone())
+            } else {
+                (
+                    401,
+                    vec![(
+                        "WWW-Authenticate".into(),
+                        format!(
+                            "Bearer realm=\"http://{addr}/secret-token-path?scope=secret-scope\""
+                        ),
+                    )],
+                    None,
+                    Vec::new(),
+                )
+            }
+        });
+        let r = Reference::parse(&format!("{}/x:1", server.addr)).unwrap();
+        let _deadline = crate::process::deadline_scope(Some(
+            std::time::Instant::now() + Duration::from_secs(5),
+        ));
+        let err = Client::default()
+            .with_credentials(env(None, None, None))
+            .resolve(&r)
+            .unwrap_err();
+        drop(server);
+        assert_eq!(err.code, "oci_failed", "{err:?}");
+        assert!(err.message.contains("HTTP 600"), "{}", err.message);
+        assert!(!err.message.contains(['\n', '\x1b', '\x07']), "{}", err.message);
+        for hidden in ["secret-token-path", "secret-scope", "bad", "clipboard", "hidden-after-limit"] {
+            assert!(!err.message.contains(hidden), "{hidden}: {}", err.message);
+        }
+
+        // 2c. Blob GET returning HTTP 600 with the same stalled 10 MiB OSC-52 body also routes
+        // through `oci_status_err` with bounded reads and escaped previews.
+        let layer_bytes = files(&[4]);
+        let layer_digest = format!("sha256:{}", sha256_hex(&layer_bytes));
+        let manifest = serde_json::to_vec(&json!({
+            "schemaVersion": 2,
+            "mediaType": MANIFEST_TYPE,
+            "layers": [{ "mediaType": LAYER_TYPE, "digest": layer_digest, "size": layer_bytes.len() }],
+        }))
+        .unwrap();
+        let manifest_digest = format!("sha256:{}", sha256_hex(&manifest));
+        let blob_body = body_bytes;
+        let server = StalledServer::spawn(move |_, path| {
+            if path.contains("/manifests/") {
+                (200, Vec::new(), None, manifest.clone())
+            } else {
+                (600, Vec::new(), declared, blob_body.clone())
+            }
+        });
+        let r = Reference::parse(&format!("{}/x@{manifest_digest}", server.addr)).unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let _deadline = crate::process::deadline_scope(Some(
+            std::time::Instant::now() + Duration::from_secs(5),
+        ));
+        let err = Client::default()
+            .with_credentials(env(None, None, None))
+            .pull(&r, &manifest_digest, &dest.path().join("oci-x"))
+            .unwrap_err();
+        drop(server);
+        assert_eq!(err.code, "oci_failed", "{err:?}");
+        assert!(
+            err.message
+                .contains("HTTP 600 bad\\n\\u{1b}]52;c;clipboard\\u{7}"),
+            "{}",
+            err.message
+        );
+        assert!(!err.message.contains(['\n', '\x1b', '\x07']), "{}", err.message);
+        assert!(!err.message.contains("hidden-after-limit"), "{}", err.message);
     }
 
     #[test]

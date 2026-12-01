@@ -164,6 +164,21 @@ fn download(url: &str) -> Result<Vec<u8>> {
     download_with(url, config)
 }
 
+/// Format a download error without echoing untrusted redirect `Location` headers.
+fn download_err(e: ureq::Error) -> String {
+    match e {
+        ureq::Error::Protocol(err)
+            if err.to_string().starts_with("location header is malformed:") =>
+        {
+            "invalid download redirect location".into()
+        }
+        ureq::Error::BadUri(_) | ureq::Error::RequireHttpsOnly(_) => {
+            "invalid download redirect location".into()
+        }
+        other => other.to_string(),
+    }
+}
+
 fn download_with(url: &str, config: ureq::config::Config) -> Result<Vec<u8>> {
     let fail = |why: String| {
         StackError::new("setup_failed", format!("cannot download {url}: {why}")).hint(MISE_INSTALL_HINT)
@@ -175,7 +190,7 @@ fn download_with(url: &str, config: ureq::config::Config) -> Result<Vec<u8>> {
     )
     .get(url)
     .call()
-    .map_err(|e| fail(e.to_string()))?;
+    .map_err(|e| fail(download_err(e)))?;
     if !resp.status().is_success() {
         return Err(fail(ureq::Error::StatusCode(resp.status().as_u16()).to_string()));
     }
@@ -408,6 +423,61 @@ mod tests {
                 let err = result.unwrap_err();
                 assert_eq!(err.code, "setup_failed", "status {status}: {err:?}");
                 assert!(err.message.contains(&format!("http status: {status}")), "{}", err.message);
+            }
+        }
+    }
+
+    #[test]
+    fn download_omits_malformed_redirect_location() {
+        let cases: &[(&str, &[u8], &[&str])] = &[
+            (
+                "opaque-c1-control",
+                b"HTTP/1.1 302 Found\r\nLocation: https://example.invalid/\xc2\x9b31m/file?token=secret-query\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                &["example.invalid", "31m", "secret-query"],
+            ),
+            (
+                "ascii-tab",
+                b"HTTP/1.1 307 Temporary Redirect\r\nLocation: http://example.invalid/bad\tpath?token=secret-tab\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                &["example.invalid", "bad", "secret-tab"],
+            ),
+            (
+                "relative-escape",
+                b"HTTP/1.1 302 Found\r\nLocation: ../../escape?token=secret-escape\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                &["escape", "secret-escape"],
+            ),
+            (
+                "unknown-scheme",
+                b"HTTP/1.1 302 Found\r\nLocation: evilscheme://example.invalid/file?token=secret-scheme\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                &["evilscheme", "example.invalid", "secret-scheme"],
+            ),
+        ];
+
+        for &(label, response, hidden) in cases {
+            let fixture = OneShotFixture::spawn(response.to_vec());
+            let err = download_with(
+                &format!("http://{}/mise.tar.gz", fixture.addr),
+                direct_download_config(),
+            )
+            .unwrap_err();
+            drop(fixture);
+            assert_eq!(err.code, "setup_failed", "{label}: {err:?}");
+            assert_eq!(err.hint.as_deref(), Some(MISE_INSTALL_HINT), "{label}: {err:?}");
+            assert!(
+                err.message.contains("invalid download redirect location"),
+                "{label}: {}",
+                err.message
+            );
+            assert!(
+                !err.message.contains(['\t', '\n', '\r', '\x1b', '\u{9b}']),
+                "{label}: {}",
+                err.message
+            );
+            for fragment in hidden {
+                assert!(
+                    !err.message.contains(fragment),
+                    "{label}: leaked {fragment:?} in {}",
+                    err.message
+                );
             }
         }
     }
