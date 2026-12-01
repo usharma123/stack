@@ -2423,6 +2423,427 @@ fn sigterm_to_the_mcp_server_stops_a_running_command_answers_and_ends_the_server
     drop(input);
 }
 
+#[test]
+fn sigterm_to_timed_json_or_mcp_exec_sweeps_a_secondary_group_worker() {
+    let fixture = Fixture::new();
+    let dir = fixture.dir.path();
+    let script_for = |tag: &str| {
+        let moved = dir.join(format!("moved-{tag}"));
+        let left = dir.join(format!("left-{tag}"));
+        let check = dir.join(format!("check-{tag}"));
+        let release_left = dir.join(format!("release-left-{tag}"));
+        let done = dir.join(format!("done-{tag}"));
+        // Both workers stay gated until after Stack exits and liveness is checked, with a 60s
+        // outer watchdog, so survivors exit on gate release with zero PID-based teardown signals.
+        format!(
+            r#"perl -e 'setpgrp(0, 0); $SIG{{TERM}} = "IGNORE"; open my $f, ">", "$ARGV[0].tmp" or die; print $f "$$ ", getpgrp(0), " $ARGV[1]\n"; close $f; rename "$ARGV[0].tmp", $ARGV[0]; my $end = time + 60; while (time < $end) {{ if (-e $ARGV[2]) {{ open my $d, ">", $ARGV[3] or die; print $d "done\n"; close $d; last; }} select undef, undef, undef, 0.02; }}' {} "$$" {} {} >/dev/null 2>&1 &
+perl -MPOSIX -e 'setsid(); open my $f, ">", "$ARGV[0].tmp" or die; print $f "$$ ", getpgrp(0), " $ARGV[1]\n"; close $f; rename "$ARGV[0].tmp", $ARGV[0]; my $end = time + 60; while (!-e $ARGV[2] && time < $end) {{ select undef, undef, undef, 0.02; }}' {} "$$" {} >/dev/null 2>&1 &
+until [ -s {} ] && [ -s {} ]; do sleep 0.05; done
+exec sleep 60"#,
+            moved.display(),
+            check.display(),
+            done.display(),
+            left.display(),
+            release_left.display(),
+            moved.display(),
+            left.display(),
+        )
+    };
+    struct ReleaseFilesOnDrop(Vec<std::path::PathBuf>);
+    impl Drop for ReleaseFilesOnDrop {
+        fn drop(&mut self) {
+            for path in &self.0 {
+                let _ = fs::write(path, "go\n");
+            }
+        }
+    }
+    let _release_guard = ReleaseFilesOnDrop(vec![
+        dir.join("check-plain"),
+        dir.join("release-left-plain"),
+        dir.join("check-json"),
+        dir.join("release-left-json"),
+        dir.join("check-mcp"),
+        dir.join("release-left-mcp"),
+    ]);
+    let wait_triple = |path: &Path| -> (u32, u32, u32) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Ok(raw) = fs::read_to_string(path) {
+                let nums: Vec<u32> = raw.split_whitespace().filter_map(|s| s.parse::<u32>().ok()).collect();
+                if nums.len() == 3 {
+                    return (nums[0], nums[1], nums[2]);
+                }
+            }
+            assert!(Instant::now() < deadline, "never wrote pid/pgid/sid to {}", path.display());
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let assert_membership = |tag: &str, moved: (u32, u32, u32), left: (u32, u32, u32)| {
+        assert_eq!(moved.1, moved.0, "{tag}: moved worker did not enter its own process group: {moved:?}");
+        assert_ne!(moved.1, moved.2, "{tag}: moved worker stayed in leader's primary group: {moved:?}");
+        assert_eq!(stack::procinfo::session(moved.0), Some(moved.2), "{tag}: moved worker not in leader's session");
+        assert_eq!(left.1, left.0, "{tag}: detached worker did not lead its own group: {left:?}");
+        assert_eq!(stack::procinfo::session(left.0), Some(left.0), "{tag}: detached worker did not lead its own session");
+        assert_ne!(left.0, moved.2, "{tag}: detached worker stayed in leader's session");
+    };
+    for (tag, args) in [
+        ("plain", vec!["exec", "--timeout", "60s", "--", "sh", "-c"]),
+        ("json", vec!["--json", "exec", "--timeout", "60s", "--", "sh", "-c"]),
+    ] {
+        let script = script_for(tag);
+        let mut full_args = args;
+        full_args.push(&script);
+        let mut stack = fixture.command(&full_args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+        let moved_info = wait_triple(&dir.join(format!("moved-{tag}")));
+        let left_info = wait_triple(&dir.join(format!("left-{tag}")));
+        assert_membership(tag, moved_info, left_info);
+        let (moved, left) = (moved_info.0, left_info.0);
+        let (status, _) = terminate(&mut stack, None);
+        // Check disappearance and survival BEFORE releasing the gates so a surviving worker cannot
+        // exit on its own beforehand, and never send SIGKILL to a recorded PID.
+        let moved_gone = gone_soon(moved);
+        let left_alive = pid_alive(left);
+        fs::write(dir.join(format!("check-{tag}")), "go\n").unwrap();
+        fs::write(dir.join(format!("release-left-{tag}")), "go\n").unwrap();
+        if !moved_gone {
+            thread::sleep(Duration::from_millis(150));
+        }
+        assert_eq!(status.code(), Some(143), "{tag}: {status:?}");
+        assert!(moved_gone, "{tag}: secondary-group worker {moved} survived forwarded SIGTERM");
+        assert!(left_alive, "{tag}: setsid worker {left} was killed");
+        assert!(!dir.join(format!("done-{tag}")).exists(), "{tag}: secondary-group worker finished its work");
+        if tag == "json" {
+            let mut stdout = String::new();
+            std::io::Read::read_to_string(stack.stdout.as_mut().unwrap(), &mut stdout).unwrap();
+            let result: Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout:?}"));
+            assert_eq!((result["ok"].clone(), result["data"]["exit_code"].clone(), result["data"]["signal"].clone()), (json!(true), Value::Null, json!(15)), "{result}");
+        }
+    }
+    // MCP stack_exec
+    let script = script_for("mcp");
+    let mut server = fixture.command(&["mcp"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"stack_exec","arguments":{"command":["sh","-c",script],"dir":dir.join("app")}}});
+    use std::io::Write;
+    let mut input = server.stdin.take().unwrap();
+    writeln!(input, "{call}").unwrap();
+    let moved_info = wait_triple(&dir.join("moved-mcp"));
+    let left_info = wait_triple(&dir.join("left-mcp"));
+    assert_membership("mcp", moved_info, left_info);
+    let (moved, left) = (moved_info.0, left_info.0);
+    let (status, _) = terminate(&mut server, None);
+    let moved_gone = gone_soon(moved);
+    let left_alive = pid_alive(left);
+    fs::write(dir.join("check-mcp"), "go\n").unwrap();
+    fs::write(dir.join("release-left-mcp"), "go\n").unwrap();
+    if !moved_gone {
+        thread::sleep(Duration::from_millis(150));
+    }
+    assert_eq!(status.code(), Some(143), "mcp: {status:?}");
+    assert!(moved_gone, "mcp: secondary-group worker {moved} survived forwarded SIGTERM");
+    assert!(left_alive, "mcp: setsid worker {left} was killed");
+    assert!(!dir.join("done-mcp").exists(), "mcp: secondary-group worker finished its work");
+    let mut stdout = String::new();
+    std::io::Read::read_to_string(server.stdout.as_mut().unwrap(), &mut stdout).unwrap();
+    let response: Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|e| panic!("{e}: {stdout:?}"));
+    assert_eq!(response["result"]["structuredContent"]["data"]["exit_code"], Value::Null, "{response}");
+    assert_eq!(response["result"]["structuredContent"]["data"]["signal"], json!(15), "{response}");
+    drop(input);
+}
+
+#[test]
+fn mcp_sigterm_during_provider_overlap_sweeps_user_command_secondary_worker() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::ExitStatusExt;
+
+    let fixture = Fixture::new();
+    let dir = fixture.dir.path();
+    let exec_dir = dir.join("app");
+    let doctor_dir = dir.join("doctor-app");
+    fs::create_dir_all(&doctor_dir).unwrap();
+    fs::write(doctor_dir.join("stack.toml"), "# empty checkout\n").unwrap();
+    let compile_doctor = fixture.command_at(&doctor_dir, &["compile"]).output().unwrap();
+    assert!(compile_doctor.status.success(), "{}", String::from_utf8_lossy(&compile_doctor.stderr));
+
+    // Place a fake `stack` ahead of PATH so `stack_doctor` blocks inside its own non-passing
+    // provider `stack --version` check while `stack_exec` is running on the first checkout.
+    let bin_dir = dir.join("fake-bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let provider_ready = dir.join("provider-ready");
+    let fake_stack = bin_dir.join("stack");
+    let moved_file = dir.join("moved");
+    let release_file = dir.join("release");
+    let marker_file = dir.join("marker");
+    struct ReleaseOnDrop(std::path::PathBuf);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let _ = fs::write(&self.0, "go\n");
+        }
+    }
+    let _release_guard = ReleaseOnDrop(release_file.clone());
+    fs::write(
+        &fake_stack,
+        format!(
+            "#!/bin/sh\n[ \"$1\" = \"--version\" ] || exit 2\nprintf 'ready\\n' > \"$STACK_TEST_PROVIDER_READY\"\ni=0\nwhile [ ! -e \"{}\" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done\n",
+            release_file.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_stack, fs::Permissions::from_mode(0o755)).unwrap();
+    let script = format!(
+        r#"perl -e '
+            setpgrp(0, 0);
+            $SIG{{TERM}} = "IGNORE";
+            open my $f, ">", "{moved}.tmp" or die;
+            print $f "$$ ", getpgrp(0), " $ARGV[0]\n";
+            close $f;
+            rename "{moved}.tmp", "{moved}";
+            my $deadline = time() + 60;
+            while (!-e "{release}" && time() < $deadline) {{ select(undef, undef, undef, 0.02); }}
+            if (-e "{release}") {{
+                open my $m, ">", "{marker}" or die;
+                print $m "wrote\n";
+                close $m;
+            }}
+        ' "$$" </dev/null >/dev/null 2>&1 &
+        until [ -s "{moved}" ]; do sleep 0.02; done
+        exec sleep 30"#,
+        moved = moved_file.display(),
+        release = release_file.display(),
+        marker = marker_file.display(),
+    );
+
+    let mut cmd = fixture.command(&["mcp"]);
+    let path_env = format!(
+        "{}:{}:{}",
+        bin_dir.display(),
+        dir.join("bin").display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut server = cmd
+        .env("PATH", path_env)
+        .env("STACK_TEST_PROVIDER_READY", &provider_ready)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut input = server.stdin.take().unwrap();
+    let call_exec = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "stack_exec",
+            "arguments": {
+                "dir": exec_dir,
+                "timeout_secs": 30,
+                "command": ["sh", "-c", script],
+            }
+        }
+    });
+    writeln!(input, "{call_exec}").unwrap();
+    input.flush().unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !moved_file.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    let line = fs::read_to_string(&moved_file).expect("secondary-group worker never became ready");
+    let nums: Vec<u32> = line.split_whitespace().map(|s| s.parse().unwrap()).collect();
+    assert_eq!(nums.len(), 3, "{line:?}");
+    let (worker_pid, worker_pgid, leader_sid) = (nums[0], nums[1], nums[2]);
+    assert_eq!(worker_pgid, worker_pid, "worker must lead its own secondary group");
+    assert_ne!(worker_pgid, leader_sid, "worker must be outside leader's primary group");
+    assert_eq!(stack::procinfo::session(worker_pid), Some(leader_sid));
+
+    let call_doctor = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "stack_doctor",
+            "arguments": { "dir": doctor_dir }
+        }
+    });
+    writeln!(input, "{call_doctor}").unwrap();
+    input.flush().unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !provider_ready.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(provider_ready.exists(), "overlapping stack_doctor provider call never became ready");
+
+    // Send the FIRST SIGTERM while both `stack_exec` and `stack_doctor` are Running.
+    unsafe { libc::kill(server.id() as libc::pid_t, libc::SIGTERM) };
+    let wait_deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = server.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < wait_deadline, "MCP server did not terminate on SIGTERM");
+        thread::sleep(Duration::from_millis(20));
+    };
+
+    // Check disappearance BEFORE releasing the survivor gate (never signal a recorded PID that
+    // may already have exited and been recycled).
+    let worker_gone = {
+        let end = Instant::now() + Duration::from_secs(2);
+        while stack::procinfo::liveness(worker_pid) != stack::procinfo::Liveness::Gone && Instant::now() < end {
+            thread::sleep(Duration::from_millis(20));
+        }
+        stack::procinfo::liveness(worker_pid) == stack::procinfo::Liveness::Gone
+    };
+    fs::write(&release_file, "go\n").unwrap();
+    if !worker_gone {
+        thread::sleep(Duration::from_millis(150));
+    }
+    let marker_written = marker_file.exists();
+
+    assert_eq!(status.signal(), Some(libc::SIGTERM), "server must preserve SIGTERM termination: {status:?}");
+    assert!(worker_gone, "secondary-group worker {worker_pid} survived overlapping provider SIGTERM in MCP");
+    assert!(!marker_written, "secondary-group worker {worker_pid} wrote marker after MCP server exit");
+    drop(input);
+}
+
+#[test]
+fn exec_with_timeout_succeeds_when_stack_inherits_ignored_sigchld() {
+    use std::os::unix::process::CommandExt;
+    let fixture = Fixture::new();
+    let mut cmd = fixture.command(&["--json", "exec", "--timeout", "10s", "--", "sh", "-c", "echo ok"]);
+    // SAFETY: signal(SIGCHLD, SIG_IGN) is async-signal-safe; simulates a parent that ignores SIGCHLD.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::signal(libc::SIGCHLD, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let result = json_result(&out);
+    assert_eq!((result["ok"].clone(), result["data"]["exit_code"].clone(), result["data"]["stdout"].clone()), (json!(true), json!(0), json!("ok\n")), "{result}");
+}
+
+/// B2 regression: plain untimed `stack exec` attached to a TTY does not forward SIGHUP or SIGINT
+/// (the terminal foreground job receives those directly). Sending SIGHUP or SIGINT to Stack must
+/// take the immediate default signal action, matching `origin/main`, rather than deferring for
+/// ~17 seconds and printing an unconfirmed-cleanup warning.
+#[test]
+fn attached_tty_exec_takes_immediate_default_action_on_sighup_and_sigint() {
+    use std::ffi::CStr;
+    use std::io::Read;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::process::ExitStatusExt;
+
+    let fixture = Fixture::new();
+    let dir = fixture.dir.path();
+    for (label, sig) in [("sighup", libc::SIGHUP), ("sigint", libc::SIGINT)] {
+        let ready = dir.join(format!("ready-{label}"));
+        let release = dir.join(format!("release-{label}"));
+        struct ReleaseOnDrop(std::path::PathBuf);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let _ = fs::write(&self.0, "go\n");
+            }
+        }
+        let _release_guard = ReleaseOnDrop(release.clone());
+
+        // Open a real POSIX PTY pair (works on macOS, Linux glibc, and Linux musl without -lutil).
+        // SAFETY: standard POSIX PTY setup on owned descriptors.
+        let (master_fd, slave_fd) = unsafe {
+            let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+            assert!(master >= 0, "{label}: posix_openpt failed: {}", std::io::Error::last_os_error());
+            assert_eq!(libc::grantpt(master), 0, "{label}: grantpt failed: {}", std::io::Error::last_os_error());
+            assert_eq!(libc::unlockpt(master), 0, "{label}: unlockpt failed: {}", std::io::Error::last_os_error());
+            let flags = libc::fcntl(master, libc::F_GETFL);
+            assert!(flags >= 0);
+            assert_eq!(libc::fcntl(master, libc::F_SETFL, flags | libc::O_NONBLOCK), 0);
+            let name_ptr = libc::ptsname(master);
+            assert!(!name_ptr.is_null(), "{label}: ptsname failed");
+            let name = CStr::from_ptr(name_ptr).to_owned();
+            let slave = libc::open(name.as_ptr(), libc::O_RDWR | libc::O_NOCTTY);
+            assert!(slave >= 0, "{label}: open({name:?}) failed: {}", std::io::Error::last_os_error());
+            (master, slave)
+        };
+        // SAFETY: we own both descriptors; slave is duplicated for stdin/stdout/stderr.
+        let mut master_file = unsafe { fs::File::from_raw_fd(master_fd) };
+        let slave_in = unsafe { fs::File::from_raw_fd(slave_fd) };
+        let slave_out = slave_in.try_clone().unwrap();
+        let slave_err = slave_in.try_clone().unwrap();
+
+        let script = format!(
+            r#"trap '' HUP INT; printf 'ready\n' >"{ready}.tmp" && mv "{ready}.tmp" "{ready}"; i=0; while [ ! -e "{release}" ] && [ $i -lt 300 ]; do sleep 0.05; i=$((i+1)); done"#,
+            ready = ready.display(),
+            release = release.display(),
+        );
+        let mut cmd = fixture.command(&["exec", "--", "sh", "-c", &script]);
+        cmd.stdin(Stdio::from(slave_in))
+            .stdout(Stdio::from(slave_out))
+            .stderr(Stdio::from(slave_err));
+        // Ensure inherited SIG_IGN (e.g. from nohup or CI/agent runners) does not mask SIGHUP/SIGINT.
+        // SAFETY: libc::signal is async-signal-safe, as pre_exec requires.
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            cmd.pre_exec(|| {
+                libc::signal(libc::SIGHUP, libc::SIG_DFL);
+                libc::signal(libc::SIGINT, libc::SIG_DFL);
+                libc::signal(libc::SIGTERM, libc::SIG_DFL);
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
+        drop(cmd);
+
+        let start_ready = Instant::now();
+        while !ready.exists() && start_ready.elapsed() < Duration::from_secs(10) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(ready.exists(), "{label}: attached child never became ready");
+
+        let sent = Instant::now();
+        // SAFETY: signalling our own spawned `stack` child.
+        unsafe { libc::kill(child.id() as libc::pid_t, sig) };
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break Some(status);
+            }
+            if sent.elapsed() >= Duration::from_secs(4) {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        let elapsed = sent.elapsed();
+        let _ = fs::write(&release, "go\n");
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            match master_file.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => break,
+            }
+        }
+        let output = String::from_utf8_lossy(&buf).into_owned();
+        let status = status.unwrap_or_else(|| {
+            panic!("{label}: attached TTY `stack exec` deferred past 4s instead of taking immediate default action\npty:\n{output}")
+        });
+        assert_eq!(
+            (status.code(), status.signal()),
+            (None, Some(sig)),
+            "{label}: must terminate immediately by signal {sig} (elapsed {elapsed:?})\npty:\n{output}"
+        );
+        assert!(
+            !output.contains("shutdown limit elapsed"),
+            "{label}: must not emit deferred-shutdown warning\npty:\n{output}"
+        );
+    }
+}
+
 /// A supervisor stand-in for the fake Pitchfork: a Python process (whose environment macOS lets
 /// its owner read, unlike a platform binary's) running until killed, outside the test's own
 /// children so it is reaped when it ends, carrying `mark` as its owner mark when given.
@@ -4253,7 +4674,7 @@ fn down_during_a_changed_generation_stops_the_old_service_and_reports_the_new_po
 }
 
 fn pid_alive(pid: u32) -> bool {
-    Command::new("kill").args(["-0", &pid.to_string()]).stdout(Stdio::null()).stderr(Stdio::null()).status().unwrap().success()
+    stack::procinfo::process(pid).is_some()
 }
 
 #[test]

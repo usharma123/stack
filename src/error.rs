@@ -204,8 +204,8 @@ codes! {
         "Fix each failing check as its hint in details says, then run `stack doctor` again.";
     "duplicate_bundle", false, [], "Two `[[use]]` entries resolve to bundles with the same name.",
         "Remove one of the `[[use]]` entries in stack.toml.";
-    "exec_failed", false, [], "The command could not be started at all.",
-        "Check that the program exists and is executable (`stack exec -- which <program>`).";
+    "exec_failed", false, [], "The command could not be started, or waiting for or reading from it failed after start.",
+        "Check that the program exists and is executable (`stack exec -- which <program>`); if it failed after starting, check `details[0]` for any recorded exit status, reap error or cleanup status.";
     "gc_incomplete", true, [], "Some sessions of deleted checkouts could not be confirmed stopped; their records are kept.",
         "For each service in details, run `recovery.inspect`, stop it only if the PID still matches, then run `stack gc` again.";
     "git_failed", true, [], "A git command failed while fetching a bundle.",
@@ -355,7 +355,7 @@ codes! {
     "tar_unavailable", false, [DOCTOR], "tar is not installed or cannot run.",
         "Install tar (git bundle sources need it), then retry; `stack doctor` checks it.";
     "timed_out", true, [STATUS], "The call did not finish within its deadline.",
-        "Raise the timeout if the work needs longer; for `up`/`restart` check `stack status` first, since services may still be starting.";
+        "Raise the timeout if the work needs longer; for `up`/`restart` check `stack status` first, since services may still be starting; for captured `exec`/`run` timeouts after command start, check `details[0].cleanup` if cleanup was not confirmed.";
     "tools_not_installed", false, [INSTALL], "A pinned tool release is not installed on this machine.",
         "Run `stack install`, then retry.";
     "unknown_service", false, [INSPECT], "No service has that name in the composed stack.",

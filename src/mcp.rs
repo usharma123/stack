@@ -1027,12 +1027,196 @@ fn reported(outcome: Result<Value>, released: Result<()>) -> Result<Value> {
     }
 }
 
-/// A command stack killed at its deadline did not do its job: `timed_out`, with the captured
-/// result (output so far, checks) as the error's only detail.
-pub fn timed_out(timeout: Duration, result: Value, raise: &str) -> StackError {
-    StackError::new("timed_out", format!("command did not finish within {}s and was killed", timeout.as_secs()))
-        .hint(format!("{raise} if it needs longer; its output so far is in details"))
-        .details(vec![result])
+/// Human-readable summary for a command that hit its deadline, describing what cleanup
+/// observations established rather than claiming the wrapper was killed.
+pub fn timed_out_message(timeout: Duration, cleanup: &crate::process::Cleanup) -> String {
+    match cleanup {
+        crate::process::Cleanup::Confirmed => {
+            format!("command did not finish within {}s; session cleanup confirmed", timeout.as_secs())
+        }
+        crate::process::Cleanup::Unverifiable { reason, pids } => {
+            if pids.is_empty() {
+                format!("command did not finish within {}s; cleanup could not be confirmed ({reason})", timeout.as_secs())
+            } else {
+                format!(
+                    "command did not finish within {}s; cleanup could not be confirmed for pids {pids:?} ({reason})",
+                    timeout.as_secs()
+                )
+            }
+        }
+        crate::process::Cleanup::StillRunning { pids, reason } => {
+            format!(
+                "command did not finish within {}s; processes last observed running in its session: {pids:?} ({reason})",
+                timeout.as_secs()
+            )
+        }
+    }
+}
+
+/// Diagnostic when a command cut short by an interruption finished with unconfirmed cleanup.
+pub fn unconfirmed_cleanup_message(cleanup: &crate::process::Cleanup) -> String {
+    match cleanup {
+        crate::process::Cleanup::Confirmed => String::new(),
+        crate::process::Cleanup::Unverifiable { reason, pids } => {
+            if pids.is_empty() {
+                format!("cleanup after interruption could not be confirmed ({reason})")
+            } else {
+                format!("cleanup after interruption could not be confirmed for pids {pids:?} ({reason})")
+            }
+        }
+        crate::process::Cleanup::StillRunning { pids, reason } => {
+            format!("processes last observed running after interruption: {pids:?} ({reason})")
+        }
+    }
+}
+
+fn is_unconfirmed_cleanup(container: &Value) -> bool {
+    container
+        .get("cleanup")
+        .and_then(|c| c.get("status"))
+        .and_then(Value::as_str)
+        .is_some_and(|status| status != "confirmed")
+}
+
+/// Locate the detail object carrying an unconfirmed `cleanup` record inside an error envelope,
+/// checking non-first details and nested `cause` / `start_error` / `restart_error` wrappers
+/// (for example when `plan_within` or `startup_timed_out` wraps a cancelled service setup).
+fn find_unconfirmed_cleanup(error: &Value, depth: usize) -> Option<&Value> {
+    if depth == 0 {
+        return None;
+    }
+    let details = error.get("details").and_then(Value::as_array)?;
+    if let Some(found) = details.iter().find(|detail| is_unconfirmed_cleanup(detail)) {
+        return Some(found);
+    }
+    for detail in details {
+        for key in ["cause", "start_error", "restart_error"] {
+            if let Some(nested) = detail.get(key) {
+                if let Some(found) = find_unconfirmed_cleanup(nested, depth - 1) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Extract a stderr warning from an MCP tool result whose session cleanup was not confirmed
+/// (`unverifiable` or `still_running`), used before an explicit `notifications/cancelled`
+/// discards the reply so the client/operator does not lose the only survivor notice.
+pub(super) fn cancelled_unconfirmed_warning(tool: &str, result: &Value) -> Option<String> {
+    let envelope = result.get("structuredContent").unwrap_or(result);
+    let container = envelope
+        .get("error")
+        .and_then(|e| find_unconfirmed_cleanup(e, 8))
+        .or_else(|| envelope.get("data").filter(|data| is_unconfirmed_cleanup(data)))?;
+    let cleanup = container.get("cleanup")?;
+    let status = cleanup.get("status").and_then(Value::as_str)?;
+    if status == "confirmed" {
+        return None;
+    }
+    let reason = cleanup.get("reason").and_then(Value::as_str).unwrap_or("cleanup could not be confirmed");
+    let pids: Vec<u32> = cleanup
+        .get("pids")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok())).collect())
+        .unwrap_or_default();
+    let mut msg = match status {
+        "still_running" => format!("cancelled {tool}: processes last observed running in its session: {pids:?} ({reason})"),
+        _ => {
+            if pids.is_empty() {
+                format!("cancelled {tool}: cleanup could not be confirmed ({reason})")
+            } else {
+                format!("cancelled {tool}: cleanup could not be confirmed for pids {pids:?} ({reason})")
+            }
+        }
+    };
+    if let Some(reap_err) = container.get("reap_error").and_then(Value::as_str) {
+        if !msg.contains(reap_err) {
+            msg.push_str(&format!("; child reap failed ({reap_err})"));
+        }
+    }
+    Some(msg)
+}
+
+/// A command stack cut short at its deadline did not do its job: `timed_out`, with the captured
+/// result (output so far, checks, cleanup status) as the error's only detail. Never claims the
+/// command was killed when cleanup could not be confirmed, and normalizes missing or unrecognized
+/// cleanup status to `Unverifiable` in both the prose and structured detail (fail-closed).
+pub fn timed_out(timeout: Duration, mut result: Value, raise: &str) -> StackError {
+    let mut normalized = false;
+    let cleanup = match result["cleanup"]["status"].as_str() {
+        Some("confirmed") => crate::process::Cleanup::Confirmed,
+        Some("unverifiable") => crate::process::Cleanup::Unverifiable {
+            reason: result["cleanup"]["reason"].as_str().unwrap_or("cleanup could not be confirmed").into(),
+            pids: result["cleanup"]["pids"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok())).collect())
+                .unwrap_or_default(),
+        },
+        Some("still_running") => crate::process::Cleanup::StillRunning {
+            pids: result["cleanup"]["pids"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok())).collect())
+                .unwrap_or_default(),
+            reason: result["cleanup"]["reason"].as_str().unwrap_or("processes were last observed running in its session").into(),
+        },
+        other => {
+            normalized = true;
+            crate::process::Cleanup::Unverifiable {
+                reason: match other {
+                    Some(status) => format!("unrecognized cleanup status `{status}`"),
+                    None => "cleanup status was not reported".into(),
+                },
+                pids: Vec::new(),
+            }
+        }
+    };
+    if normalized {
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert("cleanup".into(), cleanup.json());
+        }
+    }
+    let message = timed_out_message(timeout, &cleanup);
+    let hint = match cleanup {
+        crate::process::Cleanup::Confirmed => format!("{raise} if it needs longer; its output so far is in details"),
+        crate::process::Cleanup::Unverifiable { .. } => {
+            format!("check whether processes from the command are still running before retrying; {raise} if it needs longer; its output so far is in details")
+        }
+        crate::process::Cleanup::StillRunning { .. } => {
+            format!("check the last-observed PIDs in details[0].cleanup.pids before retrying; {raise} if it needs longer; its output so far is in details")
+        }
+    };
+    StackError::new("timed_out", message).hint(hint).details(vec![result])
+}
+
+/// Format an `exec_failed` error from a process run, preserving any teardown cleanup status
+/// (omitted when no session sweep ran), observed exit status, and reap error when a wait/drain
+/// error occurred after spawn.
+pub fn exec_failed(program: &std::path::Path, verb: &str, err: std::io::Error) -> StackError {
+    if let Some(detail) = crate::process::wait_error_detail(&err) {
+        let mut info = json!({});
+        if let Some(cleanup) = &detail.cleanup {
+            info["cleanup"] = cleanup.json();
+        }
+        if let Some(code) = detail.exit_code {
+            info["exit_code"] = json!(code);
+        }
+        if let Some(signal) = detail.signal {
+            info["signal"] = json!(signal);
+        }
+        if let Some(reap_err) = &detail.reap_error {
+            info["reap_error"] = json!(reap_err);
+        }
+        let error = StackError::new("exec_failed", format!("command {} failed after starting: {err}", program.display()));
+        if info.as_object().is_some_and(|m| !m.is_empty()) {
+            error.details(vec![info])
+        } else {
+            error
+        }
+    } else {
+        StackError::new("exec_failed", format!("cannot {verb} {}: {err}", program.display()))
+    }
 }
 
 /// Run a planned command with bounded output capture; MCP and `stack exec --json` call it
@@ -1055,12 +1239,7 @@ pub fn run_captured(ctx: &Ctx, plan: &session::ExecPlan, timeout: Duration) -> R
         OUTPUT_LIMIT,
         Some(&plan.redactor),
     )
-    .map_err(|e| {
-        StackError::new(
-            "exec_failed",
-            format!("cannot execute {}: {e}", plan.program.display()),
-        )
-    })?;
+    .map_err(|e| exec_failed(&plan.program, "execute", e))?;
     let mut result = json!({
         "exit_code": output.exit_code,
         "timed_out": output.timed_out,
@@ -1080,6 +1259,13 @@ pub fn run_captured(ctx: &Ctx, plan: &session::ExecPlan, timeout: Duration) -> R
     // Only for a command a signal ended, so other results keep their shape.
     if let Some(signal) = output.signal {
         result["signal"] = json!(signal);
+    }
+    // Only on timeout or when session cleanup could not be confirmed, so other results keep their shape.
+    if output.timed_out || !output.cleanup.confirmed() {
+        result["cleanup"] = output.cleanup.json();
+    }
+    if let Some(reap_err) = &output.reap_error {
+        result["reap_error"] = json!(reap_err);
     }
     // Names only, and only for commands granted secrets, so other results keep their shape.
     if !plan.secrets.is_empty() {
@@ -1524,5 +1710,683 @@ mod tests {
         assert!(description("stack_up").contains("kept, not restarted"));
         assert!(description("stack_status").contains("nothing reloads them, so call stack_restart"));
         assert!(description("stack_restart").contains("it never reloads"));
+    }
+
+    #[test]
+    fn timed_out_never_claims_killed_when_cleanup_is_unconfirmed() {
+        let timeout = Duration::from_secs(5);
+        let confirmed = timed_out(
+            timeout,
+            json!({ "timed_out": true, "cleanup": crate::process::Cleanup::Confirmed.json() }),
+            "raise --timeout",
+        );
+        assert_eq!(confirmed.code, "timed_out");
+        assert!(confirmed.message.contains("session cleanup confirmed"), "{}", confirmed.message);
+        assert_eq!(confirmed.details[0]["cleanup"]["status"], "confirmed");
+
+        let unverifiable = timed_out(
+            timeout,
+            json!({
+                "timed_out": true,
+                "cleanup": crate::process::Cleanup::Unverifiable {
+                    reason: "pidfd_open refused (EPERM)".into(),
+                    pids: vec![4242],
+                }.json()
+            }),
+            "raise timeout_secs",
+        );
+        assert_eq!(unverifiable.code, "timed_out");
+        assert!(!unverifiable.message.contains("was killed"), "{}", unverifiable.message);
+        assert!(unverifiable.message.contains("cleanup could not be confirmed"), "{}", unverifiable.message);
+        assert!(unverifiable.message.contains("4242"), "{}", unverifiable.message);
+        assert_eq!(unverifiable.details[0]["cleanup"]["status"], "unverifiable");
+        assert_eq!(unverifiable.details[0]["cleanup"]["pids"], json!([4242]));
+
+        let still_running = timed_out(
+            timeout,
+            json!({
+                "timed_out": true,
+                "cleanup": crate::process::Cleanup::StillRunning {
+                    pids: vec![7777],
+                    reason: "processes remained in the command's session after 2s".into(),
+                }.json()
+            }),
+            "raise --timeout",
+        );
+        assert_eq!(still_running.code, "timed_out");
+        assert!(!still_running.message.contains("was killed"), "{}", still_running.message);
+        assert!(still_running.message.contains("7777"), "{}", still_running.message);
+        assert_eq!(still_running.details[0]["cleanup"]["status"], "still_running");
+        assert_eq!(still_running.details[0]["cleanup"]["pids"], json!([7777]));
+
+        // Missing or unrecognized cleanup status fails closed to Unverifiable (never claims killed)
+        // AND normalizes the structured detail alongside the prose.
+        let missing = timed_out(timeout, json!({ "timed_out": true }), "raise --timeout");
+        assert_eq!(missing.code, "timed_out");
+        assert!(!missing.message.contains("was killed"), "{}", missing.message);
+        assert!(missing.message.contains("cleanup could not be confirmed"), "{}", missing.message);
+        assert_eq!(missing.details[0]["cleanup"]["status"], "unverifiable", "{:?}", missing.details);
+
+        let unknown = timed_out(
+            timeout,
+            json!({ "timed_out": true, "cleanup": { "status": "mystery" } }),
+            "raise --timeout",
+        );
+        assert_eq!(unknown.code, "timed_out");
+        assert!(!unknown.message.contains("was killed"), "{}", unknown.message);
+        assert!(unknown.message.contains("unrecognized cleanup status"), "{}", unknown.message);
+        assert_eq!(unknown.details[0]["cleanup"]["status"], "unverifiable", "{:?}", unknown.details);
+
+        // Wait-error teardown surfacing retains `exec_failed` code, uses post-spawn wording,
+        // attaches cleanup + exit status + reap_error, and omits cleanup when no sweep ran.
+        let wait_io = std::io::Error::other(crate::process::WaitError {
+            source: std::io::Error::other("wait failed"),
+            cleanup: Some(crate::process::Cleanup::Unverifiable {
+                reason: "leader process is no longer waitable".into(),
+                pids: vec![5555],
+            }),
+            exit_code: None,
+            signal: Some(15),
+            reap_error: Some("Invalid argument (os error 22)".into()),
+        });
+        let surfaced = exec_failed(std::path::Path::new("/bin/sh"), "start", wait_io);
+        assert_eq!(surfaced.code, "exec_failed");
+        assert!(surfaced.message.contains("failed after starting"), "{}", surfaced.message);
+        assert!(!surfaced.message.contains("cannot start"), "{}", surfaced.message);
+        assert!(surfaced.message.contains("cleanup could not be confirmed"), "{}", surfaced.message);
+        assert_eq!(surfaced.details.len(), 1, "{:?}", surfaced.details);
+        assert_eq!(surfaced.details[0]["cleanup"]["status"], "unverifiable");
+        assert_eq!(surfaced.details[0]["cleanup"]["pids"], json!([5555]));
+        assert_eq!(surfaced.details[0]["signal"], json!(15));
+        assert_eq!(surfaced.details[0]["reap_error"], json!("Invalid argument (os error 22)"));
+
+        // Post-retirement pipe error with skipped sweep omits `cleanup` instead of claiming Confirmed.
+        let skipped_sweep_io = std::io::Error::other(crate::process::WaitError {
+            source: std::io::Error::other("pipe read failed"),
+            cleanup: None,
+            exit_code: Some(0),
+            signal: None,
+            reap_error: None,
+        });
+        let skipped = exec_failed(std::path::Path::new("/bin/sh"), "execute", skipped_sweep_io);
+        assert_eq!(skipped.code, "exec_failed");
+        assert!(skipped.message.contains("failed after starting"), "{}", skipped.message);
+        assert_eq!(skipped.details[0].get("cleanup"), None, "{:?}", skipped.details);
+        assert_eq!(skipped.details[0]["exit_code"], json!(0));
+
+        // Pre-spawn failure keeps the "cannot <verb>" wording and no WaitError detail.
+        let launch_err = exec_failed(std::path::Path::new("/bin/missing"), "start", std::io::Error::from_raw_os_error(libc::ENOENT));
+        assert_eq!(launch_err.code, "exec_failed");
+        assert!(launch_err.message.starts_with("cannot start /bin/missing:"), "{}", launch_err.message);
+        assert!(launch_err.details.is_empty());
+
+        // Post-spawn wait failure without extra detail fields still uses post-spawn wording
+        // without emitting an empty detail object.
+        let bare_wait = std::io::Error::other(crate::process::WaitError {
+            source: std::io::Error::other("waitid failed"),
+            cleanup: None,
+            exit_code: None,
+            signal: None,
+            reap_error: None,
+        });
+        let bare_err = exec_failed(std::path::Path::new("/bin/sh"), "start", bare_wait);
+        assert_eq!(bare_err.code, "exec_failed");
+        assert!(bare_err.message.contains("failed after starting"), "{}", bare_err.message);
+        assert!(bare_err.details.is_empty(), "{:?}", bare_err.details);
+
+        // Timed-out result carrying both an earlier unconfirmed cleanup and a reap_error keeps both.
+        let timed_with_reap = timed_out(
+            timeout,
+            json!({
+                "timed_out": true,
+                "cleanup": crate::process::Cleanup::StillRunning {
+                    pids: vec![7777],
+                    reason: "processes were last observed running in the command's session after 2s".into(),
+                }.json(),
+                "reap_error": "Invalid argument (os error 22)",
+            }),
+            "raise --timeout",
+        );
+        assert_eq!(timed_with_reap.code, "timed_out");
+        assert_eq!(timed_with_reap.details[0]["cleanup"]["status"], "still_running");
+        assert_eq!(timed_with_reap.details[0]["reap_error"], json!("Invalid argument (os error 22)"));
+
+        // Plain CLI diagnostic uses the same helper and never says "was killed" when unconfirmed.
+        let plain_unverifiable = timed_out_message(
+            timeout,
+            &crate::process::Cleanup::Unverifiable {
+                reason: "/proc does not match this process's PID namespace".into(),
+                pids: Vec::new(),
+            },
+        );
+        assert!(!plain_unverifiable.contains("was killed"), "{plain_unverifiable}");
+        assert!(plain_unverifiable.contains("cleanup could not be confirmed"), "{plain_unverifiable}");
+    }
+
+    #[cfg(unix)]
+    fn make_fifo(path: &std::path::Path) {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let cpath = CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `cpath` is a NUL-terminated path; `mkfifo` creates a FIFO at that path.
+        let rc = unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo({}) failed: {}", path.display(), std::io::Error::last_os_error());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cancelled_mcp_exec_with_up_warns_once_on_stderr_when_setup_cleanup_is_unconfirmed() {
+        use std::fs::OpenOptions;
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::{Command, Stdio};
+        use std::sync::mpsc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        let app_dir = dir.path().join("app");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&app_dir).unwrap();
+
+        let fake_mise = bin_dir.join("mise");
+        std::fs::write(
+            &fake_mise,
+            "#!/bin/sh\ncase \"$1\" in\n  trust) exit 0 ;;\n  ls) echo '{}' ;;\n  env) printf '{\"PATH\":\"%s\"}\\n' \"$PATH\" ;;\n  *) exit 0 ;;\nesac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_mise, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let ready_fifo = dir.path().join("ready.fifo");
+        let release_fifo = dir.path().join("release.fifo");
+        make_fifo(&ready_fifo);
+        make_fifo(&release_fifo);
+        let ready_rw = OpenOptions::new().read(true).write(true).open(&ready_fifo).unwrap();
+        let mut ready_unblock = ready_rw.try_clone().unwrap();
+        let release_rw = OpenOptions::new().read(true).write(true).open(&release_fifo).unwrap();
+
+        let worker_pl = dir.path().join("worker.pl");
+        #[cfg(target_os = "macos")]
+        let (started_rw, mut started_unblock, mut target_rw) = {
+            let started_fifo = dir.path().join("started.fifo");
+            let target_fifo = dir.path().join("target.fifo");
+            make_fifo(&started_fifo);
+            make_fifo(&target_fifo);
+            let started_rw = OpenOptions::new().read(true).write(true).open(&started_fifo).unwrap();
+            let started_unblock = started_rw.try_clone().unwrap();
+            let target_rw = OpenOptions::new().read(true).write(true).open(&target_fifo).unwrap();
+            let worker = format!(
+                concat!(
+                    "use POSIX qw(setpgid getpgrp);\n",
+                    "$SIG{{TERM}} = 'IGNORE';\n",
+                    "$SIG{{ALRM}} = sub {{ exit 0 }};\n",
+                    "alarm(30);\n",
+                    "open my $st, '>', '{started}' or die $!;\n",
+                    "print $st \"$$ $ARGV[0]\\n\";\n",
+                    "close $st;\n",
+                    "open my $tg, '<', '{target}' or die $!;\n",
+                    "my $pgid = <$tg>; close $tg;\n",
+                    "chomp $pgid;\n",
+                    "defined setpgid(0, $pgid) or die \"setpgid($pgid): $!\";\n",
+                    "open my $rd, '>', '{ready}' or die $!;\n",
+                    "print $rd \"$$ \" . getpgrp() . \" $ARGV[0]\\n\";\n",
+                    "close $rd;\n",
+                    "open my $rel, '<', '{release}' or die $!;\n",
+                    "scalar <$rel>;\n",
+                ),
+                started = started_fifo.display(),
+                target = target_fifo.display(),
+                ready = ready_fifo.display(),
+                release = release_fifo.display(),
+            );
+            std::fs::write(&worker_pl, worker).unwrap();
+            (started_rw, started_unblock, target_rw)
+        };
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let worker = format!(
+                concat!(
+                    "use POSIX qw(setpgid getpgrp);\n",
+                    "$SIG{{TERM}} = 'IGNORE';\n",
+                    "$SIG{{ALRM}} = sub {{ exit 0 }};\n",
+                    "alarm(30);\n",
+                    "defined setpgid(0, 0) or die \"setpgid(0, 0): $!\";\n",
+                    "open my $rd, '>', '{ready}' or die $!;\n",
+                    "print $rd \"$$ \" . getpgrp() . \" $ARGV[0]\\n\";\n",
+                    "close $rd;\n",
+                    "open my $rel, '<', '{release}' or die $!;\n",
+                    "scalar <$rel>;\n",
+                ),
+                ready = ready_fifo.display(),
+                release = release_fifo.display(),
+            );
+            std::fs::write(&worker_pl, worker).unwrap();
+        }
+        let setup_script = format!("perl '{}' \"$$\" </dev/null >/dev/null 2>&1 &\nexec sleep 30", worker_pl.display());
+
+        let cmd_ran = dir.path().join("cmd-ran");
+        let setup_toml = serde_json::to_string(&setup_script).unwrap();
+        std::fs::write(
+            app_dir.join("stack.toml"),
+            format!("[services.web]\nrun = \"true\"\nsetup = {setup_toml}\n"),
+        )
+        .unwrap();
+
+        struct WorkerCleanup {
+            release: std::fs::File,
+            worker_pid: Option<u32>,
+        }
+        impl Drop for WorkerCleanup {
+            fn drop(&mut self) {
+                let _ = writeln!(self.release, "go");
+                let _ = self.release.flush();
+                if let Some(pid) = self.worker_pid {
+                    // Release FIFO should end the worker; wait briefly and only clean up if still running.
+                    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                    while crate::procinfo::liveness(pid) != crate::procinfo::Liveness::Gone
+                        && std::time::Instant::now() < deadline
+                    {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                }
+            }
+        }
+        let mut worker_cleanup = WorkerCleanup { release: release_rw, worker_pid: None };
+
+        let path_env = format!("{}:{}", bin_dir.display(), std::env::var("PATH").unwrap_or_default());
+        let mut server = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "mcp::tests::cancelled_mcp_exec_with_up_server_child",
+                "--exact",
+                "--ignored",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env("STACK_TEST_CANCELLED_SETUP_SERVER", "1")
+            .env("PATH", path_env)
+            .env("STACK_STATE_DIR", dir.path().join("state"))
+            .env("STACK_CACHE_DIR", dir.path().join("cache"))
+            .env("MISE_STATE_DIR", dir.path().join("mise-state"))
+            .env("PITCHFORK_STATE_DIR", dir.path().join("pfs"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let mut stdin = server.stdin.take().unwrap();
+        let stdout = server.stdout.take().unwrap();
+        let stderr = server.stderr.take().unwrap();
+
+        let (stdout_tx, stdout_rx) = mpsc::channel();
+        let stdout_thread = std::thread::spawn(move || {
+            let mut lines = Vec::new();
+            for line in BufReader::new(stdout).lines() {
+                let line = line.unwrap();
+                let _ = stdout_tx.send(line.clone());
+                lines.push(line);
+            }
+            lines
+        });
+        let stderr_thread = std::thread::spawn(move || {
+            let mut text = String::new();
+            let mut reader = stderr;
+            reader.read_to_string(&mut text).unwrap();
+            text
+        });
+
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"0"}}})
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+
+        let parse_jsonrpc = |line: &str| -> Option<Value> {
+            let start = line.find('{')?;
+            let msg: Value = serde_json::from_str(&line[start..]).ok()?;
+            (msg.get("jsonrpc") == Some(&json!("2.0"))).then_some(msg)
+        };
+
+        let init_deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let rem = init_deadline.saturating_duration_since(std::time::Instant::now());
+            let line = stdout_rx.recv_timeout(rem).expect("MCP server never answered initialize");
+            if let Some(msg) = parse_jsonrpc(&line) {
+                if msg["id"] == 1 {
+                    break;
+                }
+            }
+        }
+        writeln!(stdin, "{}", json!({"jsonrpc":"2.0","method":"notifications/initialized"})).unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "stack_compile",
+                    "arguments": { "dir": app_dir }
+                }
+            })
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+        let compile_deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let rem = compile_deadline.saturating_duration_since(std::time::Instant::now());
+            let line = stdout_rx.recv_timeout(rem).expect("MCP server never answered stack_compile");
+            if let Some(msg) = parse_jsonrpc(&line) {
+                if msg["id"] == 2 {
+                    assert_eq!(msg["result"]["structuredContent"]["ok"], true, "stack_compile failed: {msg}");
+                    break;
+                }
+            }
+        }
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "stack_exec",
+                    "arguments": {
+                        "dir": app_dir,
+                        "up": true,
+                        "timeout_secs": 30,
+                        "command": ["sh", "-c", format!("touch {}", cmd_ran.display())]
+                    }
+                }
+            })
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+
+        #[cfg(target_os = "macos")]
+        let started_rx = {
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let mut line = String::new();
+                let _ = BufReader::new(started_rw).read_line(&mut line);
+                let _ = tx.send(line);
+            });
+            rx
+        };
+
+        let (ready_tx, ready_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            let _ = BufReader::new(ready_rw).read_line(&mut line);
+            let _ = ready_tx.send(line);
+        });
+
+        #[cfg(target_os = "macos")]
+        {
+            let started_line = match started_rx.recv_timeout(Duration::from_secs(15)) {
+                Ok(line) => line,
+                Err(_) => {
+                    let _ = writeln!(started_unblock);
+                    let _ = writeln!(ready_unblock);
+                    drop(stdin);
+                    let _ = server.wait();
+                    let out = stdout_thread.join().unwrap_or_default().join("\n");
+                    let err = stderr_thread.join().unwrap_or_default();
+                    panic!("setup worker never signalled startup\nstdout:\n{out}\nstderr:\n{err}");
+                }
+            };
+            let nums: Vec<u32> = started_line.split_whitespace().map(|s| s.parse().unwrap()).collect();
+            assert_eq!(nums.len(), 2, "unexpected started line: {started_line:?}");
+            let (worker_pid, leader_sid) = (nums[0], nums[1]);
+            worker_cleanup.worker_pid = Some(worker_pid);
+
+            let helper_deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let helper_pgid = loop {
+                if let Ok(scan) = crate::procinfo::in_session(leader_sid) {
+                    if let Some(helper) = scan
+                        .members
+                        .into_iter()
+                        .find(|p| p.pid != leader_sid && p.pid != worker_pid && p.group == p.pid)
+                    {
+                        break helper.group;
+                    }
+                }
+                assert!(
+                    std::time::Instant::now() < helper_deadline,
+                    "macOS in-session helper never appeared in session {leader_sid}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            writeln!(target_rw, "{helper_pgid}").unwrap();
+            target_rw.flush().unwrap();
+        }
+
+        let ready_line = match ready_rx.recv_timeout(Duration::from_secs(15)) {
+            Ok(line) => line,
+            Err(_) => {
+                #[cfg(target_os = "macos")]
+                let _ = writeln!(started_unblock);
+                let _ = writeln!(ready_unblock);
+                drop(stdin);
+                let _ = server.wait();
+                let out = stdout_thread.join().unwrap_or_default().join("\n");
+                let err = stderr_thread.join().unwrap_or_default();
+                panic!("setup worker never became ready in secondary/helper group\nstdout:\n{out}\nstderr:\n{err}");
+            }
+        };
+        let nums: Vec<u32> = ready_line.split_whitespace().map(|s| s.parse().unwrap()).collect();
+        assert_eq!(nums.len(), 3, "unexpected ready line: {ready_line:?}");
+        let (worker_pid, worker_pgid, leader_sid) = (nums[0], nums[1], nums[2]);
+        worker_cleanup.worker_pid = Some(worker_pid);
+        assert_ne!(worker_pgid, leader_sid, "worker must be outside leader's primary group");
+        assert_eq!(
+            crate::procinfo::session(worker_pid),
+            Some(leader_sid),
+            "worker {worker_pid} must be in setup session {leader_sid}"
+        );
+        assert_eq!(
+            crate::procinfo::liveness(worker_pid),
+            crate::procinfo::Liveness::Running,
+            "worker {worker_pid} must be running before cancellation"
+        );
+
+        // Cancel the in-flight `stack_exec` (`up: true`) while its setup worker is live, then
+        // close stdin so the MCP server finishes the cancelled call and exits.
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":3}})
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+        drop(stdin);
+
+        let wait_deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let status = loop {
+            if let Some(status) = server.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                std::time::Instant::now() < wait_deadline,
+                "MCP server did not exit after cancelled setup"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let stdout_lines = stdout_thread.join().unwrap();
+        let stderr_text = stderr_thread.join().unwrap();
+
+        assert!(
+            status.success(),
+            "MCP server child failed: {status:?}\nstdout:\n{}\nstderr:\n{}",
+            stdout_lines.join("\n"),
+            stderr_text
+        );
+        assert!(
+            !cmd_ran.exists(),
+            "cancelled stack_exec command must not have run after setup was cancelled"
+        );
+
+        let replies_for_cancelled: Vec<Value> = stdout_lines
+            .iter()
+            .filter_map(|l| parse_jsonrpc(l))
+            .filter(|m| m.get("id") == Some(&json!(3)))
+            .collect();
+        assert!(
+            replies_for_cancelled.is_empty(),
+            "cancelled stack_exec must not receive a JSON-RPC reply: {replies_for_cancelled:?}"
+        );
+
+        let warning_lines: Vec<&str> = stderr_text
+            .lines()
+            .filter(|l| l.contains("stack: cancelled stack_exec:"))
+            .collect();
+        assert_eq!(
+            warning_lines.len(),
+            1,
+            "expected exactly one unconfirmed-cleanup warning on stderr for cancelled stack_exec(up: true), got:\n{stderr_text:?}"
+        );
+        assert!(
+            warning_lines[0].contains(&worker_pid.to_string()),
+            "warning must identify surviving setup worker {worker_pid}: {:?}",
+            warning_lines[0]
+        );
+    }
+
+    #[test]
+    fn cancelled_unconfirmed_warning_finds_non_first_and_nested_setup_cleanup() {
+        // Non-first detail (as on `cancelled` setup errors where details[0] owns signal/setup/not_started).
+        let non_first = json!({
+            "structuredContent": {
+                "ok": false,
+                "error": {
+                    "code": "cancelled",
+                    "details": [
+                        { "signal": 15, "setup": "web", "not_started": ["web"] },
+                        {
+                            "exit_code": null,
+                            "signal_ended_setup": 15,
+                            "cleanup": { "status": "unverifiable", "reason": "pidfd_open denied (EPERM)", "pids": [4242] },
+                            "reap_error": "wait failed"
+                        }
+                    ]
+                }
+            }
+        });
+        let msg = cancelled_unconfirmed_warning("stack_up", &non_first).expect("expected warning");
+        assert!(msg.contains("cancelled stack_up") && msg.contains("4242") && msg.contains("wait failed"), "{msg}");
+
+        // Doubly nested `cause` (as produced by `plan_within` -> `startup_timed_out` -> `run_setups`).
+        let nested_cause = json!({
+            "structuredContent": {
+                "ok": false,
+                "error": {
+                    "code": "timed_out",
+                    "details": [{
+                        "cause": {
+                            "code": "timed_out",
+                            "details": [
+                                {
+                                    "cause": {
+                                        "code": "timed_out",
+                                        "details": [{
+                                            "cleanup": { "status": "still_running", "reason": "cleanup budget elapsed", "pids": [5151] }
+                                        }]
+                                    }
+                                },
+                                { "steps": [], "changed": true }
+                            ]
+                        }
+                    }]
+                }
+            }
+        });
+        let msg = cancelled_unconfirmed_warning("stack_exec", &nested_cause).expect("expected warning");
+        assert!(msg.contains("cancelled stack_exec") && msg.contains("5151") && msg.contains("last observed running"), "{msg}");
+
+        // Nested `start_error` and `restart_error` wrappers are searched too.
+        for wrapper in ["start_error", "restart_error"] {
+            let wrapped = json!({
+                "structuredContent": {
+                    "ok": false,
+                    "error": {
+                        "code": "state_failed",
+                        "details": [{
+                            wrapper: {
+                                "code": "setup_failed",
+                                "details": [{
+                                    "cleanup": { "status": "unverifiable", "reason": "helper unavailable", "pids": [6161] }
+                                }]
+                            }
+                        }]
+                    }
+                }
+            });
+            let msg = cancelled_unconfirmed_warning("stack_restart", &wrapped).expect("expected warning");
+            assert!(msg.contains("6161"), "{wrapper}: {msg}");
+        }
+
+        // Confirmed cleanup (direct or nested) produces no warning.
+        let confirmed = json!({
+            "structuredContent": {
+                "ok": false,
+                "error": {
+                    "code": "timed_out",
+                    "details": [{
+                        "cause": {
+                            "code": "timed_out",
+                            "details": [{ "cleanup": { "status": "confirmed" } }]
+                        }
+                    }]
+                }
+            }
+        });
+        assert_eq!(cancelled_unconfirmed_warning("stack_exec", &confirmed), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "run by a_cancelled_mcp_exec_with_up_warns_once_on_stderr_when_setup_cleanup_is_unconfirmed"]
+    fn cancelled_mcp_exec_with_up_server_child() {
+        if std::env::var_os("STACK_TEST_CANCELLED_SETUP_SERVER").is_none() {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            #[repr(C)]
+            struct SockFilter {
+                code: u16,
+                jt: u8,
+                jf: u8,
+                k: u32,
+            }
+            #[repr(C)]
+            struct SockFprog {
+                len: u16,
+                filter: *const SockFilter,
+            }
+            const BPF_LD_W_ABS: u16 = 0x20;
+            const BPF_JMP_JEQ_K: u16 = 0x15;
+            const BPF_RET_K: u16 = 0x06;
+            const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+            const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+            let filter = [
+                SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: 0 },
+                SockFilter { code: BPF_JMP_JEQ_K, jt: 0, jf: 1, k: libc::SYS_pidfd_open as u32 },
+                SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ERRNO | (libc::EPERM as u32 & 0xffff) },
+                SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ALLOW },
+            ];
+            let prog = SockFprog { len: filter.len() as u16, filter: filter.as_ptr() };
+            // SAFETY: installs a read-only seccomp-BPF filter in this isolated child process only.
+            let rc_nnp = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+            assert_eq!(rc_nnp, 0, "PR_SET_NO_NEW_PRIVS failed: {}", std::io::Error::last_os_error());
+            let rc_seccomp = unsafe { libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &prog, 0, 0) };
+            assert_eq!(rc_seccomp, 0, "PR_SET_SECCOMP failed: {}", std::io::Error::last_os_error());
+        }
+        crate::process::ensure_waitable_children().unwrap();
+        serve(Profile::Full, Policy::default()).unwrap();
     }
 }

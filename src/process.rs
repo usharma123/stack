@@ -1,4 +1,17 @@
 //! Bounded command capture with process-group cleanup on Unix, and operation deadlines.
+//!
+//! # Preconditions for callers on Unix
+//!
+//! Numeric primary-group signalling and session sweeping rely on keeping each spawned direct child
+//! waitable (unreaped) until retirement finishes, which reserves its PID, primary PGID, and SID
+//! from kernel reuse. Library callers must ensure:
+//!
+//! - **Exclusive wait ownership:** no external waiter (`wait`, `waitpid`, `waitid`, or a signal
+//!   handler reaping children) reaps children spawned through this module.
+//! - **Stable `SIGCHLD` disposition:** `SIGCHLD` is not set to `SIG_IGN` and does not carry
+//!   `SA_NOCLDWAIT`, and is not changed to auto-reap while commands are running. The `stack`
+//!   binary establishes this at startup via [`ensure_waitable_children`]; spawning fails closed if
+//!   the current disposition auto-reaps or cannot be inspected.
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -21,7 +34,15 @@ thread_local! {
 /// what was launched is still recorded within a [`grace_scope`]. Cancelling is the deadline
 /// path, not a separate one.
 #[derive(Clone, Debug, Default)]
-pub struct Cancel(std::sync::Arc<std::sync::OnceLock<Instant>>);
+pub struct Cancel(std::sync::Arc<CancelState>);
+
+#[derive(Debug, Default)]
+struct CancelState {
+    fired: std::sync::OnceLock<Instant>,
+    /// Whether deferred signal shutdown took ownership of an unconfirmed cleanup report from a
+    /// command in this call, so MCP cancellation suppresses its duplicate stderr warning.
+    shutdown_owned_report: std::sync::atomic::AtomicBool,
+}
 
 impl Cancel {
     pub fn new() -> Self {
@@ -30,16 +51,32 @@ impl Cancel {
 
     /// Fire it; the first call fixes when.
     pub fn cancel(&self) {
-        let _ = self.0.set(Instant::now());
+        let _ = self.0.fired.set(Instant::now());
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.0.get().is_some()
+        self.0.fired.get().is_some()
     }
 
     fn fired_at(&self) -> Option<Instant> {
-        self.0.get().copied()
+        self.0.fired.get().copied()
     }
+
+    #[cfg(unix)]
+    fn mark_shutdown_owned_report(&self) {
+        self.0.shutdown_owned_report.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether deferred signal shutdown has taken ownership of this call's unconfirmed cleanup
+    /// report (either directly during retirement or by draining its saved `Reaped` diagnostic).
+    pub fn shutdown_owned_report(&self) -> bool {
+        self.0.shutdown_owned_report.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[cfg(unix)]
+fn current_call() -> Option<Cancel> {
+    CALL.with(|c| c.borrow().clone())
 }
 
 /// Restores the enclosing deadline (and the call's [`Cancel`], where the scope replaced it)
@@ -161,11 +198,140 @@ fn cancellable() -> bool {
     CANCEL.with(|c| c.borrow().is_some()) || CALL.with(|c| c.borrow().is_some())
 }
 
+/// Whether everything a cut-short command started inside its session was confirmed stopped.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Cleanup {
+    /// Every process in the command's session was confirmed gone (or no session sweep was needed).
+    #[default]
+    Confirmed,
+    /// Session cleanup could not be read, verified, or bound (for example `/proc` does not match
+    /// this PID namespace, leader waitability was lost, pidfd was denied by seccomp or kernel
+    /// < 5.3, or the macOS in-session helper was unavailable).
+    Unverifiable { reason: String, pids: Vec<u32> },
+    /// Live processes remained in the command's session when the cleanup budget elapsed.
+    StillRunning { pids: Vec<u32>, reason: String },
+}
+
+impl Cleanup {
+    pub fn confirmed(&self) -> bool {
+        matches!(self, Self::Confirmed)
+    }
+
+    /// Human-readable summary when cleanup could not be confirmed (`None` when confirmed).
+    pub fn unconfirmed_summary(&self) -> Option<String> {
+        match self {
+            Self::Confirmed => None,
+            Self::Unverifiable { reason, pids } => {
+                if pids.is_empty() {
+                    Some(format!("cleanup could not be confirmed ({reason})"))
+                } else {
+                    Some(format!("cleanup could not be confirmed for pids {pids:?} ({reason})"))
+                }
+            }
+            Self::StillRunning { pids, reason } => {
+                Some(format!("processes last observed running: {pids:?} ({reason})"))
+            }
+        }
+    }
+
+    /// Structured representation for command timeout / unconfirmed-cleanup details.
+    pub fn json(&self) -> serde_json::Value {
+        match self {
+            Self::Confirmed => serde_json::json!({ "status": "confirmed" }),
+            Self::Unverifiable { reason, pids } => serde_json::json!({
+                "status": "unverifiable",
+                "reason": reason,
+                "pids": pids,
+            }),
+            Self::StillRunning { pids, reason } => serde_json::json!({
+                "status": "still_running",
+                "pids": pids,
+                "reason": reason,
+            }),
+        }
+    }
+}
+
+/// Outcome of [`run_with_deadline`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeadlineRun {
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub cleanup: Cleanup,
+    pub reap_error: Option<String>,
+}
+
+/// Error returned when waiting on or draining a spawned command fails after spawn, preserving any
+/// teardown [`Cleanup`] status (omitted when no session sweep ran), observed exit status, and reap
+/// error alongside the underlying I/O error.
+#[derive(Debug)]
+pub struct WaitError {
+    pub source: io::Error,
+    pub cleanup: Option<Cleanup>,
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+    pub reap_error: Option<String>,
+}
+
+impl std::fmt::Display for WaitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.source)?;
+        if let Some(summary) = self.cleanup.as_ref().and_then(Cleanup::unconfirmed_summary) {
+            write!(f, "; {summary}")?;
+        }
+        if let Some(reap_err) = &self.reap_error {
+            write!(f, "; child reap failed ({reap_err})")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for WaitError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+/// Extract structured teardown context from a wait/drain [`io::Error`], when present.
+pub fn wait_error_detail(err: &io::Error) -> Option<&WaitError> {
+    err.get_ref()?.downcast_ref::<WaitError>()
+}
+
+#[cfg(unix)]
+fn wrap_wait_error(err: io::Error, child: &OwnedChild) -> io::Error {
+    use std::os::unix::process::ExitStatusExt;
+    let exit_code = child.status.and_then(|s| s.code());
+    let signal = child.status.and_then(|s| s.signal());
+    let cleanup = (child.cleanup_ran || !child.cleanup.confirmed()).then(|| child.cleanup.clone());
+    let reap_error = child.reap_error.clone();
+    io::Error::new(
+        err.kind(),
+        WaitError {
+            source: err,
+            cleanup,
+            exit_code,
+            signal,
+            reap_error,
+        },
+    )
+}
+
+#[cfg(unix)]
+fn missing_exit_status_error(child: &OwnedChild) -> io::Error {
+    if child.reap_error.is_some() {
+        io::Error::other(format!("cannot reap child process {}", child.pid))
+    } else {
+        io::Error::other(format!("child process {} exited without a wait status", child.pid))
+    }
+}
+
 pub struct Captured {
     pub exit_code: Option<i32>,
     /// The signal that ended the command, when one did and it was not cut short by the deadline.
     pub signal: Option<i32>,
     pub timed_out: bool,
+    pub cleanup: Cleanup,
+    pub reap_error: Option<String>,
     pub stdout: String,
     pub stderr: String,
     /// More than `limit` bytes were written; `stdout` holds only the tail.
@@ -491,76 +657,1381 @@ impl Tail {
     }
 }
 
+/// Longest teardown waits outside `REGISTRY` for a killed direct child to exit before handing
+/// it off to a detached reaper thread.
+#[cfg(unix)]
+const REAP_LIMIT: Duration = Duration::from_secs(1);
+
+/// Longest startup waits outside `REGISTRY` for the macOS in-session helper handshake.
+#[cfg(target_os = "macos")]
+const HELPER_STARTUP_LIMIT: Duration = Duration::from_secs(2);
+
 struct OwnedChild {
-    child: Child,
+    pid: u32,
+    child: Option<Child>,
     terminated: bool,
-    /// Set once `terminate` reaped the child.
+    /// Set once the child has been reaped.
     status: Option<std::process::ExitStatus>,
+    /// The child leads a session of its own (see [`own_session`]) and has not ended by itself:
+    /// `terminate` ends that whole session, not only the child's group.
+    session: bool,
+    /// Whether the direct child is still waitable (its PID, primary PGID and SID are reserved
+    /// from reuse). Cleared if `waitid` ever fails with `ECHILD`; once false, Stack sends no
+    /// numeric group or session signals for this child.
+    waitable: bool,
+    /// Outcome of any session cleanup performed during retirement.
+    cleanup: Cleanup,
+    /// Whether a session sweep or teardown cleanup check actually ran (so a skipped sweep on
+    /// ordinary completion is never misreported as `cleanup.status = "confirmed"`).
+    cleanup_ran: bool,
+    /// Error from reaping the direct child when exit status could not be observed.
+    reap_error: Option<String>,
+    #[cfg(target_os = "macos")]
+    helper: Option<SessionHelper>,
 }
 
 impl OwnedChild {
     fn new(child: Child) -> Self {
-        Self { child, terminated: false, status: None }
+        Self {
+            pid: child.id(),
+            child: Some(child),
+            terminated: false,
+            status: None,
+            session: false,
+            waitable: true,
+            cleanup: Cleanup::Confirmed,
+            cleanup_ran: false,
+            reap_error: None,
+            #[cfg(target_os = "macos")]
+            helper: None,
+        }
+    }
+
+    /// A child started by a command [`own_session`] prepared. Finishes the macOS helper
+    /// handshake outside `REGISTRY`.
+    #[cfg(unix)]
+    fn leading_session(child: Child, pending: PendingSessionHelper) -> Self {
+        let pid = child.id();
+        #[cfg(target_os = "macos")]
+        let helper = Some(pending.finish(pid));
+        #[cfg(not(target_os = "macos"))]
+        let _ = pending;
+        Self {
+            pid,
+            child: Some(child),
+            terminated: false,
+            status: None,
+            session: true,
+            waitable: true,
+            cleanup: Cleanup::Confirmed,
+            cleanup_ran: false,
+            reap_error: None,
+            #[cfg(target_os = "macos")]
+            helper,
+        }
+    }
+
+    fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    fn shutdown_helper(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let Some(helper) = self.helper.take() {
+            #[cfg(test)]
+            on_helper_shutdown();
+            helper.shutdown();
+        }
+    }
+
+    /// Check whether the direct child has exited without reaping it; clears `waitable` if the
+    /// child can no longer be waited on (`ECHILD`).
+    #[cfg(unix)]
+    fn check_exited(&mut self) -> io::Result<bool> {
+        let Some(child) = self.child.as_ref() else {
+            self.waitable = false;
+            return Ok(true);
+        };
+        match exited(child) {
+            Ok(done) => Ok(done),
+            Err(e) => {
+                if e.raw_os_error() == Some(libc::ECHILD) {
+                    self.waitable = false;
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Confirm the direct child is still waitable right before numeric signalling. Only `ECHILD`
+    /// (`Waitability::Lost`) clears `self.waitable`; an unrelated `waitid` failure
+    /// (`Waitability::InspectionFailed`) skips numeric signalling without suppressing reaping.
+    #[cfg(unix)]
+    fn confirm_waitable(&mut self) -> Waitability {
+        if !self.waitable || self.child.is_none() {
+            return Waitability::Lost;
+        }
+        match inspect_waitable_pid(self.pid) {
+            Waitability::Waitable => Waitability::Waitable,
+            Waitability::Lost => {
+                self.waitable = false;
+                Waitability::Lost
+            }
+            Waitability::InspectionFailed(why) => Waitability::InspectionFailed(why),
+        }
+    }
+
+    /// Record unconfirmed cleanup from a waitability check failure.
+    #[cfg(unix)]
+    fn record_waitability_failure(&mut self, waitability: Waitability) {
+        self.cleanup_ran = true;
+        self.cleanup = match waitability {
+            Waitability::Waitable => return,
+            Waitability::Lost => Cleanup::Unverifiable {
+                reason: "leader process is no longer waitable; numeric group and session signalling skipped".into(),
+                pids: Vec::new(),
+            },
+            Waitability::InspectionFailed(why) => Cleanup::Unverifiable {
+                reason: format!("cannot inspect leader waitability ({why}); numeric group and session signalling skipped"),
+                pids: vec![self.pid],
+            },
+        };
+    }
+
+    /// Send SIGKILL to the child's initial process group (pinned while the direct child is
+    /// waitable) and to the child itself, without sweeping secondary groups or reaping.
+    #[cfg(unix)]
+    fn kill_primary_group(&mut self) {
+        if self.terminated {
+            return;
+        }
+        match self.confirm_waitable() {
+            Waitability::Waitable => {}
+            other => {
+                self.record_waitability_failure(other);
+                return;
+            }
+        }
+        // SAFETY: the child was launched into its own process group and was just confirmed
+        // waitable (unreaped), so its PID/PGID cannot have been reused.
+        unsafe {
+            libc::kill(-(self.pid as i32), libc::SIGKILL);
+        }
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.kill();
+        }
+    }
+
+    /// Send SIGKILL to the leader child alone (for a command sharing stack's own process group).
+    #[cfg(unix)]
+    fn kill_leader_only(&mut self) {
+        if self.terminated || self.confirm_waitable() != Waitability::Waitable {
+            return;
+        }
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.kill();
+        }
+    }
+
+    /// Run the bounded session sweep for secondary groups outside the registry lock while the
+    /// direct child remains waitable (not yet reaped).
+    #[cfg(unix)]
+    fn sweep_session(&mut self) {
+        if self.terminated || !self.session {
+            return;
+        }
+        self.cleanup_ran = true;
+        match self.confirm_waitable() {
+            Waitability::Waitable => {}
+            other => {
+                self.record_waitability_failure(other);
+                return;
+            }
+        }
+        self.cleanup = end_session(
+            self.pid,
+            &mut self.waitable,
+            #[cfg(target_os = "macos")]
+            self.helper.as_mut(),
+        );
+    }
+
+    /// Nonblocking reap under `REGISTRY`: returns `true` if the child is now reaped (or no
+    /// longer waitable after `ECHILD`), `false` if it has not yet finished exiting or failed with
+    /// a non-`ECHILD` error so the caller keeps the handle for bounded retry or reaper handoff.
+    fn try_reap(&mut self) -> bool {
+        #[cfg(all(unix, test))]
+        if let Some(err) = take_test_reap_error() {
+            return self.try_reap_with(|_| Err(err));
+        }
+        self.try_reap_with(Child::try_wait)
+    }
+
+    fn try_reap_with(&mut self, wait: impl FnOnce(&mut Child) -> io::Result<Option<std::process::ExitStatus>>) -> bool {
+        if self.terminated {
+            return true;
+        }
+        if !self.waitable {
+            self.terminated = true;
+            return true;
+        }
+        let Some(child) = self.child.as_mut() else {
+            self.terminated = true;
+            return true;
+        };
+        match wait(child) {
+            Ok(Some(status)) => {
+                self.status = Some(status);
+                self.reap_error = None;
+                self.terminated = true;
+                true
+            }
+            Ok(None) => false,
+            Err(e) => {
+                self.record_reap_error(&e);
+                if !self.waitable {
+                    self.terminated = true;
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    /// Record a failed nonblocking reap, marking cleanup unverifiable when no prior unconfirmed
+    /// status was already recorded so reap failures are never lost or misreported as confirmed.
+    fn record_reap_error(&mut self, err: &io::Error) {
+        #[cfg(unix)]
+        let is_echild = err.raw_os_error() == Some(libc::ECHILD);
+        #[cfg(not(unix))]
+        let is_echild = false;
+        if is_echild {
+            self.waitable = false;
+        }
+        self.reap_error = Some(err.to_string());
+        if self.cleanup.confirmed() {
+            self.cleanup_ran = true;
+            self.cleanup = Cleanup::Unverifiable {
+                reason: format!("failed to reap leader process {} ({err})", self.pid),
+                pids: if is_echild { Vec::new() } else { vec![self.pid] },
+            };
+        }
+    }
+
+    /// Wait outside `REGISTRY` (up to `limit`) for the child to exit while keeping it unreaped
+    /// (`WNOWAIT`) so its PID stays reserved until the caller reacquires `REGISTRY` and calls
+    /// [`try_reap`](Self::try_reap).
+    #[cfg(unix)]
+    fn wait_exited_unreaped(&mut self, limit: Duration) {
+        if self.terminated || !self.waitable {
+            return;
+        }
+        #[cfg(test)]
+        on_reap_wait();
+        let Some(child) = self.child.as_ref() else {
+            return;
+        };
+        let deadline = Instant::now() + limit;
+        let mut watch = ExitWatch::new(child.id());
+        loop {
+            match exited(child) {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(e) => {
+                    if e.raw_os_error() == Some(libc::ECHILD) {
+                        self.waitable = false;
+                    }
+                    return;
+                }
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()).filter(|r| !r.is_zero()) else {
+                return;
+            };
+            watch.wait(EXIT_CHECK_INTERVAL.min(remaining));
+        }
+    }
+
+    /// Hand an unstopped direct child off to a detached background reaper outside `REGISTRY` so
+    /// a child stuck in a kernel wait or denied signal never blocks the registry or leaks a
+    /// zombie, and never reports confirmed cleanup.
+    fn handoff_reaper(&mut self) {
+        if self.terminated {
+            return;
+        }
+        self.terminated = true;
+        if let Some(mut child) = self.child.take() {
+            if self.cleanup.confirmed() {
+                self.cleanup_ran = true;
+                self.cleanup = Cleanup::StillRunning {
+                    pids: vec![self.pid],
+                    reason: "leader process was last observed running when teardown wait expired".into(),
+                };
+            }
+            let _ = std::thread::Builder::new().name("child-reaper".into()).spawn(move || {
+                let _ = child.wait();
+            });
+        }
+    }
+
+    /// Reap the child without blocking indefinitely: try nonblocking reap, wait boundedly while
+    /// unreaped, try again, and hand off to a detached reaper if the leader still did not exit.
+    fn finish_reap(&mut self) {
+        if self.try_reap() {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            self.wait_exited_unreaped(REAP_LIMIT);
+            if self.try_reap() {
+                return;
+            }
+        }
+        self.handoff_reaper();
     }
 
     /// Kill the child's process group, then reap the child. Callers observe exit with
     /// `exited`, which does not reap: until this `wait`, the child's PID (and so its group
-    /// ID) cannot be reused, and the group signal cannot reach an unrelated process.
+    /// and session ID) cannot be reused, and the group signal cannot reach an unrelated process.
     fn terminate(&mut self) {
         if self.terminated {
             return;
         }
-        self.terminated = true;
         #[cfg(unix)]
         {
-            // SAFETY: the child was launched into its own process group and is not reaped yet.
-            // Negative PID targets that owned group, including descendants that hold its pipes.
-            unsafe {
-                libc::kill(-(self.child.id() as i32), libc::SIGKILL);
+            self.kill_primary_group();
+            self.sweep_session();
+        }
+        #[cfg(not(unix))]
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.kill();
+        }
+        self.finish_reap();
+        self.shutdown_helper();
+    }
+}
+
+/// Start `command` as the leader of a new session (and so of a new process group), for a user's
+/// command stack may have to cut short. A process group is left with one `setpgid`, as `mise
+/// run` does for each task, and a group signal then misses the task; a session is left only
+/// with `setsid`, which a command calls to outlive what started it. So the session is what the
+/// command still runs in, and [`end_session`] ends it. Not combined with `process_group`: a
+/// group leader cannot start a session.
+///
+/// On macOS, also prepares an in-session helper process (double-forked before `exec`, reparented
+/// to PID 1, in its own process group) so secondary process groups in the session can be ended
+/// using the kernel's same-session `setpgid` check without ever sending a numeric group signal
+/// to a potentially recycled PGID.
+#[cfg(target_os = "macos")]
+fn own_session(command: &mut Command) -> io::Result<PendingSessionHelper> {
+    PendingSessionHelper::prepare(command)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+struct PendingSessionHelper;
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn own_session(command: &mut Command) -> io::Result<PendingSessionHelper> {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: setsid is async-signal-safe, as pre_exec requires.
+    unsafe {
+        command.pre_exec(|| if libc::setsid() < 0 { Err(io::Error::last_os_error()) } else { Ok(()) });
+    }
+    Ok(PendingSessionHelper)
+}
+
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const HELPER_KILLED: u8 = 1;
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const HELPER_NOT_IN_SESSION: u8 = 2;
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const HELPER_UNBOUND: u8 = 3;
+
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const DISPOSABLE_EXIT_INVALID_TARGET: i32 = 2;
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const DISPOSABLE_EXIT_NOT_IN_SESSION: i32 = 3;
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const DISPOSABLE_EXIT_KILL_FAILED: i32 = 4;
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const DISPOSABLE_EXIT_UNBOUND: i32 = 5;
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const DISPOSABLE_EXIT_RECYCLED_SESSION: i32 = 6;
+
+/// Disposable-child sequence for joining and signalling a secondary process group on macOS.
+///
+/// XNU's `setpgid(0, pgid)` checks session membership, drops the group reference, and then calls
+/// `enterpgrp`, which looks `pgid` up again without another session check. To prevent signalling
+/// a group whose ID was recycled into another session across that gap, this verifies the
+/// single-threaded child's own kernel-reported `getpgrp()` and `getsid(0)` after `setpgid`
+/// succeeds (while the child itself pins the joined group) before sending `kill(0, SIGKILL)`.
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+fn disposable_join_and_kill(
+    pgid: libc::pid_t,
+    my_pid: libc::pid_t,
+    helper_pid: libc::pid_t,
+    expected_sid: libc::pid_t,
+    getsid: fn(libc::pid_t) -> libc::pid_t,
+    setpgid: fn(libc::pid_t, libc::pid_t) -> Result<(), libc::c_int>,
+    getpgrp: fn() -> libc::pid_t,
+    kill_self_group: fn() -> libc::c_int,
+) -> i32 {
+    if pgid <= 1 || pgid == my_pid || pgid == helper_pid || expected_sid <= 1 {
+        return DISPOSABLE_EXIT_INVALID_TARGET;
+    }
+    if getsid(0) != expected_sid {
+        return DISPOSABLE_EXIT_UNBOUND;
+    }
+    if let Err(errno) = setpgid(0, pgid) {
+        return if errno == libc::EPERM || errno == libc::ESRCH {
+            DISPOSABLE_EXIT_NOT_IN_SESSION
+        } else {
+            DISPOSABLE_EXIT_UNBOUND
+        };
+    }
+    if getpgrp() != pgid {
+        return DISPOSABLE_EXIT_UNBOUND;
+    }
+    let joined_sid = getsid(0);
+    if joined_sid < 0 {
+        return DISPOSABLE_EXIT_UNBOUND;
+    }
+    if joined_sid != expected_sid {
+        return DISPOSABLE_EXIT_RECYCLED_SESSION;
+    }
+    let _ = kill_self_group();
+    DISPOSABLE_EXIT_KILL_FAILED
+}
+
+/// Map a disposable child's `waitpid` status to the helper's protocol reply byte based on the
+/// evidence available.
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn classify_disposable_status(status: libc::c_int) -> u8 {
+    if libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGKILL {
+        HELPER_KILLED
+    } else if libc::WIFEXITED(status) {
+        match libc::WEXITSTATUS(status) {
+            DISPOSABLE_EXIT_NOT_IN_SESSION | DISPOSABLE_EXIT_RECYCLED_SESSION => HELPER_NOT_IN_SESSION,
+            _ => HELPER_UNBOUND,
+        }
+    } else {
+        HELPER_UNBOUND
+    }
+}
+
+/// Validate the macOS helper startup handshake `[helper_pid, helper_sid]` against the command's
+/// session leader PID.
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn validate_helper_handshake(buf: &[u8; std::mem::size_of::<[libc::pid_t; 2]>()], leader_pid: u32) -> Option<u32> {
+    let half = std::mem::size_of::<libc::pid_t>();
+    let raw_pid = libc::pid_t::from_ne_bytes(buf[..half].try_into().ok()?);
+    let raw_sid = libc::pid_t::from_ne_bytes(buf[half..].try_into().ok()?);
+    let pid = u32::try_from(raw_pid).ok().filter(|p| *p > 1 && *p != leader_pid)?;
+    let sid = u32::try_from(raw_sid).ok()?;
+    (sid == leader_pid).then_some(pid)
+}
+
+/// Pipes created before spawning a session-leading command on macOS. Dropped after `spawn()`
+/// returns (closing the parent's copies of the child's pipe ends) via [`finish`](Self::finish).
+#[cfg(target_os = "macos")]
+struct PendingSessionHelper {
+    _req_r: std::os::fd::OwnedFd,
+    req_w: std::os::fd::OwnedFd,
+    ack_r: std::os::fd::OwnedFd,
+    _ack_w: std::os::fd::OwnedFd,
+}
+
+#[cfg(target_os = "macos")]
+impl PendingSessionHelper {
+    fn prepare(command: &mut Command) -> io::Result<Self> {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::process::CommandExt;
+        let make_pipe = || -> io::Result<(OwnedFd, OwnedFd)> {
+            let mut fds = [0 as libc::c_int; 2];
+            // SAFETY: pipe writes two new descriptors into `fds`.
+            if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: descriptors just returned by pipe are owned solely here.
+            let r = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+            let w = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+            for fd in [r.as_raw_fd(), w.as_raw_fd()] {
+                // SAFETY: plain fcntl on descriptors owned here.
+                os_check(unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) })?;
+            }
+            Ok((r, w))
+        };
+        let (req_r, req_w) = make_pipe()?;
+        let (ack_r, ack_w) = make_pipe()?;
+        // Prevent SIGPIPE if the helper exits before Stack writes a request (sys/fcntl.h).
+        const F_SETNOSIGPIPE: libc::c_int = 73;
+        // SAFETY: F_SETNOSIGPIPE is a standard macOS fcntl on a live pipe descriptor.
+        os_check(unsafe { libc::fcntl(req_w.as_raw_fd(), F_SETNOSIGPIPE, 1) })?;
+        let req_r_raw = req_r.as_raw_fd();
+        let ack_w_raw = ack_w.as_raw_fd();
+        // SAFETY: pre_exec calls only raw syscalls (setsid, fork, waitpid, setpgid, getsid,
+        // getpgrp, signal, sigprocmask, proc_pidinfo, close, read, write, kill, _exit) with no
+        // heap allocation.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::setsid() < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                spawn_session_helper(req_r_raw, ack_w_raw);
+                Ok(())
+            });
+        }
+        Ok(Self { _req_r: req_r, req_w, ack_r, _ack_w: ack_w })
+    }
+
+    /// Close the parent's copies of the helper's pipe ends, read `[helper_pid, helper_sid]`
+    /// within [`HELPER_STARTUP_LIMIT`], and verify that the helper lives in `leader_pid`'s
+    /// session with a verified `Process` identity (`pid` + `started`) bracketed while the helper
+    /// still holds `ack_w` open so only that exact helper process is excluded from sweeps.
+    ///
+    /// Does not clamp the wait to `bounded(...)`: if the command's deadline or cancellation
+    /// fired right after `spawn()`, the helper is still needed to sweep the session.
+    fn finish(self, leader_pid: u32) -> SessionHelper {
+        use std::os::fd::AsRawFd;
+        let Self { _req_r, req_w, ack_r, _ack_w } = self;
+        drop(_req_r);
+        drop(_ack_w);
+        let mut buf = [0u8; std::mem::size_of::<[libc::pid_t; 2]>()];
+        let identity = match read_exact_timeout(ack_r.as_raw_fd(), &mut buf, HELPER_STARTUP_LIMIT) {
+            Ok(true) => validate_helper_handshake(&buf, leader_pid).and_then(|pid| {
+                let proc = crate::procinfo::process(pid)?;
+                let matches = proc.pid == pid
+                    && proc.group == pid
+                    && crate::procinfo::session(pid) == Some(leader_pid)
+                    && fd_still_open(ack_r.as_raw_fd());
+                matches.then_some(proc)
+            }),
+            _ => None,
+        };
+        if identity.is_none() {
+            drop(req_w);
+            drop(ack_r);
+            return SessionHelper { identity: None, req_w: None, ack_r: None };
+        }
+        SessionHelper { identity, req_w: Some(req_w), ack_r: Some(ack_r) }
+    }
+}
+
+/// Whether `fd` (the parent read end of the helper's ack pipe) has not seen peer close/error.
+/// Used to bracket the helper's `procinfo::process` read so a helper that died and had its PID
+/// recycled cannot be accepted as the live helper's identity.
+#[cfg(target_os = "macos")]
+fn fd_still_open(fd: libc::c_int) -> bool {
+    loop {
+        let mut pfd = libc::pollfd { fd, events: 0, revents: 0 };
+        // SAFETY: polling one live descriptor owned by the caller with timeout 0.
+        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if rc < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return false;
+        }
+        return (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) == 0;
+    }
+}
+
+/// A lightweight helper process living inside a command's session on macOS (in its own process
+/// group, reparented to PID 1). When Stack needs to end a secondary process group in that
+/// session, this helper forks a disposable child that joins the target group with
+/// `setpgid(0, pgid)`, verifies afterwards via its own kernel-reported `getpgrp()` and
+/// `getsid(0)` that the now-pinned group still belongs to the command's session, and only then
+/// calls `kill(0, SIGKILL)` on its own pinned group.
+#[cfg(target_os = "macos")]
+struct SessionHelper {
+    identity: Option<crate::procinfo::Process>,
+    req_w: Option<std::os::fd::OwnedFd>,
+    ack_r: Option<std::os::fd::OwnedFd>,
+}
+
+#[cfg(target_os = "macos")]
+impl SessionHelper {
+    #[cfg(test)]
+    fn pid(&self) -> Option<u32> {
+        self.identity.as_ref().map(|p| p.pid)
+    }
+
+    fn identity(&self) -> Option<&crate::procinfo::Process> {
+        self.identity.as_ref()
+    }
+
+    fn available(&self) -> bool {
+        self.identity.is_some() && self.req_w.is_some() && self.ack_r.is_some()
+    }
+
+    fn invalidate(&mut self) {
+        self.identity = None;
+        self.req_w = None;
+        self.ack_r = None;
+    }
+
+    fn kill_group(&mut self, pgid: u32, budget: Duration) -> crate::stopping::SessionSignal {
+        use std::os::fd::AsRawFd;
+        let (Some(helper_group), Some(req_w_fd), Some(ack_r_fd)) = (
+            self.identity.as_ref().map(|p| p.group),
+            self.req_w.as_ref().map(AsRawFd::as_raw_fd),
+            self.ack_r.as_ref().map(AsRawFd::as_raw_fd),
+        ) else {
+            return crate::stopping::SessionSignal::Unbound("in-session helper is unavailable".into());
+        };
+        if pgid == helper_group {
+            return crate::stopping::SessionSignal::Unbound("process shares the in-session helper's process group".into());
+        }
+        let Ok(raw_pgid) = libc::pid_t::try_from(pgid) else {
+            return crate::stopping::SessionSignal::Gone;
+        };
+        let bytes = raw_pgid.to_ne_bytes();
+        if !write_all_fd(req_w_fd, &bytes) {
+            self.invalidate();
+            return crate::stopping::SessionSignal::Unbound("in-session helper exited before signalling".into());
+        }
+        let mut reply = [0u8; 1];
+        match read_exact_timeout(ack_r_fd, &mut reply, budget) {
+            Ok(true) => match reply[0] {
+                HELPER_KILLED => crate::stopping::SessionSignal::Delivered,
+                HELPER_NOT_IN_SESSION => crate::stopping::SessionSignal::Gone,
+                _ => crate::stopping::SessionSignal::Unbound("in-session helper could not bind secondary process group".into()),
+            },
+            Ok(false) => {
+                self.invalidate();
+                crate::stopping::SessionSignal::Unbound("in-session helper exited unexpectedly".into())
+            }
+            Err(reason) => {
+                self.invalidate();
+                crate::stopping::SessionSignal::Unbound(reason)
             }
         }
-        let _ = self.child.kill();
-        self.status = self.child.wait().ok();
     }
 
-    /// Kill only the child, which shares stack's own process group, then reap it.
-    fn terminate_leader(&mut self) {
-        if self.terminated {
-            return;
+    /// Close `req_w` so the helper exits on EOF, then wait briefly for `ack_r` EOF so the
+    /// helper is gone before the command's call returns.
+    fn shutdown(self) {
+        use std::os::fd::AsRawFd;
+        let Self { req_w, ack_r, .. } = self;
+        drop(req_w);
+        if let Some(ack_r) = ack_r {
+            let mut buf = [0u8; 1];
+            let _ = read_exact_timeout(ack_r.as_raw_fd(), &mut buf, Duration::from_millis(500));
+            drop(ack_r);
         }
-        self.terminated = true;
-        let _ = self.child.kill();
-        self.status = self.child.wait().ok();
     }
+}
 
-    /// Reap a child that has exited, leaving whatever it started in its group running.
-    fn reap(&mut self) {
-        if self.terminated {
-            return;
+#[cfg(target_os = "macos")]
+unsafe fn spawn_session_helper(req_r: libc::c_int, ack_w: libc::c_int) {
+    let mid = libc::fork();
+    if mid < 0 {
+        return;
+    }
+    if mid > 0 {
+        // Reap the intermediate child before `exec` so the user command has no extra children.
+        let mut status: libc::c_int = 0;
+        while libc::waitpid(mid, &mut status, 0) < 0 {
+            if *errno_location() != libc::EINTR {
+                break;
+            }
         }
-        self.terminated = true;
-        self.status = self.child.wait().ok();
+        return;
+    }
+    // Intermediate process: fork the helper and exit at once so the helper is reparented to PID 1.
+    let helper = libc::fork();
+    if helper != 0 {
+        libc::_exit(0);
+    }
+    run_session_helper(req_r, ack_w);
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn run_session_helper(req_r: libc::c_int, ack_w: libc::c_int) -> ! {
+    // Own process group inside the command's session, so signals to the primary group miss us.
+    if libc::setpgid(0, 0) != 0 {
+        libc::_exit(1);
+    }
+    let my_pid = libc::getpid();
+    let my_sid = libc::getsid(0);
+    if my_pid <= 1 || my_sid <= 1 {
+        libc::_exit(1);
+    }
+    for sig in [
+        libc::SIGINT,
+        libc::SIGTERM,
+        libc::SIGHUP,
+        libc::SIGPIPE,
+        libc::SIGTSTP,
+        libc::SIGTTIN,
+        libc::SIGTTOU,
+    ] {
+        libc::signal(sig, libc::SIG_IGN);
+    }
+    libc::signal(libc::SIGCHLD, libc::SIG_DFL);
+    let mut empty: libc::sigset_t = std::mem::zeroed();
+    libc::sigemptyset(&mut empty);
+    libc::sigprocmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
+
+    // Close every inherited fd (including std's CLOEXEC exec-error pipe, stdout/stderr, locks).
+    if !close_all_except(req_r, ack_w) {
+        libc::_exit(1);
+    }
+    let mut hello = [0u8; std::mem::size_of::<[libc::pid_t; 2]>()];
+    let half = std::mem::size_of::<libc::pid_t>();
+    hello[..half].copy_from_slice(&my_pid.to_ne_bytes());
+    hello[half..].copy_from_slice(&my_sid.to_ne_bytes());
+    if !write_all_raw(ack_w, &hello) {
+        libc::_exit(1);
+    }
+    let mut req = [0u8; std::mem::size_of::<libc::pid_t>()];
+    while read_exact_raw(req_r, &mut req) {
+        let pgid = libc::pid_t::from_ne_bytes(req);
+        let reply = if pgid <= 1 || pgid == my_pid {
+            HELPER_UNBOUND
+        } else {
+            kill_secondary_group_in_session(pgid, my_pid, my_sid)
+        };
+        if !write_all_raw(ack_w, &[reply]) {
+            break;
+        }
+    }
+    libc::_exit(0);
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn close_all_except(keep_a: libc::c_int, keep_b: libc::c_int) -> bool {
+    let pid = libc::getpid();
+    let mut buf = [std::mem::MaybeUninit::<libc::proc_fdinfo>::uninit(); 256];
+    let buf_bytes = std::mem::size_of_val(&buf) as libc::c_int;
+    for _ in 0..64 {
+        let n = libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, buf.as_mut_ptr().cast(), buf_bytes);
+        if n <= 0 {
+            return false;
+        }
+        let count = (n as usize) / std::mem::size_of::<libc::proc_fdinfo>();
+        let mut closed_any = false;
+        for entry in &buf[..count] {
+            let fd = entry.assume_init().proc_fd;
+            if fd != keep_a && fd != keep_b {
+                if libc::close(fd) == 0 {
+                    closed_any = true;
+                } else if *errno_location() != libc::EBADF {
+                    return false;
+                }
+            }
+        }
+        if count < buf.len() {
+            return true;
+        }
+        if !closed_any {
+            return false;
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "macos")]
+fn real_getsid(pid: libc::pid_t) -> libc::pid_t {
+    // SAFETY: getsid only reads the session ID.
+    unsafe { libc::getsid(pid) }
+}
+
+#[cfg(target_os = "macos")]
+fn real_setpgid(pid: libc::pid_t, pgid: libc::pid_t) -> Result<(), libc::c_int> {
+    // SAFETY: setpgid is async-signal-safe and updates process group membership.
+    if unsafe { libc::setpgid(pid, pgid) } == 0 {
+        Ok(())
+    } else {
+        // SAFETY: reads thread-local errno immediately after a failed syscall.
+        Err(unsafe { *errno_location() })
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn real_getpgrp() -> libc::pid_t {
+    // SAFETY: getpgrp only reads the caller's process group ID.
+    unsafe { libc::getpgrp() }
+}
+
+#[cfg(target_os = "macos")]
+fn real_kill_self_group() -> libc::c_int {
+    // SAFETY: kill(0, SIGKILL) addresses the caller's own verified, pinned process group.
+    unsafe { libc::kill(0, libc::SIGKILL) }
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn kill_secondary_group_in_session(pgid: libc::pid_t, helper_pid: libc::pid_t, expected_sid: libc::pid_t) -> u8 {
+    let child = libc::fork();
+    if child < 0 {
+        return HELPER_UNBOUND;
+    }
+    if child == 0 {
+        let my_pid = libc::getpid();
+        let code = disposable_join_and_kill(
+            pgid,
+            my_pid,
+            helper_pid,
+            expected_sid,
+            real_getsid,
+            real_setpgid,
+            real_getpgrp,
+            real_kill_self_group,
+        );
+        libc::_exit(code);
+    }
+    let mut status: libc::c_int = 0;
+    while libc::waitpid(child, &mut status, 0) < 0 {
+        if *errno_location() != libc::EINTR {
+            return HELPER_UNBOUND;
+        }
+    }
+    classify_disposable_status(status)
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn write_all_raw(fd: libc::c_int, mut buf: &[u8]) -> bool {
+    while !buf.is_empty() {
+        let n = libc::write(fd, buf.as_ptr().cast(), buf.len());
+        if n > 0 {
+            buf = &buf[n as usize..];
+        } else if n < 0 && *errno_location() == libc::EINTR {
+            continue;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn read_exact_raw(fd: libc::c_int, mut buf: &mut [u8]) -> bool {
+    while !buf.is_empty() {
+        let n = libc::read(fd, buf.as_mut_ptr().cast(), buf.len());
+        if n > 0 {
+            buf = &mut buf[n as usize..];
+        } else if n < 0 && *errno_location() == libc::EINTR {
+            continue;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(target_os = "macos")]
+fn write_all_fd(fd: libc::c_int, buf: &[u8]) -> bool {
+    // SAFETY: fd is a live pipe owned by SessionHelper.
+    unsafe { write_all_raw(fd, buf) }
+}
+
+/// Read exactly `buf.len()` bytes from `fd` within `timeout`. Returns `Ok(true)` when filled,
+/// `Ok(false)` on EOF, or `Err(reason)` on timeout or I/O error.
+#[cfg(target_os = "macos")]
+fn read_exact_timeout(fd: libc::c_int, buf: &mut [u8], timeout: Duration) -> Result<bool, String> {
+    let deadline = Instant::now() + timeout;
+    let mut filled = 0;
+    while filled < buf.len() {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err("timed out waiting for in-session helper".into());
+        };
+        let millis = remaining.as_micros().div_ceil(1000).clamp(1, libc::c_int::MAX as u128) as libc::c_int;
+        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        // SAFETY: pfd points to a valid local pollfd.
+        let rc = unsafe { libc::poll(&mut pfd, 1, millis) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(format!("poll on in-session helper failed ({err})"));
+        }
+        if rc == 0 {
+            return Err("timed out waiting for in-session helper".into());
+        }
+        // SAFETY: reads into the unfilled rest of `buf`.
+        let n = unsafe { libc::read(fd, buf[filled..].as_mut_ptr().cast(), buf.len() - filled) };
+        if n > 0 {
+            filled += n as usize;
+        } else if n == 0 {
+            return Ok(false);
+        } else {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(format!("read from in-session helper failed ({err})"));
+        }
+    }
+    Ok(true)
+}
+
+/// Pure check of a `sigaction(SIGCHLD, NULL, &old)` result: fails closed on syscall error as well
+/// as on `SIG_IGN` or `SA_NOCLDWAIT`.
+#[cfg(unix)]
+fn sigchld_disposition_allows_wait(
+    rc: libc::c_int,
+    sa_sigaction: libc::sighandler_t,
+    sa_flags: libc::c_int,
+) -> Result<(), &'static str> {
+    if rc != 0 {
+        return Err("cannot inspect SIGCHLD disposition, so child waitability cannot be guaranteed");
+    }
+    if sa_sigaction == libc::SIG_IGN || (sa_flags & libc::SA_NOCLDWAIT) != 0 {
+        return Err("SIGCHLD is set to SIG_IGN or SA_NOCLDWAIT, so child waitability cannot be guaranteed");
+    }
+    Ok(())
+}
+
+/// Ensure children spawned by this process stay waitable rather than being auto-reaped by the
+/// kernel: if `SIGCHLD` was inherited as `SIG_IGN` or carries `SA_NOCLDWAIT`, reset it to
+/// `SIG_DFL`. Called at binary startup before spawning any child; fails closed if `SIGCHLD`
+/// cannot be inspected or reset.
+#[cfg(unix)]
+pub fn ensure_waitable_children() -> io::Result<()> {
+    // SAFETY: inspecting and resetting SIGCHLD to SIG_DFL has no preconditions.
+    unsafe {
+        let mut old: libc::sigaction = std::mem::zeroed();
+        os_check(libc::sigaction(libc::SIGCHLD, std::ptr::null(), &mut old))?;
+        if old.sa_sigaction == libc::SIG_IGN || (old.sa_flags & libc::SA_NOCLDWAIT) != 0 {
+            let mut dfl: libc::sigaction = std::mem::zeroed();
+            dfl.sa_sigaction = libc::SIG_DFL;
+            libc::sigemptyset(&mut dfl.sa_mask);
+            os_check(libc::sigaction(libc::SIGCHLD, &dfl, std::ptr::null_mut()))?;
+        }
+    }
+    check_sigchld_waitable()
+}
+
+#[cfg(not(unix))]
+pub fn ensure_waitable_children() -> io::Result<()> {
+    Ok(())
+}
+
+/// Verify the current `SIGCHLD` disposition does not let the kernel auto-reap exited children
+/// (`SIG_IGN` or `SA_NOCLDWAIT`), failing closed if the disposition cannot be inspected.
+#[cfg(unix)]
+fn check_sigchld_waitable() -> io::Result<()> {
+    // SAFETY: reading the current SIGCHLD disposition into zeroed memory.
+    let (rc, old) = unsafe {
+        let mut old: libc::sigaction = std::mem::zeroed();
+        let rc = libc::sigaction(libc::SIGCHLD, std::ptr::null(), &mut old);
+        (rc, old)
+    };
+    sigchld_disposition_allows_wait(rc, old.sa_sigaction, old.sa_flags).map_err(|msg| {
+        if rc != 0 {
+            let os = io::Error::last_os_error();
+            io::Error::new(os.kind(), format!("{msg}: {os}"))
+        } else {
+            io::Error::other(msg)
+        }
+    })
+}
+
+/// Result of inspecting whether a direct child PID is still owned and waitable without reaping.
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Waitability {
+    /// `waitid(P_PID, pid, WEXITED | WNOHANG | WNOWAIT)` succeeded: direct child is owned and unreaped.
+    Waitable,
+    /// `waitid` returned `ECHILD`: this process no longer owns an unreaped direct child with `pid`.
+    Lost,
+    /// `waitid` failed with another errno: waitability could not be inspected, so numeric
+    /// signalling must be skipped without concluding the child was already reaped.
+    InspectionFailed(String),
+}
+
+#[cfg(unix)]
+fn classify_waitid_error(err: &io::Error) -> Waitability {
+    if err.raw_os_error() == Some(libc::ECHILD) {
+        Waitability::Lost
+    } else {
+        Waitability::InspectionFailed(err.to_string())
+    }
+}
+
+/// Inspect whether `pid` is still a waitable direct child of this process (running or unreaped
+/// zombie), reserving its PID, primary PGID and SID from reuse.
+#[cfg(unix)]
+fn inspect_waitable_pid(pid: u32) -> Waitability {
+    loop {
+        // SAFETY: waitid only writes the zeroed siginfo; WNOWAIT leaves the child waitable.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if rc == 0 {
+            return Waitability::Waitable;
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return classify_waitid_error(&err);
+        }
+    }
+}
+
+#[cfg(all(unix, test))]
+fn is_waitable_pid(pid: u32) -> bool {
+    inspect_waitable_pid(pid) == Waitability::Waitable
+}
+
+/// Longest [`end_session`] keeps looking for processes that are still there.
+#[cfg(unix)]
+const SESSION_END_LIMIT: Duration = Duration::from_secs(2);
+
+/// Core bounded session sweep loop, parameterized by clock, waitability, enumeration, and
+/// signalling so every outcome ([`Cleanup::Confirmed`], [`Cleanup::Unverifiable`],
+/// [`Cleanup::StillRunning`]), double-empty fork confirmation, incomplete-scan handling,
+/// post-send budget expiry, and per-member budget enforcement can be tested deterministically.
+#[cfg(unix)]
+fn end_session_with_clock(
+    helper: Option<&crate::procinfo::Process>,
+    budget: Duration,
+    mut now: impl FnMut() -> Instant,
+    mut waitable: impl FnMut() -> Waitability,
+    mut list: impl FnMut(Instant) -> Result<crate::procinfo::SessionScan, String>,
+    mut signal: impl FnMut(&crate::procinfo::Process, Duration) -> crate::stopping::SessionSignal,
+) -> Cleanup {
+    let deadline = now() + budget;
+    // Require two consecutive complete empty scans so a fork racing the initial kill or a prior
+    // pass's kill is less likely to be mistaken for an empty session.
+    let mut empty_passes: u8 = 0;
+
+    loop {
+        match waitable() {
+            Waitability::Waitable => {}
+            Waitability::Lost => {
+                return Cleanup::Unverifiable {
+                    reason: "leader process is no longer waitable; numeric group and session signalling skipped".into(),
+                    pids: Vec::new(),
+                };
+            }
+            Waitability::InspectionFailed(why) => {
+                return Cleanup::Unverifiable {
+                    reason: format!("cannot inspect leader waitability ({why}); numeric group and session signalling skipped"),
+                    pids: Vec::new(),
+                };
+            }
+        }
+        if now() >= deadline {
+            return Cleanup::Unverifiable {
+                reason: format!("cleanup budget elapsed ({}s) before session cleanup could be confirmed", budget.as_secs()),
+                pids: Vec::new(),
+            };
+        }
+        let mut scan = match list(deadline) {
+            Ok(scan) => scan,
+            Err(reason) => {
+                return Cleanup::Unverifiable { reason, pids: Vec::new() };
+            }
+        };
+        // Exclude ONLY the verified helper process itself (matching both PID and start time).
+        // Never exclude by numeric PID alone (protects against PID reuse if the helper exited)
+        // and never exclude other members that joined the helper's process group.
+        let members: Vec<_> = scan
+            .members
+            .into_iter()
+            .filter(|m| !helper.is_some_and(|h| h.same(m)))
+            .collect();
+
+        if members.is_empty() {
+            if let Some(reason) = scan.incomplete {
+                return Cleanup::Unverifiable { reason, pids: scan.unreadable_pids };
+            }
+            empty_passes += 1;
+            if empty_passes >= 2 {
+                if now() >= deadline {
+                    return Cleanup::Unverifiable {
+                        reason: "cleanup budget elapsed before an empty session scan could be confirmed".into(),
+                        pids: Vec::new(),
+                    };
+                }
+                return Cleanup::Confirmed;
+            }
+            if now() >= deadline {
+                return Cleanup::Unverifiable {
+                    reason: "cleanup budget elapsed before an empty session scan could be confirmed".into(),
+                    pids: Vec::new(),
+                };
+            }
+            std::thread::sleep(Duration::from_millis(1));
+            continue;
+        }
+
+        empty_passes = 0;
+        let combined_pids = |gone: &[u32], extra: &[u32]| {
+            let mut pids: Vec<u32> = members
+                .iter()
+                .map(|m| m.pid)
+                .filter(|pid| !gone.contains(pid))
+                .collect();
+            for &pid in extra {
+                if !pids.contains(&pid) {
+                    pids.push(pid);
+                }
+            }
+            pids
+        };
+
+        if now() >= deadline {
+            let pids = combined_pids(&[], &scan.unreadable_pids);
+            return if let Some(reason) = scan.incomplete {
+                Cleanup::Unverifiable { reason, pids }
+            } else {
+                Cleanup::StillRunning {
+                    pids,
+                    reason: format!("processes were last observed running in the command's session after {}s", budget.as_secs()),
+                }
+            };
+        }
+
+        let mut delivered_any = false;
+        let mut gone_any = false;
+        let mut gone_pids: Vec<u32> = Vec::new();
+        let mut unbound_reason: Option<String> = None;
+
+        for (idx, member) in members.iter().enumerate() {
+            let Some(remaining) = deadline.checked_duration_since(now()).filter(|r| !r.is_zero()) else {
+                let pids = combined_pids(&gone_pids, &scan.unreadable_pids);
+                return if let Some(reason) = scan.incomplete {
+                    Cleanup::Unverifiable { reason, pids }
+                } else if idx > 0 && (delivered_any || gone_any) {
+                    Cleanup::Unverifiable {
+                        reason: format!(
+                            "cleanup budget elapsed ({}s) after signalling; survival of previously observed processes could not be confirmed",
+                            budget.as_secs()
+                        ),
+                        pids,
+                    }
+                } else {
+                    Cleanup::StillRunning {
+                        pids,
+                        reason: format!("cleanup budget elapsed while signalling session ({}s); processes were last observed running", budget.as_secs()),
+                    }
+                };
+            };
+            match waitable() {
+                Waitability::Waitable => {}
+                Waitability::Lost => {
+                    return Cleanup::Unverifiable {
+                        reason: "leader process lost waitability during session cleanup".into(),
+                        pids: combined_pids(&gone_pids, &scan.unreadable_pids),
+                    };
+                }
+                Waitability::InspectionFailed(why) => {
+                    return Cleanup::Unverifiable {
+                        reason: format!("cannot inspect leader waitability during session cleanup ({why}); numeric group and session signalling skipped"),
+                        pids: combined_pids(&gone_pids, &scan.unreadable_pids),
+                    };
+                }
+            }
+            match signal(member, remaining) {
+                crate::stopping::SessionSignal::Delivered => delivered_any = true,
+                crate::stopping::SessionSignal::Gone => {
+                    gone_any = true;
+                    gone_pids.push(member.pid);
+                }
+                crate::stopping::SessionSignal::Unbound(reason) => {
+                    if unbound_reason.is_none() {
+                        unbound_reason = Some(reason);
+                    }
+                }
+            }
+        }
+
+        // When every live member in this pass could not be signalled in a bound way (e.g. pidfd
+        // denied by seccomp, kernel < 5.3, missing helper, helper-group member, or permission
+        // denied on every member), stop at once and report unconfirmed cleanup instead of
+        // spinning out the full budget.
+        if !delivered_any && !gone_any {
+            if let Some(reason) = unbound_reason.or_else(|| scan.incomplete.take()) {
+                return Cleanup::Unverifiable {
+                    reason,
+                    pids: combined_pids(&gone_pids, &scan.unreadable_pids),
+                };
+            }
+        }
+
+        if now() >= deadline {
+            let pids = combined_pids(&gone_pids, &scan.unreadable_pids);
+            return if let Some(reason) = scan.incomplete {
+                Cleanup::Unverifiable { reason, pids }
+            } else if delivered_any || gone_any {
+                Cleanup::Unverifiable {
+                    reason: format!(
+                        "cleanup budget elapsed ({}s) after signalling; survival of previously observed processes could not be confirmed",
+                        budget.as_secs()
+                    ),
+                    pids,
+                }
+            } else {
+                Cleanup::StillRunning {
+                    pids,
+                    reason: format!("processes were last observed running in the command's session after {}s", budget.as_secs()),
+                }
+            };
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[cfg(unix)]
+fn end_session_with(
+    helper: Option<&crate::procinfo::Process>,
+    budget: Duration,
+    waitable: impl FnMut() -> Waitability,
+    list: impl FnMut(Instant) -> Result<crate::procinfo::SessionScan, String>,
+    signal: impl FnMut(&crate::procinfo::Process, Duration) -> crate::stopping::SessionSignal,
+) -> Cleanup {
+    end_session_with_clock(helper, budget, Instant::now, waitable, list, signal)
+}
+
+/// Kill every process in the session `leader` leads, whatever group each moved to, until two
+/// consecutive complete scans observe none left. For an unreaped child started by
+/// [`own_session`]: until it is reaped its PID names no other session, and only processes forked
+/// inside a session are in it, so everything found there descends from the command, and none of
+/// it chose to leave. Each signal is bound to a process seen in the session (on Linux via pidfd;
+/// on macOS via the in-session helper's verified `setpgid` + `kill(0, SIGKILL)`). Stops
+/// immediately without signalling if the leader loses waitability, and bounds enumeration and
+/// signalling by [`SESSION_END_LIMIT`].
+#[cfg(unix)]
+fn end_session(leader: u32, waitable: &mut bool, #[cfg(target_os = "macos")] mut helper: Option<&mut SessionHelper>) -> Cleanup {
+    #[cfg(target_os = "macos")]
+    let helper_identity = helper.as_deref().and_then(SessionHelper::identity).cloned();
+    #[cfg(not(target_os = "macos"))]
+    let helper_identity: Option<crate::procinfo::Process> = None;
+
+    // Cache secondary-group kill outcomes within a single scan pass on macOS so multiple
+    // members in the same secondary PGID trigger one helper call per scan.
+    #[cfg(target_os = "macos")]
+    let pass_cache: std::cell::RefCell<Vec<(u32, crate::stopping::SessionSignal)>> = std::cell::RefCell::new(Vec::new());
+
+    end_session_with(
+        helper_identity.as_ref(),
+        SESSION_END_LIMIT,
+        || {
+            if !*waitable {
+                return Waitability::Lost;
+            }
+            match inspect_waitable_pid(leader) {
+                Waitability::Waitable => Waitability::Waitable,
+                Waitability::Lost => {
+                    *waitable = false;
+                    Waitability::Lost
+                }
+                Waitability::InspectionFailed(why) => Waitability::InspectionFailed(why),
+            }
+        },
+        |deadline| {
+            #[cfg(target_os = "macos")]
+            pass_cache.borrow_mut().clear();
+            crate::procinfo::in_session_before(leader, Some(deadline))
+        },
+        |member, remaining| {
+            #[cfg(target_os = "macos")]
+            let has_group_helper = helper.as_deref().is_some_and(SessionHelper::available);
+            #[cfg(not(target_os = "macos"))]
+            let has_group_helper = false;
+            match crate::stopping::choose_session_target(
+                member,
+                leader,
+                true,
+                cfg!(target_os = "linux"),
+                has_group_helper,
+            ) {
+                crate::stopping::SessionTarget::PinnedPrimaryGroup(pgid) => {
+                    // SAFETY: `leader` was just confirmed waitable, so its initial PGID is pinned.
+                    if unsafe { libc::kill(-(pgid as libc::pid_t), libc::SIGKILL) } == 0 {
+                        crate::stopping::SessionSignal::Delivered
+                    } else {
+                        let err = io::Error::last_os_error();
+                        if err.raw_os_error() == Some(libc::ESRCH) {
+                            crate::stopping::SessionSignal::Gone
+                        } else {
+                            crate::stopping::SessionSignal::Unbound(format!("primary group kill refused ({err})"))
+                        }
+                    }
+                }
+                crate::stopping::SessionTarget::BoundProcess => {
+                    let _ = remaining;
+                    crate::stopping::kill_in_session(member, leader)
+                }
+                crate::stopping::SessionTarget::InSessionGroupHelper(pgid) => {
+                    #[cfg(target_os = "macos")]
+                    {
+                        if let Some((_, cached)) = pass_cache.borrow().iter().find(|(g, _)| *g == pgid) {
+                            return cached.clone();
+                        }
+                        let outcome = match helper.as_deref_mut() {
+                            Some(h) => h.kill_group(pgid, remaining),
+                            None => crate::stopping::SessionSignal::Unbound("in-session helper is unavailable".into()),
+                        };
+                        pass_cache.borrow_mut().push((pgid, outcome.clone()));
+                        outcome
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        let _ = (pgid, remaining);
+                        crate::stopping::SessionSignal::Unbound("in-session group helper is unavailable on this platform".into())
+                    }
+                }
+                crate::stopping::SessionTarget::Unbound => {
+                    let _ = remaining;
+                    crate::stopping::SessionSignal::Unbound(
+                        "secondary process group cannot be signalled safely without a kernel-bound target".into(),
+                    )
+                }
+            }
+        },
+    )
+}
+
+/// Whether the child `pid` has exited, leaving it unreaped (`WNOWAIT`).
+#[cfg(unix)]
+fn exited_pid(pid: u32) -> io::Result<bool> {
+    loop {
+        // SAFETY: waitid only writes the zeroed siginfo; WNOWAIT leaves the child waitable.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if rc == 0 {
+            // With WNOHANG and nothing to report, the zeroed siginfo is left unchanged.
+            return Ok(info.si_signo != 0);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
     }
 }
 
 /// Whether the child has exited, leaving it unreaped (see `OwnedChild::terminate`).
 #[cfg(unix)]
 fn exited(child: &Child) -> io::Result<bool> {
-    // SAFETY: waitid only writes the zeroed siginfo; WNOWAIT leaves the child waitable.
-    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    let rc = unsafe {
-        libc::waitid(
-            libc::P_PID,
-            child.id() as libc::id_t,
-            &mut info,
-            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-        )
-    };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // With WNOHANG and nothing to report, the zeroed siginfo is left unchanged.
-    Ok(info.si_signo != 0)
+    exited_pid(child.id())
 }
 
 impl Drop for OwnedChild {
@@ -589,10 +2060,10 @@ struct ExitWatch {
 
 #[cfg(unix)]
 impl ExitWatch {
-    /// Watch `child`. Called with the forwarded signals blocked, so the thread never takes one.
-    fn new(child: &Child) -> Self {
+    /// Watch `pid`. Called with the forwarded signals blocked, so the thread never takes one.
+    fn new(pid: u32) -> Self {
         let (exited, exit) = std::sync::mpsc::channel();
-        let pid = child.id() as libc::id_t;
+        let pid = pid as libc::id_t;
         // Without the thread (it could not be started) every wait is a plain sleep.
         let spent = std::thread::Builder::new()
             .name("exit-watch".into())
@@ -702,7 +2173,10 @@ pub fn capture(command: &mut Command, timeout: Duration, limit: usize) -> io::Re
 ///
 /// Interrupt, terminate and hangup signals stack receives meanwhile are passed on to the
 /// command's group, and stack waits for it (see [`CANCEL_GRACE`]) instead of ending at once and
-/// leaving it running. Whatever is left in the group is killed once the command is done.
+/// leaving it running. Whatever is left in the group is killed once the command is done. The
+/// command leads a session of its own: when it is cut short (the timeout, a cancellation, the
+/// grace after a signal), everything still in that session is killed too, whatever group it
+/// moved to (see [`end_session`]); what called `setsid` to leave is not.
 #[cfg(unix)]
 pub fn capture_redacted(command: &mut Command, timeout: Duration, limit: usize, redactor: Option<&Redactor>) -> io::Result<Captured> {
     if redactor.is_some_and(|r| !r.conflicts.is_empty()) {
@@ -720,14 +2194,22 @@ fn capture_with(command: &mut Command, timeout: Duration, limit: usize, redactor
     forwarder()?;
     let held = forwarded_set();
     let caller_mask = set_mask(libc::SIG_BLOCK, &held)?;
-    // As in `output_within`: blocked in this thread from before the spawn to after the reaping,
-    // so no signal can end stack while the command it should reach is not yet named.
-    // SAFETY: sigprocmask is async-signal-safe, as pre_exec requires.
-    unsafe {
-        command.pre_exec(move || os_check(libc::sigprocmask(libc::SIG_SETMASK, &caller_mask, std::ptr::null_mut())));
-    }
-    let (mut child, passed) = match spawn_named(command, passing, false, spawn_piped) {
-        Ok((child, passed)) => (OwnedChild::new(child), passing.then_some(passed)),
+    // A user's command leads a session, ended with it when it is cut short. Prepare
+    // `own_session` inside `spawn_named_session` while holding `REGISTRY` so no overlapping
+    // spawn can inherit transient macOS helper pipe descriptors between `pipe` and `FD_CLOEXEC`,
+    // then finish the helper handshake outside `REGISTRY`.
+    let spawned = if passing {
+        spawn_named_session(command, caller_mask, spawn_leading)
+            .map(|(child, passed, pending)| (OwnedChild::leading_session(child, pending), Some(passed)))
+    } else {
+        // SAFETY: sigprocmask is async-signal-safe, as pre_exec requires.
+        unsafe {
+            command.pre_exec(move || os_check(libc::sigprocmask(libc::SIG_SETMASK, &caller_mask, std::ptr::null_mut())));
+        }
+        spawn_named(command, false, false, spawn_piped).map(|(child, _)| (OwnedChild::new(child), None))
+    };
+    let (mut child, passed) = match spawned {
+        Ok(spawned) => spawned,
         Err(e) => {
             let _ = set_mask(libc::SIG_SETMASK, &caller_mask);
             return Err(e);
@@ -735,23 +2217,28 @@ fn capture_with(command: &mut Command, timeout: Duration, limit: usize, redactor
     };
     let mut retired = false;
     let piped = set_mask(libc::SIG_SETMASK, &caller_mask).and_then(|_| {
-        collect(&mut child, bounded(timeout), limit, redactor, passed, |child, _| {
+        collect(&mut child, bounded(timeout), limit, redactor, passed, |child, cut_short| {
             let _ = set_mask(libc::SIG_BLOCK, &held);
-            retire(child, true);
+            retire(child, cut_short || cancelled(), true);
             retired = true;
         })
     });
     let _ = set_mask(libc::SIG_BLOCK, &held);
     if !retired {
-        retire(&mut child, true);
+        retire(&mut child, true, true);
     }
     let _ = set_mask(libc::SIG_SETMASK, &caller_mask);
-    let piped = piped?;
+    let piped = piped.map_err(|e| wrap_wait_error(e, &child))?;
+    if !piped.timed_out && child.status.is_none() {
+        return Err(wrap_wait_error(missing_exit_status_error(&child), &child));
+    }
     use std::os::unix::process::ExitStatusExt;
     Ok(Captured {
         exit_code: if piped.timed_out { None } else { child.status.and_then(|s| s.code()) },
         signal: if piped.timed_out { None } else { child.status.and_then(|s| s.signal()) },
         timed_out: piped.timed_out,
+        cleanup: child.cleanup.clone(),
+        reap_error: child.reap_error.clone(),
         stdout_truncated: piped.stdout.truncated,
         stderr_truncated: piped.stderr.truncated,
         stdout_bytes: piped.stdout.total,
@@ -765,8 +2252,14 @@ fn capture_with(command: &mut Command, timeout: Duration, limit: usize, redactor
 #[cfg(unix)]
 fn spawn_piped(command: &mut Command) -> io::Result<Child> {
     use std::os::unix::process::CommandExt;
+    command.process_group(0);
+    spawn_leading(command)
+}
+
+/// [`spawn_piped`] for a command [`own_session`] prepared, which leads its group already.
+#[cfg(unix)]
+fn spawn_leading(command: &mut Command) -> io::Result<Child> {
     command
-        .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -798,13 +2291,13 @@ fn collect(
     let start = Instant::now();
     let mut stdout = child
         .child
-        .stdout
-        .take()
+        .as_mut()
+        .and_then(|c| c.stdout.take())
         .ok_or_else(|| io::Error::other("missing stdout pipe"))?;
     let mut stderr = child
         .child
-        .stderr
-        .take()
+        .as_mut()
+        .and_then(|c| c.stderr.take())
         .ok_or_else(|| io::Error::other("missing stderr pipe"))?;
     nonblocking(&stdout)?;
     nonblocking(&stderr)?;
@@ -821,11 +2314,11 @@ fn collect(
         if err_open {
             err_open = drain(&mut stderr, &mut err)?;
         }
-        if exited(&child.child)? {
-            break false;
-        }
         if cancelled() {
             break true;
+        }
+        if child.check_exited()? {
+            break cancelled();
         }
         if passed.as_mut().is_some_and(Passed::expired) {
             stopped = true;
@@ -851,6 +2344,7 @@ fn collect(
             wait_readable(&open, EXIT_CHECK_INTERVAL.min(remaining))?;
         }
     };
+    let timed_out = timed_out || cancelled();
     finish(child, timed_out || stopped);
     // These reads never wait for EOF. A detached child cannot keep the server blocked.
     if out_open {
@@ -871,15 +2365,40 @@ fn collect(
 #[cfg(unix)]
 struct Registry {
     commands: Vec<Named>,
+    /// Set once a non-passing signal triggers Stack's default termination action while live
+    /// `passing` user commands are retiring. Closes admissions independently of `HANDLED`.
+    shutting_down: Option<libc::c_int>,
+    /// Unconfirmed cleanup diagnostics recorded by retiring user commands while deferred
+    /// default-action shutdown is waiting, flushed to stderr before taking the default action.
+    shutdown_unconfirmed: Vec<String>,
+}
+
+/// Lifecycle phase of a [`Named`] command in the process-wide signal registry.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    /// Actively running: signals with `arrival > since` are forwarded to `group`.
+    Running,
+    /// Wait ended without an explicit cut-short; settling in-flight signals outside the lock
+    /// while keeping the leader unreaped and eligible for new arrivals until the natural-exit
+    /// or sweep decision closes under `REGISTRY`.
+    Settling,
+    /// Running the bounded session sweep outside the registry lock while the leader stays
+    /// waitable. Signals arriving during the sweep still count as this command's (keeping a
+    /// `passing` command from letting stack take the default action mid-sweep), without
+    /// forwarding to the already-killed primary group.
+    Sweeping,
+    /// Child has been reaped (its PID/group may now be reused). Never forwarded to; kept only
+    /// until `HANDLED >= until`.
+    Reaped { until: u64 },
 }
 
 /// One command's process group; `passing` for a user's command, which a signal reaches without
 /// ending stack. A signal is the command's when it arrived after `since` (the arrival number as
-/// its spawn began) and, once it was unnamed, by `until` (the number then). An unnamed command
-/// still decides what a signal that arrived for it does; it is forgotten once every such signal
-/// was handled. Its group is signalled while it is named and, `held`, while the run that
-/// unnamed it has not yet reaped its leader, which keeps the group's ID from reuse (see
-/// [`retire`]); never after.
+/// its spawn began) and, once its window closed, by `until`. A retired command still decides
+/// what a signal that arrived for it does; it is forgotten once reaped and every such signal
+/// was handled. Its group is signalled only in [`Phase::Running`] and [`Phase::Settling`], while
+/// its leader is not yet reaped and owns the group ID (see [`retire`]); never after.
 ///
 /// A `leader` command shares stack's own process group, as a terminal's foreground job does:
 /// only its leader is signalled, and only with SIGTERM, which a terminal never sends (an
@@ -888,24 +2407,60 @@ struct Registry {
 #[cfg(unix)]
 struct Named {
     group: i32,
+    program: String,
     passing: bool,
     since: u64,
-    until: Option<u64>,
+    phase: Phase,
     leader: bool,
     forwarded: u32,
-    held: bool,
+    /// Unconfirmed cleanup diagnostic captured when a `passing` user command retires before
+    /// deferred shutdown starts, kept on `Phase::Reaped { until }` until `HANDLED >= until`,
+    /// paired with the owning call's [`Cancel`] so ownership transfer is tracked per command.
+    unconfirmed: Option<(String, Option<Cancel>)>,
 }
 
 #[cfg(unix)]
 impl Named {
+    /// Whether `signal` applies to this command: an attached terminal foreground command (`leader`)
+    /// receives `SIGINT` and `SIGHUP` directly from the terminal rather than through Stack, so
+    /// Stack only owns `SIGTERM` for it.
+    fn eligible_for_signal(&self, signal: libc::c_int) -> bool {
+        !self.leader || signal == libc::SIGTERM
+    }
+
+    /// Whether this command is a live (unreaped) `passing` user command eligible for `signal`.
+    fn is_live_eligible(&self, signal: libc::c_int) -> bool {
+        self.passing && !matches!(self.phase, Phase::Reaped { .. }) && self.eligible_for_signal(signal)
+    }
+
     fn received(&self, arrival: u64, signal: libc::c_int) -> bool {
-        self.since < arrival && self.until.is_none_or(|until| arrival <= until) && (!self.leader || signal == libc::SIGTERM)
+        let in_window = match self.phase {
+            Phase::Running | Phase::Settling | Phase::Sweeping => self.since < arrival,
+            Phase::Reaped { until } => self.since < arrival && arrival <= until,
+        };
+        in_window && self.eligible_for_signal(signal)
+    }
+
+    fn forwards(&self) -> bool {
+        matches!(self.phase, Phase::Running | Phase::Settling)
     }
 }
 
 /// How long a user's command may take to exit after stack passed it an interrupt, terminate or
 /// hangup signal, before its whole process group is killed. A second such signal kills it at once.
 pub const CANCEL_GRACE: Duration = Duration::from_secs(10);
+
+#[cfg(all(unix, test))]
+static CANCEL_GRACE_OVERRIDE: std::sync::Mutex<Option<Duration>> = std::sync::Mutex::new(None);
+
+#[cfg(unix)]
+fn cancel_grace() -> Duration {
+    #[cfg(test)]
+    if let Some(grace) = *CANCEL_GRACE_OVERRIDE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+        return grace;
+    }
+    CANCEL_GRACE
+}
 
 /// Signals passed on to `passing` commands so far, so a waiting command looks itself up in the
 /// registry only when one came.
@@ -954,23 +2509,461 @@ impl Passed {
         if now != self.seen {
             self.seen = now;
             let registry = registry();
-            if let Some(named) = registry.commands.iter().find(|c| c.group == self.group && c.until.is_none()) {
+            if let Some(named) = registry.commands.iter().find(|c| c.group == self.group && c.phase == Phase::Running) {
                 self.forwarded = named.forwarded;
             }
             if self.forwarded > 0 && self.first.is_none() {
                 self.first = Some(Instant::now());
             }
         }
-        self.forwarded >= 2 || self.first.is_some_and(|first| first.elapsed() >= CANCEL_GRACE)
+        self.forwarded >= 2 || self.first.is_some_and(|first| first.elapsed() >= cancel_grace())
     }
 }
 
 #[cfg(unix)]
-static REGISTRY: std::sync::Mutex<Registry> = std::sync::Mutex::new(Registry { commands: Vec::new() });
+static REGISTRY: std::sync::Mutex<Registry> = std::sync::Mutex::new(Registry {
+    commands: Vec::new(),
+    shutting_down: None,
+    shutdown_unconfirmed: Vec::new(),
+});
+
+/// Longest deferred default-action shutdown waits for affected `passing` user commands to finish
+/// retiring and sweeping their sessions (covering startup handshake, `CANCEL_GRACE`,
+/// `SESSION_END_LIMIT`, `REAP_LIMIT`, and scheduling margin) before reporting unconfirmed cleanup
+/// on stderr and terminating Stack with the received signal.
+#[cfg(unix)]
+const SHUTDOWN_WAIT_LIMIT: Duration = Duration::from_secs(17);
+
+#[cfg(all(unix, test))]
+static SHUTDOWN_LIMIT_OVERRIDE: std::sync::Mutex<Option<Duration>> = std::sync::Mutex::new(None);
+
+/// Optional test hook invoked strictly outside `REGISTRY` right after deferred shutdown claims
+/// `registry.shutting_down` and advances `HANDLED`, before the shutdown wait clock starts.
+#[cfg(all(unix, test))]
+#[allow(clippy::type_complexity)]
+static SHUTDOWN_WAIT_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> = std::sync::Mutex::new(None);
+
+#[cfg(all(unix, test))]
+fn on_shutdown_wait_start() {
+    let hook = SHUTDOWN_WAIT_HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Optional test diagnostic sink replacing direct `STDERR_FILENO` writes during deferred shutdown
+/// so tests can prove `REGISTRY` is released and stalled sinks are bounded independently.
+#[cfg(all(unix, test))]
+#[allow(clippy::type_complexity)]
+static SHUTDOWN_DIAGNOSTIC_SINK: std::sync::Mutex<Option<std::sync::Arc<dyn Fn(&[u8]) + Send + Sync>>> =
+    std::sync::Mutex::new(None);
+
+/// Optional test hook invoked in [`write_shutdown_diagnostics`] after spawning the writer thread
+/// and before starting `done_rx.recv_timeout(budget)`, so tests can establish ordering before the
+/// diagnostic budget clock begins.
+#[cfg(all(unix, test))]
+#[allow(clippy::type_complexity)]
+static SHUTDOWN_DIAG_BUDGET_GATE: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> = std::sync::Mutex::new(None);
+
+#[cfg(all(unix, test))]
+fn on_shutdown_diag_budget_start() {
+    let hook = SHUTDOWN_DIAG_BUDGET_GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Optional test hook invoked in [`wait_for_deferred_shutdown`] right as a returning caller enters
+/// the deferred-shutdown park, proving it actually reached the exit wait before a diagnostic sink
+/// is released.
+#[cfg(all(unix, test))]
+#[allow(clippy::type_complexity)]
+static SHUTDOWN_EXIT_WAIT_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> = std::sync::Mutex::new(None);
+
+#[cfg(all(unix, test))]
+fn on_enter_deferred_shutdown_wait() {
+    let hook = SHUTDOWN_EXIT_WAIT_HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+#[cfg(unix)]
+fn shutdown_wait_limit() -> Duration {
+    #[cfg(test)]
+    if let Some(limit) = *SHUTDOWN_LIMIT_OVERRIDE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+        return limit;
+    }
+    SHUTDOWN_WAIT_LIMIT
+}
+
+/// Portion of [`shutdown_wait_limit`] reserved for best-effort stderr diagnostic flushing so
+/// `wait_deadline + diag_budget <= shutdown_wait_limit`.
+#[cfg(unix)]
+fn shutdown_diagnostic_budget(total: Duration) -> Duration {
+    (total / 4)
+        .min(Duration::from_millis(500))
+        .max(Duration::from_millis(50).min(total))
+}
+
+/// Test-only seam forcing writer-thread spawn failure in `write_shutdown_diagnostics`.
+#[cfg(all(unix, test))]
+static FORCE_DIAG_SPAWN_FAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Test-only seam simulating a non-terminating `libc::raise(signal)` (such as Linux PID 1
+/// where `SIG_DFL` is ignored by the kernel).
+#[cfg(all(unix, test))]
+static SIMULATE_NON_TERMINATING_RAISE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Restore `signal`'s default action, unblock it in the calling thread, and raise it to end Stack
+/// with that signal's termination status. If raising returns without ending the process (for
+/// example Linux PID 1, where `SIGNAL_UNKILLABLE` drops `SIG_DFL` signals), immediately exit with
+/// `128 + signal` without flushing stdio or running exit handlers. Async-signal-safe so it can be
+/// called from [`report_signal`] as well as the signal dispatcher.
+#[cfg(unix)]
+fn terminate_for_signal(signal: libc::c_int) -> ! {
+    // SAFETY: signal, sigemptyset, sigaddset, pthread_sigmask, raise, and _exit are all
+    // async-signal-safe POSIX functions.
+    unsafe {
+        libc::signal(signal, libc::SIG_DFL);
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, signal);
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+        #[cfg(test)]
+        let skip_raise = SIMULATE_NON_TERMINATING_RAISE.load(std::sync::atomic::Ordering::SeqCst);
+        #[cfg(not(test))]
+        let skip_raise = false;
+        if !skip_raise {
+            libc::raise(signal);
+        }
+        libc::_exit(128 + signal);
+    }
+}
+
+/// Write `bytes` directly to `STDERR_FILENO` without acquiring Rust's global `StderrLock` so a
+/// blocked `eprintln!` on another thread cannot stall shutdown diagnostics.
+#[cfg(unix)]
+fn write_stderr_direct(mut bytes: &[u8]) {
+    while !bytes.is_empty() {
+        // SAFETY: writing from a valid byte slice to standard error.
+        let n = unsafe { libc::write(libc::STDERR_FILENO, bytes.as_ptr().cast(), bytes.len()) };
+        if n > 0 {
+            bytes = &bytes[n as usize..];
+        } else if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        } else {
+            break;
+        }
+    }
+}
+
+/// Maximum concurrent best-effort stderr writer threads for explicit MCP cancellation warnings.
+/// Kept at 1 so an unread stderr pipe cannot accumulate blocked threads across repeated
+/// cancellations; additional warnings while that writer is occupied are dropped and counted.
+#[cfg(unix)]
+const MAX_BEST_EFFORT_STDERR_WRITERS: usize = 1;
+
+#[cfg(unix)]
+static BEST_EFFORT_STDERR_IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(unix)]
+static BEST_EFFORT_STDERR_DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(unix)]
+struct BestEffortWriterSlot;
+
+#[cfg(unix)]
+impl BestEffortWriterSlot {
+    fn try_acquire() -> Option<Self> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let mut current = BEST_EFFORT_STDERR_IN_FLIGHT.load(SeqCst);
+        loop {
+            if current >= MAX_BEST_EFFORT_STDERR_WRITERS {
+                return None;
+            }
+            match BEST_EFFORT_STDERR_IN_FLIGHT.compare_exchange_weak(current, current + 1, SeqCst, SeqCst) {
+                Ok(_) => return Some(Self),
+                Err(next) => current = next,
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for BestEffortWriterSlot {
+    fn drop(&mut self) {
+        BEST_EFFORT_STDERR_IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Number of best-effort cancellation stderr warnings dropped because the single bounded writer
+/// slot was already occupied (or its thread could not be spawned).
+#[cfg(unix)]
+pub fn best_effort_stderr_dropped() -> u64 {
+    BEST_EFFORT_STDERR_DROPPED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(not(unix))]
+pub fn best_effort_stderr_dropped() -> u64 {
+    0
+}
+
+/// Best-effort diagnostic write bounded by `budget` independently of the sink (pipe, TTY, or test
+/// hook). Never holds `REGISTRY`. If the bounded writer thread cannot be spawned, the write is
+/// skipped immediately rather than risking a blocking write on `STDERR_FILENO`.
+#[cfg(unix)]
+fn write_shutdown_diagnostics(bytes: &[u8], budget: Duration) {
+    write_bounded_stderr(bytes, budget, None);
+}
+
+#[cfg(unix)]
+fn write_bounded_stderr(bytes: &[u8], budget: Duration, slot: Option<BestEffortWriterSlot>) {
+    if bytes.is_empty() || budget.is_zero() {
+        return;
+    }
+    #[cfg(test)]
+    let test_sink = SHUTDOWN_DIAGNOSTIC_SINK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let payload = bytes.to_vec();
+    let counted = slot.is_some();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let spawned = {
+        #[cfg(test)]
+        let force_fail = FORCE_DIAG_SPAWN_FAIL.load(std::sync::atomic::Ordering::SeqCst);
+        #[cfg(not(test))]
+        let force_fail = false;
+        if force_fail {
+            drop(slot);
+            Err(io::Error::new(io::ErrorKind::WouldBlock, "injected thread spawn failure"))
+        } else {
+            std::thread::Builder::new()
+                .name("stack-shutdown-stderr".into())
+                .spawn(move || {
+                    let _slot = slot;
+                    #[cfg(test)]
+                    if let Some(sink) = test_sink {
+                        sink(&payload);
+                        let _ = done_tx.send(());
+                        return;
+                    }
+                    write_stderr_direct(&payload);
+                    let _ = done_tx.send(());
+                })
+        }
+    };
+    if spawned.is_ok() {
+        #[cfg(test)]
+        on_shutdown_diag_budget_start();
+        let _ = done_rx.recv_timeout(budget);
+    } else if counted {
+        BEST_EFFORT_STDERR_DROPPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Format an unconfirmed cleanup diagnostic associated with its user command (`program` and
+/// leader PID) so stderr carries the same evidence even when `cleanup.pids` is empty.
+#[cfg(unix)]
+fn format_shutdown_diagnostic(program: &str, pid: i32, cleanup: &Cleanup, reap_error: Option<&str>) -> Option<String> {
+    let summary = cleanup.unconfirmed_summary()?;
+    let label = if program.is_empty() {
+        format!("command (pid {pid})")
+    } else {
+        format!("command {program} (pid {pid})")
+    };
+    if let Some(reap_err) = reap_error.filter(|err| !summary.contains(err)) {
+        Some(format!("{label}: {summary}; child reap failed ({reap_err})"))
+    } else {
+        Some(format!("{label}: {summary}"))
+    }
+}
+
+/// Route CLI and MCP returns through the single deferred-shutdown owner when deferred shutdown
+/// has claimed process termination, preventing `main` from exiting normally (e.g. code 143)
+/// before shutdown diagnostics are flushed and Stack terminates with the original signal.
+/// Bounds its wait with `shutdown_wait_limit() + 2s` and falls back to [`terminate_for_signal`]
+/// so a failed dispatcher thread can never hang `main`.
+#[cfg(unix)]
+pub fn wait_for_deferred_shutdown() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let park_for_shutdown = |signal: libc::c_int| -> ! {
+        #[cfg(test)]
+        on_enter_deferred_shutdown_wait();
+        let deadline = Instant::now() + shutdown_wait_limit() + Duration::from_secs(2);
+        loop {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()).filter(|r| !r.is_zero()) else {
+                terminate_for_signal(signal);
+            };
+            std::thread::park_timeout(rem);
+        }
+    };
+    let shutting_down = registry().shutting_down;
+    if let Some(signal) = shutting_down {
+        park_for_shutdown(signal);
+    }
+    let arrival = ARRIVALS.load(SeqCst);
+    if arrival > HANDLED.load(SeqCst) {
+        settle(arrival);
+    }
+    let shutting_down = registry().shutting_down;
+    if let Some(signal) = shutting_down {
+        park_for_shutdown(signal);
+    }
+}
+
+#[cfg(not(unix))]
+pub fn wait_for_deferred_shutdown() {}
+
+#[cfg(all(unix, test))]
+pub(crate) fn deferred_shutdown_claimed_for_test() -> bool {
+    registry().shutting_down.is_some()
+}
+
+/// Write `bytes` best-effort to stderr within `budget`, without holding `REGISTRY` or Rust's
+/// global `StderrLock`. At most [`MAX_BEST_EFFORT_STDERR_WRITERS`] (1) writer thread may be
+/// outstanding at a time so an unread stderr pipe cannot accumulate blocked threads; additional
+/// warnings while that slot is occupied (or if the writer thread cannot spawn) are dropped and
+/// counted in [`best_effort_stderr_dropped`].
+#[cfg(unix)]
+pub fn write_best_effort_stderr(bytes: &[u8], budget: Duration) {
+    if bytes.is_empty() || budget.is_zero() {
+        return;
+    }
+    let Some(slot) = BestEffortWriterSlot::try_acquire() else {
+        BEST_EFFORT_STDERR_DROPPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        return;
+    };
+    write_bounded_stderr(bytes, budget, Some(slot));
+}
+
+#[cfg(not(unix))]
+pub fn write_best_effort_stderr(bytes: &[u8], _budget: Duration) {
+    let _ = io::Write::write_all(&mut io::stderr(), bytes);
+}
+
+/// Drain saved unconfirmed diagnostics and list any still-unretired eligible `passing` commands
+/// under an already-held `REGISTRY` lock.
+#[cfg(unix)]
+fn snapshot_shutdown_state(reg: &mut Registry, signal: libc::c_int) -> (Vec<String>, Vec<String>) {
+    let diagnostics: Vec<String> = reg.shutdown_unconfirmed.drain(..).collect();
+    let unretired: Vec<String> = reg
+        .commands
+        .iter()
+        .filter(|c| c.is_live_eligible(signal))
+        .map(|c| {
+            if c.program.is_empty() {
+                format!("pid {}", c.group)
+            } else {
+                format!("{} (pid {})", c.program, c.group)
+            }
+        })
+        .collect();
+    (diagnostics, unretired)
+}
+
+/// Write snapshotted shutdown diagnostics with a bounded budget (strictly outside `REGISTRY`),
+/// and terminate Stack with `signal` (non-returning).
+#[cfg(unix)]
+fn finalize_deferred_shutdown(
+    signal: libc::c_int,
+    diag_budget: Duration,
+    diagnostics: Vec<String>,
+    unretired: Vec<String>,
+    registry_busy: bool,
+) -> ! {
+    let mut buf = Vec::new();
+    for msg in diagnostics {
+        let _ = io::Write::write_fmt(&mut buf, format_args!("stack: {msg}\n"));
+    }
+    if !unretired.is_empty() {
+        let _ = io::Write::write_fmt(
+            &mut buf,
+            format_args!(
+                "stack: shutdown limit elapsed after signal {signal}; cleanup could not be confirmed for running command(s) {}\n",
+                unretired.join(", ")
+            ),
+        );
+    } else if registry_busy {
+        let _ = io::Write::write_fmt(
+            &mut buf,
+            format_args!(
+                "stack: shutdown limit elapsed after signal {signal}; cleanup could not be confirmed (process registry busy)\n"
+            ),
+        );
+    }
+    write_shutdown_diagnostics(&buf, diag_budget);
+    terminate_for_signal(signal);
+}
+
+/// Nonblocking write end of the wakeup pipe notified when a command retires during deferred
+/// shutdown so [`forwarder`]'s poll loop re-evaluates shutdown completion immediately.
+#[cfg(unix)]
+static SHUTDOWN_WAKE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+#[cfg(unix)]
+fn notify_shutdown_waiter() {
+    let fd = SHUTDOWN_WAKE.load(std::sync::atomic::Ordering::SeqCst);
+    if fd >= 0 {
+        let byte = 1u8;
+        // SAFETY: single-byte nonblocking wakeup write to owned pipe fd.
+        let _ = unsafe { libc::write(fd, std::ptr::addr_of!(byte).cast(), 1) };
+    }
+}
+
+#[cfg(unix)]
+fn drain_nonblocking_pipe(fd: libc::c_int) {
+    let mut scratch = [0u8; 64];
+    loop {
+        // SAFETY: draining owned nonblocking pipe into local buffer.
+        let n = unsafe { libc::read(fd, scratch.as_mut_ptr().cast(), scratch.len()) };
+        if n <= 0 {
+            break;
+        }
+    }
+}
 
 #[cfg(unix)]
 fn registry() -> std::sync::MutexGuard<'static, Registry> {
     REGISTRY.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(unix)]
+fn try_lock_registry() -> Option<std::sync::MutexGuard<'static, Registry>> {
+    match REGISTRY.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+#[cfg(unix)]
+fn try_lock_registry_until(deadline: Instant) -> Option<std::sync::MutexGuard<'static, Registry>> {
+    if let Some(guard) = try_lock_registry() {
+        return Some(guard);
+    }
+    let mut step = Duration::from_millis(1);
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return try_lock_registry();
+        }
+        std::thread::sleep(step.min(rem));
+        if let Some(guard) = try_lock_registry() {
+            return Some(guard);
+        }
+        step = (step * 2).min(Duration::from_millis(10));
+    }
 }
 
 /// Signals reported so far: each report carries its number, taken as the handler's first act.
@@ -1014,6 +3007,80 @@ static STAGE_HOOK: std::sync::Mutex<Option<Box<dyn FnMut(Stage) + Send>>> = std:
 fn stage(reached: Stage) {
     if let Some(hook) = STAGE_HOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut() {
         hook(reached);
+    }
+}
+
+/// One-shot hook invoked outside `REGISTRY` right after `settle(pending)` returns in
+/// `retire`'s `Phase::Settling` loop and before reacquiring `REGISTRY`, so concurrency tests
+/// can guarantee a second signal is dispatched while the entry is still in `Phase::Settling`.
+#[cfg(all(unix, test))]
+#[allow(clippy::type_complexity)]
+static AFTER_SETTLE_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> = std::sync::Mutex::new(None);
+
+#[cfg(all(unix, test))]
+fn on_after_settle() {
+    let hook = AFTER_SETTLE_HOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// One-shot hook invoked outside both `REGISTRY` and its own mutex just before a command runs
+/// its bounded session sweep, so a concurrency test can hold the sweep while other threads
+/// spawn commands and handle signals.
+#[cfg(all(unix, test))]
+#[allow(clippy::type_complexity)]
+static SWEEP_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> = std::sync::Mutex::new(None);
+
+#[cfg(all(unix, test))]
+fn on_sweep() {
+    let hook = SWEEP_HOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Optional queue of synthetic reap errors injected into `OwnedChild::try_reap` by unit tests so
+/// standalone consuming-wait failures and non-`ECHILD` ownership can be tested at the real
+/// `capture_redacted`, `run_with_deadline`, and `run_attached` boundaries.
+#[cfg(all(unix, test))]
+static TEST_REAP_ERRORS: std::sync::Mutex<std::collections::VecDeque<libc::c_int>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+#[cfg(all(unix, test))]
+fn take_test_reap_error() -> Option<io::Error> {
+    TEST_REAP_ERRORS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .pop_front()
+        .map(io::Error::from_raw_os_error)
+}
+
+/// One-shot hook invoked outside `REGISTRY` when teardown waits boundedly for a child that did
+/// not reap immediately, so concurrency tests can prove blocking waits never hold `REGISTRY`.
+#[cfg(all(unix, test))]
+#[allow(clippy::type_complexity)]
+static REAP_WAIT_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> = std::sync::Mutex::new(None);
+
+#[cfg(all(unix, test))]
+fn on_reap_wait() {
+    let hook = REAP_WAIT_HOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// One-shot hook invoked outside `REGISTRY` just before shutting down the macOS in-session
+/// helper, so concurrency tests can prove helper shutdown never holds `REGISTRY`.
+#[cfg(all(target_os = "macos", test))]
+#[allow(clippy::type_complexity)]
+static HELPER_SHUTDOWN_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> = std::sync::Mutex::new(None);
+
+#[cfg(all(target_os = "macos", test))]
+fn on_helper_shutdown() {
+    let hook = HELPER_SHUTDOWN_HOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    if let Some(hook) = hook {
+        hook();
     }
 }
 
@@ -1067,8 +3134,7 @@ extern "C" fn report_signal(signal: libc::c_int) {
         let written = fd >= 0 && libc::write(fd, record.as_ptr().cast(), REPORT_SIZE) == REPORT_SIZE as isize;
         *errno_location() = errno;
         if !written {
-            libc::signal(signal, libc::SIG_DFL);
-            libc::raise(signal);
+            terminate_for_signal(signal);
         }
     }
 }
@@ -1101,15 +3167,25 @@ fn forwarder() -> io::Result<()> {
             if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
                 return Err(io::Error::last_os_error().to_string());
             }
-            for fd in fds {
-                // SAFETY: plain fcntl on descriptors this function owns.
-                unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+            let mut wake_fds = [0; 2];
+            // SAFETY: pipe writes two descriptors into the array.
+            if unsafe { libc::pipe(wake_fds.as_mut_ptr()) } != 0 {
+                let err = io::Error::last_os_error().to_string();
+                unsafe {
+                    libc::close(fds[0]);
+                    libc::close(fds[1]);
+                }
+                return Err(err);
             }
-            // A full pipe fails the handler's write rather than blocking it (see
-            // `report_signal`).
-            // SAFETY: as above.
-            unsafe { libc::fcntl(fds[1], libc::F_SETFL, libc::O_NONBLOCK) };
-            let read = fds[0];
+            for fd in [fds[0], fds[1], wake_fds[0], wake_fds[1]] {
+                // SAFETY: plain fcntl on descriptors this function owns.
+                unsafe {
+                    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                    libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK);
+                }
+            }
+            let sig_read = fds[0];
+            let wake_read = wake_fds[0];
             std::thread::Builder::new()
                 .name("stack-signals".into())
                 .spawn(move || {
@@ -1118,9 +3194,58 @@ fn forwarder() -> io::Result<()> {
                     // Reports handled beyond the contiguous boundary: they may be read out of
                     // order, as a handler can be paused between taking its number and writing.
                     let mut ahead = std::collections::BTreeSet::new();
+                    // Active deferred default-action shutdown owned directly by this loop so
+                    // signal dispatch stays active without requiring a second shutdown thread:
+                    // `(signal, wait_deadline, diag_budget)`.
+                    let mut shutdown: Option<(libc::c_int, Instant, Duration)> = None;
                     loop {
-                        // SAFETY: reads into the unfilled rest of a local buffer.
-                        let n = unsafe { libc::read(read, record[filled..].as_mut_ptr().cast(), REPORT_SIZE - filled) };
+                        if let Some((sig, wait_deadline, diag_budget)) = shutdown {
+                            // Never block on `REGISTRY` past `wait_deadline` if another thread
+                            // stalls while holding it.
+                            let Some(mut reg) = try_lock_registry_until(wait_deadline) else {
+                                finalize_deferred_shutdown(sig, diag_budget, Vec::new(), Vec::new(), true);
+                            };
+                            if Instant::now() >= wait_deadline {
+                                let (diagnostics, unretired) = snapshot_shutdown_state(&mut reg, sig);
+                                drop(reg);
+                                finalize_deferred_shutdown(sig, diag_budget, diagnostics, unretired, false);
+                            }
+                            if !reg.commands.iter().any(|c| c.is_live_eligible(sig)) {
+                                let diagnostics: Vec<String> = reg.shutdown_unconfirmed.drain(..).collect();
+                                drop(reg);
+                                finalize_deferred_shutdown(sig, diag_budget, diagnostics, Vec::new(), false);
+                            }
+                            drop(reg);
+                        }
+
+                        let mut pfds = [
+                            libc::pollfd { fd: sig_read, events: libc::POLLIN, revents: 0 },
+                            libc::pollfd { fd: wake_read, events: libc::POLLIN, revents: 0 },
+                        ];
+                        let (nfds, timeout_ms) = match shutdown {
+                            None => (1, -1),
+                            Some((_, wait_deadline, _)) => {
+                                let rem = wait_deadline.saturating_duration_since(Instant::now());
+                                if rem.is_zero() {
+                                    continue;
+                                }
+                                (2, rem.as_millis().min(i32::MAX as u128).max(1) as libc::c_int)
+                            }
+                        };
+                        // SAFETY: polling owned pipe descriptors.
+                        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms) };
+                        if rc <= 0 {
+                            continue;
+                        }
+                        if nfds == 2 && (pfds[1].revents & libc::POLLIN) != 0 {
+                            drain_nonblocking_pipe(wake_read);
+                        }
+                        if (pfds[0].revents & libc::POLLIN) == 0 {
+                            continue;
+                        }
+
+                        // SAFETY: reads into the unfilled rest of a local buffer from a nonblocking pipe.
+                        let n = unsafe { libc::read(sig_read, record[filled..].as_mut_ptr().cast(), REPORT_SIZE - filled) };
                         if n <= 0 {
                             continue;
                         }
@@ -1133,23 +3258,70 @@ fn forwarder() -> io::Result<()> {
                         drop(READER_GATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
                         let signal = libc::c_int::from(record[0]);
                         let arrival = u64::from_ne_bytes(record[8..].try_into().expect("eight bytes"));
-                        let mut registry = registry();
+                        let mut registry = match shutdown {
+                            Some((shutdown_sig, wait_deadline, diag_budget)) => match try_lock_registry_until(wait_deadline) {
+                                Some(reg) => reg,
+                                None => finalize_deferred_shutdown(shutdown_sig, diag_budget, Vec::new(), Vec::new(), true),
+                            },
+                            None => registry(),
+                        };
                         let (targets, goes_on) = decide(&mut registry.commands, arrival, signal);
                         for (group, leader) in &targets {
-                            // SAFETY: the group (or a leader's PID) is that of a command whose
-                            // leader is not reaped yet, and cannot be while this lock is held.
-                            unsafe { libc::kill(if *leader { *group } else { -group }, signal) };
+                            if u32::try_from(*group).is_ok_and(|pid| inspect_waitable_pid(pid) == Waitability::Waitable) {
+                                // SAFETY: the group (or a leader's PID) is that of a command whose
+                                // leader was just confirmed waitable and cannot be reaped while
+                                // this lock is held.
+                                unsafe { libc::kill(if *leader { *group } else { -group }, signal) };
+                            }
                         }
                         // Stack still owes the signal its end once the command is done, also
                         // when the command was unnamed (it was exiting) before this was read:
                         // what runs it must not take the command's own exit as the outcome.
-                        if goes_on {
-                            let _ = TERMINATION.compare_exchange(0, signal, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst);
+                        let already_shutting_down = registry.shutting_down.is_some();
+                        let has_eligible_live_passing = registry
+                            .commands
+                            .iter()
+                            .any(|c| c.is_live_eligible(signal) && c.received(arrival, signal));
+                        // When this signal ends Stack (`!goes_on`), collect any unconfirmed
+                        // cleanup reports saved on eligible `passing` commands still waiting in
+                        // the registry (including `Phase::Reaped { until }` entries retiring ahead
+                        // of dispatch, even if reports arrive out of order) before
+                        // `forget_settled` can remove them or Stack terminates.
+                        if !goes_on {
+                            let mut pending_diags = Vec::new();
+                            for command in registry.commands.iter_mut() {
+                                if command.passing && command.eligible_for_signal(signal) {
+                                    if let Some((diag, call)) = command.unconfirmed.take() {
+                                        if let Some(call) = call {
+                                            call.mark_shutdown_owned_report();
+                                        }
+                                        pending_diags.push(diag);
+                                    }
+                                }
+                            }
+                            registry.shutdown_unconfirmed.extend(pending_diags);
                         }
-                        if goes_on && !targets.is_empty() {
-                            PASSED_ON.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        }
-                        if goes_on {
+                        let has_pending_reports = !registry.shutdown_unconfirmed.is_empty();
+                        let defer_default = !goes_on && (has_eligible_live_passing || already_shutting_down || has_pending_reports);
+                        if goes_on || defer_default {
+                            if goes_on || has_eligible_live_passing || has_pending_reports {
+                                let _ = TERMINATION.compare_exchange(
+                                    0,
+                                    signal,
+                                    std::sync::atomic::Ordering::SeqCst,
+                                    std::sync::atomic::Ordering::SeqCst,
+                                );
+                                if !targets.is_empty() {
+                                    PASSED_ON.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                }
+                            }
+                            let start_shutdown_waiter = defer_default && !already_shutting_down;
+                            if start_shutdown_waiter {
+                                // Close new command admissions independently of `HANDLED`, then
+                                // advance `HANDLED` so retiring/settling commands make progress
+                                // and subsequent signals (e.g. a second SIGTERM) are still read.
+                                registry.shutting_down = Some(signal);
+                            }
                             ahead.insert(arrival);
                             let mut boundary = HANDLED.load(std::sync::atomic::Ordering::SeqCst);
                             while ahead.remove(&(boundary + 1)) {
@@ -1159,33 +3331,35 @@ fn forwarder() -> io::Result<()> {
                             forget_settled(&mut registry);
                             let _waiting = SETTLED.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                             SETTLED.1.notify_all();
+                            drop(_waiting);
+                            drop(registry);
+                            if start_shutdown_waiter {
+                                #[cfg(test)]
+                                on_shutdown_wait_start();
+                                let total = shutdown_wait_limit();
+                                let diag_budget = shutdown_diagnostic_budget(total);
+                                let wait_deadline = Instant::now() + total.saturating_sub(diag_budget);
+                                shutdown = Some((signal, wait_deadline, diag_budget));
+                            }
                             continue;
                         }
-                        // SAFETY: restore the default action, unblock it here and raise it in
-                        // this thread, which ends stack; the lock is held until then.
-                        unsafe {
-                            libc::signal(signal, libc::SIG_DFL);
-                            let mut set: libc::sigset_t = std::mem::zeroed();
-                            libc::sigemptyset(&mut set);
-                            libc::sigaddset(&mut set, signal);
-                            libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
-                            libc::raise(signal);
-                        }
                         drop(registry);
+                        terminate_for_signal(signal);
                     }
                 })
                 .map_err(|e| e.to_string())?;
             WAKE.store(fds[1], std::sync::atomic::Ordering::SeqCst);
+            SHUTDOWN_WAKE.store(wake_fds[1], std::sync::atomic::Ordering::SeqCst);
             install_forwarding(report_signal).map(|_| ()).map_err(|e| e.to_string())
         })
         .clone()
         .map_err(io::Error::other)
 }
 
-/// What `signal`, numbered `arrival`, does: the groups to pass it on to (its commands still
-/// named or `held`, each with whether it is a `leader` signalled alone), and whether stack goes
-/// on, which it does only when the signal had commands and all of them were `passing`. Each
-/// command it is passed on to counts it.
+/// What `signal`, numbered `arrival`, does: the groups to pass it on to (its commands in
+/// [`Phase::Running`] or [`Phase::Settling`], each with whether it is a `leader` signalled
+/// alone), and whether stack goes on, which it does only when the signal had commands and all
+/// of them were `passing`. Each command it is passed on to counts it.
 #[cfg(unix)]
 fn decide(commands: &mut [Named], arrival: u64, signal: libc::c_int) -> (Vec<(i32, bool)>, bool) {
     let mut targets = Vec::new();
@@ -1193,7 +3367,7 @@ fn decide(commands: &mut [Named], arrival: u64, signal: libc::c_int) -> (Vec<(i3
     for command in commands.iter_mut().filter(|c| c.received(arrival, signal)) {
         any = true;
         all_passing &= command.passing;
-        if command.until.is_none() || command.held {
+        if command.forwards() {
             command.forwarded += 1;
             targets.push((command.group, command.leader));
         }
@@ -1232,14 +3406,69 @@ impl Drop for SpawnHook {
 /// already arrived is still to be handled (see [`settle`]): one that ends stack does so first.
 /// Returns the command with what watches it for the signals passed on to it, which counts
 /// from its naming, not from when its run gets to watching.
+/// Spawn a session-leading user command under `REGISTRY`: prepares [`own_session`] (including
+/// macOS helper pipes + `FD_CLOEXEC`) while `REGISTRY` is held so overlapping spawns cannot
+/// inherit transient control descriptors, then releases `REGISTRY` before the caller finishes
+/// the helper handshake.
 #[cfg(unix)]
-fn spawn_named(command: &mut Command, passing: bool, leader: bool, spawn: impl FnOnce(&mut Command) -> io::Result<Child>) -> io::Result<(Child, Passed)> {
-    let (mut registry, since) = admitted();
+fn spawn_named_session(
+    command: &mut Command,
+    caller_mask: libc::sigset_t,
+    spawn: impl FnOnce(&mut Command) -> io::Result<Child>,
+) -> io::Result<(Child, Passed, PendingSessionHelper)> {
+    use std::os::unix::process::CommandExt;
+    check_sigchld_waitable()?;
+    let (mut registry, since) = admitted()?;
     #[cfg(test)]
     stage(Stage::Admitted);
+    let pending = own_session(command)?;
+    // SAFETY: sigprocmask is async-signal-safe, as pre_exec requires; registered after
+    // `own_session` so forwarded signals stay blocked while the helper is forked.
+    unsafe {
+        command.pre_exec(move || os_check(libc::sigprocmask(libc::SIG_SETMASK, &caller_mask, std::ptr::null_mut())));
+    }
+    let program = command.get_program().to_string_lossy().into_owned();
     let child = spawn(command)?;
     let group = child.id() as i32;
-    registry.commands.push(Named { group, passing, since, until: None, leader, forwarded: 0, held: false });
+    registry.commands.push(Named {
+        group,
+        program,
+        passing: true,
+        since,
+        phase: Phase::Running,
+        leader: false,
+        forwarded: 0,
+        unconfirmed: None,
+    });
+    let passed = Passed { group, seen: PASSED_ON.load(std::sync::atomic::Ordering::SeqCst), forwarded: 0, first: None };
+    drop(registry);
+    #[cfg(test)]
+    stage(Stage::Registered);
+    if let Some(hook) = ON_SPAWN.with(|h| h.borrow_mut().take()) {
+        hook(child.id());
+    }
+    Ok((child, passed, pending))
+}
+
+#[cfg(unix)]
+fn spawn_named(command: &mut Command, passing: bool, leader: bool, spawn: impl FnOnce(&mut Command) -> io::Result<Child>) -> io::Result<(Child, Passed)> {
+    check_sigchld_waitable()?;
+    let (mut registry, since) = admitted()?;
+    #[cfg(test)]
+    stage(Stage::Admitted);
+    let program = command.get_program().to_string_lossy().into_owned();
+    let child = spawn(command)?;
+    let group = child.id() as i32;
+    registry.commands.push(Named {
+        group,
+        program,
+        passing,
+        since,
+        phase: Phase::Running,
+        leader,
+        forwarded: 0,
+        unconfirmed: None,
+    });
     let passed = Passed { group, seen: PASSED_ON.load(std::sync::atomic::Ordering::SeqCst), forwarded: 0, first: None };
     drop(registry);
     #[cfg(test)]
@@ -1256,62 +3485,168 @@ fn spawn_named(command: &mut Command, passing: bool, leader: bool, spawn: impl F
 /// and [`HANDLED`] moves only under it, so until it is released no report handled meanwhile
 /// can change the decision. Settling waits without the lock, then decides again.
 #[cfg(unix)]
-fn admitted() -> (std::sync::MutexGuard<'static, Registry>, u64) {
+fn admitted() -> io::Result<(std::sync::MutexGuard<'static, Registry>, u64)> {
     loop {
         #[cfg(test)]
         stage(Stage::Deciding);
         let registry = registry();
+        if let Some(signal) = registry.shutting_down {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                format!("process is shutting down after signal {signal}"),
+            ));
+        }
         let arrival = ARRIVALS.load(std::sync::atomic::Ordering::SeqCst);
         if HANDLED.load(std::sync::atomic::Ordering::SeqCst) >= arrival {
-            return (registry, arrival);
+            return Ok((registry, arrival));
         }
         drop(registry);
         settle(arrival);
     }
 }
 
-/// Unname `child`'s group and end it, reaping it under the registry's lock, so the group is
+/// Unname `child`'s group and end it, reaping it under the registry's lock so the group is
 /// never signalled once its ID may be reused. A signal that arrived while it was named still
 /// counts it (see [`Named`]), and is handled before this returns (see [`settle`]): what ran the
 /// command then sees it in [`passed_on`].
 ///
-/// `cut_short`: the command is killed now, with its group. Otherwise it has exited, and what it
-/// started in its group is left running, as a shell leaves it, unless a signal was the
-/// command's: one passed on to it while it ran, or one that arrived by the time it was unnamed,
-/// however late that is handled. Its leader is reaped only once every such signal was handled,
-/// so until then its group is still its own and `held`, still signalled; if a signal was its,
-/// the group is killed before the reaping.
+/// - `cut_short`: the command was ended by a deadline, cancellation, signal grace expiry, or
+///   wait error. If it leads a session (`child.session`), the whole session is swept outside
+///   the registry lock while the leader stays waitable.
+/// - `!cut_short`: the wrapper exited on its own. Arrivals up to retirement are settled first
+///   (keeping the leader waitable in [`Phase::Settling`]); if any forwarded signal was this
+///   command's (`named.forwarded > 0`), it counts as cut short too and its session is swept
+///   outside the lock. Otherwise, secondary groups are left untouched; the primary group is
+///   still killed when `kill_group` is set (captured/timed runs), or left running when false
+///   (`run_attached` and `output_within`).
 #[cfg(unix)]
-fn retire(child: &mut OwnedChild, cut_short: bool) {
+fn retire(child: &mut OwnedChild, cut_short: bool, kill_group: bool) {
     #[cfg(test)]
     stage(Stage::Retiring);
-    let group = child.child.id() as i32;
+    let group = child.pid() as i32;
+    let mut cut_short = cut_short || cancelled();
     let mut registry = registry();
-    let until = ARRIVALS.load(std::sync::atomic::Ordering::SeqCst);
+    let mut until = ARRIVALS.load(std::sync::atomic::Ordering::SeqCst);
     let mut leader = false;
-    if let Some(named) = registry.commands.iter_mut().find(|c| c.group == group && c.until.is_none()) {
-        named.until = Some(until);
-        named.held = !cut_short;
+    let mut already_forwarded = false;
+    let mut needs_settle = false;
+    if let Some(named) = registry.commands.iter_mut().find(|c| c.group == group && c.phase == Phase::Running) {
         leader = named.leader;
+        already_forwarded = named.forwarded > 0;
+        if cut_short || already_forwarded {
+            named.phase = Phase::Sweeping;
+        } else {
+            named.phase = Phase::Settling;
+            needs_settle = true;
+        }
     }
-    let signalled = cut_short || {
-        // Waits without the lock, which handling takes; the unreaped leader keeps the group's ID.
+    let mut was_signalled = already_forwarded;
+    if needs_settle {
+        // Keep the command eligible for new arrivals in `Phase::Settling` until either a
+        // forwarded signal arrives for it, cancellation fires, or all in-flight arrivals have
+        // been handled under `REGISTRY`, closing the natural-exit vs sweep decision atomically.
+        loop {
+            if cancelled() {
+                cut_short = true;
+                if let Some(named) = registry.commands.iter_mut().find(|c| c.group == group && c.phase == Phase::Settling) {
+                    named.phase = Phase::Sweeping;
+                }
+                break;
+            }
+            let pending = ARRIVALS.load(std::sync::atomic::Ordering::SeqCst);
+            if HANDLED.load(std::sync::atomic::Ordering::SeqCst) >= pending {
+                until = pending;
+                if let Some(named) = registry.commands.iter_mut().find(|c| c.group == group && c.phase == Phase::Settling) {
+                    was_signalled = named.forwarded > 0;
+                    named.phase = Phase::Sweeping;
+                }
+                break;
+            }
+            drop(registry);
+            settle(pending);
+            #[cfg(test)]
+            on_after_settle();
+            registry = self::registry();
+            let Some(named) = registry.commands.iter_mut().find(|c| c.group == group && c.phase == Phase::Settling) else {
+                break;
+            };
+            if named.forwarded > 0 {
+                was_signalled = true;
+                named.phase = Phase::Sweeping;
+                break;
+            }
+        }
+    }
+
+    let sweep_session = child.session && !leader && (cut_short || was_signalled);
+    let kill_primary = kill_group || cut_short || was_signalled;
+
+    if sweep_session {
+        // Kill the pinned primary group immediately, then drop the registry lock before running
+        // the bounded session sweep so unrelated spawns and signal forwarding are never blocked.
+        child.kill_primary_group();
         drop(registry);
-        settle(until);
+        #[cfg(test)]
+        on_sweep();
+        child.sweep_session();
         registry = self::registry();
-        let held = registry.commands.iter_mut().find(|c| c.group == group && c.held);
-        held.is_some_and(|named| {
-            named.held = false;
-            named.forwarded > 0
-        })
-    };
-    match (signalled, leader) {
-        (true, false) => child.terminate(),
-        (true, true) => child.terminate_leader(),
-        (false, _) => child.reap(),
+    } else {
+        // Ordinary completion (or a command without a session sweep): keep secondary groups alive.
+        child.session = false;
+        if kill_primary {
+            if leader {
+                child.kill_leader_only();
+            } else {
+                child.kill_primary_group();
+            }
+        }
     }
+
+    // Coordinate the lifecycle transition with a nonblocking reap under `REGISTRY`. If the
+    // leader has not finished exiting yet (e.g. just signalled or stuck in a kernel wait), wait
+    // boundedly outside `REGISTRY` while keeping it unreaped and in `Phase::Sweeping`, then hand
+    // off to a detached reaper thread if it still has not exited.
+    if !child.try_reap() {
+        drop(registry);
+        child.wait_exited_unreaped(REAP_LIMIT);
+        registry = self::registry();
+        if !child.try_reap() {
+            child.handoff_reaper();
+        }
+        until = ARRIVALS.load(std::sync::atomic::Ordering::SeqCst);
+    } else if sweep_session || cut_short || was_signalled || !child.cleanup.confirmed() {
+        until = ARRIVALS.load(std::sync::atomic::Ordering::SeqCst);
+    }
+
+    let shutting_down = registry.shutting_down.is_some();
+    let mut immediate_diagnostic = None;
+    if let Some(named) = registry.commands.iter_mut().find(|c| c.group == group && c.phase == Phase::Sweeping) {
+        if named.passing && !child.cleanup.confirmed() {
+            if let Some(diag) = format_shutdown_diagnostic(&named.program, named.group, &child.cleanup, child.reap_error.as_deref()) {
+                let call = current_call();
+                if shutting_down {
+                    if let Some(call) = call {
+                        call.mark_shutdown_owned_report();
+                    }
+                    immediate_diagnostic = Some(diag);
+                } else {
+                    named.unconfirmed = Some((diag, call));
+                }
+            }
+        }
+        named.phase = Phase::Reaped { until };
+    }
+    if let Some(diag) = immediate_diagnostic {
+        registry.shutdown_unconfirmed.push(diag);
+    }
+    let notify_shutdown = registry.shutting_down.is_some();
     forget_settled(&mut registry);
     drop(registry);
+    if notify_shutdown {
+        notify_shutdown_waiter();
+    }
+    // Shut down any macOS in-session helper strictly outside `REGISTRY`.
+    child.shutdown_helper();
     settle(until);
 }
 
@@ -1319,7 +3654,10 @@ fn retire(child: &mut OwnedChild, cut_short: bool) {
 #[cfg(unix)]
 fn forget_settled(registry: &mut Registry) {
     let handled = HANDLED.load(std::sync::atomic::Ordering::SeqCst);
-    registry.commands.retain(|c| c.held || c.until.is_none_or(|until| until > handled));
+    registry.commands.retain(|c| match c.phase {
+        Phase::Running | Phase::Settling | Phase::Sweeping => true,
+        Phase::Reaped { until } => until > handled,
+    });
 }
 
 /// The signals `run_with_deadline` and `output` pass on to their command.
@@ -1401,8 +3739,10 @@ fn restore_dispositions(previous: &[(libc::c_int, libc::sigaction)]) {
 }
 
 /// Run a command on the caller's stdout and stderr until it exits or `timeout` elapses, then
-/// kill its whole process group. The command gets its own group so descendants are stopped
-/// too; it therefore cannot read the terminal (stdin is empty). Interrupt, terminate and
+/// kill its whole process group. The command gets its own group, in a session of its own, so
+/// descendants are stopped too, and when it is cut short also those that moved to another group
+/// of that session, as each `mise run` task does (see [`end_session`]); it therefore cannot
+/// read the terminal (stdin is empty). Interrupt, terminate and
 /// hangup signals stack receives meanwhile are passed on to the group, unless ignored, and the
 /// group is killed once [`CANCEL_GRACE`] passes or a second one comes.
 ///
@@ -1412,8 +3752,7 @@ fn restore_dispositions(previous: &[(libc::c_int, libc::sigaction)]) {
 /// with the caller's signal mask. Returns the exit code (128 + the signal for a command a
 /// signal ended) and whether the deadline passed.
 #[cfg(unix)]
-pub fn run_with_deadline(command: &mut Command, timeout: Duration) -> io::Result<(Option<i32>, bool)> {
-    use std::os::unix::process::CommandExt;
+pub fn run_with_deadline(command: &mut Command, timeout: Duration) -> io::Result<DeadlineRun> {
     forwarder()?;
     let held = forwarded_set();
     let caller_mask = set_mask(libc::SIG_BLOCK, &held)?;
@@ -1426,40 +3765,46 @@ pub fn run_with_deadline(command: &mut Command, timeout: Duration) -> io::Result
         timeout: Duration,
         held: &libc::sigset_t,
         caller_mask: libc::sigset_t,
-    ) -> io::Result<(Option<i32>, bool)> {
-        command.process_group(0).stdin(Stdio::null());
-        // SAFETY: sigprocmask is async-signal-safe, as pre_exec requires.
-        unsafe {
-            command.pre_exec(move || os_check(libc::sigprocmask(libc::SIG_SETMASK, &caller_mask, std::ptr::null_mut())));
-        }
-        let (child, mut passed) = spawn_named(command, true, false, Command::spawn)?;
-        let mut child = OwnedChild::new(child);
-        let mut watch = ExitWatch::new(&child.child);
+    ) -> io::Result<DeadlineRun> {
+        command.stdin(Stdio::null());
+        let (child, mut passed, pending) = spawn_named_session(command, caller_mask, Command::spawn)?;
+        let mut child = OwnedChild::leading_session(child, pending);
+        let mut watch = ExitWatch::new(child.pid());
+        // Returns Ok((timed_out, cut_short)).
         let waited = set_mask(libc::SIG_SETMASK, &caller_mask).and_then(|_| {
             let start = Instant::now();
             loop {
-                if exited(&child.child)? {
-                    break Ok(false);
+                if child.check_exited()? {
+                    break Ok((false, false));
                 }
                 if start.elapsed() >= timeout {
-                    break Ok(true);
+                    break Ok((true, true));
                 }
                 // Stopped after a passed-on signal: killed below, not reported as timed out.
                 if passed.expired() {
-                    break Ok(false);
+                    break Ok((false, true));
                 }
                 watch.wait(EXIT_CHECK_INTERVAL);
             }
         });
         let _ = set_mask(libc::SIG_BLOCK, held);
-        retire(&mut child, true);
-        let timed_out = waited?;
+        let cut_short = !matches!(waited, Ok((false, false)));
+        retire(&mut child, cut_short, true);
+        let (timed_out, _) = waited.map_err(|e| wrap_wait_error(e, &child))?;
+        if !timed_out && child.status.is_none() {
+            return Err(wrap_wait_error(missing_exit_status_error(&child), &child));
+        }
         // Like a shell: a command ended by a signal reports 128 + its number.
         let code = child.status.and_then(|status| {
             use std::os::unix::process::ExitStatusExt;
             status.code().or_else(|| status.signal().map(|s| 128 + s))
         });
-        Ok((if timed_out { None } else { code }, timed_out))
+        Ok(DeadlineRun {
+            exit_code: if timed_out { None } else { code },
+            timed_out,
+            cleanup: child.cleanup.clone(),
+            reap_error: child.reap_error.clone(),
+        })
     }
 }
 
@@ -1477,7 +3822,7 @@ pub fn run_with_deadline(command: &mut Command, timeout: Duration) -> io::Result
 /// interrupts directly; a SIGTERM sent to stack alone is passed on to the command itself.
 #[cfg(unix)]
 pub fn run_attached(command: &mut Command) -> io::Result<std::process::ExitStatus> {
-    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::os::unix::process::CommandExt;
     forwarder()?;
     // SAFETY: isatty only inspects the descriptor.
     let terminal = [libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO].into_iter().any(|fd| unsafe { libc::isatty(fd) } == 1);
@@ -1497,10 +3842,10 @@ pub fn run_attached(command: &mut Command) -> io::Result<std::process::ExitStatu
             return Err(e);
         }
     };
-    let mut watch = ExitWatch::new(&child.child);
+    let mut watch = ExitWatch::new(child.pid());
     // Whether the command was stopped after a passed-on signal, rather than exiting.
     let waited = set_mask(libc::SIG_SETMASK, &caller_mask).and_then(|_| loop {
-        if exited(&child.child)? {
+        if child.check_exited()? {
             break Ok(false);
         }
         if passed.expired() {
@@ -1510,11 +3855,12 @@ pub fn run_attached(command: &mut Command) -> io::Result<std::process::ExitStatu
     });
     let _ = set_mask(libc::SIG_BLOCK, &held);
     // One that exited keeps what it started unless a signal was its, which `retire` decides.
-    retire(&mut child, !matches!(waited, Ok(false)));
+    retire(&mut child, !matches!(waited, Ok(false)), false);
     let _ = set_mask(libc::SIG_SETMASK, &caller_mask);
-    waited?;
-    // A child whose status could not be read was killed at the latest by `terminate`.
-    Ok(child.status.unwrap_or_else(|| std::process::ExitStatus::from_raw(libc::SIGKILL)))
+    let _ = waited.map_err(|e| wrap_wait_error(e, &child))?;
+    child
+        .status
+        .ok_or_else(|| wrap_wait_error(missing_exit_status_error(&child), &child))
 }
 
 #[cfg(not(unix))]
@@ -1580,19 +3926,23 @@ fn output_within(command: &mut Command, timeout: Duration) -> io::Result<Output>
             // A command that finished may have started something meant to outlive it, as a
             // supervisor client starts the supervisor; only a command cut short loses its group,
             // or one a signal was passed on to, which then ends stack (see `retire`).
-            retire(child, timed_out);
+            retire(child, timed_out, false);
             retired = true;
         })
     });
     // `collect` may have failed before its teardown ran; then nothing it started is kept.
     let _ = set_mask(libc::SIG_BLOCK, &held);
     if !retired {
-        retire(&mut child, true);
+        retire(&mut child, true, false);
     }
     let _ = set_mask(libc::SIG_SETMASK, &caller_mask);
-    let piped = piped?;
+    let piped = piped.map_err(|e| wrap_wait_error(e, &child))?;
+    if !piped.timed_out && child.status.is_none() {
+        return Err(wrap_wait_error(missing_exit_status_error(&child), &child));
+    }
     Ok(Output {
-        // A child whose status could not be read was killed at the latest by `terminate`.
+        // When timed out and handed off to a background reaper without an immediate exit status,
+        // represent the cut-short provider as SIGKILLed.
         status: child.status.unwrap_or_else(|| std::process::ExitStatus::from_raw(libc::SIGKILL)),
         stdout: piped.stdout.into_bytes(),
         stderr: piped.stderr.into_bytes(),
@@ -1617,7 +3967,7 @@ pub fn run_detached(command: &mut Command, wait: Duration) -> io::Result<Option<
         });
     }
     let mut child = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
-    let mut watch = ExitWatch::new(&child);
+    let mut watch = ExitWatch::new(child.id());
     let start = Instant::now();
     loop {
         if let Some(status) = child.try_wait()? {
@@ -1639,7 +3989,7 @@ pub fn run_detached(command: &mut Command, wait: Duration) -> io::Result<Option<
 }
 
 #[cfg(not(unix))]
-pub fn run_with_deadline(_: &mut Command, _: Duration) -> io::Result<(Option<i32>, bool)> {
+pub fn run_with_deadline(_: &mut Command, _: Duration) -> io::Result<DeadlineRun> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "command deadlines currently require Unix"))
 }
 
@@ -1661,17 +4011,17 @@ mod tests {
     use super::*;
 
     /// Whether `pid` still runs, as [`ends_soon`] judges it: a process that exited but is not yet
-    /// reaped (a zombie, which `kill(pid, 0)` still finds) runs no more, so it does not count.
+    /// reaped (a zombie, which `kill(pid, 0)` still finds) runs no more, so it does not count on
+    /// either Linux or Darwin.
     fn alive(pid: i32) -> bool {
-        u32::try_from(pid).is_ok_and(crate::state::pid_alive)
+        u32::try_from(pid).is_ok_and(|p| crate::procinfo::process(p).is_some())
     }
 
-    /// Whether `pid` ends within a second. A killed process finishes exiting after the signal is
-    /// sent, and one that was orphaned then stays a zombie until its new parent reaps it. Neither
-    /// runs again: on Linux `pid_alive` counts a zombie as gone; elsewhere this waits for the reap.
+    /// Whether `pid` ends within a second (treating zombies as already ended on both Linux and
+    /// Darwin so tests never wait on external reaping).
     fn ends_soon(pid: u32) -> bool {
         let deadline = Instant::now() + Duration::from_secs(1);
-        while crate::state::pid_alive(pid) {
+        while crate::procinfo::process(pid).is_some() {
             if Instant::now() >= deadline {
                 return false;
             }
@@ -1860,7 +4210,7 @@ mod tests {
         assert_eq!(codes, (0..8).map(Some).collect::<Vec<_>>());
         // Other tests may run commands meanwhile; once all are done nothing stays named.
         let until = Instant::now() + Duration::from_secs(20);
-        while registry().commands.iter().any(|c| c.until.is_none()) {
+        while registry().commands.iter().any(|c| !matches!(c.phase, Phase::Reaped { .. })) {
             assert!(Instant::now() < until, "commands stayed named");
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -1868,34 +4218,51 @@ mod tests {
 
     #[test]
     fn a_signal_is_decided_by_the_commands_named_when_it_arrived() {
-        let named = |group, passing, since, until| Named { group, passing, since, until, leader: false, forwarded: 0, held: false };
+        let named = |group, passing, since, phase| Named {
+            group,
+            program: String::new(),
+            passing,
+            since,
+            phase,
+            leader: false,
+            forwarded: 0,
+            unconfirmed: None,
+        };
         let term = libc::SIGTERM;
         // exec's command (passing) and a provider command, both named from arrival 0.
-        let mut commands = vec![named(10, true, 0, None), named(20, false, 0, None)];
+        let mut commands = vec![named(10, true, 0, Phase::Running), named(20, false, 0, Phase::Running)];
         assert_eq!(decide(&mut commands, 1, term), (vec![(10, false), (20, false)], false), "reaches both, ends stack");
-        // The provider command is unnamed at arrival 1: a signal numbered 1 is still its,
+        // The provider command is reaped at arrival 1: a signal numbered 1 is still its,
         // so it still ends stack, but its group is no longer signalled.
-        commands[1].until = Some(1);
+        commands[1].phase = Phase::Reaped { until: 1 };
         assert_eq!(decide(&mut commands, 1, term), (vec![(10, false)], false));
         // One that arrived after only reaches exec's command, and stack goes on.
         assert_eq!(decide(&mut commands, 2, term), (vec![(10, false)], true));
         // Each command counts what was passed on to it.
         assert_eq!((commands[0].forwarded, commands[1].forwarded), (3, 1));
-        // A user's command unnamed as it exited, after the signal arrived for it: nothing is
+        // A user's command reaped as it exited, after the signal arrived for it: nothing is
         // signalled, but the signal was its, so stack goes on and owes the signal its end.
-        assert_eq!(decide(&mut [named(50, true, 0, Some(3))], 3, term), (vec![], true));
-        // One unnamed but `held`, its leader not yet reaped, is still signalled, and counts it.
-        let mut held = [Named { held: true, ..named(60, true, 0, Some(3)) }];
+        assert_eq!(decide(&mut [named(50, true, 0, Phase::Reaped { until: 3 })], 3, term), (vec![], true));
+        // One settling, its leader not yet reaped and natural-exit decision still open, stays
+        // eligible for subsequent arrivals and forwards to its group until closed into Reaped.
+        let mut held = [named(60, true, 0, Phase::Settling)];
         assert_eq!(decide(&mut held, 3, term), (vec![(60, false)], true));
-        assert_eq!(decide(&mut held, 4, term), (vec![], false), "but not for a signal after it was unnamed");
-        assert_eq!(held[0].forwarded, 1);
+        assert_eq!(decide(&mut held, 4, term), (vec![(60, false)], true));
+        assert_eq!(held[0].forwarded, 2);
+        held[0].phase = Phase::Reaped { until: 4 };
+        assert_eq!(decide(&mut held, 5, term), (vec![], false), "once closed into Reaped, later arrivals are not its");
+        // One sweeping its session outside the registry lock keeps stack from taking the default
+        // action if a signal arrives during the sweep, without forwarding to its killed group.
+        let mut sweeping = [named(70, true, 0, Phase::Sweeping)];
+        assert_eq!(decide(&mut sweeping, 5, term), (vec![], true));
+        assert_eq!(sweeping[0].forwarded, 0);
         // A command named after a signal arrived is not its; with no command it ends stack. Such
         // a signal is handled before that command is spawned (see `admitted`).
-        assert_eq!(decide(&mut [named(30, true, 5, None)], 5, term), (vec![], false));
+        assert_eq!(decide(&mut [named(30, true, 5, Phase::Running)], 5, term), (vec![], false));
         assert_eq!(decide(&mut [], 1, term), (vec![], false));
         // A terminal's foreground command is passed SIGTERM alone, as its own PID; the
         // terminal's interrupt already reached it, and still ends stack as it did.
-        let mut attached = vec![Named { leader: true, ..named(40, true, 0, None) }];
+        let mut attached = vec![Named { leader: true, ..named(40, true, 0, Phase::Running) }];
         assert_eq!(decide(&mut attached, 1, term), (vec![(40, true)], true));
         assert_eq!(decide(&mut attached, 2, libc::SIGINT), (vec![], false));
         assert_eq!(decide(&mut attached, 3, libc::SIGHUP), (vec![], false));
@@ -2009,7 +4376,7 @@ mod tests {
     }
 
     /// Wait until `done`, bounded so a schedule that never gets there fails.
-    fn wait_for(what: &str, done: impl Fn() -> bool) {
+    fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
         let until = Instant::now() + Duration::from_secs(20);
         while !done() {
             assert!(Instant::now() < until, "timed out waiting for {what}");
@@ -2226,8 +4593,8 @@ mod tests {
                 (out.signal, out.timed_out)
             }
             Watched::Deadline => {
-                let (code, timed_out) = run_with_deadline(&mut command, Duration::from_secs(40)).unwrap();
-                (code.map(|c| c - 128), timed_out)
+                let run = run_with_deadline(&mut command, Duration::from_secs(40)).unwrap();
+                (run.exit_code.map(|c| c - 128), run.timed_out)
             }
             Watched::Attached => (run_attached(&mut command).unwrap().signal(), false),
         };
@@ -2458,6 +4825,3230 @@ mod tests {
         unsafe { libc::kill(pid, libc::SIGKILL) };
         let quick = run_detached(Command::new("sh").args(["-c", "exit 4"]), Duration::from_secs(10)).unwrap();
         assert_eq!(quick.and_then(|s| s.code()), Some(4));
+    }
+
+    /// Starts two gated workers (each polling `$1/release` with a 60s outer watchdog so survivors
+    /// exit on gate release without PID-based teardown signals): one moved to a secondary process
+    /// group of its own (as `mise run` moves a task) and ignoring SIGTERM, and one detached in a
+    /// session of its own. Records `pid pgid leader_sid` in `$1/moved` and `$1/left`.
+    const SCATTERS: &str = r#"
+        perl -e 'setpgrp(0, 0); $SIG{TERM} = "IGNORE"; open my $f, ">", "$ARGV[0].tmp" or die; print $f "$$ ", getpgrp(0), " $ARGV[1]\n"; close $f; rename "$ARGV[0].tmp", $ARGV[0]; my $end = time() + 60; while (!-e $ARGV[2] && time() < $end) { select(undef, undef, undef, 0.02); }' "$1/moved" "$$" "$1/release" >/dev/null 2>&1 &
+        perl -MPOSIX -e 'setsid(); open my $f, ">", "$ARGV[0].tmp" or die; print $f "$$ ", getpgrp(0), " $ARGV[1]\n"; close $f; rename "$ARGV[0].tmp", $ARGV[0]; my $end = time() + 60; while (!-e $ARGV[2] && time() < $end) { select(undef, undef, undef, 0.02); }' "$1/left" "$$" "$1/release" >/dev/null 2>&1 &
+        until [ -s "$1/moved" ] && [ -s "$1/left" ]; do sleep 0.05; done
+    "#;
+
+    /// Parse a `pid pgid leader_sid` record written by [`SCATTERS`].
+    fn parse_pid_pgid_sid(path: &std::path::Path) -> (u32, u32, u32) {
+        let raw = std::fs::read_to_string(path).unwrap();
+        let nums: Vec<u32> = raw.split_whitespace().map(|s| s.parse().unwrap()).collect();
+        assert_eq!(nums.len(), 3, "expected pid pgid sid in {}: {raw:?}", path.display());
+        (nums[0], nums[1], nums[2])
+    }
+
+    /// Run [`SCATTERS`], then `then`, under each kind of deadline run; asserts `moved` actually
+    /// joined a secondary group (`pgid == pid != leader_sid`) and `left` started its own group,
+    /// returning the temp directory (keeping `$1/release` valid until drop), whether it timed out,
+    /// and the two PIDs.
+    fn scatter(deadline_run: bool, then: &str, timeout: Duration) -> (tempfile::TempDir, bool, u32, u32) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut command = Command::new("sh");
+        command.args(["-c", &format!("{SCATTERS}\n{then}"), "sh"]).arg(dir.path());
+        let timed_out = if deadline_run {
+            run_with_deadline(&mut command, timeout).unwrap().timed_out
+        } else {
+            capture_redacted(&mut command, timeout, 1024, None).unwrap().timed_out
+        };
+        let (moved_pid, moved_pgid, moved_sid) = parse_pid_pgid_sid(&dir.path().join("moved"));
+        let (left_pid, left_pgid, left_leader) = parse_pid_pgid_sid(&dir.path().join("left"));
+        assert_eq!(moved_pgid, moved_pid, "moved worker did not enter its own process group");
+        assert_ne!(moved_pgid, moved_sid, "moved worker stayed in leader's primary group");
+        assert_eq!(left_pgid, left_pid, "detached worker did not start its own group");
+        assert_ne!(left_pid, left_leader);
+        (dir, timed_out, moved_pid, left_pid)
+    }
+
+    #[test]
+    fn a_users_command_cut_short_ends_what_moved_to_another_group_but_not_what_left_its_session() {
+        struct ReleaseOnDrop(std::path::PathBuf);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.0, "go\n");
+            }
+        }
+        let mut sentinel = Sentinel::start();
+        for deadline_run in [false, true] {
+            let start = Instant::now();
+            let (dir, timed_out, moved, left) = scatter(deadline_run, "wait", Duration::from_secs(2));
+            let _release = ReleaseOnDrop(dir.path().join("release"));
+            assert!(timed_out && start.elapsed() < Duration::from_secs(8), "deadline_run={deadline_run}");
+            assert!(ends_soon(moved), "deadline_run={deadline_run}: {moved} moved to another group and survived");
+            let detached = alive(left as i32);
+            let _ = std::fs::write(dir.path().join("release"), "go\n");
+            assert!(detached, "deadline_run={deadline_run}: {left} left the session and was killed");
+        }
+        assert!(sentinel.alive(), "an unrelated process was signalled");
+    }
+
+    #[test]
+    fn a_users_command_that_ends_in_time_leaves_what_moved_to_another_group() {
+        struct ReleaseOnDrop(std::path::PathBuf);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.0, "go\n");
+            }
+        }
+        for deadline_run in [false, true] {
+            let (dir, timed_out, moved, left) = scatter(deadline_run, "exit 0", Duration::from_secs(30));
+            let _release = ReleaseOnDrop(dir.path().join("release"));
+            let kept = alive(moved as i32) && alive(left as i32);
+            let _ = std::fs::write(dir.path().join("release"), "go\n");
+            assert!(!timed_out && kept, "deadline_run={deadline_run}");
+        }
+    }
+
+    /// On macOS, the in-session helper uses the kernel's same-session `setpgid` check before
+    /// `kill(0, SIGKILL)`: asking it to target a live process group in another session (as if a
+    /// secondary PGID were recycled) is refused by XNU without delivering any signal, while a
+    /// secondary group inside the command's own session is killed, and shutting down the helper
+    /// leaves no helper process behind.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_session_helper_refuses_other_session_group_and_kills_same_session_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let moved_file = dir.path().join("moved");
+        let mut bystander = Sentinel::start();
+        let bystander_pgid = bystander.0.id();
+        let mut command = Command::new("sh");
+        let script = r#"
+            perl -e 'setpgrp(0, 0); $SIG{TERM} = "IGNORE"; exec @ARGV' sh -c 'echo $$ >"$1.tmp" && mv "$1.tmp" "$1"; exec sleep 60' sh "$1" >/dev/null 2>&1 &
+            until [ -s "$1" ]; do sleep 0.05; done
+            exec sleep 60
+        "#;
+        command.args(["-c", script, "sh"]).arg(&moved_file).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let pending = own_session(&mut command).unwrap();
+        let mut child = command.spawn().unwrap();
+        let mut helper = pending.finish(child.id());
+        let helper_pid = helper.pid().expect("in-session helper started");
+        assert_eq!(crate::procinfo::session(helper_pid), Some(child.id()));
+        wait_for("secondary-group worker to start", || moved_file.exists());
+        let worker_pid = pid_in(&moved_file).unwrap() as u32;
+        let worker = crate::procinfo::process(worker_pid).unwrap();
+        assert_eq!(crate::procinfo::session(worker_pid), Some(child.id()));
+        assert_ne!(worker.group, child.id());
+
+        // Attempting to target the helper's own PGID is refused as Unbound (never Gone).
+        let own_group = helper.kill_group(helper_pid, Duration::from_secs(2));
+        assert!(matches!(own_group, crate::stopping::SessionSignal::Unbound(_)), "{own_group:?}");
+
+        // Attempting to target a live PGID in another session (simulating PGID reuse) is rejected
+        // by XNU's setpgid same-session check: bystander receives zero signals.
+        let refused = helper.kill_group(bystander_pgid, Duration::from_secs(2));
+        assert_eq!(refused, crate::stopping::SessionSignal::Gone);
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(bystander.alive(), "helper signalled a process group in another session");
+
+        // Targeting the secondary group inside the command's own session succeeds.
+        // Note: `child` (`exec sleep 60`) is still alive and does not reap `worker_pid`, so
+        // `worker_pid` transitions to a zombie; `procinfo::process` treats zombies as gone.
+        let killed = helper.kill_group(worker.group, Duration::from_secs(2));
+        assert_eq!(killed, crate::stopping::SessionSignal::Delivered);
+        wait_for("same-session worker to exit", || crate::procinfo::process(worker_pid).is_none());
+
+        // Shutting down the helper exits it promptly before the leader is reaped.
+        helper.shutdown();
+        assert!(ends_soon(helper_pid), "helper {helper_pid} lingered after shutdown");
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(ends_soon(worker_pid), "reparented worker zombie {worker_pid} was not reaped");
+        assert!(bystander.alive());
+    }
+
+    /// Seam test for XNU's `setpgid` -> `enterpgrp` lookup gap: if `setpgid(0, pgid)` succeeds
+    /// after the group number was recycled into another session, the post-join `getsid(0)` check
+    /// catches the foreign SID and returns without calling `kill(0, SIGKILL)`. Also verifies
+    /// lookup/join failure classification and handshake SID validation.
+    #[test]
+    fn disposable_helper_refuses_to_signal_after_recycled_foreign_session_join() {
+        use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering::SeqCst};
+
+        static SID_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static SID_AFTER: AtomicI32 = AtomicI32::new(0);
+        static PGRP_AFTER: AtomicI32 = AtomicI32::new(0);
+        static SETPGID_ERR: AtomicI32 = AtomicI32::new(0);
+        static KILL_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        fn mock_getsid(_: libc::pid_t) -> libc::pid_t {
+            if SID_CALLS.fetch_add(1, SeqCst) == 0 { 100 } else { SID_AFTER.load(SeqCst) }
+        }
+        fn mock_setpgid(_: libc::pid_t, _: libc::pid_t) -> Result<(), libc::c_int> {
+            let err = SETPGID_ERR.load(SeqCst);
+            if err == 0 { Ok(()) } else { Err(err) }
+        }
+        fn mock_getpgrp() -> libc::pid_t {
+            PGRP_AFTER.load(SeqCst)
+        }
+        fn mock_kill() -> libc::c_int {
+            KILL_CALLS.fetch_add(1, SeqCst);
+            0
+        }
+
+        // 1. Successful setpgid that landed in a recycled foreign session (SID 999 != 100):
+        //    must NOT call kill(0, SIGKILL), and exits with DISPOSABLE_EXIT_RECYCLED_SESSION.
+        SID_CALLS.store(0, SeqCst);
+        SID_AFTER.store(999, SeqCst);
+        PGRP_AFTER.store(200, SeqCst);
+        SETPGID_ERR.store(0, SeqCst);
+        KILL_CALLS.store(0, SeqCst);
+        let code = disposable_join_and_kill(200, 300, 150, 100, mock_getsid, mock_setpgid, mock_getpgrp, mock_kill);
+        assert_eq!(code, DISPOSABLE_EXIT_RECYCLED_SESSION);
+        assert_eq!(KILL_CALLS.load(SeqCst), 0, "must never signal after joining a foreign session");
+        assert_eq!(classify_disposable_status(code << 8), HELPER_NOT_IN_SESSION);
+
+        // 2. Post-join getsid(0) lookup error (< 0) -> UNBOUND, never signals.
+        SID_CALLS.store(0, SeqCst);
+        SID_AFTER.store(-1, SeqCst);
+        KILL_CALLS.store(0, SeqCst);
+        let code = disposable_join_and_kill(200, 300, 150, 100, mock_getsid, mock_setpgid, mock_getpgrp, mock_kill);
+        assert_eq!(code, DISPOSABLE_EXIT_UNBOUND);
+        assert_eq!(KILL_CALLS.load(SeqCst), 0);
+        assert_eq!(classify_disposable_status(code << 8), HELPER_UNBOUND);
+
+        // 3. Post-join getpgrp() mismatch -> UNBOUND, never signals.
+        SID_CALLS.store(0, SeqCst);
+        SID_AFTER.store(100, SeqCst);
+        PGRP_AFTER.store(201, SeqCst);
+        KILL_CALLS.store(0, SeqCst);
+        let code = disposable_join_and_kill(200, 300, 150, 100, mock_getsid, mock_setpgid, mock_getpgrp, mock_kill);
+        assert_eq!(code, DISPOSABLE_EXIT_UNBOUND);
+        assert_eq!(KILL_CALLS.load(SeqCst), 0);
+        assert_eq!(classify_disposable_status(code << 8), HELPER_UNBOUND);
+
+        // 4. setpgid EPERM -> NOT_IN_SESSION; unexpected errno (EINVAL) -> UNBOUND.
+        SID_CALLS.store(0, SeqCst);
+        SETPGID_ERR.store(libc::EPERM, SeqCst);
+        KILL_CALLS.store(0, SeqCst);
+        let code = disposable_join_and_kill(200, 300, 150, 100, mock_getsid, mock_setpgid, mock_getpgrp, mock_kill);
+        assert_eq!(code, DISPOSABLE_EXIT_NOT_IN_SESSION);
+        assert_eq!(classify_disposable_status(code << 8), HELPER_NOT_IN_SESSION);
+        SID_CALLS.store(0, SeqCst);
+        SETPGID_ERR.store(libc::EINVAL, SeqCst);
+        let code = disposable_join_and_kill(200, 300, 150, 100, mock_getsid, mock_setpgid, mock_getpgrp, mock_kill);
+        assert_eq!(code, DISPOSABLE_EXIT_UNBOUND);
+        assert_eq!(classify_disposable_status(code << 8), HELPER_UNBOUND);
+        assert_eq!(KILL_CALLS.load(SeqCst), 0);
+
+        // 5. Target matching helper_pid is rejected as invalid -> UNBOUND (never claims Gone).
+        SID_CALLS.store(0, SeqCst);
+        SETPGID_ERR.store(0, SeqCst);
+        let code = disposable_join_and_kill(150, 300, 150, 100, mock_getsid, mock_setpgid, mock_getpgrp, mock_kill);
+        assert_eq!(code, DISPOSABLE_EXIT_INVALID_TARGET);
+        assert_eq!(classify_disposable_status(code << 8), HELPER_UNBOUND);
+        assert_eq!(KILL_CALLS.load(SeqCst), 0);
+
+        // 6. Verified same-session join calls kill(0, SIGKILL) once.
+        SID_CALLS.store(0, SeqCst);
+        SID_AFTER.store(100, SeqCst);
+        PGRP_AFTER.store(200, SeqCst);
+        SETPGID_ERR.store(0, SeqCst);
+        KILL_CALLS.store(0, SeqCst);
+        let code = disposable_join_and_kill(200, 300, 150, 100, mock_getsid, mock_setpgid, mock_getpgrp, mock_kill);
+        assert_eq!(code, DISPOSABLE_EXIT_KILL_FAILED);
+        assert_eq!(KILL_CALLS.load(SeqCst), 1);
+        assert_eq!(classify_disposable_status(libc::SIGKILL), HELPER_KILLED);
+
+        // 7. Handshake validation rejects mismatched SID or helper_pid == leader_pid.
+        let encode = |pid: libc::pid_t, sid: libc::pid_t| {
+            let mut buf = [0u8; std::mem::size_of::<[libc::pid_t; 2]>()];
+            let half = std::mem::size_of::<libc::pid_t>();
+            buf[..half].copy_from_slice(&pid.to_ne_bytes());
+            buf[half..].copy_from_slice(&sid.to_ne_bytes());
+            buf
+        };
+        assert_eq!(validate_helper_handshake(&encode(150, 100), 100), Some(150));
+        assert_eq!(validate_helper_handshake(&encode(150, 999), 100), None);
+        assert_eq!(validate_helper_handshake(&encode(100, 100), 100), None);
+        assert_eq!(validate_helper_handshake(&encode(1, 100), 100), None);
+    }
+
+    /// Forwarded SIGTERM kills the wrapper promptly while a same-session worker in a secondary
+    /// group ignores SIGTERM: the secondary-group worker must still be swept, while a detached
+    /// `setsid` worker survives and the wrapper's SIGTERM status is preserved.
+    fn forwarded_sigterm_sweeps_secondary_group(deadline_run: bool) {
+        let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
+        forwarder().unwrap();
+        let mut sentinel = Sentinel::start();
+        let moved_file = dir.join("moved");
+        let left_file = dir.join("left");
+        let release_file = dir.join("release");
+        struct ReleaseOnDrop(std::path::PathBuf);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.0, "go\n");
+            }
+        }
+        let _release_guard = ReleaseOnDrop(release_file.clone());
+        let dir_arg = dir.clone();
+        let script = format!("{SCATTERS}\nexec sleep 60");
+        let runner = std::thread::spawn(move || {
+            let mut command = Command::new("sh");
+            command.args(["-c", &script, "sh"]).arg(&dir_arg);
+            if deadline_run {
+                let run = run_with_deadline(&mut command, Duration::from_secs(30)).unwrap();
+                assert_eq!(run.cleanup, Cleanup::Confirmed);
+                (run.exit_code, run.timed_out)
+            } else {
+                let out = capture_redacted(&mut command, Duration::from_secs(30), 1024, None).unwrap();
+                assert_eq!(out.exit_code, None);
+                assert_eq!(out.cleanup, Cleanup::Confirmed);
+                (out.signal.map(|s| 128 + s), out.timed_out)
+            }
+        });
+        wait_for("workers to start", || moved_file.exists() && left_file.exists());
+        let (moved, moved_pgid, leader_sid) = parse_pid_pgid_sid(&moved_file);
+        let (left, left_pgid, _) = parse_pid_pgid_sid(&left_file);
+        assert_eq!(moved_pgid, moved, "worker did not move to its own process group");
+        assert_ne!(moved_pgid, leader_sid, "worker stayed in primary group");
+        assert_eq!(crate::procinfo::session(moved), Some(leader_sid), "moved worker must be in leader's session");
+        assert_eq!(left_pgid, left, "detached worker must lead its own group");
+        assert_eq!(crate::procinfo::session(left), Some(left), "detached worker must lead its own session");
+        assert_ne!(left, leader_sid);
+        terminate_self(1);
+        let (code, timed_out) = runner.join().unwrap();
+        // Check disappearance and survival while both workers remain gated (no PID-based SIGKILL).
+        let moved_gone = ends_soon(moved);
+        let detached_kept = alive(left as i32);
+        let _ = std::fs::write(&release_file, "go\n");
+        assert!(!timed_out, "deadline_run={deadline_run}: should not report timed_out");
+        assert_eq!(code, Some(128 + libc::SIGTERM), "deadline_run={deadline_run}: wrapper SIGTERM status lost");
+        assert_eq!(passed_on(), Some(libc::SIGTERM));
+        assert!(moved_gone, "deadline_run={deadline_run}: secondary-group worker {moved} survived forwarded SIGTERM");
+        assert!(detached_kept, "deadline_run={deadline_run}: setsid worker {left} was killed");
+        assert!(sentinel.alive(), "an unrelated sentinel was signalled");
+    }
+
+    #[test]
+    fn a_forwarded_sigterm_to_deadline_run_sweeps_secondary_group_worker() {
+        passes_alone("forwarded_sigterm_deadline_run_worker");
+    }
+
+    #[test]
+    #[ignore = "run by a_forwarded_sigterm_to_deadline_run_sweeps_secondary_group_worker"]
+    fn forwarded_sigterm_deadline_run_worker() {
+        forwarded_sigterm_sweeps_secondary_group(true);
+    }
+
+    #[test]
+    fn a_forwarded_sigterm_to_captured_run_sweeps_secondary_group_worker() {
+        passes_alone("forwarded_sigterm_captured_run_worker");
+    }
+
+    #[test]
+    #[ignore = "run by a_forwarded_sigterm_to_captured_run_sweeps_secondary_group_worker"]
+    fn forwarded_sigterm_captured_run_worker() {
+        forwarded_sigterm_sweeps_secondary_group(false);
+    }
+
+    /// S1 regression 1: a second SIGTERM arriving while a retiring session command is in
+    /// `Phase::Settling` (settling the first signal before transitioning to `Phase::Sweeping`)
+    /// must still be owned by that command instead of making the forwarder take the default
+    /// action and kill Stack before the session sweep runs.
+    #[test]
+    fn a_second_signal_during_settling_still_sweeps_the_session() {
+        passes_alone("second_signal_during_settling");
+    }
+
+    #[test]
+    #[ignore = "run by a_second_signal_during_settling_still_sweeps_the_session"]
+    fn second_signal_during_settling() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
+        forwarder().unwrap();
+        let moved_file = dir.join("moved");
+        let release_file = dir.join("release");
+        struct ReleaseOnDrop(std::path::PathBuf);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.0, "go\n");
+            }
+        }
+        let _release_guard = ReleaseOnDrop(release_file.clone());
+        let go = dir.join("go");
+        fifo(&go);
+        let gate = READER_GATE.lock().unwrap();
+        let waits = SETTLE_WAITS.load(SeqCst);
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        // Hold `retire` after `settle(1)` before it reacquires `REGISTRY` and transitions from
+        // `Phase::Settling` to `Phase::Sweeping`, guaranteeing signal 2 is dispatched while the
+        // command is STILL in `Phase::Settling`.
+        *AFTER_SETTLE_HOOK.lock().unwrap() = Some(Box::new(move || {
+            resume_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("AFTER_SETTLE_HOOK watchdog expired before test verified Settling dispatch");
+        }));
+        let script = r#"
+            perl -e '
+                setpgrp(0, 0);
+                $SIG{TERM} = "IGNORE";
+                open my $f, ">", "$ARGV[0].tmp" or die;
+                print $f "$$ ", getpgrp(0), " $ARGV[1]\n";
+                close $f;
+                rename "$ARGV[0].tmp", $ARGV[0];
+                my $deadline = time() + 60;
+                while (!-e $ARGV[2] && time() < $deadline) { select(undef, undef, undef, 0.02); }
+            ' "$1" "$$" "$3" >/dev/null 2>&1 &
+            until [ -s "$1" ]; do sleep 0.05; done
+            kill -TERM $PPID
+            read _ <"$2"
+            exit 0
+        "#;
+        let moved_arg = moved_file.clone();
+        let go_arg = go.clone();
+        let release_arg = release_file.clone();
+        let runner = std::thread::spawn(move || {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", script, "sh"]).arg(&moved_arg).arg(&go_arg).arg(&release_arg);
+            capture_redacted(&mut cmd, Duration::from_secs(30), 1024, None).unwrap()
+        });
+        arrived(1);
+        std::fs::write(&go, "\n").unwrap();
+        wait_for("retire to enter settling wait", || SETTLE_WAITS.load(SeqCst) > waits);
+        // Second signal arrives while the command is in Phase::Settling (arrival 2 > pending 1).
+        terminate_self(2);
+        drop(gate);
+        // Wait until forwarder has dispatched BOTH signal 1 and signal 2 before letting retire
+        // transition out of Phase::Settling.
+        wait_for("forwarder to handle both signals during Settling", || HANDLED.load(SeqCst) >= 2);
+        {
+            let reg = registry();
+            let entry = reg.commands.iter().find(|c| c.passing).expect("command still registered in Settling");
+            assert_eq!(entry.phase, Phase::Settling, "second signal must be dispatched while command is still in Phase::Settling");
+            assert_eq!(entry.forwarded, 2, "both signals must have been forwarded in Phase::Settling");
+        }
+        resume_tx
+            .send(())
+            .expect("AFTER_SETTLE_HOOK exited before test released retirement transition");
+        let out = runner.join().unwrap();
+        assert_eq!(out.exit_code, Some(0));
+        assert_eq!(out.cleanup, Cleanup::Confirmed);
+        assert_eq!(passed_on(), Some(libc::SIGTERM));
+        let line = std::fs::read_to_string(&moved_file).unwrap();
+        let nums: Vec<u32> = line.split_whitespace().map(|s| s.parse().unwrap()).collect();
+        assert_eq!(nums.len(), 3, "{line:?}");
+        assert_ne!(nums[1], nums[2], "worker must be in a secondary group (pgid != sid): {nums:?}");
+        let gone = ends_soon(nums[0]);
+        assert!(gone, "secondary-group worker {} survived second signal during Settling", nums[0]);
+    }
+
+    /// S1 regression 2: when a non-passing provider command overlaps with a user command actively
+    /// in `Phase::Sweeping`, a SIGTERM still forwards to the provider and ends Stack, but waits
+    /// for the active session sweep to finish before taking the default action so the swept
+    /// secondary-group worker is not abandoned.
+    #[test]
+    fn a_provider_signal_waits_for_an_active_sweep_before_ending_stack() {
+        let dir = tempfile::tempdir().unwrap();
+        let release = dir.path().join("release");
+        struct ReleaseOnDrop(std::path::PathBuf);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.0, "go\n");
+            }
+        }
+        let _release_guard = ReleaseOnDrop(release);
+        let run = run_alone("provider_signal_waits_for_active_sweep", dir.path());
+        let shown = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
+        let moved_pid = pid_in(&dir.path().join("moved"));
+        let provider_pid = pid_in(&dir.path().join("provider"));
+        let moved_gone = moved_pid.is_some_and(|p| ends_soon(p as u32));
+        let provider_gone = provider_pid.is_some_and(|p| ends_soon(p as u32));
+        assert_eq!((run.exit_code, run.signal), (None, Some(libc::SIGTERM)), "{shown}");
+        assert!(provider_gone, "provider command {provider_pid:?} survived\n{shown}");
+        assert!(moved_gone, "swept secondary-group worker {moved_pid:?} survived overlapping provider SIGTERM\n{shown}");
+    }
+
+    #[test]
+    #[ignore = "run by a_provider_signal_waits_for_an_active_sweep_before_ending_stack"]
+    fn provider_signal_waits_for_active_sweep() {
+        let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
+        forwarder().unwrap();
+        let moved_file = dir.join("moved");
+        let release_file = dir.join("release");
+        let provider_file = dir.join("provider");
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *SWEEP_HOOK.lock().unwrap() = Some(Box::new(move || {
+            entered_tx.send(()).expect("entered_rx dropped");
+            release_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("SWEEP_HOOK watchdog expired before test released active sweep");
+        }));
+        let cancel = Cancel::new();
+        let cancel_runner = cancel.clone();
+        let moved_arg = moved_file.clone();
+        let release_arg = release_file.clone();
+        let script = r#"
+            perl -e '
+                setpgrp(0, 0);
+                $SIG{TERM} = "IGNORE";
+                open my $f, ">", "$ARGV[0].tmp" or die;
+                print $f "$$\n";
+                close $f;
+                rename "$ARGV[0].tmp", $ARGV[0];
+                my $deadline = time() + 60;
+                while (!-e $ARGV[1] && time() < $deadline) { select(undef, undef, undef, 0.02); }
+            ' "$1" "$2" >/dev/null 2>&1 &
+            until [ -s "$1" ]; do sleep 0.05; done
+            exec sleep 60
+        "#;
+        let sweeping = std::thread::spawn(move || {
+            let _scope = cancellation_scope(Some(cancel_runner));
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", script, "sh"]).arg(&moved_arg).arg(&release_arg);
+            capture_redacted(&mut cmd, Duration::from_secs(30), 1024, None)
+        });
+        // Gate worker startup before driving the command into Phase::Sweeping (no fixed-ms race).
+        wait_for("moved worker to start before cancelling", || moved_file.exists());
+        cancel.cancel();
+        entered_rx.recv_timeout(Duration::from_secs(20)).expect("first command reached Sweeping");
+
+        // Start an overlapping non-passing provider command under a deadline.
+        let prov_arg = provider_file.clone();
+        let prov_release = release_file.clone();
+        let _provider = std::thread::spawn(move || {
+            let _deadline = deadline_scope(Some(Instant::now() + Duration::from_secs(30)));
+            let mut cmd = Command::new("sh");
+            cmd.args([
+                "-c",
+                r#"echo $$ > "$1.tmp" && mv "$1.tmp" "$1"; i=0; while [ ! -e "$2" ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done"#,
+                "sh",
+            ])
+            .arg(&prov_arg)
+            .arg(&prov_release);
+            output(&mut cmd)
+        });
+        wait_for("provider command to start", || provider_file.exists());
+
+        // Deliver SIGTERM: forwarder forwards to the provider and must wait for the sweep before
+        // taking the default action.
+        terminate_self(1);
+        let provider_pid = pid_in(&provider_file).unwrap() as u32;
+        wait_for("provider command to die from forwarded SIGTERM", || !alive(provider_pid as i32));
+        // Still alive because the sweep is held! Release the sweep so it kills `moved` and then
+        // deferred shutdown takes the default action and terminates this test process.
+        release_tx.send(()).expect("SWEEP_HOOK exited before test sent release");
+        let _ = sweeping.join();
+        std::thread::sleep(Duration::from_secs(20));
+        panic!("still running after active sweep finished and default action should have ended stack");
+    }
+
+    /// B1 regression: when the first SIGTERM arrives while BOTH a passing user command (with a
+    /// secondary-group worker ignoring SIGTERM) and an overlapping non-passing provider command
+    /// are in `Phase::Running`, Stack must defer its default SIGTERM termination until the user
+    /// command finishes sweeping its session, then still exit by SIGTERM.
+    #[test]
+    fn a_provider_signal_while_user_command_is_running_sweeps_secondary_group_before_ending_stack() {
+        let dir = tempfile::tempdir().unwrap();
+        let release = dir.path().join("release");
+        let marker = dir.path().join("marker");
+        struct ReleaseOnDrop(std::path::PathBuf);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.0, "go\n");
+            }
+        }
+        let _release_guard = ReleaseOnDrop(release.clone());
+        let run = run_alone("provider_signal_while_user_command_running", dir.path());
+        let shown = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
+        let moved_line = std::fs::read_to_string(dir.path().join("moved")).unwrap_or_default();
+        let moved_pid = moved_line.split_whitespace().next().and_then(|s| s.parse::<i32>().ok());
+        let provider_pid = pid_in(&dir.path().join("provider"));
+        let moved_gone = moved_pid.is_some_and(|p| ends_soon(p as u32));
+        let provider_gone = provider_pid.is_some_and(|p| ends_soon(p as u32));
+        // Release the worker's gate AFTER observing disappearance: any survivor writes the marker
+        // and exits cleanly on its own without sending SIGKILL to a possibly recycled PID.
+        let _ = std::fs::write(&release, "go\n");
+        if !moved_gone {
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        let marker_written = marker.exists();
+        assert_eq!((run.exit_code, run.signal), (None, Some(libc::SIGTERM)), "{shown}");
+        assert!(provider_gone, "provider command {provider_pid:?} survived\n{shown}");
+        assert!(moved_gone, "secondary-group worker {moved_pid:?} survived overlapping provider SIGTERM (marker_written={marker_written})\n{shown}");
+        assert!(!marker_written, "secondary-group worker wrote marker after Stack exited\n{shown}");
+    }
+
+    #[test]
+    #[ignore = "run by a_provider_signal_while_user_command_is_running_sweeps_secondary_group_before_ending_stack"]
+    fn provider_signal_while_user_command_running() {
+        let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
+        forwarder().unwrap();
+        let moved_file = dir.join("moved");
+        let release_file = dir.join("release");
+        let marker_file = dir.join("marker");
+        let provider_file = dir.join("provider");
+        let script = r#"
+            perl -e '
+                setpgrp(0, 0);
+                $SIG{TERM} = "IGNORE";
+                open my $f, ">", "$ARGV[0].tmp" or die;
+                print $f "$$ ", getpgrp(0), " $ARGV[3]\n";
+                close $f;
+                rename "$ARGV[0].tmp", $ARGV[0];
+                my $deadline = time() + 60;
+                while (!-e $ARGV[1] && time() < $deadline) { select(undef, undef, undef, 0.02); }
+                if (-e $ARGV[1]) {
+                    open my $m, ">", $ARGV[2] or die;
+                    print $m "wrote\n";
+                    close $m;
+                }
+            ' "$1" "$2" "$3" "$$" >/dev/null 2>&1 &
+            until [ -s "$1" ]; do sleep 0.02; done
+            exec sleep 60
+        "#;
+        let moved_arg = moved_file.clone();
+        let release_arg = release_file.clone();
+        let marker_arg = marker_file.clone();
+        let _user_cmd = std::thread::spawn(move || {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", script, "sh"]).arg(&moved_arg).arg(&release_arg).arg(&marker_arg);
+            capture_redacted(&mut cmd, Duration::from_secs(30), 1024, None)
+        });
+        wait_for("secondary-group worker to report PID/PGID/SID", || moved_file.exists());
+        let (moved_pid, moved_pgid, leader_sid) = parse_pid_pgid_sid(&moved_file);
+        assert_eq!(moved_pgid, moved_pid, "worker must lead its own secondary group");
+        assert_ne!(moved_pgid, leader_sid, "worker must be outside leader's primary group");
+        assert_eq!(crate::procinfo::session(moved_pid), Some(leader_sid));
+
+        let prov_arg = provider_file.clone();
+        let prov_release = release_file.clone();
+        let _provider = std::thread::spawn(move || {
+            let _deadline = deadline_scope(Some(Instant::now() + Duration::from_secs(30)));
+            let mut cmd = Command::new("sh");
+            cmd.args([
+                "-c",
+                r#"echo $$ > "$1.tmp" && mv "$1.tmp" "$1"; i=0; while [ ! -e "$2" ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done"#,
+                "sh",
+            ])
+            .arg(&prov_arg)
+            .arg(&prov_release);
+            output(&mut cmd)
+        });
+        wait_for("provider command to start", || provider_file.exists());
+
+        // Deliver the FIRST SIGTERM while BOTH commands are actively Running.
+        terminate_self(1);
+        std::thread::sleep(Duration::from_secs(20));
+        panic!("still running after deferred default action should have ended stack");
+    }
+
+    /// S3 regression: during provider overlap with a wrapper that ignores SIGTERM, a second
+    /// SIGTERM must release the wrapper well before `CANCEL_GRACE`, sweep its secondary-group
+    /// worker, and terminate Stack by SIGTERM.
+    #[test]
+    fn a_second_signal_during_provider_overlap_releases_ignoring_wrapper_before_grace() {
+        let dir = tempfile::tempdir().unwrap();
+        let release = dir.path().join("release");
+        let marker = dir.path().join("marker");
+        struct ReleaseOnDrop(std::path::PathBuf);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.0, "go\n");
+            }
+        }
+        let _release_guard = ReleaseOnDrop(release.clone());
+        let start = Instant::now();
+        let run = run_alone("provider_overlap_ignoring_wrapper_second_signal", dir.path());
+        let elapsed = start.elapsed();
+        let shown = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
+        let moved_line = std::fs::read_to_string(dir.path().join("moved")).unwrap_or_default();
+        let moved_pid = moved_line.split_whitespace().next().and_then(|s| s.parse::<u32>().ok());
+        let provider_pid = pid_in(&dir.path().join("provider"));
+        let moved_gone = moved_pid.is_some_and(ends_soon);
+        let provider_gone = provider_pid.is_some_and(|p| ends_soon(p as u32));
+        let _ = std::fs::write(&release, "go\n");
+        if !moved_gone {
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        let marker_written = marker.exists();
+        assert_eq!((run.exit_code, run.signal), (None, Some(libc::SIGTERM)), "{shown}");
+        assert!(
+            dir.path().join("survived_first_signal").exists(),
+            "child must prove the ignoring wrapper remained alive and Running after first SIGTERM before sending the second\n{shown}"
+        );
+        assert!(elapsed < Duration::from_secs(20), "second signal did not release before 60s grace ({elapsed:?})\n{shown}");
+        assert!(provider_gone, "provider command {provider_pid:?} survived\n{shown}");
+        assert!(moved_gone, "secondary-group worker {moved_pid:?} survived second signal during provider overlap\n{shown}");
+        assert!(!marker_written, "secondary-group worker wrote marker after Stack exited\n{shown}");
+    }
+
+    #[test]
+    #[ignore = "run by a_second_signal_during_provider_overlap_releases_ignoring_wrapper_before_grace"]
+    fn provider_overlap_ignoring_wrapper_second_signal() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
+        forwarder().unwrap();
+        // Set grace far longer than the outer assertion so ONLY the second signal can end it.
+        *CANCEL_GRACE_OVERRIDE.lock().unwrap() = Some(Duration::from_secs(60));
+        *SHUTDOWN_LIMIT_OVERRIDE.lock().unwrap() = Some(Duration::from_secs(65));
+        let moved_file = dir.join("moved");
+        let release_file = dir.join("release");
+        let marker_file = dir.join("marker");
+        let provider_file = dir.join("provider");
+        let survived_file = dir.join("survived_first_signal");
+        let script = r#"
+            trap '' TERM
+            exec perl -e '
+                $SIG{TERM} = "IGNORE";
+                my $pid = fork();
+                die unless defined $pid;
+                if ($pid == 0) {
+                    setpgrp(0, 0);
+                    $SIG{TERM} = "IGNORE";
+                    open my $f, ">", "$ARGV[0].tmp" or die;
+                    print $f "$$ ", getpgrp(0), " $ARGV[3]\n";
+                    close $f;
+                    rename "$ARGV[0].tmp", $ARGV[0];
+                    my $deadline = time() + 60;
+                    while (!-e $ARGV[1] && time() < $deadline) { select(undef, undef, undef, 0.02); }
+                    if (-e $ARGV[1]) {
+                        open my $m, ">", $ARGV[2] or die;
+                        print $m "wrote\n";
+                        close $m;
+                    }
+                    exit 0;
+                }
+                my $deadline = time() + 60;
+                while (!-e $ARGV[1] && time() < $deadline) { select(undef, undef, undef, 0.02); }
+            ' "$1" "$2" "$3" "$$" >/dev/null 2>&1
+        "#;
+        let moved_arg = moved_file.clone();
+        let release_arg = release_file.clone();
+        let marker_arg = marker_file.clone();
+        let _user_cmd = std::thread::spawn(move || {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", script, "sh"]).arg(&moved_arg).arg(&release_arg).arg(&marker_arg);
+            capture_redacted(&mut cmd, Duration::from_secs(60), 1024, None)
+        });
+        wait_for("secondary-group worker to report PID/PGID/SID", || moved_file.exists());
+        let (moved_pid, moved_pgid, leader_sid) = parse_pid_pgid_sid(&moved_file);
+        assert_eq!(moved_pgid, moved_pid);
+        assert_ne!(moved_pgid, leader_sid);
+
+        let prov_arg = provider_file.clone();
+        let prov_release = release_file.clone();
+        let _provider = std::thread::spawn(move || {
+            let _deadline = deadline_scope(Some(Instant::now() + Duration::from_secs(60)));
+            let mut cmd = Command::new("sh");
+            cmd.args([
+                "-c",
+                r#"echo $$ > "$1.tmp" && mv "$1.tmp" "$1"; i=0; while [ ! -e "$2" ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done"#,
+                "sh",
+            ])
+            .arg(&prov_arg)
+            .arg(&prov_release);
+            output(&mut cmd)
+        });
+        wait_for("provider command to start", || provider_file.exists());
+        let provider_pid = pid_in(&provider_file).unwrap();
+
+        // First SIGTERM starts deferred shutdown and kills the provider, while the ignoring
+        // wrapper stays alive and in Phase::Running waiting on the 60s grace.
+        terminate_self(1);
+        wait_for("first SIGTERM handled and provider dead", || {
+            HANDLED.load(SeqCst) >= 1 && !alive(provider_pid) && registry().shutting_down == Some(libc::SIGTERM)
+        });
+        assert!(alive(leader_sid as i32), "ignoring session leader {leader_sid} must still be alive after first SIGTERM");
+        assert!(alive(moved_pid as i32), "secondary-group worker {moved_pid} must still be alive after first SIGTERM");
+        assert!(
+            registry()
+                .commands
+                .iter()
+                .any(|c| c.passing && c.group == leader_sid as i32 && c.phase == Phase::Running && c.forwarded == 1),
+            "ignoring wrapper must still be in Phase::Running with forwarded == 1 before second SIGTERM"
+        );
+        std::fs::write(&survived_file, "ok\n").unwrap();
+        // Second SIGTERM during deferred shutdown must immediately expire grace and sweep.
+        terminate_self(2);
+        std::thread::sleep(Duration::from_secs(20));
+        panic!("still running after second SIGTERM should have swept and ended stack");
+    }
+
+    /// S3 regression: during provider overlap with a wrapper that ignores SIGTERM, expiry of
+    /// `CANCEL_GRACE` alone (without a second signal) must still sweep the secondary-group worker
+    /// and terminate Stack by SIGTERM.
+    #[test]
+    fn grace_expiry_during_provider_overlap_sweeps_ignoring_wrapper_and_secondary_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let release = dir.path().join("release");
+        let marker = dir.path().join("marker");
+        struct ReleaseOnDrop(std::path::PathBuf);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.0, "go\n");
+            }
+        }
+        let _release_guard = ReleaseOnDrop(release.clone());
+        let run = run_alone("provider_overlap_ignoring_wrapper_grace_expiry", dir.path());
+        let shown = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
+        let moved_line = std::fs::read_to_string(dir.path().join("moved")).unwrap_or_default();
+        let moved_pid = moved_line.split_whitespace().next().and_then(|s| s.parse::<u32>().ok());
+        let provider_pid = pid_in(&dir.path().join("provider"));
+        let moved_gone = moved_pid.is_some_and(ends_soon);
+        let provider_gone = provider_pid.is_some_and(|p| ends_soon(p as u32));
+        let _ = std::fs::write(&release, "go\n");
+        if !moved_gone {
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        let marker_written = marker.exists();
+        assert_eq!((run.exit_code, run.signal), (None, Some(libc::SIGTERM)), "{shown}");
+        assert!(
+            dir.path().join("survived_first_signal").exists(),
+            "child must prove the ignoring wrapper survived first SIGTERM and stayed Running before advancing grace\n{shown}"
+        );
+        assert!(provider_gone, "provider command {provider_pid:?} survived\n{shown}");
+        assert!(moved_gone, "secondary-group worker {moved_pid:?} survived grace expiry during provider overlap\n{shown}");
+        assert!(!marker_written, "secondary-group worker wrote marker after Stack exited\n{shown}");
+    }
+
+    #[test]
+    #[ignore = "run by grace_expiry_during_provider_overlap_sweeps_ignoring_wrapper_and_secondary_worker"]
+    fn provider_overlap_ignoring_wrapper_grace_expiry() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
+        forwarder().unwrap();
+        // Hold grace open until this test has explicitly proven the wrapper survived the first
+        // SIGTERM and is still in Phase::Running, then expire the grace clock with no second signal.
+        *CANCEL_GRACE_OVERRIDE.lock().unwrap() = Some(Duration::from_secs(60));
+        *SHUTDOWN_LIMIT_OVERRIDE.lock().unwrap() = Some(Duration::from_secs(65));
+        let moved_file = dir.join("moved");
+        let release_file = dir.join("release");
+        let marker_file = dir.join("marker");
+        let provider_file = dir.join("provider");
+        let survived_file = dir.join("survived_first_signal");
+        let script = r#"
+            trap '' TERM
+            exec perl -e '
+                $SIG{TERM} = "IGNORE";
+                my $pid = fork();
+                die unless defined $pid;
+                if ($pid == 0) {
+                    setpgrp(0, 0);
+                    $SIG{TERM} = "IGNORE";
+                    open my $f, ">", "$ARGV[0].tmp" or die;
+                    print $f "$$ ", getpgrp(0), " $ARGV[3]\n";
+                    close $f;
+                    rename "$ARGV[0].tmp", $ARGV[0];
+                    my $deadline = time() + 60;
+                    while (!-e $ARGV[1] && time() < $deadline) { select(undef, undef, undef, 0.02); }
+                    if (-e $ARGV[1]) {
+                        open my $m, ">", $ARGV[2] or die;
+                        print $m "wrote\n";
+                        close $m;
+                    }
+                    exit 0;
+                }
+                my $deadline = time() + 60;
+                while (!-e $ARGV[1] && time() < $deadline) { select(undef, undef, undef, 0.02); }
+            ' "$1" "$2" "$3" "$$" >/dev/null 2>&1
+        "#;
+        let moved_arg = moved_file.clone();
+        let release_arg = release_file.clone();
+        let marker_arg = marker_file.clone();
+        let _user_cmd = std::thread::spawn(move || {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", script, "sh"]).arg(&moved_arg).arg(&release_arg).arg(&marker_arg);
+            capture_redacted(&mut cmd, Duration::from_secs(60), 1024, None)
+        });
+        wait_for("secondary-group worker to report PID/PGID/SID", || moved_file.exists());
+        let (moved_pid, moved_pgid, leader_sid) = parse_pid_pgid_sid(&moved_file);
+        assert_eq!(moved_pgid, moved_pid);
+        assert_ne!(moved_pgid, leader_sid);
+
+        let prov_arg = provider_file.clone();
+        let prov_release = release_file.clone();
+        let _provider = std::thread::spawn(move || {
+            let _deadline = deadline_scope(Some(Instant::now() + Duration::from_secs(60)));
+            let mut cmd = Command::new("sh");
+            cmd.args([
+                "-c",
+                r#"echo $$ > "$1.tmp" && mv "$1.tmp" "$1"; i=0; while [ ! -e "$2" ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done"#,
+                "sh",
+            ])
+            .arg(&prov_arg)
+            .arg(&prov_release);
+            output(&mut cmd)
+        });
+        wait_for("provider command to start", || provider_file.exists());
+        let provider_pid = pid_in(&provider_file).unwrap();
+
+        // Deliver ONLY ONE SIGTERM: verify wrapper and worker survive and stay Running, then
+        // advance the test grace clock to 0 with no second signal.
+        terminate_self(1);
+        wait_for("first SIGTERM handled and provider dead", || {
+            HANDLED.load(SeqCst) >= 1 && !alive(provider_pid) && registry().shutting_down == Some(libc::SIGTERM)
+        });
+        assert!(alive(leader_sid as i32), "ignoring session leader {leader_sid} must survive first SIGTERM until grace expires");
+        assert!(alive(moved_pid as i32), "secondary-group worker {moved_pid} must survive first SIGTERM until grace expires");
+        assert!(
+            registry()
+                .commands
+                .iter()
+                .any(|c| c.passing && c.group == leader_sid as i32 && c.phase == Phase::Running && c.forwarded == 1),
+            "ignoring wrapper must still be in Phase::Running with forwarded == 1 before grace expires"
+        );
+        assert_eq!(ARRIVALS.load(SeqCst), 1, "only one signal should be sent");
+        std::fs::write(&survived_file, "ok\n").unwrap();
+        *CANCEL_GRACE_OVERRIDE.lock().unwrap() = Some(Duration::ZERO);
+        std::thread::sleep(Duration::from_secs(20));
+        panic!("still running after grace expiry should have swept and ended stack");
+    }
+
+    /// B1 regression: deferred default-action shutdown closes new admissions immediately
+    /// (independently of `HANDLED`) and, if a live user command does not retire within the
+    /// shutdown wait limit, explicitly reports unconfirmed cleanup on stderr before terminating
+    /// Stack with the received signal.
+    #[test]
+    fn deferred_shutdown_closes_admissions_and_reports_limit_overrun_on_stderr() {
+        let dir = tempfile::tempdir().unwrap();
+        let release = dir.path().join("release");
+        struct ReleaseOnDrop(std::path::PathBuf);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.0, "go\n");
+            }
+        }
+        let _release_guard = ReleaseOnDrop(release);
+        let run = run_alone("deferred_shutdown_limit_overrun", dir.path());
+        let shown = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
+        assert_eq!((run.exit_code, run.signal), (None, Some(libc::SIGTERM)), "{shown}");
+        assert!(
+            dir.path().join("admission_rejected").exists(),
+            "new command admission must fail immediately once deferred shutdown begins\n{shown}"
+        );
+        assert!(
+            run.stderr.contains("shutdown limit elapsed") && run.stderr.contains("cleanup could not be confirmed"),
+            "stderr must explicitly report unconfirmed cleanup when shutdown limit elapses\n{shown}"
+        );
+    }
+
+    /// B1 regression: a full, unread stderr pipe must never make deferred shutdown hang past its
+    /// documented limit or deadlock `REGISTRY`.
+    #[test]
+    fn deferred_shutdown_bounds_full_stderr_pipe_without_blocking() {
+        use std::os::fd::FromRawFd;
+        use std::os::unix::process::ExitStatusExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let release = dir.path().join("release");
+        struct ReleaseOnDrop(std::path::PathBuf);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.0, "go\n");
+            }
+        }
+        let _release_guard = ReleaseOnDrop(release.clone());
+
+        // Create a real blocking pipe and fill its kernel buffer completely before spawning the
+        // child so any blocking write to stderr stalls until the parent drains the read end.
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: pipe writes two descriptors into fds.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: we own both descriptors.
+        let _read_end = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+        let write_end = unsafe { std::fs::File::from_raw_fd(fds[1]) };
+        // SAFETY: toggle O_NONBLOCK to fill the pipe buffer, then restore blocking mode.
+        unsafe {
+            let flags = libc::fcntl(fds[1], libc::F_GETFL);
+            assert!(flags >= 0);
+            assert_eq!(libc::fcntl(fds[1], libc::F_SETFL, flags | libc::O_NONBLOCK), 0);
+            let chunk = [b'x'; 4096];
+            loop {
+                let n = libc::write(fds[1], chunk.as_ptr().cast(), chunk.len());
+                if n <= 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::WouldBlock {
+                        break;
+                    }
+                    panic!("unexpected pipe fill error: {err}");
+                }
+            }
+            assert_eq!(libc::fcntl(fds[1], libc::F_SETFL, flags), 0);
+        }
+
+        let name = format!("{}::deferred_shutdown_stalled_stderr_child", module_path!().split_once("::").unwrap().1);
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([name.as_str(), "--exact", "--ignored", "--test-threads=1", "--nocapture"])
+            .env(ALONE, dir.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(write_end));
+        let mut child = command.spawn().unwrap();
+        let signal_sent = dir.path().join("signal_sent");
+        let startup_deadline = Instant::now() + Duration::from_secs(20);
+        let mut shutdown_deadline: Option<Instant> = None;
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break Ok(status);
+            }
+            if shutdown_deadline.is_none() && signal_sent.exists() {
+                // Start the shutdown bound clock only after the fixture has started and sent SIGTERM.
+                shutdown_deadline = Some(Instant::now() + Duration::from_secs(6));
+            }
+            if let Some(deadline) = shutdown_deadline {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err("deferred shutdown hung past limit when stderr pipe was full");
+                }
+            } else if Instant::now() >= startup_deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err("full-stderr child fixture did not reach SIGTERM within 20s");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let status = status.unwrap_or_else(|msg| panic!("{msg}"));
+        assert_eq!(status.signal(), Some(libc::SIGTERM), "child must still terminate by SIGTERM: {status:?}");
+    }
+
+    #[test]
+    #[ignore = "run by deferred_shutdown_bounds_full_stderr_pipe_without_blocking"]
+    fn deferred_shutdown_stalled_stderr_child() {
+        let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
+        forwarder().unwrap();
+        *SHUTDOWN_LIMIT_OVERRIDE.lock().unwrap() = Some(Duration::from_millis(400));
+        let moved_file = dir.join("moved");
+        let release_file = dir.join("release");
+        let provider_file = dir.join("provider");
+        let signal_sent = dir.join("signal_sent");
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        *SWEEP_HOOK.lock().unwrap() = Some(Box::new(move || {
+            let _ = entered_tx.send(());
+            std::thread::sleep(Duration::from_secs(30));
+        }));
+        let cancel = Cancel::new();
+        let cancel_runner = cancel.clone();
+        let moved_arg = moved_file.clone();
+        let release_arg = release_file.clone();
+        let script = r#"
+            perl -e '
+                setpgrp(0, 0);
+                $SIG{TERM} = "IGNORE";
+                open my $f, ">", "$ARGV[0].tmp" or die;
+                print $f "$$\n";
+                close $f;
+                rename "$ARGV[0].tmp", $ARGV[0];
+                my $deadline = time() + 30;
+                while (!-e $ARGV[1] && time() < $deadline) { select(undef, undef, undef, 0.02); }
+            ' "$1" "$2" >/dev/null 2>&1 &
+            until [ -s "$1" ]; do sleep 0.02; done
+            exec sleep 30
+        "#;
+        let _sweeping = std::thread::spawn(move || {
+            let _scope = cancellation_scope(Some(cancel_runner));
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", script, "sh"]).arg(&moved_arg).arg(&release_arg);
+            capture_redacted(&mut cmd, Duration::from_secs(30), 1024, None)
+        });
+        wait_for("moved worker to start", || moved_file.exists());
+        cancel.cancel();
+        entered_rx.recv_timeout(Duration::from_secs(10)).expect("user command entered Sweeping");
+
+        let prov_arg = provider_file.clone();
+        let prov_release = release_file.clone();
+        let _provider = std::thread::spawn(move || {
+            let _deadline = deadline_scope(Some(Instant::now() + Duration::from_secs(30)));
+            let mut cmd = Command::new("sh");
+            cmd.args([
+                "-c",
+                r#"echo $$ > "$1.tmp" && mv "$1.tmp" "$1"; i=0; while [ ! -e "$2" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done"#,
+                "sh",
+            ])
+            .arg(&prov_arg)
+            .arg(&prov_release);
+            output(&mut cmd)
+        });
+        wait_for("provider command to start", || provider_file.exists());
+
+        std::fs::write(&signal_sent, "sent\n").unwrap();
+        terminate_self(1);
+        std::thread::sleep(Duration::from_secs(10));
+        panic!("still running after shutdown limit elapsed with full stderr pipe");
+    }
+
+    /// B1 regression: deferred shutdown must release `REGISTRY` before writing diagnostics and
+    /// bound a stalled diagnostic sink so Stack still takes the signal's default action.
+    #[test]
+    fn deferred_shutdown_releases_registry_and_bounds_stalled_diagnostic_sink() {
+        let dir = tempfile::tempdir().unwrap();
+        let release = dir.path().join("release");
+        struct ReleaseOnDrop(std::path::PathBuf);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.0, "go\n");
+            }
+        }
+        let _release_guard = ReleaseOnDrop(release);
+        let run = run_alone("deferred_shutdown_stalled_sink_child", dir.path());
+        let shown = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
+        assert_eq!((run.exit_code, run.signal), (None, Some(libc::SIGTERM)), "{shown}");
+        assert!(
+            dir.path().join("registry_unlocked_during_sink").exists(),
+            "REGISTRY must be released before writing shutdown diagnostics\n{shown}"
+        );
+    }
+
+    /// B1 regression: if spawning the bounded diagnostic writer thread fails, deferred shutdown
+    /// must skip the emergency stderr write completely (never writing directly to the blocking
+    /// descriptor) and take the signal's default action immediately.
+    #[test]
+    fn deferred_shutdown_skips_stderr_write_when_writer_thread_cannot_spawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let release = dir.path().join("release");
+        struct ReleaseOnDrop(std::path::PathBuf);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.0, "go\n");
+            }
+        }
+        let _release_guard = ReleaseOnDrop(release);
+        let run = run_alone("deferred_shutdown_spawn_fail_child", dir.path());
+        let shown = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
+        assert_eq!((run.exit_code, run.signal), (None, Some(libc::SIGTERM)), "{shown}");
+        assert!(
+            !run.stderr.contains("shutdown limit elapsed"),
+            "must skip stderr write when writer thread spawn fails instead of writing to blocking fd\n{shown}"
+        );
+    }
+
+    #[test]
+    #[ignore = "run by deferred_shutdown_skips_stderr_write_when_writer_thread_cannot_spawn"]
+    fn deferred_shutdown_spawn_fail_child() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
+        forwarder().unwrap();
+        FORCE_DIAG_SPAWN_FAIL.store(true, SeqCst);
+        *SHUTDOWN_LIMIT_OVERRIDE.lock().unwrap() = Some(Duration::from_millis(300));
+        let moved_file = dir.join("moved");
+        let release_file = dir.join("release");
+        let provider_file = dir.join("provider");
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        *SWEEP_HOOK.lock().unwrap() = Some(Box::new(move || {
+            let _ = entered_tx.send(());
+            std::thread::sleep(Duration::from_secs(30));
+        }));
+        let cancel = Cancel::new();
+        let cancel_runner = cancel.clone();
+        let moved_arg = moved_file.clone();
+        let release_arg = release_file.clone();
+        let script = r#"
+            perl -e '
+                setpgrp(0, 0);
+                $SIG{TERM} = "IGNORE";
+                open my $f, ">", "$ARGV[0].tmp" or die;
+                print $f "$$\n";
+                close $f;
+                rename "$ARGV[0].tmp", $ARGV[0];
+                my $deadline = time() + 30;
+                while (!-e $ARGV[1] && time() < $deadline) { select(undef, undef, undef, 0.02); }
+            ' "$1" "$2" >/dev/null 2>&1 &
+            until [ -s "$1" ]; do sleep 0.02; done
+            exec sleep 30
+        "#;
+        let _sweeping = std::thread::spawn(move || {
+            let _scope = cancellation_scope(Some(cancel_runner));
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", script, "sh"]).arg(&moved_arg).arg(&release_arg);
+            capture_redacted(&mut cmd, Duration::from_secs(30), 1024, None)
+        });
+        wait_for("moved worker to start", || moved_file.exists());
+        cancel.cancel();
+        entered_rx.recv_timeout(Duration::from_secs(10)).expect("user command entered Sweeping");
+
+        let prov_arg = provider_file.clone();
+        let prov_release = release_file.clone();
+        let _provider = std::thread::spawn(move || {
+            let _deadline = deadline_scope(Some(Instant::now() + Duration::from_secs(30)));
+            let mut cmd = Command::new("sh");
+            cmd.args([
+                "-c",
+                r#"echo $$ > "$1.tmp" && mv "$1.tmp" "$1"; i=0; while [ ! -e "$2" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done"#,
+                "sh",
+            ])
+            .arg(&prov_arg)
+            .arg(&prov_release);
+            output(&mut cmd)
+        });
+        wait_for("provider command to start", || provider_file.exists());
+
+        terminate_self(1);
+        std::thread::sleep(Duration::from_secs(10));
+        panic!("still running after shutdown limit elapsed with failed writer thread spawn");
+    }
+
+    /// B3 regression (all Unix): when raising the default signal returns without ending the
+    /// process (as on Linux PID 1 where `SIG_DFL` is ignored), deferred finalization must exit
+    /// with `128 + signal` and emit the warning exactly once instead of spinning.
+    #[test]
+    fn deferred_shutdown_exits_128_plus_signal_once_when_default_raise_returns() {
+        use std::os::unix::process::ExitStatusExt;
+        let dir = tempfile::tempdir().unwrap();
+        let release = dir.path().join("release");
+        struct ReleaseOnDrop(std::path::PathBuf);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.0, "go\n");
+            }
+        }
+        let _release_guard = ReleaseOnDrop(release);
+        let name = format!("{}::deferred_shutdown_non_terminating_raise_child", module_path!().split_once("::").unwrap().1);
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([name.as_str(), "--exact", "--ignored", "--test-threads=1", "--nocapture"])
+            .env(ALONE, dir.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break Some(status);
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let mut stderr = String::new();
+        if let Some(mut err) = child.stderr.take() {
+            let _ = std::io::Read::read_to_string(&mut err, &mut stderr);
+        }
+        let status = status.unwrap_or_else(|| panic!("deferred shutdown spun when raise returned\nstderr:\n{stderr}"));
+        assert_eq!(
+            (status.code(), status.signal()),
+            (Some(128 + libc::SIGTERM), None),
+            "must exit 128 + SIGTERM when default raise returns\nstderr:\n{stderr}"
+        );
+        assert_eq!(
+            stderr.matches("shutdown limit elapsed").count(),
+            1,
+            "must print the overrun warning exactly once\nstderr:\n{stderr}"
+        );
+    }
+
+    #[test]
+    #[ignore = "run by deferred_shutdown_exits_128_plus_signal_once_when_default_raise_returns"]
+    fn deferred_shutdown_non_terminating_raise_child() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
+        forwarder().unwrap();
+        SIMULATE_NON_TERMINATING_RAISE.store(true, SeqCst);
+        *SHUTDOWN_LIMIT_OVERRIDE.lock().unwrap() = Some(Duration::from_millis(300));
+        let moved_file = dir.join("moved");
+        let release_file = dir.join("release");
+        let provider_file = dir.join("provider");
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        *SWEEP_HOOK.lock().unwrap() = Some(Box::new(move || {
+            let _ = entered_tx.send(());
+            std::thread::sleep(Duration::from_secs(30));
+        }));
+        let cancel = Cancel::new();
+        let cancel_runner = cancel.clone();
+        let moved_arg = moved_file.clone();
+        let release_arg = release_file.clone();
+        let script = r#"
+            perl -e '
+                setpgrp(0, 0);
+                $SIG{TERM} = "IGNORE";
+                open my $f, ">", "$ARGV[0].tmp" or die;
+                print $f "$$\n";
+                close $f;
+                rename "$ARGV[0].tmp", $ARGV[0];
+                my $deadline = time() + 30;
+                while (!-e $ARGV[1] && time() < $deadline) { select(undef, undef, undef, 0.02); }
+            ' "$1" "$2" >/dev/null 2>&1 &
+            until [ -s "$1" ]; do sleep 0.02; done
+            exec sleep 30
+        "#;
+        let _sweeping = std::thread::spawn(move || {
+            let _scope = cancellation_scope(Some(cancel_runner));
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", script, "sh"]).arg(&moved_arg).arg(&release_arg);
+            capture_redacted(&mut cmd, Duration::from_secs(30), 1024, None)
+        });
+        wait_for("moved worker to start", || moved_file.exists());
+        cancel.cancel();
+        entered_rx.recv_timeout(Duration::from_secs(10)).expect("user command entered Sweeping");
+
+        let prov_arg = provider_file.clone();
+        let prov_release = release_file.clone();
+        let _provider = std::thread::spawn(move || {
+            let _deadline = deadline_scope(Some(Instant::now() + Duration::from_secs(30)));
+            let mut cmd = Command::new("sh");
+            cmd.args([
+                "-c",
+                r#"echo $$ > "$1.tmp" && mv "$1.tmp" "$1"; i=0; while [ ! -e "$2" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done"#,
+                "sh",
+            ])
+            .arg(&prov_arg)
+            .arg(&prov_release);
+            output(&mut cmd)
+        });
+        wait_for("provider command to start", || provider_file.exists());
+
+        terminate_self(1);
+        std::thread::sleep(Duration::from_secs(10));
+        panic!("still running after non-terminating raise should have exited 143");
+    }
+
+    /// B3 regression (real Linux PID 1 in a PID namespace): runs the deferred-shutdown limit
+    /// scenario as genuine PID 1 (`getpid() == 1`, where Linux `SIGNAL_UNKILLABLE` makes
+    /// `SIG_DFL` ignore `SIGTERM`) and proves Stack exits with `128 + SIGTERM` (143) and prints
+    /// the warning exactly once. Clearly skipped with a printed reason on non-Linux or when the
+    /// environment does not permit creating a PID namespace.
+    #[test]
+    fn linux_pid1_deferred_shutdown_exits_128_plus_signal_with_single_warning() {
+        #[cfg(not(target_os = "linux"))]
+        {
+            eprintln!("SKIPPING linux_pid1_deferred_shutdown_exits_128_plus_signal_with_single_warning: Linux-only PID namespace test");
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            let dir = tempfile::tempdir().unwrap();
+            let release = dir.path().join("release");
+            struct ReleaseOnDrop(std::path::PathBuf);
+            impl Drop for ReleaseOnDrop {
+                fn drop(&mut self) {
+                    let _ = std::fs::write(&self.0, "go\n");
+                }
+            }
+            let _release_guard = ReleaseOnDrop(release);
+            let name = format!("{}::linux_pid1_launcher", module_path!().split_once("::").unwrap().1);
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args([name.as_str(), "--exact", "--ignored", "--test-threads=1", "--nocapture"])
+                .env(ALONE, dir.path())
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(35);
+            let status = loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    break Some(status);
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            let mut stderr = String::new();
+            if let Some(mut err) = child.stderr.take() {
+                let _ = std::io::Read::read_to_string(&mut err, &mut stderr);
+            }
+            let status = status.unwrap_or_else(|| panic!("Linux PID 1 deferred shutdown hung or spun\nstderr:\n{stderr}"));
+            if status.code() == Some(77) {
+                let required = std::env::var_os("STACK_REQUIRE_LINUX_NAMESPACES").is_some();
+                assert!(
+                    !required,
+                    "STACK_REQUIRE_LINUX_NAMESPACES is set, but PID namespace creation failed: {}",
+                    stderr.trim()
+                );
+                eprintln!("SKIPPING linux_pid1_deferred_shutdown_exits_128_plus_signal_with_single_warning: {}", stderr.trim());
+                return;
+            }
+            assert_eq!(
+                (status.code(), status.signal()),
+                (Some(128 + libc::SIGTERM), None),
+                "PID 1 deferred shutdown must exit 128 + SIGTERM\nstderr:\n{stderr}"
+            );
+            assert!(
+                dir.path().join("ran_as_pid1").exists(),
+                "child did not verify getpid() == 1\nstderr:\n{stderr}"
+            );
+            assert_eq!(
+                stderr.matches("shutdown limit elapsed").count(),
+                1,
+                "PID 1 deferred shutdown must print the warning exactly once\nstderr:\n{stderr}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "run by linux_pid1_deferred_shutdown_exits_128_plus_signal_with_single_warning"]
+    fn linux_pid1_launcher() {
+        use std::os::unix::process::ExitStatusExt;
+        let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
+        if std::env::var_os("STACK_PID1_IN_USERNS").is_some() {
+            let _ = std::fs::write(dir.join("in_userns"), "1\n");
+        }
+        // Try `CLONE_NEWPID` directly (works as root or once inside our own user namespace). If
+        // unprivileged, `libtest` is already multi-threaded so `unshare(CLONE_NEWUSER)` would
+        // return `EINVAL`; re-exec this launcher once inside a single-threaded `unshare -r` user
+        // namespace so `CLONE_NEWPID` succeeds and we still inspect the PID 1 child's raw wait
+        // status directly.
+        // SAFETY: `unshare(CLONE_NEWPID)` is safe in an isolated launcher process.
+        let unshared = unsafe { libc::unshare(libc::CLONE_NEWPID) } == 0;
+        if !unshared {
+            let e1 = io::Error::last_os_error();
+            if std::env::var_os("STACK_PID1_IN_USERNS").is_none() {
+                let name = format!("{}::linux_pid1_launcher", module_path!().split_once("::").unwrap().1);
+                match Command::new("unshare")
+                    .arg("-r")
+                    .arg(std::env::current_exe().unwrap())
+                    .args([name.as_str(), "--exact", "--ignored", "--test-threads=1", "--nocapture"])
+                    .env(ALONE, &dir)
+                    .env("STACK_PID1_IN_USERNS", "1")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::inherit())
+                    .stderr(Stdio::inherit())
+                    .status()
+                {
+                    Ok(s) if dir.join("in_userns").exists() => match (s.code(), s.signal()) {
+                        (Some(code), None) => std::process::exit(code),
+                        (code, sig) => {
+                            eprintln!("inner PID 1 launcher ended unexpectedly (code={code:?}, signal={sig:?})");
+                            std::process::exit(98);
+                        }
+                    },
+                    Ok(s) => {
+                        eprintln!("unshare(CLONE_NEWPID) failed ({e1}); `unshare -r` failed before entering user namespace ({s})");
+                        std::process::exit(77);
+                    }
+                    Err(e2) => {
+                        eprintln!("unshare(CLONE_NEWPID) failed ({e1}); spawning `unshare -r` failed ({e2})");
+                        std::process::exit(77);
+                    }
+                }
+            }
+            eprintln!("unshare(CLONE_NEWPID) failed inside user namespace ({e1})");
+            std::process::exit(77);
+        }
+        // First child spawned after `unshare(CLONE_NEWPID)` becomes genuine PID 1 in the new namespace.
+        let name = format!("{}::linux_pid1_deferred_shutdown_child", module_path!().split_once("::").unwrap().1);
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([name.as_str(), "--exact", "--ignored", "--test-threads=1", "--nocapture"])
+            .env(ALONE, &dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break Some(status);
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        match status {
+            Some(s) => match (s.code(), s.signal()) {
+                (Some(code), None) => std::process::exit(code),
+                (code, sig) => {
+                    eprintln!("PID 1 child ended with unexpected wait status (code={code:?}, signal={sig:?}) instead of numeric exit");
+                    std::process::exit(98);
+                }
+            },
+            None => {
+                eprintln!("PID 1 child timed out (spun or hung)");
+                std::process::exit(99);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "run by linux_pid1_launcher"]
+    fn linux_pid1_deferred_shutdown_child() {
+        let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
+        // SAFETY: getpid only reads.
+        let pid = unsafe { libc::getpid() };
+        assert_eq!(pid, 1, "expected to run as real PID 1 in PID namespace, got {pid}");
+        std::fs::write(dir.join("ran_as_pid1"), "1\n").unwrap();
+        forwarder().unwrap();
+        *SHUTDOWN_LIMIT_OVERRIDE.lock().unwrap() = Some(Duration::from_millis(300));
+        let moved_file = dir.join("moved");
+        let release_file = dir.join("release");
+        let provider_file = dir.join("provider");
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        *SWEEP_HOOK.lock().unwrap() = Some(Box::new(move || {
+            let _ = entered_tx.send(());
+            std::thread::sleep(Duration::from_secs(30));
+        }));
+        let cancel = Cancel::new();
+        let cancel_runner = cancel.clone();
+        let moved_arg = moved_file.clone();
+        let release_arg = release_file.clone();
+        let script = r#"
+            sh -c 'echo $$ >"$1.tmp" && mv "$1.tmp" "$1"; i=0; while [ ! -e "$2" ] && [ $i -lt 300 ]; do sleep 0.05; i=$((i+1)); done' sh "$1" "$2" >/dev/null 2>&1 &
+            until [ -s "$1" ]; do sleep 0.02; done
+            exec sleep 30
+        "#;
+        let _sweeping = std::thread::spawn(move || {
+            let _scope = cancellation_scope(Some(cancel_runner));
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", script, "sh"]).arg(&moved_arg).arg(&release_arg);
+            capture_redacted(&mut cmd, Duration::from_secs(30), 1024, None)
+        });
+        wait_for("moved worker to start", || moved_file.exists());
+        cancel.cancel();
+        entered_rx.recv_timeout(Duration::from_secs(10)).expect("user command entered Sweeping");
+
+        let prov_arg = provider_file.clone();
+        let prov_release = release_file.clone();
+        let _provider = std::thread::spawn(move || {
+            let _deadline = deadline_scope(Some(Instant::now() + Duration::from_secs(30)));
+            let mut cmd = Command::new("sh");
+            cmd.args([
+                "-c",
+                r#"echo $$ > "$1.tmp" && mv "$1.tmp" "$1"; i=0; while [ ! -e "$2" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done"#,
+                "sh",
+            ])
+            .arg(&prov_arg)
+            .arg(&prov_release);
+            output(&mut cmd)
+        });
+        wait_for("provider command to start", || provider_file.exists());
+
+        terminate_self(1);
+        std::thread::sleep(Duration::from_secs(10));
+        panic!("PID 1 child still running after shutdown limit elapsed");
+    }
+
+    #[test]
+    #[ignore = "run by deferred_shutdown_releases_registry_and_bounds_stalled_diagnostic_sink"]
+    fn deferred_shutdown_stalled_sink_child() {
+        let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
+        forwarder().unwrap();
+        *SHUTDOWN_LIMIT_OVERRIDE.lock().unwrap() = Some(Duration::from_millis(400));
+        let moved_file = dir.join("moved");
+        let release_file = dir.join("release");
+        let provider_file = dir.join("provider");
+        let unlocked_proof = dir.join("registry_unlocked_during_sink");
+        let unlocked_in_sink = unlocked_proof.clone();
+        let (_stall_tx, stall_rx) = std::sync::mpsc::channel::<()>();
+        let stall_rx = std::sync::Mutex::new(stall_rx);
+        *SHUTDOWN_DIAGNOSTIC_SINK.lock().unwrap() = Some(std::sync::Arc::new(move |bytes: &[u8]| {
+            assert!(
+                std::str::from_utf8(bytes).unwrap_or("").contains("shutdown limit elapsed"),
+                "expected overrun diagnostic payload"
+            );
+            // Prove `REGISTRY` is NOT held while diagnostics are being written: if `forwarder`
+            // held `REGISTRY` across `write_shutdown_diagnostics`, `try_lock()` would fail.
+            let reg = REGISTRY
+                .try_lock()
+                .expect("REGISTRY must not be held while writing shutdown diagnostics");
+            assert_eq!(reg.shutting_down, Some(libc::SIGTERM));
+            drop(reg);
+            std::fs::write(&unlocked_in_sink, "ok\n").unwrap();
+            // Now stall far longer than `shutdown_wait_limit()` to prove the shutdown waiter
+            // bounds the sink and still terminates Stack by SIGTERM.
+            let _ = stall_rx.lock().unwrap().recv_timeout(Duration::from_secs(30));
+        }));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        *SWEEP_HOOK.lock().unwrap() = Some(Box::new(move || {
+            let _ = entered_tx.send(());
+            std::thread::sleep(Duration::from_secs(30));
+        }));
+        let cancel = Cancel::new();
+        let cancel_runner = cancel.clone();
+        let moved_arg = moved_file.clone();
+        let release_arg = release_file.clone();
+        let script = r#"
+            perl -e '
+                setpgrp(0, 0);
+                $SIG{TERM} = "IGNORE";
+                open my $f, ">", "$ARGV[0].tmp" or die;
+                print $f "$$\n";
+                close $f;
+                rename "$ARGV[0].tmp", $ARGV[0];
+                my $deadline = time() + 30;
+                while (!-e $ARGV[1] && time() < $deadline) { select(undef, undef, undef, 0.02); }
+            ' "$1" "$2" >/dev/null 2>&1 &
+            until [ -s "$1" ]; do sleep 0.02; done
+            exec sleep 30
+        "#;
+        let _sweeping = std::thread::spawn(move || {
+            let _scope = cancellation_scope(Some(cancel_runner));
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", script, "sh"]).arg(&moved_arg).arg(&release_arg);
+            capture_redacted(&mut cmd, Duration::from_secs(30), 1024, None)
+        });
+        wait_for("moved worker to start", || moved_file.exists());
+        cancel.cancel();
+        entered_rx.recv_timeout(Duration::from_secs(10)).expect("user command entered Sweeping");
+
+        let prov_arg = provider_file.clone();
+        let prov_release = release_file.clone();
+        let _provider = std::thread::spawn(move || {
+            let _deadline = deadline_scope(Some(Instant::now() + Duration::from_secs(30)));
+            let mut cmd = Command::new("sh");
+            cmd.args([
+                "-c",
+                r#"echo $$ > "$1.tmp" && mv "$1.tmp" "$1"; i=0; while [ ! -e "$2" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done"#,
+                "sh",
+            ])
+            .arg(&prov_arg)
+            .arg(&prov_release);
+            output(&mut cmd)
+        });
+        wait_for("provider command to start", || provider_file.exists());
+
+        terminate_self(1);
+        std::thread::sleep(Duration::from_secs(10));
+        panic!("still running after stalled diagnostic sink budget elapsed");
+    }
+
+    /// B2 regression 1: if SIGTERM arrives during provider overlap and signal dispatch is delayed
+    /// until an unconfirmed user command has already transitioned to `Phase::Reaped { until }`,
+    /// deferred shutdown must still deliver that command's unconfirmed cleanup diagnostic (with
+    /// command identity even when `pids` is empty) on stderr before terminating by SIGTERM.
+    #[test]
+    fn deferred_shutdown_preserves_unconfirmed_report_when_dispatch_delayed_past_reap() {
+        let dir = tempfile::tempdir().unwrap();
+        let release = dir.path().join("release");
+        struct ReleaseOnDrop(std::path::PathBuf);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.0, "go\n");
+            }
+        }
+        let _release_guard = ReleaseOnDrop(release);
+        let run = run_alone("deferred_shutdown_delayed_dispatch_past_reap", dir.path());
+        let shown = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
+        let user_pid = pid_in(&dir.path().join("user_pid")).expect("user pid recorded");
+        assert_eq!((run.exit_code, run.signal), (None, Some(libc::SIGTERM)), "{shown}");
+        assert!(
+            run.stderr.contains("cleanup could not be confirmed") && run.stderr.contains("no longer waitable"),
+            "stderr must preserve the unconfirmed cleanup report when dispatch is delayed past Reaped\n{shown}"
+        );
+        assert!(
+            run.stderr.contains("sh") && run.stderr.contains(&user_pid.to_string()),
+            "stderr diagnostic must identify the user command (sh / pid {user_pid}) even when pids is empty\n{shown}"
+        );
+    }
+
+    #[test]
+    #[ignore = "run by deferred_shutdown_preserves_unconfirmed_report_when_dispatch_delayed_past_reap"]
+    fn deferred_shutdown_delayed_dispatch_past_reap() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
+        forwarder().unwrap();
+        let user_pid_file = dir.join("user_pid");
+        let provider_file = dir.join("provider");
+        let release_file = dir.join("release");
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_sweep_tx, release_sweep_rx) = std::sync::mpsc::channel();
+        *SWEEP_HOOK.lock().unwrap() = Some(Box::new(move || {
+            entered_tx.send(()).expect("entered_rx dropped");
+            release_sweep_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("SWEEP_HOOK watchdog expired");
+        }));
+
+        let cancel = Cancel::new();
+        let cancel_runner = cancel.clone();
+        let user_pid_arg = user_pid_file.clone();
+        let _user_cmd = std::thread::spawn(move || {
+            let _scope = cancellation_scope(Some(cancel_runner));
+            let _hook = on_next_spawn(Box::new(move |pid| {
+                let tmp = user_pid_arg.with_extension("tmp");
+                std::fs::write(&tmp, format!("{pid}\n")).unwrap();
+                std::fs::rename(&tmp, &user_pid_arg).unwrap();
+            }));
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", "exec sleep 30"]);
+            capture_redacted(&mut cmd, Duration::from_secs(30), 1024, None)
+        });
+        wait_for("user command pid to be recorded", || user_pid_file.exists());
+        let user_pid = pid_in(&user_pid_file).unwrap();
+
+        let prov_arg = provider_file.clone();
+        let prov_release = release_file.clone();
+        let _provider = std::thread::spawn(move || {
+            let _deadline = deadline_scope(Some(Instant::now() + Duration::from_secs(30)));
+            let mut cmd = Command::new("sh");
+            cmd.args([
+                "-c",
+                r#"echo $$ > "$1.tmp" && mv "$1.tmp" "$1"; i=0; while [ ! -e "$2" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done"#,
+                "sh",
+            ])
+            .arg(&prov_arg)
+            .arg(&prov_release);
+            output(&mut cmd)
+        });
+        wait_for("provider command to start", || provider_file.exists());
+
+        // Drive the user command into Phase::Sweeping and hold it at SWEEP_HOOK.
+        cancel.cancel();
+        entered_rx.recv_timeout(Duration::from_secs(10)).expect("user command reached Sweeping");
+
+        // Hold signal dispatch, deliver SIGTERM (arrival 1), induce unconfirmed cleanup (ECHILD
+        // waitability loss with empty pids), and let the user command finish retiring to
+        // `Phase::Reaped { until: 1 }` BEFORE releasing `READER_GATE`.
+        let gate = READER_GATE.lock().unwrap();
+        let waits = SETTLE_WAITS.load(SeqCst);
+        terminate_self(1);
+        let mut raw_status: libc::c_int = 0;
+        // SAFETY: reaping our own already-killed test child out-of-band to force Unverifiable.
+        let reaped = unsafe { libc::waitpid(user_pid, &mut raw_status, 0) };
+        assert_eq!(reaped, user_pid, "expected out-of-band reap of killed leader {user_pid}");
+        release_sweep_tx.send(()).expect("SWEEP_HOOK exited early");
+        wait_for("user command to reach Phase::Reaped and enter settle(1)", || {
+            SETTLE_WAITS.load(SeqCst) > waits
+                && registry()
+                    .commands
+                    .iter()
+                    .any(|c| c.passing && c.group == user_pid && matches!(c.phase, Phase::Reaped { until: 1 }))
+        });
+        // Now dispatch SIGTERM after the unconfirmed user command is already `Phase::Reaped`.
+        assert!(!cancel.shutdown_owned_report(), "ownership must not transfer before dispatcher drains the report");
+        drop(gate);
+        wait_for("dispatcher to transfer saved unconfirmed report ownership", || {
+            cancel.shutdown_owned_report()
+        });
+        std::thread::sleep(Duration::from_secs(10));
+        panic!("still running after deferred shutdown should have reported and terminated");
+    }
+
+    /// B2 regression 2: when worker commands (user + provider, as in MCP) finish ahead of the
+    /// deferred-shutdown diagnostic flush, routing process return through
+    /// `wait_for_deferred_shutdown()` must keep Stack from exiting normally with code 143 so the
+    /// diagnostic flushes and Stack terminates by SIGTERM.
+    #[test]
+    fn deferred_shutdown_prevents_normal_exit_before_diagnostics_and_signal_termination() {
+        let dir = tempfile::tempdir().unwrap();
+        let release = dir.path().join("release");
+        struct ReleaseOnDrop(std::path::PathBuf);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.0, "go\n");
+            }
+        }
+        let _release_guard = ReleaseOnDrop(release);
+        let run = run_alone("deferred_shutdown_workers_finish_ahead_of_reporter", dir.path());
+        let shown = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
+        assert_eq!((run.exit_code, run.signal), (None, Some(libc::SIGTERM)), "{shown}");
+        assert!(
+            dir.path().join("entered_exit_wait").exists(),
+            "main thread must have entered wait_for_deferred_shutdown before releasing diagnostic sink\n{shown}"
+        );
+        assert!(
+            dir.path().join("diagnostic_flushed").exists(),
+            "deferred shutdown diagnostic must flush before termination\n{shown}"
+        );
+        assert!(
+            !dir.path().join("exited_early_143").exists(),
+            "main return path must not exit 143 ahead of deferred shutdown\n{shown}"
+        );
+    }
+
+    #[test]
+    #[ignore = "run by deferred_shutdown_prevents_normal_exit_before_diagnostics_and_signal_termination"]
+    fn deferred_shutdown_workers_finish_ahead_of_reporter() {
+        let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
+        forwarder().unwrap();
+        let user_pid_file = dir.join("user_pid");
+        let provider_file = dir.join("provider");
+        let release_file = dir.join("release");
+        let entered_wait_file = dir.join("entered_exit_wait");
+        let flushed_file = dir.join("diagnostic_flushed");
+        let early_exit_file = dir.join("exited_early_143");
+
+        // Hold both the diagnostic sink AND the start of its writer budget until the main thread
+        // has joined BOTH workers and acknowledged entering `wait_for_deferred_shutdown()`.
+        let (sink_release_tx, sink_release_rx) = std::sync::mpsc::channel();
+        let (budget_start_tx, budget_start_rx) = std::sync::mpsc::channel();
+        let sink_release_rx = std::sync::Mutex::new(sink_release_rx);
+        let flushed_in_sink = flushed_file.clone();
+        *SHUTDOWN_DIAGNOSTIC_SINK.lock().unwrap() = Some(std::sync::Arc::new(move |bytes: &[u8]| {
+            let text = std::str::from_utf8(bytes).unwrap_or("");
+            assert!(text.contains("cleanup could not be confirmed"), "unexpected diagnostic: {text:?}");
+            sink_release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(30))
+                .expect("SHUTDOWN_DIAGNOSTIC_SINK watchdog expired before exit wait acknowledged");
+            std::fs::write(&flushed_in_sink, text).unwrap();
+        }));
+        *SHUTDOWN_DIAG_BUDGET_GATE.lock().unwrap() = Some(Box::new(move || {
+            budget_start_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("SHUTDOWN_DIAG_BUDGET_GATE watchdog expired before exit wait acknowledged");
+        }));
+        let entered_wait_in_hook = entered_wait_file.clone();
+        *SHUTDOWN_EXIT_WAIT_HOOK.lock().unwrap() = Some(Box::new(move || {
+            std::fs::write(&entered_wait_in_hook, "waiting\n").unwrap();
+            budget_start_tx
+                .send(())
+                .expect("SHUTDOWN_DIAG_BUDGET_GATE dropped before exit wait");
+            sink_release_tx
+                .send(())
+                .expect("SHUTDOWN_DIAGNOSTIC_SINK dropped before exit wait");
+        }));
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_sweep_tx, release_sweep_rx) = std::sync::mpsc::channel();
+        *SWEEP_HOOK.lock().unwrap() = Some(Box::new(move || {
+            entered_tx.send(()).expect("entered_rx dropped");
+            release_sweep_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("SWEEP_HOOK watchdog expired");
+        }));
+
+        let cancel = Cancel::new();
+        let cancel_runner = cancel.clone();
+        let user_pid_arg = user_pid_file.clone();
+        let user_cmd = std::thread::spawn(move || {
+            let _scope = cancellation_scope(Some(cancel_runner));
+            let _hook = on_next_spawn(Box::new(move |pid| {
+                let tmp = user_pid_arg.with_extension("tmp");
+                std::fs::write(&tmp, format!("{pid}\n")).unwrap();
+                std::fs::rename(&tmp, &user_pid_arg).unwrap();
+            }));
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", "exec sleep 30"]);
+            capture_redacted(&mut cmd, Duration::from_secs(30), 1024, None)
+        });
+        wait_for("user command pid to be recorded", || user_pid_file.exists());
+        let user_pid = pid_in(&user_pid_file).unwrap();
+
+        let prov_arg = provider_file.clone();
+        let prov_release = release_file.clone();
+        let provider = std::thread::spawn(move || {
+            let _deadline = deadline_scope(Some(Instant::now() + Duration::from_secs(30)));
+            let mut cmd = Command::new("sh");
+            cmd.args([
+                "-c",
+                r#"echo $$ > "$1.tmp" && mv "$1.tmp" "$1"; i=0; while [ ! -e "$2" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done"#,
+                "sh",
+            ])
+            .arg(&prov_arg)
+            .arg(&prov_release);
+            output(&mut cmd)
+        });
+        wait_for("provider command to start", || provider_file.exists());
+
+        cancel.cancel();
+        entered_rx.recv_timeout(Duration::from_secs(10)).expect("user command reached Sweeping");
+        terminate_self(1);
+        wait_for("deferred shutdown to claim shutting_down", || registry().shutting_down == Some(libc::SIGTERM));
+
+        // Force unconfirmed cleanup on the retiring user command, then let both workers finish
+        // completely while the shutdown reporter is still held in the diagnostic sink.
+        let mut raw_status: libc::c_int = 0;
+        // SAFETY: reaping our own already-killed test child out-of-band.
+        assert_eq!(unsafe { libc::waitpid(user_pid, &mut raw_status, 0) }, user_pid);
+        release_sweep_tx.send(()).expect("SWEEP_HOOK exited early");
+        let _ = user_cmd.join().unwrap();
+        let _ = provider.join().unwrap();
+        assert_eq!(passed_on(), Some(libc::SIGTERM));
+        assert!(
+            cancel.shutdown_owned_report(),
+            "retiring under active deferred shutdown must mark the call's report as dispatcher-owned"
+        );
+
+        // Entering `wait_for_deferred_shutdown()` fires `SHUTDOWN_EXIT_WAIT_HOOK`, starting the
+        // diagnostic writer budget and releasing the sink only after main is in the exit wait.
+        wait_for_deferred_shutdown();
+        std::fs::write(&early_exit_file, "143\n").unwrap();
+        std::process::exit(143);
+    }
+
+    /// B1 regression: `wait_for_deferred_shutdown` must release `REGISTRY` before parking so the
+    /// signal dispatcher can still acquire `REGISTRY`, deliver saved unconfirmed warnings, and
+    /// terminate Stack within its shutdown bound even when main enters the exit wait before the
+    /// dispatcher takes its next registry snapshot.
+    #[test]
+    fn deferred_shutdown_exit_waiter_releases_registry_before_parking() {
+        let dir = tempfile::tempdir().unwrap();
+        let release = dir.path().join("release");
+        struct ReleaseOnDrop(std::path::PathBuf);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.0, "go\n");
+            }
+        }
+        let _release_guard = ReleaseOnDrop(release);
+        let run = run_alone("deferred_shutdown_exit_waiter_releases_registry_child", dir.path());
+        let shown = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
+        assert_eq!((run.exit_code, run.signal), (None, Some(libc::SIGTERM)), "{shown}");
+        assert!(
+            dir.path().join("entered_exit_wait").exists(),
+            "main thread must have entered wait_for_deferred_shutdown before releasing dispatcher\n{shown}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("registry_state")).unwrap_or_default().trim(),
+            "unlocked",
+            "wait_for_deferred_shutdown must not hold REGISTRY while parked\n{shown}"
+        );
+        assert!(
+            run.stderr.contains("cleanup could not be confirmed") && run.stderr.contains("no longer waitable"),
+            "dispatcher must acquire REGISTRY and deliver the saved unconfirmed warning\n{shown}"
+        );
+    }
+
+    #[test]
+    #[ignore = "run by deferred_shutdown_exit_waiter_releases_registry_before_parking"]
+    fn deferred_shutdown_exit_waiter_releases_registry_child() {
+        let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
+        forwarder().unwrap();
+        *SHUTDOWN_LIMIT_OVERRIDE.lock().unwrap() = Some(Duration::from_millis(600));
+        let user_pid_file = dir.join("user_pid");
+        let provider_file = dir.join("provider");
+        let release_file = dir.join("release");
+        let entered_wait_file = dir.join("entered_exit_wait");
+        let registry_state_file = dir.join("registry_state");
+
+        // Pause the dispatcher right after it claims `registry.shutting_down` and drops `REGISTRY`
+        // (before it enters the shutdown loop's registry snapshot), and release it only after main
+        // has entered `wait_for_deferred_shutdown()`'s park.
+        let (release_disp_tx, release_disp_rx) = std::sync::mpsc::channel();
+        *SHUTDOWN_WAIT_HOOK.lock().unwrap() = Some(Box::new(move || {
+            release_disp_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("SHUTDOWN_WAIT_HOOK watchdog expired before exit wait entered");
+        }));
+        let entered_in_hook = entered_wait_file.clone();
+        let state_in_hook = registry_state_file.clone();
+        *SHUTDOWN_EXIT_WAIT_HOOK.lock().unwrap() = Some(Box::new(move || {
+            let state = match REGISTRY.try_lock() {
+                Ok(guard) => {
+                    drop(guard);
+                    "unlocked\n"
+                }
+                Err(_) => "locked\n",
+            };
+            std::fs::write(&state_in_hook, state).unwrap();
+            std::fs::write(&entered_in_hook, "waiting\n").unwrap();
+            release_disp_tx
+                .send(())
+                .expect("SHUTDOWN_WAIT_HOOK dropped before exit wait");
+        }));
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_sweep_tx, release_sweep_rx) = std::sync::mpsc::channel();
+        *SWEEP_HOOK.lock().unwrap() = Some(Box::new(move || {
+            entered_tx.send(()).expect("entered_rx dropped");
+            release_sweep_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("SWEEP_HOOK watchdog expired");
+        }));
+
+        let cancel = Cancel::new();
+        let cancel_runner = cancel.clone();
+        let user_pid_arg = user_pid_file.clone();
+        let user_cmd = std::thread::spawn(move || {
+            let _scope = cancellation_scope(Some(cancel_runner));
+            let _hook = on_next_spawn(Box::new(move |pid| {
+                let tmp = user_pid_arg.with_extension("tmp");
+                std::fs::write(&tmp, format!("{pid}\n")).unwrap();
+                std::fs::rename(&tmp, &user_pid_arg).unwrap();
+            }));
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", "exec sleep 30"]);
+            capture_redacted(&mut cmd, Duration::from_secs(30), 1024, None)
+        });
+        wait_for("user command pid to be recorded", || user_pid_file.exists());
+        let user_pid = pid_in(&user_pid_file).unwrap();
+
+        let prov_arg = provider_file.clone();
+        let prov_release = release_file.clone();
+        let provider = std::thread::spawn(move || {
+            let _deadline = deadline_scope(Some(Instant::now() + Duration::from_secs(30)));
+            let mut cmd = Command::new("sh");
+            cmd.args([
+                "-c",
+                r#"echo $$ > "$1.tmp" && mv "$1.tmp" "$1"; i=0; while [ ! -e "$2" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done"#,
+                "sh",
+            ])
+            .arg(&prov_arg)
+            .arg(&prov_release);
+            output(&mut cmd)
+        });
+        wait_for("provider command to start", || provider_file.exists());
+
+        cancel.cancel();
+        entered_rx.recv_timeout(Duration::from_secs(10)).expect("user command reached Sweeping");
+        terminate_self(1);
+        wait_for("deferred shutdown to claim shutting_down", || registry().shutting_down == Some(libc::SIGTERM));
+
+        // Force unconfirmed cleanup on the retiring user command, then let both workers finish
+        // while the dispatcher is still paused before its shutdown snapshot.
+        let mut raw_status: libc::c_int = 0;
+        // SAFETY: reaping our own already-killed test child out-of-band.
+        assert_eq!(unsafe { libc::waitpid(user_pid, &mut raw_status, 0) }, user_pid);
+        release_sweep_tx.send(()).expect("SWEEP_HOOK exited early");
+        let _ = user_cmd.join().unwrap();
+        let _ = provider.join().unwrap();
+
+        wait_for_deferred_shutdown();
+        std::process::exit(143);
+    }
+
+    /// S1 regression: explicit MCP cancellation stderr warnings cap outstanding blocked writers at
+    /// one, drop and count additional warnings while that writer is occupied, and accept new
+    /// warnings again once the writer finishes.
+    #[test]
+    fn best_effort_stderr_caps_concurrent_writers_and_counts_drops() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = run_alone("best_effort_stderr_caps_writers_child", dir.path());
+        let shown = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
+        assert_eq!((run.exit_code, run.signal), (Some(0), None), "{shown}");
+    }
+
+    #[test]
+    #[ignore = "run by best_effort_stderr_caps_concurrent_writers_and_counts_drops"]
+    fn best_effort_stderr_caps_writers_child() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        if std::env::var_os(ALONE).is_none() {
+            return;
+        }
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let (first_entered_tx, first_entered_rx) = std::sync::mpsc::channel();
+        let (release_first_tx, release_first_rx) = std::sync::mpsc::channel();
+        let (after_release_tx, after_release_rx) = std::sync::mpsc::channel();
+        let first_entered_tx = std::sync::Mutex::new(Some(first_entered_tx));
+        let release_first_rx = std::sync::Mutex::new(release_first_rx);
+        let after_release_tx = std::sync::Mutex::new(after_release_tx);
+        let calls_in_sink = std::sync::Arc::clone(&calls);
+
+        *SHUTDOWN_DIAGNOSTIC_SINK.lock().unwrap() = Some(std::sync::Arc::new(move |bytes: &[u8]| {
+            let n = calls_in_sink.fetch_add(1, SeqCst) + 1;
+            if n == 1 {
+                if let Some(tx) = first_entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                release_first_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(30))
+                    .expect("first writer release watchdog expired");
+            } else {
+                let text = String::from_utf8_lossy(bytes).into_owned();
+                let _ = after_release_tx.lock().unwrap().send(text);
+            }
+        }));
+
+        // First call starts the single writer and returns after its short budget while writer #1
+        // remains stalled in the sink.
+        let (budget_ready_tx, budget_ready_rx) = std::sync::mpsc::channel();
+        let wait_started = std::thread::spawn(move || {
+            first_entered_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("first writer entered sink");
+            budget_ready_tx.send(()).expect("budget gate dropped");
+        });
+        *SHUTDOWN_DIAG_BUDGET_GATE.lock().unwrap() = Some(Box::new(move || {
+            budget_ready_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("first writer did not enter sink before budget started");
+        }));
+        write_best_effort_stderr(b"first warning\n", Duration::from_millis(50));
+        wait_started.join().unwrap();
+        assert_eq!(calls.load(SeqCst), 1, "first writer must have started");
+
+        // Additional calls while the slot is occupied must not spawn more writers and must be counted.
+        write_best_effort_stderr(b"dropped-1\n", Duration::from_millis(50));
+        write_best_effort_stderr(b"dropped-2\n", Duration::from_millis(50));
+        assert_eq!(
+            calls.load(SeqCst),
+            1,
+            "capped best-effort writer must drop extra warnings instead of spawning more threads"
+        );
+        assert_eq!(
+            best_effort_stderr_dropped(),
+            2,
+            "dropped warnings while the writer slot is occupied must be counted"
+        );
+
+        // Once the first writer completes and releases the slot, a subsequent warning is written.
+        release_first_tx.send(()).expect("first writer exited early");
+        wait_for("first writer slot to be released", || BEST_EFFORT_STDERR_IN_FLIGHT.load(SeqCst) == 0);
+        write_best_effort_stderr(b"after-release\n", Duration::from_secs(5));
+        assert_eq!(
+            after_release_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("subsequent warning written after slot release"),
+            "after-release\n"
+        );
+        assert_eq!(calls.load(SeqCst), 2, "writer slot must be reusable after release");
+        assert_eq!(best_effort_stderr_dropped(), 2, "no further drops after slot release");
+    }
+
+    #[test]
+    #[ignore = "run by deferred_shutdown_closes_admissions_and_reports_limit_overrun_on_stderr"]
+    fn deferred_shutdown_limit_overrun() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
+        forwarder().unwrap();
+        *SHUTDOWN_LIMIT_OVERRIDE.lock().unwrap() = Some(Duration::from_millis(300));
+        let moved_file = dir.join("moved");
+        let release_file = dir.join("release");
+        let provider_file = dir.join("provider");
+        let rejected_file = dir.join("admission_rejected");
+        // Gate the 300ms shutdown clock until the admission-rejection check has run and written
+        // its proof file, eliminating any scheduling race on slow runners.
+        let (start_clock_tx, start_clock_rx) = std::sync::mpsc::channel();
+        *SHUTDOWN_WAIT_HOOK.lock().unwrap() = Some(Box::new(move || {
+            start_clock_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("SHUTDOWN_WAIT_HOOK watchdog expired before admission check completed");
+        }));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        // Hold the sweep longer than the overridden 300ms shutdown limit so the limit expires.
+        *SWEEP_HOOK.lock().unwrap() = Some(Box::new(move || {
+            let _ = entered_tx.send(());
+            std::thread::sleep(Duration::from_secs(30));
+        }));
+        let cancel = Cancel::new();
+        let cancel_runner = cancel.clone();
+        let moved_arg = moved_file.clone();
+        let release_arg = release_file.clone();
+        let script = r#"
+            perl -e '
+                setpgrp(0, 0);
+                $SIG{TERM} = "IGNORE";
+                open my $f, ">", "$ARGV[0].tmp" or die;
+                print $f "$$\n";
+                close $f;
+                rename "$ARGV[0].tmp", $ARGV[0];
+                my $deadline = time() + 60;
+                while (!-e $ARGV[1] && time() < $deadline) { select(undef, undef, undef, 0.02); }
+            ' "$1" "$2" >/dev/null 2>&1 &
+            until [ -s "$1" ]; do sleep 0.02; done
+            exec sleep 60
+        "#;
+        let _sweeping = std::thread::spawn(move || {
+            let _scope = cancellation_scope(Some(cancel_runner));
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", script, "sh"]).arg(&moved_arg).arg(&release_arg);
+            capture_redacted(&mut cmd, Duration::from_secs(30), 1024, None)
+        });
+        wait_for("moved worker to start", || moved_file.exists());
+        cancel.cancel();
+        entered_rx.recv_timeout(Duration::from_secs(20)).expect("user command entered Sweeping");
+
+        let prov_arg = provider_file.clone();
+        let prov_release = release_file.clone();
+        let _provider = std::thread::spawn(move || {
+            let _deadline = deadline_scope(Some(Instant::now() + Duration::from_secs(30)));
+            let mut cmd = Command::new("sh");
+            cmd.args([
+                "-c",
+                r#"echo $$ > "$1.tmp" && mv "$1.tmp" "$1"; i=0; while [ ! -e "$2" ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done"#,
+                "sh",
+            ])
+            .arg(&prov_arg)
+            .arg(&prov_release);
+            output(&mut cmd)
+        });
+        wait_for("provider command to start", || provider_file.exists());
+
+        terminate_self(1);
+        wait_for("forwarder to advance HANDLED during deferred shutdown", || HANDLED.load(SeqCst) >= 1);
+        // Even though HANDLED advanced, admissions MUST be closed independently via shutting_down.
+        let err = capture_redacted(&mut Command::new("true"), Duration::from_secs(5), 1024, None).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted, "unexpected error: {err}");
+        std::fs::write(&rejected_file, "rejected\n").unwrap();
+        start_clock_tx
+            .send(())
+            .expect("SHUTDOWN_WAIT_HOOK exited before test released shutdown clock");
+        std::thread::sleep(Duration::from_secs(10));
+        panic!("still running after shutdown limit elapsed");
+    }
+
+    /// S1 regression 3: when MCP/call cancellation is already fired as the wrapper exits,
+    /// `collect` must still take the cut-short sweep path and stop secondary-group workers.
+    #[test]
+    fn cancellation_already_fired_at_wrapper_exit_still_sweeps_secondary_group() {
+        passes_alone("cancel_racing_wrapper_exit");
+    }
+
+    #[test]
+    #[ignore = "run by cancellation_already_fired_at_wrapper_exit_still_sweeps_secondary_group"]
+    fn cancel_racing_wrapper_exit() {
+        let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
+        let moved_file = dir.join("moved");
+        let release_file = dir.join("release");
+        struct ReleaseOnDrop(std::path::PathBuf);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.0, "go\n");
+            }
+        }
+        let _release_guard = ReleaseOnDrop(release_file.clone());
+        let cancel = Cancel::new();
+        let cancel_at_reg = cancel.clone();
+        let moved_at_reg = moved_file.clone();
+        // Hold right after spawn (before `collect` starts polling) until the wrapper has launched
+        // its secondary-group worker AND actually exited as an unreaped zombie (observed directly
+        // via `waitid(WNOWAIT)`, never a fixed sleep), then fire `cancel`. Both
+        // `child.check_exited()` and `cancelled()` are now deterministically true on the first poll!
+        at_stage(Stage::Registered, move || {
+            wait_for("worker to report PID/PGID/leader SID", || moved_at_reg.exists());
+            let (_, _, leader_pid) = parse_pid_pgid_sid(&moved_at_reg);
+            wait_for("wrapper to exit without reaping it", || exited_pid(leader_pid).unwrap_or(false));
+            assert!(exited_pid(leader_pid).unwrap(), "wrapper must have exited before cancel fires");
+            cancel_at_reg.cancel();
+        });
+        let script = r#"
+            perl -e '
+                setpgrp(0, 0);
+                $SIG{TERM} = "IGNORE";
+                open my $f, ">", "$ARGV[0].tmp" or die;
+                print $f "$$ ", getpgrp(0), " $ARGV[1]\n";
+                close $f;
+                rename "$ARGV[0].tmp", $ARGV[0];
+                my $deadline = time() + 60;
+                while (!-e $ARGV[2] && time() < $deadline) { select(undef, undef, undef, 0.02); }
+            ' "$1" "$$" "$2" >/dev/null 2>&1 &
+            until [ -s "$1" ]; do sleep 0.05; done
+            exit 0
+        "#;
+        let out = {
+            let _scope = cancellation_scope(Some(cancel));
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", script, "sh"]).arg(&moved_file).arg(&release_file);
+            capture_redacted(&mut cmd, Duration::from_secs(30), 1024, None).unwrap()
+        };
+        let line = std::fs::read_to_string(&moved_file).unwrap();
+        let nums: Vec<u32> = line.split_whitespace().map(|s| s.parse().unwrap()).collect();
+        assert_eq!(nums.len(), 3, "{line:?}");
+        assert_ne!(nums[1], nums[2], "worker must be in a secondary group: {nums:?}");
+        let gone = ends_soon(nums[0]);
+        assert!(out.timed_out, "cancelled capture should report timed_out/cut-short");
+        assert_eq!(out.cleanup, Cleanup::Confirmed);
+        assert!(gone, "secondary-group worker {} survived cancellation racing wrapper exit", nums[0]);
+    }
+
+    /// While one timed-out command is held in its bounded session sweep, an independent command
+    /// can still spawn and complete without blocking on the registry lock, and a SIGTERM arriving
+    /// during the sweep is handled without blocking or ending stack prematurely.
+    #[test]
+    fn a_session_sweep_does_not_block_independent_spawns_or_signal_handling() {
+        passes_alone("sweep_does_not_block_spawns_or_signals");
+    }
+
+    #[test]
+    #[ignore = "run by a_session_sweep_does_not_block_independent_spawns_or_signal_handling"]
+    fn sweep_does_not_block_spawns_or_signals() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let Some(_dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
+        forwarder().unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *SWEEP_HOOK.lock().unwrap() = Some(Box::new(move || {
+            entered_tx.send(()).expect("entered_rx dropped");
+            release_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("SWEEP_HOOK watchdog expired before test sent release (REGISTRY held across sweep?)");
+        }));
+
+        let sweeping = std::thread::spawn(|| {
+            capture_redacted(Command::new("sleep").arg("30"), Duration::from_millis(150), 1024, None).unwrap()
+        });
+        entered_rx.recv_timeout(Duration::from_secs(20)).expect("first command reached Stage::Sweeping");
+
+        // While the first command is held mid-sweep, an independent command spawns and completes
+        // before `release_tx` is ever sent (proving `REGISTRY` is not held during the sweep).
+        let independent = capture_redacted(Command::new("sh").args(["-c", "echo ok"]), Duration::from_secs(5), 1024, None).unwrap();
+        assert_eq!((independent.exit_code, independent.stdout.trim()), (Some(0), "ok"));
+
+        // A SIGTERM arriving while only the sweeping command is left in the registry must be
+        // handled immediately without ending stack prematurely, and recorded in `passed_on`.
+        terminate_self(1);
+        wait_for("signal during sweep to be handled", || HANDLED.load(SeqCst) >= 1);
+        assert_eq!(passed_on(), Some(libc::SIGTERM));
+
+        release_tx.send(()).expect("SWEEP_HOOK exited before test sent release");
+        let first = sweeping.join().unwrap();
+        assert!(first.timed_out);
+        assert!(registry().commands.is_empty(), "commands stayed registered after sweep");
+    }
+
+    /// S2 regression: on ordinary completion (macOS), helper shutdown runs strictly outside
+    /// `REGISTRY` so independent spawns complete while shutdown is held; and a non-immediate
+    /// leader reap wait runs outside `REGISTRY` too (with `handoff_reaper` reporting
+    /// `StillRunning` rather than `Confirmed` if a leader does not exit).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_ordinary_helper_shutdown_runs_outside_registry_lock() {
+        passes_alone("helper_shutdown_outside_registry");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "run by macos_ordinary_helper_shutdown_runs_outside_registry_lock"]
+    fn helper_shutdown_outside_registry() {
+        let Some(_dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
+        forwarder().unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *HELPER_SHUTDOWN_HOOK.lock().unwrap() = Some(Box::new(move || {
+            entered_tx.send(()).expect("entered_rx dropped");
+            release_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("HELPER_SHUTDOWN_HOOK watchdog expired before test sent release (REGISTRY held across helper shutdown?)");
+        }));
+        let retiring = std::thread::spawn(|| {
+            capture_redacted(&mut Command::new("true"), Duration::from_secs(10), 1024, None).unwrap()
+        });
+        entered_rx.recv_timeout(Duration::from_secs(20)).expect("ordinary completion reached helper shutdown");
+        // Proves REGISTRY is NOT held during helper shutdown: this spawns and completes before release_tx.
+        let independent = capture_redacted(Command::new("sh").args(["-c", "echo free"]), Duration::from_secs(10), 1024, None).unwrap();
+        assert_eq!((independent.exit_code, independent.stdout.trim()), (Some(0), "free"));
+        release_tx.send(()).expect("HELPER_SHUTDOWN_HOOK exited before test sent release");
+        let first = retiring.join().unwrap();
+        assert_eq!(first.exit_code, Some(0));
+    }
+
+    #[test]
+    fn blocking_reap_wait_runs_outside_registry_and_handoff_never_confirms() {
+        passes_alone("reap_wait_outside_registry");
+    }
+
+    #[test]
+    #[ignore = "run by blocking_reap_wait_runs_outside_registry_and_handoff_never_confirms"]
+    fn reap_wait_outside_registry() {
+        let Some(_dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
+        forwarder().unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *REAP_WAIT_HOOK.lock().unwrap() = Some(Box::new(move || {
+            entered_tx.send(()).expect("entered_rx dropped");
+            release_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("REAP_WAIT_HOOK watchdog expired before test sent release (REGISTRY held across reap wait?)");
+        }));
+        // Use a live child whose `retire` kills its primary group and enters `wait_exited_unreaped`
+        // if `try_reap` sees it still exiting — or exercise `retire` directly on an unkilled live
+        // child with `kill_group = false` so `try_reap` deterministically returns `false` and enters
+        // `wait_exited_unreaped` outside `REGISTRY`!
+        let dir = tempfile::tempdir().unwrap();
+        let release = dir.path().join("release");
+        struct ReleaseOnDrop(std::path::PathBuf);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.0, "go\n");
+            }
+        }
+        let _release_guard = ReleaseOnDrop(release.clone());
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            r#"i=0; while [ ! -e "$1" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done"#,
+            "sh",
+        ])
+        .arg(&release)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+        let (child, _passed) = spawn_named(&mut cmd, true, false, |c| {
+            use std::os::unix::process::CommandExt;
+            c.process_group(0).spawn()
+        })
+        .unwrap();
+        let child_pid = child.id();
+        let mut owned = OwnedChild::new(child);
+        let retiring = std::thread::spawn(move || {
+            retire(&mut owned, false, false);
+            owned.cleanup.clone()
+        });
+        entered_rx.recv_timeout(Duration::from_secs(10)).expect("retire entered wait_exited_unreaped");
+        // Strictly while held in `wait_exited_unreaped`, an independent command spawns and completes.
+        let independent = capture_redacted(Command::new("sh").args(["-c", "echo unblocked"]), Duration::from_secs(10), 1024, None).unwrap();
+        assert_eq!((independent.exit_code, independent.stdout.trim()), (Some(0), "unblocked"));
+        // Release the hook: the gated sleeper still won't exit within `REAP_LIMIT`, so
+        // `handoff_reaper` takes it and reports `StillRunning` with `child_pid` (never `Confirmed`).
+        release_tx.send(()).expect("REAP_WAIT_HOOK exited before test sent release");
+        let cleanup = retiring.join().unwrap();
+        // Release the gate so the sleeper exits cleanly and the background reaper finishes promptly.
+        let _ = std::fs::write(&release, "go\n");
+        assert!(
+            matches!(cleanup, Cleanup::StillRunning { ref pids, .. } if pids == &[child_pid]),
+            "handoff_reaper must report StillRunning with leader PID, got {cleanup:?}"
+        );
+    }
+
+    #[test]
+    fn sigchld_disposition_check_fails_closed_on_auto_reap_and_syscall_error() {
+        assert!(sigchld_disposition_allows_wait(0, libc::SIG_DFL, 0).is_ok());
+        assert!(sigchld_disposition_allows_wait(0, libc::SIG_IGN, 0).is_err());
+        assert!(sigchld_disposition_allows_wait(0, libc::SIG_DFL, libc::SA_NOCLDWAIT).is_err());
+        let err = sigchld_disposition_allows_wait(-1, libc::SIG_DFL, 0).unwrap_err();
+        assert!(err.contains("cannot inspect SIGCHLD"), "{err}");
+    }
+
+    #[test]
+    fn sigchld_auto_reap_is_rejected_at_library_boundary_and_restored_by_ensure_waitable_children() {
+        passes_alone("sigchld_auto_reap_boundary");
+    }
+
+    #[test]
+    #[ignore = "run by sigchld_auto_reap_is_rejected_at_library_boundary_and_restored_by_ensure_waitable_children"]
+    fn sigchld_auto_reap_boundary() {
+        let Some(_dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
+        // SAFETY: sets SIGCHLD = SIG_IGN in this isolated test process.
+        unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
+        assert!(check_sigchld_waitable().is_err());
+        let err = run_with_deadline(&mut Command::new("true"), Duration::from_secs(5)).unwrap_err();
+        assert!(err.to_string().contains("SIGCHLD"), "{err}");
+        let err = capture_redacted(&mut Command::new("true"), Duration::from_secs(5), 1024, None).err().unwrap();
+        assert!(err.to_string().contains("SIGCHLD"), "{err}");
+
+        // Also test SA_NOCLDWAIT with default handler.
+        // SAFETY: installs SIG_DFL + SA_NOCLDWAIT in this isolated test process.
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = libc::SIG_DFL;
+            sa.sa_flags = libc::SA_NOCLDWAIT;
+            libc::sigemptyset(&mut sa.sa_mask);
+            assert_eq!(libc::sigaction(libc::SIGCHLD, &sa, std::ptr::null_mut()), 0);
+        }
+        assert!(check_sigchld_waitable().is_err());
+        assert!(capture_redacted(&mut Command::new("true"), Duration::from_secs(5), 1024, None).is_err());
+
+        // Restoring waitability makes spawning succeed normally.
+        ensure_waitable_children().unwrap();
+        assert!(check_sigchld_waitable().is_ok());
+        let out = capture_redacted(&mut Command::new("true"), Duration::from_secs(5), 1024, None).unwrap();
+        assert_eq!(out.exit_code, Some(0));
+    }
+
+    /// S3 regression: once a registered command's direct child loses waitability (reaped out of
+    /// band -> `ECHILD`), the registry's `forwarder` must skip sending numeric `kill(-group, sig)`
+    /// even though `decide()` still accounts for the signal under the command's entry.
+    #[test]
+    fn forwarder_skips_numeric_group_signal_after_loss_of_waitability() {
+        passes_alone("forwarder_after_lost_waitability");
+    }
+
+    #[test]
+    #[ignore = "run by forwarder_skips_numeric_group_signal_after_loss_of_waitability"]
+    fn forwarder_after_lost_waitability() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
+        forwarder().unwrap();
+        let pid_file = dir.join("sleeper");
+        let release = dir.join("release");
+        struct ReleaseOnDrop(std::path::PathBuf);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.0, "go\n");
+            }
+        }
+        let _release_guard = ReleaseOnDrop(release.clone());
+        let gate = READER_GATE.lock().unwrap();
+        let mut command = Command::new("sh");
+        command
+            .args([
+                "-c",
+                r#"(i=0; while [ ! -e "$2" ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done) & echo $! >"$1.tmp" && mv "$1.tmp" "$1"; exit 0"#,
+                "sh",
+            ])
+            .arg(&pid_file)
+            .arg(&release)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let (child, _passed) = spawn_named(&mut command, true, false, |c| {
+            use std::os::unix::process::CommandExt;
+            c.process_group(0).spawn()
+        })
+        .unwrap();
+        let leader_pid = child.id();
+        let mut owned = OwnedChild::new(child);
+        wait_for("same-group sleeper to record PID", || pid_file.exists());
+        let sleeper_pid = pid_in(&pid_file).unwrap();
+        let sleeper_proc = crate::procinfo::process(sleeper_pid as u32).unwrap();
+        assert_eq!(sleeper_proc.group, leader_pid, "sleeper must remain in the leader's primary group");
+
+        // Reap the direct child out-of-band while its registry entry is still `Phase::Running`.
+        let mut status: libc::c_int = 0;
+        // SAFETY: waiting on our own child process to simulate loss of waitability.
+        let reaped = unsafe { libc::waitpid(leader_pid as libc::pid_t, &mut status, 0) };
+        assert_eq!(reaped, leader_pid as libc::pid_t);
+        assert!(!is_waitable_pid(leader_pid));
+
+        // Deliver SIGTERM and release the forwarder: it handles the signal (`HANDLED` advances,
+        // `passed_on()` records SIGTERM), but skips `libc::kill(-group, SIGTERM)` because
+        // `is_waitable_pid(leader_pid)` is false, leaving the same-group sleeper untouched.
+        terminate_self(1);
+        drop(gate);
+        wait_for("forwarder to handle SIGTERM", || HANDLED.load(SeqCst) >= 1);
+        assert_eq!(passed_on(), Some(libc::SIGTERM));
+        std::thread::sleep(Duration::from_millis(50));
+        let survived = crate::procinfo::process(sleeper_pid as u32).is_some();
+        // Clean up the registry entry and release the sleeper gate.
+        retire(&mut owned, true, true);
+        let _ = std::fs::write(&release, "go\n");
+        assert!(survived, "forwarder sent numeric kill(-group, SIGTERM) after waitability was lost");
+    }
+
+    #[test]
+    fn lost_waitability_skips_numeric_group_and_session_signalling() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("sleeper");
+        let release = dir.path().join("release");
+        struct ReleaseOnDrop(std::path::PathBuf);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.0, "go\n");
+            }
+        }
+        let _release_guard = ReleaseOnDrop(release.clone());
+        let mut command = Command::new("sh");
+        command
+            .args([
+                "-c",
+                r#"(i=0; while [ ! -e "$2" ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done) & echo $! >"$1.tmp" && mv "$1.tmp" "$1"; exit 0"#,
+                "sh",
+            ])
+            .arg(&pid_file)
+            .arg(&release)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let pending = own_session(&mut command).unwrap();
+        let child = command.spawn().unwrap();
+        let mut owned = OwnedChild::leading_session(child, pending);
+        wait_for("background sleeper pid", || pid_file.exists());
+        let sleeper_pid = pid_in(&pid_file).unwrap();
+        // Wait for the shell leader to exit, then reap it directly out-of-band (simulating
+        // auto-reap / ECHILD) so waitability is lost while the background sleeper still runs.
+        let mut status: libc::c_int = 0;
+        // SAFETY: waiting on our own child process.
+        let reaped = unsafe { libc::waitpid(owned.pid() as libc::pid_t, &mut status, 0) };
+        assert_eq!(reaped, owned.pid() as libc::pid_t);
+        let err = owned.check_exited().unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ECHILD));
+        assert!(!owned.waitable);
+
+        // Once waitability is lost, `terminate` must skip numeric group and session signalling
+        // and report cleanup as unverifiable.
+        owned.terminate();
+        assert!(matches!(owned.cleanup, Cleanup::Unverifiable { .. }), "{:?}", owned.cleanup);
+        std::thread::sleep(Duration::from_millis(100));
+        let survived = alive(sleeper_pid);
+        let _ = std::fs::write(&release, "go\n");
+        assert!(survived, "numeric group or session signal ran after waitability was lost");
+    }
+
+    #[test]
+    fn end_session_with_distinguishes_confirmed_unverifiable_still_running_and_fork_races() {
+        use crate::procinfo::{Process, SessionScan};
+        use crate::stopping::SessionSignal;
+        let member = |pid: u32| Process { pid, parent: 100, group: pid, started: u64::from(pid) * 10 };
+        let clean = |members: Vec<Process>| Ok(SessionScan { members, incomplete: None, unreadable_pids: Vec::new() });
+
+        // 1. Requires two consecutive empty scans: a process appearing on the second scan (as if
+        //    forked during the initial kill) is caught and signalled, then confirmed after two
+        //    subsequent empty scans.
+        let mut scans = 0u32;
+        let mut signalled = Vec::new();
+        let outcome = end_session_with(
+            None,
+            Duration::from_secs(1),
+            || Waitability::Waitable,
+            |_| {
+                scans += 1;
+                match scans {
+                    1 => clean(Vec::new()),            // first empty scan (raced a fork)
+                    2 => clean(vec![member(201)]),     // newly forked member appears
+                    _ => clean(Vec::new()),            // two consecutive empty scans confirm
+                }
+            },
+            |p, _| {
+                signalled.push(p.pid);
+                SessionSignal::Delivered
+            },
+        );
+        assert_eq!(outcome, Cleanup::Confirmed);
+        assert_eq!(signalled, vec![201]);
+        assert_eq!(scans, 4, "must confirm with two consecutive empty scans after catching the fork");
+
+        // 2. Unreadable enumeration (e.g. /proc PID namespace mismatch) reports Unverifiable.
+        let outcome = end_session_with(
+            None,
+            Duration::from_secs(1),
+            || Waitability::Waitable,
+            |_| Err("/proc does not match this process's PID namespace".into()),
+            |_, _| panic!("must not signal when enumeration failed"),
+        );
+        assert!(matches!(outcome, Cleanup::Unverifiable { ref reason, ref pids } if reason.contains("PID namespace") && pids.is_empty()), "{outcome:?}");
+
+        // 3. Unbound signalling (e.g. pidfd denied by seccomp) stops immediately and reports
+        //    Unverifiable with the surviving PIDs rather than spinning out the budget.
+        let start = Instant::now();
+        let outcome = end_session_with(
+            None,
+            Duration::from_secs(2),
+            || Waitability::Waitable,
+            |_| clean(vec![member(301), member(302)]),
+            |_, _| SessionSignal::Unbound("pidfd_open refused (EPERM)".into()),
+        );
+        assert!(start.elapsed() < Duration::from_secs(1), "unbound cleanup spun out the budget: {:?}", start.elapsed());
+        assert_eq!(
+            outcome,
+            Cleanup::Unverifiable {
+                reason: "pidfd_open refused (EPERM)".into(),
+                pids: vec![301, 302],
+            }
+        );
+
+        // 4. Budget checked between members with a deterministic clock (no wall-clock sleeps):
+        //    (a) mid-pass expiry AFTER sending to 401 (Gone) and 402 (Delivered) reports
+        //        Unverifiable (survival unknown after signalling), excludes Gone 401, and stops
+        //        before 403.
+        let base = Instant::now();
+        let clock = std::cell::Cell::new(base);
+        let mut called = Vec::new();
+        let outcome = end_session_with_clock(
+            None,
+            Duration::from_secs(2),
+            || clock.get(),
+            || Waitability::Waitable,
+            |_| clean(vec![member(401), member(402), member(403)]),
+            |m, _| {
+                called.push(m.pid);
+                if m.pid == 401 {
+                    SessionSignal::Gone
+                } else {
+                    clock.set(base + Duration::from_secs(3));
+                    SessionSignal::Delivered
+                }
+            },
+        );
+        assert_eq!(called, vec![401, 402], "budget must be checked between members");
+        assert!(
+            matches!(outcome, Cleanup::Unverifiable { ref pids, ref reason } if pids == &[402, 403] && reason.contains("after signalling")),
+            "post-send budget expiry must report Unverifiable excluding Gone PIDs: {outcome:?}"
+        );
+
+        //    (b) fresh scan observing live members right as the budget expires (before any send
+        //        in that pass) accurately reports StillRunning with the freshly observed PIDs.
+        let clock = std::cell::Cell::new(base);
+        let outcome = end_session_with_clock(
+            None,
+            Duration::from_secs(2),
+            || clock.get(),
+            || Waitability::Waitable,
+            |_| {
+                clock.set(base + Duration::from_secs(2));
+                clean(vec![member(411), member(412)])
+            },
+            |_, _| panic!("must not signal once budget elapsed during scan"),
+        );
+        assert!(
+            matches!(outcome, Cleanup::StillRunning { ref pids, .. } if pids == &[411, 412]),
+            "fresh scan at expiry must report StillRunning: {outcome:?}"
+        );
+
+        //    (c) late second empty scan after budget expiry never confirms.
+        let clock = std::cell::Cell::new(base);
+        let mut empty_scans = 0;
+        let outcome = end_session_with_clock(
+            None,
+            Duration::from_secs(2),
+            || clock.get(),
+            || Waitability::Waitable,
+            |_| {
+                empty_scans += 1;
+                if empty_scans == 2 {
+                    clock.set(base + Duration::from_secs(2));
+                }
+                clean(Vec::new())
+            },
+            |_, _| panic!("no members to signal"),
+        );
+        assert!(matches!(outcome, Cleanup::Unverifiable { .. }), "late second empty scan must not confirm: {outcome:?}");
+
+        // 5. Lost waitability stops without signalling and reports Unverifiable; a failed
+        //    waitability inspection preserves the original inspection error reason.
+        let outcome = end_session_with(
+            None,
+            Duration::from_secs(1),
+            || Waitability::Lost,
+            |_| panic!("must not enumerate once waitability is lost"),
+            |_, _| panic!("must not signal once waitability is lost"),
+        );
+        assert!(matches!(outcome, Cleanup::Unverifiable { ref reason, .. } if reason.contains("waitable")), "{outcome:?}");
+
+        let outcome = end_session_with(
+            None,
+            Duration::from_secs(1),
+            || Waitability::InspectionFailed("synthetic waitid EPERM".into()),
+            |_| panic!("must not enumerate when waitability inspection fails"),
+            |_, _| panic!("must not signal when waitability inspection fails"),
+        );
+        assert!(
+            matches!(outcome, Cleanup::Unverifiable { ref reason, .. } if reason.contains("synthetic waitid EPERM") && !reason.contains("no longer waitable")),
+            "failed waitability inspection must preserve original reason: {outcome:?}"
+        );
+
+        // 6. WaitError preserves teardown Cleanup, exit status, and reap_error across io::Error
+        //    boundaries, and omits cleanup when no session sweep ran.
+        let wrapped = io::Error::other(WaitError {
+            source: io::Error::from_raw_os_error(libc::ECHILD),
+            cleanup: Some(Cleanup::Unverifiable {
+                reason: "leader process is no longer waitable".into(),
+                pids: vec![901],
+            }),
+            exit_code: Some(0),
+            signal: None,
+            reap_error: Some("No child processes (os error 10)".into()),
+        });
+        let detail = wait_error_detail(&wrapped).expect("WaitError must downcast");
+        assert_eq!(detail.exit_code, Some(0));
+        assert!(matches!(detail.cleanup, Some(Cleanup::Unverifiable { ref pids, .. }) if pids == &[901]));
+        assert!(detail.reap_error.as_deref().is_some_and(|r| r.contains("No child processes")));
+        assert!(wrapped.to_string().contains("cleanup could not be confirmed"), "{wrapped}");
+        assert!(wrapped.to_string().contains("child reap failed"), "{wrapped}");
+
+        // 7. S2: skipped sweep on ordinary exit omits cleanup from WaitError; nonblocking reap
+        //    error is retained and marks cleanup Unverifiable; waitid inspection error (non-ECHILD)
+        //    skips numeric signalling without clearing waitable or suppressing reap.
+        assert_eq!(classify_waitid_error(&io::Error::from_raw_os_error(libc::ECHILD)), Waitability::Lost);
+        assert!(matches!(
+            classify_waitid_error(&io::Error::from_raw_os_error(libc::EINVAL)),
+            Waitability::InspectionFailed(_)
+        ));
+        let child = Command::new("true").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let mut owned = OwnedChild::new(child);
+        owned.finish_reap();
+        assert!(owned.status.is_some(), "ordinary child should reap cleanly");
+        assert!(!owned.cleanup_ran, "ordinary completion without sweep must not mark cleanup_ran");
+        let pipe_err = wrap_wait_error(io::Error::other("pipe read failed"), &owned);
+        let pipe_detail = wait_error_detail(&pipe_err).expect("exit status preserved in WaitError");
+        assert_eq!(pipe_detail.exit_code, Some(0));
+        assert_eq!(pipe_detail.cleanup, None, "skipped sweep must omit cleanup rather than claim Confirmed");
+        assert_eq!(pipe_detail.reap_error, None);
+
+        let child2 = Command::new("true").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let mut owned2 = OwnedChild::new(child2);
+        owned2.record_waitability_failure(Waitability::InspectionFailed("EINVAL".into()));
+        assert!(owned2.waitable, "waitid inspection error must NOT clear waitable or suppress reaping");
+        assert!(matches!(owned2.cleanup, Cleanup::Unverifiable { ref pids, .. } if pids == &[owned2.pid]));
+        owned2.finish_reap();
+        assert!(owned2.status.is_some(), "child must still be reaped after waitid inspection failure");
+
+        let child3 = Command::new("true").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let mut owned3 = OwnedChild::new(child3);
+        let reaped = owned3.try_reap_with(|_| Err(io::Error::from_raw_os_error(libc::EINVAL)));
+        assert!(!reaped, "non-ECHILD reap error must return false so retry/handoff runs");
+        assert!(!owned3.terminated, "non-ECHILD reap error must not mark child terminated");
+        assert!(owned3.child.is_some(), "non-ECHILD reap error must keep child handle owned");
+        assert!(owned3.reap_error.is_some(), "reap error must be retained");
+        assert!(matches!(owned3.cleanup, Cleanup::Unverifiable { ref pids, .. } if pids == &[owned3.pid]));
+        let reap_wrapped = wrap_wait_error(io::Error::other("wait failed"), &owned3);
+        let reap_detail = wait_error_detail(&reap_wrapped).unwrap();
+        assert!(reap_detail.reap_error.is_some());
+        assert!(matches!(reap_detail.cleanup, Some(Cleanup::Unverifiable { .. })));
+        owned3.finish_reap();
+        assert!(owned3.status.is_some(), "retained child handle must still be reapable on retry");
+    }
+
+    #[test]
+    fn end_session_never_excludes_helper_group_descendants_or_reused_helper_pid() {
+        use crate::procinfo::{Process, SessionScan};
+        use crate::stopping::SessionSignal;
+        let helper = Process { pid: 500, parent: 1, group: 500, started: 1000 };
+        let descendant_in_helper_group = Process { pid: 501, parent: 100, group: 500, started: 1001 };
+        let reused_helper_pid = Process { pid: 500, parent: 100, group: 600, started: 2000 };
+        let clean = |members: Vec<Process>| Ok(SessionScan { members, incomplete: None, unreadable_pids: Vec::new() });
+
+        // 1. A descendant sharing the helper's process group is NOT excluded and reports Unverifiable.
+        let outcome = end_session_with(
+            Some(&helper),
+            Duration::from_secs(1),
+            || Waitability::Waitable,
+            |_| clean(vec![helper.clone(), descendant_in_helper_group.clone()]),
+            |p, _| {
+                assert_eq!(p.pid, 501);
+                SessionSignal::Unbound("process shares the in-session helper's process group".into())
+            },
+        );
+        assert!(
+            matches!(outcome, Cleanup::Unverifiable { ref pids, .. } if pids == &[501]),
+            "descendant in helper group was wrongly excluded and confirmed: {outcome:?}"
+        );
+
+        // 2. A live process reusing a dead helper's numeric PID (different start time) is NOT excluded.
+        let mut signalled = Vec::new();
+        let mut pass = 0;
+        let outcome = end_session_with(
+            Some(&helper),
+            Duration::from_secs(1),
+            || Waitability::Waitable,
+            |_| {
+                pass += 1;
+                if pass == 1 { clean(vec![reused_helper_pid.clone()]) } else { clean(Vec::new()) }
+            },
+            |p, _| {
+                signalled.push(p.pid);
+                SessionSignal::Delivered
+            },
+        );
+        assert_eq!(outcome, Cleanup::Confirmed);
+        assert_eq!(signalled, vec![500], "reused helper PID with different start time must be signalled");
+
+        // 3. The identified helper itself (same PID and start time) is excluded cleanly.
+        let outcome = end_session_with(
+            Some(&helper),
+            Duration::from_secs(1),
+            || Waitability::Waitable,
+            |_| clean(vec![helper.clone()]),
+            |_, _| panic!("identified helper must not be signalled"),
+        );
+        assert_eq!(outcome, Cleanup::Confirmed);
+
+        // 4. An incomplete scan still signals visible bound members, then reports Unverifiable
+        //    (never Confirmed) with the unreadable PID.
+        let visible_worker = Process { pid: 701, parent: 100, group: 701, started: 7010 };
+        let mut signalled = Vec::new();
+        let mut pass = 0;
+        let outcome = end_session_with(
+            None,
+            Duration::from_secs(1),
+            || Waitability::Waitable,
+            |_| {
+                pass += 1;
+                Ok(SessionScan {
+                    members: if pass == 1 { vec![visible_worker.clone()] } else { Vec::new() },
+                    incomplete: Some("live process 702 in session 100 could not be inspected".into()),
+                    unreadable_pids: vec![702],
+                })
+            },
+            |p, _| {
+                signalled.push(p.pid);
+                SessionSignal::Delivered
+            },
+        );
+        assert_eq!(signalled, vec![701], "visible bound member must still be signalled despite partial scan");
+        assert!(
+            matches!(outcome, Cleanup::Unverifiable { ref pids, ref reason } if pids == &[702] && reason.contains("702")),
+            "incomplete scan must report Unverifiable, not Confirmed: {outcome:?}"
+        );
+    }
+
+    /// S1 regression: standalone missing exit status / reap failure must propagate as a wrapped
+    /// post-spawn `WaitError` on `capture_redacted`, `run_with_deadline`, and `run_attached`
+    /// (never returning `Ok` with `exit_code: None, signal: None` or a fake `SIGKILL`), while
+    /// retaining `timed_out: true` when the deadline had already fired.
+    #[test]
+    fn standalone_reap_failure_propagates_as_wait_error_across_capture_deadline_and_attached() {
+        passes_alone("standalone_reap_failure_boundaries");
+    }
+
+    #[test]
+    #[ignore = "run by standalone_reap_failure_propagates_as_wait_error_across_capture_deadline_and_attached"]
+    fn standalone_reap_failure_boundaries() {
+        let Some(_dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
+        forwarder().unwrap();
+
+        // 1. `capture_redacted`: wrapper exits cleanly, then loses waitability before consuming
+        //    reap -> MUST return `Err` with `WaitError` (never `Ok` with `exit_code: None`).
+        let pid_slot = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let pid_for_spawn = pid_slot.clone();
+        let pid_for_retire = pid_slot.clone();
+        at_stage(Stage::Retiring, move || {
+            let pid = pid_for_retire.load(std::sync::atomic::Ordering::SeqCst) as libc::pid_t;
+            let mut raw = 0;
+            // SAFETY: reaping our own already-exited test child out-of-band before retire().
+            assert_eq!(unsafe { libc::waitpid(pid, &mut raw, 0) }, pid);
+        });
+        let captured = {
+            let _hook = on_next_spawn(Box::new(move |pid| {
+                pid_for_spawn.store(pid, std::sync::atomic::Ordering::SeqCst);
+            }));
+            capture_redacted(&mut Command::new("true"), Duration::from_secs(10), 1024, None)
+        };
+        let err = captured.err().expect("capture_redacted must not return Ok when exit status is missing");
+        let detail = wait_error_detail(&err).expect("capture_redacted reap failure must be wrapped in WaitError");
+        assert!(detail.cleanup.as_ref().is_some_and(|c| !c.confirmed()), "{detail:?}");
+
+        // 2. `run_with_deadline`: wrapper exits cleanly, then loses waitability before consuming
+        //    reap -> MUST return `Err` with `WaitError`.
+        let pid_slot = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let pid_for_spawn = pid_slot.clone();
+        let pid_for_retire = pid_slot.clone();
+        at_stage(Stage::Retiring, move || {
+            let pid = pid_for_retire.load(std::sync::atomic::Ordering::SeqCst) as libc::pid_t;
+            let mut raw = 0;
+            // SAFETY: reaping our own already-exited test child out-of-band before retire().
+            assert_eq!(unsafe { libc::waitpid(pid, &mut raw, 0) }, pid);
+        });
+        let deadline_run = {
+            let _hook = on_next_spawn(Box::new(move |pid| {
+                pid_for_spawn.store(pid, std::sync::atomic::Ordering::SeqCst);
+            }));
+            run_with_deadline(&mut Command::new("true"), Duration::from_secs(10))
+        };
+        let err = deadline_run.expect_err("run_with_deadline must not return Ok when exit status is missing");
+        let detail = wait_error_detail(&err).expect("run_with_deadline reap failure must be wrapped in WaitError");
+        assert!(detail.cleanup.as_ref().is_some_and(|c| !c.confirmed()), "{detail:?}");
+
+        // 3. `run_attached`: wrapper exits cleanly, then loses waitability before consuming reap
+        //    -> MUST return `Err` with `WaitError` (never fabricate `SIGKILL`).
+        let pid_slot = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let pid_for_spawn = pid_slot.clone();
+        let pid_for_retire = pid_slot.clone();
+        at_stage(Stage::Retiring, move || {
+            let pid = pid_for_retire.load(std::sync::atomic::Ordering::SeqCst) as libc::pid_t;
+            let mut raw = 0;
+            // SAFETY: reaping our own already-exited test child out-of-band before retire().
+            assert_eq!(unsafe { libc::waitpid(pid, &mut raw, 0) }, pid);
+        });
+        let attached = {
+            let _hook = on_next_spawn(Box::new(move |pid| {
+                pid_for_spawn.store(pid, std::sync::atomic::Ordering::SeqCst);
+            }));
+            run_attached(&mut Command::new("true"))
+        };
+        let err = attached.expect_err("run_attached must not fabricate SIGKILL when exit status is missing");
+        assert!(wait_error_detail(&err).is_some(), "run_attached post-spawn failure must be wrapped in WaitError: {err}");
+
+        // 4. Standalone consuming-wait (`try_reap`) non-ECHILD failure on both attempts hands the
+        //    child off to the background reaper and propagates post-spawn `WaitError` with
+        //    `reap_error` on `capture_redacted` and `run_with_deadline`.
+        {
+            let mut q = TEST_REAP_ERRORS.lock().unwrap();
+            q.push_back(libc::EINVAL);
+            q.push_back(libc::EINVAL);
+        }
+        let err = capture_redacted(&mut Command::new("true"), Duration::from_secs(10), 1024, None)
+            .err()
+            .expect("standalone try_reap error must fail capture_redacted as WaitError");
+        let detail = wait_error_detail(&err).expect("standalone reap error must be wrapped in WaitError");
+        assert!(detail.reap_error.is_some(), "reap_error must be attached: {detail:?}");
+        assert!(detail.cleanup.as_ref().is_some_and(|c| !c.confirmed()), "{detail:?}");
+
+        {
+            let mut q = TEST_REAP_ERRORS.lock().unwrap();
+            q.push_back(libc::EINVAL);
+            q.push_back(libc::EINVAL);
+        }
+        let err = run_with_deadline(&mut Command::new("true"), Duration::from_secs(10))
+            .expect_err("standalone try_reap error must fail run_with_deadline as WaitError");
+        let detail = wait_error_detail(&err).expect("standalone reap error must be wrapped in WaitError");
+        assert!(detail.reap_error.is_some(), "reap_error must be attached: {detail:?}");
+        assert!(detail.cleanup.as_ref().is_some_and(|c| !c.confirmed()), "{detail:?}");
+
+        // 5. When the deadline already fired, retain `timed_out: true` and carry `reap_error`
+        //    alongside `cleanup` on both `capture_redacted` and `run_with_deadline`.
+        {
+            let mut q = TEST_REAP_ERRORS.lock().unwrap();
+            q.push_back(libc::EINVAL);
+            q.push_back(libc::EINVAL);
+        }
+        let timed_cap = capture_redacted(Command::new("sleep").arg("30"), Duration::from_millis(50), 1024, None)
+            .expect("timed-out capture with reap failure must retain timed_out");
+        assert!(timed_cap.timed_out);
+        assert!(timed_cap.reap_error.is_some(), "timed-out capture must carry reap_error");
+        assert!(!timed_cap.cleanup.confirmed(), "{:?}", timed_cap.cleanup);
+
+        {
+            let mut q = TEST_REAP_ERRORS.lock().unwrap();
+            q.push_back(libc::EINVAL);
+            q.push_back(libc::EINVAL);
+        }
+        let timed_dl = run_with_deadline(Command::new("sleep").arg("30"), Duration::from_millis(50))
+            .expect("timed-out run_with_deadline with reap failure must retain timed_out");
+        assert!(timed_dl.timed_out);
+        assert!(timed_dl.reap_error.is_some(), "timed-out run_with_deadline must carry reap_error");
+        assert!(!timed_dl.cleanup.confirmed(), "{:?}", timed_dl.cleanup);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_sigchld_ignore_auto_reap_hits_echild_and_skips_signalling() {
+        passes_alone("linux_sigchld_auto_reap_echild");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "run by linux_sigchld_ignore_auto_reap_hits_echild_and_skips_signalling"]
+    fn linux_sigchld_auto_reap_echild() {
+        let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
+        let pid_file = dir.join("sleeper");
+        let go = dir.join("go");
+        fifo(&go);
+        let release = dir.join("release");
+        struct ReleaseOnDrop(std::path::PathBuf);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.0, "go\n");
+            }
+        }
+        let _release_guard = ReleaseOnDrop(release.clone());
+        let mut command = Command::new("sh");
+        command
+            .args([
+                "-c",
+                r#"(i=0; while [ ! -e "$3" ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done) & echo $! >"$1.tmp" && mv "$1.tmp" "$1"; read _ <"$2"; exit 0"#,
+                "sh",
+            ])
+            .arg(&pid_file)
+            .arg(&go)
+            .arg(&release)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let pending = own_session(&mut command).unwrap();
+        let child = command.spawn().unwrap();
+        let mut owned = OwnedChild::leading_session(child, pending);
+        wait_for("background sleeper pid", || pid_file.exists());
+        let sleeper_pid = pid_in(&pid_file).unwrap();
+        // Set SIGCHLD = SIG_IGN after spawn so Linux auto-reaps the leader as soon as it exits.
+        // SAFETY: isolated child test process.
+        unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
+        std::fs::write(&go, "\n").unwrap();
+        wait_for("auto-reaped leader to hit ECHILD", || matches!(owned.check_exited(), Err(ref e) if e.raw_os_error() == Some(libc::ECHILD)));
+        assert!(!owned.waitable);
+        owned.terminate();
+        std::thread::sleep(Duration::from_millis(100));
+        let survived = alive(sleeper_pid);
+        let _ = std::fs::write(&release, "go\n");
+        assert!(survived, "numeric group or session signal ran after Linux auto-reap ECHILD");
+    }
+
+    /// Freshly `exec`'d Linux main-thread constructor for the zombie-leader + live-sibling-thread
+    /// fixture: runs on the real thread-group leader (`gettid() == getpid()`) before `main()` or
+    /// `libtest` creates any threads, using only `libc` calls (no `fork()` from a multithreaded
+    /// test harness). Returns immediately unless `STACK_ZOMBIE_WORKER_READY` is set.
+    #[cfg(target_os = "linux")]
+    #[used]
+    #[link_section = ".init_array"]
+    static LINUX_ZOMBIE_WORKER_CTOR: extern "C" fn() = linux_zombie_leader_worker_ctor;
+
+    #[cfg(target_os = "linux")]
+    static ZOMBIE_SIBLING_RELEASE: std::sync::atomic::AtomicPtr<libc::c_char> =
+        std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+    #[cfg(target_os = "linux")]
+    static ZOMBIE_SIBLING_MARKER: std::sync::atomic::AtomicPtr<libc::c_char> =
+        std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+    #[cfg(target_os = "linux")]
+    static ZOMBIE_SIBLING_PIPE_W: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+    #[cfg(target_os = "linux")]
+    extern "C" fn linux_zombie_sibling_entry(_: *mut libc::c_void) -> *mut libc::c_void {
+        use std::sync::atomic::Ordering::SeqCst;
+        let wfd = ZOMBIE_SIBLING_PIPE_W.load(SeqCst);
+        let release = ZOMBIE_SIBLING_RELEASE.load(SeqCst);
+        let marker = ZOMBIE_SIBLING_MARKER.load(SeqCst);
+        // SAFETY: pure libc calls in dedicated freshly exec'd helper process.
+        unsafe {
+            let b = 1u8;
+            let _ = libc::write(wfd, std::ptr::addr_of!(b).cast(), 1);
+            libc::close(wfd);
+            let mut start: libc::timespec = std::mem::zeroed();
+            libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut start);
+            let step = libc::timespec { tv_sec: 0, tv_nsec: 10_000_000 };
+            loop {
+                if libc::access(release, libc::F_OK) == 0 {
+                    let fd = libc::open(marker, libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC, 0o644);
+                    if fd >= 0 {
+                        let msg = b"wrote\n";
+                        let _ = libc::write(fd, msg.as_ptr().cast(), msg.len());
+                        libc::close(fd);
+                    }
+                    break;
+                }
+                let mut now: libc::timespec = std::mem::zeroed();
+                libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now);
+                if now.tv_sec.saturating_sub(start.tv_sec) >= 60 {
+                    break;
+                }
+                libc::nanosleep(&step, std::ptr::null_mut());
+            }
+            libc::_exit(0);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    extern "C" fn linux_zombie_leader_worker_ctor() {
+        use std::sync::atomic::Ordering::SeqCst;
+        // SAFETY: pure libc initialization check; returns immediately unless env vars are set.
+        unsafe {
+            let ready = libc::getenv(c"STACK_ZOMBIE_WORKER_READY".as_ptr());
+            if ready.is_null() {
+                return;
+            }
+            let release = libc::getenv(c"STACK_ZOMBIE_WORKER_RELEASE".as_ptr());
+            let marker = libc::getenv(c"STACK_ZOMBIE_WORKER_MARKER".as_ptr());
+            let ready_tmp = libc::getenv(c"STACK_ZOMBIE_WORKER_READY_TMP".as_ptr());
+            if release.is_null() || marker.is_null() || ready_tmp.is_null() {
+                libc::_exit(90);
+            }
+            if libc::setpgid(0, 0) != 0 {
+                libc::_exit(91);
+            }
+            libc::signal(libc::SIGTERM, libc::SIG_IGN);
+            let pid = libc::getpid();
+            let tid = libc::syscall(libc::SYS_gettid) as libc::pid_t;
+            if tid != pid {
+                libc::_exit(92);
+            }
+            let mut fds = [0 as libc::c_int; 2];
+            if libc::pipe(fds.as_mut_ptr()) != 0 {
+                libc::_exit(93);
+            }
+            ZOMBIE_SIBLING_RELEASE.store(release, SeqCst);
+            ZOMBIE_SIBLING_MARKER.store(marker, SeqCst);
+            ZOMBIE_SIBLING_PIPE_W.store(fds[1], SeqCst);
+            let mut thread: libc::pthread_t = std::mem::zeroed();
+            if libc::pthread_create(&mut thread, std::ptr::null(), linux_zombie_sibling_entry, std::ptr::null_mut()) != 0 {
+                libc::_exit(94);
+            }
+            let mut byte = 0u8;
+            let _ = libc::read(fds[0], std::ptr::addr_of_mut!(byte).cast(), 1);
+            libc::close(fds[0]);
+
+            // Format "<pid> <pgid> <sid>\n" on the stack without touching Rust's allocator.
+            fn push_i32(buf: &mut [u8], pos: &mut usize, mut n: i32) {
+                if n < 0 {
+                    buf[*pos] = b'-';
+                    *pos += 1;
+                    n = -n;
+                }
+                let mut tmp = [0u8; 16];
+                let mut len = 0;
+                if n == 0 {
+                    tmp[0] = b'0';
+                    len = 1;
+                } else {
+                    while n > 0 {
+                        tmp[len] = b'0' + (n % 10) as u8;
+                        n /= 10;
+                        len += 1;
+                    }
+                }
+                while len > 0 {
+                    len -= 1;
+                    buf[*pos] = tmp[len];
+                    *pos += 1;
+                }
+            }
+            let mut line = [0u8; 64];
+            let mut pos = 0;
+            push_i32(&mut line, &mut pos, pid);
+            line[pos] = b' ';
+            pos += 1;
+            push_i32(&mut line, &mut pos, libc::getpgrp());
+            line[pos] = b' ';
+            pos += 1;
+            push_i32(&mut line, &mut pos, libc::getsid(0));
+            line[pos] = b'\n';
+            pos += 1;
+            let fd = libc::open(ready_tmp, libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC, 0o644);
+            if fd < 0 {
+                libc::_exit(95);
+            }
+            let _ = libc::write(fd, line.as_ptr().cast(), pos);
+            libc::close(fd);
+            if libc::rename(ready_tmp, ready) != 0 {
+                libc::_exit(96);
+            }
+            // Exit ONLY the thread-group leader thread so `/proc/<pid>/stat` shows state `Z`
+            // while the sibling thread remains alive (`num_threads >= 2`).
+            libc::syscall(libc::SYS_exit, 0);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_zombie_leader_with_live_sibling_thread_is_killed_on_timeout() {
+        passes_alone("linux_zombie_leader_live_sibling_outer");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "run by linux_zombie_leader_with_live_sibling_thread_is_killed_on_timeout"]
+    fn linux_zombie_leader_live_sibling_outer() {
+        let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
+        let ready = dir.join("ready");
+        let ready_tmp = dir.join("ready.tmp");
+        let release = dir.join("release");
+        let marker = dir.join("marker");
+        struct ReleaseOnDrop(std::path::PathBuf);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.0, "go\n");
+            }
+        }
+        let _release_guard = ReleaseOnDrop(release.clone());
+        let exe = std::env::current_exe().unwrap();
+        let cancel = Cancel::new();
+        let cancel_runner = cancel.clone();
+        let ready_arg = ready.clone();
+        let ready_tmp_arg = ready_tmp.clone();
+        let release_arg = release.clone();
+        let marker_arg = marker.clone();
+        let runner = std::thread::spawn(move || {
+            let _scope = cancellation_scope(Some(cancel_runner));
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", r#""$1" </dev/null >/dev/null 2>&1 & exec sleep 30"#, "sh"])
+                .arg(&exe)
+                .env("STACK_ZOMBIE_WORKER_READY", &ready_arg)
+                .env("STACK_ZOMBIE_WORKER_READY_TMP", &ready_tmp_arg)
+                .env("STACK_ZOMBIE_WORKER_RELEASE", &release_arg)
+                .env("STACK_ZOMBIE_WORKER_MARKER", &marker_arg);
+            capture_redacted(&mut cmd, Duration::from_secs(30), 1024, None).unwrap()
+        });
+        wait_for("threaded worker to report PID/PGID/SID", || ready.exists());
+        let (worker_pid, worker_pgid, leader_sid) = parse_pid_pgid_sid(&ready);
+        assert_eq!(worker_pgid, worker_pid, "worker must lead its own secondary group");
+        assert_ne!(worker_pgid, leader_sid, "worker must be outside leader's primary group");
+        // Wait until the main thread has actually entered state Z while its sibling thread lives.
+        wait_for("thread-group leader to enter state Z with live sibling thread", || {
+            let Ok(stat) = std::fs::read_to_string(format!("/proc/{worker_pid}/stat")) else {
+                return false;
+            };
+            let Some(after) = stat.rfind(')').and_then(|i| stat.get(i + 2..)) else {
+                return false;
+            };
+            let fields: Vec<&str> = after.split(' ').collect();
+            fields.first() == Some(&"Z") && fields.get(17).and_then(|s| s.parse::<u64>().ok()).is_some_and(|n| n >= 2)
+        });
+        // While the sibling thread lives behind the zombie leader, procinfo MUST see it as live.
+        assert!(crate::procinfo::process(worker_pid).is_some(), "zombie leader with live sibling thread must not be dropped by procinfo::process");
+        assert_eq!(crate::procinfo::liveness(worker_pid), crate::procinfo::Liveness::Running);
+        // Trigger cancellation/sweep while the zombie leader + live sibling thread is active.
+        cancel.cancel();
+        let out = runner.join().unwrap();
+        assert!(out.timed_out, "cancelled run should report timed_out");
+        assert_eq!(out.cleanup, Cleanup::Confirmed, "session sweep should kill the live thread group before confirming");
+        // Check disappearance BEFORE releasing the survivor gate (never kill a recorded PID).
+        let liveness_before_release = crate::procinfo::liveness(worker_pid);
+        assert!(!marker.exists(), "marker written before gate release");
+        std::fs::write(&release, "go\n").unwrap();
+        if liveness_before_release != crate::procinfo::Liveness::Gone {
+            // Give a surviving sibling thread a chance to write its marker and exit cleanly.
+            let end = Instant::now() + Duration::from_secs(2);
+            while !marker.exists() && crate::procinfo::liveness(worker_pid) != crate::procinfo::Liveness::Gone && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        let marker_written = marker.exists();
+        assert_eq!(
+            liveness_before_release,
+            crate::procinfo::Liveness::Gone,
+            "live sibling thread behind zombie leader survived sweep (marker_written={marker_written})"
+        );
+        assert!(!marker_written, "live sibling thread behind zombie leader survived sweep and wrote marker after response");
     }
 
     #[test]
@@ -2795,7 +8386,7 @@ mod tests {
     #[test]
     fn a_wait_for_a_child_ends_when_it_exits_and_leaves_it_to_be_reaped() {
         let mut child = Command::new("sh").args(["-c", "sleep 0.2"]).spawn().unwrap();
-        let mut watch = ExitWatch::new(&child);
+        let mut watch = ExitWatch::new(child.id());
         let start = Instant::now();
         // Far longer than the child runs: only its exit can end this in time.
         watch.wait(Duration::from_secs(60));

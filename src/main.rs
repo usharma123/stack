@@ -462,8 +462,14 @@ fn main() -> ExitCode {
         Some(stack::supervisor::PRESET) => return ExitCode::from(stack::supervisor::main_preset(&args[2..]).clamp(0, 255) as u8),
         _ => {}
     }
-    stack::setup::use_managed_tools();
     update_call(|_| {});
+    if let Err(e) = stack::process::ensure_waitable_children() {
+        return fail(
+            json_requested(),
+            StackError::new("exec_failed", format!("cannot establish waitable SIGCHLD disposition: {e}")),
+        );
+    }
+    stack::setup::use_managed_tools();
     let words: Vec<String> = args.iter().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     if let Some(e) = project_spelling(&words) {
         return fail(json_requested(), e);
@@ -478,7 +484,9 @@ fn main() -> ExitCode {
     };
     update_call(|c| c.command = matches.subcommand_name().unwrap_or_default().to_string());
     if let Cmd::Mcp { profile, allow_host_purge } = cli.cmd {
-        return match mcp::serve(profile, mcp::Policy { host_purge: allow_host_purge }) {
+        let outcome = mcp::serve(profile, mcp::Policy { host_purge: allow_host_purge });
+        stack::process::wait_for_deferred_shutdown();
+        return match outcome {
             Ok(()) => stack::process::passed_on().map_or(ExitCode::SUCCESS, |signal| ExitCode::from(contract::child_exit(None, Some(signal.into())))),
             Err(e) => fail(false, StackError::new("io", e.to_string())),
         };
@@ -853,6 +861,7 @@ fn main() -> ExitCode {
         Some(d) => d.explain(e),
         None => e,
     });
+    stack::process::wait_for_deferred_shutdown();
     match result {
         Ok(code) => code,
         // `fail` gives `timed_out` 124, like `timeout(1)` and `exec --timeout`.
@@ -1287,7 +1296,7 @@ fn exec(ctx: &Ctx, plan: session::ExecPlan, timeout: Option<Duration>) -> Result
         command.env_remove(var);
     }
     command.args(&plan.args).envs(&plan.env).current_dir(plan.dir.as_deref().unwrap_or(&ctx.root));
-    let start_error = |e: std::io::Error| StackError::new("exec_failed", format!("cannot start {}: {e}", plan.program.display()));
+    let start_error = |e: std::io::Error| mcp::exec_failed(&plan.program, "start", e);
     let _recorded = plan.record_spawn();
     let code = match timeout {
         None => {
@@ -1298,12 +1307,20 @@ fn exec(ctx: &Ctx, plan: session::ExecPlan, timeout: Option<Duration>) -> Result
         }
         Some(timeout) => {
             // What planning left of the timeout.
-            let (code, timed_out) = stack::process::run_with_deadline(&mut command, stack::process::bounded(timeout)).map_err(start_error)?;
-            if timed_out {
-                eprintln!("stack: command did not finish within {}s and was killed", timeout.as_secs());
+            let run = stack::process::run_with_deadline(&mut command, stack::process::bounded(timeout)).map_err(start_error)?;
+            if run.timed_out {
+                eprintln!("stack: {}", mcp::timed_out_message(timeout, &run.cleanup));
+                if let Some(reap_err) = &run.reap_error {
+                    if !run.cleanup.unconfirmed_summary().is_some_and(|s| s.contains(reap_err)) {
+                        eprintln!("stack: child reap failed ({reap_err})");
+                    }
+                }
                 return Ok(ExitCode::from(contract::exit::TIMED_OUT));
             }
-            code
+            if !run.cleanup.confirmed() {
+                eprintln!("stack: {}", mcp::unconfirmed_cleanup_message(&run.cleanup));
+            }
+            run.exit_code
         }
     };
     Ok(ExitCode::from(contract::child_exit(code.map(i64::from), None)))

@@ -27,7 +27,7 @@ filled in. `stack errors --json` (MCP: `stack_errors`) returns this table.
 | `dir_not_found` | The project directory (`-C` or MCP `dir`) does not exist. | Pass an existing project directory with `-C <dir>` (MCP: `dir`). | no | - |
 | `doctor_failed` | One or more `stack doctor` checks failed; details list every check. | Fix each failing check as its hint in details says, then run `stack doctor` again. | no | - |
 | `duplicate_bundle` | Two `[[use]]` entries resolve to bundles with the same name. | Remove one of the `[[use]]` entries in stack.toml. | no | - |
-| `exec_failed` | The command could not be started at all. | Check that the program exists and is executable (`stack exec -- which <program>`). | no | - |
+| `exec_failed` | The command could not be started, or waiting for or reading from it failed after start. | Check that the program exists and is executable (`stack exec -- which <program>`); if it failed after starting, check `details[0]` for any recorded exit status, reap error or cleanup status. | no | - |
 | `gc_incomplete` | Some sessions of deleted checkouts could not be confirmed stopped; their records are kept. | For each service in details, run `recovery.inspect`, stop it only if the PID still matches, then run `stack gc` again. | yes | - |
 | `git_failed` | A git command failed while fetching a bundle. | Check the bundle's git URL and your network or credentials, then retry; the message carries git's output. | yes | - |
 | `git_unavailable` | git is not installed or cannot run. | Install git (git bundle sources need it), then retry; `stack doctor` checks it. | no | `stack doctor` |
@@ -102,7 +102,7 @@ filled in. `stack errors --json` (MCP: `stack_errors`) returns this table.
 | `stop_unconfirmed` | Services did not stop in time, or a command Stack started for the checkout is still running. | Retry `stack down` (or `stack restart`); details list the processes still alive. A detail with kind "command" is a command Stack started and never stops: wait for it or end it first. | yes | - |
 | `tag_exists` | The OCI tag already points to different content. | Publish a new tag, or pass --force to move this one. | no | - |
 | `tar_unavailable` | tar is not installed or cannot run. | Install tar (git bundle sources need it), then retry; `stack doctor` checks it. | no | `stack doctor` |
-| `timed_out` | The call did not finish within its deadline. | Raise the timeout if the work needs longer; for `up`/`restart` check `stack status` first, since services may still be starting. | yes | `stack status` |
+| `timed_out` | The call did not finish within its deadline. | Raise the timeout if the work needs longer; for `up`/`restart` check `stack status` first, since services may still be starting; for captured `exec`/`run` timeouts after command start, check `details[0].cleanup` if cleanup was not confirmed. | yes | `stack status` |
 | `tools_not_installed` | A pinned tool release is not installed on this machine. | Run `stack install`, then retry. | no | `stack install` |
 | `unknown_service` | No service has that name in the composed stack. | Use a service name `stack inspect` lists. | no | `stack inspect` |
 | `unknown_task` | No task has that name in stack.toml. | Use a task name the hint or `stack inspect` lists, or add `[tasks.<name>]` to stack.toml. | no | `stack inspect` |

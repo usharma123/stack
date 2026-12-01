@@ -108,6 +108,106 @@ the lease is kept and `owner_unknown` says
   calls, so a process that exits in between, and whose pid is handed to a new process in that
   instant, would receive the signal instead. A group is signalled by its number on macOS only
   right after its leader was checked again, with the same gap.
+- **A command cut short sweeps its session and reports whether cleanup was confirmed.** `exec` and
+  `run` with `--timeout`, `--json` (even without `--timeout`) or over MCP start the command in a
+  session of its own, so it has no controlling terminal (opening `/dev/tty` fails with `ENXIO`,
+  and stdin is `/dev/null`; plain `exec`/`run --timeout` still inherits stdout and stderr even
+  when they are TTYs). When the deadline passes, the call is cancelled before the retirement
+  decision closes, a forwarded `SIGTERM`/`SIGINT`/`SIGHUP` interrupts the command (even if the
+  wrapper exits promptly on the first signal), or the grace after a forwarded signal ends, Stack
+  kills the command's primary process group while the direct child stays waitable and then sweeps
+  visible live processes and thread groups still in that session, whatever secondary process
+  group they moved to, before returning; when a `mise run` task moves to a secondary group, Stack
+  sweeps that group as part of the session and reports whether cleanup was confirmed. Stack never
+  sends a numeric group signal to an unpinned secondary process group: on Linux each secondary
+  process is signalled individually through a `pidfd` opened before its identity and session
+  are rechecked, after verifying `/proc` matches this exact PID namespace (`/proc/self/stat`
+  and `/proc/self/status` `NSpid`), checking the opened `/proc` mount ID in `/proc/self/mountinfo`,
+  and treating a zombie thread-group leader with live sibling threads as live; on macOS an
+  in-session helper (reparented to PID 1, in its own group) forks a single-threaded disposable
+  child that joins each secondary group with `setpgid(0, pgid)`, verifies afterwards via its own
+  kernel-reported `getpgrp()` and `getsid(0)` that the now-pinned group still belongs to the
+  command's session, and only then calls `kill(0, SIGKILL)` on its own pinned group. Only the
+  identified helper itself (matched by PID and start time while its pipe stays open) is excluded
+  from sweeps; any descendant that joined the helper's process group is never excluded and is
+  reported as `unverifiable`. A process that completed `setsid` before targeting left the session
+  and is not signalled: a daemon, a service `stack up` started, or a nested timed command.
+  Concurrent detachment right at the instant a signal is dispatched can still be hit by that
+  signal, and this window concerns only processes descended from the command itself that were in
+  its session and detach at that exact instant (never unrelated processes in another session):
+  on Linux, primary-group signalling serializes with membership changes under the kernel lock
+  against the unreaped leader's reserved group ID, while a secondary-group member calling
+  `setsid` between Stack's final session check and `pidfd_send_signal` can still receive the
+  signal; on macOS, both primary-group signalling and the helper's own-group signalling use
+  XNU's process-group iteration, where a member completing `setsid` between the kernel's
+  `p_pgrpid` check and `psignal` can still receive the signal. Stack assumes exclusive wait
+  ownership of the children it spawns and a stable non-auto-reaping `SIGCHLD` disposition (the
+  `stack` binary resets inherited ignored `SIGCHLD` to default at startup and fails closed if it
+  cannot; library callers fail closed if `SIGCHLD` auto-reaps or cannot be inspected, skip
+  numeric signalling if waitability is lost with `ECHILD` or cannot be inspected, and still
+  attempt reaping on inspection errors). When `SIGTERM`/`SIGINT`/`SIGHUP` arrives while an
+  eligible user command overlaps one of Stack's own non-passing provider commands (such as
+  `stack_doctor` alongside `stack_exec` over MCP), Stack closes new command admissions and defers
+  its default termination action for a cooperative 17-second retirement wait (starting when the
+  dispatcher claims deferred shutdown) until eligible active user commands finish retiring and
+  sweeping their sessions, while keeping signal dispatch active for subsequent signals.
+  Unconfirmed cleanup reports from retiring user commands are preserved through each command's
+  signal-arrival boundary (identified by command name and PID), written best-effort to stderr
+  outside the process registry within a bounded portion of that 17-second limit (skipped
+  immediately if the bounded writer thread cannot start so a blocked stderr pipe cannot hang
+  shutdown), and CLI and MCP return paths yield to the deferred-shutdown owner so Stack terminates
+  with the original signal rather than exiting normally — or exits with `128 + signal` without a
+  stdio flush if raising the default signal returns (for example as Linux PID 1); if the process
+  registry cannot be snapshotted before the cooperative retirement wait expires, Stack writes a
+  generic unconfirmed-cleanup warning to stderr instead of per-command details before terminating.
+  Attached
+  terminal commands that do not accept forwarded `SIGINT`/`SIGHUP` never claim deferred shutdown
+  for those signals and take Stack's immediate default action. When an explicit MCP
+  `notifications/cancelled` discards a call result whose session cleanup was unconfirmed and
+  deferred shutdown did not take ownership of that command's report, Stack still sends no JSON-RPC
+  reply and attempts a bounded best-effort warning to stderr; at most one cancelled-call stderr
+  writer runs at a time, and additional warnings while that writer is occupied (or if its thread
+  cannot start) are dropped and counted internally (not shown in CLI or MCP results) rather than
+  accumulating blocked threads.
+  Outside deferred shutdown and cancelled-call warnings, normal CLI stderr diagnostics and
+  stdout/MCP responses assume writable output streams.
+  **Limits:** `cleanup.status: "confirmed"` means two consecutive complete scans of the process
+  table (assuming a stable `/proc` view on Linux) observed no remaining live processes or thread
+  groups in the session within the sweep's limits (reducing a fork race, though two clean
+  observations alone cannot atomically prove a secondary worker did not fork and exit behind a
+  pass's PID snapshot without kernel containment; an incomplete or unbound result on an earlier
+  pass can clear if two clean passes follow before the budget expires). The two-second session
+  sweep limit is a cooperative deadline checked between scans, during per-PID enumeration and
+  between member signals (blocking syscalls or directory reads precede per-PID budget checks and
+  can overrun without a known maximum); leader reaping waits up to one second outside the process
+  registry before handing an unstopped leader to a background reaper thread and reporting
+  `still_running` (last observed) only if cleanup was otherwise confirmed (any earlier
+  `unverifiable` status is retained); on macOS, the two-second helper startup limit bounds the
+  post-spawn handshake after `spawn()` returns (pre-exec setup runs during spawn under the
+  registry lock), and the 500 ms helper shutdown limit bounds waiting for EOF on the helper's
+  acknowledgement pipe rather than waiting for helper process exit. On plain `--timeout`, the
+  command's computed wait begins after spawn and macOS helper setup return, so startup overhead
+  can consume time outside that wait.
+  Cleanup is reported as `unverifiable` (never `confirmed`) whenever observation is incomplete —
+  a mismatched `/proc` PID namespace, `/proc` mounted with `hidepid`, ambiguous stacked `/proc`
+  mounts or unreadable `mountinfo`, directory iteration errors, or unreadable live processes or
+  thread counts (Stack still signals visible bound members when safe) — when a secondary-group
+  process needs a `pidfd` on a Linux kernel before 5.3 or under a seccomp policy denying
+  `pidfd_open`/`pidfd_send_signal`, when a secondary group on macOS needs an unavailable
+  in-session helper or shares the helper's group, when waitability is lost or uninspectable, when
+  nonblocking reaping fails, or when the sweep budget expires after signals were sent before
+  survival could be re-observed. Processes Stack lacks permission to kill (another user's, after
+  `sudo`) persist and are reported as `still_running` (last observed) or `unverifiable`. When
+  cleanup is not confirmed, Stack reports that instead of confirming session cleanup: timeouts
+  keep exit 124 (`timed_out`) and report `cleanup` (`"confirmed"`, `"unverifiable"`, or
+  `"still_running"`, with `reason` and last-observed `pids`, plus `reap_error` if leader reaping
+  also failed) in `error.details[0]` for captured timeouts after command start and on stderr for
+  plain CLI; unconfirmed interruptions add `data.cleanup` in `--json`/MCP results and write to
+  stderr on plain CLI; wait, pipe-read, or standalone consuming-wait/reap failures after spawn
+  retain `exec_failed` while surfacing any observed exit status, reap error and teardown cleanup
+  status (omitting `cleanup` when no cleanup outcome was recorded). A command that ends by itself
+  in time (with no deadline expiry, cancellation or forwarded signal) keeps what it started
+  outside its primary group, as before.
 - **`down` confirms only what is gone.** `down` reports a checkout confirmed only once its
   services' processes are gone, their ports closed, and no command Stack started for it
   (`exec`, `run`, an MCP call) still runs, or could be shown to. `down` itself signals no such

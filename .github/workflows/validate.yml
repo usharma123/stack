@@ -274,7 +274,7 @@ jobs:
         run: |
           rustup toolchain install 1.93.1 --profile minimal
           mise install postgres@17 redis@8
-          cargo +1.93.1 test --locked --no-run --test worktree_isolation --test pg_template_preset --test linux_namespaces
+          cargo +1.93.1 test --locked --no-run --lib --test worktree_isolation --test pg_template_preset --test linux_namespaces
       - name: Real multi-worktree isolation against the packaged binary
         timeout-minutes: 15
         env:
@@ -337,6 +337,7 @@ jobs:
           echo "kernel $(uname -r); apparmor_restrict_unprivileged_userns=$restricted"
           if [ "$restricted" = 1 ]; then sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0; fi
           cargo +1.93.1 test --locked --test linux_namespaces -- --nocapture
+          cargo +1.93.1 test --locked --lib -- process::tests::linux_pid1_deferred_shutdown_exits_128_plus_signal_with_single_warning --exact --nocapture
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         timeout-minutes: 5

@@ -1838,6 +1838,88 @@ const SETUP_TIMEOUT: Duration = Duration::from_secs(600);
 /// Bytes of each output stream a failed `setup` keeps.
 const SETUP_OUTPUT_LIMIT: usize = 64 * 1024;
 
+fn attach_setup_cleanup(detail: &mut Value, out: &crate::process::Captured) {
+    if !out.cleanup.confirmed() {
+        detail["cleanup"] = out.cleanup.json();
+    }
+    if let Some(reap_err) = &out.reap_error {
+        detail["reap_error"] = json!(reap_err);
+    }
+}
+
+fn setup_capture_error(name: &str, err: std::io::Error) -> StackError {
+    let mut error = StackError::new("setup_failed", format!("cannot run {name}'s setup: {err}"));
+    if let Some(detail) = crate::process::wait_error_detail(&err) {
+        let mut info = json!({});
+        if let Some(cleanup) = detail.cleanup.as_ref().filter(|c| !c.confirmed()) {
+            info["cleanup"] = cleanup.json();
+        }
+        if let Some(code) = detail.exit_code {
+            info["exit_code"] = json!(code);
+        }
+        if let Some(signal) = detail.signal {
+            info["signal"] = json!(signal);
+        }
+        if let Some(reap_err) = &detail.reap_error {
+            info["reap_error"] = json!(reap_err);
+        }
+        if info.as_object().is_some_and(|m| !m.is_empty()) {
+            error = error.with_detail(info);
+        }
+    }
+    error
+}
+
+fn setup_outcome(
+    name: &str,
+    setup: &str,
+    names: &[String],
+    out: &crate::process::Captured,
+    passed_on: Option<i32>,
+    expired: bool,
+    is_cancelled: bool,
+) -> Result<()> {
+    // Before its exit status: a setup that handled the signal and exited 0 did not succeed.
+    if let Some(signal) = passed_on {
+        let mut detail = json!({ "exit_code": out.exit_code, "signal_ended_setup": out.signal });
+        attach_setup_cleanup(&mut detail, out);
+        return Err(cancellation(signal, Some(name), names).with_detail(detail));
+    }
+    if out.exit_code == Some(0) && !out.timed_out && !is_cancelled {
+        return Ok(());
+    }
+    if (out.timed_out && expired) || is_cancelled {
+        let mut err = StackError::new("timed_out", format!("{name}'s setup was cut short by the deadline"));
+        let mut detail = json!({});
+        attach_setup_cleanup(&mut detail, out);
+        if detail.as_object().is_some_and(|m| !m.is_empty()) {
+            err = err.with_detail(detail);
+        }
+        return Err(err);
+    }
+    let tail = |text: &str| -> String {
+        let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+        truncate(&lines[lines.len().saturating_sub(12)..].join("\n"), 2000)
+    };
+    let how = match (out.timed_out, out.exit_code) {
+        (true, _) => format!("did not finish within {}s", SETUP_TIMEOUT.as_secs()),
+        (false, Some(code)) => format!("exited {code}"),
+        (false, None) => "was ended by a signal".to_string(),
+    };
+    let mut detail = json!({
+        "service": name,
+        "setup": setup,
+        "exit_code": out.exit_code,
+        "timed_out": out.timed_out,
+        "stdout": tail(&out.stdout),
+        "stderr": tail(&out.stderr),
+    });
+    attach_setup_cleanup(&mut detail, out);
+    Err(StackError::new("setup_failed", format!("{name}'s setup {how}, so {name} was not started"))
+        .hint(format!("fix it and run `stack up` again; `stack exec -- sh -c {}` runs it by hand", shell_quote(setup)))
+        .with_detail(detail))
+}
+
 /// Run the `setup` of each of `names` that is about to start (the supervisor does not report it
 /// running): through `sh -c` in the project, with the stack's tools and environment and the
 /// service's `$PORT`, as `stack exec` would, bounded by the startup deadline. The services
@@ -1868,29 +1950,8 @@ fn run_setups(ctx: &Ctx, report: &Report, names: &[String]) -> Result<()> {
         }
         cancelled(names)?;
         let out = crate::process::capture_redacted(&mut sh, crate::process::bounded(SETUP_TIMEOUT), SETUP_OUTPUT_LIMIT, None)
-            .map_err(|e| StackError::new("setup_failed", format!("cannot run {name}'s setup: {e}")))?;
-        // Before its exit status: a setup that handled the signal and exited 0 did not succeed.
-        if let Some(signal) = crate::process::passed_on() {
-            return Err(cancellation(signal, Some(name), names).with_detail(json!({ "exit_code": out.exit_code, "signal_ended_setup": out.signal })));
-        }
-        if out.exit_code == Some(0) && !out.timed_out {
-            continue;
-        }
-        if out.timed_out && crate::process::expired() {
-            return Err(StackError::new("timed_out", format!("{name}'s setup was cut short by the deadline")));
-        }
-        let tail = |text: &str| -> String {
-            let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-            truncate(&lines[lines.len().saturating_sub(12)..].join("\n"), 2000)
-        };
-        let how = match (out.timed_out, out.exit_code) {
-            (true, _) => format!("did not finish within {}s", SETUP_TIMEOUT.as_secs()),
-            (false, Some(code)) => format!("exited {code}"),
-            (false, None) => "was ended by a signal".to_string(),
-        };
-        return Err(StackError::new("setup_failed", format!("{name}'s setup {how}, so {name} was not started"))
-            .hint(format!("fix it and run `stack up` again; `stack exec -- sh -c {}` runs it by hand", shell_quote(setup)))
-            .with_detail(json!({ "service": name, "setup": setup, "exit_code": out.exit_code, "timed_out": out.timed_out, "stdout": tail(&out.stdout), "stderr": tail(&out.stderr) })));
+            .map_err(|e| setup_capture_error(name, e))?;
+        setup_outcome(name, setup, names, &out, crate::process::passed_on(), crate::process::expired(), crate::process::cancelled())?;
     }
     Ok(())
 }
@@ -8243,5 +8304,175 @@ mod native_records {
             assert!(pass.reclaimed.iter().any(|e| e.project == root && e.stopped), "{kind}: {pass:?}");
             assert!(!index_path(&state, &root).exists(), "{kind}");
         }
+    }
+
+    #[test]
+    fn setup_error_paths_preserve_unconfirmed_cleanup_and_reap_evidence() {
+        let names = vec!["web".to_string()];
+        let captured = |exit_code, signal, timed_out, cleanup, reap_error| crate::process::Captured {
+            exit_code,
+            signal,
+            timed_out,
+            cleanup,
+            reap_error,
+            stdout: String::new(),
+            stderr: String::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            stdout_bytes: 0,
+            stderr_bytes: 0,
+        };
+        let unverifiable = || crate::process::Cleanup::Unverifiable {
+            reason: "pidfd_open denied (EPERM)".into(),
+            pids: vec![4242],
+        };
+        let still_running = || crate::process::Cleanup::StillRunning {
+            pids: vec![5151],
+            reason: "cleanup budget elapsed".into(),
+        };
+
+        // Pre-spawn capture error keeps `setup_failed` with no extra detail.
+        let pre_spawn = setup_capture_error("web", std::io::Error::from_raw_os_error(libc::ENOENT));
+        assert_eq!(pre_spawn.code, "setup_failed");
+        assert!(pre_spawn.details.is_empty(), "{:?}", pre_spawn.details);
+
+        // Post-spawn WaitError keeps `setup_failed` and preserves unconfirmed cleanup + reap_error on details[0].
+        let post_spawn = setup_capture_error(
+            "web",
+            std::io::Error::other(crate::process::WaitError {
+                source: std::io::Error::other("wait failed"),
+                cleanup: Some(unverifiable()),
+                exit_code: None,
+                signal: Some(15),
+                reap_error: Some("waitpid failed (EINVAL)".into()),
+            }),
+        );
+        assert_eq!(post_spawn.code, "setup_failed");
+        assert_eq!(post_spawn.details.len(), 1);
+        assert_eq!(post_spawn.details[0]["cleanup"]["status"], "unverifiable");
+        assert_eq!(post_spawn.details[0]["cleanup"]["pids"], json!([4242]));
+        assert_eq!(post_spawn.details[0]["signal"], json!(15));
+        assert_eq!(post_spawn.details[0]["reap_error"], json!("waitpid failed (EINVAL)"));
+
+        // Post-spawn WaitError with confirmed cleanup omits `cleanup`.
+        let confirmed_wait = setup_capture_error(
+            "web",
+            std::io::Error::other(crate::process::WaitError {
+                source: std::io::Error::other("pipe closed"),
+                cleanup: Some(crate::process::Cleanup::Confirmed),
+                exit_code: Some(0),
+                signal: None,
+                reap_error: None,
+            }),
+        );
+        assert_eq!(confirmed_wait.code, "setup_failed");
+        assert_eq!(confirmed_wait.details[0].get("cleanup"), None);
+        assert_eq!(confirmed_wait.details[0]["exit_code"], json!(0));
+
+        // Forwarded signal keeps `cancelled`, leaves details[0] intact, and puts evidence on details[1].
+        let sig_err = setup_outcome(
+            "web",
+            "sleep 30",
+            &names,
+            &captured(None, Some(15), false, unverifiable(), Some("reap err".into())),
+            Some(15),
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(sig_err.code, "cancelled");
+        assert_eq!(sig_err.details[0]["setup"], "web");
+        assert_eq!(sig_err.details[0].get("cleanup"), None);
+        assert_eq!(sig_err.details[1]["cleanup"]["status"], "unverifiable");
+        assert_eq!(sig_err.details[1]["reap_error"], json!("reap err"));
+
+        // Explicit cancellation / deadline keeps `timed_out` and preserves evidence on details[0],
+        // including when cancellation raced a zero exit during retirement.
+        let cancelled_deadline = setup_outcome(
+            "web",
+            "sleep 30",
+            &names,
+            &captured(None, None, true, still_running(), Some("leader still running".into())),
+            None,
+            true,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(cancelled_deadline.code, "timed_out");
+        assert_eq!(cancelled_deadline.details[0]["cleanup"]["status"], "still_running");
+        assert_eq!(cancelled_deadline.details[0]["cleanup"]["pids"], json!([5151]));
+        assert_eq!(cancelled_deadline.details[0]["reap_error"], json!("leader still running"));
+
+        let raced_cancel = setup_outcome(
+            "web",
+            "true",
+            &names,
+            &captured(Some(0), None, false, unverifiable(), None),
+            None,
+            true,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(raced_cancel.code, "timed_out");
+        assert_eq!(raced_cancel.details[0]["cleanup"]["status"], "unverifiable");
+
+        // Confirmed deadline keeps empty details (unchanged).
+        let confirmed_deadline = setup_outcome(
+            "web",
+            "sleep 30",
+            &names,
+            &captured(None, None, true, crate::process::Cleanup::Confirmed, None),
+            None,
+            true,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(confirmed_deadline.code, "timed_out");
+        assert!(confirmed_deadline.details.is_empty(), "{:?}", confirmed_deadline.details);
+
+        // Non-cancelled `setup_failed` reports unchanged fields when confirmed, and adds evidence when unconfirmed.
+        let plain_fail = setup_outcome(
+            "web",
+            "exit 2",
+            &names,
+            &captured(Some(2), None, false, crate::process::Cleanup::Confirmed, None),
+            None,
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(plain_fail.code, "setup_failed");
+        assert_eq!(plain_fail.details[0]["service"], "web");
+        assert_eq!(plain_fail.details[0].get("cleanup"), None);
+        assert_eq!(plain_fail.details[0].get("reap_error"), None);
+
+        let unconfirmed_fail = setup_outcome(
+            "web",
+            "sleep 999",
+            &names,
+            &captured(None, None, true, unverifiable(), Some("wait failed".into())),
+            None,
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(unconfirmed_fail.code, "setup_failed");
+        assert_eq!(unconfirmed_fail.details[0]["service"], "web");
+        assert_eq!(unconfirmed_fail.details[0]["cleanup"]["status"], "unverifiable");
+        assert_eq!(unconfirmed_fail.details[0]["reap_error"], json!("wait failed"));
+
+        // Normal exit 0 continues cleanly.
+        assert!(
+            setup_outcome(
+                "web",
+                "true",
+                &names,
+                &captured(Some(0), None, false, crate::process::Cleanup::Confirmed, None),
+                None,
+                false,
+                false,
+            )
+            .is_ok()
+        );
     }
 }
