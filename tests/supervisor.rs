@@ -94,6 +94,16 @@ impl Supervisor {
         }
     }
 
+    /// Wait (up to `secs`) until `name` exists in the test directory.
+    fn until_file(&self, secs: u64, name: &str, what: &str) {
+        let path = self.dir.path().join(name);
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        while !path.exists() {
+            assert!(Instant::now() < deadline, "{what} ({name} never written)");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn supervisor_pid(&self) -> u32 {
         self.state()["supervisor"]["pid"].as_u64().unwrap() as u32
     }
@@ -225,15 +235,12 @@ fn a_stop_signals_the_whole_group_with_the_services_signal_then_kills_it() {
     let mut pg = sup.service(r#"trap 'echo int >"$OUT/int"; exit 0' INT; trap '' TERM; sleep 600 & echo $! >"$OUT/child"; while :; do sleep 0.05; done"#);
     pg["stop_signal"] = json!(libc::SIGINT);
     // A service that ignores its stop signal.
-    let stubborn = sup.service(r#"trap '' TERM INT; while :; do sleep 0.05; done"#);
+    let stubborn = sup.service(r#"trap '' TERM INT; echo ready >"$OUT/stubborn.ready"; while :; do sleep 0.05; done"#);
     sup.spec(json!({ "pg": pg, "stubborn": stubborn }), false);
     sup.start();
     sup.until(10, "both run", |s| s["services"]["pg"]["status"] == "running" && s["services"]["stubborn"]["status"] == "running");
-    let child_path = sup.dir.path().join("child");
-    while !child_path.exists() {
-        thread::sleep(Duration::from_millis(10));
-    }
-    let child: u32 = fs::read_to_string(&child_path).unwrap().trim().parse().unwrap();
+    let child = sup.file_pid("child");
+    sup.until_file(10, "stubborn.ready", "stubborn never armed its signal traps");
     let (pg_pid, stubborn_pid) = (sup.pid("pg").unwrap(), sup.pid("stubborn").unwrap());
     let started = Instant::now();
     sup.spec(json!({}), true);
@@ -630,6 +637,11 @@ fn a_start_asked_of_a_running_service_does_not_restart_it_after_it_dies() {
     sup.spec(json!({ "a": a.clone() }), false);
     sup.start();
     sup.until(5, "a runs", |s| s["services"]["a"]["status"] == "running");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !fs::read_to_string(sup.dir.path().join("runs")).is_ok_and(|r| r.lines().count() == 1) {
+        assert!(Instant::now() < deadline, "a never recorded its initial run");
+        thread::sleep(Duration::from_millis(10));
+    }
     // Asked again while it runs (a later `up`): satisfied by the running instance.
     a["start_seq"] = json!(2);
     sup.spec(json!({ "a": a }), false);
