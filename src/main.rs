@@ -1245,6 +1245,12 @@ fn run_command(
     }
 }
 
+/// `eprintln!` that cannot panic. A closed or failing stderr must not turn the exit status of a
+/// command that ran (124 on timeout, its own code otherwise) into a panic's 101.
+fn note(line: std::fmt::Arguments) {
+    let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("{line}\n"));
+}
+
 /// Unverified services, one line per distinct reason.
 fn warn_unverified(checks: &[session::Check]) {
     let mut reasons: Vec<(&str, Vec<&str>, Vec<&str>)> = Vec::new();
@@ -1259,37 +1265,37 @@ fn warn_unverified(checks: &[session::Check]) {
     }
     for (reason, services, withheld) in reasons {
         let withheld = if withheld.is_empty() { "nothing".into() } else { withheld.join(", ") };
-        eprintln!("stack: not verified: {} ({reason}); withheld: {withheld}", services.join(", "));
+        note(format_args!("stack: not verified: {} ({reason}); withheld: {withheld}", services.join(", ")));
     }
 }
 
 /// Services whose watched files changed after they started.
 fn warn_changed(checks: &[session::Check]) {
     for c in checks.iter().filter(|c| c.watch_incomplete) {
-        eprintln!("stack: {}'s watch paths hold too many entries to check them all; narrow `watch`", c.service);
+        note(format_args!("stack: {}'s watch paths hold too many entries to check them all; narrow `watch`", c.service));
     }
     for c in checks.iter().filter(|c| !c.changed_since_start.is_empty()) {
-        eprintln!(
+        note(format_args!(
             "stack: {} changed after {} started; run `stack restart {}` to load it",
             c.changed_since_start.join(", "),
             c.service,
             c.service
-        );
+        ));
     }
 }
 
 fn exec(ctx: &Ctx, plan: session::ExecPlan, timeout: Option<Duration>) -> Result<ExitCode> {
     for step in &plan.prepared {
         match step["step"].as_str() {
-            Some("up") => eprintln!("stack: ran `stack up` first ({})", step["reason"].as_str().unwrap_or("unknown")),
-            Some("install") => eprintln!("stack: installed missing pins first: {}", step["missing"]),
+            Some("up") => note(format_args!("stack: ran `stack up` first ({})", step["reason"].as_str().unwrap_or("unknown"))),
+            Some("install") => note(format_args!("stack: installed missing pins first: {}", step["missing"])),
             _ => {}
         }
     }
     warn_unverified(&plan.checks);
     warn_changed(&plan.checks);
     for warning in &plan.secret_warnings {
-        eprintln!("stack: {warning}");
+        note(format_args!("stack: {warning}"));
     }
     let mut command = Command::new(&plan.program);
     for var in &plan.removed {
@@ -1309,16 +1315,16 @@ fn exec(ctx: &Ctx, plan: session::ExecPlan, timeout: Option<Duration>) -> Result
             // What planning left of the timeout.
             let run = stack::process::run_with_deadline(&mut command, stack::process::bounded(timeout)).map_err(start_error)?;
             if run.timed_out {
-                eprintln!("stack: {}", mcp::timed_out_message(timeout, &run.cleanup));
+                note(format_args!("stack: {}", mcp::timed_out_message(timeout, &run.cleanup)));
                 if let Some(reap_err) = &run.reap_error {
                     if !run.cleanup.unconfirmed_summary().is_some_and(|s| s.contains(reap_err)) {
-                        eprintln!("stack: child reap failed ({reap_err})");
+                        note(format_args!("stack: child reap failed ({reap_err})"));
                     }
                 }
                 return Ok(ExitCode::from(contract::exit::TIMED_OUT));
             }
             if !run.cleanup.confirmed() {
-                eprintln!("stack: {}", mcp::unconfirmed_cleanup_message(&run.cleanup));
+                note(format_args!("stack: {}", mcp::unconfirmed_cleanup_message(&run.cleanup)));
             }
             run.exit_code
         }

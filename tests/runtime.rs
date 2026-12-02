@@ -1980,6 +1980,24 @@ fn exec_timeout_without_json_keeps_the_output_and_kills_the_whole_command() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "done\n");
 }
 
+/// Run `args` with stderr a pipe whose reader is already gone, so every write to it fails.
+fn status_with_closed_stderr(fixture: &Fixture, args: &[&str]) -> std::process::ExitStatus {
+    let mut child = fixture.command(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+    drop(child.stderr.take());
+    child.wait().unwrap()
+}
+
+#[test]
+fn a_closed_stderr_does_not_change_a_timed_commands_exit_status() {
+    let fixture = Fixture::new();
+    // The timeout report fails to write; the exit status is still the timeout's, not a panic's.
+    let status = status_with_closed_stderr(&fixture, &["exec", "--timeout", "1s", "--", "sleep", "5"]);
+    assert_eq!(status.code(), Some(124), "{status:?}");
+    // Run to completion, the command's own code comes through.
+    let status = status_with_closed_stderr(&fixture, &["exec", "--timeout", "10s", "--", "sh", "-c", "exit 7"]);
+    assert_eq!(status.code(), Some(7), "{status:?}");
+}
+
 #[test]
 fn a_session_copied_in_from_another_checkout_is_ignored_and_never_committed() {
     let fixture = Fixture::with_bundle(WEB);

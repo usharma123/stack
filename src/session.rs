@@ -6669,7 +6669,8 @@ impl ExecutionGuard {
 impl Drop for ExecutionGuard {
     fn drop(&mut self) {
         if let Err(e) = self.release() {
-            eprintln!("stack: {}", unreleased(&e));
+            // Not `eprintln!`: a closed stderr must not panic over a command that already ran.
+            let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("stack: {}\n", unreleased(&e)));
         }
     }
 }
