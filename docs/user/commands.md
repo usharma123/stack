@@ -1012,6 +1012,14 @@ of what the lock pins, so it never makes the lock outdated, and `compile` change
 it rewrites the lock anyway (and otherwise warns when it differs). When
 the stack uses fnox it also checks the declared secret names, without reading any values.
 
+Its `storage` check is advisory and never fails. It clones a tiny file in a scratch directory
+inside `$STACK_STATE_DIR` (removed again; nothing is written elsewhere) to see whether snapshots
+and Postgres templates can clone copy-on-write, and flags any of this checkout's recorded data
+directories on another volume (device) than the snapshot store, since clones cannot cross
+volumes. In `--json` it adds `storage`: `cow` (`yes`, `no`, or `unknown` when the state
+directory is missing, read-only or the probe failed otherwise), `clone` (`clonefile` or
+`reflink`, when it clones) and `cross_volume` (each flagged `service` and `data_dir`).
+
 `setup` downloads the mise release Stack is tested against, unless one is on `PATH`.
 `--force` installs it anyway.
 

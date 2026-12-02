@@ -415,11 +415,12 @@ output (mise's answer when no release matches) is an error, not a version.
   - *Clone.* `clonefile` of the directory on macOS, and nothing else: on another volume, or a
     filesystem that cannot clone (HFS+), `initdb` runs at the data directory, since a copy saves
     little and would need every file flushed. On Linux `FICLONE` per file (Btrfs, XFS), else a
-    plain copy, then `syncfs`. On Linux, CI's `services` jobs exercise both the copy-and-`syncfs`
-    fallback on the runners' ext4 filesystem and the `FICLONE` success path for Postgres templates
-    on a loop-mounted XFS (`reflink=1`) image (checking shared extents with `FIEMAP`); Btrfs is
-    not run in CI, and snapshots (which use `std::fs::copy` / `copy_file_range`, not this `FICLONE`
-    path) are not run on that XFS mount. Stack never starts
+    plain copy, then `syncfs` (the per-file clone is `src/cow.rs`, which snapshots share). On
+    Linux, CI's `services` jobs exercise both the copy-and-`syncfs` fallback on the runners' ext4
+    filesystem and the `FICLONE` success path for Postgres templates on a loop-mounted XFS
+    (`reflink=1`) image (checking shared extents with `FIEMAP`); a snapshot save and restore run
+    on the same mount and must report `reflink`, and on ext4 `copy` with its warning; Btrfs is
+    not run in CI. Stack never starts
     a server on a template. After each clone the template's digest is taken again and must be
     the recorded one: any write, chmod, link, rename or new entry since the build changes some
     change time, which cannot be set back, so the clone is of what was built; otherwise the
@@ -766,7 +767,11 @@ output (mise's answer when no release matches) is an error, not a version.
   keyed by the Git common directory, and restore by exchanging a complete sibling copy into
   place through the held directory, every service or none (a journal lets a failure or crash
   be undone, judged by which directory is where, before it commits), then write the init
-  markers in one write and bind the record to the new directories. Restored data carries the
+  markers in one write and bind the record to the new directories. Copies clone where the
+  filesystem can (`clonefile` of the tree on macOS, `FICLONE` per file on Linux) and report
+  which (`clonefile`, `reflink`, or `copy` when any file was copied in full, with a warning
+  giving the bytes copied); `doctor`'s advisory `storage` check probes the state directory for
+  clones and flags data directories on another volume than the store. Restored data carries the
   init state it was saved with (done, failed with the tasks completed, or none). The instance check compares the server's
   reported directory (from `-D`/`--dir`, not stored in the data) with the supervisor's, so
   restored data verifies as the restoring checkout's. See [service data](user/data.md).
