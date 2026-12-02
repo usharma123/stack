@@ -51,7 +51,7 @@ with `--json`, `--quiet`, or when stderr is not a terminal. `NO_COLOR` turns off
 | 0 | Success |
 | 1 | `status` found a service unhealthy in a started checkout (`ok: true, passed: false`) |
 | 2 | Usage error: bad arguments or flag values (`usage`) |
-| 70 | Any other Stack error (`ok: false`); `error.code` says which |
+| 70 | Any other Stack error (`ok: false`); `error.code` says which. Also a `--json` result that could not be written to stdout: no envelope then, see below |
 | 124 | Stack's own deadline passed (`timed_out`) |
 | 128 + N | Signal N cancelled Stack, or ended the command `exec` or `run` ran |
 | any | `exec` and `run` exit with the command's own code |
@@ -59,6 +59,20 @@ with `--json`, `--quiet`, or when stderr is not a terminal. `NO_COLOR` turns off
 A command run by `exec` or `run` can itself exit 1, 2, 70 or 124, so the exit code alone
 cannot say who failed. With `--json`, `ok` and `passed` can: `ok: true, passed: false` is the
 command's failure, `ok: false` is Stack's. Through 0.1.22, Stack's own errors exited 1.
+
+**Exit 70 without a result.** Where `--json` prints a result (not `--help`, `--version`,
+`hook`, `completions` or `errors --markdown`, which print text), the result line is written
+straight to stdout, and a write the system refuses (a closed pipe, a full non-blocking one, a
+descriptor not open for writing, a file at its size limit) is never reported as success. A call that otherwise
+succeeded exits 70; one that already failed keeps its own code (124, the command's, the
+error's). Stdout then holds no result or the beginning of one, never a whole object, and Stack
+writes nothing more to it. Stack tries to say why on stderr (`error[io]: cannot write the JSON
+result to stdout`), but that write is best effort and may be missing too. This 70 carries no
+`ok: false` and no `error.code`, and it says nothing about the operation, which ran before its
+result was written and **may already have taken effect** (services started or stopped, a
+command run to completion). Read the state again (`stack status --json`) before repeating a
+call that is not safe to repeat. `gc --watch --json` ends this way, without another pass, when
+a pass's line cannot be written.
 
 ## Which command does what
 
@@ -752,7 +766,7 @@ zero, makes every command that reads `stack.toml` fail with `manifest_invalid`.
 
 Stops sessions whose lease expired. For a checkout that was deleted, it drops the session
 once its services are confirmed stopped. `--watch` repeats every `--interval` until stopped (with `--json`, one object per
-pass; after `--max-passes`, the exit code is 70 if the last pass failed). Stack runs nothing in the background on its own. For unattended cleanup, run
+pass; after `--max-passes`, the exit code is 70 if the last pass failed; the watch ends with 70 at once if a pass's line cannot be written to stdout). Stack runs nothing in the background on its own. For unattended cleanup, run
 [`stack setup --gc-agent`](#doctor-and-setup), or run `gc --watch` under your own supervisor or
 agent runner.
 

@@ -213,9 +213,14 @@ and `duration_ms` how long the call took:
 - `ok: false` (MCP `isError: true`) means Stack could not do it. Act on `error.code` and
   `error.hint`. `error.details` carries the specifics. The CLI exits 70 (124 for
   `timed_out`); see [exit codes](commands.md#exit-codes).
-- If the CLI cannot write the whole result line (a closed, full or size-limited stdout), it
-  says so on stderr and exits 70 where the call otherwise succeeded; a call that already failed
-  keeps its own exit code. Treat output that does not parse as one object as no result.
+- If the CLI cannot write the whole result line (stdout closed, full and non-blocking, not open
+  for writing, or at a file size limit), it exits 70 where the call otherwise succeeded; a call
+  that already failed keeps its own exit code. Stdout then holds nothing or the beginning of the
+  object, never all of it, and nothing follows; a note on stderr says why when stderr can take
+  it. Treat output that does not parse as one object as no result, not as a failed operation:
+  this 70 has no `error.code`, and the operation **may already have taken effect**. Check
+  (`stack status --json`) before repeating a call that is not safe to repeat. See
+  [exit codes](commands.md#exit-codes).
 - Every `error.code` is listed in [error codes](errors.md); `stack errors --json` (MCP
   `stack_errors`) returns the list. `error.retryable` says whether repeating the same call
   unchanged can succeed (`lock_busy`, `timed_out`) or something must change first
