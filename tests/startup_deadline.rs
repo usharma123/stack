@@ -213,12 +213,31 @@ fn lookups(project: &Project) -> usize {
 #[test]
 fn a_registry_host_the_resolver_never_answers_cannot_hold_up_past_its_timeout() {
     let project = stalled_registry_project();
+    // Built first: compiling the stalling resolver is no part of what is timed.
+    let mut command = with_stalled_resolver(&project, project.command(&["--json", "up", "--timeout", "1s"]));
+    // Output goes to files and the wait is bounded, so a `stack` that never ended is killed,
+    // reaped and reported instead of holding the test.
+    let (out_file, err_file) = (project.path("up.out"), project.path("up.err"));
+    command.stdin(Stdio::null()).stdout(fs::File::create(&out_file).unwrap()).stderr(fs::File::create(&err_file).unwrap());
     let start = Instant::now();
-    let out = with_stalled_resolver(&project, project.command(&["--json", "up", "--timeout", "1s"])).output().unwrap();
+    let mut child = command.spawn().unwrap();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if start.elapsed() >= Duration::from_secs(20) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("`stack up --timeout 1s` did not end within 20 s; killed\nstderr:\n{}", fs::read_to_string(&err_file).unwrap_or_default());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
     let took = start.elapsed();
+    let out = Output { status, stdout: fs::read(&out_file).unwrap(), stderr: fs::read(&err_file).unwrap() };
     assert_eq!(lookups(&project), 1, "registry host lookups");
-    // The lookup itself would have taken STALL_SECS.
-    assert!(took < Duration::from_secs(4), "{took:?}");
+    // The lookup itself would have taken STALL_SECS. The bound leaves a loaded machine room to
+    // start the process: correct runs have taken just over four seconds there.
+    assert!(took < Duration::from_secs(6), "{took:?}");
     assert_eq!(out.status.code(), Some(124));
     let error = &json_result(&out)["error"];
     assert_eq!(error["code"], "timed_out", "{error}");
