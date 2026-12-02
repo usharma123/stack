@@ -347,6 +347,24 @@ fn registry(fixture: &Fixture, dir: &Path) -> PathBuf {
     fixture.path("state/commands").join(format!("{}.json", stack::checkout::identity(dir).unwrap()))
 }
 
+/// Wait until the registry of the checkout at `dir` names `pid` as a command's process. A
+/// command is registered before it is spawned and its process is recorded beside its start, so
+/// one that already runs (and has written its PID file) may still be listed without a PID. A
+/// test that reads the command's PID from `status`, counts `down`'s details or rewrites the
+/// registry file waits here first.
+fn recorded(fixture: &Fixture, dir: &Path, pid: u32) {
+    let file = registry(fixture, dir);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let entries: Option<Value> = fs::read(&file).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        if entries.as_ref().and_then(Value::as_array).is_some_and(|all| all.iter().any(|e| e["command"]["pid"] == pid)) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "the registry never recorded pid {pid}: {entries:?}");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// A command run with `stack exec`: `status` lists it (its own PID, program, how it was started,
 /// its age; never its arguments); `down` reports it as `stop_unconfirmed` with a `kind: command`
 /// detail and a hint naming its PID, never signals it, and says the same on every later `down`
@@ -359,6 +377,7 @@ fn down_is_not_confirmed_while_an_exec_command_runs_and_never_signals_it() {
     let pidfile = fixture.path("holder.pid");
     let exec = reaper.child(fixture.hold("sleep", 60, &pidfile));
     let holder = reaper.pid(pid_in(&pidfile));
+    recorded(&fixture, &fixture.path("app"), holder);
 
     let (code, status) = fixture.json(&["status"]);
     assert_eq!(code, Some(0), "running commands do not make the checkout unhealthy: {status}");
@@ -647,6 +666,7 @@ fn run_tasks_and_mcp_calls_are_reported_per_command_and_per_checkout() {
             "dir": dir, "command": [holder, "--exact", "holder", "--ignored", "--test-threads", "1", SECRET_ARG]}}});
         writeln!(input, "{call}").unwrap();
         let held = reaper.pid(pid_in(&pidfile));
+        recorded(&fixture, &dir, held);
         // The idle checkout sees nothing of it.
         let (code, down) = fixture.json_at(&idle, &["down"]);
         assert_confirmed(code, &down);
@@ -748,6 +768,8 @@ fn a_registry_that_cannot_be_read_or_written_never_confirms_and_never_runs_unreg
     let pidfile = fixture.path("holder.pid");
     let exec = reaper.child(fixture.hold("sleep", 60, &pidfile));
     let holder = reaper.pid(pid_in(&pidfile));
+    // Recorded first: a record still being written would replace what is written here.
+    recorded(&fixture, &fixture.path("app"), holder);
     let file = registry(&fixture, &fixture.path("app"));
     fs::write(&file, "{ not json").unwrap();
     for _ in 0..2 {
@@ -1226,6 +1248,8 @@ fn with_an_unreadable_registry_down_signals_nothing_beyond_the_services() {
         reaper.child(command.spawn().unwrap())
     };
     let holder = reaper.pid(pid_in(&pidfile));
+    // Recorded first: a record still being written would replace what is written here.
+    recorded(&fixture, &fixture.path("app"), holder);
     fs::write(registry(&fixture, &fixture.path("app")), "{ not json").unwrap();
     let (code, down) = fixture.json(&["down"]);
     assert_unconfirmed(code, &down);
@@ -1246,6 +1270,9 @@ fn forget_unrecorded_removes_only_unrecorded_entries() {
     let pidfile = fixture.path("holder.pid");
     let exec = reaper.child(fixture.hold("sleep", 60, &pidfile));
     let holder = reaper.pid(pid_in(&pidfile));
+    // Recorded before the registry is rewritten below: rewriting it earlier could put back
+    // the entry as it was before its process was recorded, for good.
+    recorded(&fixture, &fixture.path("app"), holder);
     let file = registry(&fixture, &fixture.path("app"));
     let mut entries: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
     let mut dead = std::process::Command::new("true").spawn().unwrap();
@@ -1263,7 +1290,8 @@ fn forget_unrecorded_removes_only_unrecorded_entries() {
     assert!(down["error"]["hint"].as_str().unwrap().contains("--forget-unrecorded"), "{down}");
     let (code, down) = fixture.json(&["down", "--purge", "--forget-unrecorded"]);
     assert_unconfirmed(code, &down);
-    naming(&down["error"]["details"], holder);
+    // Still by its entry: a command whose entry was removed too would be found by its mark.
+    assert_eq!(naming(&down["error"]["details"], holder)["found_by"], "registry", "{down}");
     end(holder);
     reaper.wait(exec);
     let (code, down) = fixture.json(&["down"]);
