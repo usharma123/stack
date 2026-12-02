@@ -1015,8 +1015,8 @@ the stack uses fnox it also checks the declared secret names, without reading an
 `setup` downloads the mise release Stack is tested against, unless one is on `PATH`.
 `--force` installs it anyway. The download uses HTTPS only and follows at most five HTTPS
 redirects within its one timeout, without reading their bodies. A redirect to plain HTTP, or to a
-location with a backslash or a `.` or `..` path segment (literal or percent-encoded, even one
-that would stay inside the site), is refused before it is requested and fails `setup_failed`
+location with a backslash, a `.` or `..` path segment (literal or percent-encoded, even one that
+would stay inside the site), or a scheme without `//` (such as `https:../file`), is refused before it is requested and fails `setup_failed`
 without the location being shown.
 
 `setup --gc-agent` writes a per-user service that runs `stack gc --watch`, and prints the

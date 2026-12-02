@@ -59,10 +59,12 @@ from the registry's challenge, and the service's reply are never echoed in error
 Other registry errors name Stack's own requests by scheme, host and path, without query or
 fragment. A location the registry chose (an upload session, or wherever a redirect led) is named
 by its origin alone, since its path or query may be a signed capability. When the failed request
-carried credentials, went to an upload location, or followed a redirect to another origin or to a
-URL with a query, the error shows only the HTTP status and the reply's OCI error codes (such as
-`DENIED`: at most four, each 1 to 32 of `A-Z`, `0-9` and `_`), because the reply could echo the
-token or signed URL. Otherwise it previews at most 200 escaped characters of the reply. Either
+carried credentials, went to an upload location, or followed any redirect, the error shows only
+the HTTP status and up to four of the error codes the OCI Distribution Specification defines
+(such as `DENIED` or `NAME_UNKNOWN`) that the reply lists, because the reply could echo the token,
+signed URL or capability path; any other code is dropped. Otherwise it previews the first 200
+characters of the reply, with control characters then escaped (so the preview itself can be
+longer). Either
 way Stack decodes at most 1 KiB of the reply and hands at most 16 KiB more of the connection's
 bytes to the decoder than arrived with its headers, compressed or not.
 
