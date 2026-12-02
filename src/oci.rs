@@ -1717,20 +1717,21 @@ mod tests {
         for hidden in ["realm-path", "dummy-scope", "dummy-reply-body"] {
             assert!(!err.message.contains(hidden), "{hidden}: {}", err.message);
         }
-        // A connection refused names its kind, never the URL tried.
-        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = closed.local_addr().unwrap().port();
-        drop(closed);
-        let realm = Url::parse(&format!("http://127.0.0.1:{port}/realm-path?scope=dummy-scope")).unwrap();
-        let transport = ureq::Agent::config_builder()
-            .proxy(None)
-            .build()
-            .new_agent()
-            .get(realm.as_str())
-            .call()
-            .unwrap_err();
-        let err = auth_err(&realm, "http://127.0.0.1", transport);
+        // A connection refused names its kind, never the URL tried. The error is constructed
+        // rather than provoked: a released ephemeral port can be rebound before it is dialed.
+        let realm = Url::parse("http://127.0.0.1:9/realm-path?scope=dummy-scope").unwrap();
+        let refused = ureq::Error::Io(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            "http://127.0.0.1:9/realm-path?scope=dummy-scope refused",
+        ));
+        let err = auth_err(&realm, "http://127.0.0.1", refused);
         assert_eq!(err.code, "oci_unreachable");
+        assert!(
+            err.message.contains("http://127.0.0.1:9")
+                && err.message.contains(&io::ErrorKind::ConnectionRefused.to_string()),
+            "{}",
+            err.message
+        );
         assert!(!err.message.contains("realm-path") && !err.message.contains("dummy-scope"), "{}", err.message);
     }
 
@@ -1787,7 +1788,8 @@ mod tests {
 
         // 2. End-to-end loopback HTTP fixtures (proxy disabled by Client, credentials isolated via
         // `with_credentials`) declaring a 10 MiB error body and stalling after the first ~2 KiB:
-        // an unbounded reader would block until deadline and lose the preview.
+        // an unbounded reader would block until the stall ends and lose the preview. No caller
+        // deadline is set, so a slow scheduler cannot turn a routing case into a timeout.
         struct StalledServer {
             addr: SocketAddr,
             stop: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
@@ -1910,9 +1912,6 @@ mod tests {
                 }
             });
             let r = Reference::parse(&format!("{}/x:{tag}", server.addr)).unwrap();
-            let _deadline = crate::process::deadline_scope(Some(
-                std::time::Instant::now() + Duration::from_secs(5),
-            ));
             let err = Client::default()
                 .with_credentials(env(None, None, None))
                 .resolve(&r)
@@ -1952,9 +1951,6 @@ mod tests {
             }
         });
         let r = Reference::parse(&format!("{}/x:1", server.addr)).unwrap();
-        let _deadline = crate::process::deadline_scope(Some(
-            std::time::Instant::now() + Duration::from_secs(5),
-        ));
         let err = Client::default()
             .with_credentials(env(None, None, None))
             .resolve(&r)
@@ -1988,9 +1984,6 @@ mod tests {
         });
         let r = Reference::parse(&format!("{}/x@{manifest_digest}", server.addr)).unwrap();
         let dest = tempfile::tempdir().unwrap();
-        let _deadline = crate::process::deadline_scope(Some(
-            std::time::Instant::now() + Duration::from_secs(5),
-        ));
         let err = Client::default()
             .with_credentials(env(None, None, None))
             .pull(&r, &manifest_digest, &dest.path().join("oci-x"))
@@ -2610,6 +2603,10 @@ mod tests {
         );
     }
 
+    /// How long a stalled lookup or fixture body waits before giving up on its own: far longer
+    /// than any deadline under test, so ending sooner proves the deadline ended it.
+    const STALL: Duration = Duration::from_secs(60);
+
     /// Lookups that stall like an unresponsive resolver until `open` is called.
     struct StalledLookups {
         open: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
@@ -2634,7 +2631,7 @@ mod tests {
                     if calls.fetch_add(1, Ordering::SeqCst) >= answered {
                         let (lock, cvar) = &*open;
                         let guard = lock.lock().unwrap();
-                        drop(cvar.wait_timeout_while(guard, Duration::from_secs(20), |open| !*open).unwrap());
+                        drop(cvar.wait_timeout_while(guard, STALL, |open| !*open).unwrap());
                     }
                     Ok(vec![addr])
                 }),
@@ -2649,10 +2646,20 @@ mod tests {
         }
 
         fn wait_until_finished(&self) {
-            let until = std::time::Instant::now() + Duration::from_secs(10);
+            let until = std::time::Instant::now() + Duration::from_secs(30);
             while self.running.load(Ordering::SeqCst) > 0 {
                 assert!(std::time::Instant::now() < until, "abandoned lookups never finished");
                 std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        /// Waits until `n` lookups have begun: an abandoned lookup's thread may start after
+        /// its caller has already given up on it.
+        fn wait_for_calls(&self, n: usize) {
+            let until = std::time::Instant::now() + Duration::from_secs(30);
+            while self.calls.load(Ordering::SeqCst) < n {
+                assert!(std::time::Instant::now() < until, "{n} lookups never began");
+                std::thread::sleep(Duration::from_millis(1));
             }
         }
     }
@@ -2662,17 +2669,21 @@ mod tests {
         let lookups = StalledLookups::new();
         let addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
         let resolver = lookups.resolver(0, addr, 2);
+        // Each lookup stalls for STALL; returning in well under half of it shows the caller's
+        // limit, not the lookup, ended the wait.
         for _ in 0..2 {
             let start = std::time::Instant::now();
             let err = resolver.resolve_within("stalled.test:443", Duration::from_millis(200)).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
-            assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+            assert!(start.elapsed() < STALL / 2, "{:?}", start.elapsed());
         }
-        // Both abandoned lookups still run; a third is refused at once rather than add a thread.
+        lookups.wait_for_calls(2);
+        // Both abandoned lookups still run; a third is refused rather than add a thread, and
+        // without waiting out its own limit.
         let start = std::time::Instant::now();
-        let err = resolver.resolve_within("stalled.test:443", Duration::from_secs(5)).unwrap_err();
+        let err = resolver.resolve_within("stalled.test:443", STALL).unwrap_err();
         assert!(err.to_string().contains("have not finished"), "{err}");
-        assert!(start.elapsed() < Duration::from_millis(500), "{:?}", start.elapsed());
+        assert!(start.elapsed() < STALL / 2, "{:?}", start.elapsed());
         assert_eq!(lookups.calls.load(Ordering::SeqCst), 2);
         assert_eq!(lookups.running.load(Ordering::SeqCst), 2);
         // Addresses need no lookup, and an exhausted deadline starts none.
@@ -2683,7 +2694,7 @@ mod tests {
         // Once the resolver answers, the abandoned lookups end and free their places.
         lookups.open();
         lookups.wait_until_finished();
-        assert_eq!(resolver.resolve_within("stalled.test:443", Duration::from_secs(5)).unwrap(), [addr]);
+        assert_eq!(resolver.resolve_within("stalled.test:443", STALL).unwrap(), [addr]);
         assert_eq!(lookups.running.load(Ordering::SeqCst), 0);
     }
 
@@ -2714,13 +2725,13 @@ mod tests {
                     let head = if path.ends_with("/auth") {
                         format!("401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"http://localhost:{port}/token\"\r\nContent-Length: 0")
                     } else if path.ends_with("/redirect") {
-                        "307 Moved\r\nLocation: /v2/x/manifests/moved\r\nContent-Length: 0".into()
+                        "307 Moved\r\nLocation: moved\r\nContent-Length: 0".into()
                     } else {
                         "200 OK\r\nContent-Length: 100".into()
                     };
                     let _ = write!(stream, "HTTP/1.1 {head}\r\nConnection: close\r\n\r\n");
                     // The body is never sent; the connection stays open well past any deadline.
-                    std::thread::sleep(Duration::from_secs(10));
+                    std::thread::sleep(STALL);
                 });
             }
         });
@@ -2738,50 +2749,106 @@ mod tests {
             ("redirect", 1, "did not finish in time"),
             ("body", 1, "timeout: global"),
         ] {
-            let lookups = StalledLookups::new();
-            let client = Client::with_resolver(lookups.resolver(answered, addr, MAX_LOOKUPS))
-                .with_credentials(env(None, None, None));
-            let url = format!("http://localhost:{port}/v2/x/manifests/{path}");
-            let requests = seen.lock().unwrap().len();
-            let start = std::time::Instant::now();
-            let result = {
-                let _deadline = crate::process::deadline_scope(Some(start + Duration::from_millis(300)));
-                client.send("GET", &url, None, None).and_then(Client::read_limited)
-            };
-            let took = start.elapsed();
-            let err = result.unwrap_err();
-            assert!(took < Duration::from_secs(2), "{path}: {took:?}");
-            assert!(err.message.contains(cut_short), "{path}: {err:?}");
-            assert_eq!(lookups.calls.load(Ordering::SeqCst), answered + usize::from(path != "body"), "{path}");
+            // The deadline must pass inside the phase under test. Whether a slow scheduler
+            // spent it before that phase began is told by the phase's entry (its stalled lookup
+            // began, or the response head arrived), never by the clock, and only that case is
+            // retried, with a longer deadline.
+            let mut deadline = Duration::from_millis(300);
+            for attempt in 0.. {
+                let lookups = StalledLookups::new();
+                let client = Client::with_resolver(lookups.resolver(answered, addr, MAX_LOOKUPS))
+                    .with_credentials(env(None, None, None));
+                // Each attempt names its own repository, so a request an earlier attempt
+                // makes late is never counted as this one's.
+                let repo = format!("/v2/{path}-{attempt}/");
+                let url = format!("http://localhost:{port}{repo}manifests/{path}");
+                let start = std::time::Instant::now();
+                let (headed, result) = {
+                    let _deadline = crate::process::deadline_scope(Some(start + deadline));
+                    match client.send("GET", &url, None, None) {
+                        Ok(resp) => (true, Client::read_limited(resp)),
+                        Err(err) => (false, Err(err)),
+                    }
+                };
+                let took = start.elapsed();
 
-            // A lookup answering late makes no request with what it found.
-            lookups.open();
-            lookups.wait_until_finished();
-            let after = seen.lock().unwrap()[requests..].to_vec();
-            assert_eq!(after.len(), answered.max(usize::from(path == "body")), "{path}: {after:?}");
+                // A lookup answering late makes no request with what it found.
+                lookups.open();
+                lookups.wait_until_finished();
+                let after: Vec<String> =
+                    seen.lock().unwrap().iter().filter(|p| p.starts_with(&repo)).cloned().collect();
+                // Counted once every lookup thread has run, however late it started.
+                let entered = headed || lookups.calls.load(Ordering::SeqCst) > answered;
+
+                if !entered {
+                    assert!(deadline < Duration::from_secs(10), "{path}: phase never began: {result:?}");
+                    deadline *= 2;
+                    continue;
+                }
+                let err = result.unwrap_err();
+                assert!(took < STALL / 2, "{path}: {took:?}");
+                assert!(err.message.contains(cut_short), "{path}: {err:?}");
+                assert_eq!(lookups.calls.load(Ordering::SeqCst), answered + usize::from(path != "body"), "{path}");
+                assert_eq!(after.len(), answered.max(usize::from(path == "body")), "{path}: {after:?}");
+                break;
+            }
         }
     }
 
     type RequestLog = Arc<std::sync::Mutex<Vec<(String, String)>>>;
 
-    /// Minimal loopback HTTP server for status-handling tests: returns `(addr, requests)`.
+    /// A running [`status_server`], shown as its address. Dropping it stops accepting and joins
+    /// the listener and every connection it served, so no fixture outlives its test.
+    struct StatusServer {
+        addr: SocketAddr,
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl std::fmt::Display for StatusServer {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            self.addr.fmt(f)
+        }
+    }
+
+    impl Drop for StatusServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            // Wake the accept loop so it sees the stop flag.
+            let _ = std::net::TcpStream::connect_timeout(&self.addr, Duration::from_secs(5));
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    /// Minimal loopback HTTP server for status-handling tests: returns `(server, requests)`.
     fn status_server(
         handler: impl Fn(SocketAddr, &str, &str) -> (u16, Vec<(String, String)>, Vec<u8>)
             + Send
             + Sync
             + 'static,
-    ) -> (SocketAddr, RequestLog) {
+    ) -> (StatusServer, RequestLog) {
         use std::io::{BufRead, BufReader, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let seen: RequestLog = Arc::default();
         let log = seen.clone();
         let handler = Arc::new(handler);
-        std::thread::spawn(move || {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let handle = std::thread::spawn(move || {
+            let mut workers = Vec::new();
             for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { return };
+                let Ok(mut stream) = stream else { break };
+                if stopped.load(Ordering::SeqCst) {
+                    break;
+                }
                 let (log, handler) = (log.clone(), handler.clone());
-                std::thread::spawn(move || {
+                workers.push(std::thread::spawn(move || {
+                    // Bounds the join should a client connect and never finish its request.
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
                     let mut reader = BufReader::new(stream.try_clone().unwrap());
                     let mut line = String::new();
                     if reader.read_line(&mut line).unwrap_or(0) == 0 {
@@ -2818,10 +2885,13 @@ mod tests {
                     if method != "HEAD" {
                         let _ = stream.write_all(&body);
                     }
-                });
+                }));
+            }
+            for worker in workers {
+                let _ = worker.join();
             }
         });
-        (addr, seen)
+        (StatusServer { addr, stop, handle: Some(handle) }, seen)
     }
 
     #[test]
