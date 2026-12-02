@@ -71,11 +71,17 @@ fn require_installs() -> Option<PathBuf> {
 
 impl Fleet {
     fn stack(&self, dir: &Path, args: &[&str]) -> Output {
+        self.stack_with(dir, args, &[])
+    }
+
+    /// [`Fleet::stack`] with `env` set over this process's environment.
+    fn stack_with(&self, dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
         let mut stdout = tempfile::tempfile().unwrap();
         let mut stderr = tempfile::tempfile().unwrap();
         let mut child = Command::new(stack_bin())
             .args(["-C", dir.to_str().unwrap()])
             .args(args)
+            .envs(env.iter().copied())
             .env("STACK_STATE_DIR", self.dir.path().join("state"))
             .env("STACK_CACHE_DIR", self.dir.path().join("cache"))
             .env_remove("STACK_COMMAND_MARK")
@@ -119,7 +125,12 @@ impl Fleet {
 
     /// `--json <args>` in `dir`, which must succeed; its `data`.
     fn ok(&self, dir: &Path, args: &[&str]) -> Value {
-        let out = self.stack(dir, &[&["--json"], args].concat());
+        self.ok_with(dir, args, &[])
+    }
+
+    /// [`Fleet::ok`] with `env` set over this process's environment.
+    fn ok_with(&self, dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Value {
+        let out = self.stack_with(dir, &[&["--json"], args].concat(), env);
         let result: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{args:?}: {e}: {}", String::from_utf8_lossy(&out.stdout)));
         assert!(out.status.success() && result["ok"] == true, "{} {args:?}: {result}", dir.display());
         result["data"].clone()
@@ -342,4 +353,88 @@ fn a_running_command_keeps_down_purge_from_removing_data_while_services_stop() {
     let down = fleet.ok(&app, &["down", "--purge"]);
     assert_eq!((&down["confirmed"], &down["purge"]["complete"]), (&Value::Bool(true), &Value::Bool(true)), "{down}");
     assert!(data.iter().all(|d| !d.exists()), "{down}");
+}
+
+/// A project whose Postgres gets a locale and time zone of its own (`[env]`), unlike those the
+/// tests run `stack install` with.
+const PG_ENV_MANIFEST: &str = "[env]\nLANG = 'C.UTF-8'\nLC_ALL = 'C.UTF-8'\nTZ = 'Pacific/Honolulu'\n\n[services.postgres]\npreset = 'postgres'\nversion = '17'\n";
+/// The caller's own locale and time zone, which must not reach the template.
+const AMBIENT: &[(&str, &str)] = &[("LC_ALL", "C"), ("LANG", "C"), ("TZ", "UTC")];
+/// The cluster settings `initdb` chose, as the server reports them.
+const SETTINGS: &str = r#"psql "$DATABASE_URL" -X -Atc "select current_setting('server_encoding'), current_setting('TimeZone'), datcollate, datctype from pg_database where datname = current_database()""#;
+
+/// A fleet of one fresh checkout of `manifest`, compiled, with state of its own.
+fn one_checkout(manifest: &str) -> (Fleet, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().canonicalize().unwrap().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    std::fs::write(repo.join("stack.toml"), manifest).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    let fleet = Fleet { dir, worktrees: vec![repo.clone()] };
+    fleet.ok(&repo, &["compile"]);
+    (fleet, repo)
+}
+
+/// The `stack:` lines of the service's log.
+fn stack_lines(fleet: &Fleet, repo: &Path) -> Vec<String> {
+    let logs = fleet.ok(repo, &["logs", "postgres", "--grep", "stack: "]);
+    logs["lines"].as_array().unwrap().iter().filter_map(|l| l.as_str().map(str::to_string)).collect()
+}
+
+/// `stack install` builds the Postgres template the first `up` then clones (no build at the
+/// start), and says so: `built`, then `cached` once it exists. It is built as the service's own
+/// start builds it, whatever locale and time zone `install` runs with: the cloned cluster has
+/// the encoding, collation and time zone of one a cold `up` makes. Where no template can be
+/// kept, install still succeeds, with a warning.
+#[test]
+fn install_builds_the_postgres_template_the_first_up_clones() {
+    if require_installs().is_none() {
+        eprintln!("skipping: no mise on PATH with Postgres 17 and Redis 8 installed");
+        return;
+    }
+    let (fleet, repo) = one_checkout(PG_ENV_MANIFEST);
+    let template = |data: &Value| data["steps"].as_array().unwrap().iter().find(|s| s["step"] == "install").unwrap()["detail"]["postgres_template"]["postgres"].clone();
+
+    let first = fleet.ok_with(&repo, &["install"], AMBIENT);
+    assert_eq!(template(&first)["status"], "built", "{first}");
+    let built = PathBuf::from(template(&first)["dir"].as_str().unwrap());
+    assert!(built.join("template.json").is_file() && built.starts_with(fleet.dir.path().join("state/templates/postgres")), "{first}");
+    assert!(first.get("warnings").is_none(), "{first}");
+    let again = fleet.ok_with(&repo, &["install"], AMBIENT);
+    assert_eq!(template(&again), serde_json::json!({ "status": "cached", "dir": built }), "{again}");
+    // Human output says it too.
+    let human = String::from_utf8_lossy(&fleet.stack_with(&repo, &["install"], AMBIENT).stdout).into_owned();
+    assert!(human.contains("postgres     postgres template cached"), "{human}");
+
+    fleet.ok(&repo, &["up", "--timeout", "2m"]);
+    let lines = stack_lines(&fleet, &repo);
+    let cloned = format!("stack: initialised from the template in {} (", built.display());
+    assert!(lines.iter().any(|l| l.starts_with(&cloned) && !l.contains("built now, ")), "the first start cloned the template install built: {lines:?}");
+    let warmed = fleet.exec(&repo, SETTINGS);
+    assert_eq!(fleet.ok(&repo, &["down"])["confirmed"], true);
+
+    // A cold start, with state of its own: it builds the template, under the same key, and
+    // its cluster has the same settings.
+    let (cold, cold_repo) = one_checkout(PG_ENV_MANIFEST);
+    cold.ok(&cold_repo, &["up", "--timeout", "2m"]);
+    let lines = stack_lines(&cold, &cold_repo);
+    let cold_built = cold.dir.path().join("state/templates/postgres").join(built.file_name().unwrap());
+    assert!(lines.iter().any(|l| l.starts_with(&format!("stack: initialised from the template in {} (built now, ", cold_built.display()))), "the cold start built the same key: {lines:?}");
+    let fresh = cold.exec(&cold_repo, SETTINGS);
+    assert_eq!(cold.ok(&cold_repo, &["down"])["confirmed"], true);
+    assert_eq!(warmed, fresh, "a clone of the template install built has the settings of a cold start's");
+    assert_eq!(fresh, "UTF8|Pacific/Honolulu|C.UTF-8|C.UTF-8", "the project's locale and time zone, not the caller's");
+
+    // Where templates cannot be kept, install warns and succeeds; nothing else changes.
+    let templates = fleet.dir.path().join("state/templates");
+    std::fs::remove_dir_all(&templates).unwrap();
+    std::fs::write(&templates, "").unwrap();
+    let warned = fleet.ok(&repo, &["install"]);
+    assert_eq!(template(&warned)["status"], "skipped", "{warned}");
+    let warnings = warned["warnings"].as_array().unwrap();
+    assert!(
+        warnings.iter().any(|w| w.as_str().unwrap().starts_with("postgres template for postgres: not built (exit status 1: stack: cannot create ")
+            && w.as_str().unwrap().ends_with("the first `stack up` that makes its data directory tries to build it again")),
+        "{warned}"
+    );
 }

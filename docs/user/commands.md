@@ -176,6 +176,28 @@ downloads against `stack.lock`. Use it to warm a checkout or a CI cache. `exec` 
 pinned tools installed and fails with `tools_not_installed` otherwise, rather than run
 whatever release `PATH` holds.
 
+For each Postgres preset whose release Stack makes templates for, `install` then builds the
+[Postgres template](data.md#postgres-templates) its first `up` would build, in the service's
+own environment and working directory, so that start (and every worktree started with it)
+clones one. A release installed in the last 2 seconds is waited out first; a template another
+start or install is building is not waited for. The install step's detail says what came of it
+under `postgres_template.<service>`: `status` `built` or `cached` (with the template's `dir`)
+or `skipped` (with a `reason`); the human output prints one line per service. A build that
+fails publishes nothing and is a warning (with the end of its error output) and `skipped`,
+never a failure: the first `up` that makes the service's data directory tries again. So is one
+that runs out of its 60 seconds, which is checked a last time just before the template is put
+in place: a template complete and flushed by then may still be published as the time runs out
+(and is `built`, a template like any other, which a start checks before cloning). One stopped from outside (`install` cancelled or killed) stops too; if
+it ends before it could report, the warning says the outcome is unknown, since a build is
+published by one rename that may have just happened, and that first `up` checks the template
+or builds it. A signal that stops it stops `install` with `cancelled`: the `install` step is
+still reported completed, with what it installed, and the interrupted warm is a failed
+`postgres_template` step. If Stack cannot confirm the build's processes stopped, the entry
+carries `cleanup` (as a setup's does) and a warning says its `initdb` may still be running. As
+root nothing is built.
+A stack without such a service is unchanged. With one, a cached `install` takes about 20 ms
+more per Postgres service (one helper process: the version probe and the template lookup).
+
 ## up
 
 Installs what is missing, starts every service, checks each one and records a session.

@@ -2814,10 +2814,8 @@ fn server_version(p: &Preset) -> std::result::Result<String, String> {
         "cockroachdb" | "spicedb" => &["version"],
         _ => &["--version"],
     };
-    let out = std::process::Command::new(p.server)
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .output()
+    // Bounded by this thread's deadline and cancellation, which only a warm has (see `WARM_ARG`).
+    let out = crate::process::output(std::process::Command::new(p.server).args(args))
         .map_err(|e| format!("cannot run {}: {e}", p.server))?;
     let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
     parse_version(&text).ok_or_else(|| format!("cannot read a version from `{} {}`: {:?}", p.server, args.join(" "), text.trim()))
@@ -2839,14 +2837,9 @@ pub fn parse_major(text: &str) -> Option<String> {
     parse_version(text).and_then(|v| v.split('.').next().map(str::to_string))
 }
 
-/// Make `data_dir` hold `p`'s data for the server on PATH, as mise's presets did: a fresh
-/// directory is initialised (Postgres: a copy of the template for this server and environment
-/// under `templates`, see [`crate::pgtemplate`], else `initdb -U postgres --auth=trust`, into a
-/// sibling directory renamed into place, so a failed one leaves nothing half made) and records
-/// the preset and major version; existing data must record the same, or it is refused, kept as
-/// it is. A server whose version is not exactly the pinned one (the pinned release's install
-/// was not found on the service's PATH, so another release was) initialises and opens nothing.
-pub fn init_data(p: &Preset, data_dir: &Path, pinned: Option<&str>, templates: Option<&Path>) -> std::result::Result<(), String> {
+/// What a fresh data directory of `p` records, `<preset>:<major>`, by the version of the server
+/// on PATH. A server whose version is not exactly the pinned one is an error (see [`init_data`]).
+fn preset_marker(p: &Preset, pinned: Option<&str>) -> std::result::Result<String, String> {
     let version = server_version(p)?;
     if let Some(pinned) = pinned.filter(|v| parse_version(v).as_deref() == Some(*v)) {
         if version != pinned {
@@ -2857,8 +2850,19 @@ pub fn init_data(p: &Preset, data_dir: &Path, pinned: Option<&str>, templates: O
             ));
         }
     }
-    let major = version.split('.').next().unwrap_or_default().to_string();
-    let marker = format!("{}:{}", p.name, major);
+    let major = version.split('.').next().unwrap_or_default();
+    Ok(format!("{}:{major}", p.name))
+}
+
+/// Make `data_dir` hold `p`'s data for the server on PATH, as mise's presets did: a fresh
+/// directory is initialised (Postgres: a copy of the template for this server and environment
+/// under `templates`, see [`crate::pgtemplate`], else `initdb -U postgres --auth=trust`, into a
+/// sibling directory renamed into place, so a failed one leaves nothing half made) and records
+/// the preset and major version; existing data must record the same, or it is refused, kept as
+/// it is. A server whose version is not exactly the pinned one (the pinned release's install
+/// was not found on the service's PATH, so another release was) initialises and opens nothing.
+pub fn init_data(p: &Preset, data_dir: &Path, pinned: Option<&str>, templates: Option<&Path>) -> std::result::Result<(), String> {
+    let marker = preset_marker(p, pinned)?;
     let fresh = match fs::read_dir(data_dir) {
         Ok(mut entries) => entries.next().is_none(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
@@ -2902,16 +2906,36 @@ pub fn init_data(p: &Preset, data_dir: &Path, pinned: Option<&str>, templates: O
 pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
     use std::os::unix::process::CommandExt;
     let usage = || {
-        eprintln!("usage: stack {PRESET} <preset> <data dir> <port> [<pinned version>|-] [<role>=<port>...] [{TEMPLATES_ARG}<dir>]");
+        eprintln!("usage: stack {PRESET} <preset> <data dir> <port> [<pinned version>|-] [<role>=<port>...] [{TEMPLATES_ARG}<dir>] [{WARM_ARG}<ms>,<parent pid>]");
         2
     };
     let [preset_name, data_dir, port, rest @ ..] = args else { return usage() };
+    // The warm argument never stands where a pin may: one there would be dropped, and the
+    // service started.
+    if rest.first().is_some_and(|p| std::os::unix::ffi::OsStrExt::as_bytes(p.as_os_str()).starts_with(WARM_ARG.as_bytes())) {
+        return usage();
+    }
     let pinned = rest.first().and_then(|p| p.to_str()).filter(|p| *p != "-" && !p.contains('='));
     let mut secondary = Secondary::new();
     let mut templates = None;
+    let mut warm = None;
     for arg in rest.iter().skip(1) {
         if let Some(dir) = arg.to_str().and_then(|a| a.strip_prefix(TEMPLATES_ARG)) {
             templates = Some(PathBuf::from(dir));
+            continue;
+        }
+        if let Some(value) = arg.to_str().and_then(|a| a.strip_prefix(WARM_ARG)) {
+            match (warm, parse_warm(value)) {
+                (None, Ok(parsed)) => warm = Some(parsed),
+                (Some(_), _) => {
+                    eprintln!("stack: {WARM_ARG} given twice");
+                    return 2;
+                }
+                (None, Err(e)) => {
+                    eprintln!("stack: {WARM_ARG}{value}: {e}");
+                    return 2;
+                }
+            }
             continue;
         }
         let Some((role, port)) = arg.to_str().and_then(|a| a.split_once('=')) else { return usage() };
@@ -2926,6 +2950,9 @@ pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
         eprintln!("stack: invalid port {port:?}");
         return 2;
     };
+    if let Some((budget, parent)) = warm {
+        return warm_template(&p, pinned, templates.as_deref(), budget, parent);
+    }
     let dir = PathBuf::from(data_dir);
     if let Err(e) = init_data(&p, &dir, pinned, templates.as_deref()) {
         eprintln!("stack: {e}");
@@ -2938,6 +2965,78 @@ pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
 
 /// How `stack __preset` is told where Postgres templates are kept (see [`crate::pgtemplate`]).
 pub const TEMPLATES_ARG: &str = "templates=";
+/// Appended to a Postgres service's [`preset_argv`] (`stack install`) as `warm=<ms>,<pid>`: a
+/// budget in milliseconds and the pid of the install that runs it. Build the template the
+/// service's first start would clone, in the environment and working directory it starts with,
+/// and print what became of it ([`crate::pgtemplate::Warmed`], one JSON line) instead of
+/// starting it. The data directory is not touched. The helper bounds itself: by the budget, and
+/// by its parent: a parent that is not that install, before any work or at any check after (it
+/// died, and another adopted the helper), stops it as a cancellation does. Either kills the
+/// version probe or `initdb` with its process group, and nothing is published after the check
+/// before the rename that publishes. A build that had passed that check may still be renamed
+/// into place as its install dies: a complete template, which a start checks before cloning.
+pub const WARM_ARG: &str = "warm=";
+
+/// The longest budget a warm accepts (install gives at most 60 seconds).
+const WARM_MAX: Duration = Duration::from_secs(600);
+
+/// How often a warm checks that its parent is still the install that started it.
+const WARM_PARENT_CHECK: Duration = Duration::from_millis(50);
+
+/// `<ms>,<pid>` of [`WARM_ARG`]: a budget between 1 ms and [`WARM_MAX`], and a pid. Pid 1 is an
+/// install that is its PID namespace's init (a container's entrypoint): the helper cannot see it
+/// end, and need not, as everything in the namespace is killed when its init exits. No other
+/// install is told pid 1, so a helper adopted by init still sees its parent change.
+fn parse_warm(value: &str) -> std::result::Result<(Duration, libc::pid_t), String> {
+    let (ms, pid) = value.split_once(',').ok_or("expected <ms>,<parent pid>")?;
+    let ms: u64 = ms.parse().map_err(|_| format!("the budget {ms:?} is not a number of milliseconds"))?;
+    let budget = Duration::from_millis(ms);
+    if budget.is_zero() || budget > WARM_MAX {
+        return Err(format!("the budget must be between 1 ms and {} s", WARM_MAX.as_secs()));
+    }
+    let pid: libc::pid_t = pid.parse().ok().filter(|p| *p > 0).ok_or_else(|| format!("{pid:?} is not a parent pid"))?;
+    Ok((budget, pid))
+}
+
+/// `stack __preset postgres ... warm=<ms>,<pid>`: see [`WARM_ARG`].
+fn warm_template(p: &Preset, pinned: Option<&str>, templates: Option<&Path>, budget: Duration, parent: libc::pid_t) -> i32 {
+    let Some(templates) = templates.filter(|_| p.name == "postgres") else {
+        eprintln!("stack: {WARM_ARG} builds a Postgres template and needs {TEMPLATES_ARG}<dir>");
+        return 2;
+    };
+    // SAFETY: getppid has no preconditions.
+    if unsafe { libc::getppid() } != parent {
+        eprintln!("stack: the install that started this warm (pid {parent}) has ended; nothing was built");
+        return 1;
+    }
+    let cancel = crate::process::Cancel::new();
+    let orphaned = cancel.clone();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(WARM_PARENT_CHECK);
+        // SAFETY: as above.
+        if unsafe { libc::getppid() } != parent {
+            orphaned.cancel();
+            return;
+        }
+    });
+    let _deadline = crate::process::deadline_scope(Some(Instant::now() + budget));
+    let _cancel = crate::process::cancellation_scope(Some(cancel));
+    let env = |name: &str| std::env::var_os(name);
+    // A version probe its deadline or its parent's exit killed is said as stopped, whatever it
+    // wrote first: a version it printed before it hung is no reason to go on past the budget.
+    let marker = preset_marker(p, pinned);
+    let marker = crate::pgtemplate::stopped().map_or(marker, Err);
+    match marker.and_then(|marker| crate::pgtemplate::warm(templates, &marker, &env)) {
+        Ok(warmed) => {
+            println!("{}", serde_json::to_string(&warmed).expect("the outcome serializes"));
+            0
+        }
+        Err(e) => {
+            eprintln!("stack: {e}");
+            1
+        }
+    }
+}
 
 /// The argv the supervisor runs for a preset service. `templates`: where Stack keeps Postgres
 /// templates, passed to a Postgres service.
@@ -3012,6 +3111,28 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::os::unix::process::CommandExt;
+
+    #[test]
+    fn a_warm_argument_in_the_pin_slot_is_refused_however_it_is_encoded() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        for first in [OsString::from("warm=60000,4242"), OsString::from_vec(b"warm=\xff".to_vec())] {
+            let args = [OsString::from("postgres"), OsString::from("/nonexistent/data"), OsString::from("5432"), first];
+            assert_eq!(main_preset(&args), 2, "usage, before any probe or data directory");
+        }
+        assert!(!Path::new("/nonexistent/data").exists());
+    }
+
+    #[test]
+    fn a_warm_argument_needs_a_bounded_budget_and_a_parent() {
+        assert_eq!(parse_warm("60000,4242"), Ok((Duration::from_secs(60), 4242)));
+        assert_eq!(parse_warm("600000,4242").map(|w| w.0), Ok(WARM_MAX));
+        // An install that is its namespace's init.
+        assert_eq!(parse_warm("60000,1"), Ok((Duration::from_secs(60), 1)));
+        for bad in ["", "60000", "x,4242", "-1,4242", "0,4242", "600001,4242", "18446744073709551616,4242", "60000,", "60000,0", "60000,-5", "60000,x"] {
+            assert!(parse_warm(bad).is_err(), "{bad:?} is refused");
+        }
+    }
 
     type SeamHook = Box<dyn FnMut(&str)>;
 
