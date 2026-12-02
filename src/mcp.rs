@@ -415,6 +415,9 @@ fn tool(name: &str, annotations: Value, description: &str, input: Value) -> Valu
     json!({ "name": name, "description": description, "annotations": annotations, "inputSchema": input })
 }
 
+/// The deadline and session-cleanup contract `stack_exec` and `stack_run` share.
+const EXEC_SESSION: &str = "Own session; timeout counts from the call. Cut short, the session is swept: cleanup in error.details[0].cleanup, or data.cleanup if unconfirmed.";
+
 /// `up` and `ttl` of `stack_exec` and `stack_run`.
 fn prepare_schemas(props: &mut Value) {
     props["up"] = json!({ "type": "boolean", "description": "Run stack_up first if needed" });
@@ -519,10 +522,10 @@ fn tool_definitions() -> Value {
             "Verify services and renew lease. Start here; edited `watch` files: nothing reloads them, so call stack_restart.",
             schema(fleet_props(json!({}), "Check", true), &[])),
         tool("stack_exec", annotations("Run command", false, None, false, true),
-            "Run argv (no shell) with stack env; unverified endpoints withheld. Use it outside tasks; check exit_code.",
+            &format!("Run argv (no shell) with stack env; unverified endpoints withheld. Use it outside tasks; check exit_code. {EXEC_SESSION}"),
             schema(exec, &["command"])),
         tool("stack_run", annotations("Run task", false, None, false, true),
-            "Run a stack.toml task with declared secrets once services verify. Use it for tests; check exit_code.",
+            &format!("Run a stack.toml task with declared secrets once services verify. Use it for tests; check exit_code. {EXEC_SESSION}"),
             schema(run, &["task"])),
         tool("stack_renew", annotations("Renew lease", false, Some(false), true, false),
             "Renew session lease. Use it during idle work.",
@@ -1604,10 +1607,22 @@ mod tests {
     }
 
     #[test]
+    fn exec_and_run_describe_their_deadline_and_session_cleanup() {
+        let tools = tools_for(Profile::Full);
+        for name in ["stack_exec", "stack_run"] {
+            let tool = tools.as_array().unwrap().iter().find(|t| t["name"] == name).unwrap();
+            let description = tool["description"].as_str().unwrap();
+            for said in ["Own session", "counts from the call", "session is swept", "error.details[0].cleanup", "data.cleanup"] {
+                assert!(description.contains(said), "{name} omits {said:?}: {description}");
+            }
+        }
+    }
+
+    #[test]
     fn tools_list_stays_small_and_keeps_every_tool() {
         let size = |profile| json!({ "tools": tools_for(profile) }).to_string().len();
         let (full, core) = (size(Profile::Full), size(Profile::Core));
-        assert!(full < 26_000, "full tools/list is {full} bytes");
+        assert!(full < 26_500, "full tools/list is {full} bytes");
         assert!(core < 10_000, "core tools/list is {core} bytes");
         let mut all = names(Profile::Full);
         all.sort();

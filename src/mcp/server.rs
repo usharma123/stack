@@ -1941,7 +1941,7 @@ mod tests {
         let tools = listed["result"]["tools"].as_array().unwrap();
         assert_eq!(tools.len(), 23);
         assert!(tools.iter().all(|t| t["outputSchema"]["required"].is_array()), "{listed}");
-        assert!(listed["result"].to_string().len() < 26_000, "{} bytes", listed["result"].to_string().len());
+        assert!(listed["result"].to_string().len() < 26_500, "{} bytes", listed["result"].to_string().len());
         session.close();
     }
 
