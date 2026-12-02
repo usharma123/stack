@@ -195,8 +195,9 @@ pub struct Storage {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub clone: Option<&'static str>,
     /// The directory probed: this project's snapshot store, or the nearest directory inside
-    /// the state directory it will be made in.
-    pub probed: PathBuf,
+    /// the state directory it will be made in. Text for display: a path that is not UTF-8 is
+    /// shown with replacement characters (serializing the path itself would fail).
+    pub probed: String,
     /// This checkout's data directories on another volume than the snapshot store.
     pub cross_volume: Vec<CrossVolume>,
 }
@@ -204,7 +205,8 @@ pub struct Storage {
 #[derive(Debug, PartialEq, Serialize)]
 pub struct CrossVolume {
     pub service: String,
-    pub data_dir: PathBuf,
+    /// For display, as `probed` is.
+    pub data_dir: String,
 }
 
 /// Whether snapshots can clone rather than copy: the project's snapshot store probed with a
@@ -226,10 +228,18 @@ fn storage(root: &Path, state: &Path) -> Check {
     // The store may not exist yet: the nearest directory it will be made in, never one above
     // the state directory (nothing is written outside it).
     let store = crate::snapshot::store_dir(state, root);
-    let probed = store.ancestors().take_while(|p| p.starts_with(state)).find(|p| p.is_dir()).map(Path::to_path_buf);
-    match probed {
-        Some(p) => storage_check(&p, crate::cow::probe(&p), device(&p), &dirs),
-        None => storage_check(&store, crate::cow::Support::Unknown(format!("{} does not exist", state.display())), None, &dirs),
+    let Some(probed) = store.ancestors().take_while(|p| p.starts_with(state)).find(|p| p.is_dir()) else {
+        return storage_check(&store, crate::cow::Support::Unknown(format!("{} does not exist", state.display())), None, &dirs);
+    };
+    // A link on the way (`snapshots` pointing elsewhere) would take the probe's scratch files
+    // out of the state directory: the directory is probed only where it really is inside it.
+    match (state.canonicalize(), probed.canonicalize()) {
+        (Ok(inside), Ok(real)) if real.starts_with(&inside) => storage_check(probed, crate::cow::probe(&real), device(&real), &dirs),
+        (Ok(_), Ok(real)) => {
+            let why = format!("it is a link to {}, outside the state directory, and is not probed", real.display());
+            storage_check(probed, crate::cow::Support::Unknown(why), None, &dirs)
+        }
+        (Err(e), _) | (_, Err(e)) => storage_check(probed, crate::cow::Support::Unknown(e.to_string()), None, &dirs),
     }
 }
 
@@ -249,10 +259,10 @@ fn storage_check(probed: &Path, support: crate::cow::Support, store_dev: Option<
     let cross_volume: Vec<CrossVolume> = dirs
         .iter()
         .filter(|(_, _, dev)| store_dev.is_some() && dev.is_some() && *dev != store_dev)
-        .map(|(service, dir, _)| CrossVolume { service: service.clone(), data_dir: dir.clone() })
+        .map(|(service, dir, _)| CrossVolume { service: service.clone(), data_dir: dir.display().to_string() })
         .collect();
     for c in &cross_volume {
-        notes.push(format!("warning: {}'s data at {} is on another volume than the snapshot store; its snapshots are full copies", c.service, c.data_dir.display()));
+        notes.push(format!("warning: {}'s data at {} is on another volume than the snapshot store; its snapshots are full copies", c.service, c.data_dir));
     }
     let warned = cow == "no" || !cross_volume.is_empty();
     Check {
@@ -260,7 +270,7 @@ fn storage_check(probed: &Path, support: crate::cow::Support, store_dev: Option<
         ok: true,
         detail: notes.join("; "),
         hint: warned.then_some("keep STACK_STATE_DIR and service data on one volume that clones (APFS, Btrfs, or XFS with reflink=1) so snapshots clone instead of copying"),
-        storage: Some(Storage { cow, clone, probed: probed.to_path_buf(), cross_volume }),
+        storage: Some(Storage { cow, clone, probed: probed.display().to_string(), cross_volume }),
     }
 }
 
@@ -289,7 +299,7 @@ mod tests {
         let state = Path::new("/state");
         let yes = storage_check(state, Support::Yes("reflink"), Some(1), &[]);
         assert!(yes.ok && yes.hint.is_none(), "{yes:?}");
-        assert_eq!(yes.storage, Some(Storage { cow: "yes", clone: Some("reflink"), probed: state.into(), cross_volume: vec![] }));
+        assert_eq!(yes.storage, Some(Storage { cow: "yes", clone: Some("reflink"), probed: "/state".into(), cross_volume: vec![] }));
 
         let no = storage_check(state, Support::No("refused".into()), Some(1), &[]);
         assert!(no.ok && no.hint.is_some() && no.detail.starts_with("warning:"), "{no:?}");
@@ -311,7 +321,7 @@ mod tests {
         ];
         let c = storage_check(Path::new("/state"), Support::Yes("clonefile"), Some(1), &dirs);
         assert!(c.ok && c.hint.is_some(), "{c:?}");
-        assert_eq!(c.storage.unwrap().cross_volume, vec![CrossVolume { service: "cache".into(), data_dir: PathBuf::from("/other/cache") }]);
+        assert_eq!(c.storage.unwrap().cross_volume, vec![CrossVolume { service: "cache".into(), data_dir: "/other/cache".into() }]);
         assert!(c.detail.contains("cache's data at /other/cache is on another volume"), "{}", c.detail);
         // A store whose device cannot be read flags nothing.
         let unread = storage_check(Path::new("/state"), Support::Yes("clonefile"), None, &dirs);
@@ -335,10 +345,66 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         std::fs::create_dir_all(&state).unwrap();
         let probed = || storage(&root, &state).storage.unwrap().probed;
-        assert_eq!(probed(), state, "no store yet: the state directory");
+        assert_eq!(probed(), state.display().to_string(), "no store yet: the state directory");
         let store = crate::snapshot::store_dir(&state, &root);
         std::fs::create_dir_all(&store).unwrap();
-        assert_eq!(probed(), store);
+        assert_eq!(probed(), store.display().to_string());
         assert_eq!(std::fs::read_dir(&store).unwrap().count(), 0, "the probe cleaned up");
+    }
+
+    #[test]
+    fn a_store_linked_out_of_the_state_directory_is_not_probed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, state, outside) = (dir.path().join("project"), dir.path().join("state"), dir.path().join("outside"));
+        for d in [&root, &state, &outside] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let store = crate::snapshot::store_dir(&state, &root);
+        // The first directory under the state directory on the way to the store.
+        let link = store.ancestors().find(|p| p.parent() == Some(state.as_path())).unwrap();
+        std::os::unix::fs::symlink(&outside, link).unwrap();
+        // A watcher would see the probe's scratch directory come and go; a read-only target
+        // refuses it, and so tells a probe that was tried from one that was not.
+        std::fs::set_permissions(&outside, std::os::unix::fs::PermissionsExt::from_mode(0o500)).unwrap();
+        let c = storage(&root, &state);
+        std::fs::set_permissions(&outside, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        let found = c.storage.as_ref().unwrap();
+        assert!(c.ok && found.cow == "unknown" && found.probed == link.display().to_string(), "{c:?}");
+        assert!(c.detail.contains("outside the state directory") && !c.detail.contains("cannot write"), "{}", c.detail);
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+
+        // A state directory that is itself reached through a link is probed where it is.
+        let alias = dir.path().join("alias");
+        std::fs::remove_file(link).unwrap();
+        std::os::unix::fs::symlink(&state, &alias).unwrap();
+        let c = storage(&root, &alias);
+        assert!(!c.detail.contains("outside the state directory"), "{}", c.detail);
+        assert_eq!(std::fs::read_dir(&state).unwrap().count(), 0, "the probe cleaned up");
+    }
+
+    /// A path that is not UTF-8 is a valid directory name on Linux and an error (`EILSEQ`) on
+    /// APFS: either way every check serializes, as `doctor_failed` needs them to.
+    #[test]
+    fn paths_that_are_not_utf8_serialize() {
+        use crate::cow::Support;
+        use std::os::unix::ffi::OsStrExt;
+        let odd = |name: &[u8]| Path::new("/tmp").join(std::ffi::OsStr::from_bytes(name));
+        let dirs = vec![("db".to_string(), odd(b"data\xff"), Some(2))];
+        for support in [Support::Yes("reflink"), Support::No("refused".into()), Support::Unknown("unread".into())] {
+            let c = storage_check(&odd(b"st\xffate"), support, Some(1), &dirs);
+            let json = serde_json::to_value(&c).unwrap();
+            assert_eq!(json["storage"]["probed"], "/tmp/st\u{fffd}ate", "{json}");
+            assert_eq!(json["storage"]["cross_volume"][0]["data_dir"], "/tmp/data\u{fffd}", "{json}");
+        }
+        // The real checks, on a state directory with such a name: made or refused, never a panic.
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join(std::ffi::OsStr::from_bytes(b"st\xffate"));
+        for c in [writable(&state), storage(dir.path(), &state)] {
+            serde_json::to_value(&c).unwrap_or_else(|e| panic!("{}: {e}", c.name));
+        }
+        match run(dir.path(), &dir.path().join("cache"), &state) {
+            Ok(checks) => assert!(checks.iter().all(|c| serde_json::to_value(c).is_ok())),
+            Err(e) => assert_eq!(e.code, "doctor_failed", "{e}"),
+        }
     }
 }
