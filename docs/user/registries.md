@@ -69,7 +69,10 @@ way Stack decodes at most 1 KiB of the reply and hands at most 16 KiB more of th
 bytes to the decoder than arrived with its headers, compressed or not.
 
 Errors about a bundle layer show at most 200 characters of an entry name or archive error,
-counted after escaping control characters, ending in `...` when cut.
+counted after escaping control characters, ending in `...` when cut. The same holds for a path
+inside a pulled bundle when it is later hashed, checked for `.git` or `.stack`, or named by
+`paths.bin`. A `bundle.toml` that fails to parse is quoted with its control characters escaped,
+and the caret still points at the reported line and column.
 
 ## References, digests and the cache
 

@@ -385,9 +385,21 @@ struct Location {
 /// Longest stretch of one line an excerpt shows; longer lines are cut around the column.
 const EXCERPT_WIDTH: usize = 100;
 
+/// `c` as an excerpt or parser message shows it: as it is if printable (tabs too, so the caret
+/// lines up), else escaped as `\u{..}`, so a bundle's text cannot drive the terminal. Quotes and
+/// backslashes stay as written, as the reader's own file has them.
+fn shown_toml_char(c: char) -> String {
+    let escaped: String = c.escape_debug().collect();
+    if c == '\t' || matches!(c, '\\' | '\'' | '"') || !escaped.starts_with('\\') {
+        c.to_string()
+    } else {
+        escaped
+    }
+}
+
 fn parse<T: serde::de::DeserializeOwned>(text: &str) -> std::result::Result<T, ParseFailure> {
     toml::from_str(text).map_err(|e| {
-        let message = e.message().trim_end().to_string();
+        let message: String = e.message().trim_end().chars().map(shown_toml_char).collect();
         // Only a key missing from the document itself has no place in the text to show; it is
         // reported at an empty span. Every other error, syntax errors included, is located,
         // even one spanning the whole document: a key missing from a table points at the table.
@@ -435,11 +447,12 @@ fn locate(text: &str, offset: usize) -> Location {
     let to = (from + EXCERPT_WIDTH).min(row.len());
     let cut_before = if from > 0 { "…" } else { "" };
     let cut_after = if to < row.len() { "…" } else { "" };
-    let shown: String = row[from..to].iter().collect();
-    // Tabs are kept so the caret lines up however the terminal renders them.
+    let shown: String = row[from..to].iter().copied().map(shown_toml_char).collect();
+    // Tabs are kept so the caret lines up however the terminal renders them; an escaped
+    // character takes the width of its escape.
     let pad: String = cut_before
         .chars()
-        .chain(row[from..before.min(row.len())].iter().copied())
+        .chain(row[from..before.min(row.len())].iter().copied().map(shown_toml_char).collect::<String>().chars())
         .map(|c| if c == '\t' { '\t' } else { ' ' })
         .collect();
     let number = line.to_string();
@@ -454,6 +467,33 @@ fn locate(text: &str, offset: usize) -> Location {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bundle_parse_errors_escape_the_bundle_text_and_keep_the_caret_aligned() {
+        let dir = Path::new("/cache/oci-x");
+        let caret_under = |err: &StackError| {
+            let lines: Vec<&str> = err.message.lines().collect();
+            let (row, caret) = (lines[lines.len() - 2], lines[lines.len() - 1]);
+            (row.to_string(), row[caret.find('^').unwrap()..].to_string())
+        };
+        // A raw control character, which TOML refuses where it stands.
+        let err = parse_bundle(Some(b"x = \"\x1b[2J\"\n"), dir, "oci:x").unwrap_err();
+        assert!(!err.message.chars().any(|c| c.is_control() && c != '\n'), "{:?}", err.message);
+        let (row, at) = caret_under(&err);
+        assert!(row.ends_with("x = \"\\u{1b}[2J\""), "{row}");
+        assert!(at.starts_with("\\u{1b}"), "caret under the escape: {row}");
+        assert_eq!(err.details[0]["column"], 6, "the source column is kept");
+        // An error after a character shown escaped: the caret moves by the escape's width.
+        let err = parse_bundle(Some("x = \"\u{202e}\" !\n".as_bytes()), dir, "oci:x").unwrap_err();
+        let (row, at) = caret_under(&err);
+        assert!(row.ends_with("x = \"\\u{202e}\" !"), "{row}");
+        assert_eq!(at, "!", "caret under the error: {row}");
+        assert_eq!(err.details[0]["column"], 9, "the source column is kept");
+        // A key the schema does not know, echoed by the parser.
+        let err = parse_bundle(Some(b"\"\\u001b]52;c;x\\u0007\" = 1\n"), dir, "oci:x").unwrap_err();
+        assert!(!err.message.chars().any(|c| c.is_control() && c != '\n'), "{:?}", err.message);
+        assert!(err.message.contains("\\u{1b}]52;c;x\\u{7}"), "{}", err.message);
+    }
 
     fn failure(text: &str) -> ParseFailure {
         parse::<ProjectManifest>(text).unwrap_err()

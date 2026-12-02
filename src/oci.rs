@@ -18,7 +18,7 @@
 //! and a manifest's layer. A cached bundle is reused only with evidence tying it to the manifest
 //! asked for (see [`Client::pull`] and `source::fetch_oci`).
 
-use crate::error::{io_error, Result, StackError};
+use crate::error::{io_error, shown_archive_text, shown_archive_text_within, Result, StackError, MAX_SHOWN_ARCHIVE_TEXT};
 use crate::hash::{is_executable, list_files, sha256_hex};
 use crate::state::FileLock;
 use flate2::{Compression, GzBuilder};
@@ -1753,44 +1753,6 @@ fn unpack_in<R: Read>(
             ),
         ))
     }
-}
-
-/// Most characters an error shows of archive-controlled text, counted after escaping.
-const MAX_SHOWN_ARCHIVE_TEXT: usize = 200;
-
-/// Archive-controlled `text` (an entry name, a tar error) as an error shows it: each character
-/// escaped so that no control character reaches a terminal or log, and at most
-/// [`MAX_SHOWN_ARCHIVE_TEXT`] characters in all, ending in `...` when cut. A cut never splits an
-/// escape sequence.
-fn shown_archive_text(text: &str) -> String {
-    shown_archive_text_within(text, MAX_SHOWN_ARCHIVE_TEXT)
-}
-
-/// [`shown_archive_text`] in at most `budget` (at least 3) characters, for a message showing
-/// more than one piece of archive text within the one limit.
-fn shown_archive_text_within(text: &str, budget: usize) -> String {
-    shown_archive_chars_within(text.chars(), budget)
-}
-
-/// One pass that stops at the first character past `budget`, so the work is bounded by the
-/// budget, not by how long (or how escape-heavy) the archive made the text.
-fn shown_archive_chars_within(chars: impl Iterator<Item = char>, budget: usize) -> String {
-    let mut shown = String::new();
-    let (mut count, mut cut) = (0, 0);
-    for c in chars {
-        let len = c.escape_debug().count();
-        if count + len > budget {
-            shown.truncate(cut);
-            shown.push_str("...");
-            return shown;
-        }
-        shown.extend(c.escape_debug());
-        count += len;
-        if count + 3 <= budget {
-            cut = shown.len();
-        }
-    }
-    shown
 }
 
 /// Fails, rather than ending early, once more than `left` decompressed bytes are read.
@@ -4049,6 +4011,7 @@ mod tests {
 #[cfg(test)]
 mod diagnostic_tests {
     use super::*;
+    use crate::error::shown_archive_chars_within;
     use std::io::{BufRead, BufReader, Cursor, Write};
 
     fn no_credentials() -> CredentialEnv {
@@ -4476,6 +4439,48 @@ mod diagnostic_tests {
         assert_eq!(preview_of(&body), format!("a{}", "é".repeat(199)));
         let wide = "😀".repeat(300);
         assert_eq!(preview_of(wide.as_bytes()), "😀".repeat(200));
+    }
+
+    #[test]
+    fn an_unreadable_file_from_a_pulled_layer_is_named_bounded_and_escaped() {
+        // SAFETY: reads the effective user id; cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipped: root reads a mode 000 file");
+            return;
+        }
+        // Each name fits a file system's 255 bytes; the path is longer than an error shows.
+        let name = format!("bad\n\x1b[31m{}/after-the-limit", "a".repeat(220));
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_mode(0o000);
+        header.set_size(1);
+        tar.append_data(&mut header, &name, b"x".as_slice()).unwrap();
+        let layer = gzip(tar.into_inner().unwrap());
+        let config = b"{}".to_vec();
+        let manifest = Client::manifest(&layer, &config, "hostile", None);
+        let manifest_digest = format!("sha256:{}", sha256_hex(&manifest));
+        let layer_digest = format!("sha256:{}", sha256_hex(&layer));
+        let (served_manifest, served_layer) = (manifest.clone(), layer.clone());
+        let server = Registry::spawn(move |_, _, path, _| {
+            if path.ends_with(&format!("/blobs/{layer_digest}")) {
+                (200, Vec::new(), served_layer.clone())
+            } else {
+                (200, Vec::new(), served_manifest.clone())
+            }
+        });
+        let r = Reference::parse(&format!("{}/x:1", server.addr)).unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let err = client().pull(&r, &manifest_digest, &cache.path().join("oci-x")).unwrap_err();
+        drop(server);
+        assert_eq!(err.code, "io", "{err:?}");
+        // What CLI JSON and MCP carry decodes to the same escaped text.
+        let json: Value = serde_json::from_str(&serde_json::to_string(&err).unwrap()).unwrap();
+        assert_eq!(json["message"].as_str(), Some(err.message.as_str()));
+        assert!(!err.message.chars().any(char::is_control), "{:?}", err.message);
+        assert!(err.message.contains("/bad\\n\\u{1b}[31maaa"), "{}", err.message);
+        assert!(err.message.contains("...: ") && !err.message.contains("after-the-limit"), "{}", err.message);
+        assert!(!cache.path().join("oci-x").exists(), "nothing is published");
     }
 
     /// A gzip-compressed tar holding one file whose name is the raw `name`.
