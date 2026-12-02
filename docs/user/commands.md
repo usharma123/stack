@@ -358,16 +358,15 @@ neither mark, and `[env]` cannot set it.
   reaching another server. `--require <service>` or `--require-all` refuses to run instead
   (`service_unavailable`). Repeat `--require` for several services (`--require postgres
   --require redis`); `--require postgres,redis` names one service called `postgres,redis`.
-- `--timeout` counts from the call (on plain `--timeout`, spawn and macOS helper setup run
-  before the command's computed wait begins, so startup overhead can consume time outside that
-  wait). The command starts in a session of its own with stdin set to `/dev/null` and no
+- `--timeout` counts from the call: planning, spawn and macOS helper setup all spend the same
+  budget. The command starts in a session of its own with stdin set to `/dev/null` and no
   controlling terminal (opening `/dev/tty` returns `ENXIO`; inherited stdout and stderr can
   still be TTYs). When the deadline expires, Stack kills the command's primary group and sweeps
   visible live processes and thread groups still in its session, whatever process group they
   moved to (mise can give each task its own), and exits 124 (`timed_out`). For captured timeouts
   after command start (`--json` and MCP), `error.details[0].cleanup` reports the cleanup status
-  (`confirmed`, `unverifiable`, or `still_running`); plain CLI prints the diagnostic to stderr
-  (assuming a writable stderr stream).
+  (`confirmed`, `unverifiable`, or `still_running`); plain CLI writes the diagnostic to stderr
+  best effort, and a closed stderr does not change exit 124 or the command's own exit code.
   When cleanup cannot be confirmed (for example an unsupported kernel, restricted `/proc` or
   seccomp, an unavailable macOS helper, or another user's process), Stack says so instead of
   confirming session cleanup; see [guarantees](guarantees.md). What completed `setsid`
@@ -387,14 +386,15 @@ neither mark, and `[env]` cannot set it.
   and Stack exits 128 plus the signal, with or without `--json`.
 - **Cancelling.** SIGINT, SIGTERM or SIGHUP sent to Stack (unless inherited as ignored, which
   stays ignored) is passed on to the command, and Stack waits for it rather than exit and leave
-  it running. A 10-second grace begins when the waiter observes the first forwarded signal, and a
+  it running (an untimed plain command attached to a terminal is the exception, below). A 10-second grace begins when the waiter observes the first forwarded signal, and a
   second forwarded signal triggers cleanup at the next wait check; when either fires, the command
   is killed with its process group. For `--timeout`, `--json` and MCP calls, any forwarded
   interruption also sweeps remaining processes in secondary groups of the command's session —
   even if the wrapper exits promptly on the first signal — while leaving processes that
   completed `setsid` before targeting running; if cleanup after an interruption is not
-  confirmed, `--json` and MCP add `data.cleanup` and plain CLI prints the diagnostic to stderr
-  (assuming a writable stderr stream). When a signal arrives while an eligible user command
+  confirmed, `--json` and MCP add `data.cleanup` to a returned result, or
+  `error.details[0].cleanup` when the captured command fails after it started (`timed_out`,
+  `exec_failed`), and plain CLI writes the diagnostic to stderr best effort. When a signal arrives while an eligible user command
   overlaps one of Stack's own non-passing provider commands (for example over MCP), Stack closes
   new admissions, defers its default termination action for a cooperative retirement wait (bounded
   at 17 seconds from when the dispatcher claims shutdown, including a bounded best-effort stderr
@@ -411,8 +411,8 @@ neither mark, and `[env]` cannot set it.
   process group, and whatever is left of that original group once it ends is killed. On a
   terminal an untimed plain command stays in the terminal's foreground group (so it can read the
   terminal and gets Ctrl-C and SIGHUP directly, while Stack takes its immediate default action on
-  SIGINT or SIGHUP), and a SIGTERM sent to Stack alone is passed on to the command itself. `run`
-  behaves the same. A SIGKILL cannot be passed on.
+  SIGINT or SIGHUP), and a SIGTERM sent to Stack alone is passed on to the command's leader
+  process only, as is the kill after the grace or a second SIGTERM. `run` behaves the same. A SIGKILL cannot be passed on.
 - `--secret KEY` (repeatable) grants a named fnox secret. See [secrets](secrets.md).
 - `--up` runs `stack up` first when there is no session, or it is stale (the configuration
   changed), expired, incomplete or has a service that does not verify. Otherwise it does

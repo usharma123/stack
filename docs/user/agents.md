@@ -241,21 +241,33 @@ terminal (`/dev/tty` returns `ENXIO`). When a deadline passes after command star
 the command and sweeps everything it started that is still in its session (see
 [guarantees](guarantees.md)) and returns `timed_out` (CLI exit 124), with the output so far
 and `cleanup` status (`confirmed`, `unverifiable`, or `still_running`) in
-`error.details[0].cleanup` for captured timeouts (`--json` and MCP; plain CLI prints the
-diagnostic to stderr when stderr is writable); when cleanup cannot be confirmed, the error says so
-instead of confirming session cleanup. Outgoing HTTP connections
-(OCI registry requests and `stack setup` downloads) share the remaining deadline across resolved
-addresses, except that each started TCP connect attempt uses at least a 10 ms socket timeout, so a
-tight budget may stop after fewer addresses or overrun a sub-10 ms remainder by up to 10 ms.
+`error.details[0].cleanup` for captured timeouts (`--json` and MCP; plain CLI writes the
+diagnostic to stderr best effort, and a closed stderr does not change exit 124); when cleanup
+cannot be confirmed, the error says so instead of confirming session cleanup.
+
+Outgoing HTTP connections (OCI registry requests and `stack setup` downloads) are bounded
+separately from the command timeout above: they share the remaining deadline of the operation
+that makes them across resolved addresses, except that each started TCP connect attempt uses at
+least a 10 ms socket timeout, so a tight budget may stop after fewer addresses or overrun a
+sub-10 ms remainder by up to 10 ms (plus scheduling latency). A network timeout fails that
+operation with its own error (such as `oci_unreachable` or `setup_failed`); exit 124 and
+`timed_out` are reserved for the enclosing call's deadline.
 
 A runner that cancels Stack with SIGTERM (or SIGINT, SIGHUP, unless inherited as ignored)
 cancels the command: Stack passes the signal on to the command's process group, begins a
 10-second grace when the waiter observes the first forward, and triggers group cleanup at the
-next wait check if a second signal comes or the grace expires. For timed, `--json` and MCP
+next wait check if a second signal comes or the grace expires. The exception is an untimed plain
+`exec` or `run` attached to a terminal: the command stays in the terminal's foreground group and
+gets the terminal's SIGINT and SIGHUP directly, Stack takes its default action on those, and a
+SIGTERM sent to Stack alone (and any kill after the grace or a second SIGTERM) goes to the
+command's leader process only. For timed, `--json` and MCP
 runs, forwarding the signal also sweeps secondary process groups in the command's session even
 if the wrapper exits promptly on the first signal (while leaving processes that completed
-`setsid` before targeting running); if cleanup is unconfirmed, `--json` and MCP add
-`data.cleanup` and plain CLI writes to stderr. Untimed plain no-TTY runs forward to and clean
+`setsid` before targeting running). Unconfirmed cleanup appears in one of two places: a
+returned result (the command ended after the signal) carries `data.cleanup`, while a captured
+command that fails after it started (`timed_out`, or `exec_failed` after spawn) carries it in
+`error.details[0].cleanup`; plain CLI writes it to stderr best effort.
+Untimed plain no-TTY runs forward to and clean
 up their original process group. With `--json` the result is still printed (`exit_code: null`
 and `signal` for a command the signal ended). When only user commands are running and the MCP
 output transport stays writable, `stack mcp` does the same, answers those calls, starts nothing

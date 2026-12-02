@@ -158,8 +158,9 @@ the lease is kept and `owner_unknown` says
   shutdown), and CLI and MCP return paths yield to the deferred-shutdown owner so Stack terminates
   with the original signal rather than exiting normally — or exits with `128 + signal` without a
   stdio flush if raising the default signal returns (for example as Linux PID 1); if the process
-  registry cannot be snapshotted before the cooperative retirement wait expires, Stack writes a
-  generic unconfirmed-cleanup warning to stderr instead of per-command details before terminating.
+  registry cannot be snapshotted before the cooperative retirement wait expires, Stack attempts a
+  best-effort generic unconfirmed-cleanup warning to stderr instead of per-command details before
+  terminating.
   Attached
   terminal commands that do not accept forwarded `SIGINT`/`SIGHUP` never claim deferred shutdown
   for those signals and take Stack's immediate default action. When an explicit MCP
@@ -170,7 +171,9 @@ the lease is kept and `owner_unknown` says
   cannot start) are dropped and counted internally (not shown in CLI or MCP results) rather than
   accumulating blocked threads.
   Outside deferred shutdown and cancelled-call warnings, normal CLI stderr diagnostics and
-  stdout/MCP responses assume writable output streams.
+  stdout/MCP responses assume writable output streams; a closed stderr does not change the exit
+  status of a plain `exec` or `run` (124 on timeout, the command's code otherwise), though a full
+  stderr pipe can still block its diagnostics.
   **Limits:** `cleanup.status: "confirmed"` means two consecutive complete scans of the process
   table (assuming a stable `/proc` view on Linux) observed no remaining live processes or thread
   groups in the session within the sweep's limits (reducing a fork race, though two clean
