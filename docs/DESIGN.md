@@ -779,10 +779,14 @@ output (mise's answer when no release matches) is an error, not a version.
   times, mode and ACLs, without `COPYFILE_CLONE`); never `std::fs::copy`, `io::copy` or
   `copy_file_range`, which may clone without saying so. `reflink` means the kernel accepted
   `FICLONE` for every file; a filesystem may still store a very small file's data inline
-  (Btrfs) rather than share it. Set-ID and sticky bits are not carried on Linux, and on macOS
-  are left to the system (`COPYFILE_STAT` drops them across a `nosuid` mount). The fallback
+  (Btrfs) rather than share it. On Linux a regular file is given its
+  source's permission bits and no set-user-ID, set-group-ID or sticky bit (directories keep
+  their mode bits); on macOS those bits are left to the system (`COPYFILE_STAT` drops the
+  set-user-ID and set-group-ID bits across a `nosuid` mount), and the permission bits are
+  checked after the copy and set if `fcopyfile` missed them. The fallback
   writes holes out (as the copy before it did on macOS; a clone keeps them). A data tree is
-  taken to be one filesystem: what is mounted beneath it is not captured. `doctor`'s
+  taken to be one filesystem: nested mounts are unsupported, and a snapshot may omit what is
+  mounted beneath it (a tree clone does; a file-by-file walk does not). `doctor`'s
   advisory `storage` check probes the project's snapshot store (or the nearest state
   directory it will be made in, and only where that really lies inside the state directory:
   a link out of it is reported `unknown`, not followed; the paths are resolved once, so this

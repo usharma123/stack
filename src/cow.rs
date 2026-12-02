@@ -37,8 +37,10 @@ pub const FILE_CLONE: &str = if cfg!(target_os = "macos") { "clonefile" } else {
 /// compressed file, whose data travels as an attribute.
 ///
 /// Set-user-ID, set-group-ID and sticky bits: on Linux never given to the new file. On macOS
-/// the system decides, in the clone and in `fcopyfile`'s `COPYFILE_STAT` alike (it drops
-/// them across a `nosuid` mount, for one); the mode is not set again after it.
+/// the system decides, in the clone and in `fcopyfile`'s `COPYFILE_STAT` alike (which drops
+/// the two set-ID bits across a `nosuid` mount, for one). `COPYFILE_STAT` can miss the mode
+/// and still succeed, so the permission bits are checked afterwards and set if they differ,
+/// with the special bits left as the system left them.
 ///
 /// On Linux and in the macOS fallback `to` stays open from its exclusive creation until its
 /// mode is set; a macOS clone is made, mode included, by the one call.
@@ -80,7 +82,16 @@ pub fn clone_file(from: &Path, to: &Path) -> io::Result<Cloned> {
         dest.set_len(0)?;
     }
     transfer(&source, &dest)?;
-    // On macOS COPYFILE_STAT has set the mode, with the system's own filtering of it.
+    // On macOS COPYFILE_STAT has set the mode, with the system's own filtering of the set-ID
+    // bits, which are left as it left them. It can also fail to set it and still report
+    // success: the permission bits are checked, and put right or the copy fails.
+    #[cfg(target_os = "macos")]
+    {
+        let made = dest.metadata()?.permissions().mode() & 0o7777;
+        if made & 0o777 != mode {
+            dest.set_permissions(fs::Permissions::from_mode(mode | (made & 0o7000)))?;
+        }
+    }
     #[cfg(not(target_os = "macos"))]
     dest.set_permissions(fs::Permissions::from_mode(mode))?;
     Ok(Cloned::Copied(meta.len()))
@@ -124,10 +135,15 @@ fn transfer(source: &fs::File, dest: &fs::File) -> io::Result<()> {
 fn transfer(source: &fs::File, dest: &fs::File) -> io::Result<()> {
     const COPYFILE_ALL: libc::copyfile_flags_t = libc::COPYFILE_ACL | libc::COPYFILE_STAT | libc::COPYFILE_XATTR | libc::COPYFILE_DATA;
     // SAFETY: two valid open descriptors; a null state is allowed.
-    match unsafe { libc::fcopyfile(source.as_raw_fd(), dest.as_raw_fd(), std::ptr::null_mut(), COPYFILE_ALL) } {
-        0 => Ok(()),
-        _ => Err(io::Error::last_os_error()),
+    if unsafe { libc::fcopyfile(source.as_raw_fd(), dest.as_raw_fd(), std::ptr::null_mut(), COPYFILE_ALL) } != 0 {
+        return Err(io::Error::last_os_error());
     }
+    // A test's stand-in for copyfile failing to set the mode without saying so: the new file
+    // is left as it was created.
+    if denied(Step::CopiedMode) {
+        dest.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -179,6 +195,8 @@ pub(crate) enum Step {
     FileClone,
     /// Linux `sendfile` after a refused clone, leaving the read and write loop.
     KernelCopy,
+    /// The mode macOS `fcopyfile` sets on what it copied: the file keeps the one it was made with.
+    CopiedMode,
 }
 
 /// Whether a test on this thread refused `step`. Compiled only into unit tests: a built
@@ -406,6 +424,22 @@ mod tests {
         assert_eq!(clone_file(from, &to).unwrap(), Cloned::Copied(data.len() as u64));
         assert!(fs::read(&to).unwrap() == data);
         eprintln!("copied {} ({} bytes), compressed after: {}", from.display(), data.len(), compressed(&to));
+    }
+
+    /// copyfile can fail to set the mode and report success: the permission bits are still
+    /// the source's, and no set-ID bit the system did not copy is added in putting them right.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_copy_that_missed_the_mode_is_given_the_permission_bits_alone() {
+        for (source, expected) in [(0o666, 0o666), (0o640, 0o640), (0o4755, 0o755)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (from, to) = (dir.path().join("a"), dir.path().join("b"));
+            fs::write(&from, b"data").unwrap();
+            fs::set_permissions(&from, fs::Permissions::from_mode(source)).unwrap();
+            let _denied = deny(&[Step::FileClone, Step::CopiedMode]);
+            assert_eq!(clone_file(&from, &to).unwrap(), Cloned::Copied(4));
+            assert_eq!(fs::metadata(&to).unwrap().permissions().mode() & 0o7777, expected, "{source:o}");
+        }
     }
 
     #[cfg(target_os = "macos")]
