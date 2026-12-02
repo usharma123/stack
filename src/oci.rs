@@ -18,7 +18,7 @@
 //! and a manifest's layer. A cached bundle is reused only with evidence tying it to the manifest
 //! asked for (see [`Client::pull`] and `source::fetch_oci`).
 
-use crate::error::{io_error, Result, StackError};
+use crate::error::{io_error, shown_archive_text, shown_archive_text_within, Result, StackError, MAX_SHOWN_ARCHIVE_TEXT};
 use crate::hash::{is_executable, list_files, sha256_hex};
 use crate::state::FileLock;
 use flate2::{Compression, GzBuilder};
@@ -36,8 +36,8 @@ use ureq::http::{Request, Response, StatusCode, Uri};
 use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs};
 use ureq::unversioned::transport::time::{Duration as UreqDuration, Instant as UreqInstant};
 use ureq::unversioned::transport::{
-    Buffers, ConnectProxyConnector, ConnectionDetails, Connector, Either, NextTimeout,
-    RustlsConnector, TcpConnector, Transport,
+    Buffers, ConnectProxyConnector, ConnectionDetails, Connector, Either, LazyBuffers,
+    NextTimeout, RustlsConnector, TcpConnector, Transport,
 };
 use url::Url;
 
@@ -49,6 +49,12 @@ const MAX_BLOB: u64 = 256 * 1024 * 1024;
 /// Only this much of an untrusted registry error body is read for a diagnostic.
 /// This 1 KiB limit applies to the decoded bytes (after any gzip decoding by ureq).
 const MAX_ERROR_BODY: u64 = 1024;
+/// Most bytes of a connection's plaintext (after TLS, before any content decoding) handed to ureq
+/// while one registry error body is read, beyond those already handed over with its headers: a
+/// gzip stream can take input without producing output, so [`MAX_ERROR_BODY`] alone bounds what
+/// is kept, not what is decoded. The transport below may read ahead of this into its own buffer
+/// (one refill, at most ureq's input buffer), but none of that reaches the decoder.
+const MAX_ERROR_WIRE: u64 = 16 * 1024;
 /// Longest one registry request may take, host lookup and body included.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Most registry host lookups running at once in this process, abandoned ones included.
@@ -250,8 +256,142 @@ pub(crate) fn bounded_connector() -> impl Connector<()> {
                 ConnectProxyConnector::default(),
             ))
             .chain(BoundedTcpConnector::new(TcpConnector::default()))
-            .chain(RustlsConnector::default()),
+            .chain(RustlsConnector::default())
+            .chain(WireCapConnector),
     )
+}
+
+thread_local! {
+    /// While a registry error body is being read on this thread (see [`WireCap`]), how many more
+    /// bytes its connection may deliver.
+    static ERROR_WIRE_LEFT: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// Caps the bytes this thread's connections deliver at `limit` while it is held. ureq reads a
+/// response body on the calling thread, through the connection's transport, so this bounds the
+/// encoded input behind ureq's decoder.
+struct WireCap;
+
+impl WireCap {
+    fn arm(limit: u64) -> Self {
+        ERROR_WIRE_LEFT.set(Some(limit));
+        WireCap
+    }
+}
+
+impl Drop for WireCap {
+    fn drop(&mut self) {
+        ERROR_WIRE_LEFT.set(None);
+    }
+}
+
+/// Last in the chain, so it meters the plaintext HTTP bytes a connection hands to ureq (after
+/// TLS, before content decoding) against an armed [`WireCap`].
+#[derive(Debug)]
+struct WireCapConnector;
+
+impl<In: Transport> Connector<In> for WireCapConnector {
+    type Out = WireCapTransport<In>;
+
+    fn connect(
+        &self,
+        details: &ConnectionDetails,
+        chained: Option<In>,
+    ) -> std::result::Result<Option<Self::Out>, ureq::Error> {
+        Ok(chained.map(|inner| WireCapTransport::new(inner, details.config.input_buffer_size())))
+    }
+}
+
+/// Hands ureq input through its own buffer, moving bytes over from `inner`'s only as an armed
+/// [`WireCap`] allows: each refill moves at most the remaining budget, so no single read can
+/// pass it. Output goes straight to `inner`'s buffer.
+#[derive(Debug)]
+struct WireCapTransport<T> {
+    inner: T,
+    input: LazyBuffers,
+}
+
+impl<T: Transport> WireCapTransport<T> {
+    fn new(inner: T, input_size: usize) -> Self {
+        Self { inner, input: LazyBuffers::new(input_size.max(1), 1) }
+    }
+}
+
+impl<T: Transport> Buffers for WireCapTransport<T> {
+    fn output(&mut self) -> &mut [u8] {
+        self.inner.buffers().output()
+    }
+
+    fn input(&self) -> &[u8] {
+        self.input.input()
+    }
+
+    fn input_append_buf(&mut self) -> &mut [u8] {
+        self.input.input_append_buf()
+    }
+
+    fn input_appended(&mut self, amount: usize) {
+        self.input.input_appended(amount);
+    }
+
+    fn input_consume(&mut self, amount: usize) {
+        self.input.input_consume(amount);
+    }
+
+    fn tmp_and_output(&mut self) -> (&mut [u8], &mut [u8]) {
+        let (_, output) = self.inner.buffers().tmp_and_output();
+        (self.input.input_append_buf(), output)
+    }
+
+    fn can_use_input(&self) -> bool {
+        self.input.can_use_input()
+    }
+}
+
+impl<T: Transport> Transport for WireCapTransport<T> {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        self
+    }
+
+    fn transmit_output(
+        &mut self,
+        amount: usize,
+        timeout: NextTimeout,
+    ) -> std::result::Result<(), ureq::Error> {
+        self.inner.transmit_output(amount, timeout)
+    }
+
+    fn await_input(&mut self, timeout: NextTimeout) -> std::result::Result<bool, ureq::Error> {
+        let left = ERROR_WIRE_LEFT.get();
+        if left == Some(0) {
+            return Err(ureq::Error::Io(io::Error::other("error body read limit reached")));
+        }
+        if self.inner.buffers().input().is_empty() && !self.inner.await_input(timeout)? {
+            return Ok(false);
+        }
+        let staged = self.inner.buffers().input();
+        let free = self.input.input_append_buf();
+        let mut amount = staged.len().min(free.len());
+        if let Some(left) = left {
+            amount = amount.min(usize::try_from(left).unwrap_or(usize::MAX));
+            ERROR_WIRE_LEFT.set(Some(left - amount as u64));
+        }
+        free[..amount].copy_from_slice(&staged[..amount]);
+        self.input.input_appended(amount);
+        self.inner.buffers().input_consume(amount);
+        Ok(amount > 0)
+    }
+
+    /// Never open for reuse while `inner` holds bytes not yet handed over: ureq checks only the
+    /// buffer it sees before pooling a connection, and the next response must not begin with
+    /// what this one left behind.
+    fn is_open(&mut self) -> bool {
+        self.inner.buffers().input().is_empty() && self.inner.is_open()
+    }
+
+    fn is_tls(&self) -> bool {
+        self.inner.is_tls()
+    }
 }
 
 fn remaining_duration(start: UreqInstant, limit: Duration, now: UreqInstant) -> Duration {
@@ -859,16 +999,39 @@ fn auth_err(realm: &Url, registry: &str, e: ureq::Error) -> StackError {
 }
 
 /// `registry` is the origin whose credentials would apply, named in the hint for 401 and 403.
+/// The body is previewed: only for requests that carried no secret it could echo (see
+/// [`oci_status_codes_err`]).
 fn oci_status_err(context: &str, registry: &str, resp: Response<ureq::Body>) -> StackError {
+    let (code, body) = read_error_body(resp);
+    let preview: String = String::from_utf8_lossy(&body).chars().take(200).collect();
+    status_err(context, registry, code, &format!(" {}", preview.escape_debug()))
+}
+
+/// [`oci_status_err`] for a request that carried credentials or went to a location the registry
+/// chose, which a reply could echo back: no free-form text from the body, only the OCI error
+/// codes it lists (see [`registry_error_codes`]).
+fn oci_status_codes_err(context: &str, registry: &str, resp: Response<ureq::Body>) -> StackError {
+    let (code, body) = read_error_body(resp);
+    let codes = registry_error_codes(&body);
+    let detail = if codes.is_empty() { String::new() } else { format!(" ({})", codes.join(", ")) };
+    status_err(context, registry, code, &detail)
+}
+
+/// The status of an error response and at most [`MAX_ERROR_BODY`] decoded bytes of its body,
+/// read under [`MAX_ERROR_WIRE`].
+fn read_error_body(resp: Response<ureq::Body>) -> (u16, Vec<u8>) {
     let code = resp.status().as_u16();
     let mut body = Vec::new();
+    let _cap = WireCap::arm(MAX_ERROR_WIRE);
     let _ = resp
         .into_body()
         .into_reader()
         .take(MAX_ERROR_BODY)
         .read_to_end(&mut body);
-    let preview: String = String::from_utf8_lossy(&body).chars().take(200).collect();
-    let preview = preview.escape_debug();
+    (code, body)
+}
+
+fn status_err(context: &str, registry: &str, code: u16, detail: &str) -> StackError {
     let code_name = if code == 404 {
         "oci_not_found"
     } else if code == 401 || code == 403 {
@@ -876,13 +1039,87 @@ fn oci_status_err(context: &str, registry: &str, resp: Response<ureq::Body>) -> 
     } else {
         "oci_failed"
     };
-    let mut err = StackError::new(code_name, format!("{context}: HTTP {code} {preview}"));
+    let mut err = StackError::new(code_name, format!("{context}: HTTP {code}{detail}"));
     if code == 401 || code == 403 {
         err = err.hint(format!(
             "if you trust {registry}, set STACK_OCI_USERNAME and STACK_OCI_PASSWORD for it with STACK_OCI_REGISTRY={registry}; credentials are sent only to that origin"
         ));
     }
     err
+}
+
+/// The error codes the OCI Distribution Specification defines (its "Error Codes" table,
+/// code-1 to code-14).
+const OCI_ERROR_CODES: [&str; 14] = [
+    "BLOB_UNKNOWN",
+    "BLOB_UPLOAD_INVALID",
+    "BLOB_UPLOAD_UNKNOWN",
+    "DIGEST_INVALID",
+    "MANIFEST_BLOB_UNKNOWN",
+    "MANIFEST_INVALID",
+    "MANIFEST_UNKNOWN",
+    "NAME_INVALID",
+    "NAME_UNKNOWN",
+    "SIZE_INVALID",
+    "UNAUTHORIZED",
+    "DENIED",
+    "UNSUPPORTED",
+    "TOOMANYREQUESTS",
+];
+
+/// The `code`s of a distribution-spec error body (`{"errors": [{"code": "DENIED", ...}]}`) that
+/// are among [`OCI_ERROR_CODES`], as Stack's own copies, at most four and each once. Nothing of
+/// the body itself is kept: a server could put anything in `code`, a token included.
+fn registry_error_codes(body: &[u8]) -> Vec<&'static str> {
+    let Ok(body) = serde_json::from_slice::<Value>(body) else { return Vec::new() };
+    let Some(errors) = body.get("errors").and_then(Value::as_array) else { return Vec::new() };
+    let mut codes = Vec::new();
+    for code in errors.iter().filter_map(|e| e.get("code")?.as_str()) {
+        if let Some(known) = OCI_ERROR_CODES.iter().find(|known| **known == code) {
+            if !codes.contains(known) && codes.len() < 4 {
+                codes.push(*known);
+            }
+        }
+    }
+    codes
+}
+
+/// Where a request is sent: a URL Stack built from a reference, or a location the registry
+/// chose (an upload session), which may carry a capability in its path as well as its query.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Destination {
+    Stack,
+    UploadLocation,
+}
+
+/// A request as an error names it. Stack's own URLs are shown without query or fragment; a
+/// location the registry chose, and wherever a redirect led, by origin alone.
+fn describe_request(method: &str, start: &Url, destination: Destination, redirected_to: Option<&Url>) -> String {
+    let mut shown = match destination {
+        Destination::Stack => format!("{method} {}", shown_url(start)),
+        Destination::UploadLocation => format!("{method} the upload location at {}", start.origin().ascii_serialization()),
+    };
+    if let Some(to) = redirected_to {
+        shown.push_str(&format!(" (redirected to {})", to.origin().ascii_serialization()));
+    }
+    shown
+}
+
+/// `url` as an error shows it: without its query or fragment, where redirect and upload
+/// locations carry pre-signed tokens and upload state.
+fn shown_url(url: &Url) -> String {
+    let mut shown = url.clone();
+    shown.set_query(None);
+    shown.set_fragment(None);
+    shown.into()
+}
+
+/// A request failure as an error shows it: ureq's `BadUri` repeats the whole URI, query included.
+fn transport_reason(e: ureq::Error) -> String {
+    match e {
+        ureq::Error::BadUri(_) => "invalid request URL".into(),
+        other => other.to_string(),
+    }
 }
 
 fn response_header<'a>(resp: &'a Response<ureq::Body>, name: &str) -> Option<&'a str> {
@@ -898,7 +1135,19 @@ impl Client {
         accept: Option<&str>,
         body: Option<(&[u8], &str)>,
     ) -> Result<Response<ureq::Body>> {
+        self.send_to(method, url, Destination::Stack, accept, body)
+    }
+
+    fn send_to(
+        &self,
+        method: &str,
+        url: &str,
+        destination: Destination,
+        accept: Option<&str>,
+        body: Option<(&[u8], &str)>,
+    ) -> Result<Response<ureq::Body>> {
         let mut target = parse_url(url)?;
+        let start = target.clone();
         let origin = target.origin().ascii_serialization();
         let registry = self
             .credential_origin
@@ -915,21 +1164,23 @@ impl Client {
             if let Some(a) = accept {
                 req = req.header("Accept", a);
             }
+            let mut authorized = false;
             if let Some((origin, token)) = self.token.borrow().as_ref() {
                 if origin == &target_origin {
                     req = req.header("Authorization", token.as_str());
+                    authorized = true;
                 }
             }
             if let Some((_, ct)) = body {
                 req = req.header("Content-Type", ct);
             }
-            let context = || format!("{method} {}", target.as_str());
+            let context = || describe_request(method, &start, destination, (redirects > 0).then_some(&target));
             let req = req.body(()).map_err(|e| StackError::new("oci_failed", format!("{}: {e}", context())))?;
             let req = self.agent.configure_request(req).timeout_global(Some(timeout)).build();
             let resp = match body {
                 Some((bytes, _)) => self.agent.run(req.map(|()| bytes)),
                 None => self.agent.run(req),
-            }.map_err(|e| StackError::new("oci_unreachable", format!("{}: {e}", context())))?;
+            }.map_err(|e| StackError::new("oci_unreachable", format!("{}: {}", context(), transport_reason(e))))?;
             let status = resp.status();
             if status == StatusCode::UNAUTHORIZED && !challenged {
                 let challenge = response_header(&resp, "WWW-Authenticate").unwrap_or_default();
@@ -951,7 +1202,15 @@ impl Client {
                 continue;
             }
             if !status.is_success() {
-                return Err(oci_status_err(&context(), &registry, resp));
+                // The reply may echo what this request carried: credentials, or a location the
+                // registry chose (an upload session or any redirect target, whose path alone
+                // can be a capability).
+                let secret = authorized || destination == Destination::UploadLocation || redirects > 0;
+                return Err(if secret {
+                    oci_status_codes_err(&context(), &registry, resp)
+                } else {
+                    oci_status_err(&context(), &registry, resp)
+                });
             }
             return Ok(resp);
         }
@@ -1236,9 +1495,10 @@ impl Client {
             .map_err(|_| StackError::new("oci_failed", "invalid upload location"))?;
         validate_transport(&put, &start_url.origin().ascii_serialization())?;
         put.query_pairs_mut().append_pair("digest", &digest);
-        self.send(
+        self.send_to(
             "PUT",
             put.as_str(),
+            Destination::UploadLocation,
             None,
             Some((blob, "application/octet-stream")),
         )?;
@@ -1398,7 +1658,7 @@ fn extract(blob: &[u8], into: &Path, limits: ExtractLimits) -> Result<()> {
         if exceeded.get() {
             too_large(format!("{} bytes when expanded", limits.bytes))
         } else {
-            StackError::new("bundle_invalid", format!("cannot extract layer: {e}"))
+            StackError::new("bundle_invalid", format!("cannot extract layer: {}", shown_archive_text(&e.to_string())))
         }
     };
     let malformed = |what: &str| StackError::new("bundle_invalid", format!("layer {what}"));
@@ -1430,20 +1690,20 @@ fn extract(blob: &[u8], into: &Path, limits: ExtractLimits) -> Result<()> {
             match part {
                 // Never hashed, so never let into the shared cache (`archive` never writes them).
                 std::path::Component::Normal(part) if crate::hash::excluded(part) => {
-                    return Err(malformed(&format!(
-                        "entry {} is inside {}, which bundles cannot contain",
-                        path.display(),
-                        part.to_string_lossy()
-                    )))
+                    // Both pieces share the one limit; the directory is short unless padded
+                    // with the code points `excluded` ignores.
+                    let part = shown_archive_text_within(&part.to_string_lossy(), MAX_SHOWN_ARCHIVE_TEXT / 4);
+                    let path = shown_archive_text_within(&path.to_string_lossy(), MAX_SHOWN_ARCHIVE_TEXT - part.chars().count());
+                    return Err(malformed(&format!("entry {path} is inside {part}, which bundles cannot contain")))
                 }
                 std::path::Component::Normal(part) if part.to_str().is_none() => {
-                    return Err(malformed(&format!("entry {} is not valid UTF-8", path.display())))
+                    return Err(malformed(&format!("entry {} is not valid UTF-8", shown_archive_text(&path.to_string_lossy()))))
                 }
                 std::path::Component::Normal(part) => relative.push(part),
                 std::path::Component::ParentDir => {
                     return Err(malformed(&format!(
                         "entry {} escapes the bundle",
-                        path.display()
+                        shown_archive_text(&path.to_string_lossy())
                     )))
                 }
                 _ => {}
@@ -1489,7 +1749,7 @@ fn unpack_in<R: Read>(
             "bundle_invalid",
             format!(
                 "layer entry {} escapes the bundle",
-                String::from_utf8_lossy(&entry.path_bytes())
+                shown_archive_text(&String::from_utf8_lossy(&entry.path_bytes()))
             ),
         ))
     }
@@ -1717,20 +1977,21 @@ mod tests {
         for hidden in ["realm-path", "dummy-scope", "dummy-reply-body"] {
             assert!(!err.message.contains(hidden), "{hidden}: {}", err.message);
         }
-        // A connection refused names its kind, never the URL tried.
-        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = closed.local_addr().unwrap().port();
-        drop(closed);
-        let realm = Url::parse(&format!("http://127.0.0.1:{port}/realm-path?scope=dummy-scope")).unwrap();
-        let transport = ureq::Agent::config_builder()
-            .proxy(None)
-            .build()
-            .new_agent()
-            .get(realm.as_str())
-            .call()
-            .unwrap_err();
-        let err = auth_err(&realm, "http://127.0.0.1", transport);
+        // A connection refused names its kind, never the URL tried. The error is constructed
+        // rather than provoked: a released ephemeral port can be rebound before it is dialed.
+        let realm = Url::parse("http://127.0.0.1:9/realm-path?scope=dummy-scope").unwrap();
+        let refused = ureq::Error::Io(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            "http://127.0.0.1:9/realm-path?scope=dummy-scope refused",
+        ));
+        let err = auth_err(&realm, "http://127.0.0.1", refused);
         assert_eq!(err.code, "oci_unreachable");
+        assert!(
+            err.message.contains("http://127.0.0.1:9")
+                && err.message.contains(&io::ErrorKind::ConnectionRefused.to_string()),
+            "{}",
+            err.message
+        );
         assert!(!err.message.contains("realm-path") && !err.message.contains("dummy-scope"), "{}", err.message);
     }
 
@@ -1787,99 +2048,45 @@ mod tests {
 
         // 2. End-to-end loopback HTTP fixtures (proxy disabled by Client, credentials isolated via
         // `with_credentials`) declaring a 10 MiB error body and stalling after the first ~2 KiB:
-        // an unbounded reader would block until deadline and lose the preview.
-        struct StalledServer {
-            addr: SocketAddr,
-            stop: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
-            handle: Option<std::thread::JoinHandle<()>>,
-        }
-
-        impl StalledServer {
-            fn spawn(
-                handler: impl Fn(SocketAddr, &str) -> (u16, Vec<(String, String)>, Option<usize>, Vec<u8>)
-                    + Send
-                    + Sync
-                    + 'static,
-            ) -> Self {
-                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-                let addr = listener.local_addr().unwrap();
-                let stop = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
-                let stop_flag = stop.clone();
-                let handler = Arc::new(handler);
-                let handle = std::thread::spawn(move || {
-                    let mut workers = Vec::new();
-                    for stream in listener.incoming() {
-                        let Ok(mut stream) = stream else { break };
-                        if *stop_flag.0.lock().unwrap() {
-                            break;
-                        }
-                        let (handler, stop_flag) = (handler.clone(), stop_flag.clone());
-                        workers.push(std::thread::spawn(move || {
-                            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-                            let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-                            let Ok(clone) = stream.try_clone() else { return };
-                            let mut reader = BufReader::new(clone);
-                            let mut line = String::new();
-                            if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                                return;
-                            }
-                            let path = line
-                                .split_whitespace()
-                                .nth(1)
-                                .unwrap_or_default()
-                                .to_string();
-                            let mut header = String::new();
-                            while reader.read_line(&mut header).unwrap_or(0) > 0
-                                && header != "\r\n"
-                            {
-                                header.clear();
-                            }
-                            let (status, headers, declared_len, body) = handler(addr, &path);
-                            let content_len = declared_len.unwrap_or(body.len());
-                            let mut head = format!(
-                                "HTTP/1.1 {status} Fixture\r\nConnection: close\r\nContent-Length: {content_len}\r\n"
-                            );
-                            for (k, v) in headers {
-                                head.push_str(&format!("{k}: {v}\r\n"));
-                            }
-                            head.push_str("\r\n");
-                            if stream.write_all(head.as_bytes()).is_ok()
-                                && stream.write_all(&body).is_ok()
-                            {
-                                let _ = stream.flush();
-                                if declared_len.is_some() {
-                                    let (lock, cvar) = &*stop_flag;
-                                    let guard = lock.lock().unwrap();
-                                    let _ = cvar.wait_timeout_while(
-                                        guard,
-                                        Duration::from_secs(30),
-                                        |stopped| !*stopped,
-                                    );
-                                }
-                            }
-                        }));
-                    }
-                    for worker in workers {
-                        let _ = worker.join();
-                    }
-                });
-                Self {
-                    addr,
-                    stop,
-                    handle: Some(handle),
+        // an unbounded reader would block until the stall ends and lose the preview. No caller
+        // deadline is set, so a slow scheduler cannot turn a routing case into a timeout.
+        // The stall ends when the server is dropped, which also joins every thread it started.
+        fn stalled_server(
+            handler: impl Fn(SocketAddr, &str) -> (u16, Vec<(String, String)>, Option<usize>, Vec<u8>)
+                + Send
+                + Sync
+                + 'static,
+        ) -> Loopback {
+            Loopback::serve(move |mut stream, stopped| {
+                let Ok(addr) = stream.local_addr() else { return };
+                let Ok(clone) = stream.try_clone() else { return };
+                let mut reader = BufReader::new(clone);
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    return;
                 }
-            }
-        }
-
-        impl Drop for StalledServer {
-            fn drop(&mut self) {
-                *self.stop.0.lock().unwrap() = true;
-                self.stop.1.notify_all();
-                let _ = std::net::TcpStream::connect_timeout(&self.addr, Duration::from_secs(1));
-                if let Some(handle) = self.handle.take() {
-                    let _ = handle.join();
+                let path = line.split_whitespace().nth(1).unwrap_or_default().to_string();
+                let mut header = String::new();
+                while reader.read_line(&mut header).unwrap_or(0) > 0 && header != "\r\n" {
+                    header.clear();
                 }
-            }
+                let (status, headers, declared_len, body) = handler(addr, &path);
+                let content_len = declared_len.unwrap_or(body.len());
+                let mut head = format!(
+                    "HTTP/1.1 {status} Fixture\r\nConnection: close\r\nContent-Length: {content_len}\r\n"
+                );
+                for (k, v) in headers {
+                    head.push_str(&format!("{k}: {v}\r\n"));
+                }
+                head.push_str("\r\n");
+                if stream.write_all(head.as_bytes()).is_ok() && stream.write_all(&body).is_ok() {
+                    let _ = stream.flush();
+                    let until = std::time::Instant::now() + Duration::from_secs(30);
+                    while declared_len.is_some() && !stopped.load(Ordering::SeqCst) && std::time::Instant::now() < until {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            })
         }
 
         let declared = Some(10 * 1024 * 1024);
@@ -1893,7 +2100,7 @@ mod tests {
             ("redir600", "oci_failed", 600, false),
         ] {
             let body_bytes = body_bytes.clone();
-            let server = StalledServer::spawn(move |_, path| {
+            let server = stalled_server(move |_, path| {
                 if path.ends_with("/err500") {
                     (500, Vec::new(), declared, body_bytes.clone())
                 } else if path.ends_with("/err403") {
@@ -1910,9 +2117,6 @@ mod tests {
                 }
             });
             let r = Reference::parse(&format!("{}/x:{tag}", server.addr)).unwrap();
-            let _deadline = crate::process::deadline_scope(Some(
-                std::time::Instant::now() + Duration::from_secs(5),
-            ));
             let err = Client::default()
                 .with_credentials(env(None, None, None))
                 .resolve(&r)
@@ -1920,13 +2124,13 @@ mod tests {
             drop(server);
             assert_eq!(err.code, expected_code, "{tag}: {err:?}");
             assert_eq!(err.hint.is_some(), expect_hint, "{tag}: {err:?}");
-            assert!(
-                err.message.contains(&format!(
-                    "HTTP {expected_status} bad\\n\\u{{1b}}]52;c;clipboard\\u{{7}}"
-                )),
-                "{tag}: {}",
-                err.message
-            );
+            // A followed redirect's reply is never previewed, nor its target path shown.
+            let expected = if tag == "redir600" {
+                format!("(redirected to http://{}): HTTP 600", r.registry)
+            } else {
+                format!("HTTP {expected_status} bad\\n\\u{{1b}}]52;c;clipboard\\u{{7}}")
+            };
+            assert!(err.message.contains(&expected) && !err.message.contains("target600"), "{tag}: {}", err.message);
             assert!(!err.message.contains(['\n', '\x1b', '\x07']), "{tag}: {}", err.message);
             assert!(!err.message.contains("hidden-after-limit"), "{tag}: {}", err.message);
         }
@@ -1934,7 +2138,7 @@ mod tests {
         // 2b. PR #48's token error path (status > 599 with stalled 10 MiB OSC-52 body) maps
         // through `auth_err` without reading or echoing the response body.
         let token_body = body_bytes.clone();
-        let server = StalledServer::spawn(move |addr, path| {
+        let server = stalled_server(move |addr, path| {
             if path.starts_with("/secret-token-path") {
                 (600, Vec::new(), declared, token_body.clone())
             } else {
@@ -1952,9 +2156,6 @@ mod tests {
             }
         });
         let r = Reference::parse(&format!("{}/x:1", server.addr)).unwrap();
-        let _deadline = crate::process::deadline_scope(Some(
-            std::time::Instant::now() + Duration::from_secs(5),
-        ));
         let err = Client::default()
             .with_credentials(env(None, None, None))
             .resolve(&r)
@@ -1979,7 +2180,7 @@ mod tests {
         .unwrap();
         let manifest_digest = format!("sha256:{}", sha256_hex(&manifest));
         let blob_body = body_bytes;
-        let server = StalledServer::spawn(move |_, path| {
+        let server = stalled_server(move |_, path| {
             if path.contains("/manifests/") {
                 (200, Vec::new(), None, manifest.clone())
             } else {
@@ -1988,9 +2189,6 @@ mod tests {
         });
         let r = Reference::parse(&format!("{}/x@{manifest_digest}", server.addr)).unwrap();
         let dest = tempfile::tempdir().unwrap();
-        let _deadline = crate::process::deadline_scope(Some(
-            std::time::Instant::now() + Duration::from_secs(5),
-        ));
         let err = Client::default()
             .with_credentials(env(None, None, None))
             .pull(&r, &manifest_digest, &dest.path().join("oci-x"))
@@ -2610,11 +2808,25 @@ mod tests {
         );
     }
 
-    /// Lookups that stall like an unresponsive resolver until `open` is called.
+    /// How long a stalled lookup or fixture body waits before giving up on its own. It is only
+    /// a failsafe for a broken fixture: timing assertions use the deadline under test.
+    const STALL: Duration = Duration::from_secs(60);
+
+    /// How far past its deadline a wait cut short may return on a loaded machine.
+    const SCHEDULING_SLACK: Duration = Duration::from_millis(1500);
+
+    /// Lookups that stall like an unresponsive resolver until `open` is called, or until they
+    /// are dropped, so a failed assertion leaves no lookup thread parked.
     struct StalledLookups {
         open: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
         calls: Arc<AtomicUsize>,
         running: &'static AtomicUsize,
+    }
+
+    impl Drop for StalledLookups {
+        fn drop(&mut self) {
+            self.open();
+        }
     }
 
     impl StalledLookups {
@@ -2633,8 +2845,8 @@ mod tests {
                 lookup: Arc::new(move |_| {
                     if calls.fetch_add(1, Ordering::SeqCst) >= answered {
                         let (lock, cvar) = &*open;
-                        let guard = lock.lock().unwrap();
-                        drop(cvar.wait_timeout_while(guard, Duration::from_secs(20), |open| !*open).unwrap());
+                        let guard = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        drop(cvar.wait_timeout_while(guard, STALL, |open| !*open));
                     }
                     Ok(vec![addr])
                 }),
@@ -2644,15 +2856,25 @@ mod tests {
         }
 
         fn open(&self) {
-            *self.open.0.lock().unwrap() = true;
+            *self.open.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
             self.open.1.notify_all();
         }
 
         fn wait_until_finished(&self) {
-            let until = std::time::Instant::now() + Duration::from_secs(10);
+            let until = std::time::Instant::now() + Duration::from_secs(30);
             while self.running.load(Ordering::SeqCst) > 0 {
                 assert!(std::time::Instant::now() < until, "abandoned lookups never finished");
                 std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        /// Waits until `n` lookups have begun: an abandoned lookup's thread may start after
+        /// its caller has already given up on it.
+        fn wait_for_calls(&self, n: usize) {
+            let until = std::time::Instant::now() + Duration::from_secs(30);
+            while self.calls.load(Ordering::SeqCst) < n {
+                assert!(std::time::Instant::now() < until, "{n} lookups never began");
+                std::thread::sleep(Duration::from_millis(1));
             }
         }
     }
@@ -2662,17 +2884,22 @@ mod tests {
         let lookups = StalledLookups::new();
         let addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
         let resolver = lookups.resolver(0, addr, 2);
+        // A stalled lookup holds its caller only as long as the caller allows.
+        let limit = Duration::from_millis(200);
         for _ in 0..2 {
             let start = std::time::Instant::now();
-            let err = resolver.resolve_within("stalled.test:443", Duration::from_millis(200)).unwrap_err();
+            let err = resolver.resolve_within("stalled.test:443", limit).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
-            assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+            assert!(start.elapsed() < limit + SCHEDULING_SLACK, "{:?}", start.elapsed());
         }
-        // Both abandoned lookups still run; a third is refused at once rather than add a thread.
+        lookups.wait_for_calls(2);
+        // Both abandoned lookups still run; a third is refused rather than add a thread. Being
+        // refused waits for nothing, so it must not take anywhere near its own limit, which
+        // is only long enough to tell a refusal from a lookup that began and timed out.
         let start = std::time::Instant::now();
         let err = resolver.resolve_within("stalled.test:443", Duration::from_secs(5)).unwrap_err();
         assert!(err.to_string().contains("have not finished"), "{err}");
-        assert!(start.elapsed() < Duration::from_millis(500), "{:?}", start.elapsed());
+        assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
         assert_eq!(lookups.calls.load(Ordering::SeqCst), 2);
         assert_eq!(lookups.running.load(Ordering::SeqCst), 2);
         // Addresses need no lookup, and an exhausted deadline starts none.
@@ -2683,145 +2910,243 @@ mod tests {
         // Once the resolver answers, the abandoned lookups end and free their places.
         lookups.open();
         lookups.wait_until_finished();
-        assert_eq!(resolver.resolve_within("stalled.test:443", Duration::from_secs(5)).unwrap(), [addr]);
+        assert_eq!(resolver.resolve_within("stalled.test:443", STALL).unwrap(), [addr]);
         assert_eq!(lookups.running.load(Ordering::SeqCst), 0);
     }
 
-    /// A registry at `127.0.0.1:<port>`, reached as `localhost:<port>`. `/auth` is challenged
-    /// by a token service on the same origin, `/redirect` moves, `/body` never sends its body.
-    /// Returns the address and every request path received.
-    fn registry() -> (SocketAddr, Arc<std::sync::Mutex<Vec<String>>>) {
+    /// A loopback listener for fixtures, shown as its address. Its accept loop polls a stop
+    /// flag rather than waiting for a wake-up connection, and dropping it joins that loop and
+    /// every connection it served (each given the flag), so no fixture outlives its test.
+    ///
+    /// Whatever a fixture records about its connections is complete only once its listener
+    /// has been dropped: a connection is recorded by its own thread, some time after the
+    /// client was answered or gave up. Stopping therefore first serves every connection
+    /// already queued, so one the client had made is never lost unrecorded.
+    struct Loopback {
+        addr: SocketAddr,
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Loopback {
+        fn serve(serve: impl Fn(std::net::TcpStream, &AtomicBool) + Send + Sync + 'static) -> Self {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stopped = stop.clone();
+            let serve = Arc::new(serve);
+            let handle = std::thread::spawn(move || {
+                let mut workers = Vec::new();
+                loop {
+                    // Read before accepting: an empty queue ends the loop only if it was
+                    // empty after the stop was asked for.
+                    let stopping = stopped.load(Ordering::SeqCst);
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            // Bounds the join should a client connect and never finish its request.
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+                            let (serve, stopped) = (serve.clone(), stopped.clone());
+                            workers.push(std::thread::spawn(move || serve(stream, &stopped)));
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock && !stopping => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+                for worker in workers {
+                    let _ = worker.join();
+                }
+            });
+            Self { addr, stop, handle: Some(handle) }
+        }
+    }
+
+    impl std::fmt::Display for Loopback {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            self.addr.fmt(f)
+        }
+    }
+
+    impl Drop for Loopback {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    /// A registry at `127.0.0.1:<port>`, reached as `localhost:<port>`. `<repo>/manifests/auth`
+    /// is challenged by a token service at `<repo>/token` on the same origin, `/redirect` moves
+    /// to `moved`, and every 200 (the `/body` case) never sends its body until the registry is
+    /// dropped. Returns the registry and every request path received, which is every request
+    /// made only once the registry has been dropped.
+    fn registry() -> (Loopback, Arc<std::sync::Mutex<Vec<String>>>) {
         use std::io::{BufRead, BufReader, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
         let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
         let log = seen.clone();
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { return };
-                let log = log.clone();
-                std::thread::spawn(move || {
-                    let mut reader = BufReader::new(stream.try_clone().unwrap());
-                    let mut line = String::new();
-                    reader.read_line(&mut line).unwrap();
-                    let path = line.split_whitespace().nth(1).unwrap_or_default().to_string();
-                    let mut header = String::new();
-                    while reader.read_line(&mut header).unwrap_or(0) > 0 && header != "\r\n" {
-                        header.clear();
-                    }
-                    log.lock().unwrap().push(path.clone());
-                    let port = addr.port();
-                    let head = if path.ends_with("/auth") {
-                        format!("401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"http://localhost:{port}/token\"\r\nContent-Length: 0")
-                    } else if path.ends_with("/redirect") {
-                        "307 Moved\r\nLocation: /v2/x/manifests/moved\r\nContent-Length: 0".into()
-                    } else {
-                        "200 OK\r\nContent-Length: 100".into()
-                    };
-                    let _ = write!(stream, "HTTP/1.1 {head}\r\nConnection: close\r\n\r\n");
-                    // The body is never sent; the connection stays open well past any deadline.
-                    std::thread::sleep(Duration::from_secs(10));
-                });
+        let server = Loopback::serve(move |mut stream, stopped| {
+            let port = stream.local_addr().unwrap().port();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                return;
+            }
+            let path = line.split_whitespace().nth(1).unwrap_or_default().to_string();
+            let mut header = String::new();
+            while reader.read_line(&mut header).unwrap_or(0) > 0 && header != "\r\n" {
+                header.clear();
+            }
+            log.lock().unwrap().push(path.clone());
+            let (head, stall) = if let Some(repo) = path.strip_suffix("/manifests/auth") {
+                (format!("401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"http://localhost:{port}{repo}/token\"\r\nContent-Length: 0"), false)
+            } else if path.ends_with("/redirect") {
+                ("307 Moved\r\nLocation: moved\r\nContent-Length: 0".into(), false)
+            } else {
+                ("200 OK\r\nContent-Length: 100".into(), true)
+            };
+            let _ = write!(stream, "HTTP/1.1 {head}\r\nConnection: close\r\n\r\n");
+            // The body is never sent; the connection stays open well past any deadline.
+            let until = std::time::Instant::now() + STALL;
+            while stall && !stopped.load(Ordering::SeqCst) && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
             }
         });
-        (addr, seen)
+        (server, seen)
     }
 
     #[test]
     fn registry_requests_end_at_the_deadline_whatever_they_wait_for() {
-        let (addr, seen) = registry();
-        let port = addr.port();
-        // (path, lookups answered before the resolver stalls, what was cut short)
+        let (registry, seen) = registry();
+        let (addr, port) = (registry.addr, registry.addr.port());
+        // Each attempt: its name, its repository, whether its phase began, and the requests it
+        // makes before that phase. They are compared with the registry's log after the loop,
+        // once the registry is closed: only then has every request made been logged.
+        let mut attempts = Vec::new();
+        // (path, lookups answered before the resolver stalls, what was cut short). The stalled
+        // lookup's answer would lead to a request for `manifests/latest`, `token` and
+        // `manifests/moved` in turn.
         for (path, answered, cut_short) in [
             ("latest", 0, "did not finish in time"),
             ("auth", 1, "did not finish in time"),
             ("redirect", 1, "did not finish in time"),
             ("body", 1, "timeout: global"),
         ] {
-            let lookups = StalledLookups::new();
-            let client = Client::with_resolver(lookups.resolver(answered, addr, MAX_LOOKUPS))
-                .with_credentials(env(None, None, None));
-            let url = format!("http://localhost:{port}/v2/x/manifests/{path}");
-            let requests = seen.lock().unwrap().len();
-            let start = std::time::Instant::now();
-            let result = {
-                let _deadline = crate::process::deadline_scope(Some(start + Duration::from_millis(300)));
-                client.send("GET", &url, None, None).and_then(Client::read_limited)
-            };
-            let took = start.elapsed();
-            let err = result.unwrap_err();
-            assert!(took < Duration::from_secs(2), "{path}: {took:?}");
-            assert!(err.message.contains(cut_short), "{path}: {err:?}");
-            assert_eq!(lookups.calls.load(Ordering::SeqCst), answered + usize::from(path != "body"), "{path}");
+            // The deadline must pass inside the phase under test. Whether a slow scheduler
+            // spent it before that phase began is told by the phase's entry (its stalled lookup
+            // began, or the response head arrived), never by the clock, and only that case is
+            // retried, with a longer deadline. Every attempt, retried or not, must still end
+            // within its own deadline plus scheduling slack.
+            let mut deadline = Duration::from_millis(300);
+            for attempt in 0.. {
+                let lookups = StalledLookups::new();
+                let client = Client::with_resolver(lookups.resolver(answered, addr, MAX_LOOKUPS))
+                    .with_credentials(env(None, None, None));
+                // Each attempt names its own repository, and its token service lives under
+                // it, so every request is told apart by attempt.
+                let repo = format!("/v2/{path}-{attempt}/");
+                let url = format!("http://localhost:{port}{repo}manifests/{path}");
+                let start = std::time::Instant::now();
+                let (headed, result) = {
+                    let _deadline = crate::process::deadline_scope(Some(start + deadline));
+                    match client.send("GET", &url, None, None) {
+                        Ok(resp) => (true, Client::read_limited(resp)),
+                        Err(err) => (false, Err(err)),
+                    }
+                };
+                let took = start.elapsed();
+                assert!(took < deadline + SCHEDULING_SLACK, "{path}: took {took:?} for a {deadline:?} deadline: {result:?}");
 
-            // A lookup answering late makes no request with what it found.
-            lookups.open();
-            lookups.wait_until_finished();
-            let after = seen.lock().unwrap()[requests..].to_vec();
-            assert_eq!(after.len(), answered.max(usize::from(path == "body")), "{path}: {after:?}");
+                // The stalled lookup now answers, late. Phase entry is counted once every
+                // lookup thread has run, however late it started: a thread only starts for a
+                // caller with time left.
+                lookups.open();
+                lookups.wait_until_finished();
+                let entered = headed || lookups.calls.load(Ordering::SeqCst) > answered;
+                let before: Vec<String> = (answered > 0).then(|| format!("{repo}manifests/{path}")).into_iter().collect();
+                attempts.push((format!("{path}-{attempt}"), repo, entered, before));
+
+                if !entered {
+                    assert!(deadline < Duration::from_secs(10), "{path}: phase never began: {result:?}");
+                    deadline *= 2;
+                    continue;
+                }
+                let err = result.unwrap_err();
+                assert!(err.message.contains(cut_short), "{path}: {err:?}");
+                assert_eq!(lookups.calls.load(Ordering::SeqCst), answered + usize::from(path != "body"), "{path}");
+                break;
+            }
         }
+        // A lookup answering late makes no request with what it found, then or later: every
+        // attempt, retried ones included, made the requests before its phase and no other.
+        // Closing the registry first serves every connection made and joins every thread
+        // that logs one, so no request already made is still to be logged.
+        drop(registry);
+        let all = seen.lock().unwrap().clone();
+        for (name, repo, entered, before) in &attempts {
+            let made: Vec<String> = all.iter().filter(|p| p.starts_with(repo.as_str())).cloned().collect();
+            assert!(before.starts_with(&made), "{name}: a late lookup made a request: {made:?}");
+            assert!(!entered || made == *before, "{name}: its phase began without {before:?}: {made:?}");
+        }
+        assert!(all.iter().all(|p| attempts.iter().any(|a| p.starts_with(a.1.as_str()))), "a request for no attempt: {all:?}");
     }
 
     type RequestLog = Arc<std::sync::Mutex<Vec<(String, String)>>>;
 
-    /// Minimal loopback HTTP server for status-handling tests: returns `(addr, requests)`.
+    /// Minimal loopback HTTP server for status-handling tests: returns `(server, requests)`.
     fn status_server(
         handler: impl Fn(SocketAddr, &str, &str) -> (u16, Vec<(String, String)>, Vec<u8>)
             + Send
             + Sync
             + 'static,
-    ) -> (SocketAddr, RequestLog) {
+    ) -> (Loopback, RequestLog) {
         use std::io::{BufRead, BufReader, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
         let seen: RequestLog = Arc::default();
         let log = seen.clone();
-        let handler = Arc::new(handler);
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { return };
-                let (log, handler) = (log.clone(), handler.clone());
-                std::thread::spawn(move || {
-                    let mut reader = BufReader::new(stream.try_clone().unwrap());
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                        return;
+        let server = Loopback::serve(move |mut stream, _| {
+            let addr = stream.local_addr().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                return;
+            }
+            let mut parts = line.split_whitespace();
+            let method = parts.next().unwrap_or_default().to_string();
+            let path = parts.next().unwrap_or_default().to_string();
+            let mut content_length = 0usize;
+            let mut header = String::new();
+            while reader.read_line(&mut header).unwrap_or(0) > 0 && header != "\r\n" {
+                if let Some((k, v)) = header.split_once(':') {
+                    if k.eq_ignore_ascii_case("content-length") {
+                        content_length = v.trim().parse().unwrap_or(0);
                     }
-                    let mut parts = line.split_whitespace();
-                    let method = parts.next().unwrap_or_default().to_string();
-                    let path = parts.next().unwrap_or_default().to_string();
-                    let mut content_length = 0usize;
-                    let mut header = String::new();
-                    while reader.read_line(&mut header).unwrap_or(0) > 0 && header != "\r\n" {
-                        if let Some((k, v)) = header.split_once(':') {
-                            if k.eq_ignore_ascii_case("content-length") {
-                                content_length = v.trim().parse().unwrap_or(0);
-                            }
-                        }
-                        header.clear();
-                    }
-                    if content_length > 0 {
-                        let mut discard = vec![0u8; content_length];
-                        let _ = reader.read_exact(&mut discard);
-                    }
-                    log.lock().unwrap().push((method.clone(), path.clone()));
-                    let (status, headers, body) = handler(addr, &method, &path);
-                    let mut head = format!(
-                        "HTTP/1.1 {status} Fixture\r\nConnection: close\r\nContent-Length: {}\r\n",
-                        body.len()
-                    );
-                    for (k, v) in headers {
-                        head.push_str(&format!("{k}: {v}\r\n"));
-                    }
-                    head.push_str("\r\n");
-                    let _ = stream.write_all(head.as_bytes());
-                    if method != "HEAD" {
-                        let _ = stream.write_all(&body);
-                    }
-                });
+                }
+                header.clear();
+            }
+            if content_length > 0 {
+                let mut discard = vec![0u8; content_length];
+                let _ = reader.read_exact(&mut discard);
+            }
+            log.lock().unwrap().push((method.clone(), path.clone()));
+            let (status, headers, body) = handler(addr, &method, &path);
+            let mut head = format!(
+                "HTTP/1.1 {status} Fixture\r\nConnection: close\r\nContent-Length: {}\r\n",
+                body.len()
+            );
+            for (k, v) in headers {
+                head.push_str(&format!("{k}: {v}\r\n"));
+            }
+            head.push_str("\r\n");
+            let _ = stream.write_all(head.as_bytes());
+            if method != "HEAD" {
+                let _ = stream.write_all(&body);
             }
         });
-        (addr, seen)
+        (server, seen)
     }
 
     #[test]
@@ -2875,7 +3200,7 @@ mod tests {
 
         // 3. Blob HEAD returning 600 must not mark the blob present; manifest PUT returning 600
         // must fail publish instead of reporting success.
-        let (addr, seen) = status_server(move |_, method, path| match (method, path) {
+        let (server, seen) = status_server(move |_, method, path| match (method, path) {
             ("HEAD", p) if p.contains("/blobs/") => (600, Vec::new(), Vec::new()),
             ("POST", p) if p.contains("/blobs/uploads/") => (
                 202,
@@ -2887,10 +3212,12 @@ mod tests {
             _ => (404, Vec::new(), Vec::new()),
         });
         let dir = bundle_dir();
-        let r = Reference::parse(&format!("{addr}/bundle:1")).unwrap();
+        let r = Reference::parse(&format!("{server}/bundle:1")).unwrap();
         let err = Client::default().push(dir.path(), &r, "x", None, true).unwrap_err();
         assert_eq!(err.code, "oci_failed", "{err:?}");
         assert!(err.message.contains("HTTP 600"), "{}", err.message);
+        // The log is read once the server is closed, when every request made is in it.
+        drop(server);
         let requests = seen.lock().unwrap().clone();
         assert!(
             requests.iter().any(|(m, p)| m == "POST" && p.contains("/blobs/uploads/")),
@@ -3744,5 +4071,574 @@ mod tests {
         let st = state.lock().unwrap();
         assert_eq!(*st.writes.last().unwrap(), global_timeout);
         assert_eq!(*st.reads.last().unwrap(), global_timeout);
+    }
+}
+
+/// Signed URLs, credentials, archive names and compressed error bodies in diagnostics.
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::*;
+    use crate::error::shown_archive_chars_within;
+    use std::io::{BufRead, BufReader, Cursor, Write};
+
+    fn no_credentials() -> CredentialEnv {
+        CredentialEnv { username: None, password: None, registry: None }
+    }
+
+    type Reply = (u16, Vec<(String, String)>, Vec<u8>);
+
+    /// Answers requests with `handler(addr, method, path, headers)`, keeping each connection open
+    /// for more until the client closes it, and counts the connections it accepts.
+    struct Registry {
+        addr: SocketAddr,
+        connections: Arc<AtomicUsize>,
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Registry {
+        fn spawn(handler: impl Fn(SocketAddr, &str, &str, &str) -> Reply + Send + Sync + 'static) -> Self {
+            Self::spawn_raw(move |addr, method, path, headers| {
+                let (status, extra, body) = handler(addr, method, path, headers);
+                let mut reply = format!("HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\n", body.len());
+                for (k, v) in extra {
+                    reply.push_str(&format!("{k}: {v}\r\n"));
+                }
+                reply.push_str("\r\n");
+                let mut reply = reply.into_bytes();
+                reply.extend_from_slice(&body);
+                reply
+            })
+        }
+
+        /// Like [`Registry::spawn`], with `respond` writing the whole response itself.
+        fn spawn_raw(respond: impl Fn(SocketAddr, &str, &str, &str) -> Vec<u8> + Send + Sync + 'static) -> Self {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let connections = Arc::new(AtomicUsize::new(0));
+            let accepted = connections.clone();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stopped = stop.clone();
+            let respond = Arc::new(respond);
+            let handle = std::thread::spawn(move || {
+                let mut workers = Vec::new();
+                for stream in listener.incoming() {
+                    if stopped.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let Ok(mut stream) = stream else { break };
+                    accepted.fetch_add(1, Ordering::SeqCst);
+                    let respond = respond.clone();
+                    workers.push(std::thread::spawn(move || {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+                        let Ok(clone) = stream.try_clone() else { return };
+                        let mut reader = BufReader::new(clone);
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                                return;
+                            }
+                            let mut parts = line.split_whitespace();
+                            let method = parts.next().unwrap_or_default().to_string();
+                            let path = parts.next().unwrap_or_default().to_string();
+                            let (mut length, mut headers, mut header) = (0usize, String::new(), String::new());
+                            while reader.read_line(&mut header).unwrap_or(0) > 0 && header != "\r\n" {
+                                if let Some((k, v)) = header.split_once(':') {
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        length = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                                headers.push_str(&header);
+                                header.clear();
+                            }
+                            let _ = reader.read_exact(&mut vec![0u8; length]);
+                            if stream.write_all(&respond(addr, &method, &path, &headers)).is_err() {
+                                return;
+                            }
+                            let _ = stream.flush();
+                        }
+                    }));
+                }
+                for worker in workers {
+                    let _ = worker.join();
+                }
+            });
+            Self { addr, connections, stop, handle: Some(handle) }
+        }
+
+        fn connections(&self) -> usize {
+            self.connections.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for Registry {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            let _ = std::net::TcpStream::connect_timeout(&self.addr, Duration::from_secs(1));
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn client() -> Client {
+        Client::default().with_credentials(no_credentials())
+    }
+
+    /// Neither `err`'s message, its hint, nor what CLI JSON and MCP serialize contains a secret.
+    fn assert_hidden(err: &StackError, label: &str, hidden: &[&str]) {
+        let shown = format!("{err}\n{}", serde_json::to_string(err).unwrap());
+        for secret in hidden {
+            assert!(!shown.contains(secret), "{label}: leaked {secret:?} in {shown}");
+        }
+    }
+
+    #[test]
+    fn registry_errors_name_server_chosen_locations_by_origin_alone() {
+        let garbage = Registry::spawn_raw(|_, _, _, _| b"NOT HTTP AT ALL\r\n\r\n".to_vec());
+        let elsewhere = garbage.addr;
+        let server = Registry::spawn(move |_, method, path, _| match (method, path) {
+            ("GET", "/v2/x/manifests/signed") => (
+                307,
+                vec![("Location".into(), "/storage/secret-object-path?X-Amz-Signature=secret-signature".into())],
+                Vec::new(),
+            ),
+            ("GET", "/v2/x/manifests/broken") => (
+                302,
+                vec![("Location".into(), format!("http://{elsewhere}/secret-broken-path?token=secret-broken"))],
+                Vec::new(),
+            ),
+            ("POST", "/v2/x/blobs/uploads/") => (
+                202,
+                vec![("Location".into(), "/v2/x/blobs/uploads/secret-session?_state=secret-upload-state".into())],
+                Vec::new(),
+            ),
+            ("HEAD", _) => (404, Vec::new(), Vec::new()),
+            _ => (500, Vec::new(), b"storage failed".to_vec()),
+        });
+
+        // A redirect target that fails is named by its origin, after Stack's own request.
+        let r = Reference::parse(&format!("{}/x:signed", server.addr)).unwrap();
+        let err = client().resolve(&r).unwrap_err();
+        assert_eq!(err.code, "oci_failed", "{err:?}");
+        let origin = format!("http://{}", server.addr);
+        assert_eq!(err.message, format!("GET {origin}/v2/x/manifests/signed (redirected to {origin}): HTTP 500"));
+        assert_hidden(&err, "redirect status", &["secret-object-path", "secret-signature", "storage"]);
+
+        // So is one on another origin that does not speak HTTP.
+        let r = Reference::parse(&format!("{}/x:broken", server.addr)).unwrap();
+        let err = client().resolve(&r).unwrap_err();
+        assert_eq!(err.code, "oci_unreachable", "{err:?}");
+        let prefix = format!("GET {origin}/v2/x/manifests/broken (redirected to http://{elsewhere}): ");
+        assert!(err.message.starts_with(&prefix), "{}", err.message);
+        assert_hidden(&err, "redirect transport", &["secret-broken", "token"]);
+
+        // An upload location's path and state, and the digest Stack appends, stay out of a
+        // failed PUT.
+        let r = Reference::parse(&format!("{}/x:1", server.addr)).unwrap();
+        let err = client().upload(&r, b"blob").unwrap_err();
+        assert_eq!(err.code, "oci_failed", "{err:?}");
+        assert_eq!(err.message, format!("PUT the upload location at {origin}: HTTP 500"));
+        assert_hidden(&err, "upload", &["secret-session", "secret-upload-state", "_state", "digest=", "sha256"]);
+        drop(server);
+        drop(garbage);
+
+        let url = Url::parse("https://registry.example/v2/x?sig=secret#secret-fragment").unwrap();
+        assert_eq!(shown_url(&url), "https://registry.example/v2/x");
+        let reason = transport_reason(ureq::Error::BadUri("https://registry.example/?sig=secret is missing host".into()));
+        assert!(!reason.contains("secret"), "{reason}");
+    }
+
+    #[test]
+    fn error_bodies_that_echo_a_signed_url_or_a_token_never_reach_the_error() {
+        const TOKEN: &str = "secret-bearer-token";
+        let server = Registry::spawn(|addr, method, path, headers| match (method, path) {
+            ("GET", "/v2/x/manifests/signed") => (
+                302,
+                vec![("Location".into(), "/v2/x/storage?sig=secret-signature".into())],
+                Vec::new(),
+            ),
+            ("GET", "/v2/x/storage?sig=secret-signature") => (
+                403,
+                Vec::new(),
+                br#"{"errors":[{"code":"DENIED","message":"request GET /v2/x/storage?sig=secret-signature refused"}]}"#.to_vec(),
+            ),
+            ("GET", "/v2/x/manifests/opaque") => (302, vec![("Location".into(), "/v2/x/blobs/secret-capability-path".into())], Vec::new()),
+            ("GET", "/v2/x/blobs/secret-capability-path") => (
+                500,
+                Vec::new(),
+                br#"{"errors":[{"code":"BLOB_UNKNOWN","message":"no /v2/x/blobs/secret-capability-path"},{"code":"A1B2C3D4E5F6SECRET"}]}"#.to_vec(),
+            ),
+            ("GET", "/token?service=registry") => (200, Vec::new(), format!(r#"{{"token":"{TOKEN}"}}"#).into_bytes()),
+            ("GET", "/v2/x/manifests/private") if headers.contains(&format!("Bearer {TOKEN}")) => (
+                403,
+                Vec::new(),
+                format!(
+                    r#"{{"errors":[{{"code":"DENIED","message":"Authorization: Bearer {TOKEN} lacks pull"}},{{"code":"NAME_UNKNOWN"}},{{"code":"{TOKEN}"}},{{"code":"BAD\u001b[31m"}},{{"code":"{}"}}]}}"#,
+                    "A".repeat(33)
+                )
+                .into_bytes(),
+            ),
+            ("GET", "/v2/x/manifests/private") => (
+                401,
+                vec![("WWW-Authenticate".into(), format!(r#"Bearer realm="http://{addr}/token",service="registry""#))],
+                Vec::new(),
+            ),
+            _ => (500, Vec::new(), b"unexpected".to_vec()),
+        });
+
+        // A signed redirect target echoed back by the storage service.
+        let r = Reference::parse(&format!("{}/x:signed", server.addr)).unwrap();
+        let err = client().resolve(&r).unwrap_err();
+        assert_eq!(err.code, "oci_unauthorized", "{err:?}");
+        assert!(err.message.ends_with("HTTP 403 (DENIED)"), "{}", err.message);
+        assert_hidden(&err, "signed redirect", &["secret-signature", "sig=", "storage", "refused"]);
+
+        // An anonymous redirect on the registry's own origin, without a query, whose path the
+        // reply echoes; a code shaped like the spec's but not among them is dropped too.
+        let r = Reference::parse(&format!("{}/x:opaque", server.addr)).unwrap();
+        let err = client().resolve(&r).unwrap_err();
+        assert!(err.message.ends_with("HTTP 500 (BLOB_UNKNOWN)"), "{}", err.message);
+        assert_hidden(&err, "same-origin redirect", &["secret-capability-path", "A1B2C3D4E5F6SECRET", "blobs"]);
+
+        // A bearer token echoed back by the registry: only the spec's codes survive.
+        let r = Reference::parse(&format!("{}/x:private", server.addr)).unwrap();
+        let err = client().resolve(&r).unwrap_err();
+        drop(server);
+        assert_eq!(err.code, "oci_unauthorized", "{err:?}");
+        let origin = format!("http://{}", r.registry);
+        assert_eq!(err.message, format!("GET {origin}/v2/x/manifests/private: HTTP 403 (DENIED, NAME_UNKNOWN)"));
+        assert_hidden(&err, "bearer token", &[TOKEN, "Bearer", "Authorization", "lacks", "AAAA", "\u{1b}"]);
+
+        assert_eq!(registry_error_codes(b"not json"), Vec::<&str>::new());
+        assert_eq!(registry_error_codes(br#"{"errors":[{"code":"ABCDEF0123456789"},{"code":"denied"}]}"#), Vec::<&str>::new());
+        assert_eq!(
+            registry_error_codes(
+                br#"{"errors":[{"code":"DENIED"},{"code":"DENIED"},{"code":"NAME_UNKNOWN"},{"code":"SECRET"},{"code":"UNAUTHORIZED"},{"code":"TOOMANYREQUESTS"},{"code":"UNSUPPORTED"}]}"#
+            ),
+            ["DENIED", "NAME_UNKNOWN", "UNAUTHORIZED", "TOOMANYREQUESTS"]
+        );
+    }
+
+    /// Always has `fill` more bytes to deliver, like a socket with a sender that never stops.
+    #[derive(Debug)]
+    struct Firehose {
+        buffers: LazyBuffers,
+        delivered: usize,
+    }
+
+    impl Transport for Firehose {
+        fn buffers(&mut self) -> &mut dyn Buffers {
+            &mut self.buffers
+        }
+
+        fn transmit_output(&mut self, _: usize, _: NextTimeout) -> std::result::Result<(), ureq::Error> {
+            Ok(())
+        }
+
+        fn await_input(&mut self, _: NextTimeout) -> std::result::Result<bool, ureq::Error> {
+            let free = self.buffers.input_append_buf();
+            free.fill(b'x');
+            let n = free.len();
+            self.buffers.input_appended(n);
+            self.delivered += n;
+            Ok(n > 0)
+        }
+
+        fn is_open(&mut self) -> bool {
+            true
+        }
+
+        fn is_tls(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn the_wire_cap_hands_over_exactly_its_budget_however_large_the_refills() {
+        const FILL: usize = 128 * 1024;
+        let mut transport = WireCapTransport::new(Firehose { buffers: LazyBuffers::new(FILL, 64), delivered: 0 }, FILL);
+        let drain = |t: &mut WireCapTransport<Firehose>| {
+            let n = Buffers::input(t).len();
+            t.input_consume(n);
+            n
+        };
+
+        // Unarmed, a refill passes through whole.
+        assert!(transport.await_input(NextTimeout::default()).unwrap());
+        assert_eq!(drain(&mut transport), FILL);
+
+        // Armed, refills stop at the budget to the byte, then fail.
+        let mut handed = 0;
+        {
+            let _cap = WireCap::arm(MAX_ERROR_WIRE);
+            loop {
+                match transport.await_input(NextTimeout::default()) {
+                    Ok(_) => handed += drain(&mut transport),
+                    Err(e) => {
+                        assert!(e.to_string().contains("error body read limit reached"), "{e}");
+                        break;
+                    }
+                }
+            }
+        }
+        assert_eq!(handed as u64, MAX_ERROR_WIRE);
+        assert!(transport.inner.delivered - FILL <= FILL, "read ahead at most one refill");
+        // What was read ahead but not handed over keeps the connection out of the pool, even
+        // though ureq's own buffer is empty.
+        assert!(Buffers::input(&transport).is_empty());
+        assert!(!transport.is_open());
+
+        // Disarmed again, what was read ahead flows as before, and the connection is reusable
+        // once nothing is left behind.
+        assert_eq!(ERROR_WIRE_LEFT.get(), None);
+        assert!(transport.await_input(NextTimeout::default()).unwrap());
+        assert!(drain(&mut transport) > MAX_ERROR_WIRE as usize);
+        assert!(transport.inner.buffers.input().is_empty());
+        assert!(transport.is_open());
+    }
+
+    /// A gzip stream of one stored block holding `text` behind `empty` empty stored blocks, each
+    /// five bytes of input that decode to nothing.
+    fn gzip_with_empty_blocks(empty: usize, text: &[u8]) -> Vec<u8> {
+        let mut gz = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
+        for _ in 0..empty {
+            gz.extend_from_slice(&[0x00, 0x00, 0x00, 0xff, 0xff]);
+        }
+        let len = text.len() as u16;
+        gz.push(0x01);
+        gz.extend_from_slice(&len.to_le_bytes());
+        gz.extend_from_slice(&(!len).to_le_bytes());
+        gz.extend_from_slice(text);
+        let mut crc = flate2::Crc::new();
+        crc.update(text);
+        gz.extend_from_slice(&crc.sum().to_le_bytes());
+        gz.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        gz
+    }
+
+    #[test]
+    fn compressed_registry_error_bodies_stop_at_the_wire_cap() {
+        // 1 MiB of input that decodes to nothing comes before the text, far past what arrives
+        // with the headers (at most ureq's 128 KiB input buffer) plus the wire cap.
+        let oversized = gzip_with_empty_blocks(200_000, b"after-the-wire-cap");
+        let small = gzip_with_empty_blocks(4, b"compressed \x1b[31mpreview");
+        let server = Registry::spawn(move |_, _, path, _| {
+            let body = if path.ends_with("/oversized") { oversized.clone() } else { small.clone() };
+            (500, vec![("Content-Encoding".into(), "gzip".into())], body)
+        });
+
+        // A small compressed body is decoded and previewed, escaped.
+        let r = Reference::parse(&format!("{}/x:small", server.addr)).unwrap();
+        let err = client().resolve(&r).unwrap_err();
+        assert!(err.message.ends_with("HTTP 500 compressed \\u{1b}[31mpreview"), "{}", err.message);
+
+        // An oversized one stops at the cap, before its text is reached.
+        let r = Reference::parse(&format!("{}/x:oversized", server.addr)).unwrap();
+        let err = client().resolve(&r).unwrap_err();
+        drop(server);
+        assert_eq!(err.code, "oci_failed", "{err:?}");
+        assert!(err.message.contains("HTTP 500"), "{}", err.message);
+        assert!(!err.message.contains("after-the-wire-cap"), "{}", err.message);
+        // The cap holds only while an error body is read.
+        assert_eq!(ERROR_WIRE_LEFT.get(), None);
+    }
+
+    #[test]
+    fn the_wire_cap_never_reaches_a_later_response_on_the_same_client() {
+        // Larger than ureq's 128 KiB input buffer, so it needs refills after its headers.
+        let manifest: Vec<u8> = (0..512 * 1024).map(|i| b"0123456789abcdef"[i % 16]).collect();
+        let expected = format!("sha256:{}", sha256_hex(&manifest));
+        let oversized = gzip_with_empty_blocks(200_000, b"after-the-wire-cap");
+        let server = Registry::spawn(move |_, _, path, _| {
+            if path.ends_with("/small-error") {
+                (500, Vec::new(), b"small".to_vec())
+            } else if path.ends_with("/capped-error") {
+                (500, vec![("Content-Encoding".into(), "gzip".into())], oversized.clone())
+            } else {
+                (200, Vec::new(), manifest.clone())
+            }
+        });
+        let reference = |tag: &str| Reference::parse(&format!("{}/x:{tag}", server.addr)).unwrap();
+
+        // An error read to its end returns its connection to the pool, and the next response,
+        // 32 times the cap, comes whole over that same connection.
+        let client = client();
+        let err = client.resolve(&reference("small-error")).unwrap_err();
+        assert!(err.message.ends_with("HTTP 500 small"), "{}", err.message);
+        assert_eq!(client.resolve(&reference("ok")).unwrap(), expected);
+        assert_eq!(server.connections(), 1, "the connection was reused");
+
+        // A capped error, on that same connection, loses it; the next response comes whole over
+        // a new one.
+        let err = client.resolve(&reference("capped-error")).unwrap_err();
+        assert!(!err.message.contains("after-the-wire-cap"), "{}", err.message);
+        assert_eq!(server.connections(), 1, "the capped error reused the pooled connection");
+        assert_eq!(client.resolve(&reference("ok")).unwrap(), expected);
+        assert_eq!(server.connections(), 2, "the capped connection was not reused");
+        drop(client);
+        drop(server);
+    }
+
+    fn preview_of(body: &[u8]) -> String {
+        let resp = Response::builder()
+            .status(500)
+            .body(ureq::Body::builder().reader(Cursor::new(body.to_vec())))
+            .unwrap();
+        let err = oci_status_err("GET https://registry.example/v2/x", "https://registry.example", resp);
+        err.message
+            .strip_prefix("GET https://registry.example/v2/x: HTTP 500 ")
+            .unwrap_or_else(|| panic!("{}", err.message))
+            .to_string()
+    }
+
+    #[test]
+    fn registry_error_previews_replace_invalid_utf8_and_keep_whole_characters() {
+        // Invalid bytes become U+FFFD; C1 controls, which take two bytes, are escaped.
+        assert_eq!(preview_of(b"bad \xff \x80 \xe2\x82 end"), "bad \u{fffd} \u{fffd} \u{fffd} end");
+        assert_eq!(preview_of("csi \u{9b}31m".as_bytes()), "csi \\u{9b}31m");
+        // The 200-character preview never splits a multibyte character, and a character cut
+        // by the 1 KiB read limit lies beyond it.
+        let mut body = b"a".to_vec();
+        body.extend("é".repeat(600).as_bytes());
+        assert_eq!(body[MAX_ERROR_BODY as usize - 1], 0xc3, "the read limit cuts an é in half");
+        assert_eq!(preview_of(&body), format!("a{}", "é".repeat(199)));
+        let wide = "😀".repeat(300);
+        assert_eq!(preview_of(wide.as_bytes()), "😀".repeat(200));
+    }
+
+    #[test]
+    fn an_unreadable_file_from_a_pulled_layer_is_named_bounded_and_escaped() {
+        // SAFETY: reads the effective user id; cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipped: root reads a mode 000 file");
+            return;
+        }
+        // Each name fits a file system's 255 bytes; the path is longer than an error shows.
+        let name = format!("bad\n\x1b[31m{}/after-the-limit", "a".repeat(220));
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_mode(0o000);
+        header.set_size(1);
+        tar.append_data(&mut header, &name, b"x".as_slice()).unwrap();
+        let layer = gzip(tar.into_inner().unwrap());
+        let config = b"{}".to_vec();
+        let manifest = Client::manifest(&layer, &config, "hostile", None);
+        let manifest_digest = format!("sha256:{}", sha256_hex(&manifest));
+        let layer_digest = format!("sha256:{}", sha256_hex(&layer));
+        let (served_manifest, served_layer) = (manifest.clone(), layer.clone());
+        let server = Registry::spawn(move |_, _, path, _| {
+            if path.ends_with(&format!("/blobs/{layer_digest}")) {
+                (200, Vec::new(), served_layer.clone())
+            } else {
+                (200, Vec::new(), served_manifest.clone())
+            }
+        });
+        let r = Reference::parse(&format!("{}/x:1", server.addr)).unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let err = client().pull(&r, &manifest_digest, &cache.path().join("oci-x")).unwrap_err();
+        drop(server);
+        assert_eq!(err.code, "io", "{err:?}");
+        // What CLI JSON and MCP carry decodes to the same escaped text.
+        let json: Value = serde_json::from_str(&serde_json::to_string(&err).unwrap()).unwrap();
+        assert_eq!(json["message"].as_str(), Some(err.message.as_str()));
+        assert!(!err.message.chars().any(char::is_control), "{:?}", err.message);
+        assert!(err.message.contains("/bad\\n\\u{1b}[31maaa"), "{}", err.message);
+        assert!(err.message.contains("...: ") && !err.message.contains("after-the-limit"), "{}", err.message);
+        assert!(!cache.path().join("oci-x").exists(), "nothing is published");
+    }
+
+    /// A gzip-compressed tar holding one file whose name is the raw `name`.
+    fn layer_named(name: &[u8]) -> Vec<u8> {
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut long = tar::Header::new_gnu();
+        long.as_gnu_mut().unwrap().name[..13].copy_from_slice(b"././@LongLink");
+        long.set_entry_type(tar::EntryType::GNULongName);
+        long.set_mode(0o644);
+        long.set_size(name.len() as u64 + 1);
+        long.set_cksum();
+        let mut data = name.to_vec();
+        data.push(0);
+        tar.append(&long, data.as_slice()).unwrap();
+        let mut file = tar::Header::new_gnu();
+        file.as_gnu_mut().unwrap().name[0] = b'x';
+        file.set_entry_type(tar::EntryType::Regular);
+        file.set_mode(0o644);
+        file.set_size(1);
+        file.set_cksum();
+        tar.append(&file, b"x".as_slice()).unwrap();
+        gzip(tar.into_inner().unwrap())
+    }
+
+    fn gzip(bytes: Vec<u8>) -> Vec<u8> {
+        let mut gz = GzBuilder::new().write(Vec::new(), Compression::default());
+        gz.write_all(&bytes).unwrap();
+        gz.finish().unwrap()
+    }
+
+    /// Escaped, and at most [`MAX_SHOWN_ARCHIVE_TEXT`] characters beyond `fixed`, the message's
+    /// own words.
+    fn assert_terminal_safe(err: &StackError, label: &str, fixed: usize) {
+        assert_eq!(err.code, "bundle_invalid", "{label}: {err:?}");
+        assert!(!err.message.chars().any(char::is_control), "{label}: {:?}", err.message);
+        assert!(err.message.chars().count() <= fixed + MAX_SHOWN_ARCHIVE_TEXT, "{label}: {} characters", err.message.chars().count());
+    }
+
+    #[test]
+    fn archive_names_and_tar_errors_in_bundle_errors_are_bounded_and_escaped() {
+        let hostile = format!("\x1b]52;c;clipboard\x07\u{9b}31m\n{}after-the-limit", "a".repeat(1000));
+        let dir = tempfile::tempdir().unwrap();
+        let extract_err = |blob: Vec<u8>| extract(&blob, dir.path(), EXTRACT_LIMITS).unwrap_err();
+
+        // An entry that escapes the bundle.
+        let err = extract_err(layer_named(format!("../{hostile}").as_bytes()));
+        assert_terminal_safe(&err, "escape", "layer entry  escapes the bundle".len());
+        assert!(err.message.starts_with("layer entry ../\\u{1b}]52;c;clipboard\\u{7}\\u{9b}31m\\n"), "{}", err.message);
+        assert!(err.message.contains("aaa... escapes") && !err.message.contains("after-the-limit"), "{}", err.message);
+
+        // An entry under a name that is not UTF-8.
+        let mut name = b"\xff".to_vec();
+        name.extend_from_slice(hostile.as_bytes());
+        let err = extract_err(layer_named(&name));
+        assert_terminal_safe(&err, "non-UTF-8", "layer entry  is not valid UTF-8".len());
+        assert!(err.message.contains("\u{fffd}\\u{1b}]52;c;clipboard"), "{}", err.message);
+
+        // An entry inside an excluded directory, whose path and directory share the limit.
+        let padded = format!("{}.GIT", "\u{200c}".repeat(100));
+        let err = extract_err(layer_named(format!("{padded}/{hostile}").as_bytes()));
+        assert_terminal_safe(&err, "excluded", "layer entry  is inside , which bundles cannot contain".len());
+        assert!(err.message.starts_with("layer entry \\u{200c}"), "{}", err.message);
+        assert!(err.message.contains("... is inside \\u{200c}"), "{}", err.message);
+
+        // A tar error, which names the archive's own header path.
+        let mut header = tar::Header::new_old();
+        header.as_old_mut().name[..8].copy_from_slice(b"\x1b[2J\x9bbad");
+        header.as_old_mut().size = *b"not-a-size\0\0";
+        header.set_cksum();
+        let mut raw = header.as_bytes().to_vec();
+        raw.extend_from_slice(&[0; 1024]);
+        let err = extract_err(gzip(raw));
+        assert_terminal_safe(&err, "tar error", "cannot extract layer: ".len());
+        assert!(err.message.contains("\\u{1b}[2J"), "{}", err.message);
+
+        // The work is bounded by the limit, not the text: of an endless run of characters that
+        // each escape to six, at most one past the limit is looked at.
+        let pulled = std::cell::Cell::new(0usize);
+        let endless = std::iter::repeat_with(|| {
+            pulled.set(pulled.get() + 1);
+            '\u{1b}'
+        });
+        let shown = shown_archive_chars_within(endless, MAX_SHOWN_ARCHIVE_TEXT);
+        assert_eq!(shown.chars().count(), 3 + (MAX_SHOWN_ARCHIVE_TEXT - 3) / 6 * 6);
+        assert_eq!(pulled.get(), MAX_SHOWN_ARCHIVE_TEXT / 6 + 1);
+
+        // The limit counts escaped characters, and a cut never splits an escape.
+        let shown = shown_archive_text(&"\u{1b}".repeat(500));
+        assert_eq!(shown, format!("{}...", "\\u{1b}".repeat((MAX_SHOWN_ARCHIVE_TEXT - 3) / 6)));
+        assert!(shown.chars().count() <= MAX_SHOWN_ARCHIVE_TEXT);
+        assert_eq!(shown_archive_text(&"a".repeat(200)), "a".repeat(200));
+        assert_eq!(shown_archive_text(&"a".repeat(201)), format!("{}...", "a".repeat(197)));
     }
 }

@@ -50,8 +50,10 @@ environment (`DATABASE_URL`, `REDIS_URL`, `<NAME>_PORT`), so nothing hardcodes a
 
 ## For coding agents
 
-Run `stack mcp` to start a stdio MCP server with the same operations, or pass `--json` to any
-command for one structured result with a stable error `code` and `hint`. If a service is down
+Run `stack mcp` to start a stdio MCP server with the same operations, or pass `--json` to a
+command that returns a result for one structured result with a stable error `code` and `hint`: one line on stdout,
+read together with the exit code ([reading results](docs/user/agents.md#reading-results);
+`gc --watch` prints a line per pass). If a service is down
 or belongs to another checkout, Stack withholds its address (or, with `--require`, refuses to
 run) rather than let the command reach the wrong server. See the [agent guide](https://github.com/usharma123/stack/blob/main/docs/user/agents.md).
 

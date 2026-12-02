@@ -56,6 +56,24 @@ or elsewhere with exactly `STACK_OCI_PLAIN_HTTP=1`.
 A token service that fails is named by its origin alone: the realm's path and query, which come
 from the registry's challenge, and the service's reply are never echoed in errors.
 
+Other registry errors name Stack's own requests by scheme, host and path, without query or
+fragment. A location the registry chose (an upload session, or wherever a redirect led) is named
+by its origin alone, since its path or query may be a signed capability. When the failed request
+carried credentials, went to an upload location, or followed any redirect, the error shows only
+the HTTP status and up to four of the error codes the OCI Distribution Specification defines
+(such as `DENIED` or `NAME_UNKNOWN`) that the reply lists, because the reply could echo the token,
+signed URL or capability path; any other code is dropped. Otherwise it previews the first 200
+characters of the reply, with control characters then escaped (so the preview itself can be
+longer). Either
+way Stack decodes at most 1 KiB of the reply and hands at most 16 KiB more of the connection's
+bytes to the decoder than arrived with its headers, compressed or not.
+
+Errors about a bundle layer show at most 200 characters of an entry name or archive error,
+counted after escaping control characters, ending in `...` when cut. The same holds for a path
+inside a pulled bundle when it is later hashed, checked for `.git` or `.stack`, or named by
+`paths.bin`. A `bundle.toml` that fails to parse is quoted with its control characters escaped,
+and the caret still points at the reported line and column.
+
 ## References, digests and the cache
 
 A reference's repository and tag must follow the registry grammar (lowercase repository parts

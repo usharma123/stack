@@ -258,11 +258,7 @@ fn fetch_oci(
     // A layer with any of these is refused when expanded; a cached tree with one was filled
     // otherwise (an earlier Stack compared names exactly), with content no hash covers.
     if let Some(found) = crate::hash::first_excluded(&dir)? {
-        return Err(StackError::new(
-            "bundle_invalid",
-            format!("{spec}: the bundle cached at {} holds {}, which bundles cannot contain", dir.display(), found.display()),
-        )
-        .hint(format!("delete {} and retry", dir.display())));
+        return Err(cached_exclusion(spec, &dir, &found));
     }
     let (content_hash, manifest) = hash_keeping(&dir, BUNDLE_FILE)?;
     // The cached tree is reused only with evidence that it is what `digest` holds: stack.lock
@@ -279,6 +275,20 @@ fn fetch_oci(
         None => client.verify_cached(r, &digest, &dir, &content_hash)?,
     }
     Ok(Fetched { dir, commit: None, digest: Some(digest), content_hash, manifest, moved_from })
+}
+
+/// A cached tree at `dir` holding `found` (relative to it, a name the archive or whatever filled
+/// the cache chose), shown bounded and escaped.
+fn cached_exclusion(spec: &str, dir: &Path, found: &Path) -> StackError {
+    StackError::new(
+        "bundle_invalid",
+        format!(
+            "{spec}: the bundle cached at {} holds {}, which bundles cannot contain",
+            dir.display(),
+            crate::error::shown_archive_text(&found.to_string_lossy())
+        ),
+    )
+    .hint(format!("delete {} and retry", dir.display()))
 }
 
 fn fetch_path(spec: &str, path: &Path, locked: Option<&LockedBundle>, mode: Mode) -> Result<Fetched> {
@@ -306,6 +316,15 @@ fn fetch_path(spec: &str, path: &Path, locked: Option<&LockedBundle>, mode: Mode
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cached_exclusion_names_the_entry_bounded_and_escaped() {
+        let found = format!("bin/.git/\x1b]52;c;x\x07\n{}after-the-limit", "a".repeat(300));
+        let err = cached_exclusion("oci:x", Path::new("/cache/oci-x"), Path::new(&found));
+        assert!(!err.message.chars().any(char::is_control), "{:?}", err.message);
+        assert!(err.message.contains("holds bin/.git/\\u{1b}]52;c;x\\u{7}\\n"), "{}", err.message);
+        assert!(!err.message.contains("after-the-limit"), "{}", err.message);
+    }
 
     fn git(spec: &str) -> Result<Source> {
         Source::parse(spec, Path::new("/p"))

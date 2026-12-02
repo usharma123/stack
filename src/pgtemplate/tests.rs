@@ -357,7 +357,10 @@ fn concurrent_first_starts_build_one_template() {
         let handles: Vec<_> = (0..4)
             .map(|i| {
                 let (root, bin, target) = (&root, &bin, tmp.path().join(format!("d{i}")));
-                scope.spawn(move || make(root, bin, &target).unwrap())
+                // Not the 60 s a start waits for another's build: on a loaded machine the one
+                // initdb here can take longer, and what a waiter does then is the test below.
+                let wait = (Duration::from_secs(300), RETIRE_WAIT);
+                scope.spawn(move || initialise_waiting(root, &recipe_for(bin), &bin.join("initdb"), &marker(bin), &target, &env_for(bin), wait).unwrap())
             })
             .collect();
         handles.into_iter().map(|h| h.join().unwrap()).collect()
@@ -455,7 +458,9 @@ fn whole_second_times_wait_and_a_held_build_lock_times_out_to_initdb() {
     let dir = root.join(&recipe.key);
     let mut record = read_any_record(&dir).unwrap();
     record.coarse = true;
-    record.newest_ms = now_ms(SystemTime::now());
+    // Written a day ahead rather than now, so that it is still too recent however long the
+    // start below takes to reach it. A time that is not yet past is refused as one just past is.
+    record.newest_ms = now_ms(SystemTime::now() + Duration::from_secs(86_400));
     fs::write(dir.join(RECORD), serde_json::to_vec(&record).unwrap()).unwrap();
     match make(&root, &bin, &tmp.path().join("c")) {
         Err(Failure::Fallback(why)) => assert!(why.contains("whole-second"), "{why}"),
@@ -900,6 +905,17 @@ fn a_bad_template_whose_lock_is_held_is_left_in_place_and_the_log_says_so() {
 
 #[test]
 fn retire_reports_what_became_of_the_template() {
+    const ISOLATED: &str = "STACK_TEST_PGTEMPLATE_RETIRE_ISOLATED";
+    if std::env::var_os(ISOLATED).is_none() {
+        // A concurrent fork in this test binary can briefly inherit the flock descriptor, and
+        // `retire` reacquires the lock at once after each outcome, so run the sequence alone.
+        let name = "pgtemplate::tests::retire_reports_what_became_of_the_template";
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.args([name, "--exact", "--test-threads=1"]).env(ISOLATED, "1");
+        let run = crate::process::capture(&mut command, Duration::from_secs(60), 1 << 20).unwrap();
+        assert!(run.exit_code == Some(0) && run.stdout.contains("1 passed"), "stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
+        return;
+    }
     let _settled = Settled::new();
     let p = Published::new();
     let key = p.key();
