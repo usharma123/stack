@@ -379,7 +379,7 @@ fn the_preset_clones_a_template_and_falls_back_to_initdb_when_it_cannot() {
 }
 
 /// A fake Postgres 17 install under `at` whose `initdb` records its pid in the returned file and
-/// never finishes (and whose `postgres` leaves `at/probed` when asked its version); its `bin`.
+/// never ends by itself (and whose `postgres` leaves `at/probed` when asked its version); its `bin`.
 fn hanging_install(at: &Path) -> (PathBuf, PathBuf) {
     let install = at.canonicalize().unwrap().join("install");
     let bin = install.join("bin");
@@ -388,7 +388,7 @@ fn hanging_install(at: &Path) -> (PathBuf, PathBuf) {
     }
     let pid_file = at.join("initdb.pid");
     let scripts = [
-        ("initdb", format!("#!/bin/sh\necho 'initdb: waiting' >&2\necho $$ > '{}'\nexec sleep 60\n", pid_file.display())),
+        ("initdb", format!("#!/bin/sh\necho 'initdb: waiting' >&2\necho $$ > '{}'\nexec tail -f /dev/null\n", pid_file.display())),
         ("postgres", format!("#!/bin/sh\n: > '{}'\necho 'postgres (PostgreSQL) 17.2'\n", at.join("probed").display())),
     ];
     for (name, script) in scripts {
@@ -417,60 +417,92 @@ fn warm_arg(ms: u64, pid: u32) -> String {
     format!("warm={ms},{pid}")
 }
 
-/// The pid `pid_file` records once it exists (within 20 s).
-fn wait_for_pid(pid_file: &Path) -> i32 {
-    let until = Instant::now() + Duration::from_secs(20);
+/// Poll `done` until it gives a value; `None` once it still gives none after `within` has
+/// passed. The time is only a watchdog: `done` is asked once more after it is seen to be up, so
+/// a test that was itself not running meanwhile does not take its own delay for a failure.
+fn poll<T>(within: Duration, mut done: impl FnMut() -> Option<T>) -> Option<T> {
+    let until = Instant::now() + within;
     loop {
-        if let Some(pid) = std::fs::read_to_string(pid_file).ok().and_then(|t| t.trim().parse().ok()) {
-            return pid;
+        let late = Instant::now() >= until;
+        if let Some(value) = done() {
+            return Some(value);
         }
-        assert!(Instant::now() < until, "{} never ran", pid_file.display());
+        if late {
+            return None;
+        }
         std::thread::sleep(Duration::from_millis(20));
     }
 }
 
-/// `pid` is gone within 5 s.
+/// The pid `pid_file` records once it exists (a watchdog of 20 s for one that never does).
+fn wait_for_pid(pid_file: &Path) -> i32 {
+    poll(Duration::from_secs(20), || std::fs::read_to_string(pid_file).ok().and_then(|t| t.trim().parse().ok()))
+        .unwrap_or_else(|| panic!("{} never ran", pid_file.display()))
+}
+
+/// `pid` is gone (a watchdog of 5 s for one that stays).
 fn assert_ends(pid: i32, what: &str) {
-    let until = Instant::now() + Duration::from_secs(5);
     // SAFETY: signal 0 only checks that the process exists.
-    while unsafe { libc::kill(pid, 0) } == 0 {
-        assert!(Instant::now() < until, "{what} {pid} is still running");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let gone = poll(Duration::from_secs(5), || (unsafe { libc::kill(pid, 0) } != 0).then_some(()));
+    assert!(gone.is_some(), "{what} {pid} is still running");
+}
+
+/// The processes in `session` now. One that forks and exits between the listing and the
+/// lookup is missed, which the fixtures here (each one pid until it is killed) do not do.
+fn session_members(session: i32) -> Vec<i32> {
+    let ps = Command::new("ps").args(["-axo", "pid="]).output().unwrap();
+    assert!(ps.status.success(), "ps: {}", String::from_utf8_lossy(&ps.stderr));
+    String::from_utf8_lossy(&ps.stdout)
+        .split_whitespace()
+        .filter_map(|pid| pid.parse().ok())
+        // SAFETY: getsid only reads the session of a process, if there is one.
+        .filter(|pid| unsafe { libc::getsid(*pid) } == session)
+        .collect()
 }
 
 /// Run the warm helper to its end as the leader of a session of its own, as install runs it:
-/// its output, and that session's id.
+/// its output, and that session's id. Nothing here ends by itself but the helper, so that it
+/// returned is that it stopped; a helper that has not returned after 2 minutes hung, and is
+/// killed with its session and fails the test with what it wrote.
 fn run_in_own_session(command: &mut Command) -> (std::process::Output, i32) {
+    use std::io::{Read, Seek};
     use std::os::unix::process::CommandExt;
     // SAFETY: setsid is async-signal-safe, as pre_exec requires.
     unsafe {
         command.pre_exec(|| if libc::setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
     }
-    let child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    // Files, not pipes: read after the helper ended, whoever else still holds them.
+    let (mut stdout, mut stderr) = (tempfile::tempfile().unwrap(), tempfile::tempfile().unwrap());
+    let mut child = command.stdin(Stdio::null()).stdout(stdout.try_clone().unwrap()).stderr(stderr.try_clone().unwrap()).spawn().unwrap();
     let session = child.id() as i32;
-    (child.wait_with_output().unwrap(), session)
+    let status = poll(Duration::from_secs(120), || child.try_wait().unwrap());
+    let read = |file: &mut std::fs::File| {
+        let mut bytes = Vec::new();
+        file.rewind().unwrap();
+        file.read_to_end(&mut bytes).unwrap();
+        bytes
+    };
+    let Some(status) = status else {
+        for pid in session_members(session) {
+            // SAFETY: signals processes of the session this test started, its leader not yet reaped.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        let _ = child.wait();
+        panic!("the helper did not return and was killed: stdout {:?}, stderr {:?}", String::from_utf8_lossy(&read(&mut stdout)), String::from_utf8_lossy(&read(&mut stderr)));
+    };
+    (std::process::Output { status, stdout: read(&mut stdout), stderr: read(&mut stderr) }, session)
 }
 
-/// No process is left in `session` within 5 s: whatever its leader started, in whichever
-/// process group, is gone, whether or not it got as far as recording its pid.
+/// No process is left in `session` (a watchdog of 5 s for one that stays): whatever its leader
+/// started, in whichever process group, is gone, whether or not it got as far as recording its
+/// pid. Seen empty twice running, as one listing can miss a process (see [`session_members`]).
 fn assert_session_ends(session: i32) {
-    let until = Instant::now() + Duration::from_secs(5);
-    loop {
-        let ps = Command::new("ps").args(["-axo", "pid="]).output().unwrap();
-        assert!(ps.status.success(), "ps: {}", String::from_utf8_lossy(&ps.stderr));
-        let left: Vec<i32> = String::from_utf8_lossy(&ps.stdout)
-            .split_whitespace()
-            .filter_map(|pid| pid.parse().ok())
-            // SAFETY: getsid only reads the session of a process, if there is one.
-            .filter(|pid| unsafe { libc::getsid(*pid) } == session)
-            .collect();
-        if left.is_empty() {
-            return;
-        }
-        assert!(Instant::now() < until, "the helper's session {session} still holds {left:?}");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let mut left = Vec::new();
+    let empty = poll(Duration::from_secs(5), || {
+        left = session_members(session);
+        (left.is_empty() && session_members(session).is_empty()).then_some(())
+    });
+    assert!(empty.is_some(), "the helper's session {session} still holds {left:?}");
 }
 
 /// No template under `templates` (a build left behind is not one; nor is a root never made),
@@ -497,7 +529,7 @@ fn assert_nothing_published(templates: &Path, data: &Path) {
 /// The warm helper (what `stack install` runs, see `session::warm_templates`) cancelled while
 /// its `initdb` runs, through the capture install runs it with, as an MCP cancel ends it: the
 /// helper and its `initdb` (in a group of its own) are killed and no template is published.
-/// Needs no real Postgres: a fake install whose `initdb` never finishes.
+/// Needs no real Postgres: a fake install whose `initdb` never ends by itself.
 #[test]
 fn a_cancelled_warm_kills_its_initdb_and_publishes_nothing() {
     let tmp = tempfile::tempdir().unwrap();
@@ -513,14 +545,13 @@ fn a_cancelled_warm_kills_its_initdb_and_publishes_nothing() {
             cancel.cancel();
         })
     };
-    let started = Instant::now();
     let ran = {
         let _cancel = stack::process::cancellation_scope(Some(cancel));
         stack::process::capture_swept(warm_command(&bin, &data, &templates).arg(warm_arg(60_000, std::process::id())), Duration::from_secs(65), 4096).unwrap()
     };
     canceller.join().unwrap();
+    // Cut short, and not by its own budget (which ends it with exit 1): by the cancel.
     assert!(ran.timed_out, "cancelled: {:?} {:?}", ran.exit_code, ran.stderr);
-    assert!(started.elapsed() < Duration::from_secs(30), "ended at the cancel, not when initdb would have");
     assert_ends(wait_for_pid(&pid_file), "initdb");
     assert_nothing_published(&templates, &data);
 }
@@ -558,11 +589,11 @@ fn a_warm_stops_itself_when_its_budget_runs_out() {
 }
 
 /// A fake `postgres` in `bin` whose version probe records its pid in the returned file, writes
-/// `says`, and never ends.
+/// `says`, and never ends by itself.
 fn stalling_probe(bin: &Path, at: &Path, says: &str) -> PathBuf {
     let pid_file = at.join("probe.pid");
     let _ = std::fs::remove_file(&pid_file);
-    std::fs::write(bin.join("postgres"), format!("#!/bin/sh\necho $$ > '{}'\necho '{says}'\nexec sleep 60\n", pid_file.display())).unwrap();
+    std::fs::write(bin.join("postgres"), format!("#!/bin/sh\necho $$ > '{}'\necho '{says}'\nexec tail -f /dev/null\n", pid_file.display())).unwrap();
     pid_file
 }
 
@@ -577,13 +608,11 @@ fn a_warm_whose_version_probe_outlasts_its_budget_stops_before_any_build() {
         let (bin, initdb_pid) = hanging_install(tmp.path());
         let probe_pid = stalling_probe(&bin, tmp.path(), says);
         let (templates, data) = (tmp.path().join("templates"), tmp.path().join("data"));
-        let started = Instant::now();
         let (out, session) = run_in_own_session(warm_command(&bin, &data, &templates).arg(warm_arg(3_000, std::process::id())));
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(1), "{says:?}: {stderr}");
         assert!(stderr.contains("stack: stopped before the template was published"), "{says:?}: {stderr}");
         assert!(out.stdout.is_empty(), "{says:?}: no outcome is reported: {:?}", String::from_utf8_lossy(&out.stdout));
-        assert!(started.elapsed() < Duration::from_secs(30), "{says:?}: ended by the budget, not when the probe would have");
         match std::fs::read_to_string(&probe_pid).ok().and_then(|t| t.trim().parse::<i32>().ok()) {
             Some(probe) => assert_ends(probe, "the version probe"),
             None => eprintln!("{says:?}: the budget ran out before the probe recorded its pid: {stderr}"),
