@@ -770,17 +770,24 @@ output (mise's answer when no release matches) is an error, not a version.
   markers in one write and bind the record to the new directories. Copies clone where the
   filesystem can and report how: `clonefile` (macOS: one `clonefile` of the tree, or, where
   that is refused, `fclonefileat` of every file), `reflink` (Linux: `FICLONE` of every file),
-  or `copy` when any file was written again, with a warning giving those bytes. A result is a
-  clone only when every file is known to share its extents, and bytes are counted only where
-  they are known to have been written: a file that cannot be cloned goes through `sendfile`
-  on Linux (a read and write loop where that is unsupported) or `fcopyfile` on macOS (data,
-  extended attributes, times and ACLs, without `COPYFILE_CLONE`), neither of which can share
-  extents; never `std::fs::copy`, `io::copy` or `copy_file_range`, which may clone without
-  saying so. The fallback writes holes out (as the copy before it did on macOS; a clone keeps
-  them). `doctor`'s advisory `storage` check probes the project's snapshot store (or the
-  nearest state directory it will be made in, and only where that really lies inside the
-  state directory: a link out of it is reported `unknown`, not followed) for clones and flags
-  data directories on another volume than the store. Restored data carries the
+  or `copy` when any file was written again, with a warning giving the logical size of the
+  files that were (their length, not the blocks the copy takes nor a count of writes: Apple's
+  own count leaves out a compressed file). A result is a clone only when the clone call
+  succeeded for every file, and a file is counted as copied only when it went through a
+  transfer that cannot share extents: `sendfile` on Linux (a read and write loop where the
+  kernel refuses it before a byte moves) or `fcopyfile` on macOS (data, extended attributes,
+  times, mode and ACLs, without `COPYFILE_CLONE`); never `std::fs::copy`, `io::copy` or
+  `copy_file_range`, which may clone without saying so. `reflink` means the kernel accepted
+  `FICLONE` for every file; a filesystem may still store a very small file's data inline
+  (Btrfs) rather than share it. Set-ID and sticky bits are not carried on Linux, and on macOS
+  are left to the system (`COPYFILE_STAT` drops them across a `nosuid` mount). The fallback
+  writes holes out (as the copy before it did on macOS; a clone keeps them). A data tree is
+  taken to be one filesystem: what is mounted beneath it is not captured. `doctor`'s
+  advisory `storage` check probes the project's snapshot store (or the nearest state
+  directory it will be made in, and only where that really lies inside the state directory:
+  a link out of it is reported `unknown`, not followed; the paths are resolved once, so this
+  holds for paths that are not replaced while it runs) for clones and flags data directories
+  on another volume than the store. Restored data carries the
   init state it was saved with (done, failed with the tasks completed, or none). The instance check compares the server's
   reported directory (from `-D`/`--dir`, not stored in the data) with the supervisor's, so
   restored data verifies as the restoring checkout's. See [service data](user/data.md).
