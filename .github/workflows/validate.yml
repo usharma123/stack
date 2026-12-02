@@ -291,7 +291,8 @@ jobs:
           STACK_PGTEMPLATE_CLONE: ${{ matrix.clone }}
         run: cargo +1.93.1 test --locked --test pg_template_preset -- --nocapture
       # Snapshot save and restore copy data directories the same way: clonefile on APFS, a full
-      # copy (with its warning) on the Linux runners' ext4. The test fails if any other path ran.
+      # copy (with its warning) on the Linux runners' ext4, which the step requires the fixture's
+      # directory to be. The test fails if any other path ran.
       # The output must show the one test ran: a renamed test matches no filter and passes empty.
       - name: Snapshot copy on the runner's filesystem (${{ matrix.clone }})
         timeout-minutes: 10
@@ -299,7 +300,11 @@ jobs:
           STACK_TEST_BINARY: ${{ github.workspace }}/dist-bin/stack
           STACK_SNAPSHOT_CLONE: ${{ matrix.clone }}
         run: |
-          if [ "$RUNNER_OS" = Linux ]; then findmnt -no FSTYPE -T "${TMPDIR:-/tmp}"; fi
+          if [ "$RUNNER_OS" = Linux ]; then
+            fs=$(findmnt -no FSTYPE -T "${TMPDIR:-/tmp}")
+            echo "fixture filesystem: $fs"
+            [ "$fs" = ext4 ]
+          fi
           cargo +1.93.1 test --locked --test data_lifecycle -- snapshot_copies_say_how_they_were_made_and_warn_of_a_full_copy --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/snapshot-copy.log"
           grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/snapshot-copy.log"
       # A loop-mounted XFS image (reflink=1) in the runner's temp directory: the reflink path,
