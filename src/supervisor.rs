@@ -2809,16 +2809,12 @@ fn server_args(preset: &str, data_dir: &str, port: u16, secondary: &Secondary) -
 /// The version of the preset's server first on PATH, from its version output
 /// (`postgres (PostgreSQL) 17.12`, `Redis server v=8.10.3`, `Build Tag: v25.4.20`,
 /// `nats-server: v2.15.3`, `spicedb v1.57.1`).
-fn server_version(p: &Preset, env: Option<&IndexMap<String, String>>) -> std::result::Result<String, String> {
+fn server_version(p: &Preset) -> std::result::Result<String, String> {
     let args: &[&str] = match p.name {
         "cockroachdb" | "spicedb" => &["version"],
         _ => &["--version"],
     };
-    let mut command = std::process::Command::new(p.server);
-    if let Some(env) = env {
-        command.env_clear().envs(env);
-    }
-    let out = command
+    let out = std::process::Command::new(p.server)
         .args(args)
         .stdin(std::process::Stdio::null())
         .output()
@@ -2844,10 +2840,9 @@ pub fn parse_major(text: &str) -> Option<String> {
 }
 
 /// What a fresh data directory of `p` records, `<preset>:<major>`, by the version of the server
-/// found on `env`'s PATH (with `env` as its whole environment; this process's when `None`). A
-/// server whose version is not exactly the pinned one is an error (see [`init_data`]).
-pub fn preset_marker(p: &Preset, pinned: Option<&str>, env: Option<&IndexMap<String, String>>) -> std::result::Result<String, String> {
-    let version = server_version(p, env)?;
+/// on PATH. A server whose version is not exactly the pinned one is an error (see [`init_data`]).
+fn preset_marker(p: &Preset, pinned: Option<&str>) -> std::result::Result<String, String> {
+    let version = server_version(p)?;
     if let Some(pinned) = pinned.filter(|v| parse_version(v).as_deref() == Some(*v)) {
         if version != pinned {
             let tool = crate::provider::mise::preset_tool(p.name).unwrap_or(p.server);
@@ -2869,7 +2864,7 @@ pub fn preset_marker(p: &Preset, pinned: Option<&str>, env: Option<&IndexMap<Str
 /// it is. A server whose version is not exactly the pinned one (the pinned release's install
 /// was not found on the service's PATH, so another release was) initialises and opens nothing.
 pub fn init_data(p: &Preset, data_dir: &Path, pinned: Option<&str>, templates: Option<&Path>) -> std::result::Result<(), String> {
-    let marker = preset_marker(p, pinned, None)?;
+    let marker = preset_marker(p, pinned)?;
     let fresh = match fs::read_dir(data_dir) {
         Ok(mut entries) => entries.next().is_none(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
@@ -2913,16 +2908,21 @@ pub fn init_data(p: &Preset, data_dir: &Path, pinned: Option<&str>, templates: O
 pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
     use std::os::unix::process::CommandExt;
     let usage = || {
-        eprintln!("usage: stack {PRESET} <preset> <data dir> <port> [<pinned version>|-] [<role>=<port>...] [{TEMPLATES_ARG}<dir>]");
+        eprintln!("usage: stack {PRESET} <preset> <data dir> <port> [<pinned version>|-] [<role>=<port>...] [{TEMPLATES_ARG}<dir>] [{WARM_ARG}]");
         2
     };
     let [preset_name, data_dir, port, rest @ ..] = args else { return usage() };
     let pinned = rest.first().and_then(|p| p.to_str()).filter(|p| *p != "-" && !p.contains('='));
     let mut secondary = Secondary::new();
     let mut templates = None;
+    let mut warm = false;
     for arg in rest.iter().skip(1) {
         if let Some(dir) = arg.to_str().and_then(|a| a.strip_prefix(TEMPLATES_ARG)) {
             templates = Some(PathBuf::from(dir));
+            continue;
+        }
+        if arg == WARM_ARG {
+            warm = true;
             continue;
         }
         let Some((role, port)) = arg.to_str().and_then(|a| a.split_once('=')) else { return usage() };
@@ -2937,6 +2937,9 @@ pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
         eprintln!("stack: invalid port {port:?}");
         return 2;
     };
+    if warm {
+        return warm_template(&p, pinned, templates.as_deref());
+    }
     let dir = PathBuf::from(data_dir);
     if let Err(e) = init_data(&p, &dir, pinned, templates.as_deref()) {
         eprintln!("stack: {e}");
@@ -2949,6 +2952,30 @@ pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
 
 /// How `stack __preset` is told where Postgres templates are kept (see [`crate::pgtemplate`]).
 pub const TEMPLATES_ARG: &str = "templates=";
+/// Appended to a Postgres service's [`preset_argv`] (`stack install`): build the template its
+/// first start would clone, in the environment and working directory it starts with, and print
+/// what became of it ([`crate::pgtemplate::Warmed`], one JSON line) instead of starting it. The
+/// data directory is not touched.
+pub const WARM_ARG: &str = "warm";
+
+/// `stack __preset postgres ... warm`: see [`WARM_ARG`].
+fn warm_template(p: &Preset, pinned: Option<&str>, templates: Option<&Path>) -> i32 {
+    let Some(templates) = templates.filter(|_| p.name == "postgres") else {
+        eprintln!("stack: {WARM_ARG} builds a Postgres template and needs {TEMPLATES_ARG}<dir>");
+        return 2;
+    };
+    let env = |name: &str| std::env::var_os(name);
+    match preset_marker(p, pinned).and_then(|marker| crate::pgtemplate::warm(templates, &marker, &env)) {
+        Ok(warmed) => {
+            println!("{}", serde_json::to_string(&warmed).expect("the outcome serializes"));
+            0
+        }
+        Err(e) => {
+            eprintln!("stack: {e}");
+            1
+        }
+    }
+}
 
 /// The argv the supervisor runs for a preset service. `templates`: where Stack keeps Postgres
 /// templates, passed to a Postgres service.

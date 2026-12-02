@@ -2821,50 +2821,86 @@ pub fn install(ctx: &Ctx) -> Result<InstallReport> {
     Ok(InstallReport { steps: steps.0, ports: report.ports, versions: report.versions, warnings })
 }
 
-/// Build the Postgres template each Postgres preset service of `report` will be made from (see
-/// [`crate::pgtemplate::warm`]), with the environment `up` gives the service
-/// ([`service_specs`]), so its first start clones one. Best effort: by service, what became of
-/// its template (`built`, `cached` or `skipped`, with the reason), and a warning for each that
-/// failed. Nothing is looked up for a stack without a Postgres preset whose release has a
-/// verified layout.
+/// How long `stack install` gives the build of one Postgres template (one `initdb`, about a
+/// second, and its flush) before it kills it and builds nothing.
+const WARM_TIMEOUT: Duration = Duration::from_secs(60);
+/// How much of a failed warm's standard error its warning carries.
+const WARM_STDERR: usize = 1024;
+
+/// Build the Postgres template each Postgres preset service of `report` will be made from, so
+/// its first start clones one: the service's own `stack __preset` command with
+/// [`supervisor::WARM_ARG`], run with the argv, environment and working directory `up` gives the
+/// supervisor for it ([`service_specs`]), so the template is keyed and built exactly as that
+/// start would key and build it (see [`crate::pgtemplate::warm`]). Bounded by [`WARM_TIMEOUT`]
+/// and by the call's deadline and cancellation (an MCP cancel): the command's process group is
+/// killed and its build, never renamed into place, published nothing. Best effort: by service,
+/// what became of its template (`built`, `cached` or `skipped` with the reason), and a warning
+/// for each that failed. Nothing is looked up for a stack without a Postgres preset whose
+/// release has a verified layout.
 fn warm_templates(ctx: &Ctx, report: &Report) -> (IndexMap<String, Value>, Vec<String>) {
     let mut out = IndexMap::new();
     let mut warnings = Vec::new();
     let pinned = |name: &str| report.versions.iter().find(|v| v.kind == "service" && v.name == name).and_then(|v| v.resolved.clone());
-    let wanted: Vec<(&String, Option<String>)> = report
+    let wanted: Vec<&String> = report
         .stack
         .services
         .iter()
         .filter(|(_, entry)| entry.value.preset.as_deref() == Some("postgres"))
-        .map(|(name, _)| (name, pinned(name)))
-        .filter(|(_, pinned)| pinned.as_deref().and_then(supervisor::parse_major).is_none_or(|major| crate::pgtemplate::LAYOUTS.iter().any(|l| major.parse() == Ok(l.major))))
+        .map(|(name, _)| name)
+        .filter(|name| pinned(name).as_deref().and_then(supervisor::parse_major).is_none_or(|major| crate::pgtemplate::LAYOUTS.iter().any(|l| major.parse() == Ok(l.major))))
         .collect();
     if wanted.is_empty() {
         return (out, warnings);
     }
+    // `up` refuses to start Postgres as root (`refuse_root`), and initdb refuses to run.
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        for name in wanted {
+            out.insert(name.clone(), json!({ "status": "skipped", "reason": "Stack is running as root, and PostgreSQL refuses to" }));
+        }
+        return (out, warnings);
+    }
     let specs = provider_env(ctx, report).and_then(|env| service_specs(ctx, report, &env));
-    let root = crate::pgtemplate::root(&ctx.state);
-    let preset = supervisor::preset("postgres").expect("postgres is a preset");
-    for (name, pinned) in wanted {
+    for name in wanted {
         let warmed = match &specs {
             Err(e) => Err(e.message.clone()),
-            Ok(specs) => specs.get(name).ok_or_else(|| "it has no port".to_string()).and_then(|spec| {
-                let marker = supervisor::preset_marker(&preset, pinned.as_deref(), Some(&spec.env))?;
-                crate::pgtemplate::warm(&root, &marker, &|key: &str| spec.env.get(key).map(std::ffi::OsString::from))
-            }),
+            Ok(specs) => specs.get(name).ok_or_else(|| "it has no port".to_string()).and_then(warm_template),
         };
         let entry = match warmed {
-            Ok(crate::pgtemplate::Warmed::Built(dir)) => json!({ "status": "built", "dir": dir }),
-            Ok(crate::pgtemplate::Warmed::Cached(dir)) => json!({ "status": "cached", "dir": dir }),
-            Ok(crate::pgtemplate::Warmed::Skipped(why)) => json!({ "status": "skipped", "reason": why }),
+            Ok(warmed) => serde_json::to_value(warmed).expect("the outcome serializes"),
             Err(why) => {
-                warnings.push(format!("postgres template for {name}: not built ({why}); its first `stack up` builds it"));
+                warnings.push(format!("postgres template for {name}: not built ({why}); the first `stack up` that makes its data directory tries to build it again"));
                 json!({ "status": "skipped", "reason": why })
             }
         };
         out.insert(name.clone(), entry);
     }
     (out, warnings)
+}
+
+/// Run one Postgres service's `stack __preset ... warm` as the supervisor would run the service
+/// (see [`warm_templates`]); what it reports, or why there is nothing (with the end of what it
+/// wrote to standard error).
+fn warm_template(spec: &supervisor::ServiceSpec) -> std::result::Result<crate::pgtemplate::Warmed, String> {
+    let (program, args) = spec.argv.split_first().ok_or("the service has no command")?;
+    let mut command = std::process::Command::new(program);
+    command.args(args).arg(supervisor::WARM_ARG).env_clear().envs(&spec.env).current_dir(&spec.cwd);
+    let ran = crate::process::capture(&mut command, WARM_TIMEOUT, WARM_STDERR).map_err(|e| format!("cannot run {program}: {e}"))?;
+    if ran.timed_out {
+        return Err(format!("stopped after {}s or cancelled, before its template was published", WARM_TIMEOUT.as_secs()));
+    }
+    if ran.exit_code == Some(0) {
+        if let Some(warmed) = ran.stdout.lines().last().and_then(|line| serde_json::from_str(line).ok()) {
+            return Ok(warmed);
+        }
+    }
+    let how = match (ran.exit_code, ran.signal) {
+        (Some(code), _) => format!("exit status {code}"),
+        (None, Some(signal)) => format!("signal {signal}"),
+        _ => "no exit status".to_string(),
+    };
+    let said: String = ran.stderr.trim().escape_debug().collect();
+    Err(if said.is_empty() { how } else { format!("{how}: {said}") })
 }
 
 /// What the install step will do, decided before anything is installed.

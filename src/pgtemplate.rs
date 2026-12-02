@@ -887,28 +887,34 @@ pub fn make(templates: Option<&Path>, marker: &str, target: &Path, env: &dyn Fn(
     }
 }
 
-/// What [`warm`] did about the template.
-#[derive(Debug, PartialEq)]
+/// What [`warm`] did about the template, as `stack install` reports it.
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "status", rename_all = "lowercase")]
 pub enum Warmed {
-    /// Built now, in this directory.
-    Built(PathBuf),
-    /// Already there, in this directory.
-    Cached(PathBuf),
-    /// Not built, and why: no template is made for this install (yet).
-    Skipped(String),
+    /// Built now, in `dir`.
+    Built { dir: PathBuf },
+    /// Already there, in `dir`.
+    Cached { dir: PathBuf },
+    /// Not built, and why.
+    Skipped { reason: String },
 }
 
-/// Build the template a data directory with `marker` would be made from (see [`make`]), as the
-/// service's `env` finds Postgres, without making a data directory: `stack install`, so the
-/// first start clones instead of building. Keyed, built and published exactly as a start's
-/// build is; a template already there is only looked up (a start checks it at each clone). An
-/// install that changed in the last [`SETTLE`] is waited out once (it was usually just
-/// installed), then skipped if it is still not settled. A build `initdb` chose constrained
-/// settings for is discarded, as a start would keep it for its one data directory only.
+/// Build the template a data directory with `marker` would be made from (see [`make`]), as
+/// `env` finds Postgres, without making a data directory: `stack install`, so the first start
+/// clones instead of building. It runs in the service's own `stack __preset` process (see
+/// [`crate::supervisor::main_preset`]), so `initdb` runs with exactly the environment and
+/// working directory a start's would. Keyed, built and published exactly as a start's build is;
+/// a template already there is only looked up (a start checks it at each clone). An install
+/// that changed in the last [`SETTLE`] is waited out once (it was usually just installed), then
+/// skipped if it is still not settled. The template's lock is not waited for: whoever holds it
+/// is building it. A build `initdb` chose constrained settings for is discarded, as a start
+/// would keep it for its one data directory only. A warm killed before its build is renamed into
+/// place publishes nothing; the next builder or `stack gc` removes what it left.
 pub fn warm(root: &Path, marker: &str, env: &dyn Fn(&str) -> Option<OsString>) -> Result<Warmed, String> {
+    let skipped = |reason: String| Ok(Warmed::Skipped { reason });
     let major = marker.rsplit_once(':').map_or(marker, |(_, m)| m);
     if !LAYOUTS.iter().any(|l| major.parse() == Ok(l.major)) {
-        return Ok(Warmed::Skipped(format!("no template for Postgres {major}: Stack has not verified its pg_control layout")));
+        return skipped(format!("no template for Postgres {major}: Stack has not verified its pg_control layout"));
     }
     let initdb = env("PATH").and_then(|path| find(&path, "initdb")).ok_or("initdb is not found on PATH by an absolute directory")?;
     let mut recipe = Recipe::new(&initdb, env)?;
@@ -916,25 +922,29 @@ pub fn warm(root: &Path, marker: &str, env: &dyn Fn(&str) -> Option<OsString>) -
         std::thread::sleep(recipe.settles_in());
         recipe = Recipe::new(&initdb, env)?;
         if !recipe.settled() {
-            return Ok(Warmed::Skipped(format!("the Postgres install in {} changed in the last {}s", recipe.install.display(), SETTLE.as_secs())));
+            return skipped(format!("the Postgres install in {} changed in the last {}s", recipe.install.display(), SETTLE.as_secs()));
         }
     }
     let dir = root.join(&recipe.key);
     if generation(&dir, &recipe).is_some() {
-        return Ok(Warmed::Cached(dir));
+        return Ok(Warmed::Cached { dir });
     }
     fs::DirBuilder::new().recursive(true).mode(0o700).create(root).map_err(|e| format!("cannot create {}: {e}", root.display()))?;
-    let _held = lock(root, &recipe.key, BUILD_WAIT).map_err(|(LockError::Held(why) | LockError::Failed(why))| why)?;
+    let _held = match lock(root, &recipe.key, Duration::ZERO) {
+        Ok(held) => held,
+        Err(LockError::Held(_)) => return skipped(format!("another start or install holds {}: it is building the template", root.join(format!("{}.lock", recipe.key)).display())),
+        Err(LockError::Failed(why)) => return Err(why),
+    };
     if generation(&dir, &recipe).is_some() {
-        return Ok(Warmed::Cached(dir));
+        return Ok(Warmed::Cached { dir });
     }
     // Where a build kept for one data directory would go; `build` removes leftovers by this name.
     let target = unique(root, &format!(".build-{}-private-", recipe.key));
     let built = build(root, &recipe, &initdb, marker, &target, env, true);
     remove_tree(&target);
     match built {
-        Ok(Built::Template(_)) => Ok(Warmed::Built(dir)),
-        Ok(Built::Private(why)) => Ok(Warmed::Skipped(format!("the build was not kept as a template: {why}"))),
+        Ok(Built::Template(_)) => Ok(Warmed::Built { dir }),
+        Ok(Built::Private(why)) => skipped(format!("the build was not kept as a template: {why}")),
         Err(Failure::Fallback(why)) => Err(why),
         Err(Failure::Initdb(e)) => Err(format!("the template's initdb failed ({e})")),
     }
