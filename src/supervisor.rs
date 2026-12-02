@@ -3022,8 +3022,11 @@ fn warm_template(p: &Preset, pinned: Option<&str>, templates: Option<&Path>, bud
     let _deadline = crate::process::deadline_scope(Some(Instant::now() + budget));
     let _cancel = crate::process::cancellation_scope(Some(cancel));
     let env = |name: &str| std::env::var_os(name);
-    // A version probe its deadline or its parent's exit killed fails to parse: said as stopped.
-    match preset_marker(p, pinned).map_err(|e| crate::pgtemplate::stopped().unwrap_or(e)).and_then(|marker| crate::pgtemplate::warm(templates, &marker, &env)) {
+    // A version probe its deadline or its parent's exit killed is said as stopped, whatever it
+    // wrote first: a version it printed before it hung is no reason to go on past the budget.
+    let marker = preset_marker(p, pinned);
+    let marker = crate::pgtemplate::stopped().map_or(marker, Err);
+    match marker.and_then(|marker| crate::pgtemplate::warm(templates, &marker, &env)) {
         Ok(warmed) => {
             println!("{}", serde_json::to_string(&warmed).expect("the outcome serializes"));
             0

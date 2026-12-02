@@ -406,7 +406,9 @@ output (mise's answer when no release matches) is an error, not a version.
     with it every 50 ms and cancels the helper once it differs (adopted by another), so a killed
     `install` leaves no warm holding the lock. The budget or that cancellation kills the version probe or
     `initdb` with its process group (`process::output` under the helper's deadline and
-    cancellation; cooperative otherwise, so the settle wait can defer it by up to 2 seconds), and
+    cancellation; cooperative otherwise, so the settle wait can defer it by up to 2 seconds); the
+    helper checks both right after the version probe, whatever the probe wrote (one that printed
+    its version and then hung past the budget is `stopped`, never `cached`), and
     `build` checks both just before the rename that publishes. A build past that check can still
     be renamed into place as its install dies or its time runs out: a complete, flushed template
     like any other, which a start checks (generation, digest, identity edit) before cloning; it

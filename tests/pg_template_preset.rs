@@ -439,11 +439,50 @@ fn assert_ends(pid: i32, what: &str) {
     }
 }
 
-/// No template under `templates` (a build left behind is not one), every key's lock free, and
-/// no data directory.
+/// Run the warm helper to its end as the leader of a session of its own, as install runs it:
+/// its output, and that session's id.
+fn run_in_own_session(command: &mut Command) -> (std::process::Output, i32) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: setsid is async-signal-safe, as pre_exec requires.
+    unsafe {
+        command.pre_exec(|| if libc::setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
+    }
+    let child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let session = child.id() as i32;
+    (child.wait_with_output().unwrap(), session)
+}
+
+/// No process is left in `session` within 5 s: whatever its leader started, in whichever
+/// process group, is gone, whether or not it got as far as recording its pid.
+fn assert_session_ends(session: i32) {
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        let ps = Command::new("ps").args(["-axo", "pid="]).output().unwrap();
+        assert!(ps.status.success(), "ps: {}", String::from_utf8_lossy(&ps.stderr));
+        let left: Vec<i32> = String::from_utf8_lossy(&ps.stdout)
+            .split_whitespace()
+            .filter_map(|pid| pid.parse().ok())
+            // SAFETY: getsid only reads the session of a process, if there is one.
+            .filter(|pid| unsafe { libc::getsid(*pid) } == session)
+            .collect();
+        if left.is_empty() {
+            return;
+        }
+        assert!(Instant::now() < until, "the helper's session {session} still holds {left:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// No template under `templates` (a build left behind is not one; nor is a root never made),
+/// every key's lock free, and no data directory.
 fn assert_nothing_published(templates: &Path, data: &Path) {
     let mut published = Vec::new();
-    for entry in std::fs::read_dir(templates).unwrap().flatten() {
+    let entries = match std::fs::read_dir(templates) {
+        Ok(entries) => Some(entries),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => panic!("{}: {e}", templates.display()),
+    };
+    for entry in entries.into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.ends_with(".lock") {
             assert!(stack::state::FileLock::try_acquire(&entry.path()).unwrap().is_some(), "{name} is still held");
@@ -486,11 +525,14 @@ fn a_cancelled_warm_kills_its_initdb_and_publishes_nothing() {
     assert_nothing_published(&templates, &data);
 }
 
-/// The helper keeps its own budget: with nothing to stop it from outside, it kills its `initdb`
-/// when the budget runs out, says so (with what `initdb` wrote until then, for install's
-/// warning), and publishes nothing. The fake install is left to settle first, so the budget
-/// covers only the version probe and starting `initdb` (two small processes) before it
-/// expires inside `initdb`, which never ends: the settle wait is not what is tested here.
+/// The helper keeps its own budget: with nothing to stop it from outside, it stops when the
+/// budget runs out, says so, publishes nothing and leaves no process behind. Where the budget
+/// runs out is the scheduler's: usually inside `initdb`, which never ends (the fake install is
+/// left to settle first, so the settle wait is not what uses it up), but lawfully also before
+/// `initdb` starts or records its pid. Every such end is accepted; one that reached `initdb`
+/// must also pass on what it wrote until then (for install's warning) and have reaped it.
+/// That a running `initdb` is killed is tested without a race by
+/// [`a_cancelled_warm_kills_its_initdb_and_publishes_nothing`], which waits for it first.
 #[test]
 fn a_warm_stops_itself_when_its_budget_runs_out() {
     let tmp = tempfile::tempdir().unwrap();
@@ -499,15 +541,58 @@ fn a_warm_stops_itself_when_its_budget_runs_out() {
     // Past the 2-second settle window of the install just made (whole seconds on some
     // filesystems), so the warm does not wait it out from its budget.
     std::thread::sleep(Duration::from_millis(3_100));
-    let out = warm_command(&bin, &data, &templates).arg(warm_arg(5_000, std::process::id())).stdin(Stdio::null()).output().unwrap();
+    let (out, session) = run_in_own_session(warm_command(&bin, &data, &templates).arg(warm_arg(5_000, std::process::id())));
     let stderr = String::from_utf8_lossy(&out.stderr);
-    let initdb = std::fs::read_to_string(&pid_file).ok().and_then(|t| t.trim().parse::<i32>().ok());
-    let initdb = initdb.unwrap_or_else(|| panic!("the budget ran out inside initdb, which had started: {stderr}"));
     assert_eq!(out.status.code(), Some(1), "{stderr}");
     assert!(stderr.contains("stack: stopped before the template was published"), "{stderr}");
-    assert!(stderr.contains("initdb: waiting"), "what initdb said until it was stopped is passed on: {stderr}");
-    assert_ends(initdb, "initdb");
+    assert!(out.stdout.is_empty(), "no outcome is reported: {:?}", String::from_utf8_lossy(&out.stdout));
+    match std::fs::read_to_string(&pid_file).ok().and_then(|t| t.trim().parse::<i32>().ok()) {
+        Some(initdb) => {
+            assert!(stderr.contains("initdb: waiting"), "what initdb said until it was stopped is passed on: {stderr}");
+            assert_ends(initdb, "initdb");
+        }
+        None => eprintln!("the budget ran out before initdb recorded its pid: {stderr}"),
+    }
+    assert_session_ends(session);
     assert_nothing_published(&templates, &data);
+}
+
+/// A fake `postgres` in `bin` whose version probe records its pid in the returned file, writes
+/// `says`, and never ends.
+fn stalling_probe(bin: &Path, at: &Path, says: &str) -> PathBuf {
+    let pid_file = at.join("probe.pid");
+    let _ = std::fs::remove_file(&pid_file);
+    std::fs::write(bin.join("postgres"), format!("#!/bin/sh\necho $$ > '{}'\necho '{says}'\nexec sleep 60\n", pid_file.display())).unwrap();
+    pid_file
+}
+
+/// A version probe that outlasts the budget is killed by it, and the warm stops there: it says
+/// so and goes no further (no template root, no `initdb`), whether the probe said nothing or
+/// had already written the version it was asked for. A budget that ran out before the probe
+/// recorded its pid ends the same way.
+#[test]
+fn a_warm_whose_version_probe_outlasts_its_budget_stops_before_any_build() {
+    for says in ["", "postgres (PostgreSQL) 17.2"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (bin, initdb_pid) = hanging_install(tmp.path());
+        let probe_pid = stalling_probe(&bin, tmp.path(), says);
+        let (templates, data) = (tmp.path().join("templates"), tmp.path().join("data"));
+        let started = Instant::now();
+        let (out, session) = run_in_own_session(warm_command(&bin, &data, &templates).arg(warm_arg(1_000, std::process::id())));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{says:?}: {stderr}");
+        assert!(stderr.contains("stack: stopped before the template was published"), "{says:?}: {stderr}");
+        assert!(out.stdout.is_empty(), "{says:?}: no outcome is reported: {:?}", String::from_utf8_lossy(&out.stdout));
+        assert!(started.elapsed() < Duration::from_secs(30), "{says:?}: ended by the budget, not when the probe would have");
+        match std::fs::read_to_string(&probe_pid).ok().and_then(|t| t.trim().parse::<i32>().ok()) {
+            Some(probe) => assert_ends(probe, "the version probe"),
+            None => eprintln!("{says:?}: the budget ran out before the probe recorded its pid: {stderr}"),
+        }
+        assert_session_ends(session);
+        assert!(!initdb_pid.exists(), "{says:?}: initdb is not run");
+        assert!(!templates.exists(), "{says:?}: the template root is not made");
+        assert_nothing_published(&templates, &data);
+    }
 }
 
 /// A warm whose parent dies (`stack install` killed) stops as a cancelled one does: it kills
