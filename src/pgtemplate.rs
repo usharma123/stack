@@ -455,18 +455,20 @@ pub fn run_initdb(initdb: &Path, dir: &Path) -> Result<(), String> {
     run_initdb_quiet(initdb, dir, false)
 }
 
-/// [`run_initdb`]; when `quiet`, what it reports on standard output is discarded (`stack
-/// install`, whose standard output is its result). Its errors still go to standard error.
+/// [`run_initdb`]; when `quiet` (`stack install`'s warm, whose standard output is its result),
+/// what it reports on standard output is discarded and its standard error passed on once it
+/// ends, and it runs as [`crate::process::output`] runs a command: within this thread's
+/// deadline and cancellation, its process group killed when either ends it.
 fn run_initdb_quiet(initdb: &Path, dir: &Path, quiet: bool) -> Result<(), String> {
-    let stdout = if quiet { std::process::Stdio::null() } else { std::process::Stdio::inherit() };
-    let status = std::process::Command::new(initdb)
-        .arg("-D")
-        .arg(dir)
-        .args(INITDB_ARGS)
-        .stdin(std::process::Stdio::null())
-        .stdout(stdout)
-        .status()
-        .map_err(|e| format!("cannot run initdb: {e}"))?;
+    let mut command = std::process::Command::new(initdb);
+    command.arg("-D").arg(dir).args(INITDB_ARGS).stdin(std::process::Stdio::null());
+    let status = if quiet {
+        let out = crate::process::output(&mut command).map_err(|e| format!("cannot run initdb: {e}"))?;
+        let _ = std::io::stderr().write_all(&out.stderr);
+        out.status
+    } else {
+        command.status().map_err(|e| format!("cannot run initdb: {e}"))?
+    };
     if !status.success() {
         return Err(format!("initdb failed ({status})"));
     }
@@ -761,6 +763,10 @@ fn build(root: &Path, recipe: &Recipe, initdb: &Path, marker: &str, target: &Pat
             }
             write(&record).map_err(|e| fallback(format!("cannot write the template record: {e}")))?;
         }
+        // A warm stopped by its deadline or its parent's exit (see [`warm`]) publishes nothing.
+        if let Some(why) = stopped() {
+            return Err(fallback(why));
+        }
         fs::rename(&staging, &dir).map_err(|e| fallback(format!("cannot move the template into place: {e}")))?;
         Ok(Built::Template(record))
     })();
@@ -907,7 +913,9 @@ pub enum Warmed {
 /// a template already there is only looked up (a start checks it at each clone). An install
 /// that changed in the last [`SETTLE`] is waited out once (it was usually just installed), then
 /// skipped if it is still not settled. The template's lock is not waited for: whoever holds it
-/// is building it. A build `initdb` chose constrained settings for is discarded, as a start
+/// is building it. Bounded by this thread's deadline and cancellation: the version probe and
+/// `initdb` are killed with their process groups when either ends them, and nothing is
+/// published after (see [`stopped`]). A build `initdb` chose constrained settings for is discarded, as a start
 /// would keep it for its one data directory only. A warm killed before its build is renamed into
 /// place publishes nothing; the next builder or `stack gc` removes what it left.
 pub fn warm(root: &Path, marker: &str, env: &dyn Fn(&str) -> Option<OsString>) -> Result<Warmed, String> {
@@ -919,7 +927,7 @@ pub fn warm(root: &Path, marker: &str, env: &dyn Fn(&str) -> Option<OsString>) -
     let initdb = env("PATH").and_then(|path| find(&path, "initdb")).ok_or("initdb is not found on PATH by an absolute directory")?;
     let mut recipe = Recipe::new(&initdb, env)?;
     if !recipe.settled() {
-        std::thread::sleep(recipe.settles_in());
+        std::thread::sleep(crate::process::bounded(recipe.settles_in()));
         recipe = Recipe::new(&initdb, env)?;
         if !recipe.settled() {
             return skipped(format!("the Postgres install in {} changed in the last {}s", recipe.install.display(), SETTLE.as_secs()));
@@ -945,9 +953,18 @@ pub fn warm(root: &Path, marker: &str, env: &dyn Fn(&str) -> Option<OsString>) -
     match built {
         Ok(Built::Template(_)) => Ok(Warmed::Built { dir }),
         Ok(Built::Private(why)) => skipped(format!("the build was not kept as a template: {why}")),
+        // Whatever the build said, it was cut short: its initdb was killed.
+        Err(_) if stopped().is_some() => Err(stopped().unwrap_or_default()),
         Err(Failure::Fallback(why)) => Err(why),
         Err(Failure::Initdb(e)) => Err(format!("the template's initdb failed ({e})")),
     }
+}
+
+/// Why this thread's work must stop, when it must: its deadline passed or its call was cancelled
+/// (a warm's parent exited; see [`crate::supervisor::WARM_ARG`]). Never for a start, which has
+/// neither.
+fn stopped() -> Option<String> {
+    (crate::process::expired() || crate::process::cancelled()).then(|| "stopped before the template was published: its time ran out or `stack install` ended".to_string())
 }
 
 // ---- copying -------------------------------------------------------------------------------

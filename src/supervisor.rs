@@ -2814,10 +2814,8 @@ fn server_version(p: &Preset) -> std::result::Result<String, String> {
         "cockroachdb" | "spicedb" => &["version"],
         _ => &["--version"],
     };
-    let out = std::process::Command::new(p.server)
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .output()
+    // Bounded by this thread's deadline and cancellation, which only a warm has (see `WARM_ARG`).
+    let out = crate::process::output(std::process::Command::new(p.server).args(args))
         .map_err(|e| format!("cannot run {}: {e}", p.server))?;
     let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
     parse_version(&text).ok_or_else(|| format!("cannot read a version from `{} {}`: {:?}", p.server, args.join(" "), text.trim()))
@@ -2908,21 +2906,22 @@ pub fn init_data(p: &Preset, data_dir: &Path, pinned: Option<&str>, templates: O
 pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
     use std::os::unix::process::CommandExt;
     let usage = || {
-        eprintln!("usage: stack {PRESET} <preset> <data dir> <port> [<pinned version>|-] [<role>=<port>...] [{TEMPLATES_ARG}<dir>] [{WARM_ARG}]");
+        eprintln!("usage: stack {PRESET} <preset> <data dir> <port> [<pinned version>|-] [<role>=<port>...] [{TEMPLATES_ARG}<dir>] [{WARM_ARG}<ms>]");
         2
     };
     let [preset_name, data_dir, port, rest @ ..] = args else { return usage() };
     let pinned = rest.first().and_then(|p| p.to_str()).filter(|p| *p != "-" && !p.contains('='));
     let mut secondary = Secondary::new();
     let mut templates = None;
-    let mut warm = false;
+    let mut warm = None;
     for arg in rest.iter().skip(1) {
         if let Some(dir) = arg.to_str().and_then(|a| a.strip_prefix(TEMPLATES_ARG)) {
             templates = Some(PathBuf::from(dir));
             continue;
         }
-        if arg == WARM_ARG {
-            warm = true;
+        if let Some(ms) = arg.to_str().and_then(|a| a.strip_prefix(WARM_ARG)) {
+            let Ok(ms) = ms.parse::<u64>() else { return usage() };
+            warm = Some(Duration::from_millis(ms));
             continue;
         }
         let Some((role, port)) = arg.to_str().and_then(|a| a.split_once('=')) else { return usage() };
@@ -2937,8 +2936,8 @@ pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
         eprintln!("stack: invalid port {port:?}");
         return 2;
     };
-    if warm {
-        return warm_template(&p, pinned, templates.as_deref());
+    if let Some(budget) = warm {
+        return warm_template(&p, pinned, templates.as_deref(), budget);
     }
     let dir = PathBuf::from(data_dir);
     if let Err(e) = init_data(&p, &dir, pinned, templates.as_deref()) {
@@ -2952,18 +2951,38 @@ pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
 
 /// How `stack __preset` is told where Postgres templates are kept (see [`crate::pgtemplate`]).
 pub const TEMPLATES_ARG: &str = "templates=";
-/// Appended to a Postgres service's [`preset_argv`] (`stack install`): build the template its
-/// first start would clone, in the environment and working directory it starts with, and print
-/// what became of it ([`crate::pgtemplate::Warmed`], one JSON line) instead of starting it. The
-/// data directory is not touched.
-pub const WARM_ARG: &str = "warm";
+/// Appended to a Postgres service's [`preset_argv`] (`stack install`), with a budget in
+/// milliseconds: build the template its first start would clone, in the environment and working
+/// directory it starts with, and print what became of it ([`crate::pgtemplate::Warmed`], one JSON
+/// line) instead of starting it. The data directory is not touched. The helper bounds itself: by
+/// the budget, and by its parent, whose exit (it is adopted by another) stops it as a
+/// cancellation does. Either kills the version probe or `initdb` with its process group, and
+/// nothing is published after (see [`crate::pgtemplate::warm`]).
+pub const WARM_ARG: &str = "warm=";
 
-/// `stack __preset postgres ... warm`: see [`WARM_ARG`].
-fn warm_template(p: &Preset, pinned: Option<&str>, templates: Option<&Path>) -> i32 {
+/// How often a warm checks that its parent is still the process that started it.
+const WARM_PARENT_CHECK: Duration = Duration::from_millis(50);
+
+/// `stack __preset postgres ... warm=<ms>`: see [`WARM_ARG`].
+fn warm_template(p: &Preset, pinned: Option<&str>, templates: Option<&Path>, budget: Duration) -> i32 {
     let Some(templates) = templates.filter(|_| p.name == "postgres") else {
         eprintln!("stack: {WARM_ARG} builds a Postgres template and needs {TEMPLATES_ARG}<dir>");
         return 2;
     };
+    // SAFETY: getppid has no preconditions.
+    let parent = unsafe { libc::getppid() };
+    let cancel = crate::process::Cancel::new();
+    let orphaned = cancel.clone();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(WARM_PARENT_CHECK);
+        // SAFETY: as above.
+        if unsafe { libc::getppid() } != parent {
+            orphaned.cancel();
+            return;
+        }
+    });
+    let _deadline = crate::process::deadline_scope(Some(Instant::now() + budget));
+    let _cancel = crate::process::cancellation_scope(Some(cancel));
     let env = |name: &str| std::env::var_os(name);
     match preset_marker(p, pinned).and_then(|marker| crate::pgtemplate::warm(templates, &marker, &env)) {
         Ok(warmed) => {
