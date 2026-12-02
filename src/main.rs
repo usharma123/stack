@@ -972,7 +972,8 @@ fn gc_agent(as_json: bool, print: bool, remove: bool, enable: bool) -> Result<Ex
         .filter(|h| h.is_absolute())
         .ok_or_else(|| StackError::new("usage", "HOME is not set to an absolute path").hint("set HOME, then run `stack setup --gc-agent` again"))?;
     let action = if print { Action::Print } else if remove { Action::Remove } else { Action::Write };
-    let r = stack::gc_agent::run(action, enable, &home)?;
+    // With --json, stdout is the result line's alone: what launchctl or systemctl prints goes to stderr.
+    let r = stack::gc_agent::run(action, enable, &home, as_json)?;
     Ok(emit(as_json, &r, || match action {
         Action::Print => print!("{}", r.content.as_deref().unwrap_or_default()),
         Action::Remove => {
@@ -1293,8 +1294,9 @@ static RESULT_UNDELIVERED: std::sync::atomic::AtomicBool = std::sync::atomic::At
 
 /// Write one JSON result line to stdout (see [`write_fd`]), saying on stderr (best effort, never
 /// panicking) why it could not be written. False then: a call that otherwise succeeded must exit
-/// 70, not 0; one that already failed keeps its own code. The line is serialized first and
-/// written whole, so a failure leaves a prefix of it at most, never a second line.
+/// 70, not 0; one that already failed keeps its own code. The object and its newline are one
+/// buffer, so a failure leaves an unterminated prefix at most (every byte but the newline, at
+/// worst, which parses: readers must take only a terminated line), never a second line.
 fn result_line(value: &serde_json::Value) -> bool {
     use std::sync::atomic::Ordering;
     if RESULT_UNDELIVERED.load(Ordering::Relaxed) {

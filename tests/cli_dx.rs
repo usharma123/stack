@@ -492,6 +492,35 @@ fn the_gc_agent_is_written_printed_and_removed_under_home_without_loading_anythi
 }
 
 #[test]
+fn a_talkative_agent_loader_never_writes_into_the_json_result() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new("[bundle]\nname='test'\n");
+    let home = tempfile::tempdir().unwrap();
+    // Stand-ins found first on PATH: they load nothing, and say so on stdout.
+    let shims = tempfile::tempdir().unwrap();
+    for name in ["launchctl", "systemctl"] {
+        let shim = shims.path().join(name);
+        fs::write(&shim, "#!/bin/sh\necho \"loader says: $*\"\n").unwrap();
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let run = |args: &[&str]| {
+        let path = format!("{}:{}", shims.path().display(), std::env::var("PATH").unwrap());
+        fixture.command_in(fixture.dir.path(), args).env("HOME", home.path()).env("PATH", path).env_remove("XDG_CONFIG_HOME").output().unwrap()
+    };
+    for args in [&["setup", "--gc-agent", "--enable", "--json"][..], &["setup", "--gc-agent", "--remove", "--enable", "--json"]] {
+        let out = run(args);
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{args:?}: {text} {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(text.matches('\n').count(), 1, "{args:?}: {text}");
+        assert_eq!(json_result(&out)["data"]["ran"], true, "{args:?}: {text}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("loader says:"), "{args:?}: the loader's output was dropped");
+    }
+    // Without --json the loader's output stays where it was, on stdout.
+    let out = run(&["setup", "--gc-agent", "--enable"]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("loader says:"), "{}", String::from_utf8_lossy(&out.stdout));
+}
+
+#[test]
 fn mcp_init_writes_a_project_in_dir_and_never_replaces_one() {
     let fixture = Fixture::new("[bundle]\nname='test'\n");
     fs::create_dir(fixture.dir.path().join("fresh")).unwrap();
