@@ -43,7 +43,13 @@ perl -e 'setpgrp(0, 0); \$SIG{TERM} = "IGNORE"; exec @ARGV' sh -c '
   sleep 8
   echo finished-worker >>"\$3"
 ' sh "\$my_pgid" "$T/deadline-\$PROBE.worker.proc" "$T/deadline-\$PROBE" >/dev/null 2>&1 &
-until [ -s "$T/deadline-\$PROBE.worker.proc" ]; do sleep 0.05; done
+# Bounded: a worker that never publishes its record ends the task with a diagnostic.
+tries=0
+until [ -s "$T/deadline-\$PROBE.worker.proc" ]; do
+  tries=\$((tries + 1))
+  if [ "\$tries" -gt 200 ]; then echo "the secondary-group worker never recorded itself" >&2; exit 1; fi
+  sleep 0.05
+done
 echo began >>"$T/deadline-\$PROBE"
 sleep 8
 echo finished >>"$T/deadline-\$PROBE"
