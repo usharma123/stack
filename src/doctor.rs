@@ -3,7 +3,7 @@
 use crate::error::{Result, StackError};
 use crate::project::{self, Options};
 use serde::Serialize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 #[derive(Debug, Serialize)]
@@ -13,6 +13,9 @@ pub struct Check {
     pub detail: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hint: Option<&'static str>,
+    /// The `storage` check's findings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub storage: Option<Storage>,
 }
 
 /// Every check, or `doctor_failed` listing them all when any fails.
@@ -25,6 +28,7 @@ pub fn run(root: &Path, cache: &Path, state: &Path) -> Result<Vec<Check>> {
         tool("tar", "tar", &["--version"], "install tar; it extracts git bundles"),
     ];
     checks.push(writable(state));
+    checks.push(storage(root, state));
     checks.push(stack_release(root));
     if root.join(crate::manifest::PROJECT_FILE).exists() {
         let compiled = project::compile(&Options {
@@ -44,7 +48,7 @@ pub fn run(root: &Path, cache: &Path, state: &Path) -> Result<Vec<Check>> {
             let fnox = r.versions.iter().find(|v| v.kind == "tool" && v.name == crate::secrets::FNOX).and_then(|v| v.resolved.as_deref());
             if let Some(f) = crate::secrets::doctor(root, cache, &r.stack, fnox) {
                 let hint = (!f.ok).then_some("run `fnox env --json --describe` in the project to see fnox's own message; stack never shows it");
-                checks.push(Check { name: "fnox", ok: f.ok, detail: f.detail, hint });
+                checks.push(Check { name: "fnox", ok: f.ok, detail: f.detail, hint, storage: None });
             }
         }
         checks.push(match compiled {
@@ -58,8 +62,9 @@ pub fn run(root: &Path, cache: &Path, state: &Path) -> Result<Vec<Check>> {
                     if r.lock_changed { "; stack.lock needs `stack compile`" } else { "" }
                 ),
                 hint: None,
+                storage: None,
             },
-            Err(e) => Check { name: "project", ok: false, detail: e.to_string(), hint: None },
+            Err(e) => Check { name: "project", ok: false, detail: e.to_string(), hint: None, storage: None },
         });
     }
     let failed = checks.iter().filter(|c| !c.ok).count();
@@ -78,14 +83,16 @@ fn tool(name: &'static str, program: &str, args: &[&str], hint: &'static str) ->
             ok: true,
             detail: String::from_utf8_lossy(&o.stdout).lines().next().unwrap_or_default().trim().to_string(),
             hint: None,
+            storage: None,
         },
         Ok(o) => Check {
             name,
             ok: false,
             detail: format!("`{program} {}` exited with {}", args.join(" "), o.status),
             hint: Some(hint),
+            storage: None,
         },
-        Err(e) => Check { name, ok: false, detail: format!("cannot run {program}: {e}"), hint: Some(hint) },
+        Err(e) => Check { name, ok: false, detail: format!("cannot run {program}: {e}"), hint: Some(hint), storage: None },
     }
 }
 
@@ -95,10 +102,10 @@ fn provider_release(root: &Path, requirements: &[crate::provider::mise::Requirem
     use crate::provider::mise;
     let version = match mise::require(root, requirements) {
         Ok(version) => version?,
-        Err(e) => return Some(Check { name: "mise_release", ok: false, detail: e.message, hint: Some("upgrade mise (`mise self-update`)") }),
+        Err(e) => return Some(Check { name: "mise_release", ok: false, detail: e.message, hint: Some("upgrade mise (`mise self-update`)"), storage: None }),
     };
     let needs: Vec<String> = requirements.iter().map(|r| format!("{} ({})", r.minimum, r.reason)).collect();
-    Some(Check { name: "mise_release", ok: true, detail: format!("mise {version}; needs {}", needs.join(", ")), hint: None })
+    Some(Check { name: "mise_release", ok: true, detail: format!("mise {version}; needs {}", needs.join(", ")), hint: None, storage: None })
 }
 
 /// This Stack's release and binary, and anything that disagrees with it: another `stack` first
@@ -133,6 +140,7 @@ fn stack_release(root: &Path) -> Check {
         ok: true,
         detail: notes.join("; "),
         hint: warned.then_some("run the same Stack everywhere: put it first on PATH, or register MCP and hooks with its full path"),
+        storage: None,
     }
 }
 
@@ -174,6 +182,77 @@ fn writable(state: &Path) -> Check {
             Err(e) => format!("{}: {e}", state.display()),
         },
         hint: (!ok).then_some("set STACK_STATE_DIR to a writable directory"),
+        storage: None,
+    }
+}
+
+/// What the `storage` check found.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct Storage {
+    /// Whether Stack's state directory clones files copy-on-write: `yes`, `no` or `unknown`.
+    pub cow: &'static str,
+    /// How it clones (`clonefile` or `reflink`), when it does.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clone: Option<&'static str>,
+    /// This checkout's data directories on another volume than the snapshot store.
+    pub cross_volume: Vec<CrossVolume>,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+pub struct CrossVolume {
+    pub service: String,
+    pub data_dir: PathBuf,
+}
+
+/// Whether snapshots and Postgres templates can clone rather than copy: the state directory
+/// probed with a clone of a tiny file (see [`crate::cow::probe`]), and each data directory `up`
+/// recorded for this checkout compared by device with the snapshot store, since no clone
+/// crosses volumes. Advisory: never a failure, and `unknown` for what cannot be read.
+fn storage(root: &Path, state: &Path) -> Check {
+    let canonical = root.canonicalize().ok();
+    let dirs: Vec<(String, PathBuf, Option<u64>)> = crate::datadirs::entries(state)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|e| e.project == root || Some(&e.project) == canonical.as_ref())
+        .map(|e| {
+            let dir = e.location.unwrap_or(e.dir);
+            let dev = device(&dir);
+            (e.service, dir, dev)
+        })
+        .collect();
+    // The store may not exist yet: it is made under the state directory.
+    let store = state.join("snapshots");
+    let store_dev = store.ancestors().find_map(device);
+    storage_check(state, crate::cow::probe(state), store_dev, &dirs)
+}
+
+fn device(path: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|m| m.dev())
+}
+
+fn storage_check(state: &Path, support: crate::cow::Support, store_dev: Option<u64>, dirs: &[(String, PathBuf, Option<u64>)]) -> Check {
+    use crate::cow::Support;
+    let (cow, clone, mut notes) = match support {
+        Support::Yes(how) => ("yes", Some(how), vec![format!("{} clones copy-on-write ({how})", state.display())]),
+        Support::No(why) => ("no", None, vec![format!("warning: {} cannot clone copy-on-write ({why}); snapshots and Postgres templates are full copies", state.display())]),
+        Support::Unknown(why) => ("unknown", None, vec![format!("copy-on-write at {} unknown: {why}", state.display())]),
+    };
+    let cross_volume: Vec<CrossVolume> = dirs
+        .iter()
+        .filter(|(_, _, dev)| store_dev.is_some() && dev.is_some() && *dev != store_dev)
+        .map(|(service, dir, _)| CrossVolume { service: service.clone(), data_dir: dir.clone() })
+        .collect();
+    for c in &cross_volume {
+        notes.push(format!("warning: {}'s data at {} is on another volume than the snapshot store; its snapshots are full copies", c.service, c.data_dir.display()));
+    }
+    let warned = cow == "no" || !cross_volume.is_empty();
+    Check {
+        name: "storage",
+        ok: true,
+        detail: notes.join("; "),
+        hint: warned.then_some("keep STACK_STATE_DIR and service data on one volume that clones (APFS, Btrfs, or XFS with reflink=1) so snapshots clone instead of copying"),
+        storage: Some(Storage { cow, clone, cross_volume }),
     }
 }
 
@@ -194,5 +273,50 @@ mod tests {
         assert!(!same_install(&wrapper, Some(other)));
         assert!(!same_install(&wrapper, Some(other_pkg)));
         assert!(!same_install(&wrapper, None));
+    }
+
+    #[test]
+    fn storage_is_advisory_and_names_each_outcome() {
+        use crate::cow::Support;
+        let state = Path::new("/state");
+        let yes = storage_check(state, Support::Yes("reflink"), Some(1), &[]);
+        assert!(yes.ok && yes.hint.is_none(), "{yes:?}");
+        assert_eq!(yes.storage, Some(Storage { cow: "yes", clone: Some("reflink"), cross_volume: vec![] }));
+
+        let no = storage_check(state, Support::No("refused".into()), Some(1), &[]);
+        assert!(no.ok && no.hint.is_some() && no.detail.starts_with("warning:"), "{no:?}");
+        assert_eq!(no.storage.as_ref().unwrap().cow, "no");
+
+        let unknown = storage_check(state, Support::Unknown("read-only".into()), None, &[]);
+        assert!(unknown.ok && unknown.hint.is_none(), "{unknown:?}");
+        assert_eq!(unknown.storage.as_ref().unwrap().cow, "unknown");
+        assert_eq!(serde_json::to_value(&unknown).unwrap()["storage"], serde_json::json!({ "cow": "unknown", "cross_volume": [] }));
+    }
+
+    #[test]
+    fn data_on_another_volume_than_the_store_is_flagged() {
+        use crate::cow::Support;
+        let dirs = vec![
+            ("db".to_string(), PathBuf::from("/same/db"), Some(1)),
+            ("cache".to_string(), PathBuf::from("/other/cache"), Some(2)),
+            ("gone".to_string(), PathBuf::from("/gone"), None),
+        ];
+        let c = storage_check(Path::new("/state"), Support::Yes("clonefile"), Some(1), &dirs);
+        assert!(c.ok && c.hint.is_some(), "{c:?}");
+        assert_eq!(c.storage.unwrap().cross_volume, vec![CrossVolume { service: "cache".into(), data_dir: PathBuf::from("/other/cache") }]);
+        assert!(c.detail.contains("cache's data at /other/cache is on another volume"), "{}", c.detail);
+        // A store whose device cannot be read flags nothing.
+        let unread = storage_check(Path::new("/state"), Support::Yes("clonefile"), None, &dirs);
+        assert!(unread.storage.unwrap().cross_volume.is_empty());
+    }
+
+    #[test]
+    fn the_storage_check_tolerates_a_missing_state_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        let c = storage(dir.path(), &missing);
+        assert!(c.ok, "{c:?}");
+        assert_eq!(c.storage.unwrap().cow, "unknown");
+        assert!(!missing.exists(), "nothing is created");
     }
 }
