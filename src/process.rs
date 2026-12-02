@@ -4897,9 +4897,8 @@ mod tests {
         let run = run_with_deadline(&mut command, Duration::from_secs(4)).unwrap();
         let took = start.elapsed();
         assert!(run.timed_out && run.exit_code.is_none(), "{run:?}");
-        // The deadline passed during the spawn, so the first check ends the command; a clock
-        // started after the spawn would wait at least 3 + 4 seconds. The gap leaves the helper
-        // handshake, sweep and reap their own bounds.
+        // The deadline falls 1 s after the spawn returns; a clock started after the spawn would
+        // wait at least 3 + 4 seconds. The gap leaves the helper handshake, sweep and reap 2.5 s.
         assert!(took >= Duration::from_secs(3) && took < Duration::from_millis(6500), "{took:?}");
     }
 

@@ -2092,13 +2092,14 @@ fn a_deadline_spent_blocked_on_stderr_before_launch_starts_nothing() {
     unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETFL, flags) };
     let script = format!("touch {}", marker.display());
     let mut child = fixture
-        .command(&["exec", "--up", "--timeout", "2s", "--", "sh", "-c", &script])
+        .command(&["exec", "--up", "--timeout", "4s", "--", "sh", "-c", &script])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(writer)
         .spawn()
         .unwrap();
-    thread::sleep(Duration::from_secs(3));
+    // Planning (an `up` with no services) has 4 s to reach the blocked note; drained after 5 s.
+    thread::sleep(Duration::from_secs(5));
     assert!(child.try_wait().unwrap().is_none(), "Stack did not block on its full stderr");
     let mut prefill = vec![0; filled];
     reader.read_exact(&mut prefill).unwrap();
@@ -2107,7 +2108,7 @@ fn a_deadline_spent_blocked_on_stderr_before_launch_starts_nothing() {
     let status = child.wait().unwrap();
     assert!(said.contains("ran `stack up` first"), "planning did not finish before the block: {said}");
     assert_eq!(status.code(), Some(124), "{said}");
-    assert!(said.contains("did not start within 2s; nothing ran"), "{said}");
+    assert!(said.contains("did not start within 4s; nothing ran"), "{said}");
     assert!(!marker.exists(), "the command ran after its deadline");
 }
 
