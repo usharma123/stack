@@ -496,11 +496,12 @@ fn a_talkative_agent_loader_never_writes_into_the_json_result() {
     use std::os::unix::fs::PermissionsExt;
     let fixture = Fixture::new("[bundle]\nname='test'\n");
     let home = tempfile::tempdir().unwrap();
-    // Stand-ins found first on PATH: they load nothing, and say so on stdout.
+    // Stand-ins found first on PATH: they load nothing, and say so on stdout. With `LOADED` they
+    // leave that marker instead of warning on stderr (which that case closes).
     let shims = tempfile::tempdir().unwrap();
     for name in ["launchctl", "systemctl"] {
         let shim = shims.path().join(name);
-        fs::write(&shim, "#!/bin/sh\necho \"loader says: $*\" || exit 1\nif test -n \"$LOADED\"; then touch \"$LOADED\"; fi\n").unwrap();
+        fs::write(&shim, "#!/bin/sh\necho \"loader says: $*\" || exit 1\nif test -n \"$LOADED\"; then touch \"$LOADED\"; else echo 'loader warns' >&2; fi\n").unwrap();
         fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
     }
     let run = |args: &[&str]| {
@@ -513,10 +514,13 @@ fn a_talkative_agent_loader_never_writes_into_the_json_result() {
         assert!(out.status.success(), "{args:?}: {text} {}", String::from_utf8_lossy(&out.stderr));
         assert_eq!(text.matches('\n').count(), 1, "{args:?}: {text}");
         assert_eq!(json_result(&out)["data"]["ran"], true, "{args:?}: {text}");
-        assert!(String::from_utf8_lossy(&out.stderr).contains("loader says:"), "{args:?}: the loader's output was dropped");
+        // What the loader prints on stdout is dropped; its stderr is still the caller's.
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(!text.contains("loader says:") && !said.contains("loader says:"), "{args:?}: {text} {said}");
+        assert!(said.contains("loader warns"), "{args:?}: {said}");
     }
-    // A stderr nobody reads neither fails the loader nor the call: the marker shows the loader
-    // ran to its end, past its write to stdout.
+    // A stderr nobody reads does not fail the call: the marker shows the loader ran to its end,
+    // past its write to stdout.
     for args in [&["setup", "--gc-agent", "--enable", "--json"][..], &["setup", "--gc-agent", "--remove", "--enable", "--json"]] {
         let marker = shims.path().join("loaded");
         let _ = fs::remove_file(&marker);

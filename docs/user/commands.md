@@ -29,8 +29,8 @@
 | `stack errors [--markdown]` | List every [error code](errors.md) with its meaning, default hint and whether a retry can succeed |
 | `stack mcp [--profile core] [--allow-host-purge]` | Serve these operations over MCP (stdio); `--profile core` offers only the daily loop; `--allow-host-purge` lets `stack_down` purge checkouts selected by label. See [coding agents](agents.md) |
 
-Every command accepts `-C <dir>` (the project directory), `--json` (one result object on one line of
-stdout, or one per pass for `gc --watch`; `stack mcp` speaks JSON-RPC instead; see [reading results](agents.md#reading-results)) and `--quiet` (`-q`).
+Every command accepts `-C <dir>` (the project directory), `--json` (from a command that returns a result, one result object on one line of
+stdout, or one per pass for `gc --watch`; the commands that print text still do; `stack mcp` speaks JSON-RPC instead; see [reading results](agents.md#reading-results)) and `--quiet` (`-q`).
 
 **Finding the project.** Without `-C`, Stack uses the nearest `stack.toml` at or above the
 working directory. It searches no higher than the Git worktree root (the directory holding

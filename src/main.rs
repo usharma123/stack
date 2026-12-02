@@ -23,7 +23,7 @@ struct Cli {
     /// working directory, searching up to the Git worktree root)
     #[arg(short = 'C', long = "dir", global = true)]
     dir: Option<PathBuf>,
-    /// Machine-readable output: a single JSON object on stdout
+    /// Machine-readable output from commands that return a result: one JSON object per line on stdout
     #[arg(long, global = true)]
     json: bool,
     /// No progress lines on stderr while lifecycle commands run
@@ -972,7 +972,7 @@ fn gc_agent(as_json: bool, print: bool, remove: bool, enable: bool) -> Result<Ex
         .filter(|h| h.is_absolute())
         .ok_or_else(|| StackError::new("usage", "HOME is not set to an absolute path").hint("set HOME, then run `stack setup --gc-agent` again"))?;
     let action = if print { Action::Print } else if remove { Action::Remove } else { Action::Write };
-    // With --json, stdout is the result line's alone: what launchctl or systemctl prints goes to stderr.
+    // With --json, stdout is the result line's alone: what launchctl or systemctl prints there is dropped.
     let r = stack::gc_agent::run(action, enable, &home, as_json)?;
     Ok(emit(as_json, &r, || match action {
         Action::Print => print!("{}", r.content.as_deref().unwrap_or_default()),
@@ -1298,11 +1298,16 @@ static RESULT_UNDELIVERED: std::sync::atomic::AtomicBool = std::sync::atomic::At
 /// buffer, so a failure leaves an unterminated prefix at most (every byte but the newline, at
 /// worst, which parses: readers must take only a terminated line), never a second line.
 fn result_line(value: &serde_json::Value) -> bool {
+    result_line_to(libc::STDOUT_FILENO, value)
+}
+
+/// [`result_line`] on `fd` (stdout, but for a test).
+fn result_line_to(fd: std::os::fd::RawFd, value: &serde_json::Value) -> bool {
     use std::sync::atomic::Ordering;
     if RESULT_UNDELIVERED.load(Ordering::Relaxed) {
         return false;
     }
-    match write_fd(libc::STDOUT_FILENO, format!("{value}\n").as_bytes()) {
+    match write_fd(fd, format!("{value}\n").as_bytes()) {
         Ok(()) => true,
         Err(e) => {
             RESULT_UNDELIVERED.store(true, Ordering::Relaxed);
@@ -1730,13 +1735,23 @@ mod tests {
         reader.read_exact(&mut freed).unwrap();
         let e = write_fd(writer.as_raw_fd(), &vec![b'r'; filled]).unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock, "{e}");
-        drop(writer);
         let mut rest = Vec::new();
         // Non-blocking, so the read ends at the end of what was written.
         let _ = reader.read_to_end(&mut rest);
         let written = rest.iter().filter(|b| **b == b'r').count();
         assert!(written > 0 && written < filled, "{written} of {filled}");
         assert_eq!(rest.len(), filled - 4096 + written);
+
+        // A result that fails the same way is the last thing written: with the pipe emptied
+        // and its writer still open, the next result is refused and nothing arrives.
+        while writer.write(&[b'x'; 4096]).is_ok() {}
+        assert!(!result_line_to(writer.as_raw_fd(), &json!({"first": true})));
+        let _ = reader.read_to_end(&mut Vec::new());
+        assert!(!result_line_to(writer.as_raw_fd(), &json!({"second": true})));
+        let mut later = Vec::new();
+        let _ = reader.read_to_end(&mut later);
+        assert!(later.is_empty(), "{}", String::from_utf8_lossy(&later));
+        drop(writer);
 
         // A closed reader.
         let (reader, writer) = std::io::pipe().unwrap();

@@ -157,7 +157,7 @@ A few things that are easy to get wrong:
 
 There are three shapes, and the rest of this section is about the first:
 
-- **A CLI command with `--json`** prints its result as one object on one line of stdout, ending
+- **A CLI command that returns a result** prints it, with `--json`, as one object on one line of stdout, ending
   in a newline, and the line counts only together with the exit code. The commands that print
   text (`--help`, `--version`, `hook`, `completions`, `errors --markdown`) do so with `--json` too.
 - **`stack gc --watch --json`** prints a stream of such lines, one per pass, until it is stopped;
@@ -203,7 +203,10 @@ def read_result(stdout: bytes):
         return None  # nothing, or an unterminated line: the exit code is all there is
     return json.loads(stdout)
 
-# envelope = read_result(stdout); ok = envelope is not None and succeeded("exec", envelope)
+def call_succeeded(operation, returncode: int, stdout: bytes):
+    """Both halves: exit code 0 and a delivered result that passes. Returns (ok, envelope)."""
+    envelope = read_result(stdout)  # kept on a non-zero exit too: error.code, data.exit_code
+    return returncode == 0 and envelope is not None and succeeded(operation, envelope), envelope
 ```
 
 Every envelope also answers the first check itself: **`passed`** is false when `ok` is false, when
