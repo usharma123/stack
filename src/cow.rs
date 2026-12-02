@@ -12,7 +12,8 @@ use std::path::Path;
 pub enum Cloned {
     /// The file shares `from`'s extents (Linux `FICLONE`, macOS `fclonefileat`).
     Shared,
-    /// This many bytes were written again, by a transfer that cannot share extents.
+    /// The file was written again, by a transfer that cannot share extents: its logical
+    /// length (as the open source reported it), not a measure of the blocks the copy takes.
     Copied(u64),
 }
 
@@ -25,12 +26,19 @@ pub const FILE_CLONE: &str = if cfg!(target_os = "macos") { "clonefile" } else {
 ///
 /// The file is first cloned copy-on-write: `FICLONE` on Linux (Btrfs, XFS), `fclonefileat` on
 /// macOS (APFS, which also keeps extended attributes and times). Where that is refused the
-/// bytes are transferred by a routine that cannot share extents, so that the count returned is
-/// of bytes written: `sendfile` on Linux (a read and write loop where it is not supported for
-/// the pair), `fcopyfile` on macOS with data, extended attributes, times and ACLs but never
-/// `COPYFILE_CLONE`, a read and write loop elsewhere. Never `std::fs::copy`, `io::copy` or
-/// `copy_file_range`: each may clone, and whether it did is not reported. Holes are not kept
-/// by the fallback: a sparse file is written out at its full length.
+/// file is written again by a routine that cannot share extents, and its logical length is
+/// returned: `sendfile` on Linux (a read and write loop where the kernel refuses it before
+/// moving a byte), `fcopyfile` on macOS with data, extended attributes, times and ACLs but
+/// never `COPYFILE_CLONE`, a read and write loop elsewhere. Never `std::fs::copy`, `io::copy`
+/// or `copy_file_range`: each may clone, and whether it did is not reported. Holes are not
+/// kept by the fallback: a sparse file is written out at its full length.
+///
+/// The length is the file's, not a count of writes: copyfile's own count leaves out a
+/// compressed file, whose data travels as an attribute.
+///
+/// Set-user-ID, set-group-ID and sticky bits: on Linux never given to the new file. On macOS
+/// the system decides, in the clone and in `fcopyfile`'s `COPYFILE_STAT` alike (it drops
+/// them across a `nosuid` mount, for one); the mode is not set again after it.
 ///
 /// On Linux and in the macOS fallback `to` stays open from its exclusive creation until its
 /// mode is set; a macOS clone is made, mode included, by the one call.
@@ -47,7 +55,8 @@ pub fn clone_file(from: &Path, to: &Path) -> io::Result<Cloned> {
     if unsafe { libc::fcntl(source.as_raw_fd(), libc::F_SETFL, 0) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    let mode = meta.permissions().mode() & 0o7777;
+    // The permission bits alone: no set-ID or sticky bit is ours to hand on.
+    let mode = meta.permissions().mode() & 0o777;
     #[cfg(target_os = "macos")]
     if !denied(Step::FileClone) {
         use std::os::unix::ffi::OsStrExt;
@@ -61,95 +70,84 @@ pub fn clone_file(from: &Path, to: &Path) -> io::Result<Cloned> {
     }
     let dest = fs::OpenOptions::new().write(true).create_new(true).mode(mode & 0o700).open(to)?;
     #[cfg(target_os = "linux")]
-    // SAFETY: two valid open descriptors; FICLONE shares the source's extents or fails,
-    // leaving the new file empty.
-    if !denied(Step::FileClone) && unsafe { libc::ioctl(dest.as_raw_fd(), libc::FICLONE, source.as_raw_fd()) } == 0 {
-        dest.set_permissions(fs::Permissions::from_mode(mode))?;
-        return Ok(Cloned::Shared);
+    if !denied(Step::FileClone) {
+        // SAFETY: two valid open descriptors; FICLONE shares the source's extents or fails.
+        if unsafe { libc::ioctl(dest.as_raw_fd(), libc::FICLONE, source.as_raw_fd()) } == 0 {
+            dest.set_permissions(fs::Permissions::from_mode(mode))?;
+            return Ok(Cloned::Shared);
+        }
+        // A clone that failed part way (Btrfs works extent by extent) may have left some.
+        dest.set_len(0)?;
     }
-    let copied = transfer(&source, &dest)?;
+    transfer(&source, &dest)?;
+    // On macOS COPYFILE_STAT has set the mode, with the system's own filtering of it.
+    #[cfg(not(target_os = "macos"))]
     dest.set_permissions(fs::Permissions::from_mode(mode))?;
-    Ok(Cloned::Copied(copied))
+    Ok(Cloned::Copied(meta.len()))
 }
 
-/// Write every byte of `source` to `dest` (both at their start), extents never shared: the
-/// bytes written.
+/// Write every byte of `source` to `dest` (both at their start), extents never shared.
 #[cfg(target_os = "linux")]
-fn transfer(source: &fs::File, dest: &fs::File) -> io::Result<u64> {
+fn transfer(source: &fs::File, dest: &fs::File) -> io::Result<()> {
     // The most one sendfile call transfers.
     const CHUNK: usize = 0x7fff_f000;
-    let mut total = 0u64;
+    let mut moved = false;
     while !denied(Step::KernelCopy) {
         // SAFETY: two valid open descriptors; a null offset reads from, and advances, the
         // source's own position. sendfile copies through the page cache and never remaps.
         let n = unsafe { libc::sendfile(dest.as_raw_fd(), source.as_raw_fd(), std::ptr::null_mut(), CHUNK) };
-        match n {
-            0 => return Ok(total),
-            n if n > 0 => total += n as u64,
-            _ => {
-                let e = io::Error::last_os_error();
-                match e.raw_os_error() {
-                    Some(libc::EINTR) => {}
-                    // Not supported for this pair of files, and nothing was moved: by hand.
-                    Some(libc::EINVAL | libc::ENOSYS) if total == 0 => break,
-                    _ => return Err(e),
-                }
-            }
+        if n == 0 {
+            return Ok(());
         }
+        if n > 0 {
+            moved = true;
+            continue;
+        }
+        let e = io::Error::last_os_error();
+        if e.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        if moved {
+            return Err(e);
+        }
+        // Refused before a byte moved (unsupported for the pair, or denied by a sandbox, as
+        // seccomp does with EPERM): by hand, where a real I/O error shows itself again.
+        break;
     }
     read_write(source, dest)
 }
 
-/// Write every byte of `source` to `dest`, with `source`'s extended attributes, times, flags
-/// and ACL: the data bytes written. The flags are `COPYFILE_ALL` and nothing else, so no
-/// `COPYFILE_CLONE`: copyfile reads and writes the data.
+/// Write every byte of `source` to `dest`, with `source`'s extended attributes, times, flags,
+/// mode and ACL. The flags are `COPYFILE_ALL` and nothing else, so no `COPYFILE_CLONE`:
+/// copyfile reads and writes the data.
 #[cfg(target_os = "macos")]
-fn transfer(source: &fs::File, dest: &fs::File) -> io::Result<u64> {
+fn transfer(source: &fs::File, dest: &fs::File) -> io::Result<()> {
     const COPYFILE_ALL: libc::copyfile_flags_t = libc::COPYFILE_ACL | libc::COPYFILE_STAT | libc::COPYFILE_XATTR | libc::COPYFILE_DATA;
-    struct State(libc::copyfile_state_t);
-    impl Drop for State {
-        fn drop(&mut self) {
-            // SAFETY: allocated by copyfile_state_alloc, freed once.
-            unsafe { libc::copyfile_state_free(self.0) };
-        }
+    // SAFETY: two valid open descriptors; a null state is allowed.
+    match unsafe { libc::fcopyfile(source.as_raw_fd(), dest.as_raw_fd(), std::ptr::null_mut(), COPYFILE_ALL) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
     }
-    // SAFETY: no preconditions; a null return is an allocation failure.
-    let state = State(unsafe { libc::copyfile_state_alloc() });
-    if state.0.is_null() {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: two valid open descriptors and a live state.
-    if unsafe { libc::fcopyfile(source.as_raw_fd(), dest.as_raw_fd(), state.0, COPYFILE_ALL) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let mut copied: libc::off_t = 0;
-    // SAFETY: COPYFILE_STATE_COPIED writes one off_t through the pointer.
-    if unsafe { libc::copyfile_state_get(state.0, libc::COPYFILE_STATE_COPIED as u32, (&raw mut copied).cast()) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(copied as u64)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn transfer(source: &fs::File, dest: &fs::File) -> io::Result<u64> {
+fn transfer(source: &fs::File, dest: &fs::File) -> io::Result<()> {
     read_write(source, dest)
 }
 
 /// Read and write every byte: no `io::copy`, which hands file-to-file copies to the kernel.
 #[cfg(not(target_os = "macos"))]
-fn read_write(mut source: &fs::File, mut dest: &fs::File) -> io::Result<u64> {
+fn read_write(mut source: &fs::File, mut dest: &fs::File) -> io::Result<()> {
     use std::io::{Read, Write};
     let mut buf = vec![0u8; 1 << 18];
-    let mut total = 0u64;
     loop {
         let n = match source.read(&mut buf) {
-            Ok(0) => return Ok(total),
+            Ok(0) => return Ok(()),
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         };
         dest.write_all(&buf[..n])?;
-        total += n as u64;
     }
 }
 
@@ -362,6 +360,52 @@ mod tests {
             assert_eq!(meta.modified().unwrap(), then, "{steps:?}: the modification time");
             assert_eq!(meta.permissions().mode() & 0o7777, 0o640, "{steps:?}");
         }
+    }
+
+    /// A copy hands on no privilege the platform's own copy would not: nothing on Linux, and
+    /// on macOS what the system's clone and `COPYFILE_STAT` leave (as `std::fs::copy`, the
+    /// fallback before 0.1.27, did). A `nosuid` destination, where `COPYFILE_STAT` drops the
+    /// bit, needs a second mount and is not reached here: what is held is that the copy
+    /// branch sets no mode after it.
+    #[test]
+    fn set_id_bits_are_not_added() {
+        for (steps, _) in branches() {
+            let dir = tempfile::tempdir().unwrap();
+            let (from, to) = (dir.path().join("a"), dir.path().join("b"));
+            fs::write(&from, b"data").unwrap();
+            fs::set_permissions(&from, fs::Permissions::from_mode(0o4755)).unwrap();
+            let _denied = deny(&steps);
+            clone_file(&from, &to).unwrap();
+            let mode = fs::metadata(&to).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(mode & 0o777, 0o755, "{steps:?}");
+            // A macOS clone drops the bit itself; the copy keeps what COPYFILE_STAT left, which
+            // on one ordinary volume is the source's.
+            let kept = cfg!(target_os = "macos") && steps.contains(&Step::FileClone);
+            assert_eq!(mode & 0o7000, if kept { 0o4000 } else { 0 }, "{steps:?}");
+        }
+    }
+
+    /// A compressed file's data travels as an attribute, which copyfile's own count of bytes
+    /// leaves out: the copy is still reported at the file's length. The source is a file the
+    /// system ships compressed (`ditto --hfsCompression` clones, and compresses nothing, where
+    /// this was written); without one the other branch tests still hold the accounting.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_compressed_file_copied_in_full_counts_its_length() {
+        use std::os::darwin::fs::MetadataExt;
+        const UF_COMPRESSED: u32 = 0x20;
+        let compressed = |p: &Path| fs::metadata(p).is_ok_and(|m| m.is_file() && m.st_flags() & UF_COMPRESSED != 0);
+        let Some(from) = ["/usr/share/man/man1/ls.1", "/usr/share/man/man1/cp.1", "/usr/bin/true"].iter().map(Path::new).find(|p| compressed(p)) else {
+            eprintln!("no compressed system file to copy: skipped");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let to = dir.path().join("b");
+        let data = fs::read(from).unwrap();
+        let _denied = deny(&[Step::FileClone]);
+        assert_eq!(clone_file(from, &to).unwrap(), Cloned::Copied(data.len() as u64));
+        assert!(fs::read(&to).unwrap() == data);
+        eprintln!("copied {} ({} bytes), compressed after: {}", from.display(), data.len(), compressed(&to));
     }
 
     #[cfg(target_os = "macos")]

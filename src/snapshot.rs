@@ -709,7 +709,7 @@ struct Copied {
     /// `clonefile` (macOS: the whole tree at once, or every file of it), `reflink` (Linux,
     /// every file shared with `FICLONE`) or `copy` (some or every byte written again).
     how: &'static str,
-    /// The bytes written again rather than shared: none for a clone.
+    /// The logical size of the files written again rather than shared: none for a clone.
     bytes: u64,
 }
 
@@ -739,7 +739,8 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<Copied> {
     })
 }
 
-/// What [`copy_dir`] did with each file: cloned it (`shared`), or wrote its `bytes` again.
+/// What [`copy_dir`] did with each file: cloned it (`shared`), or wrote it again (`copied`
+/// files, of `bytes` in logical size).
 #[derive(Debug, Default)]
 struct CopyTally {
     shared: u64,
@@ -747,11 +748,12 @@ struct CopyTally {
     bytes: u64,
 }
 
-/// The warning a full copy of `service`'s data gets: it took the time and space of every byte.
+/// The warning a full copy of `service`'s data gets: the logical size of the files that were
+/// written again (not what they take on disk, nor a count of writes).
 fn full_copy_warning(service: &str, copied: Copied) -> Option<String> {
     (copied.how == "copy").then(|| {
         format!(
-            "{service}: copied {} bytes in full, not cloned copy-on-write; run `stack doctor` to see whether Stack's state directory and the data directories can clone",
+            "{service}: copied files of {} bytes in full (their logical size), not cloned copy-on-write; run `stack doctor` to see whether Stack's state directory and the data directories can clone",
             copied.bytes
         )
     })
@@ -1337,7 +1339,8 @@ pub struct SnapshotReport {
     pub checks: Vec<session::Check>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub meta: Option<Meta>,
-    /// A service's data copied in full rather than cloned copy-on-write, with the bytes copied.
+    /// A service's data copied in full rather than cloned copy-on-write, with the logical size
+    /// of the files copied.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }
@@ -1648,7 +1651,7 @@ mod tests {
         assert_eq!(full_copy_warning("db", copied).is_some(), copied.how == "copy");
 
         let warning = full_copy_warning("db", Copied { how: "copy", bytes: 7 }).unwrap();
-        assert!(warning.starts_with("db: copied 7 bytes in full") && warning.contains("stack doctor"), "{warning}");
+        assert!(warning.starts_with("db: copied files of 7 bytes in full (their logical size)") && warning.contains("stack doctor"), "{warning}");
         assert_eq!(full_copy_warning("db", Copied { how: "reflink", bytes: 0 }), None);
         assert_eq!(full_copy_warning("db", Copied { how: "clonefile", bytes: 0 }), None);
     }
@@ -1677,7 +1680,7 @@ mod tests {
         let full = Copied { how: "copy", bytes: 7 };
         assert_eq!(copy("copy", &[Step::TreeClone, Step::FileClone]), full);
         assert_eq!(copy("loop", &[Step::TreeClone, Step::FileClone, Step::KernelCopy]), full);
-        assert!(full_copy_warning("db", full).unwrap().starts_with("db: copied 7 bytes in full"));
+        assert!(full_copy_warning("db", full).unwrap().starts_with("db: copied files of 7 bytes in full"));
         // An empty tree shares nothing, and is not called a clone.
         let empty = dir.path().join("empty");
         fs::create_dir(&empty).unwrap();
