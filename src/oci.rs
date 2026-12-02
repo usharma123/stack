@@ -2603,15 +2603,25 @@ mod tests {
         );
     }
 
-    /// How long a stalled lookup or fixture body waits before giving up on its own: far longer
-    /// than any deadline under test, so ending sooner proves the deadline ended it.
+    /// How long a stalled lookup or fixture body waits before giving up on its own. It is only
+    /// a failsafe for a broken fixture: timing assertions use the deadline under test.
     const STALL: Duration = Duration::from_secs(60);
 
-    /// Lookups that stall like an unresponsive resolver until `open` is called.
+    /// How far past its deadline a wait cut short may return on a loaded machine.
+    const SCHEDULING_SLACK: Duration = Duration::from_millis(1500);
+
+    /// Lookups that stall like an unresponsive resolver until `open` is called, or until they
+    /// are dropped, so a failed assertion leaves no lookup thread parked.
     struct StalledLookups {
         open: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
         calls: Arc<AtomicUsize>,
         running: &'static AtomicUsize,
+    }
+
+    impl Drop for StalledLookups {
+        fn drop(&mut self) {
+            self.open();
+        }
     }
 
     impl StalledLookups {
@@ -2630,8 +2640,8 @@ mod tests {
                 lookup: Arc::new(move |_| {
                     if calls.fetch_add(1, Ordering::SeqCst) >= answered {
                         let (lock, cvar) = &*open;
-                        let guard = lock.lock().unwrap();
-                        drop(cvar.wait_timeout_while(guard, STALL, |open| !*open).unwrap());
+                        let guard = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        drop(cvar.wait_timeout_while(guard, STALL, |open| !*open));
                     }
                     Ok(vec![addr])
                 }),
@@ -2641,7 +2651,7 @@ mod tests {
         }
 
         fn open(&self) {
-            *self.open.0.lock().unwrap() = true;
+            *self.open.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
             self.open.1.notify_all();
         }
 
@@ -2669,21 +2679,21 @@ mod tests {
         let lookups = StalledLookups::new();
         let addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
         let resolver = lookups.resolver(0, addr, 2);
-        // Each lookup stalls for STALL; returning in well under half of it shows the caller's
-        // limit, not the lookup, ended the wait.
+        // A stalled lookup holds its caller only as long as the caller allows.
+        let limit = Duration::from_millis(200);
         for _ in 0..2 {
             let start = std::time::Instant::now();
-            let err = resolver.resolve_within("stalled.test:443", Duration::from_millis(200)).unwrap_err();
+            let err = resolver.resolve_within("stalled.test:443", limit).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
-            assert!(start.elapsed() < STALL / 2, "{:?}", start.elapsed());
+            assert!(start.elapsed() < limit + SCHEDULING_SLACK, "{:?}", start.elapsed());
         }
         lookups.wait_for_calls(2);
-        // Both abandoned lookups still run; a third is refused rather than add a thread, and
-        // without waiting out its own limit.
+        // Both abandoned lookups still run; a third is refused rather than add a thread. Being
+        // refused waits for nothing, so it must not take anywhere near its own limit.
         let start = std::time::Instant::now();
         let err = resolver.resolve_within("stalled.test:443", STALL).unwrap_err();
         assert!(err.to_string().contains("have not finished"), "{err}");
-        assert!(start.elapsed() < STALL / 2, "{:?}", start.elapsed());
+        assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
         assert_eq!(lookups.calls.load(Ordering::SeqCst), 2);
         assert_eq!(lookups.running.load(Ordering::SeqCst), 2);
         // Addresses need no lookup, and an exhausted deadline starts none.
@@ -2698,70 +2708,131 @@ mod tests {
         assert_eq!(lookups.running.load(Ordering::SeqCst), 0);
     }
 
-    /// A registry at `127.0.0.1:<port>`, reached as `localhost:<port>`. `/auth` is challenged
-    /// by a token service on the same origin, `/redirect` moves, `/body` never sends its body.
-    /// Returns the address and every request path received.
-    fn registry() -> (SocketAddr, Arc<std::sync::Mutex<Vec<String>>>) {
+    /// A loopback listener for fixtures, shown as its address. Its accept loop polls a stop
+    /// flag rather than waiting for a wake-up connection, and dropping it joins that loop and
+    /// every connection it served (each given the flag), so no fixture outlives its test.
+    struct Loopback {
+        addr: SocketAddr,
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Loopback {
+        fn serve(serve: impl Fn(std::net::TcpStream, &AtomicBool) + Send + Sync + 'static) -> Self {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stopped = stop.clone();
+            let serve = Arc::new(serve);
+            let handle = std::thread::spawn(move || {
+                let mut workers = Vec::new();
+                while !stopped.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            // Bounds the join should a client connect and never finish its request.
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+                            let (serve, stopped) = (serve.clone(), stopped.clone());
+                            workers.push(std::thread::spawn(move || serve(stream, &stopped)));
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(5)),
+                        Err(_) => break,
+                    }
+                }
+                for worker in workers {
+                    let _ = worker.join();
+                }
+            });
+            Self { addr, stop, handle: Some(handle) }
+        }
+    }
+
+    impl std::fmt::Display for Loopback {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            self.addr.fmt(f)
+        }
+    }
+
+    impl Drop for Loopback {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    /// A registry at `127.0.0.1:<port>`, reached as `localhost:<port>`. `<repo>/manifests/auth`
+    /// is challenged by a token service at `<repo>/token` on the same origin, `/redirect` moves
+    /// to `moved`, and every 200 (the `/body` case) never sends its body until the registry is
+    /// dropped. Returns the registry and every request path received.
+    fn registry() -> (Loopback, Arc<std::sync::Mutex<Vec<String>>>) {
         use std::io::{BufRead, BufReader, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
         let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
         let log = seen.clone();
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { return };
-                let log = log.clone();
-                std::thread::spawn(move || {
-                    let mut reader = BufReader::new(stream.try_clone().unwrap());
-                    let mut line = String::new();
-                    reader.read_line(&mut line).unwrap();
-                    let path = line.split_whitespace().nth(1).unwrap_or_default().to_string();
-                    let mut header = String::new();
-                    while reader.read_line(&mut header).unwrap_or(0) > 0 && header != "\r\n" {
-                        header.clear();
-                    }
-                    log.lock().unwrap().push(path.clone());
-                    let port = addr.port();
-                    let head = if path.ends_with("/auth") {
-                        format!("401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"http://localhost:{port}/token\"\r\nContent-Length: 0")
-                    } else if path.ends_with("/redirect") {
-                        "307 Moved\r\nLocation: moved\r\nContent-Length: 0".into()
-                    } else {
-                        "200 OK\r\nContent-Length: 100".into()
-                    };
-                    let _ = write!(stream, "HTTP/1.1 {head}\r\nConnection: close\r\n\r\n");
-                    // The body is never sent; the connection stays open well past any deadline.
-                    std::thread::sleep(STALL);
-                });
+        let server = Loopback::serve(move |mut stream, stopped| {
+            let port = stream.local_addr().unwrap().port();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                return;
+            }
+            let path = line.split_whitespace().nth(1).unwrap_or_default().to_string();
+            let mut header = String::new();
+            while reader.read_line(&mut header).unwrap_or(0) > 0 && header != "\r\n" {
+                header.clear();
+            }
+            log.lock().unwrap().push(path.clone());
+            let (head, stall) = if let Some(repo) = path.strip_suffix("/manifests/auth") {
+                (format!("401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"http://localhost:{port}{repo}/token\"\r\nContent-Length: 0"), false)
+            } else if path.ends_with("/redirect") {
+                ("307 Moved\r\nLocation: moved\r\nContent-Length: 0".into(), false)
+            } else {
+                ("200 OK\r\nContent-Length: 100".into(), true)
+            };
+            let _ = write!(stream, "HTTP/1.1 {head}\r\nConnection: close\r\n\r\n");
+            // The body is never sent; the connection stays open well past any deadline.
+            let until = std::time::Instant::now() + STALL;
+            while stall && !stopped.load(Ordering::SeqCst) && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
             }
         });
-        (addr, seen)
+        (server, seen)
     }
 
     #[test]
     fn registry_requests_end_at_the_deadline_whatever_they_wait_for() {
-        let (addr, seen) = registry();
-        let port = addr.port();
-        // (path, lookups answered before the resolver stalls, what was cut short)
-        for (path, answered, cut_short) in [
-            ("latest", 0, "did not finish in time"),
-            ("auth", 1, "did not finish in time"),
-            ("redirect", 1, "did not finish in time"),
-            ("body", 1, "timeout: global"),
+        let (registry, seen) = registry();
+        let (addr, port) = (registry.addr, registry.addr.port());
+        // Every request a lookup answered late would make, by attempt; none may ever arrive.
+        let mut late_requests = Vec::new();
+        // (path, lookups answered before the resolver stalls, what was cut short, the request
+        // the stalled lookup's answer would lead to)
+        for (path, answered, cut_short, late) in [
+            ("latest", 0, "did not finish in time", "manifests/latest"),
+            ("auth", 1, "did not finish in time", "token"),
+            ("redirect", 1, "did not finish in time", "manifests/moved"),
+            ("body", 1, "timeout: global", ""),
         ] {
             // The deadline must pass inside the phase under test. Whether a slow scheduler
             // spent it before that phase began is told by the phase's entry (its stalled lookup
             // began, or the response head arrived), never by the clock, and only that case is
-            // retried, with a longer deadline.
+            // retried, with a longer deadline. Every attempt, retried or not, must still end
+            // within its own deadline plus scheduling slack.
             let mut deadline = Duration::from_millis(300);
             for attempt in 0.. {
                 let lookups = StalledLookups::new();
                 let client = Client::with_resolver(lookups.resolver(answered, addr, MAX_LOOKUPS))
                     .with_credentials(env(None, None, None));
-                // Each attempt names its own repository, so a request an earlier attempt
-                // makes late is never counted as this one's.
+                // Each attempt names its own repository, and its token service lives under
+                // it, so every request is told apart by attempt.
                 let repo = format!("/v2/{path}-{attempt}/");
                 let url = format!("http://localhost:{port}{repo}manifests/{path}");
+                if !late.is_empty() {
+                    late_requests.push(format!("{repo}{late}"));
+                }
                 let start = std::time::Instant::now();
                 let (headed, result) = {
                     let _deadline = crate::process::deadline_scope(Some(start + deadline));
@@ -2771,14 +2842,17 @@ mod tests {
                     }
                 };
                 let took = start.elapsed();
+                assert!(took < deadline + SCHEDULING_SLACK, "{path}: took {took:?} for a {deadline:?} deadline: {result:?}");
 
-                // A lookup answering late makes no request with what it found.
+                // A lookup answering late makes no request with what it found. Phase entry is
+                // counted once every lookup thread has run, however late it started: a thread
+                // only starts for a caller with time left.
                 lookups.open();
                 lookups.wait_until_finished();
-                let after: Vec<String> =
-                    seen.lock().unwrap().iter().filter(|p| p.starts_with(&repo)).cloned().collect();
-                // Counted once every lookup thread has run, however late it started.
                 let entered = headed || lookups.calls.load(Ordering::SeqCst) > answered;
+                let made: Vec<String> =
+                    seen.lock().unwrap().iter().filter(|p| p.starts_with(&repo)).cloned().collect();
+                assert!(!made.iter().any(|p| late_requests.contains(p)), "{path}: a late lookup made a request: {made:?}");
 
                 if !entered {
                     assert!(deadline < Duration::from_secs(10), "{path}: phase never began: {result:?}");
@@ -2786,41 +2860,18 @@ mod tests {
                     continue;
                 }
                 let err = result.unwrap_err();
-                assert!(took < STALL / 2, "{path}: {took:?}");
                 assert!(err.message.contains(cut_short), "{path}: {err:?}");
                 assert_eq!(lookups.calls.load(Ordering::SeqCst), answered + usize::from(path != "body"), "{path}");
-                assert_eq!(after.len(), answered.max(usize::from(path == "body")), "{path}: {after:?}");
+                assert_eq!(made.len(), answered.max(usize::from(path == "body")), "{path}: {made:?}");
                 break;
             }
         }
+        // Nor later: across every attempt, retried ones included, no late request ever arrived.
+        let all = seen.lock().unwrap().clone();
+        assert!(!all.iter().any(|p| late_requests.contains(p)), "a late lookup made a request: {all:?}");
     }
 
     type RequestLog = Arc<std::sync::Mutex<Vec<(String, String)>>>;
-
-    /// A running [`status_server`], shown as its address. Dropping it stops accepting and joins
-    /// the listener and every connection it served, so no fixture outlives its test.
-    struct StatusServer {
-        addr: SocketAddr,
-        stop: Arc<AtomicBool>,
-        handle: Option<std::thread::JoinHandle<()>>,
-    }
-
-    impl std::fmt::Display for StatusServer {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            self.addr.fmt(f)
-        }
-    }
-
-    impl Drop for StatusServer {
-        fn drop(&mut self) {
-            self.stop.store(true, Ordering::SeqCst);
-            // Wake the accept loop so it sees the stop flag.
-            let _ = std::net::TcpStream::connect_timeout(&self.addr, Duration::from_secs(5));
-            if let Some(handle) = self.handle.take() {
-                let _ = handle.join();
-            }
-        }
-    }
 
     /// Minimal loopback HTTP server for status-handling tests: returns `(server, requests)`.
     fn status_server(
@@ -2828,70 +2879,50 @@ mod tests {
             + Send
             + Sync
             + 'static,
-    ) -> (StatusServer, RequestLog) {
+    ) -> (Loopback, RequestLog) {
         use std::io::{BufRead, BufReader, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
         let seen: RequestLog = Arc::default();
         let log = seen.clone();
-        let handler = Arc::new(handler);
-        let stop = Arc::new(AtomicBool::new(false));
-        let stopped = stop.clone();
-        let handle = std::thread::spawn(move || {
-            let mut workers = Vec::new();
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { break };
-                if stopped.load(Ordering::SeqCst) {
-                    break;
-                }
-                let (log, handler) = (log.clone(), handler.clone());
-                workers.push(std::thread::spawn(move || {
-                    // Bounds the join should a client connect and never finish its request.
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-                    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-                    let mut reader = BufReader::new(stream.try_clone().unwrap());
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                        return;
-                    }
-                    let mut parts = line.split_whitespace();
-                    let method = parts.next().unwrap_or_default().to_string();
-                    let path = parts.next().unwrap_or_default().to_string();
-                    let mut content_length = 0usize;
-                    let mut header = String::new();
-                    while reader.read_line(&mut header).unwrap_or(0) > 0 && header != "\r\n" {
-                        if let Some((k, v)) = header.split_once(':') {
-                            if k.eq_ignore_ascii_case("content-length") {
-                                content_length = v.trim().parse().unwrap_or(0);
-                            }
-                        }
-                        header.clear();
-                    }
-                    if content_length > 0 {
-                        let mut discard = vec![0u8; content_length];
-                        let _ = reader.read_exact(&mut discard);
-                    }
-                    log.lock().unwrap().push((method.clone(), path.clone()));
-                    let (status, headers, body) = handler(addr, &method, &path);
-                    let mut head = format!(
-                        "HTTP/1.1 {status} Fixture\r\nConnection: close\r\nContent-Length: {}\r\n",
-                        body.len()
-                    );
-                    for (k, v) in headers {
-                        head.push_str(&format!("{k}: {v}\r\n"));
-                    }
-                    head.push_str("\r\n");
-                    let _ = stream.write_all(head.as_bytes());
-                    if method != "HEAD" {
-                        let _ = stream.write_all(&body);
-                    }
-                }));
+        let server = Loopback::serve(move |mut stream, _| {
+            let addr = stream.local_addr().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                return;
             }
-            for worker in workers {
-                let _ = worker.join();
+            let mut parts = line.split_whitespace();
+            let method = parts.next().unwrap_or_default().to_string();
+            let path = parts.next().unwrap_or_default().to_string();
+            let mut content_length = 0usize;
+            let mut header = String::new();
+            while reader.read_line(&mut header).unwrap_or(0) > 0 && header != "\r\n" {
+                if let Some((k, v)) = header.split_once(':') {
+                    if k.eq_ignore_ascii_case("content-length") {
+                        content_length = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                header.clear();
+            }
+            if content_length > 0 {
+                let mut discard = vec![0u8; content_length];
+                let _ = reader.read_exact(&mut discard);
+            }
+            log.lock().unwrap().push((method.clone(), path.clone()));
+            let (status, headers, body) = handler(addr, &method, &path);
+            let mut head = format!(
+                "HTTP/1.1 {status} Fixture\r\nConnection: close\r\nContent-Length: {}\r\n",
+                body.len()
+            );
+            for (k, v) in headers {
+                head.push_str(&format!("{k}: {v}\r\n"));
+            }
+            head.push_str("\r\n");
+            let _ = stream.write_all(head.as_bytes());
+            if method != "HEAD" {
+                let _ = stream.write_all(&body);
             }
         });
-        (StatusServer { addr, stop, handle: Some(handle) }, seen)
+        (server, seen)
     }
 
     #[test]
