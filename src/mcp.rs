@@ -416,7 +416,7 @@ fn tool(name: &str, annotations: Value, description: &str, input: Value) -> Valu
 }
 
 /// The deadline and session-cleanup contract `stack_exec` and `stack_run` share.
-const EXEC_SESSION: &str = "Own session; timeout counts from the call. Cut short, the session is swept: cleanup in error.details[0].cleanup, or data.cleanup if unconfirmed.";
+const EXEC_SESSION: &str = "Own session; timeout counts from the call. Cut short, the session is swept; a returned error carries cleanup in error.details[0].cleanup, a returned result data.cleanup if unconfirmed (a cancelled call gets no reply).";
 
 /// `up` and `ttl` of `stack_exec` and `stack_run`.
 fn prepare_schemas(props: &mut Value) {
@@ -1612,7 +1612,7 @@ mod tests {
         for name in ["stack_exec", "stack_run"] {
             let tool = tools.as_array().unwrap().iter().find(|t| t["name"] == name).unwrap();
             let description = tool["description"].as_str().unwrap();
-            for said in ["Own session", "counts from the call", "session is swept", "error.details[0].cleanup", "data.cleanup"] {
+            for said in ["Own session", "counts from the call", "session is swept", "error.details[0].cleanup", "data.cleanup", "cancelled call gets no reply"] {
                 assert!(description.contains(said), "{name} omits {said:?}: {description}");
             }
         }
