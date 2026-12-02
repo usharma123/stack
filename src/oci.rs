@@ -1415,7 +1415,7 @@ fn extract(blob: &[u8], into: &Path, limits: ExtractLimits) -> Result<()> {
         if exceeded.get() {
             too_large(format!("{} bytes when expanded", limits.bytes))
         } else {
-            StackError::new("bundle_invalid", format!("cannot extract layer: {e}"))
+            StackError::new("bundle_invalid", format!("cannot extract layer: {}", shown_archive_text(&e.to_string())))
         }
     };
     let malformed = |what: &str| StackError::new("bundle_invalid", format!("layer {what}"));
@@ -1449,18 +1449,18 @@ fn extract(blob: &[u8], into: &Path, limits: ExtractLimits) -> Result<()> {
                 std::path::Component::Normal(part) if crate::hash::excluded(part) => {
                     return Err(malformed(&format!(
                         "entry {} is inside {}, which bundles cannot contain",
-                        path.display(),
-                        part.to_string_lossy()
+                        shown_archive_text(&path.to_string_lossy()),
+                        shown_archive_text(&part.to_string_lossy())
                     )))
                 }
                 std::path::Component::Normal(part) if part.to_str().is_none() => {
-                    return Err(malformed(&format!("entry {} is not valid UTF-8", path.display())))
+                    return Err(malformed(&format!("entry {} is not valid UTF-8", shown_archive_text(&path.to_string_lossy()))))
                 }
                 std::path::Component::Normal(part) => relative.push(part),
                 std::path::Component::ParentDir => {
                     return Err(malformed(&format!(
                         "entry {} escapes the bundle",
-                        path.display()
+                        shown_archive_text(&path.to_string_lossy())
                     )))
                 }
                 _ => {}
@@ -1506,10 +1506,25 @@ fn unpack_in<R: Read>(
             "bundle_invalid",
             format!(
                 "layer entry {} escapes the bundle",
-                String::from_utf8_lossy(&entry.path_bytes())
+                shown_archive_text(&String::from_utf8_lossy(&entry.path_bytes()))
             ),
         ))
     }
+}
+
+/// Most characters of archive-controlled text (an entry name, a tar error) an error shows.
+const MAX_SHOWN_ARCHIVE_TEXT: usize = 200;
+
+/// Archive-controlled `text` as an error shows it: at most [`MAX_SHOWN_ARCHIVE_TEXT`]
+/// characters, then `...` if there were more, each escaped so that no control character reaches
+/// a terminal or log.
+fn shown_archive_text(text: &str) -> String {
+    let mut chars = text.chars();
+    let mut shown: String = chars.by_ref().take(MAX_SHOWN_ARCHIVE_TEXT).flat_map(char::escape_debug).collect();
+    if chars.next().is_some() {
+        shown.push_str("...");
+    }
+    shown
 }
 
 /// Fails, rather than ending early, once more than `left` decompressed bytes are read.
@@ -3908,4 +3923,75 @@ mod diagnostic_tests {
         assert!(!reason.contains("secret"), "{reason}");
     }
 
+    /// A gzip-compressed tar holding one file whose name is the raw `name`.
+    fn layer_named(name: &[u8]) -> Vec<u8> {
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut long = tar::Header::new_gnu();
+        long.as_gnu_mut().unwrap().name[..13].copy_from_slice(b"././@LongLink");
+        long.set_entry_type(tar::EntryType::GNULongName);
+        long.set_mode(0o644);
+        long.set_size(name.len() as u64 + 1);
+        long.set_cksum();
+        let mut data = name.to_vec();
+        data.push(0);
+        tar.append(&long, data.as_slice()).unwrap();
+        let mut file = tar::Header::new_gnu();
+        file.as_gnu_mut().unwrap().name[0] = b'x';
+        file.set_entry_type(tar::EntryType::Regular);
+        file.set_mode(0o644);
+        file.set_size(1);
+        file.set_cksum();
+        tar.append(&file, b"x".as_slice()).unwrap();
+        gzip(tar.into_inner().unwrap())
+    }
+
+    fn gzip(bytes: Vec<u8>) -> Vec<u8> {
+        let mut gz = GzBuilder::new().write(Vec::new(), Compression::default());
+        gz.write_all(&bytes).unwrap();
+        gz.finish().unwrap()
+    }
+
+    fn assert_terminal_safe(err: &StackError, label: &str) {
+        assert_eq!(err.code, "bundle_invalid", "{label}: {err:?}");
+        assert!(!err.message.chars().any(char::is_control), "{label}: {:?}", err.message);
+        // 200 characters, each escaped to at most 10 (`\u{10ffff}`), and the fixed text.
+        assert!(err.message.len() < 200 * 10 + 200, "{label}: {} bytes", err.message.len());
+    }
+
+    #[test]
+    fn archive_names_and_tar_errors_in_bundle_errors_are_bounded_and_escaped() {
+        let hostile = format!("\x1b]52;c;clipboard\x07\u{9b}31m\n{}after-the-limit", "a".repeat(1000));
+        let dir = tempfile::tempdir().unwrap();
+        let extract_err = |blob: Vec<u8>| extract(&blob, dir.path(), EXTRACT_LIMITS).unwrap_err();
+
+        // An entry that escapes the bundle.
+        let err = extract_err(layer_named(format!("../{hostile}").as_bytes()));
+        assert_terminal_safe(&err, "escape");
+        assert!(err.message.starts_with("layer entry ../\\u{1b}]52;c;clipboard\\u{7}\\u{9b}31m\\n"), "{}", err.message);
+        assert!(err.message.contains("aaa...") && !err.message.contains("after-the-limit"), "{}", err.message);
+
+        // An entry under a name that is not UTF-8.
+        let mut name = b"\xff".to_vec();
+        name.extend_from_slice(hostile.as_bytes());
+        let err = extract_err(layer_named(&name));
+        assert_terminal_safe(&err, "non-UTF-8");
+        assert!(err.message.contains("\u{fffd}\\u{1b}]52;c;clipboard"), "{}", err.message);
+        assert!(!err.message.contains("after-the-limit"), "{}", err.message);
+
+        // A tar error, which names the archive's own header path.
+        let mut header = tar::Header::new_old();
+        header.as_old_mut().name[..8].copy_from_slice(b"\x1b[2J\x9bbad");
+        header.as_old_mut().size = *b"not-a-size\0\0";
+        header.set_cksum();
+        let mut raw = header.as_bytes().to_vec();
+        raw.extend_from_slice(&[0; 1024]);
+        let err = extract_err(gzip(raw));
+        assert_terminal_safe(&err, "tar error");
+        assert!(err.message.starts_with("cannot extract layer: "), "{}", err.message);
+        assert!(err.message.contains("\\u{1b}[2J"), "{}", err.message);
+
+        let long: String = "\u{1b}".repeat(500);
+        let shown = shown_archive_text(&long);
+        assert_eq!(shown, format!("{}...", "\\u{1b}".repeat(MAX_SHOWN_ARCHIVE_TEXT)));
+    }
 }
