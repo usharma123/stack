@@ -377,3 +377,73 @@ fn the_preset_clones_a_template_and_falls_back_to_initdb_when_it_cannot() {
         }
     }
 }
+
+/// `stack __preset postgres ... warm` (what `stack install` runs, see `session::warm_templates`)
+/// cancelled while its `initdb` runs, through Stack's own capture as an MCP cancel ends it: the
+/// helper and its `initdb` are killed and no template is published. Needs no real Postgres: a
+/// fake install whose `initdb` never finishes.
+#[test]
+fn a_cancelled_warm_kills_its_initdb_and_publishes_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let install = tmp.path().canonicalize().unwrap().join("install");
+    let bin = install.join("bin");
+    for dir in ["bin", "lib", "share/extension", "share/timezonesets"] {
+        std::fs::create_dir_all(install.join(dir)).unwrap();
+    }
+    let pid_file = tmp.path().join("initdb.pid");
+    let scripts = [
+        ("initdb", format!("#!/bin/sh\necho $$ > '{}'\nexec sleep 60\n", pid_file.display())),
+        ("postgres", "#!/bin/sh\necho 'postgres (PostgreSQL) 17.2'\n".to_string()),
+    ];
+    for (name, script) in scripts {
+        std::fs::write(bin.join(name), script).unwrap();
+        std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::write(install.join("lib/plpgsql.so"), "module").unwrap();
+    std::fs::write(install.join("share/postgres.bki"), "bki").unwrap();
+    std::fs::write(install.join("share/extension/plpgsql.control"), "control").unwrap();
+    let templates = tmp.path().join("templates");
+    let data = tmp.path().join("data");
+
+    let cancel = stack::process::Cancel::new();
+    let canceller = {
+        let (cancel, pid_file) = (cancel.clone(), pid_file.clone());
+        std::thread::spawn(move || {
+            // The install is fresh: the warm waits out its settle window, then runs initdb.
+            let until = Instant::now() + Duration::from_secs(20);
+            while !pid_file.exists() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            cancel.cancel();
+        })
+    };
+    let mut command = Command::new(stack_bin());
+    command
+        .args(["__preset", "postgres", data.to_str().unwrap(), "5432", "-", &format!("templates={}", templates.display()), "warm"])
+        .env_clear()
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+    let started = Instant::now();
+    let ran = {
+        let _cancel = stack::process::cancellation_scope(Some(cancel));
+        stack::process::capture(&mut command, Duration::from_secs(60), 4096).unwrap()
+    };
+    canceller.join().unwrap();
+    assert!(ran.timed_out, "cancelled: {:?} {:?}", ran.exit_code, ran.stderr);
+    assert!(started.elapsed() < Duration::from_secs(30), "ended at the cancel, not when initdb would have");
+    let pid: i32 = std::fs::read_to_string(&pid_file).expect("initdb ran").trim().parse().unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    // SAFETY: signal 0 only checks that the process exists.
+    while unsafe { libc::kill(pid, 0) } == 0 {
+        assert!(Instant::now() < until, "initdb {pid} survived the cancel");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let published: Vec<String> = std::fs::read_dir(&templates)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| !n.starts_with(".build-") && !n.ends_with(".lock"))
+        .collect();
+    assert!(published.is_empty(), "nothing published: {published:?}");
+    assert!(!data.exists(), "the data directory is not touched");
+}

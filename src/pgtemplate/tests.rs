@@ -1301,9 +1301,9 @@ fn warm_builds_the_template_a_first_start_then_clones() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("templates");
     let dir = root.join(recipe_for(&bin).key);
-    assert_eq!(warm(&root, &marker(&bin), &env_for(&bin)), Ok(Warmed::Built(dir.clone())));
+    assert_eq!(warm(&root, &marker(&bin), &env_for(&bin)), Ok(Warmed::Built { dir: dir.clone() }));
     assert_eq!(dirs_in(&root), vec![recipe_for(&bin).key], "one template, no build left behind");
-    assert_eq!(warm(&root, &marker(&bin), &env_for(&bin)), Ok(Warmed::Cached(dir.clone())));
+    assert_eq!(warm(&root, &marker(&bin), &env_for(&bin)), Ok(Warmed::Cached { dir: dir.clone() }));
     let note = make(&root, &bin, &tmp.path().join("data")).unwrap();
     assert!(note.starts_with(&format!("initialised from the template in {} (", dir.display())) && !note.contains("built now"), "{note}");
     assert_eq!(fs::read_to_string(tmp.path().join("data").join(crate::supervisor::VERSION_FILE)).unwrap(), marker(&bin));
@@ -1326,11 +1326,30 @@ fn warm_skips_a_release_without_a_verified_layout_and_needs_initdb() {
     let bin = fake_install(&tmp.path().join("install"), "exit 1");
     let root = tmp.path().join("templates");
     match warm(&root, "postgres:16", &path_env(&bin)) {
-        Ok(Warmed::Skipped(why)) => assert!(why.starts_with("no template for Postgres 16"), "{why}"),
+        Ok(Warmed::Skipped { reason: why }) => assert!(why.starts_with("no template for Postgres 16"), "{why}"),
         other => panic!("{other:?}"),
     }
     let empty = tmp.path().join("empty");
     fs::create_dir(&empty).unwrap();
     assert!(warm(&root, "postgres:17", &path_env(&empty)).unwrap_err().contains("initdb is not found"));
     assert!(!root.exists(), "nothing made under templates");
+}
+
+#[test]
+fn warm_does_not_wait_for_a_build_another_holds_the_lock_for() {
+    let _settled = Settled::new();
+    let tmp = tempfile::tempdir().unwrap();
+    // Never run: the lock is taken first.
+    let bin = fake_install(&tmp.path().join("install"), "#!/bin/sh\nexit 1\n");
+    let root = tmp.path().join("templates");
+    fs::create_dir_all(&root).unwrap();
+    let key = Recipe::new(&bin.join("initdb"), &path_env(&bin)).unwrap().key;
+    let _held = lock(&root, &key, Duration::ZERO).ok().unwrap();
+    let started = Instant::now();
+    match warm(&root, "postgres:17", &path_env(&bin)) {
+        Ok(Warmed::Skipped { reason }) => assert!(reason.starts_with("another start or install holds") && reason.ends_with("it is building the template"), "{reason}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(started.elapsed() < Duration::from_secs(1), "no wait for the lock");
+    assert_eq!(dirs_in(&root), Vec::<String>::new(), "nothing built");
 }
