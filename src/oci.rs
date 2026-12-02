@@ -36,8 +36,8 @@ use ureq::http::{Request, Response, StatusCode, Uri};
 use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs};
 use ureq::unversioned::transport::time::{Duration as UreqDuration, Instant as UreqInstant};
 use ureq::unversioned::transport::{
-    Buffers, ConnectProxyConnector, ConnectionDetails, Connector, Either, NextTimeout,
-    RustlsConnector, TcpConnector, Transport,
+    Buffers, ConnectProxyConnector, ConnectionDetails, Connector, Either, LazyBuffers,
+    NextTimeout, RustlsConnector, TcpConnector, Transport,
 };
 use url::Url;
 
@@ -49,9 +49,11 @@ const MAX_BLOB: u64 = 256 * 1024 * 1024;
 /// Only this much of an untrusted registry error body is read for a diagnostic.
 /// This 1 KiB limit applies to the decoded bytes (after any gzip decoding by ureq).
 const MAX_ERROR_BODY: u64 = 1024;
-/// Most bytes read from the connection for one registry error body, beyond those that arrived
-/// with its headers, before any content decoding: a gzip stream can take input without
-/// producing output, so [`MAX_ERROR_BODY`] alone bounds what is kept, not what is read.
+/// Most bytes of a connection's plaintext (after TLS, before any content decoding) handed to ureq
+/// while one registry error body is read, beyond those already handed over with its headers: a
+/// gzip stream can take input without producing output, so [`MAX_ERROR_BODY`] alone bounds what
+/// is kept, not what is decoded. The transport below may read ahead of this into its own buffer
+/// (one refill, at most ureq's input buffer), but none of that reaches the decoder.
 const MAX_ERROR_WIRE: u64 = 16 * 1024;
 /// Longest one registry request may take, host lookup and body included.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -283,8 +285,8 @@ impl Drop for WireCap {
     }
 }
 
-/// Last in the chain, so it counts the plaintext HTTP bytes a connection delivers (after TLS,
-/// before content decoding) against an armed [`WireCap`].
+/// Last in the chain, so it meters the plaintext HTTP bytes a connection hands to ureq (after
+/// TLS, before content decoding) against an armed [`WireCap`].
 #[derive(Debug)]
 struct WireCapConnector;
 
@@ -293,19 +295,62 @@ impl<In: Transport> Connector<In> for WireCapConnector {
 
     fn connect(
         &self,
-        _: &ConnectionDetails,
+        details: &ConnectionDetails,
         chained: Option<In>,
     ) -> std::result::Result<Option<Self::Out>, ureq::Error> {
-        Ok(chained.map(WireCapTransport))
+        Ok(chained.map(|inner| WireCapTransport::new(inner, details.config.input_buffer_size())))
     }
 }
 
+/// Hands ureq input through its own buffer, moving bytes over from `inner`'s only as an armed
+/// [`WireCap`] allows: each refill moves at most the remaining budget, so no single read can
+/// pass it. Output goes straight to `inner`'s buffer.
 #[derive(Debug)]
-struct WireCapTransport<T>(T);
+struct WireCapTransport<T> {
+    inner: T,
+    input: LazyBuffers,
+}
+
+impl<T: Transport> WireCapTransport<T> {
+    fn new(inner: T, input_size: usize) -> Self {
+        Self { inner, input: LazyBuffers::new(input_size.max(1), 1) }
+    }
+}
+
+impl<T: Transport> Buffers for WireCapTransport<T> {
+    fn output(&mut self) -> &mut [u8] {
+        self.inner.buffers().output()
+    }
+
+    fn input(&self) -> &[u8] {
+        self.input.input()
+    }
+
+    fn input_append_buf(&mut self) -> &mut [u8] {
+        self.input.input_append_buf()
+    }
+
+    fn input_appended(&mut self, amount: usize) {
+        self.input.input_appended(amount);
+    }
+
+    fn input_consume(&mut self, amount: usize) {
+        self.input.input_consume(amount);
+    }
+
+    fn tmp_and_output(&mut self) -> (&mut [u8], &mut [u8]) {
+        let (_, output) = self.inner.buffers().tmp_and_output();
+        (self.input.input_append_buf(), output)
+    }
+
+    fn can_use_input(&self) -> bool {
+        self.input.can_use_input()
+    }
+}
 
 impl<T: Transport> Transport for WireCapTransport<T> {
     fn buffers(&mut self) -> &mut dyn Buffers {
-        self.0.buffers()
+        self
     }
 
     fn transmit_output(
@@ -313,29 +358,36 @@ impl<T: Transport> Transport for WireCapTransport<T> {
         amount: usize,
         timeout: NextTimeout,
     ) -> std::result::Result<(), ureq::Error> {
-        self.0.transmit_output(amount, timeout)
+        self.inner.transmit_output(amount, timeout)
     }
 
     fn await_input(&mut self, timeout: NextTimeout) -> std::result::Result<bool, ureq::Error> {
-        let Some(left) = ERROR_WIRE_LEFT.get() else {
-            return self.0.await_input(timeout);
-        };
-        if left == 0 {
+        let left = ERROR_WIRE_LEFT.get();
+        if left == Some(0) {
             return Err(ureq::Error::Io(io::Error::other("error body read limit reached")));
         }
-        let before = self.0.buffers().input().len();
-        let progress = self.0.await_input(timeout)?;
-        let read = self.0.buffers().input().len().saturating_sub(before) as u64;
-        ERROR_WIRE_LEFT.set(Some(left.saturating_sub(read)));
-        Ok(progress)
+        if self.inner.buffers().input().is_empty() && !self.inner.await_input(timeout)? {
+            return Ok(false);
+        }
+        let staged = self.inner.buffers().input();
+        let free = self.input.input_append_buf();
+        let mut amount = staged.len().min(free.len());
+        if let Some(left) = left {
+            amount = amount.min(usize::try_from(left).unwrap_or(usize::MAX));
+            ERROR_WIRE_LEFT.set(Some(left - amount as u64));
+        }
+        free[..amount].copy_from_slice(&staged[..amount]);
+        self.input.input_appended(amount);
+        self.inner.buffers().input_consume(amount);
+        Ok(amount > 0)
     }
 
     fn is_open(&mut self) -> bool {
-        self.0.is_open()
+        self.inner.is_open()
     }
 
     fn is_tls(&self) -> bool {
-        self.0.is_tls()
+        self.inner.is_tls()
     }
 }
 
@@ -944,7 +996,27 @@ fn auth_err(realm: &Url, registry: &str, e: ureq::Error) -> StackError {
 }
 
 /// `registry` is the origin whose credentials would apply, named in the hint for 401 and 403.
+/// The body is previewed: only for requests that carried no secret it could echo (see
+/// [`oci_status_codes_err`]).
 fn oci_status_err(context: &str, registry: &str, resp: Response<ureq::Body>) -> StackError {
+    let (code, body) = read_error_body(resp);
+    let preview: String = String::from_utf8_lossy(&body).chars().take(200).collect();
+    status_err(context, registry, code, &format!(" {}", preview.escape_debug()))
+}
+
+/// [`oci_status_err`] for a request that carried credentials or went to a location the registry
+/// chose, which a reply could echo back: no free-form text from the body, only the OCI error
+/// codes it lists (see [`registry_error_codes`]).
+fn oci_status_codes_err(context: &str, registry: &str, resp: Response<ureq::Body>) -> StackError {
+    let (code, body) = read_error_body(resp);
+    let codes = registry_error_codes(&body);
+    let detail = if codes.is_empty() { String::new() } else { format!(" ({})", codes.join(", ")) };
+    status_err(context, registry, code, &detail)
+}
+
+/// The status of an error response and at most [`MAX_ERROR_BODY`] decoded bytes of its body,
+/// read under [`MAX_ERROR_WIRE`].
+fn read_error_body(resp: Response<ureq::Body>) -> (u16, Vec<u8>) {
     let code = resp.status().as_u16();
     let mut body = Vec::new();
     let _cap = WireCap::arm(MAX_ERROR_WIRE);
@@ -953,8 +1025,10 @@ fn oci_status_err(context: &str, registry: &str, resp: Response<ureq::Body>) -> 
         .into_reader()
         .take(MAX_ERROR_BODY)
         .read_to_end(&mut body);
-    let preview: String = String::from_utf8_lossy(&body).chars().take(200).collect();
-    let preview = preview.escape_debug();
+    (code, body)
+}
+
+fn status_err(context: &str, registry: &str, code: u16, detail: &str) -> StackError {
     let code_name = if code == 404 {
         "oci_not_found"
     } else if code == 401 || code == 403 {
@@ -962,13 +1036,49 @@ fn oci_status_err(context: &str, registry: &str, resp: Response<ureq::Body>) -> 
     } else {
         "oci_failed"
     };
-    let mut err = StackError::new(code_name, format!("{context}: HTTP {code} {preview}"));
+    let mut err = StackError::new(code_name, format!("{context}: HTTP {code}{detail}"));
     if code == 401 || code == 403 {
         err = err.hint(format!(
             "if you trust {registry}, set STACK_OCI_USERNAME and STACK_OCI_PASSWORD for it with STACK_OCI_REGISTRY={registry}; credentials are sent only to that origin"
         ));
     }
     err
+}
+
+/// The `code`s of a distribution-spec error body (`{"errors": [{"code": "DENIED", ...}]}`): at
+/// most four, each kept only if it is 1 to 32 of `A-Z`, `0-9` and `_`, as the spec's codes are.
+/// Nothing else of the body is kept.
+fn registry_error_codes(body: &[u8]) -> Vec<String> {
+    let Ok(body) = serde_json::from_slice::<Value>(body) else { return Vec::new() };
+    let Some(errors) = body.get("errors").and_then(Value::as_array) else { return Vec::new() };
+    errors
+        .iter()
+        .filter_map(|e| e.get("code")?.as_str())
+        .filter(|c| (1..=32).contains(&c.len()) && c.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'))
+        .take(4)
+        .map(String::from)
+        .collect()
+}
+
+/// Where a request is sent: a URL Stack built from a reference, or a location the registry
+/// chose (an upload session), which may carry a capability in its path as well as its query.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Destination {
+    Stack,
+    UploadLocation,
+}
+
+/// A request as an error names it. Stack's own URLs are shown without query or fragment; a
+/// location the registry chose, and wherever a redirect led, by origin alone.
+fn describe_request(method: &str, start: &Url, destination: Destination, redirected_to: Option<&Url>) -> String {
+    let mut shown = match destination {
+        Destination::Stack => format!("{method} {}", shown_url(start)),
+        Destination::UploadLocation => format!("{method} the upload location at {}", start.origin().ascii_serialization()),
+    };
+    if let Some(to) = redirected_to {
+        shown.push_str(&format!(" (redirected to {})", to.origin().ascii_serialization()));
+    }
+    shown
 }
 
 /// `url` as an error shows it: without its query or fragment, where redirect and upload
@@ -1001,7 +1111,19 @@ impl Client {
         accept: Option<&str>,
         body: Option<(&[u8], &str)>,
     ) -> Result<Response<ureq::Body>> {
+        self.send_to(method, url, Destination::Stack, accept, body)
+    }
+
+    fn send_to(
+        &self,
+        method: &str,
+        url: &str,
+        destination: Destination,
+        accept: Option<&str>,
+        body: Option<(&[u8], &str)>,
+    ) -> Result<Response<ureq::Body>> {
         let mut target = parse_url(url)?;
+        let start = target.clone();
         let origin = target.origin().ascii_serialization();
         let registry = self
             .credential_origin
@@ -1018,15 +1140,17 @@ impl Client {
             if let Some(a) = accept {
                 req = req.header("Accept", a);
             }
+            let mut authorized = false;
             if let Some((origin, token)) = self.token.borrow().as_ref() {
                 if origin == &target_origin {
                     req = req.header("Authorization", token.as_str());
+                    authorized = true;
                 }
             }
             if let Some((_, ct)) = body {
                 req = req.header("Content-Type", ct);
             }
-            let context = || format!("{method} {}", shown_url(&target));
+            let context = || describe_request(method, &start, destination, (redirects > 0).then_some(&target));
             let req = req.body(()).map_err(|e| StackError::new("oci_failed", format!("{}: {e}", context())))?;
             let req = self.agent.configure_request(req).timeout_global(Some(timeout)).build();
             let resp = match body {
@@ -1054,7 +1178,16 @@ impl Client {
                 continue;
             }
             if !status.is_success() {
-                return Err(oci_status_err(&context(), &registry, resp));
+                // The reply may echo what this request carried: credentials, a location the
+                // registry chose, or a signed (queried or cross-origin) redirect target.
+                let secret = authorized
+                    || destination == Destination::UploadLocation
+                    || (redirects > 0 && (target.query().is_some() || target_origin != registry));
+                return Err(if secret {
+                    oci_status_codes_err(&context(), &registry, resp)
+                } else {
+                    oci_status_err(&context(), &registry, resp)
+                });
             }
             return Ok(resp);
         }
@@ -1339,9 +1472,10 @@ impl Client {
             .map_err(|_| StackError::new("oci_failed", "invalid upload location"))?;
         validate_transport(&put, &start_url.origin().ascii_serialization())?;
         put.query_pairs_mut().append_pair("digest", &digest);
-        self.send(
+        self.send_to(
             "PUT",
             put.as_str(),
+            Destination::UploadLocation,
             None,
             Some((blob, "application/octet-stream")),
         )?;
@@ -1533,11 +1667,11 @@ fn extract(blob: &[u8], into: &Path, limits: ExtractLimits) -> Result<()> {
             match part {
                 // Never hashed, so never let into the shared cache (`archive` never writes them).
                 std::path::Component::Normal(part) if crate::hash::excluded(part) => {
-                    return Err(malformed(&format!(
-                        "entry {} is inside {}, which bundles cannot contain",
-                        shown_archive_text(&path.to_string_lossy()),
-                        shown_archive_text(&part.to_string_lossy())
-                    )))
+                    // Both pieces share the one limit; the directory is short unless padded
+                    // with the code points `excluded` ignores.
+                    let part = shown_archive_text_within(&part.to_string_lossy(), MAX_SHOWN_ARCHIVE_TEXT / 4);
+                    let path = shown_archive_text_within(&path.to_string_lossy(), MAX_SHOWN_ARCHIVE_TEXT - part.chars().count());
+                    return Err(malformed(&format!("entry {path} is inside {part}, which bundles cannot contain")))
                 }
                 std::path::Component::Normal(part) if part.to_str().is_none() => {
                     return Err(malformed(&format!("entry {} is not valid UTF-8", shown_archive_text(&path.to_string_lossy()))))
@@ -1598,18 +1732,36 @@ fn unpack_in<R: Read>(
     }
 }
 
-/// Most characters of archive-controlled text (an entry name, a tar error) an error shows.
+/// Most characters an error shows of archive-controlled text, counted after escaping.
 const MAX_SHOWN_ARCHIVE_TEXT: usize = 200;
 
-/// Archive-controlled `text` as an error shows it: at most [`MAX_SHOWN_ARCHIVE_TEXT`]
-/// characters, then `...` if there were more, each escaped so that no control character reaches
-/// a terminal or log.
+/// Archive-controlled `text` (an entry name, a tar error) as an error shows it: each character
+/// escaped so that no control character reaches a terminal or log, and at most
+/// [`MAX_SHOWN_ARCHIVE_TEXT`] characters in all, ending in `...` when cut. A cut never splits an
+/// escape sequence.
 fn shown_archive_text(text: &str) -> String {
-    let mut chars = text.chars();
-    let mut shown: String = chars.by_ref().take(MAX_SHOWN_ARCHIVE_TEXT).flat_map(char::escape_debug).collect();
-    if chars.next().is_some() {
-        shown.push_str("...");
+    shown_archive_text_within(text, MAX_SHOWN_ARCHIVE_TEXT)
+}
+
+/// [`shown_archive_text`] in at most `budget` (at least 3) characters, for a message showing
+/// more than one piece of archive text within the one limit.
+fn shown_archive_text_within(text: &str, budget: usize) -> String {
+    let escaped: String = text.chars().flat_map(char::escape_debug).collect();
+    if escaped.chars().count() <= budget {
+        return escaped;
     }
+    let mut shown = String::new();
+    let mut count = 0;
+    for c in text.chars() {
+        let piece: String = c.escape_debug().collect();
+        let len = piece.chars().count();
+        if count + len > budget - 3 {
+            break;
+        }
+        shown.push_str(&piece);
+        count += len;
+    }
+    shown.push_str("...");
     shown
 }
 
@@ -3865,7 +4017,7 @@ mod tests {
     }
 }
 
-/// Signed URLs, archive names and compressed error bodies in diagnostics.
+/// Signed URLs, credentials, archive names and compressed error bodies in diagnostics.
 #[cfg(test)]
 mod diagnostic_tests {
     use super::*;
@@ -3875,22 +4027,41 @@ mod diagnostic_tests {
         CredentialEnv { username: None, password: None, registry: None }
     }
 
-    /// Answers each request on its own thread with `handler(addr, method, path)` until dropped.
+    type Reply = (u16, Vec<(String, String)>, Vec<u8>);
+
+    /// Answers requests with `handler(addr, method, path, headers)`, keeping each connection open
+    /// for more until the client closes it, and counts the connections it accepts.
     struct Registry {
         addr: SocketAddr,
+        connections: Arc<AtomicUsize>,
         stop: Arc<AtomicBool>,
         handle: Option<std::thread::JoinHandle<()>>,
     }
 
-    type Reply = (u16, Vec<(String, String)>, Vec<u8>);
-
     impl Registry {
-        fn spawn(handler: impl Fn(SocketAddr, &str, &str) -> Reply + Send + Sync + 'static) -> Self {
+        fn spawn(handler: impl Fn(SocketAddr, &str, &str, &str) -> Reply + Send + Sync + 'static) -> Self {
+            Self::spawn_raw(move |addr, method, path, headers| {
+                let (status, extra, body) = handler(addr, method, path, headers);
+                let mut reply = format!("HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\n", body.len());
+                for (k, v) in extra {
+                    reply.push_str(&format!("{k}: {v}\r\n"));
+                }
+                reply.push_str("\r\n");
+                let mut reply = reply.into_bytes();
+                reply.extend_from_slice(&body);
+                reply
+            })
+        }
+
+        /// Like [`Registry::spawn`], with `respond` writing the whole response itself.
+        fn spawn_raw(respond: impl Fn(SocketAddr, &str, &str, &str) -> Vec<u8> + Send + Sync + 'static) -> Self {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
+            let connections = Arc::new(AtomicUsize::new(0));
+            let accepted = connections.clone();
             let stop = Arc::new(AtomicBool::new(false));
             let stopped = stop.clone();
-            let handler = Arc::new(handler);
+            let respond = Arc::new(respond);
             let handle = std::thread::spawn(move || {
                 let mut workers = Vec::new();
                 for stream in listener.incoming() {
@@ -3898,46 +4069,48 @@ mod diagnostic_tests {
                         break;
                     }
                     let Ok(mut stream) = stream else { break };
-                    let handler = handler.clone();
+                    accepted.fetch_add(1, Ordering::SeqCst);
+                    let respond = respond.clone();
                     workers.push(std::thread::spawn(move || {
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
                         let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
                         let Ok(clone) = stream.try_clone() else { return };
                         let mut reader = BufReader::new(clone);
-                        let mut line = String::new();
-                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                            return;
-                        }
-                        let mut parts = line.split_whitespace();
-                        let method = parts.next().unwrap_or_default().to_string();
-                        let path = parts.next().unwrap_or_default().to_string();
-                        let mut length = 0usize;
-                        let mut header = String::new();
-                        while reader.read_line(&mut header).unwrap_or(0) > 0 && header != "\r\n" {
-                            if let Some((k, v)) = header.split_once(':') {
-                                if k.eq_ignore_ascii_case("content-length") {
-                                    length = v.trim().parse().unwrap_or(0);
-                                }
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                                return;
                             }
-                            header.clear();
+                            let mut parts = line.split_whitespace();
+                            let method = parts.next().unwrap_or_default().to_string();
+                            let path = parts.next().unwrap_or_default().to_string();
+                            let (mut length, mut headers, mut header) = (0usize, String::new(), String::new());
+                            while reader.read_line(&mut header).unwrap_or(0) > 0 && header != "\r\n" {
+                                if let Some((k, v)) = header.split_once(':') {
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        length = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                                headers.push_str(&header);
+                                header.clear();
+                            }
+                            let _ = reader.read_exact(&mut vec![0u8; length]);
+                            if stream.write_all(&respond(addr, &method, &path, &headers)).is_err() {
+                                return;
+                            }
+                            let _ = stream.flush();
                         }
-                        let _ = reader.read_exact(&mut vec![0u8; length]);
-                        let (status, headers, body) = handler(addr, &method, &path);
-                        let mut head = format!("HTTP/1.1 {status} Fixture\r\nConnection: close\r\nContent-Length: {}\r\n", body.len());
-                        for (k, v) in headers {
-                            head.push_str(&format!("{k}: {v}\r\n"));
-                        }
-                        head.push_str("\r\n");
-                        let _ = stream.write_all(head.as_bytes());
-                        let _ = stream.write_all(&body);
-                        let _ = stream.flush();
                     }));
                 }
                 for worker in workers {
                     let _ = worker.join();
                 }
             });
-            Self { addr, stop, handle: Some(handle) }
+            Self { addr, connections, stop, handle: Some(handle) }
+        }
+
+        fn connections(&self) -> usize {
+            self.connections.load(Ordering::SeqCst)
         }
     }
 
@@ -3951,62 +4124,198 @@ mod diagnostic_tests {
         }
     }
 
+    fn client() -> Client {
+        Client::default().with_credentials(no_credentials())
+    }
+
+    /// Neither `err`'s message, its hint, nor what CLI JSON and MCP serialize contains a secret.
     fn assert_hidden(err: &StackError, label: &str, hidden: &[&str]) {
+        let shown = format!("{err}\n{}", serde_json::to_string(err).unwrap());
         for secret in hidden {
-            assert!(!err.message.contains(secret), "{label}: leaked {secret:?} in {}", err.message);
-            assert!(!err.hint.as_deref().unwrap_or_default().contains(secret), "{label}: leaked {secret:?} in {err:?}");
+            assert!(!shown.contains(secret), "{label}: leaked {secret:?} in {shown}");
         }
     }
 
     #[test]
-    fn registry_errors_omit_the_query_and_fragment_of_redirect_and_upload_urls() {
-        let server = Registry::spawn(|_, method, path| match (method, path) {
+    fn registry_errors_name_server_chosen_locations_by_origin_alone() {
+        let garbage = Registry::spawn_raw(|_, _, _, _| b"NOT HTTP AT ALL\r\n\r\n".to_vec());
+        let elsewhere = garbage.addr;
+        let server = Registry::spawn(move |_, method, path, _| match (method, path) {
             ("GET", "/v2/x/manifests/signed") => (
                 307,
-                vec![("Location".into(), "/storage/manifest?X-Amz-Signature=secret-signature&X-Amz-Credential=secret-credential".into())],
+                vec![("Location".into(), "/storage/secret-object-path?X-Amz-Signature=secret-signature".into())],
                 Vec::new(),
             ),
-            ("GET", "/v2/x/manifests/refused") => (
+            ("GET", "/v2/x/manifests/broken") => (
                 302,
-                vec![("Location".into(), "http://127.0.0.1:1/storage/manifest?token=secret-refused".into())],
+                vec![("Location".into(), format!("http://{elsewhere}/secret-broken-path?token=secret-broken"))],
                 Vec::new(),
             ),
             ("POST", "/v2/x/blobs/uploads/") => (
                 202,
-                vec![("Location".into(), "/v2/x/blobs/uploads/session-1?_state=secret-upload-state".into())],
+                vec![("Location".into(), "/v2/x/blobs/uploads/secret-session?_state=secret-upload-state".into())],
                 Vec::new(),
             ),
             ("HEAD", _) => (404, Vec::new(), Vec::new()),
             _ => (500, Vec::new(), b"storage failed".to_vec()),
         });
-        let client = || Client::default().with_credentials(no_credentials());
 
-        // A redirect target that fails is named by scheme, host and path alone.
+        // A redirect target that fails is named by its origin, after Stack's own request.
         let r = Reference::parse(&format!("{}/x:signed", server.addr)).unwrap();
         let err = client().resolve(&r).unwrap_err();
         assert_eq!(err.code, "oci_failed", "{err:?}");
-        assert!(err.message.contains(&format!("GET http://{}/storage/manifest: HTTP 500", server.addr)), "{}", err.message);
-        assert_hidden(&err, "redirect status", &["secret-signature", "secret-credential", "X-Amz", "?"]);
+        let origin = format!("http://{}", server.addr);
+        assert_eq!(err.message, format!("GET {origin}/v2/x/manifests/signed (redirected to {origin}): HTTP 500"));
+        assert_hidden(&err, "redirect status", &["secret-object-path", "secret-signature", "storage"]);
 
-        // So is one that cannot be reached.
-        let r = Reference::parse(&format!("{}/x:refused", server.addr)).unwrap();
+        // So is one on another origin that does not speak HTTP.
+        let r = Reference::parse(&format!("{}/x:broken", server.addr)).unwrap();
         let err = client().resolve(&r).unwrap_err();
         assert_eq!(err.code, "oci_unreachable", "{err:?}");
-        assert!(err.message.starts_with("GET http://127.0.0.1:1/storage/manifest: "), "{}", err.message);
-        assert_hidden(&err, "redirect transport", &["secret-refused", "token"]);
+        let prefix = format!("GET {origin}/v2/x/manifests/broken (redirected to http://{elsewhere}): ");
+        assert!(err.message.starts_with(&prefix), "{}", err.message);
+        assert_hidden(&err, "redirect transport", &["secret-broken", "token"]);
 
-        // An upload location's state and the digest Stack appends stay out of a failed PUT.
+        // An upload location's path and state, and the digest Stack appends, stay out of a
+        // failed PUT.
         let r = Reference::parse(&format!("{}/x:1", server.addr)).unwrap();
         let err = client().upload(&r, b"blob").unwrap_err();
         assert_eq!(err.code, "oci_failed", "{err:?}");
-        assert!(err.message.contains(&format!("PUT http://{}/v2/x/blobs/uploads/session-1: HTTP 500", server.addr)), "{}", err.message);
-        assert_hidden(&err, "upload", &["secret-upload-state", "_state", "digest=", "sha256"]);
+        assert_eq!(err.message, format!("PUT the upload location at {origin}: HTTP 500"));
+        assert_hidden(&err, "upload", &["secret-session", "secret-upload-state", "_state", "digest=", "sha256"]);
         drop(server);
+        drop(garbage);
 
         let url = Url::parse("https://registry.example/v2/x?sig=secret#secret-fragment").unwrap();
         assert_eq!(shown_url(&url), "https://registry.example/v2/x");
         let reason = transport_reason(ureq::Error::BadUri("https://registry.example/?sig=secret is missing host".into()));
         assert!(!reason.contains("secret"), "{reason}");
+    }
+
+    #[test]
+    fn error_bodies_that_echo_a_signed_url_or_a_token_never_reach_the_error() {
+        const TOKEN: &str = "secret-bearer-token";
+        let server = Registry::spawn(|addr, method, path, headers| match (method, path) {
+            ("GET", "/v2/x/manifests/signed") => (
+                302,
+                vec![("Location".into(), "/v2/x/storage?sig=secret-signature".into())],
+                Vec::new(),
+            ),
+            ("GET", "/v2/x/storage?sig=secret-signature") => (
+                403,
+                Vec::new(),
+                br#"{"errors":[{"code":"DENIED","message":"request GET /v2/x/storage?sig=secret-signature refused"}]}"#.to_vec(),
+            ),
+            ("GET", "/token?service=registry") => (200, Vec::new(), format!(r#"{{"token":"{TOKEN}"}}"#).into_bytes()),
+            ("GET", "/v2/x/manifests/private") if headers.contains(&format!("Bearer {TOKEN}")) => (
+                403,
+                Vec::new(),
+                format!(
+                    r#"{{"errors":[{{"code":"DENIED","message":"Authorization: Bearer {TOKEN} lacks pull"}},{{"code":"NAME_UNKNOWN"}},{{"code":"{TOKEN}"}},{{"code":"BAD\u001b[31m"}},{{"code":"{}"}}]}}"#,
+                    "A".repeat(33)
+                )
+                .into_bytes(),
+            ),
+            ("GET", "/v2/x/manifests/private") => (
+                401,
+                vec![("WWW-Authenticate".into(), format!(r#"Bearer realm="http://{addr}/token",service="registry""#))],
+                Vec::new(),
+            ),
+            _ => (500, Vec::new(), b"unexpected".to_vec()),
+        });
+
+        // A signed redirect target echoed back by the storage service.
+        let r = Reference::parse(&format!("{}/x:signed", server.addr)).unwrap();
+        let err = client().resolve(&r).unwrap_err();
+        assert_eq!(err.code, "oci_unauthorized", "{err:?}");
+        assert!(err.message.ends_with("HTTP 403 (DENIED)"), "{}", err.message);
+        assert_hidden(&err, "signed redirect", &["secret-signature", "sig=", "storage", "refused"]);
+
+        // A bearer token echoed back by the registry: only spec-shaped codes survive.
+        let r = Reference::parse(&format!("{}/x:private", server.addr)).unwrap();
+        let err = client().resolve(&r).unwrap_err();
+        drop(server);
+        assert_eq!(err.code, "oci_unauthorized", "{err:?}");
+        let origin = format!("http://{}", r.registry);
+        assert_eq!(err.message, format!("GET {origin}/v2/x/manifests/private: HTTP 403 (DENIED, NAME_UNKNOWN)"));
+        assert_hidden(&err, "bearer token", &[TOKEN, "Bearer", "Authorization", "lacks", "AAAA", "\u{1b}"]);
+
+        assert_eq!(registry_error_codes(b"not json"), Vec::<String>::new());
+        assert_eq!(
+            registry_error_codes(br#"{"errors":[{"code":"A"},{"code":"B"},{"code":"C"},{"code":"D"},{"code":"E"}]}"#),
+            ["A", "B", "C", "D"]
+        );
+    }
+
+    /// Always has `fill` more bytes to deliver, like a socket with a sender that never stops.
+    #[derive(Debug)]
+    struct Firehose {
+        buffers: LazyBuffers,
+        delivered: usize,
+    }
+
+    impl Transport for Firehose {
+        fn buffers(&mut self) -> &mut dyn Buffers {
+            &mut self.buffers
+        }
+
+        fn transmit_output(&mut self, _: usize, _: NextTimeout) -> std::result::Result<(), ureq::Error> {
+            Ok(())
+        }
+
+        fn await_input(&mut self, _: NextTimeout) -> std::result::Result<bool, ureq::Error> {
+            let free = self.buffers.input_append_buf();
+            free.fill(b'x');
+            let n = free.len();
+            self.buffers.input_appended(n);
+            self.delivered += n;
+            Ok(n > 0)
+        }
+
+        fn is_open(&mut self) -> bool {
+            true
+        }
+
+        fn is_tls(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn the_wire_cap_hands_over_exactly_its_budget_however_large_the_refills() {
+        const FILL: usize = 128 * 1024;
+        let mut transport = WireCapTransport::new(Firehose { buffers: LazyBuffers::new(FILL, 64), delivered: 0 }, FILL);
+        let drain = |t: &mut WireCapTransport<Firehose>| {
+            let n = Buffers::input(t).len();
+            t.input_consume(n);
+            n
+        };
+
+        // Unarmed, a refill passes through whole.
+        assert!(transport.await_input(NextTimeout::default()).unwrap());
+        assert_eq!(drain(&mut transport), FILL);
+
+        // Armed, refills stop at the budget to the byte, then fail.
+        let mut handed = 0;
+        {
+            let _cap = WireCap::arm(MAX_ERROR_WIRE);
+            loop {
+                match transport.await_input(NextTimeout::default()) {
+                    Ok(_) => handed += drain(&mut transport),
+                    Err(e) => {
+                        assert!(e.to_string().contains("error body read limit reached"), "{e}");
+                        break;
+                    }
+                }
+            }
+        }
+        assert_eq!(handed as u64, MAX_ERROR_WIRE);
+        assert!(transport.inner.delivered - FILL <= FILL, "read ahead at most one refill");
+
+        // Disarmed again, what was read ahead and more flow as before.
+        assert_eq!(ERROR_WIRE_LEFT.get(), None);
+        assert!(transport.await_input(NextTimeout::default()).unwrap());
+        assert!(drain(&mut transport) > MAX_ERROR_WIRE as usize);
     }
 
     /// A gzip stream of one stored block holding `text` behind `empty` empty stored blocks, each
@@ -4033,13 +4342,11 @@ mod diagnostic_tests {
         // 1 MiB of input that decodes to nothing comes before the text, far past what arrives
         // with the headers (at most ureq's 128 KiB input buffer) plus the wire cap.
         let oversized = gzip_with_empty_blocks(200_000, b"after-the-wire-cap");
-        assert!(oversized.len() as u64 > 128 * 1024 + MAX_ERROR_WIRE * 8);
         let small = gzip_with_empty_blocks(4, b"compressed \x1b[31mpreview");
-        let server = Registry::spawn(move |_, _, path| {
+        let server = Registry::spawn(move |_, _, path, _| {
             let body = if path.ends_with("/oversized") { oversized.clone() } else { small.clone() };
             (500, vec![("Content-Encoding".into(), "gzip".into())], body)
         });
-        let client = || Client::default().with_credentials(no_credentials());
 
         // A small compressed body is decoded and previewed, escaped.
         let r = Reference::parse(&format!("{}/x:small", server.addr)).unwrap();
@@ -4055,6 +4362,39 @@ mod diagnostic_tests {
         assert!(!err.message.contains("after-the-wire-cap"), "{}", err.message);
         // The cap holds only while an error body is read.
         assert_eq!(ERROR_WIRE_LEFT.get(), None);
+    }
+
+    #[test]
+    fn the_wire_cap_never_reaches_a_later_response_on_the_same_client() {
+        let manifest: Vec<u8> = (0..64 * 1024).map(|i| b"0123456789abcdef"[i % 16]).collect();
+        let expected = format!("sha256:{}", sha256_hex(&manifest));
+        let oversized = gzip_with_empty_blocks(200_000, b"after-the-wire-cap");
+        let server = Registry::spawn(move |_, _, path, _| {
+            if path.ends_with("/small-error") {
+                (500, Vec::new(), b"small".to_vec())
+            } else if path.ends_with("/capped-error") {
+                (500, vec![("Content-Encoding".into(), "gzip".into())], oversized.clone())
+            } else {
+                (200, Vec::new(), manifest.clone())
+            }
+        });
+        let reference = |tag: &str| Reference::parse(&format!("{}/x:{tag}", server.addr)).unwrap();
+
+        // An error read to its end returns its connection to the pool, and the next response,
+        // four times the cap, comes whole over that same connection.
+        let client = client();
+        let err = client.resolve(&reference("small-error")).unwrap_err();
+        assert!(err.message.ends_with("HTTP 500 small"), "{}", err.message);
+        assert_eq!(client.resolve(&reference("ok")).unwrap(), expected);
+        assert_eq!(server.connections(), 1, "the connection was reused");
+
+        // A capped error loses its connection; the next response comes whole over a new one.
+        let err = client.resolve(&reference("capped-error")).unwrap_err();
+        assert!(!err.message.contains("after-the-wire-cap"), "{}", err.message);
+        assert_eq!(client.resolve(&reference("ok")).unwrap(), expected);
+        assert_eq!(server.connections(), 2, "the capped connection was not reused");
+        drop(client);
+        drop(server);
     }
 
     fn preview_of(body: &[u8]) -> String {
@@ -4112,11 +4452,12 @@ mod diagnostic_tests {
         gz.finish().unwrap()
     }
 
-    fn assert_terminal_safe(err: &StackError, label: &str) {
+    /// Escaped, and at most [`MAX_SHOWN_ARCHIVE_TEXT`] characters beyond `fixed`, the message's
+    /// own words.
+    fn assert_terminal_safe(err: &StackError, label: &str, fixed: usize) {
         assert_eq!(err.code, "bundle_invalid", "{label}: {err:?}");
         assert!(!err.message.chars().any(char::is_control), "{label}: {:?}", err.message);
-        // 200 characters, each escaped to at most 10 (`\u{10ffff}`), and the fixed text.
-        assert!(err.message.len() < 200 * 10 + 200, "{label}: {} bytes", err.message.len());
+        assert!(err.message.chars().count() <= fixed + MAX_SHOWN_ARCHIVE_TEXT, "{label}: {} characters", err.message.chars().count());
     }
 
     #[test]
@@ -4127,17 +4468,23 @@ mod diagnostic_tests {
 
         // An entry that escapes the bundle.
         let err = extract_err(layer_named(format!("../{hostile}").as_bytes()));
-        assert_terminal_safe(&err, "escape");
+        assert_terminal_safe(&err, "escape", "layer entry  escapes the bundle".len());
         assert!(err.message.starts_with("layer entry ../\\u{1b}]52;c;clipboard\\u{7}\\u{9b}31m\\n"), "{}", err.message);
-        assert!(err.message.contains("aaa...") && !err.message.contains("after-the-limit"), "{}", err.message);
+        assert!(err.message.contains("aaa... escapes") && !err.message.contains("after-the-limit"), "{}", err.message);
 
         // An entry under a name that is not UTF-8.
         let mut name = b"\xff".to_vec();
         name.extend_from_slice(hostile.as_bytes());
         let err = extract_err(layer_named(&name));
-        assert_terminal_safe(&err, "non-UTF-8");
+        assert_terminal_safe(&err, "non-UTF-8", "layer entry  is not valid UTF-8".len());
         assert!(err.message.contains("\u{fffd}\\u{1b}]52;c;clipboard"), "{}", err.message);
-        assert!(!err.message.contains("after-the-limit"), "{}", err.message);
+
+        // An entry inside an excluded directory, whose path and directory share the limit.
+        let padded = format!("{}.GIT", "\u{200c}".repeat(100));
+        let err = extract_err(layer_named(format!("{padded}/{hostile}").as_bytes()));
+        assert_terminal_safe(&err, "excluded", "layer entry  is inside , which bundles cannot contain".len());
+        assert!(err.message.starts_with("layer entry \\u{200c}"), "{}", err.message);
+        assert!(err.message.contains("... is inside \\u{200c}"), "{}", err.message);
 
         // A tar error, which names the archive's own header path.
         let mut header = tar::Header::new_old();
@@ -4147,12 +4494,14 @@ mod diagnostic_tests {
         let mut raw = header.as_bytes().to_vec();
         raw.extend_from_slice(&[0; 1024]);
         let err = extract_err(gzip(raw));
-        assert_terminal_safe(&err, "tar error");
-        assert!(err.message.starts_with("cannot extract layer: "), "{}", err.message);
+        assert_terminal_safe(&err, "tar error", "cannot extract layer: ".len());
         assert!(err.message.contains("\\u{1b}[2J"), "{}", err.message);
 
-        let long: String = "\u{1b}".repeat(500);
-        let shown = shown_archive_text(&long);
-        assert_eq!(shown, format!("{}...", "\\u{1b}".repeat(MAX_SHOWN_ARCHIVE_TEXT)));
+        // The limit counts escaped characters, and a cut never splits an escape.
+        let shown = shown_archive_text(&"\u{1b}".repeat(500));
+        assert_eq!(shown, format!("{}...", "\\u{1b}".repeat((MAX_SHOWN_ARCHIVE_TEXT - 3) / 6)));
+        assert!(shown.chars().count() <= MAX_SHOWN_ARCHIVE_TEXT);
+        assert_eq!(shown_archive_text(&"a".repeat(200)), "a".repeat(200));
+        assert_eq!(shown_archive_text(&"a".repeat(201)), format!("{}...", "a".repeat(197)));
     }
 }
