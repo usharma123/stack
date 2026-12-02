@@ -378,21 +378,17 @@ fn the_preset_clones_a_template_and_falls_back_to_initdb_when_it_cannot() {
     }
 }
 
-/// `stack __preset postgres ... warm` (what `stack install` runs, see `session::warm_templates`)
-/// cancelled while its `initdb` runs, through Stack's own capture as an MCP cancel ends it: the
-/// helper and its `initdb` are killed and no template is published. Needs no real Postgres: a
-/// fake install whose `initdb` never finishes.
-#[test]
-fn a_cancelled_warm_kills_its_initdb_and_publishes_nothing() {
-    let tmp = tempfile::tempdir().unwrap();
-    let install = tmp.path().canonicalize().unwrap().join("install");
+/// A fake Postgres 17 install under `at` whose `initdb` records its pid in the returned file and
+/// never finishes; its `bin`.
+fn hanging_install(at: &Path) -> (PathBuf, PathBuf) {
+    let install = at.canonicalize().unwrap().join("install");
     let bin = install.join("bin");
     for dir in ["bin", "lib", "share/extension", "share/timezonesets"] {
         std::fs::create_dir_all(install.join(dir)).unwrap();
     }
-    let pid_file = tmp.path().join("initdb.pid");
+    let pid_file = at.join("initdb.pid");
     let scripts = [
-        ("initdb", format!("#!/bin/sh\necho $$ > '{}'\nexec sleep 60\n", pid_file.display())),
+        ("initdb", format!("#!/bin/sh\necho 'initdb: waiting' >&2\necho $$ > '{}'\nexec sleep 60\n", pid_file.display())),
         ("postgres", "#!/bin/sh\necho 'postgres (PostgreSQL) 17.2'\n".to_string()),
     ];
     for (name, script) in scripts {
@@ -402,48 +398,138 @@ fn a_cancelled_warm_kills_its_initdb_and_publishes_nothing() {
     std::fs::write(install.join("lib/plpgsql.so"), "module").unwrap();
     std::fs::write(install.join("share/postgres.bki"), "bki").unwrap();
     std::fs::write(install.join("share/extension/plpgsql.control"), "control").unwrap();
-    let templates = tmp.path().join("templates");
-    let data = tmp.path().join("data");
+    (bin, pid_file)
+}
 
+/// `stack __preset postgres <data> 5432 - templates=<templates> warm=<budget_ms>`, as `stack
+/// install` runs it, with only `bin` on PATH.
+fn warm_command(bin: &Path, data: &Path, templates: &Path, budget_ms: u64) -> Command {
+    let mut command = Command::new(stack_bin());
+    command
+        .args(["__preset", "postgres", data.to_str().unwrap(), "5432", "-", &format!("templates={}", templates.display()), &format!("warm={budget_ms}")])
+        .env_clear()
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+    command
+}
+
+/// The pid `pid_file` records once it exists (within 20 s).
+fn wait_for_pid(pid_file: &Path) -> i32 {
+    let until = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(pid) = std::fs::read_to_string(pid_file).ok().and_then(|t| t.trim().parse().ok()) {
+            return pid;
+        }
+        assert!(Instant::now() < until, "{} never ran", pid_file.display());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// `pid` is gone within 5 s.
+fn assert_ends(pid: i32, what: &str) {
+    let until = Instant::now() + Duration::from_secs(5);
+    // SAFETY: signal 0 only checks that the process exists.
+    while unsafe { libc::kill(pid, 0) } == 0 {
+        assert!(Instant::now() < until, "{what} {pid} is still running");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// No template under `templates` (a build left behind is not one), every key's lock free, and
+/// no data directory.
+fn assert_nothing_published(templates: &Path, data: &Path) {
+    let mut published = Vec::new();
+    for entry in std::fs::read_dir(templates).unwrap().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".lock") {
+            assert!(stack::state::FileLock::try_acquire(&entry.path()).unwrap().is_some(), "{name} is still held");
+        } else if !name.starts_with(".build-") {
+            published.push(name);
+        }
+    }
+    assert!(published.is_empty(), "nothing published: {published:?}");
+    assert!(!data.exists(), "the data directory is not touched");
+}
+
+/// The warm helper (what `stack install` runs, see `session::warm_templates`) cancelled while
+/// its `initdb` runs, through the capture install runs it with, as an MCP cancel ends it: the
+/// helper and its `initdb` (in a group of its own) are killed and no template is published.
+/// Needs no real Postgres: a fake install whose `initdb` never finishes.
+#[test]
+fn a_cancelled_warm_kills_its_initdb_and_publishes_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (bin, pid_file) = hanging_install(tmp.path());
+    let (templates, data) = (tmp.path().join("templates"), tmp.path().join("data"));
     let cancel = stack::process::Cancel::new();
     let canceller = {
         let (cancel, pid_file) = (cancel.clone(), pid_file.clone());
+        // The install is fresh: the warm waits out its settle window, then runs initdb.
         std::thread::spawn(move || {
-            // The install is fresh: the warm waits out its settle window, then runs initdb.
-            let until = Instant::now() + Duration::from_secs(20);
-            while !pid_file.exists() && Instant::now() < until {
-                std::thread::sleep(Duration::from_millis(20));
-            }
+            wait_for_pid(&pid_file);
             std::thread::sleep(Duration::from_millis(100));
             cancel.cancel();
         })
     };
-    let mut command = Command::new(stack_bin());
-    command
-        .args(["__preset", "postgres", data.to_str().unwrap(), "5432", "-", &format!("templates={}", templates.display()), "warm"])
-        .env_clear()
-        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()));
     let started = Instant::now();
     let ran = {
         let _cancel = stack::process::cancellation_scope(Some(cancel));
-        stack::process::capture(&mut command, Duration::from_secs(60), 4096).unwrap()
+        stack::process::capture_redacted(&mut warm_command(&bin, &data, &templates, 60_000), Duration::from_secs(65), 4096, None).unwrap()
     };
     canceller.join().unwrap();
     assert!(ran.timed_out, "cancelled: {:?} {:?}", ran.exit_code, ran.stderr);
     assert!(started.elapsed() < Duration::from_secs(30), "ended at the cancel, not when initdb would have");
-    let pid: i32 = std::fs::read_to_string(&pid_file).expect("initdb ran").trim().parse().unwrap();
-    let until = Instant::now() + Duration::from_secs(5);
-    // SAFETY: signal 0 only checks that the process exists.
-    while unsafe { libc::kill(pid, 0) } == 0 {
-        assert!(Instant::now() < until, "initdb {pid} survived the cancel");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let published: Vec<String> = std::fs::read_dir(&templates)
-        .unwrap()
-        .flatten()
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| !n.starts_with(".build-") && !n.ends_with(".lock"))
-        .collect();
-    assert!(published.is_empty(), "nothing published: {published:?}");
-    assert!(!data.exists(), "the data directory is not touched");
+    assert_ends(wait_for_pid(&pid_file), "initdb");
+    assert_nothing_published(&templates, &data);
+}
+
+/// The helper keeps its own budget: with nothing to stop it from outside, it kills its `initdb`
+/// when the budget runs out, says so (with what `initdb` wrote until then, for install's
+/// warning), and publishes nothing.
+#[test]
+fn a_warm_stops_itself_when_its_budget_runs_out() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (bin, pid_file) = hanging_install(tmp.path());
+    let (templates, data) = (tmp.path().join("templates"), tmp.path().join("data"));
+    let started = Instant::now();
+    // The settle window (2 s) comes out of the budget too.
+    let out = warm_command(&bin, &data, &templates, 3_000).stdin(Stdio::null()).output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(started.elapsed() < Duration::from_secs(15), "{:?}", started.elapsed());
+    assert!(stderr.contains("stack: stopped before the template was published"), "{stderr}");
+    assert!(stderr.contains("initdb: waiting"), "what initdb said until it was stopped is passed on: {stderr}");
+    assert_ends(wait_for_pid(&pid_file), "initdb");
+    assert_nothing_published(&templates, &data);
+}
+
+/// A warm whose parent dies (`stack install` killed) stops as a cancelled one does: it kills
+/// its `initdb`, exits, releases the template's lock and publishes nothing, however much of its
+/// budget is left.
+#[test]
+fn a_warm_whose_parent_dies_stops_and_publishes_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (bin, pid_file) = hanging_install(tmp.path());
+    let (templates, data) = (tmp.path().join("templates"), tmp.path().join("data"));
+    let helper_pid = tmp.path().join("helper.pid");
+    let warm = warm_command(&bin, &data, &templates, 60_000);
+    let argv: Vec<String> = std::iter::once(warm.get_program()).chain(warm.get_args()).map(|a| a.to_string_lossy().into_owned()).collect();
+    // A parent that starts the helper and waits for it, as install does.
+    let mut parent = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(format!("\"$@\" & echo $! > '{}'; wait", helper_pid.display()))
+        .arg("sh")
+        .args(&argv)
+        .env_clear()
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let initdb = wait_for_pid(&pid_file);
+    let helper = wait_for_pid(&helper_pid);
+    parent.kill().unwrap();
+    parent.wait().unwrap();
+    assert_ends(helper, "the helper");
+    assert_ends(initdb, "initdb");
+    assert_nothing_published(&templates, &data);
 }
