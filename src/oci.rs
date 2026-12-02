@@ -885,6 +885,23 @@ fn oci_status_err(context: &str, registry: &str, resp: Response<ureq::Body>) -> 
     err
 }
 
+/// `url` as an error shows it: without its query or fragment, where redirect and upload
+/// locations carry pre-signed tokens and upload state.
+fn shown_url(url: &Url) -> String {
+    let mut shown = url.clone();
+    shown.set_query(None);
+    shown.set_fragment(None);
+    shown.into()
+}
+
+/// A request failure as an error shows it: ureq's `BadUri` repeats the whole URI, query included.
+fn transport_reason(e: ureq::Error) -> String {
+    match e {
+        ureq::Error::BadUri(_) => "invalid request URL".into(),
+        other => other.to_string(),
+    }
+}
+
 fn response_header<'a>(resp: &'a Response<ureq::Body>, name: &str) -> Option<&'a str> {
     resp.headers().get(name)?.to_str().ok()
 }
@@ -923,13 +940,13 @@ impl Client {
             if let Some((_, ct)) = body {
                 req = req.header("Content-Type", ct);
             }
-            let context = || format!("{method} {}", target.as_str());
+            let context = || format!("{method} {}", shown_url(&target));
             let req = req.body(()).map_err(|e| StackError::new("oci_failed", format!("{}: {e}", context())))?;
             let req = self.agent.configure_request(req).timeout_global(Some(timeout)).build();
             let resp = match body {
                 Some((bytes, _)) => self.agent.run(req.map(|()| bytes)),
                 None => self.agent.run(req),
-            }.map_err(|e| StackError::new("oci_unreachable", format!("{}: {e}", context())))?;
+            }.map_err(|e| StackError::new("oci_unreachable", format!("{}: {}", context(), transport_reason(e))))?;
             let status = resp.status();
             if status == StatusCode::UNAUTHORIZED && !challenged {
                 let challenge = response_header(&resp, "WWW-Authenticate").unwrap_or_default();
@@ -3745,4 +3762,150 @@ mod tests {
         assert_eq!(*st.writes.last().unwrap(), global_timeout);
         assert_eq!(*st.reads.last().unwrap(), global_timeout);
     }
+}
+
+/// Signed URLs, archive names and compressed error bodies in diagnostics.
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+
+    fn no_credentials() -> CredentialEnv {
+        CredentialEnv { username: None, password: None, registry: None }
+    }
+
+    /// Answers each request on its own thread with `handler(addr, method, path)` until dropped.
+    struct Registry {
+        addr: SocketAddr,
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    type Reply = (u16, Vec<(String, String)>, Vec<u8>);
+
+    impl Registry {
+        fn spawn(handler: impl Fn(SocketAddr, &str, &str) -> Reply + Send + Sync + 'static) -> Self {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stopped = stop.clone();
+            let handler = Arc::new(handler);
+            let handle = std::thread::spawn(move || {
+                let mut workers = Vec::new();
+                for stream in listener.incoming() {
+                    if stopped.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let Ok(mut stream) = stream else { break };
+                    let handler = handler.clone();
+                    workers.push(std::thread::spawn(move || {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+                        let Ok(clone) = stream.try_clone() else { return };
+                        let mut reader = BufReader::new(clone);
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let mut parts = line.split_whitespace();
+                        let method = parts.next().unwrap_or_default().to_string();
+                        let path = parts.next().unwrap_or_default().to_string();
+                        let mut length = 0usize;
+                        let mut header = String::new();
+                        while reader.read_line(&mut header).unwrap_or(0) > 0 && header != "\r\n" {
+                            if let Some((k, v)) = header.split_once(':') {
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    length = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                            header.clear();
+                        }
+                        let _ = reader.read_exact(&mut vec![0u8; length]);
+                        let (status, headers, body) = handler(addr, &method, &path);
+                        let mut head = format!("HTTP/1.1 {status} Fixture\r\nConnection: close\r\nContent-Length: {}\r\n", body.len());
+                        for (k, v) in headers {
+                            head.push_str(&format!("{k}: {v}\r\n"));
+                        }
+                        head.push_str("\r\n");
+                        let _ = stream.write_all(head.as_bytes());
+                        let _ = stream.write_all(&body);
+                        let _ = stream.flush();
+                    }));
+                }
+                for worker in workers {
+                    let _ = worker.join();
+                }
+            });
+            Self { addr, stop, handle: Some(handle) }
+        }
+    }
+
+    impl Drop for Registry {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            let _ = std::net::TcpStream::connect_timeout(&self.addr, Duration::from_secs(1));
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn assert_hidden(err: &StackError, label: &str, hidden: &[&str]) {
+        for secret in hidden {
+            assert!(!err.message.contains(secret), "{label}: leaked {secret:?} in {}", err.message);
+            assert!(!err.hint.as_deref().unwrap_or_default().contains(secret), "{label}: leaked {secret:?} in {err:?}");
+        }
+    }
+
+    #[test]
+    fn registry_errors_omit_the_query_and_fragment_of_redirect_and_upload_urls() {
+        let server = Registry::spawn(|_, method, path| match (method, path) {
+            ("GET", "/v2/x/manifests/signed") => (
+                307,
+                vec![("Location".into(), "/storage/manifest?X-Amz-Signature=secret-signature&X-Amz-Credential=secret-credential".into())],
+                Vec::new(),
+            ),
+            ("GET", "/v2/x/manifests/refused") => (
+                302,
+                vec![("Location".into(), "http://127.0.0.1:1/storage/manifest?token=secret-refused".into())],
+                Vec::new(),
+            ),
+            ("POST", "/v2/x/blobs/uploads/") => (
+                202,
+                vec![("Location".into(), "/v2/x/blobs/uploads/session-1?_state=secret-upload-state".into())],
+                Vec::new(),
+            ),
+            ("HEAD", _) => (404, Vec::new(), Vec::new()),
+            _ => (500, Vec::new(), b"storage failed".to_vec()),
+        });
+        let client = || Client::default().with_credentials(no_credentials());
+
+        // A redirect target that fails is named by scheme, host and path alone.
+        let r = Reference::parse(&format!("{}/x:signed", server.addr)).unwrap();
+        let err = client().resolve(&r).unwrap_err();
+        assert_eq!(err.code, "oci_failed", "{err:?}");
+        assert!(err.message.contains(&format!("GET http://{}/storage/manifest: HTTP 500", server.addr)), "{}", err.message);
+        assert_hidden(&err, "redirect status", &["secret-signature", "secret-credential", "X-Amz", "?"]);
+
+        // So is one that cannot be reached.
+        let r = Reference::parse(&format!("{}/x:refused", server.addr)).unwrap();
+        let err = client().resolve(&r).unwrap_err();
+        assert_eq!(err.code, "oci_unreachable", "{err:?}");
+        assert!(err.message.starts_with("GET http://127.0.0.1:1/storage/manifest: "), "{}", err.message);
+        assert_hidden(&err, "redirect transport", &["secret-refused", "token"]);
+
+        // An upload location's state and the digest Stack appends stay out of a failed PUT.
+        let r = Reference::parse(&format!("{}/x:1", server.addr)).unwrap();
+        let err = client().upload(&r, b"blob").unwrap_err();
+        assert_eq!(err.code, "oci_failed", "{err:?}");
+        assert!(err.message.contains(&format!("PUT http://{}/v2/x/blobs/uploads/session-1: HTTP 500", server.addr)), "{}", err.message);
+        assert_hidden(&err, "upload", &["secret-upload-state", "_state", "digest=", "sha256"]);
+        drop(server);
+
+        let url = Url::parse("https://registry.example/v2/x?sig=secret#secret-fragment").unwrap();
+        assert_eq!(shown_url(&url), "https://registry.example/v2/x");
+        let reason = transport_reason(ureq::Error::BadUri("https://registry.example/?sig=secret is missing host".into()));
+        assert!(!reason.contains("secret"), "{reason}");
+    }
+
 }
