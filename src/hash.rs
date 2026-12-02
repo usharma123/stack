@@ -1,7 +1,19 @@
-use crate::error::{io_error, Result, StackError};
+use crate::error::{io_error, shown_archive_text, Result, StackError};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
+
+/// `path`, under the tree at `root`, as an error shows it: `root` as it is (Stack's cache, or a
+/// directory the user named), and the part below it, whose names an archive may have chosen,
+/// bounded and escaped (see [`shown_archive_text`]).
+fn shown_path(root: &Path, path: &Path) -> String {
+    match path.strip_prefix(root) {
+        Ok(rel) if !rel.as_os_str().is_empty() => {
+            format!("{}/{}", root.display(), shown_archive_text(&rel.to_string_lossy()))
+        }
+        _ => root.display().to_string(),
+    }
+}
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
     hex(&Sha256::digest(bytes))
@@ -33,13 +45,13 @@ pub fn excluded(name: &std::ffi::OsStr) -> bool {
 /// earlier Stack, which compared names exactly), with content its hash does not cover.
 pub fn first_excluded(root: &Path) -> Result<Option<PathBuf>> {
     fn walk(root: &Path, dir: &Path) -> Result<Option<PathBuf>> {
-        for entry in fs::read_dir(dir).map_err(|e| io_error(dir.display(), e))? {
-            let entry = entry.map_err(|e| io_error(dir.display(), e))?;
+        for entry in fs::read_dir(dir).map_err(|e| io_error(shown_path(root, dir), e))? {
+            let entry = entry.map_err(|e| io_error(shown_path(root, dir), e))?;
             let path = entry.path();
             if excluded(&entry.file_name()) {
                 return Ok(Some(path.strip_prefix(root).expect("path under root").to_path_buf()));
             }
-            if entry.file_type().map_err(|e| io_error(path.display(), e))?.is_dir() {
+            if entry.file_type().map_err(|e| io_error(shown_path(root, &path), e))?.is_dir() {
                 if let Some(found) = walk(root, &path)? {
                     return Ok(Some(found));
                 }
@@ -70,7 +82,7 @@ pub fn hash_keeping(root: &Path, keep: &str) -> Result<(String, Option<Vec<u8>>)
     let mut kept = None;
     for rel in files {
         let path = root.join(&rel);
-        let contents = fs::read(&path).map_err(|e| io_error(path.display(), e))?;
+        let contents = fs::read(&path).map_err(|e| io_error(shown_path(root, &path), e))?;
         hasher.update(rel.to_string_lossy().as_bytes());
         hasher.update([0, is_executable(&path) as u8]);
         hasher.update((contents.len() as u64).to_le_bytes());
@@ -93,9 +105,9 @@ pub fn list_files(root: &Path) -> Result<Vec<PathBuf>> {
 }
 
 fn collect_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
-    let entries = fs::read_dir(dir).map_err(|e| io_error(dir.display(), e))?;
+    let entries = fs::read_dir(dir).map_err(|e| io_error(shown_path(root, dir), e))?;
     for entry in entries {
-        let entry = entry.map_err(|e| io_error(dir.display(), e))?;
+        let entry = entry.map_err(|e| io_error(shown_path(root, dir), e))?;
         let path = entry.path();
         let name = entry.file_name();
         let rel = path.strip_prefix(root).expect("path under root").to_path_buf();
@@ -103,7 +115,7 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> 
         if name.to_str().is_none() {
             return Err(StackError::new(
                 "bundle_invalid",
-                format!("{}: bundle path {} is not valid UTF-8", root.display(), rel.display()),
+                format!("{}: bundle path {} is not valid UTF-8", root.display(), shown_archive_text(&rel.to_string_lossy())),
             )
             .hint("rename the file; bundle paths must be UTF-8"));
         }
@@ -112,7 +124,7 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> 
         if excluded(&name) {
             continue;
         }
-        let file_type = entry.file_type().map_err(|e| io_error(path.display(), e))?;
+        let file_type = entry.file_type().map_err(|e| io_error(shown_path(root, &path), e))?;
         if file_type.is_dir() {
             collect_files(root, &path, out)?;
         } else if file_type.is_file() {
@@ -121,7 +133,7 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> 
             let what = if file_type.is_symlink() { "a symbolic link" } else { "not a regular file or directory" };
             return Err(StackError::new(
                 "bundle_invalid",
-                format!("{}: {} is {what}; bundles contain only regular files and directories", root.display(), rel.display()),
+                format!("{}: {} is {what}; bundles contain only regular files and directories", root.display(), shown_archive_text(&rel.to_string_lossy())),
             )
             .hint("replace it with a copy of the file or directory it stands for, then retry"));
         }
@@ -221,6 +233,49 @@ mod tests {
                 assert!(err.message.contains(&format!("{name} is a symbolic link")), "{name}: {}", err.message);
             }
         }
+    }
+
+    #[test]
+    fn errors_name_paths_inside_a_tree_bounded_and_escaped() {
+        use std::os::unix::fs::PermissionsExt;
+        let hostile = format!("bad\n\x1b[31m{}after-the-limit", "a".repeat(220));
+        let safe = |err: &StackError, label: &str| {
+            assert!(!err.message.chars().any(char::is_control), "{label}: {:?}", err.message);
+            assert!(err.message.contains("bad\\n\\u{1b}[31maaa"), "{label}: {}", err.message);
+            assert!(err.message.contains("...") && !err.message.contains("after-the-limit"), "{label}: {}", err.message);
+            let json: serde_json::Value = serde_json::from_str(&serde_json::to_string(err).unwrap()).unwrap();
+            assert_eq!(json["message"].as_str(), Some(err.message.as_str()), "{label}");
+        };
+
+        // A symbolic link, refused by name.
+        let dir = tree();
+        symlink("tool", dir.path().join("bin").join(&hostile)).unwrap();
+        safe(&hash_dir(dir.path()).unwrap_err(), "link");
+
+        // SAFETY: reads the effective user id; cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root reads and lists whatever the modes say
+        }
+        // A file that cannot be read, when hashed.
+        let dir = tree();
+        let file = dir.path().join("bin").join(&hostile);
+        fs::write(&file, "x").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+        let err = hash_dir(dir.path()).unwrap_err();
+        assert_eq!(err.code, "io");
+        safe(&err, "unreadable file");
+        assert!(err.message.starts_with(&format!("{}/bin/bad", dir.path().display())), "{}", err.message);
+
+        // A directory that cannot be listed, when hashed and when searched for exclusions.
+        let dir = tree();
+        let sub = dir.path().join(&hostile);
+        fs::create_dir(&sub).unwrap();
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o000)).unwrap();
+        let hashed = hash_dir(dir.path()).unwrap_err();
+        let searched = first_excluded(dir.path()).unwrap_err();
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).unwrap();
+        safe(&hashed, "unlistable directory");
+        safe(&searched, "unlistable directory, exclusions");
     }
 
     #[test]
