@@ -156,9 +156,11 @@ clones one. A release installed in the last 2 seconds is waited out first; a tem
 start or install is building is not waited for. The install step's detail says what came of it
 under `postgres_template.<service>`: `status` `built` or `cached` (with the template's `dir`)
 or `skipped` (with a `reason`); the human output prints one line per service. A build that
-fails, or runs out of its 60 seconds, publishes nothing and is a warning (with the end of its
-error output) and `skipped`, never a failure: the first `up` that makes the service's data
-directory tries again. One stopped from outside (`install` cancelled or killed) stops too; if
+fails publishes nothing and is a warning (with the end of its error output) and `skipped`,
+never a failure: the first `up` that makes the service's data directory tries again. So is one
+that runs out of its 60 seconds, which is checked a last time just before the template is put
+in place: a template complete and flushed by then may still be published as the time runs out
+(and is `built`, a template like any other, which a start checks before cloning). One stopped from outside (`install` cancelled or killed) stops too; if
 it ends before it could report, the warning says the outcome is unknown, since a build is
 published by one rename that may have just happened, and that first `up` checks the template
 or builds it. A signal that stops it stops `install` with `cancelled`: the `install` step is
