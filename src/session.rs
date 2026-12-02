@@ -2813,7 +2813,7 @@ pub fn install(ctx: &Ctx) -> Result<InstallReport> {
                 detail["postgres_template"] = json!(templates);
             }
             steps.ok("install", detail);
-            warm_interrupted(steps.clone(), crate::process::passed_on())?;
+            warm_interrupted(steps.clone(), crate::process::passed_on(), &warnings)?;
             warnings
         }
         Err(e) => return Err(steps.fail("install", e, false)),
@@ -2824,11 +2824,16 @@ pub fn install(ctx: &Ctx) -> Result<InstallReport> {
 
 /// `cancelled` when stack passed `signal` on to a Postgres template warm: the install step,
 /// recorded in `steps` with what it installed, completed; the warm (its own failed
-/// `postgres_template` step) was interrupted, and nothing after it runs.
-fn warm_interrupted(steps: Steps, signal: Option<i32>) -> Result<()> {
+/// `postgres_template` step) was interrupted, and nothing after it runs. The warm's `warnings`
+/// (a cleanup it could not confirm among them) go with it.
+fn warm_interrupted(steps: Steps, signal: Option<i32>, warnings: &[String]) -> Result<()> {
     let Some(signal) = signal else { return Ok(()) };
-    let e = StackError::new("cancelled", format!("stack received signal {signal} while building the Postgres template, so install stopped there; the install step completed"))
+    let mut e = StackError::new("cancelled", format!("stack received signal {signal} while building the Postgres template, so install stopped there; the install step completed"))
         .hint("`stack install` again builds the template, or the first `stack up` does");
+    // What the interrupted warm left unconfirmed, among others.
+    if !warnings.is_empty() {
+        e = e.with_detail(json!({ "warnings": warnings }));
+    }
     Err(steps.fail("postgres_template", e, false))
 }
 
@@ -2882,26 +2887,56 @@ fn warm_templates(ctx: &Ctx, report: &Report) -> (IndexMap<String, Value>, Vec<S
         if crate::process::passed_on().is_some() {
             break;
         }
-        let warmed = match &specs {
-            Err(e) => Err(Unwarmed::Failed(e.message.clone())),
-            Ok(specs) => specs.get(name).ok_or_else(|| Unwarmed::Failed("it has no port".to_string())).and_then(warm_template),
+        let (warmed, cleanup) = match &specs {
+            Err(e) => (Err(Unwarmed::Failed(e.message.clone())), None),
+            Ok(specs) => match specs.get(name) {
+                None => (Err(Unwarmed::Failed("it has no port".to_string())), None),
+                Some(spec) => warm_template(spec),
+            },
         };
-        let entry = match warmed {
-            Ok(warmed) => serde_json::to_value(warmed).expect("the outcome serializes"),
-            Err(Unwarmed::Failed(why)) => {
-                warnings.push(format!("postgres template for {name}: not built ({why}); the first `stack up` that makes its data directory tries to build it again"));
-                json!({ "status": "skipped", "reason": why })
-            }
-            Err(Unwarmed::Unknown(why)) => {
-                warnings.push(format!(
-                    "postgres template for {name}: outcome unknown ({why}); it may or may not have been built, and the first `stack up` that makes its data directory checks it or builds it"
-                ));
-                json!({ "status": "skipped", "reason": why })
-            }
-        };
+        let (entry, said) = warm_entry(name, warmed, cleanup.as_ref());
+        warnings.extend(said);
         out.insert(name.clone(), entry);
     }
     (out, warnings)
+}
+
+/// One service's `postgres_template` entry and its warnings: what became of its template, and,
+/// when the helper's processes were not confirmed stopped, that cleanup (as a setup's is
+/// reported: `cleanup`, `reap_error`).
+fn warm_entry(name: &str, warmed: std::result::Result<crate::pgtemplate::Warmed, Unwarmed>, cleanup: Option<&WarmCleanup>) -> (Value, Vec<String>) {
+    let mut warnings = Vec::new();
+    let mut entry = match warmed {
+        Ok(warmed) => serde_json::to_value(warmed).expect("the outcome serializes"),
+        Err(Unwarmed::Failed(why)) => {
+            warnings.push(format!("postgres template for {name}: not built ({why}); the first `stack up` that makes its data directory tries to build it again"));
+            json!({ "status": "skipped", "reason": why })
+        }
+        Err(Unwarmed::Unknown(why)) => {
+            warnings.push(format!(
+                "postgres template for {name}: outcome unknown ({why}); it may or may not have been built, and the first `stack up` that makes its data directory checks it or builds it"
+            ));
+            json!({ "status": "skipped", "reason": why })
+        }
+    };
+    if let Some(cleanup) = cleanup {
+        if let Some(summary) = cleanup.cleanup.unconfirmed_summary() {
+            entry["cleanup"] = cleanup.cleanup.json();
+            warnings.push(format!("postgres template for {name}: its warm's {summary}; its initdb may still be running"));
+        }
+        if let Some(reap_err) = &cleanup.reap_error {
+            entry["reap_error"] = json!(reap_err);
+            warnings.push(format!("postgres template for {name}: its warm could not be reaped ({reap_err})"));
+        }
+    }
+    (entry, warnings)
+}
+
+/// How the warm helper's processes were stopped, from its capture.
+#[derive(Debug, Clone, PartialEq)]
+struct WarmCleanup {
+    cleanup: crate::process::Cleanup,
+    reap_error: Option<String>,
 }
 
 /// Why [`warm_template`] has no outcome to report.
@@ -2917,16 +2952,23 @@ enum Unwarmed {
 /// Run one Postgres service's `stack __preset ... warm=<ms>` as the supervisor would run the
 /// service (see [`warm_templates`]), with the time left of [`WARM_TIMEOUT`] (and of the call's
 /// deadline) as its budget, killed [`WARM_GRACE`] after it if it has not reported.
-fn warm_template(spec: &supervisor::ServiceSpec) -> std::result::Result<crate::pgtemplate::Warmed, Unwarmed> {
-    let (program, args) = spec.argv.split_first().ok_or_else(|| Unwarmed::Failed("the service has no command".into()))?;
+fn warm_template(spec: &supervisor::ServiceSpec) -> (std::result::Result<crate::pgtemplate::Warmed, Unwarmed>, Option<WarmCleanup>) {
+    let Some((program, args)) = spec.argv.split_first() else { return (Err(Unwarmed::Failed("the service has no command".into())), None) };
     let budget = crate::process::bounded(WARM_TIMEOUT).max(Duration::from_millis(1));
     let mut command = std::process::Command::new(program);
     command.args(args).arg(format!("{}{},{}", supervisor::WARM_ARG, budget.as_millis(), std::process::id())).env_clear().envs(&spec.env).current_dir(&spec.cwd);
     // In a session of its own, swept however it ends (its version probe and `initdb` run in
     // groups of their own, and must not outlive it, also when it is killed from outside), and
     // a signal stack receives is passed on to it, as to a setup.
-    let ran = crate::process::capture_swept(&mut command, budget + WARM_GRACE, WARM_OUTPUT).map_err(|e| Unwarmed::Failed(format!("cannot run {program}: {e}")))?;
-    warm_outcome(&ran)
+    match crate::process::capture_swept(&mut command, budget + WARM_GRACE, WARM_OUTPUT) {
+        Ok(ran) => (warm_outcome(&ran), Some(WarmCleanup { cleanup: ran.cleanup.clone(), reap_error: ran.reap_error.clone() })),
+        Err(e) => {
+            // It ran, and its wait failed: what its teardown confirmed, as for a setup.
+            let cleanup = crate::process::wait_error_detail(&e).map(|d| WarmCleanup { cleanup: d.cleanup.clone().unwrap_or_default(), reap_error: d.reap_error.clone() });
+            let outcome = if cleanup.is_some() { Unwarmed::Unknown(format!("waiting for it failed: {e}")) } else { Unwarmed::Failed(format!("cannot run {program}: {e}")) };
+            (Err(outcome), cleanup)
+        }
+    }
 }
 
 /// What the helper's run says: its report, or why there is none, with the end of its standard
@@ -6888,14 +6930,35 @@ mod tests {
         let mut steps = Steps::default();
         let detail = json!({ "locked": ["postgres"], "plain": [], "artifacts": { "verified": ["postgres@17.12"] }, "postgres_template": { "postgres": { "status": "skipped", "reason": "ended by signal 2" } } });
         steps.ok("install", detail.clone());
-        assert!(warm_interrupted(steps.clone(), None).is_ok());
-        let e = warm_interrupted(steps, Some(2)).unwrap_err();
+        assert!(warm_interrupted(steps.clone(), None, &[]).is_ok());
+        let e = warm_interrupted(steps, Some(2), &["postgres template for postgres: its warm's cleanup could not be confirmed (x)".to_string()]).unwrap_err();
         assert_eq!(e.code, "cancelled");
         assert!(e.message.contains("the install step completed"), "{}", e.message);
-        let recorded = &e.details[0]["steps"];
+        assert_eq!(e.details[0]["warnings"][0], "postgres template for postgres: its warm's cleanup could not be confirmed (x)", "an unconfirmed cleanup is said");
+        let recorded = &e.details[1]["steps"];
         assert_eq!(recorded[0], json!({ "step": "install", "status": "ok", "detail": detail }), "the install step and what it installed are kept");
         assert_eq!(recorded[1], json!({ "step": "postgres_template", "status": "failed", "code": "cancelled" }), "the warm is the step interrupted");
         assert_eq!(recorded.as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_warm_whose_cleanup_is_unconfirmed_says_so() {
+        let unverifiable = WarmCleanup { cleanup: crate::process::Cleanup::Unverifiable { reason: "the session helper was unavailable".into(), pids: vec![4242] }, reap_error: None };
+        let (entry, warnings) = warm_entry("postgres", Err(Unwarmed::Unknown("ended by signal 9".into())), Some(&unverifiable));
+        assert_eq!(entry["status"], "skipped");
+        assert_eq!(entry["cleanup"], json!({ "status": "unverifiable", "reason": "the session helper was unavailable", "pids": [4242] }));
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert_eq!(warnings[1], "postgres template for postgres: its warm's cleanup could not be confirmed for pids [4242] (the session helper was unavailable); its initdb may still be running");
+        let reaped = WarmCleanup { cleanup: crate::process::Cleanup::Confirmed, reap_error: Some("ECHILD".into()) };
+        let (entry, warnings) = warm_entry("postgres", Ok(crate::pgtemplate::Warmed::Cached { dir: "/t".into() }), Some(&reaped));
+        assert!(entry.get("cleanup").is_none());
+        assert_eq!(entry["reap_error"], "ECHILD");
+        assert_eq!(warnings, ["postgres template for postgres: its warm could not be reaped (ECHILD)"]);
+        // Confirmed: nothing added.
+        let confirmed = WarmCleanup { cleanup: crate::process::Cleanup::Confirmed, reap_error: None };
+        let (entry, warnings) = warm_entry("postgres", Ok(crate::pgtemplate::Warmed::Cached { dir: "/t".into() }), Some(&confirmed));
+        assert_eq!(entry, json!({ "status": "cached", "dir": "/t" }));
+        assert!(warnings.is_empty());
     }
 
     #[test]
