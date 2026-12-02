@@ -416,7 +416,7 @@ fn tool(name: &str, annotations: Value, description: &str, input: Value) -> Valu
 }
 
 /// The deadline and session-cleanup contract `stack_exec` and `stack_run` share.
-const EXEC_SESSION: &str = "Own session; timeout counts from the call. Cut short, the session is swept; a returned error carries cleanup in error.details[0].cleanup, a returned result data.cleanup if unconfirmed (a cancelled call gets no reply).";
+const EXEC_SESSION: &str = "Own session; timeout counts from the call. Cut short, the session is swept; an error after start carries cleanup in error.details[0].cleanup, a returned result data.cleanup if unconfirmed (a cancelled call gets no reply).";
 
 /// `up` and `ttl` of `stack_exec` and `stack_run`.
 fn prepare_schemas(props: &mut Value) {

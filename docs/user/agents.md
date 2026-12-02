@@ -213,6 +213,9 @@ and `duration_ms` how long the call took:
 - `ok: false` (MCP `isError: true`) means Stack could not do it. Act on `error.code` and
   `error.hint`. `error.details` carries the specifics. The CLI exits 70 (124 for
   `timed_out`); see [exit codes](commands.md#exit-codes).
+- If the CLI cannot write the whole result line (a closed, full or size-limited stdout), it
+  says so on stderr and exits 70 where the call otherwise succeeded; a call that already failed
+  keeps its own exit code. Treat output that does not parse as one object as no result.
 - Every `error.code` is listed in [error codes](errors.md); `stack errors --json` (MCP
   `stack_errors`) returns the list. `error.retryable` says whether repeating the same call
   unchanged can succeed (`lock_busy`, `timed_out`) or something must change first
@@ -231,7 +234,11 @@ and `duration_ms` how long the call took:
 ## Timeouts
 
 `exec` and `run` take `--timeout`, counted from the call, so time spent compiling or
-installing comes out of the command's share. On the CLI they have no default; over MCP they
+installing comes out of the command's share. A `timed_out` saying "nothing ran" means the
+requested command never started, though preparation (`up: true`, `install: true`) may already
+have run; the plain CLI also checks the deadline just before launch, while `--json` and MCP can
+still launch a command whose deadline was spent just before spawn (the first wait check ends
+it). On the CLI they have no default; over MCP they
 default to 600 seconds (10 minutes), giving an unattended call a default command budget subject to
 the cooperative teardown limits in [guarantees](guarantees.md). `up` and `restart` default to
 10 minutes everywhere. Over MCP, give either `timeout`, a duration like the CLI's (`"90s"`,
