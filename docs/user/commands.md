@@ -163,7 +163,9 @@ it ends before it could report, the warning says the outcome is unknown, since a
 published by one rename that may have just happened, and that first `up` checks the template
 or builds it. A signal that stops it stops `install` with `cancelled`: the `install` step is
 still reported completed, with what it installed, and the interrupted warm is a failed
-`postgres_template` step. As root nothing is built.
+`postgres_template` step. If Stack cannot confirm the build's processes stopped, the entry
+carries `cleanup` (as a setup's does) and a warning says its `initdb` may still be running. As
+root nothing is built.
 A stack without such a service is unchanged. With one, a cached `install` takes about 20 ms
 more per Postgres service (one helper process: the version probe and the template lookup).
 

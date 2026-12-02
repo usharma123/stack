@@ -401,9 +401,10 @@ output (mise's answer when no release matches) is an error, not a version.
     standard output is discarded, since install's is its result. The helper bounds itself:
     `warm=<ms>,<pid>` gives its budget (60 seconds, less when the call's deadline is nearer; at
     most 10 minutes) and install's pid. A helper whose parent is not that pid when it starts (its
-    install died first) builds nothing; after that a thread compares `getppid` with it every 50
-    ms and cancels the helper once it differs (adopted by another), so a killed `install` leaves
-    no warm holding the lock. The budget or that cancellation kills the version probe or
+    install died first) builds nothing (an install that is its PID namespace's init, pid 1, is
+    accepted: nothing in the namespace outlives it); after that a thread compares `getppid`
+    with it every 50 ms and cancels the helper once it differs (adopted by another), so a killed
+    `install` leaves no warm holding the lock. The budget or that cancellation kills the version probe or
     `initdb` with its process group (`process::output` under the helper's deadline and
     cancellation; cooperative otherwise, so the settle wait can defer it by up to 2 seconds), and
     `build` checks both just before the rename that publishes. A build past that check can still
@@ -418,7 +419,10 @@ output (mise's answer when no release matches) is an error, not a version.
     Its report (one JSON line) is read whole, up to 64 KiB; one longer is an error, not read cut
     short. As root nothing is run (`up` refuses Postgres as root). The install step reports
     `built`, `cached` or `skipped` per service. A helper that failed is a warning (not built)
-    carrying the end of its standard error (at most 1 KiB, escaped); one stopped by install's
+    carrying the end of its standard error (at most 1 KiB, escaped); a sweep that could not
+    confirm the helper's processes stopped adds the setup-style `cleanup` (and `reap_error`) to
+    its entry and a warning that its `initdb` may still run, also in a cancellation's details;
+    one stopped by install's
     deadline or a cancellation before it reported, or whose report cannot be read, is a warning
     that the outcome is unknown, for the reason above. Neither fails `install`. A cached install
     costs one helper per service (about 20 ms: process start, version probe, install scan,
