@@ -399,23 +399,32 @@ output (mise's answer when no release matches) is an error, not a version.
     (`skipped`: its holder is building it). It builds exactly as a start does, without making
     a data directory (a build kept for one data directory only is discarded); `initdb`'s
     standard output is discarded, since install's is its result. The helper bounds itself:
-    `warm=<ms>` is its budget (60 seconds, less when the call's deadline is nearer), and a
-    thread watching `getppid` cancels it once its parent is gone (adopted by another), so a
-    killed `install` leaves no warm holding the lock. Either one kills the version probe or
+    `warm=<ms>,<pid>` gives its budget (60 seconds, less when the call's deadline is nearer; at
+    most 10 minutes) and install's pid. A helper whose parent is not that pid when it starts (its
+    install died first) builds nothing; after that a thread compares `getppid` with it every 50
+    ms and cancels the helper once it differs (adopted by another), so a killed `install` leaves
+    no warm holding the lock. The budget or that cancellation kills the version probe or
     `initdb` with its process group (`process::output` under the helper's deadline and
-    cancellation), and `build` checks both just before the rename, so nothing is published
-    after. Install runs the helper as a setup is run (`process::capture_redacted`: a session of
-    its own, swept when cut short; a signal passed on, after which install stops, `cancelled`),
-    waiting 5 seconds past its budget. Its report (one JSON line) is read whole, up to 64 KiB;
-    one longer is an error, not read cut short. As root nothing is run (`up` refuses Postgres
-    as root). The install step reports `built`, `cached` or `skipped` per service. A helper that
-    failed is a warning (not built) carrying the end of its standard error (at most 1 KiB,
-    escaped); one stopped from outside before it reported, or whose report cannot be read, is a
-    warning that the outcome is unknown: the rename that publishes a build may have happened
-    just before. Neither fails `install`. A cached install costs one helper per service (about
-    20 ms: process start, version probe, install scan, record read); skipping it would mean
-    keying outside the service's environment. Otherwise, or when the key changed since, a missing template is
-    built by the first start that needs it under `<key>.lock`:
+    cancellation; cooperative otherwise, so the settle wait can defer it by up to 2 seconds), and
+    `build` checks both just before the rename that publishes. A build past that check can still
+    be renamed into place as its install dies or its time runs out: a complete, flushed template
+    like any other, which a start checks (generation, digest, identity edit) before cloning; it
+    costs only the cache space. Install runs the helper through `process::capture_swept`: a
+    session of its own, swept however the helper ends (also when it is killed from outside, so
+    its `initdb`, in a group of its own, does not outlive it), and a signal stack receives passed
+    on, as to a setup, after which install stops with `cancelled`: the install step stays
+    recorded as completed, with what it installed, and the interrupted warm is a failed
+    `postgres_template` step. Install waits 5 seconds past the budget before killing the helper.
+    Its report (one JSON line) is read whole, up to 64 KiB; one longer is an error, not read cut
+    short. As root nothing is run (`up` refuses Postgres as root). The install step reports
+    `built`, `cached` or `skipped` per service. A helper that failed is a warning (not built)
+    carrying the end of its standard error (at most 1 KiB, escaped); one stopped by install's
+    deadline or a cancellation before it reported, or whose report cannot be read, is a warning
+    that the outcome is unknown, for the reason above. Neither fails `install`. A cached install
+    costs one helper per service (about 20 ms: process start, version probe, install scan,
+    record read); skipping it would mean keying outside the service's environment. Otherwise,
+    or when the key changed since, a missing template is built by the first start that needs it
+    under `<key>.lock`:
     `initdb` into `.build-<key>-*`, the marker written and flushed, a digest of every entry of
     the cluster (path, kind, mode, size, inode, link count, modification and change time), the
     recipe checked again, the record written and flushed, then on macOS one `F_FULLFSYNC` (the
