@@ -488,21 +488,25 @@ fn a_cancelled_warm_kills_its_initdb_and_publishes_nothing() {
 
 /// The helper keeps its own budget: with nothing to stop it from outside, it kills its `initdb`
 /// when the budget runs out, says so (with what `initdb` wrote until then, for install's
-/// warning), and publishes nothing.
+/// warning), and publishes nothing. The fake install is left to settle first, so the budget
+/// covers only the version probe and starting `initdb` (two small processes) before it
+/// expires inside `initdb`, which never ends: the settle wait is not what is tested here.
 #[test]
 fn a_warm_stops_itself_when_its_budget_runs_out() {
     let tmp = tempfile::tempdir().unwrap();
     let (bin, pid_file) = hanging_install(tmp.path());
     let (templates, data) = (tmp.path().join("templates"), tmp.path().join("data"));
-    let started = Instant::now();
-    // The settle window (2 s) comes out of the budget too.
-    let out = warm_command(&bin, &data, &templates).arg(warm_arg(3_000, std::process::id())).stdin(Stdio::null()).output().unwrap();
+    // Past the 2-second settle window of the install just made (whole seconds on some
+    // filesystems), so the warm does not wait it out from its budget.
+    std::thread::sleep(Duration::from_millis(3_100));
+    let out = warm_command(&bin, &data, &templates).arg(warm_arg(5_000, std::process::id())).stdin(Stdio::null()).output().unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
+    let initdb = std::fs::read_to_string(&pid_file).ok().and_then(|t| t.trim().parse::<i32>().ok());
+    let initdb = initdb.unwrap_or_else(|| panic!("the budget ran out inside initdb, which had started: {stderr}"));
     assert_eq!(out.status.code(), Some(1), "{stderr}");
-    assert!(started.elapsed() < Duration::from_secs(15), "{:?}", started.elapsed());
     assert!(stderr.contains("stack: stopped before the template was published"), "{stderr}");
     assert!(stderr.contains("initdb: waiting"), "what initdb said until it was stopped is passed on: {stderr}");
-    assert_ends(wait_for_pid(&pid_file), "initdb");
+    assert_ends(initdb, "initdb");
     assert_nothing_published(&templates, &data);
 }
 
