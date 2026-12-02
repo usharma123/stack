@@ -6127,13 +6127,18 @@ mod tests {
                 }
             }
             let _release_guard = ReleaseOnDrop(release);
+            // Output goes to scratch files, not pipes: the launcher's descendants inherit it, and
+            // a stalled one must not hold a read open past the wait below. The inner launcher's
+            // own watchdog reaps its child.
+            let logs = tempfile::tempdir().unwrap();
+            let (out_log, err_log) = (logs.path().join("stdout"), logs.path().join("stderr"));
             let name = format!("{}::linux_pid1_launcher", module_path!().split_once("::").unwrap().1);
             let mut child = Command::new(std::env::current_exe().unwrap())
                 .args([name.as_str(), "--exact", "--ignored", "--test-threads=1", "--nocapture"])
                 .env(ALONE, dir.path())
                 .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
+                .stdout(std::fs::File::create(&out_log).unwrap())
+                .stderr(std::fs::File::create(&err_log).unwrap())
                 .spawn()
                 .unwrap();
             let deadline = Instant::now() + Duration::from_secs(35);
@@ -6148,10 +6153,7 @@ mod tests {
                 }
                 std::thread::sleep(Duration::from_millis(20));
             };
-            let mut stderr = String::new();
-            if let Some(mut err) = child.stderr.take() {
-                let _ = std::io::Read::read_to_string(&mut err, &mut stderr);
-            }
+            let stderr = std::fs::read_to_string(&err_log).unwrap_or_default();
             let status = status.unwrap_or_else(|| panic!("Linux PID 1 deferred shutdown hung or spun\nstderr:\n{stderr}"));
             if status.code() == Some(77) {
                 let required = std::env::var_os("STACK_REQUIRE_LINUX_NAMESPACES").is_some();
