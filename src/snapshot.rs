@@ -706,8 +706,8 @@ fn check_tree(dir: &Path) -> Result<Tally> {
 /// How [`copy_tree`] copied a directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Copied {
-    /// `clonefile` (macOS, the whole tree at once), `reflink` (Linux, every file shared with
-    /// `FICLONE`) or `copy` (some or every byte written again).
+    /// `clonefile` (macOS: the whole tree at once, or every file of it), `reflink` (Linux,
+    /// every file shared with `FICLONE`) or `copy` (some or every byte written again).
     how: &'static str,
     /// The bytes written again rather than shared: none for a clone.
     bytes: u64,
@@ -715,40 +715,34 @@ struct Copied {
 
 /// Copy `src` to `dst` (which must not exist), dropping `RUN_FILES` at its top. Modes are
 /// kept (Postgres refuses a data directory others can read). Copy-on-write where available:
-/// `clonefile` on macOS (APFS), and on Linux each file reflinked (`FICLONE`, on Btrfs and XFS;
-/// see [`crate::cow::clone_file`]); anything else is a full copy.
+/// one `clonefile` of the tree on macOS (APFS), and where that is refused, or on Linux, file
+/// by file ([`crate::cow::clone_file`]: `fclonefileat`, or `FICLONE` on Btrfs and XFS). A tree
+/// whose every file was cloned is `clonefile` or `reflink` by platform, however it was walked;
+/// one with any file written again is a `copy` of that file's bytes.
 fn copy_tree(src: &Path, dst: &Path) -> Result<Copied> {
     check_tree(src)?;
     #[cfg(target_os = "macos")]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        const CLONE_NOFOLLOW: u32 = 0x0001;
-        let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).ok();
-        if let (Some(s), Some(d)) = (c(src), c(dst)) {
-            // SAFETY: both are valid NUL-terminated paths; clonefile only reads them.
-            if unsafe { libc::clonefile(s.as_ptr(), d.as_ptr(), CLONE_NOFOLLOW) } == 0 {
-                for name in RUN_FILES {
-                    let _ = fs::remove_file(dst.join(name));
-                }
-                // A clone is of what was there; check it again, as a plain copy would.
-                check_tree(dst)?;
-                return Ok(Copied { how: "clonefile", bytes: 0 });
-            }
+    if crate::cow::clonefile(src, dst).is_ok() {
+        for name in RUN_FILES {
+            let _ = fs::remove_file(dst.join(name));
         }
+        // A clone is of what was there; check it again, as a plain copy would.
+        check_tree(dst)?;
+        return Ok(Copied { how: "clonefile", bytes: 0 });
     }
     let mut tally = CopyTally::default();
     copy_dir(src, dst, true, &mut tally)?;
-    // An empty tree shares nothing: only a tree whose every file was reflinked is one.
+    // An empty tree shares nothing: only a tree whose every file was cloned is one.
     Ok(match tally {
-        CopyTally { reflinked: 1.., copied: 0, .. } => Copied { how: "reflink", bytes: 0 },
+        CopyTally { shared: 1.., copied: 0, .. } => Copied { how: crate::cow::FILE_CLONE, bytes: 0 },
         CopyTally { bytes, .. } => Copied { how: "copy", bytes },
     })
 }
 
-/// What [`copy_dir`] did with each file: shared it (`reflinked`), or wrote its `bytes` again.
+/// What [`copy_dir`] did with each file: cloned it (`shared`), or wrote its `bytes` again.
 #[derive(Debug, Default)]
 struct CopyTally {
-    reflinked: u64,
+    shared: u64,
     copied: u64,
     bytes: u64,
 }
@@ -764,7 +758,6 @@ fn full_copy_warning(service: &str, copied: Copied) -> Option<String> {
 }
 
 fn copy_dir(src: &Path, dst: &Path, top: bool, tally: &mut CopyTally) -> Result<()> {
-    use std::os::unix::fs::MetadataExt;
     let meta = fs::symlink_metadata(src).map_err(|e| io_error(src.display(), e))?;
     fs::create_dir(dst).map_err(|e| io_error(dst.display(), e))?;
     for entry in fs::read_dir(src).map_err(|e| io_error(src.display(), e))? {
@@ -778,8 +771,8 @@ fn copy_dir(src: &Path, dst: &Path, top: bool, tally: &mut CopyTally) -> Result<
         if m.is_dir() {
             copy_dir(&from, &to, false, tally)?;
         } else if m.is_file() {
-            match crate::cow::clone_file(&from, &to, m.mode()).map_err(|e| io_error(from.display(), e))? {
-                crate::cow::Cloned::Reflinked => tally.reflinked += 1,
+            match crate::cow::clone_file(&from, &to).map_err(|e| io_error(from.display(), e))? {
+                crate::cow::Cloned::Shared => tally.shared += 1,
                 crate::cow::Cloned::Copied(bytes) => {
                     tally.copied += 1;
                     tally.bytes += bytes;
@@ -1658,6 +1651,38 @@ mod tests {
         assert!(warning.starts_with("db: copied 7 bytes in full") && warning.contains("stack doctor"), "{warning}");
         assert_eq!(full_copy_warning("db", Copied { how: "reflink", bytes: 0 }), None);
         assert_eq!(full_copy_warning("db", Copied { how: "clonefile", bytes: 0 }), None);
+    }
+
+    #[test]
+    fn each_fallback_reports_a_clone_only_when_every_file_is_one() {
+        use crate::cow::Step;
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("data");
+        write(&src.join("PG_VERSION"), "17\n");
+        write(&src.join("base/1/1259"), "rows");
+        write(&src.join("postmaster.pid"), "123\n");
+        let copy = |name: &str, steps: &[Step]| {
+            let _denied = crate::cow::deny(steps);
+            let dst = dir.path().join(name);
+            let copied = copy_tree(&src, &dst).unwrap();
+            assert_eq!(fs::read_to_string(dst.join("base/1/1259")).unwrap(), "rows", "{steps:?}");
+            assert!(!dst.join("postmaster.pid").exists(), "{steps:?}");
+            copied
+        };
+        // The tree clone refused, every file is still cloned where the platform clones files
+        // by descriptor: the same `clonefile` result, and nothing to warn of.
+        #[cfg(target_os = "macos")]
+        assert_eq!(copy("files", &[Step::TreeClone]), Copied { how: "clonefile", bytes: 0 });
+        // No clone at all: the bytes of the files copied, the run files not among them.
+        let full = Copied { how: "copy", bytes: 7 };
+        assert_eq!(copy("copy", &[Step::TreeClone, Step::FileClone]), full);
+        assert_eq!(copy("loop", &[Step::TreeClone, Step::FileClone, Step::KernelCopy]), full);
+        assert!(full_copy_warning("db", full).unwrap().starts_with("db: copied 7 bytes in full"));
+        // An empty tree shares nothing, and is not called a clone.
+        let empty = dir.path().join("empty");
+        fs::create_dir(&empty).unwrap();
+        let _denied = crate::cow::deny(&[Step::TreeClone]);
+        assert_eq!(copy_tree(&empty, &dir.path().join("none")).unwrap(), Copied { how: "copy", bytes: 0 });
     }
 
     #[test]

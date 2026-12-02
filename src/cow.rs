@@ -3,52 +3,143 @@
 
 use std::fs;
 use std::io;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 /// What [`clone_file`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cloned {
-    /// The file shares `from`'s extents (Linux `FICLONE`).
-    Reflinked,
-    /// Every byte was read and written again: this many.
+    /// The file shares `from`'s extents (Linux `FICLONE`, macOS `fclonefileat`).
+    Shared,
+    /// This many bytes were written again, by a transfer that cannot share extents.
     Copied(u64),
 }
 
-/// Copy the regular file `from` to `to` (which must not exist), with the permission bits of
-/// `mode`. On Linux the file is first reflinked (`FICLONE`, which Btrfs and XFS support), sharing
-/// `from`'s extents; anywhere else, or where the filesystem refuses, every byte is read and
-/// written again: never `std::fs::copy`, which may clone (`fclonefileat`, `copy_file_range`) so
-/// that a reported copy would not be one. `from` is opened without following a link and must be
-/// a regular file; `to` stays open from its exclusive creation until its mode is set.
-pub fn clone_file(from: &Path, to: &Path, mode: u32) -> io::Result<Cloned> {
+/// What a tree whose every file [`clone_file`] shared is reported as on this platform.
+pub const FILE_CLONE: &str = if cfg!(target_os = "macos") { "clonefile" } else { "reflink" };
+
+/// Copy the regular file `from` to `to` (which must not exist), with `from`'s permission bits
+/// (read through the open file, whatever the umask). `from` is opened without following a link
+/// and must be a regular file.
+///
+/// The file is first cloned copy-on-write: `FICLONE` on Linux (Btrfs, XFS), `fclonefileat` on
+/// macOS (APFS, which also keeps extended attributes and times). Where that is refused the
+/// bytes are transferred by a routine that cannot share extents, so that the count returned is
+/// of bytes written: `sendfile` on Linux (a read and write loop where it is not supported for
+/// the pair), `fcopyfile` on macOS with data, extended attributes, times and ACLs but never
+/// `COPYFILE_CLONE`, a read and write loop elsewhere. Never `std::fs::copy`, `io::copy` or
+/// `copy_file_range`: each may clone, and whether it did is not reported. Holes are not kept
+/// by the fallback: a sparse file is written out at its full length.
+///
+/// On Linux and in the macOS fallback `to` stays open from its exclusive creation until its
+/// mode is set; a macOS clone is made, mode included, by the one call.
+pub fn clone_file(from: &Path, to: &Path) -> io::Result<Cloned> {
     use std::os::unix::fs::OpenOptionsExt;
-    let mode = mode & 0o7777;
     // Never blocks on a FIFO put in its place since it was checked; refused unless regular.
     let source = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(from)?;
-    if !source.metadata()?.is_file() {
+    let meta = source.metadata()?;
+    if !meta.is_file() {
         return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{} is not a regular file", from.display())));
     }
-    let mut dest = fs::OpenOptions::new().write(true).create_new(true).mode(mode & 0o700).open(to)?;
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::fd::AsRawFd;
-        // SAFETY: two valid open descriptors; FICLONE shares the source's extents or fails,
-        // leaving the new file empty.
-        if unsafe { libc::ioctl(dest.as_raw_fd(), libc::FICLONE, source.as_raw_fd()) } == 0 {
-            dest.set_permissions(fs::Permissions::from_mode(mode))?;
-            return Ok(Cloned::Reflinked);
+    // A regular file never blocks; the flag has done its work, and must not reach a transfer.
+    // SAFETY: a valid open descriptor.
+    if unsafe { libc::fcntl(source.as_raw_fd(), libc::F_SETFL, 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mode = meta.permissions().mode() & 0o7777;
+    #[cfg(target_os = "macos")]
+    if !denied(Step::FileClone) {
+        use std::os::unix::ffi::OsStrExt;
+        let dst = std::ffi::CString::new(to.as_os_str().as_bytes()).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        // SAFETY: a valid open descriptor and a valid NUL-terminated path. fclonefileat makes
+        // `to` a clone of the open file (data, mode, attributes) or fails and makes nothing; it
+        // never replaces a file.
+        if unsafe { libc::fclonefileat(source.as_raw_fd(), libc::AT_FDCWD, dst.as_ptr(), 0) } == 0 {
+            return Ok(Cloned::Shared);
         }
     }
-    let copied = byte_copy(&source, &mut dest)?;
+    let dest = fs::OpenOptions::new().write(true).create_new(true).mode(mode & 0o700).open(to)?;
+    #[cfg(target_os = "linux")]
+    // SAFETY: two valid open descriptors; FICLONE shares the source's extents or fails,
+    // leaving the new file empty.
+    if !denied(Step::FileClone) && unsafe { libc::ioctl(dest.as_raw_fd(), libc::FICLONE, source.as_raw_fd()) } == 0 {
+        dest.set_permissions(fs::Permissions::from_mode(mode))?;
+        return Ok(Cloned::Shared);
+    }
+    let copied = transfer(&source, &dest)?;
     dest.set_permissions(fs::Permissions::from_mode(mode))?;
     Ok(Cloned::Copied(copied))
 }
 
+/// Write every byte of `source` to `dest` (both at their start), extents never shared: the
+/// bytes written.
+#[cfg(target_os = "linux")]
+fn transfer(source: &fs::File, dest: &fs::File) -> io::Result<u64> {
+    // The most one sendfile call transfers.
+    const CHUNK: usize = 0x7fff_f000;
+    let mut total = 0u64;
+    while !denied(Step::KernelCopy) {
+        // SAFETY: two valid open descriptors; a null offset reads from, and advances, the
+        // source's own position. sendfile copies through the page cache and never remaps.
+        let n = unsafe { libc::sendfile(dest.as_raw_fd(), source.as_raw_fd(), std::ptr::null_mut(), CHUNK) };
+        match n {
+            0 => return Ok(total),
+            n if n > 0 => total += n as u64,
+            _ => {
+                let e = io::Error::last_os_error();
+                match e.raw_os_error() {
+                    Some(libc::EINTR) => {}
+                    // Not supported for this pair of files, and nothing was moved: by hand.
+                    Some(libc::EINVAL | libc::ENOSYS) if total == 0 => break,
+                    _ => return Err(e),
+                }
+            }
+        }
+    }
+    read_write(source, dest)
+}
+
+/// Write every byte of `source` to `dest`, with `source`'s extended attributes, times, flags
+/// and ACL: the data bytes written. The flags are `COPYFILE_ALL` and nothing else, so no
+/// `COPYFILE_CLONE`: copyfile reads and writes the data.
+#[cfg(target_os = "macos")]
+fn transfer(source: &fs::File, dest: &fs::File) -> io::Result<u64> {
+    const COPYFILE_ALL: libc::copyfile_flags_t = libc::COPYFILE_ACL | libc::COPYFILE_STAT | libc::COPYFILE_XATTR | libc::COPYFILE_DATA;
+    struct State(libc::copyfile_state_t);
+    impl Drop for State {
+        fn drop(&mut self) {
+            // SAFETY: allocated by copyfile_state_alloc, freed once.
+            unsafe { libc::copyfile_state_free(self.0) };
+        }
+    }
+    // SAFETY: no preconditions; a null return is an allocation failure.
+    let state = State(unsafe { libc::copyfile_state_alloc() });
+    if state.0.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: two valid open descriptors and a live state.
+    if unsafe { libc::fcopyfile(source.as_raw_fd(), dest.as_raw_fd(), state.0, COPYFILE_ALL) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut copied: libc::off_t = 0;
+    // SAFETY: COPYFILE_STATE_COPIED writes one off_t through the pointer.
+    if unsafe { libc::copyfile_state_get(state.0, libc::COPYFILE_STATE_COPIED as u32, (&raw mut copied).cast()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(copied as u64)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn transfer(source: &fs::File, dest: &fs::File) -> io::Result<u64> {
+    read_write(source, dest)
+}
+
 /// Read and write every byte: no `io::copy`, which hands file-to-file copies to the kernel.
-fn byte_copy(mut source: &fs::File, dest: &mut fs::File) -> io::Result<u64> {
+#[cfg(not(target_os = "macos"))]
+fn read_write(mut source: &fs::File, mut dest: &fs::File) -> io::Result<u64> {
     use std::io::{Read, Write};
-    let mut buf = vec![0u8; 1 << 20];
+    let mut buf = vec![0u8; 1 << 18];
     let mut total = 0u64;
     loop {
         let n = match source.read(&mut buf) {
@@ -60,6 +151,62 @@ fn byte_copy(mut source: &fs::File, dest: &mut fs::File) -> io::Result<u64> {
         dest.write_all(&buf[..n])?;
         total += n as u64;
     }
+}
+
+/// Clone the directory (or file) `src` to `dst`, which must not exist, with one `clonefile`
+/// that follows no link: the whole tree shares its extents, or nothing is made.
+#[cfg(target_os = "macos")]
+pub fn clonefile(src: &Path, dst: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    const CLONE_NOFOLLOW: u32 = 0x0001;
+    if denied(Step::TreeClone) {
+        return Err(io::Error::from_raw_os_error(libc::ENOTSUP));
+    }
+    let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e));
+    let (s, d) = (c(src)?, c(dst)?);
+    // SAFETY: both are valid NUL-terminated paths; clonefile only reads them.
+    match unsafe { libc::clonefile(s.as_ptr(), d.as_ptr(), CLONE_NOFOLLOW) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// A step of a copy that a unit test can have refused, to reach the one after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum Step {
+    /// The macOS `clonefile` of a whole tree.
+    TreeClone,
+    /// The clone of one file (`FICLONE`, `fclonefileat`).
+    FileClone,
+    /// Linux `sendfile` after a refused clone, leaving the read and write loop.
+    KernelCopy,
+}
+
+/// Whether a test on this thread refused `step`. Compiled only into unit tests: a built
+/// `stack` has no such switch, and no environment variable reaches this.
+#[cfg(test)]
+fn denied(step: Step) -> bool {
+    tests::DENIED.with(|d| d.borrow().contains(&step))
+}
+
+#[cfg(not(test))]
+#[allow(dead_code)]
+fn denied(_: Step) -> bool {
+    false
+}
+
+/// Refuse `steps` on this thread until the guard is dropped (unit tests only).
+#[cfg(test)]
+pub(crate) fn deny(steps: &[Step]) -> impl Drop {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            tests::DENIED.with(|d| d.borrow_mut().clear());
+        }
+    }
+    tests::DENIED.with(|d| *d.borrow_mut() = steps.to_vec());
+    Reset
 }
 
 /// Whether a directory's filesystem clones files copy-on-write, as [`probe`] found it.
@@ -97,21 +244,10 @@ pub fn probe(dir: &Path) -> Support {
 fn clone_once(src: &Path, dst: &Path) -> (&'static str, io::Result<()>) {
     #[cfg(target_os = "macos")]
     {
-        use std::os::unix::ffi::OsStrExt;
-        let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e));
-        let result = c(src).and_then(|s| {
-            let d = c(dst)?;
-            // SAFETY: both are valid NUL-terminated paths; clonefile only reads them.
-            match unsafe { libc::clonefile(s.as_ptr(), d.as_ptr(), 0) } {
-                0 => Ok(()),
-                _ => Err(io::Error::last_os_error()),
-            }
-        });
-        ("clonefile", result)
+        ("clonefile", clonefile(src, dst))
     }
     #[cfg(target_os = "linux")]
     {
-        use std::os::fd::AsRawFd;
         let result = fs::File::open(src).and_then(|source| {
             let dest = fs::OpenOptions::new().write(true).create_new(true).open(dst)?;
             // SAFETY: two valid open descriptors; FICLONE shares the source's extents or fails.
@@ -144,27 +280,104 @@ fn classify((how, result): (&'static str, io::Result<()>)) -> Support {
 mod tests {
     use super::*;
 
+    thread_local! {
+        pub(super) static DENIED: std::cell::RefCell<Vec<Step>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Every way a file can be copied on this platform, by the steps refused to reach it, and
+    /// whether it then shares extents. `None` leaves the filesystem to decide.
+    fn branches() -> Vec<(Vec<Step>, Option<bool>)> {
+        let mut all = vec![(vec![], cfg!(target_os = "macos").then_some(true)), (vec![Step::FileClone], Some(false))];
+        if cfg!(target_os = "linux") {
+            all.push((vec![Step::FileClone, Step::KernelCopy], Some(false)));
+        }
+        all
+    }
+
     #[test]
-    fn a_clone_keeps_contents_and_the_exact_mode() {
+    fn every_branch_keeps_contents_and_the_exact_mode_and_says_what_it_did() {
+        // Longer than one read of the loop, and not a multiple of it.
+        let data: Vec<u8> = (0..(1usize << 19) + 4097).map(|i| (i % 251) as u8).collect();
+        for (steps, shared) in branches() {
+            let dir = tempfile::tempdir().unwrap();
+            let (from, to) = (dir.path().join("a"), dir.path().join("b"));
+            fs::write(&from, &data).unwrap();
+            // Wider than any umask leaves a new file.
+            fs::set_permissions(&from, fs::Permissions::from_mode(0o666)).unwrap();
+            let _denied = deny(&steps);
+            let cloned = clone_file(&from, &to).unwrap();
+            match shared {
+                Some(true) => assert_eq!(cloned, Cloned::Shared, "{steps:?}"),
+                Some(false) => assert_eq!(cloned, Cloned::Copied(data.len() as u64), "{steps:?}"),
+                None => assert!(matches!(cloned, Cloned::Shared) || cloned == Cloned::Copied(data.len() as u64), "{steps:?} {cloned:?}"),
+            }
+            assert!(fs::read(&to).unwrap() == data, "{steps:?}");
+            assert_eq!(fs::metadata(&to).unwrap().permissions().mode() & 0o7777, 0o666, "{steps:?}: the umask does not narrow it");
+            assert_eq!(clone_file(&from, &to).unwrap_err().kind(), io::ErrorKind::AlreadyExists, "{steps:?}: never over an existing file");
+            assert!(fs::read(&to).unwrap() == data, "{steps:?}");
+
+            let empty = dir.path().join("empty");
+            fs::write(&empty, b"").unwrap();
+            let cloned = clone_file(&empty, &dir.path().join("e")).unwrap();
+            assert!(matches!(cloned, Cloned::Shared | Cloned::Copied(0)), "{steps:?} {cloned:?}");
+            assert_eq!(fs::metadata(dir.path().join("e")).unwrap().len(), 0);
+
+            // Neither a link nor a FIFO is followed or blocked on.
+            std::os::unix::fs::symlink(&from, dir.path().join("link")).unwrap();
+            assert!(clone_file(&dir.path().join("link"), &dir.path().join("c")).is_err());
+            let fifo = dir.path().join("fifo");
+            let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+            // SAFETY: a valid NUL-terminated path.
+            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+            assert_eq!(clone_file(&fifo, &dir.path().join("d")).unwrap_err().kind(), io::ErrorKind::InvalidData);
+            assert!(!dir.path().join("c").exists() && !dir.path().join("d").exists());
+        }
+    }
+
+    /// What the pre-0.1.27 `std::fs::copy` fallback kept on macOS, the clone and the copy keep.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_copies_keep_extended_attributes_and_times() {
+        use std::os::unix::ffi::OsStrExt;
+        let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
+        let name = c(Path::new("com.example.stack-test"));
+        for (steps, shared) in branches() {
+            let dir = tempfile::tempdir().unwrap();
+            let (from, to) = (dir.path().join("a"), dir.path().join("b"));
+            fs::write(&from, b"data").unwrap();
+            fs::set_permissions(&from, fs::Permissions::from_mode(0o640)).unwrap();
+            // SAFETY: valid NUL-terminated strings and a five-byte value.
+            assert_eq!(unsafe { libc::setxattr(c(&from).as_ptr(), name.as_ptr(), b"value".as_ptr().cast(), 5, 0, 0) }, 0);
+            let then = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+            fs::File::options().write(true).open(&from).unwrap().set_modified(then).unwrap();
+
+            let _denied = deny(&steps);
+            let cloned = clone_file(&from, &to).unwrap();
+            assert_eq!(cloned == Cloned::Shared, shared == Some(true), "{steps:?} {cloned:?}");
+            let mut value = [0u8; 16];
+            // SAFETY: valid NUL-terminated strings and a buffer of the length given.
+            let n = unsafe { libc::getxattr(c(&to).as_ptr(), name.as_ptr(), value.as_mut_ptr().cast(), value.len(), 0, 0) };
+            assert_eq!(&value[..n.max(0) as usize], b"value", "{steps:?}: the extended attribute");
+            let meta = fs::metadata(&to).unwrap();
+            assert_eq!(meta.modified().unwrap(), then, "{steps:?}: the modification time");
+            assert_eq!(meta.permissions().mode() & 0o7777, 0o640, "{steps:?}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_refused_tree_clone_makes_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        let (from, to) = (dir.path().join("a"), dir.path().join("b"));
-        fs::write(&from, b"data").unwrap();
-        let cloned = clone_file(&from, &to, 0o100_666).unwrap();
-        assert!(matches!(cloned, Cloned::Reflinked | Cloned::Copied(4)), "{cloned:?}");
-        #[cfg(not(target_os = "linux"))]
-        assert_eq!(cloned, Cloned::Copied(4), "only Linux reflinks a single file");
-        assert_eq!(fs::read(&to).unwrap(), b"data");
-        assert_eq!(fs::metadata(&to).unwrap().permissions().mode() & 0o7777, 0o666, "the umask does not narrow it");
-        assert!(clone_file(&from, &to, 0o600).is_err(), "never over an existing file");
-        // Neither a link nor a FIFO is followed or blocked on.
-        std::os::unix::fs::symlink(&from, dir.path().join("link")).unwrap();
-        assert!(clone_file(&dir.path().join("link"), &dir.path().join("c"), 0o600).is_err());
-        let fifo = dir.path().join("fifo");
-        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
-        // SAFETY: a valid NUL-terminated path.
-        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
-        assert_eq!(clone_file(&fifo, &dir.path().join("d"), 0o600).unwrap_err().kind(), io::ErrorKind::InvalidData);
-        assert!(!dir.path().join("c").exists() && !dir.path().join("d").exists());
+        fs::create_dir(dir.path().join("a")).unwrap();
+        fs::write(dir.path().join("a/f"), b"data").unwrap();
+        {
+            let _denied = deny(&[Step::TreeClone]);
+            assert_eq!(clonefile(&dir.path().join("a"), &dir.path().join("b")).unwrap_err().raw_os_error(), Some(libc::ENOTSUP));
+            assert!(!dir.path().join("b").exists());
+        }
+        clonefile(&dir.path().join("a"), &dir.path().join("b")).unwrap();
+        assert_eq!(fs::read(dir.path().join("b/f")).unwrap(), b"data");
+        assert!(clonefile(&dir.path().join("a"), &dir.path().join("b")).is_err(), "never over an existing directory");
     }
 
     #[test]

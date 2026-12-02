@@ -882,15 +882,7 @@ pub fn make(templates: Option<&Path>, marker: &str, target: &Path, env: &dyn Fn(
 pub fn clone_tree(src: &Path, dst: &Path) -> std::io::Result<&'static str> {
     #[cfg(target_os = "macos")]
     {
-        use std::os::unix::ffi::OsStrExt;
-        const CLONE_NOFOLLOW: u32 = 0x0001;
-        let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e));
-        let (s, d) = (c(src)?, c(dst)?);
-        // SAFETY: both are valid NUL-terminated paths; clonefile only reads them.
-        if unsafe { libc::clonefile(s.as_ptr(), d.as_ptr(), CLONE_NOFOLLOW) } == 0 {
-            return Ok("clonefile");
-        }
-        Err(std::io::Error::last_os_error())
+        crate::cow::clonefile(src, dst).map(|()| "clonefile")
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -921,7 +913,7 @@ fn copy_dir(src: &Path, dst: &Path, reflinked: &mut bool) -> std::io::Result<()>
         if m.is_dir() {
             copy_dir(&from, &to, reflinked)?;
         } else if m.is_file() {
-            *reflinked &= crate::cow::clone_file(&from, &to, m.mode())? == crate::cow::Cloned::Reflinked;
+            *reflinked &= crate::cow::clone_file(&from, &to)? == crate::cow::Cloned::Shared;
         } else {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{} is not a regular file or directory", from.display())));
         }
