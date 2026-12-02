@@ -2912,7 +2912,7 @@ pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
     let [preset_name, data_dir, port, rest @ ..] = args else { return usage() };
     // The warm argument never stands where a pin may: one there would be dropped, and the
     // service started.
-    if rest.first().and_then(|p| p.to_str()).is_some_and(|p| p.starts_with(WARM_ARG)) {
+    if rest.first().is_some_and(|p| std::os::unix::ffi::OsStrExt::as_bytes(p.as_os_str()).starts_with(WARM_ARG.as_bytes())) {
         return usage();
     }
     let pinned = rest.first().and_then(|p| p.to_str()).filter(|p| *p != "-" && !p.contains('='));
@@ -2983,7 +2983,10 @@ const WARM_MAX: Duration = Duration::from_secs(600);
 /// How often a warm checks that its parent is still the install that started it.
 const WARM_PARENT_CHECK: Duration = Duration::from_millis(50);
 
-/// `<ms>,<pid>` of [`WARM_ARG`]: a budget between 1 ms and [`WARM_MAX`], and a pid above 1.
+/// `<ms>,<pid>` of [`WARM_ARG`]: a budget between 1 ms and [`WARM_MAX`], and a pid. Pid 1 is an
+/// install that is its PID namespace's init (a container's entrypoint): the helper cannot see it
+/// end, and need not, as everything in the namespace is killed when its init exits. No other
+/// install is told pid 1, so a helper adopted by init still sees its parent change.
 fn parse_warm(value: &str) -> std::result::Result<(Duration, libc::pid_t), String> {
     let (ms, pid) = value.split_once(',').ok_or("expected <ms>,<parent pid>")?;
     let ms: u64 = ms.parse().map_err(|_| format!("the budget {ms:?} is not a number of milliseconds"))?;
@@ -2991,7 +2994,7 @@ fn parse_warm(value: &str) -> std::result::Result<(Duration, libc::pid_t), Strin
     if budget.is_zero() || budget > WARM_MAX {
         return Err(format!("the budget must be between 1 ms and {} s", WARM_MAX.as_secs()));
     }
-    let pid: libc::pid_t = pid.parse().ok().filter(|p| *p > 1).ok_or_else(|| format!("{pid:?} is not a parent pid"))?;
+    let pid: libc::pid_t = pid.parse().ok().filter(|p| *p > 0).ok_or_else(|| format!("{pid:?} is not a parent pid"))?;
     Ok((budget, pid))
 }
 
@@ -3019,7 +3022,8 @@ fn warm_template(p: &Preset, pinned: Option<&str>, templates: Option<&Path>, bud
     let _deadline = crate::process::deadline_scope(Some(Instant::now() + budget));
     let _cancel = crate::process::cancellation_scope(Some(cancel));
     let env = |name: &str| std::env::var_os(name);
-    match preset_marker(p, pinned).and_then(|marker| crate::pgtemplate::warm(templates, &marker, &env)) {
+    // A version probe its deadline or its parent's exit killed fails to parse: said as stopped.
+    match preset_marker(p, pinned).map_err(|e| crate::pgtemplate::stopped().unwrap_or(e)).and_then(|marker| crate::pgtemplate::warm(templates, &marker, &env)) {
         Ok(warmed) => {
             println!("{}", serde_json::to_string(&warmed).expect("the outcome serializes"));
             0
@@ -3106,10 +3110,23 @@ mod tests {
     use std::os::unix::process::CommandExt;
 
     #[test]
+    fn a_warm_argument_in_the_pin_slot_is_refused_however_it_is_encoded() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        for first in [OsString::from("warm=60000,4242"), OsString::from_vec(b"warm=\xff".to_vec())] {
+            let args = [OsString::from("postgres"), OsString::from("/nonexistent/data"), OsString::from("5432"), first];
+            assert_eq!(main_preset(&args), 2, "usage, before any probe or data directory");
+        }
+        assert!(!Path::new("/nonexistent/data").exists());
+    }
+
+    #[test]
     fn a_warm_argument_needs_a_bounded_budget_and_a_parent() {
         assert_eq!(parse_warm("60000,4242"), Ok((Duration::from_secs(60), 4242)));
         assert_eq!(parse_warm("600000,4242").map(|w| w.0), Ok(WARM_MAX));
-        for bad in ["", "60000", "x,4242", "-1,4242", "0,4242", "600001,4242", "18446744073709551616,4242", "60000,", "60000,1", "60000,0", "60000,-5", "60000,x"] {
+        // An install that is its namespace's init.
+        assert_eq!(parse_warm("60000,1"), Ok((Duration::from_secs(60), 1)));
+        for bad in ["", "60000", "x,4242", "-1,4242", "0,4242", "600001,4242", "18446744073709551616,4242", "60000,", "60000,0", "60000,-5", "60000,x"] {
             assert!(parse_warm(bad).is_err(), "{bad:?} is refused");
         }
     }

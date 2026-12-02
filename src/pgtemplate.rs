@@ -963,7 +963,7 @@ pub fn warm(root: &Path, marker: &str, env: &dyn Fn(&str) -> Option<OsString>) -
 /// Why this thread's work must stop, when it must: its deadline passed or its call was cancelled
 /// (a warm's parent exited; see [`crate::supervisor::WARM_ARG`]). Never for a start, which has
 /// neither.
-fn stopped() -> Option<String> {
+pub(crate) fn stopped() -> Option<String> {
     (crate::process::expired() || crate::process::cancelled()).then(|| "stopped before the template was published: its time ran out or `stack install` ended".to_string())
 }
 
