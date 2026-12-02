@@ -155,7 +155,7 @@ A few things that are easy to get wrong:
 
 ## Reading results
 
-With `--json`, every command prints one object on stdout. MCP returns the same object as
+With `--json`, every command prints one object on stdout, as one line ending in a newline. MCP returns the same object as
 `structuredContent`, and every tool's `outputSchema` (under the default `--profile full`) describes it (`ok`, then `data` or
 `error` with `code`, `message`, `hint` and `details`). `ok` says whether Stack did what you asked, not whether your command
 passed:
@@ -180,7 +180,21 @@ def succeeded(operation, envelope):
     return True
 ```
 
-Every envelope also answers that check itself: **`passed`** is false when `ok` is false, when
+From the CLI, what stdout holds is a result only as a whole line, read with the exit code. A
+final line with no newline is the start of a result that was never finished, even when it
+parses, so check the line before parsing it:
+
+```python
+import json
+
+def read_result(stdout: bytes):
+    """One `--json` call's stdout to its envelope, or None when no result was delivered."""
+    if not stdout.endswith(b"\n") or stdout.count(b"\n") != 1:
+        return None  # nothing, or an unterminated line: the exit code is all there is
+    return json.loads(stdout)
+```
+
+Every envelope also answers the first check itself: **`passed`** is false when `ok` is false, when
 `exec` or `run` exited non-zero or by a signal, and when `status` finds a service unhealthy
 in a started checkout, so `envelope["passed"]` is the same test without the table. Beside it, `command` names the
 operation (MCP tool names without `stack_`), `stack_version` the Stack release that answered,
@@ -213,13 +227,17 @@ and `duration_ms` how long the call took:
 - `ok: false` (MCP `isError: true`) means Stack could not do it. Act on `error.code` and
   `error.hint`. `error.details` carries the specifics. The CLI exits 70 (124 for
   `timed_out`); see [exit codes](commands.md#exit-codes).
-- If the CLI cannot write the whole result line (stdout closed, full and non-blocking, not open
-  for writing, or at a file size limit), it exits 70 where the call otherwise succeeded; a call
-  that already failed keeps its own exit code. Stdout then holds nothing or the beginning of the
-  object, never all of it, and nothing follows; a note on stderr says why when stderr can take
-  it. Treat output that does not parse as one object as no result, not as a failed operation:
-  this 70 has no `error.code`, and the operation **may already have taken effect**. Check
-  (`stack status --json`) before repeating a call that is not safe to repeat. See
+- If the CLI cannot write the whole result line because the system refuses the write (the
+  pipe's reader closed, a full non-blocking pipe, a descriptor not open for writing, a file at
+  its size limit), it exits 70 where the call otherwise succeeded; a call that already failed
+  keeps its own exit code. Stdout then holds nothing or an unterminated beginning of the line,
+  never its newline, and nothing follows; a note on stderr says why when stderr can take it.
+  The beginning can be the whole object without its newline, which parses and may say
+  `ok: true`: a result counts only as a newline-terminated line together with the exit code,
+  so discard an unterminated final line (`read_result` above). No result is not a failed
+  operation: this 70 has no `error.code`, and the operation **may already have taken effect**.
+  Check (`stack status --json`) before repeating a call that is not safe to repeat. A file size
+  limit with `SIGXFSZ` left at its default ends Stack by that signal instead of exit 70. See
   [exit codes](commands.md#exit-codes).
 - Every `error.code` is listed in [error codes](errors.md); `stack errors --json` (MCP
   `stack_errors`) returns the list. `error.retryable` says whether repeating the same call

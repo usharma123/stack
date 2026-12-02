@@ -2238,6 +2238,84 @@ fn nothing_follows_a_json_result_that_failed_once_stdout_recovers() {
     }
 }
 
+/// What a sink with room for exactly `room` bytes received from `args`, and how Stack exited.
+/// The sink is a file at its size limit, or a non-blocking pipe.
+fn result_into_room_for(fixture: &Fixture, args: &[&str], room: usize, file: bool) -> (Option<i32>, Vec<u8>, String) {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    let mut command = fixture.command(args);
+    command.stdin(Stdio::null()).stderr(Stdio::piped());
+    if file {
+        let path = fixture.dir.path().join("capped.json");
+        command.stdout(fs::File::create(&path).unwrap());
+        let pre = move || {
+            let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            // SAFETY: plain getrlimit, setrlimit and signal calls in the child before exec.
+            unsafe {
+                if libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                limit.rlim_cur = room as libc::rlim_t;
+                if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // Ignored, so the write fails with EFBIG instead of ending Stack by the signal.
+                libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            }
+            Ok(())
+        };
+        // SAFETY: `pre` only makes the async-signal-safe calls above.
+        unsafe { command.pre_exec(pre) };
+        let run = command.output().unwrap();
+        return (run.status.code(), fs::read(&path).unwrap(), String::from_utf8_lossy(&run.stderr).into_owned());
+    }
+    let (mut reader, mut writer) = std::io::pipe().unwrap();
+    let filled = fill(&mut writer);
+    reader.read_exact(&mut vec![0; room]).unwrap();
+    let run = command.stdout(writer).output().unwrap();
+    // The command holds the pipe's write end until it is dropped.
+    drop(command);
+    let mut got = Vec::new();
+    reader.read_to_end(&mut got).unwrap();
+    (run.status.code(), got.split_off(filled - room), String::from_utf8_lossy(&run.stderr).into_owned())
+}
+
+#[test]
+fn a_json_result_whose_newline_alone_was_refused_is_not_a_terminated_line() {
+    let fixture = Fixture::new();
+    let args = ["--json", "errors"];
+    for file in [true, false] {
+        // The object's length can differ by a digit of `duration_ms` between two calls, so the
+        // room is measured again until a call fills it exactly. Whatever the room, exit 0 goes
+        // with a whole terminated line and exit 70 with an unterminated one.
+        let mut newline_alone = false;
+        for _ in 0..20 {
+            let control = fixture.command(&args).stdin(Stdio::null()).output().unwrap();
+            let object = control.stdout.len() - 1;
+            let (code, got, said) = result_into_room_for(&fixture, &args, object, file);
+            assert!(!said.contains("panicked"), "{said}");
+            let whole = serde_json::from_slice::<Value>(&got).is_ok();
+            match code {
+                Some(0) => assert!(got.ends_with(b"\n") && whole, "file {file}: exit 0 without a terminated result"),
+                Some(70) => {
+                    assert!(!got.contains(&b'\n'), "file {file}: a terminated line with exit 70");
+                    assert!(said.contains("cannot write the JSON result to stdout"), "file {file}: {said}");
+                    // Every byte of the object and not its newline: it parses, and is still no result.
+                    newline_alone |= whole && got.len() == object;
+                }
+                other => panic!("file {file}: exit {other:?}: {said}"),
+            }
+            if newline_alone {
+                break;
+            }
+        }
+        // A pipe has room to the byte on macOS; Linux frees a pipe's room in whole pages.
+        if file || cfg!(target_os = "macos") {
+            assert!(newline_alone, "file {file}: never refused the newline alone");
+        }
+    }
+}
+
 #[test]
 fn a_json_gc_watch_stops_when_its_reader_is_gone() {
     let fixture = Fixture::new();

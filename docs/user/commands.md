@@ -61,18 +61,28 @@ cannot say who failed. With `--json`, `ok` and `passed` can: `ok: true, passed: 
 command's failure, `ok: false` is Stack's. Through 0.1.22, Stack's own errors exited 1.
 
 **Exit 70 without a result.** Where `--json` prints a result (not `--help`, `--version`,
-`hook`, `completions` or `errors --markdown`, which print text), the result line is written
-straight to stdout, and a write the system refuses (a closed pipe, a full non-blocking one, a
-descriptor not open for writing, a file at its size limit) is never reported as success. A call that otherwise
-succeeded exits 70; one that already failed keeps its own code (124, the command's, the
-error's). Stdout then holds no result or the beginning of one, never a whole object, and Stack
-writes nothing more to it. Stack tries to say why on stderr (`error[io]: cannot write the JSON
-result to stdout`), but that write is best effort and may be missing too. This 70 carries no
-`ok: false` and no `error.code`, and it says nothing about the operation, which ran before its
-result was written and **may already have taken effect** (services started or stopped, a
-command run to completion). Read the state again (`stack status --json`) before repeating a
-call that is not safe to repeat. `gc --watch --json` ends this way, without another pass, when
-a pass's line cannot be written.
+`hook`, `completions` or `errors --markdown`, which print text), a result is **one line ending
+in a newline, read together with the exit code**. The line is written straight to stdout, and
+a write the system refuses with an error (a pipe whose reader closed, a full non-blocking pipe,
+a descriptor not open for writing, a file at its size limit) is never reported as success. A
+call that otherwise succeeded exits 70; one that already failed keeps its own code (124, the
+command's, the error's). Stdout then holds nothing or an unterminated beginning of the line,
+never the terminating newline, and Stack writes nothing more to it. The beginning can be every
+byte of the object but the newline, and then parses as JSON: **discard a final line that does
+not end in a newline**, whatever it parses to. Stack tries to say why on stderr (`error[io]:
+cannot write the JSON result to stdout`), but that write is best effort and may be missing too.
+This 70 carries no `ok: false` and no `error.code`, and it says nothing about the operation,
+which ran before its result was written and **may already have taken effect** (services
+started or stopped, a command run to completion). Read the state again (`stack status --json`)
+before repeating a call that is not safe to repeat. `gc --watch --json` ends this way, without
+another pass, when a pass's line cannot be written; the terminated lines before it stand.
+
+Two cases the system does not report as a failed write, so Stack cannot either. A file size
+limit (`ulimit -f`) with `SIGXFSZ` at its default ends Stack by that signal at the write, as it
+ends any program: the caller sees death by signal, not 70, and a cut-off line; the write fails
+with an error, and Stack exits 70, only where the caller ignores `SIGXFSZ`. And a stdout closed
+outright (`>&-`) is, by the time Stack runs, `/dev/null`: the write succeeds, as it does for
+`>/dev/null`.
 
 ## Which command does what
 

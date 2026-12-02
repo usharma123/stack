@@ -242,7 +242,7 @@ the lease is kept and `owner_unknown` says
   never a success, and nothing more is started after it.
 - **Skills match the pins.** A listed [agent skill](skills.md) belongs to the exact release
   `stack.lock` pins.
-- **Results are structured.** `--json` prints one object on stdout, even for argument errors,
+- **Results are structured.** `--json` prints one object on stdout as one newline-terminated line, even for argument errors,
   and every error has a stable, [registered](errors.md) `code` and a `message`, a `hint`
   (the site's own, or the code's default), `retryable`, `details` with the specifics where
   there are any and, where the fix is unambiguous, a machine-readable `next` step.
