@@ -128,6 +128,11 @@ fn store(state: &Path, project: &ProjectId) -> PathBuf {
     state.join("snapshots").join(&project.id)
 }
 
+/// Where the snapshots of the project at `root` are kept (made on the first save).
+pub fn store_dir(state: &Path, root: &Path) -> PathBuf {
+    store(state, &project_id(root))
+}
+
 fn store_lock(state: &Path, project: &ProjectId) -> Result<FileLock> {
     FileLock::acquire(&state.join("snapshots").join(format!("{}.lock", project.id)))
 }
@@ -698,34 +703,63 @@ fn check_tree(dir: &Path) -> Result<Tally> {
     Ok(tally)
 }
 
-/// Copy `src` to `dst` (which must not exist), dropping `RUN_FILES` at its top. Modes are
-/// kept (Postgres refuses a data directory others can read). Copy-on-write where available:
-/// `clonefile` on macOS (APFS), and per file whatever `std::fs::copy` uses (`fclonefileat`
-/// on macOS, `copy_file_range` on Linux, which reflinks on Btrfs and XFS).
-fn copy_tree(src: &Path, dst: &Path) -> Result<&'static str> {
-    check_tree(src)?;
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        const CLONE_NOFOLLOW: u32 = 0x0001;
-        let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).ok();
-        if let (Some(s), Some(d)) = (c(src), c(dst)) {
-            // SAFETY: both are valid NUL-terminated paths; clonefile only reads them.
-            if unsafe { libc::clonefile(s.as_ptr(), d.as_ptr(), CLONE_NOFOLLOW) } == 0 {
-                for name in RUN_FILES {
-                    let _ = fs::remove_file(dst.join(name));
-                }
-                // A clone is of what was there; check it again, as a plain copy would.
-                check_tree(dst)?;
-                return Ok("clonefile");
-            }
-        }
-    }
-    copy_dir(src, dst, true)?;
-    Ok("copy")
+/// How [`copy_tree`] copied a directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Copied {
+    /// `clonefile` (macOS: the whole tree at once, or every file of it), `reflink` (Linux,
+    /// every file shared with `FICLONE`) or `copy` (some or every byte written again).
+    how: &'static str,
+    /// The logical size of the files written again rather than shared: none for a clone.
+    bytes: u64,
 }
 
-fn copy_dir(src: &Path, dst: &Path, top: bool) -> Result<()> {
+/// Copy `src` to `dst` (which must not exist), dropping `RUN_FILES` at its top. Modes are
+/// kept (Postgres refuses a data directory others can read). Copy-on-write where available:
+/// one `clonefile` of the tree on macOS (APFS), and where that is refused, or on Linux, file
+/// by file ([`crate::cow::clone_file`]: `fclonefileat`, or `FICLONE` on Btrfs and XFS). A tree
+/// whose every file was cloned is `clonefile` or `reflink` by platform, however it was walked;
+/// one with any file written again is a `copy` of that file's bytes.
+fn copy_tree(src: &Path, dst: &Path) -> Result<Copied> {
+    check_tree(src)?;
+    #[cfg(target_os = "macos")]
+    if crate::cow::clonefile(src, dst).is_ok() {
+        for name in RUN_FILES {
+            let _ = fs::remove_file(dst.join(name));
+        }
+        // A clone is of what was there; check it again, as a plain copy would.
+        check_tree(dst)?;
+        return Ok(Copied { how: "clonefile", bytes: 0 });
+    }
+    let mut tally = CopyTally::default();
+    copy_dir(src, dst, true, &mut tally)?;
+    // An empty tree shares nothing: only a tree whose every file was cloned is one.
+    Ok(match tally {
+        CopyTally { shared: 1.., copied: 0, .. } => Copied { how: crate::cow::FILE_CLONE, bytes: 0 },
+        CopyTally { bytes, .. } => Copied { how: "copy", bytes },
+    })
+}
+
+/// What [`copy_dir`] did with each file: cloned it (`shared`), or wrote it again (`copied`
+/// files, of `bytes` in logical size).
+#[derive(Debug, Default)]
+struct CopyTally {
+    shared: u64,
+    copied: u64,
+    bytes: u64,
+}
+
+/// The warning a full copy of `service`'s data gets: the logical size of the files that were
+/// written again (not what they take on disk, nor a count of writes).
+fn full_copy_warning(service: &str, copied: Copied) -> Option<String> {
+    (copied.how == "copy").then(|| {
+        format!(
+            "{service}: copied files of {} bytes in full (their logical size), not cloned copy-on-write; run `stack doctor` to see whether Stack's state directory and the data directories can clone",
+            copied.bytes
+        )
+    })
+}
+
+fn copy_dir(src: &Path, dst: &Path, top: bool, tally: &mut CopyTally) -> Result<()> {
     let meta = fs::symlink_metadata(src).map_err(|e| io_error(src.display(), e))?;
     fs::create_dir(dst).map_err(|e| io_error(dst.display(), e))?;
     for entry in fs::read_dir(src).map_err(|e| io_error(src.display(), e))? {
@@ -737,9 +771,15 @@ fn copy_dir(src: &Path, dst: &Path, top: bool) -> Result<()> {
         let (from, to) = (entry.path(), dst.join(&name));
         let m = fs::symlink_metadata(&from).map_err(|e| io_error(from.display(), e))?;
         if m.is_dir() {
-            copy_dir(&from, &to, false)?;
+            copy_dir(&from, &to, false, tally)?;
         } else if m.is_file() {
-            fs::copy(&from, &to).map_err(|e| io_error(from.display(), e))?;
+            match crate::cow::clone_file(&from, &to).map_err(|e| io_error(from.display(), e))? {
+                crate::cow::Cloned::Shared => tally.shared += 1,
+                crate::cow::Cloned::Copied(bytes) => {
+                    tally.copied += 1;
+                    tally.bytes += bytes;
+                }
+            }
         } else {
             return Err(StackError::new("snapshot_unsupported", format!("{} is not a regular file or directory", from.display())));
         }
@@ -1188,7 +1228,8 @@ fn restored_marker(name: &str, snap: &SnapService, data_dir: DirIdentity) -> Opt
 }
 
 /// Restore each planned service from the snapshot `name` at `snapshot`, all or none (see above).
-fn restore_services(ctx: &Ctx, name: &str, snapshot: &Path, plan: &[(String, SnapService, DataDir)]) -> Result<Vec<Value>> {
+/// A full copy is warned of in `warnings`.
+fn restore_services(ctx: &Ctx, name: &str, snapshot: &Path, plan: &[(String, SnapService, DataDir)], warnings: &mut Vec<String>) -> Result<Vec<Value>> {
     let Some((_, _, first)) = plan.first() else { return Ok(Vec::new()) };
     let token = first.token.clone();
     let path = journal_path(&ctx.state, &ctx.root);
@@ -1250,7 +1291,8 @@ fn restore_services(ctx: &Ctx, name: &str, snapshot: &Path, plan: &[(String, Sna
         .iter()
         .zip(copies.iter().zip(&how))
         .map(|(s, (copy, replace))| {
-            let mut v = json!({ "service": s.service, "data_dir": s.target, "copy": copy, "replace": replace });
+            warnings.extend(full_copy_warning(&s.service, *copy));
+            let mut v = json!({ "service": s.service, "data_dir": s.target, "copy": copy.how, "replace": replace });
             if let Some(k) = kept.iter().find(|k| k["service"] == json!(s.service)) {
                 v["old_data_kept"] = k["old_data_kept"].clone();
             }
@@ -1297,6 +1339,10 @@ pub struct SnapshotReport {
     pub checks: Vec<session::Check>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub meta: Option<Meta>,
+    /// A service's data copied in full rather than cloned copy-on-write, with the logical size
+    /// of the files copied.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// The services a save covers: those named, else every supported one.
@@ -1338,6 +1384,7 @@ pub fn save(ctx: &Ctx, name: &str, named: &[String], force: bool) -> Result<Snap
             .hint(format!("pick another name, `stack snapshot rm {name}`, or `stack snapshot save {name} --force` to replace it")));
     }
     let _run = init_tasks::run_lock(&ctx.state, &ctx.root)?;
+    let mut warnings = Vec::new();
     let stopped = session::with_stopped(ctx, &services, |report, statuses, confirmed| {
         // Never a copy of data a restore left half done.
         let interrupted = recover_restore(&ctx.state, &ctx.root, confirmed)?;
@@ -1358,7 +1405,8 @@ pub fn save(ctx: &Ctx, name: &str, named: &[String], force: bool) -> Result<Snap
                     return Err(StackError::new("snapshot_failed", format!("'{service}' has no data yet ({} does not exist)", data.dir.display()))
                         .hint("run `stack up` first"));
                 }
-                let how = copy_tree(&data.location, &tmp.join("data").join(service))?;
+                let copy = copy_tree(&data.location, &tmp.join("data").join(service))?;
+                warnings.extend(full_copy_warning(service, copy));
                 let tally = check_tree(&tmp.join("data").join(service))?;
                 let dir = &data.dir;
                 let dir_str = dir.to_string_lossy().into_owned();
@@ -1379,7 +1427,7 @@ pub fn save(ctx: &Ctx, name: &str, named: &[String], force: bool) -> Result<Snap
                     init_digest,
                     init_resume,
                 });
-                copied.push(json!({ "service": service, "from": dir, "copy": how, "files": tally.files, "bytes": tally.bytes }));
+                copied.push(json!({ "service": service, "from": dir, "copy": copy.how, "files": tally.files, "bytes": tally.bytes }));
             }
             write_json(&tmp.join(META), &meta)?;
             Ok((meta, copied))
@@ -1406,7 +1454,7 @@ pub fn save(ctx: &Ctx, name: &str, named: &[String], force: bool) -> Result<Snap
         Ok(out)
     })?;
     let meta = serde_json::from_value(stopped.result["meta"].clone()).ok();
-    Ok(SnapshotReport { name: name.to_string(), project, services, steps: stopped.steps, restarted: stopped.restarted, checks: stopped.checks, meta })
+    Ok(SnapshotReport { name: name.to_string(), project, services, steps: stopped.steps, restarted: stopped.restarted, checks: stopped.checks, meta, warnings })
 }
 
 pub fn restore(ctx: &Ctx, name: &str) -> Result<SnapshotReport> {
@@ -1416,6 +1464,7 @@ pub fn restore(ctx: &Ctx, name: &str) -> Result<SnapshotReport> {
     compatible(&chosen.meta, &compile_readonly(ctx)?)?;
     let services: Vec<String> = chosen.meta.services.keys().cloned().collect();
     let _run = init_tasks::run_lock(&ctx.state, &ctx.root)?;
+    let mut warnings = Vec::new();
     let stopped = session::with_stopped(ctx, &services, |report, statuses, confirmed| {
         let interrupted = recover_restore(&ctx.state, &ctx.root, confirmed)?;
         let _store = store_lock(&ctx.state, &project)?;
@@ -1429,14 +1478,14 @@ pub fn restore(ctx: &Ctx, name: &str) -> Result<SnapshotReport> {
         // Every directory is checked, and held, before any is replaced.
         let plan: Vec<(String, SnapService, DataDir)> =
             now.meta.services.iter().map(|(service, snap)| Ok((service.clone(), snap.clone(), data_dir(ctx, statuses, service)?))).collect::<Result<_>>()?;
-        let restored = restore_services(ctx, name, &now.dir, &plan)?;
+        let restored = restore_services(ctx, name, &now.dir, &plan, &mut warnings)?;
         let mut out = json!({ "restored": restored });
         if let Some(interrupted) = interrupted {
             out["interrupted_restore"] = interrupted;
         }
         Ok(out)
     })?;
-    Ok(SnapshotReport { name: name.to_string(), project, services, steps: stopped.steps, restarted: stopped.restarted, checks: stopped.checks, meta: Some(chosen.meta) })
+    Ok(SnapshotReport { name: name.to_string(), project, services, steps: stopped.steps, restarted: stopped.restarted, checks: stopped.checks, meta: Some(chosen.meta), warnings })
 }
 
 /// The generation read under the store lock (`now`) is the one `chosen` before its services
@@ -1469,7 +1518,8 @@ pub fn check_up(ctx: &Ctx, report: &Report, options: &UpOptions) -> Result<()> {
 /// `up --from-snapshot`, under `up`'s project lock and before the first start: restore each
 /// snapshotted service whose data directory does not exist yet. A service that already has
 /// data keeps it (reported as skipped), so the same `up` can run on every checkout creation.
-pub fn restore_before_start(ctx: &Ctx, report: &Report, statuses: &[DaemonStatus], name: &str) -> Result<Value> {
+/// With the result, a warning for each service copied in full.
+pub fn restore_before_start(ctx: &Ctx, report: &Report, statuses: &[DaemonStatus], name: &str) -> Result<(Value, Vec<String>)> {
     let project = project_id(&ctx.root);
     let _store = store_lock(&ctx.state, &project)?;
     recover_store(&store(&ctx.state, &project))?;
@@ -1496,8 +1546,9 @@ pub fn restore_before_start(ctx: &Ctx, report: &Report, statuses: &[DaemonStatus
         }
         plan.push((service.clone(), snap.clone(), data));
     }
-    let restored = restore_services(ctx, name, &snapshot, &plan)?;
-    Ok(json!({ "snapshot": name, "restored": restored, "skipped": skipped }))
+    let mut warnings = Vec::new();
+    let restored = restore_services(ctx, name, &snapshot, &plan, &mut warnings)?;
+    Ok((json!({ "snapshot": name, "restored": restored, "skipped": skipped }), warnings))
 }
 
 /// `up`, under its project lock and before anything starts or claims data: finish a restore of
@@ -1576,9 +1627,78 @@ mod tests {
         assert_eq!(fs::metadata(&dst).unwrap().permissions().mode() & 0o777, 0o700);
         // The plain copy too.
         let plain = dir.path().join("c");
-        copy_dir(&src, &plain, true).unwrap();
+        copy_dir(&src, &plain, true, &mut CopyTally::default()).unwrap();
         assert!(!plain.join("postmaster.opts").exists());
         assert_eq!(fs::metadata(&plain).unwrap().permissions().mode() & 0o777, 0o700);
+    }
+
+    #[test]
+    fn a_full_copy_says_how_many_bytes_it_wrote_and_a_clone_says_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("data");
+        write(&src.join("PG_VERSION"), "17\n");
+        write(&src.join("base/1/1259"), "rows");
+        write(&src.join("postmaster.pid"), "123\n");
+        let copied = copy_tree(&src, &dir.path().join("a")).unwrap();
+        match copied.how {
+            "clonefile" | "reflink" => assert_eq!(copied.bytes, 0, "{copied:?}"),
+            // The run files are left behind, and are not counted.
+            "copy" => assert_eq!(copied.bytes, 7, "{copied:?}"),
+            other => panic!("copied by {other}"),
+        }
+        #[cfg(target_os = "macos")]
+        assert_eq!(copied.how, "clonefile", "APFS clones");
+        assert_eq!(full_copy_warning("db", copied).is_some(), copied.how == "copy");
+
+        let warning = full_copy_warning("db", Copied { how: "copy", bytes: 7 }).unwrap();
+        assert!(warning.starts_with("db: copied files of 7 bytes in full (their logical size)") && warning.contains("stack doctor"), "{warning}");
+        assert_eq!(full_copy_warning("db", Copied { how: "reflink", bytes: 0 }), None);
+        assert_eq!(full_copy_warning("db", Copied { how: "clonefile", bytes: 0 }), None);
+    }
+
+    #[test]
+    fn each_fallback_reports_a_clone_only_when_every_file_is_one() {
+        use crate::cow::Step;
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("data");
+        write(&src.join("PG_VERSION"), "17\n");
+        write(&src.join("base/1/1259"), "rows");
+        write(&src.join("postmaster.pid"), "123\n");
+        let copy = |name: &str, steps: &[Step]| {
+            let _denied = crate::cow::deny(steps);
+            let dst = dir.path().join(name);
+            let copied = copy_tree(&src, &dst).unwrap();
+            assert_eq!(fs::read_to_string(dst.join("base/1/1259")).unwrap(), "rows", "{steps:?}");
+            assert!(!dst.join("postmaster.pid").exists(), "{steps:?}");
+            copied
+        };
+        // The tree clone refused, every file is still cloned where the platform clones files
+        // by descriptor: the same `clonefile` result, and nothing to warn of.
+        #[cfg(target_os = "macos")]
+        assert_eq!(copy("files", &[Step::TreeClone]), Copied { how: "clonefile", bytes: 0 });
+        // No clone at all: the bytes of the files copied, the run files not among them.
+        let full = Copied { how: "copy", bytes: 7 };
+        assert_eq!(copy("copy", &[Step::TreeClone, Step::FileClone]), full);
+        assert_eq!(copy("loop", &[Step::TreeClone, Step::FileClone, Step::KernelCopy]), full);
+        assert!(full_copy_warning("db", full).unwrap().starts_with("db: copied files of 7 bytes in full"));
+        // An empty tree shares nothing, and is not called a clone.
+        let empty = dir.path().join("empty");
+        fs::create_dir(&empty).unwrap();
+        let _denied = crate::cow::deny(&[Step::TreeClone]);
+        assert_eq!(copy_tree(&empty, &dir.path().join("none")).unwrap(), Copied { how: "copy", bytes: 0 });
+    }
+
+    #[test]
+    fn a_copied_restore_warns_with_its_bytes() {
+        let r = Restore::new(&["db"], true);
+        let snap = SnapService { preset: "postgres".into(), version: "17.1".into(), major: "17".into(), files: 1, bytes: 1, init: InitState::Done, init_digest: Some("d1".into()), init_resume: None };
+        let mut warnings = Vec::new();
+        let restored = restore_services(&r.ctx, "base", &r.snapshot, &r.plan(&snap), &mut warnings).unwrap();
+        let how = restored[0]["copy"].as_str().unwrap();
+        assert_eq!(warnings.len(), usize::from(how == "copy"), "{restored:?} {warnings:?}");
+        if how == "copy" {
+            assert!(warnings[0].starts_with("db: copied ") && warnings[0].contains(" bytes in full"), "{warnings:?}");
+        }
     }
 
     #[test]
@@ -1652,7 +1772,7 @@ mod tests {
 
         fn run(&self) -> Result<Vec<Value>> {
             let snap = SnapService { preset: "postgres".into(), version: "17.1".into(), major: "17".into(), files: 1, bytes: 1, init: InitState::Done, init_digest: Some("d1".into()), init_resume: None };
-            restore_services(&self.ctx, "base", &self.snapshot, &self.plan(&snap))
+            restore_services(&self.ctx, "base", &self.snapshot, &self.plan(&snap), &mut Vec::new())
         }
 
         fn contents(&self) -> Vec<String> {
@@ -1767,7 +1887,7 @@ mod tests {
         // Something else put at cache's place once it was checked and held.
         fs::rename(r.target("cache"), r.ctx.state.parent().unwrap().join("moved")).unwrap();
         write(&r.target("cache").join("file"), "intruder");
-        let e = restore_services(&r.ctx, "base", &r.snapshot, &plan).unwrap_err();
+        let e = restore_services(&r.ctx, "base", &r.snapshot, &plan, &mut Vec::new()).unwrap_err();
         assert_eq!(e.code, "snapshot_failed", "{e}");
         assert!(e.message.contains("replaced since it was checked"), "{e}");
         assert_eq!(Restore::outcomes(&e), pairs(&[("db", "rolled_back"), ("cache", "unchanged")]));

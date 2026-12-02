@@ -150,9 +150,21 @@ The MCP tools are `stack_snapshot_save`, `stack_snapshot_restore`, `stack_snapsh
   service's `setup` first, dependencies before dependents) and verify each one, reporting every
   step. Services that were not running are left stopped. A stale or half-finished session is refused with
   `session_stale` (run `stack up` first), and running commands with `session_busy`.
-- **Copy-on-write** where the filesystem supports it: `clonefile` on APFS, and reflinks through
-  `copy_file_range` on Btrfs and XFS. Elsewhere it is a plain copy, so expect the time and space
-  of the data's size. Files describing one run of a server (`postmaster.pid`,
+- **Copy-on-write** where the filesystem supports it: `clonefile` of the whole directory on
+  APFS, and on Linux a reflink of each file (`FICLONE`) on Btrfs and XFS (`reflink=1`). Each
+  copied service reports how in its `copy` field: `clonefile` or `reflink` when the filesystem
+  accepted a clone of every file (on macOS also when the directory could not be cloned at
+  once but each file could), or `copy`. A clone shares the original's blocks, though a
+  filesystem may still keep a very small file's data inline rather than share it (Btrfs). A `copy` wrote some or all of the files again, taking
+  their time and space; it adds a warning naming the service and the logical size of the files
+  copied rather than cloned (their length in bytes, not the disk space the copies take;
+  `warnings` in `--json`, `warning:` lines on stderr otherwise). Files that had to be copied
+  are never handed to a routine that might clone them quietly, so a file counted as copied
+  was; on macOS they keep their extended attributes and modification times. Sparse files are
+  written out in full by a copy (a clone keeps their holes). A data directory must be one
+  filesystem: mounts nested inside it are unsupported, and a snapshot may omit their contents. A clone cannot cross volumes, so
+  keep `$STACK_STATE_DIR` (which holds the snapshots) and the data directories on one volume;
+  `stack doctor`'s `storage` check tells you whether they can clone. Files describing one run of a server (`postmaster.pid`,
   `postmaster.opts`) are left out.
 - **Restoring replaces atomically, every service or none.** Each service's snapshot data is
   copied to a sibling of its data directory before any is replaced (a copy that fails removes

@@ -78,7 +78,15 @@ fn result(out: &Output) -> Value {
 impl Fixture {
     /// A Git repository at `repo/` whose committed stack.toml is `stack`.
     fn new(stack: &str) -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        Self::new_in(stack, None)
+    }
+
+    /// As [`Fixture::new`], with everything (state, data, snapshots) under `parent` when given.
+    fn new_in(stack: &str, parent: Option<&Path>) -> Self {
+        let dir = match parent {
+            Some(parent) => tempfile::tempdir_in(parent).unwrap(),
+            None => tempfile::tempdir().unwrap(),
+        };
         let root = dir.path();
         fs::create_dir(root.join("bin")).unwrap();
         write_exe(&root.join("bin/mise-base"), FAKE_MISE);
@@ -102,7 +110,9 @@ impl Fixture {
     }
 
     fn command(&self, at: &Path, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_stack"));
+        // `STACK_TEST_BINARY` runs a packaged binary in place of this build's.
+        let binary = std::env::var_os("STACK_TEST_BINARY").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_stack")));
+        let mut command = Command::new(binary);
         command
             .args(["-C", at.to_str().unwrap()])
             .args(args)
@@ -227,6 +237,54 @@ fn init_runs_once_per_data_directory_and_resumes_after_a_failure() {
     assert_eq!(f.ok(&a, &["status"])["init"]["db"], "pending");
 }
 
+/// How snapshot `save` and `restore` copied the data, and the warning a full copy gets.
+/// `STACK_SNAPSHOT_TEST_DIR` puts the fixture (state, data and store) on the filesystem under
+/// test; `STACK_SNAPSHOT_CLONE` names the path the copies must take (`clonefile` on APFS,
+/// `reflink` on XFS with reflink=1 or Btrfs, `copy` elsewhere). Without it, any path passes,
+/// provided a `copy` is warned of and a clone is not.
+#[test]
+fn snapshot_copies_say_how_they_were_made_and_warn_of_a_full_copy() {
+    let parent = std::env::var_os("STACK_SNAPSHOT_TEST_DIR").filter(|v| !v.is_empty()).map(PathBuf::from);
+    let expected = std::env::var("STACK_SNAPSHOT_CLONE").ok().filter(|v| !v.is_empty());
+    if let Some(e) = &expected {
+        assert!(["clonefile", "reflink", "copy"].contains(&e.as_str()), "STACK_SNAPSHOT_CLONE={e} names no copy path");
+    }
+    let f = Fixture::new_in(STACK, parent.as_deref());
+    let a = f.repo();
+    f.ok(&a, &["compile"]);
+    f.env_for(&a, Some("A"));
+    f.ok(&a, &["up"]);
+    let check = |data: &Value, entries: &Value| {
+        let how = entries[0]["copy"].as_str().unwrap_or_else(|| panic!("{data}"));
+        eprintln!("snapshot copy path: {how}");
+        if let Some(e) = &expected {
+            assert_eq!(how, e, "{data}");
+        }
+        let warnings = data["warnings"].as_array().cloned().unwrap_or_default();
+        if how == "copy" {
+            assert_eq!(warnings.len(), 1, "{data}");
+            let w = warnings[0].as_str().unwrap();
+            assert!(w.starts_with("db: copied ") && w.contains(" bytes in full"), "{w}");
+        } else {
+            assert!(["clonefile", "reflink"].contains(&how), "{data}");
+            assert!(data.get("warnings").is_none(), "a clone is not warned of: {data}");
+        }
+        how.to_string()
+    };
+    let saved = f.ok(&a, &["snapshot", "save", "base"]);
+    let copy = saved["steps"].as_array().unwrap().iter().find(|s| s["step"] == "copy").unwrap();
+    let how = check(&saved, &copy["detail"]["copied"]);
+    let restored = f.ok(&a, &["snapshot", "restore", "base"]);
+    let copy = restored["steps"].as_array().unwrap().iter().find(|s| s["step"] == "copy").unwrap();
+    assert_eq!(check(&restored, &copy["detail"]["restored"]), how, "save and restore copy the same way on one filesystem");
+    assert_eq!(f.applied("A"), "migrate\nseed\n");
+    // The human output carries the warning on stderr.
+    let out = f.command(&a, &["snapshot", "restore", "base"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stderr).contains("warning: db: copied "), how == "copy", "{}", String::from_utf8_lossy(&out.stderr));
+    f.ok(&a, &["down"]);
+}
+
 #[test]
 fn snapshots_seed_a_worktree_without_running_init() {
     let f = Fixture::new(STACK);
@@ -270,6 +328,9 @@ fn snapshots_seed_a_worktree_without_running_init() {
     let up = f.ok(&b, &["up", "--from-snapshot", "base"]);
     let restore = up["steps"].as_array().unwrap().iter().find(|s| s["step"] == "restore_snapshot").unwrap();
     assert_eq!(restore["detail"]["restored"][0]["service"], "db", "{up}");
+    // A full copy is warned of among up's warnings, a clone not.
+    let copied_in_full = |v: &Value| v["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().is_some_and(|w| w.starts_with("db: copied "))));
+    assert_eq!(copied_in_full(&up), restore["detail"]["restored"][0]["copy"] == "copy", "{up}");
     assert_eq!(up["init"]["db"]["status"], "done", "{up}");
     assert_eq!(f.tasks_log(), log, "no init task ran in the restored worktree");
     assert_eq!(f.applied("B"), "migrate\nseed\n");
@@ -289,6 +350,7 @@ fn snapshots_seed_a_worktree_without_running_init() {
     let again = f.ok(&b, &["up", "--from-snapshot", "base"]);
     let restore = again["steps"].as_array().unwrap().iter().find(|s| s["step"] == "restore_snapshot").unwrap();
     assert_eq!(restore["detail"]["skipped"][0]["reason"], "data directory exists", "{again}");
+    assert!(!copied_in_full(&again), "nothing copied, nothing warned of: {again}");
 
     // Restoring explicitly replaces the data of a running checkout and restarts it.
     f.ok(&b, &["up", "--reinit", "db"]);

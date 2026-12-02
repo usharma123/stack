@@ -5,6 +5,7 @@ pub mod checkout;
 pub mod commands;
 pub mod compose;
 pub mod contract;
+pub mod cow;
 pub mod datadirs;
 pub mod discover;
 pub mod doctor;
