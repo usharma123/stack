@@ -391,14 +391,20 @@ output (mise's answer when no release matches) is an error, not a version.
     includes device numbers, so a volume renumbered across boots orphans its templates until
     `stack gc`.
   - *Build.* `stack install` builds the template of each Postgres preset service whose major
-    has a verified layout, with the environment `up` gives that service (the same
-    `service_specs`, so the same key) and the marker of the server that environment finds
-    (`pgtemplate::warm`, `supervisor::preset_marker`); an install entry changed in the last 2
-    seconds (one just installed) is waited out once, then skipped. It builds exactly as a start
-    does, without making a data directory (a build kept for one data directory only is
-    discarded); `initdb`'s standard output is discarded, since install's is its result. The
-    install step reports `built`, `cached` or `skipped` per service; a failure is a warning and
-    never fails `install`. Otherwise, or when the key changed since, a missing template is
+    has a verified layout by running that service's own `stack __preset postgres ... warm`
+    with the argv, environment and working directory `up` gives the supervisor for it (the same
+    `service_specs`), so the version probe, the key and `initdb` see exactly what that start's
+    would (`pgtemplate::warm`). An install entry changed in the last 2 seconds (one just
+    installed) is waited out once, then skipped; a held `<key>.lock` is not waited for
+    (`skipped`: its holder is building it). It builds exactly as a start does, without making
+    a data directory (a build kept for one data directory only is discarded); `initdb`'s
+    standard output is discarded, since install's is its result. The command runs as Stack's
+    other bounded subprocesses do: 60 seconds, or the call's deadline or MCP cancellation, then
+    its process group is killed, and a build not yet renamed into place publishes nothing (the
+    next builder or `gc` removes it). As root nothing is run (`up` refuses Postgres as root).
+    The install step reports `built`, `cached` or `skipped` per service; a failure is a warning
+    carrying the end of the command's standard error (at most 1 KiB, escaped) and never fails
+    `install`. Otherwise, or when the key changed since, a missing template is
     built by the first start that needs it under `<key>.lock`:
     `initdb` into `.build-<key>-*`, the marker written and flushed, a digest of every entry of
     the cluster (path, kind, mode, size, inode, link count, modification and change time), the

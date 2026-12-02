@@ -150,13 +150,16 @@ pinned tools installed and fails with `tools_not_installed` otherwise, rather th
 whatever release `PATH` holds.
 
 For each Postgres preset whose release Stack makes templates for, `install` then builds the
-[Postgres template](data.md#postgres-templates) its first `up` would build, with the
-environment `up` gives the service, so that start (and every worktree started with it) clones
-one. A release installed in the last 2 seconds is waited out first. The install step's detail
-says what came of it under `postgres_template.<service>`: `status` `built` or `cached` (with
-the template's `dir`) or `skipped` (with a `reason`); the human output prints one line per
-service. A template that cannot be built is a warning and `skipped`, never a failure: the first
-`up` builds it as before. A stack without such a service is unchanged.
+[Postgres template](data.md#postgres-templates) its first `up` would build, in the service's
+own environment and working directory, so that start (and every worktree started with it)
+clones one. A release installed in the last 2 seconds is waited out first; a template another
+start or install is building is not waited for. The install step's detail says what came of it
+under `postgres_template.<service>`: `status` `built` or `cached` (with the template's `dir`)
+or `skipped` (with a `reason`); the human output prints one line per service. A build that
+fails, takes over 60 seconds or is cancelled is a warning (with the end of its error output)
+and `skipped`, never a failure, and leaves no template behind: the first `up` that makes the
+service's data directory tries again. As root nothing is built. A stack without such a service
+is unchanged.
 
 ## up
 
