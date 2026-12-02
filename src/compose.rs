@@ -3,7 +3,7 @@
 //! Rule: two layers may define the same key only if they agree. Any disagreement is a conflict
 //! unless the project resolves it in `[override.*]`. Nothing is silently "last one wins".
 
-use crate::error::{Result, StackError};
+use crate::error::{shown_archive_text, Result, StackError};
 use crate::manifest::{BundleManifest, Overrides, ProjectManifest, Service, Task};
 use crate::tool::{self, ToolSpec};
 use indexmap::IndexMap;
@@ -96,7 +96,7 @@ impl LoadedBundle {
 /// it is, so neither spelling nor a link can put a directory outside the bundle on PATH.
 fn bin_dir(dir: &Path, bin: &str, origin: &str) -> Result<()> {
     let escapes = |why: &str| {
-        StackError::new("bundle_invalid", format!("{origin} declares paths.bin '{bin}', which {why}"))
+        StackError::new("bundle_invalid", format!("{origin} declares paths.bin '{}', which {why}", shown_archive_text(bin)))
             .hint("name a directory inside the bundle by a relative path, e.g. paths.bin = [\"bin\"]")
     };
     let mut path = dir.to_path_buf();
@@ -105,7 +105,7 @@ fn bin_dir(dir: &Path, bin: &str, origin: &str) -> Result<()> {
         match part {
             Component::CurDir => continue,
             Component::Normal(name) if crate::hash::excluded(name) => {
-                return Err(escapes(&format!("is inside {}, which is not bundle content", name.to_string_lossy())))
+                return Err(escapes(&format!("is inside {}, which is not bundle content", shown_archive_text(&name.to_string_lossy()))))
             }
             Component::Normal(name) => path.push(name),
             Component::ParentDir => return Err(escapes("leaves the bundle through '..'")),
@@ -114,13 +114,17 @@ fn bin_dir(dir: &Path, bin: &str, origin: &str) -> Result<()> {
         named = true;
         match fs::symlink_metadata(&path) {
             Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(escapes(&format!("passes through the symbolic link {}", path.display())))
+                return Err(escapes(&format!(
+                    "passes through the symbolic link {}/{}",
+                    dir.display(),
+                    shown_archive_text(&path.strip_prefix(dir).unwrap_or(&path).to_string_lossy())
+                )))
             }
             Ok(meta) if meta.is_dir() => {}
             _ => {
                 return Err(StackError::new(
                     "missing_path",
-                    format!("{origin} declares paths.bin '{bin}' but it is not a directory in the bundle"),
+                    format!("{origin} declares paths.bin '{}' but it is not a directory in the bundle", shown_archive_text(bin)),
                 ))
             }
         }
@@ -391,6 +395,22 @@ mod tests {
             let err = LoadedBundle::new(manifest(&[&bin]), bundle.clone()).err().unwrap_or_else(|| panic!("{bin:?} was accepted"));
             assert_eq!(err.code, code, "{bin:?}: {}", err.message);
             assert!(err.message.contains(why), "{bin:?}: {}", err.message);
+        }
+    }
+
+    #[test]
+    fn bin_path_errors_show_the_bundle_text_bounded_and_escaped() {
+        let (_root, bundle, outside) = layout();
+        let hostile = format!("\x1b[2J\n{}after-the-limit", "a".repeat(300));
+        symlink(&outside, bundle.join(&hostile[..10])).unwrap();
+        for bin in [format!("../{hostile}"), format!(".git/{hostile}"), format!("missing/{hostile}"), hostile[..10].to_string()] {
+            // As a TOML string can carry it: escaped in the file, raw once parsed.
+            let toml_bin = toml::Value::String(bin.clone()).to_string();
+            let parsed: BundleManifest = toml::from_str(&format!("[bundle]\nname = 'b'\n[paths]\nbin = [{toml_bin}]\n")).unwrap();
+            let err = LoadedBundle::new(parsed, bundle.clone()).err().unwrap_or_else(|| panic!("{bin:?} was accepted"));
+            assert!(!err.message.chars().any(char::is_control), "{bin:?}: {:?}", err.message);
+            assert!(err.message.contains("\\u{1b}[2J\\n"), "{bin:?}: {}", err.message);
+            assert!(!err.message.contains("after-the-limit"), "{bin:?}: {}", err.message);
         }
     }
 

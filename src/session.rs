@@ -4760,9 +4760,13 @@ pub fn plan_within(
         Ok(_) => Vec::new(),
         Err(cause) => vec![json!({ "cause": cause })],
     };
-    Err(StackError::new("timed_out", format!("the command did not start within {}s; nothing ran", timeout.as_secs()))
+    Err(not_started(timeout, raise).details(details))
+}
+
+/// `timed_out` for a command whose deadline passed before it was launched.
+pub fn not_started(timeout: Duration, raise: &str) -> StackError {
+    StackError::new("timed_out", format!("the command did not start within {}s; nothing ran", timeout.as_secs()))
         .hint(format!("{raise}: the time counts from the call, including waiting for the project lock, compiling and installing missing pins"))
-        .details(details))
 }
 
 /// What [`plan`] prepares: an explicit command with its own grant, or a declared task whose
@@ -6672,7 +6676,8 @@ impl ExecutionGuard {
 impl Drop for ExecutionGuard {
     fn drop(&mut self) {
         if let Err(e) = self.release() {
-            eprintln!("stack: {}", unreleased(&e));
+            // Not `eprintln!`: a closed stderr must not panic over a command that already ran.
+            let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("stack: {}\n", unreleased(&e)));
         }
     }
 }

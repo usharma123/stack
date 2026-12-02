@@ -29,8 +29,8 @@
 | `stack errors [--markdown]` | List every [error code](errors.md) with its meaning, default hint and whether a retry can succeed |
 | `stack mcp [--profile core] [--allow-host-purge]` | Serve these operations over MCP (stdio); `--profile core` offers only the daily loop; `--allow-host-purge` lets `stack_down` purge checkouts selected by label. See [coding agents](agents.md) |
 
-Every command accepts `-C <dir>` (the project directory), `--json` (one result object on
-stdout; see [reading results](agents.md#reading-results)) and `--quiet` (`-q`).
+Every command accepts `-C <dir>` (the project directory), `--json` (from a command that returns a result, one result object on one line of
+stdout, or one per pass for `gc --watch`; the commands that print text still do; `stack mcp` speaks JSON-RPC instead; see [reading results](agents.md#reading-results)) and `--quiet` (`-q`).
 
 **Finding the project.** Without `-C`, Stack uses the nearest `stack.toml` at or above the
 working directory. It searches no higher than the Git worktree root (the directory holding
@@ -51,7 +51,7 @@ with `--json`, `--quiet`, or when stderr is not a terminal. `NO_COLOR` turns off
 | 0 | Success |
 | 1 | `status` found a service unhealthy in a started checkout (`ok: true, passed: false`) |
 | 2 | Usage error: bad arguments or flag values (`usage`) |
-| 70 | Any other Stack error (`ok: false`); `error.code` says which |
+| 70 | Any other Stack error (`ok: false`); `error.code` says which. Also a `--json` result that could not be written to stdout: no envelope then, see below |
 | 124 | Stack's own deadline passed (`timed_out`) |
 | 128 + N | Signal N cancelled Stack, or ended the command `exec` or `run` ran |
 | any | `exec` and `run` exit with the command's own code |
@@ -59,6 +59,33 @@ with `--json`, `--quiet`, or when stderr is not a terminal. `NO_COLOR` turns off
 A command run by `exec` or `run` can itself exit 1, 2, 70 or 124, so the exit code alone
 cannot say who failed. With `--json`, `ok` and `passed` can: `ok: true, passed: false` is the
 command's failure, `ok: false` is Stack's. Through 0.1.22, Stack's own errors exited 1.
+
+**Exit 70 without a result.** Where `--json` prints a result (not `--help`, `--version`,
+`hook`, `completions` or `errors --markdown`, which print text, and not `stack mcp`, which
+exchanges JSON-RPC messages whatever the flag), a result is **one line ending
+in a newline, read together with the exit code**. The line is written straight to stdout, and
+a write the system refuses with an error (a pipe whose reader closed, a full non-blocking pipe,
+a descriptor not open for writing, a file at its size limit) is never reported as success. A
+call that otherwise succeeded exits 70; one that already failed keeps its own code (124, the
+command's, the error's). Stdout then holds nothing or an unterminated beginning of the line,
+never the terminating newline, and Stack writes nothing more to it. The beginning can be every
+byte of the object but the newline, and then parses as JSON: **discard a final line that does
+not end in a newline**, whatever it parses to. Stack tries to say why on stderr (`error[io]:
+cannot write the JSON result to stdout`), but that write is best effort and may be missing too.
+This 70 carries no `ok: false` and no `error.code`, and it says nothing about the operation,
+which ran before its result was written and **may already have taken effect** (services
+started or stopped, a command run to completion). Read the state again (`stack status --json`)
+before repeating a call that is not safe to repeat. `gc --watch --json` ends this way, without
+another pass, when a pass's line cannot be written; the terminated lines before it stand.
+
+Two cases the system does not report as a failed write, so Stack cannot either. A file size
+limit (`ulimit -f`) with `SIGXFSZ` at its default and unblocked ends Stack by that signal at
+the write, as it ends any program: the caller sees death by signal, no exit code, and a
+cut-off line. Where the caller ignores or blocks `SIGXFSZ` the write fails with an error
+instead, and the rule above holds: 70 for a call that otherwise succeeded, its own code for
+one that failed. And a stdout closed
+outright (`>&-`) is, by the time Stack runs, `/dev/null`: the write succeeds, as it does for
+`>/dev/null`.
 
 ## Which command does what
 
@@ -358,16 +385,22 @@ neither mark, and `[env]` cannot set it.
   reaching another server. `--require <service>` or `--require-all` refuses to run instead
   (`service_unavailable`). Repeat `--require` for several services (`--require postgres
   --require redis`); `--require postgres,redis` names one service called `postgres,redis`.
-- `--timeout` counts from the call (on plain `--timeout`, spawn and macOS helper setup run
-  before the command's computed wait begins, so startup overhead can consume time outside that
-  wait). The command starts in a session of its own with stdin set to `/dev/null` and no
+- `--timeout` counts from the call: planning, spawn and macOS helper setup all spend the same
+  budget. Without `--json`, the deadline is checked again just before launch: if it has run out
+  (including while a warning waited on a blocked stderr), the requested command does not start
+  and Stack exits 124 (`timed_out`, "nothing ran"), though preparation such as `--up` or
+  `--install` may already have run. With `--json` (and over MCP) there is no such last check, so
+  a deadline spent just before spawn can still launch the command, which the first wait check
+  then ends. Once launch begins, the synchronous spawn and the macOS helper handshake can finish
+  after the deadline; the first wait check then ends the command, unless it is already seen to
+  have exited, in which case its own exit status wins. The command starts in a session of its own with stdin set to `/dev/null` and no
   controlling terminal (opening `/dev/tty` returns `ENXIO`; inherited stdout and stderr can
   still be TTYs). When the deadline expires, Stack kills the command's primary group and sweeps
   visible live processes and thread groups still in its session, whatever process group they
   moved to (mise can give each task its own), and exits 124 (`timed_out`). For captured timeouts
   after command start (`--json` and MCP), `error.details[0].cleanup` reports the cleanup status
-  (`confirmed`, `unverifiable`, or `still_running`); plain CLI prints the diagnostic to stderr
-  (assuming a writable stderr stream).
+  (`confirmed`, `unverifiable`, or `still_running`); plain CLI writes the diagnostic to stderr
+  best effort, and a closed stderr does not change exit 124 or the command's own exit code.
   When cleanup cannot be confirmed (for example an unsupported kernel, restricted `/proc` or
   seccomp, an unavailable macOS helper, or another user's process), Stack says so instead of
   confirming session cleanup; see [guarantees](guarantees.md). What completed `setsid`
@@ -387,14 +420,15 @@ neither mark, and `[env]` cannot set it.
   and Stack exits 128 plus the signal, with or without `--json`.
 - **Cancelling.** SIGINT, SIGTERM or SIGHUP sent to Stack (unless inherited as ignored, which
   stays ignored) is passed on to the command, and Stack waits for it rather than exit and leave
-  it running. A 10-second grace begins when the waiter observes the first forwarded signal, and a
+  it running (an untimed plain command attached to a terminal is the exception, below). A 10-second grace begins when the waiter observes the first forwarded signal, and a
   second forwarded signal triggers cleanup at the next wait check; when either fires, the command
   is killed with its process group. For `--timeout`, `--json` and MCP calls, any forwarded
   interruption also sweeps remaining processes in secondary groups of the command's session —
   even if the wrapper exits promptly on the first signal — while leaving processes that
   completed `setsid` before targeting running; if cleanup after an interruption is not
-  confirmed, `--json` and MCP add `data.cleanup` and plain CLI prints the diagnostic to stderr
-  (assuming a writable stderr stream). When a signal arrives while an eligible user command
+  confirmed, `--json` and MCP add `data.cleanup` to a returned result, or
+  `error.details[0].cleanup` when the captured command fails after it started (`timed_out`,
+  `exec_failed`), and plain CLI writes the diagnostic to stderr best effort. When a signal arrives while an eligible user command
   overlaps one of Stack's own non-passing provider commands (for example over MCP), Stack closes
   new admissions, defers its default termination action for a cooperative retirement wait (bounded
   at 17 seconds from when the dispatcher claims shutdown, including a bounded best-effort stderr
@@ -411,8 +445,8 @@ neither mark, and `[env]` cannot set it.
   process group, and whatever is left of that original group once it ends is killed. On a
   terminal an untimed plain command stays in the terminal's foreground group (so it can read the
   terminal and gets Ctrl-C and SIGHUP directly, while Stack takes its immediate default action on
-  SIGINT or SIGHUP), and a SIGTERM sent to Stack alone is passed on to the command itself. `run`
-  behaves the same. A SIGKILL cannot be passed on.
+  SIGINT or SIGHUP), and a SIGTERM sent to Stack alone is passed on to the command's leader
+  process only, as is the kill after the grace or a second SIGTERM. `run` behaves the same. A SIGKILL cannot be passed on.
 - `--secret KEY` (repeatable) grants a named fnox secret. See [secrets](secrets.md).
 - `--up` runs `stack up` first when there is no session, or it is stale (the configuration
   changed), expired, incomplete or has a service that does not verify. Otherwise it does
@@ -745,7 +779,7 @@ zero, makes every command that reads `stack.toml` fail with `manifest_invalid`.
 
 Stops sessions whose lease expired. For a checkout that was deleted, it drops the session
 once its services are confirmed stopped. `--watch` repeats every `--interval` until stopped (with `--json`, one object per
-pass; after `--max-passes`, the exit code is 70 if the last pass failed). Stack runs nothing in the background on its own. For unattended cleanup, run
+pass; after `--max-passes`, the exit code is 70 if the last pass failed; the watch ends with 70 at once if a pass's line cannot be written to stdout). Stack runs nothing in the background on its own. For unattended cleanup, run
 [`stack setup --gc-agent`](#doctor-and-setup), or run `gc --watch` under your own supervisor or
 agent runner.
 
@@ -1028,7 +1062,11 @@ check runs first and creates the state directory if its parent is writable, so a
 directory that was missing is usually probed as created.
 
 `setup` downloads the mise release Stack is tested against, unless one is on `PATH`.
-`--force` installs it anyway.
+`--force` installs it anyway. The download uses HTTPS only and follows at most five HTTPS
+redirects within its one timeout, without reading their bodies. A redirect to plain HTTP, or to a
+location with a backslash, a `.` or `..` path segment (literal or percent-encoded, even one that
+would stay inside the site), or a scheme without `//` (such as `https:../file`), is refused before it is requested and fails `setup_failed`
+without the location being shown.
 
 `setup --gc-agent` writes a per-user service that runs `stack gc --watch`, and prints the
 command that loads it. It loads nothing unless you add `--enable`.

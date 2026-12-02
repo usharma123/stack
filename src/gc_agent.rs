@@ -182,11 +182,16 @@ fn program() -> Result<PathBuf> {
     std::env::current_exe().map_err(|e| io_error("locating the stack executable", e))
 }
 
-fn run_shell(command: &str) -> Result<()> {
-    let status = Command::new("sh")
-        .args(["-c", command])
-        .status()
-        .map_err(|e| io_error(format!("running `{command}`"), e))?;
+/// Run the load or unload command. With `discard_stdout` (under `--json`, where stdout carries
+/// the one result line and nothing else), what it prints on stdout is dropped. Its stderr is
+/// the caller's either way.
+fn run_shell(command: &str, discard_stdout: bool) -> Result<()> {
+    let mut shell = Command::new("sh");
+    shell.args(["-c", command]);
+    if discard_stdout {
+        shell.stdout(std::process::Stdio::null());
+    }
+    let status = shell.status().map_err(|e| io_error(format!("running `{command}`"), e))?;
     if status.success() {
         Ok(())
     } else {
@@ -196,8 +201,9 @@ fn run_shell(command: &str) -> Result<()> {
 }
 
 /// Print, write or remove the agent for the current platform under `home`. `enable` also runs
-/// the load (or, for `Remove`, unload) command.
-pub fn run(action: Action, enable: bool, home: &Path) -> Result<Report> {
+/// the load (or, for `Remove`, unload) command, whose stdout is the caller's unless
+/// `discard_helper_stdout` (see [`run_shell`]).
+pub fn run(action: Action, enable: bool, home: &Path, discard_helper_stdout: bool) -> Result<Report> {
     let platform = Platform::current()?;
     let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute());
     let path = path(platform, home, xdg.as_deref());
@@ -205,7 +211,7 @@ pub fn run(action: Action, enable: bool, home: &Path) -> Result<Report> {
         let command = command(platform, &path, false);
         let mut ran = false;
         if enable && path.exists() {
-            run_shell(&command)?;
+            run_shell(&command, discard_helper_stdout)?;
             ran = true;
         }
         let removed = match fs::remove_file(&path) {
@@ -232,7 +238,7 @@ pub fn run(action: Action, enable: bool, home: &Path) -> Result<Report> {
     }
     fs::write(&path, &content).map_err(|e| io_error(path.display(), e))?;
     let ran = if enable {
-        run_shell(&command)?;
+        run_shell(&command, discard_helper_stdout)?;
         true
     } else {
         false

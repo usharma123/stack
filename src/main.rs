@@ -23,7 +23,7 @@ struct Cli {
     /// working directory, searching up to the Git worktree root)
     #[arg(short = 'C', long = "dir", global = true)]
     dir: Option<PathBuf>,
-    /// Machine-readable output: a single JSON object on stdout
+    /// Machine-readable output from commands that return a result: one JSON object per line on stdout
     #[arg(long, global = true)]
     json: bool,
     /// No progress lines on stderr while lifecycle commands run
@@ -972,7 +972,8 @@ fn gc_agent(as_json: bool, print: bool, remove: bool, enable: bool) -> Result<Ex
         .filter(|h| h.is_absolute())
         .ok_or_else(|| StackError::new("usage", "HOME is not set to an absolute path").hint("set HOME, then run `stack setup --gc-agent` again"))?;
     let action = if print { Action::Print } else if remove { Action::Remove } else { Action::Write };
-    let r = stack::gc_agent::run(action, enable, &home)?;
+    // With --json, stdout is the result line's alone: what launchctl or systemctl prints there is dropped.
+    let r = stack::gc_agent::run(action, enable, &home, as_json)?;
     Ok(emit(as_json, &r, || match action {
         Action::Print => print!("{}", r.content.as_deref().unwrap_or_default()),
         Action::Remove => {
@@ -1097,7 +1098,8 @@ fn print_gc(entries: &[session::GcEntry]) {
 
 /// Foreground periodic collection. Each pass is reported as it completes (one JSON object per
 /// line with --json). A failing pass is reported and retried at the next interval; the exit
-/// code after --max-passes reflects the last pass.
+/// code after --max-passes reflects the last pass. With --json, a pass whose line cannot be
+/// written ends the watch with exit 70.
 fn gc_watch(state: &Path, as_json: bool, interval: Option<&str>, max_passes: Option<u64>, reclaim_data: bool, stop_orphans: bool) -> Result<ExitCode> {
     let interval = interval.map(parse_duration).transpose()?.unwrap_or(60);
     if interval == 0 {
@@ -1120,16 +1122,19 @@ fn gc_watch(state: &Path, as_json: bool, interval: Option<&str>, max_passes: Opt
                     line
                 }
             };
-            println!("{line}");
+            // The consumer is gone, or cannot take the line: stop here, with no further pass.
+            if !result_line(&line) {
+                return Ok(ExitCode::from(contract::exit::ERROR));
+            }
         } else {
             match &result {
                 Ok(entries) if entries.is_empty() => {}
                 Ok(entries) => print_gc(entries),
                 Err(e) => print_error(e),
             }
+            use std::io::Write;
+            let _ = std::io::stdout().flush();
         }
-        use std::io::Write;
-        let _ = std::io::stdout().flush();
         if max_passes.is_some_and(|max| pass >= max) {
             return Ok(if ok { ExitCode::SUCCESS } else { ExitCode::from(contract::exit::ERROR) });
         }
@@ -1139,7 +1144,9 @@ fn gc_watch(state: &Path, as_json: bool, interval: Option<&str>, max_passes: Opt
 
 fn emit<T: Serialize>(as_json: bool, value: &T, human: impl FnOnce()) -> ExitCode {
     if as_json {
-        println!("{}", call().success(serde_json::to_value(value).expect("results serialize")));
+        if !result_line(&call().success(serde_json::to_value(value).expect("results serialize"))) {
+            return ExitCode::from(contract::exit::ERROR);
+        }
     } else {
         human();
     }
@@ -1248,6 +1255,71 @@ fn run_command(
     }
 }
 
+/// `eprintln!` that cannot panic. A closed or failing stderr must not turn the exit status of a
+/// command that ran (124 on timeout, its own code otherwise) into a panic's 101.
+fn note(line: std::fmt::Arguments) {
+    let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("{line}\n"));
+}
+
+/// Write all of `bytes` to `fd` with `write(2)` itself: no buffer that could deliver them later,
+/// and every error the system reports comes back. std's `Stdout` is not used for results because
+/// it reports success for a descriptor that is not open for writing (it discards `EBADF`), and
+/// because its line buffer keeps what a failed write left behind and flushes it at exit, after
+/// the failure was reported.
+///
+/// A short write continues and `EINTR` retries. Anything else ends the write, including `EAGAIN`
+/// from a non-blocking descriptor that is full: whoever made stdout non-blocking asked that
+/// writers not wait, std's `write_all` fails there too, and waiting would hold a timed command
+/// past its deadline for a reader that may never come. No write is repeated after an error, so
+/// nothing can follow a reported failure; at most a prefix was written before it.
+fn write_fd(fd: std::os::fd::RawFd, mut bytes: &[u8]) -> std::io::Result<()> {
+    while !bytes.is_empty() {
+        // Darwin refuses a single write of more than `INT_MAX` bytes.
+        let len = bytes.len().min(i32::MAX as usize - 1);
+        // SAFETY: `bytes` is valid for `len` bytes, and `write` only reads them.
+        let written = unsafe { libc::write(fd, bytes.as_ptr().cast(), len) };
+        match written {
+            n if n > 0 => bytes = &bytes[n as usize..],
+            0 => return Err(std::io::ErrorKind::WriteZero.into()),
+            _ => {
+                let e = std::io::Error::last_os_error();
+                if e.kind() != std::io::ErrorKind::Interrupted {
+                    return Err(e);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Set by the first JSON result that could not be written. Nothing is written to stdout after it.
+static RESULT_UNDELIVERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Write one JSON result line to stdout (see [`write_fd`]), saying on stderr (best effort, never
+/// panicking) why it could not be written. False then: a call that otherwise succeeded must exit
+/// 70, not 0; one that already failed keeps its own code. The object and its newline are one
+/// buffer, so a failure leaves an unterminated prefix at most (every byte but the newline, at
+/// worst, which parses: readers must take only a terminated line), never a second line.
+fn result_line(value: &serde_json::Value) -> bool {
+    result_line_to(libc::STDOUT_FILENO, value)
+}
+
+/// [`result_line`] on `fd` (stdout, but for a test).
+fn result_line_to(fd: std::os::fd::RawFd, value: &serde_json::Value) -> bool {
+    use std::sync::atomic::Ordering;
+    if RESULT_UNDELIVERED.load(Ordering::Relaxed) {
+        return false;
+    }
+    match write_fd(fd, format!("{value}\n").as_bytes()) {
+        Ok(()) => true,
+        Err(e) => {
+            RESULT_UNDELIVERED.store(true, Ordering::Relaxed);
+            note(format_args!("error[io]: cannot write the JSON result to stdout: {e}"));
+            false
+        }
+    }
+}
+
 /// Unverified services, one line per distinct reason.
 fn warn_unverified(checks: &[session::Check]) {
     let mut reasons: Vec<(&str, Vec<&str>, Vec<&str>)> = Vec::new();
@@ -1262,37 +1334,37 @@ fn warn_unverified(checks: &[session::Check]) {
     }
     for (reason, services, withheld) in reasons {
         let withheld = if withheld.is_empty() { "nothing".into() } else { withheld.join(", ") };
-        eprintln!("stack: not verified: {} ({reason}); withheld: {withheld}", services.join(", "));
+        note(format_args!("stack: not verified: {} ({reason}); withheld: {withheld}", services.join(", ")));
     }
 }
 
 /// Services whose watched files changed after they started.
 fn warn_changed(checks: &[session::Check]) {
     for c in checks.iter().filter(|c| c.watch_incomplete) {
-        eprintln!("stack: {}'s watch paths hold too many entries to check them all; narrow `watch`", c.service);
+        note(format_args!("stack: {}'s watch paths hold too many entries to check them all; narrow `watch`", c.service));
     }
     for c in checks.iter().filter(|c| !c.changed_since_start.is_empty()) {
-        eprintln!(
+        note(format_args!(
             "stack: {} changed after {} started; run `stack restart {}` to load it",
             c.changed_since_start.join(", "),
             c.service,
             c.service
-        );
+        ));
     }
 }
 
 fn exec(ctx: &Ctx, plan: session::ExecPlan, timeout: Option<Duration>) -> Result<ExitCode> {
     for step in &plan.prepared {
         match step["step"].as_str() {
-            Some("up") => eprintln!("stack: ran `stack up` first ({})", step["reason"].as_str().unwrap_or("unknown")),
-            Some("install") => eprintln!("stack: installed missing pins first: {}", step["missing"]),
+            Some("up") => note(format_args!("stack: ran `stack up` first ({})", step["reason"].as_str().unwrap_or("unknown"))),
+            Some("install") => note(format_args!("stack: installed missing pins first: {}", step["missing"])),
             _ => {}
         }
     }
     warn_unverified(&plan.checks);
     warn_changed(&plan.checks);
     for warning in &plan.secret_warnings {
-        eprintln!("stack: {warning}");
+        note(format_args!("stack: {warning}"));
     }
     let mut command = Command::new(&plan.program);
     for var in &plan.removed {
@@ -1300,6 +1372,10 @@ fn exec(ctx: &Ctx, plan: session::ExecPlan, timeout: Option<Duration>) -> Result
     }
     command.args(&plan.args).envs(&plan.env).current_dir(plan.dir.as_deref().unwrap_or(&ctx.root));
     let start_error = |e: std::io::Error| mcp::exec_failed(&plan.program, "start", e);
+    // A warning above can block on stderr past the deadline: launch nothing then.
+    if let Some(timeout) = timeout.filter(|_| stack::process::expired()) {
+        return Err(session::not_started(timeout, "raise --timeout"));
+    }
     let _recorded = plan.record_spawn();
     let code = match timeout {
         None => {
@@ -1309,19 +1385,19 @@ fn exec(ctx: &Ctx, plan: session::ExecPlan, timeout: Option<Duration>) -> Result
             status.code().or_else(|| status.signal().map(|s| 128 + s))
         }
         Some(timeout) => {
-            // What planning left of the timeout.
+            // What planning left of the timeout, spent from before the spawn.
             let run = stack::process::run_with_deadline(&mut command, stack::process::bounded(timeout)).map_err(start_error)?;
             if run.timed_out {
-                eprintln!("stack: {}", mcp::timed_out_message(timeout, &run.cleanup));
+                note(format_args!("stack: {}", mcp::timed_out_message(timeout, &run.cleanup)));
                 if let Some(reap_err) = &run.reap_error {
                     if !run.cleanup.unconfirmed_summary().is_some_and(|s| s.contains(reap_err)) {
-                        eprintln!("stack: child reap failed ({reap_err})");
+                        note(format_args!("stack: child reap failed ({reap_err})"));
                     }
                 }
                 return Ok(ExitCode::from(contract::exit::TIMED_OUT));
             }
             if !run.cleanup.confirmed() {
-                eprintln!("stack: {}", mcp::unconfirmed_cleanup_message(&run.cleanup));
+                note(format_args!("stack: {}", mcp::unconfirmed_cleanup_message(&run.cleanup)));
             }
             run.exit_code
         }
@@ -1336,12 +1412,15 @@ fn exec_json(ctx: &Ctx, mut plan: session::ExecPlan, timeout: Option<Duration>) 
     let timeout = timeout.unwrap_or(Duration::from_secs(365 * 24 * 3600));
     let result = mcp::run_and_finish(ctx, &mut plan, timeout)?;
     if result["timed_out"] == true {
-        println!("{}", call().failure(&mcp::timed_out(timeout, result, "raise --timeout")));
+        result_line(&call().failure(&mcp::timed_out(timeout, result, "raise --timeout")));
         return Ok(ExitCode::from(contract::exit::TIMED_OUT));
     }
     // Like a shell: a command ended by a signal reports 128 + its number.
     let code = contract::child_exit(result["exit_code"].as_i64(), result["signal"].as_i64());
-    println!("{}", call().success(result));
+    // An unwritten result must not read as success; a failing command keeps its own code.
+    if !result_line(&call().success(result)) && code == contract::exit::SUCCESS {
+        return Ok(ExitCode::from(contract::exit::ERROR));
+    }
     Ok(ExitCode::from(code))
 }
 
@@ -1449,7 +1528,8 @@ fn fail(as_json: bool, e: StackError) -> ExitCode {
 /// Say what failed, as [`fail`] does, without choosing the exit code.
 fn report_failure(as_json: bool, e: &StackError) {
     if as_json {
-        println!("{}", call().failure(e));
+        // Its exit code is the error's own either way.
+        result_line(&call().failure(e));
     } else {
         print_error(e);
     }
@@ -1457,12 +1537,12 @@ fn report_failure(as_json: bool, e: &StackError) {
 
 /// An error for people, on stderr: the message, then the hint and details that say what to do.
 fn print_error(e: &StackError) {
-    eprintln!("error[{}]: {}", e.code, e.message);
+    note(format_args!("error[{}]: {}", e.code, e.message));
     if let Some(hint) = e.effective_hint() {
-        eprintln!("  hint: {hint}");
+        note(format_args!("  hint: {hint}"));
     }
     for d in &e.details {
-        eprintln!("  {}", human_detail(d));
+        note(format_args!("  {}", human_detail(d)));
     }
 }
 
@@ -1614,5 +1694,72 @@ mod tests {
         assert!(Cli::try_parse_from(["stack", "run"]).is_err());
         assert!(Cli::try_parse_from(["stack", "run", "--timeout", "5m"]).is_err());
         assert!(Cli::try_parse_from(["stack", "run", "--nope", "test"]).is_err());
+    }
+
+    #[test]
+    fn the_result_writer_reports_what_the_descriptor_refuses_and_never_writes_after_it() {
+        use std::io::{Read, Write};
+        use std::os::fd::AsRawFd;
+        // A descriptor open for reading only: std's stdout would call this written.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("result");
+        std::fs::write(&path, "kept\n").unwrap();
+        let read_only = std::fs::File::open(&path).unwrap();
+        let e = write_fd(read_only.as_raw_fd(), b"{}\n").unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::EBADF), "{e}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "kept\n");
+
+        // A pipe that takes everything, across as many writes as it needs.
+        let (mut reader, writer) = std::io::pipe().unwrap();
+        let line = vec![b'r'; 200_000];
+        let read = std::thread::spawn(move || {
+            let mut got = Vec::new();
+            reader.read_to_end(&mut got).unwrap();
+            got
+        });
+        write_fd(writer.as_raw_fd(), &line).unwrap();
+        drop(writer);
+        assert_eq!(read.join().unwrap(), line);
+
+        // A non-blocking pipe with room for part of the line: the part, then the error, and no
+        // more once the reader makes room again.
+        let (mut reader, mut writer) = std::io::pipe().unwrap();
+        // SAFETY: fcntl on descriptors this test owns.
+        unsafe {
+            for fd in [reader.as_raw_fd(), writer.as_raw_fd()] {
+                libc::fcntl(fd, libc::F_SETFL, libc::fcntl(fd, libc::F_GETFL) | libc::O_NONBLOCK);
+            }
+        }
+        let mut filled = 0;
+        while let Ok(n) = writer.write(&[b'x'; 4096]) {
+            filled += n;
+        }
+        let mut freed = [0; 4096];
+        reader.read_exact(&mut freed).unwrap();
+        let e = write_fd(writer.as_raw_fd(), &vec![b'r'; filled]).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock, "{e}");
+        let mut rest = Vec::new();
+        // Non-blocking, so the read ends at the end of what was written.
+        let _ = reader.read_to_end(&mut rest);
+        let written = rest.iter().filter(|b| **b == b'r').count();
+        assert!(written > 0 && written < filled, "{written} of {filled}");
+        assert_eq!(rest.len(), filled - 4096 + written);
+
+        // A result that fails the same way is the last thing written: with the pipe emptied
+        // and its writer still open, the next result is refused and nothing arrives.
+        while writer.write(&[b'x'; 4096]).is_ok() {}
+        assert!(!result_line_to(writer.as_raw_fd(), &json!({"first": true})));
+        let _ = reader.read_to_end(&mut Vec::new());
+        assert!(!result_line_to(writer.as_raw_fd(), &json!({"second": true})));
+        let mut later = Vec::new();
+        let _ = reader.read_to_end(&mut later);
+        assert!(later.is_empty(), "{}", String::from_utf8_lossy(&later));
+        drop(writer);
+
+        // A closed reader.
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let e = write_fd(writer.as_raw_fd(), b"{}\n").unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "{e}");
     }
 }

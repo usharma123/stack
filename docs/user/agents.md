@@ -155,8 +155,18 @@ A few things that are easy to get wrong:
 
 ## Reading results
 
-With `--json`, every command prints one object on stdout. MCP returns the same object as
-`structuredContent`, and every tool's `outputSchema` (under the default `--profile full`) describes it (`ok`, then `data` or
+There are three shapes, and the rest of this section is about the first:
+
+- **A CLI command that returns a result** prints it, with `--json`, as one object on one line of stdout, ending
+  in a newline, and the line counts only together with the exit code. The commands that print
+  text (`--help`, `--version`, `hook`, `completions`, `errors --markdown`) do so with `--json` too.
+- **`stack gc --watch --json`** prints a stream of such lines, one per pass, until it is stopped;
+  read it line by line and keep every terminated line.
+- **`stack mcp`** exchanges JSON-RPC messages on stdio whatever the flag; none of the framing
+  below applies to it, and each tool call's result is its `structuredContent`.
+
+The object is the same from the CLI and from MCP (as
+`structuredContent`), and every tool's `outputSchema` (under the default `--profile full`) describes it (`ok`, then `data` or
 `error` with `code`, `message`, `hint` and `details`). `ok` says whether Stack did what you asked, not whether your command
 passed:
 
@@ -168,7 +178,7 @@ passed:
 
 ```python
 def succeeded(operation, envelope):
-    """operation: a CLI subcommand or MCP tool name; envelope: parsed stdout or structuredContent."""
+    """operation: a CLI subcommand or MCP tool name; envelope: read_result(stdout) below, or structuredContent."""
     if not envelope["ok"]:
         return False  # error.code, error.hint and operation-specific details say what to do
     operation = operation.removeprefix("stack_")
@@ -180,7 +190,26 @@ def succeeded(operation, envelope):
     return True
 ```
 
-Every envelope also answers that check itself: **`passed`** is false when `ok` is false, when
+From the CLI, what stdout holds is a result only as a whole line, read with the exit code. A
+final line with no newline is the start of a result that was never finished, even when it
+parses, so check the line before parsing it, and only then apply `succeeded`:
+
+```python
+import json
+
+def read_result(stdout: bytes):
+    """One `--json` call's stdout to its envelope, or None when no result was delivered."""
+    if not stdout.endswith(b"\n") or stdout.count(b"\n") != 1:
+        return None  # nothing, or an unterminated line: the exit code is all there is
+    return json.loads(stdout)
+
+def call_succeeded(operation, returncode: int, stdout: bytes):
+    """Both halves: exit code 0 and a delivered result that passes. Returns (ok, envelope)."""
+    envelope = read_result(stdout)  # kept on a non-zero exit too: error.code, data.exit_code
+    return returncode == 0 and envelope is not None and succeeded(operation, envelope), envelope
+```
+
+Every envelope also answers the first check itself: **`passed`** is false when `ok` is false, when
 `exec` or `run` exited non-zero or by a signal, and when `status` finds a service unhealthy
 in a started checkout, so `envelope["passed"]` is the same test without the table. Beside it, `command` names the
 operation (MCP tool names without `stack_`), `stack_version` the Stack release that answered,
@@ -213,6 +242,18 @@ and `duration_ms` how long the call took:
 - `ok: false` (MCP `isError: true`) means Stack could not do it. Act on `error.code` and
   `error.hint`. `error.details` carries the specifics. The CLI exits 70 (124 for
   `timed_out`); see [exit codes](commands.md#exit-codes).
+- If the CLI cannot write the whole result line because the system refuses the write (the
+  pipe's reader closed, a full non-blocking pipe, a descriptor not open for writing, a file at
+  its size limit), it exits 70 where the call otherwise succeeded; a call that already failed
+  keeps its own exit code. Stdout then holds nothing or an unterminated beginning of the line,
+  never its newline, and nothing follows; a note on stderr says why when stderr can take it.
+  The beginning can be the whole object without its newline, which parses and may say
+  `ok: true`: a result counts only as a newline-terminated line together with the exit code,
+  so discard an unterminated final line (`read_result` above). No result is not a failed
+  operation: this 70 has no `error.code`, and the operation **may already have taken effect**.
+  Check (`stack status --json`) before repeating a call that is not safe to repeat. A file size
+  limit with `SIGXFSZ` at its default and unblocked ends Stack by that signal before any exit code. See
+  [exit codes](commands.md#exit-codes).
 - Every `error.code` is listed in [error codes](errors.md); `stack errors --json` (MCP
   `stack_errors`) returns the list. `error.retryable` says whether repeating the same call
   unchanged can succeed (`lock_busy`, `timed_out`) or something must change first
@@ -231,7 +272,11 @@ and `duration_ms` how long the call took:
 ## Timeouts
 
 `exec` and `run` take `--timeout`, counted from the call, so time spent compiling or
-installing comes out of the command's share. On the CLI they have no default; over MCP they
+installing comes out of the command's share. A `timed_out` saying "nothing ran" means the
+requested command never started, though preparation (`up: true`, `install: true`) may already
+have run; the plain CLI also checks the deadline just before launch, while `--json` and MCP can
+still launch a command whose deadline was spent just before spawn (the first wait check ends
+it). On the CLI they have no default; over MCP they
 default to 600 seconds (10 minutes), giving an unattended call a default command budget subject to
 the cooperative teardown limits in [guarantees](guarantees.md). `up` and `restart` default to
 10 minutes everywhere. Over MCP, give either `timeout`, a duration like the CLI's (`"90s"`,
@@ -241,21 +286,33 @@ terminal (`/dev/tty` returns `ENXIO`). When a deadline passes after command star
 the command and sweeps everything it started that is still in its session (see
 [guarantees](guarantees.md)) and returns `timed_out` (CLI exit 124), with the output so far
 and `cleanup` status (`confirmed`, `unverifiable`, or `still_running`) in
-`error.details[0].cleanup` for captured timeouts (`--json` and MCP; plain CLI prints the
-diagnostic to stderr when stderr is writable); when cleanup cannot be confirmed, the error says so
-instead of confirming session cleanup. Outgoing HTTP connections
-(OCI registry requests and `stack setup` downloads) share the remaining deadline across resolved
-addresses, except that each started TCP connect attempt uses at least a 10 ms socket timeout, so a
-tight budget may stop after fewer addresses or overrun a sub-10 ms remainder by up to 10 ms.
+`error.details[0].cleanup` for captured timeouts (`--json` and MCP; plain CLI writes the
+diagnostic to stderr best effort, and a closed stderr does not change exit 124); when cleanup
+cannot be confirmed, the error says so instead of confirming session cleanup.
+
+Outgoing HTTP connections (OCI registry requests and `stack setup` downloads) are bounded
+separately from the command timeout above: they share the remaining deadline of the operation
+that makes them across resolved addresses, except that each started TCP connect attempt uses at
+least a 10 ms socket timeout, so a tight budget may stop after fewer addresses or overrun a
+sub-10 ms remainder by up to 10 ms (plus scheduling latency). A network timeout fails that
+operation with its own error (such as `oci_unreachable` or `setup_failed`); exit 124 and
+`timed_out` are reserved for the enclosing call's deadline.
 
 A runner that cancels Stack with SIGTERM (or SIGINT, SIGHUP, unless inherited as ignored)
 cancels the command: Stack passes the signal on to the command's process group, begins a
 10-second grace when the waiter observes the first forward, and triggers group cleanup at the
-next wait check if a second signal comes or the grace expires. For timed, `--json` and MCP
+next wait check if a second signal comes or the grace expires. The exception is an untimed plain
+`exec` or `run` attached to a terminal: the command stays in the terminal's foreground group and
+gets the terminal's SIGINT and SIGHUP directly, Stack takes its default action on those, and a
+SIGTERM sent to Stack alone (and any kill after the grace or a second SIGTERM) goes to the
+command's leader process only. For timed, `--json` and MCP
 runs, forwarding the signal also sweeps secondary process groups in the command's session even
 if the wrapper exits promptly on the first signal (while leaving processes that completed
-`setsid` before targeting running); if cleanup is unconfirmed, `--json` and MCP add
-`data.cleanup` and plain CLI writes to stderr. Untimed plain no-TTY runs forward to and clean
+`setsid` before targeting running). Unconfirmed cleanup appears in one of two places: a
+returned result (the command ended after the signal) carries `data.cleanup`, while a captured
+command that fails after it started (`timed_out`, or `exec_failed` after spawn) carries it in
+`error.details[0].cleanup`; plain CLI writes it to stderr best effort.
+Untimed plain no-TTY runs forward to and clean
 up their original process group. With `--json` the result is still printed (`exit_code: null`
 and `signal` for a command the signal ended). When only user commands are running and the MCP
 output transport stays writable, `stack mcp` does the same, answers those calls, starts nothing

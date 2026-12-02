@@ -415,6 +415,9 @@ fn tool(name: &str, annotations: Value, description: &str, input: Value) -> Valu
     json!({ "name": name, "description": description, "annotations": annotations, "inputSchema": input })
 }
 
+/// The deadline and session-cleanup contract `stack_exec` and `stack_run` share.
+const EXEC_SESSION: &str = "Own session; timeout counts from the call. Cut short, the session is swept; an error after start carries cleanup in error.details[0].cleanup, a returned result data.cleanup if unconfirmed (a cancelled call gets no reply).";
+
 /// `up` and `ttl` of `stack_exec` and `stack_run`.
 fn prepare_schemas(props: &mut Value) {
     props["up"] = json!({ "type": "boolean", "description": "Run stack_up first if needed" });
@@ -519,10 +522,10 @@ fn tool_definitions() -> Value {
             "Verify services and renew lease. Start here; edited `watch` files: nothing reloads them, so call stack_restart.",
             schema(fleet_props(json!({}), "Check", true), &[])),
         tool("stack_exec", annotations("Run command", false, None, false, true),
-            "Run argv (no shell) with stack env; unverified endpoints withheld. Use it outside tasks; check exit_code.",
+            &format!("Run argv (no shell) with stack env; unverified endpoints withheld. Use it outside tasks; check exit_code. {EXEC_SESSION}"),
             schema(exec, &["command"])),
         tool("stack_run", annotations("Run task", false, None, false, true),
-            "Run a stack.toml task with declared secrets once services verify. Use it for tests; check exit_code.",
+            &format!("Run a stack.toml task with declared secrets once services verify. Use it for tests; check exit_code. {EXEC_SESSION}"),
             schema(run, &["task"])),
         tool("stack_renew", annotations("Renew lease", false, Some(false), true, false),
             "Renew session lease. Use it during idle work.",
@@ -1604,10 +1607,22 @@ mod tests {
     }
 
     #[test]
+    fn exec_and_run_describe_their_deadline_and_session_cleanup() {
+        let tools = tools_for(Profile::Full);
+        for name in ["stack_exec", "stack_run"] {
+            let tool = tools.as_array().unwrap().iter().find(|t| t["name"] == name).unwrap();
+            let description = tool["description"].as_str().unwrap();
+            for said in ["Own session", "counts from the call", "session is swept", "error.details[0].cleanup", "data.cleanup", "cancelled call gets no reply"] {
+                assert!(description.contains(said), "{name} omits {said:?}: {description}");
+            }
+        }
+    }
+
+    #[test]
     fn tools_list_stays_small_and_keeps_every_tool() {
         let size = |profile| json!({ "tools": tools_for(profile) }).to_string().len();
         let (full, core) = (size(Profile::Full), size(Profile::Core));
-        assert!(full < 26_000, "full tools/list is {full} bytes");
+        assert!(full < 26_500, "full tools/list is {full} bytes");
         assert!(core < 10_000, "core tools/list is {core} bytes");
         let mut all = names(Profile::Full);
         all.sort();
@@ -1901,12 +1916,12 @@ mod tests {
         make_fifo(&ready_fifo);
         make_fifo(&release_fifo);
         let ready_rw = OpenOptions::new().read(true).write(true).open(&ready_fifo).unwrap();
-        let mut ready_unblock = ready_rw.try_clone().unwrap();
+        let ready_unblock = ready_rw.try_clone().unwrap();
         let release_rw = OpenOptions::new().read(true).write(true).open(&release_fifo).unwrap();
 
         let worker_pl = dir.path().join("worker.pl");
         #[cfg(target_os = "macos")]
-        let (started_rw, mut started_unblock, mut target_rw) = {
+        let (started_rw, started_unblock, mut target_rw) = {
             let started_fifo = dir.path().join("started.fifo");
             let target_fifo = dir.path().join("target.fifo");
             make_fifo(&started_fifo);
@@ -1972,14 +1987,39 @@ mod tests {
         )
         .unwrap();
 
-        struct WorkerCleanup {
+        /// Ends the fixture however the test ends, a failed wait or assertion included: it
+        /// releases the FIFO readers and the setup worker, and kills and reaps the MCP server
+        /// child if it still runs.
+        struct FixtureCleanup {
+            server: Option<std::process::Child>,
+            unblock: Vec<std::fs::File>,
             release: std::fs::File,
             worker_pid: Option<u32>,
         }
-        impl Drop for WorkerCleanup {
+        impl FixtureCleanup {
+            fn server(&mut self) -> &mut std::process::Child {
+                self.server.as_mut().expect("server child is owned until cleanup")
+            }
+
+            /// Kills and reaps the server child if it has not exited.
+            fn stop_server(&mut self) {
+                if let Some(mut server) = self.server.take() {
+                    if matches!(server.try_wait(), Ok(None)) {
+                        let _ = server.kill();
+                    }
+                    let _ = server.wait();
+                }
+            }
+        }
+        impl Drop for FixtureCleanup {
             fn drop(&mut self) {
+                for unblock in &mut self.unblock {
+                    let _ = writeln!(unblock);
+                    let _ = unblock.flush();
+                }
                 let _ = writeln!(self.release, "go");
                 let _ = self.release.flush();
+                self.stop_server();
                 if let Some(pid) = self.worker_pid {
                     // Release FIFO should end the worker; wait briefly and only clean up if still running.
                     let deadline = std::time::Instant::now() + Duration::from_secs(2);
@@ -1991,10 +2031,8 @@ mod tests {
                 }
             }
         }
-        let mut worker_cleanup = WorkerCleanup { release: release_rw, worker_pid: None };
-
         let path_env = format!("{}:{}", bin_dir.display(), std::env::var("PATH").unwrap_or_default());
-        let mut server = Command::new(std::env::current_exe().unwrap())
+        let server = Command::new(std::env::current_exe().unwrap())
             .args([
                 "mcp::tests::cancelled_mcp_exec_with_up_server_child",
                 "--exact",
@@ -2013,27 +2051,44 @@ mod tests {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
+        #[cfg(target_os = "macos")]
+        let unblock = vec![ready_unblock, started_unblock];
+        #[cfg(not(target_os = "macos"))]
+        let unblock = vec![ready_unblock];
+        let mut fixture = FixtureCleanup { server: Some(server), unblock, release: release_rw, worker_pid: None };
 
-        let mut stdin = server.stdin.take().unwrap();
-        let stdout = server.stdout.take().unwrap();
-        let stderr = server.stderr.take().unwrap();
+        let mut stdin = fixture.server().stdin.take().unwrap();
+        let stdout = fixture.server().stdout.take().unwrap();
+        let stderr = fixture.server().stderr.take().unwrap();
 
+        // Each stream's whole text arrives on its own channel once the stream closes, so a
+        // failure report never blocks on a pipe a stray descendant still holds.
         let (stdout_tx, stdout_rx) = mpsc::channel();
-        let stdout_thread = std::thread::spawn(move || {
+        let (stdout_done_tx, stdout_done) = mpsc::channel();
+        std::thread::spawn(move || {
             let mut lines = Vec::new();
             for line in BufReader::new(stdout).lines() {
-                let line = line.unwrap();
+                let Ok(line) = line else { break };
                 let _ = stdout_tx.send(line.clone());
                 lines.push(line);
             }
-            lines
+            let _ = stdout_done_tx.send(lines);
         });
-        let stderr_thread = std::thread::spawn(move || {
+        let (stderr_done_tx, stderr_done) = mpsc::channel();
+        std::thread::spawn(move || {
             let mut text = String::new();
             let mut reader = stderr;
-            reader.read_to_string(&mut text).unwrap();
-            text
+            let _ = reader.read_to_string(&mut text);
+            let _ = stderr_done_tx.send(text);
         });
+        let output = |within: Duration| {
+            let out = stdout_done.recv_timeout(within).map(|lines| lines.join("\n"));
+            let err = stderr_done.recv_timeout(within);
+            (
+                out.unwrap_or_else(|_| "<stdout still open>".into()),
+                err.unwrap_or_else(|_| "<stderr still open>".into()),
+            )
+        };
 
         writeln!(
             stdin,
@@ -2130,19 +2185,15 @@ mod tests {
             let started_line = match started_rx.recv_timeout(Duration::from_secs(15)) {
                 Ok(line) => line,
                 Err(_) => {
-                    let _ = writeln!(started_unblock);
-                    let _ = writeln!(ready_unblock);
-                    drop(stdin);
-                    let _ = server.wait();
-                    let out = stdout_thread.join().unwrap_or_default().join("\n");
-                    let err = stderr_thread.join().unwrap_or_default();
+                    fixture.stop_server();
+                    let (out, err) = output(Duration::from_secs(5));
                     panic!("setup worker never signalled startup\nstdout:\n{out}\nstderr:\n{err}");
                 }
             };
             let nums: Vec<u32> = started_line.split_whitespace().map(|s| s.parse().unwrap()).collect();
             assert_eq!(nums.len(), 2, "unexpected started line: {started_line:?}");
             let (worker_pid, leader_sid) = (nums[0], nums[1]);
-            worker_cleanup.worker_pid = Some(worker_pid);
+            fixture.worker_pid = Some(worker_pid);
 
             let helper_deadline = std::time::Instant::now() + Duration::from_secs(10);
             let helper_pgid = loop {
@@ -2168,20 +2219,15 @@ mod tests {
         let ready_line = match ready_rx.recv_timeout(Duration::from_secs(15)) {
             Ok(line) => line,
             Err(_) => {
-                #[cfg(target_os = "macos")]
-                let _ = writeln!(started_unblock);
-                let _ = writeln!(ready_unblock);
-                drop(stdin);
-                let _ = server.wait();
-                let out = stdout_thread.join().unwrap_or_default().join("\n");
-                let err = stderr_thread.join().unwrap_or_default();
+                fixture.stop_server();
+                let (out, err) = output(Duration::from_secs(5));
                 panic!("setup worker never became ready in secondary/helper group\nstdout:\n{out}\nstderr:\n{err}");
             }
         };
         let nums: Vec<u32> = ready_line.split_whitespace().map(|s| s.parse().unwrap()).collect();
         assert_eq!(nums.len(), 3, "unexpected ready line: {ready_line:?}");
         let (worker_pid, worker_pgid, leader_sid) = (nums[0], nums[1], nums[2]);
-        worker_cleanup.worker_pid = Some(worker_pid);
+        fixture.worker_pid = Some(worker_pid);
         assert_ne!(worker_pgid, leader_sid, "worker must be outside leader's primary group");
         assert_eq!(
             crate::procinfo::session(worker_pid),
@@ -2207,7 +2253,7 @@ mod tests {
 
         let wait_deadline = std::time::Instant::now() + Duration::from_secs(20);
         let status = loop {
-            if let Some(status) = server.try_wait().unwrap() {
+            if let Some(status) = fixture.server().try_wait().unwrap() {
                 break status;
             }
             assert!(
@@ -2216,8 +2262,8 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(20));
         };
-        let stdout_lines = stdout_thread.join().unwrap();
-        let stderr_text = stderr_thread.join().unwrap();
+        let stdout_lines = stdout_done.recv_timeout(Duration::from_secs(20)).expect("server stdout never closed");
+        let stderr_text = stderr_done.recv_timeout(Duration::from_secs(20)).expect("server stderr never closed");
 
         assert!(
             status.success(),

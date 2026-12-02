@@ -92,6 +92,45 @@ impl std::error::Error for StackError {}
 
 pub type Result<T> = std::result::Result<T, StackError>;
 
+/// Most characters an error shows of archive-controlled text, counted after escaping.
+pub const MAX_SHOWN_ARCHIVE_TEXT: usize = 200;
+
+/// Archive-controlled `text` (an entry name, a path inside an extracted bundle, a tar error) as
+/// an error shows it: each character
+/// escaped so that no control character reaches a terminal or log, and at most
+/// [`MAX_SHOWN_ARCHIVE_TEXT`] characters in all, ending in `...` when cut. A cut never splits an
+/// escape sequence.
+pub fn shown_archive_text(text: &str) -> String {
+    shown_archive_text_within(text, MAX_SHOWN_ARCHIVE_TEXT)
+}
+
+/// [`shown_archive_text`] in at most `budget` (at least 3) characters, for a message showing
+/// more than one piece of archive text within the one limit.
+pub fn shown_archive_text_within(text: &str, budget: usize) -> String {
+    shown_archive_chars_within(text.chars(), budget)
+}
+
+/// One pass that stops at the first character past `budget`, so the work is bounded by the
+/// budget, not by how long (or how escape-heavy) the archive made the text.
+pub(crate) fn shown_archive_chars_within(chars: impl Iterator<Item = char>, budget: usize) -> String {
+    let mut shown = String::new();
+    let (mut count, mut cut) = (0, 0);
+    for c in chars {
+        let len = c.escape_debug().count();
+        if count + len > budget {
+            shown.truncate(cut);
+            shown.push_str("...");
+            return shown;
+        }
+        shown.extend(c.escape_debug());
+        count += len;
+        if count + 3 <= budget {
+            cut = shown.len();
+        }
+    }
+    shown
+}
+
 pub fn io_error(context: impl fmt::Display, err: std::io::Error) -> StackError {
     StackError::new("io", format!("{context}: {err}"))
 }
