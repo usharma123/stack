@@ -2161,7 +2161,7 @@ fn wait_readable(fds: &[std::os::fd::RawFd], wait: Duration) -> io::Result<()> {
 /// meanwhile are passed on to the command's group and then end stack, as for [`output`].
 #[cfg(unix)]
 pub fn capture(command: &mut Command, timeout: Duration, limit: usize) -> io::Result<Captured> {
-    capture_with(command, timeout, limit, None, false)
+    capture_with(command, timeout, limit, None, false, false)
 }
 
 /// [`capture`] for a user's command (`exec --json`, `run --json`, MCP), with every value of
@@ -2182,14 +2182,23 @@ pub fn capture_redacted(command: &mut Command, timeout: Duration, limit: usize, 
     if redactor.is_some_and(|r| !r.conflicts.is_empty()) {
         return Err(io::Error::other("a granted value could be reproduced by its redaction marker, so output cannot be captured safely"));
     }
-    capture_with(command, timeout, limit, redactor, true)
+    capture_with(command, timeout, limit, redactor, true, false)
 }
 
-/// [`capture`] and [`capture_redacted`]: the command is named for forwarding (`passing` for a
-/// user's command, which a signal reaches without ending stack), and its group is killed when it
-/// is done, timed out, or stopped after a passed-on signal.
+/// [`capture_redacted`] with nothing to redact, for a command of stack's own that must leave
+/// nothing running however it ends: its session is swept also when it exits on its own,
+/// cleanly or not (a helper killed from outside, whose children run in groups of their own).
 #[cfg(unix)]
-fn capture_with(command: &mut Command, timeout: Duration, limit: usize, redactor: Option<&Redactor>, passing: bool) -> io::Result<Captured> {
+pub fn capture_swept(command: &mut Command, timeout: Duration, limit: usize) -> io::Result<Captured> {
+    capture_with(command, timeout, limit, None, true, true)
+}
+
+/// [`capture`], [`capture_redacted`] and [`capture_swept`]: the command is named for forwarding
+/// (`passing` for a user's command, which a signal reaches without ending stack), and its group
+/// is killed when it is done, timed out, or stopped after a passed-on signal; with `sweep`, its
+/// session is swept then too, as for a command cut short.
+#[cfg(unix)]
+fn capture_with(command: &mut Command, timeout: Duration, limit: usize, redactor: Option<&Redactor>, passing: bool, sweep: bool) -> io::Result<Captured> {
     use std::os::unix::process::CommandExt;
     forwarder()?;
     let held = forwarded_set();
@@ -2219,7 +2228,7 @@ fn capture_with(command: &mut Command, timeout: Duration, limit: usize, redactor
     let piped = set_mask(libc::SIG_SETMASK, &caller_mask).and_then(|_| {
         collect(&mut child, bounded(timeout), limit, redactor, passed, |child, cut_short| {
             let _ = set_mask(libc::SIG_BLOCK, &held);
-            retire(child, cut_short || cancelled(), true);
+            retire(child, cut_short || sweep || cancelled(), true);
             retired = true;
         })
     });
@@ -3995,6 +4004,11 @@ pub fn run_with_deadline(_: &mut Command, _: Duration) -> io::Result<DeadlineRun
 
 #[cfg(not(unix))]
 pub fn capture(command: &mut Command, timeout: Duration, limit: usize) -> io::Result<Captured> {
+    capture_redacted(command, timeout, limit, None)
+}
+
+#[cfg(not(unix))]
+pub fn capture_swept(command: &mut Command, timeout: Duration, limit: usize) -> io::Result<Captured> {
     capture_redacted(command, timeout, limit, None)
 }
 
