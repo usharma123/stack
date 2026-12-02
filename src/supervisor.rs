@@ -2809,12 +2809,16 @@ fn server_args(preset: &str, data_dir: &str, port: u16, secondary: &Secondary) -
 /// The version of the preset's server first on PATH, from its version output
 /// (`postgres (PostgreSQL) 17.12`, `Redis server v=8.10.3`, `Build Tag: v25.4.20`,
 /// `nats-server: v2.15.3`, `spicedb v1.57.1`).
-fn server_version(p: &Preset) -> std::result::Result<String, String> {
+fn server_version(p: &Preset, env: Option<&IndexMap<String, String>>) -> std::result::Result<String, String> {
     let args: &[&str] = match p.name {
         "cockroachdb" | "spicedb" => &["version"],
         _ => &["--version"],
     };
-    let out = std::process::Command::new(p.server)
+    let mut command = std::process::Command::new(p.server);
+    if let Some(env) = env {
+        command.env_clear().envs(env);
+    }
+    let out = command
         .args(args)
         .stdin(std::process::Stdio::null())
         .output()
@@ -2839,15 +2843,11 @@ pub fn parse_major(text: &str) -> Option<String> {
     parse_version(text).and_then(|v| v.split('.').next().map(str::to_string))
 }
 
-/// Make `data_dir` hold `p`'s data for the server on PATH, as mise's presets did: a fresh
-/// directory is initialised (Postgres: a copy of the template for this server and environment
-/// under `templates`, see [`crate::pgtemplate`], else `initdb -U postgres --auth=trust`, into a
-/// sibling directory renamed into place, so a failed one leaves nothing half made) and records
-/// the preset and major version; existing data must record the same, or it is refused, kept as
-/// it is. A server whose version is not exactly the pinned one (the pinned release's install
-/// was not found on the service's PATH, so another release was) initialises and opens nothing.
-pub fn init_data(p: &Preset, data_dir: &Path, pinned: Option<&str>, templates: Option<&Path>) -> std::result::Result<(), String> {
-    let version = server_version(p)?;
+/// What a fresh data directory of `p` records, `<preset>:<major>`, by the version of the server
+/// found on `env`'s PATH (with `env` as its whole environment; this process's when `None`). A
+/// server whose version is not exactly the pinned one is an error (see [`init_data`]).
+pub fn preset_marker(p: &Preset, pinned: Option<&str>, env: Option<&IndexMap<String, String>>) -> std::result::Result<String, String> {
+    let version = server_version(p, env)?;
     if let Some(pinned) = pinned.filter(|v| parse_version(v).as_deref() == Some(*v)) {
         if version != pinned {
             let tool = crate::provider::mise::preset_tool(p.name).unwrap_or(p.server);
@@ -2857,8 +2857,19 @@ pub fn init_data(p: &Preset, data_dir: &Path, pinned: Option<&str>, templates: O
             ));
         }
     }
-    let major = version.split('.').next().unwrap_or_default().to_string();
-    let marker = format!("{}:{}", p.name, major);
+    let major = version.split('.').next().unwrap_or_default();
+    Ok(format!("{}:{major}", p.name))
+}
+
+/// Make `data_dir` hold `p`'s data for the server on PATH, as mise's presets did: a fresh
+/// directory is initialised (Postgres: a copy of the template for this server and environment
+/// under `templates`, see [`crate::pgtemplate`], else `initdb -U postgres --auth=trust`, into a
+/// sibling directory renamed into place, so a failed one leaves nothing half made) and records
+/// the preset and major version; existing data must record the same, or it is refused, kept as
+/// it is. A server whose version is not exactly the pinned one (the pinned release's install
+/// was not found on the service's PATH, so another release was) initialises and opens nothing.
+pub fn init_data(p: &Preset, data_dir: &Path, pinned: Option<&str>, templates: Option<&Path>) -> std::result::Result<(), String> {
+    let marker = preset_marker(p, pinned, None)?;
     let fresh = match fs::read_dir(data_dir) {
         Ok(mut entries) => entries.next().is_none(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
