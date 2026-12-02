@@ -143,24 +143,8 @@ impl Supervisor {
 
     /// Wait until no supervisor holds the directory's lock (one holds it for life).
     fn until_no_supervisor(&self) {
-        assert!(fs::metadata(self.path().join("lock")).is_ok(), "no supervisor ever took the lock");
-        assert!(self.lock_released(Duration::from_secs(10)), "a supervisor still holds the lock");
-    }
-
-    /// Whether, within `limit`, no supervisor holds the directory's lock (or none ever took it).
-    /// Never panics, so it can run while a failed test unwinds.
-    fn lock_released(&self, limit: Duration) -> bool {
-        use std::os::fd::AsRawFd;
-        let Ok(lock) = fs::File::open(self.path().join("lock")) else { return true };
-        let deadline = Instant::now() + limit;
-        // SAFETY: flock on a descriptor this function owns.
-        while unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            if Instant::now() >= deadline {
-                return false;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-        true
+        let lock = fs::File::open(self.path().join("lock")).expect("no supervisor ever took the lock");
+        assert!(unlocked_within(&lock, Duration::from_secs(10)), "a supervisor still holds the lock");
     }
 
     /// Wait (up to `secs`) until `done` holds for the state.
@@ -192,9 +176,26 @@ impl Drop for Supervisor {
         let _ = fs::remove_file(self.path().join("spec.json"));
         self.wake();
         // Let it finish publishing its shutdown state before the directory is removed, so a
-        // failed test leaves nothing behind. Bounded, and silent if it never lets go.
-        let _ = self.lock_released(Duration::from_secs(20));
+        // failed test leaves nothing behind. Bounded, and silent (it may run while a failed
+        // test unwinds): no lock to open means no supervisor ever took it.
+        if let Ok(lock) = fs::File::open(self.path().join("lock")) {
+            let _ = unlocked_within(&lock, Duration::from_secs(20));
+        }
     }
+}
+
+/// Whether, within `limit`, `lock` can be taken: no supervisor holds it any more.
+fn unlocked_within(lock: &fs::File, limit: Duration) -> bool {
+    use std::os::fd::AsRawFd;
+    let deadline = Instant::now() + limit;
+    // SAFETY: flock on a descriptor the caller owns.
+    while unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    true
 }
 
 fn alive(pid: u32) -> bool {
