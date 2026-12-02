@@ -379,7 +379,7 @@ fn the_preset_clones_a_template_and_falls_back_to_initdb_when_it_cannot() {
 }
 
 /// A fake Postgres 17 install under `at` whose `initdb` records its pid in the returned file and
-/// never finishes; its `bin`.
+/// never finishes (and whose `postgres` leaves `at/probed` when asked its version); its `bin`.
 fn hanging_install(at: &Path) -> (PathBuf, PathBuf) {
     let install = at.canonicalize().unwrap().join("install");
     let bin = install.join("bin");
@@ -389,7 +389,7 @@ fn hanging_install(at: &Path) -> (PathBuf, PathBuf) {
     let pid_file = at.join("initdb.pid");
     let scripts = [
         ("initdb", format!("#!/bin/sh\necho 'initdb: waiting' >&2\necho $$ > '{}'\nexec sleep 60\n", pid_file.display())),
-        ("postgres", "#!/bin/sh\necho 'postgres (PostgreSQL) 17.2'\n".to_string()),
+        ("postgres", format!("#!/bin/sh\n: > '{}'\necho 'postgres (PostgreSQL) 17.2'\n", at.join("probed").display())),
     ];
     for (name, script) in scripts {
         std::fs::write(bin.join(name), script).unwrap();
@@ -401,15 +401,20 @@ fn hanging_install(at: &Path) -> (PathBuf, PathBuf) {
     (bin, pid_file)
 }
 
-/// `stack __preset postgres <data> 5432 - templates=<templates> warm=<budget_ms>`, as `stack
-/// install` runs it, with only `bin` on PATH.
-fn warm_command(bin: &Path, data: &Path, templates: &Path, budget_ms: u64) -> Command {
+/// `stack __preset postgres <data> 5432 - templates=<templates>`, with only `bin` on PATH: the
+/// warm command `stack install` runs, but for its `warm=<ms>,<parent pid>` ([`warm_arg`]).
+fn warm_command(bin: &Path, data: &Path, templates: &Path) -> Command {
     let mut command = Command::new(stack_bin());
     command
-        .args(["__preset", "postgres", data.to_str().unwrap(), "5432", "-", &format!("templates={}", templates.display()), &format!("warm={budget_ms}")])
+        .args(["__preset", "postgres", data.to_str().unwrap(), "5432", "-", &format!("templates={}", templates.display())])
         .env_clear()
         .env("PATH", format!("{}:/usr/bin:/bin", bin.display()));
     command
+}
+
+/// The warm argument for a budget of `ms` and the parent `pid` the helper must have.
+fn warm_arg(ms: u64, pid: u32) -> String {
+    format!("warm={ms},{pid}")
 }
 
 /// The pid `pid_file` records once it exists (within 20 s).
@@ -472,7 +477,7 @@ fn a_cancelled_warm_kills_its_initdb_and_publishes_nothing() {
     let started = Instant::now();
     let ran = {
         let _cancel = stack::process::cancellation_scope(Some(cancel));
-        stack::process::capture_redacted(&mut warm_command(&bin, &data, &templates, 60_000), Duration::from_secs(65), 4096, None).unwrap()
+        stack::process::capture_swept(warm_command(&bin, &data, &templates).arg(warm_arg(60_000, std::process::id())), Duration::from_secs(65), 4096).unwrap()
     };
     canceller.join().unwrap();
     assert!(ran.timed_out, "cancelled: {:?} {:?}", ran.exit_code, ran.stderr);
@@ -491,7 +496,7 @@ fn a_warm_stops_itself_when_its_budget_runs_out() {
     let (templates, data) = (tmp.path().join("templates"), tmp.path().join("data"));
     let started = Instant::now();
     // The settle window (2 s) comes out of the budget too.
-    let out = warm_command(&bin, &data, &templates, 3_000).stdin(Stdio::null()).output().unwrap();
+    let out = warm_command(&bin, &data, &templates).arg(warm_arg(3_000, std::process::id())).stdin(Stdio::null()).output().unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{stderr}");
     assert!(started.elapsed() < Duration::from_secs(15), "{:?}", started.elapsed());
@@ -510,12 +515,13 @@ fn a_warm_whose_parent_dies_stops_and_publishes_nothing() {
     let (bin, pid_file) = hanging_install(tmp.path());
     let (templates, data) = (tmp.path().join("templates"), tmp.path().join("data"));
     let helper_pid = tmp.path().join("helper.pid");
-    let warm = warm_command(&bin, &data, &templates, 60_000);
+    let warm = warm_command(&bin, &data, &templates);
     let argv: Vec<String> = std::iter::once(warm.get_program()).chain(warm.get_args()).map(|a| a.to_string_lossy().into_owned()).collect();
-    // A parent that starts the helper and waits for it, as install does.
+    // A parent that starts the helper, naming itself as its parent, and waits for it, as
+    // install does.
     let mut parent = Command::new("/bin/sh")
         .arg("-c")
-        .arg(format!("\"$@\" & echo $! > '{}'; wait", helper_pid.display()))
+        .arg(format!("\"$@\" \"warm=60000,$$\" & echo $! > '{}'; wait", helper_pid.display()))
         .arg("sh")
         .args(&argv)
         .env_clear()
@@ -530,6 +536,47 @@ fn a_warm_whose_parent_dies_stops_and_publishes_nothing() {
     parent.kill().unwrap();
     parent.wait().unwrap();
     assert_ends(helper, "the helper");
+    assert_ends(initdb, "initdb");
+    assert_nothing_published(&templates, &data);
+}
+
+/// A warm whose install died before it started (another process adopted it, so its parent is
+/// not the one it was told) builds nothing: it exits before even asking for the version.
+#[test]
+fn a_warm_started_after_its_install_died_builds_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (bin, pid_file) = hanging_install(tmp.path());
+    let (templates, data) = (tmp.path().join("templates"), tmp.path().join("data"));
+    // Never this test's pid: as if the install that named itself had died and this process
+    // adopted the helper.
+    let out = warm_command(&bin, &data, &templates).arg(warm_arg(60_000, 99_999_999)).stdin(Stdio::null()).output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("the install that started this warm (pid 99999999) has ended; nothing was built"), "{stderr}");
+    assert!(!tmp.path().join("probed").exists() && !pid_file.exists(), "no version probe, no initdb");
+    assert!(!templates.exists() && !data.exists());
+}
+
+/// The warm killed directly (not its install), while its `initdb` runs in a group of its own:
+/// the capture install runs it with sweeps its session, so `initdb` does not outlive it, the
+/// lock is free and nothing is published.
+#[test]
+fn a_warm_killed_directly_leaves_no_initdb_running() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (bin, pid_file) = hanging_install(tmp.path());
+    let (templates, data) = (tmp.path().join("templates"), tmp.path().join("data"));
+    let runner = {
+        let mut command = warm_command(&bin, &data, &templates);
+        command.arg(warm_arg(60_000, std::process::id()));
+        std::thread::spawn(move || stack::process::capture_swept(&mut command, Duration::from_secs(65), 4096).unwrap())
+    };
+    let initdb = wait_for_pid(&pid_file);
+    let ps = Command::new("ps").args(["-o", "ppid=", "-p", &initdb.to_string()]).output().unwrap();
+    let helper: i32 = String::from_utf8_lossy(&ps.stdout).trim().parse().unwrap();
+    // SAFETY: signals the helper this test started, still running (its initdb is).
+    assert_eq!(unsafe { libc::kill(helper, libc::SIGKILL) }, 0);
+    let ran = runner.join().unwrap();
+    assert_eq!(ran.signal, Some(libc::SIGKILL), "{:?}", ran.stderr);
     assert_ends(initdb, "initdb");
     assert_nothing_published(&templates, &data);
 }
