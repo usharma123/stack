@@ -621,6 +621,15 @@ fn main() -> ExitCode {
                             println!("{label}: {names}");
                         }
                     }
+                    if let Some(templates) = detail["postgres_template"].as_object() {
+                        for (service, t) in templates {
+                            let status = t["status"].as_str().unwrap_or_default();
+                            match t["reason"].as_str() {
+                                Some(why) => println!("{service:<12} postgres template {status}: {why}"),
+                                None => println!("{service:<12} postgres template {status}"),
+                            }
+                        }
+                    }
                 }
                 println!("installed; nothing started");
                 for w in &r.warnings {

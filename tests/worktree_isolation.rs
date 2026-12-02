@@ -343,3 +343,49 @@ fn a_running_command_keeps_down_purge_from_removing_data_while_services_stop() {
     assert_eq!((&down["confirmed"], &down["purge"]["complete"]), (&Value::Bool(true), &Value::Bool(true)), "{down}");
     assert!(data.iter().all(|d| !d.exists()), "{down}");
 }
+
+/// `stack install` builds the Postgres template the first `stack up` then clones (no build at
+/// the start), and says so: `built`, then `cached` once it exists. Where no template can be
+/// kept, install still succeeds, with a warning.
+#[test]
+fn install_builds_the_postgres_template_the_first_up_clones() {
+    if require_installs().is_none() {
+        eprintln!("skipping: no mise on PATH with Postgres 17 and Redis 8 installed");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().canonicalize().unwrap().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    std::fs::write(repo.join("stack.toml"), "[services.postgres]\npreset = 'postgres'\nversion = '17'\n").unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    let fleet = Fleet { dir, worktrees: vec![repo.clone()] };
+    fleet.ok(&repo, &["compile"]);
+    let template = |data: &Value| data["steps"].as_array().unwrap().iter().find(|s| s["step"] == "install").unwrap()["detail"]["postgres_template"]["postgres"].clone();
+
+    let first = fleet.ok(&repo, &["install"]);
+    assert_eq!(template(&first)["status"], "built", "{first}");
+    let built = PathBuf::from(template(&first)["dir"].as_str().unwrap());
+    assert!(built.join("template.json").is_file() && built.starts_with(fleet.dir.path().join("state/templates/postgres")), "{first}");
+    assert!(first.get("warnings").is_none(), "{first}");
+    let again = fleet.ok(&repo, &["install"]);
+    assert_eq!(template(&again), serde_json::json!({ "status": "cached", "dir": built }), "{again}");
+    // Human output says it too.
+    let human = String::from_utf8_lossy(&fleet.stack(&repo, &["install"]).stdout).into_owned();
+    assert!(human.contains("postgres     postgres template cached"), "{human}");
+
+    fleet.ok(&repo, &["up", "--timeout", "2m"]);
+    let logs = fleet.ok(&repo, &["logs", "postgres", "--grep", "stack: "]);
+    let lines: Vec<&str> = logs["lines"].as_array().unwrap().iter().filter_map(|l| l.as_str()).collect();
+    let cloned = format!("stack: initialised from the template in {} (", built.display());
+    assert!(lines.iter().any(|l| l.starts_with(&cloned) && !l.contains("built now, ")), "the first start cloned the template install built: {lines:?}");
+    assert_eq!(fleet.ok(&repo, &["down"])["confirmed"], true);
+
+    // Where templates cannot be kept, install warns and succeeds; nothing else changes.
+    let templates = fleet.dir.path().join("state/templates");
+    std::fs::remove_dir_all(&templates).unwrap();
+    std::fs::write(&templates, "").unwrap();
+    let warned = fleet.ok(&repo, &["install"]);
+    assert_eq!(template(&warned)["status"], "skipped", "{warned}");
+    let warnings = warned["warnings"].as_array().unwrap();
+    assert!(warnings.iter().any(|w| w.as_str().unwrap().starts_with("postgres template for postgres: not built (cannot create ")), "{warned}");
+}

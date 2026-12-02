@@ -2785,7 +2785,8 @@ pub struct InstallReport {
 }
 
 /// Install every locked tool and service binary without starting anything or recording a
-/// session: the compile, trust, socket preflight and install steps of `up`, and nothing after.
+/// session: the compile, trust, socket preflight and install steps of `up`, and nothing after
+/// but the Postgres templates its first start would build ([`warm_templates`]).
 /// Locked like `up`: a missing or stale pin is `lock_outdated`, never resolved here.
 pub fn install(ctx: &Ctx) -> Result<InstallReport> {
     let mut steps = Steps::default();
@@ -2805,12 +2806,65 @@ pub fn install(ctx: &Ctx) -> Result<InstallReport> {
         Err(e) => return Err(steps.fail("install", e, false)),
     };
     steps.begin("install");
-    match install_partitioned(ctx, &plan, &report, recorded_trust) {
-        Ok(detail) => steps.ok("install", detail),
+    let mut warnings = match install_partitioned(ctx, &plan, &report, recorded_trust) {
+        Ok(mut detail) => {
+            let (templates, warnings) = warm_templates(ctx, &report);
+            if !templates.is_empty() {
+                detail["postgres_template"] = json!(templates);
+            }
+            steps.ok("install", detail);
+            warnings
+        }
         Err(e) => return Err(steps.fail("install", e, false)),
-    }
-    let warnings = steps.skills(ctx, &report);
+    };
+    warnings.extend(steps.skills(ctx, &report));
     Ok(InstallReport { steps: steps.0, ports: report.ports, versions: report.versions, warnings })
+}
+
+/// Build the Postgres template each Postgres preset service of `report` will be made from (see
+/// [`crate::pgtemplate::warm`]), with the environment `up` gives the service
+/// ([`service_specs`]), so its first start clones one. Best effort: by service, what became of
+/// its template (`built`, `cached` or `skipped`, with the reason), and a warning for each that
+/// failed. Nothing is looked up for a stack without a Postgres preset whose release has a
+/// verified layout.
+fn warm_templates(ctx: &Ctx, report: &Report) -> (IndexMap<String, Value>, Vec<String>) {
+    let mut out = IndexMap::new();
+    let mut warnings = Vec::new();
+    let pinned = |name: &str| report.versions.iter().find(|v| v.kind == "service" && v.name == name).and_then(|v| v.resolved.clone());
+    let wanted: Vec<(&String, Option<String>)> = report
+        .stack
+        .services
+        .iter()
+        .filter(|(_, entry)| entry.value.preset.as_deref() == Some("postgres"))
+        .map(|(name, _)| (name, pinned(name)))
+        .filter(|(_, pinned)| pinned.as_deref().and_then(supervisor::parse_major).is_none_or(|major| crate::pgtemplate::LAYOUTS.iter().any(|l| major.parse() == Ok(l.major))))
+        .collect();
+    if wanted.is_empty() {
+        return (out, warnings);
+    }
+    let specs = provider_env(ctx, report).and_then(|env| service_specs(ctx, report, &env));
+    let root = crate::pgtemplate::root(&ctx.state);
+    let preset = supervisor::preset("postgres").expect("postgres is a preset");
+    for (name, pinned) in wanted {
+        let warmed = match &specs {
+            Err(e) => Err(e.message.clone()),
+            Ok(specs) => specs.get(name).ok_or_else(|| "it has no port".to_string()).and_then(|spec| {
+                let marker = supervisor::preset_marker(&preset, pinned.as_deref(), Some(&spec.env))?;
+                crate::pgtemplate::warm(&root, &marker, &|key: &str| spec.env.get(key).map(std::ffi::OsString::from))
+            }),
+        };
+        let entry = match warmed {
+            Ok(crate::pgtemplate::Warmed::Built(dir)) => json!({ "status": "built", "dir": dir }),
+            Ok(crate::pgtemplate::Warmed::Cached(dir)) => json!({ "status": "cached", "dir": dir }),
+            Ok(crate::pgtemplate::Warmed::Skipped(why)) => json!({ "status": "skipped", "reason": why }),
+            Err(why) => {
+                warnings.push(format!("postgres template for {name}: not built ({why}); its first `stack up` builds it"));
+                json!({ "status": "skipped", "reason": why })
+            }
+        };
+        out.insert(name.clone(), entry);
+    }
+    (out, warnings)
 }
 
 /// What the install step will do, decided before anything is installed.
