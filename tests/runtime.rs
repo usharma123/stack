@@ -746,66 +746,100 @@ fn a_finished_command_that_cannot_be_recorded_says_so_and_keeps_the_session_busy
     fixture.ok(&["down"]);
 }
 
+/// A command that cannot start releases its execution at once, so no other process can be
+/// told to take the project lock between the two: by the time it sees the execution
+/// registered, the release may be over. The lock is therefore held by the process that runs
+/// the command, between planning it (which registers the execution) and running it, through
+/// what both `exec --json` and the MCP server's `stack_exec` call to do so. That process is
+/// [`cannot_start_cannot_record_holder`], in the fixture's environment.
 #[test]
 fn a_command_that_cannot_start_and_cannot_be_recorded_says_so_with_its_error() {
     let fixture = Fixture::new();
     fixture.ok(&["up"]);
-    let app = fixture.dir.path().join("app").canonicalize().unwrap();
-    let state = fixture.dir.path().join("state");
     let index = fixture.session_paths().pop().unwrap();
-    fs::write(state.join("completed"), "").unwrap();
+    // No completion record can be written: where they go is a file.
+    fs::write(fixture.dir.path().join("state/completed"), "").unwrap();
     let missing = "/nonexistent/stack-review-command";
-    // The command fails to start at once, so the lock is taken the moment it is registered.
-    let hold = || {
-        let (state, app, index) = (state.clone(), app.clone(), index.clone());
-        thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while read_value(&index)["active_executions"].as_object().is_none_or(|e| e.is_empty()) {
-                assert!(Instant::now() < deadline, "execution never registered");
-            }
-            let _lock = stack::state::project_lock(&state, &app).unwrap();
-            thread::sleep(Duration::from_secs(3));
-        })
-    };
-    // Should the release take the lock first all the same, it is recorded at once, so the case
-    // is tried again: a release that failed leaves its execution recorded.
-    let contended = |run: &mut dyn FnMut() -> Value| -> Value {
-        for _ in 0..5 {
-            let holder = hold();
-            let error = run();
-            holder.join().unwrap();
-            if !read_value(&index)["active_executions"].as_object().unwrap().is_empty() || !error["details"].is_null() {
-                return error;
-            }
-        }
-        panic!("the release always took the lock first");
-    };
-    let check = |route: &str, error: &Value| {
-        assert_eq!(error["code"], "exec_failed", "{route}: {error}");
-        assert!(error["message"].as_str().unwrap().contains(missing), "{route}: {error}");
-        let warning = error["details"][0]["warnings"][0].as_str().unwrap_or_else(|| panic!("{route}: {error}"));
-        assert!(warning.contains("still recorded as running") && warning.contains("stack down"), "{route}: {warning}");
-        assert_eq!(read_value(&index)["active_executions"].as_object().unwrap().len(), 1, "{route}");
-    };
+    // Unrecorded or not, both routes report that it cannot start.
+    let out = fixture.command(&["--json", "exec", "--", missing]).output().unwrap();
+    let error = json_result(&out)["error"].clone();
+    assert!(!out.status.success() && error["code"] == "exec_failed" && error["message"].as_str().unwrap().contains(missing), "cli: {error}");
     let mut server = Server::start(&fixture);
-    let error = contended(&mut || server.call("stack_exec", json!({ "command": [missing] }))["error"].clone());
-    check("mcp", &error);
-    let result = server.call("stack_up", json!({}));
-    assert_eq!(result["error"]["code"], "session_busy", "{result}");
+    let error = server.call("stack_exec", json!({ "command": [missing] }))["error"].clone();
+    assert!(error["code"] == "exec_failed" && error["message"].as_str().unwrap().contains(missing), "mcp: {error}");
     server.close();
-    // The same through `exec --json`.
-    let mut session = read_value(&index);
-    session["active_executions"] = json!({});
-    for path in fixture.session_paths() {
-        fs::write(&path, session.to_string()).unwrap();
+    assert_eq!(read_value(&index)["active_executions"], json!({}), "an uncontended release forgets the execution");
+
+    let report = fixture.dir.path().join("holder-report.json");
+    let mut holder = Command::new(std::env::current_exe().unwrap());
+    holder.args(["--exact", "cannot_start_cannot_record_holder", "--ignored", "--test-threads", "1", "--nocapture"]);
+    // The environment every `stack` of this fixture runs in.
+    for (name, value) in fixture.command(&[]).get_envs() {
+        match value {
+            Some(value) => holder.env(name, value),
+            None => holder.env_remove(name),
+        };
     }
-    let error = contended(&mut || {
-        let out = fixture.command(&["--json", "exec", "--", missing]).output().unwrap();
-        assert!(!out.status.success());
-        json_result(&out)["error"].clone()
-    });
-    check("cli", &error);
+    // Its output goes to a file and its wait is bounded: a release that never returned must
+    // fail this test, not hold it.
+    let log = fixture.dir.path().join("holder.log");
+    let mut holder = holder
+        .env("CANNOT_RECORD_APP", fixture.dir.path().join("app").canonicalize().unwrap())
+        .env("CANNOT_RECORD_COMMAND", missing)
+        .env("CANNOT_RECORD_REPORT", &report)
+        .stdin(Stdio::null())
+        .stdout(fs::File::create(&log).unwrap())
+        .stderr(fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = holder.try_wait().unwrap() {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            let _ = holder.kill();
+            let _ = holder.wait();
+            break None;
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    let shown = fs::read_to_string(&log).unwrap_or_default();
+    assert!(status.is_some_and(|s| s.success()) && report.exists(), "the holder failed ({status:?}):\n{shown}");
+    let reported = read_value(&report);
+    // The error that kept it from starting stands, with the warning beside it.
+    let error = &reported["error"];
+    assert_eq!(error["code"], "exec_failed", "{reported}");
+    assert!(error["message"].as_str().unwrap().contains(missing), "{reported}");
+    let warning = error["details"][0]["warnings"][0].as_str().unwrap_or_else(|| panic!("{reported}"));
+    assert!(warning.contains("still recorded as running") && warning.contains("stack down"), "{warning}");
+    // Nothing claims it finished: the session stayed busy while that process lived.
+    assert_eq!(reported["up_while_alive"]["error"]["code"], "session_busy", "{reported}");
+    assert_eq!(read_value(&index)["active_executions"].as_object().unwrap().len(), 1);
     fixture.ok(&["down"]);
+}
+
+/// The process of the test above that plans the command, takes the project lock and only then
+/// runs the command: its release cannot have the lock, whatever the scheduler does. It reports
+/// the command's error, and what `up` says while it still lives, to `CANNOT_RECORD_REPORT`.
+#[test]
+#[ignore = "a helper process of a_command_that_cannot_start_and_cannot_be_recorded_says_so_with_its_error"]
+fn cannot_start_cannot_record_holder() {
+    let Some(app) = std::env::var_os("CANNOT_RECORD_APP").map(std::path::PathBuf::from) else { return };
+    let var = |name: &str| std::env::var_os(name).unwrap_or_else(|| panic!("{name} is not set"));
+    let ctx = stack::session::Ctx { root: app.clone(), state: var("STACK_STATE_DIR").into(), cache: var("STACK_CACHE_DIR").into() };
+    let command = [var("CANNOT_RECORD_COMMAND").into_string().unwrap()];
+    let mut plan = stack::session::plan_exec(&ctx, &command, &stack::session::Require::Nothing).unwrap();
+    let lock = stack::state::project_lock(&ctx.state, &ctx.root).unwrap();
+    let error = stack::mcp::run_and_finish(&ctx, &mut plan, Duration::from_secs(30)).unwrap_err();
+    drop(lock);
+    let stack = std::env::var("STACK_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_stack").to_string());
+    let up = Command::new(stack).arg("-C").arg(&app).args(["--json", "up"]).stdin(Stdio::null()).output().unwrap();
+    let report = json!({
+        "error": { "code": error.code, "message": error.message, "details": error.details },
+        "up_while_alive": json_result(&up),
+    });
+    fs::write(var("CANNOT_RECORD_REPORT"), report.to_string()).unwrap();
 }
 
 /// Record `token` as executing for this (live) test process, in both session files.
