@@ -143,14 +143,24 @@ impl Supervisor {
 
     /// Wait until no supervisor holds the directory's lock (one holds it for life).
     fn until_no_supervisor(&self) {
+        assert!(fs::metadata(self.path().join("lock")).is_ok(), "no supervisor ever took the lock");
+        assert!(self.lock_released(Duration::from_secs(10)), "a supervisor still holds the lock");
+    }
+
+    /// Whether, within `limit`, no supervisor holds the directory's lock (or none ever took it).
+    /// Never panics, so it can run while a failed test unwinds.
+    fn lock_released(&self, limit: Duration) -> bool {
         use std::os::fd::AsRawFd;
-        let lock = fs::File::open(self.path().join("lock")).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let Ok(lock) = fs::File::open(self.path().join("lock")) else { return true };
+        let deadline = Instant::now() + limit;
         // SAFETY: flock on a descriptor this function owns.
         while unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            assert!(Instant::now() < deadline, "a supervisor still holds the lock");
+            if Instant::now() >= deadline {
+                return false;
+            }
             thread::sleep(Duration::from_millis(10));
         }
+        true
     }
 
     /// Wait (up to `secs`) until `done` holds for the state.
@@ -181,6 +191,9 @@ impl Drop for Supervisor {
         // A supervisor whose spec is gone stops everything and exits.
         let _ = fs::remove_file(self.path().join("spec.json"));
         self.wake();
+        // Let it finish publishing its shutdown state before the directory is removed, so a
+        // failed test leaves nothing behind. Bounded, and silent if it never lets go.
+        let _ = self.lock_released(Duration::from_secs(20));
     }
 }
 
