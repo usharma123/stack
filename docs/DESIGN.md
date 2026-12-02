@@ -769,9 +769,11 @@ output (mise's answer when no release matches) is an error, not a version.
   be undone, judged by which directory is where, before it commits), then write the init
   markers in one write and bind the record to the new directories. Copies clone where the
   filesystem can (`clonefile` of the tree on macOS, `FICLONE` per file on Linux) and report
-  which (`clonefile`, `reflink`, or `copy` when any file was copied in full, with a warning
-  giving the bytes copied); `doctor`'s advisory `storage` check probes the state directory for
-  clones and flags data directories on another volume than the store. Restored data carries the
+  which (`clonefile`, `reflink`, or `copy` when any file was read and written again, with a
+  warning giving those bytes; the fallback is a plain byte copy, never `std::fs::copy`, which
+  may clone through `fclonefileat` or `copy_file_range` and make the report wrong); `doctor`'s
+  advisory `storage` check probes the project's snapshot store (or the nearest state directory
+  it will be made in) for clones and flags data directories on another volume than the store. Restored data carries the
   init state it was saved with (done, failed with the tasks completed, or none). The instance check compares the server's
   reported directory (from `-D`/`--dir`, not stored in the data) with the supervisor's, so
   restored data verifies as the restoring checkout's. See [service data](user/data.md).

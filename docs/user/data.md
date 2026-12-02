@@ -153,8 +153,9 @@ The MCP tools are `stack_snapshot_save`, `stack_snapshot_restore`, `stack_snapsh
 - **Copy-on-write** where the filesystem supports it: `clonefile` of the whole directory on
   APFS, and on Linux a reflink of each file (`FICLONE`) on Btrfs and XFS (`reflink=1`). Each
   copied service reports how in its `copy` field: `clonefile`, `reflink` (every file shared),
-  or `copy`. A `copy` wrote some or all of the data again, taking its time and space; it adds a
-  warning naming the service and the bytes copied (`warnings` in `--json`, `warning:` lines on
+  or `copy`. A `copy` read and wrote some or all of the data again (never handed to a
+  copy routine that might clone it quietly), taking its time and space; it adds a warning
+  naming the service and the bytes actually copied (`warnings` in `--json`, `warning:` lines on
   stderr otherwise). A clone cannot cross volumes, so keep `$STACK_STATE_DIR` (which holds the
   snapshots) and the data directories on one volume; `stack doctor`'s `storage` check tells you
   whether they can clone. Files describing one run of a server (`postmaster.pid`,
