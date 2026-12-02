@@ -921,7 +921,7 @@ fn copy_dir(src: &Path, dst: &Path, reflinked: &mut bool) -> std::io::Result<()>
         if m.is_dir() {
             copy_dir(&from, &to, reflinked)?;
         } else if m.is_file() {
-            *reflinked &= crate::cow::clone_file(&from, &to, m.mode())?;
+            *reflinked &= crate::cow::clone_file(&from, &to, m.mode())? == crate::cow::Cloned::Reflinked;
         } else {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{} is not a regular file or directory", from.display())));
         }

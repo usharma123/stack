@@ -1,39 +1,65 @@
 //! Copy-on-write file cloning, shared by the Postgres template ([`crate::pgtemplate`]) and
-//! snapshots ([`crate::snapshot`]), and the probe `stack doctor` runs on the state directory.
+//! snapshots ([`crate::snapshot`]), and the probe `stack doctor` runs on the snapshot store.
 
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
+/// What [`clone_file`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cloned {
+    /// The file shares `from`'s extents (Linux `FICLONE`).
+    Reflinked,
+    /// Every byte was read and written again: this many.
+    Copied(u64),
+}
+
 /// Copy the regular file `from` to `to` (which must not exist), with the permission bits of
 /// `mode`. On Linux the file is first reflinked (`FICLONE`, which Btrfs and XFS support), sharing
-/// `from`'s extents; anywhere else, or where the filesystem refuses, every byte is copied.
-/// `Ok(true)` when it was reflinked.
-pub fn clone_file(from: &Path, to: &Path, mode: u32) -> io::Result<bool> {
+/// `from`'s extents; anywhere else, or where the filesystem refuses, every byte is read and
+/// written again: never `std::fs::copy`, which may clone (`fclonefileat`, `copy_file_range`) so
+/// that a reported copy would not be one. `from` is opened without following a link and must be
+/// a regular file; `to` stays open from its exclusive creation until its mode is set.
+pub fn clone_file(from: &Path, to: &Path, mode: u32) -> io::Result<Cloned> {
+    use std::os::unix::fs::OpenOptionsExt;
     let mode = mode & 0o7777;
-    #[cfg(target_os = "linux")]
-    let reflinked = {
-        use std::os::fd::AsRawFd;
-        use std::os::unix::fs::OpenOptionsExt;
-        let source = fs::File::open(from)?;
-        let dest = fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(to)?;
-        // SAFETY: two valid open descriptors; FICLONE shares the source's extents or fails.
-        let shared = unsafe { libc::ioctl(dest.as_raw_fd(), libc::FICLONE, source.as_raw_fd()) } == 0;
-        if !shared {
-            drop(dest);
-            fs::remove_file(to)?;
-        }
-        shared
-    };
-    #[cfg(not(target_os = "linux"))]
-    let reflinked = false;
-    if !reflinked {
-        fs::copy(from, to)?;
+    // Never blocks on a FIFO put in its place since it was checked; refused unless regular.
+    let source = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(from)?;
+    if !source.metadata()?.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{} is not a regular file", from.display())));
     }
-    // Set whatever the umask took off at creation.
-    fs::set_permissions(to, fs::Permissions::from_mode(mode))?;
-    Ok(reflinked)
+    let mut dest = fs::OpenOptions::new().write(true).create_new(true).mode(mode & 0o700).open(to)?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: two valid open descriptors; FICLONE shares the source's extents or fails,
+        // leaving the new file empty.
+        if unsafe { libc::ioctl(dest.as_raw_fd(), libc::FICLONE, source.as_raw_fd()) } == 0 {
+            dest.set_permissions(fs::Permissions::from_mode(mode))?;
+            return Ok(Cloned::Reflinked);
+        }
+    }
+    let copied = byte_copy(&source, &mut dest)?;
+    dest.set_permissions(fs::Permissions::from_mode(mode))?;
+    Ok(Cloned::Copied(copied))
+}
+
+/// Read and write every byte: no `io::copy`, which hands file-to-file copies to the kernel.
+fn byte_copy(mut source: &fs::File, dest: &mut fs::File) -> io::Result<u64> {
+    use std::io::{Read, Write};
+    let mut buf = vec![0u8; 1 << 20];
+    let mut total = 0u64;
+    loop {
+        let n = match source.read(&mut buf) {
+            Ok(0) => return Ok(total),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        dest.write_all(&buf[..n])?;
+        total += n as u64;
+    }
 }
 
 /// Whether a directory's filesystem clones files copy-on-write, as [`probe`] found it.
@@ -123,11 +149,22 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (from, to) = (dir.path().join("a"), dir.path().join("b"));
         fs::write(&from, b"data").unwrap();
-        clone_file(&from, &to, 0o100_666).unwrap();
+        let cloned = clone_file(&from, &to, 0o100_666).unwrap();
+        assert!(matches!(cloned, Cloned::Reflinked | Cloned::Copied(4)), "{cloned:?}");
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(cloned, Cloned::Copied(4), "only Linux reflinks a single file");
         assert_eq!(fs::read(&to).unwrap(), b"data");
         assert_eq!(fs::metadata(&to).unwrap().permissions().mode() & 0o7777, 0o666, "the umask does not narrow it");
-        #[cfg(target_os = "linux")]
         assert!(clone_file(&from, &to, 0o600).is_err(), "never over an existing file");
+        // Neither a link nor a FIFO is followed or blocked on.
+        std::os::unix::fs::symlink(&from, dir.path().join("link")).unwrap();
+        assert!(clone_file(&dir.path().join("link"), &dir.path().join("c"), 0o600).is_err());
+        let fifo = dir.path().join("fifo");
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert_eq!(clone_file(&fifo, &dir.path().join("d"), 0o600).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert!(!dir.path().join("c").exists() && !dir.path().join("d").exists());
     }
 
     #[test]
@@ -145,8 +182,9 @@ mod tests {
     fn the_probe_leaves_nothing_behind_and_tolerates_what_it_cannot_write() {
         let dir = tempfile::tempdir().unwrap();
         let found = probe(dir.path());
-        #[cfg(target_os = "macos")]
-        assert_eq!(found, Support::Yes("clonefile"), "APFS clones");
+        if cfg!(target_os = "macos") {
+            assert_eq!(found, Support::Yes("clonefile"), "APFS clones");
+        }
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0, "the probe cleaned up");
 
         let missing = dir.path().join("missing");

@@ -128,6 +128,11 @@ fn store(state: &Path, project: &ProjectId) -> PathBuf {
     state.join("snapshots").join(&project.id)
 }
 
+/// Where the snapshots of the project at `root` are kept (made on the first save).
+pub fn store_dir(state: &Path, root: &Path) -> PathBuf {
+    store(state, &project_id(root))
+}
+
 fn store_lock(state: &Path, project: &ProjectId) -> Result<FileLock> {
     FileLock::acquire(&state.join("snapshots").join(format!("{}.lock", project.id)))
 }
@@ -773,11 +778,12 @@ fn copy_dir(src: &Path, dst: &Path, top: bool, tally: &mut CopyTally) -> Result<
         if m.is_dir() {
             copy_dir(&from, &to, false, tally)?;
         } else if m.is_file() {
-            if crate::cow::clone_file(&from, &to, m.mode()).map_err(|e| io_error(from.display(), e))? {
-                tally.reflinked += 1;
-            } else {
-                tally.copied += 1;
-                tally.bytes += m.len();
+            match crate::cow::clone_file(&from, &to, m.mode()).map_err(|e| io_error(from.display(), e))? {
+                crate::cow::Cloned::Reflinked => tally.reflinked += 1,
+                crate::cow::Cloned::Copied(bytes) => {
+                    tally.copied += 1;
+                    tally.bytes += bytes;
+                }
             }
         } else {
             return Err(StackError::new("snapshot_unsupported", format!("{} is not a regular file or directory", from.display())));
