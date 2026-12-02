@@ -746,6 +746,38 @@ fn a_finished_command_that_cannot_be_recorded_says_so_and_keeps_the_session_busy
     fixture.ok(&["down"]);
 }
 
+/// What `command` wrote and how it ended, as `Command::output` gives them, but bounded: a
+/// command still running after `limit` is killed and reaped, and fails the test. Its output
+/// (and `input`, if any) goes through files named `what` in `dir`, so nothing that outlives it
+/// can hold a read open.
+fn output_within(command: &mut Command, input: Option<&str>, dir: &Path, what: &str, limit: Duration) -> Output {
+    let file = |kind: &str| dir.join(format!("{what}.{kind}"));
+    match input {
+        Some(input) => {
+            fs::write(file("in"), input).unwrap();
+            command.stdin(fs::File::open(file("in")).unwrap());
+        }
+        None => {
+            command.stdin(Stdio::null());
+        }
+    }
+    let mut child = command.stdout(fs::File::create(file("out")).unwrap()).stderr(fs::File::create(file("err")).unwrap()).spawn().unwrap();
+    let deadline = Instant::now() + limit;
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let shown = |kind: &str| fs::read_to_string(file(kind)).unwrap_or_default();
+            panic!("{what} did not end within {limit:?}; killed\nstdout:\n{}\nstderr:\n{}", shown("out"), shown("err"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    Output { status, stdout: fs::read(file("out")).unwrap(), stderr: fs::read(file("err")).unwrap() }
+}
+
 /// A command that cannot start releases its execution at once, so no other process can be
 /// told to take the project lock between the two: by the time it sees the execution
 /// registered, the release may be over. The lock is therefore held by the process that runs
@@ -760,14 +792,20 @@ fn a_command_that_cannot_start_and_cannot_be_recorded_says_so_with_its_error() {
     // No completion record can be written: where they go is a file.
     fs::write(fixture.dir.path().join("state/completed"), "").unwrap();
     let missing = "/nonexistent/stack-review-command";
-    // Unrecorded or not, both routes report that it cannot start.
-    let out = fixture.command(&["--json", "exec", "--", missing]).output().unwrap();
+    // Unrecorded or not, both routes report that it cannot start. Every process this test
+    // starts from here on is given a bound: a release that never returned fails the test.
+    let (scratch, limit) = (fixture.dir.path(), Duration::from_secs(60));
+    let out = output_within(&mut fixture.command(&["--json", "exec", "--", missing]), None, scratch, "cli-exec", limit);
     let error = json_result(&out)["error"].clone();
     assert!(!out.status.success() && error["code"] == "exec_failed" && error["message"].as_str().unwrap().contains(missing), "cli: {error}");
-    let mut server = Server::start(&fixture);
-    let error = server.call("stack_exec", json!({ "command": [missing] }))["error"].clone();
-    assert!(error["code"] == "exec_failed" && error["message"].as_str().unwrap().contains(missing), "mcp: {error}");
-    server.close();
+    // One call, then the end of its input: the server answers and exits.
+    let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"stack_exec","arguments":{
+        "dir": scratch.join("app"), "command": [missing]}}});
+    let out = output_within(&mut fixture.command(&["mcp"]), Some(&format!("{call}\n")), scratch, "mcp-exec", limit);
+    let answers = String::from_utf8_lossy(&out.stdout).into_owned();
+    let answer = answers.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok()).find(|answer| answer["id"] == 1);
+    let error = answer.unwrap_or_else(|| panic!("the server never answered: {answers}"))["result"]["structuredContent"]["error"].clone();
+    assert!(out.status.success() && error["code"] == "exec_failed" && error["message"].as_str().unwrap().contains(missing), "mcp: {error}");
     assert_eq!(read_value(&index)["active_executions"], json!({}), "an uncontended release forgets the execution");
 
     let report = fixture.dir.path().join("holder-report.json");
@@ -780,32 +818,13 @@ fn a_command_that_cannot_start_and_cannot_be_recorded_says_so_with_its_error() {
             None => holder.env_remove(name),
         };
     }
-    // Its output goes to a file and its wait is bounded: a release that never returned must
-    // fail this test, not hold it.
-    let log = fixture.dir.path().join("holder.log");
-    let mut holder = holder
+    holder
         .env("CANNOT_RECORD_APP", fixture.dir.path().join("app").canonicalize().unwrap())
         .env("CANNOT_RECORD_COMMAND", missing)
-        .env("CANNOT_RECORD_REPORT", &report)
-        .stdin(Stdio::null())
-        .stdout(fs::File::create(&log).unwrap())
-        .stderr(fs::File::create(&log).unwrap())
-        .spawn()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let status = loop {
-        if let Some(status) = holder.try_wait().unwrap() {
-            break Some(status);
-        }
-        if Instant::now() >= deadline {
-            let _ = holder.kill();
-            let _ = holder.wait();
-            break None;
-        }
-        thread::sleep(Duration::from_millis(20));
-    };
-    let shown = fs::read_to_string(&log).unwrap_or_default();
-    assert!(status.is_some_and(|s| s.success()) && report.exists(), "the holder failed ({status:?}):\n{shown}");
+        .env("CANNOT_RECORD_REPORT", &report);
+    let out = output_within(&mut holder, None, scratch, "holder", limit);
+    let shown = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success() && report.exists(), "the holder failed ({:?}):\n{shown}", out.status);
     let reported = read_value(&report);
     // The error that kept it from starting stands, with the warning beside it.
     let error = &reported["error"];
@@ -834,7 +853,9 @@ fn cannot_start_cannot_record_holder() {
     let error = stack::mcp::run_and_finish(&ctx, &mut plan, Duration::from_secs(30)).unwrap_err();
     drop(lock);
     let stack = std::env::var("STACK_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_stack").to_string());
-    let up = Command::new(stack).arg("-C").arg(&app).args(["--json", "up"]).stdin(Stdio::null()).output().unwrap();
+    // Bounded well inside the wait the test gives this process, which so never leaves it behind.
+    let scratch = Path::new(&var("CANNOT_RECORD_REPORT")).parent().unwrap().to_path_buf();
+    let up = output_within(Command::new(stack).arg("-C").arg(&app).args(["--json", "up"]), None, &scratch, "holder-up", Duration::from_secs(20));
     let report = json!({
         "error": { "code": error.code, "message": error.message, "details": error.details },
         "up_while_alive": json_result(&up),
