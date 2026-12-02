@@ -380,7 +380,9 @@ fn the_preset_clones_a_template_and_falls_back_to_initdb_when_it_cannot() {
 
 /// A fake Postgres 17 install under `at` whose `initdb` records its pid in the returned file and
 /// never ends by itself (and whose `postgres` leaves `at/probed` when asked its version); its `bin`.
+/// What never ends follows a file under `at`, so it names `at` for [`Owned`] as long as it lives.
 fn hanging_install(at: &Path) -> (PathBuf, PathBuf) {
+    std::fs::write(at.join("held"), "").unwrap();
     let install = at.canonicalize().unwrap().join("install");
     let bin = install.join("bin");
     for dir in ["bin", "lib", "share/extension", "share/timezonesets"] {
@@ -388,7 +390,7 @@ fn hanging_install(at: &Path) -> (PathBuf, PathBuf) {
     }
     let pid_file = at.join("initdb.pid");
     let scripts = [
-        ("initdb", format!("#!/bin/sh\necho 'initdb: waiting' >&2\necho $$ > '{}'\nexec tail -f /dev/null\n", pid_file.display())),
+        ("initdb", format!("#!/bin/sh\necho 'initdb: waiting' >&2\necho $$ > '{}'\nexec tail -f '{}'\n", pid_file.display(), at.join("held").display())),
         ("postgres", format!("#!/bin/sh\n: > '{}'\necho 'postgres (PostgreSQL) 17.2'\n", at.join("probed").display())),
     ];
     for (name, script) in scripts {
@@ -447,33 +449,102 @@ fn assert_ends(pid: i32, what: &str) {
     assert!(gone.is_some(), "{what} {pid} is still running");
 }
 
+/// Every process now: its pid and its command line.
+fn processes() -> std::io::Result<Vec<(i32, String)>> {
+    let ps = Command::new("ps").args(["-axwwo", "pid=,command="]).stdin(Stdio::null()).output()?;
+    if !ps.status.success() {
+        return Err(std::io::Error::other(format!("ps: {}", String::from_utf8_lossy(&ps.stderr))));
+    }
+    let text = String::from_utf8_lossy(&ps.stdout);
+    let lines = text.lines().filter_map(|line| {
+        let (pid, command) = line.trim_start().split_once(' ').unwrap_or((line.trim(), ""));
+        Some((pid.parse().ok()?, command.to_string()))
+    });
+    Ok(lines.collect())
+}
+
+/// Whether `pid` is in `session`.
+fn in_session(pid: i32, session: i32) -> bool {
+    // SAFETY: getsid only reads the session of a process, if there is one.
+    unsafe { libc::getsid(pid) == session }
+}
+
 /// The processes in `session` now. One that forks and exits between the listing and the
 /// lookup is missed, which the fixtures here (each one pid until it is killed) do not do.
 fn session_members(session: i32) -> Vec<i32> {
-    let ps = Command::new("ps").args(["-axo", "pid="]).output().unwrap();
-    assert!(ps.status.success(), "ps: {}", String::from_utf8_lossy(&ps.stderr));
-    String::from_utf8_lossy(&ps.stdout)
-        .split_whitespace()
-        .filter_map(|pid| pid.parse().ok())
-        // SAFETY: getsid only reads the session of a process, if there is one.
-        .filter(|pid| unsafe { libc::getsid(*pid) } == session)
-        .collect()
+    processes().unwrap().into_iter().map(|(pid, _)| pid).filter(|pid| in_session(*pid, session)).collect()
+}
+
+/// What a warm test started, killed when the test ends, however it ends: a failed assertion
+/// must not leave a helper or a fixture that never ends by itself running. Made before the
+/// helper is started and after the test's directory (so dropped before it). Owned are the
+/// processes whose command line names the test's directory, which only this test's do (the
+/// helper by its data and template directories, a fixture by its script and then by the file
+/// it follows, recorded or not, in whichever session and group), and whatever is in a session
+/// [`Owned::spawn_in_own_session`] made. Nothing is left to kill when the test passes; nothing here
+/// fails a test.
+struct Owned {
+    marks: Vec<String>,
+    sessions: std::cell::RefCell<Vec<i32>>,
+}
+
+impl Owned {
+    fn new(dir: &Path) -> Self {
+        let mut marks = vec![dir.display().to_string()];
+        marks.extend(dir.canonicalize().ok().map(|d| d.display().to_string()));
+        Self { marks, sessions: Default::default() }
+    }
+
+    /// Start `command` as the leader of a session of its own, which is this owner's from then.
+    fn spawn_in_own_session(&self, command: &mut Command) -> std::process::Child {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: setsid is async-signal-safe, as pre_exec requires.
+        unsafe {
+            command.pre_exec(|| if libc::setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
+        }
+        let child = command.spawn().unwrap();
+        self.sessions.borrow_mut().push(child.id() as i32);
+        child
+    }
+
+    /// What is still running of it; `None` when the processes cannot be listed.
+    fn running(&self) -> Option<Vec<i32>> {
+        let sessions = self.sessions.borrow();
+        let own = std::process::id() as i32;
+        let owned = |(pid, command): &(i32, String)| *pid != own && (self.marks.iter().any(|m| command.contains(m.as_str())) || sessions.iter().any(|s| in_session(*pid, *s)));
+        Some(processes().ok()?.iter().filter(|p| owned(p)).map(|(pid, _)| *pid).collect())
+    }
+}
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        let mut quiet = 0;
+        // Until nothing is seen twice running (one listing can miss a process), for 5 s.
+        let done = poll(Duration::from_secs(5), || {
+            let running = self.running()?;
+            quiet = if running.is_empty() { quiet + 1 } else { 0 };
+            for pid in running {
+                // SAFETY: signals a process this test started (see [`Owned`]).
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+            (quiet == 2).then_some(())
+        });
+        if done.is_none() {
+            eprintln!("some of what this test started may still be running: {:?}", self.running());
+        }
+    }
 }
 
 /// Run the warm helper to its end as the leader of a session of its own, as install runs it:
 /// its output, and that session's id. Nothing here ends by itself but the helper, so that it
 /// returned is that it stopped; a helper that has not returned after 2 minutes hung, and is
-/// killed with its session and fails the test with what it wrote.
-fn run_in_own_session(command: &mut Command) -> (std::process::Output, i32) {
+/// killed with its session and fails the test with what it wrote. The session is `owned`'s
+/// from its start.
+fn run_in_own_session(owned: &Owned, command: &mut Command) -> (std::process::Output, i32) {
     use std::io::{Read, Seek};
-    use std::os::unix::process::CommandExt;
-    // SAFETY: setsid is async-signal-safe, as pre_exec requires.
-    unsafe {
-        command.pre_exec(|| if libc::setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
-    }
     // Files, not pipes: read after the helper ended, whoever else still holds them.
     let (mut stdout, mut stderr) = (tempfile::tempfile().unwrap(), tempfile::tempfile().unwrap());
-    let mut child = command.stdin(Stdio::null()).stdout(stdout.try_clone().unwrap()).stderr(stderr.try_clone().unwrap()).spawn().unwrap();
+    let mut child = owned.spawn_in_own_session(command.stdin(Stdio::null()).stdout(stdout.try_clone().unwrap()).stderr(stderr.try_clone().unwrap()));
     let session = child.id() as i32;
     let status = poll(Duration::from_secs(120), || child.try_wait().unwrap());
     let read = |file: &mut std::fs::File| {
@@ -533,6 +604,7 @@ fn assert_nothing_published(templates: &Path, data: &Path) {
 #[test]
 fn a_cancelled_warm_kills_its_initdb_and_publishes_nothing() {
     let tmp = tempfile::tempdir().unwrap();
+    let _owned = Owned::new(tmp.path());
     let (bin, pid_file) = hanging_install(tmp.path());
     let (templates, data) = (tmp.path().join("templates"), tmp.path().join("data"));
     let cancel = stack::process::Cancel::new();
@@ -567,12 +639,13 @@ fn a_cancelled_warm_kills_its_initdb_and_publishes_nothing() {
 #[test]
 fn a_warm_stops_itself_when_its_budget_runs_out() {
     let tmp = tempfile::tempdir().unwrap();
+    let owned = Owned::new(tmp.path());
     let (bin, pid_file) = hanging_install(tmp.path());
     let (templates, data) = (tmp.path().join("templates"), tmp.path().join("data"));
     // Past the 2-second settle window of the install just made (whole seconds on some
     // filesystems), so the warm does not wait it out from its budget.
     std::thread::sleep(Duration::from_millis(3_100));
-    let (out, session) = run_in_own_session(warm_command(&bin, &data, &templates).arg(warm_arg(5_000, std::process::id())));
+    let (out, session) = run_in_own_session(&owned, warm_command(&bin, &data, &templates).arg(warm_arg(5_000, std::process::id())));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{stderr}");
     assert!(stderr.contains("stack: stopped before the template was published"), "{stderr}");
@@ -593,7 +666,7 @@ fn a_warm_stops_itself_when_its_budget_runs_out() {
 fn stalling_probe(bin: &Path, at: &Path, says: &str) -> PathBuf {
     let pid_file = at.join("probe.pid");
     let _ = std::fs::remove_file(&pid_file);
-    std::fs::write(bin.join("postgres"), format!("#!/bin/sh\necho $$ > '{}'\necho '{says}'\nexec tail -f /dev/null\n", pid_file.display())).unwrap();
+    std::fs::write(bin.join("postgres"), format!("#!/bin/sh\necho $$ > '{}'\necho '{says}'\nexec tail -f '{}'\n", pid_file.display(), at.join("held").display())).unwrap();
     pid_file
 }
 
@@ -605,10 +678,11 @@ fn stalling_probe(bin: &Path, at: &Path, says: &str) -> PathBuf {
 fn a_warm_whose_version_probe_outlasts_its_budget_stops_before_any_build() {
     for says in ["", "postgres (PostgreSQL) 17.2"] {
         let tmp = tempfile::tempdir().unwrap();
+        let owned = Owned::new(tmp.path());
         let (bin, initdb_pid) = hanging_install(tmp.path());
         let probe_pid = stalling_probe(&bin, tmp.path(), says);
         let (templates, data) = (tmp.path().join("templates"), tmp.path().join("data"));
-        let (out, session) = run_in_own_session(warm_command(&bin, &data, &templates).arg(warm_arg(3_000, std::process::id())));
+        let (out, session) = run_in_own_session(&owned, warm_command(&bin, &data, &templates).arg(warm_arg(3_000, std::process::id())));
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(1), "{says:?}: {stderr}");
         assert!(stderr.contains("stack: stopped before the template was published"), "{says:?}: {stderr}");
@@ -630,14 +704,23 @@ fn a_warm_whose_version_probe_outlasts_its_budget_stops_before_any_build() {
 #[test]
 fn a_warm_whose_parent_dies_stops_and_publishes_nothing() {
     let tmp = tempfile::tempdir().unwrap();
+    let owned = Owned::new(tmp.path());
     let (bin, pid_file) = hanging_install(tmp.path());
     let (templates, data) = (tmp.path().join("templates"), tmp.path().join("data"));
     let helper_pid = tmp.path().join("helper.pid");
     let warm = warm_command(&bin, &data, &templates);
     let argv: Vec<String> = std::iter::once(warm.get_program()).chain(warm.get_args()).map(|a| a.to_string_lossy().into_owned()).collect();
     // A parent that starts the helper, naming itself as its parent, and waits for it, as
-    // install does.
-    let mut parent = Command::new("/bin/sh")
+    // install does (in a session of its own, so that what the helper starts is owned).
+    struct Reaped(std::process::Child);
+    impl Drop for Reaped {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut parent = Command::new("/bin/sh");
+    parent
         .arg("-c")
         .arg(format!("\"$@\" \"warm=60000,$$\" & echo $! > '{}'; wait", helper_pid.display()))
         .arg("sh")
@@ -646,13 +729,12 @@ fn a_warm_whose_parent_dies_stops_and_publishes_nothing() {
         .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::null());
+    let mut parent = Reaped(owned.spawn_in_own_session(&mut parent));
     let initdb = wait_for_pid(&pid_file);
     let helper = wait_for_pid(&helper_pid);
-    parent.kill().unwrap();
-    parent.wait().unwrap();
+    parent.0.kill().unwrap();
+    parent.0.wait().unwrap();
     assert_ends(helper, "the helper");
     assert_ends(initdb, "initdb");
     assert_nothing_published(&templates, &data);
@@ -663,15 +745,17 @@ fn a_warm_whose_parent_dies_stops_and_publishes_nothing() {
 #[test]
 fn a_warm_started_after_its_install_died_builds_nothing() {
     let tmp = tempfile::tempdir().unwrap();
+    let owned = Owned::new(tmp.path());
     let (bin, pid_file) = hanging_install(tmp.path());
     let (templates, data) = (tmp.path().join("templates"), tmp.path().join("data"));
     // Never this test's pid: as if the install that named itself had died and this process
     // adopted the helper.
-    let out = warm_command(&bin, &data, &templates).arg(warm_arg(60_000, 99_999_999)).stdin(Stdio::null()).output().unwrap();
+    let (out, session) = run_in_own_session(&owned, warm_command(&bin, &data, &templates).arg(warm_arg(60_000, 99_999_999)));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{stderr}");
     assert!(stderr.contains("the install that started this warm (pid 99999999) has ended; nothing was built"), "{stderr}");
     assert!(!tmp.path().join("probed").exists() && !pid_file.exists(), "no version probe, no initdb");
+    assert_session_ends(session);
     assert!(!templates.exists() && !data.exists());
 }
 
@@ -681,6 +765,7 @@ fn a_warm_started_after_its_install_died_builds_nothing() {
 #[test]
 fn a_warm_killed_directly_leaves_no_initdb_running() {
     let tmp = tempfile::tempdir().unwrap();
+    let _owned = Owned::new(tmp.path());
     let (bin, pid_file) = hanging_install(tmp.path());
     let (templates, data) = (tmp.path().join("templates"), tmp.path().join("data"));
     let runner = {
@@ -691,7 +776,9 @@ fn a_warm_killed_directly_leaves_no_initdb_running() {
     let initdb = wait_for_pid(&pid_file);
     let ps = Command::new("ps").args(["-o", "ppid=", "-p", &initdb.to_string()]).output().unwrap();
     let helper: i32 = String::from_utf8_lossy(&ps.stdout).trim().parse().unwrap();
-    // SAFETY: signals the helper this test started, still running (its initdb is).
+    // Its parent still: an initdb whose helper has gone has another, which is not signalled.
+    assert!(helper > 1 && processes().unwrap().iter().any(|(pid, command)| *pid == helper && command.contains(data.to_str().unwrap())), "initdb {initdb} is not the helper's child any more (its parent is {helper})");
+    // SAFETY: signals the helper this test started, as its command line says.
     assert_eq!(unsafe { libc::kill(helper, libc::SIGKILL) }, 0);
     let ran = runner.join().unwrap();
     assert_eq!(ran.signal, Some(libc::SIGKILL), "{:?}", ran.stderr);
