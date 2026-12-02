@@ -500,7 +500,7 @@ fn a_talkative_agent_loader_never_writes_into_the_json_result() {
     let shims = tempfile::tempdir().unwrap();
     for name in ["launchctl", "systemctl"] {
         let shim = shims.path().join(name);
-        fs::write(&shim, "#!/bin/sh\necho \"loader says: $*\"\n").unwrap();
+        fs::write(&shim, "#!/bin/sh\necho \"loader says: $*\" || exit 1\nif test -n \"$LOADED\"; then touch \"$LOADED\"; fi\n").unwrap();
         fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
     }
     let run = |args: &[&str]| {
@@ -514,6 +514,29 @@ fn a_talkative_agent_loader_never_writes_into_the_json_result() {
         assert_eq!(text.matches('\n').count(), 1, "{args:?}: {text}");
         assert_eq!(json_result(&out)["data"]["ran"], true, "{args:?}: {text}");
         assert!(String::from_utf8_lossy(&out.stderr).contains("loader says:"), "{args:?}: the loader's output was dropped");
+    }
+    // A stderr nobody reads neither fails the loader nor the call: the marker shows the loader
+    // ran to its end, past its write to stdout.
+    for args in [&["setup", "--gc-agent", "--enable", "--json"][..], &["setup", "--gc-agent", "--remove", "--enable", "--json"]] {
+        let marker = shims.path().join("loaded");
+        let _ = fs::remove_file(&marker);
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let path = format!("{}:{}", shims.path().display(), std::env::var("PATH").unwrap());
+        let out = fixture
+            .command_in(fixture.dir.path(), args)
+            .env("HOME", home.path())
+            .env("PATH", path)
+            .env("LOADED", &marker)
+            .env_remove("XDG_CONFIG_HOME")
+            .stderr(writer)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {text}");
+        assert_eq!(text.matches('\n').count(), 1, "{args:?}: {text}");
+        assert_eq!(json_result(&out)["data"]["ran"], true, "{args:?}: {text}");
+        assert!(marker.exists(), "{args:?}: the loader did not finish");
     }
     // Without --json the loader's output stays where it was, on stdout.
     let out = run(&["setup", "--gc-agent", "--enable"]);
