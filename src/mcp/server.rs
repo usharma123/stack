@@ -1264,22 +1264,41 @@ mod tests {
         use std::os::unix::process::ExitStatusExt;
         let dir = tempfile::tempdir().unwrap();
         let name = "mcp::server::tests::cancelled_call_later_shutdown_child";
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+        // Output goes to regular files and the wait is bounded here, independently of the
+        // child's own watchdog: a stalled call or a descendant holding inherited output cannot
+        // hold this test. The budget covers that watchdog plus the deferred shutdown after it.
+        let logs = tempfile::tempdir().unwrap();
+        let (out_log, err_log) = (logs.path().join("stdout"), logs.path().join("stderr"));
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args([name, "--exact", "--ignored", "--test-threads=1", "--nocapture"])
             .env("STACK_TEST_S2_DIR", dir.path())
             .stdin(std::process::Stdio::null())
-            .output()
+            .stdout(std::fs::File::create(&out_log).unwrap())
+            .stderr(std::fs::File::create(&err_log).unwrap())
+            .spawn()
             .unwrap();
+        let budget = Instant::now() + Duration::from_secs(120);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break Some(status);
+            }
+            if Instant::now() >= budget {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
         let shown = format!(
-            "status: {:?}\nstdout:\n{}\nstderr:\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
+            "status: {status:?}\nstdout:\n{}\nstderr:\n{}",
+            std::fs::read_to_string(&out_log).unwrap_or_default(),
+            std::fs::read_to_string(&err_log).unwrap_or_default()
         );
+        let status = status.unwrap_or_else(|| panic!("the fixture child did not end within its budget\n{shown}"));
         // The child ends through the deferred shutdown its second SIGTERM completes, which
         // terminates it with that signal.
         assert_eq!(
-            (output.status.code(), output.status.signal()),
+            (status.code(), status.signal()),
             (None, Some(libc::SIGTERM)),
             "the fixture child must be terminated by SIGTERM\n{shown}"
         );
@@ -1320,12 +1339,13 @@ mod tests {
             // Run a real command under this call's cancellation scope, so it retires and is
             // forgotten via `forget_settled` before any signal arrives. It names its leader once
             // it runs, which is when the test cancels it. Both of its consuming waits fail, so
-            // its actual retirement cannot confirm cleanup.
+            // its actual retirement cannot confirm cleanup. Its own lifetime and timeout far
+            // outlast the retirement gate below: only cancellation can end it in time.
             let mut cmd = std::process::Command::new("sh");
-            cmd.args(["-c", r#"echo $$ > "$1.tmp" && mv "$1.tmp" "$1"; exec sleep 30"#, "sh"])
+            cmd.args(["-c", r#"echo $$ > "$1.tmp" && mv "$1.tmp" "$1"; exec sleep 120"#, "sh"])
                 .arg(&launched_arg);
             crate::process::TEST_REAP_ERRORS.lock().unwrap().extend([libc::EINVAL, libc::EINVAL]);
-            let captured = crate::process::capture_redacted(&mut cmd, Duration::from_secs(30), 1024, None);
+            let captured = crate::process::capture_redacted(&mut cmd, Duration::from_secs(120), 1024, None);
             // No injected error may reach the later, unrelated commands.
             let unused = crate::process::TEST_REAP_ERRORS.lock().unwrap().drain(..).count();
             let result = match captured {
@@ -1397,7 +1417,10 @@ mod tests {
             "method": "notifications/cancelled",
             "params": { "requestId": 1, "reason": "client cancelled" }
         }).to_string());
-        let (unused, warns, envelope) = retired_rx.recv_timeout(left()).expect("cancelled command retired");
+        // Cancellation must end the command well before its own 120-second lifetime.
+        let (unused, warns, envelope) = retired_rx
+            .recv_timeout(left().min(Duration::from_secs(10)))
+            .expect("cancellation did not retire the command within 10 s");
         assert_eq!(unused, 0, "the cancelled command must consume both injected reap errors: {envelope}");
         assert!(warns, "the cancelled command's retirement must leave cleanup unconfirmed: {envelope}");
 
