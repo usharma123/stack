@@ -156,11 +156,16 @@ fn version(mise: &Path) -> Option<String> {
 }
 
 fn download(url: &str) -> Result<Vec<u8>> {
-    let config = ureq::Agent::config_builder()
+    download_with(url, download_config().build())
+}
+
+/// HTTPS only, for every hop: a redirect to plain HTTP is refused before it is requested, so a
+/// signed download location never crosses the network in the clear.
+fn download_config() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
+    ureq::Agent::config_builder()
         .timeout_global(Some(DOWNLOAD_TIMEOUT))
         .timeout_connect(Some(std::time::Duration::from_secs(30)))
-        .build();
-    download_with(url, config)
+        .https_only(true)
 }
 
 /// Most redirects one download follows.
@@ -184,9 +189,10 @@ fn download_err(e: ureq::Error) -> String {
 
 /// Where the redirect `location` from `from` leads: printable ASCII only (no controls, spaces
 /// or other bytes a terminal could act on), HTTP(S) with a host and no userinfo, and without
-/// dot segments.
+/// dot segments, literal or percent-encoded. Backslashes are refused outright: the URL parser
+/// reads them as `/` in HTTP(S) URLs, so they could hide a dot segment from the check.
 fn redirect_target(from: &url::Url, location: &[u8]) -> Option<url::Url> {
-    if location.is_empty() || !location.iter().all(|b| b.is_ascii_graphic()) {
+    if location.is_empty() || !location.iter().all(|b| b.is_ascii_graphic() && *b != b'\\') {
         return None;
     }
     let location = std::str::from_utf8(location).ok()?;
@@ -206,13 +212,21 @@ fn redirect_target(from: &url::Url, location: &[u8]) -> Option<url::Url> {
 /// dropping each redirect response unread rather than draining its body. Every hop still goes
 /// through `config`, so its HTTPS-only setting applies to each target.
 fn download_with(url: &str, config: ureq::config::Config) -> Result<Vec<u8>> {
+    download_via(url, config, crate::oci::bounded_connector())
+}
+
+fn download_via(
+    url: &str,
+    config: ureq::config::Config,
+    connector: impl ureq::unversioned::transport::Connector<()>,
+) -> Result<Vec<u8>> {
     let fail = |why: String| {
         StackError::new("setup_failed", format!("cannot download {url}: {why}")).hint(MISE_INSTALL_HINT)
     };
     let deadline = config.timeouts().global.map(|t| std::time::Instant::now() + t);
     let agent = ureq::Agent::with_parts(
         config,
-        crate::oci::bounded_connector(),
+        connector,
         ureq::unversioned::resolver::DefaultResolver::default(),
     );
     let mut target = url::Url::parse(url).map_err(|_| fail(BAD_REDIRECT.into()))?;
@@ -648,6 +662,127 @@ mod tests {
         assert_eq!(err.code, "setup_failed", "{err:?}");
         assert!(err.message.contains("too many redirects"), "{}", err.message);
         assert!(!err.message.contains("secret-hop"), "{}", err.message);
+    }
+
+    /// Reports every connection as TLS, so loopback fixtures can stand in for HTTPS servers.
+    #[derive(Debug)]
+    struct PretendTls;
+
+    impl<In: ureq::unversioned::transport::Transport> ureq::unversioned::transport::Connector<In> for PretendTls {
+        type Out = PretendTlsTransport<In>;
+
+        fn connect(
+            &self,
+            _: &ureq::unversioned::transport::ConnectionDetails,
+            chained: Option<In>,
+        ) -> std::result::Result<Option<Self::Out>, ureq::Error> {
+            Ok(chained.map(PretendTlsTransport))
+        }
+    }
+
+    #[derive(Debug)]
+    struct PretendTlsTransport<T>(T);
+
+    impl<T: ureq::unversioned::transport::Transport> ureq::unversioned::transport::Transport for PretendTlsTransport<T> {
+        fn buffers(&mut self) -> &mut dyn ureq::unversioned::transport::Buffers {
+            self.0.buffers()
+        }
+
+        fn transmit_output(
+            &mut self,
+            amount: usize,
+            timeout: ureq::unversioned::transport::NextTimeout,
+        ) -> std::result::Result<(), ureq::Error> {
+            self.0.transmit_output(amount, timeout)
+        }
+
+        fn await_input(&mut self, timeout: ureq::unversioned::transport::NextTimeout) -> std::result::Result<bool, ureq::Error> {
+            self.0.await_input(timeout)
+        }
+
+        fn is_open(&mut self) -> bool {
+            self.0.is_open()
+        }
+
+        fn is_tls(&self) -> bool {
+            true
+        }
+    }
+
+    fn pretend_https() -> impl ureq::unversioned::transport::Connector<()> {
+        use ureq::unversioned::transport::Connector;
+        ().chain(ureq::unversioned::transport::TcpConnector::default()).chain(PretendTls)
+    }
+
+    #[test]
+    fn production_downloads_refuse_a_redirect_to_plain_http_before_requesting_it() {
+        use std::io::Write;
+        let plain = RedirectFixture::spawn(|_, mut stream, _| {
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\npayload");
+        });
+        let location = format!("http://{}/mise.tar.gz?X-Amz-Signature=secret-signature", plain.addr);
+        let https = RedirectFixture::spawn(move |_, mut stream, _| {
+            let head = format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let _ = stream.write_all(head.as_bytes());
+        });
+        let config = download_config().proxy(None).build();
+        assert!(config.https_only());
+        let result = download_via(&format!("https://{}/mise.tar.gz", https.addr), config, pretend_https());
+        let (redirected, requested) = (https.served(), plain.served());
+        drop(https);
+        drop(plain);
+        let err = result.unwrap_err();
+        assert_eq!(err.code, "setup_failed", "{err:?}");
+        assert!(err.message.ends_with(BAD_REDIRECT), "{}", err.message);
+        assert!(!err.message.contains("secret-signature"), "{}", err.message);
+        assert_eq!(redirected, 1, "the HTTPS fixture answers once");
+        assert_eq!(requested, 0, "the plain HTTP target is never asked");
+    }
+
+    #[test]
+    fn download_succeeds_at_exactly_five_redirects() {
+        use std::io::Write;
+        let fixture = RedirectFixture::spawn(|n, mut stream, _| {
+            let response = if n < MAX_REDIRECTS as usize {
+                format!("HTTP/1.1 302 Found\r\nLocation: /hop{n}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            } else {
+                "HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\npayload".into()
+            };
+            let _ = stream.write_all(response.as_bytes());
+        });
+        let result = download_with(&format!("http://{}/mise.tar.gz", fixture.addr), direct_download_config());
+        let served = fixture.served();
+        drop(fixture);
+        assert_eq!(result.unwrap(), b"payload");
+        assert_eq!(served, 1 + MAX_REDIRECTS as usize);
+    }
+
+    #[test]
+    fn redirect_targets_refuse_dot_segments_however_they_are_spelled() {
+        let from = url::Url::parse("https://example.invalid/releases/mise.tar.gz").unwrap();
+        for location in [
+            "./asset",
+            "../asset",
+            "/a/../asset",
+            "/a/%2e%2e/asset",
+            "/a/%2E%2e/asset",
+            "/a/.%2e/asset",
+            "/a/%2e./asset",
+            "/a/%2e/asset",
+            "/a\\..\\asset",
+            "/a\\asset",
+            "\\\\evil.invalid/asset",
+            "https://example.invalid/a/../asset",
+        ] {
+            assert_eq!(redirect_target(&from, location.as_bytes()), None, "{location}");
+        }
+        for (location, expected) in [
+            ("/a/asset?x=..", "https://example.invalid/a/asset?x=.."),
+            ("asset.tar.gz", "https://example.invalid/releases/asset.tar.gz"),
+            ("//cdn.invalid/a/..b", "https://cdn.invalid/a/..b"),
+        ] {
+            assert_eq!(redirect_target(&from, location.as_bytes()).map(String::from).as_deref(), Some(expected), "{location}");
+        }
     }
 
     struct ProxyFixture {
