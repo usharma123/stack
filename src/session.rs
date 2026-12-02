@@ -2809,21 +2809,27 @@ pub fn install(ctx: &Ctx) -> Result<InstallReport> {
     let mut warnings = match install_partitioned(ctx, &plan, &report, recorded_trust) {
         Ok(mut detail) => {
             let (templates, warnings) = warm_templates(ctx, &report);
-            if let Some(signal) = crate::process::passed_on() {
-                let e = StackError::new("cancelled", format!("stack received signal {signal} while building the Postgres template, so install stopped; the tools are installed"))
-                    .hint("`stack install` again builds the template, or the first `stack up` does");
-                return Err(steps.fail("install", e, false));
-            }
             if !templates.is_empty() {
                 detail["postgres_template"] = json!(templates);
             }
             steps.ok("install", detail);
+            warm_interrupted(steps.clone(), crate::process::passed_on())?;
             warnings
         }
         Err(e) => return Err(steps.fail("install", e, false)),
     };
     warnings.extend(steps.skills(ctx, &report));
     Ok(InstallReport { steps: steps.0, ports: report.ports, versions: report.versions, warnings })
+}
+
+/// `cancelled` when stack passed `signal` on to a Postgres template warm: the install step,
+/// recorded in `steps` with what it installed, completed; the warm (its own failed
+/// `postgres_template` step) was interrupted, and nothing after it runs.
+fn warm_interrupted(steps: Steps, signal: Option<i32>) -> Result<()> {
+    let Some(signal) = signal else { return Ok(()) };
+    let e = StackError::new("cancelled", format!("stack received signal {signal} while building the Postgres template, so install stopped there; the install step completed"))
+        .hint("`stack install` again builds the template, or the first `stack up` does");
+    Err(steps.fail("postgres_template", e, false))
 }
 
 /// How long `stack install` gives the build of one Postgres template (one `initdb`, about a
@@ -2913,18 +2919,19 @@ enum Unwarmed {
 /// deadline) as its budget, killed [`WARM_GRACE`] after it if it has not reported.
 fn warm_template(spec: &supervisor::ServiceSpec) -> std::result::Result<crate::pgtemplate::Warmed, Unwarmed> {
     let (program, args) = spec.argv.split_first().ok_or_else(|| Unwarmed::Failed("the service has no command".into()))?;
-    let budget = crate::process::bounded(WARM_TIMEOUT);
+    let budget = crate::process::bounded(WARM_TIMEOUT).max(Duration::from_millis(1));
     let mut command = std::process::Command::new(program);
-    command.args(args).arg(format!("{}{}", supervisor::WARM_ARG, budget.as_millis())).env_clear().envs(&spec.env).current_dir(&spec.cwd);
-    // As a setup runs: in a session of its own, swept when cut short (its version probe and
-    // `initdb` run in groups of their own), and a signal stack receives is passed on to it.
-    let ran = crate::process::capture_redacted(&mut command, budget + WARM_GRACE, WARM_OUTPUT, None).map_err(|e| Unwarmed::Failed(format!("cannot run {program}: {e}")))?;
-    warm_outcome(&ran, budget)
+    command.args(args).arg(format!("{}{},{}", supervisor::WARM_ARG, budget.as_millis(), std::process::id())).env_clear().envs(&spec.env).current_dir(&spec.cwd);
+    // In a session of its own, swept however it ends (its version probe and `initdb` run in
+    // groups of their own, and must not outlive it, also when it is killed from outside), and
+    // a signal stack receives is passed on to it, as to a setup.
+    let ran = crate::process::capture_swept(&mut command, budget + WARM_GRACE, WARM_OUTPUT).map_err(|e| Unwarmed::Failed(format!("cannot run {program}: {e}")))?;
+    warm_outcome(&ran)
 }
 
 /// What the helper's run says: its report, or why there is none, with the end of its standard
 /// error (at most [`WARM_STDERR`] bytes, escaped).
-fn warm_outcome(ran: &crate::process::Captured, budget: Duration) -> std::result::Result<crate::pgtemplate::Warmed, Unwarmed> {
+fn warm_outcome(ran: &crate::process::Captured) -> std::result::Result<crate::pgtemplate::Warmed, Unwarmed> {
     let mut start = ran.stderr.trim_end().len().saturating_sub(WARM_STDERR);
     while !ran.stderr.is_char_boundary(start) {
         start += 1;
@@ -2932,7 +2939,7 @@ fn warm_outcome(ran: &crate::process::Captured, budget: Duration) -> std::result
     let said: String = ran.stderr.trim_end()[start..].trim_start().escape_debug().collect();
     let with = |how: String| if said.is_empty() { how } else { format!("{how}: {said}") };
     if ran.timed_out {
-        return Err(Unwarmed::Unknown(with(format!("stopped after {}s, or cancelled, before it reported", budget.as_secs()))));
+        return Err(Unwarmed::Unknown(with("stopped by install's deadline or a cancellation before it reported".into())));
     }
     match (ran.exit_code, ran.signal) {
         (Some(0), _) if ran.stdout_truncated => Err(Unwarmed::Unknown(with(format!("its report was longer than {WARM_OUTPUT} bytes")))),
@@ -6877,29 +6884,43 @@ mod tests {
     }
 
     #[test]
+    fn an_interrupted_warm_keeps_the_completed_install_step() {
+        let mut steps = Steps::default();
+        let detail = json!({ "locked": ["postgres"], "plain": [], "artifacts": { "verified": ["postgres@17.12"] }, "postgres_template": { "postgres": { "status": "skipped", "reason": "ended by signal 2" } } });
+        steps.ok("install", detail.clone());
+        assert!(warm_interrupted(steps.clone(), None).is_ok());
+        let e = warm_interrupted(steps, Some(2)).unwrap_err();
+        assert_eq!(e.code, "cancelled");
+        assert!(e.message.contains("the install step completed"), "{}", e.message);
+        let recorded = &e.details[0]["steps"];
+        assert_eq!(recorded[0], json!({ "step": "install", "status": "ok", "detail": detail }), "the install step and what it installed are kept");
+        assert_eq!(recorded[1], json!({ "step": "postgres_template", "status": "failed", "code": "cancelled" }), "the warm is the step interrupted");
+        assert_eq!(recorded.as_array().unwrap().len(), 2);
+    }
+
+    #[test]
     fn a_warm_report_is_read_in_full_and_its_failures_say_what_is_known() {
         use crate::pgtemplate::Warmed;
-        let budget = Duration::from_secs(60);
         // A path whose report is far over the stderr tail (and the old shared 1 KiB limit).
         let dir = PathBuf::from(format!("/{}/\"quoted\"/templates/postgres/key", "deep/".repeat(600)));
         for warmed in [Warmed::Built { dir: dir.clone() }, Warmed::Cached { dir: dir.clone() }] {
             let line = serde_json::to_string(&warmed).unwrap();
             assert!(line.len() > 2 * WARM_STDERR);
-            assert_eq!(warm_outcome(&helper_ran(Some(0), &format!("{line}\n"), "", false, false), budget), Ok(warmed));
+            assert_eq!(warm_outcome(&helper_ran(Some(0), &format!("{line}\n"), "", false, false)), Ok(warmed));
         }
         // A report cut short is said to be, never read as something else.
-        match warm_outcome(&helper_ran(Some(0), "{\"status\":\"bu", "", false, true), budget) {
+        match warm_outcome(&helper_ran(Some(0), "{\"status\":\"bu", "", false, true)) {
             Err(Unwarmed::Unknown(why)) => assert!(why.starts_with("its report was longer than 65536 bytes"), "{why}"),
             other => panic!("{other:?}"),
         }
         // Stopped: unknown, with what it said.
-        match warm_outcome(&helper_ran(None, "", "waiting for initdb\n", true, false), budget) {
-            Err(Unwarmed::Unknown(why)) => assert_eq!(why, "stopped after 60s, or cancelled, before it reported: waiting for initdb"),
+        match warm_outcome(&helper_ran(None, "", "waiting for initdb\n", true, false)) {
+            Err(Unwarmed::Unknown(why)) => assert_eq!(why, "stopped by install's deadline or a cancellation before it reported: waiting for initdb"),
             other => panic!("{other:?}"),
         }
         // Failed: not built, with the end of what it said, escaped.
         let long = format!("{}\x1b[31minitdb: error: invalid locale\n", "x".repeat(4000));
-        match warm_outcome(&helper_ran(Some(1), "", &long, false, false), budget) {
+        match warm_outcome(&helper_ran(Some(1), "", &long, false, false)) {
             Err(Unwarmed::Failed(why)) => {
                 assert!(why.starts_with("exit status 1: xxx") && why.ends_with("\\u{1b}[31minitdb: error: invalid locale"), "{why}");
                 assert!(why.len() < WARM_STDERR + 64, "{}", why.len());

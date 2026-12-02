@@ -2906,10 +2906,15 @@ pub fn init_data(p: &Preset, data_dir: &Path, pinned: Option<&str>, templates: O
 pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
     use std::os::unix::process::CommandExt;
     let usage = || {
-        eprintln!("usage: stack {PRESET} <preset> <data dir> <port> [<pinned version>|-] [<role>=<port>...] [{TEMPLATES_ARG}<dir>] [{WARM_ARG}<ms>]");
+        eprintln!("usage: stack {PRESET} <preset> <data dir> <port> [<pinned version>|-] [<role>=<port>...] [{TEMPLATES_ARG}<dir>] [{WARM_ARG}<ms>,<parent pid>]");
         2
     };
     let [preset_name, data_dir, port, rest @ ..] = args else { return usage() };
+    // The warm argument never stands where a pin may: one there would be dropped, and the
+    // service started.
+    if rest.first().and_then(|p| p.to_str()).is_some_and(|p| p.starts_with(WARM_ARG)) {
+        return usage();
+    }
     let pinned = rest.first().and_then(|p| p.to_str()).filter(|p| *p != "-" && !p.contains('='));
     let mut secondary = Secondary::new();
     let mut templates = None;
@@ -2919,9 +2924,18 @@ pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
             templates = Some(PathBuf::from(dir));
             continue;
         }
-        if let Some(ms) = arg.to_str().and_then(|a| a.strip_prefix(WARM_ARG)) {
-            let Ok(ms) = ms.parse::<u64>() else { return usage() };
-            warm = Some(Duration::from_millis(ms));
+        if let Some(value) = arg.to_str().and_then(|a| a.strip_prefix(WARM_ARG)) {
+            match (warm, parse_warm(value)) {
+                (None, Ok(parsed)) => warm = Some(parsed),
+                (Some(_), _) => {
+                    eprintln!("stack: {WARM_ARG} given twice");
+                    return 2;
+                }
+                (None, Err(e)) => {
+                    eprintln!("stack: {WARM_ARG}{value}: {e}");
+                    return 2;
+                }
+            }
             continue;
         }
         let Some((role, port)) = arg.to_str().and_then(|a| a.split_once('=')) else { return usage() };
@@ -2936,8 +2950,8 @@ pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
         eprintln!("stack: invalid port {port:?}");
         return 2;
     };
-    if let Some(budget) = warm {
-        return warm_template(&p, pinned, templates.as_deref(), budget);
+    if let Some((budget, parent)) = warm {
+        return warm_template(&p, pinned, templates.as_deref(), budget, parent);
     }
     let dir = PathBuf::from(data_dir);
     if let Err(e) = init_data(&p, &dir, pinned, templates.as_deref()) {
@@ -2951,26 +2965,47 @@ pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
 
 /// How `stack __preset` is told where Postgres templates are kept (see [`crate::pgtemplate`]).
 pub const TEMPLATES_ARG: &str = "templates=";
-/// Appended to a Postgres service's [`preset_argv`] (`stack install`), with a budget in
-/// milliseconds: build the template its first start would clone, in the environment and working
-/// directory it starts with, and print what became of it ([`crate::pgtemplate::Warmed`], one JSON
-/// line) instead of starting it. The data directory is not touched. The helper bounds itself: by
-/// the budget, and by its parent, whose exit (it is adopted by another) stops it as a
-/// cancellation does. Either kills the version probe or `initdb` with its process group, and
-/// nothing is published after (see [`crate::pgtemplate::warm`]).
+/// Appended to a Postgres service's [`preset_argv`] (`stack install`) as `warm=<ms>,<pid>`: a
+/// budget in milliseconds and the pid of the install that runs it. Build the template the
+/// service's first start would clone, in the environment and working directory it starts with,
+/// and print what became of it ([`crate::pgtemplate::Warmed`], one JSON line) instead of
+/// starting it. The data directory is not touched. The helper bounds itself: by the budget, and
+/// by its parent: a parent that is not that install, before any work or at any check after (it
+/// died, and another adopted the helper), stops it as a cancellation does. Either kills the
+/// version probe or `initdb` with its process group, and nothing is published after the check
+/// before the rename that publishes. A build that had passed that check may still be renamed
+/// into place as its install dies: a complete template, which a start checks before cloning.
 pub const WARM_ARG: &str = "warm=";
 
-/// How often a warm checks that its parent is still the process that started it.
+/// The longest budget a warm accepts (install gives at most 60 seconds).
+const WARM_MAX: Duration = Duration::from_secs(600);
+
+/// How often a warm checks that its parent is still the install that started it.
 const WARM_PARENT_CHECK: Duration = Duration::from_millis(50);
 
-/// `stack __preset postgres ... warm=<ms>`: see [`WARM_ARG`].
-fn warm_template(p: &Preset, pinned: Option<&str>, templates: Option<&Path>, budget: Duration) -> i32 {
+/// `<ms>,<pid>` of [`WARM_ARG`]: a budget between 1 ms and [`WARM_MAX`], and a pid above 1.
+fn parse_warm(value: &str) -> std::result::Result<(Duration, libc::pid_t), String> {
+    let (ms, pid) = value.split_once(',').ok_or("expected <ms>,<parent pid>")?;
+    let ms: u64 = ms.parse().map_err(|_| format!("the budget {ms:?} is not a number of milliseconds"))?;
+    let budget = Duration::from_millis(ms);
+    if budget.is_zero() || budget > WARM_MAX {
+        return Err(format!("the budget must be between 1 ms and {} s", WARM_MAX.as_secs()));
+    }
+    let pid: libc::pid_t = pid.parse().ok().filter(|p| *p > 1).ok_or_else(|| format!("{pid:?} is not a parent pid"))?;
+    Ok((budget, pid))
+}
+
+/// `stack __preset postgres ... warm=<ms>,<pid>`: see [`WARM_ARG`].
+fn warm_template(p: &Preset, pinned: Option<&str>, templates: Option<&Path>, budget: Duration, parent: libc::pid_t) -> i32 {
     let Some(templates) = templates.filter(|_| p.name == "postgres") else {
         eprintln!("stack: {WARM_ARG} builds a Postgres template and needs {TEMPLATES_ARG}<dir>");
         return 2;
     };
     // SAFETY: getppid has no preconditions.
-    let parent = unsafe { libc::getppid() };
+    if unsafe { libc::getppid() } != parent {
+        eprintln!("stack: the install that started this warm (pid {parent}) has ended; nothing was built");
+        return 1;
+    }
     let cancel = crate::process::Cancel::new();
     let orphaned = cancel.clone();
     std::thread::spawn(move || loop {
@@ -3069,6 +3104,15 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::os::unix::process::CommandExt;
+
+    #[test]
+    fn a_warm_argument_needs_a_bounded_budget_and_a_parent() {
+        assert_eq!(parse_warm("60000,4242"), Ok((Duration::from_secs(60), 4242)));
+        assert_eq!(parse_warm("600000,4242").map(|w| w.0), Ok(WARM_MAX));
+        for bad in ["", "60000", "x,4242", "-1,4242", "0,4242", "600001,4242", "18446744073709551616,4242", "60000,", "60000,1", "60000,0", "60000,-5", "60000,x"] {
+            assert!(parse_warm(bad).is_err(), "{bad:?} is refused");
+        }
+    }
 
     type SeamHook = Box<dyn FnMut(&str)>;
 
