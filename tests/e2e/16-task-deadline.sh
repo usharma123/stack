@@ -12,9 +12,8 @@ source "${STACK_E2E_ASSERT:-/tmp/stack-e2e-assert.sh}"
 # STACK_E2E_CALL_SECONDS (default 30) bounds each call and STACK_E2E_SETUP_SECONDS (default 600)
 # the compile.
 calls=${STACK_E2E_CALL_SECONDS:-30} setup=${STACK_E2E_SETUP_SECONDS:-600}
-started="$T/deadline-pids"
-: >"$started"
-track_pids "$started"
+# The secondary-group worker is started through Perl.
+command -v perl >/dev/null 2>&1 || fail "scenario 16 needs perl on PATH to start its secondary-group worker"
 mkdir -p "$W/appD"
 cd "$W/appD" || exit 1
 git init -q
@@ -22,7 +21,9 @@ git init -q
 # so secondary-group session sweeping is proven on every mise release (both releases where mise
 # itself places each task in a new process group and newer releases that keep a single task in
 # mise's group). Each ignores SIGTERM, says it began, and eight seconds later — well after the
-# three-second deadline — would write `finished`.
+# three-second deadline — would write `finished`. They are not tracked for teardown by PID: a
+# recorded PID can be reused before it is signalled, and each ends by itself within eight
+# seconds. The start times they record serve only the liveness checks below.
 cat >stack.toml <<TOML
 [tasks.probe]
 run = '''
@@ -32,18 +33,16 @@ parent_pgid=\$(ps -o pgid= -p \$PPID | tr -d ' ')
 my_start=\$(ps -o lstart= -p \$\$ | xargs)
 printf '%s %s %s %s\n' "\$\$" "\$my_pgid" "\$parent_pgid" "\$my_start" >"$T/deadline-\$PROBE.proc.tmp"
 mv "$T/deadline-\$PROBE.proc.tmp" "$T/deadline-\$PROBE.proc"
-printf '%s %s\n' "\$\$" "\$my_start" >>"$started"
 perl -e 'setpgrp(0, 0); \$SIG{TERM} = "IGNORE"; exec @ARGV' sh -c '
   trap "" TERM
   w_pgid=\$(ps -o pgid= -p \$\$ | tr -d " ")
   w_start=\$(ps -o lstart= -p \$\$ | xargs)
   printf "%s %s %s %s\n" "\$\$" "\$w_pgid" "\$1" "\$w_start" >"\$2.tmp"
   mv "\$2.tmp" "\$2"
-  printf "%s %s\n" "\$\$" "\$w_start" >>"\$3"
-  echo began-worker >>"\$4"
+  echo began-worker >>"\$3"
   sleep 8
-  echo finished-worker >>"\$4"
-' sh "\$my_pgid" "$T/deadline-\$PROBE.worker.proc" "$started" "$T/deadline-\$PROBE" >/dev/null 2>&1 &
+  echo finished-worker >>"\$3"
+' sh "\$my_pgid" "$T/deadline-\$PROBE.worker.proc" "$T/deadline-\$PROBE" >/dev/null 2>&1 &
 until [ -s "$T/deadline-\$PROBE.worker.proc" ]; do sleep 0.05; done
 echo began >>"$T/deadline-\$PROBE"
 sleep 8
