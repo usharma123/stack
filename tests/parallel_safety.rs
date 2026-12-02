@@ -3,6 +3,7 @@
 //! structured lease, and fewer round-trips, against the fake mise of tests/fakes.
 
 use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -754,48 +755,82 @@ fn a_repeated_up_skips_the_install_only_while_every_pin_is_installed() {
     assert!(installs() > after_first, "a missing pin installs");
 }
 
+/// The commands of the test below, let go when it ends: by writing the file they wait for,
+/// and, if it is ending in a failure, by stopping and reaping each one it started.
+struct Held {
+    release: PathBuf,
+    children: Vec<std::process::Child>,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = fs::write(&self.release, "");
+        if thread::panicking() {
+            for child in &mut self.children {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+}
+
 #[test]
 fn commands_in_one_checkout_plan_side_by_side_and_every_one_is_recorded_then_released() {
     let fixture = Fixture::new();
     fixture.ok(&["up"]);
     let index = fixture.index_files().pop().unwrap();
-    let active = || serde_json::from_str::<Value>(&fs::read_to_string(&index).unwrap()).unwrap()["active_executions"].as_object().map_or(0, |a| a.len());
+    let session = || serde_json::from_str::<Value>(&fs::read_to_string(&index).unwrap()).unwrap();
+    // Each command recorded as running: its token and the process that runs it.
+    let recorded = || -> BTreeMap<String, u64> {
+        session()["active_executions"].as_object().map_or(BTreeMap::new(), |a| a.iter().map(|(token, pid)| (token.clone(), pid.as_u64().unwrap())).collect())
+    };
 
-    // Eight commands at once, each alive until the test lets it go (or a minute has passed, so
-    // a failed test leaves none behind): however slowly they start, all are recorded together.
+    // Eight commands at once, each alive until the test lets it go: however slowly they start,
+    // all are recorded together. What a command runs outlives a command that is stopped, so it
+    // ends as well once the test's directory is gone, or after two minutes whatever happens.
     let release = fixture.path("release");
-    let wait = r#"i=0; until [ -e "$0" ] || [ $i -ge 600 ]; do sleep 0.1; i=$((i+1)); done; [ -e "$0" ]"#;
+    let wait = r#"i=0; until [ -e "$0" ] || [ ! -d "$1" ] || [ $i -ge 1200 ]; do sleep 0.1; i=$((i+1)); done; [ -e "$0" ]"#;
+    let gate = [release.to_str().unwrap(), fixture.path("app").to_str().unwrap()].map(str::to_owned);
     let children: Vec<_> =
-        (0..8).map(|_| fixture.command(&["exec", "--", "sh", "-c", wait, release.to_str().unwrap()]).stdout(Stdio::null()).spawn().unwrap()).collect();
+        (0..8).map(|_| fixture.command(&["exec", "--", "sh", "-c", wait, &gate[0], &gate[1]]).stdout(Stdio::null()).spawn().unwrap()).collect();
+    let started: BTreeSet<u64> = children.iter().map(|child| u64::from(child.id())).collect();
+    let mut held = Held { release: release.clone(), children };
     let deadline = Instant::now() + Duration::from_secs(45);
-    let mut most = 0;
-    while most < 8 && Instant::now() < deadline {
-        most = most.max(active());
+    let mut seen = recorded();
+    while seen.len() < 8 && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(20));
+        seen = recorded();
     }
-    assert_eq!(most, 8, "every running command is recorded in the session, none overwrote another");
+    assert_eq!(seen.values().copied().collect::<BTreeSet<u64>>(), started, "every running command is recorded in the session, none overwrote another: {seen:?}");
+    assert_eq!(seen.len(), 8, "each under its own token: {seen:?}");
 
     // While they run, a lifecycle command still sees the session as busy.
     let busy = fixture.json(&["up", "--json", "--timeout", "30s"]);
     assert_eq!(busy["error"]["code"], "session_busy", "{busy}");
 
     fs::write(&release, "").unwrap();
-    for mut child in children {
+    for child in &mut held.children {
         assert!(child.wait().unwrap().success());
     }
     // Each command removed its own record, or, having waited a second for the lock the others
-    // were taking in turn, left a completion record for the next lifecycle command instead.
-    let left: Vec<String> = serde_json::from_str::<Value>(&fs::read_to_string(&index).unwrap()).unwrap()["active_executions"]
-        .as_object()
-        .map_or(Vec::new(), |a| a.keys().cloned().collect());
+    // were taking in turn, left a completion record for the next lifecycle command instead:
+    // one that names this session, this execution and the process that ran it.
+    let (id, left) = (session()["id"].clone(), recorded());
     let completed = fixture.path("state/completed").join(index.file_stem().unwrap());
-    for token in &left {
-        assert!(completed.join(format!("{token}.json")).exists(), "{token} is neither removed nor recorded as finished, of {left:?}");
+    let finished: Vec<PathBuf> = left.keys().map(|token| completed.join(format!("{token}.json"))).collect();
+    for ((token, pid), path) in left.iter().zip(&finished) {
+        assert_eq!(seen.get(token), Some(pid), "{token} is still recorded as it was while it ran");
+        let text = fs::read_to_string(path).unwrap_or_else(|e| panic!("{token} is neither removed nor recorded as finished ({e}), of {left:?}"));
+        let record: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("the completion record of {token} is not JSON ({e}): {text}"));
+        assert_eq!((&record["session"], &record["token"], &record["pid"]), (&id, &json!(token), &json!(pid)), "the completion record of {token}: {text}");
     }
-    // And nothing is left that would keep the next lifecycle command out.
+    // And nothing is left that would keep the next lifecycle command out: it applied every
+    // completion record and removed it.
     let up = fixture.json(&["up", "--json"]);
     assert_eq!(up["ok"], true, "{up}");
-    assert_eq!(active(), 0, "the next lifecycle command settled every record");
+    assert_eq!(recorded(), BTreeMap::new(), "the next lifecycle command settled every record");
+    let unapplied: Vec<&PathBuf> = finished.iter().filter(|path| path.exists()).collect();
+    assert!(unapplied.is_empty(), "completion records the next lifecycle command did not apply: {unapplied:?}");
     fixture.ok(&["down"]);
 }
 
