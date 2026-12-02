@@ -1136,7 +1136,7 @@ fn gc_watch(state: &Path, as_json: bool, interval: Option<&str>, max_passes: Opt
 
 fn emit<T: Serialize>(as_json: bool, value: &T, human: impl FnOnce()) -> ExitCode {
     if as_json {
-        println!("{}", call().success(serde_json::to_value(value).expect("results serialize")));
+        out(format_args!("{}", call().success(serde_json::to_value(value).expect("results serialize"))));
     } else {
         human();
     }
@@ -1251,6 +1251,12 @@ fn note(line: std::fmt::Arguments) {
     let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("{line}\n"));
 }
 
+/// `println!` that cannot panic, for the one JSON result line: a closed stdout must not turn
+/// the exit code that goes with it into 101.
+fn out(line: std::fmt::Arguments) {
+    let _ = std::io::Write::write_fmt(&mut std::io::stdout(), format_args!("{line}\n"));
+}
+
 /// Unverified services, one line per distinct reason.
 fn warn_unverified(checks: &[session::Check]) {
     let mut reasons: Vec<(&str, Vec<&str>, Vec<&str>)> = Vec::new();
@@ -1339,12 +1345,12 @@ fn exec_json(ctx: &Ctx, mut plan: session::ExecPlan, timeout: Option<Duration>) 
     let timeout = timeout.unwrap_or(Duration::from_secs(365 * 24 * 3600));
     let result = mcp::run_and_finish(ctx, &mut plan, timeout)?;
     if result["timed_out"] == true {
-        println!("{}", call().failure(&mcp::timed_out(timeout, result, "raise --timeout")));
+        out(format_args!("{}", call().failure(&mcp::timed_out(timeout, result, "raise --timeout"))));
         return Ok(ExitCode::from(contract::exit::TIMED_OUT));
     }
     // Like a shell: a command ended by a signal reports 128 + its number.
     let code = contract::child_exit(result["exit_code"].as_i64(), result["signal"].as_i64());
-    println!("{}", call().success(result));
+    out(format_args!("{}", call().success(result)));
     Ok(ExitCode::from(code))
 }
 
@@ -1452,7 +1458,7 @@ fn fail(as_json: bool, e: StackError) -> ExitCode {
 /// Say what failed, as [`fail`] does, without choosing the exit code.
 fn report_failure(as_json: bool, e: &StackError) {
     if as_json {
-        println!("{}", call().failure(e));
+        out(format_args!("{}", call().failure(e)));
     } else {
         print_error(e);
     }
@@ -1460,12 +1466,12 @@ fn report_failure(as_json: bool, e: &StackError) {
 
 /// An error for people, on stderr: the message, then the hint and details that say what to do.
 fn print_error(e: &StackError) {
-    eprintln!("error[{}]: {}", e.code, e.message);
+    note(format_args!("error[{}]: {}", e.code, e.message));
     if let Some(hint) = e.effective_hint() {
-        eprintln!("  hint: {hint}");
+        note(format_args!("  hint: {hint}"));
     }
     for d in &e.details {
-        eprintln!("  {}", human_detail(d));
+        note(format_args!("  {}", human_detail(d)));
     }
 }
 

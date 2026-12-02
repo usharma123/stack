@@ -172,8 +172,8 @@ the lease is kept and `owner_unknown` says
   accumulating blocked threads.
   Outside deferred shutdown and cancelled-call warnings, normal CLI stderr diagnostics and
   stdout/MCP responses assume writable output streams; a closed stderr does not change the exit
-  status of a plain `exec` or `run` (124 on timeout, the command's code otherwise), though a full
-  stderr pipe can still block its diagnostics.
+  status of a plain `exec` or `run` (124 on timeout, the command's code otherwise) or of a
+  reported error, though a full stderr pipe can still block its diagnostics.
   **Limits:** `cleanup.status: "confirmed"` means two consecutive complete scans of the process
   table (assuming a stable `/proc` view on Linux) observed no remaining live processes or thread
   groups in the session within the sweep's limits (reducing a fork race, though two clean

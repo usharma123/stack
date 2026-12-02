@@ -1980,10 +1980,12 @@ fn exec_timeout_without_json_keeps_the_output_and_kills_the_whole_command() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "done\n");
 }
 
-/// Run `args` with stderr a pipe whose reader is already gone, so every write to it fails.
+/// Run `args` with stderr a pipe whose reader is closed before Stack starts, so every write
+/// to it fails.
 fn status_with_closed_stderr(fixture: &Fixture, args: &[&str]) -> std::process::ExitStatus {
-    let mut child = fixture.command(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
-    drop(child.stderr.take());
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let mut child = fixture.command(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(writer).spawn().unwrap();
     child.wait().unwrap()
 }
 
@@ -1993,9 +1995,16 @@ fn a_closed_stderr_does_not_change_a_timed_commands_exit_status() {
     // The timeout report fails to write; the exit status is still the timeout's, not a panic's.
     let status = status_with_closed_stderr(&fixture, &["exec", "--timeout", "1s", "--", "sleep", "5"]);
     assert_eq!(status.code(), Some(124), "{status:?}");
-    // Run to completion, the command's own code comes through.
-    let status = status_with_closed_stderr(&fixture, &["exec", "--timeout", "10s", "--", "sh", "-c", "exit 7"]);
+    // A deadline gone before the command starts is reported through the error path.
+    let status = status_with_closed_stderr(&fixture, &["exec", "--timeout", "0s", "--", "true"]);
+    assert_eq!(status.code(), Some(124), "{status:?}");
+    // Run to completion after a pre-run note (`--up` says it ran `stack up`), the command's own
+    // code comes through.
+    let status = status_with_closed_stderr(&fixture, &["exec", "--up", "--timeout", "10s", "--", "sh", "-c", "exit 7"]);
     assert_eq!(status.code(), Some(7), "{status:?}");
+    // A start failure keeps its own code.
+    let status = status_with_closed_stderr(&fixture, &["exec", "--timeout", "10s", "--", "/nonexistent/stack-test-command"]);
+    assert_eq!(status.code(), Some(70), "{status:?}");
 }
 
 #[test]
