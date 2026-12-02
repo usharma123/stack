@@ -29,8 +29,8 @@
 | `stack errors [--markdown]` | List every [error code](errors.md) with its meaning, default hint and whether a retry can succeed |
 | `stack mcp [--profile core] [--allow-host-purge]` | Serve these operations over MCP (stdio); `--profile core` offers only the daily loop; `--allow-host-purge` lets `stack_down` purge checkouts selected by label. See [coding agents](agents.md) |
 
-Every command accepts `-C <dir>` (the project directory), `--json` (one result object on
-stdout; see [reading results](agents.md#reading-results)) and `--quiet` (`-q`).
+Every command accepts `-C <dir>` (the project directory), `--json` (one result object on one line of
+stdout, or one per pass for `gc --watch`; `stack mcp` speaks JSON-RPC instead; see [reading results](agents.md#reading-results)) and `--quiet` (`-q`).
 
 **Finding the project.** Without `-C`, Stack uses the nearest `stack.toml` at or above the
 working directory. It searches no higher than the Git worktree root (the directory holding
@@ -61,7 +61,8 @@ cannot say who failed. With `--json`, `ok` and `passed` can: `ok: true, passed: 
 command's failure, `ok: false` is Stack's. Through 0.1.22, Stack's own errors exited 1.
 
 **Exit 70 without a result.** Where `--json` prints a result (not `--help`, `--version`,
-`hook`, `completions` or `errors --markdown`, which print text), a result is **one line ending
+`hook`, `completions` or `errors --markdown`, which print text, and not `stack mcp`, which
+exchanges JSON-RPC messages whatever the flag), a result is **one line ending
 in a newline, read together with the exit code**. The line is written straight to stdout, and
 a write the system refuses with an error (a pipe whose reader closed, a full non-blocking pipe,
 a descriptor not open for writing, a file at its size limit) is never reported as success. A
@@ -78,9 +79,11 @@ before repeating a call that is not safe to repeat. `gc --watch --json` ends thi
 another pass, when a pass's line cannot be written; the terminated lines before it stand.
 
 Two cases the system does not report as a failed write, so Stack cannot either. A file size
-limit (`ulimit -f`) with `SIGXFSZ` at its default ends Stack by that signal at the write, as it
-ends any program: the caller sees death by signal, not 70, and a cut-off line; the write fails
-with an error, and Stack exits 70, only where the caller ignores `SIGXFSZ`. And a stdout closed
+limit (`ulimit -f`) with `SIGXFSZ` at its default and unblocked ends Stack by that signal at
+the write, as it ends any program: the caller sees death by signal, no exit code, and a
+cut-off line. Where the caller ignores or blocks `SIGXFSZ` the write fails with an error
+instead, and the rule above holds: 70 for a call that otherwise succeeded, its own code for
+one that failed. And a stdout closed
 outright (`>&-`) is, by the time Stack runs, `/dev/null`: the write succeeds, as it does for
 `>/dev/null`.
 

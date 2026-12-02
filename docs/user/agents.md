@@ -155,8 +155,18 @@ A few things that are easy to get wrong:
 
 ## Reading results
 
-With `--json`, every command prints one object on stdout, as one line ending in a newline. MCP returns the same object as
-`structuredContent`, and every tool's `outputSchema` (under the default `--profile full`) describes it (`ok`, then `data` or
+There are three shapes, and the rest of this section is about the first:
+
+- **A CLI command with `--json`** prints its result as one object on one line of stdout, ending
+  in a newline, and the line counts only together with the exit code. The commands that print
+  text (`--help`, `--version`, `hook`, `completions`, `errors --markdown`) do so with `--json` too.
+- **`stack gc --watch --json`** prints a stream of such lines, one per pass, until it is stopped;
+  read it line by line and keep every terminated line.
+- **`stack mcp`** exchanges JSON-RPC messages on stdio whatever the flag; none of the framing
+  below applies to it, and each tool call's result is its `structuredContent`.
+
+The object is the same from the CLI and from MCP (as
+`structuredContent`), and every tool's `outputSchema` (under the default `--profile full`) describes it (`ok`, then `data` or
 `error` with `code`, `message`, `hint` and `details`). `ok` says whether Stack did what you asked, not whether your command
 passed:
 
@@ -168,7 +178,7 @@ passed:
 
 ```python
 def succeeded(operation, envelope):
-    """operation: a CLI subcommand or MCP tool name; envelope: parsed stdout or structuredContent."""
+    """operation: a CLI subcommand or MCP tool name; envelope: read_result(stdout) below, or structuredContent."""
     if not envelope["ok"]:
         return False  # error.code, error.hint and operation-specific details say what to do
     operation = operation.removeprefix("stack_")
@@ -182,7 +192,7 @@ def succeeded(operation, envelope):
 
 From the CLI, what stdout holds is a result only as a whole line, read with the exit code. A
 final line with no newline is the start of a result that was never finished, even when it
-parses, so check the line before parsing it:
+parses, so check the line before parsing it, and only then apply `succeeded`:
 
 ```python
 import json
@@ -192,6 +202,8 @@ def read_result(stdout: bytes):
     if not stdout.endswith(b"\n") or stdout.count(b"\n") != 1:
         return None  # nothing, or an unterminated line: the exit code is all there is
     return json.loads(stdout)
+
+# envelope = read_result(stdout); ok = envelope is not None and succeeded("exec", envelope)
 ```
 
 Every envelope also answers the first check itself: **`passed`** is false when `ok` is false, when
@@ -237,7 +249,7 @@ and `duration_ms` how long the call took:
   so discard an unterminated final line (`read_result` above). No result is not a failed
   operation: this 70 has no `error.code`, and the operation **may already have taken effect**.
   Check (`stack status --json`) before repeating a call that is not safe to repeat. A file size
-  limit with `SIGXFSZ` left at its default ends Stack by that signal instead of exit 70. See
+  limit with `SIGXFSZ` at its default and unblocked ends Stack by that signal before any exit code. See
   [exit codes](commands.md#exit-codes).
 - Every `error.code` is listed in [error codes](errors.md); `stack errors --json` (MCP
   `stack_errors`) returns the list. `error.retryable` says whether repeating the same call
