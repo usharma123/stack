@@ -284,8 +284,9 @@ template's blocks until either is written, so a new database takes almost no spa
 (`stack ps` still counts each one in full). On macOS a data directory on another volume than
 Stack's state directory, or on a filesystem that cannot clone, is made by `initdb` as before.
 
-- The first start that needs a template builds it; checkouts starting at the same time wait for
-  that one build instead of each running `initdb`. Reinstalling or upgrading the release,
+- `stack install` builds the template ahead of time; otherwise the first start that needs it
+  does, and checkouts starting at the same time wait for that one build instead of each running
+  `initdb`. Reinstalling or upgrading the release,
   changing a file it installs, the locale or the time zone, or (on Linux) the system C
   library, keys another template.
 - A copy is the cluster `initdb` would have made, with its own system identifier and

@@ -149,6 +149,15 @@ downloads against `stack.lock`. Use it to warm a checkout or a CI cache. `exec` 
 pinned tools installed and fails with `tools_not_installed` otherwise, rather than run
 whatever release `PATH` holds.
 
+For each Postgres preset whose release Stack makes templates for, `install` then builds the
+[Postgres template](data.md#postgres-templates) its first `up` would build, with the
+environment `up` gives the service, so that start (and every worktree started with it) clones
+one. A release installed in the last 2 seconds is waited out first. The install step's detail
+says what came of it under `postgres_template.<service>`: `status` `built` or `cached` (with
+the template's `dir`) or `skipped` (with a `reason`); the human output prints one line per
+service. A template that cannot be built is a warning and `skipped`, never a failure: the first
+`up` builds it as before. A stack without such a service is unchanged.
+
 ## up
 
 Installs what is missing, starts every service, checks each one and records a session.

@@ -390,7 +390,16 @@ output (mise's answer when no release matches) is an error, not a version.
     `::1` resolved, which do not matter while the preset listens on 127.0.0.1 only. The key
     includes device numbers, so a volume renumbered across boots orphans its templates until
     `stack gc`.
-  - *Build.* A missing template is built by the first start that needs it under `<key>.lock`:
+  - *Build.* `stack install` builds the template of each Postgres preset service whose major
+    has a verified layout, with the environment `up` gives that service (the same
+    `service_specs`, so the same key) and the marker of the server that environment finds
+    (`pgtemplate::warm`, `supervisor::preset_marker`); an install entry changed in the last 2
+    seconds (one just installed) is waited out once, then skipped. It builds exactly as a start
+    does, without making a data directory (a build kept for one data directory only is
+    discarded); `initdb`'s standard output is discarded, since install's is its result. The
+    install step reports `built`, `cached` or `skipped` per service; a failure is a warning and
+    never fails `install`. Otherwise, or when the key changed since, a missing template is
+    built by the first start that needs it under `<key>.lock`:
     `initdb` into `.build-<key>-*`, the marker written and flushed, a digest of every entry of
     the cluster (path, kind, mode, size, inode, link count, modification and change time), the
     recipe checked again, the record written and flushed, then on macOS one `F_FULLFSYNC` (the
