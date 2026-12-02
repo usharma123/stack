@@ -3044,7 +3044,7 @@ fn on_sweep() {
 /// standalone consuming-wait failures and non-`ECHILD` ownership can be tested at the real
 /// `capture_redacted`, `run_with_deadline`, and `run_attached` boundaries.
 #[cfg(all(unix, test))]
-static TEST_REAP_ERRORS: std::sync::Mutex<std::collections::VecDeque<libc::c_int>> =
+pub(crate) static TEST_REAP_ERRORS: std::sync::Mutex<std::collections::VecDeque<libc::c_int>> =
     std::sync::Mutex::new(std::collections::VecDeque::new());
 
 #[cfg(all(unix, test))]

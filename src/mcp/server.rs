@@ -1261,6 +1261,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_cancelled_call_warns_when_later_shutdown_never_owned_its_report() {
+        use std::os::unix::process::ExitStatusExt;
         let dir = tempfile::tempdir().unwrap();
         let name = "mcp::server::tests::cancelled_call_later_shutdown_child";
         let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -1275,10 +1276,26 @@ mod tests {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+        // The child ends through the deferred shutdown its second SIGTERM completes, which
+        // terminates it with that signal.
+        assert_eq!(
+            (output.status.code(), output.status.signal()),
+            (None, Some(libc::SIGTERM)),
+            "the fixture child must be terminated by SIGTERM\n{shown}"
+        );
+        let leader = std::fs::read_to_string(dir.path().join("launched")).unwrap_or_default();
+        let leader = leader.trim();
+        assert!(!leader.is_empty(), "the cancelled command never started\n{shown}");
         let warnings = std::fs::read_to_string(dir.path().join("warnings.log")).unwrap_or_default();
+        let lines: Vec<&str> = warnings.lines().collect();
+        assert_eq!(
+            lines.len(),
+            1,
+            "cancelled call whose command retired before later deferred shutdown must emit exactly one warning\nwarnings: {warnings:?}\n{shown}"
+        );
         assert!(
-            warnings.contains("cancelled stack_exec") && warnings.contains("4242"),
-            "cancelled call whose command retired before later deferred shutdown must still emit its warning\nwarnings: {warnings:?}\n{shown}"
+            lines[0].contains("cancelled stack_exec") && lines[0].contains(&format!("[{leader}]")),
+            "the warning must name the cancelled command's own unconfirmed cleanup (leader {leader})\nwarnings: {warnings:?}\n{shown}"
         );
     }
 
@@ -1288,44 +1305,61 @@ mod tests {
     fn cancelled_call_later_shutdown_child() {
         let Some(dir) = std::env::var_os("STACK_TEST_S2_DIR").map(PathBuf::from) else { return };
         let warnings_file = dir.join("warnings.log");
-        let (entered_tx, entered_rx) = mpsc::channel();
-        let entered_tx = Mutex::new(Some(entered_tx));
+        // One watchdog bounds every gate below, the worker's included, so a slow start cannot
+        // spend the time a later gate needs.
+        let watchdog = Instant::now() + Duration::from_secs(60);
+        let left = move || watchdog.saturating_duration_since(Instant::now());
+        let launched = dir.join("launched");
         let (retired_tx, retired_rx) = mpsc::channel();
         let retired_tx = Mutex::new(Some(retired_tx));
         let (shutdown_claimed_tx, shutdown_claimed_rx) = mpsc::channel();
         let shutdown_claimed_rx = Mutex::new(shutdown_claimed_rx);
 
+        let launched_arg = launched.clone();
         let caller: Caller = Arc::new(move |_params: &Value, _: Option<&[PathBuf]>| {
-            // Run a real command under this call's cancellation scope so it retires and is
-            // forgotten via `forget_settled` before any signal arrives.
+            // Run a real command under this call's cancellation scope, so it retires and is
+            // forgotten via `forget_settled` before any signal arrives. It names its leader once
+            // it runs, which is when the test cancels it. Both of its consuming waits fail, so
+            // its actual retirement cannot confirm cleanup.
             let mut cmd = std::process::Command::new("sh");
-            cmd.args(["-c", "exec sleep 30"]);
-            if let Some(tx) = entered_tx.lock().unwrap().take() {
-                let _ = tx.send(());
-            }
-            let _ = crate::process::capture_redacted(&mut cmd, Duration::from_secs(30), 1024, None);
+            cmd.args(["-c", r#"echo $$ > "$1.tmp" && mv "$1.tmp" "$1"; exec sleep 30"#, "sh"])
+                .arg(&launched_arg);
+            crate::process::TEST_REAP_ERRORS.lock().unwrap().extend([libc::EINVAL, libc::EINVAL]);
+            let captured = crate::process::capture_redacted(&mut cmd, Duration::from_secs(30), 1024, None);
+            // No injected error may reach the later, unrelated commands.
+            let unused = crate::process::TEST_REAP_ERRORS.lock().unwrap().drain(..).count();
+            let result = match captured {
+                Ok(out) => {
+                    let mut data = json!({ "exit_code": out.exit_code, "timed_out": out.timed_out });
+                    if let Some(signal) = out.signal {
+                        data["signal"] = json!(signal);
+                    }
+                    if out.timed_out || !out.cleanup.confirmed() {
+                        data["cleanup"] = out.cleanup.json();
+                    }
+                    if let Some(reap_err) = &out.reap_error {
+                        data["reap_error"] = json!(reap_err);
+                    }
+                    Ok(data)
+                }
+                Err(e) => Err(crate::mcp::exec_failed(std::path::Path::new("sh"), "execute", e)),
+            };
+            let envelope = crate::contract::Call::new("exec").outcome(&result);
+            let warns = crate::mcp::cancelled_unconfirmed_warning("stack_exec", &envelope).is_some();
             if let Some(tx) = retired_tx.lock().unwrap().take() {
-                let _ = tx.send(());
+                let _ = tx.send((unused, warns, envelope.clone()));
             }
             // Wait until an unrelated later provider-overlap SIGTERM has claimed deferred shutdown
             // BEFORE returning the unconfirmed result to `Server::start`.
             shutdown_claimed_rx
                 .lock()
                 .unwrap()
-                .recv_timeout(Duration::from_secs(15))
+                .recv_timeout(left())
                 .expect("later deferred shutdown did not claim in time");
-            let envelope = json!({
-                "ok": true,
-                "data": {
-                    "exit_code": null,
-                    "signal": 9,
-                    "cleanup": { "status": "unverifiable", "reason": "pidfd_open denied (EPERM)", "pids": [4242] }
-                }
-            });
             json!({
                 "content": [{ "type": "text", "text": envelope.to_string() }],
                 "structuredContent": envelope,
-                "isError": false,
+                "isError": envelope["ok"] == false,
             })
         });
 
@@ -1345,7 +1379,7 @@ mod tests {
         let warnings_path = warnings_file.clone();
         server.on_cancelled_warning = Some(Arc::new(move |line: &str| {
             let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&warnings_path).unwrap();
-            let _ = f.write_all(line.as_bytes());
+            let _ = writeln!(f, "{}", line.trim_end());
         }));
 
         server.line(&json!({
@@ -1354,13 +1388,18 @@ mod tests {
             "method": "tools/call",
             "params": { "name": "stack_exec", "arguments": { "dir": "/" } }
         }).to_string());
-        entered_rx.recv_timeout(Duration::from_secs(10)).expect("worker entered");
+        while !launched.exists() {
+            assert!(!left().is_zero(), "the cancelled command never started");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         server.line(&json!({
             "jsonrpc": "2.0",
             "method": "notifications/cancelled",
             "params": { "requestId": 1, "reason": "client cancelled" }
         }).to_string());
-        retired_rx.recv_timeout(Duration::from_secs(10)).expect("cancelled command retired");
+        let (unused, warns, envelope) = retired_rx.recv_timeout(left()).expect("cancelled command retired");
+        assert_eq!(unused, 0, "the cancelled command must consume both injected reap errors: {envelope}");
+        assert!(warns, "the cancelled command's retirement must leave cleanup unconfirmed: {envelope}");
 
         // Now start an unrelated overlapping user command (ignoring SIGTERM so deferred shutdown
         // stays active long enough for worker #1 to finish) and provider command, then send SIGTERM.
@@ -1385,8 +1424,7 @@ mod tests {
                 .arg(&prov_arg);
             let _ = crate::process::output(&mut cmd);
         });
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while (!other_ready.exists() || !prov_ready.exists()) && Instant::now() < deadline {
+        while (!other_ready.exists() || !prov_ready.exists()) && !left().is_zero() {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(other_ready.exists() && prov_ready.exists(), "overlap commands did not start");
@@ -1394,8 +1432,7 @@ mod tests {
         // Send SIGTERM to trigger deferred shutdown on the later overlapping commands.
         // SAFETY: sending SIGTERM to self in an isolated test child.
         unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
-        let claim_deadline = Instant::now() + Duration::from_secs(10);
-        while !crate::process::deferred_shutdown_claimed_for_test() && Instant::now() < claim_deadline {
+        while !crate::process::deferred_shutdown_claimed_for_test() && !left().is_zero() {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(crate::process::deferred_shutdown_claimed_for_test(), "deferred shutdown was not claimed");
@@ -1403,7 +1440,7 @@ mod tests {
         // Release worker #1 so `Server::start` evaluates its cancelled-warning branch now that an
         // unrelated deferred shutdown is active.
         shutdown_claimed_tx.send(()).unwrap();
-        match received.recv_timeout(Duration::from_secs(10)).expect("worker #1 finished") {
+        match received.recv_timeout(left()).expect("worker #1 finished") {
             Event::Done(p) => server.done(p),
             other => panic!("unexpected event: {:?}", std::mem::discriminant(&other)),
         }
