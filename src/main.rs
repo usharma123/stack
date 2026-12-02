@@ -1136,7 +1136,9 @@ fn gc_watch(state: &Path, as_json: bool, interval: Option<&str>, max_passes: Opt
 
 fn emit<T: Serialize>(as_json: bool, value: &T, human: impl FnOnce()) -> ExitCode {
     if as_json {
-        out(format_args!("{}", call().success(serde_json::to_value(value).expect("results serialize"))));
+        if !result_line(format_args!("{}", call().success(serde_json::to_value(value).expect("results serialize")))) {
+            return ExitCode::from(contract::exit::ERROR);
+        }
     } else {
         human();
     }
@@ -1251,10 +1253,19 @@ fn note(line: std::fmt::Arguments) {
     let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("{line}\n"));
 }
 
-/// `println!` that cannot panic, for the one JSON result line: a closed stdout must not turn
-/// the exit code that goes with it into 101.
-fn out(line: std::fmt::Arguments) {
-    let _ = std::io::Write::write_fmt(&mut std::io::stdout(), format_args!("{line}\n"));
+/// Write the one JSON result line on stdout, flushed. Unlike a stderr note it is the result
+/// itself, so a failed or short write is not ignored: [`result_line`] reports it.
+fn out(line: std::fmt::Arguments) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut stdout = std::io::stdout().lock();
+    stdout.write_fmt(format_args!("{line}\n")).and_then(|()| stdout.flush())
+}
+
+/// [`out`], saying on stderr (best effort, never panicking) why the result could not be written.
+/// False then: a call that otherwise succeeded must exit 70, not 0; one that already failed keeps
+/// its own code.
+fn result_line(line: std::fmt::Arguments) -> bool {
+    out(line).map_err(|e| note(format_args!("error[io]: cannot write the JSON result to stdout: {e}"))).is_ok()
 }
 
 /// Unverified services, one line per distinct reason.
@@ -1349,12 +1360,15 @@ fn exec_json(ctx: &Ctx, mut plan: session::ExecPlan, timeout: Option<Duration>) 
     let timeout = timeout.unwrap_or(Duration::from_secs(365 * 24 * 3600));
     let result = mcp::run_and_finish(ctx, &mut plan, timeout)?;
     if result["timed_out"] == true {
-        out(format_args!("{}", call().failure(&mcp::timed_out(timeout, result, "raise --timeout"))));
+        result_line(format_args!("{}", call().failure(&mcp::timed_out(timeout, result, "raise --timeout"))));
         return Ok(ExitCode::from(contract::exit::TIMED_OUT));
     }
     // Like a shell: a command ended by a signal reports 128 + its number.
     let code = contract::child_exit(result["exit_code"].as_i64(), result["signal"].as_i64());
-    out(format_args!("{}", call().success(result)));
+    // An unwritten result must not read as success; a failing command keeps its own code.
+    if !result_line(format_args!("{}", call().success(result))) && code == contract::exit::SUCCESS {
+        return Ok(ExitCode::from(contract::exit::ERROR));
+    }
     Ok(ExitCode::from(code))
 }
 
@@ -1462,7 +1476,8 @@ fn fail(as_json: bool, e: StackError) -> ExitCode {
 /// Say what failed, as [`fail`] does, without choosing the exit code.
 fn report_failure(as_json: bool, e: &StackError) {
     if as_json {
-        out(format_args!("{}", call().failure(e)));
+        // Its exit code is the error's own either way.
+        result_line(format_args!("{}", call().failure(e)));
     } else {
         print_error(e);
     }

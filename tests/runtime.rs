@@ -2007,6 +2007,73 @@ fn a_closed_stderr_does_not_change_a_timed_commands_exit_status() {
     assert_eq!(status.code(), Some(70), "{status:?}");
 }
 
+/// Run `args` with stdout `out`, returning the exit status and what Stack said on stderr.
+fn json_result_into(fixture: &Fixture, args: &[&str], out: Stdio, pre: Option<fn() -> std::io::Result<()>>) -> (std::process::ExitStatus, String) {
+    use std::os::unix::process::CommandExt;
+    let mut command = fixture.command(args);
+    command.stdin(Stdio::null()).stdout(out).stderr(Stdio::piped());
+    if let Some(pre) = pre {
+        // SAFETY: `pre` only calls setrlimit and signal, both async-signal-safe.
+        unsafe { command.pre_exec(pre) };
+    }
+    let run = command.output().unwrap();
+    let said = String::from_utf8_lossy(&run.stderr).into_owned();
+    assert!(!said.contains("panicked"), "{said}");
+    (run.status, said)
+}
+
+#[test]
+fn an_unwritable_json_result_is_never_reported_as_success() {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    let fixture = Fixture::new();
+    let closed = || {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        Stdio::from(writer)
+    };
+    // A call that otherwise succeeded exits 70 and says why on stderr.
+    for args in [&["--json", "errors"][..], &["--json", "exec", "--", "true"]] {
+        let (status, said) = json_result_into(&fixture, args, closed(), None);
+        assert_eq!(status.code(), Some(70), "{args:?}: {said}");
+        assert!(said.contains("cannot write the JSON result to stdout"), "{args:?}: {said}");
+    }
+    // A call that already failed keeps its own code: the command's, or the timeout's.
+    let (status, said) = json_result_into(&fixture, &["--json", "exec", "--", "sh", "-c", "exit 7"], closed(), None);
+    assert_eq!(status.code(), Some(7), "{said}");
+    let (status, said) = json_result_into(&fixture, &["--json", "exec", "--timeout", "1s", "--", "sleep", "5"], closed(), None);
+    assert_eq!(status.code(), Some(124), "{said}");
+    let (status, said) = json_result_into(&fixture, &["--json", "exec", "--timeout", "0s", "--", "true"], closed(), None);
+    assert_eq!(status.code(), Some(124), "{said}");
+
+    // A file that takes only part of the result: a short write, not success.
+    let file = fixture.dir.path().join("result.json");
+    let limited = || {
+        let limit = libc::rlimit { rlim_cur: 64, rlim_max: libc::RLIM_INFINITY };
+        // SAFETY: plain setrlimit and signal calls in the child before exec.
+        unsafe {
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+        }
+        Ok(())
+    };
+    let (status, said) = json_result_into(&fixture, &["--json", "errors"], Stdio::from(fs::File::create(&file).unwrap()), Some(limited));
+    assert_eq!(status.code(), Some(70), "{said}");
+    assert!(said.contains("cannot write the JSON result to stdout"), "{said}");
+    assert_eq!(fs::metadata(&file).unwrap().len(), 64, "the fragment the limit let through");
+
+    // A full pipe that will not wait for its reader (non-blocking): nothing written, not success.
+    let (_reader, mut writer) = std::io::pipe().unwrap();
+    // SAFETY: fcntl on a descriptor this test owns.
+    unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETFL, libc::fcntl(writer.as_raw_fd(), libc::F_GETFL) | libc::O_NONBLOCK) };
+    while writer.write(&[b'x'; 4096]).is_ok() {}
+    let (status, said) = json_result_into(&fixture, &["--json", "exec", "--", "true"], Stdio::from(writer), None);
+    assert_eq!(status.code(), Some(70), "{said}");
+    assert!(said.contains("cannot write the JSON result to stdout"), "{said}");
+}
+
 #[test]
 fn a_deadline_spent_blocked_on_stderr_before_launch_starts_nothing() {
     use std::io::{Read, Write};
