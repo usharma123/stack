@@ -346,7 +346,7 @@ pub fn parse_bundle(bytes: Option<&[u8]>, dir: &Path, source: &str) -> Result<Bu
     let path = dir.join(BUNDLE_FILE);
     let bytes = bytes.ok_or_else(|| StackError::new("bundle_invalid", format!("{source} has no readable {BUNDLE_FILE}: it is not in the bundle")))?;
     let text = std::str::from_utf8(bytes).map_err(|e| StackError::new("bundle_invalid", format!("{source} has no readable {BUNDLE_FILE}: {e}")))?;
-    parse(text).map_err(|e| e.into_error("bundle_invalid", &path, Some(source)))
+    parse_untrusted(text).map_err(|e| e.into_error("bundle_invalid", &path, Some(source)))
 }
 
 pub fn read_bundle(dir: &Path, source: &str) -> Result<BundleManifest> {
@@ -362,7 +362,7 @@ pub fn read_bundle(dir: &Path, source: &str) -> Result<BundleManifest> {
     let text = fs::read_to_string(&path).map_err(|e| {
         StackError::new("bundle_invalid", format!("{source} has no readable {BUNDLE_FILE}: {e}"))
     })?;
-    parse(&text).map_err(|e| e.into_error("bundle_invalid", &path, Some(source)))
+    parse_untrusted(&text).map_err(|e| e.into_error("bundle_invalid", &path, Some(source)))
 }
 
 /// A TOML document that failed to parse or to match its schema, located in its text.
@@ -385,9 +385,9 @@ struct Location {
 /// Longest stretch of one line an excerpt shows; longer lines are cut around the column.
 const EXCERPT_WIDTH: usize = 100;
 
-/// `c` as an excerpt or parser message shows it: as it is if printable (tabs too, so the caret
-/// lines up), else escaped as `\u{..}`, so a bundle's text cannot drive the terminal. Quotes and
-/// backslashes stay as written, as the reader's own file has them.
+/// `c` as a bundle's excerpt shows it: as it is if printable (tabs too, so the caret lines up),
+/// else escaped as `\u{..}`, so a bundle's text cannot drive the terminal. Quotes and
+/// backslashes stay as written, as the bundle has them.
 fn shown_toml_char(c: char) -> String {
     let escaped: String = c.escape_debug().collect();
     if c == '\t' || matches!(c, '\\' | '\'' | '"') || !escaped.starts_with('\\') {
@@ -397,14 +397,30 @@ fn shown_toml_char(c: char) -> String {
     }
 }
 
+/// Parses the project's own `stack.toml`: its text is the reader's, shown as written.
 fn parse<T: serde::de::DeserializeOwned>(text: &str) -> std::result::Result<T, ParseFailure> {
+    parse_shown(text, false)
+}
+
+/// Parses a fetched bundle's `bundle.toml`: the parser's message, which can echo the bundle's
+/// text, is escaped and bounded like other bundle text, and the excerpt is escaped.
+fn parse_untrusted<T: serde::de::DeserializeOwned>(text: &str) -> std::result::Result<T, ParseFailure> {
+    parse_shown(text, true)
+}
+
+fn parse_shown<T: serde::de::DeserializeOwned>(text: &str, untrusted: bool) -> std::result::Result<T, ParseFailure> {
     toml::from_str(text).map_err(|e| {
-        let message: String = e.message().trim_end().chars().map(shown_toml_char).collect();
+        let raw = e.message().trim_end();
+        let message = if untrusted { crate::error::shown_archive_text(raw) } else { raw.to_string() };
         // Only a key missing from the document itself has no place in the text to show; it is
         // reported at an empty span. Every other error, syntax errors included, is located,
         // even one spanning the whole document: a key missing from a table points at the table.
-        let whole_document = message.starts_with("missing field ") && e.span().is_some_and(|span| span.is_empty());
-        ParseFailure { at: e.span().filter(|_| !whole_document).map(|span| locate(text, span.start)), message }
+        let whole_document = raw.starts_with("missing field ") && e.span().is_some_and(|span| span.is_empty());
+        let at = e.span().filter(|_| !whole_document).map(|span| match untrusted {
+            true => locate_shown(text, span.start, true),
+            false => locate(text, span.start),
+        });
+        ParseFailure { at, message }
     })
 }
 
@@ -432,6 +448,11 @@ impl ParseFailure {
 /// Where byte `offset` of `text` is. Offsets past the end, or inside a character, are moved
 /// back to the nearest character start.
 fn locate(text: &str, offset: usize) -> Location {
+    locate_shown(text, offset, false)
+}
+
+/// As [`locate`]; an untrusted text's excerpt shows control characters escaped.
+fn locate_shown(text: &str, offset: usize, untrusted: bool) -> Location {
     let mut offset = offset.min(text.len());
     while !text.is_char_boundary(offset) {
         offset -= 1;
@@ -447,12 +468,15 @@ fn locate(text: &str, offset: usize) -> Location {
     let to = (from + EXCERPT_WIDTH).min(row.len());
     let cut_before = if from > 0 { "…" } else { "" };
     let cut_after = if to < row.len() { "…" } else { "" };
-    let shown: String = row[from..to].iter().copied().map(shown_toml_char).collect();
+    let show = |chars: &[char]| -> String {
+        if untrusted { chars.iter().copied().map(shown_toml_char).collect() } else { chars.iter().collect() }
+    };
+    let shown = show(&row[from..to]);
     // Tabs are kept so the caret lines up however the terminal renders them; an escaped
     // character takes the width of its escape.
     let pad: String = cut_before
         .chars()
-        .chain(row[from..before.min(row.len())].iter().copied().map(shown_toml_char).collect::<String>().chars())
+        .chain(show(&row[from..before.min(row.len())]).chars())
         .map(|c| if c == '\t' { '\t' } else { ' ' })
         .collect();
     let number = line.to_string();
@@ -493,6 +517,34 @@ mod tests {
         let err = parse_bundle(Some(b"\"\\u001b]52;c;x\\u0007\" = 1\n"), dir, "oci:x").unwrap_err();
         assert!(!err.message.chars().any(|c| c.is_control() && c != '\n'), "{:?}", err.message);
         assert!(err.message.contains("\\u{1b}]52;c;x\\u{7}"), "{}", err.message);
+    }
+
+    #[test]
+    fn project_syntax_errors_render_as_written() {
+        // The project's own file is the reader's: the parser's line breaks and the excerpt are
+        // shown as they always were, byte for byte.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(PROJECT_FILE);
+        for (text, expected) in [
+            ("[project\nname = 'x'\n", "1:9: invalid table header\nexpected `.`, `]`\n  |\n1 | [project\n  |         ^"),
+            ("[project]\nname = \n", "2:8: invalid string\nexpected `\"`, `'`\n  |\n2 | name = \n  |        ^"),
+        ] {
+            fs::write(&path, text).unwrap();
+            let err = read_project(dir.path()).unwrap_err();
+            assert_eq!(err.message, format!("{}:{expected}", path.display()));
+        }
+    }
+
+    #[test]
+    fn bundle_parser_messages_are_bounded() {
+        let key = "k".repeat(4096);
+        let text = format!("[bundle]\nname = 'b'\n{key} = 1\n");
+        let err = parse_bundle(Some(text.as_bytes()), Path::new("/cache/oci-x"), "oci:x").unwrap_err();
+        let (head, _excerpt) = err.message.split_once('\n').unwrap();
+        let shown = head.split_once(": ").and_then(|(_, rest)| rest.split_once(": ")).map(|(_, m)| m).unwrap();
+        assert!(shown.chars().count() <= crate::error::MAX_SHOWN_ARCHIVE_TEXT, "{shown}");
+        assert!(shown.starts_with("unknown field `kkk") && shown.ends_with("..."), "{shown}");
+        assert!(err.message.len() < 1024, "the key is not shown in full: {} bytes", err.message.len());
     }
 
     fn failure(text: &str) -> ParseFailure {
