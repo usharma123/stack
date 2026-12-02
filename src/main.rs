@@ -1312,7 +1312,7 @@ fn exec(ctx: &Ctx, plan: session::ExecPlan, timeout: Option<Duration>) -> Result
             status.code().or_else(|| status.signal().map(|s| 128 + s))
         }
         Some(timeout) => {
-            // What planning left of the timeout.
+            // What planning left of the timeout, spent from before the spawn.
             let run = stack::process::run_with_deadline(&mut command, stack::process::bounded(timeout)).map_err(start_error)?;
             if run.timed_out {
                 note(format_args!("stack: {}", mcp::timed_out_message(timeout, &run.cleanup)));
