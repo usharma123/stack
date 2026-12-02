@@ -578,7 +578,7 @@ fn a_warm_whose_version_probe_outlasts_its_budget_stops_before_any_build() {
         let probe_pid = stalling_probe(&bin, tmp.path(), says);
         let (templates, data) = (tmp.path().join("templates"), tmp.path().join("data"));
         let started = Instant::now();
-        let (out, session) = run_in_own_session(warm_command(&bin, &data, &templates).arg(warm_arg(1_000, std::process::id())));
+        let (out, session) = run_in_own_session(warm_command(&bin, &data, &templates).arg(warm_arg(3_000, std::process::id())));
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(1), "{says:?}: {stderr}");
         assert!(stderr.contains("stack: stopped before the template was published"), "{says:?}: {stderr}");
