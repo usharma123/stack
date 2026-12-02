@@ -213,8 +213,10 @@ fn lookups(project: &Project) -> usize {
 #[test]
 fn a_registry_host_the_resolver_never_answers_cannot_hold_up_past_its_timeout() {
     let project = stalled_registry_project();
+    // Built first: compiling the stalling resolver is no part of what is timed.
+    let mut command = with_stalled_resolver(&project, project.command(&["--json", "up", "--timeout", "1s"]));
     let start = Instant::now();
-    let out = with_stalled_resolver(&project, project.command(&["--json", "up", "--timeout", "1s"])).output().unwrap();
+    let out = command.output().unwrap();
     let took = start.elapsed();
     assert_eq!(lookups(&project), 1, "registry host lookups");
     // The lookup itself would have taken STALL_SECS.
