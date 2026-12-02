@@ -56,11 +56,18 @@ or elsewhere with exactly `STACK_OCI_PLAIN_HTTP=1`.
 A token service that fails is named by its origin alone: the realm's path and query, which come
 from the registry's challenge, and the service's reply are never echoed in errors.
 
-Other registry errors name a request by scheme, host and path: the query and fragment of a
-redirect or upload location, where signed tokens and upload state live, are left out. A
-registry's error reply is previewed from at most 1 KiB once decoded, and Stack stops reading it
-after 16 KiB more from the connection than arrived with its headers, compressed or not. Errors
-about a bundle layer show at most 200 characters of an entry name or archive error, escaped.
+Other registry errors name Stack's own requests by scheme, host and path, without query or
+fragment. A location the registry chose (an upload session, or wherever a redirect led) is named
+by its origin alone, since its path or query may be a signed capability. When the failed request
+carried credentials, went to an upload location, or followed a redirect to another origin or to a
+URL with a query, the error shows only the HTTP status and the reply's OCI error codes (such as
+`DENIED`: at most four, each 1 to 32 of `A-Z`, `0-9` and `_`), because the reply could echo the
+token or signed URL. Otherwise it previews at most 200 escaped characters of the reply. Either
+way Stack decodes at most 1 KiB of the reply and hands at most 16 KiB more of the connection's
+bytes to the decoder than arrived with its headers, compressed or not.
+
+Errors about a bundle layer show at most 200 characters of an entry name or archive error,
+counted after escaping control characters, ending in `...` when cut.
 
 ## References, digests and the cache
 
