@@ -1262,6 +1262,9 @@ mod tests {
     #[test]
     fn a_cancelled_call_warns_when_later_shutdown_never_owned_its_report() {
         use std::os::unix::process::ExitStatusExt;
+        // The cancelled command is a Perl one-liner: without Perl it would only never start.
+        let perl = std::process::Command::new("perl").args(["-e", "exit 0"]).stdin(std::process::Stdio::null()).status();
+        assert!(perl.as_ref().is_ok_and(std::process::ExitStatus::success), "this fixture needs perl on PATH: {perl:?}");
         let dir = tempfile::tempdir().unwrap();
         let name = "mcp::server::tests::cancelled_call_later_shutdown_child";
         // Output goes to regular files and the wait is bounded here, independently of the
@@ -1329,21 +1332,46 @@ mod tests {
         let watchdog = Instant::now() + Duration::from_secs(60);
         let left = move || watchdog.saturating_duration_since(Instant::now());
         let launched = dir.join("launched");
+        // The cancelled command runs only while `hold` exists, and writes `ended` whenever it
+        // ends by itself. Removing `hold` (here on any failure, and by the parent test when it
+        // removes this directory) ends the command, so no failure leaves it running.
+        let (hold, ended) = (dir.join("hold"), dir.join("ended"));
+        std::fs::write(&hold, "").unwrap();
+        struct Release(PathBuf);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let release = Release(hold.clone());
         let (retired_tx, retired_rx) = mpsc::channel();
         let retired_tx = Mutex::new(Some(retired_tx));
         let (shutdown_claimed_tx, shutdown_claimed_rx) = mpsc::channel();
         let shutdown_claimed_rx = Mutex::new(shutdown_claimed_rx);
 
-        let launched_arg = launched.clone();
+        let command_args = [launched.clone(), hold.clone(), ended.clone()];
         let caller: Caller = Arc::new(move |_params: &Value, _: Option<&[PathBuf]>| {
             // Run a real command under this call's cancellation scope, so it retires and is
-            // forgotten via `forget_settled` before any signal arrives. It names its leader once
-            // it runs, which is when the test cancels it. Both of its consuming waits fail, so
-            // its actual retirement cannot confirm cleanup. Its own lifetime and timeout far
-            // outlast the retirement gate below: only cancellation can end it in time.
-            let mut cmd = std::process::Command::new("sh");
-            cmd.args(["-c", r#"echo $$ > "$1.tmp" && mv "$1.tmp" "$1"; exec sleep 120"#, "sh"])
-                .arg(&launched_arg);
+            // forgotten via `forget_settled` before any signal arrives. The process that names
+            // itself leader is the one that then waits, which is when the test cancels it,
+            // and it starts no other: the warning names the leader alone. Both of its
+            // consuming waits fail, so its actual retirement cannot confirm cleanup. Its own
+            // lifetime (the 120-second failsafe of its loop) and timeout far outlast the
+            // retirement gate below, and however it ends by itself it says so: only
+            // cancellation can end it in time and silently.
+            let mut cmd = std::process::Command::new("perl");
+            cmd.args([
+                "-e",
+                r#"my ($launched, $hold, $ended) = @ARGV;
+                END { open(my $said, ">", $ended) if defined $ended; }
+                open(my $out, ">", "$launched.tmp") or die;
+                print $out $$;
+                close($out) or die;
+                rename("$launched.tmp", $launched) or die;
+                my $i = 0;
+                select(undef, undef, undef, 0.1) while -e $hold && $i++ < 1200;"#,
+            ])
+            .args(&command_args);
             crate::process::TEST_REAP_ERRORS.lock().unwrap().extend([libc::EINVAL, libc::EINVAL]);
             let captured = crate::process::capture_redacted(&mut cmd, Duration::from_secs(120), 1024, None);
             // No injected error may reach the later, unrelated commands.
@@ -1362,7 +1390,7 @@ mod tests {
                     }
                     Ok(data)
                 }
-                Err(e) => Err(crate::mcp::exec_failed(std::path::Path::new("sh"), "execute", e)),
+                Err(e) => Err(crate::mcp::exec_failed(std::path::Path::new("perl"), "execute", e)),
             };
             let envelope = crate::contract::Call::new("exec").outcome(&result);
             let warns = crate::mcp::cancelled_unconfirmed_warning("stack_exec", &envelope).is_some();
@@ -1418,9 +1446,16 @@ mod tests {
             "params": { "requestId": 1, "reason": "client cancelled" }
         }).to_string());
         // Cancellation must end the command well before its own 120-second lifetime.
-        let (unused, warns, envelope) = retired_rx
-            .recv_timeout(left().min(Duration::from_secs(10)))
-            .expect("cancellation did not retire the command within 10 s");
+        let Ok((unused, warns, envelope)) = retired_rx.recv_timeout(left().min(Duration::from_secs(10))) else {
+            // Let the command end and its call reap it before failing.
+            drop(release);
+            let reaped = retired_rx.recv_timeout(Duration::from_secs(10)).is_ok();
+            panic!("cancellation did not retire the command within 10 s (released since; its call returned: {reaped})");
+        };
+        // It was cancellation that ended it: the command never ended by itself, and its call
+        // reports a command cut short, which its 120-second timeout cannot have done yet.
+        assert!(!ended.exists() && hold.exists(), "the command ended by itself, not by cancellation: {envelope}");
+        assert_eq!(envelope["data"]["timed_out"], true, "the command's call must report it cut short: {envelope}");
         assert_eq!(unused, 0, "the cancelled command must consume both injected reap errors: {envelope}");
         assert!(warns, "the cancelled command's retirement must leave cleanup unconfirmed: {envelope}");
 
