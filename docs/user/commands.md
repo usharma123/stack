@@ -359,7 +359,11 @@ neither mark, and `[env]` cannot set it.
   (`service_unavailable`). Repeat `--require` for several services (`--require postgres
   --require redis`); `--require postgres,redis` names one service called `postgres,redis`.
 - `--timeout` counts from the call: planning, spawn and macOS helper setup all spend the same
-  budget. The command starts in a session of its own with stdin set to `/dev/null` and no
+  budget. If it runs out before launch (including while a warning waits on a blocked stderr),
+  nothing starts and Stack exits 124 (`timed_out`, "nothing ran"). Once launch begins, the
+  synchronous spawn and the macOS helper handshake can finish after the deadline; the first wait
+  check then ends the command, unless it is already seen to have exited, in which case its own
+  exit status wins. The command starts in a session of its own with stdin set to `/dev/null` and no
   controlling terminal (opening `/dev/tty` returns `ENXIO`; inherited stdout and stderr can
   still be TTYs). When the deadline expires, Stack kills the command's primary group and sweeps
   visible live processes and thread groups still in its session, whatever process group they

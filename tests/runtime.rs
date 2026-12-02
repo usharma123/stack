@@ -2008,6 +2008,43 @@ fn a_closed_stderr_does_not_change_a_timed_commands_exit_status() {
 }
 
 #[test]
+fn a_deadline_spent_blocked_on_stderr_before_launch_starts_nothing() {
+    use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
+    let fixture = Fixture::new();
+    let marker = fixture.dir.path().join("ran");
+    // A stderr pipe already full: Stack's pre-run note blocks until it is drained.
+    let (mut reader, mut writer) = std::io::pipe().unwrap();
+    // SAFETY: fcntl on a descriptor this test owns.
+    let flags = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_GETFL) };
+    unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    let mut filled = 0;
+    while let Ok(n) = writer.write(&[b'x'; 4096]) {
+        filled += n;
+    }
+    unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETFL, flags) };
+    let script = format!("touch {}", marker.display());
+    let mut child = fixture
+        .command(&["exec", "--up", "--timeout", "2s", "--", "sh", "-c", &script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(writer)
+        .spawn()
+        .unwrap();
+    thread::sleep(Duration::from_secs(3));
+    assert!(child.try_wait().unwrap().is_none(), "Stack did not block on its full stderr");
+    let mut prefill = vec![0; filled];
+    reader.read_exact(&mut prefill).unwrap();
+    let mut said = String::new();
+    reader.read_to_string(&mut said).unwrap();
+    let status = child.wait().unwrap();
+    assert!(said.contains("ran `stack up` first"), "planning did not finish before the block: {said}");
+    assert_eq!(status.code(), Some(124), "{said}");
+    assert!(said.contains("did not start within 2s; nothing ran"), "{said}");
+    assert!(!marker.exists(), "the command ran after its deadline");
+}
+
+#[test]
 fn a_session_copied_in_from_another_checkout_is_ignored_and_never_committed() {
     let fixture = Fixture::with_bundle(WEB);
     supervise_listener(&fixture, assigned_port(&fixture, "web"));

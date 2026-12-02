@@ -1309,6 +1309,10 @@ fn exec(ctx: &Ctx, plan: session::ExecPlan, timeout: Option<Duration>) -> Result
     }
     command.args(&plan.args).envs(&plan.env).current_dir(plan.dir.as_deref().unwrap_or(&ctx.root));
     let start_error = |e: std::io::Error| mcp::exec_failed(&plan.program, "start", e);
+    // A warning above can block on stderr past the deadline: launch nothing then.
+    if let Some(timeout) = timeout.filter(|_| stack::process::expired()) {
+        return Err(session::not_started(timeout, "raise --timeout"));
+    }
     let _recorded = plan.record_spawn();
     let code = match timeout {
         None => {
