@@ -56,6 +56,12 @@ or elsewhere with exactly `STACK_OCI_PLAIN_HTTP=1`.
 A token service that fails is named by its origin alone: the realm's path and query, which come
 from the registry's challenge, and the service's reply are never echoed in errors.
 
+Other registry errors name a request by scheme, host and path: the query and fragment of a
+redirect or upload location, where signed tokens and upload state live, are left out. A
+registry's error reply is previewed from at most 1 KiB once decoded, and Stack stops reading it
+after 16 KiB more from the connection than arrived with its headers, compressed or not. Errors
+about a bundle layer show at most 200 characters of an entry name or archive error, escaped.
+
 ## References, digests and the cache
 
 A reference's repository and tag must follow the registry grammar (lowercase repository parts

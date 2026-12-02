@@ -1013,7 +1013,9 @@ it rewrites the lock anyway (and otherwise warns when it differs). When
 the stack uses fnox it also checks the declared secret names, without reading any values.
 
 `setup` downloads the mise release Stack is tested against, unless one is on `PATH`.
-`--force` installs it anyway.
+`--force` installs it anyway. The download follows at most five HTTP(S) redirects within its one
+timeout, without reading their bodies; a redirect location it will not follow fails
+`setup_failed` without being shown.
 
 `setup --gc-agent` writes a per-user service that runs `stack gc --watch`, and prints the
 command that loads it. It loads nothing unless you add `--enable`.
