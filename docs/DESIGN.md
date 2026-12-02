@@ -398,13 +398,23 @@ output (mise's answer when no release matches) is an error, not a version.
     installed) is waited out once, then skipped; a held `<key>.lock` is not waited for
     (`skipped`: its holder is building it). It builds exactly as a start does, without making
     a data directory (a build kept for one data directory only is discarded); `initdb`'s
-    standard output is discarded, since install's is its result. The command runs as Stack's
-    other bounded subprocesses do: 60 seconds, or the call's deadline or MCP cancellation, then
-    its process group is killed, and a build not yet renamed into place publishes nothing (the
-    next builder or `gc` removes it). As root nothing is run (`up` refuses Postgres as root).
-    The install step reports `built`, `cached` or `skipped` per service; a failure is a warning
-    carrying the end of the command's standard error (at most 1 KiB, escaped) and never fails
-    `install`. Otherwise, or when the key changed since, a missing template is
+    standard output is discarded, since install's is its result. The helper bounds itself:
+    `warm=<ms>` is its budget (60 seconds, less when the call's deadline is nearer), and a
+    thread watching `getppid` cancels it once its parent is gone (adopted by another), so a
+    killed `install` leaves no warm holding the lock. Either one kills the version probe or
+    `initdb` with its process group (`process::output` under the helper's deadline and
+    cancellation), and `build` checks both just before the rename, so nothing is published
+    after. Install runs the helper as a setup is run (`process::capture_redacted`: a session of
+    its own, swept when cut short; a signal passed on, after which install stops, `cancelled`),
+    waiting 5 seconds past its budget. Its report (one JSON line) is read whole, up to 64 KiB;
+    one longer is an error, not read cut short. As root nothing is run (`up` refuses Postgres
+    as root). The install step reports `built`, `cached` or `skipped` per service. A helper that
+    failed is a warning (not built) carrying the end of its standard error (at most 1 KiB,
+    escaped); one stopped from outside before it reported, or whose report cannot be read, is a
+    warning that the outcome is unknown: the rename that publishes a build may have happened
+    just before. Neither fails `install`. A cached install costs one helper per service (about
+    20 ms: process start, version probe, install scan, record read); skipping it would mean
+    keying outside the service's environment. Otherwise, or when the key changed since, a missing template is
     built by the first start that needs it under `<key>.lock`:
     `initdb` into `.build-<key>-*`, the marker written and flushed, a digest of every entry of
     the cluster (path, kind, mode, size, inode, link count, modification and change time), the
