@@ -2341,6 +2341,17 @@ fn started_tree(dir: &Path) -> (u32, u32) {
     }
 }
 
+/// Fails, naming the prerequisite, unless `perl` runs: the secondary-group and detached workers
+/// in these fixtures are Perl one-liners, and without it they never report and the fixture
+/// would only say a worker never became ready.
+fn require_perl() {
+    let ran = Command::new("perl").args(["-MPOSIX", "-e", "exit 0"]).stdin(Stdio::null()).status();
+    assert!(
+        ran.as_ref().is_ok_and(std::process::ExitStatus::success),
+        "this fixture needs perl (with POSIX) on PATH for its secondary-group workers: {ran:?}"
+    );
+}
+
 /// Whether `pid` is gone within two seconds (an orphan is reaped by its new parent).
 fn gone_soon(pid: u32) -> bool {
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -2425,6 +2436,7 @@ fn sigterm_to_the_mcp_server_stops_a_running_command_answers_and_ends_the_server
 
 #[test]
 fn sigterm_to_timed_json_or_mcp_exec_sweeps_a_secondary_group_worker() {
+    require_perl();
     let fixture = Fixture::new();
     let dir = fixture.dir.path();
     let script_for = |tag: &str| {
@@ -2555,6 +2567,7 @@ fn mcp_sigterm_during_provider_overlap_sweeps_user_command_secondary_worker() {
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::process::ExitStatusExt;
+    require_perl();
 
     let fixture = Fixture::new();
     let dir = fixture.dir.path();
