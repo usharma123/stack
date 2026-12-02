@@ -1790,98 +1790,43 @@ mod tests {
         // `with_credentials`) declaring a 10 MiB error body and stalling after the first ~2 KiB:
         // an unbounded reader would block until the stall ends and lose the preview. No caller
         // deadline is set, so a slow scheduler cannot turn a routing case into a timeout.
-        struct StalledServer {
-            addr: SocketAddr,
-            stop: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
-            handle: Option<std::thread::JoinHandle<()>>,
-        }
-
-        impl StalledServer {
-            fn spawn(
-                handler: impl Fn(SocketAddr, &str) -> (u16, Vec<(String, String)>, Option<usize>, Vec<u8>)
-                    + Send
-                    + Sync
-                    + 'static,
-            ) -> Self {
-                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-                let addr = listener.local_addr().unwrap();
-                let stop = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
-                let stop_flag = stop.clone();
-                let handler = Arc::new(handler);
-                let handle = std::thread::spawn(move || {
-                    let mut workers = Vec::new();
-                    for stream in listener.incoming() {
-                        let Ok(mut stream) = stream else { break };
-                        if *stop_flag.0.lock().unwrap() {
-                            break;
-                        }
-                        let (handler, stop_flag) = (handler.clone(), stop_flag.clone());
-                        workers.push(std::thread::spawn(move || {
-                            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-                            let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-                            let Ok(clone) = stream.try_clone() else { return };
-                            let mut reader = BufReader::new(clone);
-                            let mut line = String::new();
-                            if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                                return;
-                            }
-                            let path = line
-                                .split_whitespace()
-                                .nth(1)
-                                .unwrap_or_default()
-                                .to_string();
-                            let mut header = String::new();
-                            while reader.read_line(&mut header).unwrap_or(0) > 0
-                                && header != "\r\n"
-                            {
-                                header.clear();
-                            }
-                            let (status, headers, declared_len, body) = handler(addr, &path);
-                            let content_len = declared_len.unwrap_or(body.len());
-                            let mut head = format!(
-                                "HTTP/1.1 {status} Fixture\r\nConnection: close\r\nContent-Length: {content_len}\r\n"
-                            );
-                            for (k, v) in headers {
-                                head.push_str(&format!("{k}: {v}\r\n"));
-                            }
-                            head.push_str("\r\n");
-                            if stream.write_all(head.as_bytes()).is_ok()
-                                && stream.write_all(&body).is_ok()
-                            {
-                                let _ = stream.flush();
-                                if declared_len.is_some() {
-                                    let (lock, cvar) = &*stop_flag;
-                                    let guard = lock.lock().unwrap();
-                                    let _ = cvar.wait_timeout_while(
-                                        guard,
-                                        Duration::from_secs(30),
-                                        |stopped| !*stopped,
-                                    );
-                                }
-                            }
-                        }));
-                    }
-                    for worker in workers {
-                        let _ = worker.join();
-                    }
-                });
-                Self {
-                    addr,
-                    stop,
-                    handle: Some(handle),
+        // The stall ends when the server is dropped, which also joins every thread it started.
+        fn stalled_server(
+            handler: impl Fn(SocketAddr, &str) -> (u16, Vec<(String, String)>, Option<usize>, Vec<u8>)
+                + Send
+                + Sync
+                + 'static,
+        ) -> Loopback {
+            Loopback::serve(move |mut stream, stopped| {
+                let Ok(addr) = stream.local_addr() else { return };
+                let Ok(clone) = stream.try_clone() else { return };
+                let mut reader = BufReader::new(clone);
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    return;
                 }
-            }
-        }
-
-        impl Drop for StalledServer {
-            fn drop(&mut self) {
-                *self.stop.0.lock().unwrap() = true;
-                self.stop.1.notify_all();
-                let _ = std::net::TcpStream::connect_timeout(&self.addr, Duration::from_secs(1));
-                if let Some(handle) = self.handle.take() {
-                    let _ = handle.join();
+                let path = line.split_whitespace().nth(1).unwrap_or_default().to_string();
+                let mut header = String::new();
+                while reader.read_line(&mut header).unwrap_or(0) > 0 && header != "\r\n" {
+                    header.clear();
                 }
-            }
+                let (status, headers, declared_len, body) = handler(addr, &path);
+                let content_len = declared_len.unwrap_or(body.len());
+                let mut head = format!(
+                    "HTTP/1.1 {status} Fixture\r\nConnection: close\r\nContent-Length: {content_len}\r\n"
+                );
+                for (k, v) in headers {
+                    head.push_str(&format!("{k}: {v}\r\n"));
+                }
+                head.push_str("\r\n");
+                if stream.write_all(head.as_bytes()).is_ok() && stream.write_all(&body).is_ok() {
+                    let _ = stream.flush();
+                    let until = std::time::Instant::now() + Duration::from_secs(30);
+                    while declared_len.is_some() && !stopped.load(Ordering::SeqCst) && std::time::Instant::now() < until {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            })
         }
 
         let declared = Some(10 * 1024 * 1024);
@@ -1895,7 +1840,7 @@ mod tests {
             ("redir600", "oci_failed", 600, false),
         ] {
             let body_bytes = body_bytes.clone();
-            let server = StalledServer::spawn(move |_, path| {
+            let server = stalled_server(move |_, path| {
                 if path.ends_with("/err500") {
                     (500, Vec::new(), declared, body_bytes.clone())
                 } else if path.ends_with("/err403") {
@@ -1933,7 +1878,7 @@ mod tests {
         // 2b. PR #48's token error path (status > 599 with stalled 10 MiB OSC-52 body) maps
         // through `auth_err` without reading or echoing the response body.
         let token_body = body_bytes.clone();
-        let server = StalledServer::spawn(move |addr, path| {
+        let server = stalled_server(move |addr, path| {
             if path.starts_with("/secret-token-path") {
                 (600, Vec::new(), declared, token_body.clone())
             } else {
@@ -1975,7 +1920,7 @@ mod tests {
         .unwrap();
         let manifest_digest = format!("sha256:{}", sha256_hex(&manifest));
         let blob_body = body_bytes;
-        let server = StalledServer::spawn(move |_, path| {
+        let server = stalled_server(move |_, path| {
             if path.contains("/manifests/") {
                 (200, Vec::new(), None, manifest.clone())
             } else {
@@ -2689,9 +2634,10 @@ mod tests {
         }
         lookups.wait_for_calls(2);
         // Both abandoned lookups still run; a third is refused rather than add a thread. Being
-        // refused waits for nothing, so it must not take anywhere near its own limit.
+        // refused waits for nothing, so it must not take anywhere near its own limit, which
+        // is only long enough to tell a refusal from a lookup that began and timed out.
         let start = std::time::Instant::now();
-        let err = resolver.resolve_within("stalled.test:443", STALL).unwrap_err();
+        let err = resolver.resolve_within("stalled.test:443", Duration::from_secs(5)).unwrap_err();
         assert!(err.to_string().contains("have not finished"), "{err}");
         assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
         assert_eq!(lookups.calls.load(Ordering::SeqCst), 2);
@@ -2711,6 +2657,11 @@ mod tests {
     /// A loopback listener for fixtures, shown as its address. Its accept loop polls a stop
     /// flag rather than waiting for a wake-up connection, and dropping it joins that loop and
     /// every connection it served (each given the flag), so no fixture outlives its test.
+    ///
+    /// Whatever a fixture records about its connections is complete only once its listener
+    /// has been dropped: a connection is recorded by its own thread, some time after the
+    /// client was answered or gave up. Stopping therefore first serves every connection
+    /// already queued, so one the client had made is never lost unrecorded.
     struct Loopback {
         addr: SocketAddr,
         stop: Arc<AtomicBool>,
@@ -2727,7 +2678,10 @@ mod tests {
             let serve = Arc::new(serve);
             let handle = std::thread::spawn(move || {
                 let mut workers = Vec::new();
-                while !stopped.load(Ordering::SeqCst) {
+                loop {
+                    // Read before accepting: an empty queue ends the loop only if it was
+                    // empty after the stop was asked for.
+                    let stopping = stopped.load(Ordering::SeqCst);
                     match listener.accept() {
                         Ok((stream, _)) => {
                             // Bounds the join should a client connect and never finish its request.
@@ -2737,7 +2691,9 @@ mod tests {
                             let (serve, stopped) = (serve.clone(), stopped.clone());
                             workers.push(std::thread::spawn(move || serve(stream, &stopped)));
                         }
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(5)),
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock && !stopping => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
                         Err(_) => break,
                     }
                 }
@@ -2767,7 +2723,8 @@ mod tests {
     /// A registry at `127.0.0.1:<port>`, reached as `localhost:<port>`. `<repo>/manifests/auth`
     /// is challenged by a token service at `<repo>/token` on the same origin, `/redirect` moves
     /// to `moved`, and every 200 (the `/body` case) never sends its body until the registry is
-    /// dropped. Returns the registry and every request path received.
+    /// dropped. Returns the registry and every request path received, which is every request
+    /// made only once the registry has been dropped.
     fn registry() -> (Loopback, Arc<std::sync::Mutex<Vec<String>>>) {
         use std::io::{BufRead, BufReader, Write};
         let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
@@ -2806,15 +2763,18 @@ mod tests {
     fn registry_requests_end_at_the_deadline_whatever_they_wait_for() {
         let (registry, seen) = registry();
         let (addr, port) = (registry.addr, registry.addr.port());
-        // Every request a lookup answered late would make, by attempt; none may ever arrive.
-        let mut late_requests = Vec::new();
-        // (path, lookups answered before the resolver stalls, what was cut short, the request
-        // the stalled lookup's answer would lead to)
-        for (path, answered, cut_short, late) in [
-            ("latest", 0, "did not finish in time", "manifests/latest"),
-            ("auth", 1, "did not finish in time", "token"),
-            ("redirect", 1, "did not finish in time", "manifests/moved"),
-            ("body", 1, "timeout: global", ""),
+        // Each attempt: its name, its repository, whether its phase began, and the requests it
+        // makes before that phase. They are compared with the registry's log after the loop,
+        // once the registry is closed: only then has every request made been logged.
+        let mut attempts = Vec::new();
+        // (path, lookups answered before the resolver stalls, what was cut short). The stalled
+        // lookup's answer would lead to a request for `manifests/latest`, `token` and
+        // `manifests/moved` in turn.
+        for (path, answered, cut_short) in [
+            ("latest", 0, "did not finish in time"),
+            ("auth", 1, "did not finish in time"),
+            ("redirect", 1, "did not finish in time"),
+            ("body", 1, "timeout: global"),
         ] {
             // The deadline must pass inside the phase under test. Whether a slow scheduler
             // spent it before that phase began is told by the phase's entry (its stalled lookup
@@ -2830,9 +2790,6 @@ mod tests {
                 // it, so every request is told apart by attempt.
                 let repo = format!("/v2/{path}-{attempt}/");
                 let url = format!("http://localhost:{port}{repo}manifests/{path}");
-                if !late.is_empty() {
-                    late_requests.push(format!("{repo}{late}"));
-                }
                 let start = std::time::Instant::now();
                 let (headed, result) = {
                     let _deadline = crate::process::deadline_scope(Some(start + deadline));
@@ -2844,15 +2801,14 @@ mod tests {
                 let took = start.elapsed();
                 assert!(took < deadline + SCHEDULING_SLACK, "{path}: took {took:?} for a {deadline:?} deadline: {result:?}");
 
-                // A lookup answering late makes no request with what it found. Phase entry is
-                // counted once every lookup thread has run, however late it started: a thread
-                // only starts for a caller with time left.
+                // The stalled lookup now answers, late. Phase entry is counted once every
+                // lookup thread has run, however late it started: a thread only starts for a
+                // caller with time left.
                 lookups.open();
                 lookups.wait_until_finished();
                 let entered = headed || lookups.calls.load(Ordering::SeqCst) > answered;
-                let made: Vec<String> =
-                    seen.lock().unwrap().iter().filter(|p| p.starts_with(&repo)).cloned().collect();
-                assert!(!made.iter().any(|p| late_requests.contains(p)), "{path}: a late lookup made a request: {made:?}");
+                let before: Vec<String> = (answered > 0).then(|| format!("{repo}manifests/{path}")).into_iter().collect();
+                attempts.push((format!("{path}-{attempt}"), repo, entered, before));
 
                 if !entered {
                     assert!(deadline < Duration::from_secs(10), "{path}: phase never began: {result:?}");
@@ -2862,13 +2818,21 @@ mod tests {
                 let err = result.unwrap_err();
                 assert!(err.message.contains(cut_short), "{path}: {err:?}");
                 assert_eq!(lookups.calls.load(Ordering::SeqCst), answered + usize::from(path != "body"), "{path}");
-                assert_eq!(made.len(), answered.max(usize::from(path == "body")), "{path}: {made:?}");
                 break;
             }
         }
-        // Nor later: across every attempt, retried ones included, no late request ever arrived.
+        // A lookup answering late makes no request with what it found, then or later: every
+        // attempt, retried ones included, made the requests before its phase and no other.
+        // Closing the registry first serves every connection made and joins every thread
+        // that logs one, so no request already made is still to be logged.
+        drop(registry);
         let all = seen.lock().unwrap().clone();
-        assert!(!all.iter().any(|p| late_requests.contains(p)), "a late lookup made a request: {all:?}");
+        for (name, repo, entered, before) in &attempts {
+            let made: Vec<String> = all.iter().filter(|p| p.starts_with(repo.as_str())).cloned().collect();
+            assert!(before.starts_with(&made), "{name}: a late lookup made a request: {made:?}");
+            assert!(!entered || made == *before, "{name}: its phase began without {before:?}: {made:?}");
+        }
+        assert!(all.iter().all(|p| attempts.iter().any(|a| p.starts_with(a.1.as_str()))), "a request for no attempt: {all:?}");
     }
 
     type RequestLog = Arc<std::sync::Mutex<Vec<(String, String)>>>;
@@ -2976,7 +2940,7 @@ mod tests {
 
         // 3. Blob HEAD returning 600 must not mark the blob present; manifest PUT returning 600
         // must fail publish instead of reporting success.
-        let (addr, seen) = status_server(move |_, method, path| match (method, path) {
+        let (server, seen) = status_server(move |_, method, path| match (method, path) {
             ("HEAD", p) if p.contains("/blobs/") => (600, Vec::new(), Vec::new()),
             ("POST", p) if p.contains("/blobs/uploads/") => (
                 202,
@@ -2988,10 +2952,12 @@ mod tests {
             _ => (404, Vec::new(), Vec::new()),
         });
         let dir = bundle_dir();
-        let r = Reference::parse(&format!("{addr}/bundle:1")).unwrap();
+        let r = Reference::parse(&format!("{server}/bundle:1")).unwrap();
         let err = Client::default().push(dir.path(), &r, "x", None, true).unwrap_err();
         assert_eq!(err.code, "oci_failed", "{err:?}");
         assert!(err.message.contains("HTTP 600"), "{}", err.message);
+        // The log is read once the server is closed, when every request made is in it.
+        drop(server);
         let requests = seen.lock().unwrap().clone();
         assert!(
             requests.iter().any(|(m, p)| m == "POST" && p.contains("/blobs/uploads/")),
