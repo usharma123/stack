@@ -35,6 +35,23 @@ for operation, envelope, expected in json.loads(sys.argv[1]):
 `, JSON.stringify(cases)]);
 });
 
+test('agents.md takes only a newline-terminated line for a result', () => {
+  const text = readFileSync('docs/user/agents.md', 'utf8');
+  const code = [...text.matchAll(/```python\n([\s\S]*?)```/g)].map((m) => m[1]).join('\n');
+  assert.ok(code.includes('def read_result') && code.includes('def call_succeeded'), 'agents.md: no read_result block');
+  execFileSync('python3', ['-I', '-c', `${code}
+assert read_result(b'{"ok": true}\\n') == {"ok": True}
+for refused in (b'', b'{"ok": true}', b'{"ok": tr', b'{"ok": true}\\n{"ok": true}\\n', b'{"ok": true}\\n{"ok"'):
+    assert read_result(refused) is None, refused
+passing = b'{"ok": true, "data": {"exit_code": 0}}\\n'
+assert call_succeeded("exec", 0, passing)[0] is True
+assert call_succeeded("exec", 70, passing[:-1]) == (False, None)
+assert call_succeeded("exec", 70, passing)[0] is False
+failed, envelope = call_succeeded("exec", 7, b'{"ok": true, "data": {"exit_code": 7}}\\n')
+assert failed is False and envelope["data"]["exit_code"] == 7
+`]);
+});
+
 test('errors.md lists the codes the agent docs mention', () => {
   const errors = readFileSync('docs/user/errors.md', 'utf8');
   for (const code of ['no_session', 'session_stale', 'lock_outdated', 'tools_not_installed', 'port_conflict', 'timed_out', 'usage']) {

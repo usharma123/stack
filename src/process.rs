@@ -3738,8 +3738,8 @@ fn restore_dispositions(previous: &[(libc::c_int, libc::sigaction)]) {
     }
 }
 
-/// Run a command on the caller's stdout and stderr until it exits or `timeout` elapses, then
-/// kill its whole process group. The command gets its own group, in a session of its own, so
+/// Run a command on the caller's stdout and stderr until it exits or `timeout` elapses, counted
+/// from this call so that starting the command spends it too, then kill its whole process group. The command gets its own group, in a session of its own, so
 /// descendants are stopped too, and when it is cut short also those that moved to another group
 /// of that session, as each `mise run` task does (see [`end_session`]); it therefore cannot
 /// read the terminal (stdin is empty). Interrupt, terminate and
@@ -3753,16 +3753,19 @@ fn restore_dispositions(previous: &[(libc::c_int, libc::sigaction)]) {
 /// signal ended) and whether the deadline passed.
 #[cfg(unix)]
 pub fn run_with_deadline(command: &mut Command, timeout: Duration) -> io::Result<DeadlineRun> {
+    // Fixed before the spawn: session setup (and the Darwin helper) must not extend the budget.
+    // One too far off to represent is no deadline.
+    let at = Instant::now().checked_add(timeout);
     forwarder()?;
     let held = forwarded_set();
     let caller_mask = set_mask(libc::SIG_BLOCK, &held)?;
-    let result = run_held(command, timeout, &held, caller_mask);
+    let result = run_held(command, at, &held, caller_mask);
     let _ = set_mask(libc::SIG_SETMASK, &caller_mask);
     return result;
 
     fn run_held(
         command: &mut Command,
-        timeout: Duration,
+        at: Option<Instant>,
         held: &libc::sigset_t,
         caller_mask: libc::sigset_t,
     ) -> io::Result<DeadlineRun> {
@@ -3772,12 +3775,11 @@ pub fn run_with_deadline(command: &mut Command, timeout: Duration) -> io::Result
         let mut watch = ExitWatch::new(child.pid());
         // Returns Ok((timed_out, cut_short)).
         let waited = set_mask(libc::SIG_SETMASK, &caller_mask).and_then(|_| {
-            let start = Instant::now();
             loop {
                 if child.check_exited()? {
                     break Ok((false, false));
                 }
-                if start.elapsed() >= timeout {
+                if at.is_some_and(|at| Instant::now() >= at) {
                     break Ok((true, true));
                 }
                 // Stopped after a passed-on signal: killed below, not reported as timed out.
@@ -4865,6 +4867,39 @@ mod tests {
         assert_eq!(left_pgid, left_pid, "detached worker did not start its own group");
         assert_ne!(left_pid, left_leader);
         (dir, timed_out, moved_pid, left_pid)
+    }
+
+    #[test]
+    fn a_deadline_run_spends_its_timeout_from_the_call_not_from_a_slow_spawn() {
+        // Alone: the forked child holds copies of every open descriptor until it execs, which
+        // would hold other tests' file locks for the whole slow spawn.
+        passes_alone("deadline_run_with_a_slow_spawn");
+    }
+
+    #[test]
+    #[ignore = "run by a_deadline_run_spends_its_timeout_from_the_call_not_from_a_slow_spawn"]
+    fn deadline_run_with_a_slow_spawn() {
+        use std::os::unix::process::CommandExt;
+        if std::env::var_os(ALONE).is_none() {
+            return;
+        }
+        let mut command = Command::new("sleep");
+        command.arg("30");
+        // `spawn` returns only once exec succeeds, so this holds the spawn for three seconds.
+        // SAFETY: sleep(3) is async-signal-safe.
+        unsafe {
+            command.pre_exec(|| {
+                libc::sleep(3);
+                Ok(())
+            });
+        }
+        let start = Instant::now();
+        let run = run_with_deadline(&mut command, Duration::from_secs(4)).unwrap();
+        let took = start.elapsed();
+        assert!(run.timed_out && run.exit_code.is_none(), "{run:?}");
+        // The deadline falls 1 s after the spawn returns; a clock started after the spawn would
+        // wait at least 3 + 4 seconds. The gap leaves the helper handshake, sweep and reap 2.5 s.
+        assert!(took >= Duration::from_secs(3) && took < Duration::from_millis(6500), "{took:?}");
     }
 
     #[test]

@@ -2035,6 +2035,410 @@ fn exec_timeout_without_json_keeps_the_output_and_kills_the_whole_command() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "done\n");
 }
 
+/// Run `args` with stderr a pipe whose reader is closed before Stack starts, so every write
+/// to it fails.
+fn status_with_closed_stderr(fixture: &Fixture, args: &[&str]) -> std::process::ExitStatus {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let mut child = fixture.command(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(writer).spawn().unwrap();
+    child.wait().unwrap()
+}
+
+#[test]
+fn a_closed_stderr_does_not_change_a_timed_commands_exit_status() {
+    let fixture = Fixture::new();
+    // The timeout report fails to write; the exit status is still the timeout's, not a panic's.
+    let status = status_with_closed_stderr(&fixture, &["exec", "--timeout", "1s", "--", "sleep", "5"]);
+    assert_eq!(status.code(), Some(124), "{status:?}");
+    // A deadline gone before the command starts is reported through the error path.
+    let status = status_with_closed_stderr(&fixture, &["exec", "--timeout", "0s", "--", "true"]);
+    assert_eq!(status.code(), Some(124), "{status:?}");
+    // Run to completion after a pre-run note (`--up` says it ran `stack up`), the command's own
+    // code comes through.
+    let status = status_with_closed_stderr(&fixture, &["exec", "--up", "--timeout", "10s", "--", "sh", "-c", "exit 7"]);
+    assert_eq!(status.code(), Some(7), "{status:?}");
+    // A start failure keeps its own code.
+    let status = status_with_closed_stderr(&fixture, &["exec", "--timeout", "10s", "--", "/nonexistent/stack-test-command"]);
+    assert_eq!(status.code(), Some(70), "{status:?}");
+}
+
+/// Run `args` with stdout `out`, returning the exit status and what Stack said on stderr.
+fn json_result_into(fixture: &Fixture, args: &[&str], out: Stdio, pre: Option<fn() -> std::io::Result<()>>) -> (std::process::ExitStatus, String) {
+    use std::os::unix::process::CommandExt;
+    let mut command = fixture.command(args);
+    command.stdin(Stdio::null()).stdout(out).stderr(Stdio::piped());
+    if let Some(pre) = pre {
+        // SAFETY: `pre` only calls setrlimit and signal, both async-signal-safe.
+        unsafe { command.pre_exec(pre) };
+    }
+    let run = command.output().unwrap();
+    let said = String::from_utf8_lossy(&run.stderr).into_owned();
+    assert!(!said.contains("panicked"), "{said}");
+    (run.status, said)
+}
+
+#[test]
+fn an_unwritable_json_result_is_never_reported_as_success() {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    let fixture = Fixture::new();
+    let closed = || {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        Stdio::from(writer)
+    };
+    // A call that otherwise succeeded exits 70 and says why on stderr.
+    for args in [&["--json", "errors"][..], &["--json", "exec", "--", "true"]] {
+        let (status, said) = json_result_into(&fixture, args, closed(), None);
+        assert_eq!(status.code(), Some(70), "{args:?}: {said}");
+        assert!(said.contains("cannot write the JSON result to stdout"), "{args:?}: {said}");
+    }
+    // A call that already failed keeps its own code: the command's, or the timeout's.
+    let (status, said) = json_result_into(&fixture, &["--json", "exec", "--", "sh", "-c", "exit 7"], closed(), None);
+    assert_eq!(status.code(), Some(7), "{said}");
+    let (status, said) = json_result_into(&fixture, &["--json", "exec", "--timeout", "1s", "--", "sleep", "5"], closed(), None);
+    assert_eq!(status.code(), Some(124), "{said}");
+    let (status, said) = json_result_into(&fixture, &["--json", "exec", "--timeout", "0s", "--", "true"], closed(), None);
+    assert_eq!(status.code(), Some(124), "{said}");
+
+    // A file that takes only part of the result: a short write, not success.
+    let file = fixture.dir.path().join("result.json");
+    let limited = || {
+        // The soft limit only: the hard one may already be finite, and cannot be raised.
+        let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: plain getrlimit, setrlimit and signal calls in the child before exec.
+        unsafe {
+            if libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            limit.rlim_cur = 64;
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+        }
+        Ok(())
+    };
+    let (status, said) = json_result_into(&fixture, &["--json", "errors"], Stdio::from(fs::File::create(&file).unwrap()), Some(limited));
+    assert_eq!(status.code(), Some(70), "{said}");
+    assert!(said.contains("cannot write the JSON result to stdout"), "{said}");
+    assert_eq!(fs::metadata(&file).unwrap().len(), 64, "the fragment the limit let through");
+
+    // A full pipe that will not wait for its reader (non-blocking): nothing written, not success.
+    let (_reader, mut writer) = std::io::pipe().unwrap();
+    // SAFETY: fcntl on a descriptor this test owns.
+    unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETFL, libc::fcntl(writer.as_raw_fd(), libc::F_GETFL) | libc::O_NONBLOCK) };
+    while writer.write(&[b'x'; 4096]).is_ok() {}
+    let (status, said) = json_result_into(&fixture, &["--json", "exec", "--", "true"], Stdio::from(writer), None);
+    assert_eq!(status.code(), Some(70), "{said}");
+    assert!(said.contains("cannot write the JSON result to stdout"), "{said}");
+}
+
+/// One `--json` call into an ordinary pipe: its exit code and the single object it wrote.
+fn one_json_object(fixture: &Fixture, args: &[&str]) -> (Option<i32>, Value) {
+    let run = fixture.command(args).stdin(Stdio::null()).output().unwrap();
+    let out = String::from_utf8_lossy(&run.stdout);
+    assert_eq!(out.matches('\n').count(), 1, "{args:?}: {out} {}", String::from_utf8_lossy(&run.stderr));
+    (run.status.code(), serde_json::from_str(&out).unwrap_or_else(|e| panic!("{args:?}: {e}: {out}")))
+}
+
+#[test]
+fn a_json_result_stdout_cannot_take_is_never_reported_as_success_by_any_command() {
+    let fixture = Fixture::new();
+    fs::write(fixture.dir.path().join("app/stack.toml"), "[[use]]\nbundle='path:../bundle'\n[tasks.probe]\nrun = 'true'\n").unwrap();
+    let sentinel = fixture.dir.path().join("read-only");
+    fs::write(&sentinel, "sentinel\n").unwrap();
+    // Each succeeds into a pipe, in this order (`renew` and `down` need what `up` started).
+    let commands: &[&[&str]] = &[
+        &["errors"],
+        &["compile"],
+        &["inspect"],
+        &["install"],
+        &["status"],
+        &["env"],
+        &["up", "--ttl", "5m", "--label", "check=result"],
+        &["status"],
+        &["status", "--all"],
+        &["status", "--label", "check=result"],
+        &["ps"],
+        &["renew"],
+        &["exec", "--", "true"],
+        &["exec", "--timeout", "30s", "--", "true"],
+        &["run", "probe"],
+        &["restart", "--changed"],
+        &["logs", "--label", "check=result"],
+        &["gc"],
+        &["gc", "--dry-run"],
+        &["gc", "--watch", "--max-passes", "1"],
+        &["setup", "--gc-agent", "--print"],
+        &["snapshot", "list"],
+        &["down", "--label", "check=result"],
+        &["down"],
+    ];
+    for command in commands {
+        let args = [&["--json"][..], command].concat();
+        let (code, result) = one_json_object(&fixture, &args);
+        assert_eq!((code, &result["ok"]), (Some(0), &json!(true)), "{args:?}: {result}");
+        // Open, but for reading only: every write fails with EBADF, which std's stdout hides.
+        let (status, said) = json_result_into(&fixture, &args, Stdio::from(fs::File::open(&sentinel).unwrap()), None);
+        assert_eq!(status.code(), Some(70), "{args:?}: {said}");
+        assert!(said.contains("cannot write the JSON result to stdout"), "{args:?}: {said}");
+        assert_eq!(fs::read_to_string(&sentinel).unwrap(), "sentinel\n", "{args:?}");
+    }
+    // A call that failed anyway keeps its own code.
+    for (command, code) in [(&["exec", "--", "sh", "-c", "exit 7"][..], 7), (&["exec", "--timeout", "0s", "--", "true"], 124), (&["run", "missing"], 70), (&["status", "--nope"], 2)] {
+        let args = [&["--json"][..], command].concat();
+        let (status, said) = json_result_into(&fixture, &args, Stdio::from(fs::File::open(&sentinel).unwrap()), None);
+        assert_eq!(status.code(), Some(code), "{args:?}: {said}");
+        assert!(said.contains("cannot write the JSON result to stdout"), "{args:?}: {said}");
+    }
+}
+
+/// Make a descriptor this test owns non-blocking (or blocking again).
+fn set_nonblocking(fd: &impl std::os::fd::AsRawFd, on: bool) {
+    // SAFETY: fcntl on a descriptor this test owns.
+    unsafe {
+        let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
+        libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, if on { flags | libc::O_NONBLOCK } else { flags & !libc::O_NONBLOCK });
+    }
+}
+
+/// Fill a pipe without waiting for its reader, returning how many bytes it holds. Leaves the
+/// write end non-blocking.
+fn fill(writer: &mut std::io::PipeWriter) -> usize {
+    use std::io::Write;
+    set_nonblocking(writer, true);
+    let mut filled = 0;
+    while let Ok(n) = writer.write(&[b'x'; 4096]) {
+        filled += n;
+    }
+    filled
+}
+
+/// How many unread bytes a pipe holds.
+fn unread(reader: &std::io::PipeReader) -> usize {
+    use std::os::fd::AsRawFd;
+    let mut n: libc::c_int = 0;
+    // SAFETY: FIONREAD writes one int.
+    assert_eq!(unsafe { libc::ioctl(reader.as_raw_fd(), libc::FIONREAD, &mut n) }, 0);
+    n as usize
+}
+
+/// Append what a non-blocking pipe holds right now, without waiting for more. True at its end.
+fn take(reader: &mut std::io::PipeReader, into: &mut Vec<u8>) -> bool {
+    use std::io::Read;
+    let mut chunk = [0; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => return true,
+            Ok(n) => into.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+    }
+}
+
+/// Wait for `child` for at most `limit`, taking what it writes to `stderr` (non-blocking) so it
+/// is never held by it. Past the limit the child is killed and reaped, and the test fails.
+fn exit_within(mut child: std::process::Child, stderr: &mut std::io::PipeReader, limit: Duration) -> (std::process::ExitStatus, Vec<u8>) {
+    let started = Instant::now();
+    let mut said = Vec::new();
+    loop {
+        take(stderr, &mut said);
+        if let Some(status) = child.try_wait().unwrap() {
+            take(stderr, &mut said);
+            return (status, said);
+        }
+        if started.elapsed() > limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("Stack was still running after {limit:?}: {}", String::from_utf8_lossy(&said));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The shutdown flush that once followed a failed result: stdout is a full non-blocking pipe
+/// with room for part of the result, emptied only after Stack has begun writing, while a full
+/// stderr keeps Stack from exiting until stdout has been emptied.
+///
+/// The test process never blocks on a pipe (its ends are non-blocking and sized from what the
+/// pipe actually took), and both waits are bounded: 60 s for the first bytes, 60 s for the exit
+/// (killed and reaped past that), so about 2 minutes at worst and well under a second normally.
+/// Whether Stack reaches its failed write before the pipe is emptied cannot be observed, so both
+/// outcomes are accepted and checked: the whole result with exit 0, or exit 70 and nothing
+/// written after stdout was emptied. A slow run can only take the first; it cannot fail.
+#[test]
+fn nothing_follows_a_json_result_that_failed_once_stdout_recovers() {
+    let fixture = Fixture::new();
+    let (mut out_reader, mut out_writer) = std::io::pipe().unwrap();
+    set_nonblocking(&out_reader, true);
+    let filled = fill(&mut out_writer);
+    // Room for part of the result only (`errors` is some 24 kB), whatever the pipe's size.
+    let free = filled.min(4096);
+    let mut filler = Vec::new();
+    while filler.len() < free {
+        use std::io::Read;
+        let mut chunk = vec![0; free - filler.len()];
+        let n = out_reader.read(&mut chunk).expect("the pipe holds this much");
+        filler.extend_from_slice(&chunk[..n]);
+    }
+    // Stack's stderr is full and blocking: with a failure to report, it cannot exit yet.
+    let (mut err_reader, mut err_writer) = std::io::pipe().unwrap();
+    set_nonblocking(&err_reader, true);
+    let err_filled = fill(&mut err_writer);
+    set_nonblocking(&err_writer, false);
+    let mut command = fixture.command(&["--json", "errors"]);
+    let child = command.stdin(Stdio::null()).stdout(out_writer).stderr(err_writer).spawn().unwrap();
+    // The command holds the pipes' write ends until it is dropped.
+    drop(command);
+    // Stack has started writing once the pipe holds more than was left in it.
+    let started = Instant::now();
+    while unread(&out_reader) == filled - free && started.elapsed() < Duration::from_secs(60) {
+        thread::sleep(Duration::from_millis(5));
+    }
+    // Time for the write after it, which finds the pipe full.
+    thread::sleep(Duration::from_millis(300));
+    // Make room: whatever Stack still held back could be written from now on.
+    let mut before = Vec::new();
+    take(&mut out_reader, &mut before);
+    let before = before.split_off((filled - free).min(before.len()));
+    // Then let Stack say what it has to and exit.
+    let (status, said) = exit_within(child, &mut err_reader, Duration::from_secs(60));
+    let said = String::from_utf8_lossy(&said[err_filled.min(said.len())..]).into_owned();
+    let mut after = Vec::new();
+    assert!(take(&mut out_reader, &mut after), "stdout is still open after Stack exited");
+    assert!(!said.contains("panicked"), "{said}");
+    let all = [&before[..], &after[..]].concat();
+    match status.code() {
+        Some(0) => assert!(all.ends_with(b"\n") && serde_json::from_slice::<Value>(&all).is_ok(), "exit 0 without its result: {said}"),
+        Some(70) => {
+            assert!(said.contains("cannot write the JSON result to stdout"), "{said}");
+            assert!(after.is_empty(), "written after the failure was reported: {}", String::from_utf8_lossy(&after));
+            assert!(!all.contains(&b'\n'), "a terminated line with exit 70");
+        }
+        other => panic!("exit {other:?}: {said}"),
+    }
+}
+
+/// What a file limited to `room` bytes received from `args`, and how Stack exited.
+fn result_into_a_file_limited_to(fixture: &Fixture, args: &[&str], room: usize) -> (Option<i32>, Vec<u8>, String) {
+    use std::os::unix::process::CommandExt;
+    let path = fixture.dir.path().join("capped.json");
+    let mut command = fixture.command(args);
+    command.stdin(Stdio::null()).stdout(fs::File::create(&path).unwrap()).stderr(Stdio::piped());
+    let pre = move || {
+        let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: plain getrlimit, setrlimit and signal calls in the child before exec.
+        unsafe {
+            if libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            limit.rlim_cur = room as libc::rlim_t;
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // Ignored, so the write fails with EFBIG instead of ending Stack by the signal.
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+        }
+        Ok(())
+    };
+    // SAFETY: `pre` only makes the async-signal-safe calls above.
+    unsafe { command.pre_exec(pre) };
+    let run = command.output().unwrap();
+    (run.status.code(), fs::read(&path).unwrap(), String::from_utf8_lossy(&run.stderr).into_owned())
+}
+
+/// No pipes and no timing: a regular file takes exactly the object and refuses its newline.
+#[test]
+fn a_json_result_whose_newline_alone_was_refused_is_not_a_terminated_line() {
+    let fixture = Fixture::new();
+    let args = ["--json", "errors"];
+    // The object's length can differ by a digit of `duration_ms` between two calls, so the room
+    // is measured again until a call fills it exactly. Whatever the room, exit 0 goes with a
+    // whole terminated line and exit 70 with an unterminated one.
+    let mut newline_alone = false;
+    for _ in 0..20 {
+        let control = fixture.command(&args).stdin(Stdio::null()).output().unwrap();
+        let object = control.stdout.len() - 1;
+        let (code, got, said) = result_into_a_file_limited_to(&fixture, &args, object);
+        assert!(!said.contains("panicked"), "{said}");
+        let whole = serde_json::from_slice::<Value>(&got).is_ok();
+        match code {
+            Some(0) => assert!(got.ends_with(b"\n") && whole, "exit 0 without a terminated result"),
+            Some(70) => {
+                assert!(!got.contains(&b'\n'), "a terminated line with exit 70");
+                assert!(said.contains("cannot write the JSON result to stdout"), "{said}");
+                // Every byte of the object and not its newline: it parses, and is still no result.
+                newline_alone |= whole && got.len() == object;
+            }
+            other => panic!("exit {other:?}: {said}"),
+        }
+        if newline_alone {
+            break;
+        }
+    }
+    assert!(newline_alone, "never refused the newline alone");
+}
+
+#[test]
+fn a_json_gc_watch_stops_when_its_reader_is_gone() {
+    let fixture = Fixture::new();
+    let (code, result) = one_json_object(&fixture, &["--json", "gc", "--watch", "--max-passes", "1"]);
+    assert_eq!((code, &result["ok"], &result["data"]["pass"]), (Some(0), &json!(true), &json!(1)), "{result}");
+    // An hour between passes: a watch that went on after the failed write would still be asleep
+    // at the 60 s this waits, and is killed then.
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let (mut err_reader, err_writer) = std::io::pipe().unwrap();
+    set_nonblocking(&err_reader, true);
+    let mut command = fixture.command(&["--json", "gc", "--watch", "--interval", "1h", "--max-passes", "2"]);
+    let child = command.stdin(Stdio::null()).stdout(writer).stderr(err_writer).spawn().unwrap();
+    drop(command);
+    let (status, said) = exit_within(child, &mut err_reader, Duration::from_secs(60));
+    let said = String::from_utf8_lossy(&said);
+    assert_eq!(status.code(), Some(70), "{said}");
+    assert!(said.contains("cannot write the JSON result to stdout") && !said.contains("panicked"), "{said}");
+}
+
+#[test]
+fn a_deadline_spent_blocked_on_stderr_before_launch_starts_nothing() {
+    use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
+    let fixture = Fixture::new();
+    let marker = fixture.dir.path().join("ran");
+    // A stderr pipe already full: Stack's pre-run note blocks until it is drained.
+    let (mut reader, mut writer) = std::io::pipe().unwrap();
+    // SAFETY: fcntl on a descriptor this test owns.
+    let flags = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_GETFL) };
+    unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    let mut filled = 0;
+    while let Ok(n) = writer.write(&[b'x'; 4096]) {
+        filled += n;
+    }
+    unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETFL, flags) };
+    let script = format!("touch {}", marker.display());
+    let mut child = fixture
+        .command(&["exec", "--up", "--timeout", "4s", "--", "sh", "-c", &script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(writer)
+        .spawn()
+        .unwrap();
+    // Planning (an `up` with no services) has 4 s to reach the blocked note; drained after 5 s.
+    thread::sleep(Duration::from_secs(5));
+    assert!(child.try_wait().unwrap().is_none(), "Stack did not block on its full stderr");
+    let mut prefill = vec![0; filled];
+    reader.read_exact(&mut prefill).unwrap();
+    let mut said = String::new();
+    reader.read_to_string(&mut said).unwrap();
+    let status = child.wait().unwrap();
+    assert!(said.contains("ran `stack up` first"), "planning did not finish before the block: {said}");
+    assert_eq!(status.code(), Some(124), "{said}");
+    assert!(said.contains("did not start within 4s; nothing ran"), "{said}");
+    assert!(!marker.exists(), "the command ran after its deadline");
+}
+
 #[test]
 fn a_session_copied_in_from_another_checkout_is_ignored_and_never_committed() {
     let fixture = Fixture::with_bundle(WEB);
