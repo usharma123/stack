@@ -190,12 +190,21 @@ fn download_err(e: ureq::Error) -> String {
 /// Where the redirect `location` from `from` leads: printable ASCII only (no controls, spaces
 /// or other bytes a terminal could act on), HTTP(S) with a host and no userinfo, and without
 /// dot segments, literal or percent-encoded. Backslashes are refused outright: the URL parser
-/// reads them as `/` in HTTP(S) URLs, so they could hide a dot segment from the check.
+/// reads them as `/` in HTTP(S) URLs, so they could hide a dot segment from the check. So is a
+/// scheme without `//` (`https:../x`): the parser resolves it as a relative path when the scheme
+/// matches, with the scheme hiding its first segment from the check.
 fn redirect_target(from: &url::Url, location: &[u8]) -> Option<url::Url> {
     if location.is_empty() || !location.iter().all(|b| b.is_ascii_graphic() && *b != b'\\') {
         return None;
     }
     let location = std::str::from_utf8(location).ok()?;
+    if let Some((scheme, rest)) = location.split_once(':') {
+        let is_scheme = scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+        if is_scheme && !rest.starts_with("//") {
+            return None;
+        }
+    }
     let path = location.split(['?', '#']).next().unwrap_or_default();
     if path.split('/').any(|s| matches!(s.to_ascii_lowercase().as_str(), "." | ".." | "%2e" | "%2e%2e" | ".%2e" | "%2e.")) {
         return None;
@@ -773,6 +782,16 @@ mod tests {
             "/a\\asset",
             "\\\\evil.invalid/asset",
             "https://example.invalid/a/../asset",
+            // A scheme without `//` resolves as a relative path when it matches.
+            "https:..",
+            "https:../asset",
+            "https:./asset",
+            "https:%2e%2e/asset",
+            "https:.%2E/asset",
+            "HTTPS:../asset",
+            "https:/../asset",
+            "https:asset",
+            "http:../asset",
         ] {
             assert_eq!(redirect_target(&from, location.as_bytes()), None, "{location}");
         }
@@ -780,6 +799,8 @@ mod tests {
             ("/a/asset?x=..", "https://example.invalid/a/asset?x=.."),
             ("asset.tar.gz", "https://example.invalid/releases/asset.tar.gz"),
             ("//cdn.invalid/a/..b", "https://cdn.invalid/a/..b"),
+            ("/a/b:c", "https://example.invalid/a/b:c"),
+            ("asset?at=12:00", "https://example.invalid/releases/asset?at=12:00"),
         ] {
             assert_eq!(redirect_target(&from, location.as_bytes()).map(String::from).as_deref(), Some(expected), "{location}");
         }
