@@ -49,6 +49,10 @@ const MAX_BLOB: u64 = 256 * 1024 * 1024;
 /// Only this much of an untrusted registry error body is read for a diagnostic.
 /// This 1 KiB limit applies to the decoded bytes (after any gzip decoding by ureq).
 const MAX_ERROR_BODY: u64 = 1024;
+/// Most bytes read from the connection for one registry error body, beyond those that arrived
+/// with its headers, before any content decoding: a gzip stream can take input without
+/// producing output, so [`MAX_ERROR_BODY`] alone bounds what is kept, not what is read.
+const MAX_ERROR_WIRE: u64 = 16 * 1024;
 /// Longest one registry request may take, host lookup and body included.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Most registry host lookups running at once in this process, abandoned ones included.
@@ -250,8 +254,89 @@ pub(crate) fn bounded_connector() -> impl Connector<()> {
                 ConnectProxyConnector::default(),
             ))
             .chain(BoundedTcpConnector::new(TcpConnector::default()))
-            .chain(RustlsConnector::default()),
+            .chain(RustlsConnector::default())
+            .chain(WireCapConnector),
     )
+}
+
+thread_local! {
+    /// While a registry error body is being read on this thread (see [`WireCap`]), how many more
+    /// bytes its connection may deliver.
+    static ERROR_WIRE_LEFT: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// Caps the bytes this thread's connections deliver at `limit` while it is held. ureq reads a
+/// response body on the calling thread, through the connection's transport, so this bounds the
+/// encoded input behind ureq's decoder.
+struct WireCap;
+
+impl WireCap {
+    fn arm(limit: u64) -> Self {
+        ERROR_WIRE_LEFT.set(Some(limit));
+        WireCap
+    }
+}
+
+impl Drop for WireCap {
+    fn drop(&mut self) {
+        ERROR_WIRE_LEFT.set(None);
+    }
+}
+
+/// Last in the chain, so it counts the plaintext HTTP bytes a connection delivers (after TLS,
+/// before content decoding) against an armed [`WireCap`].
+#[derive(Debug)]
+struct WireCapConnector;
+
+impl<In: Transport> Connector<In> for WireCapConnector {
+    type Out = WireCapTransport<In>;
+
+    fn connect(
+        &self,
+        _: &ConnectionDetails,
+        chained: Option<In>,
+    ) -> std::result::Result<Option<Self::Out>, ureq::Error> {
+        Ok(chained.map(WireCapTransport))
+    }
+}
+
+#[derive(Debug)]
+struct WireCapTransport<T>(T);
+
+impl<T: Transport> Transport for WireCapTransport<T> {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        self.0.buffers()
+    }
+
+    fn transmit_output(
+        &mut self,
+        amount: usize,
+        timeout: NextTimeout,
+    ) -> std::result::Result<(), ureq::Error> {
+        self.0.transmit_output(amount, timeout)
+    }
+
+    fn await_input(&mut self, timeout: NextTimeout) -> std::result::Result<bool, ureq::Error> {
+        let Some(left) = ERROR_WIRE_LEFT.get() else {
+            return self.0.await_input(timeout);
+        };
+        if left == 0 {
+            return Err(ureq::Error::Io(io::Error::other("error body read limit reached")));
+        }
+        let before = self.0.buffers().input().len();
+        let progress = self.0.await_input(timeout)?;
+        let read = self.0.buffers().input().len().saturating_sub(before) as u64;
+        ERROR_WIRE_LEFT.set(Some(left.saturating_sub(read)));
+        Ok(progress)
+    }
+
+    fn is_open(&mut self) -> bool {
+        self.0.is_open()
+    }
+
+    fn is_tls(&self) -> bool {
+        self.0.is_tls()
+    }
 }
 
 fn remaining_duration(start: UreqInstant, limit: Duration, now: UreqInstant) -> Duration {
@@ -862,6 +947,7 @@ fn auth_err(realm: &Url, registry: &str, e: ureq::Error) -> StackError {
 fn oci_status_err(context: &str, registry: &str, resp: Response<ureq::Body>) -> StackError {
     let code = resp.status().as_u16();
     let mut body = Vec::new();
+    let _cap = WireCap::arm(MAX_ERROR_WIRE);
     let _ = resp
         .into_body()
         .into_reader()
@@ -3783,7 +3869,7 @@ mod tests {
 #[cfg(test)]
 mod diagnostic_tests {
     use super::*;
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader, Cursor, Write};
 
     fn no_credentials() -> CredentialEnv {
         CredentialEnv { username: None, password: None, registry: None }
@@ -3921,6 +4007,81 @@ mod diagnostic_tests {
         assert_eq!(shown_url(&url), "https://registry.example/v2/x");
         let reason = transport_reason(ureq::Error::BadUri("https://registry.example/?sig=secret is missing host".into()));
         assert!(!reason.contains("secret"), "{reason}");
+    }
+
+    /// A gzip stream of one stored block holding `text` behind `empty` empty stored blocks, each
+    /// five bytes of input that decode to nothing.
+    fn gzip_with_empty_blocks(empty: usize, text: &[u8]) -> Vec<u8> {
+        let mut gz = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
+        for _ in 0..empty {
+            gz.extend_from_slice(&[0x00, 0x00, 0x00, 0xff, 0xff]);
+        }
+        let len = text.len() as u16;
+        gz.push(0x01);
+        gz.extend_from_slice(&len.to_le_bytes());
+        gz.extend_from_slice(&(!len).to_le_bytes());
+        gz.extend_from_slice(text);
+        let mut crc = flate2::Crc::new();
+        crc.update(text);
+        gz.extend_from_slice(&crc.sum().to_le_bytes());
+        gz.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        gz
+    }
+
+    #[test]
+    fn compressed_registry_error_bodies_stop_at_the_wire_cap() {
+        // 1 MiB of input that decodes to nothing comes before the text, far past what arrives
+        // with the headers (at most ureq's 128 KiB input buffer) plus the wire cap.
+        let oversized = gzip_with_empty_blocks(200_000, b"after-the-wire-cap");
+        assert!(oversized.len() as u64 > 128 * 1024 + MAX_ERROR_WIRE * 8);
+        let small = gzip_with_empty_blocks(4, b"compressed \x1b[31mpreview");
+        let server = Registry::spawn(move |_, _, path| {
+            let body = if path.ends_with("/oversized") { oversized.clone() } else { small.clone() };
+            (500, vec![("Content-Encoding".into(), "gzip".into())], body)
+        });
+        let client = || Client::default().with_credentials(no_credentials());
+
+        // A small compressed body is decoded and previewed, escaped.
+        let r = Reference::parse(&format!("{}/x:small", server.addr)).unwrap();
+        let err = client().resolve(&r).unwrap_err();
+        assert!(err.message.ends_with("HTTP 500 compressed \\u{1b}[31mpreview"), "{}", err.message);
+
+        // An oversized one stops at the cap, before its text is reached.
+        let r = Reference::parse(&format!("{}/x:oversized", server.addr)).unwrap();
+        let err = client().resolve(&r).unwrap_err();
+        drop(server);
+        assert_eq!(err.code, "oci_failed", "{err:?}");
+        assert!(err.message.contains("HTTP 500"), "{}", err.message);
+        assert!(!err.message.contains("after-the-wire-cap"), "{}", err.message);
+        // The cap holds only while an error body is read.
+        assert_eq!(ERROR_WIRE_LEFT.get(), None);
+    }
+
+    fn preview_of(body: &[u8]) -> String {
+        let resp = Response::builder()
+            .status(500)
+            .body(ureq::Body::builder().reader(Cursor::new(body.to_vec())))
+            .unwrap();
+        let err = oci_status_err("GET https://registry.example/v2/x", "https://registry.example", resp);
+        err.message
+            .strip_prefix("GET https://registry.example/v2/x: HTTP 500 ")
+            .unwrap_or_else(|| panic!("{}", err.message))
+            .to_string()
+    }
+
+    #[test]
+    fn registry_error_previews_replace_invalid_utf8_and_keep_whole_characters() {
+        // Invalid bytes become U+FFFD; C1 controls, which take two bytes, are escaped.
+        assert_eq!(preview_of(b"bad \xff \x80 \xe2\x82 end"), "bad \u{fffd} \u{fffd} \u{fffd} end");
+        assert_eq!(preview_of("csi \u{9b}31m".as_bytes()), "csi \\u{9b}31m");
+        // The 200-character preview never splits a multibyte character, and a character cut
+        // by the 1 KiB read limit lies beyond it.
+        let mut body = b"a".to_vec();
+        body.extend("é".repeat(600).as_bytes());
+        assert_eq!(body[MAX_ERROR_BODY as usize - 1], 0xc3, "the read limit cuts an é in half");
+        assert_eq!(preview_of(&body), format!("a{}", "é".repeat(199)));
+        let wide = "😀".repeat(300);
+        assert_eq!(preview_of(wide.as_bytes()), "😀".repeat(200));
     }
 
     /// A gzip-compressed tar holding one file whose name is the raw `name`.
