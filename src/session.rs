@@ -1408,7 +1408,10 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
         // After the claim: each data directory is recorded for this checkout and marked as its.
         if let Some(name) = opts.from_snapshot.as_deref() {
             match crate::snapshot::restore_before_start(ctx, &report, &statuses, name) {
-                Ok(detail) => steps.ok("restore_snapshot", detail),
+                Ok((detail, copied_in_full)) => {
+                    warnings.extend(copied_in_full);
+                    steps.ok("restore_snapshot", detail);
+                }
                 Err(e) => return Err(steps.fail("restore_snapshot", e, false)),
             }
         }

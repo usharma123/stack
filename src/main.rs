@@ -1001,6 +1001,9 @@ fn snapshot(ctx: &Ctx, as_json: bool, action: &SnapshotCmd) -> Result<ExitCode> 
         if !r.restarted.is_empty() {
             println!("restarted and verified {}", r.restarted.join(", "));
         }
+        for w in &r.warnings {
+            eprintln!("warning: {w}");
+        }
     };
     match action {
         SnapshotCmd::Save { name, services, force } => {
