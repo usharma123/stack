@@ -1266,6 +1266,18 @@ fn fake_template(root: &Path, name: &str, install: &Path, snapshot: Option<Strin
 
 #[test]
 fn gc_removes_only_templates_nothing_can_use_and_judges_each_under_its_lock() {
+    const ISOLATED: &str = "STACK_TEST_PGTEMPLATE_GC_ISOLATED";
+    if std::env::var_os(ISOLATED).is_none() {
+        // The dry run takes and releases each recipe lock, and a concurrent fork in this test
+        // binary can inherit one of those descriptors until it execs. GC intentionally skips
+        // busy locks, so run the dry run and the pass that follows it alone.
+        let name = "pgtemplate::tests::gc_removes_only_templates_nothing_can_use_and_judges_each_under_its_lock";
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.args([name, "--exact", "--test-threads=1"]).env(ISOLATED, "1");
+        let run = crate::process::capture(&mut command, Duration::from_secs(60), 1 << 20).unwrap();
+        assert!(run.exit_code == Some(0) && run.stdout.contains("1 passed"), "stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     let state = tmp.path().join("state");
     let root = root(&state);
