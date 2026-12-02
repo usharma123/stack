@@ -761,9 +761,13 @@ fn commands_in_one_checkout_plan_side_by_side_and_every_one_is_recorded_then_rel
     let index = fixture.index_files().pop().unwrap();
     let active = || serde_json::from_str::<Value>(&fs::read_to_string(&index).unwrap()).unwrap()["active_executions"].as_object().map_or(0, |a| a.len());
 
-    // Eight commands at once, each alive long enough for all of them to be recorded together.
-    let children: Vec<_> = (0..8).map(|_| fixture.command(&["exec", "--", "sleep", "2"]).stdout(Stdio::null()).spawn().unwrap()).collect();
-    let deadline = Instant::now() + Duration::from_secs(20);
+    // Eight commands at once, each alive until the test lets it go (or a minute has passed, so
+    // a failed test leaves none behind): however slowly they start, all are recorded together.
+    let release = fixture.path("release");
+    let wait = r#"i=0; until [ -e "$0" ] || [ $i -ge 600 ]; do sleep 0.1; i=$((i+1)); done; [ -e "$0" ]"#;
+    let children: Vec<_> =
+        (0..8).map(|_| fixture.command(&["exec", "--", "sh", "-c", wait, release.to_str().unwrap()]).stdout(Stdio::null()).spawn().unwrap()).collect();
+    let deadline = Instant::now() + Duration::from_secs(45);
     let mut most = 0;
     while most < 8 && Instant::now() < deadline {
         most = most.max(active());
@@ -775,13 +779,23 @@ fn commands_in_one_checkout_plan_side_by_side_and_every_one_is_recorded_then_rel
     let busy = fixture.json(&["up", "--json", "--timeout", "30s"]);
     assert_eq!(busy["error"]["code"], "session_busy", "{busy}");
 
+    fs::write(&release, "").unwrap();
     for mut child in children {
         assert!(child.wait().unwrap().success());
     }
-    assert_eq!(active(), 0, "each command removed its own record");
+    // Each command removed its own record, or, having waited a second for the lock the others
+    // were taking in turn, left a completion record for the next lifecycle command instead.
+    let left: Vec<String> = serde_json::from_str::<Value>(&fs::read_to_string(&index).unwrap()).unwrap()["active_executions"]
+        .as_object()
+        .map_or(Vec::new(), |a| a.keys().cloned().collect());
+    let completed = fixture.path("state/completed").join(index.file_stem().unwrap());
+    for token in &left {
+        assert!(completed.join(format!("{token}.json")).exists(), "{token} is neither removed nor recorded as finished, of {left:?}");
+    }
     // And nothing is left that would keep the next lifecycle command out.
     let up = fixture.json(&["up", "--json"]);
     assert_eq!(up["ok"], true, "{up}");
+    assert_eq!(active(), 0, "the next lifecycle command settled every record");
     fixture.ok(&["down"]);
 }
 
