@@ -1016,11 +1016,13 @@ Its `storage` check is advisory and never fails. It clones a tiny file in a scra
 inside this project's snapshot store (removed again; nothing is written outside
 `$STACK_STATE_DIR`) to see whether snapshots there can clone copy-on-write. Before the first
 `snapshot save` the store does not exist, so it probes the nearest directory inside the state
-directory that the store will be made in. It also flags any of this checkout's recorded data
+directory that the store will be made in. If that directory is a link leading out of the state
+directory, it is not probed and `cow` is `unknown`. It also flags any of this checkout's recorded data
 directories on another volume (device) than the store, since clones cannot cross volumes. In
 `--json` it adds `storage`: `cow` (`yes`, `no`, or `unknown` when the probe could not run, such
 as a read-only directory), `clone` (`clonefile` or `reflink`, when it clones), `probed` (the
-directory probed) and `cross_volume` (each flagged `service` and `data_dir`). The `state_dir`
+directory probed) and `cross_volume` (each flagged `service` and `data_dir`). Paths there are
+text for display: bytes that are not UTF-8 are shown as the Unicode replacement character. The `state_dir`
 check runs first and creates the state directory if its parent is writable, so a state
 directory that was missing is usually probed as created.
 

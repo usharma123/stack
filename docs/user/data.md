@@ -152,13 +152,16 @@ The MCP tools are `stack_snapshot_save`, `stack_snapshot_restore`, `stack_snapsh
   `session_stale` (run `stack up` first), and running commands with `session_busy`.
 - **Copy-on-write** where the filesystem supports it: `clonefile` of the whole directory on
   APFS, and on Linux a reflink of each file (`FICLONE`) on Btrfs and XFS (`reflink=1`). Each
-  copied service reports how in its `copy` field: `clonefile`, `reflink` (every file shared),
-  or `copy`. A `copy` read and wrote some or all of the data again (never handed to a
-  copy routine that might clone it quietly), taking its time and space; it adds a warning
-  naming the service and the bytes actually copied (`warnings` in `--json`, `warning:` lines on
-  stderr otherwise). A clone cannot cross volumes, so keep `$STACK_STATE_DIR` (which holds the
-  snapshots) and the data directories on one volume; `stack doctor`'s `storage` check tells you
-  whether they can clone. Files describing one run of a server (`postmaster.pid`,
+  copied service reports how in its `copy` field: `clonefile` or `reflink` when every file
+  shares its blocks with the original (on macOS also when the directory could not be cloned at
+  once but each file could), or `copy`. A `copy` wrote some or all of the data again, taking
+  its time and space; it adds a warning naming the service and the bytes actually written
+  (`warnings` in `--json`, `warning:` lines on stderr otherwise). Files that had to be copied
+  are never handed to a routine that might clone them quietly, so the count is of real writes;
+  on macOS they keep their extended attributes and modification times. Sparse files are
+  written out in full by a copy (a clone keeps their holes). A clone cannot cross volumes, so
+  keep `$STACK_STATE_DIR` (which holds the snapshots) and the data directories on one volume;
+  `stack doctor`'s `storage` check tells you whether they can clone. Files describing one run of a server (`postmaster.pid`,
   `postmaster.opts`) are left out.
 - **Restoring replaces atomically, every service or none.** Each service's snapshot data is
   copied to a sibling of its data directory before any is replaced (a copy that fails removes

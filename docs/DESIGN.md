@@ -414,8 +414,8 @@ output (mise's answer when no release matches) is an error, not a version.
     directory; if that fails too, both errors are reported.
   - *Clone.* `clonefile` of the directory on macOS, and nothing else: on another volume, or a
     filesystem that cannot clone (HFS+), `initdb` runs at the data directory, since a copy saves
-    little and would need every file flushed. On Linux `FICLONE` per file (Btrfs, XFS), else a
-    plain copy, then `syncfs` (the per-file clone is `src/cow.rs`, which snapshots share). On
+    little and would need every file flushed. On Linux `FICLONE` per file (Btrfs, XFS), else
+    `sendfile`, then `syncfs` (the per-file clone is `src/cow.rs`, which snapshots share). On
     Linux, CI's `services` jobs exercise both the copy-and-`syncfs` fallback on the runners' ext4
     filesystem and the `FICLONE` success path for Postgres templates on a loop-mounted XFS
     (`reflink=1`) image (checking shared extents with `FIEMAP`); a snapshot save and restore run
@@ -768,12 +768,19 @@ output (mise's answer when no release matches) is an error, not a version.
   place through the held directory, every service or none (a journal lets a failure or crash
   be undone, judged by which directory is where, before it commits), then write the init
   markers in one write and bind the record to the new directories. Copies clone where the
-  filesystem can (`clonefile` of the tree on macOS, `FICLONE` per file on Linux) and report
-  which (`clonefile`, `reflink`, or `copy` when any file was read and written again, with a
-  warning giving those bytes; the fallback is a plain byte copy, never `std::fs::copy`, which
-  may clone through `fclonefileat` or `copy_file_range` and make the report wrong); `doctor`'s
-  advisory `storage` check probes the project's snapshot store (or the nearest state directory
-  it will be made in) for clones and flags data directories on another volume than the store. Restored data carries the
+  filesystem can and report how: `clonefile` (macOS: one `clonefile` of the tree, or, where
+  that is refused, `fclonefileat` of every file), `reflink` (Linux: `FICLONE` of every file),
+  or `copy` when any file was written again, with a warning giving those bytes. A result is a
+  clone only when every file is known to share its extents, and bytes are counted only where
+  they are known to have been written: a file that cannot be cloned goes through `sendfile`
+  on Linux (a read and write loop where that is unsupported) or `fcopyfile` on macOS (data,
+  extended attributes, times and ACLs, without `COPYFILE_CLONE`), neither of which can share
+  extents; never `std::fs::copy`, `io::copy` or `copy_file_range`, which may clone without
+  saying so. The fallback writes holes out (as the copy before it did on macOS; a clone keeps
+  them). `doctor`'s advisory `storage` check probes the project's snapshot store (or the
+  nearest state directory it will be made in, and only where that really lies inside the
+  state directory: a link out of it is reported `unknown`, not followed) for clones and flags
+  data directories on another volume than the store. Restored data carries the
   init state it was saved with (done, failed with the tasks completed, or none). The instance check compares the server's
   reported directory (from `-D`/`--dir`, not stored in the data) with the supervisor's, so
   restored data verifies as the restoring checkout's. See [service data](user/data.md).
