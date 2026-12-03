@@ -614,6 +614,14 @@ fn a_mise_lock_stack_cannot_read_is_reported_at_its_line_and_column() {
     assert_eq!(e, "line 4, column 1: duplicate key");
 }
 
+#[test]
+fn datetimes_in_a_captured_mise_lock_are_kept_in_the_form_toml_0_8_reads() {
+    // A newer mise may write TOML 1.1: a time without seconds, or a zero fraction.
+    let (lock, _) = capture("lockfile_version = 3\n[[tools.jq]]\nversion = \"1.7.1\"\nbackend = \"aqua:jqlang/jq\"\nfetched = 1979-05-27T07:32Z\nat = 07:32:00.0\n").unwrap();
+    let rendered = render(&embed(lock));
+    assert!(rendered.ends_with("fetched = 1979-05-27T07:32:00Z\nat = 07:32:00\n"), "{rendered}");
+}
+
 /// The bytes of the lock mise reads and of a scratch root's seed are pinned: mise reads them,
 /// so a change of TOML library that changes them must be deliberate.
 #[test]
