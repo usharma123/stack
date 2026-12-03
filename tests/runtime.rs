@@ -6558,7 +6558,6 @@ fn secret_declarations_are_checked_when_the_stack_compiles() {
         (format!("{fnox}[env]\nAPP_KEY='1'\n[tasks.t]\nrun='x'\nsecrets=['APP_KEY']\n"), "", "APP_KEY"),
         (format!("{fnox}[tasks.t]\nrun='x'\nsecrets=['MISE_ENV']\n"), "", "MISE_ENV"),
         (format!("{fnox}[override.tasks.t]\nrun='x'\nsecrets=['STACK_SESSION']\n"), "[tasks.t]\nrun='y'\n", "STACK_SESSION"),
-        ("[tasks.t]\nrun='x'\nsecrets=['DEPLOY_KEY']\n".to_string(), "", "DEPLOY_KEY"),
         ("[tools]\nfnox='system'\n[tasks.t]\nrun='x'\nsecrets=['DEPLOY_KEY']\n".to_string(), "", "DEPLOY_KEY"),
         (fnox.to_string(), "[tasks.t]\nrun='x'\nsecrets=['DEPLOY_KEY', 'DEPLOY_KEY']\n", "DEPLOY_KEY"),
     ] {
@@ -6567,6 +6566,9 @@ fn secret_declarations_are_checked_when_the_stack_compiles() {
         assert_eq!(failed["error"]["details"][0]["key"], key, "{stack}{bundle}: {failed}");
         assert_eq!(failed["error"]["details"][0]["operation"], "declare");
     }
+    // Without fnox in the tools a declaration compiles: the built-in store resolves it.
+    let ok = compile("[tasks.t]\nrun='x'\nsecrets=['DEPLOY_KEY']\n", "");
+    assert_eq!(ok["ok"], true, "{ok}");
     // Two layers that disagree on a task's secrets conflict, as on any other field.
     let conflict = compile(&format!("{fnox}[tasks.t]\nrun='x'\nsecrets=['A_KEY']\n"), "[tasks.t]\nrun='x'\nsecrets=['B_KEY']\n");
     assert_eq!(conflict["error"]["code"], "conflict", "{conflict}");

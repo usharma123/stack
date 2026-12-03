@@ -46,9 +46,8 @@ pub fn run(root: &Path, cache: &Path, state: &Path) -> Result<Vec<Check>> {
                 checks.push(check);
             }
             let fnox = r.versions.iter().find(|v| v.kind == "tool" && v.name == crate::secrets::FNOX).and_then(|v| v.resolved.as_deref());
-            if let Some(f) = crate::secrets::doctor(root, cache, &r.stack, fnox) {
-                let hint = (!f.ok).then_some("run `fnox env --json --describe` in the project to see fnox's own message; stack never shows it");
-                checks.push(Check { name: "fnox", ok: f.ok, detail: f.detail, hint, storage: None });
+            if let Some(f) = crate::secrets::doctor(root, cache, state, &r.stack, fnox) {
+                checks.push(Check { name: f.name, ok: f.ok, detail: f.detail, hint: f.hint, storage: None });
             }
         }
         checks.push(match compiled {

@@ -739,7 +739,7 @@ fn main() -> ExitCode {
             prepare(*up, ttl.as_deref(), *install).and_then(|prepare| {
                 run_command(&ctx, cli.json, timeout.as_deref(), |captured| {
                     session::plan_prepared(&ctx, prepare, || {
-                        session::plan_exec_with(&ctx, cmd, &req, &Grant { keys: secret.clone(), captured }).map(|mut plan| {
+                        session::plan_exec_with(&ctx, cmd, &req, &Grant { keys: secret.clone(), captured, refuse_store: false }).map(|mut plan| {
                             plan.dir = child_dir.clone();
                             plan
                         })

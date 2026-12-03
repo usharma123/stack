@@ -5009,7 +5009,7 @@ fn plan(ctx: &Ctx, target: Target<'_>) -> Result<ExecPlan> {
                 .map(String::from)
                 .chain(args.iter().cloned())
                 .collect();
-            task_grant = Grant { keys: task.value.secrets.clone(), captured };
+            task_grant = Grant { keys: task.value.secrets.clone(), captured, refuse_store: false };
             // `mise run` evaluates the provider config again and would restore the endpoints
             // that are withheld from unverified services. Only a fully verified stack has none.
             (task_cmd.as_slice(), &all, &task_grant, secrets::Origin::Task(name))
@@ -5378,9 +5378,10 @@ fn require_installed(missing: &[scratch::Pin]) -> Result<()> {
     .details(missing.iter().map(|p| json!({ "tool": p.tool, "version": p.spec.version })).collect()))
 }
 
-/// The grant's values from the fnox release stack.lock pins, validated against everything this
-/// command's environment sets or withholds: compile-time protected names, every service's
-/// withheld variables, every variable the provider set, and every variable removed.
+/// The grant's values from the built-in secret store and, for keys it lacks, the fnox release
+/// stack.lock pins, validated against everything this command's environment sets or withholds:
+/// compile-time protected names, every service's withheld variables, every variable the
+/// provider set, and every variable removed.
 fn resolve_secrets(
     ctx: &Ctx,
     report: &Report,
@@ -5389,25 +5390,30 @@ fn resolve_secrets(
     checks: &[Check],
     grant: &Grant,
 ) -> Result<secrets::Resolved> {
-    let resolved = report
-        .versions
-        .iter()
-        .find(|v| v.kind == "tool" && v.name == secrets::FNOX)
-        .and_then(|v| v.resolved.clone())
-        .ok_or_else(|| {
-            StackError::new("secret_unavailable", "stack.lock pins no fnox release")
-                .hint("run `stack compile`")
-                .with_detail(json!({ "step": "locate", "kind": "not_locked", "timed_out": false }))
-        })?;
-    let spec = report.stack.tools.get(secrets::FNOX).map(|e| e.value.at(resolved.as_str())).unwrap_or_else(|| ToolSpec::new(resolved));
-    let request = secrets::Request { root: &ctx.root, cache: &ctx.cache, pin: spec, env, removed };
+    let stored = secrets::store::Store::new(&ctx.state, &ctx.root)?.read()?;
+    // Asked only for keys the store lacks; `None` when the stack lists no fnox.
+    let fnox = || -> Result<Option<secrets::Request<'_>>> {
+        let Some(entry) = report.stack.tools.get(secrets::FNOX) else { return Ok(None) };
+        let resolved = report
+            .versions
+            .iter()
+            .find(|v| v.kind == "tool" && v.name == secrets::FNOX)
+            .and_then(|v| v.resolved.clone())
+            .ok_or_else(|| {
+                StackError::new("secret_unavailable", "stack.lock pins no fnox release")
+                    .hint("run `stack compile`")
+                    .with_detail(json!({ "step": "locate", "kind": "not_locked", "timed_out": false }))
+            })?;
+        let pin: ToolSpec = entry.value.at(resolved.as_str());
+        Ok(Some(secrets::Request { root: &ctx.root, cache: &ctx.cache, pin, env, removed }))
+    };
     let protected = |key: &str| {
         secrets::protected(key, &report.stack).is_some()
             || env.contains_key(key)
             || removed.iter().any(|r| r == key)
             || checks.iter().any(|c| c.withheld.iter().any(|w| w == key))
     };
-    secrets::resolve(&request, grant, protected)
+    secrets::resolve(stored.as_ref(), grant, fnox, protected)
 }
 
 pub fn renew(ctx: &Ctx) -> Result<Session> {

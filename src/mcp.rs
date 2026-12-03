@@ -429,7 +429,7 @@ fn tool_definitions() -> Value {
         "command": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "argv (no shell); use [\"sh\",\"-c\",...] for shell" },
         "require": { "type": "array", "items": { "type": "string" }, "description": "Required services" },
         "require_all": { "type": "boolean", "description": "Require all services" },
-        "secrets": { "type": "array", "items": { "type": "string", "pattern": SECRET_NAME_PATTERN }, "description": "fnox secrets (redacted, not ACL)" },
+        "secrets": { "type": "array", "items": { "type": "string", "pattern": SECRET_NAME_PATTERN }, "description": "fnox secrets (redacted, not ACL); stored ones need stack_run" },
         "timeout_secs": { "type": "integer", "minimum": 1, "description": "Timeout seconds (600)" },
         "timeout": duration_schema("Duration"),
         "install": { "type": "boolean", "description": "Install missing pins" }
@@ -959,7 +959,7 @@ fn exec(args: &Value, ctx: &Ctx, here: Option<PathBuf>) -> Result<Value> {
     let require = if args["require_all"] == true { Require::All } else { Require::Only(strings(args, "require")?) };
     let prepare = prepare(args, args["install"] == true)?;
     captured(args, ctx, || session::plan_prepared(ctx, prepare, || {
-        session::plan_exec_with(ctx, &command, &require, &Grant { keys: secrets, captured: true }).map(|mut plan| {
+        session::plan_exec_with(ctx, &command, &require, &Grant { keys: secrets, captured: true, refuse_store: true }).map(|mut plan| {
             plan.dir = here;
             plan
         })
