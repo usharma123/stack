@@ -8527,18 +8527,23 @@ fn text_output_stdout_cannot_take_never_panics() {
         // discarded, as it was asked to be, and that is success.
         let (status, said) = text_into(&fixture, args, BrokenStdout::Closed);
         assert_eq!(status.code(), Some(0), "{args:?}: {said}");
-        // Text that cannot be delivered fails the call, as an undelivered `--json` result does:
-        // exit 70, said once on stderr.
-        for how in [BrokenStdout::ReaderGone, BrokenStdout::ReadOnly] {
-            let (status, said) = text_into(&fixture, args, how);
-            assert_eq!(status.code(), Some(70), "{args:?} {how:?}: {said}");
-            assert_eq!(said.matches("error[io]: cannot write to stdout").count(), 1, "{args:?} {how:?}: {said}");
-        }
+        // A reader that went away (`| head -1`, `| grep -q`) is an ordinary use: success, and
+        // nothing on stderr beyond what the command says anyway.
+        let (status, said) = text_into(&fixture, args, BrokenStdout::ReaderGone);
+        assert_eq!(status.code(), Some(0), "{args:?}: {said}");
+        assert_eq!(said, String::from_utf8_lossy(&out.stderr), "{args:?}");
+        // Text that cannot be delivered otherwise fails the call, as an undelivered `--json`
+        // result does: exit 70, said once on stderr.
+        let (status, said) = text_into(&fixture, args, BrokenStdout::ReadOnly);
+        assert_eq!(status.code(), Some(70), "{args:?}: {said}");
+        assert_eq!(said.matches("error[io]: cannot write to stdout").count(), 1, "{args:?}: {said}");
     }
-    // A command that did its work keeps that work's exit code; the lost text is still said.
-    for how in [BrokenStdout::ReaderGone, BrokenStdout::ReadOnly] {
-        let (status, said) = text_into(&fixture, &["down"], how);
-        assert_eq!(status.code(), Some(0), "{how:?}: {said}");
-        assert!(said.contains("error[io]: cannot write to stdout"), "{how:?}: {said}");
-    }
+    // A command that did its work keeps that work's exit code; text lost otherwise than to a
+    // reader gone away is still said.
+    let (status, said) = text_into(&fixture, &["down"], BrokenStdout::ReaderGone);
+    assert_eq!(status.code(), Some(0), "{said}");
+    assert!(!said.contains("cannot write to stdout"), "{said}");
+    let (status, said) = text_into(&fixture, &["down"], BrokenStdout::ReadOnly);
+    assert_eq!(status.code(), Some(0), "{said}");
+    assert_eq!(said.matches("error[io]: cannot write to stdout").count(), 1, "{said}");
 }

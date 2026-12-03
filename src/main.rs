@@ -1112,7 +1112,8 @@ fn print_gc(entries: &[session::GcEntry]) {
 /// Foreground periodic collection. Each pass is reported as it completes (one JSON object per
 /// line with --json). A failing pass is reported and retried at the next interval; the exit
 /// code after --max-passes reflects the last pass. With --json, a pass whose line cannot be
-/// written ends the watch with exit 70.
+/// written ends the watch with exit 70; without, a pass whose text cannot be written ends it
+/// with the code of that pass.
 fn gc_watch(state: &Path, as_json: bool, interval: Option<&str>, max_passes: Option<u64>, reclaim_data: bool, stop_orphans: bool) -> Result<ExitCode> {
     let interval = interval.map(parse_duration).transpose()?.unwrap_or(60);
     if interval == 0 {
@@ -1146,7 +1147,8 @@ fn gc_watch(state: &Path, as_json: bool, interval: Option<&str>, max_passes: Opt
                 Err(e) => print_error(e),
             }
         }
-        if max_passes.is_some_and(|max| pass >= max) {
+        // Without --json, once stdout takes no more lines (its reader went away, say): no further pass.
+        if max_passes.is_some_and(|max| pass >= max) || (!as_json && stack::out::stopped()) {
             return Ok(if ok { ExitCode::SUCCESS } else { ExitCode::from(contract::exit::ERROR) });
         }
         std::thread::sleep(Duration::from_secs(interval));
@@ -1274,7 +1276,8 @@ fn note(line: std::fmt::Arguments) {
 
 /// The exit code of a command whose only product is its text for people: like an undelivered
 /// `--json` result, text stdout could not take turns success into 70 (the failure was said on
-/// stderr when it happened); a call that failed anyway keeps its own code.
+/// stderr when it happened); a call that failed anyway keeps its own code. A reader that went
+/// away (`EPIPE`, as in `stack ps | head -1`) is no failure (see [`stack::out::failed`]).
 fn printed(code: ExitCode) -> ExitCode {
     if stack::out::failed() && code == ExitCode::SUCCESS {
         ExitCode::from(contract::exit::ERROR)
@@ -1284,7 +1287,7 @@ fn printed(code: ExitCode) -> ExitCode {
 }
 
 /// Commands whose only product, without `--json`, is what they print: a failed write to stdout
-/// fails them (see [`printed`]). Every other command did its work whatever stdout took, and
+/// (other than to a reader gone away) fails them (see [`printed`]). Every other command did its work whatever stdout took, and
 /// keeps that work's exit code.
 fn text_only(cmd: &Cmd) -> bool {
     matches!(

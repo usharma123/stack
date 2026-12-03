@@ -87,14 +87,18 @@ one that failed. And a stdout closed
 outright (`>&-`) is, by the time Stack runs, `/dev/null`: the write succeeds, as it does for
 `>/dev/null`.
 
-Text for people (without `--json`) follows the same rule. A write to stdout that fails (a pipe
-whose reader is gone, as in `stack ps | head -1` once `head` has exited, or a descriptor open
-only for reading) is said once on stderr as `error[io]: cannot write to stdout: ...`, and
-nothing more is written to stdout. A command whose only product is its text (`hook`,
-`completions`, `errors`, `env`, `inspect`, `skill`, `status`, `ps`, `logs`, `doctor`,
-`gc --dry-run`, `snapshot list`, `setup --gc-agent --print`) then exits 70 where it would have
-exited 0, and keeps its own code otherwise. A command that did work (`up`, `down`, `exec`,
-`gc`, ...) keeps the exit code of that work. `logs --follow` stops at the first failed write.
+Text for people (without `--json`) never panics on a failed write either, and nothing more is
+written to stdout after the first one; commands that print in a loop (`logs --follow`,
+`gc --watch`) stop there. A pipe whose reader has gone away (`stack ps | head -1` once `head`
+has exited, `stack status | grep -q x`) is an ordinary use, not a failure: nothing is said and
+the exit code is the one the command would have had. Any other failed write (a descriptor open
+only for reading, a full disk) is said once on stderr as `error[io]: cannot write to stdout:
+...`. A command whose only product is its text (`hook`, `completions`, `errors`, `env`,
+`inspect`, `skill`, `status`, `ps`, `logs`, `doctor`, `gc --dry-run`, `snapshot list`,
+`setup --gc-agent --print`) then exits 70 where it would have exited 0, and keeps its own code
+otherwise. A command that did work (`up`, `down`, `exec`, `gc`, ...) keeps the exit code of
+that work. The `--json` rule above is unchanged: an undelivered result exits 70 even when its
+reader has gone away.
 
 ## Which command does what
 

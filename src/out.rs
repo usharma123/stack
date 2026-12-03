@@ -3,16 +3,22 @@
 //! `println!` panics when a write fails (a pipe whose reader is gone: `stack ps | head -1`), and
 //! std's stdout hides `EBADF` (a descriptor open for reading only) and keeps what a failed write
 //! left in its buffer for a flush at exit. [`outln!`](crate::outln) and [`out!`](crate::out)
-//! write each piece with `write(2)` itself instead (see [`write_fd`]). The first failure is said
-//! on stderr, best effort, and latched: nothing is written to stdout after it, so a reader can
-//! never get output from past the point it was reported lost. The CLI decides the exit code from
-//! [`failed`]: a command that did work keeps its code, one whose only product was the text exits
-//! 70 as an undelivered `--json` result does.
+//! write each piece with `write(2)` itself instead (see [`write_fd`]). The first failure is
+//! latched: nothing is written to stdout after it ([`stopped`]), so a reader can never get output
+//! from past the point it was lost, and a command printing in a loop can stop. A reader that has
+//! gone away (`EPIPE`: `stack ps | head -1`, `stack status | grep -q x`) is an ordinary way to
+//! use a command and is not a failure: nothing is said and the exit code is unchanged. Any other
+//! failure is said once on stderr, best effort, and [`failed`] then holds: a command that did
+//! work keeps its code, one whose only product was the text exits 70 as an undelivered `--json`
+//! result does.
 
 use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Set by the first write to stdout that failed. Nothing is written to stdout after it.
+static STOPPED: AtomicBool = AtomicBool::new(false);
+
+/// Set when that failure was not a reader gone away (`EPIPE`): it was said on stderr.
 static FAILED: AtomicBool = AtomicBool::new(false);
 
 /// Write all of `bytes` to `fd` with `write(2)` itself: no buffer that could deliver them later,
@@ -46,38 +52,56 @@ pub fn write_fd(fd: RawFd, mut bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Whether a write to stdout has failed in this process.
+/// Whether a write to stdout has failed in this process for a reason other than its reader
+/// going away (`EPIPE`), and the failure was said on stderr.
 pub fn failed() -> bool {
     FAILED.load(Ordering::Relaxed)
 }
 
-/// Write `bytes` to stdout unless an earlier write failed. The first failure is said on stderr
-/// (never panicking) and returned; every later call returns an error without writing.
+/// Whether a write to stdout has failed in this process for any reason, a reader gone away
+/// included: nothing more will be written to stdout.
+pub fn stopped() -> bool {
+    STOPPED.load(Ordering::Relaxed)
+}
+
+/// Write `bytes` to stdout unless an earlier write failed. The first failure is returned and,
+/// unless it is `EPIPE`, said on stderr (never panicking); every later call returns an error
+/// without writing.
 pub fn write_bytes(bytes: &[u8]) -> std::io::Result<()> {
     write_bytes_to(libc::STDOUT_FILENO, bytes)
 }
 
 /// [`write_bytes`] on `fd` (stdout, but for a test).
 fn write_bytes_to(fd: RawFd, bytes: &[u8]) -> std::io::Result<()> {
-    if FAILED.load(Ordering::Relaxed) {
-        return Err(std::io::Error::other("an earlier write to stdout failed"));
+    if stopped() {
+        return Err(earlier());
     }
     write_fd(fd, bytes).inspect_err(|e| {
-        if !FAILED.swap(true, Ordering::Relaxed) {
+        if !STOPPED.swap(true, Ordering::Relaxed) && e.kind() != std::io::ErrorKind::BrokenPipe {
+            FAILED.store(true, Ordering::Relaxed);
             let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("error[io]: cannot write to stdout: {e}\n"));
         }
     })
 }
 
-/// Format and write to stdout, as [`write_bytes`].
+/// What a write after the first failure returns.
+fn earlier() -> std::io::Error {
+    std::io::Error::other("an earlier write to stdout failed")
+}
+
+/// Format and write to stdout, as [`write_bytes`]. Nothing is formatted once stdout has failed.
 pub fn try_print(args: std::fmt::Arguments) -> std::io::Result<()> {
+    if stopped() {
+        return Err(earlier());
+    }
     match args.as_str() {
         Some(s) => write_bytes(s.as_bytes()),
         None => write_bytes(args.to_string().as_bytes()),
     }
 }
 
-/// [`try_print`] for a caller with nothing to do about a failure: it was said, and latched.
+/// [`try_print`] for a caller with nothing to do about a failure: it was latched (and said, but
+/// for `EPIPE`).
 pub fn print(args: std::fmt::Arguments) {
     let _ = try_print(args);
 }
@@ -116,7 +140,9 @@ mod tests {
         let (gone_r, gone_w) = std::io::pipe().unwrap();
         drop(gone_r);
         assert!(write_bytes_to(gone_w.as_raw_fd(), b"lost\n").is_err());
-        assert!(failed());
+        // Latched, and not a failure to report: the reader went away.
+        assert!(stopped());
+        assert!(!failed());
         assert!(write_bytes_to(writer.as_raw_fd(), b"after\n").is_err());
         drop(writer);
         let mut got = String::new();
