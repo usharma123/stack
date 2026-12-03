@@ -388,6 +388,34 @@ enum Cmd {
         #[command(subcommand)]
         action: SnapshotCmd,
     },
+    /// Keep secrets in a store outside every worktree, shared by all worktrees of the
+    /// repository and given only to commands granted them. No command prints a value
+    Secrets {
+        #[command(subcommand)]
+        action: SecretsCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum SecretsCmd {
+    /// Import a dotenv file (`-` reads stdin) into the project's store, all keys or none
+    Import {
+        #[arg(value_name = "PATH")]
+        path: PathBuf,
+    },
+    /// Store one secret. The value is read from stdin only: a hidden prompt on a terminal,
+    /// otherwise all of stdin less one trailing newline
+    Set {
+        #[arg(value_name = "NAME")]
+        name: String,
+    },
+    /// List the stored names (never values)
+    List,
+    /// Remove a stored secret
+    Rm {
+        #[arg(value_name = "NAME")]
+        name: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -864,6 +892,7 @@ fn main() -> ExitCode {
         }),
         Cmd::Mcp { .. } | Cmd::Errors { .. } => unreachable!("handled above"),
         Cmd::Snapshot { action } => snapshot(&ctx, cli.json, action),
+        Cmd::Secrets { action } => secrets(&ctx, cli.json, action),
     };
     // Without -C, a missing stack.toml says where the search looked.
     let result = result.map_err(|e| match &discovery {
@@ -1002,6 +1031,68 @@ fn gc_agent(as_json: bool, print: bool, remove: bool, enable: bool) -> Result<Ex
             }
         }
     }))
+}
+
+/// `stack secrets`: names in, names out. Values come from a file or stdin and go only to the
+/// store; nothing here prints one.
+fn secrets(ctx: &Ctx, as_json: bool, action: &SecretsCmd) -> Result<ExitCode> {
+    use stack::secrets::{input, store};
+    if !ctx.root.join(stack::manifest::PROJECT_FILE).is_file() {
+        return Err(StackError::new("manifest_missing", format!("no {} in {}", stack::manifest::PROJECT_FILE, ctx.root.display())));
+    }
+    let (state, root) = (&ctx.state, &ctx.root);
+    match action {
+        SecretsCmd::Import { path } => {
+            let bytes = read_import(path)?;
+            store::import(state, root, &bytes).map(|r| {
+                emit(as_json, &r, || {
+                    println!("imported {} key(s) into {}: {} added, {} updated, {} unchanged", r.keys.len(), r.store.display(), r.added, r.updated, r.unchanged);
+                    for k in &r.keys {
+                        println!("  {k}");
+                    }
+                })
+            })
+        }
+        SecretsCmd::Set { name } => {
+            store::check_name(name)?;
+            let value = input::read_value(name, as_json)?;
+            store::set(state, root, name, value).map(|r| {
+                let verb = match r.change {
+                    store::Change::Added => "added",
+                    store::Change::Updated => "updated",
+                    store::Change::Unchanged => "unchanged",
+                };
+                emit(as_json, &r, || println!("{} {verb} in {}", r.key, r.store.display()))
+            })
+        }
+        SecretsCmd::List => store::list(state, root).map(|r| {
+            emit(as_json, &r, || {
+                for k in &r.keys {
+                    println!("{k}");
+                }
+            })
+        }),
+        SecretsCmd::Rm { name } => store::rm(state, root, name).map(|r| emit(as_json, &r, || println!("removed {}", r.key))),
+    }
+}
+
+/// A dotenv file's bytes, at most the import limit (one more byte says it is over). `-` is stdin.
+/// A FIFO or device given as the path is read like stdin; a directory is refused.
+fn read_import(path: &Path) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let limit = stack::secrets::dotenv::MAX_INPUT as u64 + 1;
+    let mut bytes = Vec::new();
+    let failed = |e: std::io::Error| StackError::new("io", format!("cannot read {}: {}", path.display(), e.kind()));
+    if path == Path::new("-") {
+        std::io::stdin().lock().take(limit).read_to_end(&mut bytes).map_err(failed)?;
+    } else {
+        let file = std::fs::File::open(path).map_err(failed)?;
+        if file.metadata().map_err(failed)?.is_dir() {
+            return Err(StackError::new("usage", format!("{} is a directory; give a dotenv file", path.display())));
+        }
+        file.take(limit).read_to_end(&mut bytes).map_err(failed)?;
+    }
+    Ok(bytes)
 }
 
 fn snapshot(ctx: &Ctx, as_json: bool, action: &SnapshotCmd) -> Result<ExitCode> {
