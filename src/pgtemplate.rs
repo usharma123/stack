@@ -9,8 +9,9 @@
 //! must be that file); the install those come from, as [`install_snapshot`] records it; the
 //! arguments; `LC_*`, `LANG` and `TZ`; `/etc/localtime`; the operating system release and, on
 //! Linux, the system C library and locale archive by file identity (see [`system`]) and the
-//! locale data `LOCPATH` and `LOCALE_ARCHIVE*` point glibc at (see `locale_env`); the user;
-//! the platform and [`FORMAT`]. A different key is another template; nothing is updated in place.
+//! locale data `LOCPATH`, `LOCALE_ARCHIVE*` and NixOS's fallback archive point glibc at (see
+//! `locale_env`); the user; the platform and [`FORMAT`]. A different key is another template;
+//! nothing is updated in place.
 //!
 //! - **Built once.** The first data directory that needs a template takes `<key>.lock`, runs
 //!   `initdb` into `.build-<key>-*`, flushes the marker it adds, records a digest of every entry
@@ -87,13 +88,26 @@ const USED: &str = "used";
 /// The environment `initdb` runs with, every variable by name: the `LOCALE_ARCHIVE_*` family
 /// has no fixed list of names, so a lookup by name would not do.
 pub type Env = std::collections::BTreeMap<OsString, OsString>;
+/// Where NixOS's glibc looks for the locale archive when no `LOCALE_ARCHIVE_2_27` or
+/// `LOCALE_ARCHIVE` names one it can open, before `/usr/lib/locale/locale-archive`.
+#[cfg(target_os = "linux")]
+const NIX_ARCHIVE: &str = "/run/current-system/sw/lib/locale/locale-archive";
 /// At most this many entries under the `LOCPATH` directories make a key.
 #[cfg(any(target_os = "linux", test))]
 const LOCALE_ENTRIES: usize = 20_000;
 
 /// This process's environment, as `initdb` started from it would see it.
 pub fn process_env() -> Env {
-    std::env::vars_os().collect()
+    first_of(std::env::vars_os())
+}
+
+/// `vars` by name, the first of a name kept, as `getenv` finds it.
+fn first_of(vars: impl IntoIterator<Item = (OsString, OsString)>) -> Env {
+    let mut env = Env::new();
+    for (name, value) in vars {
+        env.entry(name).or_insert(value);
+    }
+    env
 }
 
 fn var(env: &Env, name: &str) -> Option<OsString> {
@@ -315,19 +329,42 @@ fn c_libraries(print: &mut Fingerprint, bases: &[&Path]) -> Result<usize, String
     Ok(found)
 }
 
-/// Where glibc looks for locale data before the system's (see [`system`]): `LOCPATH`, unset,
-/// empty or its value, and for each of its directories the directory, every entry in it and
-/// every entry in those that are directories (`<dir>/<locale>/LC_*`); and every
-/// `LOCALE_ARCHIVE` and `LOCALE_ARCHIVE_*` (NixOS's glibc reads a versioned name such as
-/// `LOCALE_ARCHIVE_2_27` before `LOCALE_ARCHIVE`), by name, its value and the file it names.
-/// Each as [`Fingerprint::entry`] records it; a path that does not exist is recorded as absent
-/// (glibc skips it). No key for a relative path or an empty `LOCPATH` entry (the working
-/// directory is not keyed), more than [`LOCALE_ENTRIES`] entries, or anything unreadable or
-/// a link that dangles or loops.
+/// Whether this process may read `path` (and search it, a directory) by its effective ids, as
+/// `initdb` started from it would: metadata alone can be read where the file cannot.
 #[cfg(any(target_os = "linux", test))]
-fn locale_env(env: &Env) -> Result<String, String> {
+fn readable(path: &Path, dir: bool) -> Result<(), String> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| format!("{} holds a NUL", path.display()))?;
+    let mode = if dir { libc::R_OK | libc::X_OK } else { libc::R_OK };
+    // SAFETY: `c` is a NUL-terminated path; faccessat reads nothing else.
+    if unsafe { libc::faccessat(libc::AT_FDCWD, c.as_ptr(), mode, libc::AT_EACCESS) } == 0 {
+        Ok(())
+    } else {
+        Err(format!("cannot read {}: {}", path.display(), std::io::Error::last_os_error()))
+    }
+}
+
+/// Where glibc looks for locale data before the system's (see [`system`]), as the service's
+/// environment points it: `LOCPATH`, unset, empty or its value, and for each of its directories
+/// the directory, every entry in it, every entry in those that are directories
+/// (`<dir>/<locale>/LC_*`) and, for each of those that is a directory, its `SYS_LC_*` (which
+/// glibc reads instead); every `LOCALE_ARCHIVE` and `LOCALE_ARCHIVE_*` (NixOS's glibc reads
+/// `LOCALE_ARCHIVE_2_27` before `LOCALE_ARCHIVE`), by name, its value and the file it names; and
+/// `nix_archive`, where NixOS's glibc looks next ([`NIX_ARCHIVE`]). Each as
+/// [`Fingerprint::entry`] records it, and readable by this process ([`readable`]); a path that
+/// does not exist is recorded as absent (glibc skips it). No key when an `LC_*` or `LANG` value
+/// holds a `/` (glibc loads a name starting with one as a path), for a relative path (the
+/// working directory is not keyed) or an empty `LOCPATH` entry, more than `cap` entries under
+/// `LOCPATH`, or anything unreadable or a link that dangles or loops.
+#[cfg(any(target_os = "linux", test))]
+fn locale_env(env: &Env, nix_archive: &Path, cap: usize) -> Result<String, String> {
+    for name in ENV.iter().filter(|n| **n != "TZ") {
+        if env.get(OsStr::new(name)).is_some_and(|v| v.as_encoded_bytes().contains(&b'/')) {
+            return Err(format!("{name} names its locale by path, which is not keyed"));
+        }
+    }
     let mut print = Fingerprint::default();
-    let present = |print: &mut Fingerprint, label: &str, path: &Path| -> Result<Option<fs::Metadata>, String> {
+    let record = |print: &mut Fingerprint, label: &str, path: &Path| -> Result<Option<fs::Metadata>, String> {
         if path.is_relative() {
             return Err(format!("{label} names {}, relative to the working directory", path.display()));
         }
@@ -336,37 +373,53 @@ fn locale_env(env: &Env) -> Result<String, String> {
                 print.text.push_str(&format!("{label}\0absent\n"));
                 Ok(None)
             }
-            _ => print.entry(label, path).map(Some),
+            _ => {
+                let meta = print.entry(label, path)?;
+                readable(path, meta.is_dir())?;
+                Ok(Some(meta))
+            }
         }
     };
+    let mut seen = 0;
+    let count = |seen: &mut usize| -> Result<(), String> {
+        *seen += 1;
+        if *seen > cap { Err(format!("LOCPATH holds more than {cap} entries")) } else { Ok(()) }
+    };
+    // Read no further than the entries left.
+    let list = |dir: &Path, seen: &mut usize| -> Result<Vec<PathBuf>, String> {
+        let cannot = |e: std::io::Error| format!("cannot list {}: {e}", dir.display());
+        let mut names = Vec::new();
+        for entry in fs::read_dir(dir).map_err(cannot)? {
+            count(seen)?;
+            names.push(entry.map_err(cannot)?.file_name());
+        }
+        names.sort();
+        Ok(names.into_iter().map(|n| dir.join(n)).collect())
+    };
+    let is_dir = |meta: Option<fs::Metadata>| meta.is_some_and(|m| m.is_dir());
     match env.get(OsStr::new("LOCPATH")) {
         None => print.text.push_str("LOCPATH unset\n"),
         Some(value) => {
             print.text.push_str(&format!("LOCPATH={value:?}\n"));
             if !value.is_empty() {
-                let mut seen = 0;
                 for dir in std::env::split_paths(value) {
                     if dir.as_os_str().is_empty() {
-                        return Err("LOCPATH has an empty entry, the working directory".into());
+                        return Err("LOCPATH has an empty entry".into());
                     }
-                    let label = format!("LOCPATH {}", dir.display());
-                    let Some(meta) = present(&mut print, &label, &dir)? else { continue };
-                    if !meta.is_dir() {
+                    if !is_dir(record(&mut print, &format!("LOCPATH {}", dir.display()), &dir)?) {
                         continue;
                     }
-                    let list = |dir: &Path, seen: &mut usize| -> Result<Vec<PathBuf>, String> {
-                        let mut names = fs::read_dir(dir).and_then(|e| e.map(|e| e.map(|e| e.file_name())).collect::<Result<Vec<_>, _>>()).map_err(|e| format!("cannot list {}: {e}", dir.display()))?;
-                        *seen += names.len();
-                        if *seen > LOCALE_ENTRIES {
-                            return Err(format!("LOCPATH holds more than {LOCALE_ENTRIES} entries"));
+                    for locale in list(&dir, &mut seen)? {
+                        if !is_dir(record(&mut print, &format!("\t{}", locale.display()), &locale)?) {
+                            continue;
                         }
-                        names.sort();
-                        Ok(names.into_iter().map(|n| dir.join(n)).collect())
-                    };
-                    for child in list(&dir, &mut seen)? {
-                        if print.entry(&format!("\t{}", child.display()), &child)?.is_dir() {
-                            for grandchild in list(&child, &mut seen)? {
-                                print.entry(&format!("\t\t{}", grandchild.display()), &grandchild)?;
+                        for category in list(&locale, &mut seen)? {
+                            if is_dir(record(&mut print, &format!("\t\t{}", category.display()), &category)?) {
+                                let mut sys = OsString::from("SYS_");
+                                sys.push(category.file_name().unwrap_or_default());
+                                let sys = category.join(sys);
+                                count(&mut seen)?;
+                                record(&mut print, &format!("\t\t\t{}", sys.display()), &sys)?;
                             }
                         }
                     }
@@ -379,9 +432,10 @@ fn locale_env(env: &Env) -> Result<String, String> {
         let name = name.to_string_lossy();
         print.text.push_str(&format!("{name}={value:?}\n"));
         if !value.is_empty() {
-            present(&mut print, &name, Path::new(value))?;
+            record(&mut print, &name, Path::new(value))?;
         }
     }
+    record(&mut print, "NixOS archive", nix_archive)?;
     Ok(print.text)
 }
 
@@ -461,7 +515,7 @@ impl Recipe {
             }
         }
         #[cfg(target_os = "linux")]
-        text.push_str(&format!("locale data {}\n", crate::hash::sha256_hex(locale_env(env)?.as_bytes())));
+        text.push_str(&format!("locale data {}\n", crate::hash::sha256_hex(locale_env(env, Path::new(NIX_ARCHIVE), LOCALE_ENTRIES)?.as_bytes())));
         let key = crate::hash::sha256_hex(text.as_bytes())[..24].to_string();
         Ok(Self { text, key, install, install_snapshot: snapshot, newest })
     }
