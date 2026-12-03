@@ -201,7 +201,7 @@ fn inheriting_planned_env(
             .hint("run `stack compile` to regenerate it")
     };
     let text = std::str::from_utf8(config).map_err(|e| unreadable(e.to_string()))?;
-    let mut doc: toml::Table = toml::from_str(text).map_err(|e| unreadable(e.message().trim().to_string()))?;
+    let mut doc: toml::Table = toml::from_str(text).map_err(|e| unreadable(crate::manifest::located_message(text, &e)))?;
     let Some(toml::Value::Table(env)) = doc.get_mut("env") else {
         return Ok((config.to_vec(), Vec::new()));
     };
@@ -407,6 +407,14 @@ mod tests {
         let mut left: Vec<String> = std::fs::read_dir(&tracked).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         left.sort();
         assert_eq!(left, ["elsewhere", "project"]);
+    }
+
+    #[test]
+    fn a_configuration_it_cannot_read_is_reported_at_its_line_and_column() {
+        let config = "[env]\nA = \"1\"\nA = \"2\"\n";
+        let e = inheriting_planned_env(config.as_bytes(), |_| None, never, Path::new("/p/stack.toml")).unwrap_err();
+        assert_eq!(e.code, "provider_failed");
+        assert_eq!(e.message, "cannot read the generated configuration /p/stack.toml: line 3, column 1: duplicate key");
     }
 
     /// The bytes of a task's copy are pinned: mise reads it, so a change of TOML library that
