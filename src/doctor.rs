@@ -233,10 +233,10 @@ fn storage(root: &Path, state: &Path) -> Check {
     };
     // A link on the way (`snapshots` pointing elsewhere) would take the probe's scratch files
     // out of the state directory: the directory is probed only where it really is inside it,
-    // reached from the state directory without following a link (see `probe_inside`).
+    // reached from `/` without following a link (see `probe_inside`).
     match (state.canonicalize(), probed.canonicalize()) {
         (Ok(inside), Ok(real)) if real.starts_with(&inside) => {
-            let (support, dev) = probe_inside(&inside, &real);
+            let (support, dev) = probe_inside(&real);
             storage_check(probed, support, dev, &dirs)
         }
         (Ok(_), Ok(real)) => {
@@ -247,28 +247,30 @@ fn storage(root: &Path, state: &Path) -> Check {
     }
 }
 
-/// Probe `real`, a directory inside the state directory `inside` (both resolved), by
-/// descriptor: `inside` is opened and each component below it opened in turn with no link
-/// followed, and the probe runs in the directory so reached ([`crate::cow::probe_at`]), so
-/// its scratch files stay inside the state directory even if a path on the way was replaced
-/// by a link after it was resolved. With the probed directory's device, read from the same
-/// descriptor.
-fn probe_inside(inside: &Path, real: &Path) -> (crate::cow::Support, Option<u64>) {
+/// Probe `real`, a resolved directory inside the state directory, by descriptor: each
+/// component from `/` down is opened in turn, for search alone and with no link followed (none
+/// is on a resolved path unless one was put there since), and the probe runs in the directory
+/// so reached ([`crate::cow::probe_at`]), so its scratch files stay inside the state directory
+/// even if a path on the way was replaced by a link after it was resolved. With the probed
+/// directory's device, read from the same descriptor.
+fn probe_inside(real: &Path) -> (crate::cow::Support, Option<u64>) {
+    use crate::cow::Support;
     use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    use crate::cow::Support;
-    let flags = libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-    let mut dir = match std::fs::OpenOptions::new().read(true).custom_flags(flags).open(inside) {
-        Ok(f) => OwnedFd::from(f),
-        Err(e) => return (Support::Unknown(format!("{}: {e}", inside.display())), None),
-    };
-    for part in real.strip_prefix(inside).unwrap_or(Path::new("")).components() {
-        let Ok(name) = std::ffi::CString::new(part.as_os_str().as_bytes()) else {
-            return (Support::Unknown(format!("{} cannot be opened", real.display())), None);
-        };
-        // SAFETY: a valid directory descriptor and a NUL-terminated name.
-        let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), libc::O_RDONLY | flags) };
+    use std::os::unix::fs::MetadataExt;
+    // Search permission alone, as a path lookup needs: O_PATH (Linux), O_SEARCH (macOS).
+    #[cfg(target_os = "linux")]
+    const SEARCH: libc::c_int = libc::O_PATH;
+    #[cfg(target_os = "macos")]
+    const SEARCH: libc::c_int = libc::O_SEARCH;
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    const SEARCH: libc::c_int = libc::O_RDONLY;
+    let mut dir: Option<OwnedFd> = None;
+    for part in real.components() {
+        let name = std::ffi::CString::new(part.as_os_str().as_bytes()).unwrap_or_default();
+        let at = dir.as_ref().map_or(libc::AT_FDCWD, |d| d.as_raw_fd());
+        // SAFETY: a valid directory descriptor (or AT_FDCWD with `/`) and a NUL-terminated name.
+        let fd = unsafe { libc::openat(at, name.as_ptr(), SEARCH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
         if fd < 0 {
             let e = std::io::Error::last_os_error();
             // A link refused by O_NOFOLLOW is ELOOP on Linux, ENOTDIR on macOS (O_DIRECTORY
@@ -277,15 +279,17 @@ fn probe_inside(inside: &Path, real: &Path) -> (crate::cow::Support, Option<u64>
                 // SAFETY: a zeroed stat is a valid buffer for fstatat to fill.
                 let mut st: libc::stat = unsafe { std::mem::zeroed() };
                 // SAFETY: a valid directory descriptor, a NUL-terminated name and a buffer.
-                unsafe { libc::fstatat(dir.as_raw_fd(), name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) == 0 && st.st_mode & libc::S_IFMT == libc::S_IFLNK }
+                unsafe { libc::fstatat(at, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) == 0 && st.st_mode & libc::S_IFMT == libc::S_IFLNK }
             };
             let why = if link { format!("{} on the way is now a link, and it is not probed", part.as_os_str().to_string_lossy()) } else { format!("{}: {e}", real.display()) };
             return (Support::Unknown(why), None);
         }
         // SAFETY: a descriptor just opened, owned by nothing else.
-        dir = unsafe { OwnedFd::from_raw_fd(fd) };
+        dir = Some(unsafe { OwnedFd::from_raw_fd(fd) });
     }
-    let dir = std::fs::File::from(dir);
+    let Some(dir) = dir.map(std::fs::File::from) else {
+        return (Support::Unknown(format!("{} is not a resolved path", real.display())), None);
+    };
     let dev = dir.metadata().ok().map(|m| m.dev());
     (crate::cow::probe_at(dir.as_fd(), real), dev)
 }
@@ -437,7 +441,7 @@ mod tests {
         let store = state.join("snapshots/project");
         std::fs::create_dir_all(&store).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
-        let (support, dev) = probe_inside(&state, &store);
+        let (support, dev) = probe_inside(&store);
         assert!(dev.is_some());
         if cfg!(target_os = "macos") {
             assert_eq!(support, crate::cow::Support::Yes("clonefile"), "APFS clones");
@@ -447,11 +451,49 @@ mod tests {
         std::fs::create_dir_all(outside.join("project")).unwrap();
         std::fs::rename(state.join("snapshots"), base.join("old")).unwrap();
         std::os::unix::fs::symlink(&outside, state.join("snapshots")).unwrap();
-        let (support, dev) = probe_inside(&state, &store);
+        let (support, dev) = probe_inside(&store);
         assert!(matches!(&support, crate::cow::Support::Unknown(why) if why.contains("snapshots on the way is now a link")), "{support:?}");
         assert_eq!(dev, None);
         assert_eq!(std::fs::read_dir(outside.join("project")).unwrap().count(), 0, "nothing made outside");
         assert_eq!(std::fs::read_dir(&state).unwrap().count(), 1, "nothing made inside but the link");
+
+        // The state directory itself swapped for a link once the path was resolved: the walk
+        // from `/` meets it.
+        std::fs::rename(&state, base.join("old-state")).unwrap();
+        std::fs::create_dir_all(outside.join("snapshots/project")).unwrap();
+        std::os::unix::fs::symlink(&outside, &state).unwrap();
+        let (support, _) = probe_inside(&store);
+        assert!(matches!(&support, crate::cow::Support::Unknown(why) if why.contains("state on the way is now a link")), "{support:?}");
+        assert_eq!(std::fs::read_dir(outside.join("snapshots/project")).unwrap().count(), 0, "nothing made outside");
+    }
+
+    /// Directories open for search alone: one on the way that cannot be listed (`--x`), and a
+    /// store that can be written and searched but not listed, are probed as by path.
+    #[test]
+    fn a_store_reached_through_directories_that_cannot_be_listed_is_probed() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid has no preconditions. Root reads through any mode.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("run as root: modes do not bind, skipped");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().canonicalize().unwrap().join("state");
+        let store = state.join("snapshots/project");
+        std::fs::create_dir_all(&store).unwrap();
+        let mode = |p: &Path, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(&store, 0o311);
+        mode(&state.join("snapshots"), 0o111);
+        let (support, dev) = probe_inside(&store);
+        mode(&state.join("snapshots"), 0o700);
+        mode(&store, 0o700);
+        assert!(dev.is_some(), "{support:?}");
+        if cfg!(target_os = "macos") {
+            assert_eq!(support, crate::cow::Support::Yes("clonefile"), "APFS clones");
+        } else {
+            assert!(!matches!(&support, crate::cow::Support::Unknown(why) if why.contains("cannot write")), "{support:?}");
+        }
+        assert_eq!(std::fs::read_dir(&store).unwrap().count(), 0, "the probe cleaned up");
     }
 
     #[test]
