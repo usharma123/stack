@@ -1,30 +1,106 @@
 # Secret grants
 
-A task or command can be granted named secrets from the project's
-[fnox](https://github.com/jdx/fnox) configuration. Stack resolves only the granted names,
-through the fnox release `stack.lock` pins, after services verify, and keeps the values out of
-everything it writes. With `--json` and over MCP, granted values are replaced in the captured
-output.
+A task or command can be granted named secrets. Stack resolves only the granted names, after
+services verify, and keeps the values out of everything it writes. With `--json` and over MCP,
+granted values are replaced in the captured output.
+
+Values come from two places, key by key:
+
+1. **The built-in store** (`stack secrets`): one file per project under Stack's state
+   directory, outside every worktree, shared by all worktrees of the repository. Import your
+   `.env` once and every new worktree has it, without a plaintext copy inside the workspace.
+2. **[fnox](https://github.com/jdx/fnox)**, optional: when the stack pins `fnox` in `[tools]`,
+   keys the store does not hold are resolved through that release.
 
 A grant decides what stack injects and what it redacts. It is not access control: any command
-stack runs can call fnox (or the provider behind it) itself and read every secret your user and
-that provider can, granted or not, and a value read that way is not redacted. See
-[Boundary](#boundary).
+stack runs can read the store file or call fnox itself and read every secret your user can,
+granted or not, and a value read that way is not redacted. See [Boundary](#boundary).
 
 ```toml
 # stack.toml
-[tools]
-fnox = "1.39.0"
-
 [tasks.deploy]
 run = "./deploy.sh"
 services = ["postgres"]
 secrets = ["DEPLOY_KEY", "SENTRY_DSN"]
 ```
 
-The values come from fnox's own `fnox.toml`, beside `stack.toml` (or fnox's global
-configuration). For a first try, or a test, a plain provider holds fake values in the file
-itself; real projects use a provider that keeps them elsewhere (see fnox's documentation):
+```sh
+stack secrets import .env                          # once, from any worktree; then delete .env
+printf %s "$TOKEN" | stack secrets set DEPLOY_KEY  # or one value, from stdin only
+stack run deploy                                   # granted DEPLOY_KEY and SENTRY_DSN
+stack exec --secret DEPLOY_KEY -- ./release.sh     # one command, repeat --secret for more
+stack --json exec --secret DEPLOY_KEY -- ./check.sh
+```
+
+`stack run` and `stack_run` grant exactly the task's list and accept no additions. `secrets`
+lists names, never values, so bundles may declare it; two layers defining one task must agree
+on the whole task, as for any other field.
+
+## The built-in store
+
+| Command | Does |
+|---|---|
+| `stack secrets import <PATH>` | Parse a dotenv file (`-` reads stdin) and add or update every key in it, or change nothing if any line is invalid. Prints the key names and how many were added, updated and unchanged |
+| `stack secrets set <NAME>` | Store one value read from stdin only. On a terminal it prompts with echo off (refused with `--json`); otherwise it reads all of stdin and strips one trailing `\n` or `\r\n`. There is no value argument, so a value never reaches argv or shell history |
+| `stack secrets list` | The stored names, sorted. Never values, lengths or hashes |
+| `stack secrets rm <NAME>` | Remove one key (`secret_missing` if it is not stored) |
+
+There is no `get`, `show` or `export`: no Stack command prints a stored value. The commands
+honour `-C <dir>` and `--json`, and need neither `stack compile` nor mise. There is no MCP
+tool for them.
+
+**Which store.** Inside Git, a project's store is keyed by the repository's common directory
+and the project's subdirectory within the worktree: every linked worktree of the repository
+shares it, while a separate clone, or another subproject of a monorepo, has its own. Outside
+Git it is keyed by the checkout's path. Moving or re-cloning the main repository directory
+starts a new, empty store; the old one is orphaned (import again, and remove the old file).
+
+**Where it lives.** `$STACK_STATE_DIR/secrets/<key>.json`, by default
+`$XDG_STATE_HOME/stack/secrets/` or `~/.local/state/stack/secrets/`. The directory has mode
+`0700`, the file and its `<key>.lock` mode `0600`, all created with that mode. Writes go to a
+staging file in the same directory, are synced, and replace the store with a rename; concurrent
+`set` and `import` calls are serialized by the lock and all land.
+
+**What is refused** (`secret_store_invalid`, before any value is read or written, and the file
+is never rewritten): a state directory inside the project, its worktree, any worktree of the
+repository or the Git directory (set `STACK_STATE_DIR` elsewhere, for example when `$HOME` itself
+is a Git repository); a store directory, file or lock that is a symbolic link, not a regular file
+or directory, not owned by you, or has any group or other permission bit; a file over 1 MiB, not
+valid JSON, of an unknown `schema_version`, recorded for another project, or holding an invalid
+name or value. Errors never quote the file.
+
+### Dotenv format
+
+Input is at most 1 MiB of UTF-8 (a leading BOM is ignored) with no NUL byte, and the store holds
+at most 1,000 keys of at most 64 KiB each.
+
+- Lines end in `\n` or `\r\n`. Blank lines and lines starting with `#` are skipped.
+- `KEY=value`, optionally preceded by `export` and whitespace (`EXPORT_FOO=x` is the key
+  `EXPORT_FOO`). Whitespace around `=` is ignored.
+- Keys follow the [rules for names](#rules-for-names) and may not be `PATH` or start with
+  `STACK_`, `MISE_`, `__MISE` or `PG`.
+- Unquoted values are trimmed and end at a ` #` comment. They are literal: no escapes, no `$`
+  expansion.
+- `'single'` quotes are literal and may span lines.
+- `"double"` quotes may span lines and understand `\n`, `\r`, `\t`, `\\` and `\"`; any other
+  backslash escape is refused. No `$` expansion.
+- After a closing quote only whitespace or a comment may follow.
+
+A key listed twice, an empty value, an unclosed quote or any other violation refuses the whole
+file (`secret_import_invalid`) with its 1-based line number and a fixed reason, never the line
+itself. `set` applies the same name, size, encoding and non-empty rules.
+
+## fnox
+
+When the stack lists `fnox` in `[tools]`, it must be pinned to a release, and keys the store does
+not hold are resolved through it. The values come from fnox's own `fnox.toml`, beside
+`stack.toml` (or fnox's global configuration):
+
+```toml
+# stack.toml
+[tools]
+fnox = "1.39.0"
+```
 
 ```toml
 # fnox.toml: fake values for trying grants out; never put a real secret in a plain provider
@@ -36,15 +112,15 @@ DEPLOY_KEY = { provider = "plain", value = "fake-deploy-key-0001" }
 SENTRY_DSN = { provider = "plain", value = "https://fake@example.invalid/1" }
 ```
 
-```sh
-stack run deploy                                   # granted DEPLOY_KEY and SENTRY_DSN
-stack exec --secret DEPLOY_KEY -- ./release.sh     # one command, repeat --secret for more
-stack --json exec --secret DEPLOY_KEY -- ./check.sh
-```
+**Precedence.** For each granted key the built-in store answers first. Only the keys it lacks
+are asked of fnox, and a grant the store fully satisfies never runs fnox. Without a fnox pin, a
+key the store lacks is `secret_missing`, with a hint naming `stack secrets set` and `stack
+secrets import`.
 
-Over MCP, `stack_exec` takes `secrets: ["DEPLOY_KEY"]`. `stack run` and `stack_run` grant exactly
-the task's list and accept no additions. `secrets` lists names, never values, so bundles may
-declare it; two layers defining one task must agree on the whole task, as for any other field.
+**Over MCP.** `stack_run` resolves a task's declared secrets from both sources, like the CLI.
+An ad-hoc `stack_exec` with `secrets` may use only fnox: a key the built-in store holds is
+refused (`secret_unsupported`), so an agent reaches stored values only through a task the
+project declares. Declare a task and call `stack_run`.
 
 ## Rules for names
 
@@ -52,7 +128,8 @@ Checked when the stack compiles and, for `--secret`, before any provider call. E
 `invalid_secret`.
 
 - A name matches `[A-Z_][A-Z0-9_]*` and is listed once.
-- The stack must list `fnox` in its `[tools]` at a release. Stack adds nothing implicitly.
+- A stack that lists `fnox` in its `[tools]` must pin it to a release. Stack adds nothing
+  implicitly.
 - A grant may not name a variable stack controls: `PATH`; anything starting `STACK_`, `MISE_`,
   `__MISE` or `PG`; a key of `[env]`; `UV_PYTHON` and `UV_PYTHON_PREFERENCE` when Python is
   pinned; and every endpoint variable of every service
@@ -60,7 +137,9 @@ Checked when the stack compiles and, for `--secret`, before any provider call. E
 
 ## How values are resolved
 
-Only for a command with at least one grant, after services verify:
+Only for a command with at least one grant, after services verify, the built-in store is read
+(under a shared lock; nothing is created when there is no store) and supplies every key it
+holds. The steps below run only for the remaining keys, and only when the stack pins fnox:
 
 1. The `fnox` on the command's `PATH` must be the release `stack.lock` pins. Otherwise the
    command does not run (`secret_unavailable`). A pinned fnox that is not installed stops
@@ -70,8 +149,12 @@ Only for a command with at least one grant, after services verify:
    <names>`, both non-interactive and bounded by 30 seconds. File secrets, leases and keys that
    cannot be injected into an environment are refused before any value is requested.
 3. Only the requested keys are set. If fnox asks to set a protected variable, nothing is
-   applied (`invalid_secret`). If it asks to remove one, the variable is kept and the result
-   says so in `warnings`.
+   applied (`invalid_secret`). If it asks to remove one, or a granted key, the variable is kept
+   and, for a protected one, the result says so in `warnings`.
+
+Values from the store and from fnox pass the same checks: a key that stack controls in the
+command's environment is `invalid_secret`, and the [redaction](#redaction-in-captured-output)
+rules apply to all of them alike.
 
 Nothing fnox prints reaches you through stack, because its output can quote configuration lines
 and therefore values. Errors carry stack's own message, key names, fnox's error kind, the exit
@@ -80,10 +163,12 @@ fnox's own diagnostic.
 
 | Code | When |
 |---|---|
-| `invalid_secret` | malformed, duplicate or protected name; fnox missing from the tools; fnox returned a protected key |
-| `secret_missing` | fnox does not know a key, or could not resolve it |
+| `invalid_secret` | malformed, duplicate or protected name; fnox listed without a release; a source supplied a protected key |
+| `secret_import_invalid` | a dotenv file or `set` value is malformed, not UTF-8, holds a NUL byte, or exceeds a size or count limit |
+| `secret_missing` | neither the store nor fnox holds a key, or fnox could not resolve it |
+| `secret_store_invalid` | the store is a link, of the wrong type, owner or mode, inside a worktree or `.git`, or unreadable |
 | `secret_unavailable` | fnox is not locked, not installed or not the pinned release, failed, timed out, or answered outside its protocol |
-| `secret_unsupported` | file secret, lease, key not injectable into an environment, or a captured value stack cannot redact safely (see below) |
+| `secret_unsupported` | file secret, lease, key not injectable into an environment, a captured value stack cannot redact safely (see below), or a store-held key granted to an ad-hoc MCP `stack_exec` |
 
 ## Redaction in captured output
 
@@ -101,6 +186,11 @@ also key names.
 
 ## Boundary
 
+- **The store keeps values out of the workspace, nothing more.** They are plaintext at rest,
+  protected only by file mode `0600` in a `0700` directory. It removes accidental exposure (a
+  `.env` an agent reads, searches or commits in every worktree); it does not stop a process
+  running as your user, which can read the file directly. A granted command that prints its
+  environment in an encoded form (base64, hex, split across lines) is not redacted either.
 - **Grants are not access control.** Stack does not sandbox the command. It, or anything it
   starts, can run `fnox get`, `fnox exec` or the provider's own CLI and read any secret the
   user and provider allow, including ones never granted. Only granted values are redacted:
@@ -118,16 +208,18 @@ also key names.
 - **Non-interactive is best effort.** fnox's prompts and browser logins are disabled, but a
   provider can still show an operating-system dialog. The deadline bounds the wait.
 - **fnox's own state is fnox's.** Stack writes no value to `stack.lock`, generated
-  configuration, `.stack/`, session records or logs. fnox and its providers may keep their own
-  caches.
+  configuration, `.stack/`, session records or logs; stored values are only in the store file.
+  fnox and its providers may keep their own caches.
 
 For file secrets, leases, interactive logins or a whole profile, `stack exec -- fnox exec --
 <command>` still works, with fnox's own rules and no redaction by stack.
 
 ## doctor
 
-When the stack lists `fnox`, `stack doctor` reports whether the pinned release is locked and
-installed and checks, without resolving any value, that every declared name is known and
-injectable.
+When tasks declare secrets, `stack doctor` names each declared key that the built-in store does
+not hold and fnox (when listed) does not know (a `secrets` check, or `fnox` when the stack lists
+fnox). When the stack lists `fnox` it also reports whether the pinned release is locked and
+installed and checks, without resolving any value, that the remaining names are known and
+injectable. It never prints a value.
 
 [All docs](../README.md)

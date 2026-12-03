@@ -18,6 +18,7 @@
 | `stack down [--keep-supervisor] [--purge] [--project[=PATH]] [--label K=V]...` | Stop services and confirm they are gone; the checkout's supervisor exits with them (for services an older Stack started under Pitchfork, its supervisor is stopped if Stack started it and nothing else uses it); `--purge` also removes their data |
 | `stack renew [--ttl D]` | Renew this session's lease, or set its TTL |
 | `stack snapshot save\|restore\|list\|rm [NAME]` | Save and restore service data, shared by every checkout of the project ([data](data.md)) |
+| `stack secrets import <PATH\|->` / `set <NAME>` / `list` / `rm <NAME>` | Keep secrets in a store outside every worktree, shared by all worktrees of the repository; values come from a file or stdin and are never printed ([secrets](secrets.md)) |
 | `stack gc [--reclaim-data] [--stop-orphans] [--dry-run \| --watch [--interval 60s]]` | Reclaim expired sessions and what deleted checkouts left, machine-wide |
 | `stack ps [--no-size] [--project[=PATH]] [--state S] [--label K=V]... [--worktrees]` | List every checkout Stack has records for on this machine (read-only), or those selected |
 | `stack mv <old> <new>` | After moving a checkout, carry its session, ports, tokens and data to the new path |
@@ -370,6 +371,17 @@ a failure lists what each service holds (`unchanged`, `rolled_back`, or `manual_
 with where its old data is, `restore_incomplete`). Snapshots are shared by every checkout of the same
 repository. See [service data](data.md#snapshots).
 
+## secrets
+
+`import <PATH>` reads a dotenv file (`-` for stdin) and stores every key, or none if any line is
+invalid (`secret_import_invalid` names the line number, never its text). `set <NAME>` stores one
+value read from stdin only: a hidden prompt on a terminal (refused with `--json`), otherwise all
+of stdin less one trailing newline; there is no value argument. `list` prints the stored names,
+`rm <NAME>` removes one (`secret_missing` if absent). No command prints, exports or checks a
+value. They need neither `stack compile` nor mise. Every linked worktree of the repository sees
+the same store; tasks and `exec --secret` receive only what they are granted. See
+[secrets](secrets.md#the-built-in-store).
+
 ## restart
 
 Stops the named services (all when none are named), waits until they are gone, starts them
@@ -469,7 +481,8 @@ neither mark, and `[env]` cannot set it.
   terminal and gets Ctrl-C and SIGHUP directly, while Stack takes its immediate default action on
   SIGINT or SIGHUP), and a SIGTERM sent to Stack alone is passed on to the command's leader
   process only, as is the kill after the grace or a second SIGTERM. `run` behaves the same. A SIGKILL cannot be passed on.
-- `--secret KEY` (repeatable) grants a named fnox secret. See [secrets](secrets.md).
+- `--secret KEY` (repeatable) grants a named secret, from the built-in store or, for keys it
+  does not hold, the stack's pinned fnox. See [secrets](secrets.md).
 - `--up` runs `stack up` first when there is no session, or it is stale (the configuration
   changed), expired, incomplete or has a service that does not verify. Otherwise it does
   nothing. The session keeps its lease (a TTL, or an owner still alive) unless `--ttl` gives
@@ -1066,7 +1079,8 @@ mise is new enough for the project's options and lock, and that the project comp
 written by another release. `stack.lock` records that release as `written_by`; it is not part
 of what the lock pins, so it never makes the lock outdated, and `compile` changes it only when
 it rewrites the lock anyway (and otherwise warns when it differs). When
-the stack uses fnox it also checks the declared secret names, without reading any values.
+tasks declare secrets it checks that the built-in store or fnox knows each name (a `secrets`
+check, or `fnox` when the stack uses fnox), naming any that neither has, without printing a value.
 
 Its `storage` check is advisory and never fails. It clones a tiny file in a scratch directory
 inside this project's snapshot store (removed again; nothing is written outside
