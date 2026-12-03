@@ -1228,56 +1228,35 @@ fn every_c_library_and_musl_loader_is_keyed_including_multiarch_directories() {
 }
 
 #[test]
-fn locpath_and_locale_archive_are_keyed_by_the_locale_data_they_name() {
+fn locale_archives_are_keyed_by_the_file_they_name_and_locpath_makes_no_key() {
     let tmp = tempfile::tempdir().unwrap();
-    let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
-    for dir in [a.join("en_US.UTF-8"), b.join("de_DE.UTF-8/LC_MESSAGES")] {
-        fs::create_dir_all(&dir).unwrap();
-    }
-    fs::write(a.join("en_US.UTF-8/LC_COLLATE"), "collate").unwrap();
-    fs::write(b.join("de_DE.UTF-8/LC_COLLATE"), "collate").unwrap();
-    fs::write(b.join("de_DE.UTF-8/LC_MESSAGES/SYS_LC_MESSAGES"), "messages").unwrap();
     let archive = tmp.path().join("locale-archive");
     fs::write(&archive, "archive").unwrap();
     // Where NixOS's fallback archive would be: not created yet.
     let nix = tmp.path().join("run/current-system/sw/lib/locale/locale-archive");
-    let key_with = |vars: &[(&str, &OsStr)], cap: usize| locale_env(&vars.iter().map(|(k, v)| (OsString::from(k), v.to_os_string())).collect(), &nix, cap);
-    let key = |vars: &[(&str, &Path)]| key_with(&vars.iter().map(|(k, v)| (*k, v.as_os_str())).collect::<Vec<_>>(), LOCALE_ENTRIES);
-    let path = |dirs: &[&Path]| PathBuf::from(std::env::join_paths(dirs).unwrap());
-    let ab = path(&[&a, &b]);
+    let key = |vars: &[(&str, &OsStr)]| locale_env(&vars.iter().map(|(k, v)| (OsString::from(k), v.to_os_string())).collect(), &nix);
+    let s = |p: &Path| p.as_os_str().to_os_string();
     let mut seen = Vec::new();
     for (what, vars) in [
         ("unset", vec![]),
-        ("empty", vec![("LOCPATH", Path::new(""))]),
-        ("a", vec![("LOCPATH", a.as_path())]),
-        ("a:b", vec![("LOCPATH", ab.as_path())]),
-        ("b:a", vec![("LOCPATH", &path(&[&b, &a]))]),
-        ("LOCALE_ARCHIVE", vec![("LOCALE_ARCHIVE", archive.as_path())]),
-        ("LOCALE_ARCHIVE_2_27", vec![("LOCALE_ARCHIVE_2_27", archive.as_path())]),
-        ("both archives", vec![("LOCALE_ARCHIVE", archive.as_path()), ("LOCALE_ARCHIVE_2_27", archive.as_path())]),
+        ("LOCPATH empty, which glibc ignores, keyed apart all the same", vec![("LOCPATH", OsString::new())]),
+        ("LOCALE_ARCHIVE", vec![("LOCALE_ARCHIVE", s(&archive))]),
+        ("LOCALE_ARCHIVE_2_27", vec![("LOCALE_ARCHIVE_2_27", s(&archive))]),
+        ("another version", vec![("LOCALE_ARCHIVE_2_40", s(&archive))]),
+        ("both archives", vec![("LOCALE_ARCHIVE", s(&archive)), ("LOCALE_ARCHIVE_2_27", s(&archive))]),
+        ("an empty archive value", vec![("LOCALE_ARCHIVE", OsString::new())]),
     ] {
+        let vars: Vec<(&str, &OsStr)> = vars.iter().map(|(k, v)| (*k, v.as_os_str())).collect();
         let now = key(&vars).unwrap();
         assert!(!seen.contains(&now), "{what} is keyed as another: {now}");
         seen.push(now);
     }
-    assert_eq!(key(&[("LOCALE_ARCHIVEX", &archive), ("LOCPATHS", &a), ("TZ", Path::new("/etc/zoneinfo/UTC"))]).unwrap(), seen[0], "other names are not glibc's, and TZ is keyed apart");
+    assert_eq!(key(&[("LOCALE_ARCHIVEX", archive.as_os_str()), ("LOCPATHS", OsStr::new("/x")), ("TZ", OsStr::new("/etc/zoneinfo/UTC"))]).unwrap(), seen[0], "other names are not glibc's, and TZ is keyed apart");
     let mut changed = |what: &str, vars: &[(&str, &Path)]| {
-        let now = key(vars).unwrap();
+        let now = key(&vars.iter().map(|(k, v)| (*k, v.as_os_str())).collect::<Vec<_>>()).unwrap();
         assert!(!seen.contains(&now), "{what} changed nothing");
         seen.push(now);
     };
-    // The locale data two levels down, and SYS_LC_* three levels down, edited in place; a
-    // locale added.
-    fs::write(b.join("de_DE.UTF-8/LC_COLLATE"), "collate, rebuilt").unwrap();
-    changed("a locale file edited", &[("LOCPATH", &ab)]);
-    fs::write(b.join("de_DE.UTF-8/LC_MESSAGES/SYS_LC_MESSAGES"), "messages, rebuilt").unwrap();
-    changed("a SYS_LC_* file edited", &[("LOCPATH", &ab)]);
-    fs::create_dir_all(a.join("en_US.UTF-8/LC_CTYPE")).unwrap();
-    changed("a category directory with no SYS_LC_*", &[("LOCPATH", &ab)]);
-    fs::write(a.join("en_US.UTF-8/LC_CTYPE/SYS_LC_CTYPE"), "ctype").unwrap();
-    changed("its SYS_LC_* created", &[("LOCPATH", &ab)]);
-    fs::create_dir_all(a.join("fr_FR.UTF-8")).unwrap();
-    changed("a locale added", &[("LOCPATH", &ab)]);
     // The archive rewritten, and an archive link pointed elsewhere.
     fs::write(&archive, "archive, rebuilt").unwrap();
     changed("the archive rewritten", &[("LOCALE_ARCHIVE_2_27", &archive)]);
@@ -1290,10 +1269,9 @@ fn locpath_and_locale_archive_are_keyed_by_the_locale_data_they_name() {
     changed("the archive link retargeted", &[("LOCALE_ARCHIVE", &link)]);
     // What does not exist glibc skips: recorded as absent, and creating it changes the key.
     let later = tmp.path().join("later");
-    changed("an absent LOCPATH entry", &[("LOCPATH", &path(&[&a, &later]))]);
     changed("an absent archive", &[("LOCALE_ARCHIVE", &later)]);
-    fs::create_dir_all(&later).unwrap();
-    changed("the LOCPATH entry created", &[("LOCPATH", &path(&[&a, &later]))]);
+    fs::write(&later, "archive").unwrap();
+    changed("the archive created", &[("LOCALE_ARCHIVE", &later)]);
     // NixOS's fallback archive, with no variable set: created, then pointed elsewhere.
     fs::create_dir_all(nix.parent().unwrap()).unwrap();
     std::os::unix::fs::symlink(&archive, &nix).unwrap();
@@ -1302,63 +1280,46 @@ fn locpath_and_locale_archive_are_keyed_by_the_locale_data_they_name() {
     std::os::unix::fs::symlink(&other, &nix).unwrap();
     changed("NixOS's fallback archive retargeted", &[]);
 
-    // No key: a locale named by path, what depends on the working directory, an empty entry.
-    for name in ["LC_CTYPE", "LC_ALL", "LANG", "LC_COLLATE"] {
-        let refused = key_with(&[(name, OsStr::new("/nested/zz_ZZ"))], LOCALE_ENTRIES);
-        assert!(refused.as_ref().is_err_and(|e| e.contains("by path")), "{name}: {refused:?}");
-    }
-    for (what, vars, says) in [
-        ("a relative LOCPATH entry", vec![("LOCPATH", path(&[&a, Path::new("locales")]))], "working directory"),
-        ("a leading empty LOCPATH entry", vec![("LOCPATH", PathBuf::from(format!(":{}", a.display())))], "empty entry"),
-        ("an empty LOCPATH entry", vec![("LOCPATH", PathBuf::from(format!("{}::{}", a.display(), b.display())))], "empty entry"),
-        ("a trailing empty LOCPATH entry", vec![("LOCPATH", PathBuf::from(format!("{}:", a.display())))], "empty entry"),
-        ("a relative archive", vec![("LOCALE_ARCHIVE_2_27", PathBuf::from("locale-archive"))], "working directory"),
+    // No key: LOCPATH set, a locale named with a `/`, a relative or `/`-ended archive path, a
+    // dangling link (with or without a trailing `/`).
+    let dangling = tmp.path().join("dangling");
+    std::os::unix::fs::symlink(tmp.path().join("nowhere"), &dangling).unwrap();
+    let slashed = |p: &Path| OsString::from(format!("{}/", p.display()));
+    for (what, name, value, says) in [
+        ("LOCPATH set", "LOCPATH", s(tmp.path()), "LOCPATH is set"),
+        ("LOCPATH set to a missing directory", "LOCPATH", "/nonexistent".into(), "LOCPATH is set"),
+        ("LOCPATH relative", "LOCPATH", "locales".into(), "LOCPATH is set"),
+        ("LC_CTYPE by path", "LC_CTYPE", "/nested/zz_ZZ".into(), "with a `/`"),
+        ("LC_ALL by path", "LC_ALL", "/nested/zz_ZZ".into(), "with a `/`"),
+        ("LANG by path", "LANG", "/nested/zz_ZZ".into(), "with a `/`"),
+        ("a relative archive", "LOCALE_ARCHIVE_2_27", "locale-archive".into(), "working directory"),
+        ("an archive path ending in /", "LOCALE_ARCHIVE", slashed(&archive), "ends in `/`"),
+        ("a dangling archive link", "LOCALE_ARCHIVE", s(&dangling), "leads nowhere"),
+        ("a dangling archive link with a trailing /", "LOCALE_ARCHIVE", slashed(&dangling), "ends in `/`"),
     ] {
-        let vars: Vec<(&str, &Path)> = vars.iter().map(|(k, v)| (*k, v.as_path())).collect();
-        let refused = key(&vars);
+        let refused = key(&[(name, &value)]);
         assert!(refused.as_ref().is_err_and(|e| e.contains(says)), "{what}: {refused:?}");
     }
-    // More than the cap of entries under LOCPATH (a: en_US.UTF-8, fr_FR.UTF-8, LC_COLLATE,
-    // LC_CTYPE, SYS_LC_CTYPE).
-    key_with(&[("LOCPATH", a.as_os_str())], 5).unwrap();
-    assert!(key_with(&[("LOCPATH", a.as_os_str())], 4).unwrap_err().contains("more than 4 entries"));
-    std::os::unix::fs::symlink(tmp.path().join("nowhere"), tmp.path().join("dangling")).unwrap();
-    assert!(key(&[("LOCALE_ARCHIVE", &tmp.path().join("dangling"))]).unwrap_err().contains("leads nowhere"));
-    std::os::unix::fs::symlink(tmp.path().join("nowhere"), a.join("en_US.UTF-8/LC_TIME")).unwrap();
-    assert!(key(&[("LOCPATH", &a)]).unwrap_err().contains("leads nowhere"), "a dangling link under LOCPATH");
-    fs::remove_file(a.join("en_US.UTF-8/LC_TIME")).unwrap();
 
     // Permissions bind no one with an effective uid of 0.
     // SAFETY: geteuid has no preconditions.
     if unsafe { libc::geteuid() } == 0 {
         return;
     }
-    let refused = {
-        let _hidden = Mode::set(&b, 0o311);
-        key(&[("LOCPATH", &ab)])
-    };
-    assert!(refused.as_ref().is_err_and(|e| e.contains("cannot")), "an unlistable LOCPATH directory: {refused:?}");
     let locked = tmp.path().join("locked");
     fs::create_dir_all(&locked).unwrap();
     fs::write(locked.join("locale-archive"), "archive").unwrap();
     let refused = {
         let _unsearchable = Mode::set(&locked, 0o600);
-        key(&[("LOCALE_ARCHIVE", &locked.join("locale-archive"))])
+        key(&[("LOCALE_ARCHIVE", locked.join("locale-archive").as_os_str())])
     };
     assert!(refused.as_ref().is_err_and(|e| e.contains("cannot read")), "an archive beneath an unsearchable directory: {refused:?}");
+    // Metadata that can be read for an archive that cannot be.
     let refused = {
-        let _unsearchable = Mode::set(&a, 0o600);
-        key(&[("LOCPATH", &a.join("en_US.UTF-8"))])
+        let _unreadable = Mode::set(&archive, 0o200);
+        key(&[("LOCALE_ARCHIVE", archive.as_os_str())])
     };
-    assert!(refused.as_ref().is_err_and(|e| e.contains("cannot read")), "a LOCPATH entry beneath an unsearchable directory: {refused:?}");
-    // Metadata that can be read for files that cannot be.
-    for file in [b.join("de_DE.UTF-8/LC_COLLATE"), b.join("de_DE.UTF-8/LC_MESSAGES/SYS_LC_MESSAGES"), archive.clone()] {
-        let refused = {
-            let _unreadable = Mode::set(&file, 0o200);
-            key(&[("LOCPATH", &ab), ("LOCALE_ARCHIVE", &archive)])
-        };
-        assert!(refused.as_ref().is_err_and(|e| e.contains("cannot read")), "{}: {refused:?}", file.display());
-    }
+    assert!(refused.as_ref().is_err_and(|e| e.contains("cannot read")), "an unreadable archive: {refused:?}");
     let refused = {
         let _unreadable = Mode::set(&other, 0o200);
         key(&[])
@@ -1373,31 +1334,59 @@ fn the_service_environment_keeps_the_first_of_a_name_as_getenv_does() {
     assert_eq!(env.len(), 2);
 }
 
-/// The locale data glibc is pointed at is part of the key on Linux, through [`Recipe::new`].
+/// Two environments differing only in `LOCPATH` never share a template on Linux: with it set
+/// there is no key, and the data directory is initialised by `initdb`.
 #[cfg(target_os = "linux")]
 #[test]
-fn on_linux_a_template_is_keyed_by_locpath_and_locale_archive() {
+fn on_linux_locpath_makes_no_key_and_locale_archives_are_keyed() {
+    let _settled = Settled::new();
     let tmp = tempfile::tempdir().unwrap();
-    let bin = fake_install(&tmp.path().join("install"), "#!/bin/sh\nexit 0\n");
-    let (locales, other) = (tmp.path().join("locales"), tmp.path().join("other"));
-    for dir in [&locales, &other] {
-        fs::create_dir_all(dir.join("en_US.UTF-8")).unwrap();
-        fs::write(dir.join("en_US.UTF-8/LC_COLLATE"), "collate").unwrap();
-    }
+    let good = tmp.path().join("good");
+    fixture(&good, &LAYOUTS[1], DEFAULT_CONF);
+    let bin = fake_install(&tmp.path().join("install"), &copying_initdb(&good, false, false));
     let archive = tmp.path().join("locale-archive");
     fs::write(&archive, "archive").unwrap();
-    let (locales_s, other_s, archive_s) = (locales.to_str().unwrap(), other.to_str().unwrap(), archive.to_str().unwrap());
-    let key = |extra: &[(&str, &str)]| Recipe::new(&bin.join("initdb"), &vars(&bin, extra)).unwrap().key;
+    let archive_s = archive.to_str().unwrap();
+    let recipe = |extra: &[(&str, &str)]| Recipe::new(&bin.join("initdb"), &vars(&bin, extra));
     let mut seen = Vec::new();
-    for extra in [vec![], vec![("LOCPATH", locales_s)], vec![("LOCPATH", other_s)], vec![("LOCALE_ARCHIVE", archive_s)], vec![("LOCALE_ARCHIVE_2_27", archive_s)]] {
-        let now = key(&extra);
+    for extra in [vec![], vec![("LOCPATH", "")], vec![("LOCALE_ARCHIVE", archive_s)], vec![("LOCALE_ARCHIVE_2_27", archive_s)]] {
+        let now = recipe(&extra).unwrap().key;
         assert!(!seen.contains(&now), "{extra:?} is keyed as another");
         seen.push(now);
     }
-    fs::write(locales.join("en_US.UTF-8/LC_COLLATE"), "collate, rebuilt").unwrap();
-    assert!(!seen.contains(&key(&[("LOCPATH", locales_s)])), "locale data edited under LOCPATH");
-    assert!(Recipe::new(&bin.join("initdb"), &vars(&bin, &[("LOCPATH", "locales")])).unwrap_err().contains("working directory"));
-    assert!(Recipe::new(&bin.join("initdb"), &vars(&bin, &[("LC_CTYPE", "/nested/zz_ZZ")])).unwrap_err().contains("by path"));
+    fs::write(&archive, "archive, rebuilt").unwrap();
+    assert!(!seen.contains(&recipe(&[("LOCALE_ARCHIVE", archive_s)]).unwrap().key), "the archive rewritten");
+    for extra in [[("LOCPATH", tmp.path().to_str().unwrap())], [("LOCPATH", "/nonexistent")]] {
+        assert!(recipe(&extra).unwrap_err().contains("LOCPATH is set"), "{extra:?}");
+    }
+    assert!(recipe(&[("LC_CTYPE", "/nested/zz_ZZ")]).unwrap_err().contains("with a `/`"));
+
+    // Through `make`: with LOCPATH set, initdb for the data directory and the reason in the log;
+    // without it, a template.
+    let root = super::root(&tmp.path().join("state"));
+    fs::create_dir_all(tmp.path().join("staging")).unwrap();
+    let with_locpath = vars(&bin, &[("LOCPATH", tmp.path().to_str().unwrap())]);
+    let notes = super::make(Some(&root), "postgres:18", &tmp.path().join("staging/a"), &with_locpath).unwrap();
+    assert!(notes.len() == 1 && notes[0].starts_with("running initdb for this data directory: LOCPATH is set"), "{notes:?}");
+    assert!(tmp.path().join("staging/a/PG_VERSION").exists(), "initdb made it");
+    assert!(!root.exists() || dirs_in(&root).is_empty(), "no template for it");
+    let notes = super::make(Some(&root), "postgres:18", &tmp.path().join("staging/b"), &path_env(&bin)).unwrap();
+    assert!(notes[0].contains("built now"), "{notes:?}");
+}
+
+/// Elsewhere these variables are inert: the key does not change for them.
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn off_linux_locpath_and_locale_archives_do_not_change_the_key() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = fake_install(&tmp.path().join("install"), "#!/bin/sh\nexit 0\n");
+    let archive = tmp.path().join("locale-archive");
+    fs::write(&archive, "archive").unwrap();
+    let text = |extra: &[(&str, &str)]| Recipe::new(&bin.join("initdb"), &vars(&bin, extra)).unwrap().text;
+    let base = text(&[]);
+    for extra in [("LOCPATH", tmp.path().to_str().unwrap()), ("LOCPATH", ""), ("LOCPATH", "relative"), ("LOCALE_ARCHIVE", archive.to_str().unwrap()), ("LOCALE_ARCHIVE_2_27", "/nowhere")] {
+        assert_eq!(text(&[extra]), base, "{extra:?}");
+    }
 }
 
 #[test]
