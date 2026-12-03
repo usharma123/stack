@@ -121,25 +121,37 @@ fn tool(bin: &Path, name: &str, args: &[&str]) -> std::process::Output {
 }
 
 /// A server this test started, stopped with `SIGINT` when dropped (a killed Postgres leaks its
-/// System V shared memory segment).
-struct Server(std::process::Child);
+/// System V shared memory segment), and the file its log goes to.
+struct Server(std::process::Child, tempfile::NamedTempFile);
 
 impl Server {
+    /// Start Postgres on `data` and wait until it accepts connections: until its log says it is
+    /// ready, after any crash recovery, which a loaded machine can take long over (a watchdog
+    /// of 60 s, whose failure shows the log).
     fn start(bin: &Path, data: &Path) -> (Self, u16) {
         let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let log = tempfile::NamedTempFile::new().unwrap();
         let child = std::process::Command::new(bin.join("postgres"))
-            .args(["-D", data.to_str().unwrap(), "-p", &port.to_string(), "-h", "127.0.0.1", "-k", ""])
+            // Untranslated messages, so that the line waited for below is the one written.
+            .args(["-D", data.to_str().unwrap(), "-p", &port.to_string(), "-h", "127.0.0.1", "-k", "", "-c", "lc_messages=C"])
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
+            .stderr(log.reopen().unwrap())
             .spawn()
             .unwrap();
-        let server = Self(child);
-        let until = Instant::now() + Duration::from_secs(30);
-        while TcpStream::connect(("127.0.0.1", port)).is_err() {
-            assert!(Instant::now() < until, "postgres in {} did not listen", data.display());
+        let mut server = Self(child, log);
+        let until = Instant::now() + Duration::from_secs(60);
+        loop {
+            let late = Instant::now() >= until;
+            let log = fs::read_to_string(server.1.path()).unwrap_or_default();
+            if log.contains("database system is ready to accept connections") && TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                return (server, port);
+            }
+            if let Some(status) = server.0.try_wait().unwrap() {
+                panic!("postgres in {} exited ({status}) before it was ready:\n{log}", data.display());
+            }
+            assert!(!late, "postgres in {} was not ready within 60 s:\n{log}", data.display());
             std::thread::sleep(Duration::from_millis(20));
         }
-        (server, port)
     }
 
     fn stop(mut self) {
