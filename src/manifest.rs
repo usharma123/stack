@@ -427,16 +427,17 @@ fn parse_shown<T: serde::de::DeserializeOwned>(text: &str, untrusted: bool) -> s
 ///
 /// The parser reports a bare key it cannot read on a line of its own (`@`) as a key with no
 /// value, after it; given an `=`, it reports the key itself (`@ = 1`). That report is the
-/// useful one, so it is asked for: the text is parsed again with an `=` where one was expected,
-/// and an invalid unquoted key before that point is reported instead. Offsets before the
-/// insertion are those of `text`.
+/// useful one, so it is asked for: the text up to that point is parsed again with an `=` where
+/// one was expected, and an invalid unquoted key it reports there is reported instead. Its
+/// offsets are those of `text`.
 fn reported(text: &str, e: &toml::de::Error) -> (String, Option<usize>) {
     let message = e.message().trim_end();
     let span = e.span();
     if message == "key with no value, expected `=`" {
         if let Some(at) = span.as_ref().filter(|span| span.is_empty()).map(|span| span.start) {
-            let completed = format!("{}= 0 {}", &text[..at], &text[at..]);
-            if let Err(key) = toml::from_str::<toml::Table>(&completed) {
+            // Only the text up to the key: an error later in the file must not come first.
+            let completed = text.get(..at).map(|before| format!("{before}= 0\n"));
+            if let Some(Err(key)) = completed.map(|completed| toml::from_str::<toml::Table>(&completed)) {
                 let key_span = key.span().filter(|span| span.end <= at);
                 if let Some(key_span) = key_span.filter(|_| key.message().starts_with("invalid unquoted key")) {
                     return (key.message().trim_end().to_string(), Some(key_span.start));
@@ -727,6 +728,23 @@ mod tests {
                 assert_eq!(f.message, message, "{kind} {text:?}");
                 assert_eq!(f.at.map(|at| (at.line, at.column)), Some((line, column)), "{kind} {text:?}");
             }
+        }
+        // A later error in the file does not hide the key, in a project, a bundle or a lock.
+        for (text, message, line, column) in [
+            ("@\nother = [\n", INVALID, 1, 1),
+            ("a@b\n[unclosed\n", INVALID, 1, 2),
+            ("[[use]]\nbundle = \"\"\"\nx\n\"\"\"\r\n  @ \r\nx = {\n", INVALID, 5, 3),
+            ("name\nother = [\n", NO_VALUE, 1, 5),
+        ] {
+            let bundle = format!("[bundle]\nname = 'b'\n{text}");
+            for (kind, f, line) in [("project", failure(text), line), ("bundle", parse_untrusted::<BundleManifest>(&bundle).unwrap_err(), line + 2)] {
+                assert_eq!(f.message, message, "{kind} {text:?}");
+                assert_eq!(f.at.map(|at| (at.line, at.column)), Some((line, column)), "{kind} {text:?}");
+            }
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join(crate::lock::LOCK_FILE), format!("version = 3\n{text}")).unwrap();
+            let e = crate::lock::read(dir.path()).unwrap_err();
+            assert_eq!(e.message, format!("stack.lock:{}:{column}: {message}", line + 1), "lock {text:?}");
         }
         // In a bundle the excerpt is still escaped, with the caret under the escape.
         let err = parse_bundle(Some("[bundle]\nname = 'b'\na\u{202e}\n".as_bytes()), Path::new("/c"), "oci:x").unwrap_err();
