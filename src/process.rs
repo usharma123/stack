@@ -666,6 +666,12 @@ const REAP_LIMIT: Duration = Duration::from_secs(1);
 #[cfg(target_os = "macos")]
 const HELPER_STARTUP_LIMIT: Duration = Duration::from_secs(2);
 
+#[cfg(test)]
+thread_local! {
+    /// Makes `OwnedChild::handoff_reaper` on this thread fail as if its thread could not start.
+    static FAIL_REAPER_SPAWN: Cell<bool> = const { Cell::new(false) };
+}
+
 struct OwnedChild {
     pid: u32,
     child: Option<Child>,
@@ -686,6 +692,9 @@ struct OwnedChild {
     cleanup_ran: bool,
     /// Error from reaping the direct child when exit status could not be observed.
     reap_error: Option<String>,
+    /// Teardown is done but no background reaper could be started: `child` is kept only so a
+    /// later [`try_reap`](Self::try_reap), or the drop, can still reap it.
+    reap_pending: bool,
     #[cfg(target_os = "macos")]
     helper: Option<SessionHelper>,
 }
@@ -702,6 +711,7 @@ impl OwnedChild {
             cleanup: Cleanup::Confirmed,
             cleanup_ran: false,
             reap_error: None,
+            reap_pending: false,
             #[cfg(target_os = "macos")]
             helper: None,
         }
@@ -726,6 +736,7 @@ impl OwnedChild {
             cleanup: Cleanup::Confirmed,
             cleanup_ran: false,
             reap_error: None,
+            reap_pending: false,
             #[cfg(target_os = "macos")]
             helper,
         }
@@ -868,15 +879,17 @@ impl OwnedChild {
     }
 
     fn try_reap_with(&mut self, wait: impl FnOnce(&mut Child) -> io::Result<Option<std::process::ExitStatus>>) -> bool {
-        if self.terminated {
+        if self.terminated && !self.reap_pending {
             return true;
         }
         if !self.waitable {
             self.terminated = true;
+            self.reap_pending = false;
             return true;
         }
         let Some(child) = self.child.as_mut() else {
             self.terminated = true;
+            self.reap_pending = false;
             return true;
         };
         match wait(child) {
@@ -884,6 +897,7 @@ impl OwnedChild {
                 self.status = Some(status);
                 self.reap_error = None;
                 self.terminated = true;
+                self.reap_pending = false;
                 true
             }
             Ok(None) => false,
@@ -891,6 +905,7 @@ impl OwnedChild {
                 self.record_reap_error(&e);
                 if !self.waitable {
                     self.terminated = true;
+                    self.reap_pending = false;
                     true
                 } else {
                     false
@@ -956,11 +971,11 @@ impl OwnedChild {
     /// a child stuck in a kernel wait or denied signal never blocks the registry or leaks a
     /// zombie, and never reports confirmed cleanup.
     fn handoff_reaper(&mut self) {
-        if self.terminated {
+        if self.terminated && !self.reap_pending {
             return;
         }
         self.terminated = true;
-        if let Some(mut child) = self.child.take() {
+        if self.child.is_some() {
             if self.cleanup.confirmed() {
                 self.cleanup_ran = true;
                 self.cleanup = Cleanup::StillRunning {
@@ -968,9 +983,37 @@ impl OwnedChild {
                     reason: "leader process was last observed running when teardown wait expired".into(),
                 };
             }
-            let _ = std::thread::Builder::new().name("child-reaper".into()).spawn(move || {
-                let _ = child.wait();
+            // The child leaves `self` only once the reaper's thread exists, so a failed spawn
+            // leaves the handle here for a later `try_reap`, or the drop, to reap.
+            let (send, receive) = std::sync::mpsc::channel::<Child>();
+            #[cfg(test)]
+            let spawned = if FAIL_REAPER_SPAWN.with(Cell::get) {
+                Err(io::Error::other("forced reaper spawn failure"))
+            } else {
+                Ok(())
+            };
+            #[cfg(not(test))]
+            let spawned = Ok(());
+            let spawned = spawned.and_then(|()| {
+                std::thread::Builder::new().name("child-reaper".into()).spawn(move || {
+                    if let Ok(mut child) = receive.recv() {
+                        let _ = child.wait();
+                    }
+                })
             });
+            match spawned {
+                Ok(_) => {
+                    self.reap_pending = false;
+                    if let Some(child) = self.child.take() {
+                        let _ = send.send(child);
+                    }
+                }
+                Err(e) => {
+                    // Teardown stays done: only the reap is left, reported as unconfirmed.
+                    self.reap_pending = true;
+                    self.reap_error = Some(format!("cannot start background reaper ({e})"));
+                }
+            }
         }
     }
 
@@ -2134,6 +2177,10 @@ fn exited(child: &Child) -> io::Result<bool> {
 
 impl Drop for OwnedChild {
     fn drop(&mut self) {
+        // A reap left by a failed handoff is retried, never the teardown before it.
+        if self.reap_pending && !self.try_reap() {
+            self.handoff_reaper();
+        }
         self.terminate();
     }
 }
@@ -8058,6 +8105,99 @@ mod tests {
         assert!(matches!(reap_detail.cleanup, Some(Cleanup::Unverifiable { .. })));
         owned3.finish_reap();
         assert!(owned3.status.is_some(), "retained child handle must still be reapable on retry");
+    }
+
+    /// If the background reaper thread cannot start, `handoff_reaper` keeps the child handle,
+    /// reports the reap as unconfirmed, signals nothing, and a later `try_reap` still reaps it.
+    #[test]
+    fn handoff_reaper_keeps_child_when_reaper_cannot_start() {
+        use std::os::unix::process::CommandExt;
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                FAIL_REAPER_SPAWN.with(|f| f.set(false));
+            }
+        }
+        // The child exits by itself once `gate` (its stdin) is closed.
+        let mut child = Command::new("sh")
+            .args(["-c", "read line; exit 0"])
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let gate = child.stdin.take().unwrap();
+        let mut owned = OwnedChild::new(child);
+        let _reset = Reset;
+        FAIL_REAPER_SPAWN.with(|f| f.set(true));
+        owned.handoff_reaper();
+        assert!(owned.child.is_some(), "handle must stay owned when the reaper cannot start");
+        assert!(owned.terminated && owned.reap_pending, "teardown stays done; only the reap is left");
+        assert!(
+            owned.reap_error.as_deref().is_some_and(|e| e.contains("cannot start background reaper")),
+            "failure must be recorded: {:?}",
+            owned.reap_error
+        );
+        assert!(matches!(owned.cleanup, Cleanup::StillRunning { ref pids, .. } if pids == &[owned.pid]));
+        let err = wrap_wait_error(io::Error::other("wait failed"), &owned);
+        assert!(err.to_string().contains("child reap failed (cannot start background reaper"), "{err}");
+        assert!(!owned.try_reap(), "child is still running until released");
+        drop(gate);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !exited_pid(owned.pid).unwrap() {
+            assert!(Instant::now() < deadline, "released child did not exit");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(owned.try_reap(), "retained handle must reap the child once it exits");
+        assert!(owned.status.is_some_and(|s| s.success()), "exited by itself, unsignalled: {:?}", owned.status);
+        assert!(!owned.reap_pending);
+    }
+
+    /// An attached command that ends on its own keeps what it started running, also when both
+    /// reaps fail and no background reaper can start: dropping its owner then retries the reap,
+    /// never the teardown that would kill its group.
+    #[test]
+    fn a_failed_reaper_handoff_leaves_what_an_attached_command_started_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = run_alone("failed_reaper_handoff_attached", dir.path());
+        assert!(run.exit_code == Some(0) && run.stdout.contains("1 passed"), "stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
+    }
+
+    #[test]
+    #[ignore = "run by a_failed_reaper_handoff_leaves_what_an_attached_command_started_running"]
+    fn failed_reaper_handoff_attached() {
+        use std::os::unix::fs::OpenOptionsExt;
+        let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
+        forwarder().unwrap();
+        let base = dir.join("background");
+        let alive = dir.join("background.alive");
+        fifo(&alive);
+        // Holds the FIFO open while it runs; a read sees end of file once nothing does.
+        let watch = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&alive).unwrap();
+        let running = || match io::Read::read(&mut &watch, &mut [0u8; 1]) {
+            Ok(0) => false,
+            Ok(_) => true,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => true,
+            Err(e) => panic!("cannot read {}: {e}", alive.display()),
+        };
+        // Starts a process in its group that exits by itself once released (or its FIFO is
+        // gone), then exits 0.
+        let script = r#"exec 9<>"$1.alive"; perl -e 'my $d = time() + 60; select(undef, undef, undef, 0.02) until -e $ARGV[0] || ! -e $ARGV[1] || time() > $d' "$1.release" "$1.alive" >/dev/null 2>&1 & exit 0"#;
+        TEST_REAP_ERRORS.lock().unwrap().extend([libc::EINVAL, libc::EINVAL]);
+        FAIL_REAPER_SPAWN.with(|f| f.set(true));
+        let result = run_attached(Command::new("sh").args(["-c", script, "sh"]).arg(&base));
+        FAIL_REAPER_SPAWN.with(|f| f.set(false));
+        assert!(TEST_REAP_ERRORS.lock().unwrap().is_empty(), "both reaps were to fail");
+        let err = result.expect_err("no exit status without a reap");
+        let detail = wait_error_detail(&err).expect("WaitError");
+        assert!(
+            detail.reap_error.as_deref().is_some_and(|e| e.contains("cannot start background reaper")),
+            "{detail:?}"
+        );
+        assert!(running(), "what the command started was killed when its owner was dropped");
+        std::fs::write(dir.join("background.release"), "go\n").unwrap();
+        wait_for("the released process to end", || !running());
     }
 
     #[test]
