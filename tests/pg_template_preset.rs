@@ -108,7 +108,9 @@ fn run_preset(bin: &Path, version: &str, data: &Path, templates: &Path, log: &Pa
         .stderr(std::fs::File::create(log).unwrap())
         .spawn()
         .unwrap();
-    let until = Instant::now() + Duration::from_secs(30);
+    // A watchdog: the preset may build the template first (an `initdb`), which a loaded machine
+    // can take long over; what it logged meanwhile is shown if it is not ready by then.
+    let until = Instant::now() + Duration::from_secs(90);
     // The postmaster binds its socket before startup finishes. A TCP handshake can succeed
     // while a SQL connection still receives "the database system is starting up".
     loop {
@@ -124,7 +126,7 @@ fn run_preset(bin: &Path, version: &str, data: &Path, templates: &Path, log: &Pa
         if Instant::now() > until {
             let _ = child.kill();
             let _ = child.wait();
-            panic!("the preset {version} was not ready on {port} within 30s, stopped: {output}");
+            panic!("the preset {version} was not ready on {port} within 90s, stopped: {output}");
         }
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -441,9 +443,11 @@ fn poll<T>(within: Duration, mut done: impl FnMut() -> Option<T>) -> Option<T> {
     }
 }
 
-/// The pid `pid_file` records once it exists (a watchdog of 20 s for one that never does).
+/// The pid `pid_file` records once it exists (a watchdog of 45 s for one that never does, well
+/// inside the 60 s budget the tests give the warm, so a starved `initdb` that lawfully starts
+/// late is still waited for).
 fn wait_for_pid(pid_file: &Path) -> i32 {
-    poll(Duration::from_secs(20), || std::fs::read_to_string(pid_file).ok().and_then(|t| t.trim().parse().ok()))
+    poll(Duration::from_secs(45), || std::fs::read_to_string(pid_file).ok().and_then(|t| t.trim().parse().ok()))
         .unwrap_or_else(|| panic!("{} never ran", pid_file.display()))
 }
 
