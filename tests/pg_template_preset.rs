@@ -108,7 +108,9 @@ fn run_preset(bin: &Path, version: &str, data: &Path, templates: &Path, log: &Pa
         .stderr(std::fs::File::create(log).unwrap())
         .spawn()
         .unwrap();
-    let until = Instant::now() + Duration::from_secs(30);
+    // A watchdog: the preset may build the template first (an `initdb`), which a loaded machine
+    // can take long over; what it logged meanwhile is shown if it is not ready by then.
+    let until = Instant::now() + Duration::from_secs(90);
     // The postmaster binds its socket before startup finishes. A TCP handshake can succeed
     // while a SQL connection still receives "the database system is starting up".
     loop {
@@ -124,7 +126,7 @@ fn run_preset(bin: &Path, version: &str, data: &Path, templates: &Path, log: &Pa
         if Instant::now() > until {
             let _ = child.kill();
             let _ = child.wait();
-            panic!("the preset {version} was not ready on {port} within 30s, stopped: {output}");
+            panic!("the preset {version} was not ready on {port} within 90s, stopped: {output}");
         }
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -288,6 +290,22 @@ fn the_preset_clones_a_template_and_falls_back_to_initdb_when_it_cannot() {
         eprintln!("skipping: no Postgres in mise's installs (under {data:?})");
         return;
     }
+    // Only releases whose `pg_control` layout Stack verified (the major `postgres --version`
+    // reports): it builds templates for no other, and this test asserts that it does.
+    let majors: Vec<u32> = stack::pgtemplate::LAYOUTS.iter().map(|l| l.major).collect();
+    let (bins, unverified): (Vec<_>, Vec<_>) = bins.into_iter().partition(|(_, bin)| {
+        let out = Command::new(bin.join("postgres")).arg("--version").env_clear().stdin(Stdio::null()).output();
+        let reported = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+        stack::supervisor::parse_major(&reported).and_then(|m| m.parse().ok()).is_some_and(|m: u32| majors.contains(&m))
+    });
+    for (version, bin) in &unverified {
+        eprintln!("not testing {version} ({}): a release whose pg_control layout Stack has not verified (verified majors: {majors:?})", bin.display());
+    }
+    if bins.is_empty() {
+        assert!(!required, "STACK_REQUIRE_PGTEMPLATE is set, but mise's installs (under {data:?}) hold no Postgres whose layout Stack verified: {unverified:?}");
+        eprintln!("SKIPPING, NOT A PASS: mise's installs (under {data:?}) hold only Postgres releases whose layout Stack has not verified: {unverified:?}");
+        return;
+    }
     // Every selected release's psql, checked before any cluster starts.
     let bins: Vec<(String, PathBuf, Option<String>)> = bins.into_iter().map(|(version, bin)| { let why = psql_mismatch(&bin, &version); (version, bin, why) }).collect();
     let missing: Vec<String> = bins.iter().filter_map(|(version, _, why)| why.as_ref().map(|why| format!("{version}: {why}"))).collect();
@@ -378,12 +396,18 @@ fn the_preset_clones_a_template_and_falls_back_to_initdb_when_it_cannot() {
     }
 }
 
+/// Write `$$` (or what `value` names) to `file` as one rename, so a reader sees all of it or
+/// nothing: a line of shell for the fixtures below.
+fn record_pid(file: &Path, value: &str) -> String {
+    format!("echo {value} > '{tmp}' && /bin/mv '{tmp}' '{file}'", tmp = file.with_extension("tmp").display(), file = file.display())
+}
+
 /// A fake Postgres 17 install under `at` whose `initdb` records its pid in the returned file and
 /// never ends by itself (and whose `postgres` leaves `at/probed` when asked its version); its `bin`.
-/// What never ends follows `at/held`, which says whose it is to whoever lists the processes.
-/// Also makes `at/cwd`, the working directory the helper is started in ([`warm_command`]).
-fn hanging_install(at: &Path) -> (PathBuf, PathBuf) {
-    std::fs::write(at.join("held"), "").unwrap();
+/// What never ends waits on `owned`'s lifeline, so it ends once `owned` is dropped (or this test
+/// process is gone), whoever was meant to stop it. Also makes `at/cwd`, the working directory
+/// the helper is started in ([`warm_command`]).
+fn hanging_install(owned: &Owned, at: &Path) -> (PathBuf, PathBuf) {
     std::fs::create_dir(at.join("cwd")).unwrap();
     let install = at.canonicalize().unwrap().join("install");
     let bin = install.join("bin");
@@ -392,7 +416,7 @@ fn hanging_install(at: &Path) -> (PathBuf, PathBuf) {
     }
     let pid_file = at.join("initdb.pid");
     let scripts = [
-        ("initdb", format!("#!/bin/sh\necho 'initdb: waiting' >&2\necho $$ > '{}'\nexec tail -f '{}'\n", pid_file.display(), at.join("held").display())),
+        ("initdb", format!("#!/bin/bash\necho 'initdb: waiting' >&2\n{}\n{}\n", record_pid(&pid_file, "$$"), owned.wait_for_lifeline())),
         ("postgres", format!("#!/bin/sh\n: > '{}'\necho 'postgres (PostgreSQL) 17.2'\n", at.join("probed").display())),
     ];
     for (name, script) in scripts {
@@ -407,15 +431,16 @@ fn hanging_install(at: &Path) -> (PathBuf, PathBuf) {
 
 /// `stack __preset postgres <data> 5432 - templates=<templates>`, with only `bin` on PATH: the
 /// warm command `stack install` runs, but for its `warm=<ms>,<parent pid>` ([`warm_arg`]). In
-/// the working directory `cwd` beside `data`, which whatever it starts inherits: how
-/// [`Owned::assert_all_ended`] knows this test's processes from any other.
-fn warm_command(bin: &Path, data: &Path, templates: &Path) -> Command {
+/// the working directory `cwd` beside `data`, and handed `owned`'s trace and lifeline, which
+/// whatever it starts inherits: how [`Owned::assert_all_ended`] knows this test's processes.
+fn warm_command(owned: &Owned, bin: &Path, data: &Path, templates: &Path) -> Command {
     let mut command = Command::new(stack_bin());
     command
         .args(["__preset", "postgres", data.to_str().unwrap(), "5432", "-", &format!("templates={}", templates.display())])
         .current_dir(data.with_file_name("cwd"))
         .env_clear()
         .env("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+    owned.hand_down(&mut command);
     command
 }
 
@@ -441,9 +466,54 @@ fn poll<T>(within: Duration, mut done: impl FnMut() -> Option<T>) -> Option<T> {
     }
 }
 
-/// The pid `pid_file` records once it exists (a watchdog of 20 s for one that never does).
+/// `scan` until it found nothing twice in a row (one look can miss a process that forks and
+/// exits meanwhile); `Err` with what the last look found once `within` has passed. The time is
+/// only a watchdog: a look that found nothing is always confirmed by another, also past it, so
+/// what is reported is never an empty finding.
+fn quiet_twice<T>(within: Duration, mut scan: impl FnMut() -> Vec<T>) -> Result<(), Vec<T>> {
+    let until = Instant::now() + within;
+    let mut quiet = false;
+    loop {
+        let late = Instant::now() >= until;
+        let left = scan();
+        if left.is_empty() {
+            if quiet {
+                return Ok(());
+            }
+            quiet = true;
+        } else if late {
+            return Err(left);
+        } else {
+            quiet = false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn quiet_twice_confirms_an_empty_look_and_reports_only_what_it_saw() {
+    let scripted = |looks: &[&[i32]], within: Duration| {
+        let mut looks = looks.iter().map(|l| l.to_vec());
+        let mut asked = 0;
+        let result = quiet_twice(within, || {
+            asked += 1;
+            looks.next().expect("asked once more than scripted")
+        });
+        (result, asked)
+    };
+    // Past the deadline from the start: a first empty look is confirmed, never reported.
+    assert_eq!(scripted(&[&[], &[]], Duration::ZERO), (Ok(()), 2));
+    assert_eq!(scripted(&[&[], &[7]], Duration::ZERO), (Err(vec![7]), 2));
+    assert_eq!(scripted(&[&[3], &[]], Duration::ZERO), (Err(vec![3]), 1));
+    // Within it: a process seen between two empty looks starts the count again.
+    assert_eq!(scripted(&[&[1], &[], &[1], &[], &[]], Duration::from_secs(60)), (Ok(()), 5));
+}
+
+/// The pid `pid_file` records once it exists (a watchdog of 45 s for one that never does, well
+/// inside the 60 s budget the tests give the warm, so a starved `initdb` that lawfully starts
+/// late is still waited for).
 fn wait_for_pid(pid_file: &Path) -> i32 {
-    poll(Duration::from_secs(20), || std::fs::read_to_string(pid_file).ok().and_then(|t| t.trim().parse().ok()))
+    poll(Duration::from_secs(45), || std::fs::read_to_string(pid_file).ok().and_then(|t| t.trim().parse().ok()))
         .unwrap_or_else(|| panic!("{} never ran", pid_file.display()))
 }
 
@@ -486,27 +556,6 @@ fn in_session(pid: i32, session: i32) -> bool {
     unsafe { libc::getsid(pid) == session }
 }
 
-/// The working directory of `pid`, where it can be read (not of a zombie's, nor another user's).
-#[cfg(target_os = "macos")]
-fn cwd_of(pid: i32) -> Option<PathBuf> {
-    use std::os::unix::ffi::OsStrExt;
-    // SAFETY: all-zero is a valid value of this plain struct of integers and byte arrays.
-    let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
-    let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
-    // SAFETY: a buffer of the size given, which proc_pidinfo fills or leaves.
-    if unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDVNODEPATHINFO, 0, std::ptr::from_mut(&mut info).cast(), size) } != size {
-        return None;
-    }
-    // SAFETY: the kernel wrote a NUL-terminated path into the zeroed array.
-    let path = unsafe { std::ffi::CStr::from_ptr(info.pvi_cdir.vip_path.as_ptr().cast()) };
-    Some(PathBuf::from(std::ffi::OsStr::from_bytes(path.to_bytes())))
-}
-
-#[cfg(not(target_os = "macos"))]
-fn cwd_of(pid: i32) -> Option<PathBuf> {
-    std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
-}
-
 /// Whether the child `pid` has ended, and then its exit code (`None`: a signal ended it),
 /// without reaping it: it stays a zombie, so its pid, and the session it leads, name nothing
 /// else until it is reaped.
@@ -521,31 +570,168 @@ fn ended(pid: i32) -> Option<Option<i32>> {
     (child == pid).then(|| (info.si_code == libc::CLD_EXITED).then_some(status))
 }
 
-/// What a warm test starts in sessions of its own, and how it sees that nothing it started is
-/// left. Made after the test's directory (so dropped before it) and before anything is started.
+/// The processes other than this one with a descriptor open on the file `id` (device, inode)
+/// names, where they can be read (not another user's): who holds a trace, for a failure's message.
+#[cfg(target_os = "macos")]
+fn holders(id: (u64, u64)) -> Vec<i32> {
+    // <sys/proc_info.h>: `struct proc_fileinfo`, `struct vnode_fdinfo`, `PROC_PIDFDVNODEINFO`.
+    #[repr(C)]
+    struct FileInfo {
+        _openflags: u32,
+        _status: u32,
+        _offset: i64,
+        _type: i32,
+        _guardflags: u32,
+    }
+    #[repr(C)]
+    struct VnodeFdInfo {
+        _pfi: FileInfo,
+        pvi: libc::vnode_info,
+    }
+    const PROC_PIDFDVNODEINFO: libc::c_int = 1;
+    let fds_of = |pid: i32| -> Vec<libc::proc_fdinfo> {
+        // SAFETY: all-zero is a valid value of this plain struct of integers.
+        let mut fds = vec![unsafe { std::mem::zeroed::<libc::proc_fdinfo>() }; 4096];
+        let size = (fds.len() * std::mem::size_of::<libc::proc_fdinfo>()) as libc::c_int;
+        // SAFETY: a buffer of `size` bytes, of which the entries written are returned.
+        let got = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, fds.as_mut_ptr().cast(), size) };
+        fds.truncate(got.max(0) as usize / std::mem::size_of::<libc::proc_fdinfo>());
+        fds
+    };
+    let names = |pid: i32, fd: i32| {
+        // SAFETY: all-zero is a valid value of this plain struct of integers.
+        let mut info: VnodeFdInfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<VnodeFdInfo>() as libc::c_int;
+        // SAFETY: a buffer of the size given, which proc_pidfdinfo fills or leaves.
+        let got = unsafe { libc::proc_pidfdinfo(pid, fd, PROC_PIDFDVNODEINFO, std::ptr::from_mut(&mut info).cast(), size) };
+        got == size && (u64::from(info.pvi.vi_stat.vst_dev), info.pvi.vi_stat.vst_ino) == id
+    };
+    let me = std::process::id() as i32;
+    pids()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|&pid| pid != me && fds_of(pid).iter().any(|fd| fd.proc_fdtype as libc::c_int == libc::PROX_FDTYPE_VNODE && names(pid, fd.proc_fd)))
+        .collect()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn holders(id: (u64, u64)) -> Vec<i32> {
+    use std::os::unix::fs::MetadataExt;
+    let me = std::process::id() as i32;
+    let names = |pid: i32| {
+        let fds = std::fs::read_dir(format!("/proc/{pid}/fd")).into_iter().flatten().flatten();
+        fds.filter_map(|fd| std::fs::metadata(fd.path()).ok()).any(|m| (m.dev(), m.ino()) == id)
+    };
+    pids().unwrap_or_default().into_iter().filter(|&pid| pid != me && names(pid)).collect()
+}
+
+/// The device and inode of `file`, as [`holders`] compares them.
+fn file_id(file: &std::fs::File) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata().unwrap();
+    // macOS reports the device of a descriptor's vnode as 32 bits.
+    let dev = if cfg!(target_os = "macos") { u64::from(meta.dev() as u32) } else { meta.dev() };
+    (dev, meta.ino())
+}
+
+/// Open the FIFO `path` makes (read end first, so the write end opens at once) and unlink it,
+/// so no process can open it by name: its read and write ends, both close-on-exec, which
+/// `File` sets as it opens them, never in a step of its own. A process this test starts at the
+/// same time from another thread so never inherits either past its `exec`.
+fn fifo(path: &Path) -> (std::fs::File, std::fs::File) {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: a NUL-terminated path; mkfifo only makes the node.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0, "mkfifo {}: {}", path.display(), std::io::Error::last_os_error());
+    let read = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path).unwrap();
+    let write = std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    (read, write)
+}
+
+/// What a warm test starts, and how it sees that nothing it started is left. Made after the
+/// test's directory (so dropped before it) and before anything is started.
 ///
-/// It signals only what is provably this test's: the session leaders it started, by their
-/// handles, and the members of their sessions while the leader is not reaped (it is reaped only
-/// when this is dropped, so the session's id cannot name another until then). Nothing is
-/// signalled by a recorded pid, by its command line or by where it runs. Dropping it is cleanup
-/// for a failed test only: a test passes only after [`Owned::assert_all_ended`] saw nothing
-/// left, and a fixture that left the session fails the test there, named, and is left alone.
+/// Provenance is a trace: a FIFO of which this test keeps the read end and hands the write end
+/// to every process it starts, which whatever they start inherits, through `setsid`, `chdir`
+/// and any change of group; neither Stack nor these fixtures closes descriptors it was given.
+/// The read end reports end-of-file exactly when no process holds a write end, so once this
+/// has dropped its own, an end-of-file says nothing it started is left, and anything else that
+/// something is, wherever it moved. No other process can hold one: both ends are opened
+/// close-on-exec and the FIFO's name is gone before anything starts.
+///
+/// It signals only what the kernel binds to what it checked: the session leaders it started, by
+/// their handles, and their groups while the leader is not reaped (it is reaped only when this
+/// is dropped, so the number names that group or none). On Linux also the other members of
+/// those sessions, each through a pidfd opened before its session is read again, so the signal
+/// reaches the process found in the session or none. Nothing is signalled by a recorded pid, a
+/// command line or where it runs; what never ends by itself waits on a lifeline (a FIFO of which
+/// this holds the only write end, see [`Owned::wait_for_lifeline`]) and so ends when this is
+/// dropped, or this process ends, however it moved. Dropping it is cleanup for a failed test
+/// only: a test passes only after [`Owned::assert_all_ended`] saw nothing left, and a fixture
+/// that left the session fails the test there, named.
 struct Owned {
-    /// The test's directory, resolved: the helper is started in its `cwd`, and so is whatever
-    /// the helper starts, in whichever session and group, recorded or not.
-    home: PathBuf,
     leaders: std::cell::RefCell<Vec<std::process::Child>>,
+    /// The trace's read end, nonblocking.
+    trace: std::fs::File,
+    /// Its device and inode, to name who holds it.
+    trace_id: (u64, u64),
+    /// The write end handed down, until [`Owned::assert_all_ended`] drops this process's own.
+    trace_writer: std::cell::RefCell<Option<std::fs::File>>,
+    /// The lifeline's read end (blocking), handed down.
+    lifeline_reader: std::fs::File,
+    /// Its only write end: closed when this is dropped, which every fixture waiting on the
+    /// lifeline sees as its end.
+    lifeline: Option<std::fs::File>,
 }
 
 impl Owned {
     fn new(dir: &Path) -> Self {
-        Self { home: dir.canonicalize().unwrap(), leaders: Default::default() }
+        use std::os::fd::AsRawFd;
+        let (trace, trace_writer) = fifo(&dir.join(".trace"));
+        let (lifeline_reader, lifeline) = fifo(&dir.join(".lifeline"));
+        // A fixture's read must wait for the end, not fail at once.
+        let fd = lifeline_reader.as_raw_fd();
+        // SAFETY: fcntl reads and sets the status flags of a descriptor this owns.
+        assert!(unsafe { libc::fcntl(fd, libc::F_SETFL, libc::fcntl(fd, libc::F_GETFL) & !libc::O_NONBLOCK) } != -1);
+        let trace_id = file_id(&trace);
+        Self { leaders: Default::default(), trace, trace_id, trace_writer: Some(trace_writer).into(), lifeline_reader, lifeline: Some(lifeline) }
+    }
+
+    /// Have `command` inherit the trace's write end and the lifeline's read end: they stay
+    /// close-on-exec in this process and are made inheritable in the child alone, after its fork.
+    fn hand_down(&self, command: &mut Command) {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::process::CommandExt;
+        let writer = self.trace_writer.borrow();
+        let fds = [writer.as_ref().expect("nothing is started after assert_all_ended").as_raw_fd(), self.lifeline_reader.as_raw_fd()];
+        // SAFETY: fcntl is async-signal-safe, as pre_exec requires, and changes only the
+        // child's own descriptor flags.
+        unsafe {
+            command.pre_exec(move || {
+                for fd in fds {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+    }
+
+    /// A line of bash that waits until this is dropped (or this test process is gone) and then
+    /// ends its script, unsuccessfully: what a fixture that never ends by itself runs.
+    fn wait_for_lifeline(&self) -> String {
+        use std::os::fd::AsRawFd;
+        format!("read -r _ <&{}\nexit 1", self.lifeline_reader.as_raw_fd())
     }
 
     /// Start `command` as the leader of a session of its own, which is this owner's: its pid,
     /// which is the session's id.
     fn spawn_in_own_session(&self, command: &mut Command) -> i32 {
         use std::os::unix::process::CommandExt;
+        self.hand_down(command);
         // SAFETY: setsid is async-signal-safe, as pre_exec requires.
         unsafe {
             command.pre_exec(|| if libc::setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
@@ -567,60 +753,161 @@ impl Owned {
         leaders.iter().all(|c| c.id() as i32 != pid) && leaders.iter().any(|c| in_session(pid, c.id() as i32))
     }
 
-    /// Whether `pid` runs in this test's directory.
-    fn here(&self, pid: i32) -> bool {
-        cwd_of(pid).is_some_and(|cwd| cwd.starts_with(&self.home))
+    /// Whether a process other than this one holds the trace's write end: the read end is not
+    /// at its end. (Nothing writes to it; what is read is let go.)
+    fn traced(&self) -> bool {
+        use std::io::Read;
+        let mut buf = [0u8; 64];
+        loop {
+            match (&self.trace).read(&mut buf) {
+                Ok(0) => return false,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Ok(_) | Err(_) => return true,
+            }
+        }
+    }
+
+    /// What is left of what this started, as one look finds it: the members of its sessions,
+    /// and whoever still holds the trace (which this process no longer does).
+    fn left(&self) -> Vec<String> {
+        let leaders = self.leaders.borrow();
+        let mut left: Vec<String> = pids().unwrap().into_iter().filter(|pid| Self::member(&leaders, *pid)).map(|pid| format!("{pid} (in a session this test made)")).collect();
+        if self.traced() {
+            left.push(format!("what holds this test's trace: {:?}", holders(self.trace_id)));
+        }
+        left
     }
 
     /// Nothing this test started is left (a watchdog of 5 s for what stays): no process in a
-    /// session it made, and none running in its directory, where the helper and all it starts
-    /// run, whichever session they are in and whether or not they recorded a pid. A process
-    /// that only names the directory (someone following a fixture's file) is not one. Seen
-    /// twice running, as one listing can miss a process that forks and exits meanwhile. What
-    /// every warm test ends on: it is this, not the cleanup when this is dropped, that says
-    /// the helper left nothing behind.
+    /// session it made, and none holding its trace, which every process it started and all they
+    /// started inherit, whichever session, group or directory they moved to and whether or not
+    /// they recorded a pid. Seen twice gone ([`quiet_twice`]). What every warm test ends on: it
+    /// is this, not the cleanup when this is dropped, that says the helper left nothing behind.
     fn assert_all_ended(&self) {
-        let mut left = Vec::new();
-        let mut quiet = 0;
-        let ended = poll(Duration::from_secs(5), || {
-            let leaders = self.leaders.borrow();
-            left = pids().unwrap().into_iter().filter(|pid| Self::member(&leaders, *pid) || self.here(*pid)).collect();
-            quiet = if left.is_empty() { quiet + 1 } else { 0 };
-            (quiet == 2).then_some(())
-        });
-        assert!(ended.is_some(), "the helper is gone, but what it started is still running: {left:?}");
+        drop(self.trace_writer.borrow_mut().take());
+        if let Err(left) = quiet_twice(Duration::from_secs(5), || self.left()) {
+            panic!("the helper is gone, but what it started is still running: {left:?}");
+        }
+    }
+}
+
+/// Kill `pid` if it is in a session one of `leaders` leads, through a pidfd opened before that
+/// is checked: whichever process holds the pid when its session is read is the one the
+/// descriptor names (a pid is not reused while its process lives), so the signal reaches a
+/// process found in the session or none. Without pidfd support nothing is sent.
+#[cfg(target_os = "linux")]
+fn kill_member(leaders: &[std::process::Child], pid: i32) {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    // SAFETY: a raw pidfd_open on a pid; a descriptor returned is owned from here on.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as libc::c_int;
+    if fd < 0 {
+        return;
+    }
+    // SAFETY: `fd` was just returned by the kernel and is owned by nothing else.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    if Owned::member(leaders, pid) {
+        // SAFETY: pidfd_send_signal through a descriptor this owns.
+        unsafe { libc::syscall(libc::SYS_pidfd_send_signal, fd.as_raw_fd(), libc::SIGKILL, std::ptr::null::<libc::siginfo_t>(), 0) };
     }
 }
 
 impl Drop for Owned {
-    /// Kills what is left of the sessions this made and reaps their leaders. Never panics,
-    /// runs no command and writes nothing; about 3 s at most for members that stay.
+    /// Ends what is left of what this started and reaps the leaders. Never panics, runs no
+    /// command and writes nothing; about 6 s at most for what stays (3 s to sweep, 3 s to reap).
     fn drop(&mut self) {
+        // Every fixture that does not end by itself waits on the lifeline: ended here,
+        // wherever it moved to.
+        drop(self.lifeline.take());
         let leaders = self.leaders.get_mut();
-        if leaders.is_empty() {
-            return;
-        }
         for leader in leaders.iter_mut() {
             let _ = leader.kill();
         }
-        let until = Instant::now() + Duration::from_secs(3);
-        while let Ok(all) = pids() {
-            let mut members = 0;
-            // A member as just read, of a session whose leader is not reaped.
-            for pid in all.into_iter().filter(|pid| Self::member(leaders, *pid)) {
-                members += 1;
-                // SAFETY: signals a process of a session this test made (see [`Owned`]).
-                unsafe { libc::kill(pid, libc::SIGKILL) };
+        for leader in leaders.iter() {
+            // SAFETY: the group the leader leads: it is this process's child, killed but not
+            // reaped, so the number names that group or none.
+            unsafe { libc::killpg(leader.id() as libc::pid_t, libc::SIGKILL) };
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let until = Instant::now() + Duration::from_secs(3);
+            while let Ok(all) = pids() {
+                let members: Vec<i32> = all.into_iter().filter(|pid| Self::member(leaders, *pid)).collect();
+                for &pid in &members {
+                    kill_member(leaders, pid);
+                }
+                if members.is_empty() || Instant::now() >= until {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
             }
-            if members == 0 || Instant::now() >= until {
+        }
+        // Reaped within a bound: a leader stuck in the kernel is left unreaped, not waited for.
+        let until = Instant::now() + Duration::from_secs(3);
+        loop {
+            leaders.retain_mut(|leader| matches!(leader.try_wait(), Ok(None)));
+            if leaders.is_empty() || Instant::now() >= until {
                 break;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        for leader in leaders.iter_mut() {
-            let _ = leader.wait();
-        }
     }
+}
+
+/// A process started with only what this test passes it holds no trace: one that runs in the
+/// warm helper's working directory, but was not started by [`Owned`], does not fail the check.
+#[test]
+fn a_process_this_test_did_not_start_is_not_taken_for_its_own() {
+    let tmp = tempfile::tempdir().unwrap();
+    let owned = Owned::new(tmp.path());
+    std::fs::create_dir(tmp.path().join("cwd")).unwrap();
+    let mut unrelated = Command::new("/bin/sh").args(["-c", "exec sleep 60"]).current_dir(tmp.path().join("cwd")).stdin(Stdio::null()).spawn().unwrap();
+    owned.assert_all_ended();
+    let _ = unrelated.kill();
+    let _ = unrelated.wait();
+}
+
+/// A process this test started that left for a session of its own and another directory is
+/// still seen, as whoever holds the trace, and the lifeline ends it once the owner is dropped.
+#[test]
+fn a_fixture_that_moves_to_another_session_and_directory_is_still_seen_and_ended() {
+    use std::os::unix::process::CommandExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let owned = Owned::new(tmp.path());
+    let mut escaped = Command::new("/bin/bash");
+    escaped.arg("-c").arg(owned.wait_for_lifeline()).current_dir("/").stdin(Stdio::null());
+    owned.hand_down(&mut escaped);
+    // SAFETY: setsid is async-signal-safe, as pre_exec requires.
+    unsafe {
+        escaped.pre_exec(|| if libc::setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
+    }
+    let mut escaped = escaped.spawn().unwrap();
+    let pid = escaped.id() as i32;
+    drop(owned.trace_writer.borrow_mut().take());
+    let left = quiet_twice(Duration::from_secs(1), || owned.left());
+    let left = left.expect_err("a process holding the trace is seen");
+    assert!(left.iter().any(|l| l.contains(&format!("{pid}"))), "{pid} is named: {left:?}");
+    drop(owned);
+    let ended = poll(Duration::from_secs(5), || escaped.try_wait().unwrap());
+    assert_eq!(ended.map(|s| s.code()), Some(Some(1)), "the lifeline ended it");
+}
+
+/// On Linux, dropping the owner kills a member of its session that moved to a group of its own
+/// and waits on no lifeline (through a pidfd, see [`kill_member`]).
+#[cfg(target_os = "linux")]
+#[test]
+fn dropping_the_owner_kills_a_member_of_its_session_in_another_group() {
+    let tmp = tempfile::tempdir().unwrap();
+    let owned = Owned::new(tmp.path());
+    let pid_file = tmp.path().join("member.pid");
+    // Job control puts the background job in a group of its own, in the leader's session.
+    let script = format!("set -m\nsleep 120 &\n{}\nwait", record_pid(&pid_file, "$!"));
+    let leader = owned.spawn_in_own_session(Command::new("/bin/bash").arg("-c").arg(script).stdin(Stdio::null()));
+    let member = wait_for_pid(&pid_file);
+    // SAFETY: getpgid only reads the group of a process, if there is one.
+    assert_ne!(unsafe { libc::getpgid(member) }, leader, "the member is in a group of its own");
+    assert!(in_session(member, leader));
+    drop(owned);
+    assert_ends(member, "the member");
 }
 
 /// What the warm helper did, run to its end.
@@ -683,7 +970,7 @@ fn assert_nothing_published(templates: &Path, data: &Path) {
 fn a_cancelled_warm_kills_its_initdb_and_publishes_nothing() {
     let tmp = tempfile::tempdir().unwrap();
     let owned = Owned::new(tmp.path());
-    let (bin, pid_file) = hanging_install(tmp.path());
+    let (bin, pid_file) = hanging_install(&owned, tmp.path());
     let (templates, data) = (tmp.path().join("templates"), tmp.path().join("data"));
     let cancel = stack::process::Cancel::new();
     let canceller = {
@@ -697,7 +984,7 @@ fn a_cancelled_warm_kills_its_initdb_and_publishes_nothing() {
     };
     let ran = {
         let _cancel = stack::process::cancellation_scope(Some(cancel));
-        stack::process::capture_swept(warm_command(&bin, &data, &templates).arg(warm_arg(60_000, std::process::id())), Duration::from_secs(65), 4096).unwrap()
+        stack::process::capture_swept(warm_command(&owned, &bin, &data, &templates).arg(warm_arg(60_000, std::process::id())), Duration::from_secs(65), 4096).unwrap()
     };
     canceller.join().unwrap();
     // Cut short, and not by its own budget (which ends it with exit 1): by the cancel.
@@ -719,12 +1006,12 @@ fn a_cancelled_warm_kills_its_initdb_and_publishes_nothing() {
 fn a_warm_stops_itself_when_its_budget_runs_out() {
     let tmp = tempfile::tempdir().unwrap();
     let owned = Owned::new(tmp.path());
-    let (bin, pid_file) = hanging_install(tmp.path());
+    let (bin, pid_file) = hanging_install(&owned, tmp.path());
     let (templates, data) = (tmp.path().join("templates"), tmp.path().join("data"));
     // Past the 2-second settle window of the install just made (whole seconds on some
     // filesystems), so the warm does not wait it out from its budget.
     std::thread::sleep(Duration::from_millis(3_100));
-    let out = run_in_own_session(&owned, warm_command(&bin, &data, &templates).arg(warm_arg(5_000, std::process::id())));
+    let out = run_in_own_session(&owned, warm_command(&owned, &bin, &data, &templates).arg(warm_arg(5_000, std::process::id())));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.code, Some(1), "{stderr}");
     assert!(stderr.contains("stack: stopped before the template was published"), "{stderr}");
@@ -741,11 +1028,11 @@ fn a_warm_stops_itself_when_its_budget_runs_out() {
 }
 
 /// A fake `postgres` in `bin` whose version probe records its pid in the returned file, writes
-/// `says`, and never ends by itself.
-fn stalling_probe(bin: &Path, at: &Path, says: &str) -> PathBuf {
+/// `says`, and never ends by itself (it waits on `owned`'s lifeline).
+fn stalling_probe(owned: &Owned, bin: &Path, at: &Path, says: &str) -> PathBuf {
     let pid_file = at.join("probe.pid");
     let _ = std::fs::remove_file(&pid_file);
-    std::fs::write(bin.join("postgres"), format!("#!/bin/sh\necho $$ > '{}'\necho '{says}'\nexec tail -f '{}'\n", pid_file.display(), at.join("held").display())).unwrap();
+    std::fs::write(bin.join("postgres"), format!("#!/bin/bash\n{}\necho '{says}'\n{}\n", record_pid(&pid_file, "$$"), owned.wait_for_lifeline())).unwrap();
     pid_file
 }
 
@@ -758,10 +1045,10 @@ fn a_warm_whose_version_probe_outlasts_its_budget_stops_before_any_build() {
     for says in ["", "postgres (PostgreSQL) 17.2"] {
         let tmp = tempfile::tempdir().unwrap();
         let owned = Owned::new(tmp.path());
-        let (bin, initdb_pid) = hanging_install(tmp.path());
-        let probe_pid = stalling_probe(&bin, tmp.path(), says);
+        let (bin, initdb_pid) = hanging_install(&owned, tmp.path());
+        let probe_pid = stalling_probe(&owned, &bin, tmp.path(), says);
         let (templates, data) = (tmp.path().join("templates"), tmp.path().join("data"));
-        let out = run_in_own_session(&owned, warm_command(&bin, &data, &templates).arg(warm_arg(3_000, std::process::id())));
+        let out = run_in_own_session(&owned, warm_command(&owned, &bin, &data, &templates).arg(warm_arg(3_000, std::process::id())));
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.code, Some(1), "{says:?}: {stderr}");
         assert!(stderr.contains("stack: stopped before the template was published"), "{says:?}: {stderr}");
@@ -784,17 +1071,17 @@ fn a_warm_whose_version_probe_outlasts_its_budget_stops_before_any_build() {
 fn a_warm_whose_parent_dies_stops_and_publishes_nothing() {
     let tmp = tempfile::tempdir().unwrap();
     let owned = Owned::new(tmp.path());
-    let (bin, pid_file) = hanging_install(tmp.path());
+    let (bin, pid_file) = hanging_install(&owned, tmp.path());
     let (templates, data) = (tmp.path().join("templates"), tmp.path().join("data"));
     let helper_pid = tmp.path().join("helper.pid");
-    let warm = warm_command(&bin, &data, &templates);
+    let warm = warm_command(&owned, &bin, &data, &templates);
     let argv: Vec<String> = std::iter::once(warm.get_program()).chain(warm.get_args()).map(|a| a.to_string_lossy().into_owned()).collect();
     // A parent that starts the helper, naming itself as its parent, and waits for it, as
     // install does (in a session of its own, so that what the helper starts is owned).
     let mut parent = Command::new("/bin/sh");
     parent
         .arg("-c")
-        .arg(format!("\"$@\" \"warm=60000,$$\" & echo $! > '{}'; wait", helper_pid.display()))
+        .arg(format!("\"$@\" \"warm=60000,$$\" & {}; wait", record_pid(&helper_pid, "$!")))
         .arg("sh")
         .args(&argv)
         .current_dir(tmp.path().join("cwd"))
@@ -820,11 +1107,11 @@ fn a_warm_whose_parent_dies_stops_and_publishes_nothing() {
 fn a_warm_started_after_its_install_died_builds_nothing() {
     let tmp = tempfile::tempdir().unwrap();
     let owned = Owned::new(tmp.path());
-    let (bin, pid_file) = hanging_install(tmp.path());
+    let (bin, pid_file) = hanging_install(&owned, tmp.path());
     let (templates, data) = (tmp.path().join("templates"), tmp.path().join("data"));
     // Never this test's pid: as if the install that named itself had died and this process
     // adopted the helper.
-    let out = run_in_own_session(&owned, warm_command(&bin, &data, &templates).arg(warm_arg(60_000, 99_999_999)));
+    let out = run_in_own_session(&owned, warm_command(&owned, &bin, &data, &templates).arg(warm_arg(60_000, 99_999_999)));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.code, Some(1), "{stderr}");
     assert!(stderr.contains("the install that started this warm (pid 99999999) has ended; nothing was built"), "{stderr}");
@@ -836,27 +1123,60 @@ fn a_warm_started_after_its_install_died_builds_nothing() {
 /// The warm killed directly (not its install), while its `initdb` runs in a group of its own:
 /// the capture install runs it with sweeps its session, so `initdb` does not outlive it, the
 /// lock is free and nothing is published.
+///
+/// The kill comes from inside the helper's session, so nothing is signalled by a number that
+/// could name another process: once `initdb` runs, it starts [`helper_killer`], which joins the
+/// group of the session's leader (the helper, `initdb`'s parent) and kills that group, its own.
 #[test]
 fn a_warm_killed_directly_leaves_no_initdb_running() {
     let tmp = tempfile::tempdir().unwrap();
     let owned = Owned::new(tmp.path());
-    let (bin, pid_file) = hanging_install(tmp.path());
+    let (bin, pid_file) = hanging_install(&owned, tmp.path());
+    let killer_log = tmp.path().join("killer.log");
+    let killer = format!(
+        "HELPER_KILLER_LEADER=$PPID '{}' --exact helper_killer --ignored --nocapture --test-threads 1 -q >/dev/null 2>>'{}'",
+        std::env::current_exe().unwrap().display(),
+        killer_log.display()
+    );
+    let script = format!("#!/bin/bash\necho 'initdb: waiting' >&2\n{}\n{killer}\n{}\n", record_pid(&pid_file, "$$"), owned.wait_for_lifeline());
+    std::fs::write(bin.join("initdb"), script).unwrap();
     let (templates, data) = (tmp.path().join("templates"), tmp.path().join("data"));
-    let runner = {
-        let mut command = warm_command(&bin, &data, &templates);
-        command.arg(warm_arg(60_000, std::process::id()));
-        std::thread::spawn(move || stack::process::capture_swept(&mut command, Duration::from_secs(65), 4096).unwrap())
-    };
-    let initdb = wait_for_pid(&pid_file);
-    let ps = Command::new("ps").args(["-o", "ppid=", "-p", &initdb.to_string()]).output().unwrap();
-    let helper: i32 = String::from_utf8_lossy(&ps.stdout).trim().parse().unwrap();
-    // Its parent still: an initdb whose helper has gone has another, which is not signalled.
-    assert!(helper > 1 && owned.here(helper), "initdb {initdb} is not the helper's child any more (its parent is {helper})");
-    // SAFETY: signals the helper this test started, as where it runs says.
-    assert_eq!(unsafe { libc::kill(helper, libc::SIGKILL) }, 0);
-    let ran = runner.join().unwrap();
-    assert_eq!(ran.signal, Some(libc::SIGKILL), "{:?}", ran.stderr);
-    assert_ends(initdb, "initdb");
+    let mut command = warm_command(&owned, &bin, &data, &templates);
+    command.arg(warm_arg(60_000, std::process::id()));
+    let ran = stack::process::capture_swept(&mut command, Duration::from_secs(65), 4096).unwrap();
+    let killer = std::fs::read_to_string(&killer_log).unwrap_or_default();
+    assert_eq!(ran.signal, Some(libc::SIGKILL), "the helper was not killed: {:?}; the killer said {killer:?}", ran.stderr);
+    assert_ends(wait_for_pid(&pid_file), "initdb");
     owned.assert_all_ended();
     assert_nothing_published(&templates, &data);
+}
+
+/// Not a test: what the `initdb` of [`a_warm_killed_directly_leaves_no_initdb_running`] runs, in
+/// the session the helper leads (its id the helper's pid, `HELPER_KILLER_LEADER`). It joins the
+/// group the helper leads, checks it is in that group of that session (XNU's `setpgid` can
+/// join a group of another session whose number was reused), and kills the group it is in:
+/// the kernel resolves that from this process itself, so the signal reaches the helper's group
+/// or nothing. What kept it from that is written to its stderr.
+#[test]
+#[ignore = "a helper process of a_warm_killed_directly_leaves_no_initdb_running"]
+fn helper_killer() {
+    let Some(leader) = std::env::var_os("HELPER_KILLER_LEADER") else { return };
+    let leader: libc::pid_t = leader.to_str().and_then(|l| l.parse().ok()).unwrap_or(0);
+    // SAFETY: getsid, setpgid, getpgrp and kill(0) read or change only this process's own
+    // session and group, and signal only the group it is in.
+    let why = unsafe {
+        let session = libc::getsid(0);
+        if leader <= 1 || session != leader {
+            format!("not in the session {leader} leads, but in {session}")
+        } else if libc::setpgid(0, leader) != 0 {
+            format!("cannot join the group {leader} leads: {}", std::io::Error::last_os_error())
+        } else if libc::getpgrp() != leader || libc::getsid(0) != leader {
+            format!("joined group {} of session {}, not the helper's", libc::getpgrp(), libc::getsid(0))
+        } else {
+            libc::kill(0, libc::SIGKILL);
+            format!("kill(0) returned: {}", std::io::Error::last_os_error())
+        }
+    };
+    eprintln!("helper_killer: {why}");
+    std::process::exit(1);
 }
