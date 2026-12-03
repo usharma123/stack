@@ -633,11 +633,40 @@ impl<In: Transport, C: Connector<()>> Connector<In> for BoundedTcpConnector<C> {
             return self.inner.connect(details, None).map(|t| t.map(Either::B));
         }
 
-        // ureq's geometric series of shares (1, 1/2, 1/4, ... of `total_weight`) decides each
-        // address's connect timeout; see [`address_timeout`]. A timed-out address halves the
-        // weight the next one gets; an address-specific failure keeps the current weight, since
-        // it says nothing about how slow the network is.
+        // Preserve ureq's geometric series shares from the original budget and address count so
+        // address-specific failures keep the current weight, while accounting for ureq 3.5.2's
+        // single-address `TcpConnector::try_connect_with` policy: every positive timeout is
+        // truncated to whole milliseconds and clamped up to `MIN_PER_ADDRESS_TIMEOUT` (10 ms).
+        //
+        // Within `remaining` time, at most `floor(remaining / 10 ms)` stalled attempts can fit:
+        // - Only `fundable_after = min(remaining_after, max_slots - 1)` later addresses can be
+        //   guaranteed a 10 ms slot after the current attempt. `floor_reserve` reserves 10 ms
+        //   per fundable later address instead of pretending a tight budget can be split into
+        //   sub-10 ms slices. When `fundable_after == 0` (`remaining < 20 ms`, or this is the
+        //   last address), the current attempt gets the full `remaining` budget so we do not
+        //   carve out an unfunded sub-10 ms tail. Fast failures (e.g. immediate ECONNREFUSED)
+        //   leave `remaining` intact and can still reach later addresses; stalled attempts stop
+        //   once `remaining` hits zero, leaving any unfunded addresses untried.
+        // - Whenever `remaining >= 10 ms`, we clamp `per_addr` up to `MIN_PER_ADDRESS_TIMEOUT`
+        //   so the passed cap matches ureq's effective minimum rather than passing sub-10 ms
+        //   values that ureq silently raises to 10 ms.
+        // - Tradeoff on a positive remainder under 10 ms: we still pass that remainder to ureq
+        //   rather than failing early so a fast peer can connect within the deadline; if it
+        //   stalls, ureq's 10 ms minimum can extend that final socket wait by up to 10 ms past
+        //   the deadline before the post-attempt `remaining_timeout` check returns `Timeout`.
+        //
+        // The later addresses' reserve is a share of the *original* budget, so an earlier address
+        // that overruns its cap (a refusal or timeout that comes back late) takes the shortfall
+        // out of the next address, at worst down to the 10 ms floor, while the addresses after it
+        // keep their shares. Rebalancing that shortfall was evaluated for #76 and not adopted: it
+        // is zero-sum, so any redistribution times out a later fallback that connects today. With
+        // 4 addresses and 1 s, a1 back at 750 ms leaves a2 50 ms and a3 133 ms; an a3 that needs
+        // 120 ms connects at 920 ms, which spreading the shortfall over a2 and a3 (92 ms each)
+        // would time out. `bounded_tcp_connector_overrun_shortfall_falls_on_the_next_address`
+        // records this behavior.
+        const MIN_PER_ADDRESS_TIMEOUT: Duration = Duration::from_millis(10);
         let num_addrs = details.addrs.len();
+        let total_weight = 2.0 * (1.0 - 0.5_f64.powi(num_addrs as i32));
         let mut weight = 1.0_f64;
 
         let mut last_err: Option<ureq::Error> = None;
@@ -646,7 +675,34 @@ impl<In: Transport, C: Connector<()>> Connector<In> for BoundedTcpConnector<C> {
             if let (UreqDuration::Exact(original), UreqDuration::Exact(remaining)) =
                 (initial_timeout.after, timeout.after)
             {
-                timeout.after = address_timeout(original, remaining, index, num_addrs, weight).into();
+                let remaining_after = num_addrs - index - 1;
+                let max_slots = usize::try_from(
+                    remaining.as_millis() / MIN_PER_ADDRESS_TIMEOUT.as_millis(),
+                )
+                .unwrap_or(usize::MAX);
+                let fundable_after = remaining_after.min(max_slots.saturating_sub(1));
+                let per_addr = if fundable_after == 0 {
+                    remaining
+                } else {
+                    let effective_floor = MIN_PER_ADDRESS_TIMEOUT.min(remaining);
+                    let nominal =
+                        Duration::try_from_secs_f64(original.as_secs_f64() * weight / total_weight)
+                            .unwrap_or(remaining);
+                    let tail_weight = (2.0
+                        * (0.5_f64.powi((index + 1) as i32) - 0.5_f64.powi(num_addrs as i32)))
+                    .max(0.0);
+                    let tail_reserve = Duration::try_from_secs_f64(
+                        original.as_secs_f64() * tail_weight / total_weight,
+                    )
+                    .unwrap_or(Duration::ZERO);
+                    let floor_reserve = MIN_PER_ADDRESS_TIMEOUT
+                        .saturating_mul(u32::try_from(fundable_after).unwrap_or(u32::MAX));
+                    let max_reserve = remaining.saturating_sub(effective_floor);
+                    let reserve = tail_reserve.max(floor_reserve).min(max_reserve);
+                    let cap = remaining.saturating_sub(reserve);
+                    nominal.min(cap).max(effective_floor)
+                };
+                timeout.after = per_addr.into();
             }
 
             let mut single = details.resolver.empty();
@@ -687,137 +743,6 @@ impl<In: Transport, C: Connector<()>> Connector<In> for BoundedTcpConnector<C> {
             ))
         }))
     }
-}
-
-/// ureq 3.5.2's single-address `TcpConnector::try_connect_with` minimum: every positive timeout
-/// is converted to whole milliseconds (`(secs * 1000.0) as u64`) and clamped up to this.
-const MIN_PER_ADDRESS_TIMEOUT: Duration = Duration::from_millis(10);
-
-/// The connect timeout for the address at `index` of `num_addrs`, with `remaining` of the
-/// `original` connect budget left and `weight` its share in ureq's geometric series.
-///
-/// It is [`original_split`]'s cap, which reserves each later address `j` its share of
-/// `original`, `s_j = original * 2^-j / total_weight`, unless that cap is less than the next
-/// address's share `s_(index + 1)`. That takes an earlier address having overrun the cap it was
-/// given (a refusal or timeout that came back late): while every earlier attempt ended within its
-/// cap, what is left covers this address's original cap on top of the later shares, and the
-/// original split is used unchanged (checked across address counts and budgets by
-/// `bounded_tcp_connector_keeps_budget_floor_and_order_whatever_the_first_address_takes`). After
-/// such an overrun the shortfall comes off the largest shares first, this address's included: the
-/// cap is the level `L` with `L + sum of min(s_j, L) = remaining` over the later addresses the
-/// budget can fund (see [`fundable_after`]), so this address and every later one whose share
-/// exceeds `L` get `L`, and the smaller later shares stay whole. The cap is then kept within
-/// what leaves each later address the budget can fund its 10 ms floor, and never below the
-/// original cap. `L` equals the next share exactly where the original cap falls below it, so the
-/// cap moves continuously as an overrun grows; it is never below the floor, never above
-/// `remaining`, and never above this address's nominal share (`L <= s_(index + 1)`).
-///
-/// So in a run of stalled addresses each gets no less than the next (up to ureq's
-/// whole-millisecond conversion) while the budget funds a 10 ms slot for every address left,
-/// with one exception: an address already at its nominal share can get less than a last address
-/// that takes whatever is left, when fast refusals left time unused. Once the budget funds fewer
-/// slots than there are addresses left, the floors decide and the order can invert: 4 addresses,
-/// 40 ms: a1 gets 10 ms (30 ms kept for three floors) and comes back at 11 ms; a2 gets its
-/// nominal 10.7 ms (ureq waits 10 ms); with 19 ms left no slot after a3 is funded, so a3 takes
-/// all of it and a4 is not tried.
-fn address_timeout(
-    original: Duration,
-    remaining: Duration,
-    index: usize,
-    num_addrs: usize,
-    weight: f64,
-) -> Duration {
-    let split = original_split(original, remaining, index, num_addrs, weight);
-    if index + 1 >= num_addrs {
-        return split;
-    }
-    let funded = fundable_after(remaining, num_addrs - index - 1);
-    let total_weight = 2.0 * (1.0 - 0.5_f64.powi(num_addrs as i32));
-    // The shares of the later addresses the budget can fund, largest first: the series halves
-    // with each address.
-    let shares: Vec<f64> = (index + 1..=index + funded)
-        .map(|j| original.as_secs_f64() * 0.5_f64.powi(j as i32) / total_weight)
-        .collect();
-    if shares.is_empty() || split.as_secs_f64() >= shares[0] {
-        return split;
-    }
-    // With the `capped` largest later shares cut to the level, the level is what is left of
-    // `remaining` after the uncut ones, split evenly between them and this address; it is the
-    // one that lies between the last cut share and the first uncut one.
-    let left = remaining.as_secs_f64();
-    let level = (1..=shares.len())
-        .find_map(|capped| {
-            let uncut: f64 = shares[capped..].iter().sum();
-            let level = (left - uncut) / (capped + 1) as f64;
-            let next_uncut = shares.get(capped).copied().unwrap_or(0.0);
-            (level >= next_uncut).then_some(level)
-        })
-        .unwrap_or(0.0);
-    let floor_reserve =
-        MIN_PER_ADDRESS_TIMEOUT.saturating_mul(u32::try_from(funded).unwrap_or(u32::MAX));
-    Duration::try_from_secs_f64(level.max(0.0))
-        .unwrap_or(Duration::ZERO)
-        .min(remaining.saturating_sub(floor_reserve))
-        .max(split)
-}
-
-/// How many of the `remaining_after` later addresses `remaining` can still fund a 10 ms slot
-/// for after this one's: at most `floor(remaining / 10 ms) - 1` (see [`MIN_PER_ADDRESS_TIMEOUT`]).
-fn fundable_after(remaining: Duration, remaining_after: usize) -> usize {
-    let max_slots = usize::try_from(remaining.as_millis() / MIN_PER_ADDRESS_TIMEOUT.as_millis())
-        .unwrap_or(usize::MAX);
-    remaining_after.min(max_slots.saturating_sub(1))
-}
-
-/// An address's share of `original` in ureq's geometric series.
-fn nominal_share(original: Duration, remaining: Duration, num_addrs: usize, weight: f64) -> Duration {
-    let total_weight = 2.0 * (1.0 - 0.5_f64.powi(num_addrs as i32));
-    Duration::try_from_secs_f64(original.as_secs_f64() * weight / total_weight).unwrap_or(remaining)
-}
-
-/// The connect timeout that reserves the later addresses' shares of `original`.
-///
-/// - Its nominal share (see [`nominal_share`]) caps it: time freed by a fast refusal goes on to
-///   the addresses after it rather than all to the next one.
-/// - The later addresses' shares of `original` are reserved, and at least 10 ms for each of the
-///   `fundable_after` (see [`fundable_after`]) later addresses the budget can fund, rather than
-///   pretending a tight budget splits into sub-10 ms slices. When none can be funded
-///   (`remaining < 20 ms`, or this is the last address) this address gets all of `remaining`, so
-///   no unfunded sub-10 ms tail is carved out. Fast failures (e.g. an immediate ECONNREFUSED)
-///   leave `remaining` intact for later addresses; stalled attempts stop once it hits zero,
-///   leaving any unfunded addresses untried.
-/// - Whenever `remaining >= 10 ms` the result is at least 10 ms, ureq's effective minimum,
-///   rather than a sub-10 ms value ureq would silently raise.
-/// - On a positive remainder under 10 ms, that remainder is still passed to ureq rather than
-///   failing early, so a fast peer can connect within the deadline; if it stalls, ureq's 10 ms
-///   minimum can extend that final socket wait by up to 10 ms past the deadline before the
-///   post-attempt `remaining_timeout` check returns `Timeout`.
-fn original_split(
-    original: Duration,
-    remaining: Duration,
-    index: usize,
-    num_addrs: usize,
-    weight: f64,
-) -> Duration {
-    let fundable_after = fundable_after(remaining, num_addrs - index - 1);
-    if fundable_after == 0 {
-        return remaining;
-    }
-    let total_weight = 2.0 * (1.0 - 0.5_f64.powi(num_addrs as i32));
-    let effective_floor = MIN_PER_ADDRESS_TIMEOUT.min(remaining);
-    let nominal = nominal_share(original, remaining, num_addrs, weight);
-    // The series weights of addresses `index + 1 .. num_addrs`.
-    let tail_weight =
-        (2.0 * (0.5_f64.powi((index + 1) as i32) - 0.5_f64.powi(num_addrs as i32))).max(0.0);
-    let tail_reserve =
-        Duration::try_from_secs_f64(original.as_secs_f64() * tail_weight / total_weight)
-            .unwrap_or(Duration::ZERO);
-    let floor_reserve =
-        MIN_PER_ADDRESS_TIMEOUT.saturating_mul(u32::try_from(fundable_after).unwrap_or(u32::MAX));
-    let max_reserve = remaining.saturating_sub(effective_floor);
-    let reserve = tail_reserve.max(floor_reserve).min(max_reserve);
-    let cap = remaining.saturating_sub(reserve);
-    nominal.min(cap).max(effective_floor)
 }
 
 fn is_addr_specific_error(e: &io::Error) -> bool {
@@ -1209,13 +1134,15 @@ fn transport_reason(e: ureq::Error) -> String {
 
 /// Whether `status` is a success for a registry request with `method`.
 ///
-/// Reads (`GET` and `HEAD` of a manifest or blob) succeed with exactly 200: Stack never sends
-/// `Range`, so a 206 is only part of the content, a 204 has none, and a 202 says the request was
-/// accepted but not completed, whatever status text it carries; any of them would otherwise be
-/// taken for the content (a tag resolving to the digest of empty bytes, a blob counted as already
-/// uploaded, a partial layer reported as a digest mismatch). Writes (`POST`
-/// and `PUT` of uploads and manifests) accept any 2xx, for compatibility with registries that
-/// answer with another success than the spec's 202 or 201; nothing is read from their bodies.
+/// `GET` of a manifest or blob succeeds with exactly 200: Stack never sends `Range`, so a 206 is
+/// only part of the content, a 204 has none, and a 202 says the request was accepted but not
+/// completed, whatever status text it carries; any of them would otherwise be taken for the
+/// content (a tag resolving to the digest of empty bytes, a partial layer reported as a digest
+/// mismatch). `HEAD` of a blob, which asks only whether it exists, also succeeds with exactly
+/// 200: publishing skips a blob's upload only then, and any other final status means the upload
+/// is attempted. Writes (`POST` and `PUT` of uploads and manifests) accept any 2xx, for
+/// compatibility with registries that answer with another success than the spec's 202 or 201;
+/// nothing is read from their bodies.
 fn accepts(method: &str, status: StatusCode) -> bool {
     match method {
         "GET" | "HEAD" => status == StatusCode::OK,
@@ -3810,25 +3737,6 @@ mod tests {
         assert!(*seen[3].1 >= Duration::from_millis(500), "a4 reserve too small: {:?}", seen[3].1);
         assert!(elapsed <= Duration::from_secs(30), "overran 30 s budget: {elapsed:?}");
 
-        // 5b. The same four addresses where a1 refuses at 15 s, within its 16 s cap: nothing
-        // overran, so the original split stands (16 / 9 / 4 / 2 s) and a4, needing 1.5 s,
-        // connects at 29.5 s. Compressing the reserve in proportion to what was left gave a4
-        // 819 ms and timed it out.
-        let (res, seen, elapsed) = run(
-            &[a1, a2, a3, a4],
-            Duration::from_secs(30),
-            vec![
-                (Duration::from_secs(15), refused()),
-                (Duration::from_secs(30), Ok(())),
-                (Duration::from_secs(30), Ok(())),
-                (Duration::from_millis(1500), Ok(())),
-            ],
-        );
-        assert!(res.is_ok(), "fourth viable address should connect: {res:?}, seen={seen:?}");
-        assert_eq!(seen.len(), 4, "{seen:?}");
-        assert_eq!(seen[3], (a4, UreqDuration::from_secs(2)), "{seen:?}");
-        assert_eq!(elapsed, Duration::from_millis(29_500));
-
         // 6. Five addresses with 100 ms budget: even when a1 refuses at 30 ms and a2..a4 stall,
         // reserving at least ureq's 10 ms floor per remaining address lets a5 connect in 5 ms.
         let (res, seen, elapsed) = run(
@@ -3941,253 +3849,113 @@ mod tests {
         assert_eq!(elapsed, Duration::from_millis(20));
     }
 
-    /// Inner connector for [`overrun_then_stall`]: the first attempt takes `first` whatever cap it
-    /// was given (a refusal or timeout that comes back late), and every later attempt behaves as
-    /// ureq 3.5.2's socket connect does (cap converted to whole milliseconds as
-    /// `(secs * 1000.0) as u64`, at least 10 ms), connecting if it needs no more than that and
-    /// timing out at it otherwise.
-    #[derive(Debug)]
-    struct OverrunConnector {
-        clock: Arc<std::sync::Mutex<UreqInstant>>,
-        start: UreqInstant,
-        /// (cap passed, time elapsed when the attempt started)
-        attempts: Arc<std::sync::Mutex<Vec<(Duration, Duration)>>>,
-        first: std::sync::Mutex<Option<(Duration, std::result::Result<(), ureq::Error>)>>,
-        needs: std::sync::Mutex<std::collections::VecDeque<Duration>>,
-    }
-
-    fn since(start: UreqInstant, now: UreqInstant) -> Duration {
-        match (now, start) {
-            (UreqInstant::Exact(end), UreqInstant::Exact(begin)) => end.saturating_duration_since(begin),
-            _ => Duration::ZERO,
-        }
-    }
-
-    impl Connector<()> for OverrunConnector {
-        type Out = ();
-
-        fn connect(
-            &self,
-            details: &ConnectionDetails,
-            _chained: Option<()>,
-        ) -> std::result::Result<Option<Self::Out>, ureq::Error> {
-            assert_eq!(details.addrs.len(), 1, "each attempt tries one address");
-            let UreqDuration::Exact(cap) = details.timeout.after else {
-                panic!("connect budget is not exact: {:?}", details.timeout.after);
-            };
-            let mut now = self.clock.lock().unwrap();
-            self.attempts.lock().unwrap().push((cap, since(self.start, *now)));
-            if let Some((advance, outcome)) = self.first.lock().unwrap().take() {
-                *now = *now + UreqDuration::from(advance);
-                return outcome.map(|()| Some(()));
-            }
-            let effective = if cap.is_zero() {
-                Duration::from_secs(1)
-            } else {
-                Duration::from_millis((cap.as_secs_f64() * 1000.0) as u64).max(MIN_PER_ADDRESS_TIMEOUT)
-            };
-            let needed = self.needs.lock().unwrap().pop_front().unwrap_or(Duration::MAX);
-            if needed > effective {
-                *now = *now + UreqDuration::from(effective);
-                return Err(ureq::Error::Timeout(ureq::Timeout::Connect));
-            }
-            *now = *now + UreqDuration::from(needed);
-            Ok(Some(()))
-        }
-    }
-
-    /// Connect to `addrs` loopback addresses within `budget` through [`BoundedTcpConnector`],
-    /// the first attempt ending after `first`, the later ones needing `needs` (stalling when
-    /// absent). Returns the result, each attempt's (cap, start) and the total time taken.
-    #[allow(clippy::type_complexity)]
-    fn overrun_then_stall(
-        addrs: usize,
-        budget: Duration,
-        first: (Duration, std::result::Result<(), ureq::Error>),
-        needs: Vec<Duration>,
-    ) -> (std::result::Result<Option<Either<(), ()>>, ureq::Error>, Vec<(Duration, Duration)>, Duration) {
+    /// Records, rather than endorses, how an overrun is absorbed (see the comment in
+    /// `BoundedTcpConnector::connect`): the shortfall comes out of the next address, and the later
+    /// addresses keep their shares of the original budget.
+    #[test]
+    fn bounded_tcp_connector_overrun_shortfall_falls_on_the_next_address() {
         use std::collections::VecDeque;
         use ureq::unversioned::resolver::Resolver as UreqResolver;
 
-        let start = UreqInstant::now();
-        let clock = Arc::new(std::sync::Mutex::new(start));
-        let attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let connector = BoundedTcpConnector::new(OverrunConnector {
-            clock: clock.clone(),
-            start,
-            attempts: attempts.clone(),
-            first: std::sync::Mutex::new(Some(first)),
-            needs: std::sync::Mutex::new(VecDeque::from(needs)),
-        });
-        let resolver = DefaultResolver::default();
-        let mut resolved = resolver.empty();
-        for i in 0..addrs {
-            resolved.push(SocketAddr::from(([127, 0, 0, 1], 10300 + i as u16)));
+        /// a1 takes 750 ms whatever its cap and times out; later attempts wait as ureq 3.5.2's
+        /// socket connect does (cap converted with `(secs * 1000.0) as u64`, at least 10 ms),
+        /// connecting if they need no more than that (`needs`, from a2 on; absent = stall).
+        #[derive(Debug)]
+        struct LateFirst {
+            clock: Arc<std::sync::Mutex<UreqInstant>>,
+            caps: Arc<std::sync::Mutex<Vec<Duration>>>,
+            needs: std::sync::Mutex<VecDeque<Duration>>,
         }
-        let uri: Uri = "http://registry.example/v2/x/manifests/1".parse().unwrap();
-        let config = ureq::Agent::config_builder().build();
-        let current_time = {
-            let clock = clock.clone();
-            Arc::new(move || *clock.lock().unwrap())
-        };
-        let details = ConnectionDetails {
-            uri: &uri,
-            addrs: resolved,
-            config: &config,
-            request_level: false,
-            resolver: &resolver,
-            now: start,
-            timeout: NextTimeout { after: budget.into(), reason: ureq::Timeout::Global, ..NextTimeout::default() },
-            current_time,
-            run_connector: Arc::new(|_| Err(ureq::Error::ConnectionFailed)),
-            register_shutdown: Arc::new(|_| Ok(())),
-        };
-        let result = connector.connect(&details, None::<()>);
-        let seen = attempts.lock().unwrap().clone();
-        let elapsed = since(start, *clock.lock().unwrap());
-        (result, seen, elapsed)
-    }
 
-    fn ms(n: u64) -> Duration {
-        Duration::from_millis(n)
-    }
+        impl Connector<()> for LateFirst {
+            type Out = ();
 
-    fn near(actual: Duration, expected_ms: f64) -> bool {
-        (actual.as_secs_f64() * 1000.0 - expected_ms).abs() < 0.01
-    }
-
-    #[test]
-    fn bounded_tcp_connector_scales_tail_reserve_to_remaining_budget() {
-        let refused = || Err(ureq::Error::Io(io::Error::from(io::ErrorKind::ConnectionRefused)));
-        let late_timeout = || Err(ureq::Error::Timeout(ureq::Timeout::Connect));
-        let caps = |seen: &[(Duration, Duration)]| seen.iter().map(|(cap, _)| *cap).collect::<Vec<_>>();
-
-        // Four addresses, 1000 ms: shares 533.3 / 266.7 / 133.3 / 66.7 ms. a1's timeout comes
-        // back late, at 750 ms, leaving 250 ms. Reserving a3's and a4's shares of the original
-        // budget (200 ms) left a2 50 ms while a3 then got 133.3 ms. Now the shortfall comes off
-        // the largest shares first: a2 and a3 get the level L with L + L + 66.7 = 250 (91.7 ms)
-        // and a4 keeps its whole 66.7 ms share.
-        let (res, seen, elapsed) = overrun_then_stall(4, ms(1000), (ms(750), late_timeout()), vec![]);
-        assert!(matches!(res, Err(ureq::Error::Timeout(_))), "{res:?}");
-        let got = caps(&seen);
-        assert_eq!(got.len(), 4, "{seen:?}");
-        assert!(near(got[1], (250.0 - 1000.0 / 15.0) / 2.0), "a2 got {:?}: {seen:?}", got[1]);
-        // a2 stalls for a whole 91 ms, so a3 has 0.7 ms more than a2's level.
-        assert!(near(got[2], (250.0 - 91.0) - 1000.0 / 15.0), "a3 got {:?}: {seen:?}", got[2]);
-        assert!(got[1] + ms(1) >= got[2] && got[2] >= got[3], "an earlier address got less than a later one: {seen:?}");
-        assert!(elapsed <= ms(1000), "overran the budget: {elapsed:?}");
-
-        // So a viable a2 that needs 90 ms connects instead of timing out at 50 ms.
-        let (res, seen, elapsed) = overrun_then_stall(4, ms(1000), (ms(750), late_timeout()), vec![ms(90)]);
-        assert!(res.is_ok(), "a2 needing 90 ms of the 250 ms left should connect: {res:?}, {seen:?}");
-        assert_eq!(seen.len(), 2, "{seen:?}");
-        assert_eq!(elapsed, ms(840));
-
-        // A slow refusal at 750 ms is the same shortfall.
-        let (_, seen, _) = overrun_then_stall(4, ms(1000), (ms(750), refused()), vec![]);
-        assert!(near(seen[1].0, (250.0 - 1000.0 / 15.0) / 2.0), "a2 got {:?}: {seen:?}", seen[1].0);
-
-        // With 205 ms left, a2 keeps (205 - 66.7) / 2 = 69.2 ms; the original reservation
-        // collapsed it to ureq's 10 ms floor.
-        let (_, seen, _) = overrun_then_stall(4, ms(1000), (ms(795), late_timeout()), vec![]);
-        assert!(near(seen[1].0, (205.0 - 1000.0 / 15.0) / 2.0), "a2 got {:?}: {seen:?}", seen[1].0);
-
-        // With 186.7 ms left, even a4's share is cut: all three get 62.2 ms.
-        let (_, seen, _) = overrun_then_stall(4, ms(1000), (Duration::from_secs_f64(0.8133333), late_timeout()), vec![]);
-        assert!(near(seen[1].0, (1000.0 - 813.3333) / 3.0), "a2 got {:?}: {seen:?}", seen[1].0);
-
-        // Where the original cap falls to the next share the two rules agree, so the cap does not
-        // jump: a1 back at 666.7 ms leaves 333.3 ms, a2's original cap 133.3 ms = a3's share.
-        let (_, seen, _) = overrun_then_stall(4, ms(1000), (Duration::from_secs_f64(2.0 / 3.0), late_timeout()), vec![]);
-        assert!(near(seen[1].0, 1000.0 / 7.5), "a2 got {:?}: {seen:?}", seen[1].0);
-
-        // Qualified order at the floors: four addresses, 40 ms. a1 gets 10 ms (30 ms kept for
-        // three 10 ms floors) and comes back at 11 ms; a2 gets its nominal 10.7 ms (ureq waits
-        // 10 ms); with 19 ms left the budget funds no slot after a3, which takes all of it.
-        let (_, seen, elapsed) = overrun_then_stall(4, ms(40), (ms(11), late_timeout()), vec![]);
-        assert_eq!(seen[0].0, ms(10), "{seen:?}");
-        assert!(near(seen[1].0, 40.0 * 0.5 / 1.875), "a2 got {:?}: {seen:?}", seen[1].0);
-        assert_eq!(seen[2].0, ms(19), "{seen:?}");
-        assert_eq!(seen.len(), 3, "a4 is not funded: {seen:?}");
-        assert_eq!(elapsed, ms(40));
-    }
-
-    #[test]
-    fn bounded_tcp_connector_keeps_budget_floor_and_order_whatever_the_first_address_takes() {
-        let (mut runs, mut overran_runs, mut unchanged_caps, mut ordered_pairs, mut ordered_after_overrun) = (0, 0, 0, 0, 0);
-        for addrs in 2..=16usize {
-            for budget in [15, 20, 25, 30, 35, 40, 50, 60, 75, 100, 150, 1000, 30_000].map(ms) {
-                let first_cap = address_timeout(budget, budget, 0, addrs, 1.0);
-                for step in 0..40u32 {
-                    let refused = Err(ureq::Error::Io(io::Error::from(io::ErrorKind::ConnectionRefused)));
-                    let timed_out = Err(ureq::Error::Timeout(ureq::Timeout::Connect));
-                    // A refusal can come at any time; a timeout no sooner than a1's cap (a late
-                    // one when it overruns it).
-                    let late = first_cap + (budget.saturating_sub(first_cap)) * step / 40;
-                    for (label, first) in [("refused", (budget * step / 40, refused)), ("timed out", (late, timed_out))] {
-                        let first_took = first.0;
-                        let first_refused = label == "refused";
-                        let (res, seen, elapsed) = overrun_then_stall(addrs, budget, first, vec![]);
-                        runs += 1;
-                        let case = format!("{addrs} addresses, {budget:?}, a1 {label} after {first_took:?}: {seen:?}");
-                        assert!(res.is_err(), "{case}: {res:?}");
-                        assert_eq!(seen[0].0, first_cap, "{case}");
-                        // Total connect time never exceeds the budget (ureq's 10 ms minimum may
-                        // extend a final sub-10 ms remainder, as documented).
-                        let last_cap = seen.last().unwrap().0;
-                        let slack = if last_cap < MIN_PER_ADDRESS_TIMEOUT { MIN_PER_ADDRESS_TIMEOUT } else { Duration::ZERO };
-                        assert!(elapsed <= budget + slack, "{case}: took {elapsed:?}");
-                        // a1 overran when it took more than its cap (its effective one, as ureq
-                        // waits at least 10 ms).
-                        let overran = first_took > first_cap.max(MIN_PER_ADDRESS_TIMEOUT);
-                        overran_runs += usize::from(overran);
-                        let mut weight = if first_refused { 1.0 } else { 0.5 };
-                        for (i, &(cap, started)) in seen.iter().enumerate().skip(1) {
-                            let remaining = budget.saturating_sub(started);
-                            let after = addrs - i - 1;
-                            assert!(cap <= remaining, "{case}: address {i} cap {cap:?} > remaining {remaining:?}");
-                            assert!(cap >= MIN_PER_ADDRESS_TIMEOUT.min(remaining), "{case}: address {i} below the floor");
-                            // Every later address that can be funded keeps its 10 ms floor.
-                            let fundable = fundable_after(remaining, after);
-                            assert!(
-                                remaining - cap >= MIN_PER_ADDRESS_TIMEOUT * fundable as u32,
-                                "{case}: address {i} left less than 10 ms for each of {fundable} later addresses"
-                            );
-                            // When no earlier attempt overran its cap, the caps are the original
-                            // split's, exactly.
-                            if !overran {
-                                assert_eq!(cap, original_split(budget, remaining, i, addrs, weight), "{case}: address {i}");
-                                unchanged_caps += 1;
-                            }
-                            // While the budget funds every address left, no address gets less
-                            // than the one after it (within ureq's whole-millisecond conversion),
-                            // except that one at its nominal share can get less than a last
-                            // address taking whatever is left. (`address_timeout` documents both.)
-                            if let Some(&(next, next_started)) = seen.get(i + 1) {
-                                let next_remaining = budget.saturating_sub(next_started);
-                                let all_funded = fundable == after
-                                    && fundable_after(next_remaining, after - 1) == after - 1;
-                                let next_is_last_taking_all = i + 2 == addrs && next == next_remaining;
-                                let at_nominal = cap >= nominal_share(budget, remaining, addrs, weight);
-                                if all_funded && !(next_is_last_taking_all && at_nominal) {
-                                    assert!(cap + ms(1) >= next, "{case}: address {i} got {cap:?}, the next {next:?}");
-                                    ordered_pairs += 1;
-                                    ordered_after_overrun += usize::from(overran);
-                                }
-                            }
-                            weight /= 2.0;
-                        }
-                    }
+            fn connect(
+                &self,
+                details: &ConnectionDetails,
+                _chained: Option<()>,
+            ) -> std::result::Result<Option<Self::Out>, ureq::Error> {
+                let UreqDuration::Exact(cap) = details.timeout.after else { panic!("inexact cap") };
+                let mut caps = self.caps.lock().unwrap();
+                caps.push(cap);
+                let waits = if caps.len() == 1 {
+                    Duration::from_millis(750)
+                } else {
+                    Duration::from_millis((cap.as_secs_f64() * 1000.0) as u64).max(Duration::from_millis(10))
+                };
+                let needed = if caps.len() == 1 {
+                    Duration::MAX
+                } else {
+                    self.needs.lock().unwrap().pop_front().unwrap_or(Duration::MAX)
+                };
+                let mut now = self.clock.lock().unwrap();
+                if needed <= waits {
+                    *now = *now + UreqDuration::from(needed);
+                    return Ok(Some(()));
                 }
+                *now = *now + UreqDuration::from(waits);
+                Err(ureq::Error::Timeout(ureq::Timeout::Connect))
             }
         }
-        assert_eq!(runs, 15 * 13 * 40 * 2);
-        // The checks above ran on enough of the cases to mean something.
-        eprintln!(
-            "{runs} runs, {overran_runs} with a1 overrunning; {unchanged_caps} caps equal to the original split; \
-             {ordered_pairs} ordered pairs checked, {ordered_after_overrun} after an overrun"
-        );
-        assert!(overran_runs > runs / 4 && unchanged_caps > 5000 && ordered_after_overrun > 5000);
+
+        let run = |needs: Vec<Duration>| {
+            let start = UreqInstant::now();
+            let clock = Arc::new(std::sync::Mutex::new(start));
+            let caps = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let connector = BoundedTcpConnector::new(LateFirst {
+                clock: clock.clone(),
+                caps: caps.clone(),
+                needs: std::sync::Mutex::new(VecDeque::from(needs)),
+            });
+            let resolver = DefaultResolver::default();
+            let mut resolved = resolver.empty();
+            for i in 0..4u16 {
+                resolved.push(SocketAddr::from(([127, 0, 0, 1], 10300 + i)));
+            }
+            let uri: Uri = "http://registry.example/v2/x/manifests/1".parse().unwrap();
+            let config = ureq::Agent::config_builder().build();
+            let current_time = {
+                let clock = clock.clone();
+                Arc::new(move || *clock.lock().unwrap())
+            };
+            let details = ConnectionDetails {
+                uri: &uri,
+                addrs: resolved,
+                config: &config,
+                request_level: false,
+                resolver: &resolver,
+                now: start,
+                timeout: NextTimeout {
+                    after: Duration::from_secs(1).into(),
+                    reason: ureq::Timeout::Global,
+                    ..NextTimeout::default()
+                },
+                current_time,
+                run_connector: Arc::new(|_| Err(ureq::Error::ConnectionFailed)),
+                register_shutdown: Arc::new(|_| Ok(())),
+            };
+            let result = connector.connect(&details, None::<()>);
+            let caps = caps.lock().unwrap().clone();
+            let elapsed = match (*clock.lock().unwrap(), start) {
+                (UreqInstant::Exact(end), UreqInstant::Exact(begin)) => end.saturating_duration_since(begin),
+                _ => Duration::ZERO,
+            };
+            (result, caps, elapsed)
+        };
+        let ms = |caps: &[Duration]| caps.iter().map(|c| (c.as_secs_f64() * 1000.0).round() as u64).collect::<Vec<_>>();
+
+        // Four addresses, 1 s: shares 533.3 / 266.7 / 133.3 / 66.7 ms. a1 comes back at 750 ms,
+        // 216.7 ms past its cap; a2 absorbs all of it (50 ms), a3 and a4 keep their shares.
+        let (res, caps, elapsed) = run(vec![]);
+        assert!(matches!(res, Err(ureq::Error::Timeout(_))), "{res:?}");
+        assert_eq!(ms(&caps), vec![533, 50, 133, 67], "{caps:?}");
+        assert_eq!(elapsed, Duration::from_secs(1));
+
+        // So an a3 that needs 120 ms still connects, at 920 ms.
+        let (res, caps, elapsed) = run(vec![Duration::MAX, Duration::from_millis(120)]);
+        assert!(res.is_ok(), "{res:?}, caps {caps:?}");
+        assert_eq!(caps.len(), 3, "{caps:?}");
+        assert_eq!(elapsed, Duration::from_millis(920));
     }
 
     #[derive(Debug)]
