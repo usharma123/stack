@@ -4700,10 +4700,14 @@ fn a_service_is_requested_only_once_the_services_it_depends_on_are_ready() {
     fixture.ok(&["down"]);
 }
 
+/// The directory of the fixture's one supervisor, once there is one.
+fn supervisor_dir_if_any(fixture: &Fixture) -> Option<std::path::PathBuf> {
+    Some(fs::read_dir(fixture.dir.path().join("state/supervisors")).ok()?.next()?.ok()?.path())
+}
+
 /// What the supervisor last recorded of `name`, once it has a record that reads whole.
 fn supervised(fixture: &Fixture, name: &str) -> Option<Value> {
-    let dir = fs::read_dir(fixture.dir.path().join("state/supervisors")).ok()?.next()?.ok()?.path();
-    let state: Value = serde_json::from_slice(&fs::read(dir.join("state.json")).ok()?).ok()?;
+    let state: Value = serde_json::from_slice(&fs::read(supervisor_dir_if_any(fixture)?.join("state.json")).ok()?).ok()?;
     state["services"].get(name).cloned()
 }
 
@@ -4712,12 +4716,104 @@ fn supervised_status(fixture: &Fixture, name: &str) -> Option<String> {
     supervised(fixture, name)?["status"].as_str().map(String::from)
 }
 
-fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+/// Wait up to 30 seconds until `done`, saying what `explain` finds if it times out.
+fn wait_until(what: &str, mut done: impl FnMut() -> bool, explain: impl FnOnce() -> String) {
     let deadline = Instant::now() + Duration::from_secs(30);
     while !done() {
-        assert!(Instant::now() < deadline, "timed out waiting until {what}");
+        if Instant::now() >= deadline {
+            panic!("timed out waiting until {what}{}", explain());
+        }
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// `queue`'s process and status as the supervisor last recorded them.
+fn queue_process(fixture: &Fixture) -> (Option<u64>, Option<String>) {
+    let record = supervised(fixture, "queue");
+    let pid = record.as_ref().and_then(|r| r["process"]["pid"].as_u64());
+    (pid, record.and_then(|r| r["status"].as_str().map(String::from)))
+}
+
+/// The client and monitoring ports of a NATS service `queue`, from `compile --json`.
+fn nats_ports(compiled: &Value) -> (u16, u16) {
+    let data = &compiled["data"];
+    let port = |p: &Value| p.as_u64().unwrap_or_else(|| panic!("{compiled}")) as u16;
+    (port(&data["ports"]["queue"]), port(&data["secondary_ports"]["queue.monitor"]))
+}
+
+/// The last 20 lines of `path`, or why there are none.
+fn tail(path: &Path) -> String {
+    match fs::read_to_string(path) {
+        Ok(text) => {
+            let lines: Vec<&str> = text.lines().collect();
+            lines[lines.len().saturating_sub(20)..].join("\n")
+        }
+        Err(e) => format!("({}: {e})", path.display()),
+    }
+}
+
+fn accepts(port: u16) -> bool {
+    std::net::TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_millis(500)).is_ok()
+}
+
+/// The readiness command the supervisor runs for NATS, run here once, killed after 10 seconds.
+fn healthz_by_hand(monitor: u16) -> String {
+    let url = format!("http://127.0.0.1:{monitor}/healthz");
+    let mut child = match Command::new("curl").args(["-fsS", &url]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
+        Ok(child) => child,
+        Err(e) => return format!("curl could not be run: {e}"),
+    };
+    let started = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if started.elapsed() > Duration::from_secs(10) {
+            let _ = child.kill();
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let took = started.elapsed();
+    let out = child.wait_with_output().unwrap();
+    format!(
+        "exit {:?} after {took:?}, stdout {:?}, stderr {:?}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr).trim()
+    )
+}
+
+/// What a test that failed on NATS service `queue` (the fake, see `servers::install_nats`)
+/// needs said: the supervisor's record of it and its status over time, whether its ports
+/// accept, its readiness command run by hand, what that check answered so far, and the tails of
+/// its log and the supervisor's (each record there starts with its time in Unix milliseconds).
+fn nats_diagnostics(fixture: &Fixture, (client, monitor): (u16, u16), since: Instant, timeline: &[String]) -> String {
+    let path = |name: &str| fixture.dir.path().join(name);
+    // Read before the check by hand adds its own answer.
+    let served = fs::read_to_string(path("nats-healthz")).unwrap_or_default();
+    let codes: Vec<&str> = served.lines().collect();
+    let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
+    let dir = supervisor_dir_if_any(fixture);
+    let log = |name: &str| dir.as_ref().map_or_else(|| "(no supervisor directory)".to_string(), |d| tail(&d.join(name)));
+    format!(
+        "\n--- queue, {:?} after `up` was started (now {now_ms} ms since the epoch) ---\n\
+         supervisor's record: {}\n\
+         status over time: [{}]\n\
+         client port {client} accepts: {}; monitoring port {monitor} accepts: {}\n\
+         `curl -fsS http://127.0.0.1:{monitor}/healthz` by hand: {}\n\
+         its health check answered {} times, the last {:?}; the fake's monitoring port listened: {}; its getfqdn(127.0.0.1) took: {}\n\
+         --- logs/queue.log ---\n{}\n--- supervisor.log ---\n{}\n---",
+        since.elapsed(),
+        supervised(fixture, "queue").map_or_else(|| "none".to_string(), |r| r.to_string()),
+        timeline.join(", "),
+        accepts(client),
+        accepts(monitor),
+        healthz_by_hand(monitor),
+        codes.len(),
+        &codes[codes.len().saturating_sub(5)..],
+        path("nats-monitor-listening").exists(),
+        fs::read_to_string(path("nats-getfqdn")).map_or_else(|_| "(not finished)".to_string(), |s| s.trim().to_string()),
+        log("logs/queue.log"),
+        log("supervisor.log"),
+    )
 }
 
 /// A preset whose readiness check is the supervisor's own (NATS here; CockroachDB and SpiceDB
@@ -4729,21 +4825,24 @@ fn a_service_depending_on_a_preset_with_its_own_readiness_check_starts_once_it_i
         "[bundle]\nname='test'\n[services.queue]\npreset='nats'\nversion='2.10.1'\n[services.api]\nrun='''{LISTEN}'''\ndepends_on=['queue']\n"
     ));
     servers::install_nats(&fixture.dir.path().join("bin"));
-    fixture.ok(&["compile"]);
+    let ports = nats_ports(&json_result(&fixture.ok(&["compile", "--json"])));
     let sick = fixture.dir.path().join("nats-unhealthy");
     fs::write(&sick, "").unwrap();
+    let spawned = Instant::now();
     let up = fixture.command(&["up", "--timeout", "30s", "--json"]).stdout(Stdio::piped()).spawn().unwrap();
     // Its check answered 503 and it is still starting: api is not started.
-    wait_until("queue's check failed while it was starting", || {
-        fixture.dir.path().join("nats-503-served").exists() && supervised_status(&fixture, "queue").as_deref() == Some("starting")
-    });
+    wait_until(
+        "queue's check failed while it was starting",
+        || fixture.dir.path().join("nats-503-served").exists() && supervised_status(&fixture, "queue").as_deref() == Some("starting"),
+        || nats_diagnostics(&fixture, ports, spawned, &[]),
+    );
     assert!(fixture.supervisor_state()["services"].get("api").is_none(), "api started before queue was ready");
     fs::remove_file(&sick).unwrap();
     let released = Instant::now();
     let out = up.wait_with_output().unwrap();
     eprintln!("up finished {:?} after queue's check was let pass", released.elapsed());
     let result = json_result(&out);
-    assert!(out.status.success(), "{result}");
+    assert!(out.status.success(), "{result}{}", nats_diagnostics(&fixture, ports, spawned, &[]));
     let state = fixture.supervisor_state();
     assert!(state["services"]["queue"].is_object() && state["services"]["api"].is_object(), "{state}");
     fixture.ok(&["down"]);
@@ -4792,30 +4891,6 @@ fn up_again_holds_back_a_dependent_while_a_running_presets_ready_port_is_closed(
     fixture.ok(&["down"]);
 }
 
-/// `queue`'s process and status as the supervisor last recorded them.
-fn queue_process(fixture: &Fixture) -> (Option<u64>, Option<String>) {
-    let record = supervised(fixture, "queue");
-    let pid = record.as_ref().and_then(|r| r["process"]["pid"].as_u64());
-    (pid, record.and_then(|r| r["status"].as_str().map(String::from)))
-}
-
-/// What the NATS fake (see `servers::install_nats`) and the supervisor showed of `queue`, for a
-/// failure message: what its health check answered, whether its ports listened, and its process
-/// and status over time.
-fn nats_diagnostics(fixture: &Fixture, client: u16, timeline: &[String]) -> String {
-    let served = fs::read_to_string(fixture.dir.path().join("nats-healthz")).unwrap_or_default();
-    let codes: Vec<&str> = served.lines().collect();
-    format!(
-        "health check answered {} times, the last {:?}; monitoring port listened: {}; client port {client} accepting now: {}; queue now: {:?}; queue over time: [{}]",
-        codes.len(),
-        &codes[codes.len().saturating_sub(5)..],
-        fixture.dir.path().join("nats-monitor-listening").exists(),
-        std::net::TcpStream::connect(("127.0.0.1", client)).is_ok(),
-        queue_process(fixture),
-        timeline.join(", ")
-    )
-}
-
 /// `up` that timed out while a preset's own check (the supervisor's) failed leaves the preset
 /// starting and what depends on it not started. Once the check passes, the supervisor promotes
 /// that same process to running, and `up` again starts the dependent.
@@ -4825,28 +4900,24 @@ fn up_again_starts_a_dependent_after_its_presets_readiness_recovers() {
         "[bundle]\nname='test'\n[services.queue]\npreset='nats'\nversion='2.10.1'\n[services.api]\nrun='''{LISTEN}'''\ndepends_on=['queue']\n"
     ));
     servers::install_nats(&fixture.dir.path().join("bin"));
-    let compiled = json_result(&fixture.ok(&["compile", "--json"]));
-    let client = compiled["data"]["ports"]["queue"].as_u64().unwrap() as u16;
+    let ports = nats_ports(&json_result(&fixture.ok(&["compile", "--json"])));
     let sick = fixture.dir.path().join("nats-unhealthy");
     fs::write(&sick, "").unwrap();
-    let mut timeline = Vec::new();
+    let spawned = Instant::now();
     let out = fixture.command(&["up", "--timeout", "3s", "--json"]).output().unwrap();
     let result = json_result(&out);
-    assert!(!out.status.success() && result.to_string().contains("\"not_started\":[\"api\"]"), "{result}\n{}", nats_diagnostics(&fixture, client, &timeline));
+    assert!(!out.status.success() && result.to_string().contains("\"not_started\":[\"api\"]"), "{result}{}", nats_diagnostics(&fixture, ports, spawned, &[]));
     // Its check did answer 503 while it was starting (on a slow machine perhaps only after `up`
     // gave up).
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !fixture.dir.path().join("nats-503-served").exists() {
-        assert!(Instant::now() < deadline, "queue's check never answered 503: {}", nats_diagnostics(&fixture, client, &timeline));
-        thread::sleep(Duration::from_millis(20));
-    }
+    wait_until("queue's check answered 503", || fixture.dir.path().join("nats-503-served").exists(), || nats_diagnostics(&fixture, ports, spawned, &[]));
     let before = queue_process(&fixture);
-    assert!(before.0.is_some() && before.1.as_deref() == Some("starting"), "{}", nats_diagnostics(&fixture, client, &timeline));
+    assert!(before.0.is_some() && before.1.as_deref() == Some("starting"), "{}", nats_diagnostics(&fixture, ports, spawned, &[]));
     assert!(fixture.supervisor_state()["services"].get("api").is_none(), "api started before queue was ready");
 
     fs::remove_file(&sick).unwrap();
     let started = Instant::now();
     let mut up = fixture.command(&["up", "--timeout", "30s", "--json"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut timeline = Vec::new();
     let mut last = None;
     while up.try_wait().unwrap().is_none() {
         let now = queue_process(&fixture);
@@ -4859,11 +4930,15 @@ fn up_again_starts_a_dependent_after_its_presets_readiness_recovers() {
     let out = up.wait_with_output().unwrap();
     let took = started.elapsed();
     let result = json_result(&out);
-    let diagnostics = format!("queue before: {before:?}; {}", nats_diagnostics(&fixture, client, &timeline));
-    eprintln!("up again finished after {took:?}; {diagnostics}");
-    assert!(out.status.success(), "after {took:?}: {result}\n{diagnostics}");
-    assert_eq!(queue_process(&fixture), (before.0, Some("running".to_string())), "queue was not promoted in place: {diagnostics}");
-    assert!(fixture.supervisor_state()["services"]["api"].is_object(), "{diagnostics}");
+    eprintln!("up again finished after {took:?}; queue before: {before:?}; queue over time: [{}]", timeline.join(", "));
+    assert!(out.status.success(), "up again, after {took:?}: {result}\nqueue before: {before:?}{}", nats_diagnostics(&fixture, ports, started, &timeline));
+    assert_eq!(
+        queue_process(&fixture),
+        (before.0, Some("running".to_string())),
+        "queue was not promoted in place{}",
+        nats_diagnostics(&fixture, ports, started, &timeline)
+    );
+    assert!(fixture.supervisor_state()["services"]["api"].is_object());
     fixture.ok(&["down"]);
 }
 
@@ -4890,9 +4965,10 @@ fn a_wave_ready_only_after_ups_deadline_is_handled_alike_for_a_preset_and_a_read
             "[bundle]\nname='test'\n[services.queue]\n{queue}[services.api]\nrun='''{LISTEN}'''\ndepends_on=['queue']\n"
         ));
         servers::install_nats(&fixture.dir.path().join("bin"));
-        fixture.ok(&["compile"]);
+        let compiled = json_result(&fixture.ok(&["compile", "--json"]));
         let sick = fixture.dir.path().join("nats-unhealthy");
         fs::write(&sick, "").unwrap();
+        let spawned = Instant::now();
         let out = fixture.command(&["up", "--timeout", "3s", "--json"]).output().unwrap();
         let result = json_result(&out);
         assert_eq!(result["error"]["code"], "timed_out", "{kind}: {result}");
@@ -4902,7 +4978,14 @@ fn a_wave_ready_only_after_ups_deadline_is_handled_alike_for_a_preset_and_a_read
 
         fs::remove_file(&sick).unwrap();
         let _gate = std::net::TcpListener::bind(("127.0.0.1", gate_port)).unwrap();
-        wait_until("queue is ready", || supervised_status(&fixture, "queue").as_deref() == Some("running"));
+        wait_until(
+            "queue is ready",
+            || supervised_status(&fixture, "queue").as_deref() == Some("running"),
+            || match kind {
+                "preset" => nats_diagnostics(&fixture, nats_ports(&compiled), spawned, &[]),
+                _ => format!(": {:?}", supervised(&fixture, "queue")),
+            },
+        );
         assert!(fixture.supervisor_state()["services"].get("api").is_none(), "{kind}: api started without `up`");
         let out = fixture.command(&["up", "--timeout", "30s", "--json"]).output().unwrap();
         assert!(out.status.success(), "{kind}: {}", json_result(&out));
