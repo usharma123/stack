@@ -803,21 +803,33 @@ fn mount_point(held: &datadirs::Held) -> std::io::Result<Option<String>> {
 fn one_mount(tree: Tree) -> Result<()> {
     match tree.nested_mount() {
         Ok(None) => Ok(()),
-        Ok(Some(n)) => Err(StackError::new(
-            "snapshot_unsupported",
-            format!("{} is a mount point ({}); Stack copies only data directories on one filesystem", tree.root().join(&n.at).display(), n.differs),
-        )
-        .hint("unmount what is mounted inside the data directory, or use the service's own dump and restore tools")),
+        Ok(Some(n)) => Err(mounted_in(tree, &n)),
         Err(e) => Err(io_error(format!("checking {} for mounts inside it", tree.path().display()), e)),
     }
 }
 
+/// The refusal of `tree` for the mount `n` in it.
+fn mounted_in(tree: Tree, n: &datadirs::Nested) -> StackError {
+    StackError::new("snapshot_unsupported", format!("{} is a mount point ({}); Stack copies only data directories on one filesystem", tree.root().join(&n.at).display(), n.differs))
+        .hint("unmount what is mounted inside the data directory, or use the service's own dump and restore tools")
+}
+
 /// [`copy_tree`] of a tree on one filesystem: [`one_mount`] before the copy, and again after
-/// it, so a mount that appeared meanwhile fails the copy (and the copy is removed). A held data
-/// directory must also still be at its location once copied.
+/// it, so a mount that appeared meanwhile fails the copy (and the copy is removed). A copy that
+/// fails is checked too: a mount found then is the refusal, else the copy's own error stands.
+/// A held data directory must also still be at its location once copied.
 fn copy_one_mount(tree: Tree, dst: &Path) -> Result<Copied> {
     one_mount(tree)?;
-    let copied = copy_tree(&tree.path(), dst)?;
+    let copied = match copy_tree(&tree.path(), dst) {
+        Ok(copied) => copied,
+        Err(e) => {
+            remove_tree(dst);
+            return Err(match tree.nested_mount() {
+                Ok(Some(n)) => mounted_in(tree, &n),
+                _ => e,
+            });
+        }
+    };
     // The copy is made by path: a directory put at the location in place of the held one is
     // caught here. Not caught: one put there and moved back away while copying; anchoring the
     // copy itself on the held directory is the follow-up (#72).
@@ -880,8 +892,30 @@ fn sources_on_one_mount(services: &[String], dirs: &[DataDir]) -> Result<()> {
 }
 
 /// Every planned data directory may be replaced (see [`replaceable`]).
+/// One that was absent must still be: a mount put at its name is refused as one, anything else
+/// put there as `swap_in` refuses it.
 fn all_replaceable(plan: &[(String, SnapService, DataDir)]) -> Result<()> {
-    plan.iter().try_for_each(|(service, _, data)| data.held.as_ref().map_or(Ok(()), |held| replaceable(service, &data.location, held)))
+    plan.iter().try_for_each(|(service, _, data)| match data.held.as_ref() {
+        Some(held) => replaceable(service, &data.location, held),
+        None if fs::symlink_metadata(&data.location).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) => Ok(()),
+        None => match named_mount_point(&data.location) {
+            Ok(Some(differs)) => Err(StackError::new(
+                "snapshot_unsupported",
+                format!("{service}'s data directory {} is a mount point ({differs}) put there since it was checked; Stack never replaces a mount", data.location.display()),
+            )
+            .hint("unmount it before restoring")),
+            _ => Err(StackError::new("snapshot_failed", format!("something was put at {} since it was checked; nothing was replaced", data.location.display()))),
+        },
+    })
+}
+
+/// How what is at `path` is mounted differently from its parent (see [`datadirs::named_mount_point`]).
+fn named_mount_point(path: &Path) -> std::io::Result<Option<String>> {
+    #[cfg(test)]
+    if let Some(boundary) = BOUNDARY.with(|b| b.borrow().clone()) {
+        return datadirs::named_mount_point_within(path, &*boundary);
+    }
+    datadirs::named_mount_point(path)
 }
 
 /// A restore that changed nothing (see [`unchanged`]), keeping a refusal's own code: what the
@@ -2056,7 +2090,8 @@ mod tests {
         let e = restore_services(&r.ctx, "base", &r.snapshot, &plan, &mut Vec::new()).unwrap_err();
         assert_eq!(e.code, "snapshot_failed", "{e}");
         assert!(e.message.contains("replaced since it was checked"), "{e}");
-        assert_eq!(Restore::outcomes(&e), pairs(&[("db", "rolled_back"), ("cache", "unchanged")]));
+        // Found by the checks before anything is journaled: nothing was swapped at all.
+        assert_eq!(Restore::outcomes(&e), pairs(&[("db", "unchanged"), ("cache", "unchanged")]));
         assert_eq!(r.contents(), ["old-db", "intruder"], "what replaced it is left alone");
     }
 
@@ -2804,6 +2839,26 @@ mod tests {
         }
     }
 
+    /// The kernel's answers, until which mount an entry is on cannot be told any more after the
+    /// `after`-th question.
+    struct AnsweredUntil {
+        after: usize,
+        asked: std::cell::Cell<usize>,
+    }
+
+    impl datadirs::imp_boundary::Boundary for AnsweredUntil {
+        fn mount(&self, dir: &std::os::fd::OwnedFd, st: &libc::stat) -> std::io::Result<datadirs::imp_boundary::Mount> {
+            datadirs::imp_boundary::Kernel.mount(dir, st)
+        }
+        fn entry_mount(&self, dir: &std::os::fd::OwnedFd, name: &std::ffi::CStr, st: &libc::stat) -> std::io::Result<datadirs::imp_boundary::Mount> {
+            self.asked.set(self.asked.get() + 1);
+            if self.asked.get() > self.after {
+                return Err(std::io::Error::from_raw_os_error(libc::EIO));
+            }
+            datadirs::imp_boundary::Kernel.entry_mount(dir, name, st)
+        }
+    }
+
     /// `db`'s recorded data directory with a subdirectory, held as a save holds it.
     fn held_data() -> (Restore, DataDir) {
         let r = Restore::new(&["db"], true);
@@ -2985,6 +3040,104 @@ mod tests {
         assert_eq!(r.contents(), ["old-db", "old-cache"]);
         assert_eq!(r.identities(), before);
         assert!(r.leftovers().is_empty() && r.journal().is_none(), "both copies are discarded: {:?}", r.leftovers());
+    }
+
+    /// The kernel's answers, each with a mount id, except that the directory with the inode
+    /// `at`, as named in its parent (not as held open), is on another mount (a bind mount of
+    /// itself) from the `after`-th question on.
+    struct NamedBind {
+        at: u64,
+        after: usize,
+        asked: std::cell::Cell<usize>,
+    }
+
+    impl datadirs::imp_boundary::Boundary for NamedBind {
+        fn mount(&self, dir: &std::os::fd::OwnedFd, st: &libc::stat) -> std::io::Result<datadirs::imp_boundary::Mount> {
+            let real = datadirs::imp_boundary::Kernel.mount(dir, st)?;
+            Ok(datadirs::imp_boundary::Mount { id: real.id.or(Some(0)), ..real })
+        }
+        fn entry_mount(&self, dir: &std::os::fd::OwnedFd, name: &std::ffi::CStr, st: &libc::stat) -> std::io::Result<datadirs::imp_boundary::Mount> {
+            let real = datadirs::imp_boundary::Kernel.entry_mount(dir, name, st)?;
+            let real = datadirs::imp_boundary::Mount { id: real.id.or(Some(0)), ..real };
+            #[allow(clippy::unnecessary_cast, clippy::useless_conversion)]
+            if st.st_ino as u64 == self.at {
+                self.asked.set(self.asked.get() + 1);
+                if self.asked.get() > self.after {
+                    return Ok(datadirs::imp_boundary::Mount { id: real.id.map(|i| i + 1000), ..real });
+                }
+            }
+            Ok(real)
+        }
+    }
+
+    #[test]
+    fn a_data_directory_bound_on_itself_while_a_restore_copies_is_refused_before_the_journal() {
+        use std::os::unix::fs::MetadataExt;
+        let r = Restore::new(&["db", "cache"], true);
+        let before = r.identities();
+        // Its name is asked about once by the first pass, and is a mount point by the check
+        // once copied; the directory held open still answers its old mount.
+        let at = fs::metadata(r.target("cache")).unwrap().ino();
+        let _b = Boundary::set(NamedBind { at, after: 1, asked: Default::default() });
+        let e = r.run().unwrap_err();
+        assert_eq!(e.code, "snapshot_unsupported", "{e}");
+        assert!(e.message.starts_with(&format!("cache's data directory {} is a mount point (", r.target("cache").display())), "{e}");
+        assert_eq!(Restore::outcomes(&e), pairs(&[("db", "unchanged"), ("cache", "unchanged")]));
+        assert_eq!(r.contents(), ["old-db", "old-cache"]);
+        assert_eq!(r.identities(), before, "db is untouched too");
+        assert!(r.leftovers().is_empty() && r.journal().is_none(), "{:?}", r.leftovers());
+    }
+
+    #[test]
+    fn a_data_directory_that_appears_while_a_restore_copies_is_refused_before_the_journal() {
+        for mounted in [true, false] {
+            let r = Restore::new(&["db", "cache"], false);
+            let plan = r.plan(&plain());
+            assert!(plan.iter().all(|(_, _, d)| d.held.is_none()));
+            // Put at cache's place once checked absent: a mount point, or just a directory.
+            fs::create_dir_all(r.target("cache")).unwrap();
+            let target = r.target("cache");
+            let at: Vec<(&Path, bool, usize)> = if mounted { vec![(&target, true, 0)] } else { Vec::new() };
+            let _b = Boundary::set(datadirs::tests::Mounted::new(&at));
+            let e = restore_services(&r.ctx, "base", &r.snapshot, &plan, &mut Vec::new()).unwrap_err();
+            if mounted {
+                assert_eq!(e.code, "snapshot_unsupported", "{e}");
+                assert!(e.message.contains("is a mount point") && e.message.contains("put there since it was checked"), "{e}");
+            } else {
+                assert_eq!(e.code, "snapshot_failed", "{e}");
+                assert!(e.message.contains("something was put at"), "{e}");
+            }
+            assert_eq!(Restore::outcomes(&e), pairs(&[("db", "unchanged"), ("cache", "unchanged")]));
+            assert!(!r.target("db").exists() && fs::read_dir(r.target("cache")).unwrap().next().is_none(), "nothing was put in place");
+            assert!(r.leftovers().is_empty() && r.journal().is_none(), "{:?}", r.leftovers());
+        }
+    }
+
+    #[test]
+    fn a_copy_that_fails_on_a_mount_is_refused_as_one_and_otherwise_keeps_its_error() {
+        // The copy fails (nowhere to put it); a mount over `sub` from after the check before
+        // the copy (which asks about it twice) is what the failure is reported as. With none,
+        // or with a check that cannot finish, the copy's own error stands.
+        for case in ["mounted", "none", "unanswerable"] {
+            let (r, data) = held_data();
+            let dst = r.ctx.state.join("missing/copy");
+            let sub = data.location.join("sub");
+            let _b = match case {
+                "mounted" => Boundary::set(datadirs::tests::Mounted::new(&[(&sub, false, 2)])),
+                "none" => Boundary::set(datadirs::tests::Mounted::new(&[])),
+                // The check before the copy asks about its four entries, then no more answers.
+                _ => Boundary::set(AnsweredUntil { after: 4, asked: Default::default() }),
+            };
+            let e = copy_one_mount(tree(&data), &dst).unwrap_err();
+            if case == "mounted" {
+                assert_eq!(e.code, "snapshot_unsupported", "{e}");
+                assert!(e.message.contains("sub is a mount point"), "{e}");
+            } else {
+                assert_eq!(e.code, "io", "the copy's own error: {e}");
+                assert!(e.message.contains("missing") && !e.message.contains("mount point") && !e.message.contains("checking"), "{e}");
+            }
+            assert!(!dst.exists());
+        }
     }
 
     #[test]

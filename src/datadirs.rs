@@ -309,9 +309,9 @@ pub fn hold(entry: &Entry) -> Found {
 }
 
 #[cfg(unix)]
-pub use imp::{exchange, nested_mount_below, remove_tree, Held, Nested, Swapped};
+pub use imp::{exchange, named_mount_point, nested_mount_below, remove_tree, Held, Nested, Swapped};
 #[cfg(all(unix, test))]
-pub(crate) use imp::{nested_mount_below_within, NO_EXCHANGE};
+pub(crate) use imp::{named_mount_point_within, nested_mount_below_within, NO_EXCHANGE};
 /// How data removal learns which mount a directory is on, for tests to stand in for the kernel.
 #[cfg(all(unix, test))]
 pub(crate) mod imp_boundary {
@@ -662,7 +662,9 @@ mod imp {
         }
 
         /// How the held directory's mount differs from its parent's when it is a mount point
-        /// itself; `None` when it is on its parent's mount.
+        /// itself, judged both as held open and as its name in the held parent now says (a mount
+        /// put at the name since it was opened, even of the directory itself); `None` when it is
+        /// on its parent's mount. An error when the name no longer is the held directory.
         pub fn mount_point(&self) -> io::Result<Option<String>> {
             self.mount_point_within(&Kernel)
         }
@@ -671,7 +673,15 @@ mod imp {
         pub(crate) fn mount_point_within(&self, boundary: &dyn Boundary) -> io::Result<Option<String>> {
             let mount = boundary.mount(&self.dir, &fstat(&self.dir)?)?;
             let parent = boundary.mount(&self.parent, &fstat(&self.parent)?)?;
-            Ok((!mount.same(&parent)).then(|| mount.differs(&parent)))
+            if !mount.same(&parent) {
+                return Ok(Some(mount.differs(&parent)));
+            }
+            let st = stat_at(&self.parent, &self.name)?;
+            if id(&st) != self.identity {
+                return Err(io::Error::other("the data directory was replaced since it was checked"));
+            }
+            let named = boundary.entry_mount(&self.parent, &self.name, &st)?;
+            Ok((!named.same(&parent)).then(|| named.differs(&parent)))
         }
 
         /// The first entry under the held directory on another mount than the directory itself,
@@ -734,6 +744,24 @@ mod imp {
         }
     }
 
+    /// How what is at `path` now (an absolute path) is mounted differently from the directory
+    /// holding it, judged as named there; `None` when on that directory's mount. An error when
+    /// nothing is there or it cannot be told.
+    pub fn named_mount_point(path: &Path) -> io::Result<Option<String>> {
+        named_mount_point_within(path, &Kernel)
+    }
+
+    pub(crate) fn named_mount_point_within(path: &Path, boundary: &dyn Boundary) -> io::Result<Option<String>> {
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{} names nothing", path.display())));
+        };
+        let parent = open_at(None, &cstring(parent.as_os_str())?, libc::O_RDONLY | libc::O_DIRECTORY)?;
+        let name = cstring(name)?;
+        let st = stat_at(&parent, &name)?;
+        let (at, holding) = (boundary.entry_mount(&parent, &name, &st)?, boundary.mount(&parent, &fstat(&parent)?)?);
+        Ok((!at.same(&holding)).then(|| at.differs(&holding)))
+    }
+
     /// The first entry on another mount than the directory `root` itself (opened without
     /// following a link there): each directory on the way to `below` (relative, plain names),
     /// that directory itself, or anything under it, as [`Held::nested_mount`] checks; `at` is
@@ -753,12 +781,12 @@ mod imp {
             at.push(part);
             let name = cstring(part)?;
             let st = stat_at(&dir, &name).map_err(|e| io::Error::new(e.kind(), format!("{} cannot be checked ({e})", root.join(&at).display())))?;
-            if !is(&st, libc::S_IFDIR) {
-                return Err(io::Error::other(format!("{} is not a directory", root.join(&at).display())));
-            }
             let entry = boundary.entry_mount(&dir, &name, &st)?;
             if !entry.same(&within.mount) {
                 return Ok(Some(Nested { differs: entry.differs(&within.mount), at, mode: Walk::Check }));
+            }
+            if !is(&st, libc::S_IFDIR) {
+                return Err(io::Error::other(format!("{} is not a directory", root.join(&at).display())));
             }
             let child = open_at(Some(&dir), &name, libc::O_RDONLY | libc::O_DIRECTORY)?;
             let opened = fstat(&child)?;
@@ -962,10 +990,8 @@ mod imp {
             let shown = at.join(OsStr::from_bytes(name.as_bytes()));
             let refuse = |mount: &Mount| io::Error::other(Nested { at: shown.clone(), differs: mount.differs(&within.mount), mode });
             if directory {
-                let named = match within.boundary.entry_mount(dir, &name, &st) {
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                    other => other?,
-                };
+                // A directory gone since it was looked at stops the walk, as opening it would.
+                let named = within.boundary.entry_mount(dir, &name, &st)?;
                 if !named.same(&within.mount) {
                     if mode == Walk::Size {
                         continue;
@@ -1052,6 +1078,11 @@ pub enum Swapped {
 pub struct Nested {
     pub at: PathBuf,
     pub differs: String,
+}
+
+#[cfg(not(unix))]
+pub fn named_mount_point(_: &Path) -> std::io::Result<Option<String>> {
+    Err(std::io::Error::other("not supported"))
 }
 
 #[cfg(not(unix))]
@@ -1529,6 +1560,54 @@ pub(crate) mod tests {
         std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(n.unwrap().unwrap().at, Path::new("sub"));
         assert!(e.unwrap_err().to_string().contains("sub inside it is a mount point"));
+        assert!(intact(&parent));
+    }
+
+    /// A file mounted over at a stored service root: judged a mount before it is found to be no
+    /// directory.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_mounted_on_the_way_down_is_a_mount_not_a_wrong_type() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("data")).unwrap();
+        std::fs::write(root.path().join("data/svc"), b"x").unwrap();
+        let below = Path::new("data/svc");
+        assert!(imp::nested_mount_below_within(root.path(), below, &Mounted::new(&[])).unwrap_err().to_string().contains("is not a directory"));
+        let m = Mounted::new(&[(&root.path().join("data/svc"), false, 0)]);
+        assert_eq!(imp::nested_mount_below_within(root.path(), below, &m).unwrap().unwrap().at, below);
+    }
+
+    /// The kernel's answers, except that the directory with the inode `at` is gone by the time
+    /// its mount is asked as named.
+    #[cfg(unix)]
+    struct Vanishing(u64);
+
+    #[cfg(unix)]
+    impl imp::Boundary for Vanishing {
+        fn mount(&self, dir: &std::os::fd::OwnedFd, st: &libc::stat) -> std::io::Result<imp::Mount> {
+            imp::Kernel.mount(dir, st)
+        }
+        fn entry_mount(&self, dir: &std::os::fd::OwnedFd, name: &std::ffi::CStr, st: &libc::stat) -> std::io::Result<imp::Mount> {
+            #[allow(clippy::unnecessary_cast, clippy::useless_conversion)]
+            if st.st_ino as u64 == self.0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+            }
+            imp::Kernel.entry_mount(dir, name, st)
+        }
+    }
+
+    /// A directory gone between being looked at and its mount being asked stops the check:
+    /// nothing is removed.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_that_vanishes_during_the_check_refuses_the_removal() {
+        use std::os::unix::fs::MetadataExt;
+        let root = tempfile::tempdir().unwrap();
+        let (parent, entry) = recorded(root.path());
+        let gone = Vanishing(std::fs::metadata(parent.join("data/sub")).unwrap().ino());
+        let found = held(hold(&entry));
+        assert_eq!(found.nested_mount_within(&gone).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(found.remove_within(Some(".stack-checkout"), &gone).unwrap_err().kind(), std::io::ErrorKind::NotFound);
         assert!(intact(&parent));
     }
 
