@@ -491,13 +491,17 @@ mod tests {
             (206, b"partial-archive".as_slice(), false),
             (200, b"archive-bytes".as_slice(), true),
         ] {
-            // A rejected reply advertises 1 KiB more than it sends before closing, so reading its
-            // body would fail on EOF instead of passing.
-            let mut response = format!(
-                "HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len() + if expected_ok { 0 } else { 1024 }
-            )
-            .into_bytes();
+            // 204 and 304 have no body (ureq reads none, whatever the headers say, and RFC 9110
+            // forbids Content-Length on a 204), so they are sent without a length and prove only
+            // that the status is rejected. The 404 and 206 replies advertise 1 KiB more than they
+            // send before closing: reading their body would fail on EOF, so passing proves the
+            // status is checked before the body is read. 200 sends exactly its length.
+            let length = match status {
+                204 | 304 => String::new(),
+                _ => format!("Content-Length: {}\r\n", body.len() + if expected_ok { 0 } else { 1024 }),
+            };
+            let mut response =
+                format!("HTTP/1.1 {status} Fixture\r\n{length}Connection: close\r\n\r\n").into_bytes();
             response.extend_from_slice(body);
             let fixture = OneShotFixture::spawn(response);
             let result = download_with(&format!("http://{}/mise.tar.gz", fixture.addr), direct_download_config());

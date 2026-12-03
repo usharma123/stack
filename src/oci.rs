@@ -657,8 +657,10 @@ impl<In: Transport, C: Connector<()>> Connector<In> for BoundedTcpConnector<C> {
         //
         // The later addresses' reserve is a share of the *original* budget, so an earlier address
         // that overruns its cap (a refusal or timeout that comes back late) takes the shortfall
-        // out of the next address, at worst down to the 10 ms floor, while the addresses after it
-        // keep their shares. Rebalancing that shortfall was evaluated for #76 and not adopted: it
+        // out of the next address while that address's cap has room above the 10 ms floor; the
+        // addresses after it keep their shares only that far. A larger overrun shrinks later caps
+        // too: a1 back at 900 ms leaves a2 the 10 ms floor and, once a2 stalls, a3 23.3 ms of its
+        // 133.3 ms share. Rebalancing that shortfall was evaluated for #76 and not adopted: it
         // is zero-sum, so any redistribution times out a later fallback that connects today. With
         // 4 addresses and 1 s, a1 back at 750 ms leaves a2 50 ms and a3 133 ms; an a3 that needs
         // 120 ms connects at 920 ms, which spreading the shortfall over a2 and a3 (92 ms each)
@@ -3857,11 +3859,12 @@ mod tests {
         use std::collections::VecDeque;
         use ureq::unversioned::resolver::Resolver as UreqResolver;
 
-        /// a1 takes 750 ms whatever its cap and times out; later attempts wait as ureq 3.5.2's
+        /// a1 takes `first` whatever its cap and times out; later attempts wait as ureq 3.5.2's
         /// socket connect does (cap converted with `(secs * 1000.0) as u64`, at least 10 ms),
         /// connecting if they need no more than that (`needs`, from a2 on; absent = stall).
         #[derive(Debug)]
         struct LateFirst {
+            first: Duration,
             clock: Arc<std::sync::Mutex<UreqInstant>>,
             caps: Arc<std::sync::Mutex<Vec<Duration>>>,
             needs: std::sync::Mutex<VecDeque<Duration>>,
@@ -3879,7 +3882,7 @@ mod tests {
                 let mut caps = self.caps.lock().unwrap();
                 caps.push(cap);
                 let waits = if caps.len() == 1 {
-                    Duration::from_millis(750)
+                    self.first
                 } else {
                     Duration::from_millis((cap.as_secs_f64() * 1000.0) as u64).max(Duration::from_millis(10))
                 };
@@ -3898,11 +3901,12 @@ mod tests {
             }
         }
 
-        let run = |needs: Vec<Duration>| {
+        let run = |first: Duration, needs: Vec<Duration>| {
             let start = UreqInstant::now();
             let clock = Arc::new(std::sync::Mutex::new(start));
             let caps = Arc::new(std::sync::Mutex::new(Vec::new()));
             let connector = BoundedTcpConnector::new(LateFirst {
+                first,
                 clock: clock.clone(),
                 caps: caps.clone(),
                 needs: std::sync::Mutex::new(VecDeque::from(needs)),
@@ -3946,16 +3950,21 @@ mod tests {
 
         // Four addresses, 1 s: shares 533.3 / 266.7 / 133.3 / 66.7 ms. a1 comes back at 750 ms,
         // 216.7 ms past its cap; a2 absorbs all of it (50 ms), a3 and a4 keep their shares.
-        let (res, caps, elapsed) = run(vec![]);
+        let (res, caps, elapsed) = run(Duration::from_millis(750), vec![]);
         assert!(matches!(res, Err(ureq::Error::Timeout(_))), "{res:?}");
         assert_eq!(ms(&caps), vec![533, 50, 133, 67], "{caps:?}");
         assert_eq!(elapsed, Duration::from_secs(1));
 
         // So an a3 that needs 120 ms still connects, at 920 ms.
-        let (res, caps, elapsed) = run(vec![Duration::MAX, Duration::from_millis(120)]);
+        let (res, caps, elapsed) = run(Duration::from_millis(750), vec![Duration::MAX, Duration::from_millis(120)]);
         assert!(res.is_ok(), "{res:?}, caps {caps:?}");
         assert_eq!(caps.len(), 3, "{caps:?}");
         assert_eq!(elapsed, Duration::from_millis(920));
+
+        // A larger overrun reaches past the next address: a1 back at 900 ms leaves a2 the 10 ms
+        // floor (90 ms reserved), and after a2 stalls a3 gets 90 - 66.7 = 23.3 ms.
+        let (_, caps, _) = run(Duration::from_millis(900), vec![]);
+        assert_eq!(ms(&caps[..3]), vec![533, 10, 23], "{caps:?}");
     }
 
     #[derive(Debug)]
