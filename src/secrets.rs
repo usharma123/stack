@@ -994,6 +994,25 @@ mod tests {
         assert!(!serde_json::to_string(&e).unwrap().contains("fake-"));
     }
 
+    /// Issue #84: compile knows only the postgres and redis endpoint names, so a grant for an
+    /// endpoint another preset exports (`NATS_URL`) passes compile. At run time the provider's
+    /// environment holds the key, so `protected` is true for it; a stored value under that name
+    /// must still be refused and never injected over the provider's value.
+    #[test]
+    fn a_stored_value_under_a_name_the_provider_sets_is_refused_at_run_time() {
+        let fake = "fake-nats-url-never-inject-0001";
+        let s = stored(&[("NATS_URL", fake)]);
+        let never = || -> Result<Option<Request<'static>>> { panic!("fnox was asked for a key the store holds") };
+        let provider_sets = |k: &str| k == "NATS_URL";
+        for captured in [true, false] {
+            let e = resolve(Some(&s), &grant(&["NATS_URL"], captured), never, provider_sets).unwrap_err();
+            assert_eq!(e.code, "invalid_secret");
+            assert_eq!(e.details, vec![json!({ "key": "NATS_URL", "operation": "set", "reason": "protected: stack controls this variable" })]);
+            let text = serde_json::to_string(&e).unwrap() + &e.to_string() + &format!("{e:?}");
+            assert!(!text.contains(fake), "{text}");
+        }
+    }
+
     #[test]
     fn stored_values_pass_the_same_captured_rules_and_ad_hoc_mcp_cannot_use_them() {
         let none = |_: &str| false;
