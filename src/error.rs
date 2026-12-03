@@ -377,7 +377,7 @@ codes! {
         "Remove it with `stack snapshot rm <name>` and save it again.";
     "snapshot_not_found", false, [], "This project has no snapshot of that name.",
         "Run `stack snapshot list` to see the names, or save one with `stack snapshot save <name>`.";
-    "snapshot_unsupported", false, [], "The service or its data directory cannot be snapshotted (only postgres and redis data in real directories).",
+    "snapshot_unsupported", false, [], "The service or its data directory cannot be snapshotted (only postgres and redis data in real directories on one filesystem, with no mount inside).",
         "Use the service's own dump and restore tools through `stack exec` instead.";
     "source_invalid", false, [], "A bundle source or publish target is malformed.",
         "Use a valid source, such as path:../b, git+https://...?ref=v1 or oci:<registry>/<repo>:<tag>.";

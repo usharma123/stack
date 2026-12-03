@@ -739,6 +739,196 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<Copied> {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests answer which mount each directory is on in place of the kernel.
+    static BOUNDARY: std::cell::RefCell<Option<std::rc::Rc<dyn datadirs::imp_boundary::Boundary>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A tree a snapshot copies, and the mount it must be on.
+#[derive(Clone, Copy)]
+enum Tree<'a> {
+    /// A data directory at this location, held open: on its own mount.
+    Held(&'a Path, &'a datadirs::Held),
+    /// A service's data in the snapshot generation at this directory (`data/<service>`): on
+    /// the generation directory's mount, `data` and `data/<service>` included.
+    Stored(&'a Path, &'a str),
+}
+
+impl Tree<'_> {
+    /// Where it is copied from.
+    fn path(&self) -> PathBuf {
+        match self {
+            Tree::Held(location, _) => location.to_path_buf(),
+            Tree::Stored(generation, service) => generation.join("data").join(service),
+        }
+    }
+
+    /// The first entry on another mount than the tree's own (see [`datadirs::Held::nested_mount`]),
+    /// below [`Tree::root`].
+    fn nested_mount(&self) -> std::io::Result<Option<datadirs::Nested>> {
+        #[cfg(test)]
+        if let Some(boundary) = BOUNDARY.with(|b| b.borrow().clone()) {
+            return match self {
+                Tree::Held(_, held) => held.nested_mount_within(&*boundary),
+                Tree::Stored(generation, service) => datadirs::nested_mount_below_within(generation, &Path::new("data").join(service), &*boundary),
+            };
+        }
+        match self {
+            Tree::Held(_, held) => held.nested_mount(),
+            Tree::Stored(generation, service) => datadirs::nested_mount_below(generation, &Path::new("data").join(service)),
+        }
+    }
+
+    /// What [`Tree::nested_mount`]'s entries are below.
+    fn root(&self) -> &Path {
+        match self {
+            Tree::Held(location, _) => location,
+            Tree::Stored(generation, _) => generation,
+        }
+    }
+}
+
+/// How `held`'s mount differs from its parent's when it is a mount point itself.
+fn mount_point(held: &datadirs::Held) -> std::io::Result<Option<String>> {
+    #[cfg(test)]
+    if let Some(boundary) = BOUNDARY.with(|b| b.borrow().clone()) {
+        return held.mount_point_within(&*boundary);
+    }
+    held.mount_point()
+}
+
+/// Nothing in `tree` is on another mount than its own: `snapshot_unsupported` naming the first
+/// entry that is, an I/O error when that cannot be told.
+fn one_mount(tree: Tree) -> Result<()> {
+    match tree.nested_mount() {
+        Ok(None) => Ok(()),
+        Ok(Some(n)) => Err(mounted_in(tree, &n)),
+        Err(e) => Err(io_error(format!("checking {} for mounts inside it", tree.path().display()), e)),
+    }
+}
+
+/// The refusal of `tree` for the mount `n` in it.
+fn mounted_in(tree: Tree, n: &datadirs::Nested) -> StackError {
+    StackError::new("snapshot_unsupported", format!("{} is a mount point ({}); Stack copies only data directories on one filesystem", tree.root().join(&n.at).display(), n.differs))
+        .hint("unmount what is mounted inside the data directory, or use the service's own dump and restore tools")
+}
+
+/// [`copy_tree`] of a tree on one filesystem: [`one_mount`] before the copy, and again after
+/// it, so a mount that appeared meanwhile fails the copy (and the copy is removed). A copy that
+/// fails is checked too: a mount found then is the refusal, else the copy's own error stands.
+/// A held data directory must also still be at its location once copied.
+fn copy_one_mount(tree: Tree, dst: &Path) -> Result<Copied> {
+    one_mount(tree)?;
+    let copied = match copy_tree(&tree.path(), dst) {
+        Ok(copied) => copied,
+        Err(e) => {
+            remove_tree(dst);
+            return Err(match tree.nested_mount() {
+                Ok(Some(n)) => mounted_in(tree, &n),
+                _ => e,
+            });
+        }
+    };
+    // The copy is made by path: a directory put at the location in place of the held one is
+    // caught here. Not caught: one put there and moved back away while copying; anchoring the
+    // copy itself on the held directory is the follow-up (#72).
+    if let Tree::Held(location, held) = tree {
+        if !held.still_at(location) {
+            remove_tree(dst);
+            return Err(StackError::new("snapshot_failed", format!("{} was replaced while it was copied; nothing was saved from it", location.display()))
+                .hint("make sure nothing else changes the data directory, then retry"));
+        }
+    }
+    one_mount(tree).inspect_err(|_| remove_tree(dst))?;
+    Ok(copied)
+}
+
+/// The data directory `held` at `location` copied to `dst` (which must not exist) as a save
+/// copies it: how it was copied. For the real-kernel tests.
+#[doc(hidden)]
+pub fn copy_data_dir(location: &Path, held: &datadirs::Held, dst: &Path) -> Result<&'static str> {
+    copy_one_mount(Tree::Held(location, held), dst).map(|c| c.how)
+}
+
+/// `service`'s data in the snapshot generation at `generation` is on the generation's mount,
+/// as a restore checks it. For the real-kernel tests.
+#[doc(hidden)]
+pub fn stored_on_one_mount(generation: &Path, service: &str) -> Result<()> {
+    one_mount(Tree::Stored(generation, service))
+}
+
+/// `service`'s data directory, `held` at `location`, may be replaced by a restore: it is no
+/// mount point itself, and holds none. `snapshot_unsupported` otherwise, an I/O error when that
+/// cannot be told. Public for the real-kernel tests.
+#[doc(hidden)]
+pub fn replaceable(service: &str, location: &Path, held: &datadirs::Held) -> Result<()> {
+    let refused = |message: String| StackError::new("snapshot_unsupported", message).hint("unmount it before restoring");
+    match mount_point(held) {
+        Ok(None) => {}
+        Ok(Some(differs)) => return Err(refused(format!("{service}'s data directory {} is a mount point ({differs}); Stack never replaces a mount", location.display()))),
+        Err(e) => return Err(io_error(format!("which mount {} is on cannot be told", location.display()), e)),
+    }
+    match Tree::Held(location, held).nested_mount() {
+        Ok(None) => Ok(()),
+        Ok(Some(n)) => Err(refused(format!(
+            "{} inside {service}'s data directory is a mount point ({}); Stack never replaces a data directory that holds a mount",
+            location.join(&n.at).display(),
+            n.differs
+        ))),
+        Err(e) => Err(io_error(format!("checking {} for mounts inside it", location.display()), e)),
+    }
+}
+
+/// Each service's data directory exists and holds no mount (see [`one_mount`]).
+fn sources_on_one_mount(services: &[String], dirs: &[DataDir]) -> Result<()> {
+    for (service, data) in services.iter().zip(dirs) {
+        let Some(held) = data.held.as_ref() else {
+            return Err(StackError::new("snapshot_failed", format!("'{service}' has no data yet ({} does not exist)", data.dir.display())).hint("run `stack up` first"));
+        };
+        one_mount(Tree::Held(&data.location, held))?;
+    }
+    Ok(())
+}
+
+/// Every planned data directory may be replaced (see [`replaceable`]).
+/// One that was absent must still be: a mount put at its name is refused as one, anything else
+/// put there as `swap_in` refuses it.
+fn all_replaceable(plan: &[(String, SnapService, DataDir)]) -> Result<()> {
+    plan.iter().try_for_each(|(service, _, data)| match data.held.as_ref() {
+        Some(held) => replaceable(service, &data.location, held),
+        None if fs::symlink_metadata(&data.location).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) => Ok(()),
+        None => match named_mount_point(&data.location) {
+            Ok(Some(differs)) => Err(StackError::new(
+                "snapshot_unsupported",
+                format!("{service}'s data directory {} is a mount point ({differs}) put there since it was checked; Stack never replaces a mount", data.location.display()),
+            )
+            .hint("unmount it before restoring")),
+            _ => Err(StackError::new("snapshot_failed", format!("something was put at {} since it was checked; nothing was replaced", data.location.display()))),
+        },
+    })
+}
+
+/// How what is at `path` is mounted differently from its parent (see [`datadirs::named_mount_point`]).
+fn named_mount_point(path: &Path) -> std::io::Result<Option<String>> {
+    #[cfg(test)]
+    if let Some(boundary) = BOUNDARY.with(|b| b.borrow().clone()) {
+        return datadirs::named_mount_point_within(path, &*boundary);
+    }
+    datadirs::named_mount_point(path)
+}
+
+/// A restore that changed nothing (see [`unchanged`]), keeping a refusal's own code: what the
+/// snapshot or a data directory holds cannot be copied or replaced.
+fn refused_unchanged(cause: StackError, services: Vec<Value>) -> StackError {
+    let code = cause.code;
+    let mut e = unchanged(cause, services);
+    if code == "snapshot_unsupported" {
+        e.code = code;
+    }
+    e
+}
+
 /// What [`copy_dir`] did with each file: cloned it (`shared`), or wrote it again (`copied`
 /// files, of `bytes` in logical size).
 #[derive(Debug, Default)]
@@ -1234,6 +1424,11 @@ fn restore_services(ctx: &Ctx, name: &str, snapshot: &Path, plan: &[(String, Sna
     let token = first.token.clone();
     let path = journal_path(&ctx.state, &ctx.root);
     let untouched = || plan.iter().map(|(s, _, d)| json!({ "service": s, "outcome": "unchanged", "data_dir": d.dir })).collect::<Vec<_>>();
+    // Every data directory may be replaced, and every snapshot copy is of one filesystem,
+    // before anything is copied.
+    if let Err(e) = all_replaceable(plan).and_then(|()| plan.iter().try_for_each(|(service, _, _)| one_mount(Tree::Stored(snapshot, service)))) {
+        return Err(refused_unchanged(e, untouched()));
+    }
     // 1. Every copy, before anything is replaced.
     let mut swaps: Vec<Swap> = Vec::new();
     let mut copies = Vec::new();
@@ -1241,19 +1436,25 @@ fn restore_services(ctx: &Ctx, name: &str, snapshot: &Path, plan: &[(String, Sna
         let parent = data.location.parent().expect("checked absolute with a parent");
         let label = data.location.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let fresh = unique(parent, &format!(".{label}.stack-restore"));
-        let copied = fs::create_dir_all(parent).map_err(|e| io_error(parent.display(), e)).and_then(|()| copy_tree(&snapshot.join("data").join(service), &fresh));
+        let copied = fs::create_dir_all(parent).map_err(|e| io_error(parent.display(), e)).and_then(|()| copy_one_mount(Tree::Stored(snapshot, service), &fresh));
         let new = copied.and_then(|how| dir_at(&fresh).map(|id| (how, id)).ok_or_else(|| StackError::new("snapshot_failed", format!("the copy at {} is gone", fresh.display()))));
         let (how, new) = match new {
             Ok(v) => v,
             Err(e) => {
                 remove_tree(&fresh);
                 swaps.iter().for_each(|s| discard(&s.fresh, s.new));
-                return Err(unchanged(e, untouched()));
+                return Err(refused_unchanged(e, untouched()));
             }
         };
         let old = data.held.as_ref().map(datadirs::Held::identity);
         swaps.push(Swap { service: service.clone(), dir: data.dir.clone(), target: data.location.clone(), fresh, aside: unique(parent, &format!(".{label}.stack-old")), old, new });
         copies.push(how);
+    }
+    // Checked again once copied: a mount put in a data directory meanwhile refuses it before
+    // anything is journaled (one put there later still meets `swap_in`'s check of the root).
+    if let Err(e) = all_replaceable(plan) {
+        swaps.iter().for_each(|s| discard(&s.fresh, s.new));
+        return Err(refused_unchanged(e, untouched()));
     }
     // 2. The journal.
     let markers = plan.iter().zip(&swaps).map(|((service, snap, data), swap)| (service.clone(), restored_marker(name, snap, DirIdentity { location: data.location.clone(), identity: swap.new }))).collect();
@@ -1399,13 +1600,12 @@ pub fn save(ctx: &Ctx, name: &str, named: &[String], force: bool) -> Result<Snap
             let markers = init_tasks::read_markers(&ctx.state, &ctx.root)?;
             let mut meta = Meta { name: name.to_string(), format: 1, project: project.id.clone(), created_at: now(), source: ctx.root.clone(), services: IndexMap::new() };
             let mut copied = Vec::new();
-            for service in &services {
-                let data = data_dir(ctx, statuses, service)?;
-                if !data.exists {
-                    return Err(StackError::new("snapshot_failed", format!("'{service}' has no data yet ({} does not exist)", data.dir.display()))
-                        .hint("run `stack up` first"));
-                }
-                let copy = copy_tree(&data.location, &tmp.join("data").join(service))?;
+            // Every service's data directory is checked before any is copied.
+            let dirs = services.iter().map(|service| data_dir(ctx, statuses, service)).collect::<Result<Vec<_>>>()?;
+            sources_on_one_mount(&services, &dirs)?;
+            for (service, data) in services.iter().zip(&dirs) {
+                let held = data.held.as_ref().expect("checked to exist");
+                let copy = copy_one_mount(Tree::Held(&data.location, held), &tmp.join("data").join(service))?;
                 warnings.extend(full_copy_warning(service, copy));
                 let tally = check_tree(&tmp.join("data").join(service))?;
                 let dir = &data.dir;
@@ -1890,7 +2090,8 @@ mod tests {
         let e = restore_services(&r.ctx, "base", &r.snapshot, &plan, &mut Vec::new()).unwrap_err();
         assert_eq!(e.code, "snapshot_failed", "{e}");
         assert!(e.message.contains("replaced since it was checked"), "{e}");
-        assert_eq!(Restore::outcomes(&e), pairs(&[("db", "rolled_back"), ("cache", "unchanged")]));
+        // Found by the checks before anything is journaled: nothing was swapped at all.
+        assert_eq!(Restore::outcomes(&e), pairs(&[("db", "unchanged"), ("cache", "unchanged")]));
         assert_eq!(r.contents(), ["old-db", "intruder"], "what replaced it is left alone");
     }
 
@@ -2607,5 +2808,407 @@ mod tests {
             let (asked, read) = (project_id(&at), project_id_offline(&at));
             assert_eq!((asked.id, asked.kind, asked.subdir), (read.id, read.kind, read.subdir), "{at:?}");
         }
+    }
+
+    /// Which mount each directory is on, as `boundary` says, until dropped.
+    struct Boundary;
+
+    impl Boundary {
+        fn set(boundary: impl datadirs::imp_boundary::Boundary + 'static) -> Self {
+            BOUNDARY.with(|b| *b.borrow_mut() = Some(std::rc::Rc::new(boundary)));
+            Boundary
+        }
+    }
+
+    impl Drop for Boundary {
+        fn drop(&mut self) {
+            BOUNDARY.with(|b| *b.borrow_mut() = None);
+        }
+    }
+
+    /// The kernel's answers, except that which mount an entry that is no directory is on cannot
+    /// be told.
+    struct Unanswerable;
+
+    impl datadirs::imp_boundary::Boundary for Unanswerable {
+        fn mount(&self, dir: &std::os::fd::OwnedFd, st: &libc::stat) -> std::io::Result<datadirs::imp_boundary::Mount> {
+            datadirs::imp_boundary::Kernel.mount(dir, st)
+        }
+        fn entry_mount(&self, _: &std::os::fd::OwnedFd, _: &std::ffi::CStr, _: &libc::stat) -> std::io::Result<datadirs::imp_boundary::Mount> {
+            Err(std::io::Error::from_raw_os_error(libc::EIO))
+        }
+    }
+
+    /// The kernel's answers, until which mount an entry is on cannot be told any more after the
+    /// `after`-th question.
+    struct AnsweredUntil {
+        after: usize,
+        asked: std::cell::Cell<usize>,
+    }
+
+    impl datadirs::imp_boundary::Boundary for AnsweredUntil {
+        fn mount(&self, dir: &std::os::fd::OwnedFd, st: &libc::stat) -> std::io::Result<datadirs::imp_boundary::Mount> {
+            datadirs::imp_boundary::Kernel.mount(dir, st)
+        }
+        fn entry_mount(&self, dir: &std::os::fd::OwnedFd, name: &std::ffi::CStr, st: &libc::stat) -> std::io::Result<datadirs::imp_boundary::Mount> {
+            self.asked.set(self.asked.get() + 1);
+            if self.asked.get() > self.after {
+                return Err(std::io::Error::from_raw_os_error(libc::EIO));
+            }
+            datadirs::imp_boundary::Kernel.entry_mount(dir, name, st)
+        }
+    }
+
+    /// `db`'s recorded data directory with a subdirectory, held as a save holds it.
+    fn held_data() -> (Restore, DataDir) {
+        let r = Restore::new(&["db"], true);
+        write(&r.target("db").join("sub/more"), "45");
+        write(&r.target("db").join("postmaster.pid"), "1\n");
+        let (_, _, data) = r.plan(&plain()).pop().unwrap();
+        assert!(data.held.is_some());
+        fs::create_dir_all(&r.ctx.state).unwrap();
+        (r, data)
+    }
+
+    fn plain() -> SnapService {
+        SnapService { preset: "postgres".into(), version: "17.1".into(), major: "17".into(), files: 1, bytes: 1, init: InitState::None, init_digest: None, init_resume: None }
+    }
+
+    fn tree(data: &DataDir) -> Tree<'_> {
+        Tree::Held(&data.location, data.held.as_ref().unwrap())
+    }
+
+    #[test]
+    fn a_save_refuses_a_mount_inside_the_data_directory_and_copies_nothing() {
+        for (inside, bind) in [("sub", false), ("sub", true), ("file", false), ("file", true)] {
+            let (r, data) = held_data();
+            let dst = r.ctx.state.join("copy");
+            let _b = Boundary::set(datadirs::tests::Mounted::new(&[(&data.location.join(inside), bind, 0)]));
+            let e = copy_one_mount(tree(&data), &dst).unwrap_err();
+            assert_eq!(e.code, "snapshot_unsupported", "{e}");
+            assert!(e.message.starts_with(&format!("{} is a mount point (", data.location.join(inside).display())), "{e}");
+            assert!(e.message.contains(if bind { "of the same filesystem" } else { "device" }) && e.message.contains("on one filesystem"), "{e}");
+            assert!(e.hint.as_deref().unwrap().contains("unmount"), "{e:?}");
+            assert!(!dst.exists(), "{inside} bind {bind}: nothing was copied");
+        }
+    }
+
+    #[test]
+    fn a_save_checks_every_service_before_copying_any() {
+        let r = Restore::new(&["db", "cache"], true);
+        let dirs: Vec<DataDir> = r.plan(&plain()).into_iter().map(|(_, _, d)| d).collect();
+        sources_on_one_mount(&r.names, &dirs).unwrap();
+        let _b = Boundary::set(datadirs::tests::Mounted::new(&[(&r.target("cache").join("file"), false, 0)]));
+        let e = sources_on_one_mount(&r.names, &dirs).unwrap_err();
+        assert_eq!(e.code, "snapshot_unsupported", "{e}");
+        assert!(e.message.starts_with(&format!("{} is a mount point", r.target("cache").join("file").display())), "{e}");
+    }
+
+    #[test]
+    fn a_mount_that_appears_while_a_save_copies_fails_it_and_the_copy_is_removed() {
+        let (r, data) = held_data();
+        let dst = r.ctx.state.join("copy");
+        // The check before the copy asks about `sub` twice (as named, as opened) and finds
+        // none; the one after it does.
+        let _b = Boundary::set(datadirs::tests::Mounted::new(&[(&data.location.join("sub"), false, 2)]));
+        let e = copy_one_mount(tree(&data), &dst).unwrap_err();
+        assert_eq!(e.code, "snapshot_unsupported", "{e}");
+        assert!(e.message.contains("sub is a mount point"), "{e}");
+        assert!(!dst.exists());
+    }
+
+    #[test]
+    fn a_data_directory_replaced_while_a_save_copies_it_fails_the_save() {
+        let (r, data) = held_data();
+        let dst = r.ctx.state.join("copy");
+        // Another directory at the location once the held one was checked: the copy, made by
+        // path, is of it, and is refused.
+        let moved = r.ctx.state.join("moved");
+        fs::rename(&data.location, &moved).unwrap();
+        write(&data.location.join("file"), "intruder");
+        let e = copy_one_mount(tree(&data), &dst).unwrap_err();
+        assert_eq!(e.code, "snapshot_failed", "{e}");
+        assert!(e.message.contains("was replaced while it was copied"), "{e}");
+        assert!(!dst.exists());
+    }
+
+    #[test]
+    fn a_mount_check_that_cannot_finish_fails_the_copy_and_is_no_mount_refusal() {
+        let (r, data) = held_data();
+        let dst = r.ctx.state.join("copy");
+        let _b = Boundary::set(Unanswerable);
+        for tree in [tree(&data), Tree::Stored(&r.snapshot, "db")] {
+            let e = copy_one_mount(tree, &dst).unwrap_err();
+            assert_eq!(e.code, "io", "{e}");
+            assert!(e.message.contains("checking") && !e.message.contains("is a mount point"), "{e}");
+            assert!(!dst.exists());
+        }
+        let e = r.run().unwrap_err();
+        assert_eq!((e.code, Restore::outcomes(&e)), ("snapshot_failed", pairs(&[("db", "unchanged")])), "{e}");
+        assert_eq!(r.contents(), ["old-db"]);
+    }
+
+    #[test]
+    fn an_ordinary_data_directory_still_copies_without_its_run_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let (r, data) = held_data();
+        fs::set_permissions(&data.location, fs::Permissions::from_mode(0o700)).unwrap();
+        let dst = r.ctx.state.join("copy");
+        copy_one_mount(tree(&data), &dst).unwrap();
+        assert_eq!(fs::read_to_string(dst.join("sub/more")).unwrap(), "45");
+        assert!(!dst.join("postmaster.pid").exists());
+        assert_eq!(fs::metadata(&dst).unwrap().permissions().mode() & 0o777, 0o700);
+    }
+
+    #[test]
+    fn a_restore_refuses_a_snapshot_holding_a_mount_with_every_service_unchanged() {
+        // Inside the service's data, at its root, and at `data` itself.
+        for (mounted, bind) in [("data/cache/sub", false), ("data/cache/sub", true), ("data/cache", false), ("data/cache", true), ("data", false), ("data", true)] {
+            let r = Restore::new(&["db", "cache"], true);
+            write(&r.snapshot.join("data/cache/sub/more"), "45");
+            // Copying db's snapshot data would fail on this link: a mount refusal shows nothing
+            // was copied first.
+            std::os::unix::fs::symlink("/", r.snapshot.join("data/db/trap")).unwrap();
+            let before = r.identities();
+            let _b = Boundary::set(datadirs::tests::Mounted::new(&[(&r.snapshot.join(mounted), bind, 0)]));
+            let e = r.run().unwrap_err();
+            assert_eq!(e.code, "snapshot_unsupported", "{mounted}: {e}");
+            assert!(e.message.contains(&format!("{} is a mount point", r.snapshot.join(mounted).display())), "{e}");
+            assert!(!e.message.contains("not a regular file"), "{e}");
+            assert!(e.message.contains("every service's data is as it was"), "{e}");
+            assert_eq!(Restore::outcomes(&e), pairs(&[("db", "unchanged"), ("cache", "unchanged")]));
+            assert_eq!(r.contents(), ["old-db", "old-cache"]);
+            assert_eq!(r.identities(), before);
+            assert!(r.leftovers().is_empty() && r.journal().is_none(), "{:?}", r.leftovers());
+        }
+    }
+
+    #[test]
+    fn a_mount_found_while_a_restore_copies_discards_every_copy_and_keeps_its_code() {
+        let r = Restore::new(&["db", "cache"], true);
+        write(&r.snapshot.join("data/cache/sub/more"), "45");
+        let before = r.identities();
+        // `sub` is asked about twice by each check: the first pass and the one before cache's
+        // copy find nothing, the one after it does, once db was copied.
+        let _b = Boundary::set(datadirs::tests::Mounted::new(&[(&r.snapshot.join("data/cache/sub"), false, 4)]));
+        let e = r.run().unwrap_err();
+        assert_eq!(e.code, "snapshot_unsupported", "{e}");
+        assert!(e.message.contains("sub is a mount point"), "{e}");
+        assert_eq!(Restore::outcomes(&e), pairs(&[("db", "unchanged"), ("cache", "unchanged")]));
+        assert_eq!(r.contents(), ["old-db", "old-cache"]);
+        assert_eq!(r.identities(), before);
+        assert!(r.leftovers().is_empty() && r.journal().is_none(), "db's copy is discarded: {:?}", r.leftovers());
+    }
+
+    #[test]
+    fn a_restore_into_a_data_directory_holding_a_mount_is_refused_before_anything_is_copied() {
+        for (inside, bind) in [("sub", false), ("sub", true), ("", false), ("", true)] {
+            let r = Restore::new(&["db", "cache"], true);
+            write(&r.target("cache").join("sub/more"), "45");
+            std::os::unix::fs::symlink("/", r.snapshot.join("data/db/trap")).unwrap();
+            let before = r.identities();
+            let mounted = if inside.is_empty() { r.target("cache") } else { r.target("cache").join(inside) };
+            let _b = Boundary::set(datadirs::tests::Mounted::new(&[(&mounted, bind, 0)]));
+            let e = r.run().unwrap_err();
+            assert_eq!(e.code, "snapshot_unsupported", "{e}");
+            if inside.is_empty() {
+                assert!(e.message.starts_with(&format!("cache's data directory {} is a mount point (", r.target("cache").display())), "{e}");
+            } else {
+                assert!(e.message.starts_with(&format!("{} inside cache's data directory is a mount point (", mounted.display())), "{e}");
+                assert!(e.message.contains("never replaces a data directory that holds a mount"), "{e}");
+            }
+            assert_eq!(e.hint.as_deref(), Some("unmount it before restoring"));
+            assert!(!e.message.contains("not a regular file"), "{e}");
+            assert_eq!(Restore::outcomes(&e), pairs(&[("db", "unchanged"), ("cache", "unchanged")]));
+            assert_eq!(r.contents(), ["old-db", "old-cache"]);
+            assert_eq!(r.identities(), before);
+            assert!(r.leftovers().is_empty() && r.journal().is_none(), "{:?}", r.leftovers());
+        }
+    }
+
+    #[test]
+    fn a_mount_put_in_a_data_directory_while_a_restore_copies_refuses_it_before_the_journal() {
+        let r = Restore::new(&["db", "cache"], true);
+        write(&r.target("cache").join("sub/more"), "45");
+        let before = r.identities();
+        // The first pass asks about `sub` twice and finds nothing; the check once copied does.
+        let _b = Boundary::set(datadirs::tests::Mounted::new(&[(&r.target("cache").join("sub"), true, 2)]));
+        let e = r.run().unwrap_err();
+        assert_eq!(e.code, "snapshot_unsupported", "{e}");
+        assert!(e.message.contains("inside cache's data directory is a mount point"), "{e}");
+        assert_eq!(Restore::outcomes(&e), pairs(&[("db", "unchanged"), ("cache", "unchanged")]));
+        assert_eq!(r.contents(), ["old-db", "old-cache"]);
+        assert_eq!(r.identities(), before);
+        assert!(r.leftovers().is_empty() && r.journal().is_none(), "both copies are discarded: {:?}", r.leftovers());
+    }
+
+    /// The kernel's answers, each with a mount id, except that the directory with the inode
+    /// `at`, as named in its parent (not as held open), is on another mount (a bind mount of
+    /// itself) from the `after`-th question on.
+    struct NamedBind {
+        at: u64,
+        after: usize,
+        asked: std::cell::Cell<usize>,
+    }
+
+    impl datadirs::imp_boundary::Boundary for NamedBind {
+        fn mount(&self, dir: &std::os::fd::OwnedFd, st: &libc::stat) -> std::io::Result<datadirs::imp_boundary::Mount> {
+            let real = datadirs::imp_boundary::Kernel.mount(dir, st)?;
+            Ok(datadirs::imp_boundary::Mount { id: real.id.or(Some(0)), ..real })
+        }
+        fn entry_mount(&self, dir: &std::os::fd::OwnedFd, name: &std::ffi::CStr, st: &libc::stat) -> std::io::Result<datadirs::imp_boundary::Mount> {
+            let real = datadirs::imp_boundary::Kernel.entry_mount(dir, name, st)?;
+            let real = datadirs::imp_boundary::Mount { id: real.id.or(Some(0)), ..real };
+            #[allow(clippy::unnecessary_cast, clippy::useless_conversion)]
+            if st.st_ino as u64 == self.at {
+                self.asked.set(self.asked.get() + 1);
+                if self.asked.get() > self.after {
+                    return Ok(datadirs::imp_boundary::Mount { id: real.id.map(|i| i + 1000), ..real });
+                }
+            }
+            Ok(real)
+        }
+    }
+
+    #[test]
+    fn a_data_directory_bound_on_itself_while_a_restore_copies_is_refused_before_the_journal() {
+        use std::os::unix::fs::MetadataExt;
+        let r = Restore::new(&["db", "cache"], true);
+        let before = r.identities();
+        // Its name is asked about once by the first pass, and is a mount point by the check
+        // once copied; the directory held open still answers its old mount.
+        let at = fs::metadata(r.target("cache")).unwrap().ino();
+        let _b = Boundary::set(NamedBind { at, after: 1, asked: Default::default() });
+        let e = r.run().unwrap_err();
+        assert_eq!(e.code, "snapshot_unsupported", "{e}");
+        assert!(e.message.starts_with(&format!("cache's data directory {} is a mount point (", r.target("cache").display())), "{e}");
+        assert_eq!(Restore::outcomes(&e), pairs(&[("db", "unchanged"), ("cache", "unchanged")]));
+        assert_eq!(r.contents(), ["old-db", "old-cache"]);
+        assert_eq!(r.identities(), before, "db is untouched too");
+        assert!(r.leftovers().is_empty() && r.journal().is_none(), "{:?}", r.leftovers());
+    }
+
+    /// The kernel's answers, each with a mount id, except that the `after`-th question about the
+    /// file with the inode `trigger` first creates the directory `appear`; that directory is
+    /// then on another mount as named in its parent when `mounted`.
+    struct Appears {
+        trigger: u64,
+        after: usize,
+        appear: PathBuf,
+        mounted: bool,
+        asked: std::cell::Cell<usize>,
+        made: std::cell::Cell<Option<u64>>,
+    }
+
+    impl datadirs::imp_boundary::Boundary for Appears {
+        fn mount(&self, dir: &std::os::fd::OwnedFd, st: &libc::stat) -> std::io::Result<datadirs::imp_boundary::Mount> {
+            let real = datadirs::imp_boundary::Kernel.mount(dir, st)?;
+            Ok(datadirs::imp_boundary::Mount { id: real.id.or(Some(0)), ..real })
+        }
+        fn entry_mount(&self, dir: &std::os::fd::OwnedFd, name: &std::ffi::CStr, st: &libc::stat) -> std::io::Result<datadirs::imp_boundary::Mount> {
+            use std::os::unix::fs::MetadataExt;
+            let real = datadirs::imp_boundary::Kernel.entry_mount(dir, name, st)?;
+            let real = datadirs::imp_boundary::Mount { id: real.id.or(Some(0)), ..real };
+            #[allow(clippy::unnecessary_cast, clippy::useless_conversion)]
+            let ino = st.st_ino as u64;
+            if ino == self.trigger {
+                self.asked.set(self.asked.get() + 1);
+                if self.asked.get() == self.after {
+                    fs::create_dir(&self.appear).unwrap();
+                    self.made.set(Some(fs::metadata(&self.appear).unwrap().ino()));
+                }
+            }
+            if self.mounted && self.made.get() == Some(ino) {
+                return Ok(datadirs::imp_boundary::Mount { id: real.id.map(|i| i + 1000), ..real });
+            }
+            Ok(real)
+        }
+    }
+
+    #[test]
+    fn a_data_directory_that_appears_while_a_restore_copies_is_refused_before_the_journal() {
+        use std::os::unix::fs::MetadataExt;
+        for mounted in [true, false] {
+            let r = Restore::new(&["db", "cache"], false);
+            assert!(!r.target("cache").exists());
+            // cache's snapshot file is asked about by the first pass, then before and after its
+            // copy: cache's data directory appears at that third question, once the first pass
+            // found nothing there and before the check that precedes the journal.
+            let trigger = fs::metadata(r.snapshot.join("data/cache/file")).unwrap().ino();
+            let appears = Appears { trigger, after: 3, appear: r.target("cache"), mounted, asked: Default::default(), made: Default::default() };
+            let _b = Boundary::set(appears);
+            let e = r.run().unwrap_err();
+            assert!(r.target("cache").exists(), "it appeared during the restore");
+            if mounted {
+                assert_eq!(e.code, "snapshot_unsupported", "{e}");
+                assert!(e.message.contains("is a mount point") && e.message.contains("put there since it was checked"), "{e}");
+            } else {
+                assert_eq!(e.code, "snapshot_failed", "{e}");
+                assert!(e.message.contains(&format!("something was put at {} since it was checked; nothing was replaced", r.target("cache").display())), "{e}");
+            }
+            assert_eq!(Restore::outcomes(&e), pairs(&[("db", "unchanged"), ("cache", "unchanged")]));
+            assert!(!r.target("db").exists() && fs::read_dir(r.target("cache")).unwrap().next().is_none(), "nothing was put in place");
+            assert!(r.leftovers().is_empty() && r.journal().is_none(), "{:?}", r.leftovers());
+        }
+    }
+
+    #[test]
+    fn a_copy_that_fails_on_a_mount_is_refused_as_one_and_otherwise_keeps_its_error() {
+        use crate::cow::Step;
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("SKIPPED: root reads a file of mode 000, so the copy cannot be made to fail");
+            return;
+        }
+        // The copy fails once it has started (file by file, on a file it cannot read), so a
+        // partial copy exists; a mount over `sub` from after the check before the copy (which
+        // asks about it twice) is what the failure is reported as. With none, or with a check
+        // that cannot finish, the copy's own error stands. The partial copy is removed always.
+        for case in ["mounted", "none", "unanswerable"] {
+            let (r, data) = held_data();
+            let locked = data.location.join("locked");
+            write(&locked, "x");
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+            let dst = r.ctx.state.join("copy");
+            let sub = data.location.join("sub");
+            let _denied = crate::cow::deny(&[Step::TreeClone]);
+            let _b = match case {
+                "mounted" => Boundary::set(datadirs::tests::Mounted::new(&[(&sub, false, 2)])),
+                "none" => Boundary::set(datadirs::tests::Mounted::new(&[])),
+                // The check before the copy asks about its five entries, then no more answers.
+                _ => Boundary::set(AnsweredUntil { after: 5, asked: Default::default() }),
+            };
+            let e = copy_one_mount(tree(&data), &dst).unwrap_err();
+            assert!(!dst.exists(), "{case}: the partial copy is removed");
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o644)).unwrap();
+            if case == "mounted" {
+                assert_eq!(e.code, "snapshot_unsupported", "{e}");
+                assert!(e.message.contains("sub is a mount point"), "{e}");
+            } else {
+                assert_eq!(e.code, "io", "{case}: the copy's own error: {e}");
+                assert!(e.message.contains("locked") && !e.message.contains("mount point") && !e.message.contains("checking"), "{e}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_snapshot_saved_by_0_1_27_still_restores() {
+        let r = Restore::new(&["db"], true);
+        let project = project_id(&r.ctx.root);
+        let at = store(&r.ctx.state, &project).join("base");
+        write(&at.join("data/db/PG_VERSION"), "17\n");
+        write(&at.join("data/db/base/1/1259"), "rows");
+        let meta = json!({
+            "name": "base", "format": 1, "project": project.id, "created_at": 1, "source": r.ctx.root,
+            "services": { "db": { "preset": "postgres", "version": "17.1", "major": "17", "files": 2, "bytes": 7, "init": "done", "init_digest": "d1" } }
+        });
+        write(&at.join(META), &meta.to_string());
+        let generation = read_generation(&r.ctx.state, &project, "base").unwrap();
+        let snap = generation.meta.services["db"].clone();
+        let restored = restore_services(&r.ctx, "base", &generation.dir, &r.plan(&snap), &mut Vec::new()).unwrap();
+        assert_eq!(restored.len(), 1, "{restored:?}");
+        assert_eq!(fs::read_to_string(r.target("db").join("base/1/1259")).unwrap(), "rows");
+        assert!(r.leftovers().is_empty() && r.journal().is_none());
     }
 }
