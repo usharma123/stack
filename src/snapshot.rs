@@ -3088,24 +3088,63 @@ mod tests {
         assert!(r.leftovers().is_empty() && r.journal().is_none(), "{:?}", r.leftovers());
     }
 
+    /// The kernel's answers, each with a mount id, except that the `after`-th question about the
+    /// file with the inode `trigger` first creates the directory `appear`; that directory is
+    /// then on another mount as named in its parent when `mounted`.
+    struct Appears {
+        trigger: u64,
+        after: usize,
+        appear: PathBuf,
+        mounted: bool,
+        asked: std::cell::Cell<usize>,
+        made: std::cell::Cell<Option<u64>>,
+    }
+
+    impl datadirs::imp_boundary::Boundary for Appears {
+        fn mount(&self, dir: &std::os::fd::OwnedFd, st: &libc::stat) -> std::io::Result<datadirs::imp_boundary::Mount> {
+            let real = datadirs::imp_boundary::Kernel.mount(dir, st)?;
+            Ok(datadirs::imp_boundary::Mount { id: real.id.or(Some(0)), ..real })
+        }
+        fn entry_mount(&self, dir: &std::os::fd::OwnedFd, name: &std::ffi::CStr, st: &libc::stat) -> std::io::Result<datadirs::imp_boundary::Mount> {
+            use std::os::unix::fs::MetadataExt;
+            let real = datadirs::imp_boundary::Kernel.entry_mount(dir, name, st)?;
+            let real = datadirs::imp_boundary::Mount { id: real.id.or(Some(0)), ..real };
+            #[allow(clippy::unnecessary_cast, clippy::useless_conversion)]
+            let ino = st.st_ino as u64;
+            if ino == self.trigger {
+                self.asked.set(self.asked.get() + 1);
+                if self.asked.get() == self.after {
+                    fs::create_dir(&self.appear).unwrap();
+                    self.made.set(Some(fs::metadata(&self.appear).unwrap().ino()));
+                }
+            }
+            if self.mounted && self.made.get() == Some(ino) {
+                return Ok(datadirs::imp_boundary::Mount { id: real.id.map(|i| i + 1000), ..real });
+            }
+            Ok(real)
+        }
+    }
+
     #[test]
     fn a_data_directory_that_appears_while_a_restore_copies_is_refused_before_the_journal() {
+        use std::os::unix::fs::MetadataExt;
         for mounted in [true, false] {
             let r = Restore::new(&["db", "cache"], false);
-            let plan = r.plan(&plain());
-            assert!(plan.iter().all(|(_, _, d)| d.held.is_none()));
-            // Put at cache's place once checked absent: a mount point, or just a directory.
-            fs::create_dir_all(r.target("cache")).unwrap();
-            let target = r.target("cache");
-            let at: Vec<(&Path, bool, usize)> = if mounted { vec![(&target, true, 0)] } else { Vec::new() };
-            let _b = Boundary::set(datadirs::tests::Mounted::new(&at));
-            let e = restore_services(&r.ctx, "base", &r.snapshot, &plan, &mut Vec::new()).unwrap_err();
+            assert!(!r.target("cache").exists());
+            // cache's snapshot file is asked about by the first pass, then before and after its
+            // copy: cache's data directory appears at that third question, once the first pass
+            // found nothing there and before the check that precedes the journal.
+            let trigger = fs::metadata(r.snapshot.join("data/cache/file")).unwrap().ino();
+            let appears = Appears { trigger, after: 3, appear: r.target("cache"), mounted, asked: Default::default(), made: Default::default() };
+            let _b = Boundary::set(appears);
+            let e = r.run().unwrap_err();
+            assert!(r.target("cache").exists(), "it appeared during the restore");
             if mounted {
                 assert_eq!(e.code, "snapshot_unsupported", "{e}");
                 assert!(e.message.contains("is a mount point") && e.message.contains("put there since it was checked"), "{e}");
             } else {
                 assert_eq!(e.code, "snapshot_failed", "{e}");
-                assert!(e.message.contains("something was put at"), "{e}");
+                assert!(e.message.contains(&format!("something was put at {} since it was checked; nothing was replaced", r.target("cache").display())), "{e}");
             }
             assert_eq!(Restore::outcomes(&e), pairs(&[("db", "unchanged"), ("cache", "unchanged")]));
             assert!(!r.target("db").exists() && fs::read_dir(r.target("cache")).unwrap().next().is_none(), "nothing was put in place");
@@ -3115,28 +3154,41 @@ mod tests {
 
     #[test]
     fn a_copy_that_fails_on_a_mount_is_refused_as_one_and_otherwise_keeps_its_error() {
-        // The copy fails (nowhere to put it); a mount over `sub` from after the check before
-        // the copy (which asks about it twice) is what the failure is reported as. With none,
-        // or with a check that cannot finish, the copy's own error stands.
+        use crate::cow::Step;
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("SKIPPED: root reads a file of mode 000, so the copy cannot be made to fail");
+            return;
+        }
+        // The copy fails once it has started (file by file, on a file it cannot read), so a
+        // partial copy exists; a mount over `sub` from after the check before the copy (which
+        // asks about it twice) is what the failure is reported as. With none, or with a check
+        // that cannot finish, the copy's own error stands. The partial copy is removed always.
         for case in ["mounted", "none", "unanswerable"] {
             let (r, data) = held_data();
-            let dst = r.ctx.state.join("missing/copy");
+            let locked = data.location.join("locked");
+            write(&locked, "x");
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+            let dst = r.ctx.state.join("copy");
             let sub = data.location.join("sub");
+            let _denied = crate::cow::deny(&[Step::TreeClone]);
             let _b = match case {
                 "mounted" => Boundary::set(datadirs::tests::Mounted::new(&[(&sub, false, 2)])),
                 "none" => Boundary::set(datadirs::tests::Mounted::new(&[])),
-                // The check before the copy asks about its four entries, then no more answers.
-                _ => Boundary::set(AnsweredUntil { after: 4, asked: Default::default() }),
+                // The check before the copy asks about its five entries, then no more answers.
+                _ => Boundary::set(AnsweredUntil { after: 5, asked: Default::default() }),
             };
             let e = copy_one_mount(tree(&data), &dst).unwrap_err();
+            assert!(!dst.exists(), "{case}: the partial copy is removed");
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o644)).unwrap();
             if case == "mounted" {
                 assert_eq!(e.code, "snapshot_unsupported", "{e}");
                 assert!(e.message.contains("sub is a mount point"), "{e}");
             } else {
-                assert_eq!(e.code, "io", "the copy's own error: {e}");
-                assert!(e.message.contains("missing") && !e.message.contains("mount point") && !e.message.contains("checking"), "{e}");
+                assert_eq!(e.code, "io", "{case}: the copy's own error: {e}");
+                assert!(e.message.contains("locked") && !e.message.contains("mount point") && !e.message.contains("checking"), "{e}");
             }
-            assert!(!dst.exists());
         }
     }
 

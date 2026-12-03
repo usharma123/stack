@@ -179,11 +179,17 @@ The MCP tools are `stack_snapshot_save`, `stack_snapshot_restore`, `stack_snapsh
 - **Restoring replaces atomically, every service or none.** Before anything is copied, each
   existing data directory is checked to be no mount point itself and to hold no mount; one
   that does is refused with `snapshot_unsupported`, every service unchanged, with no copy and no
-  journal left (unmount it, then retry). They are checked again, as held and by name (a mount
-  at the data directory itself, or something put where there was none), once every copy is
-  made and before the journal: found then, the copies are discarded, with the same error and
-  nothing replaced. A mount added after that last check makes the swap fail and the restore
-  roll back, as any failed swap does. Each service's snapshot data is
+  journal left (unmount it, then retry). They are checked again once every copy is made and
+  before the journal, as held and by name; found then, the copies are discarded, nothing is
+  replaced and every service is unchanged. A mount there (at the data directory itself, or
+  inside it) is `snapshot_unsupported`; a data directory replaced, or covered by another
+  directory mounted over it, since it was checked is `snapshot_failed` ("replaced since it was
+  checked"). Where there was no data directory, a mount point put there since is
+  `snapshot_unsupported`, and anything else put there `snapshot_failed`. After that last check,
+  only the data directory itself is checked again, as it is swapped: a mount that blocks the
+  swap makes it fail and the restore roll back; a mount added inside it moves aside with the
+  old data, which is then kept (`old_data_kept`), never removed across the mount. Each
+  service's snapshot data is
   copied to a sibling of its data directory before any is replaced (a copy that fails removes
   the copies: nothing changed). A journal (`$STACK_STATE_DIR/init/<checkout>.restore.json`)
   then records each swap, and each data directory, held open and checked as `up` recorded it

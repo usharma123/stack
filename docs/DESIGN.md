@@ -832,8 +832,12 @@ output (mise's answer when no release matches) is an error, not a version.
   `data/<service>` judged on the generation directory's mount), one that appears while copying
   when found after a copy or a failed copy (the copies discarded, nothing saved or replaced). A
   restore also refuses a destination that is a mount point (as held and by name) or holds one,
-  before copying and again before its journal; a mount added after that makes the swap fail
-  and roll back, as before. `doctor`'s
+  before copying and again before its journal (`snapshot_unsupported`; one replaced or covered
+  by another directory since it was checked is `snapshot_failed`; one absent when planned must
+  still be absent: a mount point there is `snapshot_unsupported`, anything else
+  `snapshot_failed`). After that only the root is checked, by `swap_in`: a mount blocking the
+  swap fails it and the restore rolls back; one added beneath the destination moves aside with
+  the old data, which cleanup keeps (`old_data_kept`) rather than remove across a mount. `doctor`'s
   advisory `storage` check probes the project's snapshot store (or the nearest state
   directory it will be made in, and only where that really lies inside the state directory:
   a link out of it is reported `unknown`, not followed; the paths are resolved once, so this
