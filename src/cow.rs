@@ -405,6 +405,83 @@ pub fn probe(dir: &Path) -> Support {
     classify(clone_once(&src, &dst))
 }
 
+/// [`probe`] relative to the open directory `dir` (`shown` names it in messages): the scratch
+/// directory, its two files and the clone are made by descriptor (`mkdirat`, `openat`, then
+/// `fclonefileat` on macOS, `FICLONE` on Linux) and removed by `unlinkat`, whatever happens,
+/// so nothing is made anywhere but inside the directory that was opened, even if its path
+/// now leads elsewhere.
+pub fn probe_at(dir: std::os::fd::BorrowedFd<'_>, shown: &Path) -> Support {
+    use std::ffi::CString;
+    use std::io::Write;
+    use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+    let cannot = |e: io::Error| Support::Unknown(format!("cannot write in {}: {e}", shown.display()));
+    let open = |at: std::os::fd::BorrowedFd<'_>, name: &std::ffi::CStr, flags: libc::c_int| -> io::Result<OwnedFd> {
+        // SAFETY: a valid directory descriptor and a NUL-terminated name; the mode is read only
+        // with O_CREAT.
+        let fd = unsafe { libc::openat(at.as_raw_fd(), name.as_ptr(), flags | libc::O_NOFOLLOW | libc::O_CLOEXEC, 0o600 as libc::c_uint) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a descriptor just opened, owned by nothing else.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    };
+    /// Removes `names` from the directory `at` (by `unlinkat` with `flags`) on every way out:
+    /// what the probe made, inside the directories it holds and nowhere else.
+    struct Remove<'a> {
+        at: std::os::fd::BorrowedFd<'a>,
+        names: Vec<CString>,
+        flags: libc::c_int,
+    }
+    impl Drop for Remove<'_> {
+        fn drop(&mut self) {
+            for name in &self.names {
+                // SAFETY: a valid directory descriptor and a NUL-terminated name. A directory
+                // that is not empty is left.
+                unsafe { libc::unlinkat(self.at.as_raw_fd(), name.as_ptr(), self.flags) };
+            }
+        }
+    }
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+    let name = CString::new(format!(".stack-cow-probe-{}-{nanos}", std::process::id())).expect("no NUL");
+    // SAFETY: a valid directory descriptor and a NUL-terminated name.
+    if unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
+        return cannot(io::Error::last_os_error());
+    }
+    let _scratch = Remove { at: dir, names: vec![name.clone()], flags: libc::AT_REMOVEDIR };
+    let sub = match open(dir, &name, libc::O_RDONLY | libc::O_DIRECTORY) {
+        Ok(fd) => fd,
+        Err(e) => return cannot(e),
+    };
+    // Dropped before `sub` and `_scratch`: the files go, then the directory.
+    let _files = Remove { at: sub.as_fd(), names: vec![c"a".into(), c"b".into()], flags: 0 };
+    let sub = sub.as_fd();
+    let source = match open(sub, c"a", libc::O_RDWR | libc::O_CREAT | libc::O_EXCL).and_then(|fd| {
+        let mut f = fs::File::from(fd);
+        f.write_all(b"stack").map(|()| f)
+    }) {
+        Ok(f) => f,
+        Err(e) => return cannot(e),
+    };
+    #[cfg(target_os = "macos")]
+    // SAFETY: valid descriptors and a NUL-terminated name; fclonefileat makes `b` in `sub`, or
+    // nothing.
+    let result = ("clonefile", if unsafe { libc::fclonefileat(source.as_raw_fd(), sub.as_raw_fd(), c"b".as_ptr(), 0) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) });
+    #[cfg(target_os = "linux")]
+    let result = ("reflink", open(sub, c"b", libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL).and_then(|dest| {
+        // SAFETY: two valid open descriptors; FICLONE shares the source's extents or fails.
+        match unsafe { libc::ioctl(dest.as_raw_fd(), libc::FICLONE, source.as_raw_fd()) } {
+            0 => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }));
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let result = {
+        let _ = (&source, sub);
+        ("", Err(io::Error::new(io::ErrorKind::Unsupported, "copy-on-write is not checked on this platform")))
+    };
+    classify(result)
+}
+
 /// The way a single clone of `src` to `dst` was attempted, and what it returned.
 #[allow(unused_variables)]
 fn clone_once(src: &Path, dst: &Path) -> (&'static str, io::Result<()>) {
@@ -792,6 +869,12 @@ mod tests {
         }
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0, "the probe cleaned up");
 
+        let open = |p: &Path| fs::File::open(p).unwrap();
+        let held = open(dir.path());
+        let by_fd = probe_at(std::os::fd::AsFd::as_fd(&held), dir.path());
+        assert_eq!(by_fd, found, "the same answer by descriptor");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0, "the probe by descriptor cleaned up");
+
         let missing = dir.path().join("missing");
         assert!(matches!(probe(&missing), Support::Unknown(_)));
         assert!(!missing.exists(), "nothing is created");
@@ -802,6 +885,8 @@ mod tests {
         // SAFETY: geteuid has no preconditions. Root writes through a read-only mode.
         if unsafe { libc::geteuid() } != 0 {
             assert!(matches!(probe(&locked), Support::Unknown(_)));
+            assert!(matches!(probe_at(std::os::fd::AsFd::as_fd(&open(&locked)), &locked), Support::Unknown(_)));
+            assert_eq!(fs::read_dir(&locked).unwrap().count(), 0);
         }
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
     }

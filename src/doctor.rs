@@ -232,15 +232,62 @@ fn storage(root: &Path, state: &Path) -> Check {
         return storage_check(&store, crate::cow::Support::Unknown(format!("{} does not exist", state.display())), None, &dirs);
     };
     // A link on the way (`snapshots` pointing elsewhere) would take the probe's scratch files
-    // out of the state directory: the directory is probed only where it really is inside it.
+    // out of the state directory: the directory is probed only where it really is inside it,
+    // reached from the state directory without following a link (see `probe_inside`).
     match (state.canonicalize(), probed.canonicalize()) {
-        (Ok(inside), Ok(real)) if real.starts_with(&inside) => storage_check(probed, crate::cow::probe(&real), device(&real), &dirs),
+        (Ok(inside), Ok(real)) if real.starts_with(&inside) => {
+            let (support, dev) = probe_inside(&inside, &real);
+            storage_check(probed, support, dev, &dirs)
+        }
         (Ok(_), Ok(real)) => {
             let why = format!("it is a link to {}, outside the state directory, and is not probed", real.display());
             storage_check(probed, crate::cow::Support::Unknown(why), None, &dirs)
         }
         (Err(e), _) | (_, Err(e)) => storage_check(probed, crate::cow::Support::Unknown(e.to_string()), None, &dirs),
     }
+}
+
+/// Probe `real`, a directory inside the state directory `inside` (both resolved), by
+/// descriptor: `inside` is opened and each component below it opened in turn with no link
+/// followed, and the probe runs in the directory so reached ([`crate::cow::probe_at`]), so
+/// its scratch files stay inside the state directory even if a path on the way was replaced
+/// by a link after it was resolved. With the probed directory's device, read from the same
+/// descriptor.
+fn probe_inside(inside: &Path, real: &Path) -> (crate::cow::Support, Option<u64>) {
+    use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use crate::cow::Support;
+    let flags = libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let mut dir = match std::fs::OpenOptions::new().read(true).custom_flags(flags).open(inside) {
+        Ok(f) => OwnedFd::from(f),
+        Err(e) => return (Support::Unknown(format!("{}: {e}", inside.display())), None),
+    };
+    for part in real.strip_prefix(inside).unwrap_or(Path::new("")).components() {
+        let Ok(name) = std::ffi::CString::new(part.as_os_str().as_bytes()) else {
+            return (Support::Unknown(format!("{} cannot be opened", real.display())), None);
+        };
+        // SAFETY: a valid directory descriptor and a NUL-terminated name.
+        let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), libc::O_RDONLY | flags) };
+        if fd < 0 {
+            let e = std::io::Error::last_os_error();
+            // A link refused by O_NOFOLLOW is ELOOP on Linux, ENOTDIR on macOS (O_DIRECTORY
+            // is checked first): told apart from a file by what it is.
+            let link = matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) && {
+                // SAFETY: a zeroed stat is a valid buffer for fstatat to fill.
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                // SAFETY: a valid directory descriptor, a NUL-terminated name and a buffer.
+                unsafe { libc::fstatat(dir.as_raw_fd(), name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) == 0 && st.st_mode & libc::S_IFMT == libc::S_IFLNK }
+            };
+            let why = if link { format!("{} on the way is now a link, and it is not probed", part.as_os_str().to_string_lossy()) } else { format!("{}: {e}", real.display()) };
+            return (Support::Unknown(why), None);
+        }
+        // SAFETY: a descriptor just opened, owned by nothing else.
+        dir = unsafe { OwnedFd::from_raw_fd(fd) };
+    }
+    let dir = std::fs::File::from(dir);
+    let dev = dir.metadata().ok().map(|m| m.dev());
+    (crate::cow::probe_at(dir.as_fd(), real), dev)
 }
 
 fn device(path: &Path) -> Option<u64> {
@@ -380,6 +427,51 @@ mod tests {
         let c = storage(&root, &alias);
         assert!(!c.detail.contains("outside the state directory"), "{}", c.detail);
         assert_eq!(std::fs::read_dir(&state).unwrap().count(), 0, "the probe cleaned up");
+    }
+
+    #[test]
+    fn a_store_replaced_by_a_link_after_it_was_resolved_is_not_probed_through_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let (state, outside) = (base.join("state"), base.join("outside"));
+        let store = state.join("snapshots/project");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let (support, dev) = probe_inside(&state, &store);
+        assert!(dev.is_some());
+        if cfg!(target_os = "macos") {
+            assert_eq!(support, crate::cow::Support::Yes("clonefile"), "APFS clones");
+        }
+        assert_eq!(std::fs::read_dir(&store).unwrap().count(), 0, "the probe cleaned up");
+        // `snapshots` swapped for a link out of the state directory once the path was resolved.
+        std::fs::create_dir_all(outside.join("project")).unwrap();
+        std::fs::rename(state.join("snapshots"), base.join("old")).unwrap();
+        std::os::unix::fs::symlink(&outside, state.join("snapshots")).unwrap();
+        let (support, dev) = probe_inside(&state, &store);
+        assert!(matches!(&support, crate::cow::Support::Unknown(why) if why.contains("snapshots on the way is now a link")), "{support:?}");
+        assert_eq!(dev, None);
+        assert_eq!(std::fs::read_dir(outside.join("project")).unwrap().count(), 0, "nothing made outside");
+        assert_eq!(std::fs::read_dir(&state).unwrap().count(), 1, "nothing made inside but the link");
+    }
+
+    #[test]
+    fn a_store_linked_to_another_place_inside_the_state_directory_is_probed_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, state) = (dir.path().join("project"), dir.path().join("state"));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = crate::snapshot::store_dir(&state, &root);
+        let link = store.ancestors().find(|p| p.parent() == Some(state.as_path())).unwrap();
+        let elsewhere = state.join("elsewhere");
+        std::fs::create_dir_all(elsewhere.join(store.strip_prefix(link).unwrap())).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, link).unwrap();
+        let c = storage(&root, &state);
+        let found = c.storage.as_ref().unwrap();
+        assert!(c.ok && !c.detail.contains("outside the state directory") && !c.detail.contains("now a link"), "{c:?}");
+        if cfg!(target_os = "macos") {
+            assert_eq!(found.cow, "yes", "{c:?}");
+        }
+        let real = elsewhere.join(store.strip_prefix(link).unwrap());
+        assert_eq!(std::fs::read_dir(real).unwrap().count(), 0, "the probe cleaned up");
     }
 
     /// A path that is not UTF-8 is a valid directory name on Linux and an error (`EILSEQ`) on
