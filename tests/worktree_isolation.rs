@@ -434,7 +434,7 @@ fn install_builds_the_postgres_template_the_first_up_clones() {
     let warnings = warned["warnings"].as_array().unwrap();
     assert!(
         warnings.iter().any(|w| w.as_str().unwrap().starts_with("postgres template for postgres: not built (exit status 1: stack: cannot create ")
-            && w.as_str().unwrap().ends_with("the first `stack up` that makes its data directory tries to build it again")),
+            && w.as_str().unwrap().ends_with("the first `stack up` that makes its data directory builds it then if it can, and otherwise initialises the directory with initdb")),
         "{warned}"
     );
 }
