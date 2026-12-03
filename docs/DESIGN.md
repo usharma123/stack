@@ -361,8 +361,15 @@ output (mise's answer when no release matches) is an error, not a version.
   <dir>/mailpit.db --smtp-auth-accept-any --smtp-auth-allow-insecure --disable-version-check`,
   stopped with `SIGTERM`; its web UI and API port is `<service>.http` (default 8025), its
   readiness check `curl -fsS http://127.0.0.1:<http>/readyz`, its version read from `mailpit
-  version --no-release-check` (plain `version` checks online). POP3 stays off (it needs an
-  auth file). Each
+  version --no-release-check` (plain `version` checks online) as the word before `compiled
+  with`. POP3 stays off (it needs an auth file). Its server and version probe get no `MP_*`
+  variable (Mailpit reads any setting from one: `MP_POP3_AUTH` would open a listener on every
+  interface); commands keep them. Mailpit 1.27.6 is the oldest release run (the first with
+  `version --no-release-check`; `--disable-version-check` came in 1.26.2): `compile` refuses an
+  older resolved release (`invalid_service`). A stopped Mailpit service's variables are
+  withheld from commands when they are its own (Stack's value, or naming its SMTP or
+  `<service>.http` port; `SMTP_HOST` with its SMTP address); a project's value pointing
+  elsewhere is kept. Each
   directory records `<preset>:<major>` in `.mise-daemon-version`;
   existing data whose record differs is refused (`incompatible ... data`), one without a record
   is refused as not initialised completely, and a server on PATH whose major version is not the

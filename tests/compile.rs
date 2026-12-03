@@ -1191,6 +1191,32 @@ fn a_lock_with_the_pitchfork_pin_an_older_stack_added_stays_valid_until_compile_
     sb.compile(&own, Mode::Frozen).unwrap();
 }
 
+/// A Mailpit release older than the first Stack can run (1.27.6, the first with `mailpit
+/// version --no-release-check`) is refused at compile, pinned exactly or resolved from a
+/// request, before anything is written; a major request takes the latest release.
+#[test]
+fn mailpit_releases_older_than_stack_runs_are_refused_at_compile() {
+    let sb = Sandbox::new();
+    sb.upstream.publish("mailpit", &["1.21.0", "1.27.5", "1.27.6"]);
+    for request in ["1.21.0", "1.27.5", "1.21"] {
+        let root = sb.project(&format!("[services.mail]\npreset = 'mailpit'\nversion = '{request}'\n"));
+        let err = sb.compile(&root, Mode::UseLock).unwrap_err();
+        assert_eq!(err.code, "invalid_service", "{request}: {err:?}");
+        assert!(err.message.contains("Stack runs mailpit 1.27.6 or later"), "{request}: {err:?}");
+        assert!(err.hint.as_deref().is_some_and(|h| h.contains("services.mail.version")), "{request}: {err:?}");
+        assert!(!root.join("stack.lock").exists(), "{request}: lock written");
+    }
+    let root = sb.project("[services.mail]\npreset = 'mailpit'\nversion = '1.27.6'\n");
+    assert_eq!(resolved(&sb.compile(&root, Mode::UseLock).unwrap(), "mail"), "1.27.6");
+    // A lock an older Stack wrote with such a release fails every locked operation the same way.
+    let old = fs::read_to_string(root.join("stack.lock")).unwrap().replace("\"1.27.6\"", "\"1.21.0\"");
+    fs::write(root.join("stack.lock"), old).unwrap();
+    fs::write(root.join("stack.toml"), "[services.mail]\npreset = 'mailpit'\nversion = '1.21.0'\n").unwrap();
+    assert_eq!(sb.compile(&root, Mode::Frozen).unwrap_err().code, "invalid_service");
+    let root = sb.project("[services.mail]\npreset = 'mailpit'\nversion = '1'\n");
+    assert_eq!(resolved(&sb.compile(&root, Mode::UseLock).unwrap(), "mail"), "1.34.1");
+}
+
 #[test]
 fn service_names_colliding_with_preset_secondary_ports_are_rejected() {
     let sb = Sandbox::new();

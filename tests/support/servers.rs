@@ -166,13 +166,17 @@ http.server.HTTPServer(("127.0.0.1", monitor), H).serve_forever()
 }
 
 /// `mailpit`: its SMTP port, which greets as an SMTP server does, and its HTTP port, which
-/// answers `GET /readyz`. It creates its `--database` file, as the real one does, and answers
-/// `mailpit version --no-release-check` as Mailpit 1.34.1 does (`version` alone would check online).
+/// answers `GET /readyz` (recording that it was asked in `$REVIEW_FIXTURE/mailpit-readyz`). It
+/// creates its `--database` file, as the real one does, and answers `mailpit version
+/// --no-release-check` as Mailpit 1.34.1 does (`version` alone would check online). Every run
+/// appends the `MP_*` variables it was given (Mailpit's own settings) to
+/// `$REVIEW_FIXTURE/mailpit-mp-env`.
 pub fn install_mailpit(bin: &Path) {
     script(
         bin,
         "mailpit",
         r#"#!/bin/sh
+: >>"$REVIEW_FIXTURE/mailpit-mp-env"; env | grep '^MP_' >>"$REVIEW_FIXTURE/mailpit-mp-env"
 case "$1 ${2-}" in "version --no-release-check") echo "$0 v1.34.1 compiled with go1.27.4 on linux/amd64"; exit 0 ;; esac
 case "$1" in version) echo "mailpit: version would check online" >&2; exit 1 ;; esac
 while test $# -gt 0; do case "$1" in --smtp) smtp=$2; shift 2 ;; --listen) http=$2; shift 2 ;; --database) db=$2; shift 2 ;; *) shift ;; esac; done
@@ -192,6 +196,7 @@ def greet():
 threading.Thread(target=greet, daemon=True).start()
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path == "/readyz": open(os.path.join(os.environ["REVIEW_FIXTURE"], "mailpit-readyz"), "w").close()
         self.send_response(200 if self.path in ("/readyz", "/livez") else 404); self.end_headers()
     def log_message(self, *a): pass
 http.server.HTTPServer(("127.0.0.1", http_port), H).serve_forever()

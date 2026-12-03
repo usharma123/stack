@@ -101,7 +101,8 @@ may not be a service endpoint, an `[env]` key or a variable stack reserves. See
 ## Services
 
 A service is a preset (`postgres`, `redis`, `cockroachdb`, `nats`, `spicedb`, `mailpit`) or a command of
-your own. Stack's own supervisor runs both, one per checkout (see
+your own. A `mailpit` service needs Mailpit 1.27.6 or later (a `version` of `"1"` takes the
+latest 1.x). Stack's own supervisor runs both, one per checkout (see
 [worktrees](worktrees.md#services-and-the-supervisor)); mise installs their tools.
 
 Use each preset at most once per stack. Every service of a preset exports the same variable

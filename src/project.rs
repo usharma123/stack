@@ -369,6 +369,7 @@ pub(crate) fn compile_checked(opts: &Options, preflight: Preflight) -> Result<Re
     check_secondary_collisions(&stack)?;
     check_single_instance_presets(&stack)?;
     let (tools, services, mut versions) = lock_versions(&stack, previous.as_ref(), opts)?;
+    check_preset_minimums(&stack, &services)?;
     let mut new_lock = Lockfile::new(locked, tools.clone(), services.clone());
     let pins = artifacts::pin_keys(&new_lock);
     let mut outcome = ArtifactOutcome::default();
@@ -553,6 +554,30 @@ fn check_secondary_collisions(stack: &Composed) -> Result<()> {
                 )
                 .hint(format!("rename service '{key}' or '{name}' so neither matches '<service>.<role>'")));
             }
+        }
+    }
+    Ok(())
+}
+
+/// Every preset service's resolved release at least the oldest its preset runs (see
+/// [`crate::supervisor::preset_minimum`]): refused before anything is locked, written or
+/// started, instead of `up` failing once the server rejects its arguments.
+fn check_preset_minimums(stack: &Composed, services: &[LockedVersion]) -> Result<()> {
+    let numbers = |v: &str| -> Option<Vec<u64>> { v.split('.').map(|p| p.parse().ok()).collect() };
+    for locked in services {
+        let Some(entry) = stack.services.get(&locked.name) else { continue };
+        let Some(preset) = entry.value.preset.as_deref() else { continue };
+        let Some(minimum) = crate::supervisor::preset_minimum(preset) else { continue };
+        let (Some(resolved), Some(oldest)) = (numbers(&locked.resolved), numbers(minimum)) else { continue };
+        if resolved < oldest {
+            return Err(StackError::new(
+                "invalid_service",
+                format!(
+                    "services.{} ({}) is {preset} {}, but Stack runs {preset} {minimum} or later: older releases reject the arguments it starts the server with",
+                    locked.name, entry.origin, locked.resolved
+                ),
+            )
+            .hint(format!("set services.{}.version to {minimum} or later (or a major version, such as \"1\", for its latest release), then `stack compile`", locked.name)));
         }
     }
     Ok(())

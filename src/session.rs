@@ -401,12 +401,12 @@ fn verify_some(
             Ok(identity) => {
                 check.ready = true;
                 check.identity = Some(identity);
-                check.endpoints = port.map(|port| endpoints(name, service, port, env)).unwrap_or_default();
+                check.endpoints = port.map(|port| endpoints(name, service, port, &report.secondary_ports, env)).unwrap_or_default();
             }
             Err((code, reason)) => {
                 check.reason = Some(reason);
                 check.reason_code = Some(code);
-                check.withheld = binding_vars(name, service, port, env, &inherited);
+                check.withheld = binding_vars(name, service, port, &report.secondary_ports, env, &inherited);
             }
         }
         check
@@ -646,6 +646,7 @@ fn binding_vars(
     name: &str,
     service: &Service,
     port: Option<u16>,
+    secondary: &IndexMap<String, u16>,
     env: &IndexMap<String, String>,
     inherited: &IndexMap<String, String>,
 ) -> Vec<String> {
@@ -669,7 +670,18 @@ fn binding_vars(
     vars.push(format!("{folded}_HOST"));
     vars.push(format!("{folded}_PORT"));
     vars.push(format!("{folded}_URL"));
-    if let Some(port) = port {
+    let mut own_ports: Vec<u16> = port.into_iter().collect();
+    // A Mailpit service's exports name its SMTP port or its web UI's (`<service>.http`), and
+    // `SMTP_HOST` names neither: each is withheld when it is this service's own (the value Stack
+    // renders for it, or naming one of its ports; `SMTP_HOST` with its SMTP address), so a
+    // stopped one leaves no usable address. A project's value pointing elsewhere is kept.
+    if let (Some("mailpit"), Some(port)) = (service.preset.as_deref(), port) {
+        let rendered: IndexMap<String, String> = mise::service_urls(name, Some("mailpit"), port, secondary).into_iter().collect();
+        own_ports.extend(rendered.get("MAILPIT_HTTP_PORT").and_then(|p| p.parse::<u16>().ok()));
+        let smtp_own = ["SMTP_URL", "SMTP_PORT"].iter().any(|k| env.get(*k).is_some_and(|v| names_port(v, &rendered[*k], port)));
+        vars.extend(rendered.iter().filter(|(k, v)| env.get(*k) == Some(*v) && (*k != "SMTP_HOST" || smtp_own)).map(|(k, _)| k.clone()));
+    }
+    for port in own_ports {
         let (bare, colon) = (port.to_string(), format!(":{port}"));
         vars.extend(
             env.iter()
@@ -696,7 +708,10 @@ fn binding_vars(
 /// without one, the names Stack renders for it (see [`mise::service_urls`]). Only addresses:
 /// a variable that names a key, token, secret or password is left out (SpiceDB's preshared
 /// key), and a password inside a URL is masked.
-fn endpoints(name: &str, service: &Service, port: u16, env: &IndexMap<String, String>) -> BTreeMap<String, String> {
+fn endpoints(name: &str, service: &Service, port: u16, secondary: &IndexMap<String, u16>, env: &IndexMap<String, String>) -> BTreeMap<String, String> {
+    if service.preset.as_deref() == Some("mailpit") {
+        return mailpit_endpoints(name, port, secondary, env);
+    }
     let rendered = mise::service_urls(name, service.preset.as_deref(), port, &IndexMap::new());
     let port_str = port.to_string();
     let colon_port = format!(":{port}");
@@ -719,22 +734,39 @@ fn endpoints(name: &str, service: &Service, port: u16, env: &IndexMap<String, St
                 || actual.contains(&format!("port={port}"));
             let companion_var = matches!(
                 key.as_str(),
-                "PGHOST"
-                    | "PGUSER"
-                    | "PGDATABASE"
-                    | "CRDB_HTTP_PORT"
-                    | "NATS_MONITOR_PORT"
-                    | "SPICEDB_HTTP_PORT"
-                    | "SPICEDB_METRICS_PORT"
-                    | "SMTP_HOST"
-                    | "MAILPIT_URL"
-                    | "MAILPIT_HTTP_PORT"
+                "PGHOST" | "PGUSER" | "PGDATABASE" | "CRDB_HTTP_PORT" | "NATS_MONITOR_PORT" | "SPICEDB_HTTP_PORT" | "SPICEDB_METRICS_PORT"
             );
             if !(matches_port || companion_var && primary_matches) {
                 return None;
             }
             Some((key.clone(), sanitize_endpoint(&key, actual)?))
         })
+        .collect()
+}
+
+/// Whether `actual`, a variable's value, is `expected` (what Stack renders for it) or names `port`.
+fn names_port(actual: &str, expected: &str, port: u16) -> bool {
+    actual == expected || actual == port.to_string() || actual.contains(&format!(":{port}")) || actual.contains(&format!("port={port}"))
+}
+
+/// [`endpoints`] of a Mailpit service. Its SMTP variables are its own when they name its port,
+/// with `SMTP_HOST` when `SMTP_URL` or `SMTP_PORT` is; its web UI's (`MAILPIT_URL`,
+/// `MAILPIT_HTTP_PORT`) when they name its own `<service>.http` port. Each group stands on its
+/// own: another Mailpit service's values, or a project's for one group, neither lend this
+/// service an address nor hide the other group's.
+fn mailpit_endpoints(name: &str, port: u16, secondary: &IndexMap<String, u16>, env: &IndexMap<String, String>) -> BTreeMap<String, String> {
+    let rendered: IndexMap<String, String> = mise::service_urls(name, Some("mailpit"), port, secondary).into_iter().collect();
+    let http = rendered.get("MAILPIT_HTTP_PORT").and_then(|p| p.parse::<u16>().ok());
+    let own = |key: &str, port: Option<u16>| port.is_some_and(|port| env.get(key).is_some_and(|actual| names_port(actual, &rendered[key], port)));
+    let smtp_own = own("SMTP_URL", Some(port)) || own("SMTP_PORT", Some(port));
+    rendered
+        .keys()
+        .filter(|key| match key.as_str() {
+            "SMTP_HOST" => smtp_own,
+            "MAILPIT_URL" | "MAILPIT_HTTP_PORT" => own(key, http),
+            _ => own(key, Some(port)),
+        })
+        .filter_map(|key| Some((key.clone(), sanitize_endpoint(key, env.get(key)?)?)))
         .collect()
 }
 
@@ -940,6 +972,13 @@ fn service_specs(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>) -> 
         // Never a command's mark, whatever the provider's environment holds: a service carrying
         // one would be taken for a command and never stopped (see `crate::commands`).
         service_env.shift_remove(crate::checkout::COMMAND_VAR);
+        // Mailpit takes any setting from an `MP_*` variable as well as from its arguments: one
+        // inherited or set in `[env]` could open another listener on every interface
+        // (`MP_POP3_AUTH`) or relay captured mail elsewhere. Its server (and its version probe)
+        // gets none, so it runs as its arguments say; commands keep theirs.
+        if service.preset.as_deref() == Some("mailpit") {
+            service_env.retain(|key, _| !key.starts_with("MP_"));
+        }
         let declared = match (&service.ready_cmd, service.ready_port) {
             (Some(command), _) => Some(supervisor::Ready::Command { command: command.clone() }),
             (None, Some(port)) => Some(supervisor::Ready::Port { port }),
@@ -6720,6 +6759,7 @@ fn verify_session(
                 &check.service,
                 &report.stack.services[&check.service].value,
                 check.port,
+                &report.secondary_ports,
                 env,
                 &inherited_env(),
             );
@@ -7628,6 +7668,8 @@ mod tests {
         let preset = |p: &str| Service { preset: Some(p.into()), ..Service::default() };
         // The provider's environment, as compile renders it, beside unrelated variables.
         let mut env: IndexMap<String, String> = IndexMap::new();
+        // Each preset's further ports, as compile reserves them.
+        let mut reserved: IndexMap<String, u16> = IndexMap::new();
         for (name, svc, port, ports) in [
             ("postgres", Some("postgres"), 41000, vec![]),
             ("cache", Some("redis"), 41001, vec![]),
@@ -7639,6 +7681,7 @@ mod tests {
         ] {
             let ports: IndexMap<String, u16> = ports.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
             env.extend(mise::service_urls(name, svc, port, &ports));
+            reserved.extend(ports);
         }
         env.insert("PATH".into(), "/usr/bin".into());
         env.insert("API_TOKEN".into(), "hunter2-hunter2".into());
@@ -7647,7 +7690,7 @@ mod tests {
         let owned = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
 
         assert_eq!(
-            pairs(endpoints("postgres", &preset("postgres"), 41000, &env)),
+            pairs(endpoints("postgres", &preset("postgres"), 41000, &reserved, &env)),
             owned(&[
                 ("DATABASE_URL", "postgresql://postgres@127.0.0.1:41000/postgres"),
                 ("PGDATABASE", "postgres"),
@@ -7656,19 +7699,19 @@ mod tests {
                 ("PGUSER", "postgres"),
             ])
         );
-        assert_eq!(pairs(endpoints("cache", &preset("redis"), 41001, &env)), owned(&[("REDIS_URL", "redis://127.0.0.1:41001")]));
-        let crdb = endpoints("crdb", &preset("cockroachdb"), 41002, &env);
+        assert_eq!(pairs(endpoints("cache", &preset("redis"), 41001, &reserved, &env)), owned(&[("REDIS_URL", "redis://127.0.0.1:41001")]));
+        let crdb = endpoints("crdb", &preset("cockroachdb"), 41002, &reserved, &env);
         assert_eq!(crdb["COCKROACH_URL"], "postgresql://root@127.0.0.1:41002/defaultdb?sslmode=disable");
         assert_eq!(crdb["CRDB_HTTP_PORT"], "41012");
-        let nats = endpoints("nats", &preset("nats"), 41003, &env);
+        let nats = endpoints("nats", &preset("nats"), 41003, &reserved, &env);
         assert_eq!((nats["NATS_URL"].as_str(), nats["NATS_MONITOR_PORT"].as_str()), ("nats://127.0.0.1:41003", "41013"));
         // SpiceDB's preshared key is a credential, not an address: never listed.
-        let spicedb = endpoints("authz", &preset("spicedb"), 41004, &env);
+        let spicedb = endpoints("authz", &preset("spicedb"), 41004, &reserved, &env);
         assert_eq!(spicedb.keys().collect::<Vec<_>>(), ["SPICEDB_ENDPOINT", "SPICEDB_HTTP_PORT", "SPICEDB_METRICS_PORT"]);
         assert!(!spicedb.values().any(|v| v.contains("mise-dev-key")), "{spicedb:?}");
         // Mailpit: its SMTP address, with its web UI on the checkout's own `mail.http` port.
         assert_eq!(
-            pairs(endpoints("mail", &preset("mailpit"), 41006, &env)),
+            pairs(endpoints("mail", &preset("mailpit"), 41006, &reserved, &env)),
             owned(&[
                 ("MAILPIT_HTTP_PORT", "41016"),
                 ("MAILPIT_URL", "http://127.0.0.1:41016"),
@@ -7679,7 +7722,7 @@ mod tests {
         );
         let custom = Service { run: Some("serve".into()), ..Service::default() };
         assert_eq!(
-            pairs(endpoints("api-gw", &custom, 41005, &env)),
+            pairs(endpoints("api-gw", &custom, 41005, &reserved, &env)),
             owned(&[("API_GW_PORT", "41005"), ("API_GW_URL", "http://127.0.0.1:41005")])
         );
 
@@ -7687,10 +7730,50 @@ mod tests {
         // variable commands do not get is not listed.
         env.insert("DATABASE_URL".into(), "postgresql://app:s3cret@127.0.0.1:41000/app?sslmode=disable".into());
         env.shift_remove("PGUSER");
-        let pg = endpoints("postgres", &preset("postgres"), 41000, &env);
+        let pg = endpoints("postgres", &preset("postgres"), 41000, &reserved, &env);
         assert_eq!(pg["DATABASE_URL"], "postgresql://app:***@127.0.0.1:41000/app?sslmode=disable");
         assert!(!pg.contains_key("PGUSER") && !pg.contains_key("PGPASSWORD"), "{pg:?}");
         assert!(!pg.values().any(|v| v.contains("s3cret") || v.contains("sekret")), "{pg:?}");
+    }
+
+    /// A Mailpit service's SMTP and web UI variables are matched against its own port and its
+    /// own `<service>.http` port, each on its own; the companion rules are Mailpit's alone.
+    #[test]
+    fn mailpit_endpoints_are_its_own_smtp_and_web_ui_addresses_each_matched_on_its_own() {
+        let mailpit = Service { preset: Some("mailpit".into()), ..Service::default() };
+        let reserved: IndexMap<String, u16> = [("mail_a.http", 41016), ("mail_b.http", 41017)].into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        let pairs = |m: BTreeMap<String, String>| m.into_iter().collect::<Vec<_>>();
+        let owned = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
+
+        // Two Mailpit services: the variables commands get are mail_a's (exported last wins), so
+        // mail_b lists none of them, not mail_a's web UI.
+        let env: IndexMap<String, String> = mise::service_urls("mail_a", Some("mailpit"), 41006, &reserved).into_iter().collect();
+        assert_eq!(pairs(endpoints("mail_a", &mailpit, 41006, &reserved, &env)).len(), 5);
+        assert_eq!(pairs(endpoints("mail_b", &mailpit, 41007, &reserved, &env)), owned(&[]));
+        // mail_b's SMTP group with mail_a's web UI: mail_b lists its SMTP address only.
+        let mut mixed = env.clone();
+        mixed.extend(mise::service_urls("mail_b", Some("mailpit"), 41007, &reserved).into_iter().filter(|(k, _)| k.starts_with("SMTP_")));
+        assert_eq!(
+            pairs(endpoints("mail_b", &mailpit, 41007, &reserved, &mixed)),
+            owned(&[("SMTP_HOST", "127.0.0.1"), ("SMTP_PORT", "41007"), ("SMTP_URL", "smtp://127.0.0.1:41007")])
+        );
+
+        // A service of its own named `mailpit` whose MAILPIT_PORT matches lists its own URL, not
+        // the preset's web UI the commands' MAILPIT_URL names.
+        let custom = Service { run: Some("serve".into()), ..Service::default() };
+        let env: IndexMap<String, String> =
+            [("MAILPIT_PORT", "41008"), ("MAILPIT_URL", "http://127.0.0.1:41016")].into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        assert_eq!(pairs(endpoints("mailpit", &custom, 41008, &reserved, &env)), owned(&[("MAILPIT_PORT", "41008")]));
+
+        // A project pointing all three SMTP variables at another server: its web UI is still listed.
+        let mut env: IndexMap<String, String> = mise::service_urls("mail_a", Some("mailpit"), 41006, &reserved).into_iter().collect();
+        for (k, v) in [("SMTP_URL", "smtp://relay.example.test:587"), ("SMTP_HOST", "relay.example.test"), ("SMTP_PORT", "587")] {
+            env.insert(k.into(), v.into());
+        }
+        assert_eq!(
+            pairs(endpoints("mail_a", &mailpit, 41006, &reserved, &env)),
+            owned(&[("MAILPIT_HTTP_PORT", "41016"), ("MAILPIT_URL", "http://127.0.0.1:41016")])
+        );
     }
 
     #[test]
@@ -7812,7 +7895,7 @@ mod tests {
             setup: None,
             init: None,
         };
-        let vars = binding_vars("postgres", &service, Some(41234), &env, &inherited);
+        let vars = binding_vars("postgres", &service, Some(41234), &IndexMap::new(), &env, &inherited);
         for v in [
             "DATABASE_URL",
             "PGPORT",
@@ -7829,8 +7912,41 @@ mod tests {
         }
 
         service.preset = Some("redis".into());
-        let vars = binding_vars("cache", &service, None, &env, &map(&[("CACHE_URL", "x")]));
+        let vars = binding_vars("cache", &service, None, &IndexMap::new(), &env, &map(&[("CACHE_URL", "x")]));
         assert_eq!(vars, ["REDIS_URL", "CACHE_URL"]);
+    }
+
+    /// A Mailpit service that fails its check withholds every variable of its own (its SMTP
+    /// address with `SMTP_HOST`, and its web UI on `<service>.http`), and nothing it does not own.
+    #[test]
+    fn a_withheld_mailpit_service_withholds_all_of_its_own_exports_and_only_those() {
+        let mailpit = Service { preset: Some("mailpit".into()), ..Service::default() };
+        let reserved: IndexMap<String, u16> = [("mail.http", 41016), ("other.http", 41017)].into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        let none = IndexMap::new();
+        let mut env: IndexMap<String, String> = mise::service_urls("mail", Some("mailpit"), 41006, &reserved).into_iter().collect();
+        env.insert("PATH".into(), "/usr/bin".into());
+        let vars = binding_vars("mail", &mailpit, Some(41006), &reserved, &env, &none);
+        for v in ["SMTP_URL", "SMTP_HOST", "SMTP_PORT", "MAILPIT_URL", "MAILPIT_HTTP_PORT"] {
+            assert!(vars.contains(&v.to_string()), "{v} not withheld: {vars:?}");
+        }
+        assert!(!vars.contains(&"PATH".to_string()));
+        // Each withheld value is replaced by one that cannot connect, or removed.
+        let poisoned: IndexMap<&str, Option<String>> = vars.iter().map(|v| (v.as_str(), poison(Some("mailpit"), v, &env[v]))).collect();
+        assert_eq!(poisoned["SMTP_HOST"].as_deref(), Some(UNVERIFIED_HOST));
+        assert_eq!(poisoned["SMTP_URL"].as_deref(), Some("smtp://unverified.stack.invalid:41006"));
+        assert_eq!(poisoned["MAILPIT_URL"].as_deref(), Some("http://unverified.stack.invalid:41016/"));
+        assert_eq!((poisoned["SMTP_PORT"].as_deref(), poisoned["MAILPIT_HTTP_PORT"].as_deref()), (None, None));
+
+        // A project's own values pointing at another server are kept: only its web UI, which
+        // still names this service's port, is withheld.
+        for (k, v) in [("SMTP_URL", "smtp://relay.example.test:587"), ("SMTP_HOST", "relay.example.test"), ("SMTP_PORT", "587")] {
+            env.insert(k.into(), v.into());
+        }
+        let vars = binding_vars("mail", &mailpit, Some(41006), &reserved, &env, &none);
+        assert_eq!(vars, ["MAILPIT_URL", "MAILPIT_HTTP_PORT"]);
+        // SMTP_HOST=127.0.0.1 with another Mailpit service's SMTP address is that one's.
+        let env: IndexMap<String, String> = mise::service_urls("other", Some("mailpit"), 41007, &reserved).into_iter().collect();
+        assert!(binding_vars("mail", &mailpit, Some(41006), &reserved, &env, &none).is_empty());
     }
 
     #[test]

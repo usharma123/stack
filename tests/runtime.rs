@@ -7958,9 +7958,21 @@ fn two_checkouts_run_a_preset_with_further_ports_at_once() {
     assert!(fixture.command_at(&other, &["down"]).output().unwrap().status.success());
 }
 
+/// What compile rendered for mise for a Mailpit service `mail`, which (the fake standing in)
+/// mise hands to commands: its five variables, as `set_env` takes them.
+fn mailpit_rendered(fixture: &Fixture) -> Vec<(&'static str, String)> {
+    let config: toml::Table = fs::read_to_string(fixture.dir.path().join("app/.config/mise/conf.d/stack.toml")).unwrap().parse().unwrap();
+    ["SMTP_URL", "SMTP_HOST", "SMTP_PORT", "MAILPIT_URL", "MAILPIT_HTTP_PORT"]
+        .into_iter()
+        .map(|k| (k, config["env"][k].as_str().unwrap_or_else(|| panic!("{k}: {config}")).to_string()))
+        .collect()
+}
+
 /// A Mailpit service: `up` starts it on this checkout's SMTP and HTTP ports, keeping its
-/// database in the service's data directory; `status` verifies it through `/readyz`; commands
-/// get its addresses; `down` stops it. A second checkout runs its own at once.
+/// database in the service's data directory, and the supervisor holds it starting until
+/// `/readyz` answers; `status` then checks its SMTP port is live; commands get its addresses;
+/// `down` stops it. Mailpit's own `MP_*` settings, inherited or from the provider, never reach
+/// its server or version probe, while commands keep them. A second checkout runs its own at once.
 #[test]
 fn a_mailpit_service_runs_on_the_checkouts_own_smtp_and_http_ports() {
     let fixture = Fixture::with_bundle("[bundle]\nname='test'\n[services.mail]\npreset='mailpit'\nversion='1.34.1'\n");
@@ -7972,25 +7984,26 @@ fn a_mailpit_service_runs_on_the_checkouts_own_smtp_and_http_ports() {
     let http = report["data"]["secondary_ports"]["mail.http"].as_u64().unwrap() as u16;
     assert_ne!(smtp, http);
     assert!(![1025, 8025].contains(&http), "{report}");
-    fixture.ok(&["up"]);
+    let rendered = mailpit_rendered(&fixture);
+    assert_eq!(
+        rendered.iter().map(|(_, v)| v.as_str()).collect::<Vec<_>>(),
+        [format!("smtp://127.0.0.1:{smtp}"), "127.0.0.1".into(), smtp.to_string(), format!("http://127.0.0.1:{http}"), http.to_string()]
+    );
+    let mut provided = rendered.clone();
+    provided.push(("MP_UI_BIND_ADDR", "0.0.0.0:8025".into()));
+    fixture.set_env(&provided);
+    let up = fixture.command(&["up"]).env("MP_POP3_AUTH", "user:pass").env("MP_SMTP_RELAY_ALL", "true").output().unwrap();
+    assert!(up.status.success(), "{}", String::from_utf8_lossy(&up.stderr));
+    let seen = fs::read_to_string(fixture.dir.path().join("mailpit-mp-env")).expect("the server never ran");
+    assert_eq!(seen, "", "Mailpit was given its own settings");
+    assert!(fixture.dir.path().join("mailpit-readyz").exists(), "the supervisor never asked /readyz");
     let status = json_result(&fixture.ok(&["status", "--json"]));
     assert_eq!(status["data"]["healthy"], json!(true), "{status}");
     let state = fixture.supervisor_state();
     let data_dir = Path::new(state["services"]["mail"]["data_dir"].as_str().unwrap());
     assert!(data_dir.join("mailpit.db").is_file(), "{state}");
-    // What compile rendered for mise, which (the fake standing in) hands it to commands.
-    let config: toml::Table = fs::read_to_string(fixture.dir.path().join("app/.config/mise/conf.d/stack.toml")).unwrap().parse().unwrap();
-    let rendered: Vec<(&str, String)> = ["SMTP_URL", "SMTP_HOST", "SMTP_PORT", "MAILPIT_URL", "MAILPIT_HTTP_PORT"]
-        .into_iter()
-        .map(|k| (k, config["env"][k].as_str().unwrap_or_else(|| panic!("{k}: {config}")).to_string()))
-        .collect();
-    assert_eq!(
-        rendered.iter().map(|(_, v)| v.as_str()).collect::<Vec<_>>(),
-        [format!("smtp://127.0.0.1:{smtp}"), "127.0.0.1".into(), smtp.to_string(), format!("http://127.0.0.1:{http}"), http.to_string()]
-    );
-    fixture.set_env(&rendered);
-    let out = fixture.ok(&["exec", "--", "sh", "-c", "echo \"$SMTP_URL $MAILPIT_URL ${STACK_UNVERIFIED-}\""]);
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), format!("smtp://127.0.0.1:{smtp} http://127.0.0.1:{http}"));
+    let out = fixture.ok(&["exec", "--", "sh", "-c", "echo \"$SMTP_URL $MAILPIT_URL $MP_UI_BIND_ADDR ${STACK_UNVERIFIED-}\""]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), format!("smtp://127.0.0.1:{smtp} http://127.0.0.1:{http} 0.0.0.0:8025"));
     let greeting = {
         use std::io::Read;
         let mut s = std::net::TcpStream::connect(("127.0.0.1", smtp)).unwrap();
@@ -8011,6 +8024,50 @@ fn a_mailpit_service_runs_on_the_checkouts_own_smtp_and_http_ports() {
 
     fixture.ok(&["down"]);
     assert!(std::net::TcpStream::connect(("127.0.0.1", http)).is_err(), "its web UI still answers after down");
+}
+
+/// A Mailpit service that stopped leaves commands no address of it that could connect: its
+/// SMTP URL and host and its web UI's URL can reach nothing, and its ports are removed. A
+/// project's own values pointing at another SMTP server are kept.
+#[test]
+fn a_stopped_mailpit_service_leaves_commands_no_usable_address() {
+    let fixture = Fixture::with_bundle("[bundle]\nname='test'\n[services.mail]\npreset='mailpit'\nversion='1.34.1'\n");
+    servers::install_mailpit(&fixture.dir.path().join("bin"));
+    fixture.ok(&["compile"]);
+    fixture.ok(&["install"]);
+    let rendered = mailpit_rendered(&fixture);
+    fixture.set_env(&rendered);
+    fixture.ok(&["up"]);
+    let pid = fixture.supervisor_state()["services"]["mail"]["process"]["pid"].as_u64().unwrap() as i32;
+    unsafe { libc::kill(pid, libc::SIGTERM) };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while pid_alive(pid as u32) {
+        assert!(Instant::now() < deadline, "the server did not stop");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let shown = |fixture: &Fixture| -> Value {
+        let out = fixture.command(&["env", "--json"]).output().unwrap();
+        let result = json_result(&out);
+        result["data"]["env"].clone()
+    };
+    let env = shown(&fixture);
+    assert_eq!(env["SMTP_HOST"], "unverified.stack.invalid", "{env}");
+    assert!(env["SMTP_URL"].as_str().unwrap().contains("unverified.stack.invalid"), "{env}");
+    assert!(env["MAILPIT_URL"].as_str().unwrap().contains("unverified.stack.invalid"), "{env}");
+    assert!(env.get("SMTP_PORT").is_none() && env.get("MAILPIT_HTTP_PORT").is_none(), "{env}");
+    let out = fixture.command(&["exec", "--", "sh", "-c", "echo \"$SMTP_HOST ${SMTP_PORT-none} $MAILPIT_URL ${MAILPIT_HTTP_PORT-none}\""]).output().unwrap();
+    let printed = String::from_utf8_lossy(&out.stdout);
+    assert!(printed.starts_with("unverified.stack.invalid none http://unverified.stack.invalid:") && printed.trim_end().ends_with(" none"), "{printed}");
+
+    // The project points SMTP at another server: those are kept; its web UI is still withheld.
+    let mut provided = rendered.clone();
+    provided.retain(|(k, _)| k.starts_with("MAILPIT_"));
+    provided.extend([("SMTP_URL", "smtp://relay.example.test:587".to_string()), ("SMTP_HOST", "relay.example.test".into()), ("SMTP_PORT", "587".into())]);
+    fixture.set_env(&provided);
+    let env = shown(&fixture);
+    assert_eq!((env["SMTP_URL"].as_str(), env["SMTP_HOST"].as_str(), env["SMTP_PORT"].as_str()), (Some("smtp://relay.example.test:587"), Some("relay.example.test"), Some("587")), "{env}");
+    assert!(env["MAILPIT_URL"].as_str().unwrap().contains("unverified.stack.invalid") && env.get("MAILPIT_HTTP_PORT").is_none(), "{env}");
+    fixture.ok(&["down"]);
 }
 
 /// Council item 12: at the deadline a healthy service is reported as it last verified, and the

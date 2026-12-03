@@ -2695,6 +2695,16 @@ pub fn preset(name: &str) -> Option<Preset> {
     Some(Preset { name, server, stop_signal, keeps_data })
 }
 
+/// The oldest release of a preset's server Stack runs, for presets whose arguments older
+/// releases reject. Mailpit: 1.27.6, the first with `mailpit version --no-release-check`
+/// (`--disable-version-check` came in 1.26.2).
+pub fn preset_minimum(preset: &str) -> Option<&'static str> {
+    match preset {
+        "mailpit" => Some("1.27.6"),
+        _ => None,
+    }
+}
+
 /// The ports mise's presets fixed besides the service's own, by role, which Stack now reserves
 /// per checkout (as `<service>.<role>`, see [`secondary_roles`]); these are only the defaults
 /// for a service whose reservation is missing.
@@ -2856,7 +2866,20 @@ fn server_version(p: &Preset) -> std::result::Result<String, String> {
     let out = crate::process::output(std::process::Command::new(p.server).args(args))
         .map_err(|e| format!("cannot run {}: {e}", p.server))?;
     let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
-    parse_version(&text).ok_or_else(|| format!("cannot read a version from `{} {}`: {:?}", p.server, args.join(" "), text.trim()))
+    let version = match p.name {
+        "mailpit" => mailpit_version(&text),
+        _ => parse_version(&text),
+    };
+    version.ok_or_else(|| format!("cannot read a version from `{} {}`: {:?}", p.server, args.join(" "), text.trim()))
+}
+
+/// Mailpit's version in what `mailpit version` prints (`<argv0> v1.34.1 compiled with go1.27.4
+/// on darwin/arm64`): the word before the last `compiled with`, since the path it was run by
+/// may hold a word that looks like a version (`/tmp/x 9.87.6 y/mailpit`).
+fn mailpit_version(text: &str) -> Option<String> {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let at = words.windows(2).rposition(|w| w == ["compiled", "with"])?;
+    parse_version(words.get(at.checked_sub(1)?)?)
 }
 
 /// The first dotted version number in `text` (`17.12`, `8.10.3`), without a leading `v`.
@@ -3779,8 +3802,14 @@ mod tests {
         assert_eq!((p.name, p.server, p.stop_signal, p.keeps_data), ("mailpit", "mailpit", libc::SIGTERM, true));
         // `mailpit version --no-release-check`, as Mailpit 1.34.1 prints it.
         let out = "/opt/mise/installs/mailpit/1.34.1/mailpit v1.34.1 compiled with go1.27.4 on darwin/arm64";
-        assert_eq!(parse_version(out).as_deref(), Some("1.34.1"));
-        assert_eq!(parse_major("mailpit v1.34.1 compiled with go1.27.4 on linux/amd64").as_deref(), Some("1"));
+        assert_eq!(mailpit_version(out).as_deref(), Some("1.34.1"));
+        // A path with a word of its own that reads as a version is not taken for it.
+        assert_eq!(mailpit_version("/tmp/x 9.87.6 y/mailpit v1.34.1 compiled with go1.27.4 on darwin/arm64").as_deref(), Some("1.34.1"));
+        assert_eq!(mailpit_version("/tmp/compiled with/mailpit v1.27.6 compiled with go1.25.0 on darwin/arm64").as_deref(), Some("1.27.6"));
+        assert_eq!(parse_version("/tmp/x 9.87.6 y/mailpit v1.34.1 compiled with go1.27.4").as_deref(), Some("9.87.6"), "other presets read the first");
+        assert_eq!(mailpit_version("Error: unknown flag: --no-release-check"), None);
+        assert_eq!(preset_minimum("mailpit"), Some("1.27.6"));
+        assert_eq!(preset_minimum("nats"), None);
     }
 
     #[test]

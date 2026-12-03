@@ -14,8 +14,10 @@ differs.
   an [identity probe](identity-probes.md)), are not covered by snapshots, and run in development
   modes: CockroachDB `--insecure`, SpiceDB with a fixed development preshared key and an
   in-memory datastore (its data does not survive a restart), Mailpit accepting any SMTP
-  credentials over plain text. Their arguments, readiness checks and variables may change in any
-  release. NATS's, SpiceDB's and Mailpit's readiness checks run `curl`, which must be on `PATH`.
+  credentials over plain text. Mailpit must be 1.27.6 or later (older releases reject its
+  arguments; `compile` refuses them), and its server never sees `MP_*` variables, Mailpit's own
+  settings, from your shell or `[env]`, so it listens only where its arguments say; commands
+  keep them. Their arguments, readiness checks and variables may change in any release. NATS's, SpiceDB's and Mailpit's readiness checks run `curl`, which must be on `PATH`.
 - **Services of your own** (`run = ...`) are checked for liveness only unless they declare an
   identity probe, and labelled that way.
 - **Platforms.** macOS 13+ and Linux on x64 and arm64; Windows is not supported. Where a
