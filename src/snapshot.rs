@@ -938,12 +938,13 @@ struct CopyTally {
     bytes: u64,
 }
 
-/// The warning a full copy of `service`'s data gets: the logical size of the files that were
-/// written again (not what they take on disk, nor a count of writes).
+/// The warning a copy (not a clone) of `service`'s data gets: the logical size of the files
+/// that were written again (not what they take on disk, holes kept where the filesystem
+/// reports them, nor a count of writes).
 fn full_copy_warning(service: &str, copied: Copied) -> Option<String> {
     (copied.how == "copy").then(|| {
         format!(
-            "{service}: copied files of {} bytes in full (their logical size), not cloned copy-on-write; run `stack doctor` to see whether Stack's state directory and the data directories can clone",
+            "{service}: copied files of {} bytes (their logical size), not cloned copy-on-write; run `stack doctor` to see whether Stack's state directory and the data directories can clone",
             copied.bytes
         )
     })
@@ -1851,7 +1852,7 @@ mod tests {
         assert_eq!(full_copy_warning("db", copied).is_some(), copied.how == "copy");
 
         let warning = full_copy_warning("db", Copied { how: "copy", bytes: 7 }).unwrap();
-        assert!(warning.starts_with("db: copied files of 7 bytes in full (their logical size)") && warning.contains("stack doctor"), "{warning}");
+        assert!(warning.starts_with("db: copied files of 7 bytes (their logical size), not cloned") && warning.contains("stack doctor"), "{warning}");
         assert_eq!(full_copy_warning("db", Copied { how: "reflink", bytes: 0 }), None);
         assert_eq!(full_copy_warning("db", Copied { how: "clonefile", bytes: 0 }), None);
     }
@@ -1880,7 +1881,7 @@ mod tests {
         let full = Copied { how: "copy", bytes: 7 };
         assert_eq!(copy("copy", &[Step::TreeClone, Step::FileClone]), full);
         assert_eq!(copy("loop", &[Step::TreeClone, Step::FileClone, Step::KernelCopy]), full);
-        assert!(full_copy_warning("db", full).unwrap().starts_with("db: copied files of 7 bytes in full"));
+        assert!(full_copy_warning("db", full).unwrap().starts_with("db: copied files of 7 bytes (their logical size)"));
         // An empty tree shares nothing, and is not called a clone.
         let empty = dir.path().join("empty");
         fs::create_dir(&empty).unwrap();
@@ -1897,8 +1898,37 @@ mod tests {
         let how = restored[0]["copy"].as_str().unwrap();
         assert_eq!(warnings.len(), usize::from(how == "copy"), "{restored:?} {warnings:?}");
         if how == "copy" {
-            assert!(warnings[0].starts_with("db: copied ") && warnings[0].contains(" bytes in full"), "{warnings:?}");
+            assert!(warnings[0].starts_with("db: copied ") && warnings[0].contains(" bytes (their logical size)"), "{warnings:?}");
+            assert!(!warnings[0].contains("in full"), "{warnings:?}");
         }
+    }
+
+    /// A snapshot holding a sparse file, in the layout 0.1.27 writes (`data/<service>/...`),
+    /// restored with every clone refused: the copy keeps every byte, and the warning gives
+    /// the files' logical size.
+    #[test]
+    fn a_sparse_file_in_a_snapshot_restored_by_copy_keeps_its_bytes_and_logical_size() {
+        use crate::cow::Step;
+        use std::os::unix::fs::FileExt;
+        let r = Restore::new(&["db"], true);
+        let len: u64 = (6 << 20) + 5;
+        let sparse = fs::File::create(r.snapshot.join("data/db/sparse")).unwrap();
+        sparse.set_len(len).unwrap();
+        sparse.write_all_at(b"middle", 3 << 20).unwrap();
+        drop(sparse);
+        let snap = SnapService { preset: "postgres".into(), version: "17.1".into(), major: "17".into(), files: 2, bytes: len + 6, init: InitState::Done, init_digest: Some("d1".into()), init_resume: None };
+        let mut warnings = Vec::new();
+        let _denied = crate::cow::deny(&[Step::TreeClone, Step::FileClone]);
+        let restored = restore_services(&r.ctx, "base", &r.snapshot, &r.plan(&snap), &mut warnings).unwrap();
+        assert_eq!(restored[0]["copy"].as_str(), Some("copy"), "{restored:?}");
+        assert_eq!(r.contents(), ["new-db"]);
+        let copy = fs::read(r.target("db").join("sparse")).unwrap();
+        assert_eq!(copy.len() as u64, len);
+        assert_eq!(&copy[3 << 20..(3 << 20) + 6], b"middle");
+        assert!(copy[..3 << 20].iter().chain(&copy[(3 << 20) + 6..]).all(|&b| b == 0));
+        let expected = format!("db: copied files of {} bytes (their logical size), not cloned copy-on-write", len + 6);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].starts_with(&expected) && !warnings[0].contains("in full"), "{warnings:?}");
     }
 
     #[test]

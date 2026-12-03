@@ -824,7 +824,9 @@ output (mise's answer when no release matches) is an error, not a version.
   their mode bits); on macOS those bits are left to the system (`COPYFILE_STAT` drops the
   set-user-ID and set-group-ID bits across a `nosuid` mount), and the permission bits are
   checked after the copy and set if `fcopyfile` missed them. The fallback
-  writes holes out (as the copy before it did on macOS; a clone keeps them). A data tree is
+  keeps holes where the platform and filesystem report them (Linux `SEEK_DATA`/`SEEK_HOLE`,
+  macOS `COPYFILE_DATA_SPARSE`) and writes them out elsewhere; a clone keeps them, and the
+  warning's figure is the logical size either way. A data tree is
   taken to be one filesystem: a mount beneath it (another device without mount ids, or on
   Linux another mount id, a single file mounted over included) is refused with
   `snapshot_unsupported`, by the descriptor-relative check data removal uses: one present when

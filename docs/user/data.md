@@ -171,8 +171,10 @@ The MCP tools are `stack_snapshot_save`, `stack_snapshot_restore`, `stack_snapsh
   copied rather than cloned (their length in bytes, not the disk space the copies take;
   `warnings` in `--json`, `warning:` lines on stderr otherwise). Files that had to be copied
   are never handed to a routine that might clone them quietly, so a file counted as copied
-  was; on macOS they keep their extended attributes and modification times. Sparse files are
-  written out in full by a copy (a clone keeps their holes). A data directory must be one
+  was; on macOS they keep their extended attributes and modification times. A copy keeps a
+  sparse file's holes where the platform and filesystem report them (`SEEK_DATA` and
+  `SEEK_HOLE` on Linux, copyfile's sparse copy on macOS) and writes the file out in full where
+  they do not; a clone keeps them too. The warning's figure is the logical size either way. A data directory must be one
   filesystem: a mount nested inside it is refused (see above), never copied or left out. A clone cannot cross volumes, so
   keep `$STACK_STATE_DIR` (which holds the snapshots) and the data directories on one volume;
   `stack doctor`'s `storage` check tells you whether they can clone. Files describing one run of a server (`postmaster.pid`,

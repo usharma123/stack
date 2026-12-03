@@ -264,7 +264,7 @@ fn snapshot_copies_say_how_they_were_made_and_warn_of_a_full_copy() {
         if how == "copy" {
             assert_eq!(warnings.len(), 1, "{data}");
             let w = warnings[0].as_str().unwrap();
-            assert!(w.starts_with("db: copied ") && w.contains(" bytes in full"), "{w}");
+            assert!(w.starts_with("db: copied ") && w.contains(" bytes (their logical size), not cloned") && !w.contains("in full"), "{w}");
         } else {
             assert!(["clonefile", "reflink"].contains(&how), "{data}");
             assert!(data.get("warnings").is_none(), "a clone is not warned of: {data}");
