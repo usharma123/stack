@@ -93,14 +93,53 @@ fn verified_pg_bins() -> (Vec<PathBuf>, Vec<String>) {
     let majors: Vec<u32> = LAYOUTS.iter().map(|l| l.major).collect();
     let (mut verified, mut others) = (Vec::new(), Vec::new());
     for bin in pg_bins() {
-        let out = std::process::Command::new(bin.join("postgres")).arg("--version").output();
-        let reported = out.as_ref().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_else(|e| e.to_string());
-        match crate::supervisor::parse_major(&reported).and_then(|m| m.parse::<u32>().ok()) {
-            Some(major) if majors.contains(&major) => verified.push(bin),
-            _ => others.push(format!("{} ({reported:?}), whose pg_control layout Stack has not verified (verified majors: {majors:?})", bin.display())),
+        match probed_major(&bin) {
+            major if majors.contains(&major) => verified.push(bin),
+            major => others.push(format!("{} (Postgres {major}), whose pg_control layout Stack has not verified (verified majors: {majors:?})", bin.display())),
         }
     }
     (verified, others)
+}
+
+/// The major release `bin`'s `postgres --version` reports, asked with a watchdog of 10 s (a
+/// probe still running then is killed and reaped). A probe that fails, outlasts it or reports
+/// no version fails the test, naming the install: only one that reports a release is skipped
+/// for it.
+fn probed_major(bin: &Path) -> u32 {
+    let postgres = bin.join("postgres");
+    let out = tempfile::tempfile().unwrap();
+    let mut child = std::process::Command::new(&postgres)
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(out.try_clone().unwrap())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap_or_else(|e| panic!("{} --version: {e}", postgres.display()));
+    let until = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= until {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{} --version did not end within 10 s", postgres.display());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let reported = {
+        use std::io::{Read, Seek};
+        let mut out = out;
+        let mut text = String::new();
+        out.rewind().unwrap();
+        out.read_to_string(&mut text).unwrap();
+        text
+    };
+    let major = crate::supervisor::parse_major(&reported).and_then(|m| m.parse().ok());
+    match major {
+        Some(major) if status.success() => major,
+        _ => panic!("{} --version ({status}) reported no release: {reported:?}", postgres.display()),
+    }
 }
 
 macro_rules! pg_or_skip {
@@ -156,7 +195,8 @@ impl Server {
         let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let log = tempfile::NamedTempFile::new().unwrap();
         let child = std::process::Command::new(bin.join("postgres"))
-            .args(["-D", data.to_str().unwrap(), "-p", &port.to_string(), "-h", "127.0.0.1", "-k", ""])
+            // Untranslated messages, so that the line waited for below is the one written.
+            .args(["-D", data.to_str().unwrap(), "-p", &port.to_string(), "-h", "127.0.0.1", "-k", "", "-c", "lc_messages=C"])
             .stdout(std::process::Stdio::null())
             .stderr(log.reopen().unwrap())
             .spawn()

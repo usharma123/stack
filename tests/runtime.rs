@@ -782,10 +782,15 @@ fn output_within(command: &mut Command, input: Option<&str>, dir: &Path, what: &
 /// the leader of a session of its own: cut short, it is killed with everything still in that
 /// session, nested commands it was waiting for included; ended by itself, only what is left in
 /// its group is, so a daemon it started in a session of its own (a supervisor `up` starts)
-/// keeps running. A command still running after `limit` fails the test.
-fn swept_within(command: &mut Command, what: &str, limit: Duration) -> Output {
+/// keeps running, unless `always` sweeps the session then too (a daemon that called `setsid`
+/// is not in it either way). A command still running after `limit` fails the test.
+fn swept_within(command: &mut Command, what: &str, limit: Duration, always: bool) -> Output {
     use std::os::unix::process::ExitStatusExt;
-    let ran = stack::process::capture_redacted(command, limit, 1 << 20, None).unwrap();
+    let ran = if always {
+        stack::process::capture_swept(command, limit, 1 << 20).unwrap()
+    } else {
+        stack::process::capture_redacted(command, limit, 1 << 20, None).unwrap()
+    };
     assert!(!ran.timed_out, "{what} did not end within {limit:?}; its session was swept\nstdout:\n{}\nstderr:\n{}", ran.stdout, ran.stderr);
     let status = match (ran.exit_code, ran.signal) {
         (Some(code), _) => std::process::ExitStatus::from_raw((code & 0xff) << 8),
@@ -797,7 +802,7 @@ fn swept_within(command: &mut Command, what: &str, limit: Duration) -> Output {
 
 /// `stack <args>` in `fixture`, bounded by `limit` as [`swept_within`] runs it, and successful.
 fn ok_within(fixture: &Fixture, args: &[&str], limit: Duration) -> Output {
-    let out = swept_within(&mut fixture.command(args), &format!("stack {args:?}"), limit);
+    let out = swept_within(&mut fixture.command(args), &format!("stack {args:?}"), limit, false);
     assert!(out.status.success(), "{args:?}: {} {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     out
 }
@@ -848,8 +853,10 @@ fn a_command_that_cannot_start_and_cannot_be_recorded_says_so_with_its_error() {
         .env("CANNOT_RECORD_APP", fixture.dir.path().join("app").canonicalize().unwrap())
         .env("CANNOT_RECORD_COMMAND", missing)
         .env("CANNOT_RECORD_REPORT", &report);
-    // In a session of its own, swept if it is cut short: the `up` it runs goes with it.
-    let out = swept_within(&mut holder, "holder", limit);
+    // In a session of its own, swept however it ends: whatever the `up` it runs left in a
+    // group of its own goes with it, even if the holder's own watchdog only killed that `up`.
+    // (That `up` finds the session busy and starts nothing; a supervisor would call `setsid`.)
+    let out = swept_within(&mut holder, "holder", limit, true);
     let shown = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert!(out.status.success() && report.exists(), "the holder failed ({:?}):\n{shown}", out.status);
     let reported = read_value(&report);

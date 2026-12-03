@@ -90,6 +90,49 @@ fn psql_mismatch(bin: &Path, version: &str) -> Option<String> {
         .then(|| format!("{} --version reported {:?} ({}), not {version}", psql.display(), text.trim(), out.status))
 }
 
+/// The major release `bin`'s `postgres --version` reports, asked with a watchdog of 10 s (a
+/// probe still running then is killed and reaped). A probe that fails, outlasts it or reports
+/// no version fails the test, naming the install: only one that reports a release is skipped
+/// for it.
+fn probed_major(bin: &Path) -> u32 {
+    let postgres = bin.join("postgres");
+    let out = tempfile::tempfile().unwrap();
+    let mut child = Command::new(&postgres)
+        .env_clear()
+        .env("LC_ALL", "C.UTF-8")
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(out.try_clone().unwrap())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap_or_else(|e| panic!("{} --version: {e}", postgres.display()));
+    let until = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= until {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{} --version did not end within 10 s", postgres.display());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let reported = {
+        use std::io::{Read, Seek};
+        let mut out = out;
+        let mut text = String::new();
+        out.rewind().unwrap();
+        out.read_to_string(&mut text).unwrap();
+        text
+    };
+    let major = stack::supervisor::parse_major(&reported).and_then(|m| m.parse().ok());
+    match major {
+        Some(major) if status.success() => major,
+        _ => panic!("{} --version ({status}) reported no release: {reported:?}", postgres.display()),
+    }
+}
+
 fn stack_bin() -> PathBuf {
     std::env::var_os("STACK_TEST_BINARY").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_stack")))
 }
@@ -293,11 +336,7 @@ fn the_preset_clones_a_template_and_falls_back_to_initdb_when_it_cannot() {
     // Only releases whose `pg_control` layout Stack verified (the major `postgres --version`
     // reports): it builds templates for no other, and this test asserts that it does.
     let majors: Vec<u32> = stack::pgtemplate::LAYOUTS.iter().map(|l| l.major).collect();
-    let (bins, unverified): (Vec<_>, Vec<_>) = bins.into_iter().partition(|(_, bin)| {
-        let out = Command::new(bin.join("postgres")).arg("--version").env_clear().stdin(Stdio::null()).output();
-        let reported = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
-        stack::supervisor::parse_major(&reported).and_then(|m| m.parse().ok()).is_some_and(|m: u32| majors.contains(&m))
-    });
+    let (bins, unverified): (Vec<_>, Vec<_>) = bins.into_iter().partition(|(_, bin)| majors.contains(&probed_major(bin)));
     for (version, bin) in &unverified {
         eprintln!("not testing {version} ({}): a release whose pg_control layout Stack has not verified (verified majors: {majors:?})", bin.display());
     }
@@ -570,6 +609,52 @@ fn ended(pid: i32) -> Option<Option<i32>> {
     (child == pid).then(|| (info.si_code == libc::CLD_EXITED).then_some(status))
 }
 
+/// When `pid` started, as the kernel records it: with the pid, what names one process for
+/// good, so a pid taken again later is not taken for it. `None` when there is no such process
+/// (or it cannot be read).
+#[cfg(target_os = "macos")]
+fn started(pid: i32) -> Option<(u64, u64)> {
+    // SAFETY: all-zero is a valid value of this plain struct of integers and byte arrays.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: a buffer of the size given, which proc_pidinfo fills or leaves.
+    let got = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, std::ptr::from_mut(&mut info).cast(), size) };
+    (got == size).then_some((info.pbi_start_tvsec, info.pbi_start_tvusec))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn started(pid: i32) -> Option<(u64, u64)> {
+    // `starttime`, the 22nd field of /proc/<pid>/stat: the 20th after the command's `)`.
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat[stat.rfind(')')? + 1..].split_whitespace().nth(19)?.parse().ok().map(|t| (t, 0))
+}
+
+/// The processes Stack's capture adds to the session of the command `leader` it runs, other
+/// than `except`, each with when it started ([`started`]): on macOS its in-session helper,
+/// which leads a group of its own and closes every descriptor it inherited, so no trace finds
+/// it; elsewhere none. Read while `leader`, this process's unreaped child, holds the session's
+/// id, so what is found is in that session.
+fn capture_helpers(leader: i32, except: &[i32]) -> Vec<(i32, (u64, u64))> {
+    // SAFETY: getpgid only reads the group of a process, if there is one.
+    let leads_a_group = |pid: i32| unsafe { libc::getpgid(pid) } == pid;
+    pids()
+        .unwrap()
+        .into_iter()
+        .filter(|&pid| pid != leader && !except.contains(&pid) && in_session(pid, leader) && leads_a_group(pid))
+        .filter_map(|pid| started(pid).map(|at| (pid, at)))
+        .collect()
+}
+
+/// Every process `found` names (pid and start) is gone (a watchdog of 5 s, as Stack's helper is
+/// let go up to half a second after its command).
+fn assert_gone(found: &[(i32, (u64, u64))], what: &str) {
+    let left = || found.iter().filter(|(pid, at)| started(*pid) == Some(*at)).map(|(pid, _)| *pid).collect::<Vec<_>>();
+    assert!(poll(Duration::from_secs(5), || left().is_empty().then_some(())).is_some(), "{what} is still running: {:?}", left());
+}
+
+/// What [`capture_helpers`] must find: Stack's in-session helper on macOS, nothing elsewhere.
+const CAPTURE_HELPERS: usize = if cfg!(target_os = "macos") { 1 } else { 0 };
+
 /// The processes other than this one with a descriptor open on the file `id` (device, inode)
 /// names, where they can be read (not another user's): who holds a trace, for a failure's message.
 #[cfg(target_os = "macos")]
@@ -650,6 +735,54 @@ fn fifo(path: &Path) -> (std::fs::File, std::fs::File) {
     (read, write)
 }
 
+/// `file` moved to the lowest free descriptor from 10 up, close-on-exec as `F_DUPFD_CLOEXEC`
+/// makes it in the same step, never over a descriptor in use: where an end handed to a fixture
+/// must be. A fixture's bash keeps its script on 255, over whatever was there (bash 3.2,
+/// macOS's), so an end handed down on 255 would be lost. (Not below 10, where `/bin/sh` could
+/// name it: no such number can be had for certain in a test process whose other threads open
+/// files meanwhile, and taking one in the child could overwrite std's or Stack's own descriptors
+/// for the spawn.)
+fn off_bash_slot(file: std::fs::File) -> std::fs::File {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    // SAFETY: F_DUPFD_CLOEXEC duplicates a descriptor this owns onto a free one.
+    let fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 10) };
+    assert!(fd >= 10, "F_DUPFD_CLOEXEC: {}", std::io::Error::last_os_error());
+    // SAFETY: `fd` was just returned by the kernel and is owned by nothing else.
+    let moved = unsafe { std::fs::File::from_raw_fd(fd) };
+    assert!(fd < 255, "no descriptor free below bash's 255 (every one from 10 is open)");
+    moved
+}
+
+/// Have `command` inherit `fds`: they stay close-on-exec in this process and are made
+/// inheritable in the child alone, after its fork.
+fn inherit(command: &mut Command, fds: Vec<std::os::fd::RawFd>) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: fcntl is async-signal-safe, as pre_exec requires, and changes only the child's
+    // own descriptor flags.
+    unsafe {
+        command.pre_exec(move || {
+            for &fd in &fds {
+                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+}
+
+/// A FIFO's read end (blocking) for fixtures to wait on and its only write end, kept by this
+/// process: a lifeline, whose end the fixtures see once the write end is closed.
+fn lifeline(path: &Path) -> (std::fs::File, std::fs::File) {
+    use std::os::fd::AsRawFd;
+    let (reader, writer) = fifo(path);
+    // A fixture's read must wait for the end, not fail at once.
+    let fd = reader.as_raw_fd();
+    // SAFETY: fcntl reads and sets the status flags of a descriptor this owns.
+    assert!(unsafe { libc::fcntl(fd, libc::F_SETFL, libc::fcntl(fd, libc::F_GETFL) & !libc::O_NONBLOCK) } != -1);
+    (off_bash_slot(reader), writer)
+}
+
 /// What a warm test starts, and how it sees that nothing it started is left. Made after the
 /// test's directory (so dropped before it) and before anything is started.
 ///
@@ -688,36 +821,24 @@ struct Owned {
 
 impl Owned {
     fn new(dir: &Path) -> Self {
-        use std::os::fd::AsRawFd;
         let (trace, trace_writer) = fifo(&dir.join(".trace"));
-        let (lifeline_reader, lifeline) = fifo(&dir.join(".lifeline"));
-        // A fixture's read must wait for the end, not fail at once.
-        let fd = lifeline_reader.as_raw_fd();
-        // SAFETY: fcntl reads and sets the status flags of a descriptor this owns.
-        assert!(unsafe { libc::fcntl(fd, libc::F_SETFL, libc::fcntl(fd, libc::F_GETFL) & !libc::O_NONBLOCK) } != -1);
+        let (lifeline_reader, lifeline) = lifeline(&dir.join(".lifeline"));
+        Self::with_ends(trace, trace_writer, lifeline_reader, lifeline)
+    }
+
+    /// An owner of the trace and lifeline ends given, the two it hands down moved where a
+    /// fixture's bash leaves them alone ([`off_bash_slot`]).
+    fn with_ends(trace: std::fs::File, trace_writer: std::fs::File, lifeline_reader: std::fs::File, lifeline: std::fs::File) -> Self {
         let trace_id = file_id(&trace);
+        let (trace_writer, lifeline_reader) = (off_bash_slot(trace_writer), off_bash_slot(lifeline_reader));
         Self { leaders: Default::default(), trace, trace_id, trace_writer: Some(trace_writer).into(), lifeline_reader, lifeline: Some(lifeline) }
     }
 
-    /// Have `command` inherit the trace's write end and the lifeline's read end: they stay
-    /// close-on-exec in this process and are made inheritable in the child alone, after its fork.
+    /// Have `command` inherit the trace's write end and the lifeline's read end ([`inherit`]).
     fn hand_down(&self, command: &mut Command) {
         use std::os::fd::AsRawFd;
-        use std::os::unix::process::CommandExt;
         let writer = self.trace_writer.borrow();
-        let fds = [writer.as_ref().expect("nothing is started after assert_all_ended").as_raw_fd(), self.lifeline_reader.as_raw_fd()];
-        // SAFETY: fcntl is async-signal-safe, as pre_exec requires, and changes only the
-        // child's own descriptor flags.
-        unsafe {
-            command.pre_exec(move || {
-                for fd in fds {
-                    if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                }
-                Ok(())
-            });
-        }
+        inherit(command, vec![writer.as_ref().expect("nothing is started after assert_all_ended").as_raw_fd(), self.lifeline_reader.as_raw_fd()]);
     }
 
     /// A line of bash that waits until this is dropped (or this test process is gone) and then
@@ -860,10 +981,16 @@ fn a_process_this_test_did_not_start_is_not_taken_for_its_own() {
     let tmp = tempfile::tempdir().unwrap();
     let owned = Owned::new(tmp.path());
     std::fs::create_dir(tmp.path().join("cwd")).unwrap();
-    let mut unrelated = Command::new("/bin/sh").args(["-c", "exec sleep 60"]).current_dir(tmp.path().join("cwd")).stdin(Stdio::null()).spawn().unwrap();
+    /// The unrelated process, stopped and reaped however the test ends.
+    struct Unrelated(std::process::Child);
+    impl Drop for Unrelated {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let _unrelated = Unrelated(Command::new("/bin/sh").args(["-c", "exec sleep 60"]).current_dir(tmp.path().join("cwd")).stdin(Stdio::null()).spawn().unwrap());
     owned.assert_all_ended();
-    let _ = unrelated.kill();
-    let _ = unrelated.wait();
 }
 
 /// A process this test started that left for a session of its own and another directory is
@@ -896,18 +1023,70 @@ fn a_fixture_that_moves_to_another_session_and_directory_is_still_seen_and_ended
 #[cfg(target_os = "linux")]
 #[test]
 fn dropping_the_owner_kills_a_member_of_its_session_in_another_group() {
+    use std::os::fd::AsRawFd;
     let tmp = tempfile::tempdir().unwrap();
     let owned = Owned::new(tmp.path());
+    // The member waits on a lifeline of this test's own, not the owner's, held open until the
+    // member is seen gone: only the owner's sweep can end it before then, and should that fail,
+    // the end of this test (closing it) still does.
+    let (reader, _writer) = lifeline(&tmp.path().join(".member-lifeline"));
     let pid_file = tmp.path().join("member.pid");
     // Job control puts the background job in a group of its own, in the leader's session.
-    let script = format!("set -m\nsleep 120 &\n{}\nwait", record_pid(&pid_file, "$!"));
-    let leader = owned.spawn_in_own_session(Command::new("/bin/bash").arg("-c").arg(script).stdin(Stdio::null()));
+    let script = format!("set -m\nbash -c 'read -r _ <&{}; exit 1' &\n{}\nwait", reader.as_raw_fd(), record_pid(&pid_file, "$!"));
+    let mut leader = Command::new("/bin/bash");
+    leader.arg("-c").arg(script).stdin(Stdio::null());
+    inherit(&mut leader, vec![reader.as_raw_fd()]);
+    let leader = owned.spawn_in_own_session(&mut leader);
     let member = wait_for_pid(&pid_file);
     // SAFETY: getpgid only reads the group of a process, if there is one.
     assert_ne!(unsafe { libc::getpgid(member) }, leader, "the member is in a group of its own");
     assert!(in_session(member, leader));
     drop(owned);
     assert_ends(member, "the member");
+}
+
+/// An end to hand down that this process happens to hold on 255, where a fixture's bash keeps
+/// its script, is moved off it: the fixture waits on the lifeline until the owner is dropped,
+/// and is seen meanwhile as holding the trace.
+#[test]
+fn a_fixture_s_bash_does_not_overwrite_what_is_handed_down_on_255() {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let tmp = tempfile::tempdir().unwrap();
+    let on_255 = |file: std::fs::File| {
+        // SAFETY: F_DUPFD duplicates a descriptor this owns onto the lowest free from 255.
+        let fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 255) };
+        assert_eq!(fd, 255, "255 is free in this test process");
+        // SAFETY: `fd` was just returned by the kernel and is owned by nothing else.
+        unsafe { std::fs::File::from_raw_fd(fd) }
+    };
+    // Each end in turn, as only one descriptor can be 255.
+    for case in ["the trace's write end", "the lifeline's read end"] {
+        let dir = tmp.path().join(case.replace(['\'', ' '], "-"));
+        std::fs::create_dir(&dir).unwrap();
+        let (trace, trace_writer) = fifo(&dir.join(".trace"));
+        let (reader, lifeline_writer) = lifeline(&dir.join(".lifeline"));
+        let owned = if case.starts_with("the trace") {
+            Owned::with_ends(trace, on_255(trace_writer), reader, lifeline_writer)
+        } else {
+            Owned::with_ends(trace, trace_writer, on_255(reader), lifeline_writer)
+        };
+        let fixture = dir.join("fixture");
+        std::fs::write(&fixture, format!("#!/bin/bash\n{}\n", owned.wait_for_lifeline())).unwrap();
+        std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut command = Command::new(&fixture);
+        command.stdin(Stdio::null());
+        owned.hand_down(&mut command);
+        let mut child = command.spawn().unwrap();
+        let pid = child.id() as i32;
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(child.try_wait().unwrap(), None, "{case} on 255: the fixture still waits on its lifeline");
+        drop(owned.trace_writer.borrow_mut().take());
+        let left = quiet_twice(Duration::from_millis(500), || owned.left()).expect_err("the fixture holds the trace");
+        assert!(left.iter().any(|l| l.contains(&format!("{pid}"))), "{case} on 255: {pid} is named: {left:?}");
+        drop(owned);
+        let ended = poll(Duration::from_secs(5), || child.try_wait().unwrap());
+        assert_eq!(ended.map(|s| s.code()), Some(Some(1)), "{case} on 255: the lifeline ended it");
+    }
 }
 
 /// What the warm helper did, run to its end.
@@ -973,24 +1152,32 @@ fn a_cancelled_warm_kills_its_initdb_and_publishes_nothing() {
     let (bin, pid_file) = hanging_install(&owned, tmp.path());
     let (templates, data) = (tmp.path().join("templates"), tmp.path().join("data"));
     let cancel = stack::process::Cancel::new();
+    let (spawned, helper) = std::sync::mpsc::channel();
     let canceller = {
         let (cancel, pid_file) = (cancel.clone(), pid_file.clone());
-        // The install is fresh: the warm waits out its settle window, then runs initdb.
+        // The install is fresh: the warm waits out its settle window, then runs initdb. What
+        // the capture added to the warm's session is noted while the warm still runs.
         std::thread::spawn(move || {
-            wait_for_pid(&pid_file);
+            let helper = helper.recv().unwrap();
+            let initdb = wait_for_pid(&pid_file);
+            let found = capture_helpers(helper, &[initdb]);
             std::thread::sleep(Duration::from_millis(100));
             cancel.cancel();
+            found
         })
     };
     let ran = {
         let _cancel = stack::process::cancellation_scope(Some(cancel));
+        let _spawned = stack::process::on_next_spawn(Box::new(move |pid| spawned.send(pid as i32).unwrap()));
         stack::process::capture_swept(warm_command(&owned, &bin, &data, &templates).arg(warm_arg(60_000, std::process::id())), Duration::from_secs(65), 4096).unwrap()
     };
-    canceller.join().unwrap();
+    let found = canceller.join().unwrap();
+    assert_eq!(found.len(), CAPTURE_HELPERS, "the capture's own processes in the warm's session: {found:?}");
     // Cut short, and not by its own budget (which ends it with exit 1): by the cancel.
     assert!(ran.timed_out, "cancelled: {:?} {:?}", ran.exit_code, ran.stderr);
     assert_ends(wait_for_pid(&pid_file), "initdb");
     owned.assert_all_ended();
+    assert_gone(&found, "Stack's in-session helper of the capture");
     assert_nothing_published(&templates, &data);
 }
 
@@ -1138,16 +1325,31 @@ fn a_warm_killed_directly_leaves_no_initdb_running() {
         std::env::current_exe().unwrap().display(),
         killer_log.display()
     );
-    let script = format!("#!/bin/bash\necho 'initdb: waiting' >&2\n{}\n{killer}\n{}\n", record_pid(&pid_file, "$$"), owned.wait_for_lifeline());
+    // The killer runs once the test says so (at most a minute on): after it noted what the
+    // capture added to the warm's session.
+    let go = tmp.path().join("go");
+    let wait_for_go = format!("i=0; while [ ! -e '{}' ] && [ $i -lt 1200 ]; do /bin/sleep 0.05; i=$((i+1)); done", go.display());
+    let script = format!("#!/bin/bash\necho 'initdb: waiting' >&2\n{}\n{wait_for_go}\n{killer}\n{}\n", record_pid(&pid_file, "$$"), owned.wait_for_lifeline());
     std::fs::write(bin.join("initdb"), script).unwrap();
     let (templates, data) = (tmp.path().join("templates"), tmp.path().join("data"));
     let mut command = warm_command(&owned, &bin, &data, &templates);
     command.arg(warm_arg(60_000, std::process::id()));
-    let ran = stack::process::capture_swept(&mut command, Duration::from_secs(65), 4096).unwrap();
+    let (spawned, helper) = std::sync::mpsc::channel();
+    let runner = std::thread::spawn(move || {
+        let _spawned = stack::process::on_next_spawn(Box::new(move |pid| spawned.send(pid as i32).unwrap()));
+        stack::process::capture_swept(&mut command, Duration::from_secs(65), 4096).unwrap()
+    });
+    let helper = helper.recv().unwrap();
+    let initdb = wait_for_pid(&pid_file);
+    let found = capture_helpers(helper, &[initdb]);
+    std::fs::write(&go, "").unwrap();
+    let ran = runner.join().unwrap();
+    assert_eq!(found.len(), CAPTURE_HELPERS, "the capture's own processes in the warm's session: {found:?}");
     let killer = std::fs::read_to_string(&killer_log).unwrap_or_default();
     assert_eq!(ran.signal, Some(libc::SIGKILL), "the helper was not killed: {:?}; the killer said {killer:?}", ran.stderr);
-    assert_ends(wait_for_pid(&pid_file), "initdb");
+    assert_ends(initdb, "initdb");
     owned.assert_all_ended();
+    assert_gone(&found, "Stack's in-session helper of the capture");
     assert_nothing_published(&templates, &data);
 }
 
