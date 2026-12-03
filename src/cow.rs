@@ -110,21 +110,38 @@ pub fn clone_file(from: &Path, to: &Path) -> io::Result<Cloned> {
 ///
 /// `len` is the source's length when it was opened, and the source is not changed while it
 /// is copied (a snapshot's service is stopped; a template is never started): data past `len`
-/// is not copied, and a source found shorter than `len` fails the copy rather than leave a
-/// stretch of zeros the source never had.
+/// is not copied, and a read that meets the end of the file inside a data range fails the
+/// copy. A source changed some other way (cut short between ranges, say) is outside that
+/// assumption, and its copy is whatever the ranges then read.
 #[cfg(target_os = "linux")]
 fn transfer(source: &fs::File, dest: &fs::File, len: u64) -> io::Result<()> {
-    if !denied(Step::SparseSeek) && sparse(source, dest, len)? {
-        return Ok(());
-    }
-    // Back to both starts: a seek that answered may have moved the source's position.
-    for f in [source, dest] {
-        // SAFETY: a valid open descriptor.
-        if unsafe { libc::lseek(f.as_raw_fd(), 0, libc::SEEK_SET) } != 0 {
-            return Err(io::Error::last_os_error());
+    if !denied(Step::SparseSeek) {
+        match sparse(source, dest, len)? {
+            Sparse::Copied => return Ok(()),
+            // Nothing was written, and `dest` was never seeked: it is empty and at offset 0.
+            // A seek that answered moved the source's position, put back to its start; one
+            // that did not (a file that cannot seek at all) moved nothing, and the sequential
+            // copy below still works for it, as it did before holes were kept.
+            Sparse::Dense { rewind } => {
+                debug_assert_eq!(dest.metadata().map(|m| m.len()).ok(), Some(0));
+                // SAFETY: a valid open descriptor.
+                if rewind && unsafe { libc::lseek(source.as_raw_fd(), 0, libc::SEEK_SET) } != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
         }
     }
     dense(source, dest)
+}
+
+/// What [`sparse`] did.
+#[cfg(target_os = "linux")]
+enum Sparse {
+    /// Every data range was copied and the length set.
+    Copied,
+    /// Nothing was written: copy every byte instead, after putting the source back to its
+    /// start if `rewind` (a seek on it succeeded).
+    Dense { rewind: bool },
 }
 
 /// The most one `sendfile` call transfers.
@@ -132,18 +149,37 @@ fn transfer(source: &fs::File, dest: &fs::File, len: u64) -> io::Result<()> {
 const SENDFILE_MAX: usize = 0x7fff_f000;
 
 /// Copy `source`'s data ranges below `len` to the same offsets of `dest` and give `dest` the
-/// length `len`: `Ok(false)`, with nothing written, where the filesystem does not answer
-/// `SEEK_DATA`/`SEEK_HOLE` before the first byte moved.
+/// length `len`; [`Sparse::Dense`], with nothing written, where a seek fails before the first
+/// byte moved.
+///
+/// Before a byte has moved, any seek error but `ENXIO` (no data from there on) and `EINTR`
+/// (tried again) leaves the copy to [`dense`]: it reads every byte, so a real I/O error shows
+/// itself there, and no file the sequential copy handled (one on a filesystem that cannot
+/// seek, as some FUSE ones) starts failing. After a byte has moved, such an error fails the
+/// copy.
 #[cfg(target_os = "linux")]
-fn sparse(source: &fs::File, dest: &fs::File, len: u64) -> io::Result<bool> {
+fn sparse(source: &fs::File, dest: &fs::File, len: u64) -> io::Result<Sparse> {
     let offset = |n: u64| libc::off_t::try_from(n).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "file offset out of range"));
     let seek = |f: &fs::File, at: u64, whence: libc::c_int| -> io::Result<u64> {
-        // SAFETY: a valid open descriptor.
-        let r = unsafe { libc::lseek(f.as_raw_fd(), offset(at)?, whence) };
-        // Never negative unless -1: the error.
-        u64::try_from(r).map_err(|_| io::Error::last_os_error())
+        let at = offset(at)?;
+        loop {
+            // SAFETY: a valid open descriptor.
+            let r = unsafe { libc::lseek(f.as_raw_fd(), at, whence) };
+            // Never negative unless -1: the error.
+            match u64::try_from(r) {
+                Ok(n) => return Ok(n),
+                Err(_) => {
+                    let e = io::Error::last_os_error();
+                    if e.raw_os_error() != Some(libc::EINTR) {
+                        return Err(e);
+                    }
+                }
+            }
+        }
     };
     let mut moved = false;
+    // Whether a seek on the source succeeded, moving its position.
+    let mut rewind = false;
     // Whether sendfile still may be tried: once refused, ranges go by hand.
     let mut kernel = !denied(Step::KernelCopy);
     let mut pos = 0;
@@ -152,21 +188,22 @@ fn sparse(source: &fs::File, dest: &fs::File, len: u64) -> io::Result<bool> {
             Ok(n) => n,
             // No data at or after `pos`: the rest is hole.
             Err(e) if e.raw_os_error() == Some(libc::ENXIO) => break,
-            Err(_) if !moved => return Ok(false),
+            Err(_) if !moved => return Ok(Sparse::Dense { rewind }),
             Err(e) => return Err(e),
         };
+        rewind = true;
         if start >= len {
             break;
         }
         let end = match seek(source, start, libc::SEEK_HOLE) {
             Ok(n) => n.min(len),
-            Err(_) if !moved => return Ok(false),
+            Err(_) if !moved => return Ok(Sparse::Dense { rewind }),
             Err(e) => return Err(e),
         };
         if end <= start {
             // A filesystem that answers SEEK_HOLE before its own SEEK_DATA: unusable.
             if !moved {
-                return Ok(false);
+                return Ok(Sparse::Dense { rewind });
             }
             return Err(io::Error::other("the source's data and holes changed while it was copied"));
         }
@@ -210,7 +247,7 @@ fn sparse(source: &fs::File, dest: &fs::File, len: u64) -> io::Result<bool> {
     }
     // Holes after the last data, or a file that is all hole, end where the source does.
     dest.set_len(len)?;
-    Ok(true)
+    Ok(Sparse::Copied)
 }
 
 /// A source with less data than its length said: it changed while it was copied.
@@ -728,37 +765,113 @@ mod tests {
         all
     }
 
-    #[test]
-    fn a_copy_keeps_a_sparse_files_holes_its_length_bytes_and_mode() {
-        // Holes before, between and after two data chunks at offsets no block size divides;
-        // and one hole of 20 MiB before data that ends the file, the shape APFS keeps sparse
-        // (it zero-fills a hole under 16 MiB, and any after a file's first data).
-        let layouts: [(u64, &[(u64, usize)]); 2] = [(9 * MIB + 77, &[(3 * MIB + 123, 5000), (7 * MIB + 4321, 7000)]), (20 * MIB + 9077, &[(20 * MIB + 77, 9000)])];
-        for ((steps, keeps_holes), (len, chunks)) in copy_branches().into_iter().flat_map(|b| layouts.map(|l| (b.clone(), l))) {
+    /// Whether the filesystem reports a hole in `path` (`SEEK_DATA` past 0, or `SEEK_HOLE`
+    /// before its end): a file may be stored sparsely and still be reported as all data,
+    /// and then a copy that follows the reports is rightly dense.
+    fn reports_holes(path: &Path) -> String {
+        let f = fs::File::open(path).unwrap();
+        let len = f.metadata().unwrap().len();
+        let at = |whence| {
+            // SAFETY: a valid open descriptor.
+            let r = unsafe { libc::lseek(f.as_raw_fd(), 0, whence) };
+            if r < 0 { format!("{}", io::Error::last_os_error()) } else { r.to_string() }
+        };
+        let (data, hole) = (at(libc::SEEK_DATA), at(libc::SEEK_HOLE));
+        let holes = data.parse::<u64>().is_ok_and(|d| d > 0) || hole.parse::<u64>().is_ok_and(|h| h < len);
+        if holes { String::new() } else { format!("SEEK_DATA from 0 gave {data}, SEEK_HOLE from 0 gave {hole}, length {len}") }
+    }
+
+    /// Copy two sparse files the way `steps` reach and check their length, bytes and mode, and,
+    /// where `keeps_holes`, that the copy takes no more space than the source, give or take a
+    /// block or two. The bound needs a source the filesystem stored and reports as sparse: when
+    /// it is not, the test fails under `CI` (where a pass is the evidence) and otherwise says
+    /// so and skips the bound alone.
+    fn copy_sparse(steps: &[Step], keeps_holes: bool) {
+        // Holes before, between and after two data chunks at offsets no block size divides
+        // (stored sparsely where expected: Linux); and one hole of 20 MiB before data that ends
+        // the file, the shape APFS keeps sparse too (it zero-fills a hole under 16 MiB, and any
+        // after a file's first data).
+        let layouts: [(u64, &[(u64, usize)], bool); 2] =
+            [(9 * MIB + 77, &[(3 * MIB + 123, 5000), (7 * MIB + 4321, 7000)], cfg!(target_os = "linux")), (20 * MIB + 9077, &[(20 * MIB + 77, 9000)], true)];
+        for (len, chunks, expected) in layouts {
             let dir = tempfile::tempdir().unwrap();
             let (from, to) = (dir.path().join("a"), dir.path().join("b"));
             let whole = sparse_file(&from, len, chunks);
             fs::set_permissions(&from, fs::Permissions::from_mode(0o640)).unwrap();
-            let _denied = deny(&steps);
+            let _denied = deny(steps);
             assert_eq!(clone_file(&from, &to).unwrap(), Cloned::Copied(len), "{steps:?}: the logical length");
             assert_eq!(fs::metadata(&to).unwrap().len(), len, "{steps:?}");
             assert!(fs::read(&to).unwrap() == whole, "{steps:?}: every byte");
             assert_eq!(fs::metadata(&to).unwrap().permissions().mode() & 0o7777, 0o640, "{steps:?}");
-            let (source, copy) = (allocated(&from), allocated(&to));
             if !keeps_holes {
                 continue;
             }
-            // At least the leading 3 MiB hole: a filesystem that kept none stored it densely.
-            if source + 2 * MIB > len {
-                eprintln!("{steps:?} {chunks:?}: the filesystem stored the source densely ({source} of {len} bytes): holes not measured");
+            let (source, copy) = (allocated(&from), allocated(&to));
+            // At least a 3 MiB hole allocated nothing, and the filesystem says where it is.
+            let reported = reports_holes(&from);
+            if source + 2 * MIB > len || !reported.is_empty() {
+                let why = format!("{steps:?} {chunks:?} in {}: the source took {source} of {len} bytes; {reported}", dir.path().display());
+                assert!(!expected || std::env::var_os("CI").is_none(), "the filesystem did not store or report the source as sparse: {why}");
+                eprintln!("holes not measured: {why}");
                 continue;
             }
-            // The copy takes no more than the source, give or take a block or two of rounding.
             assert!(copy <= source + (64 << 10), "{steps:?}: the copy took {copy} bytes of {len}, the source {source}");
             if source < len / 8 {
                 assert!(copy < len / 4, "{steps:?}: the copy took {copy} bytes of {len} (source {source})");
             }
         }
+    }
+
+    /// The copy after a refused clone: `sendfile` of each data range on Linux, a sparse
+    /// `fcopyfile` on macOS.
+    #[test]
+    fn a_copy_keeps_a_sparse_files_holes_its_length_bytes_and_mode() {
+        copy_sparse(&[Step::FileClone], cfg!(any(target_os = "linux", target_os = "macos")));
+    }
+
+    /// Linux with `sendfile` refused: each data range read and written at its offset.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_read_write_copy_keeps_a_sparse_files_holes_its_length_bytes_and_mode() {
+        copy_sparse(&[Step::FileClone, Step::KernelCopy], true);
+    }
+
+    /// Ranges not asked for (Linux) or a sparse copy not asked for (macOS): every byte written,
+    /// as before holes were kept, byte for byte the same file.
+    #[test]
+    fn a_dense_copy_of_a_sparse_file_is_byte_identical() {
+        copy_sparse(&[Step::FileClone, Step::SparseSeek], false);
+        if cfg!(target_os = "linux") {
+            copy_sparse(&[Step::FileClone, Step::KernelCopy, Step::SparseSeek], false);
+        }
+    }
+
+    /// A source that cannot seek at all (a pipe stands in for a FUSE file that refuses
+    /// `lseek`): the sparse walk gives up with nothing written and nothing to put back, and the
+    /// sequential copy still reads it through, as it did before holes were kept.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_source_that_cannot_seek_is_still_copied_in_sequence() {
+        use std::io::Write;
+        use std::os::fd::FromRawFd;
+        let data: Vec<u8> = (0..10_000).map(|i| (i % 241) as u8).collect();
+        let pipe = || {
+            let mut fds = [0; 2];
+            // SAFETY: a valid two-element array for pipe to fill.
+            assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+            // SAFETY: two descriptors pipe just returned, owned by nothing else.
+            let (r, mut w) = unsafe { (fs::File::from_raw_fd(fds[0]), fs::File::from_raw_fd(fds[1])) };
+            // Less than a pipe holds: written whole before it is read.
+            w.write_all(&data).unwrap();
+            r
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let dest = fs::File::options().write(true).create_new(true).open(dir.path().join("probe")).unwrap();
+        assert!(matches!(sparse(&pipe(), &dest, data.len() as u64).unwrap(), Sparse::Dense { rewind: false }));
+        assert_eq!(dest.metadata().unwrap().len(), 0, "nothing written");
+        let dest = fs::File::options().write(true).create_new(true).open(dir.path().join("b")).unwrap();
+        transfer(&pipe(), &dest, data.len() as u64).unwrap();
+        assert!(fs::read(dir.path().join("b")).unwrap() == data);
     }
 
     #[test]
@@ -801,14 +914,22 @@ mod tests {
         let name = c(Path::new("com.example.stack-test"));
         let dir = tempfile::tempdir().unwrap();
         let (from, to) = (dir.path().join("a"), dir.path().join("b"));
-        let whole = sparse_file(&from, 6 * MIB, &[(2 * MIB + 1, 3000)]);
+        // The 20 MiB leading hole APFS keeps: a source that is really sparse, so the sparse
+        // copy runs rather than copyfile's fallback to a full one.
+        let len = 20 * MIB + 3077;
+        let whole = sparse_file(&from, len, &[(20 * MIB + 77, 3000)]);
+        if allocated(&from) > len / 4 || !reports_holes(&from).is_empty() {
+            eprintln!("the filesystem stored the source densely ({} of {len} bytes; {}): skipped", allocated(&from), reports_holes(&from));
+            return;
+        }
         // SAFETY: valid NUL-terminated strings and a five-byte value.
         assert_eq!(unsafe { libc::setxattr(c(&from).as_ptr(), name.as_ptr(), b"value".as_ptr().cast(), 5, 0, 0) }, 0);
         let then = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
         fs::File::options().write(true).open(&from).unwrap().set_modified(then).unwrap();
         let _denied = deny(&[Step::FileClone]);
-        assert_eq!(clone_file(&from, &to).unwrap(), Cloned::Copied(6 * MIB));
+        assert_eq!(clone_file(&from, &to).unwrap(), Cloned::Copied(len));
         assert!(fs::read(&to).unwrap() == whole);
+        assert!(allocated(&to) <= allocated(&from) + (64 << 10), "the copy kept the hole: {} bytes", allocated(&to));
         let mut value = [0u8; 16];
         // SAFETY: valid NUL-terminated strings and a buffer of the length given.
         let n = unsafe { libc::getxattr(c(&to).as_ptr(), name.as_ptr(), value.as_mut_ptr().cast(), value.len(), 0, 0) };

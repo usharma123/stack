@@ -1541,7 +1541,7 @@ pub struct SnapshotReport {
     pub checks: Vec<session::Check>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub meta: Option<Meta>,
-    /// A service's data copied in full rather than cloned copy-on-write, with the logical size
+    /// A service's data copied rather than cloned copy-on-write, with the logical size
     /// of the files copied.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
@@ -1719,7 +1719,7 @@ pub fn check_up(ctx: &Ctx, report: &Report, options: &UpOptions) -> Result<()> {
 /// `up --from-snapshot`, under `up`'s project lock and before the first start: restore each
 /// snapshotted service whose data directory does not exist yet. A service that already has
 /// data keeps it (reported as skipped), so the same `up` can run on every checkout creation.
-/// With the result, a warning for each service copied in full.
+/// With the result, a warning for each service copied rather than cloned.
 pub fn restore_before_start(ctx: &Ctx, report: &Report, statuses: &[DaemonStatus], name: &str) -> Result<(Value, Vec<String>)> {
     let project = project_id(&ctx.root);
     let _store = store_lock(&ctx.state, &project)?;
