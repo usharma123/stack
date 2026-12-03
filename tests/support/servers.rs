@@ -183,7 +183,6 @@ answered = None
 def lookup():
     started = time.time(); name = socket.getfqdn("127.0.0.1"); took = time.time() - started
     say("getfqdn(127.0.0.1) = %s took %.2fs" % (name, took)); note("nats-getfqdn", "%.2fs" % took)
-threading.Thread(target=lookup, daemon=True).start()
 class S(http.server.ThreadingHTTPServer):
     daemon_threads = True
     # Without the reverse lookup of its address HTTPServer makes before it listens, which a
@@ -194,6 +193,9 @@ class S(http.server.ThreadingHTTPServer):
 server = S(("127.0.0.1", monitor), H)
 note("nats-monitor-listening")
 say("monitoring port %d listens" % monitor)
+# Only once the port listens, and never in its way: the lookup is timed for the log alone.
+try: threading.Thread(target=lookup, daemon=True).start()
+except Exception as e: say("getfqdn not timed: %s" % e)
 server.serve_forever()
 ' "$port" "$monitor"
 "#,

@@ -4756,29 +4756,35 @@ fn accepts(port: u16) -> bool {
     std::net::TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_millis(500)).is_ok()
 }
 
-/// The readiness command the supervisor runs for NATS, run here once, killed after 10 seconds.
-fn healthz_by_hand(monitor: u16) -> String {
+/// The readiness command the supervisor runs for NATS, run here once: curl gives up after 5
+/// seconds and is killed after 10. Its output goes to files, so nothing it started can keep
+/// this waiting on a pipe; whatever cannot be run or read is said instead of failing here.
+fn healthz_by_hand(fixture: &Fixture, monitor: u16) -> String {
     let url = format!("http://127.0.0.1:{monitor}/healthz");
-    let mut child = match Command::new("curl").args(["-fsS", &url]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
+    let (out_path, err_path) = (fixture.dir.path().join("healthz-by-hand.out"), fixture.dir.path().join("healthz-by-hand.err"));
+    let (out, err) = match (fs::File::create(&out_path), fs::File::create(&err_path)) {
+        (Ok(out), Ok(err)) => (out, err),
+        (out, err) => return format!("cannot keep curl's output: {:?} {:?}", out.err(), err.err()),
+    };
+    let mut child = match Command::new("curl").args(["-fsS", "--max-time", "5", &url]).stdin(Stdio::null()).stdout(out).stderr(err).spawn() {
         Ok(child) => child,
         Err(e) => return format!("curl could not be run: {e}"),
     };
     let started = Instant::now();
-    while child.try_wait().unwrap().is_none() {
-        if started.elapsed() > Duration::from_secs(10) {
-            let _ = child.kill();
-            break;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break format!("exit {:?}", status.code()),
+            Ok(None) if started.elapsed() > Duration::from_secs(10) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break "killed after 10 seconds".to_string();
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(20)),
+            Err(e) => break format!("could not be waited for: {e}"),
         }
-        thread::sleep(Duration::from_millis(20));
-    }
-    let took = started.elapsed();
-    let out = child.wait_with_output().unwrap();
-    format!(
-        "exit {:?} after {took:?}, stdout {:?}, stderr {:?}",
-        out.status.code(),
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr).trim()
-    )
+    };
+    let read = |path: &Path| fs::read(path).map_or_else(|e| format!("({e})"), |b| String::from_utf8_lossy(&b[..b.len().min(2048)]).trim().to_string());
+    format!("{status} after {:?}, stdout {:?}, stderr {:?}", started.elapsed(), read(&out_path), read(&err_path))
 }
 
 /// What a test that failed on NATS service `queue` (the fake, see `servers::install_nats`)
@@ -4806,7 +4812,7 @@ fn nats_diagnostics(fixture: &Fixture, (client, monitor): (u16, u16), since: Ins
         timeline.join(", "),
         accepts(client),
         accepts(monitor),
-        healthz_by_hand(monitor),
+        healthz_by_hand(fixture, monitor),
         codes.len(),
         &codes[codes.len().saturating_sub(5)..],
         path("nats-monitor-listening").exists(),
@@ -4831,18 +4837,32 @@ fn a_service_depending_on_a_preset_with_its_own_readiness_check_starts_once_it_i
     let spawned = Instant::now();
     let up = fixture.command(&["up", "--timeout", "30s", "--json"]).stdout(Stdio::piped()).spawn().unwrap();
     // Its check answered 503 and it is still starting: api is not started.
+    // queue's (pid, status) each time it changed, for a failure to show.
+    let timeline = std::cell::RefCell::new(Vec::<String>::new());
+    let seen = std::cell::RefCell::new(None);
+    let observe = || {
+        let now = queue_process(&fixture);
+        if seen.borrow().as_ref() != Some(&now) {
+            timeline.borrow_mut().push(format!("{}ms pid {:?} {:?}", spawned.elapsed().as_millis(), now.0, now.1));
+            *seen.borrow_mut() = Some(now);
+        }
+    };
     wait_until(
         "queue's check failed while it was starting",
-        || fixture.dir.path().join("nats-503-served").exists() && supervised_status(&fixture, "queue").as_deref() == Some("starting"),
-        || nats_diagnostics(&fixture, ports, spawned, &[]),
+        || {
+            observe();
+            fixture.dir.path().join("nats-503-served").exists() && supervised_status(&fixture, "queue").as_deref() == Some("starting")
+        },
+        || nats_diagnostics(&fixture, ports, spawned, &timeline.borrow()),
     );
     assert!(fixture.supervisor_state()["services"].get("api").is_none(), "api started before queue was ready");
     fs::remove_file(&sick).unwrap();
     let released = Instant::now();
     let out = up.wait_with_output().unwrap();
     eprintln!("up finished {:?} after queue's check was let pass", released.elapsed());
+    observe();
     let result = json_result(&out);
-    assert!(out.status.success(), "{result}{}", nats_diagnostics(&fixture, ports, spawned, &[]));
+    assert!(out.status.success(), "{result}{}", nats_diagnostics(&fixture, ports, spawned, &timeline.borrow()));
     let state = fixture.supervisor_state();
     assert!(state["services"]["queue"].is_object() && state["services"]["api"].is_object(), "{state}");
     fixture.ok(&["down"]);
@@ -4867,7 +4887,9 @@ fn up_again_holds_back_a_dependent_while_a_running_presets_ready_port_is_closed(
     assert!(queue.is_u64() && fixture.supervisor_state()["services"].get("api").is_none(), "{result}");
     // It failed at api's setup with queue ready and running, not by waiting for queue: so what
     // holds api back below is the port checked again, not a queue still starting.
-    assert!(result["error"]["code"] != "timed_out" && !result.to_string().contains("queue did not become ready"), "{result}");
+    assert_eq!(result["error"]["code"], "setup_failed", "{result}");
+    let detail = &result["error"]["details"][0];
+    assert_eq!((detail["service"].as_str(), detail["exit_code"].as_i64()), (Some("api"), Some(1)), "{result}");
     assert_eq!(supervised_status(&fixture, "queue").as_deref(), Some("running"), "{result}");
 
     // queue still runs, but its ready_port no longer accepts.
@@ -4975,24 +4997,26 @@ fn a_wave_ready_only_after_ups_deadline_is_handled_alike_for_a_preset_and_a_read
         let spawned = Instant::now();
         let out = fixture.command(&["up", "--timeout", "3s", "--json"]).output().unwrap();
         let result = json_result(&out);
-        assert_eq!(result["error"]["code"], "timed_out", "{kind}: {result}");
+        // What a failure below says about queue: for the preset, the fake's side of it too.
+        let explain = || match kind {
+            "preset" => nats_diagnostics(&fixture, nats_ports(&compiled), spawned, &[]),
+            _ => format!(": {:?}", supervised(&fixture, "queue")),
+        };
+        assert_eq!(result["error"]["code"], "timed_out", "{kind}: {result}{}", explain());
         let cause = &result["error"]["details"][0]["cause"];
-        assert_eq!((cause["code"].as_str(), cause["message"].as_str()), (Some("start_failed"), Some("queue did not become ready")), "{kind}: {result}");
-        assert_eq!(cause["details"], json!([{ "not_started": ["api"] }]), "{kind}: {result}");
+        assert_eq!((cause["code"].as_str(), cause["message"].as_str()), (Some("start_failed"), Some("queue did not become ready")), "{kind}: {result}{}", explain());
+        assert_eq!(cause["details"], json!([{ "not_started": ["api"] }]), "{kind}: {result}{}", explain());
 
         fs::remove_file(&sick).unwrap();
         let _gate = std::net::TcpListener::bind(("127.0.0.1", gate_port)).unwrap();
         wait_until(
             "queue is ready",
             || supervised_status(&fixture, "queue").as_deref() == Some("running"),
-            || match kind {
-                "preset" => nats_diagnostics(&fixture, nats_ports(&compiled), spawned, &[]),
-                _ => format!(": {:?}", supervised(&fixture, "queue")),
-            },
+            explain,
         );
         assert!(fixture.supervisor_state()["services"].get("api").is_none(), "{kind}: api started without `up`");
         let out = fixture.command(&["up", "--timeout", "30s", "--json"]).output().unwrap();
-        assert!(out.status.success(), "{kind}: {}", json_result(&out));
+        assert!(out.status.success(), "{kind}: {}{}", json_result(&out), explain());
         assert!(fixture.supervisor_state()["services"]["api"].is_object(), "{kind}");
         fixture.ok(&["down"]);
     }
