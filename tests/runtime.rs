@@ -4700,6 +4700,34 @@ fn a_service_is_requested_only_once_the_services_it_depends_on_are_ready() {
     fixture.ok(&["down"]);
 }
 
+/// A preset whose readiness check is the supervisor's own (NATS here; CockroachDB and SpiceDB
+/// alike): once Stack verified it, what depends on it starts, without waiting out the deadline.
+#[test]
+fn a_service_depending_on_a_preset_with_its_own_readiness_check_starts_once_it_is_ready() {
+    let fixture = Fixture::with_bundle(&format!(
+        "[bundle]\nname='test'\n[services.queue]\npreset='nats'\nversion='2.10.1'\n[services.api]\nrun='''{LISTEN}'''\ndepends_on=['queue']\n"
+    ));
+    servers::install_nats(&fixture.dir.path().join("bin"));
+    fixture.ok(&["compile"]);
+    // While its own check fails, what depends on it is not started.
+    let sick = fixture.dir.path().join("nats-unhealthy");
+    fs::write(&sick, "").unwrap();
+    let out = fixture.command(&["up", "--timeout", "4s", "--json"]).output().unwrap();
+    let result = json_result(&out);
+    assert!(!out.status.success() && result.to_string().contains("\"not_started\":[\"api\"]"), "{result}");
+    assert!(fixture.supervisor_state()["services"].get("api").is_none(), "api started before queue was ready");
+    fs::remove_file(&sick).unwrap();
+    let started = Instant::now();
+    let out = fixture.command(&["up", "--timeout", "30s", "--json"]).output().unwrap();
+    let took = started.elapsed();
+    let result = json_result(&out);
+    assert!(out.status.success(), "after {took:?}: {result}");
+    assert!(took < Duration::from_secs(20), "api waited {took:?} for queue");
+    let state = fixture.supervisor_state();
+    assert!(state["services"]["queue"].is_object() && state["services"]["api"].is_object(), "{state}");
+    fixture.ok(&["down"]);
+}
+
 #[test]
 fn up_again_still_checks_that_a_running_dependency_passes_its_readiness() {
     let fixture = Fixture::with_bundle(&format!(
