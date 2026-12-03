@@ -108,7 +108,9 @@ fn run_preset(bin: &Path, version: &str, data: &Path, templates: &Path, log: &Pa
         .stderr(std::fs::File::create(log).unwrap())
         .spawn()
         .unwrap();
-    let until = Instant::now() + Duration::from_secs(30);
+    // A watchdog: the preset may build the template first (an `initdb`), which a loaded machine
+    // can take long over; what it logged meanwhile is shown if it is not ready by then.
+    let until = Instant::now() + Duration::from_secs(90);
     // The postmaster binds its socket before startup finishes. A TCP handshake can succeed
     // while a SQL connection still receives "the database system is starting up".
     loop {
@@ -124,7 +126,7 @@ fn run_preset(bin: &Path, version: &str, data: &Path, templates: &Path, log: &Pa
         if Instant::now() > until {
             let _ = child.kill();
             let _ = child.wait();
-            panic!("the preset {version} was not ready on {port} within 30s, stopped: {output}");
+            panic!("the preset {version} was not ready on {port} within 90s, stopped: {output}");
         }
         std::thread::sleep(Duration::from_millis(20));
     }
