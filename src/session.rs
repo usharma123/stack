@@ -2909,12 +2909,12 @@ fn warm_entry(name: &str, warmed: std::result::Result<crate::pgtemplate::Warmed,
     let mut entry = match warmed {
         Ok(warmed) => serde_json::to_value(warmed).expect("the outcome serializes"),
         Err(Unwarmed::Failed(why)) => {
-            warnings.push(format!("postgres template for {name}: not built ({why}); the first `stack up` that makes its data directory tries to build it again"));
+            warnings.push(format!("postgres template for {name}: not built ({why}); the first `stack up` that makes its data directory uses a template already there or builds one if it can, and otherwise initialises the directory with initdb"));
             json!({ "status": "skipped", "reason": why })
         }
         Err(Unwarmed::Unknown(why)) => {
             warnings.push(format!(
-                "postgres template for {name}: outcome unknown ({why}); it may or may not have been built, and the first `stack up` that makes its data directory checks it or builds it"
+                "postgres template for {name}: outcome unknown ({why}); it may or may not have been built, and the first `stack up` that makes its data directory checks it or builds it if it can, and otherwise initialises the directory with initdb"
             ));
             json!({ "status": "skipped", "reason": why })
         }
@@ -6953,12 +6953,17 @@ mod tests {
         assert_eq!(entry["status"], "skipped");
         assert_eq!(entry["cleanup"], json!({ "status": "unverifiable", "reason": "the session helper was unavailable", "pids": [4242] }));
         assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert_eq!(warnings[0], "postgres template for postgres: outcome unknown (ended by signal 9); it may or may not have been built, and the first `stack up` that makes its data directory checks it or builds it if it can, and otherwise initialises the directory with initdb");
         assert_eq!(warnings[1], "postgres template for postgres: its warm's cleanup could not be confirmed for pids [4242] (the session helper was unavailable); its initdb may still be running");
         let reaped = WarmCleanup { cleanup: crate::process::Cleanup::Confirmed, reap_error: Some("ECHILD".into()) };
         let (entry, warnings) = warm_entry("postgres", Ok(crate::pgtemplate::Warmed::Cached { dir: "/t".into() }), Some(&reaped));
         assert!(entry.get("cleanup").is_none());
         assert_eq!(entry["reap_error"], "ECHILD");
         assert_eq!(warnings, ["postgres template for postgres: its warm could not be reaped (ECHILD)"]);
+        // Not built: true whatever the reason, a template `up` cannot key included.
+        let (entry, warnings) = warm_entry("postgres", Err(Unwarmed::Failed("exit status 1: stack: LOCPATH is set".into())), None);
+        assert_eq!(entry, json!({ "status": "skipped", "reason": "exit status 1: stack: LOCPATH is set" }));
+        assert_eq!(warnings, ["postgres template for postgres: not built (exit status 1: stack: LOCPATH is set); the first `stack up` that makes its data directory uses a template already there or builds one if it can, and otherwise initialises the directory with initdb"]);
         // Confirmed: nothing added.
         let confirmed = WarmCleanup { cleanup: crate::process::Cleanup::Confirmed, reap_error: None };
         let (entry, warnings) = warm_entry("postgres", Ok(crate::pgtemplate::Warmed::Cached { dir: "/t".into() }), Some(&confirmed));
