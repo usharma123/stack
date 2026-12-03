@@ -411,13 +411,33 @@ fn parse_untrusted<T: serde::de::DeserializeOwned>(text: &str) -> std::result::R
 fn parse_shown<T: serde::de::DeserializeOwned>(text: &str, untrusted: bool) -> std::result::Result<T, ParseFailure> {
     toml::from_str(text).map_err(|e| {
         let raw = e.message().trim_end();
-        let message = if untrusted { crate::error::shown_archive_text(raw) } else { raw.to_string() };
+        let message = if untrusted { shown_parser_message(raw) } else { raw.to_string() };
         let at = error_offset(&e).map(|offset| match untrusted {
             true => locate_shown(text, offset, true),
             false => locate(text, offset),
         });
         ParseFailure { at, message }
     })
+}
+
+/// A bundle's parser message, escaped and bounded like other bundle text. A message too long to
+/// show whole that has serde's shape (`invalid type: string "...", expected a sequence`, or
+/// `unknown field `...`, expected one of ...`) keeps its explanation: the `expected ...` tail,
+/// which serde words from the schema and puts last, is kept (itself bounded to half the limit)
+/// and the echoed bundle text before it is cut to the rest. It splits at the last `, expected `,
+/// so an echoed value that contains one stays in the echoed part.
+fn shown_parser_message(raw: &str) -> String {
+    use crate::error::{shown_archive_text, shown_archive_text_within, MAX_SHOWN_ARCHIVE_TEXT};
+    const SERDE_FORMS: [&str; 5] = ["invalid type: ", "invalid value: ", "invalid length ", "unknown field `", "unknown variant `"];
+    // Stops counting at the first character past the limit.
+    let fits = raw.chars().try_fold(0, |n, c| Some(n + c.escape_debug().count()).filter(|n| *n <= MAX_SHOWN_ARCHIVE_TEXT)).is_some();
+    let split = raw.rsplit_once(", expected ").filter(|(found, _)| SERDE_FORMS.iter().any(|form| found.starts_with(form)));
+    let Some((found, expected)) = split.filter(|_| !fits) else {
+        return shown_archive_text(raw);
+    };
+    let expected = shown_archive_text_within(&format!("expected {expected}"), MAX_SHOWN_ARCHIVE_TEXT / 2);
+    let found = shown_archive_text_within(found, MAX_SHOWN_ARCHIVE_TEXT - ", ".len() - expected.chars().count());
+    format!("{found}, {expected}")
 }
 
 /// The byte offset a TOML error is reported at. Only a key missing from the document itself has
@@ -490,6 +510,28 @@ fn locate(text: &str, offset: usize) -> Location {
 }
 
 /// As [`locate`]; an untrusted text's excerpt shows control characters escaped.
+/// The window `[from, to)` of a bundle's `row` that an excerpt shows around `at`: at most
+/// [`EXCERPT_WIDTH`] characters once escaped (see [`shown_toml_char`]), up to half of them
+/// before `at`, and more before it only when the row ends sooner. For a row with nothing to
+/// escape this is the window a project's excerpt shows.
+fn shown_window(row: &[char], at: usize) -> (usize, usize) {
+    let width = |c: char| shown_toml_char(c).chars().count();
+    let (mut from, mut to, mut used) = (at, at, 0);
+    while from > 0 && used + width(row[from - 1]) <= EXCERPT_WIDTH / 2 {
+        from -= 1;
+        used += width(row[from]);
+    }
+    while to < row.len() && used + width(row[to]) <= EXCERPT_WIDTH {
+        used += width(row[to]);
+        to += 1;
+    }
+    while from > 0 && used + width(row[from - 1]) <= EXCERPT_WIDTH {
+        from -= 1;
+        used += width(row[from]);
+    }
+    (from, to)
+}
+
 fn locate_shown(text: &str, offset: usize, untrusted: bool) -> Location {
     let offset = char_start(text, offset);
     let start = text[..offset].rfind('\n').map_or(0, |i| i + 1);
@@ -499,8 +541,12 @@ fn locate_shown(text: &str, offset: usize, untrusted: bool) -> Location {
     let row: Vec<char> = text[start..end].trim_end_matches('\r').chars().collect();
 
     // A window of the line that contains the column, marked where it was cut.
-    let from = before.saturating_sub(EXCERPT_WIDTH / 2).min(row.len().saturating_sub(EXCERPT_WIDTH));
-    let to = (from + EXCERPT_WIDTH).min(row.len());
+    let (from, to) = if untrusted {
+        shown_window(&row, before.min(row.len()))
+    } else {
+        let from = before.saturating_sub(EXCERPT_WIDTH / 2).min(row.len().saturating_sub(EXCERPT_WIDTH));
+        (from, (from + EXCERPT_WIDTH).min(row.len()))
+    };
     let cut_before = if from > 0 { "…" } else { "" };
     let cut_after = if to < row.len() { "…" } else { "" };
     let show = |chars: &[char]| -> String {
@@ -578,8 +624,96 @@ mod tests {
         let (head, _excerpt) = err.message.split_once('\n').unwrap();
         let shown = head.split_once(": ").and_then(|(_, rest)| rest.split_once(": ")).map(|(_, m)| m).unwrap();
         assert!(shown.chars().count() <= crate::error::MAX_SHOWN_ARCHIVE_TEXT, "{shown}");
-        assert!(shown.starts_with("unknown field `kkk") && shown.ends_with("..."), "{shown}");
+        // The key is cut; the fields the bundle may set are still named.
+        assert!(shown.starts_with("unknown field `kkk") && shown.contains("kkk..., expected one of `name`, `version`"), "{shown}");
         assert!(err.message.len() < 1024, "the key is not shown in full: {} bytes", err.message.len());
+    }
+
+    #[test]
+    fn an_over_long_bundle_value_keeps_what_the_field_expected() {
+        let cap = crate::error::MAX_SHOWN_ARCHIVE_TEXT;
+        let long = "a".repeat(300);
+        // Every list field of a bundle, given a string.
+        for (field, toml) in [
+            ("paths.bin", format!("[paths]\nbin = '{long}'\n")),
+            ("depends_on", format!("[services.s]\nrun = 'x'\ndepends_on = '{long}'\n")),
+            ("watch", format!("[services.s]\nrun = 'x'\nwatch = '{long}'\n")),
+            ("init", format!("[services.s]\nrun = 'x'\ninit = '{long}'\n")),
+            ("task services", format!("[tasks.t]\nrun = 'x'\nservices = '{long}'\n")),
+            ("task secrets", format!("[tasks.t]\nrun = 'x'\nsecrets = '{long}'\n")),
+        ] {
+            let f = parse_untrusted::<BundleManifest>(&format!("[bundle]\nname = 'b'\n{toml}")).unwrap_err();
+            assert!(f.message.starts_with("invalid type: string \\\"aaa"), "{field}: {}", f.message);
+            assert!(f.message.ends_with("aaa..., expected a sequence"), "{field}: {}", f.message);
+            assert!(f.message.chars().count() <= cap, "{field}: {}", f.message.chars().count());
+        }
+        // A short value is shown whole, as before.
+        let f = parse_untrusted::<BundleManifest>("[bundle]\nname = 'b'\n[paths]\nbin = 'bin'\n").unwrap_err();
+        assert_eq!(f.message, "invalid type: string \\\"bin\\\", expected a sequence");
+        // A value that itself says `, expected ` and carries control characters: the split is at
+        // serde's own tail, and nothing raw reaches the message.
+        let hostile = format!("x, expected a string\\u001b[2J{}", "\\u0007".repeat(200));
+        let text = format!("[bundle]\nname = 'b'\n[paths]\nbin = \"{hostile}\"\n");
+        let f = parse_untrusted::<BundleManifest>(&text).unwrap_err();
+        assert!(f.message.ends_with("..., expected a sequence"), "{}", f.message);
+        // The parser quotes the value as Rust debug text, which is escaped again.
+        assert!(f.message.contains("x, expected a string\\\\u{1b}[2J\\\\u{7}"), "{}", f.message);
+        assert!(f.message.chars().count() <= cap, "{}", f.message);
+        let err = parse_bundle(Some(text.as_bytes()), Path::new("/cache/oci-x"), "oci:x").unwrap_err();
+        assert!(!err.message.chars().any(|c| c.is_control() && c != '\n'), "{:?}", err.message);
+        // The project's own file is shown as written, unbounded.
+        let f = failure(&format!("[services.s]\nrun = 'x'\nwatch = '{long}'\n"));
+        assert_eq!(f.message, format!("invalid type: string \"{long}\", expected a sequence"));
+    }
+
+    #[test]
+    fn a_bundle_excerpt_is_bounded_after_escaping_with_the_caret_in_place() {
+        let rlo = "\u{202e}".repeat(300);
+        let text = format!("[bundle]\nname = 'b'\n[paths]\nbin = \"{rlo}\"\n");
+        let at = parse_untrusted::<BundleManifest>(&text).unwrap_err().at.unwrap();
+        let lines: Vec<&str> = at.excerpt.lines().collect();
+        let row = lines[1].strip_prefix("4 | ").unwrap();
+        assert!(row.chars().count() <= EXCERPT_WIDTH + 1, "{} characters: {row}", row.chars().count());
+        assert!(row.starts_with("bin = \"\\u{202e}") && row.ends_with("\\u{202e}…"), "{row}");
+        // The caret is under the opening quote, where the error is reported.
+        let caret = lines[2].strip_prefix("  | ").unwrap();
+        let under = |row: &str, caret: &str| row.chars().skip(caret.chars().position(|c| c == '^').unwrap()).collect::<String>();
+        assert!(under(row, caret).starts_with("\"\\u{202e}"), "{row}\n{caret}");
+        // Far into such a row, the window still holds the column and stays bounded.
+        let text = format!("x = \"{rlo}\" !\n");
+        let at = parse_untrusted::<BundleManifest>(&text).unwrap_err().at.unwrap();
+        let lines: Vec<&str> = at.excerpt.lines().collect();
+        let row = lines[1].strip_prefix("1 | ").unwrap();
+        assert!(row.chars().count() <= EXCERPT_WIDTH + 2, "{} characters: {row}", row.chars().count());
+        let caret = lines[2].strip_prefix("  | ").unwrap();
+        assert_eq!(under(row, caret), "!", "{row}\n{caret}");
+    }
+
+    #[test]
+    fn a_bundle_row_with_nothing_to_escape_shows_the_project_window() {
+        for len in [0usize, 1, 50, 99, 100, 101, 150, 400] {
+            let row: Vec<char> = (0..len).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
+            for before in (0..=len).step_by(7).chain([len]) {
+                let from = before.saturating_sub(EXCERPT_WIDTH / 2).min(len.saturating_sub(EXCERPT_WIDTH));
+                assert_eq!(shown_window(&row, before), (from, (from + EXCERPT_WIDTH).min(len)), "{len} {before}");
+            }
+        }
+    }
+
+    #[test]
+    fn bundle_parser_messages_of_other_shapes_are_cut_as_before() {
+        let cap = crate::error::MAX_SHOWN_ARCHIVE_TEXT;
+        // Not serde's shape: no tail is kept, even if the echoed text looks like one.
+        let raw = format!("{}, expected a sequence", "z".repeat(300));
+        assert_eq!(shown_parser_message(&raw), crate::error::shown_archive_text(&raw));
+        // serde's shape, but short enough to show whole: unchanged.
+        let raw = format!("invalid type: string \"{}\", expected a sequence", "b".repeat(100));
+        assert_eq!(shown_parser_message(&raw), crate::error::shown_archive_text(&raw));
+        // A tail longer than half the limit is itself cut, and the total stays within it.
+        let raw = format!("unknown field `{}`, expected one of {}", "k".repeat(300), "`f`, ".repeat(100));
+        let shown = shown_parser_message(&raw);
+        assert!(shown.chars().count() <= cap && shown.contains("k..., expected one of `f`"), "{shown}");
+        assert!(shown.ends_with("..."), "{shown}");
     }
 
     fn failure(text: &str) -> ParseFailure {
