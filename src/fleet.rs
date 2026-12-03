@@ -588,7 +588,7 @@ pub fn print_ps(report: &PsReport) {
     let now = now();
     for c in &report.checkouts {
         if crate::out::stopped() {
-            return;
+            break;
         }
         let mut line = format!("{}  {}", c.path.display(), c.state);
         if c.unreadable.is_some() {
@@ -629,7 +629,7 @@ pub fn print_ps(report: &PsReport) {
         }
         for r in &c.services {
             if crate::out::stopped() {
-                return;
+                break;
             }
             let live = match (r.pid_alive, r.port_accepting) {
                 (Some(true), true) => "pid alive, port open",
@@ -882,7 +882,7 @@ pub fn print_fleet_status(r: &FleetStatusReport) {
     }
     for c in &r.checkouts {
         if crate::out::stopped() {
-            return;
+            break;
         }
         let what = match (&c.status, &c.error) {
             (_, Some(e)) => format!("error[{}]: {}", e.code, e.message),
@@ -904,6 +904,7 @@ pub fn print_fleet_status(r: &FleetStatusReport) {
 /// Fleet logs for people: each line prefixed `[<branch or directory>:<service>]`; what could
 /// not be read on stderr, every checkout's even after stdout failed. Fails when stdout does.
 pub fn print_fleet_logs(r: &FleetLogsReport) -> std::io::Result<()> {
+    let mut failed = None;
     for c in &r.checkouts {
         let name = c.checkout.name();
         if let Some(e) = &c.error {
@@ -921,16 +922,14 @@ pub fn print_fleet_logs(r: &FleetLogsReport) -> std::io::Result<()> {
         };
         for (service, lines) in services {
             for line in lines {
-                if crate::out::try_print(format_args!("[{name}:{service}] {line}\n")).is_err() {
+                if let Err(e) = crate::out::try_print(format_args!("[{name}:{service}] {line}\n")) {
+                    failed.get_or_insert(e);
                     break;
                 }
             }
         }
     }
-    if crate::out::stopped() {
-        return Err(std::io::ErrorKind::BrokenPipe.into());
-    }
-    Ok(())
+    failed.map_or(Ok(()), Err)
 }
 
 /// A fleet down for people: a line per checkout and a total.
@@ -941,7 +940,7 @@ pub fn print_fleet_down(r: &FleetDownReport) {
     }
     for c in &r.checkouts {
         if crate::out::stopped() {
-            return;
+            break;
         }
         let what = match (&c.down, &c.error) {
             (_, Some(e)) => format!("error[{}]: {}", e.code, e.message),

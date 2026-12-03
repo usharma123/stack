@@ -1050,8 +1050,9 @@ fn startup_timeout(timeout: Option<&str>) -> Result<Duration> {
 
 fn print_gc_plan(plan: &session::GcDryRun) {
     for p in &plan.would_reclaim {
+        // Only the text is skipped: the warnings on stderr below still go out.
         if stack::out::stopped() {
-            return;
+            break;
         }
         let busy = if p.busy { ", busy: a command is running" } else { "" };
         stack::outln!("{}: {} (would {}{busy})", p.project.display(), p.reason, p.action.replace('_', " "));
@@ -1091,7 +1092,7 @@ fn print_gc_plan(plan: &session::GcDryRun) {
 fn print_gc(entries: &[session::GcEntry]) {
     for e in entries {
         if stack::out::stopped() {
-            return;
+            break;
         }
         let outcome = if e.left_alone {
             "left alone"
@@ -1479,33 +1480,40 @@ fn usage_error(e: clap::Error) -> ExitCode {
     fail(true, StackError::new("usage", message).hint(hint))
 }
 
-/// What `clap::Error::exit` prints, on the same stream and with the same exit code, written as
-/// Stack writes the rest: help and version on stdout under [`printed`]'s rule, errors on stderr
-/// without a panic (clap would drop a failed write to stdout without a word).
+/// What `clap::Error::exit` prints, printed by clap itself (its stream, bytes and colour choice)
+/// with clap's exit code, without exiting. Errors on stderr: a failed write is ignored, as clap
+/// ignores it. Help and version on stdout follow the text rule: a reader gone away is no
+/// failure; any other failed write is said once on stderr and exits 70.
 fn clap_exit(e: &clap::Error) -> ExitCode {
     let code = ExitCode::from(u8::try_from(e.exit_code()).unwrap_or(contract::exit::ERROR));
-    let render = |terminal: bool| if colored(terminal) { e.render().ansi().to_string() } else { e.render().to_string() };
     if e.use_stderr() {
-        stack::out::eprint(format_args!("{}", render(std::io::IsTerminal::is_terminal(&std::io::stderr()))));
-        code
-    } else {
-        let _ = stack::out::write_bytes(render(std::io::IsTerminal::is_terminal(&std::io::stdout())).as_bytes());
-        printed(code)
+        let _ = e.print();
+        return code;
+    }
+    // Flushed here so that a failed write is seen now, not dropped at exit.
+    let written = stdout_writable().and_then(|()| e.print()).and_then(|()| std::io::Write::flush(&mut std::io::stdout()));
+    match written {
+        Ok(()) => code,
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => code,
+        Err(err) => {
+            stack::errln!("error[io]: cannot write to stdout: {err}");
+            ExitCode::from(contract::exit::ERROR)
+        }
     }
 }
 
-/// Whether clap's output to a stream is styled, as clap decides it by default: forced by
-/// `CLICOLOR_FORCE`, refused by `NO_COLOR`, and otherwise only on a terminal, unless
-/// `CLICOLOR=0` or `TERM=dumb`.
-fn colored(terminal: bool) -> bool {
-    let set = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
-    if set("CLICOLOR_FORCE").is_some_and(|v| v != "0") {
-        return true;
+/// `EBADF` when stdout is open for reading only: std's stdout, which clap prints through,
+/// reports success for writes there and discards them.
+fn stdout_writable() -> std::io::Result<()> {
+    // SAFETY: F_GETFL only reads descriptor 1's status flags.
+    let flags = unsafe { libc::fcntl(libc::STDOUT_FILENO, libc::F_GETFL) };
+    if flags == -1 {
+        return Err(std::io::Error::last_os_error());
     }
-    if set("NO_COLOR").is_some() || !terminal {
-        return false;
+    if flags & libc::O_ACCMODE == libc::O_RDONLY {
+        return Err(std::io::Error::from_raw_os_error(libc::EBADF));
     }
-    set("CLICOLOR").is_none_or(|v| v != "0") && set("TERM").is_none_or(|v| v != "dumb")
+    Ok(())
 }
 
 /// Whether `--json` was asked for, by arguments clap may not have accepted. `--json` after `--`

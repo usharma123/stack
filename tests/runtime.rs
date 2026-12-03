@@ -8606,3 +8606,61 @@ fn help_and_version_follow_the_text_rule_on_a_failing_stdout() {
         assert_eq!(said.lines().count(), 1, "{args:?}: {said}");
     }
 }
+
+/// clap prints its help (stdout) and errors (stderr) itself, so its colour choice is clap's own.
+/// Both streams are pipes here: styled only when `CLICOLOR_FORCE` is set non-empty (`0`
+/// included) and `NO_COLOR` is not, as clap's `anstream` decides and as Stack did before it
+/// printed clap's output itself.
+#[test]
+fn clap_output_keeps_clap_colour_choice() {
+    let fixture = Fixture::new();
+    let cases: &[(&[(&str, &str)], bool)] = &[
+        (&[], false),
+        (&[("CLICOLOR_FORCE", "1")], true),
+        (&[("CLICOLOR_FORCE", "0")], true),
+        (&[("NO_COLOR", "1"), ("CLICOLOR_FORCE", "1")], false),
+    ];
+    for (env, styled) in cases {
+        for (args, on_stderr) in [(&["--help"][..], false), (&["no-such-command"], true)] {
+            let mut command = fixture.command(args);
+            for name in ["NO_COLOR", "CLICOLOR", "CLICOLOR_FORCE"] {
+                command.env_remove(name);
+            }
+            let out = command.envs(env.iter().copied()).stdin(Stdio::null()).output().unwrap();
+            let text = if on_stderr { &out.stderr } else { &out.stdout };
+            assert!(!text.is_empty(), "{env:?} {args:?}");
+            assert_eq!(text.contains(&0x1b), *styled, "{env:?} {args:?}: {}", String::from_utf8_lossy(text));
+        }
+    }
+}
+
+/// A `gc --dry-run` whose text stdout cannot take still says its warnings on stderr: only the
+/// text is skipped once stdout has stopped.
+#[test]
+fn gc_dry_run_warnings_reach_stderr_after_stdout_stops() {
+    let fixture = Fixture::new();
+    let other = fixture.dir.path().join("other");
+    fs::create_dir_all(&other).unwrap();
+    fs::write(other.join("stack.toml"), "[[use]]\nbundle='path:../bundle'\n").unwrap();
+    fixture.ok(&["up", "--ttl", "1s"]);
+    fs::copy(fixture.dir.path().join("app/stack.lock"), other.join("stack.lock")).unwrap();
+    let up = fixture.command_at(&other, &["up", "--ttl", "1s"]).output().unwrap();
+    assert!(up.status.success(), "{}", String::from_utf8_lossy(&up.stderr));
+    // Both leases expire: two sessions `gc` would reclaim, so the text has more than one entry.
+    thread::sleep(Duration::from_millis(2100));
+    let ports = fixture.dir.path().join("state/ports.json");
+    let kept = fs::read(&ports).unwrap();
+    fs::write(&ports, "{not json").unwrap();
+    let healthy = fixture.command(&["gc", "--dry-run"]).stdin(Stdio::null()).output().unwrap();
+    let plan = json_result(&fixture.command(&["gc", "--dry-run", "--json"]).output().unwrap());
+    assert_eq!(plan["data"]["would_reclaim"].as_array().map(Vec::len), Some(2), "{plan}");
+    let said = String::from_utf8_lossy(&healthy.stderr).into_owned();
+    assert!(said.contains("warning:"), "{said}");
+    let (status, gone) = text_into(&fixture, &["gc", "--dry-run"], BrokenStdout::ReaderGone);
+    assert_eq!(status.code(), healthy.status.code(), "{gone}");
+    assert_eq!(gone, said);
+    fs::write(&ports, kept).unwrap();
+    fixture.ok(&["down"]);
+    let down = fixture.command_at(&other, &["down"]).output().unwrap();
+    assert!(down.status.success(), "{}", String::from_utf8_lossy(&down.stderr));
+}
