@@ -867,6 +867,13 @@ pub fn initialise(root: &Path, recipe: &Recipe, initdb: &Path, marker: &str, tar
     initialise_waiting(root, recipe, initdb, marker, target, env, (BUILD_WAIT, RETIRE_WAIT))
 }
 
+/// Whether a newest entry from `newest` is, at `now`, less than [`SETTLE`] old, or from a time
+/// not yet past: a template on a filesystem with whole-second times that another start built
+/// is then not cloned.
+fn unsettled(newest: SystemTime, now: SystemTime) -> bool {
+    now.duration_since(newest).map_or(true, |age| age < SETTLE)
+}
+
 /// [`initialise`], waiting at most `waits.0` for another start building the template and
 /// `waits.1` for its lock to remove a template whose copy failed.
 fn initialise_waiting(root: &Path, recipe: &Recipe, initdb: &Path, marker: &str, target: &Path, env: &Env, waits: (Duration, Duration)) -> Result<String, Failure> {
@@ -899,7 +906,7 @@ fn initialise_waiting(root: &Path, recipe: &Recipe, initdb: &Path, marker: &str,
     };
     // The builder holds the lock throughout and its build directory was named by no one else.
     let recent = SystemTime::UNIX_EPOCH + Duration::from_millis(record.newest_ms);
-    if record.coarse && !built && SystemTime::now().duration_since(recent).map_or(true, |age| age < SETTLE) {
+    if record.coarse && !built && unsettled(recent, SystemTime::now()) {
         return Err(fallback(format!("the template in {} is on a filesystem with whole-second times and was built in the last {}s", dir.display(), SETTLE.as_secs())));
     }
     let cloned = clone_tree(&dir.join("data"), target);
