@@ -507,6 +507,42 @@ fn env_url_preset(line: &str) -> Option<&'static str> {
 mod tests {
     use super::*;
 
+    /// The bytes `stack init` writes are pinned, so a change of TOML library that changes
+    /// them must be deliberate.
+    #[test]
+    fn written_bytes_are_pinned() {
+        let dir = tempfile::tempdir().unwrap();
+        init(dir.path(), &["python=3.13".into(), "uv".into(), "npm:prettier=3".into()], &["postgres@17".into(), "cache=redis".into()], false).unwrap();
+        let written = std::fs::read_to_string(dir.path().join(PROJECT_FILE)).unwrap();
+        assert_eq!(written, WRITTEN, "\n{written}");
+    }
+
+    const WRITTEN: &str = concat!(
+        "# Stack project: tools, services and tasks. Commit this file and stack.lock.\n",
+        "# Reference: https://github.com/usharma123/stack/blob/main/docs/user/bundles.md\n",
+        "[tools]\n",
+        "python = \"3.13\"\n",
+        "uv = \"latest\"\n",
+        "\"npm:prettier\" = \"3\"\n",
+        "\n",
+        "[services.postgres]\n",
+        "preset = \"postgres\"\n",
+        "version = \"17\"\n",
+        "\n",
+        "[services.cache]\n",
+        "preset = \"redis\"\n",
+        "\n",
+        "# A service of your own; it gets $PORT, and the app gets $<NAME>_PORT and $<NAME>_URL.\n",
+        "# [services.api]\n",
+        "# run = \"exec python3 -m http.server $PORT --bind 127.0.0.1\"\n",
+        "# ready_cmd = \"curl -fsS http://127.0.0.1:$PORT/ >/dev/null\"\n",
+        "# depends_on = [\"postgres\", \"cache\"]\n",
+        "# watch = [\"app.py\"]\n",
+        "\n",
+        "# [tasks.test]\n",
+        "# run = \"pytest -q\"\n",
+    );
+
     #[test]
     fn init_writes_a_project_stack_reads_and_never_replaces_one() {
         let dir = tempfile::tempdir().unwrap();
