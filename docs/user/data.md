@@ -140,8 +140,9 @@ The MCP tools are `stack_snapshot_save`, `stack_snapshot_restore`, `stack_snapsh
   there when the command starts is refused before anything is copied: `save` checks every
   chosen service's data directory, `restore` the snapshot's data on the snapshot's own mount
   (`data/<service>` mounted over is refused too). One that appears while copying is refused
-  when a check finds it: after each copy, or when a copy fails; the copies are then discarded
-  and nothing is saved or replaced.
+  when a check finds it: after each copy, or when a copy fails; the copies are then removed
+  (as far as they can be: one that cannot be removed is left where it was made) and nothing is
+  saved or replaced.
   On Linux, where the kernel names each mount, the mount ids decide, so a file on an overlay
   root whose device differs from its directory's (`xino=off`) is not taken for a mount; this
   applies to data removal (`gc --reclaim-data`, old data after a restore) as well.
@@ -180,8 +181,8 @@ The MCP tools are `stack_snapshot_save`, `stack_snapshot_restore`, `stack_snapsh
   existing data directory is checked to be no mount point itself and to hold no mount; one
   that does is refused with `snapshot_unsupported`, every service unchanged, with no copy and no
   journal left (unmount it, then retry). They are checked again once every copy is made and
-  before the journal, as held and by name; found then, the copies are discarded, nothing is
-  replaced and every service is unchanged. A mount there (at the data directory itself, or
+  before the journal, as held and by name; found then, the copies are removed (as far as they
+  can be), nothing is replaced and every service is unchanged. A mount there (at the data directory itself, or
   inside it) is `snapshot_unsupported`; a data directory replaced, or covered by another
   directory mounted over it, since it was checked is `snapshot_failed` ("replaced since it was
   checked"). Where there was no data directory, a mount point put there since is

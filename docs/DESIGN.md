@@ -830,8 +830,8 @@ output (mise's answer when no release matches) is an error, not a version.
   `snapshot_unsupported`, by the descriptor-relative check data removal uses: one present when
   the command starts before anything is copied (every service's tree, the snapshot's
   `data/<service>` judged on the generation directory's mount), one that appears while copying
-  when found after a copy or a failed copy (the copies discarded, nothing saved or replaced). A
-  restore also refuses a destination that is a mount point (as held and by name) or holds one,
+  when found after a copy or a failed copy (the copies removed as far as they can be, nothing
+  saved or replaced). A restore also refuses a destination that is a mount point (as held and by name) or holds one,
   before copying and again before its journal (`snapshot_unsupported`; one replaced or covered
   by another directory since it was checked is `snapshot_failed`; one absent when planned must
   still be absent: a mount point there is `snapshot_unsupported`, anything else
