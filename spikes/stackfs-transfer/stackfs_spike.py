@@ -41,10 +41,23 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 GIT_CFG = ["-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-c", "gc.auto=0",
            "-c", "maintenance.auto=false", "-c", "core.autocrlf=false", "-c", "core.splitIndex=false"]
 
-SCRUB = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR",
-         "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX", "GIT_QUARANTINE_PATH",
-         "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS", "GIT_LITERAL_PATHSPECS",
-         "GIT_INDEX_VERSION")
+# Environment passed to every source-side git process: an allow-list, never
+# the caller's GIT_* variables (GIT_TRACE*, GIT_DIR, GIT_INDEX_FILE, ... can
+# make git write into the source repo or read another one).  GIT_CONFIG_GLOBAL /
+# GIT_CONFIG_SYSTEM / GIT_CONFIG_NOSYSTEM are honoured on purpose: they only
+# select which config files git reads (core.excludesFile, core.attributesFile
+# must match what the user's own git sees); config keys that could write
+# (fsmonitor, untrackedCache, trace2 targets, gc/maintenance) are neutralised.
+ENV_ALLOW = ("PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "TZ", "LANG", "XDG_CONFIG_HOME",
+             "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM")
+ENV_FORCED = {
+    "GIT_OPTIONAL_LOCKS": "0", "GIT_LITERAL_PATHSPECS": "1", "GIT_TERMINAL_PROMPT": "0",
+    "GIT_NO_LAZY_FETCH": "1",        # never fetch missing objects into the source repo
+    "GIT_NO_REPLACE_OBJECTS": "1",   # capture real objects, not replace refs
+    # trace2 targets can be set in system/global config, which `-c` cannot
+    # override (trace2 reads "very early" config); the env vars take precedence.
+    "GIT_TRACE2": "0", "GIT_TRACE2_EVENT": "0", "GIT_TRACE2_PERF": "0",
+}
 
 SYNTH_IDENT = {"GIT_AUTHOR_NAME": "stackfs", "GIT_AUTHOR_EMAIL": "stackfs@invalid",
                "GIT_AUTHOR_DATE": "1700000000 +0000", "GIT_COMMITTER_NAME": "stackfs",
@@ -143,11 +156,14 @@ class Includes:
 # ---------------------------------------------------------------------------
 
 def base_env():
-    env = {k: v for k, v in os.environ.items() if k not in SCRUB}
-    env["GIT_OPTIONAL_LOCKS"] = "0"
-    env["GIT_LITERAL_PATHSPECS"] = "1"
-    env["GIT_TERMINAL_PROMPT"] = "0"
+    env = {k: v for k, v in os.environ.items() if k in ENV_ALLOW or k.startswith("LC_")}
+    env.update(ENV_FORCED)
     return env
+
+
+def transport_env():
+    """Env for the transport/worker command: the caller's env minus every GIT_* variable."""
+    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
 
 
 def git(args, env, cwd=None, input=None, check=True):
@@ -218,6 +234,50 @@ def write_loose(objdir, kind, data, algo):
 
 def object_hash(kind, data, algo):
     return hashlib.new(algo, b"%s %d\0" % (kind, len(data)) + data).hexdigest()
+
+
+def synthetic_commit(tree, parent, algo):
+    """Deterministic synthetic commit, byte-identical to
+    `commit-tree --no-gpg-sign -p <parent> -m 'stackfs capture' <tree>` with SYNTH_IDENT."""
+    ident = lambda who: "%s %s <%s> %s" % (who, SYNTH_IDENT["GIT_AUTHOR_NAME"],  # noqa: E731
+                                           SYNTH_IDENT["GIT_AUTHOR_EMAIL"], SYNTH_IDENT["GIT_AUTHOR_DATE"])
+    data = ("tree %s\nparent %s\n%s\n%s\n\nstackfs capture\n"
+            % (tree, parent, ident("author"), ident("committer"))).encode()
+    return object_hash(b"commit", data, algo), data
+
+
+def read_regular(path):
+    """Read a regular file without following a symlink swapped in after lstat()."""
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise StackfsError("not a regular file any more: %s" % path)
+        chunks = []
+        while True:
+            b = os.read(fd, 1 << 20)
+            if not b:
+                break
+            chunks.append(b)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+CONV_ATTRS = ("filter", "text", "eol", "ident", "working-tree-encoding")
+
+
+def needs_git_conversion(a):
+    """True when git's to-git conversion could change the bytes (core.autocrlf is forced off)."""
+    return (a.get("text") not in ("unspecified", "unset") or a.get("eol") != "unspecified"
+            or a.get("ident") == "set" or a.get("working-tree-encoding") not in ("unspecified", "unset"))
+
+
+def missing_objects(g, oids):
+    oids = sorted(set(oids))
+    if not oids:
+        return set()
+    out = g(["cat-file", "--batch-check"], input="".join(o + "\n" for o in oids).encode()).decode()
+    return {ln.split()[0] for ln in out.splitlines() if ln.endswith(" missing")}
 
 
 def build_trees(entries, algo):
@@ -298,6 +358,18 @@ def resolve(repo):
     info["index"] = rp("--path-format=absolute", "--git-path", "index")
     info["objects"] = rp("--path-format=absolute", "--git-path", "objects")
     info["format"] = rp("--show-object-format")
+    # Partial clone: any object read could lazily fetch packs INTO the source repo.
+    # Refuse before anything reads objects (GIT_NO_LAZY_FETCH=1 is the second guard).
+    cfg = git(["config", "--get-regexp", r"^(extensions\.partialclone|remote\..*\.promisor)$"], env, cwd=cwd,
+              check=False).decode().splitlines()
+    promisor = [ln for ln in cfg if ln.startswith("extensions.partialclone")
+                or ln.split(" ", 1)[-1].strip().lower() in ("true", "yes", "on", "1")]
+    pack_dir = os.path.join(info["objects"], "pack")
+    if os.path.isdir(pack_dir):
+        promisor += [f for f in os.listdir(pack_dir) if f.endswith(".promisor")]
+    if promisor:
+        raise StackfsError("partial clone (promisor remote) detected (%s): refusing, because git would lazily "
+                           "fetch missing objects into this repository" % ", ".join(promisor[:3]))
     head = git(["rev-parse", "-q", "--verify", "HEAD^{commit}"], env, cwd=cwd, check=False).decode().strip()
     if not head:
         raise StackfsError("HEAD is unborn (no commits yet): stackfs needs a base commit to diff against")
@@ -379,6 +451,20 @@ def capture(repo, includes=(), include_ignored=False):
             paths = sorted({fs(x.split(b"\t", 1)[1]) for x in unmerged})
             raise StackfsError("unmerged entries (resolve the conflict first): %s" % ", ".join(paths))
 
+        # assume-unchanged is a performance promise, not content: clear it on the
+        # TEMP index so edits under it are captured.  skip-worktree keeps git's
+        # semantics (the index version is committed).
+        assume, skipwt = [], set()
+        for rec in z_split(g(["ls-files", "-v", "-z"])):
+            tag, path = rec[:1].decode(), fs(rec[2:])
+            if tag.islower():
+                assume.append(path)
+            if tag in ("S", "s"):
+                skipwt.add(path)
+        if assume:
+            g(["update-index", "--no-assume-unchanged", "-z", "--stdin"],
+              input=b"".join(fsb(p) + b"\0" for p in assume if p not in skipwt))
+
         staged = {}  # path -> (mode, oid)
         for rec in z_split(g(["ls-files", "-s", "-z"])):
             meta, path = rec.split(b"\t", 1)
@@ -444,9 +530,17 @@ def capture(repo, includes=(), include_ignored=False):
                 candidates.append(p)
         candidates += included
 
-        # classify on disk
+        # classify on disk (the path string checked against the deny list is the
+        # exact string used to open the file; no path is ever given to git on a
+        # line-oriented stdin, so git's C-quoting can never redirect a read)
         regular, links, file_modes = [], {}, {}
         filemode = g(["config", "--type=bool", "--default=true", "core.fileMode"]).strip() == b"true"
+
+        def mode_for(p, st):
+            if filemode:
+                return b"100755" if st.st_mode & 0o100 else b"100644"
+            return staged[p][0] if p in staged and staged[p][0] in (b"100644", b"100755") else b"100644"
+
         for p in candidates:
             full = os.path.join(cap.top, p)
             try:
@@ -459,64 +553,85 @@ def capture(repo, includes=(), include_ignored=False):
                 links[p] = os.fsencode(os.readlink(full))
                 file_modes[p] = b"120000"
             elif stat.S_ISREG(st.st_mode):
-                if "\n" in p:
-                    raise StackfsError("path contains a newline (unsupported in spike): %r" % p)
                 regular.append(p)
-                if filemode:
-                    file_modes[p] = b"100755" if st.st_mode & 0o100 else b"100644"
-                else:
-                    file_modes[p] = staged[p][0] if p in staged and staged[p][0] in (b"100644", b"100755") else b"100644"
+                file_modes[p] = mode_for(p, st)
             else:
                 if p in staged:
                     removals.append(p)  # e.g. replaced by a directory
+        # skip-worktree entries that are present on disk: compared only, to warn
+        sw_present = []
+        for p in sorted(skipwt):
+            if p in staged and staged[p][0] in (b"100644", b"100755"):
+                try:
+                    st = os.lstat(os.path.join(cap.top, p))
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISREG(st.st_mode):
+                    sw_present.append(p)
+                    file_modes.setdefault(p, mode_for(p, st))
 
+        attrs = {}
+        to_check = regular + [p for p in sw_present if p not in regular]
+        if to_check:
+            out = z_split(g(["check-attr", "-z", "--stdin", *CONV_ATTRS],
+                            input=b"".join(fsb(p) + b"\0" for p in to_check)))
+            for i in range(0, len(out), 3):
+                attrs.setdefault(fs(out[i]), {})[out[i + 1].decode()] = out[i + 2].decode()
         # clean filters may write into .git/ (e.g. git-lfs) -> abort, read-only check
-        if regular:
-            out = z_split(g(["check-attr", "-z", "--stdin", "filter"],
-                            input=b"".join(fsb(p) + b"\0" for p in regular)))
-            filtered = [fs(out[i]) for i in range(0, len(out), 3)
-                        if out[i + 2] not in (b"unspecified", b"unset")]
-            if filtered:
-                raise StackfsError("path(s) with a clean filter (e.g. git-lfs) are dirty or opted in; clean "
-                                   "filters may write into .git, aborting: %s" % ", ".join(filtered))
+        filtered = [p for p in regular if attrs[p]["filter"] not in ("unspecified", "unset")]
+        if filtered:
+            raise StackfsError("path(s) with a clean filter (e.g. git-lfs) are dirty or opted in; clean "
+                               "filters may write into .git, aborting: %s" % ", ".join(filtered))
         cap.timings["preflight_ms"] = ms(t)
 
         # -- hash without writing, write only missing objects ----------------
+        # Blob ids are computed in Python from the bytes read here.  Files whose
+        # attributes ask for a to-git conversion (text/eol/ident/encoding) are
+        # hashed by `git hash-object --path=<p> --stdin` with those same bytes
+        # on stdin (the path is an argv value, used only for attribute lookup).
         t = now()
-        oids = {}
-        if regular:
-            out = g(["hash-object", "--stdin-paths"], input=b"".join(fsb(p) + b"\n" for p in regular))
-            for p, o in zip(regular, out.decode().split()):
-                oids[p] = o
+        oids, data, conv = {}, {}, set()
+
+        def hash_regular(p):
+            content = read_regular(os.path.join(cap.top, p))
+            if needs_git_conversion(attrs[p]):
+                conv.add(p)
+                return g(["hash-object", "--path=" + p, "--stdin"], input=content).decode().strip(), content
+            return object_hash(b"blob", content, algo), content
+
+        for p in regular:
+            oids[p], data[p] = hash_regular(p)
         for p, target in links.items():
-            oids[p] = object_hash(b"blob", target, algo)
-        updates = []
-        for p in candidates:
-            if p not in oids:
-                continue
-            if p in staged and staged[p] == (file_modes[p], oids[p]):
-                continue  # stat-dirty only; content and mode unchanged
-            updates.append(p)
-        need = sorted({oids[p] for p in updates})
-        missing = set()
-        if need:
-            out = g(["cat-file", "--batch-check"], input="".join(o + "\n" for o in need).encode()).decode()
-            for ln in out.splitlines():
-                parts = ln.split()
-                if len(parts) == 2 and parts[1] == "missing":
-                    missing.add(parts[0])
-        missing.discard(EMPTY_BLOB[algo])  # written in Python below; never ask git to write it
-        to_write = [p for p in regular if p in updates and oids[p] in missing]
-        if to_write:
-            out = g(["hash-object", "-w", "--stdin-paths"], input=b"".join(fsb(p) + b"\n" for p in to_write))
-            for p, o in zip(to_write, out.decode().split()):
-                if o != oids[p]:
-                    raise StackfsError("file changed during capture: %s" % p)
-        for p, target in links.items():
-            if p in updates and oids[p] in missing:
-                write_loose(objdir, b"blob", target, algo)
-        if EMPTY_BLOB[algo] in need:
-            write_loose(objdir, b"blob", b"", algo)
+            oids[p], data[p] = object_hash(b"blob", target, algo), target
+        updates = [p for p in candidates if p in oids and not (p in staged and staged[p] == (file_modes[p], oids[p]))]
+        missing = missing_objects(g, [oids[p] for p in updates])
+        for p in updates:
+            if oids[p] == EMPTY_BLOB[algo]:
+                write_loose(objdir, b"blob", b"", algo)  # 'virtual' in git; never ask git to write it
+            elif oids[p] in missing:
+                if p in conv:
+                    o = g(["hash-object", "-w", "--path=" + p, "--stdin"], input=data[p]).decode().strip()
+                    if o != oids[p]:
+                        raise StackfsError("conversion was not deterministic for %s" % p)
+                else:
+                    write_loose(objdir, b"blob", data[p], algo)
+                missing.discard(oids[p])
+        data.clear()
+        drift = []
+        for p in sw_present:
+            if attrs[p]["filter"] not in ("unspecified", "unset"):
+                continue  # never run a clean filter just to warn
+            o = hash_regular(p)[0] if p not in oids else oids[p]
+            if (file_modes[p], o) != staged[p]:
+                drift.append(p)
+        if drift:
+            cap.warnings.append("WARNING: skip-worktree path(s) differ on disk; the INDEX version is captured "
+                                "(as git would commit it), not the working-tree file: %s" % ", ".join(drift))
+        au_changed = [p for p in assume if p in updates or p in removals]
+        if au_changed:
+            cap.warnings.append("WARNING: assume-unchanged was ignored for %d path(s); their working-tree content "
+                                "is captured (git status would hide these edits): %s"
+                                % (len(au_changed), ", ".join(au_changed)))
         cap.timings["hash_ms"] = ms(t)
 
         # -- fold into the temp index ------------------------------------------
@@ -543,8 +658,7 @@ def capture(repo, includes=(), include_ignored=False):
         # -- trees in Python; write only trees absent from every object store ---
         cap.tree, trees = build_trees([(m, o, p) for m, o, p, _ in final], algo)
         tree_ids = sorted(trees)
-        out = g(["cat-file", "--batch-check"], input="".join(o + "\n" for o in tree_ids).encode()).decode()
-        absent = {ln.split()[0] for ln in out.splitlines() if ln.endswith(" missing")}
+        absent = missing_objects(g, tree_ids)
         for oid in tree_ids:
             if oid in absent or not trees[oid]:  # empty tree is 'virtual' in git; materialise it
                 write_loose(objdir, b"tree", trees[oid], algo)
@@ -554,9 +668,11 @@ def capture(repo, includes=(), include_ignored=False):
         if cap.tree == cap.base_tree:
             cap.commit, cap.need_pack = cap.base, False
         else:
-            cenv = dict(env, **SYNTH_IDENT)
-            cap.commit = git(["commit-tree", "--no-gpg-sign", "-p", cap.base, "-m", "stackfs capture", cap.tree],
-                             cenv, cwd=cap.top).decode().strip()
+            # Built in Python and written only if absent: `commit-tree` would
+            # freshen an identical commit that already exists in the source store.
+            cap.commit, cdata = synthetic_commit(cap.tree, cap.base, algo)
+            if missing_objects(g, [cap.commit]):
+                write_loose(objdir, b"commit", cdata, algo)
             cap.need_pack = True
         out = z_split(g(["diff-tree", "-r", "--no-renames", "--name-status", "-z", cap.base_tree, cap.tree]))
         cap.would_send = [{"status": fs(s), "path": fs(p)} for s, p in zip(out[0::2], out[1::2])]
@@ -585,7 +701,7 @@ class Conn:
             cmd += ["--tap-dir", args.tap_dir]
         cmd += ["--"] + remote
         self.meter_path = meter_path
-        self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=transport_env())
 
     def send(self, obj):
         self.p.stdin.write(json.dumps(obj, sort_keys=True).encode() + b"\n")
@@ -641,6 +757,15 @@ def stream_pack(conn, env, cwd, revs, flags):
     return sent, True
 
 
+def check_exit(conn, metered):
+    """A worker that acked but then exited non-zero is a failure (the ack may be a lie)."""
+    rc = conn.p.returncode
+    child = metered.get("exit") if metered else None
+    if rc != 0 or child != 0:
+        raise StackfsError("worker command did not exit cleanly (transport exit %s, worker exit %s)" % (rc, child),
+                           EXIT_TRANSFER)
+
+
 def new_run_id():
     return time.strftime("r%Y%m%d%H%M%S-") + uuid.uuid4().hex[:8]
 
@@ -648,7 +773,7 @@ def new_run_id():
 def do_sync(args):
     t_all = now()
     run_id = args.run_id or new_run_id()
-    if not RUN_ID_RE.match(run_id) or ".." in run_id:
+    if not RUN_ID_RE.fullmatch(run_id) or ".." in run_id:
         raise StackfsError("bad --run-id %r" % run_id)
     cap = capture(args.repo, args.include, args.include_ignored)
     try:
@@ -682,6 +807,7 @@ def do_sync(args):
             _, metered = conn.close()
         if not ack.get("ok"):
             raise StackfsError("worker failed: %s" % ack.get("error"), EXIT_TRANSFER)
+        check_exit(conn, metered)
         res.update(cap.report())
         res.update(pack_mode=mode, pack_bytes=pack_bytes, worker=ack, run_dir=ack["run_dir"])
         res["bytes"] = {k: metered.get(k) for k in ("tx", "rx", "stderr", "total")} if metered else None
@@ -712,6 +838,7 @@ def do_seed(args):
             _, metered = conn.close()
         if not ack.get("ok"):
             raise StackfsError("worker failed: %s" % ack.get("error"), EXIT_TRANSFER)
+        check_exit(conn, metered)
         return {"op": "seed", "base": info["base"], "pack_bytes": sent, "worker": ack,
                 "bytes": {k: metered.get(k) for k in ("tx", "rx", "stderr", "total")} if metered else None,
                 "timings": {"total_ms": ms(t_all)}}

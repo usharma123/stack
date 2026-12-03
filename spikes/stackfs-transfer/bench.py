@@ -409,6 +409,7 @@ def run(a, tmp):
         "ncpu": os.cpu_count(), "python": sys.version.split()[0], "git": first_line(["git", "--version"]),
         "rsync": rsync_info, "tar": first_line(["tar", "--version"]),
         "date": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+        "load_at_start": {"uptime": first_line(["uptime"]), "loadavg": os.getloadavg()},
     }
     print("machine: %s" % json.dumps(machine), file=sys.stderr)
     tmpl, sha = make_template(tmp, a.ref)
@@ -468,6 +469,7 @@ def run(a, tmp):
         res["scenarios"].append(sc)
         shutil.rmtree(repo)
         shutil.rmtree(ctx.rsync_base)
+    res["machine"]["load_at_end"] = {"uptime": first_line(["uptime"]), "loadavg": os.getloadavg()}
     return res
 
 

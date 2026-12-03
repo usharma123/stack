@@ -742,8 +742,10 @@ class TestPackaging(unittest.TestCase):
         cargo = shutil.which("cargo")
         if not cargo:
             self.skipTest("cargo not installed")
-        p = subprocess.run([cargo, "package", "--list", "--allow-dirty", "--offline", "--locked"],
-                           cwd=REPO_ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        # Lists files only (no build); kept low-priority and narrow on a shared machine.
+        p = subprocess.run(["nice", "-n", "10", cargo, "package", "--list", "--allow-dirty", "--offline", "--locked"],
+                           cwd=REPO_ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           env=dict(os.environ, CARGO_BUILD_JOBS="2"))
         if p.returncode != 0:
             self.skipTest("cargo package --list failed offline: %s" % p.stderr.decode()[-300:])
         listed = [ln for ln in p.stdout.decode().splitlines() if ln.startswith("spikes/")]
