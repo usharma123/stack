@@ -56,6 +56,10 @@ or elsewhere with exactly `STACK_OCI_PLAIN_HTTP=1`.
 A token service that fails is named by its origin alone: the realm's path and query, which come
 from the registry's challenge, and the service's reply are never echoed in errors.
 
+A manifest or blob is read, or found already uploaded, only from a 200 reply: Stack never asks
+for part of one, so any other success (such as 204 or 206) fails with `oci_failed` naming the
+status, reported like the errors below. Uploads and manifest pushes accept any 2xx.
+
 Other registry errors name Stack's own requests by scheme, host and path, without query or
 fragment. A location the registry chose (an upload session, or wherever a redirect led) is named
 by its origin alone, since its path or query may be a signed capability. When the failed request

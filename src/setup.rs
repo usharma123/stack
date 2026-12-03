@@ -269,7 +269,8 @@ fn download_via(
         // Dropped unread: the connection closes instead of downloading a body nobody uses.
         drop(resp);
     };
-    if !resp.status().is_success() {
+    // Only 200 is the whole archive: no `Range` was sent, so a 206 is part of one and a 204 none.
+    if resp.status() != 200 {
         return Err(fail(ureq::Error::StatusCode(resp.status().as_u16()).to_string()));
     }
     let mut buf = Vec::new();
@@ -480,10 +481,14 @@ mod tests {
         assert_eq!(err.code, "setup_failed", "{err:?}");
         assert!(err.message.contains("http status: 600"), "{}", err.message);
 
-        // Unsuccessful 3xx (304) and 4xx (404) fail with setup_failed; 200 returns the body.
+        // Unsuccessful 3xx (304) and 4xx (404) fail with setup_failed, and so do the successes
+        // that are not the whole archive: 204 (none of it) and 206 (part of it; Stack sends no
+        // `Range`). Only 200 returns the body.
         for (status, body, expected_ok) in [
             (304u16, b"".as_slice(), false),
             (404, b"missing".as_slice(), false),
+            (204, b"".as_slice(), false),
+            (206, b"partial-archive".as_slice(), false),
             (200, b"archive-bytes".as_slice(), true),
         ] {
             let mut response = format!(
@@ -503,6 +508,21 @@ mod tests {
                 assert!(err.message.contains(&format!("http status: {status}")), "{}", err.message);
             }
         }
+
+        // The status that counts is the final one, after any redirect.
+        let target = OneShotFixture::spawn(
+            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-6/100\r\nContent-Length: 7\r\nConnection: close\r\n\r\npartial".to_vec(),
+        );
+        let redirect = OneShotFixture::spawn(
+            format!("HTTP/1.1 302 Found\r\nLocation: http://{}/mise.tar.gz\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", target.addr)
+                .into_bytes(),
+        );
+        let result = download_with(&format!("http://{}/mise.tar.gz", redirect.addr), direct_download_config());
+        drop(redirect);
+        drop(target);
+        let err = result.unwrap_err();
+        assert_eq!(err.code, "setup_failed", "{err:?}");
+        assert!(err.message.contains("http status: 206"), "{}", err.message);
     }
 
     #[test]
@@ -857,10 +877,15 @@ mod tests {
         use std::sync::{Arc, Mutex};
         use std::time::Duration;
 
-        // Exact fragmented-CONNECT cadence and post-CONNECT deadline release timing are proven
-        // deterministically with a controlled clock in
+        // Timeout-wiring coverage, through a real loopback CONNECT proxy and without
+        // machine-speed assumptions: `download_with` hands `timeout_connect` to the connector
+        // chain it builds (`oci::bounded_connector`), a proxy that stalls mid-reply ends in a
+        // connect timeout, and that failure is reported as `setup_failed`; a proxy that completes
+        // the tunnel then serves the download. A single stall would also time out under ureq's
+        // own proxy connector, so this does not prove the cumulative bound on fragmented replies
+        // or the release of that bound once the tunnel opens: those are proven with a controlled
+        // clock in
         // `oci::tests::bounded_connector_bounds_connect_proxy_writes_and_fragmented_replies_then_releases_limit`.
-        // Here we check real loopback proxy I/O wiring without machine-speed assumptions.
 
         // 1. A proxy that accepts CONNECT and stalls before completing the CONNECT reply must
         // fail on the connect deadline for both HTTP and HTTPS targets.
