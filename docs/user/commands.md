@@ -97,8 +97,11 @@ only for reading, a full disk) is said once on stderr as `error[io]: cannot writ
 `inspect`, `skill`, `status`, `ps`, `logs`, `doctor`, `gc --dry-run`, `snapshot list`,
 `setup --gc-agent --print`) then exits 70 where it would have exited 0, and keeps its own code
 otherwise. A command that did work (`up`, `down`, `exec`, `gc`, ...) keeps the exit code of
-that work. The `--json` rule above is unchanged: an undelivered result exits 70 even when its
-reader has gone away.
+that work. The `--json` rule above is unchanged, a reader gone away included: an undelivered
+result exits 70 when the call otherwise succeeded, and a call that already failed keeps its own
+code. `--help`, `help <command>` and `--version` follow the text rule. Diagnostics on stderr
+never panic either: a failed write to stderr is ignored, and the exit code is the one the
+command would have had.
 
 ## Which command does what
 

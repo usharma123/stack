@@ -8547,3 +8547,62 @@ fn text_output_stdout_cannot_take_never_panics() {
     assert_eq!(status.code(), Some(0), "{said}");
     assert_eq!(said.matches("error[io]: cannot write to stdout").count(), 1, "{said}");
 }
+
+/// Wait for `child` for at most a minute. Past that it is killed and reaped, and the test fails.
+fn reaped_within_a_minute(mut child: std::process::Child, what: &str) -> std::process::ExitStatus {
+    let started = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if started.elapsed() > Duration::from_secs(60) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{what}: still running after a minute");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Run `args` with stdout and stderr one pipe whose reader was closed before Stack started
+/// (`2>&1 | true` once `true` has exited): every write to either fails with EPIPE.
+fn status_into_a_gone_reader_on_both(fixture: &Fixture, args: &[&str]) -> std::process::ExitStatus {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let stderr = writer.try_clone().unwrap();
+    let mut command = fixture.command(args);
+    let child = command.stdin(Stdio::null()).stdout(writer).stderr(stderr).spawn().unwrap();
+    drop(command);
+    reaped_within_a_minute(child, &format!("{args:?}"))
+}
+
+#[test]
+fn a_gone_reader_on_stderr_changes_no_exit_code() {
+    let fixture = Fixture::with_bundle("[bundle]\nname='test'\n[services.web]\nrun='true'\n");
+    // `env` warns on stderr about a service it withholds, before it prints; an unknown
+    // subcommand is clap's error, on stderr, exit 2.
+    for args in [&["env"][..], &["no-such-command"]] {
+        let healthy = fixture.command(args).stdin(Stdio::null()).output().unwrap();
+        let said = String::from_utf8_lossy(&healthy.stderr);
+        assert!(said.contains(if args[0] == "env" { "stack: not verified: web" } else { "error:" }), "{args:?}: {said}");
+        let status = status_into_a_gone_reader_on_both(&fixture, args);
+        // A panic would be 101; the panic message itself has nowhere to go.
+        assert_eq!(status.code(), healthy.status.code(), "{args:?}: {}", String::from_utf8_lossy(&healthy.stderr));
+    }
+}
+
+#[test]
+fn help_and_version_follow_the_text_rule_on_a_failing_stdout() {
+    let fixture = Fixture::new();
+    for args in [&["--help"][..], &["help", "status"], &["--version"]] {
+        let healthy = fixture.command(args).stdin(Stdio::null()).output().unwrap();
+        assert_eq!(healthy.status.code(), Some(0), "{args:?}");
+        assert!(!healthy.stdout.is_empty() && healthy.stderr.is_empty(), "{args:?}");
+        let (status, said) = text_into(&fixture, args, BrokenStdout::ReaderGone);
+        assert_eq!((status.code(), said.as_str()), (Some(0), ""), "{args:?}");
+        let (status, said) = text_into(&fixture, args, BrokenStdout::ReadOnly);
+        assert_eq!(status.code(), Some(70), "{args:?}: {said}");
+        assert_eq!(said.matches("error[io]: cannot write to stdout").count(), 1, "{args:?}: {said}");
+        assert_eq!(said.lines().count(), 1, "{args:?}: {said}");
+    }
+}

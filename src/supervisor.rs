@@ -1741,7 +1741,7 @@ pub fn main_supervise(dir: &Path) -> i32 {
     match supervise(dir) {
         Ok(()) => 0,
         Err(e) => {
-            eprintln!("stack supervisor {}: {e}", dir.display());
+            crate::errln!("stack supervisor {}: {e}", dir.display());
             1
         }
     }
@@ -1824,7 +1824,7 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
             match read_spec(dir) {
                 Ok(Some(read)) => spec = read,
                 Ok(None) => spec.shutdown = true,
-                Err(e) => eprintln!("stack supervisor: {}; keeping the last spec read", e.message),
+                Err(e) => crate::errln!("stack supervisor: {}; keeping the last spec read", e.message),
             }
         }
         let shutting = spec.shutdown || forced || TERM.load(std::sync::atomic::Ordering::SeqCst);
@@ -1842,7 +1842,7 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
             if !was_stopping && wanted && l.restarts < retries {
                 let delay = Duration::from_secs(1u64 << l.restarts.min(5));
                 retry_at.insert(name.clone(), now + delay);
-                eprintln!("stack supervisor: {name} exited ({how}); starting it again in {}s", delay.as_secs());
+                crate::errln!("stack supervisor: {name} exited ({how}); starting it again in {}s", delay.as_secs());
             }
             stopped.insert(
                 name.clone(),
@@ -2033,12 +2033,12 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
                 }
                 Err(e) => {
                     if unpublished.is_none() {
-                        eprintln!("stack supervisor: cannot write {}: {e}", state_path(dir).display());
+                        crate::errln!("stack supervisor: cannot write {}: {e}", state_path(dir).display());
                     }
                     let since = *unpublished.get_or_insert(now);
                     // Running what no record names is not allowed for long: stop everything.
                     if !forced && !live.is_empty() && since.elapsed() >= PUBLISH_BOUND {
-                        eprintln!("stack supervisor: {} is still not written after {}s; stopping every service", state_path(dir).display(), PUBLISH_BOUND.as_secs());
+                        crate::errln!("stack supervisor: {} is still not written after {}s; stopping every service", state_path(dir).display(), PUBLISH_BOUND.as_secs());
                         forced = true;
                     }
                 }
@@ -2891,7 +2891,7 @@ pub fn init_data(p: &Preset, data_dir: &Path, pinned: Option<&str>, templates: O
     let target = staging.path().join("data");
     let env = |name: &str| std::env::var_os(name);
     for note in crate::pgtemplate::make(templates, &marker, &target, &env)? {
-        eprintln!("stack: {note}");
+        crate::errln!("stack: {note}");
     }
     if data_dir.exists() {
         // Empty, as checked above.
@@ -2906,7 +2906,7 @@ pub fn init_data(p: &Preset, data_dir: &Path, pinned: Option<&str>, templates: O
 pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
     use std::os::unix::process::CommandExt;
     let usage = || {
-        eprintln!("usage: stack {PRESET} <preset> <data dir> <port> [<pinned version>|-] [<role>=<port>...] [{TEMPLATES_ARG}<dir>] [{WARM_ARG}<ms>,<parent pid>]");
+        crate::errln!("usage: stack {PRESET} <preset> <data dir> <port> [<pinned version>|-] [<role>=<port>...] [{TEMPLATES_ARG}<dir>] [{WARM_ARG}<ms>,<parent pid>]");
         2
     };
     let [preset_name, data_dir, port, rest @ ..] = args else { return usage() };
@@ -2928,11 +2928,11 @@ pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
             match (warm, parse_warm(value)) {
                 (None, Ok(parsed)) => warm = Some(parsed),
                 (Some(_), _) => {
-                    eprintln!("stack: {WARM_ARG} given twice");
+                    crate::errln!("stack: {WARM_ARG} given twice");
                     return 2;
                 }
                 (None, Err(e)) => {
-                    eprintln!("stack: {WARM_ARG}{value}: {e}");
+                    crate::errln!("stack: {WARM_ARG}{value}: {e}");
                     return 2;
                 }
             }
@@ -2943,11 +2943,11 @@ pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
         secondary.insert(role.to_string(), port);
     }
     let Some(p) = preset_name.to_str().and_then(preset) else {
-        eprintln!("stack: unknown preset {preset_name:?}");
+        crate::errln!("stack: unknown preset {preset_name:?}");
         return 2;
     };
     let Some(port) = port.to_str().and_then(|p| p.parse::<u16>().ok()) else {
-        eprintln!("stack: invalid port {port:?}");
+        crate::errln!("stack: invalid port {port:?}");
         return 2;
     };
     if let Some((budget, parent)) = warm {
@@ -2955,11 +2955,11 @@ pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
     }
     let dir = PathBuf::from(data_dir);
     if let Err(e) = init_data(&p, &dir, pinned, templates.as_deref()) {
-        eprintln!("stack: {e}");
+        crate::errln!("stack: {e}");
         return 1;
     }
     let err = std::process::Command::new(p.server).args(server_args(p.name, &dir.to_string_lossy(), port, &secondary)).exec();
-    eprintln!("stack: cannot run {}: {err}", p.server);
+    crate::errln!("stack: cannot run {}: {err}", p.server);
     127
 }
 
@@ -3001,12 +3001,12 @@ fn parse_warm(value: &str) -> std::result::Result<(Duration, libc::pid_t), Strin
 /// `stack __preset postgres ... warm=<ms>,<pid>`: see [`WARM_ARG`].
 fn warm_template(p: &Preset, pinned: Option<&str>, templates: Option<&Path>, budget: Duration, parent: libc::pid_t) -> i32 {
     let Some(templates) = templates.filter(|_| p.name == "postgres") else {
-        eprintln!("stack: {WARM_ARG} builds a Postgres template and needs {TEMPLATES_ARG}<dir>");
+        crate::errln!("stack: {WARM_ARG} builds a Postgres template and needs {TEMPLATES_ARG}<dir>");
         return 2;
     };
     // SAFETY: getppid has no preconditions.
     if unsafe { libc::getppid() } != parent {
-        eprintln!("stack: the install that started this warm (pid {parent}) has ended; nothing was built");
+        crate::errln!("stack: the install that started this warm (pid {parent}) has ended; nothing was built");
         return 1;
     }
     let cancel = crate::process::Cancel::new();
@@ -3032,7 +3032,7 @@ fn warm_template(p: &Preset, pinned: Option<&str>, templates: Option<&Path>, bud
             0
         }
         Err(e) => {
-            eprintln!("stack: {e}");
+            crate::errln!("stack: {e}");
             1
         }
     }

@@ -106,22 +106,45 @@ pub fn print(args: std::fmt::Arguments) {
     let _ = try_print(args);
 }
 
-/// `println!` that cannot panic: see the [module](crate::out).
+/// Write a diagnostic to stderr, never panicking: an error is ignored. A plain blocking write,
+/// as `eprintln!` makes, without its panic: a failing stderr must not end a command, change its
+/// exit code, or keep its text from stdout.
+pub fn eprint(args: std::fmt::Arguments) {
+    let _ = std::io::Write::write_fmt(&mut std::io::stderr(), args);
+}
+
+/// `println!` that cannot panic: see the [module](crate::out). Once stdout has failed, its
+/// arguments are not evaluated.
 #[macro_export]
 macro_rules! outln {
     () => {
-        $crate::out::print(format_args!("\n"))
+        if !$crate::out::stopped() {
+            $crate::out::print(format_args!("\n"))
+        }
     };
     ($($arg:tt)*) => {
-        $crate::out::print(format_args!("{}\n", format_args!($($arg)*)))
+        if !$crate::out::stopped() {
+            $crate::out::print(format_args!("{}\n", format_args!($($arg)*)))
+        }
     };
 }
 
-/// `print!` that cannot panic: see the [module](crate::out).
+/// `print!` that cannot panic: see the [module](crate::out). Once stdout has failed, its
+/// arguments are not evaluated.
 #[macro_export]
 macro_rules! out {
     ($($arg:tt)*) => {
-        $crate::out::print(format_args!($($arg)*))
+        if !$crate::out::stopped() {
+            $crate::out::print(format_args!($($arg)*))
+        }
+    };
+}
+
+/// `eprintln!` that cannot panic: see [`eprint`](crate::out::eprint).
+#[macro_export]
+macro_rules! errln {
+    ($($arg:tt)*) => {
+        $crate::out::eprint(format_args!("{}\n", format_args!($($arg)*)))
     };
 }
 
@@ -143,6 +166,17 @@ mod tests {
         // Latched, and not a failure to report: the reader went away.
         assert!(stopped());
         assert!(!failed());
+        // Nothing is formatted any more: the arguments are not even evaluated.
+        let mut evaluated = false;
+        crate::outln!("{}", {
+            evaluated = true;
+            "row"
+        });
+        crate::out!("{}", {
+            evaluated = true;
+            "row"
+        });
+        assert!(!evaluated);
         assert!(write_bytes_to(writer.as_raw_fd(), b"after\n").is_err());
         drop(writer);
         let mut got = String::new();

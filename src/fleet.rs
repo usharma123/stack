@@ -587,6 +587,9 @@ pub fn print_ps(report: &PsReport) {
     let pid_w = width(&|r| r.pid.map_or(1, |p| p.to_string().len()));
     let now = now();
     for c in &report.checkouts {
+        if crate::out::stopped() {
+            return;
+        }
         let mut line = format!("{}  {}", c.path.display(), c.state);
         if c.unreadable.is_some() {
             line.push_str(" (session record cannot be read; run `stack down` in it)");
@@ -625,6 +628,9 @@ pub fn print_ps(report: &PsReport) {
             crate::outln!("  watch changed: {} (run `stack restart --changed` in it)", c.watch_changed.join(", "));
         }
         for r in &c.services {
+            if crate::out::stopped() {
+                return;
+            }
             let live = match (r.pid_alive, r.port_accepting) {
                 (Some(true), true) => "pid alive, port open",
                 (Some(true), false) => "pid alive, port closed",
@@ -875,6 +881,9 @@ pub fn print_fleet_status(r: &FleetStatusReport) {
         return;
     }
     for c in &r.checkouts {
+        if crate::out::stopped() {
+            return;
+        }
         let what = match (&c.status, &c.error) {
             (_, Some(e)) => format!("error[{}]: {}", e.code, e.message),
             (Some(s), _) if !s.started => "not started".to_string(),
@@ -893,18 +902,18 @@ pub fn print_fleet_status(r: &FleetStatusReport) {
 }
 
 /// Fleet logs for people: each line prefixed `[<branch or directory>:<service>]`; what could
-/// not be read on stderr. Fails when stdout does.
+/// not be read on stderr, every checkout's even after stdout failed. Fails when stdout does.
 pub fn print_fleet_logs(r: &FleetLogsReport) -> std::io::Result<()> {
     for c in &r.checkouts {
         let name = c.checkout.name();
         if let Some(e) = &c.error {
-            eprintln!("# {} [{name}]: error[{}]: {}", c.checkout.path.display(), e.code, e.message);
+            crate::errln!("# {} [{name}]: error[{}]: {}", c.checkout.path.display(), e.code, e.message);
         }
         let services: Vec<(&str, &[String])> = match &c.logs {
             Some(crate::logs::Logs::One(l)) => vec![(l.service.as_str(), l.lines.as_slice())],
             Some(crate::logs::Logs::Many(m)) => {
                 for (service, e) in &m.errors {
-                    eprintln!("# {} [{name}:{service}]: error[{}]: {}", c.checkout.path.display(), e.code, e.message);
+                    crate::errln!("# {} [{name}:{service}]: error[{}]: {}", c.checkout.path.display(), e.code, e.message);
                 }
                 m.services.iter().map(|(s, l)| (s.as_str(), l.lines.as_slice())).collect()
             }
@@ -912,9 +921,14 @@ pub fn print_fleet_logs(r: &FleetLogsReport) -> std::io::Result<()> {
         };
         for (service, lines) in services {
             for line in lines {
-                crate::out::try_print(format_args!("[{name}:{service}] {line}\n"))?;
+                if crate::out::try_print(format_args!("[{name}:{service}] {line}\n")).is_err() {
+                    break;
+                }
             }
         }
+    }
+    if crate::out::stopped() {
+        return Err(std::io::ErrorKind::BrokenPipe.into());
     }
     Ok(())
 }
@@ -926,6 +940,9 @@ pub fn print_fleet_down(r: &FleetDownReport) {
         return;
     }
     for c in &r.checkouts {
+        if crate::out::stopped() {
+            return;
+        }
         let what = match (&c.down, &c.error) {
             (_, Some(e)) => format!("error[{}]: {}", e.code, e.message),
             (Some(d), _) => format!("stopped {} service(s); {}", d.stopped.len(), if d.confirmed { "confirmed" } else { "NOT confirmed" }),

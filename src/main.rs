@@ -575,7 +575,7 @@ fn main() -> ExitCode {
         }),
         Cmd::Skill { tool, name } => stack::skills::pinned(&root, &ctx.cache, &ctx.state, tool, name.as_deref()).map(|skill| {
             emit(cli.json, &skill, || {
-                eprintln!("# {} {} skill {} ({})", skill.tool, skill.version, skill.name, skill.entrypoint.display());
+                stack::errln!("# {} {} skill {} ({})", skill.tool, skill.version, skill.name, skill.entrypoint.display());
                 stack::out!("{}", skill.text);
             })
         }),
@@ -606,7 +606,7 @@ fn main() -> ExitCode {
                     }
                     stack::outln!("session {}", r.session.id);
                     for w in &r.warnings {
-                        eprintln!("warning: {w}");
+                        stack::errln!("warning: {w}");
                     }
                 })
             }),
@@ -636,7 +636,7 @@ fn main() -> ExitCode {
                 }
                 stack::outln!("installed; nothing started");
                 for w in &r.warnings {
-                    eprintln!("warning: {w}");
+                    stack::errln!("warning: {w}");
                 }
             })
         }),
@@ -851,7 +851,7 @@ fn main() -> ExitCode {
         Cmd::Env { shell } => stack::shell::plan(&ctx).map(|r| {
             emit(cli.json, &r, || {
                 for w in &r.withheld {
-                    eprintln!("stack: not verified: {} ({}); withheld: {}", w.service, w.reason.as_deref().unwrap_or("unknown"),
+                    stack::errln!("stack: not verified: {} ({}); withheld: {}", w.service, w.reason.as_deref().unwrap_or("unknown"),
                         if w.vars.is_empty() { "nothing".to_string() } else { w.vars.join(", ") });
                 }
                 stack::out!("{}", stack::shell::render(&r, shell.unwrap_or_else(stack::shell::default_shell)));
@@ -960,7 +960,7 @@ fn logs(ctx: &Ctx, as_json: bool, mut q: stack::logs::Query, since: Option<&str>
         stack::logs::Logs::One(r) => emit(as_json, &r, || {
             // On stderr, so the lines themselves stay pipeable.
             if let (Some(at), false) = (r.started_at, r.since_start) {
-                eprintln!("# current {} process started {}s ago; --since-start shows only its output",
+                stack::errln!("# current {} process started {}s ago; --since-start shows only its output",
                     r.service, stack::state::now().saturating_sub(at));
             }
             let _ = stack::logs::print_lines(&r.service, None, &r.lines);
@@ -968,7 +968,7 @@ fn logs(ctx: &Ctx, as_json: bool, mut q: stack::logs::Query, since: Option<&str>
         stack::logs::Logs::Many(m) => emit(as_json, &m, || {
             let width = m.services.keys().chain(m.errors.keys()).map(String::len).max().unwrap_or(0);
             for (name, e) in &m.errors {
-                eprintln!("# {name}: error[{}]: {}", e.code, e.message);
+                stack::errln!("# {name}: error[{}]: {}", e.code, e.message);
             }
             for (name, r) in &m.services {
                 let _ = stack::logs::print_lines(name, Some(width), &r.lines);
@@ -1016,7 +1016,7 @@ fn snapshot(ctx: &Ctx, as_json: bool, action: &SnapshotCmd) -> Result<ExitCode> 
             stack::outln!("restarted and verified {}", r.restarted.join(", "));
         }
         for w in &r.warnings {
-            eprintln!("warning: {w}");
+            stack::errln!("warning: {w}");
         }
     };
     match action {
@@ -1050,6 +1050,9 @@ fn startup_timeout(timeout: Option<&str>) -> Result<Duration> {
 
 fn print_gc_plan(plan: &session::GcDryRun) {
     for p in &plan.would_reclaim {
+        if stack::out::stopped() {
+            return;
+        }
         let busy = if p.busy { ", busy: a command is running" } else { "" };
         stack::outln!("{}: {} (would {}{busy})", p.project.display(), p.reason, p.action.replace('_', " "));
         for s in &p.services {
@@ -1078,7 +1081,7 @@ fn print_gc_plan(plan: &session::GcDryRun) {
         stack::outln!("{}: Postgres template, {} MB, a pass would try to remove it: {}", t.dir.display(), t.bytes / 1_000_000, t.reason);
     }
     for w in &plan.warnings {
-        eprintln!("warning: {w}");
+        stack::errln!("warning: {w}");
     }
     if plan.would_reclaim.is_empty() && plan.deleted_checkouts.is_empty() && plan.unreadable.is_empty() && plan.unavailable.is_empty() && plan.templates.is_empty() {
         stack::outln!("nothing to reclaim");
@@ -1087,6 +1090,9 @@ fn print_gc_plan(plan: &session::GcDryRun) {
 
 fn print_gc(entries: &[session::GcEntry]) {
     for e in entries {
+        if stack::out::stopped() {
+            return;
+        }
         let outcome = if e.left_alone {
             "left alone"
         } else if e.stopped {
@@ -1241,7 +1247,7 @@ fn report(as_json: bool, r: &Report) -> ExitCode {
             }
         }
         for w in &r.warnings {
-            eprintln!("warning: {w}");
+            stack::errln!("warning: {w}");
         }
         if r.written {
             stack::outln!("wrote {}{}", r.output.display(), if r.lock_changed { " and stack.lock" } else { "" });
@@ -1464,13 +1470,42 @@ fn publish(bundle: &Path, target: &str, force: bool) -> Result<serde_json::Value
 fn usage_error(e: clap::Error) -> ExitCode {
     use clap::error::ErrorKind;
     if matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand) {
-        e.exit();
+        return clap_exit(&e);
     }
     if !json_requested() {
-        e.exit();
+        return clap_exit(&e);
     }
     let (message, hint) = usage_text(&e.render().to_string());
     fail(true, StackError::new("usage", message).hint(hint))
+}
+
+/// What `clap::Error::exit` prints, on the same stream and with the same exit code, written as
+/// Stack writes the rest: help and version on stdout under [`printed`]'s rule, errors on stderr
+/// without a panic (clap would drop a failed write to stdout without a word).
+fn clap_exit(e: &clap::Error) -> ExitCode {
+    let code = ExitCode::from(u8::try_from(e.exit_code()).unwrap_or(contract::exit::ERROR));
+    let render = |terminal: bool| if colored(terminal) { e.render().ansi().to_string() } else { e.render().to_string() };
+    if e.use_stderr() {
+        stack::out::eprint(format_args!("{}", render(std::io::IsTerminal::is_terminal(&std::io::stderr()))));
+        code
+    } else {
+        let _ = stack::out::write_bytes(render(std::io::IsTerminal::is_terminal(&std::io::stdout())).as_bytes());
+        printed(code)
+    }
+}
+
+/// Whether clap's output to a stream is styled, as clap decides it by default: forced by
+/// `CLICOLOR_FORCE`, refused by `NO_COLOR`, and otherwise only on a terminal, unless
+/// `CLICOLOR=0` or `TERM=dumb`.
+fn colored(terminal: bool) -> bool {
+    let set = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
+    if set("CLICOLOR_FORCE").is_some_and(|v| v != "0") {
+        return true;
+    }
+    if set("NO_COLOR").is_some() || !terminal {
+        return false;
+    }
+    set("CLICOLOR").is_none_or(|v| v != "0") && set("TERM").is_none_or(|v| v != "dumb")
 }
 
 /// Whether `--json` was asked for, by arguments clap may not have accepted. `--json` after `--`

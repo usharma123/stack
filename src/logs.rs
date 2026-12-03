@@ -353,7 +353,7 @@ pub fn follow(ctx: &Ctx, q: &Query, interval: Duration) -> Result<()> {
         let report = match session::logs_since(ctx, name, MAX_LINES, q.since_start, q.since()) {
             Ok(r) => Some(r),
             Err(e) if e.code == "logs_failed" && names.len() > 1 => {
-                eprintln!("# {name}: {}", e.message);
+                crate::errln!("# {name}: {}", e.message);
                 None
             }
             Err(e) => return Err(e),
@@ -391,7 +391,7 @@ pub fn follow(ctx: &Ctx, q: &Query, interval: Duration) -> Result<()> {
             // Every line since the last read, in as many reads as a burst takes.
             while let Ok(step) = poll(&dir, name, pos.get(name).copied(), from * 1000) {
                 if let Some(gap) = step.gap {
-                    eprintln!("# {name}: some output was {} before it could be read", if gap == supervisor::Gap::Truncated { "truncated" } else { "rotated away" });
+                    crate::errln!("# {name}: some output was {} before it could be read", if gap == supervisor::Gap::Truncated { "truncated" } else { "rotated away" });
                 }
                 let fresh: Vec<String> = step.lines.into_iter().filter(|l| q.matches(l)).collect();
                 if print_lines(name, width, &fresh).is_err() {
