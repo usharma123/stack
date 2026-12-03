@@ -94,7 +94,7 @@ filled in. `stack errors --json` (MCP: `stack_errors`) returns this table.
 | `snapshot_incompatible` | The snapshot holds a different service kind or major version than this checkout pins. | Restore it in a checkout that pins the same version, or save a new snapshot with `stack snapshot save <name>`. | no | - |
 | `snapshot_invalid` | A snapshot's metadata cannot be read. | Remove it with `stack snapshot rm <name>` and save it again. | no | - |
 | `snapshot_not_found` | This project has no snapshot of that name. | Run `stack snapshot list` to see the names, or save one with `stack snapshot save <name>`. | no | - |
-| `snapshot_unsupported` | The service or its data directory cannot be snapshotted (only postgres and redis data in real directories). | Use the service's own dump and restore tools through `stack exec` instead. | no | - |
+| `snapshot_unsupported` | The service or its data directory cannot be snapshotted (only postgres and redis data in real directories on one filesystem, with no mount inside). | Use the service's own dump and restore tools through `stack exec` instead. | no | - |
 | `source_invalid` | A bundle source or publish target is malformed. | Use a valid source, such as path:../b, git+https://...?ref=v1 or oci:<registry>/<repo>:<tag>. | no | - |
 | `start_failed` | The supervisor could not start a service. | Read the output in details and `stack logs <service>`, fix the cause, then run `stack up` again. | yes | `stack status` |
 | `state_invalid` | A Stack state file is unreadable or corrupt. | For a session record, run `stack down` in that checkout: it stops what the checkout's supervisor recorded and removes the record once that is confirmed. For other state files, delete the file the message names, then retry. | no | - |

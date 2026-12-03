@@ -309,9 +309,9 @@ pub fn hold(entry: &Entry) -> Found {
 }
 
 #[cfg(unix)]
-pub use imp::{exchange, nested_mount_at, remove_tree, Held, Nested, Swapped};
+pub use imp::{exchange, nested_mount_below, remove_tree, Held, Nested, Swapped};
 #[cfg(all(unix, test))]
-pub(crate) use imp::{nested_mount_at_within, NO_EXCHANGE};
+pub(crate) use imp::{nested_mount_below_within, NO_EXCHANGE};
 /// How data removal learns which mount a directory is on, for tests to stand in for the kernel.
 #[cfg(all(unix, test))]
 pub(crate) mod imp_boundary {
@@ -494,7 +494,7 @@ mod imp {
         pub(crate) fn remove_within(self, suffix: Option<&str>, boundary: &dyn Boundary) -> io::Result<u64> {
             let mount = boundary.mount(&self.dir, &fstat(&self.dir)?)?;
             let parent = boundary.mount(&self.parent, &fstat(&self.parent)?)?;
-            if mount != parent {
+            if !mount.same(&parent) {
                 return Err(io::Error::other(format!(
                     "it is a mount point ({}); Stack never removes what a mount holds, and nothing was removed",
                     mount.differs(&parent)
@@ -658,7 +658,7 @@ mod imp {
         /// Whether the held directory is on its parent's mount (no mount point itself), as
         /// [`Held::remove`] requires before it removes anything.
         pub fn on_parent_mount(&self) -> io::Result<bool> {
-            Ok(Kernel.mount(&self.dir, &fstat(&self.dir)?)? == Kernel.mount(&self.parent, &fstat(&self.parent)?)?)
+            Ok(Kernel.mount(&self.dir, &fstat(&self.dir)?)?.same(&Kernel.mount(&self.parent, &fstat(&self.parent)?)?))
         }
 
         /// How the held directory's mount differs from its parent's when it is a mount point
@@ -671,7 +671,7 @@ mod imp {
         pub(crate) fn mount_point_within(&self, boundary: &dyn Boundary) -> io::Result<Option<String>> {
             let mount = boundary.mount(&self.dir, &fstat(&self.dir)?)?;
             let parent = boundary.mount(&self.parent, &fstat(&self.parent)?)?;
-            Ok((mount != parent).then(|| mount.differs(&parent)))
+            Ok((!mount.same(&parent)).then(|| mount.differs(&parent)))
         }
 
         /// The first entry under the held directory on another mount than the directory itself,
@@ -685,7 +685,14 @@ mod imp {
 
         /// [`Held::nested_mount`], learning which mount each directory is on from `boundary`.
         pub(crate) fn nested_mount_within(&self, boundary: &dyn Boundary) -> io::Result<Option<Nested>> {
-            nested(&self.dir, boundary)
+            let mount = boundary.mount(&self.dir, &fstat(&self.dir)?)?;
+            nested(&self.dir, &Within { mount, boundary }, Path::new(""))
+        }
+
+        /// Whether `location`, reached from the root with no link followed, still names the
+        /// held directory (see [`hold`]): `false` when it names another, or cannot be told.
+        pub fn still_at(&self, location: &Path) -> bool {
+            matches!(hold(location, self.identity), Found::Held(_))
         }
 
         /// Put the directory `fresh` (a name beside the held one) in the held directory's place,
@@ -727,21 +734,50 @@ mod imp {
         }
     }
 
-    /// [`Held::nested_mount`] of the directory at `path`, opened without following a link
-    /// there (a link at `path` itself is refused).
-    pub fn nested_mount_at(path: &Path) -> io::Result<Option<Nested>> {
-        nested_mount_at_within(path, &Kernel)
+    /// The first entry on another mount than the directory `root` itself (opened without
+    /// following a link there): each directory on the way to `below` (relative, plain names),
+    /// that directory itself, or anything under it, as [`Held::nested_mount`] checks; `at` is
+    /// below `root`. A link or anything but a directory on the way is an error.
+    pub fn nested_mount_below(root: &Path, below: &Path) -> io::Result<Option<Nested>> {
+        nested_mount_below_within(root, below, &Kernel)
     }
 
-    pub(crate) fn nested_mount_at_within(path: &Path, boundary: &dyn Boundary) -> io::Result<Option<Nested>> {
-        let dir = open_at(None, &cstring(path.as_os_str())?, libc::O_RDONLY | libc::O_DIRECTORY).map_err(|e| io::Error::new(e.kind(), format!("{} cannot be opened ({e})", path.display())))?;
-        nested(&dir, boundary)
+    pub(crate) fn nested_mount_below_within(root: &Path, below: &Path, boundary: &dyn Boundary) -> io::Result<Option<Nested>> {
+        let mut dir = open_at(None, &cstring(root.as_os_str())?, libc::O_RDONLY | libc::O_DIRECTORY).map_err(|e| io::Error::new(e.kind(), format!("{} cannot be opened ({e})", root.display())))?;
+        let within = Within { mount: boundary.mount(&dir, &fstat(&dir)?)?, boundary };
+        let mut at = std::path::PathBuf::new();
+        for part in below.components() {
+            let Component::Normal(part) = part else {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{} is not a plain relative path", below.display())));
+            };
+            at.push(part);
+            let name = cstring(part)?;
+            let st = stat_at(&dir, &name).map_err(|e| io::Error::new(e.kind(), format!("{} cannot be checked ({e})", root.join(&at).display())))?;
+            if !is(&st, libc::S_IFDIR) {
+                return Err(io::Error::other(format!("{} is not a directory", root.join(&at).display())));
+            }
+            let entry = boundary.entry_mount(&dir, &name, &st)?;
+            if !entry.same(&within.mount) {
+                return Ok(Some(Nested { differs: entry.differs(&within.mount), at, mode: Walk::Check }));
+            }
+            let child = open_at(Some(&dir), &name, libc::O_RDONLY | libc::O_DIRECTORY)?;
+            let opened = fstat(&child)?;
+            if id(&opened) != id(&st) {
+                return Err(io::Error::other(format!("{} changed while it was checked", root.join(&at).display())));
+            }
+            let mount = boundary.mount(&child, &opened)?;
+            if !mount.same(&within.mount) {
+                return Ok(Some(Nested { differs: mount.differs(&within.mount), at, mode: Walk::Check }));
+            }
+            dir = child;
+        }
+        nested(&dir, &within, &at)
     }
 
-    /// The first entry under `dir` on another mount than `dir` itself, or `None`.
-    fn nested(dir: &OwnedFd, boundary: &dyn Boundary) -> io::Result<Option<Nested>> {
-        let mount = boundary.mount(dir, &fstat(dir)?)?;
-        match walk(dir, Walk::Check, &Within { mount, boundary }, Path::new("")) {
+    /// The first entry under `dir` (`at` below the directory walked from) on another mount than
+    /// `within`'s, or `None`.
+    fn nested(dir: &OwnedFd, within: &Within, at: &Path) -> io::Result<Option<Nested>> {
+        match walk(dir, Walk::Check, within, at) {
             Ok(_) => Ok(None),
             Err(e) if e.get_ref().is_some_and(|inner| inner.is::<Nested>()) => Ok(e.into_inner().and_then(|inner| inner.downcast::<Nested>().ok()).map(|n| *n)),
             Err(e) => Err(e),
@@ -813,9 +849,24 @@ mod imp {
     }
 
     impl Mount {
-        /// How `self` differs from `other`, said for a person.
+        /// Whether `self` and `other` are one mount. Where the kernel gives both a mount id
+        /// (Linux), the ids alone decide: a file on an overlay whose layers are on different
+        /// filesystems (`xino=off`) can have another device than its directory on the same
+        /// mount. Without ids (macOS, where every mount has its own device), the devices decide.
+        /// An id for only one of them is never taken for the same mount.
+        pub fn same(&self, other: &Mount) -> bool {
+            match (self.id, other.id) {
+                (Some(a), Some(b)) => a == b,
+                (None, None) => self.dev == other.dev,
+                _ => false,
+            }
+        }
+
+        /// How `self` differs from `other` (not [`Mount::same`]), said for a person.
         fn differs(&self, other: &Mount) -> String {
-            if self.dev != other.dev {
+            if self.id.is_some() != other.id.is_some() {
+                format!("the kernel names a mount for only one of them (device {}, not {})", self.dev, other.dev)
+            } else if self.dev != other.dev {
                 format!("device {}, not {}", self.dev, other.dev)
             } else {
                 format!("mount {}, not {}, of the same filesystem", self.id.unwrap_or(0), other.id.unwrap_or(0))
@@ -895,7 +946,8 @@ mod imp {
 
     /// Bytes of regular files under `dir` (`at` below the directory walked from), removing
     /// everything under it for [`Walk::Remove`]. Links are never followed: a link is removed (or
-    /// counted as nothing) itself. Each directory is opened, then checked as opened: still the
+    /// counted as nothing) itself. Each directory is checked on the walk's mount as named (which
+    /// needs no permission to open it), then opened, then checked as opened: still the
     /// directory looked at, and on the walk's mount; every other entry is checked on the walk's
     /// mount as named in the directory held open (a file mounted over is not), just before it
     /// is removed. A directory is removed only while its name still is the directory emptied.
@@ -910,13 +962,23 @@ mod imp {
             let shown = at.join(OsStr::from_bytes(name.as_bytes()));
             let refuse = |mount: &Mount| io::Error::other(Nested { at: shown.clone(), differs: mount.differs(&within.mount), mode });
             if directory {
+                let named = match within.boundary.entry_mount(dir, &name, &st) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    other => other?,
+                };
+                if !named.same(&within.mount) {
+                    if mode == Walk::Size {
+                        continue;
+                    }
+                    return Err(refuse(&named));
+                }
                 let child = open_at(Some(dir), &name, libc::O_RDONLY | libc::O_DIRECTORY)?;
                 let opened = fstat(&child)?;
                 if id(&opened) != id(&st) {
                     return Err(io::Error::other(format!("{} changed while it was walked; left alone", shown.display())));
                 }
                 let mount = within.boundary.mount(&child, &opened)?;
-                if mount != within.mount {
+                if !mount.same(&within.mount) {
                     if mode == Walk::Size {
                         continue;
                     }
@@ -936,7 +998,7 @@ mod imp {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                     other => other?,
                 };
-                if mount != within.mount {
+                if !mount.same(&within.mount) {
                     if mode == Walk::Size {
                         continue;
                     }
@@ -993,7 +1055,7 @@ pub struct Nested {
 }
 
 #[cfg(not(unix))]
-pub fn nested_mount_at(_: &Path) -> std::io::Result<Option<Nested>> {
+pub fn nested_mount_below(_: &Path, _: &Path) -> std::io::Result<Option<Nested>> {
     Err(std::io::Error::other("not supported"))
 }
 
@@ -1018,6 +1080,9 @@ impl Held {
     }
     pub fn nested_mount(&self) -> std::io::Result<Option<Nested>> {
         Err(std::io::Error::other("not supported"))
+    }
+    pub fn still_at(&self, _: &Path) -> bool {
+        false
     }
     pub fn swap_in(&self, _: &std::ffi::OsStr, _: &std::ffi::OsStr) -> std::io::Result<Swapped> {
         Err(std::io::Error::other("not supported"))
@@ -1259,9 +1324,13 @@ pub(crate) mod tests {
             let mut asked = self.asked.borrow_mut();
             let n = asked.entry(ino).or_default();
             *n += 1;
+            // Every answer has a mount id, as on Linux, so a bind mount can be told apart where
+            // the kernel gives none (macOS).
+            let real = imp::Mount { id: real.id.or(Some(0)), ..real };
             match self.at.iter().find(|(i, _, after)| *i == ino && *n > *after) {
-                Some((_, true, _)) => imp::Mount { id: Some(real.id.unwrap_or(0) + 1000), ..real },
-                Some((_, false, _)) => imp::Mount { dev: real.dev.wrapping_add(1), ..real },
+                Some((_, true, _)) => imp::Mount { id: real.id.map(|i| i + 1000), ..real },
+                // Another filesystem: its own device and, where the kernel gives ids, its own id.
+                Some((_, false, _)) => imp::Mount { dev: real.dev.wrapping_add(1), id: real.id.map(|i| i + 2000) },
                 None => real,
             }
         }
@@ -1346,13 +1415,15 @@ pub(crate) mod tests {
             let found = held(hold(&entry));
             let none = Mounted::new(&[]);
             assert!(found.nested_mount_within(&none).unwrap().is_none());
-            assert!(imp::nested_mount_at_within(&parent.join("data"), &none).unwrap().is_none());
+            assert!(imp::nested_mount_below_within(&parent, Path::new("data"), &none).unwrap().is_none());
             let m = Mounted::new(&[(&parent.join(mounted), bind, 0)]);
             let n = found.nested_mount_within(&m).unwrap().expect("the mount is found");
             assert_eq!(n.at, Path::new(mounted).strip_prefix("data").unwrap(), "{mounted}");
             assert!(n.differs.contains(if bind { "of the same filesystem" } else { "device" }), "{}", n.differs);
             let m = Mounted::new(&[(&parent.join(mounted), bind, 0)]);
-            assert_eq!(imp::nested_mount_at_within(&parent.join("data"), &m).unwrap().unwrap().at, n.at);
+            assert_eq!(imp::nested_mount_below_within(&parent.join("data"), Path::new(""), &m).unwrap().unwrap().at, n.at);
+            let m = Mounted::new(&[(&parent.join(mounted), bind, 0)]);
+            assert_eq!(imp::nested_mount_below_within(&parent, Path::new("data"), &m).unwrap().unwrap().at, Path::new(mounted));
             assert!(intact(&parent), "{mounted} bind {bind}");
         }
     }
@@ -1369,7 +1440,96 @@ pub(crate) mod tests {
         assert_eq!(found.nested_mount_within(&unlistable).unwrap_err().raw_os_error(), Some(libc::EIO));
         // A link at the path itself is refused, not followed.
         std::os::unix::fs::symlink(parent.join("data"), root.path().join("link")).unwrap();
-        assert!(imp::nested_mount_at_within(&root.path().join("link"), &Mounted::new(&[])).is_err());
+        assert!(imp::nested_mount_below_within(&root.path().join("link"), Path::new(""), &Mounted::new(&[])).is_err());
+        assert!(imp::nested_mount_below_within(root.path(), Path::new("link"), &Mounted::new(&[])).is_err());
+    }
+
+    /// Every directory the walk keeps to is on mount id 7 of device `dev`; entries are as
+    /// `entry` says, from `(dev, id)` of the kernel's answer.
+    #[cfg(unix)]
+    struct Ids {
+        dir: Option<u64>,
+        entry: fn(u64) -> imp::Mount,
+        at: u64,
+    }
+
+    #[cfg(unix)]
+    impl imp::Boundary for Ids {
+        fn mount(&self, _: &std::os::fd::OwnedFd, st: &libc::stat) -> std::io::Result<imp::Mount> {
+            #[allow(clippy::unnecessary_cast, clippy::useless_conversion)]
+            Ok(imp::Mount { dev: st.st_dev as u64, id: self.dir })
+        }
+        fn entry_mount(&self, _: &std::os::fd::OwnedFd, _: &std::ffi::CStr, st: &libc::stat) -> std::io::Result<imp::Mount> {
+            #[allow(clippy::unnecessary_cast, clippy::useless_conversion)]
+            let (dev, ino) = (st.st_dev as u64, st.st_ino as u64);
+            Ok(if ino == self.at { (self.entry)(dev) } else { imp::Mount { dev, id: self.dir } })
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn mount_ids_decide_where_the_kernel_gives_them_and_devices_where_it_does_not() {
+        let m = |dev, id| imp::Mount { dev, id };
+        assert!(m(1, Some(7)).same(&m(2, Some(7))), "an overlay file of another device, on the same mount");
+        assert!(!m(1, Some(7)).same(&m(1, Some(8))), "a bind mount of the same filesystem");
+        assert!(!m(1, None).same(&m(2, None)), "another filesystem, without ids");
+        assert!(m(1, None).same(&m(1, None)));
+        assert!(!m(1, Some(7)).same(&m(1, None)) && !m(1, None).same(&m(1, Some(7))), "an id for one side only is never the same mount");
+    }
+
+    /// The overlay shape (another device, the same mount id) is no mount: checked and removed.
+    /// A bind mount (same device, another id), another filesystem without ids, or an id known
+    /// for one side only, is refused, and nothing is removed.
+    #[cfg(unix)]
+    #[test]
+    fn removal_and_its_check_judge_a_file_by_mount_id_when_there_is_one() {
+        use std::os::unix::fs::MetadataExt;
+        type Case = (Option<u64>, fn(u64) -> imp::Mount, bool);
+        let cases: [Case; 4] = [
+            (Some(7), |dev| imp::Mount { dev: dev + 1, id: Some(7) }, true),
+            (Some(7), |dev| imp::Mount { dev, id: Some(8) }, false),
+            (None, |dev| imp::Mount { dev: dev + 1, id: None }, false),
+            (Some(7), |dev| imp::Mount { dev, id: None }, false),
+        ];
+        for (i, (dir, entry, same)) in cases.into_iter().enumerate() {
+            let root = tempfile::tempdir().unwrap();
+            let (parent, entry_) = recorded(root.path());
+            let at = std::fs::metadata(parent.join("data/sub/more")).unwrap().ino();
+            let ids = Ids { dir, entry, at };
+            let found = held(hold(&entry_));
+            assert_eq!(found.nested_mount_within(&ids).unwrap().is_none(), same, "case {i}");
+            let data = parent.join("data").canonicalize().unwrap();
+            let identity = locate(&data).1.unwrap();
+            if same {
+                assert_eq!(imp::remove_tree_within(&data, identity, &ids).unwrap(), 5, "case {i}");
+                assert!(!parent.join("data").exists());
+            } else {
+                let e = found.remove_within(Some(".stack-checkout"), &ids).unwrap_err().to_string();
+                assert!(e.contains("more inside it is a mount point") && e.contains("nothing was removed"), "case {i}: {e}");
+                assert!(imp::remove_tree_within(&data, identity, &ids).unwrap_err().to_string().contains("mount point"), "case {i}");
+                assert!(intact(&parent), "case {i}");
+            }
+        }
+    }
+
+    /// A directory mounted inside that cannot be opened (mode 000 to whoever walks): judged as
+    /// named, a mount, not an error opening it.
+    #[cfg(unix)]
+    #[test]
+    fn a_mounted_directory_that_cannot_be_opened_is_still_a_mount() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let (parent, entry) = recorded(root.path());
+        let sub = parent.join("data/sub");
+        let m = Mounted::new(&[(&sub, false, 0)]);
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let found = held(hold(&entry));
+        let n = found.nested_mount_within(&m);
+        let e = found.remove_within(Some(".stack-checkout"), &Mounted::new(&[(&sub, false, 0)]));
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(n.unwrap().unwrap().at, Path::new("sub"));
+        assert!(e.unwrap_err().to_string().contains("sub inside it is a mount point"));
+        assert!(intact(&parent));
     }
 
     #[cfg(unix)]
@@ -1390,8 +1550,9 @@ pub(crate) mod tests {
     fn a_mount_put_inside_the_data_during_its_removal_stops_it_there() {
         let root = tempfile::tempdir().unwrap();
         let (parent, entry) = recorded(root.path());
-        // `sub` is asked about once by the check, then again, now mounted, by the removal.
-        let mounted = Mounted::new(&[(&parent.join("data/sub"), true, 1)]);
+        // `sub` is asked about twice by the check (as named, then as opened), as named by the
+        // removal, then, now mounted, as opened by it.
+        let mounted = Mounted::new(&[(&parent.join("data/sub"), true, 3)]);
         let e = held(hold(&entry)).remove_within(Some(".stack-checkout"), &mounted).unwrap_err().to_string();
         assert!(e.contains("sub inside it is a mount point") && e.contains("removal stopped there"), "{e}");
         assert_eq!(std::fs::read(parent.join("data/sub/more")).unwrap(), b"45", "what the mount holds is untouched");

@@ -7,9 +7,11 @@
 //!   is not taken for a deletion; mounted again, the checkout is judged by the new mount's id;
 //! - a single file, or a directory, bind-mounted inside a data directory: its removal is refused
 //!   before anything is removed, the mounted file untouched; once unmounted, it is removed;
-//! - a directory bind-mounted inside a data directory, or the data directory bind-mounted on
-//!   itself: a snapshot's copy of it, and a restore into it, are refused; once unmounted, both
-//!   go ahead;
+//! - a directory bind-mounted inside a data directory: a snapshot save's copy of it, and the
+//!   restore check of it as a destination, are refused; the data directory bind-mounted on
+//!   itself is refused by the restore check as a destination; a directory bind-mounted at a
+//!   snapshot's stored service data (`data/<service>`) is refused by the restore check of the
+//!   snapshot; once unmounted, each goes ahead;
 //! - a fresh PID namespace with its own `/proc`: a lease owner named from outside, still running
 //!   but invisible here, is unknown, never exited; one named here is judged by its start time.
 //!
@@ -252,7 +254,8 @@ fn bind_mounts_inside_data(base: &Path) {
     assert_eq!(std::fs::read(elsewhere.join("kept")).unwrap(), b"6789");
 }
 
-/// A directory bind-mounted inside a data directory, then the data directory on itself.
+/// A directory bind-mounted inside a data directory, then the data directory on itself, then at
+/// a snapshot's stored service data.
 fn bind_mounts_and_snapshots(base: &Path) {
     let elsewhere = base.join("snapshot-elsewhere");
     std::fs::create_dir(&elsewhere).unwrap();
@@ -283,6 +286,19 @@ fn bind_mounts_and_snapshots(base: &Path) {
     assert!(e.message.contains("data directory") && e.message.contains("is a mount point") && e.message.contains("of the same filesystem"), "{e}");
     unmount(&data);
     stack::snapshot::replaceable("postgres", &data, &held(&entry)).unwrap();
+
+    // A snapshot whose stored service data is a bind mount: the restore check refuses it.
+    let generation = base.join("snapshot-generation");
+    let stored = generation.join("data/postgres");
+    std::fs::create_dir_all(&stored).unwrap();
+    std::fs::write(stored.join("PG_VERSION"), "17\n").unwrap();
+    stack::snapshot::stored_on_one_mount(&generation, "postgres").unwrap();
+    bind(&elsewhere, &stored);
+    let e = stack::snapshot::stored_on_one_mount(&generation, "postgres").unwrap_err();
+    assert_eq!(e.code, "snapshot_unsupported", "{e}");
+    assert!(e.message.contains(&format!("{} is a mount point", stored.display())) && e.message.contains("of the same filesystem"), "{e}");
+    unmount(&stored);
+    stack::snapshot::stored_on_one_mount(&generation, "postgres").unwrap();
 }
 
 /// This PID namespace's `/proc` is its own: the owner outside is not visible, and is unknown.
