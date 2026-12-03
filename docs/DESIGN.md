@@ -379,12 +379,19 @@ output (mise's answer when no release matches) is an error, not a version.
     (`uname`); on Linux every `libc.so.6`, `ld-musl-*` loader and `libc.musl-*` in `/lib`,
     `/lib64`, `/usr/lib`, `/usr/lib64` and their `*-linux-*` multiarch directories, and
     `/usr/lib/locale` with its `locale-archive`, by resolved path and identity, read from disk
-    because Stack's own Linux binaries are static musl; the user; the platform; a format version
-    (`stack-pg-template-3`: a template recorded under another is rebuilt, and removed by `stack
-    gc`). No key is made, and `initdb` runs, when the share directory or the `plpgsql` module is
-    not found, a link dangles or loops, a PATH entry before `initdb` is empty or relative, an
-    install entry changed in the last 2 seconds, or (Linux) no system C library is found or one
-    of those library directories exists but cannot be listed. Not keyed: a C library a server
+    because Stack's own Linux binaries are static musl; on Linux the service's `LOCPATH` (unset,
+    empty or its value, and each of its directories two levels deep, where
+    `<dir>/<locale>/LC_*` live) and every `LOCALE_ARCHIVE` and `LOCALE_ARCHIVE_*` (NixOS's
+    glibc reads a versioned name such as `LOCALE_ARCHIVE_2_27` first) with the file it names, by
+    identity, a path that does not exist recorded as absent; the user; the platform; a format
+    version (`stack-pg-template-4`: a template recorded under another is rebuilt, and removed by
+    `stack gc`). No key is made, and `initdb` runs, when the share directory or the `plpgsql`
+    module is not found, a link dangles or loops, a PATH entry before `initdb` is empty or
+    relative, an install entry changed in the last 2 seconds, or (Linux) no system C library is
+    found or one of those library directories exists but cannot be listed, or a `LOCPATH` or
+    `LOCALE_ARCHIVE*` path is relative or empty within `LOCPATH`, cannot be read, or `LOCPATH`
+    holds more than 20,000 entries. Locale data changing does not delay keying as an install
+    entry does. Not keyed: a C library a server
     finds through its own `RPATH`, file contents (an edit in place shows only through the times
     it changes), and the IPv6 lines `initdb` writes into `pg_hba.conf` depending on whether
     `::1` resolved, which do not matter while the preset listens on 127.0.0.1 only. The key

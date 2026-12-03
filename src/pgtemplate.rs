@@ -8,7 +8,8 @@
 //! and the `postgres` beside it (resolved path and file identity; the `postgres` first on PATH
 //! must be that file); the install those come from, as [`install_snapshot`] records it; the
 //! arguments; `LC_*`, `LANG` and `TZ`; `/etc/localtime`; the operating system release and, on
-//! Linux, the system C library and locale archive by file identity (see [`system`]); the user;
+//! Linux, the system C library and locale archive by file identity (see [`system`]) and the
+//! locale data `LOCPATH` and `LOCALE_ARCHIVE*` point glibc at (see `locale_env`); the user;
 //! the platform and [`FORMAT`]. A different key is another template; nothing is updated in place.
 //!
 //! - **Built once.** The first data directory that needs a template takes `<key>.lock`, runs
@@ -61,11 +62,12 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 /// Bumped whenever what a template holds, or how it is keyed or checked, changes.
-pub const FORMAT: &str = "stack-pg-template-3";
+pub const FORMAT: &str = "stack-pg-template-4";
 /// The arguments the preset runs `initdb` with, besides `-D`.
 pub const INITDB_ARGS: &[&str] = &["-U", "postgres", "--auth=trust"];
 /// The environment `initdb` reads that shapes what it writes: the cluster's locale and
-/// encoding, `lc_*` and the `timezone`/`log_timezone` settings.
+/// encoding, `lc_*` and the `timezone`/`log_timezone` settings. Where glibc finds the locale
+/// data is keyed apart, on Linux only (`locale_env`).
 const ENV: &[&str] = &["LC_ALL", "LC_COLLATE", "LC_CTYPE", "LC_MESSAGES", "LC_MONETARY", "LC_NUMERIC", "LC_TIME", "LANG", "TZ"];
 /// How long a first start waits for another to finish building the template it needs before
 /// running `initdb` itself.
@@ -81,6 +83,22 @@ pub const UNUSED: Duration = Duration::from_secs(14 * 24 * 3600);
 pub const UNCONSTRAINED: &[(&str, &str)] = &[("max_connections", "100"), ("shared_buffers", "128MB")];
 const RECORD: &str = "template.json";
 const USED: &str = "used";
+
+/// The environment `initdb` runs with, every variable by name: the `LOCALE_ARCHIVE_*` family
+/// has no fixed list of names, so a lookup by name would not do.
+pub type Env = std::collections::BTreeMap<OsString, OsString>;
+/// At most this many entries under the `LOCPATH` directories make a key.
+#[cfg(any(target_os = "linux", test))]
+const LOCALE_ENTRIES: usize = 20_000;
+
+/// This process's environment, as `initdb` started from it would see it.
+pub fn process_env() -> Env {
+    std::env::vars_os().collect()
+}
+
+fn var(env: &Env, name: &str) -> Option<OsString> {
+    env.get(OsStr::new(name)).cloned()
+}
 
 /// Where Stack keeps Postgres templates.
 pub fn root(state: &Path) -> PathBuf {
@@ -297,13 +315,84 @@ fn c_libraries(print: &mut Fingerprint, bases: &[&Path]) -> Result<usize, String
     Ok(found)
 }
 
+/// Where glibc looks for locale data before the system's (see [`system`]): `LOCPATH`, unset,
+/// empty or its value, and for each of its directories the directory, every entry in it and
+/// every entry in those that are directories (`<dir>/<locale>/LC_*`); and every
+/// `LOCALE_ARCHIVE` and `LOCALE_ARCHIVE_*` (NixOS's glibc reads a versioned name such as
+/// `LOCALE_ARCHIVE_2_27` before `LOCALE_ARCHIVE`), by name, its value and the file it names.
+/// Each as [`Fingerprint::entry`] records it; a path that does not exist is recorded as absent
+/// (glibc skips it). No key for a relative path or an empty `LOCPATH` entry (the working
+/// directory is not keyed), more than [`LOCALE_ENTRIES`] entries, or anything unreadable or
+/// a link that dangles or loops.
+#[cfg(any(target_os = "linux", test))]
+fn locale_env(env: &Env) -> Result<String, String> {
+    let mut print = Fingerprint::default();
+    let present = |print: &mut Fingerprint, label: &str, path: &Path| -> Result<Option<fs::Metadata>, String> {
+        if path.is_relative() {
+            return Err(format!("{label} names {}, relative to the working directory", path.display()));
+        }
+        match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                print.text.push_str(&format!("{label}\0absent\n"));
+                Ok(None)
+            }
+            _ => print.entry(label, path).map(Some),
+        }
+    };
+    match env.get(OsStr::new("LOCPATH")) {
+        None => print.text.push_str("LOCPATH unset\n"),
+        Some(value) => {
+            print.text.push_str(&format!("LOCPATH={value:?}\n"));
+            if !value.is_empty() {
+                let mut seen = 0;
+                for dir in std::env::split_paths(value) {
+                    if dir.as_os_str().is_empty() {
+                        return Err("LOCPATH has an empty entry, the working directory".into());
+                    }
+                    let label = format!("LOCPATH {}", dir.display());
+                    let Some(meta) = present(&mut print, &label, &dir)? else { continue };
+                    if !meta.is_dir() {
+                        continue;
+                    }
+                    let list = |dir: &Path, seen: &mut usize| -> Result<Vec<PathBuf>, String> {
+                        let mut names = fs::read_dir(dir).and_then(|e| e.map(|e| e.map(|e| e.file_name())).collect::<Result<Vec<_>, _>>()).map_err(|e| format!("cannot list {}: {e}", dir.display()))?;
+                        *seen += names.len();
+                        if *seen > LOCALE_ENTRIES {
+                            return Err(format!("LOCPATH holds more than {LOCALE_ENTRIES} entries"));
+                        }
+                        names.sort();
+                        Ok(names.into_iter().map(|n| dir.join(n)).collect())
+                    };
+                    for child in list(&dir, &mut seen)? {
+                        if print.entry(&format!("\t{}", child.display()), &child)?.is_dir() {
+                            for grandchild in list(&child, &mut seen)? {
+                                print.entry(&format!("\t\t{}", grandchild.display()), &grandchild)?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let archives = env.iter().filter(|(name, _)| *name == "LOCALE_ARCHIVE" || name.as_encoded_bytes().starts_with(b"LOCALE_ARCHIVE_"));
+    for (name, value) in archives {
+        let name = name.to_string_lossy();
+        print.text.push_str(&format!("{name}={value:?}\n"));
+        if !value.is_empty() {
+            present(&mut print, &name, Path::new(value))?;
+        }
+    }
+    Ok(print.text)
+}
+
 /// The operating system release, and on Linux the system C library and locale data, whose
 /// collation versions and locales `initdb` records. The C library is identified from outside
 /// Stack's own binary (which may be static musl): every `libc.so.6`, `ld-musl-*` loader and
 /// `libc.musl-*` in the standard library directories and their `*-linux-*` multiarch
 /// directories ([`c_libraries`]), by resolved path and file identity, and the locale archive.
 /// None found on Linux is no key. A server linked against a C library elsewhere (its own
-/// `RPATH`) is not covered.
+/// `RPATH`) is not covered. Locale data the service's environment points glibc at instead is
+/// keyed in [`Recipe::new`] (`locale_env`).
 fn system() -> Result<String, String> {
     let mut out = uname();
     #[cfg(target_os = "linux")]
@@ -337,14 +426,14 @@ fn localtime() -> String {
 
 impl Recipe {
     /// The recipe for running `initdb` (found on PATH) with `env`, or why there is none.
-    pub fn new(initdb: &Path, env: &dyn Fn(&str) -> Option<OsString>) -> Result<Self, String> {
+    pub fn new(initdb: &Path, env: &Env) -> Result<Self, String> {
         let real = initdb.canonicalize().map_err(|e| format!("cannot resolve {}: {e}", initdb.display()))?;
         let bin = real.parent().ok_or("initdb has no directory")?;
         let install = bin.parent().ok_or("initdb's directory has no parent")?.to_path_buf();
         // initdb runs the `postgres` beside it; the preset runs the first on PATH. One cluster
         // for both only when they are the same file.
         let server = bin.join("postgres");
-        let on_path = env("PATH").and_then(|p| find(&p, "postgres")).and_then(|p| p.canonicalize().ok());
+        let on_path = var(env, "PATH").and_then(|p| find(&p, "postgres")).and_then(|p| p.canonicalize().ok());
         if on_path.as_deref() != Some(server.as_path()) {
             return Err(format!("the postgres on PATH is not the one beside {}", real.display()));
         }
@@ -366,11 +455,13 @@ impl Recipe {
             localtime(),
         );
         for name in ENV {
-            match env(name) {
+            match var(env, name) {
                 Some(v) => text.push_str(&format!("env {name}={}\n", v.to_string_lossy())),
                 None => text.push_str(&format!("env {name} unset\n")),
             }
         }
+        #[cfg(target_os = "linux")]
+        text.push_str(&format!("locale data {}\n", crate::hash::sha256_hex(locale_env(env)?.as_bytes())));
         let key = crate::hash::sha256_hex(text.as_bytes())[..24].to_string();
         Ok(Self { text, key, install, install_snapshot: snapshot, newest })
     }
@@ -703,7 +794,7 @@ enum Built {
 /// rename into place, or (see [`unpublishable`]) the build moved to `target` for that data
 /// directory alone. A build that fails the check is discarded, never moved to `target` and
 /// never published: the caller runs `initdb` at the data directory.
-fn build(root: &Path, recipe: &Recipe, initdb: &Path, marker: &str, target: &Path, env: &dyn Fn(&str) -> Option<OsString>, quiet: bool) -> Result<Built, Failure> {
+fn build(root: &Path, recipe: &Recipe, initdb: &Path, marker: &str, target: &Path, env: &Env, quiet: bool) -> Result<Built, Failure> {
     let key = &recipe.key;
     let dir = root.join(key);
     // Whatever a build that died, or a removal that stopped, left: no one else holds the lock.
@@ -779,13 +870,13 @@ fn build(root: &Path, recipe: &Recipe, initdb: &Path, marker: &str, target: &Pat
 /// Make `target` (which must not exist; its parent must) a cluster for `recipe` from its
 /// template, building the template first when there is none. Returns what was done, for the
 /// log.
-pub fn initialise(root: &Path, recipe: &Recipe, initdb: &Path, marker: &str, target: &Path, env: &dyn Fn(&str) -> Option<OsString>) -> Result<String, Failure> {
+pub fn initialise(root: &Path, recipe: &Recipe, initdb: &Path, marker: &str, target: &Path, env: &Env) -> Result<String, Failure> {
     initialise_waiting(root, recipe, initdb, marker, target, env, (BUILD_WAIT, RETIRE_WAIT))
 }
 
 /// [`initialise`], waiting at most `waits.0` for another start building the template and
 /// `waits.1` for its lock to remove a template whose copy failed.
-fn initialise_waiting(root: &Path, recipe: &Recipe, initdb: &Path, marker: &str, target: &Path, env: &dyn Fn(&str) -> Option<OsString>, waits: (Duration, Duration)) -> Result<String, Failure> {
+fn initialise_waiting(root: &Path, recipe: &Recipe, initdb: &Path, marker: &str, target: &Path, env: &Env, waits: (Duration, Duration)) -> Result<String, Failure> {
     let (wait, retire_wait) = waits;
     let started = Instant::now();
     if !recipe.settled() {
@@ -864,8 +955,8 @@ fn initialise_waiting(root: &Path, recipe: &Recipe, initdb: &Path, marker: &str,
 /// when the template's own `initdb` failed (both errors are reported if it fails too). Returns
 /// what to say in the service's log. A release without a verified [`Layout`] (by the major in
 /// `marker`, `postgres:<major>`) makes no template: its build could never be published.
-pub fn make(templates: Option<&Path>, marker: &str, target: &Path, env: &dyn Fn(&str) -> Option<OsString>) -> Result<Vec<String>, String> {
-    let initdb = env("PATH").and_then(|path| find(&path, "initdb"));
+pub fn make(templates: Option<&Path>, marker: &str, target: &Path, env: &Env) -> Result<Vec<String>, String> {
+    let initdb = var(env, "PATH").and_then(|path| find(&path, "initdb"));
     let major = marker.rsplit_once(':').map_or(marker, |(_, m)| m);
     let verified = LAYOUTS.iter().any(|l| major.parse() == Ok(l.major));
     let attempt = match (templates, &initdb) {
@@ -918,13 +1009,13 @@ pub enum Warmed {
 /// published after (see [`stopped`]). A build `initdb` chose constrained settings for is discarded, as a start
 /// would keep it for its one data directory only. A warm killed before its build is renamed into
 /// place publishes nothing; the next builder or `stack gc` removes what it left.
-pub fn warm(root: &Path, marker: &str, env: &dyn Fn(&str) -> Option<OsString>) -> Result<Warmed, String> {
+pub fn warm(root: &Path, marker: &str, env: &Env) -> Result<Warmed, String> {
     let skipped = |reason: String| Ok(Warmed::Skipped { reason });
     let major = marker.rsplit_once(':').map_or(marker, |(_, m)| m);
     if !LAYOUTS.iter().any(|l| major.parse() == Ok(l.major)) {
         return skipped(format!("no template for Postgres {major}: Stack has not verified its pg_control layout"));
     }
-    let initdb = env("PATH").and_then(|path| find(&path, "initdb")).ok_or("initdb is not found on PATH by an absolute directory")?;
+    let initdb = var(env, "PATH").and_then(|path| find(&path, "initdb")).ok_or("initdb is not found on PATH by an absolute directory")?;
     let mut recipe = Recipe::new(&initdb, env)?;
     if !recipe.settled() {
         std::thread::sleep(crate::process::bounded(recipe.settles_in()));

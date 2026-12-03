@@ -99,8 +99,10 @@ macro_rules! pg_or_skip {
 
 /// The environment the template code sees: `bin` as PATH, the rest this process's (which
 /// `initdb` inherits).
-fn env_for(bin: &Path) -> impl Fn(&str) -> Option<OsString> + '_ {
-    move |name: &str| if name == "PATH" { Some(bin.as_os_str().to_os_string()) } else { std::env::var_os(name) }
+fn env_for(bin: &Path) -> Env {
+    let mut env = process_env();
+    env.insert("PATH".into(), bin.into());
+    env
 }
 
 fn major(bin: &Path) -> u32 {
@@ -558,8 +560,15 @@ fn fake_install(at: &Path, initdb_script: &str) -> PathBuf {
     bin.canonicalize().unwrap()
 }
 
-fn path_env(bin: &Path) -> impl Fn(&str) -> Option<OsString> + '_ {
-    move |name: &str| (name == "PATH").then(|| bin.as_os_str().to_os_string())
+fn path_env(bin: &Path) -> Env {
+    vars(bin, &[])
+}
+
+/// `PATH` as `bin`, and `extra`.
+fn vars(bin: &Path, extra: &[(&str, &str)]) -> Env {
+    let mut env = Env::from([("PATH".into(), bin.into())]);
+    env.extend(extra.iter().map(|(k, v)| (k.into(), v.into())));
+    env
 }
 
 #[test]
@@ -568,14 +577,7 @@ fn a_template_is_keyed_by_what_initdb_reads() {
     let install = tmp.path().join("install");
     let bin = fake_install(&install, "#!/bin/sh\nexit 0\n");
     let key = || Recipe::new(&bin.join("initdb"), &path_env(&bin)).map(|r| r.key);
-    let vars = |extra: &'static [(&'static str, &'static str)]| {
-        let bin = bin.clone();
-        move |name: &str| match name {
-            "PATH" => Some(bin.as_os_str().to_os_string()),
-            _ => extra.iter().find(|(k, _)| *k == name).map(|(_, v)| OsString::from(v)),
-        }
-    };
-    let with = |extra| Recipe::new(&bin.join("initdb"), &vars(extra)).unwrap().key;
+    let with = |extra| Recipe::new(&bin.join("initdb"), &vars(&bin, extra)).unwrap().key;
     let base = key().unwrap();
     assert_eq!(base, key().unwrap(), "the same inputs, the same template");
     assert_ne!(base, with(&[("LC_ALL", "C")]), "locale");
@@ -635,7 +637,7 @@ fn a_template_is_keyed_by_what_initdb_reads() {
     fs::write(install.join("share/postgres.bki"), "bki").unwrap();
     let other = fake_install(&tmp.path().join("other"), "#!/bin/sh\nexit 0\n");
     let path = std::env::join_paths([other.clone(), bin.clone()]).unwrap();
-    let split = move |name: &str| (name == "PATH").then(|| path.clone());
+    let split = Env::from([("PATH".into(), path)]);
     assert!(Recipe::new(&bin.join("initdb"), &split).unwrap_err().contains("not the one beside"));
     let relative = std::env::join_paths([PathBuf::from("rel"), bin.clone()]).unwrap();
     assert!(find(&relative, "initdb").is_none());
@@ -1111,11 +1113,14 @@ fn a_failure_writing_the_copy_keeps_a_good_template() {
 fn a_template_of_an_earlier_format_is_not_cloned() {
     let _settled = Settled::new();
     let p = Published::new();
-    let mut record = read_any_record(&p.dir).unwrap();
-    record.format = "stack-pg-template-2".into();
-    fs::write(p.dir.join(RECORD), serde_json::to_vec(&record).unwrap()).unwrap();
-    assert!(p.make("b").unwrap()[0].contains("built now"), "rebuilt, not cloned");
-    assert_eq!(read_any_record(&p.dir).unwrap().format, FORMAT);
+    // 3 keyed no locale data from LOCPATH or LOCALE_ARCHIVE.
+    for (old, target) in [("stack-pg-template-2", "b"), ("stack-pg-template-3", "c")] {
+        let mut record = read_any_record(&p.dir).unwrap();
+        record.format = old.into();
+        fs::write(p.dir.join(RECORD), serde_json::to_vec(&record).unwrap()).unwrap();
+        assert!(p.make(target).unwrap()[0].contains("built now"), "{old}: rebuilt, not cloned");
+        assert_eq!(read_any_record(&p.dir).unwrap().format, FORMAT);
+    }
 }
 
 #[test]
@@ -1223,6 +1228,107 @@ fn every_c_library_and_musl_loader_is_keyed_including_multiarch_directories() {
 }
 
 #[test]
+fn locpath_and_locale_archive_are_keyed_by_the_locale_data_they_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+    for dir in [a.join("en_US.UTF-8"), b.join("de_DE.UTF-8")] {
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("LC_COLLATE"), "collate").unwrap();
+    }
+    let archive = tmp.path().join("locale-archive");
+    fs::write(&archive, "archive").unwrap();
+    let key = |vars: &[(&str, &Path)]| locale_env(&vars.iter().map(|(k, v)| (OsString::from(k), v.as_os_str().to_os_string())).collect());
+    let path = |dirs: &[&Path]| PathBuf::from(std::env::join_paths(dirs).unwrap());
+    let ab = path(&[&a, &b]);
+    let mut seen = Vec::new();
+    for (what, vars) in [
+        ("unset", vec![]),
+        ("empty", vec![("LOCPATH", Path::new(""))]),
+        ("a", vec![("LOCPATH", a.as_path())]),
+        ("a:b", vec![("LOCPATH", ab.as_path())]),
+        ("b:a", vec![("LOCPATH", &path(&[&b, &a]))]),
+        ("LOCALE_ARCHIVE", vec![("LOCALE_ARCHIVE", archive.as_path())]),
+        ("LOCALE_ARCHIVE_2_27", vec![("LOCALE_ARCHIVE_2_27", archive.as_path())]),
+        ("both archives", vec![("LOCALE_ARCHIVE", archive.as_path()), ("LOCALE_ARCHIVE_2_27", archive.as_path())]),
+    ] {
+        let now = key(&vars).unwrap();
+        assert!(!seen.contains(&now), "{what} is keyed as another: {now}");
+        seen.push(now);
+    }
+    assert_eq!(key(&[("LOCALE_ARCHIVEX", &archive), ("LOCPATHS", &a)]).unwrap(), seen[0], "other names are not glibc's");
+    let mut changed = |what: &str, vars: &[(&str, &Path)]| {
+        let now = key(vars).unwrap();
+        assert!(!seen.contains(&now), "{what} changed nothing");
+        seen.push(now);
+    };
+    // The locale data two levels down, edited in place; a locale added.
+    fs::write(b.join("de_DE.UTF-8/LC_COLLATE"), "collate, rebuilt").unwrap();
+    changed("a locale file edited", &[("LOCPATH", &ab)]);
+    fs::create_dir_all(a.join("fr_FR.UTF-8")).unwrap();
+    changed("a locale added", &[("LOCPATH", &ab)]);
+    // The archive rewritten, and an archive link pointed elsewhere.
+    fs::write(&archive, "archive, rebuilt").unwrap();
+    changed("the archive rewritten", &[("LOCALE_ARCHIVE_2_27", &archive)]);
+    let (link, other) = (tmp.path().join("current"), tmp.path().join("other-archive"));
+    fs::write(&other, "archive").unwrap();
+    std::os::unix::fs::symlink(&archive, &link).unwrap();
+    changed("an archive by link", &[("LOCALE_ARCHIVE", &link)]);
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&other, &link).unwrap();
+    changed("the archive link retargeted", &[("LOCALE_ARCHIVE", &link)]);
+    // What does not exist glibc skips: recorded as absent, and creating it changes the key.
+    let later = tmp.path().join("later");
+    changed("an absent LOCPATH entry", &[("LOCPATH", &path(&[&a, &later]))]);
+    changed("an absent archive", &[("LOCALE_ARCHIVE", &later)]);
+    fs::create_dir_all(&later).unwrap();
+    changed("the LOCPATH entry created", &[("LOCPATH", &path(&[&a, &later]))]);
+
+    // No key: what depends on the working directory, or cannot be read.
+    for (what, vars) in [
+        ("a relative LOCPATH entry", vec![("LOCPATH", path(&[&a, Path::new("locales")]))]),
+        ("an empty LOCPATH entry", vec![("LOCPATH", PathBuf::from(format!("{}::{}", a.display(), b.display())))]),
+        ("a relative archive", vec![("LOCALE_ARCHIVE_2_27", PathBuf::from("locale-archive"))]),
+    ] {
+        let vars: Vec<(&str, &Path)> = vars.iter().map(|(k, v)| (*k, v.as_path())).collect();
+        assert!(key(&vars).unwrap_err().contains("working directory"), "{what}");
+    }
+    let hidden = Mode::set(&b, 0o311);
+    let refused = key(&[("LOCPATH", &ab)]);
+    drop(hidden);
+    assert!(refused.as_ref().is_err_and(|e| e.contains("cannot list")), "an unlistable LOCPATH directory: {refused:?}");
+    std::os::unix::fs::symlink(tmp.path().join("nowhere"), tmp.path().join("dangling")).unwrap();
+    assert!(key(&[("LOCALE_ARCHIVE", &tmp.path().join("dangling"))]).unwrap_err().contains("leads nowhere"));
+    std::os::unix::fs::symlink(tmp.path().join("nowhere"), a.join("en_US.UTF-8/LC_CTYPE")).unwrap();
+    assert!(key(&[("LOCPATH", &a)]).unwrap_err().contains("leads nowhere"), "a dangling link under LOCPATH");
+}
+
+/// The locale data glibc is pointed at is part of the key on Linux, through [`Recipe::new`].
+#[cfg(target_os = "linux")]
+#[test]
+fn on_linux_a_template_is_keyed_by_locpath_and_locale_archive() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = fake_install(&tmp.path().join("install"), "#!/bin/sh\nexit 0\n");
+    let (locales, other) = (tmp.path().join("locales"), tmp.path().join("other"));
+    for dir in [&locales, &other] {
+        fs::create_dir_all(dir.join("en_US.UTF-8")).unwrap();
+        fs::write(dir.join("en_US.UTF-8/LC_COLLATE"), "collate").unwrap();
+    }
+    let archive = tmp.path().join("locale-archive");
+    fs::write(&archive, "archive").unwrap();
+    let (locales_s, other_s, archive_s) = (locales.to_str().unwrap(), other.to_str().unwrap(), archive.to_str().unwrap());
+    let key = |extra: &[(&str, &str)]| Recipe::new(&bin.join("initdb"), &vars(&bin, extra)).unwrap().key;
+    let mut seen = Vec::new();
+    for extra in [vec![], vec![("LOCPATH", locales_s)], vec![("LOCPATH", other_s)], vec![("LOCALE_ARCHIVE", archive_s)], vec![("LOCALE_ARCHIVE_2_27", archive_s)]] {
+        let now = key(&extra);
+        assert!(!seen.contains(&now), "{extra:?} is keyed as another");
+        seen.push(now);
+    }
+    fs::write(locales.join("en_US.UTF-8/LC_COLLATE"), "collate, rebuilt").unwrap();
+    assert!(!seen.contains(&key(&[("LOCPATH", locales_s)])), "locale data edited under LOCPATH");
+    assert!(Recipe::new(&bin.join("initdb"), &vars(&bin, &[("LOCPATH", "locales")])).unwrap_err().contains("working directory"));
+}
+
+#[test]
 fn existing_postgres_data_is_never_touched() {
     let tmp = tempfile::tempdir().unwrap();
     let script = tmp.path().join("postgres");
@@ -1293,6 +1399,7 @@ fn gc_removes_only_templates_nothing_can_use_and_judges_each_under_its_lock() {
     fs::write(root.join("eeee").join(RECORD), "{").unwrap();
     fs::create_dir_all(root.join(".build-ffff-1-1/data")).unwrap();
     fake_template(&root, "kkkk", &install, None, &|r| r.format = "stack-pg-template-2".into());
+    fake_template(&root, "llll", &install, None, &|r| r.format = "stack-pg-template-3".into());
     fs::create_dir_all(root.join(".build-gggg-1-1/data")).unwrap();
     fake_template(&root, "hhhh", &install, None, &|r| {
         r.full_flush = false;
@@ -1312,10 +1419,10 @@ fn gc_removes_only_templates_nothing_can_use_and_judges_each_under_its_lock() {
         n.sort();
         n
     };
-    let expected = vec![".build-ffff-1-1", "bbbb", "cccc", "dddd", "eeee", "hhhh", "kkkk"];
+    let expected = vec![".build-ffff-1-1", "bbbb", "cccc", "dddd", "eeee", "hhhh", "kkkk", "llll"];
     let planned = collect(&state, true);
     assert_eq!(names(&planned), expected, "a dry run lists what a pass would remove, not what it would skip");
-    assert_eq!(dirs_in(&root).len(), 11, "a dry run removes nothing");
+    assert_eq!(dirs_in(&root).len(), 12, "a dry run removes nothing");
     let removed = collect(&state, false);
     assert_eq!(names(&removed), expected);
     assert!(removed.iter().any(|u| u.reason.contains("changed")) && removed.iter().any(|u| u.reason.contains("gone")) && removed.iter().any(|u| u.reason.contains("days")) && removed.iter().any(|u| u.reason.contains("restarted")) && removed.iter().any(|u| u.reason.contains("another format")));
