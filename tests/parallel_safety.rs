@@ -791,10 +791,12 @@ fn commands_in_one_checkout_plan_side_by_side_and_every_one_is_recorded_then_rel
     let release = fixture.path("release");
     let wait = r#"i=0; until [ -e "$0" ] || [ ! -d "$1" ] || [ $i -ge 1200 ]; do sleep 0.1; i=$((i+1)); done; [ -e "$0" ]"#;
     let gate = [release.to_str().unwrap(), fixture.path("app").to_str().unwrap()].map(str::to_owned);
-    let children: Vec<_> =
-        (0..8).map(|_| fixture.command(&["exec", "--", "sh", "-c", wait, &gate[0], &gate[1]]).stdout(Stdio::null()).spawn().unwrap()).collect();
-    let started: BTreeSet<u64> = children.iter().map(|child| u64::from(child.id())).collect();
-    let mut held = Held { release: release.clone(), children };
+    // Owned from before the first spawn: one that fails still stops those started before it.
+    let mut held = Held { release: release.clone(), children: Vec::with_capacity(8) };
+    for _ in 0..8 {
+        held.children.push(fixture.command(&["exec", "--", "sh", "-c", wait, &gate[0], &gate[1]]).stdout(Stdio::null()).spawn().unwrap());
+    }
+    let started: BTreeSet<u64> = held.children.iter().map(|child| u64::from(child.id())).collect();
     let deadline = Instant::now() + Duration::from_secs(45);
     let mut seen = recorded();
     while seen.len() < 8 && Instant::now() < deadline {

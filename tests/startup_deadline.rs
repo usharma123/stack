@@ -215,6 +215,12 @@ fn a_registry_host_the_resolver_never_answers_cannot_hold_up_past_its_timeout() 
     let project = stalled_registry_project();
     // Built first: compiling the stalling resolver is no part of what is timed.
     let mut command = with_stalled_resolver(&project, project.command(&["--json", "up", "--timeout", "1s"]));
+    // The lookup stalls past Stack's own 30 s request timeout, so an ignored `--timeout` keeps
+    // `up` waiting 30 s, where a correct run takes just over a second (four on a loaded
+    // machine). The bound below sits far from both: a slow start is not taken for a timeout
+    // that was ignored, and one that was ignored still fails.
+    let stall = Duration::from_secs(40);
+    command.env("STALL_SECS", stall.as_secs().to_string());
     // Output goes to files and the wait is bounded, so a `stack` that never ended is killed,
     // reaped and reported instead of holding the test.
     let (out_file, err_file) = (project.path("up.out"), project.path("up.err"));
@@ -225,19 +231,17 @@ fn a_registry_host_the_resolver_never_answers_cannot_hold_up_past_its_timeout() 
         if let Some(status) = child.try_wait().unwrap() {
             break status;
         }
-        if start.elapsed() >= Duration::from_secs(20) {
+        if start.elapsed() >= stall + Duration::from_secs(20) {
             let _ = child.kill();
             let _ = child.wait();
-            panic!("`stack up --timeout 1s` did not end within 20 s; killed\nstderr:\n{}", fs::read_to_string(&err_file).unwrap_or_default());
+            panic!("`stack up --timeout 1s` did not end within {:?}; killed\nstderr:\n{}", stall + Duration::from_secs(20), fs::read_to_string(&err_file).unwrap_or_default());
         }
         std::thread::sleep(Duration::from_millis(5));
     };
     let took = start.elapsed();
     let out = Output { status, stdout: fs::read(&out_file).unwrap(), stderr: fs::read(&err_file).unwrap() };
     assert_eq!(lookups(&project), 1, "registry host lookups");
-    // The lookup itself would have taken STALL_SECS. The bound leaves a loaded machine room to
-    // start the process: correct runs have taken just over four seconds there.
-    assert!(took < Duration::from_secs(6), "{took:?}");
+    assert!(took < Duration::from_secs(15), "{took:?}");
     assert_eq!(out.status.code(), Some(124));
     let error = &json_result(&out)["error"];
     assert_eq!(error["code"], "timed_out", "{error}");
@@ -251,11 +255,14 @@ fn a_registry_host_the_resolver_never_answers_cannot_hold_up_past_its_timeout() 
 #[test]
 fn mcp_up_against_a_registry_host_the_resolver_never_answers_ends_at_its_timeout() {
     let project = stalled_registry_project();
-    let command = with_stalled_resolver(&project, project.command(&["mcp"]));
+    let mut command = with_stalled_resolver(&project, project.command(&["mcp"]));
+    // As in the test above: stalled past Stack's own 30 s request timeout, which an ignored
+    // timeout waits out, and a bound far from both that and a correct run.
+    command.env("STALL_SECS", "40");
     let (results, took) = project.mcp(command, &[("stack_up", json!({ "timeout_secs": 1 })), ("stack_gc", json!({}))]);
     assert_eq!(lookups(&project), 1, "registry host lookups");
-    // Both calls were answered, and the server exited, before one lookup would have finished.
-    assert!(took < Duration::from_secs(5), "{took:?}");
+    // Both calls were answered, and the server exited, well before one lookup would have finished.
+    assert!(took < Duration::from_secs(15), "{took:?}");
     assert_eq!(results[0]["isError"], true, "{}", results[0]);
     let error = &results[0]["structuredContent"]["error"];
     assert_eq!(error["code"], "timed_out", "{error}");

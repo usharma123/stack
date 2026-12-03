@@ -778,6 +778,30 @@ fn output_within(command: &mut Command, input: Option<&str>, dir: &Path, what: &
     Output { status, stdout: fs::read(file("out")).unwrap(), stderr: fs::read(file("err")).unwrap() }
 }
 
+/// What `command` wrote and how it ended, bounded by `limit` as [`output_within`] is, but run as
+/// the leader of a session of its own: cut short, it is killed with everything still in that
+/// session, nested commands it was waiting for included; ended by itself, only what is left in
+/// its group is, so a daemon it started in a session of its own (a supervisor `up` starts)
+/// keeps running. A command still running after `limit` fails the test.
+fn swept_within(command: &mut Command, what: &str, limit: Duration) -> Output {
+    use std::os::unix::process::ExitStatusExt;
+    let ran = stack::process::capture_redacted(command, limit, 1 << 20, None).unwrap();
+    assert!(!ran.timed_out, "{what} did not end within {limit:?}; its session was swept\nstdout:\n{}\nstderr:\n{}", ran.stdout, ran.stderr);
+    let status = match (ran.exit_code, ran.signal) {
+        (Some(code), _) => std::process::ExitStatus::from_raw((code & 0xff) << 8),
+        (None, Some(signal)) => std::process::ExitStatus::from_raw(signal),
+        (None, None) => panic!("{what} ended with no exit status: {:?}", ran.reap_error),
+    };
+    Output { status, stdout: ran.stdout.into_bytes(), stderr: ran.stderr.into_bytes() }
+}
+
+/// `stack <args>` in `fixture`, bounded by `limit` as [`swept_within`] runs it, and successful.
+fn ok_within(fixture: &Fixture, args: &[&str], limit: Duration) -> Output {
+    let out = swept_within(&mut fixture.command(args), &format!("stack {args:?}"), limit);
+    assert!(out.status.success(), "{args:?}: {} {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    out
+}
+
 /// A command that cannot start releases its execution at once, so no other process can be
 /// told to take the project lock between the two: by the time it sees the execution
 /// registered, the release may be over. The lock is therefore held by the process that runs
@@ -787,14 +811,16 @@ fn output_within(command: &mut Command, input: Option<&str>, dir: &Path, what: &
 #[test]
 fn a_command_that_cannot_start_and_cannot_be_recorded_says_so_with_its_error() {
     let fixture = Fixture::new();
-    fixture.ok(&["up"]);
+    // Every process this test starts is given a bound: one that never returned fails the test.
+    let limit = Duration::from_secs(60);
+    ok_within(&fixture, &["up"], limit);
     let index = fixture.session_paths().pop().unwrap();
     // No completion record can be written: where they go is a file.
     fs::write(fixture.dir.path().join("state/completed"), "").unwrap();
     let missing = "/nonexistent/stack-review-command";
-    // Unrecorded or not, both routes report that it cannot start. Every process this test
-    // starts from here on is given a bound: a release that never returned fails the test.
-    let (scratch, limit) = (fixture.dir.path(), Duration::from_secs(60));
+    // Unrecorded or not, both routes report that it cannot start; a release that never
+    // returned fails the test.
+    let scratch = fixture.dir.path();
     let out = output_within(&mut fixture.command(&["--json", "exec", "--", missing]), None, scratch, "cli-exec", limit);
     let error = json_result(&out)["error"].clone();
     assert!(!out.status.success() && error["code"] == "exec_failed" && error["message"].as_str().unwrap().contains(missing), "cli: {error}");
@@ -822,7 +848,8 @@ fn a_command_that_cannot_start_and_cannot_be_recorded_says_so_with_its_error() {
         .env("CANNOT_RECORD_APP", fixture.dir.path().join("app").canonicalize().unwrap())
         .env("CANNOT_RECORD_COMMAND", missing)
         .env("CANNOT_RECORD_REPORT", &report);
-    let out = output_within(&mut holder, None, scratch, "holder", limit);
+    // In a session of its own, swept if it is cut short: the `up` it runs goes with it.
+    let out = swept_within(&mut holder, "holder", limit);
     let shown = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert!(out.status.success() && report.exists(), "the holder failed ({:?}):\n{shown}", out.status);
     let reported = read_value(&report);
@@ -835,7 +862,7 @@ fn a_command_that_cannot_start_and_cannot_be_recorded_says_so_with_its_error() {
     // Nothing claims it finished: the session stayed busy while that process lived.
     assert_eq!(reported["up_while_alive"]["error"]["code"], "session_busy", "{reported}");
     assert_eq!(read_value(&index)["active_executions"].as_object().unwrap().len(), 1);
-    fixture.ok(&["down"]);
+    ok_within(&fixture, &["down"], limit);
 }
 
 /// The process of the test above that plans the command, takes the project lock and only then
