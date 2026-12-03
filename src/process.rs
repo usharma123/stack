@@ -2874,14 +2874,15 @@ pub fn best_effort_stderr_dropped() -> u64 {
 
 /// Best-effort diagnostic write bounded by `budget` independently of the sink (pipe, TTY, or test
 /// hook). Never holds `REGISTRY`. If the bounded writer thread cannot be spawned, the write is
-/// skipped immediately rather than risking a blocking write on `STDERR_FILENO`.
+/// skipped immediately rather than risking a blocking write on `STDERR_FILENO`. Waits for the
+/// write no later than `until`, however long starting it took.
 #[cfg(unix)]
-fn write_shutdown_diagnostics(bytes: &[u8], budget: Duration) {
-    write_bounded_stderr(bytes, budget, None);
+fn write_shutdown_diagnostics(bytes: &[u8], budget: Duration, until: Instant) {
+    write_bounded_stderr(bytes, budget, None, Some(until));
 }
 
 #[cfg(unix)]
-fn write_bounded_stderr(bytes: &[u8], budget: Duration, slot: Option<BestEffortWriterSlot>) {
+fn write_bounded_stderr(bytes: &[u8], budget: Duration, slot: Option<BestEffortWriterSlot>, until: Option<Instant>) {
     if bytes.is_empty() || budget.is_zero() {
         return;
     }
@@ -2920,7 +2921,20 @@ fn write_bounded_stderr(bytes: &[u8], budget: Duration, slot: Option<BestEffortW
     if spawned.is_ok() {
         #[cfg(test)]
         on_shutdown_diag_budget_start();
-        let _ = done_rx.recv_timeout(budget);
+        match until {
+            Some(until) => {
+                let now = Instant::now();
+                let wait = until.saturating_duration_since(now);
+                if !wait.is_zero() {
+                    let _ = done_rx.recv_timeout(wait);
+                }
+                #[cfg(test)]
+                on_shutdown_diag_waited(now, wait);
+            }
+            None => {
+                let _ = done_rx.recv_timeout(budget);
+            }
+        }
     } else if counted {
         BEST_EFFORT_STDERR_DROPPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
@@ -2998,7 +3012,7 @@ pub fn write_best_effort_stderr(bytes: &[u8], budget: Duration) {
         BEST_EFFORT_STDERR_DROPPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         return;
     };
-    write_bounded_stderr(bytes, budget, Some(slot));
+    write_bounded_stderr(bytes, budget, Some(slot), None);
 }
 
 #[cfg(not(unix))]
@@ -3027,10 +3041,12 @@ fn snapshot_shutdown_state(reg: &mut Registry, signal: libc::c_int) -> (Vec<Stri
 }
 
 /// Write snapshotted shutdown diagnostics with a bounded budget (strictly outside `REGISTRY`),
-/// and terminate Stack with `signal` (non-returning).
+/// and terminate Stack with `signal` (non-returning). The write gets `diag_budget`, cut to what
+/// is left until `deadline`, the end of the whole shutdown wait.
 #[cfg(unix)]
 fn finalize_deferred_shutdown(
     signal: libc::c_int,
+    deadline: Instant,
     diag_budget: Duration,
     diagnostics: Vec<String>,
     unretired: Vec<String>,
@@ -3056,8 +3072,27 @@ fn finalize_deferred_shutdown(
             ),
         );
     }
-    write_shutdown_diagnostics(&buf, diag_budget);
+    let now = Instant::now();
+    let diag_budget = diag_budget.min(deadline.saturating_duration_since(now));
+    write_shutdown_diagnostics(&buf, diag_budget, now + diag_budget);
     terminate_for_signal(signal);
+}
+
+/// Optional test hook invoked in [`write_shutdown_diagnostics`] once its wait for the writer is
+/// over (or skipped), with when that wait started and how long it was.
+#[cfg(all(unix, test))]
+#[allow(clippy::type_complexity)]
+static SHUTDOWN_DIAG_WAIT_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce(Instant, Duration) + Send>>> = std::sync::Mutex::new(None);
+
+#[cfg(all(unix, test))]
+fn on_shutdown_diag_waited(started: Instant, wait: Duration) {
+    let hook = SHUTDOWN_DIAG_WAIT_HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some(hook) = hook {
+        hook(started, wait);
+    }
 }
 
 /// Nonblocking write end of the wakeup pipe notified when a command retires during deferred
@@ -3350,24 +3385,25 @@ fn forwarder() -> io::Result<()> {
                     let mut ahead = std::collections::BTreeSet::new();
                     // Active deferred default-action shutdown owned directly by this loop so
                     // signal dispatch stays active without requiring a second shutdown thread:
-                    // `(signal, wait_deadline, diag_budget)`.
-                    let mut shutdown: Option<(libc::c_int, Instant, Duration)> = None;
+                    // `(signal, wait_deadline, diag_budget, deadline)`, where `deadline`, the end
+                    // of the whole wait, is `wait_deadline + diag_budget`.
+                    let mut shutdown: Option<(libc::c_int, Instant, Duration, Instant)> = None;
                     loop {
-                        if let Some((sig, wait_deadline, diag_budget)) = shutdown {
+                        if let Some((sig, wait_deadline, diag_budget, deadline)) = shutdown {
                             // Never block on `REGISTRY` past `wait_deadline` if another thread
                             // stalls while holding it.
                             let Some(mut reg) = try_lock_registry_until(wait_deadline) else {
-                                finalize_deferred_shutdown(sig, diag_budget, Vec::new(), Vec::new(), true);
+                                finalize_deferred_shutdown(sig, deadline, diag_budget, Vec::new(), Vec::new(), true);
                             };
                             if Instant::now() >= wait_deadline {
                                 let (diagnostics, unretired) = snapshot_shutdown_state(&mut reg, sig);
                                 drop(reg);
-                                finalize_deferred_shutdown(sig, diag_budget, diagnostics, unretired, false);
+                                finalize_deferred_shutdown(sig, deadline, diag_budget, diagnostics, unretired, false);
                             }
                             if !reg.commands.iter().any(|c| c.is_live_eligible(sig)) {
                                 let diagnostics: Vec<String> = reg.shutdown_unconfirmed.drain(..).collect();
                                 drop(reg);
-                                finalize_deferred_shutdown(sig, diag_budget, diagnostics, Vec::new(), false);
+                                finalize_deferred_shutdown(sig, deadline, diag_budget, diagnostics, Vec::new(), false);
                             }
                             drop(reg);
                         }
@@ -3378,7 +3414,7 @@ fn forwarder() -> io::Result<()> {
                         ];
                         let (nfds, timeout_ms) = match shutdown {
                             None => (1, -1),
-                            Some((_, wait_deadline, _)) => {
+                            Some((_, wait_deadline, _, _)) => {
                                 let rem = wait_deadline.saturating_duration_since(Instant::now());
                                 if rem.is_zero() {
                                     continue;
@@ -3413,9 +3449,9 @@ fn forwarder() -> io::Result<()> {
                         let signal = libc::c_int::from(record[0]);
                         let arrival = u64::from_ne_bytes(record[8..].try_into().expect("eight bytes"));
                         let mut registry = match shutdown {
-                            Some((shutdown_sig, wait_deadline, diag_budget)) => match try_lock_registry_until(wait_deadline) {
+                            Some((shutdown_sig, wait_deadline, diag_budget, deadline)) => match try_lock_registry_until(wait_deadline) {
                                 Some(reg) => reg,
-                                None => finalize_deferred_shutdown(shutdown_sig, diag_budget, Vec::new(), Vec::new(), true),
+                                None => finalize_deferred_shutdown(shutdown_sig, deadline, diag_budget, Vec::new(), Vec::new(), true),
                             },
                             None => registry(),
                         };
@@ -3492,8 +3528,9 @@ fn forwarder() -> io::Result<()> {
                                 on_shutdown_wait_start();
                                 let total = shutdown_wait_limit();
                                 let diag_budget = shutdown_diagnostic_budget(total);
-                                let wait_deadline = Instant::now() + total.saturating_sub(diag_budget);
-                                shutdown = Some((signal, wait_deadline, diag_budget));
+                                let deadline = Instant::now() + total;
+                                let wait_deadline = deadline - diag_budget;
+                                shutdown = Some((signal, wait_deadline, diag_budget, deadline));
                             }
                             continue;
                         }
@@ -6178,6 +6215,162 @@ mod tests {
         terminate_self(1);
         std::thread::sleep(Duration::from_secs(10));
         panic!("still running after shutdown limit elapsed with failed writer thread spawn");
+    }
+
+    /// When another thread holds `REGISTRY` past the shutdown wait, deferred shutdown reports the
+    /// busy registry and still terminates Stack with the signal.
+    #[test]
+    fn deferred_shutdown_with_registry_held_reports_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let release = dir.path().join("release");
+        struct ReleaseOnDrop(std::path::PathBuf);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.0, "go\n");
+            }
+        }
+        let _release_guard = ReleaseOnDrop(release);
+        let run = run_alone("deferred_shutdown_busy_registry_child", dir.path());
+        let shown = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
+        assert_eq!((run.exit_code, run.signal), (None, Some(libc::SIGTERM)), "{shown}");
+        let diagnostic = std::fs::read_to_string(dir.path().join("diagnostic")).unwrap_or_default();
+        assert_eq!(
+            diagnostic,
+            format!(
+                "stack: shutdown limit elapsed after signal {}; cleanup could not be confirmed (process registry busy)\n",
+                libc::SIGTERM
+            ),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    #[ignore = "run by deferred_shutdown_with_registry_held_reports_busy"]
+    fn deferred_shutdown_busy_registry_child() {
+        let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
+        forwarder().unwrap();
+        *SHUTDOWN_LIMIT_OVERRIDE.lock().unwrap() = Some(Duration::from_secs(2));
+        let user_file = dir.join("user");
+        let release_file = dir.join("release");
+        let provider_file = dir.join("provider");
+        // Once shutdown is claimed, and before its clock starts, take `REGISTRY` and never let go.
+        *SHUTDOWN_WAIT_HOOK.lock().unwrap() = Some(Box::new(move || {
+            let (held_tx, held_rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _held = registry();
+                let _ = held_tx.send(());
+                loop {
+                    std::thread::park();
+                }
+            });
+            held_rx.recv_timeout(Duration::from_secs(10)).expect("REGISTRY taken");
+        }));
+        // The diagnostic is recorded before the shutdown waits for it, however late the writer
+        // thread runs.
+        let diagnostic_file = dir.join("diagnostic");
+        let (written_tx, written_rx) = std::sync::mpsc::channel();
+        let written_tx = std::sync::Mutex::new(written_tx);
+        *SHUTDOWN_DIAGNOSTIC_SINK.lock().unwrap() = Some(std::sync::Arc::new(move |bytes: &[u8]| {
+            std::fs::write(&diagnostic_file, bytes).unwrap();
+            let _ = written_tx.lock().unwrap().send(());
+        }));
+        *SHUTDOWN_DIAG_BUDGET_GATE.lock().unwrap() = Some(Box::new(move || {
+            written_rx.recv_timeout(Duration::from_secs(20)).expect("diagnostic written");
+        }));
+        let user_arg = user_file.clone();
+        let _user = std::thread::spawn(move || {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", STARTS, "sh"]).arg(&user_arg);
+            capture_redacted(&mut cmd, Duration::from_secs(30), 1024, None)
+        });
+        wait_for("user command to start", || user_file.exists());
+
+        let prov_arg = provider_file.clone();
+        let prov_release = release_file.clone();
+        let _provider = std::thread::spawn(move || {
+            let _deadline = deadline_scope(Some(Instant::now() + Duration::from_secs(30)));
+            let mut cmd = Command::new("sh");
+            // Released also once its directory is gone.
+            cmd.args([
+                "-c",
+                r#"echo $$ > "$1.tmp" && mv "$1.tmp" "$1"; i=0; while [ ! -e "$2" ] && [ -d "${2%/*}" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done"#,
+                "sh",
+            ])
+            .arg(&prov_arg)
+            .arg(&prov_release);
+            output(&mut cmd)
+        });
+        wait_for("provider command to start", || provider_file.exists());
+
+        terminate_self(1);
+        std::thread::sleep(Duration::from_secs(10));
+        panic!("still running after shutdown limit elapsed with REGISTRY held");
+    }
+
+    /// The deferred-shutdown diagnostic wait ends at the shutdown deadline, not a budget later:
+    /// with stderr stalled (`stalled`), when starting the writer used up the time (`slow_setup`:
+    /// no wait), and when finalization comes after the deadline (`late`: no writer, no wait).
+    #[test]
+    fn deferred_shutdown_diagnostic_wait_ends_at_the_shutdown_deadline() {
+        // `no_wait`: `None` where either is right (a loaded machine may start the writer late).
+        for (mode, writer, ended, no_wait) in [
+            ("stalled", true, Some("ended at the deadline"), None),
+            ("slow_setup", true, Some("ended at the deadline"), Some(true)),
+            ("late", false, None, Some(false)),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("mode"), mode).unwrap();
+            let run = run_alone("deferred_shutdown_diagnostic_wait_child", dir.path());
+            let shown = format!("{mode}\nstdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
+            assert_eq!((run.exit_code, run.signal), (None, Some(libc::SIGTERM)), "{shown}");
+            assert_eq!(dir.path().join("writer_started").exists(), writer, "{shown}");
+            assert_eq!(std::fs::read_to_string(dir.path().join("waited")).ok().as_deref(), ended, "{shown}");
+            if let Some(no_wait) = no_wait {
+                assert_eq!(dir.path().join("no_wait").exists(), no_wait, "{shown}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "run by deferred_shutdown_diagnostic_wait_ends_at_the_shutdown_deadline"]
+    fn deferred_shutdown_diagnostic_wait_child() {
+        let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
+        let mode = std::fs::read_to_string(dir.join("mode")).unwrap();
+        // Stderr nobody reads: the write never finishes.
+        *SHUTDOWN_DIAGNOSTIC_SINK.lock().unwrap() = Some(std::sync::Arc::new(|_: &[u8]| loop {
+            std::thread::park();
+        }));
+        // A budget far beyond the deadline, so only the deadline can end the wait.
+        let budget = Duration::from_secs(60);
+        let deadline = Instant::now() + if mode == "late" { Duration::ZERO } else { Duration::from_millis(300) };
+        let writer_started = dir.join("writer_started");
+        let slow_setup = mode == "slow_setup";
+        *SHUTDOWN_DIAG_BUDGET_GATE.lock().unwrap() = Some(Box::new(move || {
+            std::fs::write(&writer_started, "").unwrap();
+            // Stand in for starting the writer taking until the deadline.
+            while slow_setup && Instant::now() < deadline {
+                std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            }
+        }));
+        let (waited, no_wait) = (dir.join("waited"), dir.join("no_wait"));
+        *SHUTDOWN_DIAG_WAIT_HOOK.lock().unwrap() = Some(Box::new(move |started: Instant, wait: Duration| {
+            let returned = Instant::now();
+            // The wait must end at the deadline, or not happen once it has passed.
+            let target = started.max(deadline);
+            let ends = started + wait;
+            let verdict = if ends == target && returned >= deadline {
+                "ended at the deadline".to_string()
+            } else if ends > target {
+                format!("wait of {wait:?} ran {:?} past the deadline", ends - target)
+            } else {
+                format!("wait of {wait:?} ended {:?} before the deadline", target - ends)
+            };
+            if wait.is_zero() {
+                std::fs::write(&no_wait, "").unwrap();
+            }
+            std::fs::write(&waited, verdict).unwrap();
+        }));
+        finalize_deferred_shutdown(libc::SIGTERM, deadline, budget, Vec::new(), Vec::new(), true);
     }
 
     /// B3 regression (all Unix): when raising the default signal returns without ending the

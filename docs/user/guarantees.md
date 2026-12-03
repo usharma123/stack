@@ -161,6 +161,9 @@ the lease is kept and `owner_unknown` says
   registry cannot be snapshotted before the cooperative retirement wait expires, Stack attempts a
   best-effort generic unconfirmed-cleanup warning to stderr instead of per-command details before
   terminating.
+  The 17 seconds bound the dispatcher's cooperative wait and its stderr write rather than the time
+  until Stack exits: that stderr output, including the generic warning, is attempted only if time
+  remains before the limit, and Stack stops waiting for it once the limit is reached.
   Attached
   terminal commands that do not accept forwarded `SIGINT`/`SIGHUP` never claim deferred shutdown
   for those signals and take Stack's immediate default action. When an explicit MCP

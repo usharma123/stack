@@ -457,7 +457,10 @@ neither mark, and `[env]` cannot set it.
   flush that is skipped if its writer thread cannot start, or a generic unconfirmed-cleanup warning
   if the process registry cannot be snapshotted before the cutoff), and terminates with that signal — or
   exits `128 + signal` without a stdio flush if raising the default signal returns (for example as
-  Linux PID 1). Over MCP, `notifications/cancelled` sweeps the command's session when received
+  Linux PID 1). The 17 seconds bound the dispatcher's cooperative wait and its stderr write rather
+  than the time until Stack exits: that stderr output, including the generic warning, is attempted
+  only if time remains before the limit, and Stack stops waiting for it once the limit is reached.
+  Over MCP, `notifications/cancelled` sweeps the command's session when received
   before the retirement decision closes, produces no JSON-RPC response, and attempts a bounded
   best-effort stderr warning if cleanup was unconfirmed and deferred signal shutdown did not take
   ownership of that command's report (at most one cancelled-call stderr writer runs at a time;
