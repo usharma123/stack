@@ -1228,149 +1228,106 @@ fn every_c_library_and_musl_loader_is_keyed_including_multiarch_directories() {
 }
 
 #[test]
-fn locale_archives_are_keyed_by_the_file_they_name_and_locpath_makes_no_key() {
+fn locpath_or_a_locale_archive_set_makes_no_key_and_nixos_fallback_archive_is_keyed() {
     let tmp = tempfile::tempdir().unwrap();
-    let archive = tmp.path().join("locale-archive");
-    fs::write(&archive, "archive").unwrap();
     // Where NixOS's fallback archive would be: not created yet.
     let nix = tmp.path().join("run/current-system/sw/lib/locale/locale-archive");
-    let key = |vars: &[(&str, &OsStr)]| locale_env(&vars.iter().map(|(k, v)| (OsString::from(k), v.to_os_string())).collect(), &nix);
-    let s = |p: &Path| p.as_os_str().to_os_string();
+    let key = |vars: &[(&str, &str)]| locale_env(&vars.iter().map(|(k, v)| (OsString::from(k), OsString::from(v))).collect(), &nix);
     let mut seen = Vec::new();
     for (what, vars) in [
         ("unset", vec![]),
-        ("LOCPATH empty, which glibc ignores, keyed apart all the same", vec![("LOCPATH", OsString::new())]),
-        ("LOCALE_ARCHIVE", vec![("LOCALE_ARCHIVE", s(&archive))]),
-        ("LOCALE_ARCHIVE_2_27", vec![("LOCALE_ARCHIVE_2_27", s(&archive))]),
-        ("another version", vec![("LOCALE_ARCHIVE_2_40", s(&archive))]),
-        ("both archives", vec![("LOCALE_ARCHIVE", s(&archive)), ("LOCALE_ARCHIVE_2_27", s(&archive))]),
-        ("an empty archive value", vec![("LOCALE_ARCHIVE", OsString::new())]),
+        ("LOCPATH empty", vec![("LOCPATH", "")]),
+        ("LOCALE_ARCHIVE empty", vec![("LOCALE_ARCHIVE", "")]),
+        ("LOCALE_ARCHIVE_2_27 empty", vec![("LOCALE_ARCHIVE_2_27", "")]),
+        ("both archives empty", vec![("LOCALE_ARCHIVE", ""), ("LOCALE_ARCHIVE_2_27", "")]),
     ] {
-        let vars: Vec<(&str, &OsStr)> = vars.iter().map(|(k, v)| (*k, v.as_os_str())).collect();
         let now = key(&vars).unwrap();
         assert!(!seen.contains(&now), "{what} is keyed as another: {now}");
         seen.push(now);
     }
-    assert_eq!(key(&[("LOCALE_ARCHIVEX", archive.as_os_str()), ("LOCPATHS", OsStr::new("/x")), ("TZ", OsStr::new("/etc/zoneinfo/UTC"))]).unwrap(), seen[0], "other names are not glibc's, and TZ is keyed apart");
-    let mut changed = |what: &str, vars: &[(&str, &Path)]| {
-        let now = key(&vars.iter().map(|(k, v)| (*k, v.as_os_str())).collect::<Vec<_>>()).unwrap();
-        assert!(!seen.contains(&now), "{what} changed nothing");
-        seen.push(now);
-    };
-    // The archive rewritten, and an archive link pointed elsewhere.
-    fs::write(&archive, "archive, rebuilt").unwrap();
-    changed("the archive rewritten", &[("LOCALE_ARCHIVE_2_27", &archive)]);
-    let (link, other) = (tmp.path().join("current"), tmp.path().join("other-archive"));
+    assert_eq!(key(&[("LOCALE_ARCHIVEX", "/x"), ("LOCPATHS", "/x"), ("TZ", "/etc/zoneinfo/UTC")]).unwrap(), seen[0], "other names are not glibc's, and TZ is keyed apart");
+    // NixOS's fallback archive: created, then pointed elsewhere.
+    let (archive, other) = (tmp.path().join("archive"), tmp.path().join("other"));
+    fs::write(&archive, "archive").unwrap();
     fs::write(&other, "archive").unwrap();
-    std::os::unix::fs::symlink(&archive, &link).unwrap();
-    changed("an archive by link", &[("LOCALE_ARCHIVE", &link)]);
-    fs::remove_file(&link).unwrap();
-    std::os::unix::fs::symlink(&other, &link).unwrap();
-    changed("the archive link retargeted", &[("LOCALE_ARCHIVE", &link)]);
-    // What does not exist glibc skips: recorded as absent, and creating it changes the key.
-    let later = tmp.path().join("later");
-    changed("an absent archive", &[("LOCALE_ARCHIVE", &later)]);
-    fs::write(&later, "archive").unwrap();
-    changed("the archive created", &[("LOCALE_ARCHIVE", &later)]);
-    // NixOS's fallback archive, with no variable set: created, then pointed elsewhere.
     fs::create_dir_all(nix.parent().unwrap()).unwrap();
     std::os::unix::fs::symlink(&archive, &nix).unwrap();
-    changed("NixOS's fallback archive created", &[]);
-    fs::remove_file(&nix).unwrap();
-    std::os::unix::fs::symlink(&other, &nix).unwrap();
-    changed("NixOS's fallback archive retargeted", &[]);
+    for (what, target) in [("created", &archive), ("retargeted", &other)] {
+        if what == "retargeted" {
+            fs::remove_file(&nix).unwrap();
+            std::os::unix::fs::symlink(target, &nix).unwrap();
+        }
+        let now = key(&[]).unwrap();
+        assert!(!seen.contains(&now), "NixOS's fallback archive {what} changed nothing");
+        seen.push(now);
+    }
 
-    // No key: LOCPATH set, a locale named with a `/`, a relative or `/`-ended archive path, a
-    // dangling link (with or without a trailing `/`).
-    let dangling = tmp.path().join("dangling");
-    std::os::unix::fs::symlink(tmp.path().join("nowhere"), &dangling).unwrap();
-    let slashed = |p: &Path| OsString::from(format!("{}/", p.display()));
-    for (what, name, value, says) in [
-        ("LOCPATH set", "LOCPATH", s(tmp.path()), "LOCPATH is set"),
-        ("LOCPATH set to a missing directory", "LOCPATH", "/nonexistent".into(), "LOCPATH is set"),
-        ("LOCPATH relative", "LOCPATH", "locales".into(), "LOCPATH is set"),
-        ("LC_CTYPE by path", "LC_CTYPE", "/nested/zz_ZZ".into(), "with a `/`"),
-        ("LC_ALL by path", "LC_ALL", "/nested/zz_ZZ".into(), "with a `/`"),
-        ("LANG by path", "LANG", "/nested/zz_ZZ".into(), "with a `/`"),
-        ("a relative archive", "LOCALE_ARCHIVE_2_27", "locale-archive".into(), "working directory"),
-        ("an archive path ending in /", "LOCALE_ARCHIVE", slashed(&archive), "ends in `/`"),
-        ("a dangling archive link", "LOCALE_ARCHIVE", s(&dangling), "leads nowhere"),
-        ("a dangling archive link with a trailing /", "LOCALE_ARCHIVE", slashed(&dangling), "ends in `/`"),
+    for (name, value, says) in [
+        ("LOCPATH", "/usr/share/locale", "LOCPATH is set"),
+        ("LOCPATH", "relative", "LOCPATH is set"),
+        ("LOCALE_ARCHIVE", "/nix/store/x/lib/locale/locale-archive", "LOCALE_ARCHIVE is set"),
+        ("LOCALE_ARCHIVE_2_27", "/nowhere", "LOCALE_ARCHIVE_2_27 is set"),
+        ("LOCALE_ARCHIVE_9_99", "relative", "LOCALE_ARCHIVE_9_99 is set"),
+        ("LC_CTYPE", "/nested/zz_ZZ", "with a `/`"),
+        ("LC_ALL", "/nested/zz_ZZ", "with a `/`"),
+        ("LANG", "/nested/zz_ZZ", "with a `/`"),
     ] {
-        let refused = key(&[(name, &value)]);
-        assert!(refused.as_ref().is_err_and(|e| e.contains(says)), "{what}: {refused:?}");
+        let refused = key(&[(name, value)]);
+        assert!(refused.as_ref().is_err_and(|e| e.contains(says)), "{name}={value}: {refused:?}");
     }
-
-    // Permissions bind no one with an effective uid of 0.
-    // SAFETY: geteuid has no preconditions.
-    if unsafe { libc::geteuid() } == 0 {
-        return;
-    }
-    let locked = tmp.path().join("locked");
-    fs::create_dir_all(&locked).unwrap();
-    fs::write(locked.join("locale-archive"), "archive").unwrap();
-    let refused = {
-        let _unsearchable = Mode::set(&locked, 0o600);
-        key(&[("LOCALE_ARCHIVE", locked.join("locale-archive").as_os_str())])
-    };
-    assert!(refused.as_ref().is_err_and(|e| e.contains("cannot read")), "an archive beneath an unsearchable directory: {refused:?}");
-    // Metadata that can be read for an archive that cannot be.
-    let refused = {
-        let _unreadable = Mode::set(&archive, 0o200);
-        key(&[("LOCALE_ARCHIVE", archive.as_os_str())])
-    };
-    assert!(refused.as_ref().is_err_and(|e| e.contains("cannot read")), "an unreadable archive: {refused:?}");
-    let refused = {
-        let _unreadable = Mode::set(&other, 0o200);
-        key(&[])
-    };
-    assert!(refused.as_ref().is_err_and(|e| e.contains("cannot read")), "NixOS's fallback archive unreadable: {refused:?}");
 }
 
 #[test]
-fn the_service_environment_keeps_the_first_of_a_name_as_getenv_does() {
-    let env = first_of([("LOCPATH", "/first"), ("LANG", "C"), ("LOCPATH", "/second")].map(|(k, v)| (OsString::from(k), OsString::from(v))));
-    assert_eq!(env.get(OsStr::new("LOCPATH")), Some(&OsString::from("/first")));
-    assert_eq!(env.len(), 2);
+fn the_service_environment_keeps_the_first_of_a_name_as_getenv_does_but_sees_locale_data_set_anywhere() {
+    let env = |vars: &[(&str, &str)]| first_of(vars.iter().map(|(k, v)| (OsString::from(k), OsString::from(v))));
+    let got = env(&[("LANG", "C"), ("PATH", "/first"), ("LANG", "en_US.UTF-8"), ("PATH", "/second")]);
+    assert_eq!((got.len(), &got[OsStr::new("PATH")], &got[OsStr::new("LANG")]), (2, &OsString::from("/first"), &OsString::from("C")));
+    // A later duplicate a shell would export instead: the one set wins, whichever comes first.
+    for vars in [[("LOCALE_ARCHIVE", ""), ("LOCALE_ARCHIVE", "/x")], [("LOCALE_ARCHIVE", "/x"), ("LOCALE_ARCHIVE", "")]] {
+        assert_eq!(env(&vars)[OsStr::new("LOCALE_ARCHIVE")], OsString::from("/x"), "{vars:?}");
+    }
+    assert_eq!(env(&[("LOCPATH", ""), ("LOCPATH", "/l")])[OsStr::new("LOCPATH")], OsString::from("/l"));
+    assert_eq!(env(&[("LOCALE_ARCHIVE_2_27", ""), ("LOCALE_ARCHIVE_2_27", "")])[OsStr::new("LOCALE_ARCHIVE_2_27")], OsString::new());
 }
 
-/// Two environments differing only in `LOCPATH` never share a template on Linux: with it set
-/// there is no key, and the data directory is initialised by `initdb`.
+/// Two environments differing only in `LOCPATH` or a `LOCALE_ARCHIVE*` never share a template
+/// on Linux: with one set there is no key, and the data directory is initialised by `initdb`.
 #[cfg(target_os = "linux")]
 #[test]
-fn on_linux_locpath_makes_no_key_and_locale_archives_are_keyed() {
+fn on_linux_locpath_or_a_locale_archive_set_makes_no_key() {
     let _settled = Settled::new();
     let tmp = tempfile::tempdir().unwrap();
     let good = tmp.path().join("good");
     fixture(&good, &LAYOUTS[1], DEFAULT_CONF);
     let bin = fake_install(&tmp.path().join("install"), &copying_initdb(&good, false, false));
-    let archive = tmp.path().join("locale-archive");
-    fs::write(&archive, "archive").unwrap();
-    let archive_s = archive.to_str().unwrap();
-    let recipe = |extra: &[(&str, &str)]| Recipe::new(&bin.join("initdb"), &vars(&bin, extra));
+    let recipe = |env: &Env| Recipe::new(&bin.join("initdb"), env);
     let mut seen = Vec::new();
-    for extra in [vec![], vec![("LOCPATH", "")], vec![("LOCALE_ARCHIVE", archive_s)], vec![("LOCALE_ARCHIVE_2_27", archive_s)]] {
-        let now = recipe(&extra).unwrap().key;
+    for extra in [vec![], vec![("LOCPATH", "")], vec![("LOCALE_ARCHIVE", "")], vec![("LOCALE_ARCHIVE_2_27", "")]] {
+        let now = recipe(&vars(&bin, &extra)).unwrap().key;
         assert!(!seen.contains(&now), "{extra:?} is keyed as another");
         seen.push(now);
     }
-    fs::write(&archive, "archive, rebuilt").unwrap();
-    assert!(!seen.contains(&recipe(&[("LOCALE_ARCHIVE", archive_s)]).unwrap().key), "the archive rewritten");
-    for extra in [[("LOCPATH", tmp.path().to_str().unwrap())], [("LOCPATH", "/nonexistent")]] {
-        assert!(recipe(&extra).unwrap_err().contains("LOCPATH is set"), "{extra:?}");
+    assert_eq!(recipe(&vars(&bin, &[("LOCALE_ARCHIVEX", "/x"), ("LOCPATHS", "/x")])).unwrap().key, seen[0], "look-alike names");
+    for (name, value) in [("LOCPATH", "/usr/share/locale"), ("LOCALE_ARCHIVE", "/a"), ("LOCALE_ARCHIVE_2_27", "/a"), ("LOCALE_ARCHIVE_9_99", "/a")] {
+        assert!(recipe(&vars(&bin, &[(name, value)])).unwrap_err().contains(&format!("{name} is set")), "{name}");
     }
-    assert!(recipe(&[("LC_CTYPE", "/nested/zz_ZZ")]).unwrap_err().contains("with a `/`"));
+    // A later duplicate, as an environment passed to execve may hold.
+    let duplicated = first_of([("PATH", bin.as_os_str()), ("LOCALE_ARCHIVE", OsStr::new("")), ("LOCALE_ARCHIVE", OsStr::new("/a"))].map(|(k, v)| (OsString::from(k), v.to_os_string())));
+    assert!(recipe(&duplicated).unwrap_err().contains("LOCALE_ARCHIVE is set"));
+    assert!(recipe(&vars(&bin, &[("LC_CTYPE", "/nested/zz_ZZ")])).unwrap_err().contains("with a `/`"));
 
-    // Through `make`: with LOCPATH set, initdb for the data directory and the reason in the log;
-    // without it, a template.
+    // Through `make`: with one set, initdb for the data directory and the reason in the log;
+    // without, a template.
     let root = super::root(&tmp.path().join("state"));
     fs::create_dir_all(tmp.path().join("staging")).unwrap();
-    let with_locpath = vars(&bin, &[("LOCPATH", tmp.path().to_str().unwrap())]);
-    let notes = super::make(Some(&root), "postgres:18", &tmp.path().join("staging/a"), &with_locpath).unwrap();
-    assert!(notes.len() == 1 && notes[0].starts_with("running initdb for this data directory: LOCPATH is set"), "{notes:?}");
-    assert!(tmp.path().join("staging/a/PG_VERSION").exists(), "initdb made it");
-    assert!(!root.exists() || dirs_in(&root).is_empty(), "no template for it");
-    let notes = super::make(Some(&root), "postgres:18", &tmp.path().join("staging/b"), &path_env(&bin)).unwrap();
+    for (name, value) in [("LOCPATH", "/usr/share/locale"), ("LOCALE_ARCHIVE", "/a")] {
+        let target = tmp.path().join("staging").join(name);
+        let notes = super::make(Some(&root), "postgres:18", &target, &vars(&bin, &[(name, value)])).unwrap();
+        assert!(notes.len() == 1 && notes[0].starts_with(&format!("running initdb for this data directory: {name} is set")), "{notes:?}");
+        assert!(target.join("PG_VERSION").exists(), "initdb made it");
+        assert!(!root.exists() || dirs_in(&root).is_empty(), "no template for it");
+    }
+    let notes = super::make(Some(&root), "postgres:18", &tmp.path().join("staging/plain"), &path_env(&bin)).unwrap();
     assert!(notes[0].contains("built now"), "{notes:?}");
 }
 
@@ -1380,11 +1337,9 @@ fn on_linux_locpath_makes_no_key_and_locale_archives_are_keyed() {
 fn off_linux_locpath_and_locale_archives_do_not_change_the_key() {
     let tmp = tempfile::tempdir().unwrap();
     let bin = fake_install(&tmp.path().join("install"), "#!/bin/sh\nexit 0\n");
-    let archive = tmp.path().join("locale-archive");
-    fs::write(&archive, "archive").unwrap();
     let text = |extra: &[(&str, &str)]| Recipe::new(&bin.join("initdb"), &vars(&bin, extra)).unwrap().text;
     let base = text(&[]);
-    for extra in [("LOCPATH", tmp.path().to_str().unwrap()), ("LOCPATH", ""), ("LOCPATH", "relative"), ("LOCALE_ARCHIVE", archive.to_str().unwrap()), ("LOCALE_ARCHIVE_2_27", "/nowhere")] {
+    for extra in [("LOCPATH", "/usr/share/locale"), ("LOCPATH", ""), ("LOCALE_ARCHIVE", "/a"), ("LOCALE_ARCHIVE", ""), ("LOCALE_ARCHIVE_2_27", "/a"), ("LOCALE_ARCHIVE_9_99", "relative")] {
         assert_eq!(text(&[extra]), base, "{extra:?}");
     }
 }

@@ -8,10 +8,10 @@
 //! and the `postgres` beside it (resolved path and file identity; the `postgres` first on PATH
 //! must be that file); the install those come from, as [`install_snapshot`] records it; the
 //! arguments; `LC_*`, `LANG` and `TZ`; `/etc/localtime`; the operating system release and, on
-//! Linux, the system C library and locale archive by file identity (see [`system`]) and the
-//! locale archives `LOCALE_ARCHIVE*` and NixOS's fallback point glibc at (see `locale_env`;
-//! with `LOCPATH` set there is no key); the user; the platform and [`FORMAT`]. A different key
-//! is another template; nothing is updated in place.
+//! Linux, the system C library and locale archive by file identity (see [`system`]) and
+//! NixOS's fallback archive (see `locale_env`; with a non-empty `LOCPATH` or `LOCALE_ARCHIVE*`
+//! there is no key); the user; the platform and [`FORMAT`]. A different key is another
+//! template; nothing is updated in place.
 //!
 //! - **Built once.** The first data directory that needs a template takes `<key>.lock`, runs
 //!   `initdb` into `.build-<key>-*`, flushes the marker it adds, records a digest of every entry
@@ -89,7 +89,8 @@ const USED: &str = "used";
 /// has no fixed list of names, so a lookup by name would not do.
 pub type Env = std::collections::BTreeMap<OsString, OsString>;
 /// Where NixOS's glibc looks for the locale archive when no `LOCALE_ARCHIVE_2_27` or
-/// `LOCALE_ARCHIVE` names one it can open, before `/usr/lib/locale/locale-archive`.
+/// `LOCALE_ARCHIVE` names one it can open, before `/usr/lib/locale/locale-archive`
+/// (nixpkgs' `nix-locale-archive.patch`).
 #[cfg(target_os = "linux")]
 const NIX_ARCHIVE: &str = "/run/current-system/sw/lib/locale/locale-archive";
 
@@ -98,13 +99,30 @@ pub fn process_env() -> Env {
     first_of(std::env::vars_os())
 }
 
-/// `vars` by name, the first of a name kept, as `getenv` finds it.
+/// `vars` by name, the first of a name kept, as `getenv` finds it; but for a variable that
+/// points glibc at other locale data ([`locale_data_var`]), one set anywhere, so a later
+/// duplicate that a shell would export instead is seen (and makes no key).
 fn first_of(vars: impl IntoIterator<Item = (OsString, OsString)>) -> Env {
     let mut env = Env::new();
     for (name, value) in vars {
-        env.entry(name).or_insert(value);
+        match env.entry(name) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(value);
+            }
+            std::collections::btree_map::Entry::Occupied(mut slot) => {
+                if locale_data_var(slot.key()) && slot.get().is_empty() {
+                    slot.insert(value);
+                }
+            }
+        }
     }
     env
+}
+
+/// `LOCPATH`, `LOCALE_ARCHIVE` or `LOCALE_ARCHIVE_*`: where glibc (NixOS's, for the archive)
+/// looks for locale data instead of the system's.
+fn locale_data_var(name: &OsStr) -> bool {
+    name == "LOCPATH" || name == "LOCALE_ARCHIVE" || name.as_encoded_bytes().starts_with(b"LOCALE_ARCHIVE_")
 }
 
 fn var(env: &Env, name: &str) -> Option<OsString> {
@@ -326,41 +344,17 @@ fn c_libraries(print: &mut Fingerprint, bases: &[&Path]) -> Result<usize, String
     Ok(found)
 }
 
-/// Whether this process may read `path`, as `initdb` started from it would: metadata alone can
-/// be read where the file cannot.
-#[cfg(any(target_os = "linux", test))]
-fn readable(path: &Path) -> Result<(), String> {
-    use std::os::unix::ffi::OsStrExt;
-    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| format!("{} holds a NUL", path.display()))?;
-    // SAFETY: `c` is a NUL-terminated path and only read; the id calls cannot fail.
-    let allowed = unsafe {
-        // As `setup::may_execute`: `access` checks the real ids, `open` the effective ones. They
-        // are the same unless stack runs set-id, and plain `access` works where a container's
-        // seccomp profile refuses the `faccessat2` that `AT_EACCESS` needs on Linux.
-        if libc::getuid() == libc::geteuid() && libc::getgid() == libc::getegid() {
-            libc::access(c.as_ptr(), libc::R_OK) == 0
-        } else {
-            libc::faccessat(libc::AT_FDCWD, c.as_ptr(), libc::R_OK, libc::AT_EACCESS) == 0
-        }
-    };
-    if allowed { Ok(()) } else { Err(format!("cannot read {}: {}", path.display(), std::io::Error::last_os_error())) }
-}
-
-/// Where the service's environment points glibc for locale data beyond the system's (see
-/// [`system`]): every `LOCALE_ARCHIVE` and `LOCALE_ARCHIVE_*` (NixOS's glibc reads
-/// `LOCALE_ARCHIVE_2_27` before `LOCALE_ARCHIVE`), by name, its value and the file it names, and
-/// `nix_archive`, where NixOS's glibc looks next ([`NIX_ARCHIVE`]); each as
-/// [`Fingerprint::entry`] records it and readable by this process ([`readable`]), or absent
-/// or empty (glibc skips it). `LOCPATH` set and empty is recorded apart from unset, though
-/// glibc ignores it as it does unset (one more template at most, relying on nothing).
-///
-/// No key when `LOCPATH` is set (glibc then searches its directories and the system's, through
-/// `locale.alias`, in ways not tracked here; the data directory is initialised by `initdb`,
-/// about half a second, instead of cloned); when an `LC_*` or `LANG` value holds a `/` (glibc
-/// looks for it below its locale directory, deeper than is keyed); for an archive path that is
-/// relative (the working directory is not keyed) or ends in `/` (no file glibc can open, and
-/// `lstat` would follow its last link); or one that cannot be read, or a link that dangles or
-/// loops.
+/// Locale data the service's environment points glibc at beyond the system's (see
+/// [`system`]), on Linux. No key when `LOCPATH` or any `LOCALE_ARCHIVE` or `LOCALE_ARCHIVE_*`
+/// (NixOS's glibc reads `LOCALE_ARCHIVE_2_27`, then `LOCALE_ARCHIVE`) is set and not empty:
+/// glibc then finds locale data by lookups (directories, `locale.alias`, secure-execution
+/// rules) not tracked here, so the data directory is initialised by `initdb`, about half a
+/// second, instead of cloned. One set and empty glibc ignores as unset (`open("")` fails and the
+/// next place is tried); it is recorded apart from unset all the same. No key either when a
+/// variable in [`ENV`] other than `TZ` holds a `/` (glibc looks for such a locale below its
+/// locale directory, deeper than is keyed). Otherwise `nix_archive`, where NixOS's glibc looks
+/// for the archive before the system's ([`NIX_ARCHIVE`]), as `system` records
+/// `/usr/lib/locale/locale-archive`.
 #[cfg(any(target_os = "linux", test))]
 fn locale_env(env: &Env, nix_archive: &Path) -> Result<String, String> {
     for name in ENV.iter().filter(|n| **n != "TZ") {
@@ -369,37 +363,18 @@ fn locale_env(env: &Env, nix_archive: &Path) -> Result<String, String> {
         }
     }
     let mut print = Fingerprint::default();
-    match env.get(OsStr::new("LOCPATH")) {
-        None => print.text.push_str("LOCPATH unset\n"),
-        Some(value) if value.is_empty() => print.text.push_str("LOCPATH empty\n"),
-        Some(_) => return Err("LOCPATH is set: glibc then finds locale data in ways Stack does not track".into()),
-    }
-    let mut record = |label: &str, path: &Path| -> Result<(), String> {
-        // glibc fails to open it and goes on to the next.
-        if path.as_os_str().is_empty() {
-            print.text.push_str(&format!("{label}\0empty\n"));
-            return Ok(());
-        }
-        if path.is_relative() {
-            return Err(format!("{label} names {}, relative to the working directory", path.display()));
-        }
-        if path.as_os_str().as_encoded_bytes().ends_with(b"/") {
-            return Err(format!("{label} names {}, which ends in `/`: not a file glibc can open", path.display()));
-        }
-        match fs::symlink_metadata(path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                print.text.push_str(&format!("{label}\0absent\n"));
-                Ok(())
-            }
-            _ => print.entry(label, path).and_then(|_| readable(path)),
-        }
-    };
-    let archives = env.iter().filter(|(name, _)| *name == "LOCALE_ARCHIVE" || name.as_encoded_bytes().starts_with(b"LOCALE_ARCHIVE_"));
-    for (name, value) in archives {
+    for (name, value) in env.iter().filter(|(name, _)| locale_data_var(name)) {
         let name = name.to_string_lossy();
-        record(&format!("{name}={value:?}"), Path::new(value))?;
+        if !value.is_empty() {
+            return Err(format!("{name} is set: glibc then finds locale data in ways Stack does not track"));
+        }
+        print.text.push_str(&format!("{name} empty\n"));
     }
-    record("NixOS archive", nix_archive)?;
+    if nix_archive.exists() {
+        print.entry("NixOS archive", nix_archive)?;
+    } else {
+        print.text.push_str("NixOS archive absent\n");
+    }
     Ok(print.text)
 }
 

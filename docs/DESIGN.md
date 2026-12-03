@@ -379,24 +379,24 @@ output (mise's answer when no release matches) is an error, not a version.
     (`uname`); on Linux every `libc.so.6`, `ld-musl-*` loader and `libc.musl-*` in `/lib`,
     `/lib64`, `/usr/lib`, `/usr/lib64` and their `*-linux-*` multiarch directories, and
     `/usr/lib/locale` with its `locale-archive`, by resolved path and identity, read from disk
-    because Stack's own Linux binaries are static musl; on Linux every `LOCALE_ARCHIVE` and
-    `LOCALE_ARCHIVE_*` in the service's environment (NixOS's glibc reads `LOCALE_ARCHIVE_2_27` first) with the file
-    it names, and `/run/current-system/sw/lib/locale/locale-archive` (where NixOS's glibc looks
-    next), by identity and readable by Stack, a path that does not exist recorded as absent, and
-    whether `LOCPATH` is unset or set and empty (glibc ignores it then, but it is keyed apart);
-    the user; the platform; a format version (`stack-pg-template-4`: a template recorded under
-    another is rebuilt, and removed by `stack gc`). No key is made, and `initdb` runs, when the
-    share directory or the `plpgsql` module is not found, a link dangles or loops, a PATH entry
-    before `initdb` is empty or relative, an install entry changed in the last 2 seconds, or
-    (Linux) no system C library is found or one of those library directories exists but cannot
-    be listed, an `LC_*` or `LANG` value holds a `/` (glibc looks for it below its locale
-    directory), a `LOCALE_ARCHIVE*` path is relative, ends in `/` or cannot be read, or
-    `LOCPATH` is set and not empty: glibc then searches its directories, the system's and
-    `locale.alias` in ways Stack does not track, so such a service pays a plain `initdb`, about
-    half a second per new data directory, instead of a clone. Locale data changing does not
-    delay keying as an install entry does. Not keyed: a C library a server finds through its
-    own `RPATH`, file contents (an edit in place shows only through the times it changes), and
-    the IPv6 lines `initdb` writes into `pg_hba.conf` depending on whether
+    because Stack's own Linux binaries are static musl; on Linux
+    `/run/current-system/sw/lib/locale/locale-archive` (NixOS's glibc looks there before
+    `/usr/lib/locale`), the same way, and which of `LOCPATH`, `LOCALE_ARCHIVE` and `LOCALE_ARCHIVE_*` are set
+    empty (glibc ignores them then, as unset); the user; the platform; a format version
+    (`stack-pg-template-4`: a template recorded under another is rebuilt, and removed by `stack
+    gc`). No key is made, and `initdb` runs, when the share directory or the `plpgsql` module is
+    not found, a link dangles or loops, a PATH entry before `initdb` is empty or relative, an
+    install entry changed in the last 2 seconds, or (Linux) no system C library is found or one
+    of those library directories exists but cannot be listed, a value of `LC_ALL`, `LC_COLLATE`,
+    `LC_CTYPE`, `LC_MESSAGES`, `LC_MONETARY`, `LC_NUMERIC`, `LC_TIME` or `LANG` holds a `/`
+    (glibc looks for that locale below its locale directory), or `LOCPATH`, `LOCALE_ARCHIVE` or
+    any `LOCALE_ARCHIVE_*` is set and not empty (any occurrence, duplicates included): glibc then
+    finds locale data in ways Stack does not track, so such services, typical Nix shells on Linux
+    among them since they export `LOCALE_ARCHIVE`, pay a plain `initdb`, about half a second per
+    new data directory, instead of a clone. Locale data changing does not delay keying as an
+    install entry does. Not keyed: a C library a server finds through its own `RPATH`, file
+    contents (an edit in place shows only through the times it changes), and the IPv6 lines
+    `initdb` writes into `pg_hba.conf` depending on whether
     `::1` resolved, which do not matter while the preset listens on 127.0.0.1 only. The key
     includes device numbers, so a volume renumbered across boots orphans its templates until
     `stack gc`.
