@@ -82,11 +82,12 @@ headers such as `Authorization`.
 Errors about a bundle layer show at most 200 characters of an entry name or archive error,
 counted after escaping control characters, ending in `...` when cut. The same holds for a path
 inside a pulled bundle when it is later hashed, checked for `.git` or `.stack`, or named by
-`paths.bin` (an error naming two such paths shows at most 200 characters of both together). A
-`bundle.toml` that fails to parse is quoted with its control characters escaped, in an excerpt of
-at most 100 characters of the line counted after escaping, and the caret still points at the
-reported line and column; when the parser's message is cut, what the field expected (such as
-`expected a sequence`) is kept and the value it echoes is shortened instead.
+`paths.bin` (an error naming two such paths shows at most 200 characters of both together), and
+for an unsupported tool option a bundle sets. A `bundle.toml` that fails to parse is quoted with
+its control characters escaped, in an excerpt of at most 100 characters of the line counted after
+escaping, and the caret still points at the reported line and column; when the parser's message
+is cut, what the field expected (such as `expected a sequence`) is kept and the value it echoes is
+shortened instead.
 
 ## References, digests and the cache
 
