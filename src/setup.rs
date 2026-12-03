@@ -491,9 +491,11 @@ mod tests {
             (206, b"partial-archive".as_slice(), false),
             (200, b"archive-bytes".as_slice(), true),
         ] {
+            // A rejected reply advertises 1 KiB more than it sends before closing, so reading its
+            // body would fail on EOF instead of passing.
             let mut response = format!(
                 "HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
+                body.len() + if expected_ok { 0 } else { 1024 }
             )
             .into_bytes();
             response.extend_from_slice(body);
@@ -511,7 +513,8 @@ mod tests {
 
         // The status that counts is the final one, after any redirect.
         let target = OneShotFixture::spawn(
-            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-6/100\r\nContent-Length: 7\r\nConnection: close\r\n\r\npartial".to_vec(),
+            // Advertises a body and closes after the headers: reading it would fail on EOF.
+            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-1023/4096\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n".to_vec(),
         );
         let redirect = OneShotFixture::spawn(
             format!("HTTP/1.1 302 Found\r\nLocation: http://{}/mise.tar.gz\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", target.addr)
