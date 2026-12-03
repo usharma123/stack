@@ -170,13 +170,12 @@ pub fn is_digest(value: &str) -> bool {
 }
 
 /// `value`, checked to be a digest (see [`is_digest`]); `code` and `what` (where it came from)
-/// make the error otherwise, which shows at most a bounded, escaped part of the value.
+/// make the error otherwise, which shows the value escaped and bounded (see [`shown_archive_text`]).
 pub fn digest(value: &str, code: &'static str, what: &str) -> Result<()> {
     if is_digest(value) {
         return Ok(());
     }
-    let shown: String = value.chars().take(80).collect();
-    Err(StackError::new(code, format!("{what} is not a sha256 digest: \"{}\"", shown.escape_debug()))
+    Err(StackError::new(code, format!("{what} is not a sha256 digest: \"{}\"", shown_archive_text(value)))
         .hint("a digest is sha256: followed by 64 lowercase hex digits"))
 }
 
@@ -1993,7 +1992,15 @@ mod tests {
         }
         // A value is shown bounded and escaped.
         let err = digest(&format!("x\u{1b}[31m{}", "y".repeat(500)), "oci_failed", "it").unwrap_err();
-        assert!(!err.message.contains('\u{1b}') && err.message.len() < 200, "{}", err.message);
+        let shown = err.message.strip_prefix("it is not a sha256 digest: \"").and_then(|m| m.strip_suffix('"')).unwrap();
+        assert!(!shown.contains('\u{1b}') && shown.chars().count() <= MAX_SHOWN_ARCHIVE_TEXT && shown.ends_with("..."), "{shown}");
+        // The limit counts escaped characters: 80 DEL characters, 480 once escaped, are cut.
+        let err = digest(&"\u{7f}".repeat(80), "bundle_invalid", "the layer").unwrap_err();
+        let shown = err.message.strip_prefix("the layer is not a sha256 digest: \"").and_then(|m| m.strip_suffix('"')).unwrap();
+        assert_eq!(shown, format!("{}...", "\\u{7f}".repeat((MAX_SHOWN_ARCHIVE_TEXT - 3) / 6)));
+        // A short value reads as before.
+        let err = digest("sha256:abc\"", "lock_invalid", "the digest").unwrap_err();
+        assert_eq!(err.message, "the digest is not a sha256 digest: \"sha256:abc\\\"\"");
         for good in ["ghcr.io/acme/pybase:1.0.0", "localhost:5000/a/b-c/d__e:v_1.2-rc", "127.0.0.1:5000/x:Latest", "[::1]:5000/x:1"] {
             assert!(Reference::parse(good).is_ok(), "{good}");
         }
