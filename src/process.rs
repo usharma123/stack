@@ -1704,13 +1704,25 @@ const SESSION_END_LIMIT: Duration = Duration::from_secs(2);
 #[cfg(unix)]
 const REFUSED_RESCAN_GRACE: Duration = Duration::from_millis(250);
 
-/// A run of passes whose only outcome was a retryable refusal: when the first one ended, the
-/// first refusal's reason, and the members the latest pass still listed.
+/// An unresolved retryable refusal of the primary group: when the first pass of the run that got
+/// it ended, the first refusal's reason, the members the latest pass listed, and whether that
+/// pass got nothing but the refusal (no signal delivered and no member found gone elsewhere).
+/// Progress elsewhere in the session does not resolve it; only a pass that no longer gets it does.
 #[cfg(unix)]
 struct Refusal {
     since: Instant,
     reason: String,
     pids: Vec<u32>,
+    only: bool,
+}
+
+/// `reason` prefixed with an unresolved refusal's reason, so neither is lost.
+#[cfg(unix)]
+fn after_refusal(refused: Option<&Refusal>, reason: String) -> String {
+    match refused {
+        Some(r) => format!("{}; {reason}", r.reason),
+        None => reason,
+    }
 }
 
 /// Core bounded session sweep loop, parameterized by clock, waitability, enumeration, and
@@ -1730,8 +1742,8 @@ fn end_session_with_clock(
     // Require two consecutive complete empty scans so a fork racing the initial kill or a prior
     // pass's kill is less likely to be mistaken for an empty session.
     let mut empty_passes: u8 = 0;
-    // Set while every pass since a retryable refusal refused again; reset by an empty scan or a
-    // pass that delivered a signal or found a member gone.
+    // Set while every pass since a retryable refusal got it again, whatever else the pass did;
+    // reset by a pass that did not get it (an empty scan, or the primary group signalled or gone).
     let mut refused: Option<Refusal> = None;
 
     loop {
@@ -1759,10 +1771,17 @@ fn end_session_with_clock(
                 pids: Vec::new(),
             };
         }
-        let mut scan = match list(deadline) {
+        // A rescan after a pass that got nothing but the refusal is bounded by what is left of the
+        // grace too, so it cannot overrun it.
+        let scan_deadline = match &refused {
+            Some(r) if r.only => deadline.min(r.since + REFUSED_RESCAN_GRACE),
+            _ => deadline,
+        };
+        let mut scan = match list(scan_deadline) {
             Ok(scan) => scan,
             Err(reason) => {
-                return Cleanup::Unverifiable { reason, pids: Vec::new() };
+                let pids = refused.as_ref().map(|r| r.pids.clone()).unwrap_or_default();
+                return Cleanup::Unverifiable { reason: after_refusal(refused.as_ref(), reason), pids };
             }
         };
         // Exclude ONLY the verified helper process itself (matching both PID and start time).
@@ -1817,7 +1836,7 @@ fn end_session_with_clock(
         if now() >= deadline {
             let pids = combined_pids(&[], &scan.unreadable_pids);
             return if let Some(reason) = scan.incomplete {
-                Cleanup::Unverifiable { reason, pids }
+                Cleanup::Unverifiable { reason: after_refusal(refused.as_ref(), reason), pids }
             } else if let Some(Refusal { reason, .. }) = refused {
                 Cleanup::Unverifiable { reason, pids }
             } else {
@@ -1838,7 +1857,7 @@ fn end_session_with_clock(
             let Some(remaining) = deadline.checked_duration_since(now()).filter(|r| !r.is_zero()) else {
                 let pids = combined_pids(&gone_pids, &scan.unreadable_pids);
                 return if let Some(reason) = scan.incomplete {
-                    Cleanup::Unverifiable { reason, pids }
+                    Cleanup::Unverifiable { reason: after_refusal(refused.as_ref(), reason), pids }
                 } else if let Some(reason) = refused.map(|r| r.reason).or(retryable_reason) {
                     Cleanup::Unverifiable { reason, pids }
                 } else if idx > 0 && (delivered_any || gone_any) {
@@ -1895,35 +1914,46 @@ fn end_session_with_clock(
         // denied on every member), stop at once and report unconfirmed cleanup instead of
         // spinning out the full budget.
         //
-        // A retryable refusal alone (a member the scan listed may have exited before the primary
-        // group kill) is neither: rescan until it clears, or until REFUSED_RESCAN_GRACE has passed
-        // since the first refusal of the streak, then report unconfirmed cleanup with its reason.
-        if delivered_any || gone_any {
-            refused = None;
-        } else if let Some(reason) = unbound_reason {
-            return Cleanup::Unverifiable {
-                reason,
-                pids: combined_pids(&gone_pids, &scan.unreadable_pids),
-            };
-        } else if let Some(reason) = retryable_reason {
-            let pids = combined_pids(&gone_pids, &scan.unreadable_pids);
-            let at = now();
-            let (since, reason) = refused.take().map_or((at, reason), |r| (r.since, r.reason));
-            if at.saturating_duration_since(since) >= REFUSED_RESCAN_GRACE {
-                return Cleanup::Unverifiable { reason, pids };
+        // A retryable refusal of the primary group (a member the scan listed may have exited
+        // before the kill) is neither. It stays unresolved until a pass no longer gets it, whatever
+        // else that pass signalled, and every deadline exit reports it. Its grace runs from the
+        // first refusal and is not restarted by progress elsewhere; while other members are still
+        // being signalled the sweep goes on, and the first pass after the grace that gets nothing
+        // but the refusal ends the sweep unconfirmed with its reason.
+        let progress = delivered_any || gone_any;
+        let at = now();
+        refused = match retryable_reason {
+            Some(reason) => {
+                let (since, reason) = refused.take().map_or((at, reason), |r| (r.since, r.reason));
+                let pids = combined_pids(&gone_pids, &scan.unreadable_pids);
+                Some(Refusal { since, reason, pids, only: !progress && unbound_reason.is_none() })
             }
-            refused = Some(Refusal { since, reason, pids });
-        } else if let Some(reason) = scan.incomplete.take() {
-            return Cleanup::Unverifiable {
-                reason,
-                pids: combined_pids(&gone_pids, &scan.unreadable_pids),
-            };
+            None => None,
+        };
+        if !progress {
+            if let Some(reason) = unbound_reason {
+                return Cleanup::Unverifiable {
+                    reason,
+                    pids: combined_pids(&gone_pids, &scan.unreadable_pids),
+                };
+            }
+            if let Some(r) = refused.take_if(|r| at.saturating_duration_since(r.since) >= REFUSED_RESCAN_GRACE) {
+                return Cleanup::Unverifiable { reason: r.reason, pids: r.pids };
+            }
+            if refused.is_none() {
+                if let Some(reason) = scan.incomplete.take() {
+                    return Cleanup::Unverifiable {
+                        reason,
+                        pids: combined_pids(&gone_pids, &scan.unreadable_pids),
+                    };
+                }
+            }
         }
 
         if now() >= deadline {
             let pids = combined_pids(&gone_pids, &scan.unreadable_pids);
             return if let Some(reason) = scan.incomplete {
-                Cleanup::Unverifiable { reason, pids }
+                Cleanup::Unverifiable { reason: after_refusal(refused.as_ref(), reason), pids }
             } else if let Some(Refusal { reason, .. }) = refused {
                 Cleanup::Unverifiable { reason, pids }
             } else if delivered_any || gone_any {
@@ -7610,6 +7640,109 @@ mod tests {
         assert_eq!((scans, checks.get()), (1, 3));
         assert_eq!(outcome, Cleanup::Unverifiable { reason: reason.clone(), pids: vec![201] });
 
+        // 3d. Progress elsewhere in the session does not resolve the refusal: the primary group
+        //     keeps refusing while a secondary member is signalled each pass, and the budget
+        //     expiring before the next pass signals still reports the refusal, not StillRunning.
+        let clock = Cell::new(base);
+        let outcome = end_session_with_clock(
+            None,
+            Duration::from_millis(200),
+            || clock.get(),
+            || Waitability::Waitable,
+            |_| {
+                step(&clock, 50);
+                clean(vec![in_primary(201), in_secondary(301)])
+            },
+            |m, _| if m.pid == 201 { refused() } else { SessionSignal::Delivered },
+        );
+        assert_eq!(outcome, Cleanup::Unverifiable { reason: reason.clone(), pids: vec![201, 301] });
+        //     The same with the secondary member found gone instead of signalled.
+        let clock = Cell::new(base);
+        let outcome = end_session_with_clock(
+            None,
+            Duration::from_millis(200),
+            || clock.get(),
+            || Waitability::Waitable,
+            |_| {
+                step(&clock, 50);
+                clean(vec![in_primary(201), in_secondary(301)])
+            },
+            |m, _| if m.pid == 201 { refused() } else { SessionSignal::Gone },
+        );
+        //     (both were listed by the scan that met the deadline)
+        assert_eq!(outcome, Cleanup::Unverifiable { reason: reason.clone(), pids: vec![201, 301] });
+
+        // 3e. The grace runs from the first refusal through passes that made progress elsewhere:
+        //     the sweep goes on while the secondary member is still signalled (scans 1-8, past the
+        //     grace), and the first pass with nothing but the refusal ends it (scan 9) instead of
+        //     starting a new grace. Those scans get the overall deadline, as no pass was refusal-only.
+        let clock = Cell::new(base);
+        let mut deadlines = Vec::new();
+        let outcome = end_session_with_clock(
+            None,
+            Duration::from_secs(2),
+            || clock.get(),
+            || Waitability::Waitable,
+            |d| {
+                deadlines.push(d);
+                step(&clock, 50);
+                clean(if deadlines.len() <= 8 { vec![in_primary(201), in_secondary(301)] } else { vec![in_primary(201)] })
+            },
+            |m, _| if m.pid == 201 { refused() } else { SessionSignal::Delivered },
+        );
+        assert_eq!(outcome, Cleanup::Unverifiable { reason: reason.clone(), pids: vec![201] });
+        assert_eq!(deadlines.len(), 9, "the grace must not restart after progress elsewhere");
+        assert!(deadlines.iter().all(|&d| d == base + Duration::from_secs(2)), "{deadlines:?}");
+
+        //     A pass that no longer gets the refusal resolves it, even one that signalled something
+        //     else: the refusal on scan 3 starts a new grace (scans 200ms apart).
+        let clock = Cell::new(base);
+        let mut scans = 0u32;
+        let outcome = end_session_with_clock(
+            None,
+            Duration::from_secs(2),
+            || clock.get(),
+            || Waitability::Waitable,
+            |_| {
+                scans += 1;
+                step(&clock, 200);
+                clean(match scans {
+                    1 => vec![in_primary(201), in_secondary(301)],
+                    2 => vec![in_secondary(301)],
+                    _ => vec![in_primary(201)],
+                })
+            },
+            |m, _| if m.pid == 201 { refused() } else { SessionSignal::Delivered },
+        );
+        assert_eq!(outcome, Cleanup::Unverifiable { reason: reason.clone(), pids: vec![201] });
+        assert_eq!(scans, 5);
+
+        // 3f. A rescan after a refusal-only pass is bounded by the grace, and when it fails the
+        //     result keeps the refusal and the members last listed next to the scan's error.
+        let clock = Cell::new(base);
+        let mut deadlines = Vec::new();
+        let outcome = end_session_with_clock(
+            None,
+            Duration::from_secs(2),
+            || clock.get(),
+            || Waitability::Waitable,
+            |d| {
+                deadlines.push(d);
+                step(&clock, 50);
+                if deadlines.len() == 1 {
+                    clean(vec![in_primary(201)])
+                } else {
+                    Err("cleanup budget elapsed during session enumeration".into())
+                }
+            },
+            |_, _| refused(),
+        );
+        assert_eq!(deadlines, vec![base + Duration::from_secs(2), base + Duration::from_millis(50) + REFUSED_RESCAN_GRACE]);
+        assert_eq!(
+            outcome,
+            Cleanup::Unverifiable { reason: format!("{reason}; cleanup budget elapsed during session enumeration"), pids: vec![201] }
+        );
+
         // 4. A hard refusal in the same pass still fails fast, as before.
         let mut scans = 0u32;
         let outcome = end_session_with_clock(
@@ -7669,8 +7802,17 @@ mod tests {
         unsafe {
             command.pre_exec(|| if libc::setsid() < 0 { Err(io::Error::last_os_error()) } else { Ok(()) });
         }
-        let mut child = command.spawn().expect("spawn session leader");
-        let leader = child.id();
+        // Reaps the leader through its owned handle however the test ends, also when it fails
+        // before the final wait (`kill` and `wait` do nothing once it is reaped).
+        struct Reaped(std::process::Child);
+        impl Drop for Reaped {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut child = Reaped(command.spawn().expect("spawn session leader"));
+        let leader = child.0.id();
         // Block until the leader has exited, leaving it unreaped (WNOWAIT): no sleeping.
         loop {
             // SAFETY: waitid only writes the zeroed siginfo; WNOWAIT leaves the child waitable.
@@ -7696,7 +7838,7 @@ mod tests {
                 crate::procinfo::in_session_before(leader, Some(deadline))
             }
         });
-        let reaped = child.wait();
+        let reaped = child.0.wait();
 
         assert_eq!(raw, (-1, Some(libc::EPERM)), "an exited, unreaped leader's group must refuse SIGKILL with EPERM");
         assert_eq!(outcome, Cleanup::Confirmed);
