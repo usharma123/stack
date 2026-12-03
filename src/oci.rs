@@ -18,7 +18,7 @@
 //! and a manifest's layer. A cached bundle is reused only with evidence tying it to the manifest
 //! asked for (see [`Client::pull`] and `source::fetch_oci`).
 
-use crate::error::{io_error, shown_archive_text, shown_archive_text_within, Result, StackError, MAX_SHOWN_ARCHIVE_TEXT};
+use crate::error::{io_error, shown_archive_display, shown_archive_text, shown_archive_text_within, Result, StackError, MAX_SHOWN_ARCHIVE_TEXT};
 use crate::hash::{is_executable, list_files, sha256_hex};
 use crate::state::FileLock;
 use flate2::{Compression, GzBuilder};
@@ -79,6 +79,15 @@ pub const EXTRACT_LIMITS: ExtractLimits = ExtractLimits {
 
 /// Tar headers, long names and padding allowed per entry beyond file contents.
 const ENTRY_OVERHEAD: u64 = 8 * 1024;
+/// Longest path of a pulled layer entry within the bundle (normalized, relative to its root):
+/// Linux's `PATH_MAX`. Below the cache directory a longer one could not be unpacked anyway, and
+/// refusing it first keeps tar from naming it in an error. Publishing does not check it.
+const MAX_ENTRY_PATH: usize = 4096;
+
+/// Why layer entry path `rel` is refused as longer than [`MAX_ENTRY_PATH`], if it is.
+fn entry_path_too_long(rel: &Path) -> Option<String> {
+    (rel.as_os_str().len() > MAX_ENTRY_PATH).then(|| format!("is longer than {MAX_ENTRY_PATH} bytes"))
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Reference {
@@ -1663,7 +1672,8 @@ fn remove_tree(path: &Path) {
 }
 
 /// Unpack only regular files and directories, within `limits`, refusing any entry that would
-/// land outside `into`, inside a directory the content hash excludes, or under a non-UTF-8 name. The whole gzip stream is then read through the same budget: its length
+/// land outside `into`, inside a directory the content hash excludes, under a non-UTF-8 name, or
+/// under a path too long to unpack (see [`MAX_ENTRY_PATH`]). The whole gzip stream is then read through the same budget: its length
 /// and CRC must check out, anything after the tar end marker must be zero padding, and nothing
 /// may follow the single gzip member.
 fn extract(blob: &[u8], into: &Path, limits: ExtractLimits) -> Result<()> {
@@ -1689,7 +1699,7 @@ fn extract(blob: &[u8], into: &Path, limits: ExtractLimits) -> Result<()> {
         if exceeded.get() {
             too_large(format!("{} bytes when expanded", limits.bytes))
         } else {
-            StackError::new("bundle_invalid", format!("cannot extract layer: {}", shown_archive_text(&e.to_string())))
+            StackError::new("bundle_invalid", format!("cannot extract layer: {}", shown_archive_display(&e)))
         }
     };
     let malformed = |what: &str| StackError::new("bundle_invalid", format!("layer {what}"));
@@ -1739,6 +1749,11 @@ fn extract(blob: &[u8], into: &Path, limits: ExtractLimits) -> Result<()> {
                 }
                 _ => {}
             }
+        }
+        // Refused here rather than left to fail inside tar, whose error would carry the whole
+        // destination path.
+        if let Some(why) = entry_path_too_long(&relative) {
+            return Err(malformed(&format!("entry {} {why}", shown_archive_text(&path.to_string_lossy()))));
         }
         if kind.is_dir() {
             // Created with default permissions, not the archived mode: a directory without
@@ -4862,6 +4877,70 @@ mod diagnostic_tests {
         assert_eq!(err.code, "bundle_invalid", "{label}: {err:?}");
         assert!(!err.message.chars().any(char::is_control), "{label}: {:?}", err.message);
         assert!(err.message.chars().count() <= fixed + MAX_SHOWN_ARCHIVE_TEXT, "{label}: {} characters", err.message.chars().count());
+    }
+
+    #[test]
+    fn layer_entry_paths_longer_than_4096_bytes_are_refused_before_tar_unpacks_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let into = dir.path().join("bundle");
+        fs::create_dir(&into).unwrap();
+        let fixed = "layer entry  is longer than 4096 bytes".len();
+        // A 16 KiB name, as a GNU long-name header carries it.
+        let err = extract(&layer_named(format!("\x1b[2J{}", "n".repeat(16 * 1024)).as_bytes()), &into, EXTRACT_LIMITS).unwrap_err();
+        assert_terminal_safe(&err, "long name", fixed);
+        assert!(err.message.starts_with("layer entry \\u{1b}[2Jnnn") && err.message.ends_with("nnn... is longer than 4096 bytes"), "{}", err.message);
+        // Short names in a long path.
+        let deep = vec!["d".repeat(200); 21].join("/");
+        let err = extract(&layer_named(deep.as_bytes()), &into, EXTRACT_LIMITS).unwrap_err();
+        assert_terminal_safe(&err, "long path", fixed);
+        assert!(err.message.ends_with("ddd... is longer than 4096 bytes"), "{}", err.message);
+        // Neither reached tar's unpacking, which would have named the destination.
+        assert!(!err.message.contains("failed to unpack") && !err.message.contains(&*into.to_string_lossy()), "{}", err.message);
+        assert_eq!(fs::read_dir(&into).unwrap().count(), 0, "nothing was unpacked");
+        // A path within the limit is left to tar: unpacked where the platform allows it, or
+        // refused by tar (macOS allows 1024 bytes) with its error bounded like any other.
+        let fits = format!("{}/{}", vec!["d".repeat(200); 19].join("/"), "f".repeat(255));
+        assert_eq!(fits.len(), 4074);
+        let fitting = dir.path().join("fitting");
+        fs::create_dir(&fitting).unwrap();
+        match extract(&layer_named(fits.as_bytes()), &fitting, EXTRACT_LIMITS) {
+            Ok(()) => assert!(fitting.join(&fits).is_file()),
+            Err(e) => {
+                let shown = e.message.strip_prefix("cannot extract layer: ").unwrap_or_else(|| panic!("{}", e.message));
+                assert!(shown.chars().count() <= MAX_SHOWN_ARCHIVE_TEXT, "{} characters: {shown}", shown.chars().count());
+                assert!(!e.message.chars().any(char::is_control), "{:?}", e.message);
+            }
+        }
+    }
+
+    #[test]
+    fn the_layer_path_limit_is_4096_bytes_of_the_normalized_path() {
+        assert_eq!(entry_path_too_long(Path::new(&"a".repeat(4096))), None);
+        assert_eq!(entry_path_too_long(Path::new(&"a".repeat(4097))).as_deref(), Some("is longer than 4096 bytes"));
+        // Separators count; a multibyte name counts in bytes.
+        let deep = format!("{}/{}", "d".repeat(2047), "é".repeat(1024));
+        assert_eq!(deep.len(), 4096);
+        assert_eq!(entry_path_too_long(Path::new(&deep)), None);
+        assert!(entry_path_too_long(Path::new(&format!("{deep}x"))).is_some());
+    }
+
+    #[test]
+    fn long_names_a_file_system_allows_are_archived_and_extracted() {
+        let source = tempfile::tempdir().unwrap();
+        // 255 ASCII bytes; and 128 `é`, 256 bytes, which APFS allows (its limit counts characters).
+        let mut names = vec!["a".repeat(255)];
+        let wide = "é".repeat(128);
+        match fs::write(source.path().join(&wide), b"wide") {
+            Ok(()) => names.push(wide),
+            Err(e) => eprintln!("skipped the 256-byte name: this file system cannot create it ({e})"),
+        }
+        fs::write(source.path().join(&names[0]), b"ascii").unwrap();
+        let blob = archive(source.path()).unwrap();
+        let into = tempfile::tempdir().unwrap();
+        extract(&blob, into.path(), EXTRACT_LIMITS).unwrap();
+        for name in &names {
+            assert_eq!(fs::read(into.path().join(name)).unwrap(), fs::read(source.path().join(name)).unwrap(), "{name}");
+        }
     }
 
     #[test]

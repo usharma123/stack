@@ -62,6 +62,11 @@ platform: `.Git`, `.GIT` and `.Stack` are the same directories there, so a repos
 or Stack's own state is never hashed or published under another spelling (Unicode letters that
 fold to these and the code points HFS+ ignores in names are folded too, as Git does).
 
+A pulled OCI layer containing a file whose path inside the bundle (normalized, relative to the
+bundle root) is longer than 4096 bytes is refused with `bundle_invalid` before it is unpacked.
+`stack publish` does not check this; an ordinary publish on a supported platform cannot produce
+such a path, which would take a hand-built archive.
+
 If a local path bundle previously hashed one of those names, run `stack compile` to record the
 new hash. If a Git bundle reports `content_hash_mismatch` after this change, remove its
 `[[bundle]]` entry from `stack.lock` and run `stack compile` to record the hash again.
