@@ -162,6 +162,8 @@ fn download(url: &str) -> Result<Vec<u8>> {
 /// HTTPS only, for every hop: a redirect to plain HTTP is refused before it is requested, so a
 /// signed download location never crosses the network in the clear.
 fn download_config() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
+    // As for registry requests (see `oci::Client`): `ureq` and `ureq_proto` must stay below
+    // trace under any logger, or signed redirect locations reach the log.
     ureq::Agent::config_builder()
         .timeout_global(Some(DOWNLOAD_TIMEOUT))
         .timeout_connect(Some(std::time::Duration::from_secs(30)))

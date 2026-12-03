@@ -74,6 +74,11 @@ when cut, like other untrusted text in errors; an empty reply shows the status a
 way Stack decodes at most 1 KiB of the reply and hands at most 16 KiB more of the connection's
 bytes to the decoder than arrived with its headers, compressed or not.
 
+Stack installs no logger for the HTTP library it uses. A program that embeds Stack and installs a
+`log` logger must keep the `ureq` and `ureq_proto` targets below trace level: at trace they can
+log unredacted HTTP traffic, including request paths and queries, redirect locations and request
+headers such as `Authorization`.
+
 Errors about a bundle layer show at most 200 characters of an entry name or archive error,
 counted after escaping control characters, ending in `...` when cut. The same holds for a path
 inside a pulled bundle when it is later hashed, checked for `.git` or `.stack`, or named by

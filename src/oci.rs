@@ -224,6 +224,11 @@ impl Default for Client {
 
 impl Client {
     fn with_resolver(resolver: impl ureq::unversioned::resolver::Resolver) -> Self {
+        // Stack installs no `log` logger, so ureq's own logging goes nowhere. At trace level
+        // ureq can log full request paths and queries and `Location` values, and ureq-proto
+        // the raw HTTP bytes it handles, request headers such as `Authorization` included: a
+        // program embedding Stack with a logger installed must keep `ureq` and `ureq_proto`
+        // below trace.
         // Handle redirects explicitly so they cannot carry auth to another origin.
         let config = ureq::Agent::config_builder()
             .max_redirects(0)
