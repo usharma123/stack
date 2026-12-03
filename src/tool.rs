@@ -93,6 +93,8 @@ impl ToolSpec {
         let mut options = ToolOptions::new();
         for (key, value) in table.iter().filter(|(k, _)| *k != "version") {
             let Some(allowed) = ALLOWED.iter().find(|a| a.key == key) else {
+                // A fetched bundle's key is shown escaped and bounded, like other bundle text.
+                let key = if origin.starts_with("bundle:") { crate::error::shown_archive_text(key) } else { key.clone() };
                 return Err(invalid(format!("option `{key}` is not supported")));
             };
             if !(allowed.eligible)(name) {
@@ -304,6 +306,27 @@ mod tests {
         let fnox = parse("fnox", "{ version = \"1.39.0\", identity = \"https://ci/x\" }").unwrap();
         assert!(fnox.needs_packslip_backend("fnox"));
         assert!(!parse("fnox", "\"1.39.0\"").unwrap().needs_packslip_backend("fnox"));
+    }
+
+    #[test]
+    fn an_unsupported_option_from_a_bundle_is_shown_escaped_and_bounded() {
+        let cap = crate::error::MAX_SHOWN_ARCHIVE_TEXT;
+        let in_origin = |text: &str, origin: &str| {
+            let doc: toml::Table = toml::from_str(&format!("v = {text}")).unwrap();
+            ToolSpec::parse("jq", &doc["v"], origin).unwrap_err()
+        };
+        let hostile = format!("{{ version = \"1\", \"\\tx\\u001b[31m{}\" = true }}", "k".repeat(300));
+        let err = in_origin(&hostile, "bundle:b");
+        assert!(!err.message.contains(|c: char| c.is_control()), "{:?}", err.message);
+        assert!(!serde_json::to_string(&err).unwrap().contains("\\u001b"), "no raw escape reaches the JSON");
+        let shown = err.message.strip_prefix("tools.jq in bundle:b: option `").and_then(|m| m.strip_suffix("` is not supported")).unwrap();
+        assert!(shown.starts_with("\\tx\\u{1b}[31mkkk") && shown.ends_with("..."), "{shown}");
+        assert!(shown.chars().count() <= cap, "{}", shown.chars().count());
+        // An ordinary key reads as it always did, from a bundle or the project.
+        for origin in ["bundle:b", "project"] {
+            let err = in_origin("{ version = \"1\", pin = \"x\" }", origin);
+            assert_eq!(err.message, format!("tools.jq in {origin}: option `pin` is not supported"));
+        }
     }
 
     #[test]
