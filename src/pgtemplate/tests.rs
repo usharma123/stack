@@ -86,11 +86,35 @@ fn pg_bins() -> Vec<PathBuf> {
     bins
 }
 
+/// Of [`pg_bins`], those of a release whose `pg_control` layout Stack verified (its major, as
+/// `postgres --version` reports it, in [`LAYOUTS`]): the template tests assert what Stack does
+/// with a template, which it builds for no other. Each one left out is said why, as the second.
+fn verified_pg_bins() -> (Vec<PathBuf>, Vec<String>) {
+    let majors: Vec<u32> = LAYOUTS.iter().map(|l| l.major).collect();
+    let (mut verified, mut others) = (Vec::new(), Vec::new());
+    for bin in pg_bins() {
+        let out = std::process::Command::new(bin.join("postgres")).arg("--version").output();
+        let reported = out.as_ref().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_else(|e| e.to_string());
+        match crate::supervisor::parse_major(&reported).and_then(|m| m.parse::<u32>().ok()) {
+            Some(major) if majors.contains(&major) => verified.push(bin),
+            _ => others.push(format!("{} ({reported:?}), whose pg_control layout Stack has not verified (verified majors: {majors:?})", bin.display())),
+        }
+    }
+    (verified, others)
+}
+
 macro_rules! pg_or_skip {
     () => {{
-        let bins = pg_bins();
+        let (bins, others) = verified_pg_bins();
+        for other in &others {
+            eprintln!("not testing {other}");
+        }
         if bins.is_empty() {
-            eprintln!("skipping: no Postgres with initdb, psql, pg_controldata, pg_checksums and pg_waldump in mise's installs or on PATH");
+            if others.is_empty() {
+                eprintln!("skipping: no Postgres with initdb, psql, pg_controldata, pg_checksums and pg_waldump in mise's installs or on PATH");
+            } else {
+                eprintln!("SKIPPING, NOT A PASS: the only Postgres found is of a release without a verified layout: {}", others.join("; "));
+            }
             return;
         }
         bins
@@ -121,25 +145,36 @@ fn tool(bin: &Path, name: &str, args: &[&str]) -> std::process::Output {
 }
 
 /// A server this test started, stopped with `SIGINT` when dropped (a killed Postgres leaks its
-/// System V shared memory segment).
-struct Server(std::process::Child);
+/// System V shared memory segment), and the file its log goes to.
+struct Server(std::process::Child, tempfile::NamedTempFile);
 
 impl Server {
+    /// Start Postgres on `data` and wait until it accepts connections: until its log says it is
+    /// ready, after any crash recovery, which a loaded machine can take long over (a watchdog
+    /// of 60 s, whose failure shows the log).
     fn start(bin: &Path, data: &Path) -> (Self, u16) {
         let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let log = tempfile::NamedTempFile::new().unwrap();
         let child = std::process::Command::new(bin.join("postgres"))
             .args(["-D", data.to_str().unwrap(), "-p", &port.to_string(), "-h", "127.0.0.1", "-k", ""])
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
+            .stderr(log.reopen().unwrap())
             .spawn()
             .unwrap();
-        let server = Self(child);
-        let until = Instant::now() + Duration::from_secs(30);
-        while TcpStream::connect(("127.0.0.1", port)).is_err() {
-            assert!(Instant::now() < until, "postgres in {} did not listen", data.display());
+        let mut server = Self(child, log);
+        let until = Instant::now() + Duration::from_secs(60);
+        loop {
+            let late = Instant::now() >= until;
+            let log = fs::read_to_string(server.1.path()).unwrap_or_default();
+            if log.contains("database system is ready to accept connections") && TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                return (server, port);
+            }
+            if let Some(status) = server.0.try_wait().unwrap() {
+                panic!("postgres in {} exited ({status}) before it was ready:\n{log}", data.display());
+            }
+            assert!(!late, "postgres in {} was not ready within 60 s:\n{log}", data.display());
             std::thread::sleep(Duration::from_millis(20));
         }
-        (server, port)
     }
 
     fn stop(mut self) {
@@ -474,6 +509,27 @@ fn whole_second_times_wait_and_a_held_build_lock_times_out_to_initdb() {
 }
 
 // ---- without a server ----------------------------------------------------------------------
+
+#[test]
+fn a_coarse_template_is_cloned_only_once_settle_has_passed_since_its_newest_entry() {
+    let newest = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let at = |age: Duration| newest + age;
+    let tick = Duration::from_nanos(1);
+    // On a filesystem with whole-second times, by another start: refused until SETTLE has
+    // passed, and while the newest entry is from a time not yet past.
+    assert!(unsettled_coarse(true, false, newest, newest - Duration::from_secs(1)), "from the future");
+    assert!(unsettled_coarse(true, false, newest, newest - tick), "from the future");
+    assert!(unsettled_coarse(true, false, newest, at(Duration::ZERO)), "age 0");
+    assert!(unsettled_coarse(true, false, newest, at(SETTLE - tick)), "just below SETTLE");
+    assert!(!unsettled_coarse(true, false, newest, at(SETTLE)), "exactly SETTLE");
+    assert!(!unsettled_coarse(true, false, newest, at(SETTLE + tick)), "just above SETTLE");
+    // Fine times, or the template this start built: never refused for its age.
+    for now in [newest - tick, at(Duration::ZERO), at(SETTLE - tick), at(SETTLE), at(SETTLE + tick)] {
+        assert!(!unsettled_coarse(false, false, newest, now), "fine times at {now:?}");
+        assert!(!unsettled_coarse(true, true, newest, now), "built now at {now:?}");
+        assert!(!unsettled_coarse(false, true, newest, now), "fine times, built now at {now:?}");
+    }
+}
 
 /// A minimal `pg_control` of `layout` (system identifier `id`, its checksum at the layout's
 /// offset, distinct filler elsewhere so a stray write shows) and one WAL segment naming `wal_id`.
