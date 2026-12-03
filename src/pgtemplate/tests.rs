@@ -475,6 +475,27 @@ fn whole_second_times_wait_and_a_held_build_lock_times_out_to_initdb() {
 
 // ---- without a server ----------------------------------------------------------------------
 
+#[test]
+fn a_coarse_template_is_cloned_only_once_settle_has_passed_since_its_newest_entry() {
+    let newest = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let at = |age: Duration| newest + age;
+    let tick = Duration::from_nanos(1);
+    // On a filesystem with whole-second times, by another start: refused until SETTLE has
+    // passed, and while the newest entry is from a time not yet past.
+    assert!(unsettled_coarse(true, false, newest, newest - Duration::from_secs(1)), "from the future");
+    assert!(unsettled_coarse(true, false, newest, newest - tick), "from the future");
+    assert!(unsettled_coarse(true, false, newest, at(Duration::ZERO)), "age 0");
+    assert!(unsettled_coarse(true, false, newest, at(SETTLE - tick)), "just below SETTLE");
+    assert!(!unsettled_coarse(true, false, newest, at(SETTLE)), "exactly SETTLE");
+    assert!(!unsettled_coarse(true, false, newest, at(SETTLE + tick)), "just above SETTLE");
+    // Fine times, or the template this start built: never refused for its age.
+    for now in [newest - tick, at(Duration::ZERO), at(SETTLE - tick), at(SETTLE), at(SETTLE + tick)] {
+        assert!(!unsettled_coarse(false, false, newest, now), "fine times at {now:?}");
+        assert!(!unsettled_coarse(true, true, newest, now), "built now at {now:?}");
+        assert!(!unsettled_coarse(false, true, newest, now), "fine times, built now at {now:?}");
+    }
+}
+
 /// A minimal `pg_control` of `layout` (system identifier `id`, its checksum at the layout's
 /// offset, distinct filler elsewhere so a stray write shows) and one WAL segment naming `wal_id`.
 fn synthetic(data: &Path, layout: &Layout, id: u64, wal_id: u64) {
