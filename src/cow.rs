@@ -791,7 +791,9 @@ mod tests {
         // (stored sparsely where expected: Linux); and one hole of 20 MiB before data that ends
         // the file, the shape APFS keeps sparse too (it zero-fills a hole under 16 MiB, and any
         // after a file's first data).
-        let layouts: [(u64, &[(u64, usize)], bool); 2] =
+        // Length, data chunks (offset, length), and whether the filesystem should store it sparsely.
+        type Layout = (u64, &'static [(u64, usize)], bool);
+        let layouts: [Layout; 2] =
             [(9 * MIB + 77, &[(3 * MIB + 123, 5000), (7 * MIB + 4321, 7000)], cfg!(target_os = "linux")), (20 * MIB + 9077, &[(20 * MIB + 77, 9000)], true)];
         for (len, chunks, expected) in layouts {
             let dir = tempfile::tempdir().unwrap();
