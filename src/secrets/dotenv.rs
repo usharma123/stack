@@ -78,9 +78,11 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<(String, String)>, StackError> {
     }
     let text = std::str::from_utf8(bytes).map_err(|e| invalid(line_of(bytes, e.valid_up_to()), "the input is not valid UTF-8", None))?;
     // Lines without their terminator; a carriage return is accepted only before a line feed.
+    // The last piece has no line feed after it, so a carriage return ending it is bare.
     let mut lines: Vec<&str> = Vec::new();
-    for (i, raw) in text.split('\n').enumerate() {
-        let line = raw.strip_suffix('\r').unwrap_or(raw);
+    let pieces: Vec<&str> = text.split('\n').collect();
+    for (i, raw) in pieces.iter().enumerate() {
+        let line = if i + 1 < pieces.len() { raw.strip_suffix('\r').unwrap_or(raw) } else { raw };
         if line.contains('\r') {
             return Err(invalid(i + 1, "a carriage return that does not end a line", None));
         }
@@ -254,6 +256,8 @@ mod tests {
             (format!("A='{s}' trailing\n"), 1),
             (format!("A=\"{s}\\q\"\n"), 1),
             (format!("A={s}\rB=x\n"), 1),
+            (format!("A={s}\r"), 1),
+            (format!("A=ok-value-1\nB={s}\r"), 2),
             (format!("export {s}\n"), 1),
             (big, 1),
         ];
