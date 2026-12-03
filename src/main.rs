@@ -492,10 +492,11 @@ fn main() -> ExitCode {
         };
     }
     if let Cmd::Completions { shell } = &cli.cmd {
-        // Into a buffer: clap_complete panics on a failed write.
-        let mut script = Vec::new();
+        // Streamed as std's stdout streamed it (a datagram socket takes it in pieces, not in one
+        // write), through a writer that never fails: clap_complete panics on a failed write.
+        let mut script = stack::out::Lines::default();
         clap_complete::generate(*shell, &mut Cli::command(), "stack", &mut script);
-        let _ = stack::out::write_bytes(&script);
+        let _ = std::io::Write::flush(&mut script);
         return printed(ExitCode::SUCCESS);
     }
     if let Cmd::Hook { tool } = &cli.cmd {

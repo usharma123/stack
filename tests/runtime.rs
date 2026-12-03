@@ -8547,3 +8547,63 @@ fn text_output_stdout_cannot_take_never_panics() {
     assert_eq!(status.code(), Some(0), "{said}");
     assert_eq!(said.matches("error[io]: cannot write to stdout").count(), 1, "{said}");
 }
+
+/// `completions` streamed into a Unix datagram socket whose send buffer is smaller than the
+/// script: it arrives whole, in pieces a line or more long as std's stdout wrote them, not as one
+/// datagram too large to send (EMSGSIZE). The receiving end's buffer holds the whole script, so
+/// the sender never waits on, or races, the reader. On Linux the kernel doubles the send buffer
+/// asked for, so there a single write would fit too; the test still checks delivery.
+#[test]
+fn completions_reach_a_datagram_socket_whole() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixDatagram;
+    let fixture = Fixture::new();
+    let piped = fixture.command(&["completions", "bash"]).stdin(Stdio::null()).output().unwrap();
+    assert_eq!(piped.status.code(), Some(0));
+    assert!(piped.stdout.len() > 48_000, "the script ({} bytes) no longer exceeds the send buffer", piped.stdout.len());
+    let (sender, receiver) = UnixDatagram::pair().unwrap();
+    let set = |socket: &UnixDatagram, option: libc::c_int, size: libc::c_int| {
+        // SAFETY: setsockopt with an int option on a socket this test owns.
+        let r = unsafe { libc::setsockopt(socket.as_raw_fd(), libc::SOL_SOCKET, option, (&size as *const libc::c_int).cast(), std::mem::size_of::<libc::c_int>() as libc::socklen_t) };
+        assert_eq!(r, 0, "{}", std::io::Error::last_os_error());
+    };
+    set(&sender, libc::SO_SNDBUF, 48_000);
+    set(&receiver, libc::SO_RCVBUF, 1 << 20);
+    receiver.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+    let mut command = fixture.command(&["completions", "bash"]);
+    let mut child = command.stdin(Stdio::null()).stdout(std::os::fd::OwnedFd::from(sender)).stderr(Stdio::piped()).spawn().unwrap();
+    drop(command);
+    let started = Instant::now();
+    let mut got = Vec::new();
+    let mut datagrams = 0;
+    let mut buf = vec![0; 1 << 17];
+    let status = loop {
+        match receiver.recv(&mut buf) {
+            Ok(n) => {
+                got.extend_from_slice(&buf[..n]);
+                datagrams += 1;
+                continue;
+            }
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => {}
+            Err(e) => panic!("{e}"),
+        }
+        // Nothing waiting: done once Stack has exited (all it sent is queued by then).
+        if let Some(status) = child.try_wait().unwrap() {
+            while let Ok(n) = receiver.recv(&mut buf) {
+                got.extend_from_slice(&buf[..n]);
+                datagrams += 1;
+            }
+            break status;
+        }
+        if started.elapsed() > Duration::from_secs(60) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("Stack was still running after a minute");
+        }
+    };
+    let mut said = String::new();
+    std::io::Read::read_to_string(child.stderr.as_mut().unwrap(), &mut said).unwrap();
+    assert_eq!(status.code(), Some(0), "{said}");
+    assert!(datagrams > 1, "one datagram");
+    assert_eq!(got, piped.stdout, "{said}");
+}

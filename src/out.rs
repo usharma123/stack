@@ -106,6 +106,49 @@ pub fn print(args: std::fmt::Arguments) {
     let _ = try_print(args);
 }
 
+/// Stdout as an [`std::io::Write`] for a writer that must never see an error (`clap_complete`
+/// panics on one). Written as std's stdout writes: through a `LineWriter` of std's capacity, so
+/// the pieces that reach `write(2)` end where std's would, a line or more at a time; each by
+/// [`write_bytes`], so a failure is latched and said as there. The caller is always told the
+/// write succeeded. Flush it at the end.
+pub struct Lines(std::io::LineWriter<Raw>);
+
+/// What [`Lines`] buffers into: [`write_bytes`] itself.
+struct Raw;
+
+impl std::io::Write for Raw {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        write_bytes(buf).map(|()| buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Default for Lines {
+    fn default() -> Self {
+        // std's stdout buffers 1 KiB.
+        Self(std::io::LineWriter::with_capacity(1024, Raw))
+    }
+}
+
+impl std::io::Write for Lines {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if !stopped() {
+            let _ = self.0.write_all(buf);
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if !stopped() {
+            let _ = self.0.flush();
+        }
+        Ok(())
+    }
+}
+
 /// `println!` that cannot panic: see the [module](crate::out).
 #[macro_export]
 macro_rules! outln {

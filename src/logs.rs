@@ -360,13 +360,16 @@ pub fn follow(ctx: &Ctx, q: &Query, interval: Duration) -> Result<()> {
         };
         let raw = report.as_ref().map(|r| r.lines.clone()).unwrap_or_default();
         let shown: Vec<String> = raw.iter().filter(|l| q.matches(l)).cloned().collect();
-        if print_lines(name, width, &shown[shown.len().saturating_sub(q.tail)..]).is_err() {
-            return Ok(());
-        }
+        // Once stdout has failed nothing more is printed, but every service is still read: one
+        // that cannot be (`unknown_service`) is said, as it is with stdout working.
+        let _ = print_lines(name, width, &shown[shown.len().saturating_sub(q.tail)..]);
         if let Some(p) = report.and_then(|r| r.pos) {
             pos.insert(name.clone(), p);
         }
         seen.insert(name.clone(), raw);
+    }
+    if crate::out::stopped() {
+        return Ok(());
     }
     loop {
         std::thread::sleep(interval);

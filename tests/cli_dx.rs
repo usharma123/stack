@@ -602,3 +602,34 @@ fn init_detect_adds_what_the_checkout_suggests_on_the_cli_and_over_mcp() {
     assert!(replies[1]["data"].get("detected").is_none(), "{}", replies[1]);
     assert_eq!(replies[1]["data"]["tools"], json!([]), "{}", replies[1]);
 }
+
+/// `logs --follow` reads every service it was given before it stops at a stdout that failed:
+/// one that cannot be read is still said (`unknown_service`, exit 70), as with stdout working.
+#[test]
+fn follow_says_an_unknown_service_even_once_stdout_has_failed() {
+    let fixture = Fixture::new(TWO);
+    fixture.logs("web", "one\n");
+    let sentinel = fixture.dir.path().join("read-only-stdout");
+    fs::write(&sentinel, "sentinel\n").unwrap();
+    for stdout in [Stdio::piped(), Stdio::from(fs::File::open(&sentinel).unwrap())] {
+        let mut child = fixture.command_in(&fixture.app(), &["logs", "--follow", "web", "nope"]).stdout(stdout).stderr(Stdio::piped()).spawn().unwrap();
+        let started = std::time::Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if started.elapsed() > std::time::Duration::from_secs(60) {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("still following after a minute");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        let out = child.wait_with_output().unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(said.contains("error[unknown_service]"), "{said}");
+        assert!(!said.contains("panicked"), "{said}");
+        assert_eq!(status.code(), Some(70), "{said}");
+    }
+    assert_eq!(fs::read_to_string(&sentinel).unwrap(), "sentinel\n");
+}
