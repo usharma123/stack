@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
@@ -74,11 +74,8 @@ impl Project {
             args["dir"] = json!(self.path("app"));
             input += &format!("{}\n", json!({"jsonrpc":"2.0","id":i + 1,"method":"tools/call","params":{"name":name,"arguments":args}}));
         }
-        let start = Instant::now();
-        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
-        let out = child.wait_with_output().unwrap();
-        let took = start.elapsed();
+        // As long as the CLI test's watchdog: the longest stall a test sets (40 s) and 20 s more.
+        let (out, took) = bounded(&mut command, &input, "the MCP server", Duration::from_secs(60));
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         let responses: Vec<Value> = String::from_utf8_lossy(&out.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         let results = (1..=calls.len()).map(|id| responses.iter().find(|r| r["id"] == id).unwrap()["result"].clone()).collect();
@@ -102,6 +99,39 @@ impl Project {
         out.retain(|p| !["app/stack.toml", "app/stack.lock"].iter().any(|own| p.ends_with(own)));
         out
     }
+}
+
+/// `command` given `input` and waited for at most `limit`, its output going to files (which need
+/// no reader to drain them): one still running then is killed, reaped and reported as `what`.
+/// How it ended, and how long that took.
+fn bounded(command: &mut Command, input: &str, what: &str, limit: Duration) -> (Output, Duration) {
+    use std::io::{Read, Seek};
+    let read = |file: &mut fs::File| {
+        let mut bytes = Vec::new();
+        file.rewind().unwrap();
+        file.read_to_end(&mut bytes).unwrap();
+        bytes
+    };
+    let mut stdin = tempfile::tempfile().unwrap();
+    stdin.write_all(input.as_bytes()).unwrap();
+    stdin.rewind().unwrap();
+    let (mut out, mut err) = (tempfile::tempfile().unwrap(), tempfile::tempfile().unwrap());
+    command.stdin(stdin).stdout(out.try_clone().unwrap()).stderr(err.try_clone().unwrap());
+    let start = Instant::now();
+    let mut child = command.spawn().unwrap();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if start.elapsed() >= limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{what} did not end within {limit:?}; killed\nstderr:\n{}", String::from_utf8_lossy(&read(&mut err)));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let took = start.elapsed();
+    (Output { status, stdout: read(&mut out), stderr: read(&mut err) }, took)
 }
 
 fn json_result(out: &Output) -> Value {
@@ -215,29 +245,17 @@ fn a_registry_host_the_resolver_never_answers_cannot_hold_up_past_its_timeout() 
     let project = stalled_registry_project();
     // Built first: compiling the stalling resolver is no part of what is timed.
     let mut command = with_stalled_resolver(&project, project.command(&["--json", "up", "--timeout", "1s"]));
-    // Output goes to files and the wait is bounded, so a `stack` that never ended is killed,
-    // reaped and reported instead of holding the test.
-    let (out_file, err_file) = (project.path("up.out"), project.path("up.err"));
-    command.stdin(Stdio::null()).stdout(fs::File::create(&out_file).unwrap()).stderr(fs::File::create(&err_file).unwrap());
-    let start = Instant::now();
-    let mut child = command.spawn().unwrap();
-    let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break status;
-        }
-        if start.elapsed() >= Duration::from_secs(20) {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("`stack up --timeout 1s` did not end within 20 s; killed\nstderr:\n{}", fs::read_to_string(&err_file).unwrap_or_default());
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    };
-    let took = start.elapsed();
-    let out = Output { status, stdout: fs::read(&out_file).unwrap(), stderr: fs::read(&err_file).unwrap() };
+    // The lookup stalls past Stack's own 30 s request timeout, so an ignored `--timeout` keeps
+    // `up` waiting 30 s, where a correct run takes just over a second (four on a loaded
+    // machine). The bound below sits far from both: a slow start is not taken for a timeout
+    // that was ignored, and one that was ignored still fails.
+    let stall = Duration::from_secs(40);
+    command.env("STALL_SECS", stall.as_secs().to_string());
+    // Bounded, so a `stack` that never ended is killed, reaped and reported instead of holding
+    // the test.
+    let (out, took) = bounded(&mut command, "", "`stack up --timeout 1s`", stall + Duration::from_secs(20));
     assert_eq!(lookups(&project), 1, "registry host lookups");
-    // The lookup itself would have taken STALL_SECS. The bound leaves a loaded machine room to
-    // start the process: correct runs have taken just over four seconds there.
-    assert!(took < Duration::from_secs(6), "{took:?}");
+    assert!(took < Duration::from_secs(15), "{took:?}");
     assert_eq!(out.status.code(), Some(124));
     let error = &json_result(&out)["error"];
     assert_eq!(error["code"], "timed_out", "{error}");
@@ -251,11 +269,14 @@ fn a_registry_host_the_resolver_never_answers_cannot_hold_up_past_its_timeout() 
 #[test]
 fn mcp_up_against_a_registry_host_the_resolver_never_answers_ends_at_its_timeout() {
     let project = stalled_registry_project();
-    let command = with_stalled_resolver(&project, project.command(&["mcp"]));
+    let mut command = with_stalled_resolver(&project, project.command(&["mcp"]));
+    // As in the test above: stalled past Stack's own 30 s request timeout, which an ignored
+    // timeout waits out, and a bound far from both that and a correct run.
+    command.env("STALL_SECS", "40");
     let (results, took) = project.mcp(command, &[("stack_up", json!({ "timeout_secs": 1 })), ("stack_gc", json!({}))]);
     assert_eq!(lookups(&project), 1, "registry host lookups");
-    // Both calls were answered, and the server exited, before one lookup would have finished.
-    assert!(took < Duration::from_secs(5), "{took:?}");
+    // Both calls were answered, and the server exited, well before one lookup would have finished.
+    assert!(took < Duration::from_secs(15), "{took:?}");
     assert_eq!(results[0]["isError"], true, "{}", results[0]);
     let error = &results[0]["structuredContent"]["error"];
     assert_eq!(error["code"], "timed_out", "{error}");
