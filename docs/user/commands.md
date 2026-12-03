@@ -375,8 +375,9 @@ repository. See [service data](data.md#snapshots).
 
 `import <PATH>` reads a dotenv file (`-` for stdin) and stores every key, or none if any line is
 invalid (`secret_import_invalid` names the line number, never its text). `set <NAME>` stores one
-value read from stdin only: a hidden prompt on a terminal (refused with `--json`), otherwise all
-of stdin less one trailing newline; there is no value argument. `list` prints the stored names,
+value read from stdin only: a hidden prompt on a terminal (refused with `--json`; a pasted value
+over 64 KiB is refused whole, so pipe long values), otherwise all of stdin less one trailing
+newline; there is no value argument, and a `usage` error repeats none of the arguments. `list` prints the stored names,
 `rm <NAME>` removes one (`secret_missing` if absent). No command prints, exports or checks a
 value. They need neither `stack compile` nor mise. Every linked worktree of the repository sees
 the same store; tasks and `exec --secret` receive only what they are granted. See

@@ -41,13 +41,24 @@ on the whole task, as for any other field.
 | Command | Does |
 |---|---|
 | `stack secrets import <PATH>` | Parse a dotenv file (`-` reads stdin) and add or update every key in it, or change nothing if any line is invalid. Prints the key names and how many were added, updated and unchanged |
-| `stack secrets set <NAME>` | Store one value read from stdin only. On a terminal it prompts with echo off (refused with `--json`); otherwise it reads all of stdin and strips one trailing `\n` or `\r\n`. There is no value argument, so a value never reaches argv or shell history |
+| `stack secrets set <NAME>` | Store one value read from stdin only. On a terminal it prompts with echo off (refused with `--json`, see below); otherwise it reads all of stdin and strips one trailing `\n` or `\r\n`. There is no value argument, so a value never reaches argv or shell history |
 | `stack secrets list` | The stored names, sorted. Never values, lengths or hashes |
 | `stack secrets rm <NAME>` | Remove one key (`secret_missing` if it is not stored) |
 
 There is no `get`, `show` or `export`: no Stack command prints a stored value. The commands
 honour `-C <dir>` and `--json`, and need neither `stack compile` nor mise. There is no MCP
-tool for them.
+tool for them. When the arguments to `stack secrets` cannot be parsed (for example a stray
+`--value=...`), the `usage` error is a fixed message that repeats none of them, and `set` and
+`rm` name a key in a message only once it is a valid name.
+
+**The prompt.** Echo is turned off before the prompt is printed. Stack reads the terminal itself
+in non-canonical mode, handling erase, kill and end-of-file, so the terminal's line limit
+cannot cut a paste short or stall it. A value longer than 64 KiB is read to the end of its line
+and refused whole (`secret_import_invalid`, nothing stored); pipe longer or multi-line values on
+stdin instead. The terminal's settings are restored on success, on error, at end of input, and
+on `SIGINT`, `SIGTERM`, `SIGHUP` and `SIGQUIT` (restored in the signal handler, after which the
+signal ends the command as it normally would). With `--json` and a terminal on stdin, `set`
+never prompts: it is a `usage` error.
 
 **Which store.** Inside Git, a project's store is keyed by the repository's common directory
 and the project's subdirectory within the worktree: every linked worktree of the repository
@@ -57,24 +68,52 @@ starts a new, empty store; the old one is orphaned (import again, and remove the
 
 **Where it lives.** `$STACK_STATE_DIR/secrets/<key>.json`, by default
 `$XDG_STATE_HOME/stack/secrets/` or `~/.local/state/stack/secrets/`. The directory has mode
-`0700`, the file and its `<key>.lock` mode `0600`, all created with that mode. Writes go to a
-staging file in the same directory, are synced, and replace the store with a rename; concurrent
-`set` and `import` calls are serialized by the lock and all land.
+`0700`, the file and its `<key>.lock` mode `0600`, all created with that mode. The state
+directory is opened without following a link and confirmed, by device and inode, to be the
+directory whose placement was checked.
+
+**How a write lands.** Every `set`, `import` and `rm` that changes something takes the lock
+alone, then confirms the lock is still the file at its name (a lock removed or replaced
+meanwhile is opened again, a bounded number of times). The new contents go first to a private
+staging file, `<key>.staging`, created exclusively with mode `0600` in the same directory; it is
+written and synced, the lock is checked again, and only then is it renamed over `<key>.json`.
+Only the final store file is ever read for values. The staging file is removed when a write
+fails; a crash or power loss mid-write can leave it (mode `0600`, beside the store) until the
+next write removes it. If the rename succeeded but syncing the directory failed, the command
+reports an `io` error saying the store was written but the change may not survive a crash;
+running it again is safe. A change that would make the file larger than the 1 MiB stack reads
+back, counting JSON escaping and the final newline, or hold more than 1,000 keys, is refused
+(`secret_import_invalid`) before the staging file is created. Concurrent `set` and `import`
+calls are serialized by the lock and all land.
 
 **What is refused** (`secret_store_invalid`, before any value is read or written, and the file
-is never rewritten): a state directory inside the project, its worktree, any worktree of the
-repository or the Git directory (set `STACK_STATE_DIR` elsewhere, for example when `$HOME` itself
-is a Git repository); a store directory, file or lock that is a symbolic link, not a regular file
-or directory, not owned by you, or has any group or other permission bit; a file over 1 MiB, not
-valid JSON, of an unknown `schema_version`, recorded for another project, or holding an invalid
-name or value. Errors never quote the file.
+is never rewritten):
+
+- **Placement.** A store directory any of whose ancestors contains a `.git` entry (file or
+  directory) or is itself a Git directory, or that lies inside the project, its worktree, the
+  repository's Git directories, or any linked worktree listed in `<common dir>/worktrees/*/gitdir`.
+  Stack checks this from the files on disk and never runs `git`, so `GIT_DIR`, `GIT_WORK_TREE`
+  and a missing `git` change nothing; if that list of worktrees cannot be read, the store is
+  refused. Readers apply the same rule whenever the store directory exists. Set
+  `STACK_STATE_DIR` elsewhere, for example when `$HOME` itself is a Git repository.
+- **The files.** A store directory, file or lock that is a symbolic link, not a regular file or
+  directory, or not owned by you; a directory whose mode is not exactly `0700`, or a file or
+  lock whose mode is not exactly `0600` (no setuid, setgid or sticky bit either); a file or lock
+  with more than one hard link; on macOS, any access control list entry on the directory, file
+  or lock (`chmod +a`), or an ACL that cannot be queried. On Linux a POSIX ACL entry shows in
+  the group permission bits, so the exact-mode rule refuses it.
+- **Reading it.** Permission denied on any of them; a file over 1 MiB, not valid JSON, of an
+  unknown `schema_version`, recorded for another project, or holding an invalid name or value.
+
+Other I/O failures are `io`. Errors never quote the file.
 
 ### Dotenv format
 
 Input is at most 1 MiB of UTF-8 (a leading BOM is ignored) with no NUL byte, and the store holds
 at most 1,000 keys of at most 64 KiB each.
 
-- Lines end in `\n` or `\r\n`. Blank lines and lines starting with `#` are skipped.
+- Lines end in `\n` or `\r\n`; a carriage return anywhere else, including a bare `\r` at the
+  very end of the input, is refused. Blank lines and lines starting with `#` are skipped.
 - `KEY=value`, optionally preceded by `export` and whitespace (`EXPORT_FOO=x` is the key
   `EXPORT_FOO`). Whitespace around `=` is ignored.
 - Keys follow the [rules for names](#rules-for-names) and may not be `PATH` or start with
@@ -117,10 +156,18 @@ are asked of fnox, and a grant the store fully satisfies never runs fnox. Withou
 key the store lacks is `secret_missing`, with a hint naming `stack secrets set` and `stack
 secrets import`.
 
-**Over MCP.** `stack_run` resolves a task's declared secrets from both sources, like the CLI.
-An ad-hoc `stack_exec` with `secrets` may use only fnox: a key the built-in store holds is
-refused (`secret_unsupported`), so an agent reaches stored values only through a task the
-project declares. Declare a task and call `stack_run`.
+**Over MCP.** Which calls get values injected by Stack:
+
+- `stack_run` of a task that declares `secrets`: the declared keys, from the store and then fnox,
+  like the CLI.
+- `stack_exec` with `secrets`: only keys fnox supplies. A key the built-in store holds is
+  refused (`secret_unsupported`) and nothing runs.
+- No other call (`stack_exec` without `secrets`, service and status tools) receives a value
+  from Stack.
+
+This decides only what Stack injects. The command an agent runs, through either call, runs as
+your user and can read whatever your user can, the store file included. Declare a task and call
+`stack_run` to grant a stored key.
 
 ## Rules for names
 
@@ -166,7 +213,7 @@ fnox's own diagnostic.
 | `invalid_secret` | malformed, duplicate or protected name; fnox listed without a release; a source supplied a protected key |
 | `secret_import_invalid` | a dotenv file or `set` value is malformed, not UTF-8, holds a NUL byte, or exceeds a size or count limit |
 | `secret_missing` | neither the store nor fnox holds a key, or fnox could not resolve it |
-| `secret_store_invalid` | the store is a link, of the wrong type, owner or mode, inside a worktree or `.git`, or unreadable |
+| `secret_store_invalid` | the store is a link, of the wrong type, owner or exact mode, has an extra hard link or an ACL entry, sits inside a worktree, a Git directory or under a `.git` entry, keeps having its lock replaced, or cannot be read (permission denied, too large, invalid) |
 | `secret_unavailable` | fnox is not locked, not installed or not the pinned release, failed, timed out, or answered outside its protocol |
 | `secret_unsupported` | file secret, lease, key not injectable into an environment, a captured value stack cannot redact safely (see below), or a store-held key granted to an ad-hoc MCP `stack_exec` |
 
