@@ -681,6 +681,22 @@ mod tests {
     }
 
     #[test]
+    fn a_dotted_key_may_extend_a_table_only_a_deeper_header_implied() {
+        // `[services.api.identity]` implies `services.api`; toml 1.x lets a dotted key under
+        // `[services]` add to it, as toml 0.8 (Stack 0.1.27 and older) did not. Defining a key
+        // twice is still refused.
+        let tables = "[services.api.identity]\ncommand = 'id'\n[services]\napi.run = 'serve'\n";
+        let project: ProjectManifest = parse(tables).unwrap();
+        let bundle: BundleManifest = parse_untrusted(&format!("[bundle]\nname = 'b'\n{tables}")).unwrap();
+        for services in [&project.services, &bundle.services] {
+            assert_eq!(services["api"].run.as_deref(), Some("serve"));
+            assert_eq!(services["api"].identity.as_ref().map(|i| i.command.as_str()), Some("id"));
+        }
+        let f = failure("[services.api.identity]\ncommand = 'id'\n[services]\napi.identity.command = 'again'\n");
+        assert_eq!((f.message.as_str(), f.at.map(|at| (at.line, at.column))), ("duplicate key", Some((4, 5))), "under `identity`, which its header defined");
+    }
+
+    #[test]
     fn control_characters_spelled_with_the_new_escapes_stay_escaped_in_bundle_errors() {
         let err = parse_bundle(Some(b"[bundle]\nname = 'b'\n\"\\e]52;c;x\\x07\" = 1\n"), Path::new("/cache/oci-x"), "oci:x").unwrap_err();
         assert_eq!(err.code, "bundle_invalid");
