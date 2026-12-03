@@ -1122,6 +1122,24 @@ fn transport_reason(e: ureq::Error) -> String {
     }
 }
 
+/// Whether `status` is a success for a registry request with `method`.
+///
+/// `GET` of a manifest or blob succeeds with exactly 200: Stack never sends `Range`, so a 206 is
+/// only part of the content, a 204 has none, and a 202 says the request was accepted but not
+/// completed, whatever status text it carries; any of them would otherwise be taken for the
+/// content (a tag resolving to the digest of empty bytes, a partial layer reported as a digest
+/// mismatch). `HEAD` of a blob, which asks only whether it exists, also succeeds with exactly
+/// 200: publishing skips a blob's upload only then, and any other final status means the upload
+/// is attempted. Writes (`POST` and `PUT` of uploads and manifests) accept any 2xx, for
+/// compatibility with registries that answer with another success than the spec's 202 or 201;
+/// nothing is read from their bodies.
+fn accepts(method: &str, status: StatusCode) -> bool {
+    match method {
+        "GET" | "HEAD" => status == StatusCode::OK,
+        _ => status.is_success(),
+    }
+}
+
 fn response_header<'a>(resp: &'a Response<ureq::Body>, name: &str) -> Option<&'a str> {
     resp.headers().get(name)?.to_str().ok()
 }
@@ -1201,7 +1219,7 @@ impl Client {
                 challenged = false;
                 continue;
             }
-            if !status.is_success() {
+            if !accepts(method, status) {
                 // The reply may echo what this request carried: credentials, or a location the
                 // registry chose (an upload session or any redirect target, whose path alone
                 // can be a capability).
@@ -4100,7 +4118,12 @@ mod diagnostic_tests {
         fn spawn(handler: impl Fn(SocketAddr, &str, &str, &str) -> Reply + Send + Sync + 'static) -> Self {
             Self::spawn_raw(move |addr, method, path, headers| {
                 let (status, extra, body) = handler(addr, method, path, headers);
-                let mut reply = format!("HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\n", body.len());
+                // A 204 has no body and may not carry Content-Length (RFC 9110 §8.6).
+                assert!(status != 204 || body.is_empty(), "a 204 reply cannot have a body");
+                let mut reply = format!("HTTP/1.1 {status} Fixture\r\n");
+                if status != 204 {
+                    reply.push_str(&format!("Content-Length: {}\r\n", body.len()));
+                }
                 for (k, v) in extra {
                     reply.push_str(&format!("{k}: {v}\r\n"));
                 }
@@ -4248,6 +4271,108 @@ mod diagnostic_tests {
         assert_eq!(shown_url(&url), "https://registry.example/v2/x");
         let reason = transport_reason(ureq::Error::BadUri("https://registry.example/?sig=secret is missing host".into()));
         assert!(!reason.contains("secret"), "{reason}");
+    }
+
+    #[test]
+    fn oci_endpoints_reject_unexpected_2xx_status_codes() {
+        let layer = b"layer-bytes".to_vec();
+        let layer_digest = format!("sha256:{}", sha256_hex(&layer));
+        let manifest = Client::manifest(&layer, b"{}", "t", None);
+        let manifest_digest = format!("sha256:{}", sha256_hex(&manifest));
+        let partial_manifest = manifest[..manifest.len() / 2].to_vec();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log = seen.clone();
+        let (blob_path, manifest_path) =
+            (format!("/v2/x/blobs/{layer_digest}"), format!("/v2/x/manifests/{manifest_digest}"));
+        let (y_blob_path, y_manifest_path) =
+            (format!("/v2/y/blobs/{layer_digest}"), format!("/v2/y/manifests/{manifest_digest}"));
+        let (served_layer, head_path) = (layer.clone(), blob_path.clone());
+        let server = Registry::spawn(move |_, method, path, _| {
+            let (layer, blob_path) = (&served_layer, &head_path);
+            log.lock().unwrap().push(format!("{method} {path}"));
+            let upload = vec![("Location".to_string(), "/v2/x/blobs/uploads/session".to_string())];
+            match (method, path) {
+                ("GET", "/v2/x/manifests/t204") => (204, Vec::new(), Vec::new()),
+                ("GET", "/v2/x/manifests/t202") => (202, Vec::new(), b"accepted".to_vec()),
+                ("GET", "/v2/x/manifests/redirected") => {
+                    (302, vec![("Location".into(), "/storage/secret-path".into())], Vec::new())
+                }
+                ("GET", "/storage/secret-path") => (206, Vec::new(), b"secret-body".to_vec()),
+                ("GET", p) if p == manifest_path => (206, Vec::new(), partial_manifest.clone()),
+                // Repository y serves its manifest whole and its layer in part.
+                ("GET", p) if p == y_manifest_path => (200, Vec::new(), manifest.clone()),
+                ("GET", p) if p == y_blob_path => (206, Vec::new(), layer[..4].to_vec()),
+                ("HEAD", p) if p == *blob_path => (204, Vec::new(), Vec::new()),
+                ("POST", "/v2/x/blobs/uploads/") => (202, upload, Vec::new()),
+                ("PUT", p) if p.starts_with("/v2/x/blobs/uploads/session?") => (201, Vec::new(), Vec::new()),
+                // Repository w answers every write with 200 and has no tag or blob yet.
+                ("GET" | "HEAD", p) if p.starts_with("/v2/w/") => (404, Vec::new(), Vec::new()),
+                ("POST", "/v2/w/blobs/uploads/") => {
+                    (200, vec![("Location".into(), "/v2/w/blobs/uploads/session".into())], Vec::new())
+                }
+                ("PUT", p) if p.starts_with("/v2/w/") => (200, Vec::new(), Vec::new()),
+                // Repository z follows the spec: 404s until published, then 202 and 201s.
+                ("GET" | "HEAD", p) if p.starts_with("/v2/z/") => (404, Vec::new(), Vec::new()),
+                ("POST", "/v2/z/blobs/uploads/") => {
+                    (202, vec![("Location".into(), "/v2/z/blobs/uploads/session".into())], Vec::new())
+                }
+                ("PUT", p) if p.starts_with("/v2/z/") => (201, Vec::new(), Vec::new()),
+                _ => (500, Vec::new(), b"unexpected".to_vec()),
+            }
+        });
+        let origin = format!("http://{}", server.addr);
+        let reference = |name: &str| Reference::parse(&format!("{}/{name}", server.addr)).unwrap();
+
+        // A tag read that succeeds without the manifest names the status, not a digest of what
+        // it did not send.
+        for (tag, status, body) in [("t204", 204, ""), ("t202", 202, "accepted")] {
+            let err = client().resolve(&reference(&format!("x:{tag}"))).unwrap_err();
+            assert_eq!(err.code, "oci_failed", "{tag}: {err:?}");
+            assert_eq!(err.message.trim_end(), format!("GET {origin}/v2/x/manifests/{tag}: HTTP {status} {body}").trim_end());
+            assert!(!err.message.contains("sha256"), "{}", err.message);
+        }
+
+        // After a redirect the reply's body stays out, as for any other unexpected status.
+        let err = client().resolve(&reference("x:redirected")).unwrap_err();
+        assert_eq!(err.code, "oci_failed", "{err:?}");
+        assert_eq!(err.message, format!("GET {origin}/v2/x/manifests/redirected (redirected to {origin}): HTTP 206"));
+        assert_hidden(&err, "redirected 206", &["secret-path", "secret-body"]);
+
+        // Part of a manifest or of a layer is a status error, not a digest mismatch.
+        let err = client().layer(&reference("x:1"), &manifest_digest).unwrap_err();
+        assert_eq!(err.code, "oci_failed", "{err:?}");
+        assert!(err.message.starts_with(&format!("GET {origin}/v2/x/manifests/{manifest_digest}")), "{}", err.message);
+        assert!(err.message.contains(": HTTP 206"), "{}", err.message);
+        let err = client().layer(&reference("y:1"), &manifest_digest).unwrap_err();
+        assert_eq!(err.code, "oci_failed", "{err:?}");
+        assert!(err.message.starts_with(&format!("GET {origin}/v2/y/blobs/{layer_digest}")), "{}", err.message);
+        assert!(err.message.contains(": HTTP 206"), "{}", err.message);
+
+        // A 204 to a blob HEAD does not say the blob is there: it is uploaded.
+        seen.lock().unwrap().clear();
+        assert_eq!(client().upload(&reference("x:1"), &layer).unwrap(), layer_digest);
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        assert_eq!(requests[0], format!("HEAD {blob_path}"));
+        assert_eq!(requests[1], "POST /v2/x/blobs/uploads/");
+        assert!(requests[2].starts_with("PUT /v2/x/blobs/uploads/session?digest=sha256"), "{requests:?}");
+
+        // Writes accept the spec's 202 and 201, and any other success too.
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("bundle.toml"), "[bundle]\nname='t'\n").unwrap();
+        for repository in ["z", "w"] {
+            seen.lock().unwrap().clear();
+            let pushed = client().push(dir.path(), &reference(&format!("{repository}:1")), "t", None, false);
+            assert!(pushed.is_ok(), "{repository}: {pushed:?}, {:?}", seen.lock().unwrap());
+            let requests = seen.lock().unwrap().clone();
+            assert_eq!(
+                requests.iter().filter(|r| r.starts_with("PUT ")).count(),
+                3,
+                "{repository}: two blob uploads and the manifest: {requests:?}"
+            );
+            assert!(requests.last().unwrap().starts_with(&format!("PUT /v2/{repository}/manifests/1")), "{requests:?}");
+        }
+        drop(server);
     }
 
     #[test]
