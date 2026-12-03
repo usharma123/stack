@@ -4337,14 +4337,17 @@ mod tests {
 
     #[test]
     fn output_that_finishes_in_time_leaves_what_it_started_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("started");
+        let gate = Gate::new(&base);
         let _deadline = deadline_scope(Some(Instant::now() + Duration::from_secs(30)));
-        let out = output(Command::new("sh").args(["-c", "sleep 20 >/dev/null 2>&1 & echo $!"])).unwrap();
+        let script = format!(r#"exec 9<>"$1.alive"; {WAITS} >/dev/null 2>&1 & echo $!"#);
+        let out = output(Command::new("sh").args(["-c", &script, "sh"]).arg(&base)).unwrap();
         assert!(out.status.success());
         let started: i32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
         // As a supervisor client leaves the supervisor it started.
-        assert!(alive(started), "a command that finished lost {started}");
-        // SAFETY: the test's own detached `sleep`.
-        unsafe { libc::kill(started, libc::SIGKILL) };
+        assert!(gate.running(), "a command that finished lost {started}");
+        gate.end();
     }
 
     #[test]
@@ -4582,21 +4585,103 @@ mod tests {
         }
     }
 
-    /// Writes its PID to `$1` whole, then runs on: a command that would outlive stack.
-    const STARTS: &str = r#"echo $$ > "$1.tmp" && mv "$1.tmp" "$1" && exec sleep 30"#;
+    /// A process that waits up to `$secs` seconds for `$1.release` to exist, or `$1.alive` to be
+    /// gone with the test's directory, then exits 0: what a fixture leaves running in place of
+    /// `sleep`, so a test ends it without signalling its PID. Started with the [`Gate`]'s FIFO
+    /// open as descriptor 9, it holds that open while it runs.
+    macro_rules! waits {
+        ($secs:literal) => {
+            concat!(
+                r#"perl -e 'my $d = time() + "#,
+                $secs,
+                r#"; select(undef, undef, undef, 0.02) until -e $ARGV[0] || ! -e $ARGV[1] || time() > $d' "$1.release" "$1.alive""#
+            )
+        };
+    }
+
+    /// Writes its PID to `$1` whole, then runs on: a command that would outlive stack. Until
+    /// released, holding the [`Gate`] at `$1` (see [`waits!`]).
+    const STARTS: &str = concat!(r#"exec 9<>"$1.alive"; echo $$ > "$1.tmp" && mv "$1.tmp" "$1" && exec "#, waits!(30));
+
+
+    /// A [`waits!`] command for 60 seconds.
+    const WAITS: &str = waits!(60);
 
     /// The PID a command running [`STARTS`] wrote to `file`.
     fn pid_in(file: &std::path::Path) -> Option<i32> {
         std::fs::read_to_string(file).ok()?.trim().parse().ok()
     }
 
-    /// End a test's own command left running, so a failing schedule leaves nothing behind. One
-    /// that ended but whose new parent has yet to reap it is not left (see [`alive`]).
-    fn reap_left(file: &std::path::Path) -> Option<i32> {
-        let pid = pid_in(file).filter(|pid| alive(*pid))?;
-        // SAFETY: the PID of the test's own `sleep`, just checked to be running.
-        unsafe { libc::kill(pid, libc::SIGKILL) };
-        Some(pid)
+    /// The release gate and liveness check of what a fixture run with `$1` = `base` leaves
+    /// running: its processes hold the FIFO `{base}.alive` open and exit by themselves once
+    /// `{base}.release` exists (see [`waits!`]). Whether any still runs is read from the FIFO
+    /// alone, so it cannot be mistaken for another process that reuses a PID: once none holds
+    /// it, a read sees end of file, as it does once one has ended but is not yet reaped.
+    /// Releases on drop.
+    struct Gate {
+        base: std::path::PathBuf,
+        alive: std::fs::File,
+    }
+
+    impl Gate {
+        /// Make the FIFO, before what holds it is started, and open it.
+        fn new(base: &std::path::Path) -> Self {
+            fifo(&Self::path(base, "alive"));
+            Self::open(base)
+        }
+
+        /// Open the FIFO another made.
+        fn open(base: &std::path::Path) -> Self {
+            use std::os::unix::fs::OpenOptionsExt;
+            let alive = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(Self::path(base, "alive"))
+                .unwrap();
+            Self { base: base.to_path_buf(), alive }
+        }
+
+        fn path(base: &std::path::Path, suffix: &str) -> std::path::PathBuf {
+            let mut path = base.as_os_str().to_owned();
+            path.push(format!(".{suffix}"));
+            path.into()
+        }
+
+        /// Whether a process holding the FIFO still runs.
+        fn running(&self) -> bool {
+            match io::Read::read(&mut &self.alive, &mut [0u8; 1]) {
+                Ok(0) => false,
+                Ok(_) => true,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => true,
+                Err(e) => panic!("cannot read {}: {e}", Self::path(&self.base, "alive").display()),
+            }
+        }
+
+        fn release(&self) {
+            std::fs::write(Self::path(&self.base, "release"), "go\n").unwrap();
+        }
+
+        /// What still runs, released so a failing schedule leaves nothing behind: the PID
+        /// written to `base` (0 if none was), or `None` if nothing runs.
+        fn left(&self) -> Option<i32> {
+            if !self.running() {
+                return None;
+            }
+            self.release();
+            Some(pid_in(&self.base).unwrap_or(0))
+        }
+
+        /// Release what runs and wait until it has ended.
+        fn end(&self) {
+            self.release();
+            wait_for("the released command to end", || !self.running());
+        }
+    }
+
+    impl Drop for Gate {
+        fn drop(&mut self) {
+            let _ = std::fs::write(Self::path(&self.base, "release"), "go\n");
+        }
     }
 
     /// As a command that was passed a signal and orphaned is, until its new parent reaps it.
@@ -4605,22 +4690,25 @@ mod tests {
     fn a_command_that_ended_but_is_not_yet_reaped_is_not_left_running() {
         let dir = tempfile::tempdir().unwrap();
         let started = dir.path().join("started");
+        let gate = Gate::new(&started);
         let mut child = Command::new("sh").args(["-c", STARTS, "sh"]).arg(&started).spawn().unwrap();
         wait_for("the command to start", || pid_in(&started).is_some());
         let pid = pid_in(&started).unwrap();
-        assert!(alive(pid) && reap_left(&started).is_some_and(|left| left == pid), "a running command is left");
-        wait_for("the killed command to end", || !alive(pid));
-        // SAFETY: signal 0 only checks that the process exists.
+        assert!(alive(pid), "a running command is left");
+        gate.release();
+        wait_for("the released command to end", || exited(&child).unwrap());
+        assert!(!alive(pid), "a zombie runs no more");
+        // SAFETY: signal 0 only checks that the process exists; it is this test's unreaped child.
         assert_eq!(unsafe { libc::kill(pid, 0) }, 0, "{pid} is unreaped, so still found");
-        assert_eq!(reap_left(&started), None, "a zombie runs no more");
         child.wait().unwrap();
     }
 
     #[test]
     fn a_signal_that_arrives_as_a_command_is_admitted_is_handled_before_it_starts() {
         let dir = tempfile::tempdir().unwrap();
+        let gate = Gate::new(&dir.path().join("started"));
         let run = run_alone("signal_during_admission", dir.path());
-        let left = reap_left(&dir.path().join("started"));
+        let left = gate.left();
         let shown = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
         assert_eq!(left, None, "a command admitted after the signal arrived, but before it was handled, outlived stack\n{shown}");
         // With no command to pass it on to, the signal ended stack (this child) as it asked.
@@ -4651,11 +4739,12 @@ mod tests {
     #[test]
     fn a_signal_after_a_commands_admission_boundary_reaches_it() {
         let dir = tempfile::tempdir().unwrap();
-        let run = run_alone("signal_after_admission", dir.path());
         let started = dir.path().join("started");
+        let gate = Gate::new(&started);
+        let run = run_alone("signal_after_admission", dir.path());
         let pid = pid_in(&started);
         let ended = pid.is_some_and(|pid| ends_soon(pid as u32));
-        let left = reap_left(&started);
+        let left = gate.left();
         let shown = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
         assert!(pid.is_some() && ended && left.is_none(), "the admitted command {pid:?} was not passed the signal (ended within 1s: {ended}, still running: {left:?})\n{shown}");
         // A provider command's signal is passed on, then ends stack.
@@ -4682,8 +4771,9 @@ mod tests {
     #[test]
     fn a_signal_for_a_running_command_is_handled_before_another_is_admitted() {
         let dir = tempfile::tempdir().unwrap();
+        let gate = Gate::new(&dir.path().join("first"));
         let run = run_alone("signal_between_overlapping_admissions", dir.path());
-        let left = reap_left(&dir.path().join("first"));
+        let left = gate.left();
         let shown = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
         assert_eq!(left, None, "the running command outlived stack\n{shown}");
         assert!(run.exit_code == Some(0) && run.stdout.contains("1 passed"), "{shown}");
@@ -4723,7 +4813,7 @@ mod tests {
 
     /// Starts a background `sleep`, writes its PID to `$1` whole and waits for it, both ignoring
     /// SIGTERM: a user's command that keeps working after a cancellation.
-    const IGNORES: &str = r#"trap '' TERM; sleep 60 & echo $! > "$1.tmp" && mv "$1.tmp" "$1"; wait"#;
+    const IGNORES: &str = concat!(r#"exec 9<>"$1.alive"; trap '' TERM; "#, waits!(60), r#" & echo $! > "$1.tmp" && mv "$1.tmp" "$1"; wait"#);
 
     /// An unrelated process, in a group of its own, that no signal of stack's may reach; killed
     /// once dropped.
@@ -4759,8 +4849,9 @@ mod tests {
     /// started may be left.
     fn signal_before_watching(name: &str) {
         let dir = tempfile::tempdir().unwrap();
+        let gate = Gate::new(&dir.path().join("started"));
         let run = run_alone(name, dir.path());
-        let left = reap_left(&dir.path().join("started"));
+        let left = gate.left();
         let shown = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
         assert_eq!(left, None, "the command's group outlived its run\n{shown}");
         assert!(run.exit_code == Some(0) && run.stdout.contains("1 passed"), "{shown}");
@@ -4843,13 +4934,13 @@ mod tests {
     /// whole, sends stack (its parent) SIGTERM, waits for a line from the FIFO `$2`, then exits 0:
     /// a command that ends on its own just after it was cancelled.
     fn queues(ignoring: bool) -> String {
-        let sleep = if ignoring { "(trap '' TERM; exec sleep 60)" } else { "sleep 60" };
-        format!(r#"{sleep} & echo $! > "$1.tmp" && mv "$1.tmp" "$1"; kill -TERM $PPID && read go < "$2"; exit 0"#)
+        let sleep = if ignoring { format!("(trap '' TERM; exec {WAITS})") } else { WAITS.to_string() };
+        format!(r#"exec 9<>"$1.alive"; {sleep} & echo $! > "$1.tmp" && mv "$1.tmp" "$1"; kill -TERM $PPID && read go < "$2"; exit 0"#)
     }
 
     /// Starts a background `sleep` that ignores SIGTERM, writes its PID to `$1` whole, and exits
     /// 0 at once: a command that leaves something running, meant to outlive it.
-    const LEAVES: &str = r#"(trap '' TERM; exec sleep 60) & echo $! > "$1.tmp" && mv "$1.tmp" "$1"; exit 0"#;
+    const LEAVES: &str = concat!(r#"exec 9<>"$1.alive"; (trap '' TERM; exec "#, waits!(60), r#") & echo $! > "$1.tmp" && mv "$1.tmp" "$1"; exit 0"#);
 
     /// A FIFO at `path`, for a test to release a command that waits on it.
     fn fifo(path: &std::path::Path) {
@@ -4861,8 +4952,9 @@ mod tests {
     /// Run `name` in a process of its own, expecting it to pass, with nothing it started left.
     fn passes_alone(name: &str) {
         let dir = tempfile::tempdir().unwrap();
+        let gate = Gate::new(&dir.path().join("started"));
         let run = run_alone(name, dir.path());
-        let left = reap_left(&dir.path().join("started"));
+        let left = gate.left();
         let shown = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
         assert_eq!(left, None, "what the command started outlived its run\n{shown}");
         assert!(run.exit_code == Some(0) && run.stdout.contains("1 passed"), "{shown}");
@@ -4943,21 +5035,22 @@ mod tests {
         assert_eq!((status.code(), passed_on()), (Some(0), None));
         // As a shell would: what a command that ended on its own started is left running.
         let child = pid_in(&started).unwrap();
-        assert!(alive(child), "the sleep {child} was killed though no signal came");
+        let gate = Gate::open(&started);
+        assert!(gate.running(), "the sleep {child} was killed though no signal came");
         assert!(registry().commands.is_empty(), "the command stayed named");
-        // SAFETY: the test's own `sleep`, just checked to be running.
-        unsafe { libc::kill(child, libc::SIGKILL) };
+        gate.end();
     }
 
     #[test]
     fn a_signal_queued_as_a_provider_command_exits_still_reaches_its_group() {
         let dir = tempfile::tempdir().unwrap();
         let mut sentinel = Sentinel::start();
-        let run = run_alone("provider_signal_queued_as_it_exits", dir.path());
         let started = dir.path().join("started");
+        let gate = Gate::new(&started);
+        let run = run_alone("provider_signal_queued_as_it_exits", dir.path());
         let pid = pid_in(&started);
         let ended = pid.is_some_and(|pid| ends_soon(pid as u32));
-        let left = reap_left(&started);
+        let left = gate.left();
         let shown = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
         assert!(pid.is_some() && ended && left.is_none(), "the signal never reached {pid:?}, which the command started (ended within 1s: {ended}, still running: {left:?})\n{shown}");
         // A provider command's signal is passed on, then ends stack.
@@ -5010,17 +5103,20 @@ mod tests {
     fn a_detached_command_still_running_is_left_alone() {
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("pid");
-        // `exec`, so the recorded PID is the whole command: dash would otherwise fork `sleep`
-        // and leave it running once the shell is killed.
-        let script = format!("echo $$ >{}; exec sleep 20", pid_file.display());
-        let status = run_detached(Command::new("sh").args(["-c", &script]), Duration::from_millis(300)).unwrap();
+        let gate = Gate::new(&pid_file);
+        // `exec`, so the recorded PID is the whole command.
+        let script = concat!(r#"exec 9<>"$1.alive"; echo $$ > "$1.tmp" && mv "$1.tmp" "$1" && exec "#, waits!(20));
+        let status = run_detached(Command::new("sh").args(["-c", script, "sh"]).arg(&pid_file), Duration::from_millis(300)).unwrap();
         assert!(status.is_none());
-        let pid: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
-        assert!(alive(pid));
-        // In a session of its own, so no group signal of stack's reaches it.
+        wait_for("the command to write its PID", || pid_in(&pid_file).is_some());
+        let pid = pid_in(&pid_file).unwrap();
+        assert!(gate.running());
+        // In a session of its own, so no group signal of stack's reaches it. Checked while it
+        // still holds the gate, so `pid` is still its own.
         // SAFETY: getsid only reads.
         assert_eq!(unsafe { libc::getsid(pid) }, pid);
-        unsafe { libc::kill(pid, libc::SIGKILL) };
+        assert!(gate.running());
+        gate.end();
         let quick = run_detached(Command::new("sh").args(["-c", "exit 4"]), Duration::from_secs(10)).unwrap();
         assert_eq!(quick.and_then(|s| s.code()), Some(4));
     }
