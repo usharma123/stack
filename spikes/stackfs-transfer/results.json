@@ -1,0 +1,8156 @@
+{
+ "fixture": {
+  "commit": "27de0f94536a80de3a3d56bf1b62401ce4c81b9f",
+  "source_ref": "origin/main",
+  "tracked_files": 869
+ },
+ "includes": [
+  "bench_new/**",
+  ".env"
+ ],
+ "iterations": 7,
+ "machine": {
+  "cpu": "Apple M5 Pro",
+  "date": "2026-12-03T14:20:39-05:00",
+  "git": "git version 2.56.1",
+  "hw_model": "Mac17,13",
+  "machine": "arm64",
+  "ncpu": 18,
+  "os": "macOS-27.2.1-arm64-arm-64bit",
+  "os_version": "27.2.1",
+  "python": "3.12.16",
+  "rsync": {
+   "is_openrsync": false,
+   "link_dest_supported": true,
+   "other_rsync": {
+    "/usr/bin/rsync": "openrsync: protocol version 29"
+   },
+   "path": "/opt/homebrew/bin/rsync",
+   "version": "rsync  version 3.5.2  protocol version 33"
+  },
+  "tar": "bsdtar 3.5.3 - libarchive 3.7.4 zlib/1.2.12 liblzma/5.4.3 bz2lib/1.0.8 "
+ },
+ "scenarios": [
+  {
+   "arms": [
+    {
+     "arm": "stackfs-thin",
+     "cmd": [
+      "python3",
+      "<spike>/stackfs_spike.py",
+      "sync",
+      "--repo",
+      "<tmp>/fixture-Z",
+      "--worker-root",
+      "<tmp>/work/w-thin-1",
+      "--meter",
+      "<tmp>/work/meter-thin-1.json",
+      "--json",
+      "--include",
+      "bench_new/**",
+      "--include",
+      ".env"
+     ],
+     "files": {
+      "max": 869,
+      "median": 869,
+      "min": 869
+     },
+     "phases": {
+      "capture_ms": {
+       "max": 1102.328,
+       "median": 568.293,
+       "min": 309.419
+      },
+      "handshake_ms": {
+       "max": 384.318,
+       "median": 211.764,
+       "min": 139.714
+      },
+      "index_pack_ms": {
+       "max": 0.0,
+       "median": 0.0,
+       "min": 0.0
+      },
+      "pack_bytes": {
+       "max": 0,
+       "median": 0,
+       "min": 0
+      },
+      "pack_tx_ms": {
+       "max": 0.001,
+       "median": 0.0,
+       "min": 0.0
+      },
+      "verify_ms": {
+       "max": 150.619,
+       "median": 63.664,
+       "min": 41.218
+      },
+      "worktree_ms": {
+       "max": 690.362,
+       "median": 258.286,
+       "min": 188.739
+      }
+     },
+     "rx": {
+      "max": 499,
+      "median": 499,
+      "min": 498
+     },
+     "samples": [
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-Z",
+        "--worker-root",
+        "<tmp>/work/w-thin-0",
+        "--meter",
+        "<tmp>/work/meter-thin-0.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 325.353,
+        "handshake_ms": 164.505,
+        "index_pack_ms": 0.0,
+        "pack_bytes": 0,
+        "pack_tx_ms": 0.0,
+        "verify_ms": 59.943,
+        "worktree_ms": 163.994
+       },
+       "rx": 498,
+       "stderr": 0,
+       "tx": 238,
+       "verified": true,
+       "wall_ms": 800.4317919985624,
+       "warmup": true
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-Z",
+        "--worker-root",
+        "<tmp>/work/w-thin-1",
+        "--meter",
+        "<tmp>/work/meter-thin-1.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 324.068,
+        "handshake_ms": 149.319,
+        "index_pack_ms": 0.0,
+        "pack_bytes": 0,
+        "pack_tx_ms": 0.0,
+        "verify_ms": 47.739,
+        "worktree_ms": 199.719
+       },
+       "rx": 499,
+       "stderr": 0,
+       "tx": 238,
+       "verified": true,
+       "wall_ms": 805.0807910003641,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-Z",
+        "--worker-root",
+        "<tmp>/work/w-thin-2",
+        "--meter",
+        "<tmp>/work/meter-thin-2.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 568.293,
+        "handshake_ms": 182.583,
+        "index_pack_ms": 0.0,
+        "pack_bytes": 0,
+        "pack_tx_ms": 0.0,
+        "verify_ms": 61.278,
+        "worktree_ms": 258.286
+       },
+       "rx": 499,
+       "stderr": 0,
+       "tx": 238,
+       "verified": true,
+       "wall_ms": 1193.4107920005772,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-Z",
+        "--worker-root",
+        "<tmp>/work/w-thin-3",
+        "--meter",
+        "<tmp>/work/meter-thin-3.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 309.419,
+        "handshake_ms": 139.714,
+        "index_pack_ms": 0.0,
+        "pack_bytes": 0,
+        "pack_tx_ms": 0.0,
+        "verify_ms": 41.218,
+        "worktree_ms": 188.739
+       },
+       "rx": 499,
+       "stderr": 0,
+       "tx": 238,
+       "verified": true,
+       "wall_ms": 758.6732090003352,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-Z",
+        "--worker-root",
+        "<tmp>/work/w-thin-4",
+        "--meter",
+        "<tmp>/work/meter-thin-4.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 509.267,
+        "handshake_ms": 288.588,
+        "index_pack_ms": 0.0,
+        "pack_bytes": 0,
+        "pack_tx_ms": 0.0,
+        "verify_ms": 65.548,
+        "worktree_ms": 273.673
+       },
+       "rx": 499,
+       "stderr": 0,
+       "tx": 238,
+       "verified": true,
+       "wall_ms": 1267.7837920000457,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-Z",
+        "--worker-root",
+        "<tmp>/work/w-thin-5",
+        "--meter",
+        "<tmp>/work/meter-thin-5.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 630.978,
+        "handshake_ms": 211.764,
+        "index_pack_ms": 0.0,
+        "pack_bytes": 0,
+        "pack_tx_ms": 0.0,
+        "verify_ms": 63.664,
+        "worktree_ms": 299.473
+       },
+       "rx": 499,
+       "stderr": 0,
+       "tx": 238,
+       "verified": true,
+       "wall_ms": 1351.8344170006458,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-Z",
+        "--worker-root",
+        "<tmp>/work/w-thin-6",
+        "--meter",
+        "<tmp>/work/meter-thin-6.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 1102.328,
+        "handshake_ms": 345.342,
+        "index_pack_ms": 0.0,
+        "pack_bytes": 0,
+        "pack_tx_ms": 0.001,
+        "verify_ms": 71.869,
+        "worktree_ms": 236.557
+       },
+       "rx": 499,
+       "stderr": 0,
+       "tx": 238,
+       "verified": true,
+       "wall_ms": 1890.6800000004296,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-Z",
+        "--worker-root",
+        "<tmp>/work/w-thin-7",
+        "--meter",
+        "<tmp>/work/meter-thin-7.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 741.48,
+        "handshake_ms": 384.318,
+        "index_pack_ms": 0.0,
+        "pack_bytes": 0,
+        "pack_tx_ms": 0.0,
+        "verify_ms": 150.619,
+        "worktree_ms": 690.362
+       },
+       "rx": 498,
+       "stderr": 0,
+       "tx": 238,
+       "verified": true,
+       "wall_ms": 2145.8236660000694,
+       "warmup": false
+      }
+     ],
+     "total": {
+      "max": 737,
+      "median": 737,
+      "min": 736
+     },
+     "tx": {
+      "max": 238,
+      "median": 238,
+      "min": 238
+     },
+     "verified": true,
+     "wall_ms": {
+      "max": 2145.8236660000694,
+      "median": 1267.7837920000457,
+      "min": 758.6732090003352
+     }
+    },
+    {
+     "arm": "stackfs-nonthin",
+     "cmd": [
+      "python3",
+      "<spike>/stackfs_spike.py",
+      "sync",
+      "--repo",
+      "<tmp>/fixture-Z",
+      "--worker-root",
+      "<tmp>/work/w-nonthin-1",
+      "--meter",
+      "<tmp>/work/meter-nonthin-1.json",
+      "--json",
+      "--include",
+      "bench_new/**",
+      "--include",
+      ".env",
+      "--pack-mode",
+      "nonthin"
+     ],
+     "files": {
+      "max": 869,
+      "median": 869,
+      "min": 869
+     },
+     "phases": {
+      "capture_ms": {
+       "max": 408.72,
+       "median": 251.703,
+       "min": 212.688
+      },
+      "handshake_ms": {
+       "max": 195.038,
+       "median": 118.475,
+       "min": 102.266
+      },
+      "index_pack_ms": {
+       "max": 0.0,
+       "median": 0.0,
+       "min": 0.0
+      },
+      "pack_bytes": {
+       "max": 0,
+       "median": 0,
+       "min": 0
+      },
+      "pack_tx_ms": {
+       "max": 0.0,
+       "median": 0.0,
+       "min": 0.0
+      },
+      "verify_ms": {
+       "max": 66.914,
+       "median": 40.531,
+       "min": 37.037
+      },
+      "worktree_ms": {
+       "max": 347.913,
+       "median": 177.165,
+       "min": 135.771
+      }
+     },
+     "rx": {
+      "max": 502,
+      "median": 502,
+      "min": 501
+     },
+     "samples": [
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-Z",
+        "--worker-root",
+        "<tmp>/work/w-nonthin-0",
+        "--meter",
+        "<tmp>/work/meter-nonthin-0.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--pack-mode",
+        "nonthin"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 1160.63,
+        "handshake_ms": 347.203,
+        "index_pack_ms": 0.0,
+        "pack_bytes": 0,
+        "pack_tx_ms": 0.0,
+        "verify_ms": 83.302,
+        "worktree_ms": 462.178
+       },
+       "rx": 502,
+       "stderr": 0,
+       "tx": 238,
+       "verified": true,
+       "wall_ms": 2361.5882089998195,
+       "warmup": true
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-Z",
+        "--worker-root",
+        "<tmp>/work/w-nonthin-1",
+        "--meter",
+        "<tmp>/work/meter-nonthin-1.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--pack-mode",
+        "nonthin"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 408.72,
+        "handshake_ms": 195.038,
+        "index_pack_ms": 0.0,
+        "pack_bytes": 0,
+        "pack_tx_ms": 0.0,
+        "verify_ms": 66.914,
+        "worktree_ms": 347.913
+       },
+       "rx": 502,
+       "stderr": 0,
+       "tx": 238,
+       "verified": true,
+       "wall_ms": 1136.833000000479,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-Z",
+        "--worker-root",
+        "<tmp>/work/w-nonthin-2",
+        "--meter",
+        "<tmp>/work/meter-nonthin-2.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--pack-mode",
+        "nonthin"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 306.384,
+        "handshake_ms": 129.295,
+        "index_pack_ms": 0.0,
+        "pack_bytes": 0,
+        "pack_tx_ms": 0.0,
+        "verify_ms": 43.622,
+        "worktree_ms": 171.801
+       },
+       "rx": 502,
+       "stderr": 0,
+       "tx": 238,
+       "verified": true,
+       "wall_ms": 733.0084999994142,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-Z",
+        "--worker-root",
+        "<tmp>/work/w-nonthin-3",
+        "--meter",
+        "<tmp>/work/meter-nonthin-3.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--pack-mode",
+        "nonthin"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 301.914,
+        "handshake_ms": 118.475,
+        "index_pack_ms": 0.0,
+        "pack_bytes": 0,
+        "pack_tx_ms": 0.0,
+        "verify_ms": 40.481,
+        "worktree_ms": 184.521
+       },
+       "rx": 502,
+       "stderr": 0,
+       "tx": 238,
+       "verified": true,
+       "wall_ms": 723.6470000007102,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-Z",
+        "--worker-root",
+        "<tmp>/work/w-nonthin-4",
+        "--meter",
+        "<tmp>/work/meter-nonthin-4.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--pack-mode",
+        "nonthin"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 232.844,
+        "handshake_ms": 113.132,
+        "index_pack_ms": 0.0,
+        "pack_bytes": 0,
+        "pack_tx_ms": 0.0,
+        "verify_ms": 39.933,
+        "worktree_ms": 165.253
+       },
+       "rx": 502,
+       "stderr": 0,
+       "tx": 238,
+       "verified": true,
+       "wall_ms": 613.7180000005173,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-Z",
+        "--worker-root",
+        "<tmp>/work/w-nonthin-5",
+        "--meter",
+        "<tmp>/work/meter-nonthin-5.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--pack-mode",
+        "nonthin"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 225.127,
+        "handshake_ms": 102.266,
+        "index_pack_ms": 0.0,
+        "pack_bytes": 0,
+        "pack_tx_ms": 0.0,
+        "verify_ms": 37.037,
+        "worktree_ms": 135.771
+       },
+       "rx": 502,
+       "stderr": 0,
+       "tx": 238,
+       "verified": true,
+       "wall_ms": 562.334207999811,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-Z",
+        "--worker-root",
+        "<tmp>/work/w-nonthin-6",
+        "--meter",
+        "<tmp>/work/meter-nonthin-6.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--pack-mode",
+        "nonthin"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 212.688,
+        "handshake_ms": 106.458,
+        "index_pack_ms": 0.0,
+        "pack_bytes": 0,
+        "pack_tx_ms": 0.0,
+        "verify_ms": 40.531,
+        "worktree_ms": 177.165
+       },
+       "rx": 502,
+       "stderr": 0,
+       "tx": 238,
+       "verified": true,
+       "wall_ms": 598.8165420003497,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-Z",
+        "--worker-root",
+        "<tmp>/work/w-nonthin-7",
+        "--meter",
+        "<tmp>/work/meter-nonthin-7.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--pack-mode",
+        "nonthin"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 251.703,
+        "handshake_ms": 164.355,
+        "index_pack_ms": 0.0,
+        "pack_bytes": 0,
+        "pack_tx_ms": 0.0,
+        "verify_ms": 50.449,
+        "worktree_ms": 219.26
+       },
+       "rx": 501,
+       "stderr": 0,
+       "tx": 238,
+       "verified": true,
+       "wall_ms": 766.3922079991607,
+       "warmup": false
+      }
+     ],
+     "total": {
+      "max": 740,
+      "median": 740,
+      "min": 739
+     },
+     "tx": {
+      "max": 238,
+      "median": 238,
+      "min": 238
+     },
+     "verified": true,
+     "wall_ms": {
+      "max": 1136.833000000479,
+      "median": 723.6470000007102,
+      "min": 562.334207999811
+     }
+    },
+    {
+     "arm": "rsync-cold -a",
+     "cmd": [
+      "/opt/homebrew/bin/rsync",
+      "-a",
+      "--from0",
+      "--files-from=<tmp>/list-Z",
+      "-e",
+      "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-a-1.json --rsh",
+      "--rsync-path=/opt/homebrew/bin/rsync",
+      "<tmp>/fixture-Z/",
+      "localhost:<tmp>/work/rs-cold-a-1/"
+     ],
+     "files": {
+      "max": 869,
+      "median": 869,
+      "min": 869
+     },
+     "rx": {
+      "max": 17183,
+      "median": 17183,
+      "min": 17183
+     },
+     "samples": [
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-a",
+        "--from0",
+        "--files-from=<tmp>/list-Z",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-a-0.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-Z/",
+        "localhost:<tmp>/work/rs-cold-a-0/"
+       ],
+       "files": 869,
+       "rx": 17183,
+       "stderr": 0,
+       "tx": 15187989,
+       "verified": true,
+       "wall_ms": 7890.354625000327,
+       "warmup": true
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-a",
+        "--from0",
+        "--files-from=<tmp>/list-Z",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-a-1.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-Z/",
+        "localhost:<tmp>/work/rs-cold-a-1/"
+       ],
+       "files": 869,
+       "rx": 17183,
+       "stderr": 0,
+       "tx": 15187989,
+       "verified": true,
+       "wall_ms": 5764.382999999725,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-a",
+        "--from0",
+        "--files-from=<tmp>/list-Z",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-a-2.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-Z/",
+        "localhost:<tmp>/work/rs-cold-a-2/"
+       ],
+       "files": 869,
+       "rx": 17183,
+       "stderr": 0,
+       "tx": 15187989,
+       "verified": true,
+       "wall_ms": 2088.74704200025,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-a",
+        "--from0",
+        "--files-from=<tmp>/list-Z",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-a-3.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-Z/",
+        "localhost:<tmp>/work/rs-cold-a-3/"
+       ],
+       "files": 869,
+       "rx": 17183,
+       "stderr": 0,
+       "tx": 15187989,
+       "verified": true,
+       "wall_ms": 1604.4141249985842,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-a",
+        "--from0",
+        "--files-from=<tmp>/list-Z",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-a-4.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-Z/",
+        "localhost:<tmp>/work/rs-cold-a-4/"
+       ],
+       "files": 869,
+       "rx": 17183,
+       "stderr": 0,
+       "tx": 15187989,
+       "verified": true,
+       "wall_ms": 1438.3934999987105,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-a",
+        "--from0",
+        "--files-from=<tmp>/list-Z",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-a-5.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-Z/",
+        "localhost:<tmp>/work/rs-cold-a-5/"
+       ],
+       "files": 869,
+       "rx": 17183,
+       "stderr": 0,
+       "tx": 15187989,
+       "verified": true,
+       "wall_ms": 1562.5072499988164,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-a",
+        "--from0",
+        "--files-from=<tmp>/list-Z",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-a-6.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-Z/",
+        "localhost:<tmp>/work/rs-cold-a-6/"
+       ],
+       "files": 869,
+       "rx": 17183,
+       "stderr": 0,
+       "tx": 15187989,
+       "verified": true,
+       "wall_ms": 1365.5877910005074,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-a",
+        "--from0",
+        "--files-from=<tmp>/list-Z",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-a-7.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-Z/",
+        "localhost:<tmp>/work/rs-cold-a-7/"
+       ],
+       "files": 869,
+       "rx": 17183,
+       "stderr": 0,
+       "tx": 15187989,
+       "verified": true,
+       "wall_ms": 1622.0324999994773,
+       "warmup": false
+      }
+     ],
+     "total": {
+      "max": 15205172,
+      "median": 15205172,
+      "min": 15205172
+     },
+     "tx": {
+      "max": 15187989,
+      "median": 15187989,
+      "min": 15187989
+     },
+     "verified": true,
+     "wall_ms": {
+      "max": 5764.382999999725,
+      "median": 1604.4141249985842,
+      "min": 1365.5877910005074
+     }
+    },
+    {
+     "arm": "rsync-cold -az",
+     "cmd": [
+      "/opt/homebrew/bin/rsync",
+      "-az",
+      "--from0",
+      "--files-from=<tmp>/list-Z",
+      "-e",
+      "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-az-1.json --rsh",
+      "--rsync-path=/opt/homebrew/bin/rsync",
+      "<tmp>/fixture-Z/",
+      "localhost:<tmp>/work/rs-cold-az-1/"
+     ],
+     "files": {
+      "max": 869,
+      "median": 869,
+      "min": 869
+     },
+     "rx": {
+      "max": 17208,
+      "median": 17208,
+      "min": 17208
+     },
+     "samples": [
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--from0",
+        "--files-from=<tmp>/list-Z",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-az-0.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-Z/",
+        "localhost:<tmp>/work/rs-cold-az-0/"
+       ],
+       "files": 869,
+       "rx": 17208,
+       "stderr": 0,
+       "tx": 6882796,
+       "verified": true,
+       "wall_ms": 1709.1793749987119,
+       "warmup": true
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--from0",
+        "--files-from=<tmp>/list-Z",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-az-1.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-Z/",
+        "localhost:<tmp>/work/rs-cold-az-1/"
+       ],
+       "files": 869,
+       "rx": 17208,
+       "stderr": 0,
+       "tx": 6882796,
+       "verified": true,
+       "wall_ms": 1179.191291999814,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--from0",
+        "--files-from=<tmp>/list-Z",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-az-2.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-Z/",
+        "localhost:<tmp>/work/rs-cold-az-2/"
+       ],
+       "files": 869,
+       "rx": 17208,
+       "stderr": 0,
+       "tx": 6882796,
+       "verified": true,
+       "wall_ms": 1604.5792080003594,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--from0",
+        "--files-from=<tmp>/list-Z",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-az-3.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-Z/",
+        "localhost:<tmp>/work/rs-cold-az-3/"
+       ],
+       "files": 869,
+       "rx": 17208,
+       "stderr": 0,
+       "tx": 6882796,
+       "verified": true,
+       "wall_ms": 2063.450957999521,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--from0",
+        "--files-from=<tmp>/list-Z",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-az-4.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-Z/",
+        "localhost:<tmp>/work/rs-cold-az-4/"
+       ],
+       "files": 869,
+       "rx": 17208,
+       "stderr": 0,
+       "tx": 6882796,
+       "verified": true,
+       "wall_ms": 1168.5789590010245,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--from0",
+        "--files-from=<tmp>/list-Z",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-az-5.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-Z/",
+        "localhost:<tmp>/work/rs-cold-az-5/"
+       ],
+       "files": 869,
+       "rx": 17208,
+       "stderr": 0,
+       "tx": 6882796,
+       "verified": true,
+       "wall_ms": 1157.4715829992783,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--from0",
+        "--files-from=<tmp>/list-Z",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-az-6.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-Z/",
+        "localhost:<tmp>/work/rs-cold-az-6/"
+       ],
+       "files": 869,
+       "rx": 17208,
+       "stderr": 0,
+       "tx": 6882796,
+       "verified": true,
+       "wall_ms": 1034.504957999161,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--from0",
+        "--files-from=<tmp>/list-Z",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-az-7.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-Z/",
+        "localhost:<tmp>/work/rs-cold-az-7/"
+       ],
+       "files": 869,
+       "rx": 17208,
+       "stderr": 0,
+       "tx": 6882796,
+       "verified": true,
+       "wall_ms": 1034.4041250009468,
+       "warmup": false
+      }
+     ],
+     "total": {
+      "max": 6900004,
+      "median": 6900004,
+      "min": 6900004
+     },
+     "tx": {
+      "max": 6882796,
+      "median": 6882796,
+      "min": 6882796
+     },
+     "verified": true,
+     "wall_ms": {
+      "max": 2063.450957999521,
+      "median": 1168.5789590010245,
+      "min": 1034.4041250009468
+     }
+    },
+    {
+     "arm": "rsync-warm link-dest -az",
+     "cmd": [
+      "/opt/homebrew/bin/rsync",
+      "-az",
+      "--link-dest=<tmp>/rsync-base-Z",
+      "--from0",
+      "--files-from=<tmp>/list-Z",
+      "-e",
+      "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-warm-az-1.json --rsh",
+      "--rsync-path=/opt/homebrew/bin/rsync",
+      "<tmp>/fixture-Z/",
+      "localhost:<tmp>/work/rs-warm-az-1/"
+     ],
+     "files": {
+      "max": 869,
+      "median": 869,
+      "min": 869
+     },
+     "rx": {
+      "max": 100,
+      "median": 100,
+      "min": 100
+     },
+     "samples": [
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--link-dest=<tmp>/rsync-base-Z",
+        "--from0",
+        "--files-from=<tmp>/list-Z",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-warm-az-0.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-Z/",
+        "localhost:<tmp>/work/rs-warm-az-0/"
+       ],
+       "files": 869,
+       "rx": 100,
+       "stderr": 0,
+       "tx": 26692,
+       "verified": true,
+       "wall_ms": 2755.556666999837,
+       "warmup": true
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--link-dest=<tmp>/rsync-base-Z",
+        "--from0",
+        "--files-from=<tmp>/list-Z",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-warm-az-1.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-Z/",
+        "localhost:<tmp>/work/rs-warm-az-1/"
+       ],
+       "files": 869,
+       "rx": 100,
+       "stderr": 0,
+       "tx": 26692,
+       "verified": true,
+       "wall_ms": 12248.540790998959,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--link-dest=<tmp>/rsync-base-Z",
+        "--from0",
+        "--files-from=<tmp>/list-Z",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-warm-az-2.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-Z/",
+        "localhost:<tmp>/work/rs-warm-az-2/"
+       ],
+       "files": 869,
+       "rx": 100,
+       "stderr": 0,
+       "tx": 26692,
+       "verified": true,
+       "wall_ms": 4966.595875001076,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--link-dest=<tmp>/rsync-base-Z",
+        "--from0",
+        "--files-from=<tmp>/list-Z",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-warm-az-3.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-Z/",
+        "localhost:<tmp>/work/rs-warm-az-3/"
+       ],
+       "files": 869,
+       "rx": 100,
+       "stderr": 0,
+       "tx": 26692,
+       "verified": true,
+       "wall_ms": 3760.6859160005115,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--link-dest=<tmp>/rsync-base-Z",
+        "--from0",
+        "--files-from=<tmp>/list-Z",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-warm-az-4.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-Z/",
+        "localhost:<tmp>/work/rs-warm-az-4/"
+       ],
+       "files": 869,
+       "rx": 100,
+       "stderr": 0,
+       "tx": 26692,
+       "verified": true,
+       "wall_ms": 3111.744499999986,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--link-dest=<tmp>/rsync-base-Z",
+        "--from0",
+        "--files-from=<tmp>/list-Z",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-warm-az-5.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-Z/",
+        "localhost:<tmp>/work/rs-warm-az-5/"
+       ],
+       "files": 869,
+       "rx": 100,
+       "stderr": 0,
+       "tx": 26692,
+       "verified": true,
+       "wall_ms": 2050.4962499999237,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--link-dest=<tmp>/rsync-base-Z",
+        "--from0",
+        "--files-from=<tmp>/list-Z",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-warm-az-6.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-Z/",
+        "localhost:<tmp>/work/rs-warm-az-6/"
+       ],
+       "files": 869,
+       "rx": 100,
+       "stderr": 0,
+       "tx": 26692,
+       "verified": true,
+       "wall_ms": 1954.6179159988242,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--link-dest=<tmp>/rsync-base-Z",
+        "--from0",
+        "--files-from=<tmp>/list-Z",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-warm-az-7.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-Z/",
+        "localhost:<tmp>/work/rs-warm-az-7/"
+       ],
+       "files": 869,
+       "rx": 100,
+       "stderr": 0,
+       "tx": 26692,
+       "verified": true,
+       "wall_ms": 1806.721375000052,
+       "warmup": false
+      }
+     ],
+     "total": {
+      "max": 26792,
+      "median": 26792,
+      "min": 26792
+     },
+     "tx": {
+      "max": 26692,
+      "median": 26692,
+      "min": 26692
+     },
+     "verified": true,
+     "wall_ms": {
+      "max": 12248.540790998959,
+      "median": 3111.744499999986,
+      "min": 1806.721375000052
+     }
+    },
+    {
+     "arm": "tar-gz",
+     "cmd": [
+      "tar",
+      "-czf",
+      "-",
+      "-C",
+      "<tmp>/fixture-Z",
+      "--null",
+      "-T",
+      "<tmp>/list-Z",
+      "|",
+      "python3",
+      "<spike>/transport.py",
+      "--meter",
+      "<tmp>/work/meter-tar-1.json",
+      "--",
+      "tar",
+      "-xzf",
+      "-",
+      "-C",
+      "<tmp>/work/tar-1"
+     ],
+     "files": {
+      "max": 869,
+      "median": 869,
+      "min": 869
+     },
+     "rx": {
+      "max": 0,
+      "median": 0,
+      "min": 0
+     },
+     "samples": [
+      {
+       "cmd": [
+        "tar",
+        "-czf",
+        "-",
+        "-C",
+        "<tmp>/fixture-Z",
+        "--null",
+        "-T",
+        "<tmp>/list-Z",
+        "|",
+        "python3",
+        "<spike>/transport.py",
+        "--meter",
+        "<tmp>/work/meter-tar-0.json",
+        "--",
+        "tar",
+        "-xzf",
+        "-",
+        "-C",
+        "<tmp>/work/tar-0"
+       ],
+       "files": 869,
+       "rx": 0,
+       "stderr": 0,
+       "tx": 7014400,
+       "verified": true,
+       "wall_ms": 2003.0066250001255,
+       "warmup": true
+      },
+      {
+       "cmd": [
+        "tar",
+        "-czf",
+        "-",
+        "-C",
+        "<tmp>/fixture-Z",
+        "--null",
+        "-T",
+        "<tmp>/list-Z",
+        "|",
+        "python3",
+        "<spike>/transport.py",
+        "--meter",
+        "<tmp>/work/meter-tar-1.json",
+        "--",
+        "tar",
+        "-xzf",
+        "-",
+        "-C",
+        "<tmp>/work/tar-1"
+       ],
+       "files": 869,
+       "rx": 0,
+       "stderr": 0,
+       "tx": 7014400,
+       "verified": true,
+       "wall_ms": 1705.3682080004364,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "tar",
+        "-czf",
+        "-",
+        "-C",
+        "<tmp>/fixture-Z",
+        "--null",
+        "-T",
+        "<tmp>/list-Z",
+        "|",
+        "python3",
+        "<spike>/transport.py",
+        "--meter",
+        "<tmp>/work/meter-tar-2.json",
+        "--",
+        "tar",
+        "-xzf",
+        "-",
+        "-C",
+        "<tmp>/work/tar-2"
+       ],
+       "files": 869,
+       "rx": 0,
+       "stderr": 0,
+       "tx": 7014400,
+       "verified": true,
+       "wall_ms": 1601.992916999734,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "tar",
+        "-czf",
+        "-",
+        "-C",
+        "<tmp>/fixture-Z",
+        "--null",
+        "-T",
+        "<tmp>/list-Z",
+        "|",
+        "python3",
+        "<spike>/transport.py",
+        "--meter",
+        "<tmp>/work/meter-tar-3.json",
+        "--",
+        "tar",
+        "-xzf",
+        "-",
+        "-C",
+        "<tmp>/work/tar-3"
+       ],
+       "files": 869,
+       "rx": 0,
+       "stderr": 0,
+       "tx": 7014400,
+       "verified": true,
+       "wall_ms": 1268.2566250005038,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "tar",
+        "-czf",
+        "-",
+        "-C",
+        "<tmp>/fixture-Z",
+        "--null",
+        "-T",
+        "<tmp>/list-Z",
+        "|",
+        "python3",
+        "<spike>/transport.py",
+        "--meter",
+        "<tmp>/work/meter-tar-4.json",
+        "--",
+        "tar",
+        "-xzf",
+        "-",
+        "-C",
+        "<tmp>/work/tar-4"
+       ],
+       "files": 869,
+       "rx": 0,
+       "stderr": 0,
+       "tx": 7014400,
+       "verified": true,
+       "wall_ms": 1705.4724589997932,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "tar",
+        "-czf",
+        "-",
+        "-C",
+        "<tmp>/fixture-Z",
+        "--null",
+        "-T",
+        "<tmp>/list-Z",
+        "|",
+        "python3",
+        "<spike>/transport.py",
+        "--meter",
+        "<tmp>/work/meter-tar-5.json",
+        "--",
+        "tar",
+        "-xzf",
+        "-",
+        "-C",
+        "<tmp>/work/tar-5"
+       ],
+       "files": 869,
+       "rx": 0,
+       "stderr": 0,
+       "tx": 7014400,
+       "verified": true,
+       "wall_ms": 1241.1503330004052,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "tar",
+        "-czf",
+        "-",
+        "-C",
+        "<tmp>/fixture-Z",
+        "--null",
+        "-T",
+        "<tmp>/list-Z",
+        "|",
+        "python3",
+        "<spike>/transport.py",
+        "--meter",
+        "<tmp>/work/meter-tar-6.json",
+        "--",
+        "tar",
+        "-xzf",
+        "-",
+        "-C",
+        "<tmp>/work/tar-6"
+       ],
+       "files": 869,
+       "rx": 0,
+       "stderr": 0,
+       "tx": 7014400,
+       "verified": true,
+       "wall_ms": 1222.2454580005433,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "tar",
+        "-czf",
+        "-",
+        "-C",
+        "<tmp>/fixture-Z",
+        "--null",
+        "-T",
+        "<tmp>/list-Z",
+        "|",
+        "python3",
+        "<spike>/transport.py",
+        "--meter",
+        "<tmp>/work/meter-tar-7.json",
+        "--",
+        "tar",
+        "-xzf",
+        "-",
+        "-C",
+        "<tmp>/work/tar-7"
+       ],
+       "files": 869,
+       "rx": 0,
+       "stderr": 0,
+       "tx": 7014400,
+       "verified": true,
+       "wall_ms": 1019.6034999989934,
+       "warmup": false
+      }
+     ],
+     "total": {
+      "max": 7014400,
+      "median": 7014400,
+      "min": 7014400
+     },
+     "tx": {
+      "max": 7014400,
+      "median": 7014400,
+      "min": 7014400
+     },
+     "verified": true,
+     "wall_ms": {
+      "max": 1705.4724589997932,
+      "median": 1268.2566250005038,
+      "min": 1019.6034999989934
+     }
+    },
+    {
+     "arm": "git-full-pack",
+     "cmd": [
+      "python3",
+      "<spike>/stackfs_spike.py",
+      "sync",
+      "--repo",
+      "<tmp>/fixture-Z",
+      "--worker-root",
+      "<tmp>/work/w-full-1",
+      "--meter",
+      "<tmp>/work/meter-full-1.json",
+      "--json",
+      "--include",
+      "bench_new/**",
+      "--include",
+      ".env",
+      "--allow-full-pack"
+     ],
+     "files": {
+      "max": 869,
+      "median": 869,
+      "min": 869
+     },
+     "phases": {
+      "capture_ms": {
+       "max": 252.566,
+       "median": 192.619,
+       "min": 189.175
+      },
+      "handshake_ms": {
+       "max": 177.103,
+       "median": 155.57,
+       "min": 136.036
+      },
+      "index_pack_ms": {
+       "max": 149.688,
+       "median": 131.552,
+       "min": 118.889
+      },
+      "pack_bytes": {
+       "max": 8609538,
+       "median": 8609538,
+       "min": 8609538
+      },
+      "pack_tx_ms": {
+       "max": 98.756,
+       "median": 86.582,
+       "min": 79.328
+      },
+      "verify_ms": {
+       "max": 37.072,
+       "median": 31.578,
+       "min": 28.486
+      },
+      "worktree_ms": {
+       "max": 143.53,
+       "median": 122.965,
+       "min": 119.895
+      }
+     },
+     "rx": {
+      "max": 569,
+      "median": 569,
+      "min": 566
+     },
+     "samples": [
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-Z",
+        "--worker-root",
+        "<tmp>/work/w-full-0",
+        "--meter",
+        "<tmp>/work/meter-full-0.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--allow-full-pack"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 218.327,
+        "handshake_ms": 149.679,
+        "index_pack_ms": 144.217,
+        "pack_bytes": 8609538,
+        "pack_tx_ms": 95.743,
+        "verify_ms": 29.816,
+        "worktree_ms": 119.324
+       },
+       "rx": 568,
+       "stderr": 0,
+       "tx": 8610307,
+       "verified": true,
+       "wall_ms": 743.5510409995914,
+       "warmup": true
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-Z",
+        "--worker-root",
+        "<tmp>/work/w-full-1",
+        "--meter",
+        "<tmp>/work/meter-full-1.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--allow-full-pack"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 203.639,
+        "handshake_ms": 138.437,
+        "index_pack_ms": 127.318,
+        "pack_bytes": 8609538,
+        "pack_tx_ms": 86.582,
+        "verify_ms": 31.163,
+        "worktree_ms": 119.895
+       },
+       "rx": 569,
+       "stderr": 0,
+       "tx": 8610307,
+       "verified": true,
+       "wall_ms": 695.796916999825,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-Z",
+        "--worker-root",
+        "<tmp>/work/w-full-2",
+        "--meter",
+        "<tmp>/work/meter-full-2.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--allow-full-pack"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 189.175,
+        "handshake_ms": 177.103,
+        "index_pack_ms": 149.688,
+        "pack_bytes": 8609538,
+        "pack_tx_ms": 98.756,
+        "verify_ms": 32.04,
+        "worktree_ms": 120.751
+       },
+       "rx": 568,
+       "stderr": 0,
+       "tx": 8610307,
+       "verified": true,
+       "wall_ms": 740.4035409999778,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-Z",
+        "--worker-root",
+        "<tmp>/work/w-full-3",
+        "--meter",
+        "<tmp>/work/meter-full-3.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--allow-full-pack"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 252.566,
+        "handshake_ms": 161.617,
+        "index_pack_ms": 122.232,
+        "pack_bytes": 8609538,
+        "pack_tx_ms": 82.599,
+        "verify_ms": 31.578,
+        "worktree_ms": 120.813
+       },
+       "rx": 569,
+       "stderr": 0,
+       "tx": 8610307,
+       "verified": true,
+       "wall_ms": 781.4162079994276,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-Z",
+        "--worker-root",
+        "<tmp>/work/w-full-4",
+        "--meter",
+        "<tmp>/work/meter-full-4.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--allow-full-pack"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 189.52,
+        "handshake_ms": 139.558,
+        "index_pack_ms": 136.623,
+        "pack_bytes": 8609538,
+        "pack_tx_ms": 83.374,
+        "verify_ms": 37.072,
+        "worktree_ms": 142.281
+       },
+       "rx": 569,
+       "stderr": 0,
+       "tx": 8610307,
+       "verified": true,
+       "wall_ms": 718.9122500003577,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-Z",
+        "--worker-root",
+        "<tmp>/work/w-full-5",
+        "--meter",
+        "<tmp>/work/meter-full-5.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--allow-full-pack"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 192.619,
+        "handshake_ms": 155.57,
+        "index_pack_ms": 139.546,
+        "pack_bytes": 8609538,
+        "pack_tx_ms": 92.43,
+        "verify_ms": 30.066,
+        "worktree_ms": 122.965
+       },
+       "rx": 569,
+       "stderr": 0,
+       "tx": 8610307,
+       "verified": true,
+       "wall_ms": 711.6127499994036,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-Z",
+        "--worker-root",
+        "<tmp>/work/w-full-6",
+        "--meter",
+        "<tmp>/work/meter-full-6.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--allow-full-pack"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 200.106,
+        "handshake_ms": 162.812,
+        "index_pack_ms": 131.552,
+        "pack_bytes": 8609538,
+        "pack_tx_ms": 88.045,
+        "verify_ms": 32.3,
+        "worktree_ms": 133.18
+       },
+       "rx": 566,
+       "stderr": 0,
+       "tx": 8610307,
+       "verified": true,
+       "wall_ms": 732.9476250015432,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-Z",
+        "--worker-root",
+        "<tmp>/work/w-full-7",
+        "--meter",
+        "<tmp>/work/meter-full-7.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--allow-full-pack"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 190.391,
+        "handshake_ms": 136.036,
+        "index_pack_ms": 118.889,
+        "pack_bytes": 8609538,
+        "pack_tx_ms": 79.328,
+        "verify_ms": 28.486,
+        "worktree_ms": 143.53
+       },
+       "rx": 568,
+       "stderr": 0,
+       "tx": 8610307,
+       "verified": true,
+       "wall_ms": 682.8767500010144,
+       "warmup": false
+      }
+     ],
+     "total": {
+      "max": 8610876,
+      "median": 8610876,
+      "min": 8610873
+     },
+     "tx": {
+      "max": 8610307,
+      "median": 8610307,
+      "min": 8610307
+     },
+     "verified": true,
+     "wall_ms": {
+      "max": 781.4162079994276,
+      "median": 718.9122500003577,
+      "min": 682.8767500010144
+     }
+    }
+   ],
+   "description": "no edits",
+   "expected_files": 869,
+   "name": "Z",
+   "status": 0
+  },
+  {
+   "arms": [
+    {
+     "arm": "stackfs-thin",
+     "cmd": [
+      "python3",
+      "<spike>/stackfs_spike.py",
+      "sync",
+      "--repo",
+      "<tmp>/fixture-S",
+      "--worker-root",
+      "<tmp>/work/w-thin-1",
+      "--meter",
+      "<tmp>/work/meter-thin-1.json",
+      "--json",
+      "--include",
+      "bench_new/**",
+      "--include",
+      ".env"
+     ],
+     "files": {
+      "max": 869,
+      "median": 869,
+      "min": 869
+     },
+     "phases": {
+      "capture_ms": {
+       "max": 641.351,
+       "median": 313.974,
+       "min": 304.356
+      },
+      "handshake_ms": {
+       "max": 331.684,
+       "median": 111.824,
+       "min": 107.041
+      },
+      "index_pack_ms": {
+       "max": 108.164,
+       "median": 27.338,
+       "min": 25.774
+      },
+      "pack_bytes": {
+       "max": 1592,
+       "median": 1592,
+       "min": 1592
+      },
+      "pack_tx_ms": {
+       "max": 79.577,
+       "median": 19.903,
+       "min": 17.729
+      },
+      "verify_ms": {
+       "max": 90.895,
+       "median": 53.028,
+       "min": 43.133
+      },
+      "worktree_ms": {
+       "max": 229.153,
+       "median": 176.128,
+       "min": 131.682
+      }
+     },
+     "rx": {
+      "max": 566,
+      "median": 565,
+      "min": 564
+     },
+     "samples": [
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-S",
+        "--worker-root",
+        "<tmp>/work/w-thin-0",
+        "--meter",
+        "<tmp>/work/meter-thin-0.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 385.717,
+        "handshake_ms": 159.061,
+        "index_pack_ms": 30.717,
+        "pack_bytes": 1592,
+        "pack_tx_ms": 21.784,
+        "verify_ms": 54.857,
+        "worktree_ms": 195.869
+       },
+       "rx": 565,
+       "stderr": 0,
+       "tx": 1837,
+       "verified": true,
+       "wall_ms": 901.52391599986,
+       "warmup": true
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-S",
+        "--worker-root",
+        "<tmp>/work/w-thin-1",
+        "--meter",
+        "<tmp>/work/meter-thin-1.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 641.351,
+        "handshake_ms": 331.684,
+        "index_pack_ms": 108.164,
+        "pack_bytes": 1592,
+        "pack_tx_ms": 79.577,
+        "verify_ms": 90.895,
+        "worktree_ms": 229.153
+       },
+       "rx": 566,
+       "stderr": 0,
+       "tx": 1837,
+       "verified": true,
+       "wall_ms": 1473.7577910000255,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-S",
+        "--worker-root",
+        "<tmp>/work/w-thin-2",
+        "--meter",
+        "<tmp>/work/meter-thin-2.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 309.555,
+        "handshake_ms": 108.698,
+        "index_pack_ms": 27.333,
+        "pack_bytes": 1592,
+        "pack_tx_ms": 18.955,
+        "verify_ms": 53.028,
+        "worktree_ms": 184.812
+       },
+       "rx": 565,
+       "stderr": 0,
+       "tx": 1837,
+       "verified": true,
+       "wall_ms": 761.021249998521,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-S",
+        "--worker-root",
+        "<tmp>/work/w-thin-3",
+        "--meter",
+        "<tmp>/work/meter-thin-3.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 346.784,
+        "handshake_ms": 131.208,
+        "index_pack_ms": 31.355,
+        "pack_bytes": 1592,
+        "pack_tx_ms": 22.469,
+        "verify_ms": 59.557,
+        "worktree_ms": 180.571
+       },
+       "rx": 564,
+       "stderr": 0,
+       "tx": 1837,
+       "verified": true,
+       "wall_ms": 821.8123339993326,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-S",
+        "--worker-root",
+        "<tmp>/work/w-thin-4",
+        "--meter",
+        "<tmp>/work/meter-thin-4.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 346.031,
+        "handshake_ms": 112.327,
+        "index_pack_ms": 33.513,
+        "pack_bytes": 1592,
+        "pack_tx_ms": 21.503,
+        "verify_ms": 54.342,
+        "worktree_ms": 137.253
+       },
+       "rx": 565,
+       "stderr": 0,
+       "tx": 1837,
+       "verified": true,
+       "wall_ms": 750.8232919990405,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-S",
+        "--worker-root",
+        "<tmp>/work/w-thin-5",
+        "--meter",
+        "<tmp>/work/meter-thin-5.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 304.356,
+        "handshake_ms": 107.041,
+        "index_pack_ms": 25.774,
+        "pack_bytes": 1592,
+        "pack_tx_ms": 18.463,
+        "verify_ms": 49.043,
+        "worktree_ms": 176.128
+       },
+       "rx": 565,
+       "stderr": 0,
+       "tx": 1837,
+       "verified": true,
+       "wall_ms": 729.6208749994548,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-S",
+        "--worker-root",
+        "<tmp>/work/w-thin-6",
+        "--meter",
+        "<tmp>/work/meter-thin-6.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 313.832,
+        "handshake_ms": 111.108,
+        "index_pack_ms": 27.109,
+        "pack_bytes": 1592,
+        "pack_tx_ms": 19.903,
+        "verify_ms": 45.646,
+        "worktree_ms": 131.682
+       },
+       "rx": 565,
+       "stderr": 0,
+       "tx": 1837,
+       "verified": true,
+       "wall_ms": 696.2880419996509,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-S",
+        "--worker-root",
+        "<tmp>/work/w-thin-7",
+        "--meter",
+        "<tmp>/work/meter-thin-7.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 313.974,
+        "handshake_ms": 111.824,
+        "index_pack_ms": 27.338,
+        "pack_bytes": 1592,
+        "pack_tx_ms": 17.729,
+        "verify_ms": 43.133,
+        "worktree_ms": 133.93
+       },
+       "rx": 564,
+       "stderr": 0,
+       "tx": 1837,
+       "verified": true,
+       "wall_ms": 698.638583000502,
+       "warmup": false
+      }
+     ],
+     "total": {
+      "max": 2403,
+      "median": 2402,
+      "min": 2401
+     },
+     "tx": {
+      "max": 1837,
+      "median": 1837,
+      "min": 1837
+     },
+     "verified": true,
+     "wall_ms": {
+      "max": 1473.7577910000255,
+      "median": 750.8232919990405,
+      "min": 696.2880419996509
+     }
+    },
+    {
+     "arm": "stackfs-nonthin",
+     "cmd": [
+      "python3",
+      "<spike>/stackfs_spike.py",
+      "sync",
+      "--repo",
+      "<tmp>/fixture-S",
+      "--worker-root",
+      "<tmp>/work/w-nonthin-1",
+      "--meter",
+      "<tmp>/work/meter-nonthin-1.json",
+      "--json",
+      "--include",
+      "bench_new/**",
+      "--include",
+      ".env",
+      "--pack-mode",
+      "nonthin"
+     ],
+     "files": {
+      "max": 869,
+      "median": 869,
+      "min": 869
+     },
+     "phases": {
+      "capture_ms": {
+       "max": 1217.038,
+       "median": 599.579,
+       "min": 330.982
+      },
+      "handshake_ms": {
+       "max": 306.316,
+       "median": 196.122,
+       "min": 110.014
+      },
+      "index_pack_ms": {
+       "max": 50.326,
+       "median": 37.265,
+       "min": 26.957
+      },
+      "pack_bytes": {
+       "max": 44546,
+       "median": 44546,
+       "min": 44546
+      },
+      "pack_tx_ms": {
+       "max": 35.896,
+       "median": 31.359,
+       "min": 22.553
+      },
+      "verify_ms": {
+       "max": 137.389,
+       "median": 81.361,
+       "min": 54.241
+      },
+      "worktree_ms": {
+       "max": 477.656,
+       "median": 288.469,
+       "min": 148.805
+      }
+     },
+     "rx": {
+      "max": 570,
+      "median": 569,
+      "min": 568
+     },
+     "samples": [
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-S",
+        "--worker-root",
+        "<tmp>/work/w-nonthin-0",
+        "--meter",
+        "<tmp>/work/meter-nonthin-0.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--pack-mode",
+        "nonthin"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 311.015,
+        "handshake_ms": 112.627,
+        "index_pack_ms": 31.707,
+        "pack_bytes": 44546,
+        "pack_tx_ms": 24.035,
+        "verify_ms": 59.722,
+        "worktree_ms": 204.72
+       },
+       "rx": 568,
+       "stderr": 0,
+       "tx": 44791,
+       "verified": true,
+       "wall_ms": 793.4944579992589,
+       "warmup": true
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-S",
+        "--worker-root",
+        "<tmp>/work/w-nonthin-1",
+        "--meter",
+        "<tmp>/work/meter-nonthin-1.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--pack-mode",
+        "nonthin"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 417.243,
+        "handshake_ms": 135.273,
+        "index_pack_ms": 37.047,
+        "pack_bytes": 44546,
+        "pack_tx_ms": 31.359,
+        "verify_ms": 66.243,
+        "worktree_ms": 195.001
+       },
+       "rx": 569,
+       "stderr": 0,
+       "tx": 44791,
+       "verified": true,
+       "wall_ms": 947.188083000583,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-S",
+        "--worker-root",
+        "<tmp>/work/w-nonthin-2",
+        "--meter",
+        "<tmp>/work/meter-nonthin-2.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--pack-mode",
+        "nonthin"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 1217.038,
+        "handshake_ms": 306.316,
+        "index_pack_ms": 35.975,
+        "pack_bytes": 44546,
+        "pack_tx_ms": 29.28,
+        "verify_ms": 98.876,
+        "worktree_ms": 477.656
+       },
+       "rx": 569,
+       "stderr": 0,
+       "tx": 44791,
+       "verified": true,
+       "wall_ms": 2572.4827499998355,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-S",
+        "--worker-root",
+        "<tmp>/work/w-nonthin-3",
+        "--meter",
+        "<tmp>/work/meter-nonthin-3.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--pack-mode",
+        "nonthin"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 582.605,
+        "handshake_ms": 196.122,
+        "index_pack_ms": 37.265,
+        "pack_bytes": 44546,
+        "pack_tx_ms": 31.22,
+        "verify_ms": 71.883,
+        "worktree_ms": 288.469
+       },
+       "rx": 569,
+       "stderr": 0,
+       "tx": 44791,
+       "verified": true,
+       "wall_ms": 1326.0283330000675,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-S",
+        "--worker-root",
+        "<tmp>/work/w-nonthin-4",
+        "--meter",
+        "<tmp>/work/meter-nonthin-4.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--pack-mode",
+        "nonthin"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 683.834,
+        "handshake_ms": 209.873,
+        "index_pack_ms": 50.326,
+        "pack_bytes": 44546,
+        "pack_tx_ms": 35.568,
+        "verify_ms": 137.389,
+        "worktree_ms": 454.283
+       },
+       "rx": 570,
+       "stderr": 0,
+       "tx": 44795,
+       "verified": true,
+       "wall_ms": 1697.6294169999164,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-S",
+        "--worker-root",
+        "<tmp>/work/w-nonthin-5",
+        "--meter",
+        "<tmp>/work/meter-nonthin-5.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--pack-mode",
+        "nonthin"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 652.699,
+        "handshake_ms": 212.064,
+        "index_pack_ms": 42.435,
+        "pack_bytes": 44546,
+        "pack_tx_ms": 35.896,
+        "verify_ms": 99.884,
+        "worktree_ms": 410.971
+       },
+       "rx": 569,
+       "stderr": 0,
+       "tx": 44791,
+       "verified": true,
+       "wall_ms": 1548.9259160003712,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-S",
+        "--worker-root",
+        "<tmp>/work/w-nonthin-6",
+        "--meter",
+        "<tmp>/work/meter-nonthin-6.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--pack-mode",
+        "nonthin"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 599.579,
+        "handshake_ms": 177.961,
+        "index_pack_ms": 42.263,
+        "pack_bytes": 44546,
+        "pack_tx_ms": 34.708,
+        "verify_ms": 81.361,
+        "worktree_ms": 267.16
+       },
+       "rx": 568,
+       "stderr": 0,
+       "tx": 44791,
+       "verified": true,
+       "wall_ms": 1305.4531670004508,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-S",
+        "--worker-root",
+        "<tmp>/work/w-nonthin-7",
+        "--meter",
+        "<tmp>/work/meter-nonthin-7.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--pack-mode",
+        "nonthin"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 330.982,
+        "handshake_ms": 110.014,
+        "index_pack_ms": 26.957,
+        "pack_bytes": 44546,
+        "pack_tx_ms": 22.553,
+        "verify_ms": 54.241,
+        "worktree_ms": 148.805
+       },
+       "rx": 569,
+       "stderr": 0,
+       "tx": 44791,
+       "verified": true,
+       "wall_ms": 741.7597499988915,
+       "warmup": false
+      }
+     ],
+     "total": {
+      "max": 45365,
+      "median": 45360,
+      "min": 45359
+     },
+     "tx": {
+      "max": 44795,
+      "median": 44791,
+      "min": 44791
+     },
+     "verified": true,
+     "wall_ms": {
+      "max": 2572.4827499998355,
+      "median": 1326.0283330000675,
+      "min": 741.7597499988915
+     }
+    },
+    {
+     "arm": "rsync-cold -a",
+     "cmd": [
+      "/opt/homebrew/bin/rsync",
+      "-a",
+      "--from0",
+      "--files-from=<tmp>/list-S",
+      "-e",
+      "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-a-1.json --rsh",
+      "--rsync-path=/opt/homebrew/bin/rsync",
+      "<tmp>/fixture-S/",
+      "localhost:<tmp>/work/rs-cold-a-1/"
+     ],
+     "files": {
+      "max": 869,
+      "median": 869,
+      "min": 869
+     },
+     "rx": {
+      "max": 17186,
+      "median": 17186,
+      "min": 17186
+     },
+     "samples": [
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-a",
+        "--from0",
+        "--files-from=<tmp>/list-S",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-a-0.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-S/",
+        "localhost:<tmp>/work/rs-cold-a-0/"
+       ],
+       "files": 869,
+       "rx": 17186,
+       "stderr": 0,
+       "tx": 15185109,
+       "verified": true,
+       "wall_ms": 4356.233665999753,
+       "warmup": true
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-a",
+        "--from0",
+        "--files-from=<tmp>/list-S",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-a-1.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-S/",
+        "localhost:<tmp>/work/rs-cold-a-1/"
+       ],
+       "files": 869,
+       "rx": 17186,
+       "stderr": 0,
+       "tx": 15185109,
+       "verified": true,
+       "wall_ms": 3801.9026670008316,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-a",
+        "--from0",
+        "--files-from=<tmp>/list-S",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-a-2.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-S/",
+        "localhost:<tmp>/work/rs-cold-a-2/"
+       ],
+       "files": 869,
+       "rx": 17186,
+       "stderr": 0,
+       "tx": 15185109,
+       "verified": true,
+       "wall_ms": 2955.9261670001433,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-a",
+        "--from0",
+        "--files-from=<tmp>/list-S",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-a-3.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-S/",
+        "localhost:<tmp>/work/rs-cold-a-3/"
+       ],
+       "files": 869,
+       "rx": 17186,
+       "stderr": 0,
+       "tx": 15185109,
+       "verified": true,
+       "wall_ms": 1197.0082909992925,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-a",
+        "--from0",
+        "--files-from=<tmp>/list-S",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-a-4.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-S/",
+        "localhost:<tmp>/work/rs-cold-a-4/"
+       ],
+       "files": 869,
+       "rx": 17186,
+       "stderr": 0,
+       "tx": 15185109,
+       "verified": true,
+       "wall_ms": 5284.537040999567,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-a",
+        "--from0",
+        "--files-from=<tmp>/list-S",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-a-5.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-S/",
+        "localhost:<tmp>/work/rs-cold-a-5/"
+       ],
+       "files": 869,
+       "rx": 17186,
+       "stderr": 0,
+       "tx": 15185109,
+       "verified": true,
+       "wall_ms": 5161.243999998987,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-a",
+        "--from0",
+        "--files-from=<tmp>/list-S",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-a-6.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-S/",
+        "localhost:<tmp>/work/rs-cold-a-6/"
+       ],
+       "files": 869,
+       "rx": 17186,
+       "stderr": 0,
+       "tx": 15185109,
+       "verified": true,
+       "wall_ms": 9531.978584000171,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-a",
+        "--from0",
+        "--files-from=<tmp>/list-S",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-a-7.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-S/",
+        "localhost:<tmp>/work/rs-cold-a-7/"
+       ],
+       "files": 869,
+       "rx": 17186,
+       "stderr": 0,
+       "tx": 15185109,
+       "verified": true,
+       "wall_ms": 4983.878249999179,
+       "warmup": false
+      }
+     ],
+     "total": {
+      "max": 15202295,
+      "median": 15202295,
+      "min": 15202295
+     },
+     "tx": {
+      "max": 15185109,
+      "median": 15185109,
+      "min": 15185109
+     },
+     "verified": true,
+     "wall_ms": {
+      "max": 9531.978584000171,
+      "median": 4983.878249999179,
+      "min": 1197.0082909992925
+     }
+    },
+    {
+     "arm": "rsync-cold -az",
+     "cmd": [
+      "/opt/homebrew/bin/rsync",
+      "-az",
+      "--from0",
+      "--files-from=<tmp>/list-S",
+      "-e",
+      "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-az-1.json --rsh",
+      "--rsync-path=/opt/homebrew/bin/rsync",
+      "<tmp>/fixture-S/",
+      "localhost:<tmp>/work/rs-cold-az-1/"
+     ],
+     "files": {
+      "max": 869,
+      "median": 869,
+      "min": 869
+     },
+     "rx": {
+      "max": 17211,
+      "median": 17211,
+      "min": 17211
+     },
+     "samples": [
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--from0",
+        "--files-from=<tmp>/list-S",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-az-0.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-S/",
+        "localhost:<tmp>/work/rs-cold-az-0/"
+       ],
+       "files": 869,
+       "rx": 17211,
+       "stderr": 0,
+       "tx": 6882105,
+       "verified": true,
+       "wall_ms": 4464.964291000797,
+       "warmup": true
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--from0",
+        "--files-from=<tmp>/list-S",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-az-1.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-S/",
+        "localhost:<tmp>/work/rs-cold-az-1/"
+       ],
+       "files": 869,
+       "rx": 17211,
+       "stderr": 0,
+       "tx": 6882105,
+       "verified": true,
+       "wall_ms": 6950.3202910000255,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--from0",
+        "--files-from=<tmp>/list-S",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-az-2.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-S/",
+        "localhost:<tmp>/work/rs-cold-az-2/"
+       ],
+       "files": 869,
+       "rx": 17211,
+       "stderr": 0,
+       "tx": 6882105,
+       "verified": true,
+       "wall_ms": 2688.1929579994903,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--from0",
+        "--files-from=<tmp>/list-S",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-az-3.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-S/",
+        "localhost:<tmp>/work/rs-cold-az-3/"
+       ],
+       "files": 869,
+       "rx": 17211,
+       "stderr": 0,
+       "tx": 6882105,
+       "verified": true,
+       "wall_ms": 5725.782583000182,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--from0",
+        "--files-from=<tmp>/list-S",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-az-4.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-S/",
+        "localhost:<tmp>/work/rs-cold-az-4/"
+       ],
+       "files": 869,
+       "rx": 17211,
+       "stderr": 0,
+       "tx": 6882105,
+       "verified": true,
+       "wall_ms": 1669.5027499990829,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--from0",
+        "--files-from=<tmp>/list-S",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-az-5.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-S/",
+        "localhost:<tmp>/work/rs-cold-az-5/"
+       ],
+       "files": 869,
+       "rx": 17211,
+       "stderr": 0,
+       "tx": 6882105,
+       "verified": true,
+       "wall_ms": 1304.0514160002203,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--from0",
+        "--files-from=<tmp>/list-S",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-az-6.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-S/",
+        "localhost:<tmp>/work/rs-cold-az-6/"
+       ],
+       "files": 869,
+       "rx": 17211,
+       "stderr": 0,
+       "tx": 6882105,
+       "verified": true,
+       "wall_ms": 3830.99937499901,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--from0",
+        "--files-from=<tmp>/list-S",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-az-7.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-S/",
+        "localhost:<tmp>/work/rs-cold-az-7/"
+       ],
+       "files": 869,
+       "rx": 17211,
+       "stderr": 0,
+       "tx": 6882105,
+       "verified": true,
+       "wall_ms": 2311.960999999428,
+       "warmup": false
+      }
+     ],
+     "total": {
+      "max": 6899316,
+      "median": 6899316,
+      "min": 6899316
+     },
+     "tx": {
+      "max": 6882105,
+      "median": 6882105,
+      "min": 6882105
+     },
+     "verified": true,
+     "wall_ms": {
+      "max": 6950.3202910000255,
+      "median": 2688.1929579994903,
+      "min": 1304.0514160002203
+     }
+    },
+    {
+     "arm": "rsync-warm link-dest -az",
+     "cmd": [
+      "/opt/homebrew/bin/rsync",
+      "-az",
+      "--link-dest=<tmp>/rsync-base-S",
+      "--from0",
+      "--files-from=<tmp>/list-S",
+      "-e",
+      "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-warm-az-1.json --rsh",
+      "--rsync-path=/opt/homebrew/bin/rsync",
+      "<tmp>/fixture-S/",
+      "localhost:<tmp>/work/rs-warm-az-1/"
+     ],
+     "files": {
+      "max": 869,
+      "median": 869,
+      "min": 869
+     },
+     "rx": {
+      "max": 1581,
+      "median": 1581,
+      "min": 1581
+     },
+     "samples": [
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--link-dest=<tmp>/rsync-base-S",
+        "--from0",
+        "--files-from=<tmp>/list-S",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-warm-az-0.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-S/",
+        "localhost:<tmp>/work/rs-warm-az-0/"
+       ],
+       "files": 869,
+       "rx": 1581,
+       "stderr": 0,
+       "tx": 32768,
+       "verified": true,
+       "wall_ms": 4671.814625000479,
+       "warmup": true
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--link-dest=<tmp>/rsync-base-S",
+        "--from0",
+        "--files-from=<tmp>/list-S",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-warm-az-1.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-S/",
+        "localhost:<tmp>/work/rs-warm-az-1/"
+       ],
+       "files": 869,
+       "rx": 1581,
+       "stderr": 0,
+       "tx": 32768,
+       "verified": true,
+       "wall_ms": 2569.2987919992447,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--link-dest=<tmp>/rsync-base-S",
+        "--from0",
+        "--files-from=<tmp>/list-S",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-warm-az-2.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-S/",
+        "localhost:<tmp>/work/rs-warm-az-2/"
+       ],
+       "files": 869,
+       "rx": 1581,
+       "stderr": 0,
+       "tx": 32768,
+       "verified": true,
+       "wall_ms": 15061.384250000629,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--link-dest=<tmp>/rsync-base-S",
+        "--from0",
+        "--files-from=<tmp>/list-S",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-warm-az-3.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-S/",
+        "localhost:<tmp>/work/rs-warm-az-3/"
+       ],
+       "files": 869,
+       "rx": 1581,
+       "stderr": 0,
+       "tx": 32768,
+       "verified": true,
+       "wall_ms": 2366.3926660010475,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--link-dest=<tmp>/rsync-base-S",
+        "--from0",
+        "--files-from=<tmp>/list-S",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-warm-az-4.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-S/",
+        "localhost:<tmp>/work/rs-warm-az-4/"
+       ],
+       "files": 869,
+       "rx": 1581,
+       "stderr": 0,
+       "tx": 32768,
+       "verified": true,
+       "wall_ms": 1996.833749999496,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--link-dest=<tmp>/rsync-base-S",
+        "--from0",
+        "--files-from=<tmp>/list-S",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-warm-az-5.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-S/",
+        "localhost:<tmp>/work/rs-warm-az-5/"
+       ],
+       "files": 869,
+       "rx": 1581,
+       "stderr": 0,
+       "tx": 32768,
+       "verified": true,
+       "wall_ms": 1866.0455839999486,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--link-dest=<tmp>/rsync-base-S",
+        "--from0",
+        "--files-from=<tmp>/list-S",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-warm-az-6.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-S/",
+        "localhost:<tmp>/work/rs-warm-az-6/"
+       ],
+       "files": 869,
+       "rx": 1581,
+       "stderr": 0,
+       "tx": 32768,
+       "verified": true,
+       "wall_ms": 2227.573708001728,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--link-dest=<tmp>/rsync-base-S",
+        "--from0",
+        "--files-from=<tmp>/list-S",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-warm-az-7.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-S/",
+        "localhost:<tmp>/work/rs-warm-az-7/"
+       ],
+       "files": 869,
+       "rx": 1581,
+       "stderr": 0,
+       "tx": 32768,
+       "verified": true,
+       "wall_ms": 4653.978459000427,
+       "warmup": false
+      }
+     ],
+     "total": {
+      "max": 34349,
+      "median": 34349,
+      "min": 34349
+     },
+     "tx": {
+      "max": 32768,
+      "median": 32768,
+      "min": 32768
+     },
+     "verified": true,
+     "wall_ms": {
+      "max": 15061.384250000629,
+      "median": 2366.3926660010475,
+      "min": 1866.0455839999486
+     }
+    },
+    {
+     "arm": "tar-gz",
+     "cmd": [
+      "tar",
+      "-czf",
+      "-",
+      "-C",
+      "<tmp>/fixture-S",
+      "--null",
+      "-T",
+      "<tmp>/list-S",
+      "|",
+      "python3",
+      "<spike>/transport.py",
+      "--meter",
+      "<tmp>/work/meter-tar-1.json",
+      "--",
+      "tar",
+      "-xzf",
+      "-",
+      "-C",
+      "<tmp>/work/tar-1"
+     ],
+     "files": {
+      "max": 869,
+      "median": 869,
+      "min": 869
+     },
+     "rx": {
+      "max": 0,
+      "median": 0,
+      "min": 0
+     },
+     "samples": [
+      {
+       "cmd": [
+        "tar",
+        "-czf",
+        "-",
+        "-C",
+        "<tmp>/fixture-S",
+        "--null",
+        "-T",
+        "<tmp>/list-S",
+        "|",
+        "python3",
+        "<spike>/transport.py",
+        "--meter",
+        "<tmp>/work/meter-tar-0.json",
+        "--",
+        "tar",
+        "-xzf",
+        "-",
+        "-C",
+        "<tmp>/work/tar-0"
+       ],
+       "files": 869,
+       "rx": 0,
+       "stderr": 0,
+       "tx": 7014400,
+       "verified": true,
+       "wall_ms": 2319.5855840003787,
+       "warmup": true
+      },
+      {
+       "cmd": [
+        "tar",
+        "-czf",
+        "-",
+        "-C",
+        "<tmp>/fixture-S",
+        "--null",
+        "-T",
+        "<tmp>/list-S",
+        "|",
+        "python3",
+        "<spike>/transport.py",
+        "--meter",
+        "<tmp>/work/meter-tar-1.json",
+        "--",
+        "tar",
+        "-xzf",
+        "-",
+        "-C",
+        "<tmp>/work/tar-1"
+       ],
+       "files": 869,
+       "rx": 0,
+       "stderr": 0,
+       "tx": 7014400,
+       "verified": true,
+       "wall_ms": 2218.1662499988306,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "tar",
+        "-czf",
+        "-",
+        "-C",
+        "<tmp>/fixture-S",
+        "--null",
+        "-T",
+        "<tmp>/list-S",
+        "|",
+        "python3",
+        "<spike>/transport.py",
+        "--meter",
+        "<tmp>/work/meter-tar-2.json",
+        "--",
+        "tar",
+        "-xzf",
+        "-",
+        "-C",
+        "<tmp>/work/tar-2"
+       ],
+       "files": 869,
+       "rx": 0,
+       "stderr": 0,
+       "tx": 7014400,
+       "verified": true,
+       "wall_ms": 7621.591166998769,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "tar",
+        "-czf",
+        "-",
+        "-C",
+        "<tmp>/fixture-S",
+        "--null",
+        "-T",
+        "<tmp>/list-S",
+        "|",
+        "python3",
+        "<spike>/transport.py",
+        "--meter",
+        "<tmp>/work/meter-tar-3.json",
+        "--",
+        "tar",
+        "-xzf",
+        "-",
+        "-C",
+        "<tmp>/work/tar-3"
+       ],
+       "files": 869,
+       "rx": 0,
+       "stderr": 0,
+       "tx": 7014400,
+       "verified": true,
+       "wall_ms": 3484.8170000004757,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "tar",
+        "-czf",
+        "-",
+        "-C",
+        "<tmp>/fixture-S",
+        "--null",
+        "-T",
+        "<tmp>/list-S",
+        "|",
+        "python3",
+        "<spike>/transport.py",
+        "--meter",
+        "<tmp>/work/meter-tar-4.json",
+        "--",
+        "tar",
+        "-xzf",
+        "-",
+        "-C",
+        "<tmp>/work/tar-4"
+       ],
+       "files": 869,
+       "rx": 0,
+       "stderr": 0,
+       "tx": 7014400,
+       "verified": true,
+       "wall_ms": 2569.22158299858,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "tar",
+        "-czf",
+        "-",
+        "-C",
+        "<tmp>/fixture-S",
+        "--null",
+        "-T",
+        "<tmp>/list-S",
+        "|",
+        "python3",
+        "<spike>/transport.py",
+        "--meter",
+        "<tmp>/work/meter-tar-5.json",
+        "--",
+        "tar",
+        "-xzf",
+        "-",
+        "-C",
+        "<tmp>/work/tar-5"
+       ],
+       "files": 869,
+       "rx": 0,
+       "stderr": 0,
+       "tx": 7014400,
+       "verified": true,
+       "wall_ms": 2634.9212500008434,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "tar",
+        "-czf",
+        "-",
+        "-C",
+        "<tmp>/fixture-S",
+        "--null",
+        "-T",
+        "<tmp>/list-S",
+        "|",
+        "python3",
+        "<spike>/transport.py",
+        "--meter",
+        "<tmp>/work/meter-tar-6.json",
+        "--",
+        "tar",
+        "-xzf",
+        "-",
+        "-C",
+        "<tmp>/work/tar-6"
+       ],
+       "files": 869,
+       "rx": 0,
+       "stderr": 0,
+       "tx": 7014400,
+       "verified": true,
+       "wall_ms": 1798.5693339996942,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "tar",
+        "-czf",
+        "-",
+        "-C",
+        "<tmp>/fixture-S",
+        "--null",
+        "-T",
+        "<tmp>/list-S",
+        "|",
+        "python3",
+        "<spike>/transport.py",
+        "--meter",
+        "<tmp>/work/meter-tar-7.json",
+        "--",
+        "tar",
+        "-xzf",
+        "-",
+        "-C",
+        "<tmp>/work/tar-7"
+       ],
+       "files": 869,
+       "rx": 0,
+       "stderr": 0,
+       "tx": 7014400,
+       "verified": true,
+       "wall_ms": 1379.7328750006272,
+       "warmup": false
+      }
+     ],
+     "total": {
+      "max": 7014400,
+      "median": 7014400,
+      "min": 7014400
+     },
+     "tx": {
+      "max": 7014400,
+      "median": 7014400,
+      "min": 7014400
+     },
+     "verified": true,
+     "wall_ms": {
+      "max": 7621.591166998769,
+      "median": 2569.22158299858,
+      "min": 1379.7328750006272
+     }
+    },
+    {
+     "arm": "git-full-pack",
+     "cmd": [
+      "python3",
+      "<spike>/stackfs_spike.py",
+      "sync",
+      "--repo",
+      "<tmp>/fixture-S",
+      "--worker-root",
+      "<tmp>/work/w-full-1",
+      "--meter",
+      "<tmp>/work/meter-full-1.json",
+      "--json",
+      "--include",
+      "bench_new/**",
+      "--include",
+      ".env",
+      "--allow-full-pack"
+     ],
+     "files": {
+      "max": 869,
+      "median": 869,
+      "min": 869
+     },
+     "phases": {
+      "capture_ms": {
+       "max": 485.286,
+       "median": 276.804,
+       "min": 262.896
+      },
+      "handshake_ms": {
+       "max": 310.932,
+       "median": 146.832,
+       "min": 142.547
+      },
+      "index_pack_ms": {
+       "max": 205.95,
+       "median": 130.177,
+       "min": 124.088
+      },
+      "pack_bytes": {
+       "max": 8610420,
+       "median": 8610420,
+       "min": 8610420
+      },
+      "pack_tx_ms": {
+       "max": 148.053,
+       "median": 86.161,
+       "min": 85.102
+      },
+      "verify_ms": {
+       "max": 69.269,
+       "median": 41.645,
+       "min": 39.969
+      },
+      "worktree_ms": {
+       "max": 245.519,
+       "median": 111.594,
+       "min": 108.154
+      }
+     },
+     "rx": {
+      "max": 569,
+      "median": 569,
+      "min": 567
+     },
+     "samples": [
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-S",
+        "--worker-root",
+        "<tmp>/work/w-full-0",
+        "--meter",
+        "<tmp>/work/meter-full-0.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--allow-full-pack"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 292.054,
+        "handshake_ms": 158.27,
+        "index_pack_ms": 165.514,
+        "pack_bytes": 8610420,
+        "pack_tx_ms": 117.601,
+        "verify_ms": 90.859,
+        "worktree_ms": 333.31
+       },
+       "rx": 568,
+       "stderr": 0,
+       "tx": 8611188,
+       "verified": true,
+       "wall_ms": 1236.2994999984949,
+       "warmup": true
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-S",
+        "--worker-root",
+        "<tmp>/work/w-full-1",
+        "--meter",
+        "<tmp>/work/meter-full-1.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--allow-full-pack"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 485.286,
+        "handshake_ms": 310.932,
+        "index_pack_ms": 205.95,
+        "pack_bytes": 8610420,
+        "pack_tx_ms": 148.053,
+        "verify_ms": 69.269,
+        "worktree_ms": 245.519
+       },
+       "rx": 568,
+       "stderr": 0,
+       "tx": 8611188,
+       "verified": true,
+       "wall_ms": 1444.8176660007448,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-S",
+        "--worker-root",
+        "<tmp>/work/w-full-2",
+        "--meter",
+        "<tmp>/work/meter-full-2.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--allow-full-pack"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 316.231,
+        "handshake_ms": 146.832,
+        "index_pack_ms": 134.193,
+        "pack_bytes": 8610420,
+        "pack_tx_ms": 91.866,
+        "verify_ms": 42.391,
+        "worktree_ms": 118.063
+       },
+       "rx": 569,
+       "stderr": 0,
+       "tx": 8611188,
+       "verified": true,
+       "wall_ms": 839.3952080004965,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-S",
+        "--worker-root",
+        "<tmp>/work/w-full-3",
+        "--meter",
+        "<tmp>/work/meter-full-3.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--allow-full-pack"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 276.804,
+        "handshake_ms": 143.642,
+        "index_pack_ms": 134.209,
+        "pack_bytes": 8610420,
+        "pack_tx_ms": 87.81,
+        "verify_ms": 41.094,
+        "worktree_ms": 108.154
+       },
+       "rx": 569,
+       "stderr": 0,
+       "tx": 8611188,
+       "verified": true,
+       "wall_ms": 778.2124999994267,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-S",
+        "--worker-root",
+        "<tmp>/work/w-full-4",
+        "--meter",
+        "<tmp>/work/meter-full-4.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--allow-full-pack"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 272.629,
+        "handshake_ms": 148.161,
+        "index_pack_ms": 130.177,
+        "pack_bytes": 8610420,
+        "pack_tx_ms": 86.161,
+        "verify_ms": 39.969,
+        "worktree_ms": 111.594
+       },
+       "rx": 569,
+       "stderr": 0,
+       "tx": 8611188,
+       "verified": true,
+       "wall_ms": 772.5144579999323,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-S",
+        "--worker-root",
+        "<tmp>/work/w-full-5",
+        "--meter",
+        "<tmp>/work/meter-full-5.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--allow-full-pack"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 279.141,
+        "handshake_ms": 142.547,
+        "index_pack_ms": 124.088,
+        "pack_bytes": 8610420,
+        "pack_tx_ms": 85.748,
+        "verify_ms": 41.645,
+        "worktree_ms": 109.45
+       },
+       "rx": 567,
+       "stderr": 0,
+       "tx": 8611188,
+       "verified": true,
+       "wall_ms": 772.3145830004796,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-S",
+        "--worker-root",
+        "<tmp>/work/w-full-6",
+        "--meter",
+        "<tmp>/work/meter-full-6.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--allow-full-pack"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 263.157,
+        "handshake_ms": 148.965,
+        "index_pack_ms": 124.438,
+        "pack_bytes": 8610420,
+        "pack_tx_ms": 85.528,
+        "verify_ms": 42.452,
+        "worktree_ms": 113.023
+       },
+       "rx": 569,
+       "stderr": 0,
+       "tx": 8611188,
+       "verified": true,
+       "wall_ms": 761.6276250009832,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-S",
+        "--worker-root",
+        "<tmp>/work/w-full-7",
+        "--meter",
+        "<tmp>/work/meter-full-7.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--allow-full-pack"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 262.896,
+        "handshake_ms": 144.71,
+        "index_pack_ms": 128.218,
+        "pack_bytes": 8610420,
+        "pack_tx_ms": 85.102,
+        "verify_ms": 40.392,
+        "worktree_ms": 109.172
+       },
+       "rx": 569,
+       "stderr": 0,
+       "tx": 8611188,
+       "verified": true,
+       "wall_ms": 754.516250000961,
+       "warmup": false
+      }
+     ],
+     "total": {
+      "max": 8611757,
+      "median": 8611757,
+      "min": 8611755
+     },
+     "tx": {
+      "max": 8611188,
+      "median": 8611188,
+      "min": 8611188
+     },
+     "verified": true,
+     "wall_ms": {
+      "max": 1444.8176660007448,
+      "median": 772.5144579999323,
+      "min": 754.516250000961
+     }
+    }
+   ],
+   "description": "edit src/snapshot.rs, src/discover.rs, src/doctor.rs (20 lines); add bench_new/notes.txt (2 KiB); delete docs/pilot-protocol.md; 5 MiB gitignored target/big.bin; denied .env",
+   "expected_files": 869,
+   "name": "S",
+   "status": 6
+  },
+  {
+   "arms": [
+    {
+     "arm": "stackfs-thin",
+     "cmd": [
+      "python3",
+      "<spike>/stackfs_spike.py",
+      "sync",
+      "--repo",
+      "<tmp>/fixture-M",
+      "--worker-root",
+      "<tmp>/work/w-thin-1",
+      "--meter",
+      "<tmp>/work/meter-thin-1.json",
+      "--json",
+      "--include",
+      "bench_new/**",
+      "--include",
+      ".env"
+     ],
+     "files": {
+      "max": 869,
+      "median": 869,
+      "min": 869
+     },
+     "phases": {
+      "capture_ms": {
+       "max": 432.128,
+       "median": 346.179,
+       "min": 274.436
+      },
+      "handshake_ms": {
+       "max": 155.688,
+       "median": 124.175,
+       "min": 99.366
+      },
+      "index_pack_ms": {
+       "max": 48.315,
+       "median": 43.3,
+       "min": 36.778
+      },
+      "pack_bytes": {
+       "max": 1549,
+       "median": 1549,
+       "min": 1549
+      },
+      "pack_tx_ms": {
+       "max": 26.873,
+       "median": 24.84,
+       "min": 20.252
+      },
+      "verify_ms": {
+       "max": 70.018,
+       "median": 60.461,
+       "min": 45.133
+      },
+      "worktree_ms": {
+       "max": 226.772,
+       "median": 140.975,
+       "min": 133.999
+      }
+     },
+     "rx": {
+      "max": 565,
+      "median": 565,
+      "min": 562
+     },
+     "samples": [
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-M",
+        "--worker-root",
+        "<tmp>/work/w-thin-0",
+        "--meter",
+        "<tmp>/work/meter-thin-0.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 332.765,
+        "handshake_ms": 116.118,
+        "index_pack_ms": 44.415,
+        "pack_bytes": 1549,
+        "pack_tx_ms": 23.806,
+        "verify_ms": 47.564,
+        "worktree_ms": 186.871
+       },
+       "rx": 565,
+       "stderr": 0,
+       "tx": 1794,
+       "verified": true,
+       "wall_ms": 800.9124590007559,
+       "warmup": true
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-M",
+        "--worker-root",
+        "<tmp>/work/w-thin-1",
+        "--meter",
+        "<tmp>/work/meter-thin-1.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 342.281,
+        "handshake_ms": 114.289,
+        "index_pack_ms": 39.978,
+        "pack_bytes": 1549,
+        "pack_tx_ms": 22.296,
+        "verify_ms": 46.189,
+        "worktree_ms": 133.999
+       },
+       "rx": 565,
+       "stderr": 0,
+       "tx": 1794,
+       "verified": true,
+       "wall_ms": 750.1416670002072,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-M",
+        "--worker-root",
+        "<tmp>/work/w-thin-2",
+        "--meter",
+        "<tmp>/work/meter-thin-2.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 274.436,
+        "handshake_ms": 129.812,
+        "index_pack_ms": 47.695,
+        "pack_bytes": 1549,
+        "pack_tx_ms": 26.195,
+        "verify_ms": 70.018,
+        "worktree_ms": 201.041
+       },
+       "rx": 565,
+       "stderr": 0,
+       "tx": 1794,
+       "verified": true,
+       "wall_ms": 801.1643749996438,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-M",
+        "--worker-root",
+        "<tmp>/work/w-thin-3",
+        "--meter",
+        "<tmp>/work/meter-thin-3.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 403.11,
+        "handshake_ms": 155.688,
+        "index_pack_ms": 46.428,
+        "pack_bytes": 1549,
+        "pack_tx_ms": 26.873,
+        "verify_ms": 67.06,
+        "worktree_ms": 184.649
+       },
+       "rx": 563,
+       "stderr": 0,
+       "tx": 1794,
+       "verified": true,
+       "wall_ms": 945.2887080005894,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-M",
+        "--worker-root",
+        "<tmp>/work/w-thin-4",
+        "--meter",
+        "<tmp>/work/meter-thin-4.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 346.179,
+        "handshake_ms": 99.366,
+        "index_pack_ms": 36.778,
+        "pack_bytes": 1549,
+        "pack_tx_ms": 20.252,
+        "verify_ms": 45.133,
+        "worktree_ms": 136.882
+       },
+       "rx": 565,
+       "stderr": 0,
+       "tx": 1794,
+       "verified": true,
+       "wall_ms": 744.8607909991551,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-M",
+        "--worker-root",
+        "<tmp>/work/w-thin-5",
+        "--meter",
+        "<tmp>/work/meter-thin-5.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 432.128,
+        "handshake_ms": 148.297,
+        "index_pack_ms": 48.315,
+        "pack_bytes": 1549,
+        "pack_tx_ms": 26.561,
+        "verify_ms": 60.461,
+        "worktree_ms": 226.772
+       },
+       "rx": 565,
+       "stderr": 0,
+       "tx": 1794,
+       "verified": true,
+       "wall_ms": 1012.130832999901,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-M",
+        "--worker-root",
+        "<tmp>/work/w-thin-6",
+        "--meter",
+        "<tmp>/work/meter-thin-6.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 382.445,
+        "handshake_ms": 124.175,
+        "index_pack_ms": 43.3,
+        "pack_bytes": 1549,
+        "pack_tx_ms": 24.84,
+        "verify_ms": 57.704,
+        "worktree_ms": 140.975
+       },
+       "rx": 563,
+       "stderr": 0,
+       "tx": 1794,
+       "verified": true,
+       "wall_ms": 831.708334000723,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-M",
+        "--worker-root",
+        "<tmp>/work/w-thin-7",
+        "--meter",
+        "<tmp>/work/meter-thin-7.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 316.028,
+        "handshake_ms": 108.495,
+        "index_pack_ms": 43.17,
+        "pack_bytes": 1549,
+        "pack_tx_ms": 24.243,
+        "verify_ms": 64.884,
+        "worktree_ms": 139.991
+       },
+       "rx": 562,
+       "stderr": 0,
+       "tx": 1794,
+       "verified": true,
+       "wall_ms": 740.9040000002278,
+       "warmup": false
+      }
+     ],
+     "total": {
+      "max": 2359,
+      "median": 2359,
+      "min": 2356
+     },
+     "tx": {
+      "max": 1794,
+      "median": 1794,
+      "min": 1794
+     },
+     "verified": true,
+     "wall_ms": {
+      "max": 1012.130832999901,
+      "median": 801.1643749996438,
+      "min": 740.9040000002278
+     }
+    },
+    {
+     "arm": "stackfs-nonthin",
+     "cmd": [
+      "python3",
+      "<spike>/stackfs_spike.py",
+      "sync",
+      "--repo",
+      "<tmp>/fixture-M",
+      "--worker-root",
+      "<tmp>/work/w-nonthin-1",
+      "--meter",
+      "<tmp>/work/meter-nonthin-1.json",
+      "--json",
+      "--include",
+      "bench_new/**",
+      "--include",
+      ".env",
+      "--pack-mode",
+      "nonthin"
+     ],
+     "files": {
+      "max": 869,
+      "median": 869,
+      "min": 869
+     },
+     "phases": {
+      "capture_ms": {
+       "max": 466.113,
+       "median": 371.677,
+       "min": 255.083
+      },
+      "handshake_ms": {
+       "max": 174.783,
+       "median": 128.959,
+       "min": 89.294
+      },
+      "index_pack_ms": {
+       "max": 64.071,
+       "median": 44.076,
+       "min": 36.105
+      },
+      "pack_bytes": {
+       "max": 228538,
+       "median": 228538,
+       "min": 228538
+      },
+      "pack_tx_ms": {
+       "max": 58.682,
+       "median": 40.137,
+       "min": 33.034
+      },
+      "verify_ms": {
+       "max": 75.165,
+       "median": 52.656,
+       "min": 41.557
+      },
+      "worktree_ms": {
+       "max": 269.963,
+       "median": 153.531,
+       "min": 131.027
+      }
+     },
+     "rx": {
+      "max": 570,
+      "median": 570,
+      "min": 570
+     },
+     "samples": [
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-M",
+        "--worker-root",
+        "<tmp>/work/w-nonthin-0",
+        "--meter",
+        "<tmp>/work/meter-nonthin-0.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--pack-mode",
+        "nonthin"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 291.604,
+        "handshake_ms": 116.092,
+        "index_pack_ms": 43.067,
+        "pack_bytes": 228538,
+        "pack_tx_ms": 39.248,
+        "verify_ms": 49.295,
+        "worktree_ms": 179.611
+       },
+       "rx": 570,
+       "stderr": 0,
+       "tx": 228795,
+       "verified": true,
+       "wall_ms": 743.7627079998492,
+       "warmup": true
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-M",
+        "--worker-root",
+        "<tmp>/work/w-nonthin-1",
+        "--meter",
+        "<tmp>/work/meter-nonthin-1.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--pack-mode",
+        "nonthin"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 371.677,
+        "handshake_ms": 128.959,
+        "index_pack_ms": 44.076,
+        "pack_bytes": 228538,
+        "pack_tx_ms": 40.137,
+        "verify_ms": 55.093,
+        "worktree_ms": 155.679
+       },
+       "rx": 570,
+       "stderr": 0,
+       "tx": 228795,
+       "verified": true,
+       "wall_ms": 830.3959170007147,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-M",
+        "--worker-root",
+        "<tmp>/work/w-nonthin-2",
+        "--meter",
+        "<tmp>/work/meter-nonthin-2.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--pack-mode",
+        "nonthin"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 429.533,
+        "handshake_ms": 174.783,
+        "index_pack_ms": 64.071,
+        "pack_bytes": 228538,
+        "pack_tx_ms": 58.682,
+        "verify_ms": 75.165,
+        "worktree_ms": 269.963
+       },
+       "rx": 570,
+       "stderr": 0,
+       "tx": 228795,
+       "verified": true,
+       "wall_ms": 1096.7235420012003,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-M",
+        "--worker-root",
+        "<tmp>/work/w-nonthin-3",
+        "--meter",
+        "<tmp>/work/meter-nonthin-3.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--pack-mode",
+        "nonthin"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 416.152,
+        "handshake_ms": 156.607,
+        "index_pack_ms": 60.535,
+        "pack_bytes": 228538,
+        "pack_tx_ms": 55.227,
+        "verify_ms": 67.766,
+        "worktree_ms": 222.582
+       },
+       "rx": 570,
+       "stderr": 0,
+       "tx": 228795,
+       "verified": true,
+       "wall_ms": 1010.7433749999473,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-M",
+        "--worker-root",
+        "<tmp>/work/w-nonthin-4",
+        "--meter",
+        "<tmp>/work/meter-nonthin-4.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--pack-mode",
+        "nonthin"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 466.113,
+        "handshake_ms": 133.741,
+        "index_pack_ms": 51.882,
+        "pack_bytes": 228538,
+        "pack_tx_ms": 47.432,
+        "verify_ms": 52.656,
+        "worktree_ms": 153.531
+       },
+       "rx": 570,
+       "stderr": 0,
+       "tx": 228795,
+       "verified": true,
+       "wall_ms": 946.8383340008586,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-M",
+        "--worker-root",
+        "<tmp>/work/w-nonthin-5",
+        "--meter",
+        "<tmp>/work/meter-nonthin-5.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--pack-mode",
+        "nonthin"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 281.706,
+        "handshake_ms": 90.782,
+        "index_pack_ms": 36.105,
+        "pack_bytes": 228538,
+        "pack_tx_ms": 33.034,
+        "verify_ms": 42.129,
+        "worktree_ms": 131.027
+       },
+       "rx": 570,
+       "stderr": 0,
+       "tx": 228795,
+       "verified": true,
+       "wall_ms": 649.8475420012255,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-M",
+        "--worker-root",
+        "<tmp>/work/w-nonthin-6",
+        "--meter",
+        "<tmp>/work/meter-nonthin-6.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--pack-mode",
+        "nonthin"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 255.941,
+        "handshake_ms": 89.294,
+        "index_pack_ms": 36.556,
+        "pack_bytes": 228538,
+        "pack_tx_ms": 33.43,
+        "verify_ms": 41.557,
+        "worktree_ms": 137.394
+       },
+       "rx": 570,
+       "stderr": 0,
+       "tx": 228795,
+       "verified": true,
+       "wall_ms": 615.9106670002075,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-M",
+        "--worker-root",
+        "<tmp>/work/w-nonthin-7",
+        "--meter",
+        "<tmp>/work/meter-nonthin-7.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--pack-mode",
+        "nonthin"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 255.083,
+        "handshake_ms": 94.704,
+        "index_pack_ms": 38.267,
+        "pack_bytes": 228538,
+        "pack_tx_ms": 35.038,
+        "verify_ms": 43.647,
+        "worktree_ms": 139.215
+       },
+       "rx": 570,
+       "stderr": 0,
+       "tx": 228795,
+       "verified": true,
+       "wall_ms": 629.449542000657,
+       "warmup": false
+      }
+     ],
+     "total": {
+      "max": 229365,
+      "median": 229365,
+      "min": 229365
+     },
+     "tx": {
+      "max": 228795,
+      "median": 228795,
+      "min": 228795
+     },
+     "verified": true,
+     "wall_ms": {
+      "max": 1096.7235420012003,
+      "median": 830.3959170007147,
+      "min": 615.9106670002075
+     }
+    },
+    {
+     "arm": "rsync-cold -a",
+     "cmd": [
+      "/opt/homebrew/bin/rsync",
+      "-a",
+      "--from0",
+      "--files-from=<tmp>/list-M",
+      "-e",
+      "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-a-1.json --rsh",
+      "--rsync-path=/opt/homebrew/bin/rsync",
+      "<tmp>/fixture-M/",
+      "localhost:<tmp>/work/rs-cold-a-1/"
+     ],
+     "files": {
+      "max": 869,
+      "median": 869,
+      "min": 869
+     },
+     "rx": {
+      "max": 17183,
+      "median": 17183,
+      "min": 17183
+     },
+     "samples": [
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-a",
+        "--from0",
+        "--files-from=<tmp>/list-M",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-a-0.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-M/",
+        "localhost:<tmp>/work/rs-cold-a-0/"
+       ],
+       "files": 869,
+       "rx": 17183,
+       "stderr": 0,
+       "tx": 15189938,
+       "verified": true,
+       "wall_ms": 1216.4910829997098,
+       "warmup": true
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-a",
+        "--from0",
+        "--files-from=<tmp>/list-M",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-a-1.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-M/",
+        "localhost:<tmp>/work/rs-cold-a-1/"
+       ],
+       "files": 869,
+       "rx": 17183,
+       "stderr": 0,
+       "tx": 15189938,
+       "verified": true,
+       "wall_ms": 1090.4709579990595,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-a",
+        "--from0",
+        "--files-from=<tmp>/list-M",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-a-2.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-M/",
+        "localhost:<tmp>/work/rs-cold-a-2/"
+       ],
+       "files": 869,
+       "rx": 17183,
+       "stderr": 0,
+       "tx": 15189938,
+       "verified": true,
+       "wall_ms": 987.0984589997533,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-a",
+        "--from0",
+        "--files-from=<tmp>/list-M",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-a-3.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-M/",
+        "localhost:<tmp>/work/rs-cold-a-3/"
+       ],
+       "files": 869,
+       "rx": 17183,
+       "stderr": 0,
+       "tx": 15189938,
+       "verified": true,
+       "wall_ms": 1012.3568330000126,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-a",
+        "--from0",
+        "--files-from=<tmp>/list-M",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-a-4.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-M/",
+        "localhost:<tmp>/work/rs-cold-a-4/"
+       ],
+       "files": 869,
+       "rx": 17183,
+       "stderr": 0,
+       "tx": 15189938,
+       "verified": true,
+       "wall_ms": 1526.1795409987826,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-a",
+        "--from0",
+        "--files-from=<tmp>/list-M",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-a-5.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-M/",
+        "localhost:<tmp>/work/rs-cold-a-5/"
+       ],
+       "files": 869,
+       "rx": 17183,
+       "stderr": 0,
+       "tx": 15189938,
+       "verified": true,
+       "wall_ms": 1444.819374999497,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-a",
+        "--from0",
+        "--files-from=<tmp>/list-M",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-a-6.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-M/",
+        "localhost:<tmp>/work/rs-cold-a-6/"
+       ],
+       "files": 869,
+       "rx": 17183,
+       "stderr": 0,
+       "tx": 15189938,
+       "verified": true,
+       "wall_ms": 1397.0498329999828,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-a",
+        "--from0",
+        "--files-from=<tmp>/list-M",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-a-7.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-M/",
+        "localhost:<tmp>/work/rs-cold-a-7/"
+       ],
+       "files": 869,
+       "rx": 17183,
+       "stderr": 0,
+       "tx": 15189938,
+       "verified": true,
+       "wall_ms": 1727.480249999644,
+       "warmup": false
+      }
+     ],
+     "total": {
+      "max": 15207121,
+      "median": 15207121,
+      "min": 15207121
+     },
+     "tx": {
+      "max": 15189938,
+      "median": 15189938,
+      "min": 15189938
+     },
+     "verified": true,
+     "wall_ms": {
+      "max": 1727.480249999644,
+      "median": 1397.0498329999828,
+      "min": 987.0984589997533
+     }
+    },
+    {
+     "arm": "rsync-cold -az",
+     "cmd": [
+      "/opt/homebrew/bin/rsync",
+      "-az",
+      "--from0",
+      "--files-from=<tmp>/list-M",
+      "-e",
+      "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-az-1.json --rsh",
+      "--rsync-path=/opt/homebrew/bin/rsync",
+      "<tmp>/fixture-M/",
+      "localhost:<tmp>/work/rs-cold-az-1/"
+     ],
+     "files": {
+      "max": 869,
+      "median": 869,
+      "min": 869
+     },
+     "rx": {
+      "max": 17208,
+      "median": 17208,
+      "min": 17208
+     },
+     "samples": [
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--from0",
+        "--files-from=<tmp>/list-M",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-az-0.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-M/",
+        "localhost:<tmp>/work/rs-cold-az-0/"
+       ],
+       "files": 869,
+       "rx": 17208,
+       "stderr": 0,
+       "tx": 6884083,
+       "verified": true,
+       "wall_ms": 1897.6152920004097,
+       "warmup": true
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--from0",
+        "--files-from=<tmp>/list-M",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-az-1.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-M/",
+        "localhost:<tmp>/work/rs-cold-az-1/"
+       ],
+       "files": 869,
+       "rx": 17208,
+       "stderr": 0,
+       "tx": 6884083,
+       "verified": true,
+       "wall_ms": 3759.9498330000642,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--from0",
+        "--files-from=<tmp>/list-M",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-az-2.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-M/",
+        "localhost:<tmp>/work/rs-cold-az-2/"
+       ],
+       "files": 869,
+       "rx": 17208,
+       "stderr": 0,
+       "tx": 6884083,
+       "verified": true,
+       "wall_ms": 1141.6071250005189,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--from0",
+        "--files-from=<tmp>/list-M",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-az-3.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-M/",
+        "localhost:<tmp>/work/rs-cold-az-3/"
+       ],
+       "files": 869,
+       "rx": 17208,
+       "stderr": 0,
+       "tx": 6884083,
+       "verified": true,
+       "wall_ms": 1138.0203749995417,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--from0",
+        "--files-from=<tmp>/list-M",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-az-4.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-M/",
+        "localhost:<tmp>/work/rs-cold-az-4/"
+       ],
+       "files": 869,
+       "rx": 17208,
+       "stderr": 0,
+       "tx": 6884083,
+       "verified": true,
+       "wall_ms": 1003.8767080004618,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--from0",
+        "--files-from=<tmp>/list-M",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-az-5.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-M/",
+        "localhost:<tmp>/work/rs-cold-az-5/"
+       ],
+       "files": 869,
+       "rx": 17208,
+       "stderr": 0,
+       "tx": 6884083,
+       "verified": true,
+       "wall_ms": 1025.5758749990491,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--from0",
+        "--files-from=<tmp>/list-M",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-az-6.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-M/",
+        "localhost:<tmp>/work/rs-cold-az-6/"
+       ],
+       "files": 869,
+       "rx": 17208,
+       "stderr": 0,
+       "tx": 6884083,
+       "verified": true,
+       "wall_ms": 1028.445500000089,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--from0",
+        "--files-from=<tmp>/list-M",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-az-7.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-M/",
+        "localhost:<tmp>/work/rs-cold-az-7/"
+       ],
+       "files": 869,
+       "rx": 17208,
+       "stderr": 0,
+       "tx": 6884083,
+       "verified": true,
+       "wall_ms": 986.4004160008335,
+       "warmup": false
+      }
+     ],
+     "total": {
+      "max": 6901291,
+      "median": 6901291,
+      "min": 6901291
+     },
+     "tx": {
+      "max": 6884083,
+      "median": 6884083,
+      "min": 6884083
+     },
+     "verified": true,
+     "wall_ms": {
+      "max": 3759.9498330000642,
+      "median": 1028.445500000089,
+      "min": 986.4004160008335
+     }
+    },
+    {
+     "arm": "rsync-warm link-dest -az",
+     "cmd": [
+      "/opt/homebrew/bin/rsync",
+      "-az",
+      "--link-dest=<tmp>/rsync-base-M",
+      "--from0",
+      "--files-from=<tmp>/list-M",
+      "-e",
+      "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-warm-az-1.json --rsh",
+      "--rsync-path=/opt/homebrew/bin/rsync",
+      "<tmp>/fixture-M/",
+      "localhost:<tmp>/work/rs-warm-az-1/"
+     ],
+     "files": {
+      "max": 869,
+      "median": 869,
+      "min": 869
+     },
+     "rx": {
+      "max": 8176,
+      "median": 8176,
+      "min": 8176
+     },
+     "samples": [
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--link-dest=<tmp>/rsync-base-M",
+        "--from0",
+        "--files-from=<tmp>/list-M",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-warm-az-0.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-M/",
+        "localhost:<tmp>/work/rs-warm-az-0/"
+       ],
+       "files": 869,
+       "rx": 8176,
+       "stderr": 0,
+       "tx": 39268,
+       "verified": true,
+       "wall_ms": 1610.490832999858,
+       "warmup": true
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--link-dest=<tmp>/rsync-base-M",
+        "--from0",
+        "--files-from=<tmp>/list-M",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-warm-az-1.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-M/",
+        "localhost:<tmp>/work/rs-warm-az-1/"
+       ],
+       "files": 869,
+       "rx": 8176,
+       "stderr": 0,
+       "tx": 39268,
+       "verified": true,
+       "wall_ms": 2311.6652089993295,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--link-dest=<tmp>/rsync-base-M",
+        "--from0",
+        "--files-from=<tmp>/list-M",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-warm-az-2.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-M/",
+        "localhost:<tmp>/work/rs-warm-az-2/"
+       ],
+       "files": 869,
+       "rx": 8176,
+       "stderr": 0,
+       "tx": 39268,
+       "verified": true,
+       "wall_ms": 1873.045041000296,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--link-dest=<tmp>/rsync-base-M",
+        "--from0",
+        "--files-from=<tmp>/list-M",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-warm-az-3.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-M/",
+        "localhost:<tmp>/work/rs-warm-az-3/"
+       ],
+       "files": 869,
+       "rx": 8176,
+       "stderr": 0,
+       "tx": 39268,
+       "verified": true,
+       "wall_ms": 2068.1585000002087,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--link-dest=<tmp>/rsync-base-M",
+        "--from0",
+        "--files-from=<tmp>/list-M",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-warm-az-4.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-M/",
+        "localhost:<tmp>/work/rs-warm-az-4/"
+       ],
+       "files": 869,
+       "rx": 8176,
+       "stderr": 0,
+       "tx": 39268,
+       "verified": true,
+       "wall_ms": 1442.2561249994033,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--link-dest=<tmp>/rsync-base-M",
+        "--from0",
+        "--files-from=<tmp>/list-M",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-warm-az-5.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-M/",
+        "localhost:<tmp>/work/rs-warm-az-5/"
+       ],
+       "files": 869,
+       "rx": 8176,
+       "stderr": 0,
+       "tx": 39268,
+       "verified": true,
+       "wall_ms": 1666.4690839988907,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--link-dest=<tmp>/rsync-base-M",
+        "--from0",
+        "--files-from=<tmp>/list-M",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-warm-az-6.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-M/",
+        "localhost:<tmp>/work/rs-warm-az-6/"
+       ],
+       "files": 869,
+       "rx": 8176,
+       "stderr": 0,
+       "tx": 39268,
+       "verified": true,
+       "wall_ms": 1464.9117080007272,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--link-dest=<tmp>/rsync-base-M",
+        "--from0",
+        "--files-from=<tmp>/list-M",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-warm-az-7.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-M/",
+        "localhost:<tmp>/work/rs-warm-az-7/"
+       ],
+       "files": 869,
+       "rx": 8176,
+       "stderr": 0,
+       "tx": 39268,
+       "verified": true,
+       "wall_ms": 1419.456290999733,
+       "warmup": false
+      }
+     ],
+     "total": {
+      "max": 47444,
+      "median": 47444,
+      "min": 47444
+     },
+     "tx": {
+      "max": 39268,
+      "median": 39268,
+      "min": 39268
+     },
+     "verified": true,
+     "wall_ms": {
+      "max": 2311.6652089993295,
+      "median": 1666.4690839988907,
+      "min": 1419.456290999733
+     }
+    },
+    {
+     "arm": "tar-gz",
+     "cmd": [
+      "tar",
+      "-czf",
+      "-",
+      "-C",
+      "<tmp>/fixture-M",
+      "--null",
+      "-T",
+      "<tmp>/list-M",
+      "|",
+      "python3",
+      "<spike>/transport.py",
+      "--meter",
+      "<tmp>/work/meter-tar-1.json",
+      "--",
+      "tar",
+      "-xzf",
+      "-",
+      "-C",
+      "<tmp>/work/tar-1"
+     ],
+     "files": {
+      "max": 869,
+      "median": 869,
+      "min": 869
+     },
+     "rx": {
+      "max": 0,
+      "median": 0,
+      "min": 0
+     },
+     "samples": [
+      {
+       "cmd": [
+        "tar",
+        "-czf",
+        "-",
+        "-C",
+        "<tmp>/fixture-M",
+        "--null",
+        "-T",
+        "<tmp>/list-M",
+        "|",
+        "python3",
+        "<spike>/transport.py",
+        "--meter",
+        "<tmp>/work/meter-tar-0.json",
+        "--",
+        "tar",
+        "-xzf",
+        "-",
+        "-C",
+        "<tmp>/work/tar-0"
+       ],
+       "files": 869,
+       "rx": 0,
+       "stderr": 0,
+       "tx": 7014400,
+       "verified": true,
+       "wall_ms": 943.881582999893,
+       "warmup": true
+      },
+      {
+       "cmd": [
+        "tar",
+        "-czf",
+        "-",
+        "-C",
+        "<tmp>/fixture-M",
+        "--null",
+        "-T",
+        "<tmp>/list-M",
+        "|",
+        "python3",
+        "<spike>/transport.py",
+        "--meter",
+        "<tmp>/work/meter-tar-1.json",
+        "--",
+        "tar",
+        "-xzf",
+        "-",
+        "-C",
+        "<tmp>/work/tar-1"
+       ],
+       "files": 869,
+       "rx": 0,
+       "stderr": 0,
+       "tx": 7014400,
+       "verified": true,
+       "wall_ms": 932.6287920011964,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "tar",
+        "-czf",
+        "-",
+        "-C",
+        "<tmp>/fixture-M",
+        "--null",
+        "-T",
+        "<tmp>/list-M",
+        "|",
+        "python3",
+        "<spike>/transport.py",
+        "--meter",
+        "<tmp>/work/meter-tar-2.json",
+        "--",
+        "tar",
+        "-xzf",
+        "-",
+        "-C",
+        "<tmp>/work/tar-2"
+       ],
+       "files": 869,
+       "rx": 0,
+       "stderr": 0,
+       "tx": 7014400,
+       "verified": true,
+       "wall_ms": 992.6504590002878,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "tar",
+        "-czf",
+        "-",
+        "-C",
+        "<tmp>/fixture-M",
+        "--null",
+        "-T",
+        "<tmp>/list-M",
+        "|",
+        "python3",
+        "<spike>/transport.py",
+        "--meter",
+        "<tmp>/work/meter-tar-3.json",
+        "--",
+        "tar",
+        "-xzf",
+        "-",
+        "-C",
+        "<tmp>/work/tar-3"
+       ],
+       "files": 869,
+       "rx": 0,
+       "stderr": 0,
+       "tx": 7014400,
+       "verified": true,
+       "wall_ms": 1191.645790999246,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "tar",
+        "-czf",
+        "-",
+        "-C",
+        "<tmp>/fixture-M",
+        "--null",
+        "-T",
+        "<tmp>/list-M",
+        "|",
+        "python3",
+        "<spike>/transport.py",
+        "--meter",
+        "<tmp>/work/meter-tar-4.json",
+        "--",
+        "tar",
+        "-xzf",
+        "-",
+        "-C",
+        "<tmp>/work/tar-4"
+       ],
+       "files": 869,
+       "rx": 0,
+       "stderr": 0,
+       "tx": 7014400,
+       "verified": true,
+       "wall_ms": 1299.6996250003576,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "tar",
+        "-czf",
+        "-",
+        "-C",
+        "<tmp>/fixture-M",
+        "--null",
+        "-T",
+        "<tmp>/list-M",
+        "|",
+        "python3",
+        "<spike>/transport.py",
+        "--meter",
+        "<tmp>/work/meter-tar-5.json",
+        "--",
+        "tar",
+        "-xzf",
+        "-",
+        "-C",
+        "<tmp>/work/tar-5"
+       ],
+       "files": 869,
+       "rx": 0,
+       "stderr": 0,
+       "tx": 7014400,
+       "verified": true,
+       "wall_ms": 1292.7638749988546,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "tar",
+        "-czf",
+        "-",
+        "-C",
+        "<tmp>/fixture-M",
+        "--null",
+        "-T",
+        "<tmp>/list-M",
+        "|",
+        "python3",
+        "<spike>/transport.py",
+        "--meter",
+        "<tmp>/work/meter-tar-6.json",
+        "--",
+        "tar",
+        "-xzf",
+        "-",
+        "-C",
+        "<tmp>/work/tar-6"
+       ],
+       "files": 869,
+       "rx": 0,
+       "stderr": 0,
+       "tx": 7014400,
+       "verified": true,
+       "wall_ms": 1170.5539169997792,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "tar",
+        "-czf",
+        "-",
+        "-C",
+        "<tmp>/fixture-M",
+        "--null",
+        "-T",
+        "<tmp>/list-M",
+        "|",
+        "python3",
+        "<spike>/transport.py",
+        "--meter",
+        "<tmp>/work/meter-tar-7.json",
+        "--",
+        "tar",
+        "-xzf",
+        "-",
+        "-C",
+        "<tmp>/work/tar-7"
+       ],
+       "files": 869,
+       "rx": 0,
+       "stderr": 0,
+       "tx": 7014400,
+       "verified": true,
+       "wall_ms": 1012.8484590004518,
+       "warmup": false
+      }
+     ],
+     "total": {
+      "max": 7014400,
+      "median": 7014400,
+      "min": 7014400
+     },
+     "tx": {
+      "max": 7014400,
+      "median": 7014400,
+      "min": 7014400
+     },
+     "verified": true,
+     "wall_ms": {
+      "max": 1299.6996250003576,
+      "median": 1170.5539169997792,
+      "min": 932.6287920011964
+     }
+    },
+    {
+     "arm": "git-full-pack",
+     "cmd": [
+      "python3",
+      "<spike>/stackfs_spike.py",
+      "sync",
+      "--repo",
+      "<tmp>/fixture-M",
+      "--worker-root",
+      "<tmp>/work/w-full-1",
+      "--meter",
+      "<tmp>/work/meter-full-1.json",
+      "--json",
+      "--include",
+      "bench_new/**",
+      "--include",
+      ".env",
+      "--allow-full-pack"
+     ],
+     "files": {
+      "max": 869,
+      "median": 869,
+      "min": 869
+     },
+     "phases": {
+      "capture_ms": {
+       "max": 261.019,
+       "median": 242.555,
+       "min": 232.033
+      },
+      "handshake_ms": {
+       "max": 163.407,
+       "median": 132.65,
+       "min": 130.23
+      },
+      "index_pack_ms": {
+       "max": 142.856,
+       "median": 131.772,
+       "min": 130.614
+      },
+      "pack_bytes": {
+       "max": 8521995,
+       "median": 8521995,
+       "min": 8521995
+      },
+      "pack_tx_ms": {
+       "max": 103.272,
+       "median": 94.154,
+       "min": 92.272
+      },
+      "verify_ms": {
+       "max": 45.357,
+       "median": 40.388,
+       "min": 39.336
+      },
+      "worktree_ms": {
+       "max": 120.878,
+       "median": 113.361,
+       "min": 106.275
+      }
+     },
+     "rx": {
+      "max": 569,
+      "median": 569,
+      "min": 567
+     },
+     "samples": [
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-M",
+        "--worker-root",
+        "<tmp>/work/w-full-0",
+        "--meter",
+        "<tmp>/work/meter-full-0.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--allow-full-pack"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 246.364,
+        "handshake_ms": 131.554,
+        "index_pack_ms": 141.262,
+        "pack_bytes": 8521995,
+        "pack_tx_ms": 98.99,
+        "verify_ms": 38.591,
+        "worktree_ms": 108.596
+       },
+       "rx": 569,
+       "stderr": 0,
+       "tx": 8522759,
+       "verified": true,
+       "wall_ms": 747.0944169999711,
+       "warmup": true
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-M",
+        "--worker-root",
+        "<tmp>/work/w-full-1",
+        "--meter",
+        "<tmp>/work/meter-full-1.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--allow-full-pack"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 242.555,
+        "handshake_ms": 132.65,
+        "index_pack_ms": 131.163,
+        "pack_bytes": 8521995,
+        "pack_tx_ms": 92.532,
+        "verify_ms": 39.923,
+        "worktree_ms": 112.271
+       },
+       "rx": 569,
+       "stderr": 0,
+       "tx": 8522759,
+       "verified": true,
+       "wall_ms": 722.6899589986715,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-M",
+        "--worker-root",
+        "<tmp>/work/w-full-2",
+        "--meter",
+        "<tmp>/work/meter-full-2.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--allow-full-pack"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 239.891,
+        "handshake_ms": 130.882,
+        "index_pack_ms": 131.772,
+        "pack_bytes": 8521995,
+        "pack_tx_ms": 92.272,
+        "verify_ms": 40.804,
+        "worktree_ms": 116.834
+       },
+       "rx": 568,
+       "stderr": 0,
+       "tx": 8522759,
+       "verified": true,
+       "wall_ms": 726.7711250005959,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-M",
+        "--worker-root",
+        "<tmp>/work/w-full-3",
+        "--meter",
+        "<tmp>/work/meter-full-3.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--allow-full-pack"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 235.251,
+        "handshake_ms": 130.23,
+        "index_pack_ms": 130.614,
+        "pack_bytes": 8521995,
+        "pack_tx_ms": 92.371,
+        "verify_ms": 41.527,
+        "worktree_ms": 113.361
+       },
+       "rx": 569,
+       "stderr": 0,
+       "tx": 8522759,
+       "verified": true,
+       "wall_ms": 717.3406669990072,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-M",
+        "--worker-root",
+        "<tmp>/work/w-full-4",
+        "--meter",
+        "<tmp>/work/meter-full-4.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--allow-full-pack"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 232.033,
+        "handshake_ms": 131.863,
+        "index_pack_ms": 131.628,
+        "pack_bytes": 8521995,
+        "pack_tx_ms": 94.532,
+        "verify_ms": 39.336,
+        "worktree_ms": 106.275
+       },
+       "rx": 569,
+       "stderr": 0,
+       "tx": 8522759,
+       "verified": true,
+       "wall_ms": 705.4233750004641,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-M",
+        "--worker-root",
+        "<tmp>/work/w-full-5",
+        "--meter",
+        "<tmp>/work/meter-full-5.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--allow-full-pack"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 243.567,
+        "handshake_ms": 136.714,
+        "index_pack_ms": 134.075,
+        "pack_bytes": 8521995,
+        "pack_tx_ms": 95.32,
+        "verify_ms": 40.388,
+        "worktree_ms": 116.199
+       },
+       "rx": 569,
+       "stderr": 0,
+       "tx": 8522759,
+       "verified": true,
+       "wall_ms": 736.6695420005271,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-M",
+        "--worker-root",
+        "<tmp>/work/w-full-6",
+        "--meter",
+        "<tmp>/work/meter-full-6.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--allow-full-pack"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 261.019,
+        "handshake_ms": 163.407,
+        "index_pack_ms": 142.856,
+        "pack_bytes": 8521995,
+        "pack_tx_ms": 103.272,
+        "verify_ms": 39.546,
+        "worktree_ms": 120.878
+       },
+       "rx": 568,
+       "stderr": 0,
+       "tx": 8522759,
+       "verified": true,
+       "wall_ms": 795.3004999999393,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-M",
+        "--worker-root",
+        "<tmp>/work/w-full-7",
+        "--meter",
+        "<tmp>/work/meter-full-7.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--allow-full-pack"
+       ],
+       "files": 869,
+       "phases": {
+        "capture_ms": 252.339,
+        "handshake_ms": 137.252,
+        "index_pack_ms": 134.645,
+        "pack_bytes": 8521995,
+        "pack_tx_ms": 94.154,
+        "verify_ms": 45.357,
+        "worktree_ms": 111.084
+       },
+       "rx": 567,
+       "stderr": 0,
+       "tx": 8522759,
+       "verified": true,
+       "wall_ms": 751.420958999006,
+       "warmup": false
+      }
+     ],
+     "total": {
+      "max": 8523328,
+      "median": 8523328,
+      "min": 8523326
+     },
+     "tx": {
+      "max": 8522759,
+      "median": 8522759,
+      "min": 8522759
+     },
+     "verified": true,
+     "wall_ms": {
+      "max": 795.3004999999393,
+      "median": 726.7711250005959,
+      "min": 705.4233750004641
+     }
+    }
+   ],
+   "description": "10-line edits in Cargo.lock, bench/run.py, src/session.rs, src/process.rs",
+   "expected_files": 869,
+   "name": "M",
+   "status": 4
+  },
+  {
+   "arms": [
+    {
+     "arm": "stackfs-thin",
+     "cmd": [
+      "python3",
+      "<spike>/stackfs_spike.py",
+      "sync",
+      "--repo",
+      "<tmp>/fixture-L",
+      "--worker-root",
+      "<tmp>/work/w-thin-1",
+      "--meter",
+      "<tmp>/work/meter-thin-1.json",
+      "--json",
+      "--include",
+      "bench_new/**",
+      "--include",
+      ".env"
+     ],
+     "files": {
+      "max": 874,
+      "median": 874,
+      "min": 874
+     },
+     "phases": {
+      "capture_ms": {
+       "max": 563.043,
+       "median": 431.683,
+       "min": 334.053
+      },
+      "handshake_ms": {
+       "max": 141.601,
+       "median": 107.178,
+       "min": 87.316
+      },
+      "index_pack_ms": {
+       "max": 137.635,
+       "median": 69.422,
+       "min": 59.061
+      },
+      "pack_bytes": {
+       "max": 15350,
+       "median": 15350,
+       "min": 15350
+      },
+      "pack_tx_ms": {
+       "max": 50.456,
+       "median": 34.01,
+       "min": 26.741
+      },
+      "verify_ms": {
+       "max": 56.388,
+       "median": 44.745,
+       "min": 42.903
+      },
+      "worktree_ms": {
+       "max": 180.551,
+       "median": 137.548,
+       "min": 126.218
+      }
+     },
+     "rx": {
+      "max": 567,
+      "median": 566,
+      "min": 564
+     },
+     "samples": [
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-L",
+        "--worker-root",
+        "<tmp>/work/w-thin-0",
+        "--meter",
+        "<tmp>/work/meter-thin-0.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env"
+       ],
+       "files": 874,
+       "phases": {
+        "capture_ms": 296.717,
+        "handshake_ms": 83.413,
+        "index_pack_ms": 56.29,
+        "pack_bytes": 15350,
+        "pack_tx_ms": 23.892,
+        "verify_ms": 38.024,
+        "worktree_ms": 118.048
+       },
+       "rx": 565,
+       "stderr": 0,
+       "tx": 15595,
+       "verified": true,
+       "wall_ms": 656.0631249994913,
+       "warmup": true
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-L",
+        "--worker-root",
+        "<tmp>/work/w-thin-1",
+        "--meter",
+        "<tmp>/work/meter-thin-1.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env"
+       ],
+       "files": 874,
+       "phases": {
+        "capture_ms": 334.053,
+        "handshake_ms": 87.316,
+        "index_pack_ms": 59.061,
+        "pack_bytes": 15350,
+        "pack_tx_ms": 26.741,
+        "verify_ms": 42.923,
+        "worktree_ms": 126.218
+       },
+       "rx": 566,
+       "stderr": 0,
+       "tx": 15595,
+       "verified": true,
+       "wall_ms": 719.1483329988841,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-L",
+        "--worker-root",
+        "<tmp>/work/w-thin-2",
+        "--meter",
+        "<tmp>/work/meter-thin-2.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env"
+       ],
+       "files": 874,
+       "phases": {
+        "capture_ms": 563.043,
+        "handshake_ms": 107.028,
+        "index_pack_ms": 68.069,
+        "pack_bytes": 15350,
+        "pack_tx_ms": 34.01,
+        "verify_ms": 46.4,
+        "worktree_ms": 178.491
+       },
+       "rx": 564,
+       "stderr": 0,
+       "tx": 15595,
+       "verified": true,
+       "wall_ms": 1057.5495829998545,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-L",
+        "--worker-root",
+        "<tmp>/work/w-thin-3",
+        "--meter",
+        "<tmp>/work/meter-thin-3.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env"
+       ],
+       "files": 874,
+       "phases": {
+        "capture_ms": 437.343,
+        "handshake_ms": 134.296,
+        "index_pack_ms": 137.635,
+        "pack_bytes": 15350,
+        "pack_tx_ms": 50.456,
+        "verify_ms": 56.388,
+        "worktree_ms": 180.551
+       },
+       "rx": 567,
+       "stderr": 0,
+       "tx": 15595,
+       "verified": true,
+       "wall_ms": 1043.1645829994523,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-L",
+        "--worker-root",
+        "<tmp>/work/w-thin-4",
+        "--meter",
+        "<tmp>/work/meter-thin-4.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env"
+       ],
+       "files": 874,
+       "phases": {
+        "capture_ms": 397.214,
+        "handshake_ms": 100.047,
+        "index_pack_ms": 69.422,
+        "pack_bytes": 15350,
+        "pack_tx_ms": 34.956,
+        "verify_ms": 42.903,
+        "worktree_ms": 132.744
+       },
+       "rx": 566,
+       "stderr": 0,
+       "tx": 15595,
+       "verified": true,
+       "wall_ms": 818.8200419990608,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-L",
+        "--worker-root",
+        "<tmp>/work/w-thin-5",
+        "--meter",
+        "<tmp>/work/meter-thin-5.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env"
+       ],
+       "files": 874,
+       "phases": {
+        "capture_ms": 359.892,
+        "handshake_ms": 107.178,
+        "index_pack_ms": 64.676,
+        "pack_bytes": 15350,
+        "pack_tx_ms": 31.151,
+        "verify_ms": 43.974,
+        "worktree_ms": 137.548
+       },
+       "rx": 565,
+       "stderr": 0,
+       "tx": 15595,
+       "verified": true,
+       "wall_ms": 788.569041998926,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-L",
+        "--worker-root",
+        "<tmp>/work/w-thin-6",
+        "--meter",
+        "<tmp>/work/meter-thin-6.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env"
+       ],
+       "files": 874,
+       "phases": {
+        "capture_ms": 559.577,
+        "handshake_ms": 141.601,
+        "index_pack_ms": 79.269,
+        "pack_bytes": 15350,
+        "pack_tx_ms": 38.041,
+        "verify_ms": 49.953,
+        "worktree_ms": 142.586
+       },
+       "rx": 566,
+       "stderr": 0,
+       "tx": 15595,
+       "verified": true,
+       "wall_ms": 1094.9067910005397,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-L",
+        "--worker-root",
+        "<tmp>/work/w-thin-7",
+        "--meter",
+        "<tmp>/work/meter-thin-7.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env"
+       ],
+       "files": 874,
+       "phases": {
+        "capture_ms": 431.683,
+        "handshake_ms": 107.352,
+        "index_pack_ms": 73.134,
+        "pack_bytes": 15350,
+        "pack_tx_ms": 32.146,
+        "verify_ms": 44.745,
+        "worktree_ms": 134.834
+       },
+       "rx": 566,
+       "stderr": 0,
+       "tx": 15595,
+       "verified": true,
+       "wall_ms": 872.3252919990045,
+       "warmup": false
+      }
+     ],
+     "total": {
+      "max": 16162,
+      "median": 16161,
+      "min": 16159
+     },
+     "tx": {
+      "max": 15595,
+      "median": 15595,
+      "min": 15595
+     },
+     "verified": true,
+     "wall_ms": {
+      "max": 1094.9067910005397,
+      "median": 872.3252919990045,
+      "min": 719.1483329988841
+     }
+    },
+    {
+     "arm": "stackfs-nonthin",
+     "cmd": [
+      "python3",
+      "<spike>/stackfs_spike.py",
+      "sync",
+      "--repo",
+      "<tmp>/fixture-L",
+      "--worker-root",
+      "<tmp>/work/w-nonthin-1",
+      "--meter",
+      "<tmp>/work/meter-nonthin-1.json",
+      "--json",
+      "--include",
+      "bench_new/**",
+      "--include",
+      ".env",
+      "--pack-mode",
+      "nonthin"
+     ],
+     "files": {
+      "max": 874,
+      "median": 874,
+      "min": 874
+     },
+     "phases": {
+      "capture_ms": {
+       "max": 675.669,
+       "median": 462.867,
+       "min": 320.32
+      },
+      "handshake_ms": {
+       "max": 424.506,
+       "median": 162.414,
+       "min": 91.819
+      },
+      "index_pack_ms": {
+       "max": 314.096,
+       "median": 135.294,
+       "min": 91.035
+      },
+      "pack_bytes": {
+       "max": 598044,
+       "median": 598044,
+       "min": 598044
+      },
+      "pack_tx_ms": {
+       "max": 279.433,
+       "median": 130.989,
+       "min": 88.366
+      },
+      "verify_ms": {
+       "max": 107.473,
+       "median": 68.08,
+       "min": 48.603
+      },
+      "worktree_ms": {
+       "max": 456.515,
+       "median": 201.584,
+       "min": 139.341
+      }
+     },
+     "rx": {
+      "max": 571,
+      "median": 570,
+      "min": 569
+     },
+     "samples": [
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-L",
+        "--worker-root",
+        "<tmp>/work/w-nonthin-0",
+        "--meter",
+        "<tmp>/work/meter-nonthin-0.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--pack-mode",
+        "nonthin"
+       ],
+       "files": 874,
+       "phases": {
+        "capture_ms": 1271.771,
+        "handshake_ms": 209.5,
+        "index_pack_ms": 151.916,
+        "pack_bytes": 598044,
+        "pack_tx_ms": 147.912,
+        "verify_ms": 70.238,
+        "worktree_ms": 224.419
+       },
+       "rx": 571,
+       "stderr": 0,
+       "tx": 598325,
+       "verified": true,
+       "wall_ms": 2128.763250000702,
+       "warmup": true
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-L",
+        "--worker-root",
+        "<tmp>/work/w-nonthin-1",
+        "--meter",
+        "<tmp>/work/meter-nonthin-1.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--pack-mode",
+        "nonthin"
+       ],
+       "files": 874,
+       "phases": {
+        "capture_ms": 612.836,
+        "handshake_ms": 166.032,
+        "index_pack_ms": 135.294,
+        "pack_bytes": 598044,
+        "pack_tx_ms": 130.989,
+        "verify_ms": 68.08,
+        "worktree_ms": 341.521
+       },
+       "rx": 570,
+       "stderr": 0,
+       "tx": 598325,
+       "verified": true,
+       "wall_ms": 1461.480957999811,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-L",
+        "--worker-root",
+        "<tmp>/work/w-nonthin-2",
+        "--meter",
+        "<tmp>/work/meter-nonthin-2.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--pack-mode",
+        "nonthin"
+       ],
+       "files": 874,
+       "phases": {
+        "capture_ms": 529.796,
+        "handshake_ms": 424.506,
+        "index_pack_ms": 173.635,
+        "pack_bytes": 598044,
+        "pack_tx_ms": 168.223,
+        "verify_ms": 107.473,
+        "worktree_ms": 456.515
+       },
+       "rx": 571,
+       "stderr": 0,
+       "tx": 598325,
+       "verified": true,
+       "wall_ms": 1877.1151670007384,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-L",
+        "--worker-root",
+        "<tmp>/work/w-nonthin-3",
+        "--meter",
+        "<tmp>/work/meter-nonthin-3.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--pack-mode",
+        "nonthin"
+       ],
+       "files": 874,
+       "phases": {
+        "capture_ms": 675.669,
+        "handshake_ms": 181.885,
+        "index_pack_ms": 147.582,
+        "pack_bytes": 598044,
+        "pack_tx_ms": 142.613,
+        "verify_ms": 76.585,
+        "worktree_ms": 298.78
+       },
+       "rx": 570,
+       "stderr": 0,
+       "tx": 598325,
+       "verified": true,
+       "wall_ms": 1533.2613330010645,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-L",
+        "--worker-root",
+        "<tmp>/work/w-nonthin-4",
+        "--meter",
+        "<tmp>/work/meter-nonthin-4.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--pack-mode",
+        "nonthin"
+       ],
+       "files": 874,
+       "phases": {
+        "capture_ms": 356.69,
+        "handshake_ms": 162.414,
+        "index_pack_ms": 314.096,
+        "pack_bytes": 598044,
+        "pack_tx_ms": 279.433,
+        "verify_ms": 79.569,
+        "worktree_ms": 201.584
+       },
+       "rx": 571,
+       "stderr": 0,
+       "tx": 598325,
+       "verified": true,
+       "wall_ms": 1216.50899999986,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-L",
+        "--worker-root",
+        "<tmp>/work/w-nonthin-5",
+        "--meter",
+        "<tmp>/work/meter-nonthin-5.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--pack-mode",
+        "nonthin"
+       ],
+       "files": 874,
+       "phases": {
+        "capture_ms": 462.867,
+        "handshake_ms": 112.225,
+        "index_pack_ms": 103.68,
+        "pack_bytes": 598044,
+        "pack_tx_ms": 100.395,
+        "verify_ms": 49.35,
+        "worktree_ms": 179.517
+       },
+       "rx": 569,
+       "stderr": 0,
+       "tx": 598325,
+       "verified": true,
+       "wall_ms": 1049.691124999299,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-L",
+        "--worker-root",
+        "<tmp>/work/w-nonthin-6",
+        "--meter",
+        "<tmp>/work/meter-nonthin-6.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--pack-mode",
+        "nonthin"
+       ],
+       "files": 874,
+       "phases": {
+        "capture_ms": 456.496,
+        "handshake_ms": 104.382,
+        "index_pack_ms": 92.865,
+        "pack_bytes": 598044,
+        "pack_tx_ms": 89.01,
+        "verify_ms": 48.603,
+        "worktree_ms": 139.341
+       },
+       "rx": 570,
+       "stderr": 0,
+       "tx": 598325,
+       "verified": true,
+       "wall_ms": 917.4587920006161,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-L",
+        "--worker-root",
+        "<tmp>/work/w-nonthin-7",
+        "--meter",
+        "<tmp>/work/meter-nonthin-7.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--pack-mode",
+        "nonthin"
+       ],
+       "files": 874,
+       "phases": {
+        "capture_ms": 320.32,
+        "handshake_ms": 91.819,
+        "index_pack_ms": 91.035,
+        "pack_bytes": 598044,
+        "pack_tx_ms": 88.366,
+        "verify_ms": 48.616,
+        "worktree_ms": 156.424
+       },
+       "rx": 570,
+       "stderr": 0,
+       "tx": 598325,
+       "verified": true,
+       "wall_ms": 780.9937500005617,
+       "warmup": false
+      }
+     ],
+     "total": {
+      "max": 598896,
+      "median": 598895,
+      "min": 598894
+     },
+     "tx": {
+      "max": 598325,
+      "median": 598325,
+      "min": 598325
+     },
+     "verified": true,
+     "wall_ms": {
+      "max": 1877.1151670007384,
+      "median": 1216.50899999986,
+      "min": 780.9937500005617
+     }
+    },
+    {
+     "arm": "rsync-cold -a",
+     "cmd": [
+      "/opt/homebrew/bin/rsync",
+      "-a",
+      "--from0",
+      "--files-from=<tmp>/list-L",
+      "-e",
+      "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-a-1.json --rsh",
+      "--rsync-path=/opt/homebrew/bin/rsync",
+      "<tmp>/fixture-L/",
+      "localhost:<tmp>/work/rs-cold-a-1/"
+     ],
+     "files": {
+      "max": 874,
+      "median": 874,
+      "min": 874
+     },
+     "rx": {
+      "max": 17281,
+      "median": 17281,
+      "min": 17281
+     },
+     "samples": [
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-a",
+        "--from0",
+        "--files-from=<tmp>/list-L",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-a-0.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-L/",
+        "localhost:<tmp>/work/rs-cold-a-0/"
+       ],
+       "files": 874,
+       "rx": 17281,
+       "stderr": 0,
+       "tx": 15067768,
+       "verified": true,
+       "wall_ms": 1366.256000001158,
+       "warmup": true
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-a",
+        "--from0",
+        "--files-from=<tmp>/list-L",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-a-1.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-L/",
+        "localhost:<tmp>/work/rs-cold-a-1/"
+       ],
+       "files": 874,
+       "rx": 17281,
+       "stderr": 0,
+       "tx": 15067768,
+       "verified": true,
+       "wall_ms": 1048.8919580002403,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-a",
+        "--from0",
+        "--files-from=<tmp>/list-L",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-a-2.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-L/",
+        "localhost:<tmp>/work/rs-cold-a-2/"
+       ],
+       "files": 874,
+       "rx": 17281,
+       "stderr": 0,
+       "tx": 15067768,
+       "verified": true,
+       "wall_ms": 2852.5890839991916,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-a",
+        "--from0",
+        "--files-from=<tmp>/list-L",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-a-3.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-L/",
+        "localhost:<tmp>/work/rs-cold-a-3/"
+       ],
+       "files": 874,
+       "rx": 17281,
+       "stderr": 0,
+       "tx": 15067768,
+       "verified": true,
+       "wall_ms": 4526.68362499935,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-a",
+        "--from0",
+        "--files-from=<tmp>/list-L",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-a-4.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-L/",
+        "localhost:<tmp>/work/rs-cold-a-4/"
+       ],
+       "files": 874,
+       "rx": 17281,
+       "stderr": 0,
+       "tx": 15067768,
+       "verified": true,
+       "wall_ms": 1190.5292499995994,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-a",
+        "--from0",
+        "--files-from=<tmp>/list-L",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-a-5.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-L/",
+        "localhost:<tmp>/work/rs-cold-a-5/"
+       ],
+       "files": 874,
+       "rx": 17281,
+       "stderr": 0,
+       "tx": 15067768,
+       "verified": true,
+       "wall_ms": 1166.7985840012989,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-a",
+        "--from0",
+        "--files-from=<tmp>/list-L",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-a-6.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-L/",
+        "localhost:<tmp>/work/rs-cold-a-6/"
+       ],
+       "files": 874,
+       "rx": 17281,
+       "stderr": 0,
+       "tx": 15067768,
+       "verified": true,
+       "wall_ms": 1140.559375000521,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-a",
+        "--from0",
+        "--files-from=<tmp>/list-L",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-a-7.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-L/",
+        "localhost:<tmp>/work/rs-cold-a-7/"
+       ],
+       "files": 874,
+       "rx": 17281,
+       "stderr": 0,
+       "tx": 15067768,
+       "verified": true,
+       "wall_ms": 1058.4215830003814,
+       "warmup": false
+      }
+     ],
+     "total": {
+      "max": 15085049,
+      "median": 15085049,
+      "min": 15085049
+     },
+     "tx": {
+      "max": 15067768,
+      "median": 15067768,
+      "min": 15067768
+     },
+     "verified": true,
+     "wall_ms": {
+      "max": 4526.68362499935,
+      "median": 1166.7985840012989,
+      "min": 1048.8919580002403
+     }
+    },
+    {
+     "arm": "rsync-cold -az",
+     "cmd": [
+      "/opt/homebrew/bin/rsync",
+      "-az",
+      "--from0",
+      "--files-from=<tmp>/list-L",
+      "-e",
+      "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-az-1.json --rsh",
+      "--rsync-path=/opt/homebrew/bin/rsync",
+      "<tmp>/fixture-L/",
+      "localhost:<tmp>/work/rs-cold-az-1/"
+     ],
+     "files": {
+      "max": 874,
+      "median": 874,
+      "min": 874
+     },
+     "rx": {
+      "max": 17306,
+      "median": 17306,
+      "min": 17306
+     },
+     "samples": [
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--from0",
+        "--files-from=<tmp>/list-L",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-az-0.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-L/",
+        "localhost:<tmp>/work/rs-cold-az-0/"
+       ],
+       "files": 874,
+       "rx": 17306,
+       "stderr": 0,
+       "tx": 6853279,
+       "verified": true,
+       "wall_ms": 998.0267920000188,
+       "warmup": true
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--from0",
+        "--files-from=<tmp>/list-L",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-az-1.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-L/",
+        "localhost:<tmp>/work/rs-cold-az-1/"
+       ],
+       "files": 874,
+       "rx": 17306,
+       "stderr": 0,
+       "tx": 6853279,
+       "verified": true,
+       "wall_ms": 1550.3906670001015,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--from0",
+        "--files-from=<tmp>/list-L",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-az-2.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-L/",
+        "localhost:<tmp>/work/rs-cold-az-2/"
+       ],
+       "files": 874,
+       "rx": 17306,
+       "stderr": 0,
+       "tx": 6853279,
+       "verified": true,
+       "wall_ms": 1153.094332999899,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--from0",
+        "--files-from=<tmp>/list-L",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-az-3.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-L/",
+        "localhost:<tmp>/work/rs-cold-az-3/"
+       ],
+       "files": 874,
+       "rx": 17306,
+       "stderr": 0,
+       "tx": 6853279,
+       "verified": true,
+       "wall_ms": 1020.5286670006899,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--from0",
+        "--files-from=<tmp>/list-L",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-az-4.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-L/",
+        "localhost:<tmp>/work/rs-cold-az-4/"
+       ],
+       "files": 874,
+       "rx": 17306,
+       "stderr": 0,
+       "tx": 6853279,
+       "verified": true,
+       "wall_ms": 991.0692920002475,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--from0",
+        "--files-from=<tmp>/list-L",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-az-5.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-L/",
+        "localhost:<tmp>/work/rs-cold-az-5/"
+       ],
+       "files": 874,
+       "rx": 17306,
+       "stderr": 0,
+       "tx": 6853279,
+       "verified": true,
+       "wall_ms": 1029.8971669999446,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--from0",
+        "--files-from=<tmp>/list-L",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-az-6.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-L/",
+        "localhost:<tmp>/work/rs-cold-az-6/"
+       ],
+       "files": 874,
+       "rx": 17306,
+       "stderr": 0,
+       "tx": 6853279,
+       "verified": true,
+       "wall_ms": 1212.425332998464,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--from0",
+        "--files-from=<tmp>/list-L",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-cold-az-7.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-L/",
+        "localhost:<tmp>/work/rs-cold-az-7/"
+       ],
+       "files": 874,
+       "rx": 17306,
+       "stderr": 0,
+       "tx": 6853279,
+       "verified": true,
+       "wall_ms": 1325.4983749993698,
+       "warmup": false
+      }
+     ],
+     "total": {
+      "max": 6870585,
+      "median": 6870585,
+      "min": 6870585
+     },
+     "tx": {
+      "max": 6853279,
+      "median": 6853279,
+      "min": 6853279
+     },
+     "verified": true,
+     "wall_ms": {
+      "max": 1550.3906670001015,
+      "median": 1153.094332999899,
+      "min": 991.0692920002475
+     }
+    },
+    {
+     "arm": "rsync-warm link-dest -az",
+     "cmd": [
+      "/opt/homebrew/bin/rsync",
+      "-az",
+      "--link-dest=<tmp>/rsync-base-L",
+      "--from0",
+      "--files-from=<tmp>/list-L",
+      "-e",
+      "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-warm-az-1.json --rsh",
+      "--rsync-path=/opt/homebrew/bin/rsync",
+      "<tmp>/fixture-L/",
+      "localhost:<tmp>/work/rs-warm-az-1/"
+     ],
+     "files": {
+      "max": 874,
+      "median": 874,
+      "min": 874
+     },
+     "rx": {
+      "max": 21179,
+      "median": 21179,
+      "min": 21179
+     },
+     "samples": [
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--link-dest=<tmp>/rsync-base-L",
+        "--from0",
+        "--files-from=<tmp>/list-L",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-warm-az-0.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-L/",
+        "localhost:<tmp>/work/rs-warm-az-0/"
+       ],
+       "files": 874,
+       "rx": 21179,
+       "stderr": 0,
+       "tx": 77774,
+       "verified": true,
+       "wall_ms": 4021.5439579988015,
+       "warmup": true
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--link-dest=<tmp>/rsync-base-L",
+        "--from0",
+        "--files-from=<tmp>/list-L",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-warm-az-1.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-L/",
+        "localhost:<tmp>/work/rs-warm-az-1/"
+       ],
+       "files": 874,
+       "rx": 21179,
+       "stderr": 0,
+       "tx": 77774,
+       "verified": true,
+       "wall_ms": 2061.2378749992786,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--link-dest=<tmp>/rsync-base-L",
+        "--from0",
+        "--files-from=<tmp>/list-L",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-warm-az-2.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-L/",
+        "localhost:<tmp>/work/rs-warm-az-2/"
+       ],
+       "files": 874,
+       "rx": 21179,
+       "stderr": 0,
+       "tx": 77774,
+       "verified": true,
+       "wall_ms": 1834.0684579998197,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--link-dest=<tmp>/rsync-base-L",
+        "--from0",
+        "--files-from=<tmp>/list-L",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-warm-az-3.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-L/",
+        "localhost:<tmp>/work/rs-warm-az-3/"
+       ],
+       "files": 874,
+       "rx": 21179,
+       "stderr": 0,
+       "tx": 77774,
+       "verified": true,
+       "wall_ms": 1720.122041999275,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--link-dest=<tmp>/rsync-base-L",
+        "--from0",
+        "--files-from=<tmp>/list-L",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-warm-az-4.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-L/",
+        "localhost:<tmp>/work/rs-warm-az-4/"
+       ],
+       "files": 874,
+       "rx": 21179,
+       "stderr": 0,
+       "tx": 77774,
+       "verified": true,
+       "wall_ms": 2132.2149999996327,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--link-dest=<tmp>/rsync-base-L",
+        "--from0",
+        "--files-from=<tmp>/list-L",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-warm-az-5.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-L/",
+        "localhost:<tmp>/work/rs-warm-az-5/"
+       ],
+       "files": 874,
+       "rx": 21179,
+       "stderr": 0,
+       "tx": 77774,
+       "verified": true,
+       "wall_ms": 1695.4521250008838,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--link-dest=<tmp>/rsync-base-L",
+        "--from0",
+        "--files-from=<tmp>/list-L",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-warm-az-6.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-L/",
+        "localhost:<tmp>/work/rs-warm-az-6/"
+       ],
+       "files": 874,
+       "rx": 21179,
+       "stderr": 0,
+       "tx": 77774,
+       "verified": true,
+       "wall_ms": 2893.962959000419,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "/opt/homebrew/bin/rsync",
+        "-az",
+        "--link-dest=<tmp>/rsync-base-L",
+        "--from0",
+        "--files-from=<tmp>/list-L",
+        "-e",
+        "python3 <spike>/transport.py --meter <tmp>/work/meter-rs-warm-az-7.json --rsh",
+        "--rsync-path=/opt/homebrew/bin/rsync",
+        "<tmp>/fixture-L/",
+        "localhost:<tmp>/work/rs-warm-az-7/"
+       ],
+       "files": 874,
+       "rx": 21179,
+       "stderr": 0,
+       "tx": 77774,
+       "verified": true,
+       "wall_ms": 2664.4223340008466,
+       "warmup": false
+      }
+     ],
+     "total": {
+      "max": 98953,
+      "median": 98953,
+      "min": 98953
+     },
+     "tx": {
+      "max": 77774,
+      "median": 77774,
+      "min": 77774
+     },
+     "verified": true,
+     "wall_ms": {
+      "max": 2893.962959000419,
+      "median": 2061.2378749992786,
+      "min": 1695.4521250008838
+     }
+    },
+    {
+     "arm": "tar-gz",
+     "cmd": [
+      "tar",
+      "-czf",
+      "-",
+      "-C",
+      "<tmp>/fixture-L",
+      "--null",
+      "-T",
+      "<tmp>/list-L",
+      "|",
+      "python3",
+      "<spike>/transport.py",
+      "--meter",
+      "<tmp>/work/meter-tar-1.json",
+      "--",
+      "tar",
+      "-xzf",
+      "-",
+      "-C",
+      "<tmp>/work/tar-1"
+     ],
+     "files": {
+      "max": 874,
+      "median": 874,
+      "min": 874
+     },
+     "rx": {
+      "max": 0,
+      "median": 0,
+      "min": 0
+     },
+     "samples": [
+      {
+       "cmd": [
+        "tar",
+        "-czf",
+        "-",
+        "-C",
+        "<tmp>/fixture-L",
+        "--null",
+        "-T",
+        "<tmp>/list-L",
+        "|",
+        "python3",
+        "<spike>/transport.py",
+        "--meter",
+        "<tmp>/work/meter-tar-0.json",
+        "--",
+        "tar",
+        "-xzf",
+        "-",
+        "-C",
+        "<tmp>/work/tar-0"
+       ],
+       "files": 874,
+       "rx": 0,
+       "stderr": 0,
+       "tx": 6983680,
+       "verified": true,
+       "wall_ms": 1776.0221249991446,
+       "warmup": true
+      },
+      {
+       "cmd": [
+        "tar",
+        "-czf",
+        "-",
+        "-C",
+        "<tmp>/fixture-L",
+        "--null",
+        "-T",
+        "<tmp>/list-L",
+        "|",
+        "python3",
+        "<spike>/transport.py",
+        "--meter",
+        "<tmp>/work/meter-tar-1.json",
+        "--",
+        "tar",
+        "-xzf",
+        "-",
+        "-C",
+        "<tmp>/work/tar-1"
+       ],
+       "files": 874,
+       "rx": 0,
+       "stderr": 0,
+       "tx": 6983680,
+       "verified": true,
+       "wall_ms": 1887.7485829998477,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "tar",
+        "-czf",
+        "-",
+        "-C",
+        "<tmp>/fixture-L",
+        "--null",
+        "-T",
+        "<tmp>/list-L",
+        "|",
+        "python3",
+        "<spike>/transport.py",
+        "--meter",
+        "<tmp>/work/meter-tar-2.json",
+        "--",
+        "tar",
+        "-xzf",
+        "-",
+        "-C",
+        "<tmp>/work/tar-2"
+       ],
+       "files": 874,
+       "rx": 0,
+       "stderr": 0,
+       "tx": 6983680,
+       "verified": true,
+       "wall_ms": 2523.165999999037,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "tar",
+        "-czf",
+        "-",
+        "-C",
+        "<tmp>/fixture-L",
+        "--null",
+        "-T",
+        "<tmp>/list-L",
+        "|",
+        "python3",
+        "<spike>/transport.py",
+        "--meter",
+        "<tmp>/work/meter-tar-3.json",
+        "--",
+        "tar",
+        "-xzf",
+        "-",
+        "-C",
+        "<tmp>/work/tar-3"
+       ],
+       "files": 874,
+       "rx": 0,
+       "stderr": 0,
+       "tx": 6983680,
+       "verified": true,
+       "wall_ms": 1667.9418749990873,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "tar",
+        "-czf",
+        "-",
+        "-C",
+        "<tmp>/fixture-L",
+        "--null",
+        "-T",
+        "<tmp>/list-L",
+        "|",
+        "python3",
+        "<spike>/transport.py",
+        "--meter",
+        "<tmp>/work/meter-tar-4.json",
+        "--",
+        "tar",
+        "-xzf",
+        "-",
+        "-C",
+        "<tmp>/work/tar-4"
+       ],
+       "files": 874,
+       "rx": 0,
+       "stderr": 0,
+       "tx": 6983680,
+       "verified": true,
+       "wall_ms": 1061.3788749997184,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "tar",
+        "-czf",
+        "-",
+        "-C",
+        "<tmp>/fixture-L",
+        "--null",
+        "-T",
+        "<tmp>/list-L",
+        "|",
+        "python3",
+        "<spike>/transport.py",
+        "--meter",
+        "<tmp>/work/meter-tar-5.json",
+        "--",
+        "tar",
+        "-xzf",
+        "-",
+        "-C",
+        "<tmp>/work/tar-5"
+       ],
+       "files": 874,
+       "rx": 0,
+       "stderr": 0,
+       "tx": 6983680,
+       "verified": true,
+       "wall_ms": 1163.0500000010215,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "tar",
+        "-czf",
+        "-",
+        "-C",
+        "<tmp>/fixture-L",
+        "--null",
+        "-T",
+        "<tmp>/list-L",
+        "|",
+        "python3",
+        "<spike>/transport.py",
+        "--meter",
+        "<tmp>/work/meter-tar-6.json",
+        "--",
+        "tar",
+        "-xzf",
+        "-",
+        "-C",
+        "<tmp>/work/tar-6"
+       ],
+       "files": 874,
+       "rx": 0,
+       "stderr": 0,
+       "tx": 6983680,
+       "verified": true,
+       "wall_ms": 1274.5102910012065,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "tar",
+        "-czf",
+        "-",
+        "-C",
+        "<tmp>/fixture-L",
+        "--null",
+        "-T",
+        "<tmp>/list-L",
+        "|",
+        "python3",
+        "<spike>/transport.py",
+        "--meter",
+        "<tmp>/work/meter-tar-7.json",
+        "--",
+        "tar",
+        "-xzf",
+        "-",
+        "-C",
+        "<tmp>/work/tar-7"
+       ],
+       "files": 874,
+       "rx": 0,
+       "stderr": 0,
+       "tx": 6983680,
+       "verified": true,
+       "wall_ms": 1198.8861669997277,
+       "warmup": false
+      }
+     ],
+     "total": {
+      "max": 6983680,
+      "median": 6983680,
+      "min": 6983680
+     },
+     "tx": {
+      "max": 6983680,
+      "median": 6983680,
+      "min": 6983680
+     },
+     "verified": true,
+     "wall_ms": {
+      "max": 2523.165999999037,
+      "median": 1274.5102910012065,
+      "min": 1061.3788749997184
+     }
+    },
+    {
+     "arm": "git-full-pack",
+     "cmd": [
+      "python3",
+      "<spike>/stackfs_spike.py",
+      "sync",
+      "--repo",
+      "<tmp>/fixture-L",
+      "--worker-root",
+      "<tmp>/work/w-full-1",
+      "--meter",
+      "<tmp>/work/meter-full-1.json",
+      "--json",
+      "--include",
+      "bench_new/**",
+      "--include",
+      ".env",
+      "--allow-full-pack"
+     ],
+     "files": {
+      "max": 874,
+      "median": 874,
+      "min": 874
+     },
+     "phases": {
+      "capture_ms": {
+       "max": 755.094,
+       "median": 342.729,
+       "min": 314.492
+      },
+      "handshake_ms": {
+       "max": 341.899,
+       "median": 146.999,
+       "min": 138.538
+      },
+      "index_pack_ms": {
+       "max": 275.818,
+       "median": 169.259,
+       "min": 162.657
+      },
+      "pack_bytes": {
+       "max": 8514094,
+       "median": 8514053,
+       "min": 8514043
+      },
+      "pack_tx_ms": {
+       "max": 223.327,
+       "median": 128.15,
+       "min": 122.633
+      },
+      "verify_ms": {
+       "max": 81.391,
+       "median": 43.587,
+       "min": 39.101
+      },
+      "worktree_ms": {
+       "max": 486.544,
+       "median": 137.836,
+       "min": 119.688
+      }
+     },
+     "rx": {
+      "max": 569,
+      "median": 569,
+      "min": 568
+     },
+     "samples": [
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-L",
+        "--worker-root",
+        "<tmp>/work/w-full-0",
+        "--meter",
+        "<tmp>/work/meter-full-0.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--allow-full-pack"
+       ],
+       "files": 874,
+       "phases": {
+        "capture_ms": 398.106,
+        "handshake_ms": 208.947,
+        "index_pack_ms": 192.025,
+        "pack_bytes": 8514053,
+        "pack_tx_ms": 144.003,
+        "verify_ms": 43.68,
+        "worktree_ms": 197.407
+       },
+       "rx": 568,
+       "stderr": 0,
+       "tx": 8514813,
+       "verified": true,
+       "wall_ms": 1278.4925830001157,
+       "warmup": true
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-L",
+        "--worker-root",
+        "<tmp>/work/w-full-1",
+        "--meter",
+        "<tmp>/work/meter-full-1.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--allow-full-pack"
+       ],
+       "files": 874,
+       "phases": {
+        "capture_ms": 755.094,
+        "handshake_ms": 341.899,
+        "index_pack_ms": 275.818,
+        "pack_bytes": 8514094,
+        "pack_tx_ms": 223.327,
+        "verify_ms": 81.391,
+        "worktree_ms": 486.544
+       },
+       "rx": 568,
+       "stderr": 0,
+       "tx": 8514854,
+       "verified": true,
+       "wall_ms": 2139.1993750003166,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-L",
+        "--worker-root",
+        "<tmp>/work/w-full-2",
+        "--meter",
+        "<tmp>/work/meter-full-2.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--allow-full-pack"
+       ],
+       "files": 874,
+       "phases": {
+        "capture_ms": 519.657,
+        "handshake_ms": 197.859,
+        "index_pack_ms": 204.543,
+        "pack_bytes": 8514043,
+        "pack_tx_ms": 158.933,
+        "verify_ms": 57.995,
+        "worktree_ms": 245.246
+       },
+       "rx": 569,
+       "stderr": 0,
+       "tx": 8514803,
+       "verified": true,
+       "wall_ms": 1359.6814580014325,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-L",
+        "--worker-root",
+        "<tmp>/work/w-full-3",
+        "--meter",
+        "<tmp>/work/meter-full-3.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--allow-full-pack"
+       ],
+       "files": 874,
+       "phases": {
+        "capture_ms": 433.654,
+        "handshake_ms": 230.116,
+        "index_pack_ms": 220.512,
+        "pack_bytes": 8514053,
+        "pack_tx_ms": 173.94,
+        "verify_ms": 46.408,
+        "worktree_ms": 138.568
+       },
+       "rx": 569,
+       "stderr": 0,
+       "tx": 8514813,
+       "verified": true,
+       "wall_ms": 1163.458332999653,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-L",
+        "--worker-root",
+        "<tmp>/work/w-full-4",
+        "--meter",
+        "<tmp>/work/meter-full-4.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--allow-full-pack"
+       ],
+       "files": 874,
+       "phases": {
+        "capture_ms": 342.729,
+        "handshake_ms": 140.912,
+        "index_pack_ms": 168.759,
+        "pack_bytes": 8514043,
+        "pack_tx_ms": 124.124,
+        "verify_ms": 41.127,
+        "worktree_ms": 123.417
+       },
+       "rx": 569,
+       "stderr": 0,
+       "tx": 8514803,
+       "verified": true,
+       "wall_ms": 900.3663749990665,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-L",
+        "--worker-root",
+        "<tmp>/work/w-full-5",
+        "--meter",
+        "<tmp>/work/meter-full-5.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--allow-full-pack"
+       ],
+       "files": 874,
+       "phases": {
+        "capture_ms": 329.711,
+        "handshake_ms": 146.999,
+        "index_pack_ms": 169.259,
+        "pack_bytes": 8514053,
+        "pack_tx_ms": 128.15,
+        "verify_ms": 42.118,
+        "worktree_ms": 131.609
+       },
+       "rx": 569,
+       "stderr": 0,
+       "tx": 8514813,
+       "verified": true,
+       "wall_ms": 903.6496250009804,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-L",
+        "--worker-root",
+        "<tmp>/work/w-full-6",
+        "--meter",
+        "<tmp>/work/meter-full-6.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--allow-full-pack"
+       ],
+       "files": 874,
+       "phases": {
+        "capture_ms": 314.492,
+        "handshake_ms": 138.538,
+        "index_pack_ms": 164.232,
+        "pack_bytes": 8514043,
+        "pack_tx_ms": 124.089,
+        "verify_ms": 43.587,
+        "worktree_ms": 137.836
+       },
+       "rx": 569,
+       "stderr": 0,
+       "tx": 8514803,
+       "verified": true,
+       "wall_ms": 889.7254589992372,
+       "warmup": false
+      },
+      {
+       "cmd": [
+        "python3",
+        "<spike>/stackfs_spike.py",
+        "sync",
+        "--repo",
+        "<tmp>/fixture-L",
+        "--worker-root",
+        "<tmp>/work/w-full-7",
+        "--meter",
+        "<tmp>/work/meter-full-7.json",
+        "--json",
+        "--include",
+        "bench_new/**",
+        "--include",
+        ".env",
+        "--allow-full-pack"
+       ],
+       "files": 874,
+       "phases": {
+        "capture_ms": 337.134,
+        "handshake_ms": 142.124,
+        "index_pack_ms": 162.657,
+        "pack_bytes": 8514094,
+        "pack_tx_ms": 122.633,
+        "verify_ms": 39.101,
+        "worktree_ms": 119.688
+       },
+       "rx": 569,
+       "stderr": 0,
+       "tx": 8514854,
+       "verified": true,
+       "wall_ms": 883.9096250012517,
+       "warmup": false
+      }
+     ],
+     "total": {
+      "max": 8515423,
+      "median": 8515382,
+      "min": 8515372
+     },
+     "tx": {
+      "max": 8514854,
+      "median": 8514813,
+      "min": 8514803
+     },
+     "verified": true,
+     "wall_ms": {
+      "max": 2139.1993750003166,
+      "median": 903.6496250009804,
+      "min": 883.9096250012517
+     }
+    }
+   ],
+   "description": "40 modified files under src/+tests/, 10 new opted-in files, 5 deletes (tests/oci_auth.rs, src/setup.rs, tests/platform_variants.rs, src/provider/mise.rs, tests/e2e/native.sh), chmod +x tests/e2e/ci-oci.sh, src/timing.rs",
+   "expected_files": 874,
+   "name": "L",
+   "status": 57
+  }
+ ],
+ "seed_base": {
+  "pack_bytes": {
+   "max": 8609538,
+   "median": 8609538,
+   "min": 8609538
+  },
+  "rx": {
+   "max": 294,
+   "median": 294,
+   "min": 293
+  },
+  "samples": [
+   {
+    "pack_bytes": 8609538,
+    "rx": 294,
+    "tx": 8610170,
+    "wall_ms": 446.072541999456,
+    "warmup": true
+   },
+   {
+    "pack_bytes": 8609538,
+    "rx": 294,
+    "tx": 8610170,
+    "wall_ms": 412.01579200060223,
+    "warmup": false
+   },
+   {
+    "pack_bytes": 8609538,
+    "rx": 294,
+    "tx": 8610170,
+    "wall_ms": 407.2483749987441,
+    "warmup": false
+   },
+   {
+    "pack_bytes": 8609538,
+    "rx": 294,
+    "tx": 8610170,
+    "wall_ms": 403.9031249994878,
+    "warmup": false
+   },
+   {
+    "pack_bytes": 8609538,
+    "rx": 294,
+    "tx": 8610170,
+    "wall_ms": 402.7887499996723,
+    "warmup": false
+   },
+   {
+    "pack_bytes": 8609538,
+    "rx": 293,
+    "tx": 8610170,
+    "wall_ms": 464.7289170006843,
+    "warmup": false
+   },
+   {
+    "pack_bytes": 8609538,
+    "rx": 293,
+    "tx": 8610170,
+    "wall_ms": 857.3293330009619,
+    "warmup": false
+   },
+   {
+    "pack_bytes": 8609538,
+    "rx": 294,
+    "tx": 8610170,
+    "wall_ms": 825.267916001394,
+    "warmup": false
+   }
+  ],
+  "tx": {
+   "max": 8610170,
+   "median": 8610170,
+   "min": 8610170
+  },
+  "wall_ms": {
+   "max": 857.3293330009619,
+   "median": 412.01579200060223,
+   "min": 402.7887499996723
+  }
+ },
+ "warmup": 1
+}
