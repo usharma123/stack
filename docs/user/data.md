@@ -134,7 +134,11 @@ The MCP tools are `stack_snapshot_save`, `stack_snapshot_restore`, `stack_snapsh
 - **What is copied.** The data directories of the project's `postgres` and `redis` preset
   services (`--service` narrows it). Other services cannot be snapshotted
   (`snapshot_unsupported`), and neither can a data directory holding a symbolic link, such as a
-  Postgres tablespace outside it.
+  Postgres tablespace outside it, or a mount: a data directory must be one filesystem, and
+  anything under it on another mount (another filesystem, a bind mount of the same one, or a
+  single file mounted over) is refused with `snapshot_unsupported`, naming the entry, and
+  nothing is copied. `save` checks the data directory before copying it and again after, and
+  `restore` checks the snapshot's copy the same way.
 - **Only the recorded directory.** The data directory is the one `up` recorded for this
   checkout (the record `stack gc --reclaim-data` and `stack mv` use): the supervisor must name
   it, it must still be the same directory, reached with no link followed, and carry this
@@ -162,11 +166,14 @@ The MCP tools are `stack_snapshot_save`, `stack_snapshot_restore`, `stack_snapsh
   are never handed to a routine that might clone them quietly, so a file counted as copied
   was; on macOS they keep their extended attributes and modification times. Sparse files are
   written out in full by a copy (a clone keeps their holes). A data directory must be one
-  filesystem: mounts nested inside it are unsupported, and a snapshot may omit their contents. A clone cannot cross volumes, so
+  filesystem: a mount nested inside it is refused (see above), never copied or left out. A clone cannot cross volumes, so
   keep `$STACK_STATE_DIR` (which holds the snapshots) and the data directories on one volume;
   `stack doctor`'s `storage` check tells you whether they can clone. Files describing one run of a server (`postmaster.pid`,
   `postmaster.opts`) are left out.
-- **Restoring replaces atomically, every service or none.** Each service's snapshot data is
+- **Restoring replaces atomically, every service or none.** Before anything is copied, each
+  existing data directory is checked to be no mount point itself and to hold no mount; one
+  that does is refused with `snapshot_unsupported`, every service unchanged, with no copy and no
+  journal left (unmount it, then retry). Each service's snapshot data is
   copied to a sibling of its data directory before any is replaced (a copy that fails removes
   the copies: nothing changed). A journal (`$STACK_STATE_DIR/init/<checkout>.restore.json`)
   then records each swap, and each data directory, held open and checked as `up` recorded it

@@ -825,8 +825,10 @@ output (mise's answer when no release matches) is an error, not a version.
   set-user-ID and set-group-ID bits across a `nosuid` mount), and the permission bits are
   checked after the copy and set if `fcopyfile` missed them. The fallback
   writes holes out (as the copy before it did on macOS; a clone keeps them). A data tree is
-  taken to be one filesystem: nested mounts are unsupported, and a snapshot may omit what is
-  mounted beneath it (a tree clone does; a file-by-file walk does not). `doctor`'s
+  taken to be one filesystem: a mount beneath it (another device, or on Linux another mount id,
+  a single file mounted over included) is refused with `snapshot_unsupported` before the copy
+  and again after it, by the descriptor-relative check data removal uses; a restore also
+  refuses, before copying anything, a destination that is a mount point or holds one. `doctor`'s
   advisory `storage` check probes the project's snapshot store (or the nearest state
   directory it will be made in, and only where that really lies inside the state directory:
   a link out of it is reported `unknown`, not followed; the paths are resolved once, so this
