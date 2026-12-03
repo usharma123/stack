@@ -80,6 +80,12 @@ pub(crate) enum SessionSignal {
     /// Could not be signalled in a bound way (e.g. kernel without pidfd, seccomp
     /// denying pidfd, permission denied, or no bound target available).
     Unbound(String),
+    /// The pinned primary group refused the kill in a way that can mean every member already
+    /// exited: on macOS `kill(-pgid, SIGKILL)` returns `EPERM`, not `ESRCH`, while the group
+    /// exists but holds no signalable member (e.g. only the unreaped zombie leader pins it).
+    /// Not a success: the caller rescans for a short grace and reports unconfirmed cleanup with
+    /// this reason if the member is still listed.
+    RefusedRetryable(String),
 }
 
 /// How a live member of a command's session may be signalled without risking a
@@ -144,6 +150,18 @@ fn classify_pidfd_send_error(err: &std::io::Error) -> SessionSignal {
     }
 }
 
+/// Classify an error from `kill(-pgid, SIGKILL)` on the pinned primary group. `ESRCH` means the
+/// group is gone. `EPERM` is retryable only where it may mean the group holds nothing but exited
+/// members (`eperm_may_be_all_zombie`, true on macOS); everywhere else it, like any other errno,
+/// is a refusal.
+pub(crate) fn classify_primary_group_kill_error(pgid: u32, err: &std::io::Error, eperm_may_be_all_zombie: bool) -> SessionSignal {
+    match err.raw_os_error() {
+        Some(libc::ESRCH) => SessionSignal::Gone,
+        Some(libc::EPERM) if eperm_may_be_all_zombie => SessionSignal::RefusedRetryable(format!("primary group {pgid} kill refused ({err})")),
+        _ => SessionSignal::Unbound(format!("primary group {pgid} kill refused ({err})")),
+    }
+}
+
 /// A pidfd bound to an observed process: opened, then the process checked to still be the one
 /// observed, so the descriptor can only ever reach that process. Closed when dropped.
 #[cfg(target_os = "linux")]
@@ -187,7 +205,9 @@ impl Bound {
         match self.send_reason(sig) {
             SessionSignal::Delivered => Sent::Delivered,
             SessionSignal::Gone => Sent::Gone,
-            SessionSignal::Unbound(_) => Sent::Unbound,
+            // `send_reason` never yields a retryable refusal; were it to, the process is not
+            // known to be stopped.
+            SessionSignal::Unbound(_) | SessionSignal::RefusedRetryable(_) => Sent::Unbound,
         }
     }
 }
@@ -736,6 +756,26 @@ mod tests {
         assert!(matches!(
             classify_pidfd_send_error(&std::io::Error::from_raw_os_error(libc::EPERM)),
             SessionSignal::Unbound(ref r) if r.contains("refused")
+        ));
+    }
+
+    #[test]
+    fn primary_group_kill_error_classification() {
+        let err = |errno| std::io::Error::from_raw_os_error(errno);
+        for macos in [false, true] {
+            assert_eq!(classify_primary_group_kill_error(42, &err(libc::ESRCH), macos), SessionSignal::Gone);
+            assert!(matches!(
+                classify_primary_group_kill_error(42, &err(libc::EINVAL), macos),
+                SessionSignal::Unbound(ref r) if r.starts_with("primary group 42 kill refused (")
+            ));
+        }
+        assert!(matches!(
+            classify_primary_group_kill_error(42, &err(libc::EPERM), true),
+            SessionSignal::RefusedRetryable(ref r) if r.starts_with("primary group 42 kill refused (")
+        ));
+        assert!(matches!(
+            classify_primary_group_kill_error(42, &err(libc::EPERM), false),
+            SessionSignal::Unbound(ref r) if r.starts_with("primary group 42 kill refused (")
         ));
     }
 
