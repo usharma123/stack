@@ -113,22 +113,80 @@ pub fn shown_archive_text_within(text: &str, budget: usize) -> String {
 /// One pass that stops at the first character past `budget`, so the work is bounded by the
 /// budget, not by how long (or how escape-heavy) the archive made the text.
 pub(crate) fn shown_archive_chars_within(chars: impl Iterator<Item = char>, budget: usize) -> String {
-    let mut shown = String::new();
-    let (mut count, mut cut) = (0, 0);
+    let mut shown = ShownText::within(budget);
     for c in chars {
-        let len = c.escape_debug().count();
-        if count + len > budget {
-            shown.truncate(cut);
-            shown.push_str("...");
-            return shown;
-        }
-        shown.extend(c.escape_debug());
-        count += len;
-        if count + 3 <= budget {
-            cut = shown.len();
+        if !shown.push(c) {
+            break;
         }
     }
-    shown
+    shown.text
+}
+
+/// Untrusted `value` (a tar error, which can embed a whole archive path) as
+/// [`shown_archive_text`] shows its text, written straight into the bounded result: formatting
+/// stops once the limit is passed, so neither the full text nor its escaped form is built.
+pub fn shown_archive_display(value: &dyn fmt::Display) -> String {
+    use fmt::Write;
+    let mut shown = ShownText::within(MAX_SHOWN_ARCHIVE_TEXT);
+    // Past the limit, the sink stops formatting with an error and has already marked the cut.
+    // A value whose own formatting fails (where `to_string` would panic) shows what it wrote,
+    // marked as cut the same way.
+    if write!(shown, "{value}").is_err() && !shown.full {
+        shown.mark_cut();
+    }
+    shown.text
+}
+
+/// Escaped text growing up to a budget, cut with `...` (never inside an escape sequence) at
+/// the first character that would pass it.
+struct ShownText {
+    text: String,
+    budget: usize,
+    count: usize,
+    cut: usize,
+    full: bool,
+}
+
+impl ShownText {
+    fn within(budget: usize) -> Self {
+        Self { text: String::new(), budget, count: 0, cut: 0, full: false }
+    }
+
+    /// Adds `c`, escaped; false once the budget is passed, after which nothing more is added.
+    fn push(&mut self, c: char) -> bool {
+        if self.full {
+            return false;
+        }
+        let len = c.escape_debug().count();
+        if self.count + len > self.budget {
+            self.mark_cut();
+            return false;
+        }
+        self.text.extend(c.escape_debug());
+        self.count += len;
+        if self.count + 3 <= self.budget {
+            self.cut = self.text.len();
+        }
+        true
+    }
+}
+
+impl ShownText {
+    /// Ends the text with `...`, within the budget; nothing more is added after.
+    fn mark_cut(&mut self) {
+        self.text.truncate(self.cut);
+        self.text.push_str("...");
+        self.full = true;
+    }
+}
+
+impl fmt::Write for ShownText {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        match s.chars().all(|c| self.push(c)) {
+            true => Ok(()),
+            false => Err(fmt::Error),
+        }
+    }
 }
 
 pub fn io_error(context: impl fmt::Display, err: std::io::Error) -> StackError {
@@ -621,5 +679,80 @@ mod tests {
             current == registry_markdown(),
             "docs/user/errors.md is out of date; run `STACK_UPDATE_DOCS=1 cargo test --lib errors_md` or `stack errors --markdown > docs/user/errors.md`"
         );
+    }
+
+    #[test]
+    fn a_shown_display_matches_the_shown_text_of_its_whole_string() {
+        use fmt::Write as _;
+        /// Writes `text` one character per call, as an error built from many pieces does.
+        struct Pieces<'a>(&'a str);
+        impl fmt::Display for Pieces<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                self.0.chars().try_for_each(|c| f.write_char(c))
+            }
+        }
+        let cap = MAX_SHOWN_ARCHIVE_TEXT;
+        let inputs = [
+            String::new(),
+            "short tar error".into(),
+            "a".repeat(cap),
+            "a".repeat(cap + 1),
+            "a".repeat(cap - 1) + "\u{1b}",
+            "a".repeat(cap - 3) + "\t\t",
+            "\u{1b}[31m".repeat(100),
+            "é😀\u{202e}\u{9b}".repeat(80),
+            "\u{301}combining".into(),
+            format!("failed to unpack `{}\n{}`", "x".repeat(150), "y".repeat(300)),
+            "\"quotes\" and \\backslashes\\".repeat(10),
+        ];
+        for text in &inputs {
+            let expected = shown_archive_text(text);
+            assert_eq!(shown_archive_display(text), expected, "{text:?}");
+            assert_eq!(shown_archive_display(&Pieces(text)), expected, "{text:?}");
+            assert!(expected.chars().count() <= cap, "{expected}");
+            assert!(!expected.contains(|c: char| c.is_control()), "{expected:?}");
+        }
+        // An io::Error wrapping a long message, as tar returns them.
+        let e = std::io::Error::other(format!("failed to unpack `{}`", "p".repeat(100_000)));
+        assert_eq!(shown_archive_display(&e), shown_archive_text(&e.to_string()));
+    }
+
+    #[test]
+    fn a_shown_display_whose_own_formatting_fails_is_shown_as_cut() {
+        /// Writes `prefix`, then fails as a broken `Display` impl can.
+        struct Failing(String);
+        impl fmt::Display for Failing {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&self.0)?;
+                Err(fmt::Error)
+            }
+        }
+        assert_eq!(shown_archive_display(&Failing("prefix".into())), "prefix...");
+        assert_eq!(shown_archive_display(&Failing(String::new())), "...");
+        // Near the limit, the marker still fits within it.
+        let cap = MAX_SHOWN_ARCHIVE_TEXT;
+        assert_eq!(shown_archive_display(&Failing("a".repeat(cap))), format!("{}...", "a".repeat(cap - 3)));
+        assert_eq!(shown_archive_display(&Failing("a".repeat(cap - 3))), format!("{}...", "a".repeat(cap - 3)));
+        // A value that formats fine and fits is not marked.
+        assert_eq!(shown_archive_display(&"fits"), "fits");
+    }
+
+    #[test]
+    fn a_shown_display_stops_formatting_once_past_the_limit() {
+        use fmt::Write as _;
+        /// A value whose text never ends; counts the characters it was asked to write.
+        struct Endless<'a>(&'a std::cell::Cell<usize>);
+        impl fmt::Display for Endless<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                loop {
+                    self.0.set(self.0.get() + 1);
+                    f.write_char('p')?;
+                }
+            }
+        }
+        let written = std::cell::Cell::new(0);
+        let shown = shown_archive_display(&Endless(&written));
+        assert_eq!(shown, format!("{}...", "p".repeat(MAX_SHOWN_ARCHIVE_TEXT - 3)));
+        assert_eq!(written.get(), MAX_SHOWN_ARCHIVE_TEXT + 1);
     }
 }

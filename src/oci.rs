@@ -18,7 +18,7 @@
 //! and a manifest's layer. A cached bundle is reused only with evidence tying it to the manifest
 //! asked for (see [`Client::pull`] and `source::fetch_oci`).
 
-use crate::error::{io_error, shown_archive_text, shown_archive_text_within, Result, StackError, MAX_SHOWN_ARCHIVE_TEXT};
+use crate::error::{io_error, shown_archive_display, shown_archive_text, shown_archive_text_within, Result, StackError, MAX_SHOWN_ARCHIVE_TEXT};
 use crate::hash::{is_executable, list_files, sha256_hex};
 use crate::state::FileLock;
 use flate2::{Compression, GzBuilder};
@@ -1689,7 +1689,7 @@ fn extract(blob: &[u8], into: &Path, limits: ExtractLimits) -> Result<()> {
         if exceeded.get() {
             too_large(format!("{} bytes when expanded", limits.bytes))
         } else {
-            StackError::new("bundle_invalid", format!("cannot extract layer: {}", shown_archive_text(&e.to_string())))
+            StackError::new("bundle_invalid", format!("cannot extract layer: {}", shown_archive_display(&e)))
         }
     };
     let malformed = |what: &str| StackError::new("bundle_invalid", format!("layer {what}"));
