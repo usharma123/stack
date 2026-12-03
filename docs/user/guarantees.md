@@ -161,6 +161,8 @@ the lease is kept and `owner_unknown` says
   registry cannot be snapshotted before the cooperative retirement wait expires, Stack attempts a
   best-effort generic unconfirmed-cleanup warning to stderr instead of per-command details before
   terminating.
+  A `stack mcp` that has not yet started a command it supervises handles none of these signals;
+  as Linux PID 1 see [Timeouts](agents.md#timeouts).
   Attached
   terminal commands that do not accept forwarded `SIGINT`/`SIGHUP` never claim deferred shutdown
   for those signals and take Stack's immediate default action. When an explicit MCP

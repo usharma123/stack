@@ -337,6 +337,21 @@ result is `cancelled` (CLI exit 128 plus the signal), and anything launched befo
 recorded for `stack status` and `stack down`. At any other point of `up` or `restart` the
 signal ends Stack at once, as before; that launch record is kept too.
 
+`stack mcp` installs its handler for `SIGTERM`, `SIGINT` and `SIGHUP` not at startup but the
+first time a call makes it start a command it supervises (as `stack_exec` and `stack_run` do, and
+other tools may when they need a provider command); `initialize`, `ping` and `tools/list` never
+do. A signal the server inherited as ignored (as under `nohup`) stays ignored throughout. Until
+then a signal takes its default action: an ordinary process ends at once, but on Linux a server
+that is PID 1 of its PID namespace (a container's entry point) ignores it, because the kernel does
+not deliver a default-action signal to a namespace's init: `docker stop` then waits out its
+timeout and sends SIGKILL. Once installed, the handler stays, and an idle server that gets one of
+these signals ends by it or, as PID 1, exits `128 + signal`. For an idle containerized server to
+stop promptly on a signal, run it under an init (`docker run --init`, or `tini` as the entry
+point) with `stack mcp` as the init's direct child (a wrapper shell must `exec` it); commands in
+flight still take time to retire. Closing the server's input also ends it, once it has finished
+the calls it accepted and written their replies, so a client that closes it should keep reading
+the output until it ends.
+
 If `up` times out, services may still be starting. Check `stack status`. Retrying `up` lets
 a slow service finish; a service that will never become ready needs `stack down` before you
 try again.
