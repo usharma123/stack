@@ -4865,6 +4865,10 @@ fn up_again_holds_back_a_dependent_while_a_running_presets_ready_port_is_closed(
     assert!(!out.status.success(), "{result}");
     let queue = fixture.supervisor_state()["services"]["queue"]["process"]["pid"].clone();
     assert!(queue.is_u64() && fixture.supervisor_state()["services"].get("api").is_none(), "{result}");
+    // It failed at api's setup with queue ready and running, not by waiting for queue: so what
+    // holds api back below is the port checked again, not a queue still starting.
+    assert!(result["error"]["code"] != "timed_out" && !result.to_string().contains("queue did not become ready"), "{result}");
+    assert_eq!(supervised_status(&fixture, "queue").as_deref(), Some("running"), "{result}");
 
     // queue still runs, but its ready_port no longer accepts.
     drop(gate);
