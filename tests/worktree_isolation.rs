@@ -78,7 +78,12 @@ impl Fleet {
     fn stack_with(&self, dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
         let mut stdout = tempfile::tempfile().unwrap();
         let mut stderr = tempfile::tempfile().unwrap();
-        let mut child = Command::new(stack_bin())
+        let mut command = Command::new(stack_bin());
+        // Services inherit it, and a non-empty LOCPATH or LOCALE_ARCHIVE* means no template on Linux.
+        for (key, _) in std::env::vars_os().filter(|(k, _)| k == "LOCPATH" || k == "LOCALE_ARCHIVE" || k.as_encoded_bytes().starts_with(b"LOCALE_ARCHIVE_")) {
+            command.env_remove(key);
+        }
+        let mut child = command
             .args(["-C", dir.to_str().unwrap()])
             .args(args)
             .envs(env.iter().copied())
