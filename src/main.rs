@@ -1550,6 +1550,15 @@ fn usage_error(e: clap::Error) -> ExitCode {
     if matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand) {
         e.exit();
     }
+    // clap quotes the offending argument, and under `secrets` that can be a value typed where a
+    // name belongs (`secrets set NAME value`): say what is wrong without repeating any of it.
+    if command_from_args() == "secrets" {
+        return fail(
+            json_requested(),
+            StackError::new("usage", "invalid arguments for `stack secrets` (not repeated here, in case one was a secret value)")
+                .hint("usage: stack secrets import <PATH> | set <NAME> | list | rm <NAME>; `set` reads the value from stdin, never from an argument"),
+        );
+    }
     if !json_requested() {
         e.exit();
     }
