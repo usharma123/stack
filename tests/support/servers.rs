@@ -145,7 +145,8 @@ pub fn postgres_release(root: &Path, bin: &Path, version: &str) -> std::path::Pa
 /// 503 while `$REVIEW_FIXTURE/nats-unhealthy` exists, recording that it did in
 /// `$REVIEW_FIXTURE/nats-503-served`). Every status it answered is appended to
 /// `$REVIEW_FIXTURE/nats-healthz`, and `$REVIEW_FIXTURE/nats-monitor-listening` is made once the
-/// monitoring port listens.
+/// monitoring port listens. It says on stderr (its log) how far it got, and how long the reverse
+/// lookup of 127.0.0.1 takes, which it does aside (also in `$REVIEW_FIXTURE/nats-getfqdn`).
 pub fn install_nats(bin: &Path) {
     script(
         bin,
@@ -153,12 +154,17 @@ pub fn install_nats(bin: &Path) {
         r#"#!/bin/sh
 case "$1" in --version) echo "nats-server: v2.10.1"; exit 0 ;; esac
 while test $# -gt 0; do case "$1" in --port) port=$2; shift 2 ;; --http_port) monitor=$2; shift 2 ;; --store_dir) dir=$2; shift 2 ;; *) shift ;; esac; done
+echo "fake nats: running ${REVIEW_PYTHON:-python3} with REVIEW_FIXTURE=${REVIEW_FIXTURE-unset}" >&2
 exec "${REVIEW_PYTHON:-python3}" -c '
-import http.server, os, signal, socket, socketserver, sys, threading
+import http.server, os, signal, socket, socketserver, sys, threading, time
+def say(what):
+    sys.stderr.write("fake nats: %s\n" % what); sys.stderr.flush()
+say("python started")
 port, monitor = int(sys.argv[1]), int(sys.argv[2])
 signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", port)); s.listen()
 threading.Thread(target=lambda: [s.accept()[0].close() for _ in iter(int, 1)], daemon=True).start()
+say("client port %d listens" % port)
 fixture = os.environ.get("REVIEW_FIXTURE", "/nonexistent")
 def note(name, text="", mode="w"):
     if os.path.isdir(fixture):
@@ -170,7 +176,14 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_response(code); self.end_headers(); self.wfile.write(b"ok")
         note("nats-healthz", "%d\n" % code, "a")
         if sick: note("nats-503-served")
+        global answered
+        if code != answered: say("health check answered %d" % code); answered = code
     def log_message(self, *a): pass
+answered = None
+def lookup():
+    started = time.time(); name = socket.getfqdn("127.0.0.1"); took = time.time() - started
+    say("getfqdn(127.0.0.1) = %s took %.2fs" % (name, took)); note("nats-getfqdn", "%.2fs" % took)
+threading.Thread(target=lookup, daemon=True).start()
 class S(http.server.ThreadingHTTPServer):
     daemon_threads = True
     # Without the reverse lookup of its address HTTPServer makes before it listens, which a
@@ -180,6 +193,7 @@ class S(http.server.ThreadingHTTPServer):
         self.server_name, self.server_port = "127.0.0.1", monitor
 server = S(("127.0.0.1", monitor), H)
 note("nats-monitor-listening")
+say("monitoring port %d listens" % monitor)
 server.serve_forever()
 ' "$port" "$monitor"
 "#,
