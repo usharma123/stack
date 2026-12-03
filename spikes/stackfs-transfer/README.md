@@ -14,6 +14,7 @@ dependencies beyond Python 3 stdlib + system `git`/`rsync`/`tar`, and it must
 | `viewlib.py` | shared helpers for tests/bench (expected file view, inventories) |
 | `test_acceptance.py` | stdlib `unittest` acceptance suite |
 | `test_hardening.py` | regression tests for review round 1 (one or more per finding) |
+| `test_round2.py` | regression tests for review round 2 (R1–R7, T1) |
 | `bench.py` | baseline comparison, emits JSON + a Markdown table |
 | `RESULTS.md`, `results.json` | recorded benchmark run |
 
@@ -21,7 +22,7 @@ dependencies beyond Python 3 stdlib + system `git`/`rsync`/`tar`, and it must
 
 ```sh
 cd spikes/stackfs-transfer
-python3 -m unittest -v                     # both suites (about 50 s here, throwaway repos only)
+python3 -m unittest -v                     # all suites (about 50 s here, throwaway repos only)
 python3 bench.py --json results.json       # benchmark (several minutes; temp clone of origin/main)
 
 # by hand, against a throwaway repo (never your real checkout while this is a spike):
@@ -48,9 +49,12 @@ writes the exact wire counts, and `--tap-dir DIR` records the raw bytes of each 
    - `rev-list --objects <commit> ^<base>` finds no missing object (or `<commit>` alone for a full pack);
    - the pack holds no object that is neither reachable from the target nor already in the mirror.
 6. Then: `update-ref refs/stackfs/runs/<run_id>`, `worktree add --detach runs/<run_id> <commit>`, and a
-   **checkout check**: `git status --porcelain` in the run dir must be empty, and the number of files on disk
-   must equal the number of non-gitlink tree entries. On failure the worktree and ref are removed and the run
-   is refused.
+   **checkout check**: `git status --porcelain` in the run dir must be empty, and the exact set of paths on
+   disk (as bytes) must equal the commit's non-gitlink entries, each with the same kind, exec bit and symlink
+   target. On failure the worker removes the worktree, prunes, deletes the run ref and unlinks every pack file
+   this connection migrated into the mirror (`.idx` first), then refuses the run. That rollback restores the
+   mirror's file set but not its directory mtimes (`objects/pack/` changed when the pack was migrated). The
+   base ref `refs/stackfs/bases/<base>` of a full-pack sync is pinned only after the checkout check passes.
 7. worker → final JSON ack with timings. The client treats a non-zero exit of the worker command or the
    transport as failure, even after an `ok` ack.
 
@@ -59,9 +63,13 @@ The worker treats its input as untrusted:
 - Every field is type-checked with exact types: `v: true` is not version 1, and `object_format: []` is a
   JSON error, not a traceback. Unexpected exceptions become a JSON error, never a traceback.
 - `run_id` must fully match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}` (`re.fullmatch`, so a trailing newline is
-  refused) and must not contain `..`. Object ids must fully match lowercase hex for the declared format.
+  refused), must not contain `..` or end in `.` or `.lock`, and `refs/stackfs/runs/<run_id>` must pass
+  `git check-ref-format`. This is checked before the worker root or mirror is created and before any pack
+  is accepted; the client applies the same check before it connects. Object ids must fully match 40-char
+  lowercase hex; `object_format` must be `sha1` (sha256 is refused with a clear error).
 - Frames are at most 1 MiB each, and an existing `run_id` is refused.
-- All field validation happens before anything is created on disk.
+- All field validation happens before anything is created on disk; the worker root itself is created only
+  after the handshake validates (an invalid handshake leaves no root behind).
 - `index-pack --strict` (fsck) refuses tree entries named `.git` (any case) or `..`, duplicate entries and
   malformed objects (tested).
 - `have_base` is true only if `refs/stackfs/bases/<oid>` exists. That ref is pinned only after a full
@@ -84,8 +92,12 @@ minus the deny list. It is **not** a byte-identical copy of the working tree. Co
 
 - Tracked changes (staged or not) use working-tree content; deletions are deletions; intent-to-add files get
   their working-tree content.
-- `.gitattributes` to-git conversions apply exactly as `git add` would apply them: `text eol=lf` turns CRLF on
-  disk into LF in the run dir. The blob ids equal `git hash-object <path>` (`test_eol_attribute_normalises_crlf`).
+- `.gitattributes` `text`/`eol` conversions apply exactly as `git add` would apply them: `text eol=lf` turns
+  CRLF on disk into LF in the run dir. The blob ids equal `git hash-object <path>`
+  (`test_eol_attribute_normalises_crlf`, `test_autocrlf_false_and_attribute_route_match_git`).
+- Conversions stackfs does not emulate are **refused**, not approximated: `core.autocrlf=true|input`, and
+  `ident`, `working-tree-encoding` or a clean `filter` on any dirty or opted-in file
+  (`test_autocrlf_refused`, `test_ident_and_working_tree_encoding_refused`).
 - `core.fileMode=false`: exec bits on disk are ignored (tracked files keep the index mode, new files are
   `100644`), as git would commit them (`test_filemode_false_drops_exec_bit`).
 - **skip-worktree**: the index version is captured (git semantics; this is what keeps out-of-cone files
@@ -117,7 +129,13 @@ minus the deny list. It is **not** a byte-identical copy of the working tree. Co
   - `-c core.fsmonitor=false -c core.untrackedCache=false -c gc.auto=0 -c maintenance.auto=false -c core.autocrlf=false -c core.splitIndex=false`;
   - trace2 targets via the `GIT_TRACE2*=0` variables above, because `-c` cannot override `trace2.*Target`:
     trace2 reads system and global config "very early" and ignores the command line.
-- Hooks and `core.hooksPath` are irrelevant: the capture runs only plumbing that never invokes hooks.
+- Hooks are disabled on every source-side git call (`-c core.hooksPath=/dev/null`), seed included. The
+  capture runs only plumbing, but this does not rely on that (tested with `post-index-change`,
+  `reference-transaction`, `fsmonitor-watchman` and others installed, in a normal clone and a linked
+  worktree).
+- `core.autocrlf` is forced to `false` for git's own processes, but a repo with `core.autocrlf=true` or
+  `input` is **refused** when anything would be hashed (a dirty tracked file or an opted-in untracked file).
+  stackfs does not emulate autocrlf.
 - The transport or worker command gets the caller's environment minus every `GIT_*` variable (so `ssh` still
   sees `SSH_AUTH_SOCK`, for example).
 - Tested with `GIT_TRACE`, `GIT_TRACE2*`, `GIT_TRACE_PACKET` and others pointing into the git dir; with
@@ -135,7 +153,15 @@ Capture also sets explicit `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE` (temp), 
 - `cat-file --batch-check` only ever receives object ids.
 - The only path given as an argument is `hash-object --path=<p>`, a literal argv value used for attribute
   lookup only.
-- The string checked against the deny list is the exact string used to open the file (`O_NOFOLLOW`).
+- The string checked against the deny list is the exact string used to open the file.
+- **Every worktree read walks the path one component at a time** from an fd on the worktree root:
+  `os.open(component, O_RDONLY|O_DIRECTORY|O_NOFOLLOW, dir_fd=parent)` for directories, then `O_NOFOLLOW`
+  for the leaf. A directory component that is a symlink (or was swapped for one) is refused, so a read can
+  never leave the worktree. File contents are read through the open fd, with `fstat` before and after the
+  read; a change of device, inode, size or mtime, or a short read, aborts the capture.
+- **Collisions**: if two captured paths, or two of their directory prefixes, are equal after case folding
+  and NFC normalisation (`SAME`/`same`, `Dir/a` vs `dir/b`, NFC vs NFD `café`), the client refuses. The
+  worker's path-set check stays as the backstop.
 
 1. **Resolve** (safe in linked worktrees): `--show-toplevel`, `--absolute-git-dir`, `--git-common-dir`,
    `--path-format=absolute --git-path index`, `--git-path objects`, `rev-parse --verify HEAD^{commit}`
@@ -147,17 +173,28 @@ Capture also sets explicit `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE` (temp), 
    - The bytes are copied to the temp index, and the real index's mtime is applied to the copy, so git's
      racy-clean detection behaves exactly as it would against the real index.
    - If no index exists, the capture runs `read-tree <base>` into the temp index.
+   - This happens during resolve, so a split index is refused for **every** command (`capture`, `seed-base`,
+     `sync`), not only for capture.
 3. **Preflight**, against the temp copy:
    - unmerged entries abort;
    - any dirty or opted-in regular file with a `filter` attribute (for example LFS) aborts;
+   - any dirty or opted-in regular file with an `ident` or `working-tree-encoding` attribute aborts (not
+     emulated);
+   - `core.autocrlf=true|input` aborts (see Environment);
    - a gitlink only produces a warning (only its recorded SHA is captured);
    - assume-unchanged bits are cleared on the temp copy (see above).
-4. **Temp dir**: `mkdtemp` outside the repo, its git dir and its common dir (checked), removed in `finally`.
+4. **Temp dir**: the parent is the first of `TMPDIR`, `TEMP`, `TMP` that is set (else `/tmp`), resolved
+   with `realpath` and refused if it lies inside the worktree, the git dir or the common dir. This check
+   runs during resolve, **before any write**, for all three commands (`tempfile.gettempdir()` is never
+   called, because it probes by writing a file). The temp dir is removed in `finally`.
 5. **Deny list** (always wins): `.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*`,
    `id_ecdsa*`, `id_dsa*`, `.stack` and anything under `.stack/`.
    - Rules match case-insensitively against every NFC-normalised path component.
    - Denied tracked paths are removed from the temp index with `update-index --force-remove -z --stdin`
-     **before anything is hashed**. A final pass runs again just before the tree is built.
+     **before anything is hashed**. Just before the tree is built, an invariant check re-runs the deny list
+     over the final entries and aborts the capture if anything matches (it never silently strips at that
+     point; tested by making the early pass miss).
+   - A component that matches a rule after stripping surrounding whitespace (`.env `) is denied too.
    - Denied untracked paths are never read.
    - Tracked denied paths (in base, staged or modified) are reported as `tracked_excluded_by_deny` and also
      raise a `WARNING`. Untracked ones are reported as `excluded_by_deny`. Both include the matching rule.
@@ -168,8 +205,8 @@ Capture also sets explicit `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE` (temp), 
       into denied, included and skipped.
    3. Blob ids are computed **in Python** from the bytes the capture read:
       - files with no to-git conversion attribute are hashed directly;
-      - files with `text`, `eol`, `ident` or `working-tree-encoding` set are hashed by
-        `git hash-object --path=<p> --stdin`, with those same bytes on stdin, so conversion matches `git add`;
+      - files with `text` or `eol` set are hashed by `git hash-object --path=<p> --stdin`, with those same
+        bytes on stdin, so eol normalisation matches `git add` (tested against `git hash-object --path`);
       - symlinks are hashed from `readlink` (Finding 3).
    4. Entries whose content and mode did not change (stat-dirty only) are dropped.
    5. `cat-file --batch-check` checks which objects already exist, read-only. Only the missing ones are
@@ -238,8 +275,9 @@ The thin pack is built from the private object dir plus alternates. Nothing is w
 
 ## Deny-list caveats (asserted by the tests, not hidden)
 
-- **A secret already committed in the base commit is still in the worker's mirror.** `seed-base` ships the
-  base history. The deny list only keeps the *new* content out of the thin pack, the synthetic tree and the
+- **A secret committed in ANY commit reachable from the base is in the worker's mirror.** `seed-base` sends
+  all history reachable from the base, not just the base tree, so a file deleted ten commits ago, or one
+  matching the deny list in an old commit, is on the worker. The deny list only keeps the *new* content out of the thin pack, the synthetic tree and the
   materialised worktree. `test_deny_list_and_canaries` asserts that the old canary **is** readable from
   `<base>:.env` in the mirror and absent from the run dir.
 - **Stripping a tracked file makes it a deletion on the worker**: `git diff base HEAD` in the run dir shows `D .env`.
@@ -249,9 +287,11 @@ The thin pack is built from the private object dir plus alternates. Nothing is w
 ## What the local stand-in proves, and what it does not
 
 It proves:
-- capture never writes to the live repo (index bytes, status, refs, object counts, full mtime inventories
-  of the git dir and the common dir, the working tree, and no temp leak), for a normal clone and a linked
-  worktree, and under hostile caller environments;
+- capture never writes to the live repo, judged by a before/after comparison: index bytes, status, refs,
+  object counts, inventories of the git dir and the common dir with size, mtime, mode, ctime and content hash
+  of every entry, the working tree, and no temp leak. This holds for a normal clone and a linked worktree,
+  under hostile caller environments, with hooks installed, and with `TMPDIR` pointing into the repo. A write
+  that is fully undone between the two inventories would not be seen;
 - the materialised tree is what git would commit (see the fidelity section);
 - denied content never crosses the wire, even through quoted file names;
 - the exact number of bytes the protocol needs, both directions.
@@ -261,16 +301,25 @@ It does **not** prove anything about:
   counted separately);
 - WAN latency and bandwidth (loopback pipes; the protocol needs two round trips);
 - Linux filesystems (the worker ran on macOS APFS, which is case-insensitive);
-- concurrent syncs to one worker (no locking);
-- worker disk growth (runs, refs and stale `.incoming-*` dirs after a crash are never garbage-collected);
+- concurrent syncs to one worker (unsupported: no locking);
+- worker disk growth (old runs, run refs and stale `.incoming-*` dirs after a crash are never cleaned up);
 - large repos (one repo of about 870 files).
 
 ## Known limits
 
 - **Refused by design:** split index, partial or promisor clones, unmerged entries, and dirty or opted-in
   files with a clean filter (for example LFS).
-- Paths containing `\n` are no longer refused, but they are untested. Object-dir paths containing `:` are refused.
-- `core.symlinks=false`, sha256 repos and sparse *index* (`index.sparse=true`) are untested.
+- Paths containing `\n` are captured, denied and round-tripped correctly (tested). Object-dir paths
+  containing `:` are refused.
+- sha256 repositories are refused cleanly by the client and the worker. `core.symlinks=false` and sparse
+  *index* (`index.sparse=true`) are untested.
+- A promisor remote is detected from `extensions.partialClone`, any `remote.*.promisor` that git's bool
+  parser reads as true (including a valueless `promisor` line), or a `*.promisor` pack file.
+- **Single writer, stable source.** One client syncs to a worker at a time, and the source worktree must not
+  be modified during a capture (see "Properties not established").
+- **Retry after a late client error.** If the client fails after the worker has acked (for example the
+  transport exits non-zero), the run may be complete on the worker. A retry with the same `--run-id` then
+  fails with "run_id already exists". Callers should use a new run id for every attempt.
 - Nested untracked repositories are skipped. Submodules are captured only as their gitlink SHA, with a warning.
 - Files are read whole into memory for hashing (fine for source trees; a real implementation would stream).
 - Files with conversion attributes cost one `git hash-object` process each.
@@ -278,9 +327,35 @@ It does **not** prove anything about:
 - `seed-base` sends full history. A shallow seed would be smaller but needs `shallow` handling on the worker.
 - The worker uses `GIT_CONFIG_GLOBAL=/dev/null` to imitate a clean remote box. Smudge filters and eol
   attributes still apply on checkout, as with any `git checkout`.
-- The worker's post-checkout check (`git status` plus a file count) costs some tens of ms per run. The
-  recorded benchmark predates it (see RESULTS.md, "Provenance").
+- The worker's post-checkout check (`git status` plus a full path-set comparison) costs some tens of ms per
+  run. The recorded benchmark predates it (see RESULTS.md, "Provenance").
 - `TestPackaging.test_cargo_package_list_excludes_spikes` is an **expected failure** (see below).
+
+## Properties not established
+
+Each of these is a precise case the spike does **not** guarantee. They were left out on purpose rather than
+half-implemented.
+
+1. **Capture is not an atomic snapshot.** The exclusion and fidelity properties are claimed only for a
+   worktree that is not modified while the capture runs. What is checked: each file's own read (fd walk,
+   `fstat` before and after) and each directory component (no symlink). What is not: consistency *across*
+   files. For example, if file A is edited after it was hashed and file B is edited before it is hashed, the
+   synthetic tree mixes two states that never existed together; and a file that is created, deleted or
+   renamed between `diff-files`/`ls-files --others` and the read is captured as of whichever moment it was
+   seen (or the capture aborts). The real index is read once, and a change while it is being read aborts.
+2. **The mtime/size/inode check is not a content guarantee.** A same-size rewrite within the filesystem's
+   timestamp granularity, in place on the same inode, during the read, would not be detected.
+3. **Rollback is not trace-free.** A sync refused after pack migration (checkout check fails) removes the
+   migrated files, the ref and the worktree, but the mirror's directory mtimes (`objects/pack/`,
+   `worktrees/`) and git's worktree bookkeeping files may differ from before. A refusal *before* migration
+   is trace-free (tested down to directory mtimes).
+4. **Zero-mutation is a before/after property.** The inventories compare two snapshots; they cannot see a
+   write that is undone (same bytes, mode, mtime and ctime) in between.
+5. **Linux worker behaviour.** The worker ran on case-insensitive APFS. On a case-sensitive Linux worker the
+   worker-side collision check would never fire; the client-side refusal is what protects there, and it has
+   only been exercised here.
+6. **Concurrency on the worker.** Two syncs to one worker root at once are unsupported and untested (no
+   lock). Old runs are never cleaned up.
 
 ## Packaging: this branch must not merge as-is
 

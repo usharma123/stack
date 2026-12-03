@@ -39,6 +39,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -47,13 +48,21 @@ import time
 MAX_LINE = 4096
 MAX_FRAME = 1 << 20
 RUN_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
-OID_RE = {"sha1": re.compile(r"[0-9a-f]{40}"), "sha256": re.compile(r"[0-9a-f]{64}")}
+OID_RE = {"sha1": re.compile(r"[0-9a-f]{40}")}  # sha256 is refused (not supported by this spike)
 GIT_CFG = ["-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "core.autocrlf=false",
            "-c", "core.fsmonitor=false"]
 
 
 class Reject(Exception):
     pass
+
+
+def stat_islnk(st):
+    return stat.S_ISLNK(st.st_mode)
+
+
+def stat_isreg(st):
+    return stat.S_ISREG(st.st_mode)
 
 
 def now():
@@ -94,6 +103,7 @@ class Worker:
         self.objects = os.path.join(self.mirror, "objects")
         self.runs = os.path.join(self.root, "runs")
         self.env = worker_env()
+        self.new_files = []  # files migrated into the mirror by this connection (for rollback)
         self.inp = sys.stdin.buffer
         self.out = sys.stdout.buffer
 
@@ -220,12 +230,18 @@ class Worker:
         os.makedirs(dst, exist_ok=True)
         files = sorted(os.listdir(os.path.join(q, "pack")), key=lambda f: f.endswith(".idx"))  # .idx last
         for f in files:
-            os.rename(os.path.join(q, "pack", f), os.path.join(dst, f))
+            target = os.path.join(dst, f)
+            if not os.path.exists(target):
+                self.new_files.append(target)
+            os.rename(os.path.join(q, "pack", f), target)
         for d in os.listdir(q):  # loose objects, if any (index-pack writes none)
             if len(d) == 2 and os.path.isdir(os.path.join(q, d)):
                 os.makedirs(os.path.join(self.objects, d), exist_ok=True)
                 for f in os.listdir(os.path.join(q, d)):
-                    os.replace(os.path.join(q, d, f), os.path.join(self.objects, d, f))
+                    target = os.path.join(self.objects, d, f)
+                    if not os.path.exists(target):
+                        self.new_files.append(target)
+                    os.replace(os.path.join(q, d, f), target)
         shutil.rmtree(q, ignore_errors=True)
 
     def verify_target(self, commit, base, revs, quarantine=None):
@@ -241,20 +257,57 @@ class Worker:
         self.git("rev-list", "--objects", "--quiet", *revs, quarantine=quarantine)
 
     def verify_checkout(self, run_dir, commit):
+        """The checkout must match the commit exactly: clean status AND the same set of
+        byte-exact relative paths with the same kind, exec bit and symlink target."""
         st = subprocess.run(["git", "-C", run_dir, *GIT_CFG, "status", "--porcelain", "-z", "--untracked-files=all"],
                             env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if st.returncode != 0 or st.stdout:
             return "status not clean: %r" % st.stdout[:200]
-        tree = self.git("ls-tree", "-r", "-z", commit).stdout.split(b"\0")
-        want = sum(1 for e in tree if e and not e.startswith(b"160000 "))
-        got = 0
-        for dirpath, dirnames, files in os.walk(run_dir):
-            if dirpath == run_dir:
-                files = [f for f in files if f != ".git"]
-                dirnames[:] = [d for d in dirnames if d != ".git"]
-            got += len(files) + sum(1 for d in dirnames if os.path.islink(os.path.join(dirpath, d)))
+        want, links = {}, {}
+        for rec in self.git("ls-tree", "-r", "-z", commit).stdout.split(b"\0"):
+            if not rec:
+                continue
+            meta, path = rec.split(b"\t", 1)
+            mode, _typ, oid = meta.split(b" ")
+            kind = {b"100644": ("file", False), b"100755": ("file", True), b"120000": ("link", None),
+                    b"160000": ("dir", None)}.get(mode)
+            if kind is None:
+                return "unexpected mode %r for %r" % (mode, path)
+            want[path] = kind
+            if mode == b"120000":
+                links[path] = oid.decode()
+        targets = {}
+        if links:
+            out = self.git("cat-file", "--batch", input="".join(o + "\n" for o in links.values()).encode()).stdout
+            off = 0
+            for path, oid in links.items():
+                hdr_end = out.index(b"\n", off)
+                size = int(out[off:hdr_end].split()[2])
+                targets[path] = out[hdr_end + 1:hdr_end + 1 + size]
+                off = hdr_end + 1 + size + 1
+        got = {}
+        root = os.fsencode(run_dir)
+        for dirpath, dirnames, files in os.walk(root):
+            rel = os.path.relpath(dirpath, root)
+            if dirpath == root:
+                files = [f for f in files if f != b".git"]
+                dirnames[:] = [d for d in dirnames if d != b".git"]
+            for name in files + list(dirnames):
+                full = os.path.join(dirpath, name)
+                r = name if rel == b"." else rel + b"/" + name
+                lst = os.lstat(full)
+                if stat_islnk(lst):
+                    got[r] = ("link", None)
+                    if r in targets and os.readlink(full) != targets[r]:
+                        return "symlink target differs for %r" % r
+                elif stat_isreg(lst):
+                    got[r] = ("file", bool(lst.st_mode & 0o100))
+                elif r in want and want[r][0] == "dir":
+                    got[r] = ("dir", None)  # gitlink placeholder directory
+            dirnames[:] = [d for d in dirnames if not os.path.islink(os.path.join(dirpath, d))]
         if got != want:
-            return "%d files on disk, %d in the commit" % (got, want)
+            diff = sorted(set(got) ^ set(want))[:3] or sorted(k for k in want if got.get(k) != want[k])[:3]
+            return "materialised paths differ from the commit, e.g. %r" % diff
         return None
 
     # -- ops --------------------------------------------------------------
@@ -262,6 +315,8 @@ class Worker:
         if field(hs, "v", int) != 1:
             raise Reject("unsupported protocol version")
         fmt = field(hs, "object_format", str)
+        if fmt == "sha256":
+            raise Reject("object_format sha256 is not supported by this spike (sha1 only)")
         if fmt not in OID_RE:
             raise Reject("bad object_format")
         base = field(hs, "base", str, OID_RE[fmt])
@@ -299,8 +354,10 @@ class Worker:
         run_id = field(hs, "run_id", str, RUN_ID_RE)
         need_pack = field(hs, "need_pack", bool)
         allow_full = field(hs, "allow_full_pack", bool, default=False, required=False)
-        if ".." in run_id:
-            raise Reject("bad value for run_id")
+        if ".." in run_id or run_id.endswith(".") or run_id.endswith(".lock") or subprocess.run(
+                ["git", "check-ref-format", "refs/stackfs/runs/" + run_id], env=self.env,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
+            raise Reject("bad value for run_id (not a valid ref component)")
         if not need_pack and commit != base:
             raise Reject("need_pack=false requires commit == base")
         self.ensure_mirror(fmt)
@@ -334,15 +391,21 @@ class Worker:
             t = now()
             self.verify_target(commit, base, revs)
         timings["verify_ms"] = ms(t)
+        # From here on, any failure removes everything this connection added:
+        # the run worktree, the run ref and the migrated pack files.
         t = now()
-        self.git("update-ref", run_ref, commit)
-        if not have_base:
-            self.git("update-ref", "refs/stackfs/bases/" + base, base)  # connectivity of commit covers base
-        timings["update_ref_ms"] = ms(t)
-        t = now()
+        problem = None
         try:
+            self.git("update-ref", run_ref, commit)
+            timings["update_ref_ms"] = ms(t)
+            t = now()
             self.git("worktree", "add", "-q", "--detach", run_dir, commit)
             problem = self.verify_checkout(run_dir, commit)
+            if problem:
+                problem = ("materialised checkout does not match commit %s (%s); a case-insensitive or "
+                           "otherwise lossy worker filesystem?" % (commit, problem))
+            elif not have_base:
+                self.git("update-ref", "refs/stackfs/bases/" + base, base)  # connectivity of commit covers base
         except Reject as e:
             problem = str(e)
         timings["worktree_ms"] = ms(t)
@@ -351,8 +414,12 @@ class Worker:
             shutil.rmtree(run_dir, ignore_errors=True)
             self.git("worktree", "prune", check=False)
             self.git("update-ref", "-d", run_ref, check=False)
-            raise Reject("materialised checkout does not match commit %s (%s); a case-insensitive or "
-                         "otherwise lossy worker filesystem?" % (commit, problem))
+            for f in sorted(self.new_files, key=lambda f: not f.endswith(".idx")):  # .idx first
+                try:
+                    os.unlink(f)
+                except FileNotFoundError:
+                    pass
+            raise Reject(problem)
         timings["worker_total_ms"] = ms(t_all)
         self.send({"ok": True, "op": "sync", "run_id": run_id, "commit": commit, "run_dir": run_dir,
                    "pack": pack, "pack_bytes": received, "used_full_pack": expect_pack and not have_base,
@@ -373,8 +440,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", required=True)
     a = ap.parse_args()
-    os.makedirs(a.root, exist_ok=True)
-    w = Worker(a.root)
+    w = Worker(a.root)  # the root is created only once a handshake has been validated
     try:
         w.serve()
     except Exception as e:  # never a traceback on the wire or stderr

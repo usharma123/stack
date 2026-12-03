@@ -104,8 +104,11 @@ def expected_view(repo, includes=(), include_ignored=False):
     return out
 
 
-def inventory(root, contents=False, modes=False, skip_top=()):
-    """Recursive (relpath -> (kind, size, mtime_ns[, mode][, sha256])) of everything under root."""
+def inventory(root, contents=False, modes=False, skip_top=(), ctime=False):
+    """Recursive (relpath -> (kind, size, mtime_ns[, mode][, ctime_ns][, sha256])) of everything under root.
+
+    A before/after comparison, not continuous observation: a write that is
+    undone between two inventories (same bytes, mode, mtime and ctime) is not seen."""
     out = {}
     if not os.path.lexists(root):
         return out
@@ -115,13 +118,16 @@ def inventory(root, contents=False, modes=False, skip_top=()):
             dirnames[:] = [d for d in dirnames if d not in skip_top]
             filenames = [f for f in filenames if f not in skip_top]
         st = os.lstat(dirpath)
-        out[rel + "/"] = ("d", st.st_mtime_ns) + ((stat.S_IMODE(st.st_mode),) if modes else ())
+        out[rel + "/"] = (("d", st.st_mtime_ns) + ((stat.S_IMODE(st.st_mode),) if modes else ())
+                          + ((st.st_ctime_ns,) if ctime else ()))
         for name in filenames + [d for d in dirnames if os.path.islink(os.path.join(dirpath, d))]:
             p = os.path.join(dirpath, name)
             st = os.lstat(p)
             rec = ("l" if stat.S_ISLNK(st.st_mode) else "f", st.st_size, st.st_mtime_ns)
             if modes:
                 rec += (stat.S_IMODE(st.st_mode),)
+            if ctime:
+                rec += (st.st_ctime_ns,)
             if contents:
                 rec += (os.readlink(p) if stat.S_ISLNK(st.st_mode) else sha256_file(p),)
             out[os.path.normpath(os.path.join(rel, name))] = rec

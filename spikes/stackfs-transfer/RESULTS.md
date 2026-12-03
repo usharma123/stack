@@ -15,8 +15,18 @@ commands and per-iteration verification are in `results.json`).
   - the source-side git environment is an allow-list;
   - the worker receives into a quarantine with `index-pack --strict`, checks containment, and verifies the
     checkout (`git status` plus a file count) after `worktree add`.
-- What goes on the wire is unchanged: identical object ids, so an identical pack. The spot check below
-  confirms this.
+- For the incremental arms the spot check below measured the **same sizes** (client→worker bytes and pack
+  bytes) as the recorded run. Equal sizes are what was compared; the pack bytes themselves were not diffed.
+- The full-pack arm (`git-full-pack`, and the `seed-base` cost) is **not** reproducible byte for byte
+  across benchmark runs: a reviewer measured 8,620,003 B where 8,610,420 B was recorded (~10 KB, 0.1%).
+  Explanation, from a probe run after round 2 (three independent fetches of the same `origin/main` into
+  fresh throwaway repos): the fixture's fetched pack differed on every fetch (8,545,769 / 8,588,575 /
+  8,565,035 B, 6358 objects each). `upload-pack` builds that pack afresh per fetch and its delta choices
+  are not stable. The full-pack arm repacks the fixture's history, so its size follows the fixture's pack;
+  repacking a given fixture is deterministic (default threads and `pack.threads=1` gave identical sizes
+  for each of the three). `bench.py` fetches the fixture once per run, so the 7 samples within a run
+  match while separate runs differ by thousands of bytes. The incremental thin/non-thin packs contain only
+  objects that are new relative to the base, so they did not move.
 - **Host load:** the original run did not record load. A reviewer spot-checking during the same period saw
   a load average of about 19 on 18 cores. `bench.py` now records `uptime` and the load average at start and
   end (`machine.load_at_start` / `load_at_end` in its JSON). Wall-clock numbers below are therefore **not
@@ -35,9 +45,9 @@ commands and per-iteration verification are in `results.json`).
 | L | stackfs-thin | 15,595 → **15,595** | 566 → 564 | 15,350 → **15,350** |
 | L | stackfs-nonthin | 598,325 → **598,325** | 570 → 567 | 598,044 → **598,044** |
 
-- Client→worker bytes and pack bytes are identical.
-- Worker→client differs by 1–4 bytes. That is the JSON ack's timing fields, whose decimal lengths vary
-  from run to run.
+- Client→worker bytes and pack bytes are the same sizes as recorded.
+- Worker→client differs by 1–4 bytes. The JSON ack carries timing fields and worker-side paths, whose
+  lengths vary from run to run (temp dir names, decimal widths).
 - In this spot check the worker's `worktree add` phase took 365–594 ms, versus 138–288 ms in the recorded
   medians below. This is consistent with the new post-checkout check, but on a loaded host one sample is
   not a measurement.
@@ -143,13 +153,17 @@ stackfs phase breakdown (medians, ms; pack+tx overlaps index-pack because the pa
 
 ## Observations
 
-- **Bytes are deterministic** (ranges of 1–3 B come from the JSON ack's timing fields). For the incremental
+- **Bytes are stable within a run** (ranges of 1–3 B come from the JSON ack's timing fields; the full-pack
+  arm differs between runs, see Provenance). For the incremental
   cases stackfs-thin sends **1.6 KiB (S), 1.5 KiB (M), 15.0 KiB (L)** of pack — 2.3 / 2.3 / 15.8 KiB on the
   wire including handshake, framing and the JSON ack — versus 33.5 / 46.3 / 96.6 KiB for the strongest rsync
   baseline (warm `--link-dest -az`, which needs a pre-seeded base checkout with matching mtimes) and
   6.6–14.5 MiB for cold rsync/tar.
-- **`--thin` matters**: non-thin packs are 28× (S), 148× (M, Cargo.lock), 39× (L) larger, because every
-  changed blob is sent whole instead of as a delta against the base the worker already has.
+- **`--thin` matters**: non-thin packs are 28× (S), 148× (M, Cargo.lock), 39× (L) larger. A non-thin pack
+  still deltas objects against other objects *inside the same pack*, but it must be self-contained, so a
+  changed blob whose only good delta base is the old version (already on the worker, not in the pack) is
+  sent whole. A thin pack may use objects the receiver already has as delta bases; `index-pack
+  --fix-thin` appends those bases on the worker.
 - **Z (clean)**: 737 B total, no pack (`commit == base`), worker materialises the base.
 - **Wall times are noisy and should not be used to rank arms.** The machine was not idle (load unrecorded at the time; see Provenance; and see the
   min–max spreads; e.g. Z stackfs-thin vs stackfs-nonthin run the identical code path — no pack — yet

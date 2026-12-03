@@ -150,8 +150,9 @@ class Base(unittest.TestCase):
         common = rgit(wt, "rev-parse", "--path-format=absolute", "--git-common-dir").decode().strip()
         index = rgit(wt, "rev-parse", "--path-format=absolute", "--git-path", "index").decode().strip()
         snap = {
-            "inv_git_dir": inventory(git_dir),
-            "inv_common_dir": inventory(common),
+            # T2: content hash, mode and ctime too (ctime verified stable under pure reads on APFS)
+            "inv_git_dir": inventory(git_dir, contents=True, modes=True, ctime=True),
+            "inv_common_dir": inventory(common, contents=True, modes=True, ctime=True),
             "inv_worktree": inventory(wt, contents=True, modes=True,
                                       skip_top=(".git",) if os.path.isdir(os.path.join(wt, ".git")) else ()),
             "index_sha256": sha256_file(index),

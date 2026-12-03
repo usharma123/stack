@@ -19,6 +19,7 @@ Zero-mutation design (see README.md for the evidence behind each point):
     are not used.)
 """
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -38,7 +39,7 @@ from fnmatch import fnmatchcase
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
-GIT_CFG = ["-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-c", "gc.auto=0",
+GIT_CFG = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-c", "gc.auto=0",
            "-c", "maintenance.auto=false", "-c", "core.autocrlf=false", "-c", "core.splitIndex=false"]
 
 # Environment passed to every source-side git process: an allow-list, never
@@ -68,7 +69,8 @@ SYNTH_IDENT = {"GIT_AUTHOR_NAME": "stackfs", "GIT_AUTHOR_EMAIL": "stackfs@invali
 DENY_RULES = (".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*", "id_ed25519*",
               "id_ecdsa*", "id_dsa*", ".stack")
 
-RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+RUN_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+READ_HOOK = None  # test injection point: called as READ_HOOK(stage, relpath)
 EMPTY_BLOB = {"sha1": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
               "sha256": "473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813"}
 EXIT_CAPTURE, EXIT_TRANSFER = 2, 3
@@ -97,7 +99,8 @@ def deny_rule(path):
     comps = unicodedata.normalize("NFC", unicodedata.normalize("NFC", path).lower()).split("/")
     for i, comp in enumerate(comps):
         for rule in DENY_RULES:
-            if fnmatchcase(comp, rule):
+            # fail closed: `.env\n` or ` .env ` count as `.env`
+            if fnmatchcase(comp, rule) or fnmatchcase(comp.strip(), rule):
                 return rule + "/" if i < len(comps) - 1 else rule
     return None
 
@@ -139,7 +142,7 @@ def glob_to_regex(pat):
         else:
             out.append(re.escape(pat[i]))
             i += 1
-    return re.compile("^" + "".join(out) + "$", re.S)
+    return re.compile("".join(out), re.S)  # always used with fullmatch()
 
 
 class Includes:
@@ -148,7 +151,7 @@ class Includes:
         self.res = [glob_to_regex(p) for p in self.patterns]
 
     def match(self, path):
-        return any(r.match(path) for r in self.res)
+        return any(r.fullmatch(path) for r in self.res)
 
 
 # ---------------------------------------------------------------------------
@@ -246,30 +249,119 @@ def synthetic_commit(tree, parent, algo):
     return object_hash(b"commit", data, algo), data
 
 
-def read_regular(path):
-    """Read a regular file without following a symlink swapped in after lstat()."""
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+class Beneath:
+    """Resolve a repo-relative path one component at a time from an open
+    worktree directory fd, refusing any symlinked intermediate component."""
+
+    def __init__(self, top, rel, hook=False):
+        self.rel = rel
+        if hook and READ_HOOK:
+            READ_HOOK("before_open", rel)
+        parts = rel.split("/")
+        self.leaf = parts[-1]
+        fd = os.open(top, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            for comp in parts[:-1]:
+                try:
+                    nfd = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                except OSError as e:
+                    if e.errno in (errno.ELOOP, errno.ENOTDIR):
+                        raise StackfsError("path component is a symlink or not a directory (changed during "
+                                           "capture?): %s" % rel)
+                    raise
+                os.close(fd)
+                fd = nfd
+        except BaseException:
+            os.close(fd)
+            raise
+        self.dfd = fd
+
+    def close(self):
+        os.close(self.dfd)
+
+    def lstat(self):
+        return os.stat(self.leaf, dir_fd=self.dfd, follow_symlinks=False)
+
+    def readlink(self):
+        return os.fsencode(os.readlink(self.leaf, dir_fd=self.dfd))
+
+    def read(self):
+        fd = os.open(self.leaf, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=self.dfd)
+        try:
+            key = lambda st: (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)  # noqa: E731
+            before = os.fstat(fd)
+            if not stat.S_ISREG(before.st_mode):
+                raise StackfsError("not a regular file any more: %s" % self.rel)
+            chunks = []
+            while True:
+                b = os.read(fd, 1 << 20)
+                if not b:
+                    break
+                chunks.append(b)
+            data = b"".join(chunks)
+            if READ_HOOK:
+                READ_HOOK("after_read", self.rel)
+            if key(os.fstat(fd)) != key(before) or len(data) != before.st_size:
+                raise StackfsError("file changed during capture: %s (capture needs a worktree that is not being "
+                                   "modified)" % self.rel)
+            return data
+        finally:
+            os.close(fd)
+
+
+def beneath(top, rel, op, hook=False):
+    b = Beneath(top, rel, hook)
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise StackfsError("not a regular file any more: %s" % path)
-        chunks = []
-        while True:
-            b = os.read(fd, 1 << 20)
-            if not b:
-                break
-            chunks.append(b)
-        return b"".join(chunks)
+        return op(b)
     finally:
-        os.close(fd)
+        b.close()
 
 
 CONV_ATTRS = ("filter", "text", "eol", "ident", "working-tree-encoding")
 
 
 def needs_git_conversion(a):
-    """True when git's to-git conversion could change the bytes (core.autocrlf is forced off)."""
-    return (a.get("text") not in ("unspecified", "unset") or a.get("eol") != "unspecified"
-            or a.get("ident") == "set" or a.get("working-tree-encoding") not in ("unspecified", "unset"))
+    """True when a `text`/`eol` attribute asks for eol normalisation (hashed by git itself,
+    tested to match `git hash-object`).  core.autocrlf, ident and working-tree-encoding are refused."""
+    return a.get("text") not in ("unspecified", "unset") or a.get("eol") != "unspecified"
+
+
+def refused_conversion(a):
+    if a.get("filter") not in ("unspecified", "unset"):
+        return "filter"
+    if a.get("ident") not in ("unspecified", "unset"):
+        return "ident"
+    if a.get("working-tree-encoding") not in ("unspecified", "unset"):
+        return "working-tree-encoding"
+    return None
+
+
+def collisions(paths):
+    """Paths (and their directory prefixes) that collide case-insensitively or under NFC."""
+    seen, bad = {}, set()
+    for p in paths:
+        parts = p.split("/")
+        for i in range(1, len(parts) + 1):
+            pre = "/".join(parts[:i])
+            key = unicodedata.normalize("NFC", unicodedata.normalize("NFC", pre).casefold())
+            other = seen.setdefault(key, pre)
+            if other != pre:
+                bad.add(tuple(sorted((other, pre))))
+    return sorted(bad)
+
+
+def check_run_id(run_id):
+    """Strict charset AND a valid ref component (`git check-ref-format`)."""
+    if not isinstance(run_id, str) or not RUN_ID_RE.fullmatch(run_id) or ".." in run_id:
+        return None
+    if run_id.endswith(".") or run_id.endswith(".lock"):
+        return None
+    p = subprocess.run(["git", "check-ref-format", "refs/stackfs/runs/" + run_id], env=base_env(),
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return run_id if p.returncode == 0 else None
+
+
+validate_run_id = check_run_id
 
 
 def missing_objects(g, oids):
@@ -358,12 +450,15 @@ def resolve(repo):
     info["index"] = rp("--path-format=absolute", "--git-path", "index")
     info["objects"] = rp("--path-format=absolute", "--git-path", "objects")
     info["format"] = rp("--show-object-format")
+    if info["format"] != "sha1":
+        raise StackfsError("object format %s is not supported by this spike (sha1 only); refusing" % info["format"])
     # Partial clone: any object read could lazily fetch packs INTO the source repo.
     # Refuse before anything reads objects (GIT_NO_LAZY_FETCH=1 is the second guard).
-    cfg = git(["config", "--get-regexp", r"^(extensions\.partialclone|remote\..*\.promisor)$"], env, cwd=cwd,
-              check=False).decode().splitlines()
-    promisor = [ln for ln in cfg if ln.startswith("extensions.partialclone")
-                or ln.split(" ", 1)[-1].strip().lower() in ("true", "yes", "on", "1")]
+    promisor = git(["config", "--get-regexp", r"^extensions\.partialclone$"], env, cwd=cwd,
+                   check=False).decode().splitlines()
+    # --type=bool: a valueless `promisor` key is boolean true
+    promisor += [ln for ln in git(["config", "--type=bool", "--get-regexp", r"^remote\..*\.promisor$"], env,
+                                  cwd=cwd, check=False).decode().splitlines() if ln.endswith(" true")]
     pack_dir = os.path.join(info["objects"], "pack")
     if os.path.isdir(pack_dir):
         promisor += [f for f in os.listdir(pack_dir) if f.endswith(".promisor")]
@@ -375,7 +470,40 @@ def resolve(repo):
         raise StackfsError("HEAD is unborn (no commits yet): stackfs needs a base commit to diff against")
     info["base"] = head
     info["base_tree"] = rp(head + "^{tree}")
+    info["tmp_parent"] = safe_tmp_parent(info)
+
+    # Read the real index bytes ONCE, in Python.  No git process reads it.
+    # Every command refuses a split index (seed-base too, for uniformity).
+    info["index_bytes"] = info["index_stat"] = None
+    if os.path.exists(info["index"]):
+        st1 = os.stat(info["index"])
+        with open(info["index"], "rb") as f:
+            data = f.read()
+        st2 = os.stat(info["index"])
+        key = lambda s: (s.st_ino, s.st_size, s.st_mtime_ns)  # noqa: E731
+        if key(st1) != key(st2) or len(data) != st1.st_size:
+            raise StackfsError("index changed while it was being read; retry")
+        if "link" in index_extensions(data, 20):
+            raise StackfsError(
+                "split index detected (index has a 'link' extension). Aborting: any git read of a split "
+                "index refreshes the mtime of $GIT_DIR/sharedindex.* in the live repo, so stackfs cannot "
+                "be zero-mutation. Run `git update-index --no-split-index` yourself if you want to use stackfs.")
+        info["index_bytes"], info["index_stat"] = data, st1
     return info
+
+
+def safe_tmp_parent(info):
+    """Pick the temp parent WITHOUT creating or probing anything (tempfile.gettempdir()
+    would write a probe file), and refuse one inside the worktree, git dir or common dir."""
+    cand = next((os.environ[k] for k in ("TMPDIR", "TEMP", "TMP") if os.environ.get(k)), "/tmp")
+    real = os.path.realpath(cand)
+    for p in (info["top"], info["git_dir"], info["common_dir"]):
+        if _inside(real, p):
+            raise StackfsError("temp dir parent %s resolves inside the repository (%s); set TMPDIR to a "
+                               "directory outside it" % (cand, p))
+    if not os.path.isdir(real):
+        raise StackfsError("temp dir parent %s is not a directory" % cand)
+    return real
 
 
 def capture(repo, includes=(), include_ignored=False):
@@ -389,23 +517,7 @@ def capture(repo, includes=(), include_ignored=False):
     hashsz = 20 if algo == "sha1" else 32
     inc = Includes(includes)
 
-    # Read the real index bytes ONCE, in Python.  No git process reads it.
-    index_bytes = index_stat = None
-    if os.path.exists(info["index"]):
-        st1 = os.stat(info["index"])
-        with open(info["index"], "rb") as f:
-            index_bytes = f.read()
-        st2 = os.stat(info["index"])
-        key = lambda s: (s.st_ino, s.st_size, s.st_mtime_ns)
-        if key(st1) != key(st2) or len(index_bytes) != st1.st_size:
-            raise StackfsError("index changed while it was being read; retry")
-        index_stat = st1
-        exts = index_extensions(index_bytes, hashsz)
-        if "link" in exts:
-            raise StackfsError(
-                "split index detected (index has a 'link' extension). Aborting: any git read of a split "
-                "index refreshes the mtime of $GIT_DIR/sharedindex.* in the live repo, so capture cannot "
-                "be zero-mutation. Run `git update-index --no-split-index` yourself if you want to use stackfs.")
+    index_bytes, index_stat = info["index_bytes"], info["index_stat"]
 
     alts = [info["objects"]]
     alt_file = os.path.join(info["objects"], "info", "alternates")
@@ -419,11 +531,8 @@ def capture(repo, includes=(), include_ignored=False):
         if ":" in a:
             raise StackfsError("object directory path contains ':' (unsupported in spike): %s" % a)
 
-    cap.tmp = tempfile.mkdtemp(prefix="stackfs-capture-")
+    cap.tmp = tempfile.mkdtemp(prefix="stackfs-capture-", dir=info["tmp_parent"])
     try:
-        for p in (cap.top, cap.git_dir, cap.common_dir):
-            if _inside(cap.tmp, p):
-                raise StackfsError("temp dir %s is inside the repository (%s); set TMPDIR elsewhere" % (cap.tmp, p))
         objdir = os.path.join(cap.tmp, "objects")
         os.makedirs(os.path.join(objdir, "pack"))
         tmp_index = os.path.join(cap.tmp, "index")
@@ -530,6 +639,13 @@ def capture(repo, includes=(), include_ignored=False):
                 candidates.append(p)
         candidates += included
 
+        if candidates:
+            v = subprocess.run(["git", "config", "--get", "core.autocrlf"], env=env, cwd=cap.top,
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout.decode().strip().lower()
+            if v in ("true", "input", "yes", "on", "1"):
+                raise StackfsError("core.autocrlf=%s is in effect: stackfs does not emulate it and refuses "
+                                   "rather than capture content that differs from `git add`" % v)
+
         # classify on disk (the path string checked against the deny list is the
         # exact string used to open the file; no path is ever given to git on a
         # line-oriented stdin, so git's C-quoting can never redirect a read)
@@ -541,16 +657,20 @@ def capture(repo, includes=(), include_ignored=False):
                 return b"100755" if st.st_mode & 0o100 else b"100644"
             return staged[p][0] if p in staged and staged[p][0] in (b"100644", b"100755") else b"100644"
 
-        for p in candidates:
-            full = os.path.join(cap.top, p)
+        def lstat_rel(p):
             try:
-                st = os.lstat(full)
+                return beneath(cap.top, p, lambda b: b.lstat())
             except FileNotFoundError:
+                return None
+
+        for p in candidates:
+            st = lstat_rel(p)
+            if st is None:
                 if p in staged:
                     removals.append(p)
                 continue
             if stat.S_ISLNK(st.st_mode):
-                links[p] = os.fsencode(os.readlink(full))
+                links[p] = beneath(cap.top, p, lambda b: b.readlink())
                 file_modes[p] = b"120000"
             elif stat.S_ISREG(st.st_mode):
                 regular.append(p)
@@ -559,16 +679,23 @@ def capture(repo, includes=(), include_ignored=False):
                 if p in staged:
                     removals.append(p)  # e.g. replaced by a directory
         # skip-worktree entries that are present on disk: compared only, to warn
-        sw_present = []
+        sw_present, sw_links, drift = [], {}, []
         for p in sorted(skipwt):
-            if p in staged and staged[p][0] in (b"100644", b"100755"):
-                try:
-                    st = os.lstat(os.path.join(cap.top, p))
-                except FileNotFoundError:
-                    continue
-                if stat.S_ISREG(st.st_mode):
-                    sw_present.append(p)
-                    file_modes.setdefault(p, mode_for(p, st))
+            if p not in staged or staged[p][0] == b"160000":
+                continue
+            st = lstat_rel(p)
+            if st is None:
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                sw_links[p] = beneath(cap.top, p, lambda b: b.readlink())
+            elif stat.S_ISREG(st.st_mode):
+                sw_present.append(p)
+                file_modes.setdefault(p, mode_for(p, st))
+            else:
+                drift.append(p)
+        for p, target in sw_links.items():
+            if (b"120000", object_hash(b"blob", target, algo)) != staged[p]:
+                drift.append(p)
 
         attrs = {}
         to_check = regular + [p for p in sw_present if p not in regular]
@@ -577,23 +704,26 @@ def capture(repo, includes=(), include_ignored=False):
                             input=b"".join(fsb(p) + b"\0" for p in to_check)))
             for i in range(0, len(out), 3):
                 attrs.setdefault(fs(out[i]), {})[out[i + 1].decode()] = out[i + 2].decode()
-        # clean filters may write into .git/ (e.g. git-lfs) -> abort, read-only check
-        filtered = [p for p in regular if attrs[p]["filter"] not in ("unspecified", "unset")]
-        if filtered:
-            raise StackfsError("path(s) with a clean filter (e.g. git-lfs) are dirty or opted in; clean "
-                               "filters may write into .git, aborting: %s" % ", ".join(filtered))
+        # clean filters may write into .git/ (e.g. git-lfs); ident and working-tree-encoding are not
+        # emulated -> refuse, read-only check
+        refused = ["%s (%s)" % (p, refused_conversion(attrs[p])) for p in regular if refused_conversion(attrs[p])]
+        if refused:
+            if any(r.endswith("(filter)") for r in refused):
+                raise StackfsError("path(s) with a clean filter (e.g. git-lfs) are dirty or opted in; clean "
+                                   "filters may write into .git, aborting: %s" % ", ".join(refused))
+            raise StackfsError("content conversion is not supported by this spike, refusing: %s" % ", ".join(refused))
         cap.timings["preflight_ms"] = ms(t)
 
         # -- hash without writing, write only missing objects ----------------
         # Blob ids are computed in Python from the bytes read here.  Files whose
-        # attributes ask for a to-git conversion (text/eol/ident/encoding) are
+        # attributes ask for eol normalisation (text/eol; ident, encoding refused) are
         # hashed by `git hash-object --path=<p> --stdin` with those same bytes
         # on stdin (the path is an argv value, used only for attribute lookup).
         t = now()
         oids, data, conv = {}, {}, set()
 
         def hash_regular(p):
-            content = read_regular(os.path.join(cap.top, p))
+            content = beneath(cap.top, p, lambda b: b.read(), hook=True)
             if needs_git_conversion(attrs[p]):
                 conv.add(p)
                 return g(["hash-object", "--path=" + p, "--stdin"], input=content).decode().strip(), content
@@ -617,9 +747,8 @@ def capture(repo, includes=(), include_ignored=False):
                     write_loose(objdir, b"blob", data[p], algo)
                 missing.discard(oids[p])
         data.clear()
-        drift = []
         for p in sw_present:
-            if attrs[p]["filter"] not in ("unspecified", "unset"):
+            if refused_conversion(attrs[p]):
                 continue  # never run a clean filter just to warn
             o = hash_regular(p)[0] if p not in oids else oids[p]
             if (file_modes[p], o) != staged[p]:
@@ -648,10 +777,18 @@ def capture(repo, includes=(), include_ignored=False):
             meta, path = rec.split(b"\t", 1)
             mode, oid, stage = meta.split(b" ")
             final.append((mode, oid.decode(), path, stage))
-        late = [e for e in final if deny_rule(fs(e[2]))]
+        # Invariant (cannot trigger by construction: denied paths are stripped before
+        # hashing and never added): abort, never silently fix up, if one is present.
+        late = [fs(e[2]) for e in final if deny_rule(fs(e[2]))]
         if late:
-            g(["update-index", "--force-remove", "-z", "--stdin"], input=b"".join(e[2] + b"\0" for e in late))
-            final = [e for e in final if not deny_rule(fs(e[2]))]
+            raise StackfsError("internal invariant violated: path(s) matching the deny list reached the captured tree: %s"
+                               % ", ".join(late))
+        # R4: refuse trees a case-insensitive / normalising filesystem cannot materialise
+        bad = collisions([fs(e[2]) for e in final])
+        if bad:
+            raise StackfsError("paths collide case-insensitively or under Unicode NFC normalisation (a worker "
+                               "filesystem may not materialise both), refusing: %s"
+                               % ", ".join(" vs ".join(map(repr, b)) for b in bad[:5]))
         if any(e[3] != b"0" for e in final):
             raise StackfsError("temp index has unmerged entries after folding")
 
@@ -730,8 +867,8 @@ class Conn:
         return rest, meter
 
 
-def stream_pack(conn, env, cwd, revs, flags):
-    errf = tempfile.TemporaryFile()
+def stream_pack(conn, env, cwd, revs, flags, tmpdir):
+    errf = tempfile.TemporaryFile(dir=tmpdir)
     pk = subprocess.Popen(["git", *GIT_CFG, "pack-objects", *flags, "--stdout", "-q"], env=env, cwd=cwd,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errf)
     pk.stdin.write(revs.encode())
@@ -773,8 +910,9 @@ def new_run_id():
 def do_sync(args):
     t_all = now()
     run_id = args.run_id or new_run_id()
-    if not RUN_ID_RE.fullmatch(run_id) or ".." in run_id:
-        raise StackfsError("bad --run-id %r" % run_id)
+    if not check_run_id(run_id):
+        raise StackfsError("bad --run-id %r (charset [A-Za-z0-9._-], max 64, and must be a valid ref component, "
+                           "e.g. not ending in .lock)" % run_id)
     cap = capture(args.repo, args.include, args.include_ignored)
     try:
         meter = args.meter or os.path.join(cap.tmp, "meter.json")
@@ -798,7 +936,7 @@ def do_sync(args):
                 else:
                     mode = "full"
                     flags, revs = ["--revs", "--delta-base-offset"], "%s\n" % cap.commit
-                pack_bytes, ok = stream_pack(conn, cap.env, cap.top, revs, flags)
+                pack_bytes, ok = stream_pack(conn, cap.env, cap.top, revs, flags, cap.tmp)
             res["pack_tx_ms"] = ms(t)
             t = now()
             ack = conn.recv()
@@ -820,7 +958,7 @@ def do_sync(args):
 def do_seed(args):
     t_all = now()
     info = resolve(args.repo)
-    tmp = tempfile.mkdtemp(prefix="stackfs-seed-")
+    tmp = tempfile.mkdtemp(prefix="stackfs-seed-", dir=info["tmp_parent"])
     try:
         meter = args.meter or os.path.join(tmp, "meter.json")
         conn = Conn(args, meter)
@@ -832,7 +970,7 @@ def do_seed(args):
             sent = 0
             if reply["expect_pack"]:
                 sent, _ = stream_pack(conn, base_env(), info["top"], info["base"] + "\n",
-                                      ["--revs", "--delta-base-offset"])
+                                      ["--revs", "--delta-base-offset"], tmp)
             ack = conn.recv()
         finally:
             _, metered = conn.close()
