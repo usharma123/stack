@@ -410,9 +410,9 @@ fn parse_untrusted<T: serde::de::DeserializeOwned>(text: &str) -> std::result::R
 
 fn parse_shown<T: serde::de::DeserializeOwned>(text: &str, untrusted: bool) -> std::result::Result<T, ParseFailure> {
     toml::from_str(text).map_err(|e| {
-        let (raw, at) = reported(text, &e);
-        let message = if untrusted { crate::error::shown_archive_text(&raw) } else { raw };
-        let at = at.map(|offset| match untrusted {
+        let raw = e.message().trim_end();
+        let message = if untrusted { crate::error::shown_archive_text(raw) } else { raw.to_string() };
+        let at = error_offset(&e).map(|offset| match untrusted {
             true => locate_shown(text, offset, true),
             false => locate(text, offset),
         });
@@ -420,49 +420,29 @@ fn parse_shown<T: serde::de::DeserializeOwned>(text: &str, untrusted: bool) -> s
     })
 }
 
-/// A TOML error's message and the byte offset it is reported at. Only a key missing from the
-/// document itself has no place in the text to show; it is reported at an empty span. Every
-/// other error, syntax errors included, is located, even one spanning the whole document: a key
-/// missing from a table points at the table.
-///
-/// The parser reports a bare key it cannot read on a line of its own (`@`) as a key with no
-/// value, after it; given an `=`, it reports the key itself (`@ = 1`). That report is the
-/// useful one, so it is asked for: the text up to that point is parsed again with an `=` where
-/// one was expected, and an invalid unquoted key it reports there is reported instead. Its
-/// offsets are those of `text`.
-fn reported(text: &str, e: &toml::de::Error) -> (String, Option<usize>) {
-    let message = e.message().trim_end();
-    let span = e.span();
-    if message == "key with no value, expected `=`" {
-        if let Some(at) = span.as_ref().filter(|span| span.is_empty()).map(|span| span.start) {
-            // Only the text up to the key: an error later in the file must not come first.
-            let completed = text.get(..at).map(|before| format!("{before}= 0\n"));
-            if let Some(Err(key)) = completed.map(|completed| toml::from_str::<toml::Table>(&completed)) {
-                let key_span = key.span().filter(|span| span.end <= at);
-                if let Some(key_span) = key_span.filter(|_| key.message().starts_with("invalid unquoted key")) {
-                    return (key.message().trim_end().to_string(), Some(key_span.start));
-                }
-            }
-        }
-    }
-    let whole_document = message.starts_with("missing field ") && span.as_ref().is_some_and(|span| span.is_empty());
-    (message.to_string(), span.filter(|_| !whole_document).map(|span| span.start))
+/// The byte offset a TOML error is reported at. Only a key missing from the document itself has
+/// no place in the text to show; it is reported at an empty span. Every other error, syntax
+/// errors included, is located, even one spanning the whole document: a key missing from a
+/// table points at the table.
+fn error_offset(e: &toml::de::Error) -> Option<usize> {
+    let whole_document = e.message().starts_with("missing field ") && e.span().is_some_and(|span| span.is_empty());
+    e.span().filter(|_| !whole_document).map(|span| span.start)
 }
 
-/// A TOML error in a file whose errors are reported without an excerpt: its message, and its
-/// line and column when it has them. Some parser messages name neither the key nor its table (a
-/// duplicate key is only "duplicate key"): the location says which.
-pub(crate) fn error_line_column(text: &str, e: &toml::de::Error) -> (String, Option<(usize, usize)>) {
-    let (message, at) = reported(text, e);
-    (message, at.map(|offset| line_column(text, offset)))
+/// The line and column of a TOML error in a file whose errors are reported without an
+/// excerpt. Some parser messages name neither the key nor its table (a duplicate key is only
+/// "duplicate key"): the location says which.
+pub(crate) fn error_line_column(text: &str, e: &toml::de::Error) -> Option<(usize, usize)> {
+    error_offset(e).map(|offset| line_column(text, offset))
 }
 
 /// A TOML error's message, after its line and column when it has them, for a sentence about
 /// a file: `line 3, column 1: duplicate key`.
 pub(crate) fn located_message(text: &str, e: &toml::de::Error) -> String {
+    let message = e.message().trim();
     match error_line_column(text, e) {
-        (message, Some((line, column))) => format!("line {line}, column {column}: {}", message.trim()),
-        (message, None) => message.trim().to_string(),
+        Some((line, column)) => format!("line {line}, column {column}: {message}"),
+        None => message.to_string(),
     }
 }
 
@@ -633,10 +613,13 @@ mod tests {
 
     #[test]
     fn errors_at_the_start_of_a_short_document_are_located_in_projects_and_bundles() {
-        // A key it cannot read is pointed at; after `[`, where the table's name belongs.
+        // The parser's own report, which Stack does not second-guess: v0.1.27 pointed at a bare
+        // `@` (1:1, "invalid key"); toml 1.x reports the missing `=` after it first, and reports
+        // the invalid key only once an `=` follows (`@ = 1`: 1:1, "invalid unquoted key"). After
+        // `[`, the caret is where the table's name belongs.
         for (text, message, column) in [
-            ("@", "invalid unquoted key", 1),
-            ("@\n", "invalid unquoted key", 1),
+            ("@", "key with no value, expected `=`", 2),
+            ("@\n", "key with no value, expected `=`", 2),
             ("[", "unquoted keys cannot be empty", 2),
             ("@ = 1", "invalid unquoted key", 1),
             ("x = 1", "unknown field `x`", 1),
@@ -687,7 +670,7 @@ mod tests {
             ("\tx = @\n", "string values must be quoted, expected literal string", 1, 6, "1 | \tx = @\n  | \t    ^"),
             ("x = '日本' @\n", "unexpected key or value, expected newline, `#`", 1, 10, ""),
             ("[project", "unclosed table, expected `]`", 1, 9, "1 | [project\n  |         ^"),
-            ("x = 1\n\n\n@\n", "invalid unquoted key, expected letters, numbers, `-`, `_`", 4, 1, "4 | @\n  | ^"),
+            ("x = 1\n\n\n@\n", "key with no value, expected `=`", 4, 2, "4 | @\n  |  ^"),
             ("[env]\nA = '1'\nA = '2'\n", "duplicate key", 3, 1, "3 | A = '2'\n  | ^"),
             ("[env]\nA = '1'\n[env]\n", "duplicate key", 3, 2, "3 | [env]\n  |  ^"),
         ] {
@@ -699,56 +682,6 @@ mod tests {
                 assert_eq!(at.excerpt, format!("  |\n{excerpt}"), "{text:?}");
             }
         }
-    }
-
-    #[test]
-    fn a_bare_key_it_cannot_read_is_pointed_at_and_one_missing_its_value_is_not() {
-        // On a line of its own, an unquoted key with a character TOML does not allow is
-        // reported at that character, as it is when an `=` follows (`@ = 1`). A key TOML
-        // reads (quoted, dotted, or plain) still lacks only its `=` and value, after it.
-        const INVALID: &str = "invalid unquoted key, expected letters, numbers, `-`, `_`";
-        const NO_VALUE: &str = "key with no value, expected `=`";
-        for (text, message, line, column) in [
-            ("@", INVALID, 1, 1),
-            ("  @  \n", INVALID, 1, 3),
-            ("a@b", INVALID, 1, 2),
-            ("a.@", INVALID, 1, 3),
-            ("\"a\".@", INVALID, 1, 5),
-            ("é", INVALID, 1, 1),
-            ("ok = 1\n日本\n", INVALID, 2, 1),
-            ("@ # comment\n", INVALID, 1, 1),
-            ("name", NO_VALUE, 1, 5),
-            ("a.b\n", NO_VALUE, 1, 4),
-            ("\"@\"", NO_VALUE, 1, 4),
-            ("'é @'\n", NO_VALUE, 1, 6),
-            ("a.", NO_VALUE, 1, 3),
-        ] {
-            let bundle = format!("[bundle]\nname = 'b'\n{text}");
-            for (kind, f, line) in [("project", failure(text), line), ("bundle", parse_untrusted::<BundleManifest>(&bundle).unwrap_err(), line + 2)] {
-                assert_eq!(f.message, message, "{kind} {text:?}");
-                assert_eq!(f.at.map(|at| (at.line, at.column)), Some((line, column)), "{kind} {text:?}");
-            }
-        }
-        // A later error in the file does not hide the key, in a project, a bundle or a lock.
-        for (text, message, line, column) in [
-            ("@\nother = [\n", INVALID, 1, 1),
-            ("a@b\n[unclosed\n", INVALID, 1, 2),
-            ("[[use]]\nbundle = \"\"\"\nx\n\"\"\"\r\n  @ \r\nx = {\n", INVALID, 5, 3),
-            ("name\nother = [\n", NO_VALUE, 1, 5),
-        ] {
-            let bundle = format!("[bundle]\nname = 'b'\n{text}");
-            for (kind, f, line) in [("project", failure(text), line), ("bundle", parse_untrusted::<BundleManifest>(&bundle).unwrap_err(), line + 2)] {
-                assert_eq!(f.message, message, "{kind} {text:?}");
-                assert_eq!(f.at.map(|at| (at.line, at.column)), Some((line, column)), "{kind} {text:?}");
-            }
-            let dir = tempfile::tempdir().unwrap();
-            fs::write(dir.path().join(crate::lock::LOCK_FILE), format!("version = 3\n{text}")).unwrap();
-            let e = crate::lock::read(dir.path()).unwrap_err();
-            assert_eq!(e.message, format!("stack.lock:{}:{column}: {message}", line + 1), "lock {text:?}");
-        }
-        // In a bundle the excerpt is still escaped, with the caret under the escape.
-        let err = parse_bundle(Some("[bundle]\nname = 'b'\na\u{202e}\n".as_bytes()), Path::new("/c"), "oci:x").unwrap_err();
-        assert_eq!(err.message, format!("oci:x: /c/bundle.toml:3:2: {INVALID}\n  |\n3 | a\\u{{202e}}\n  |  ^"));
     }
 
     #[test]

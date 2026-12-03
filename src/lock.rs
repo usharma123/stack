@@ -128,9 +128,8 @@ pub fn read(root: &Path) -> Result<Option<Lockfile>> {
     }
     let text = fs::read_to_string(&path).map_err(|e| io_error(path.display(), e))?;
     let mut lock: Lockfile = toml::from_str(&text).map_err(|e| {
-        let (message, at) = crate::manifest::error_line_column(&text, &e);
-        let at = at.map(|(line, column)| format!(":{line}:{column}")).unwrap_or_default();
-        StackError::new("lock_invalid", format!("{LOCK_FILE}{at}: {message}"))
+        let at = crate::manifest::error_line_column(&text, &e).map(|(line, column)| format!(":{line}:{column}")).unwrap_or_default();
+        StackError::new("lock_invalid", format!("{LOCK_FILE}{at}: {}", e.message()))
     })?;
     if let Some(embedded) = lock.provider_lock.as_mut() {
         crate::artifacts::canonical_datetimes(embedded);
