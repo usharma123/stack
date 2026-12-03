@@ -1787,12 +1787,6 @@ fn start_in_order(ctx: &Ctx, report: &Report, names: &[String]) -> Result<()> {
         let later = || json!({ "not_started": waves[i + 1..].iter().flatten().collect::<Vec<_>>() });
         prerequisites_ready(ctx, report, wave, names).map_err(|e| if waves.len() > 1 { e.with_detail(later()) } else { e })?;
         run_setups(ctx, report, wave).and_then(|()| cancelled(wave)).map_err(|e| if e.code == "cancelled" && waves.len() > 1 { e.with_detail(later()) } else { e })?;
-        // Nothing more is started once the caller's deadline passed.
-        if crate::process::expired() {
-            let not_started: Vec<&String> = waves[i..].iter().flatten().collect();
-            return Err(StackError::new("start_failed", format!("the deadline passed before {} could be started", wave.join(", ")))
-                .with_detail(json!({ "not_started": not_started })));
-        }
         start_wave(ctx, report, wave)?;
         // What depends on this wave starts only once Stack verified it and its declared
         // readiness passes.
@@ -2128,12 +2122,6 @@ fn await_readiness(ctx: &Ctx, report: &Report, names: &[String]) -> Result<()> {
                 .cloned()
                 .collect()
         };
-        // Past the caller's deadline, what depends on this wave is not started, however ready
-        // the wave is by now.
-        if pending.is_empty() && crate::process::expired() {
-            return Err(StackError::new("start_failed", format!("{} became ready only after the deadline", names.join(", ")))
-                .hint("`stack up` again starts what depends on it; give it a longer timeout if startup needs one"));
-        }
         if pending.is_empty() {
             return Ok(());
         }

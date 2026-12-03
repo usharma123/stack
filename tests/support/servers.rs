@@ -143,7 +143,9 @@ pub fn postgres_release(root: &Path, bin: &Path, version: &str) -> std::path::Pa
 
 /// `nats-server`: its client port and its monitoring port, which answers `GET /healthz` (with
 /// 503 while `$REVIEW_FIXTURE/nats-unhealthy` exists, recording that it did in
-/// `$REVIEW_FIXTURE/nats-503-served`).
+/// `$REVIEW_FIXTURE/nats-503-served`). Every status it answered is appended to
+/// `$REVIEW_FIXTURE/nats-healthz`, and `$REVIEW_FIXTURE/nats-monitor-listening` is made once the
+/// monitoring port listens.
 pub fn install_nats(bin: &Path) {
     script(
         bin,
@@ -152,19 +154,33 @@ pub fn install_nats(bin: &Path) {
 case "$1" in --version) echo "nats-server: v2.10.1"; exit 0 ;; esac
 while test $# -gt 0; do case "$1" in --port) port=$2; shift 2 ;; --http_port) monitor=$2; shift 2 ;; --store_dir) dir=$2; shift 2 ;; *) shift ;; esac; done
 exec "${REVIEW_PYTHON:-python3}" -c '
-import http.server, os, signal, socket, sys, threading
+import http.server, os, signal, socket, socketserver, sys, threading
 port, monitor = int(sys.argv[1]), int(sys.argv[2])
 signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", port)); s.listen()
 threading.Thread(target=lambda: [s.accept()[0].close() for _ in iter(int, 1)], daemon=True).start()
+fixture = os.environ.get("REVIEW_FIXTURE", "/nonexistent")
+def note(name, text="", mode="w"):
+    if os.path.isdir(fixture):
+        with open(os.path.join(fixture, name), mode) as f: f.write(text)
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        fixture = os.environ.get("REVIEW_FIXTURE", "/nonexistent")
         sick = os.path.exists(os.path.join(fixture, "nats-unhealthy"))
-        self.send_response(503 if sick else 200); self.end_headers(); self.wfile.write(b"ok")
-        if sick: open(os.path.join(fixture, "nats-503-served"), "w").close()
+        code = 503 if sick else 200
+        self.send_response(code); self.end_headers(); self.wfile.write(b"ok")
+        note("nats-healthz", "%d\n" % code, "a")
+        if sick: note("nats-503-served")
     def log_message(self, *a): pass
-http.server.HTTPServer(("127.0.0.1", monitor), H).serve_forever()
+class S(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    # Without the reverse lookup of its address HTTPServer makes before it listens, which a
+    # runner with a slow resolver can spend seconds on, so the port answers once bound.
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = "127.0.0.1", monitor
+server = S(("127.0.0.1", monitor), H)
+note("nats-monitor-listening")
+server.serve_forever()
 ' "$port" "$monitor"
 "#,
     );
