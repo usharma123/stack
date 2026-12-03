@@ -2110,7 +2110,15 @@ fn await_readiness(ctx: &Ctx, report: &Report, names: &[String]) -> Result<()> {
             let checks = verify_some(&ctx.root, report, &env, &statuses, &timings, Some(names));
             names
                 .iter()
-                .filter(|n| !checks.iter().any(|c| c.service == **n && c.ready) || declared_ready(ctx, report, &env, n) != Some(true))
+                .filter(|n| {
+                    !checks.iter().any(|c| c.service == **n && c.ready)
+                        || match declared_ready(ctx, report, &env, n) {
+                            Some(ready) => !ready,
+                            // The preset's own check, which the supervisor runs: it reports the
+                            // service starting until that check passes.
+                            None => statuses.iter().any(|d| d.name == **n && d.status == "starting"),
+                        }
+                })
                 .cloned()
                 .collect()
         };
