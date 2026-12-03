@@ -142,7 +142,8 @@ pub fn postgres_release(root: &Path, bin: &Path, version: &str) -> std::path::Pa
 }
 
 /// `nats-server`: its client port and its monitoring port, which answers `GET /healthz` (with
-/// 503 while `$REVIEW_FIXTURE/nats-unhealthy` exists).
+/// 503 while `$REVIEW_FIXTURE/nats-unhealthy` exists, recording that it did in
+/// `$REVIEW_FIXTURE/nats-503-served`).
 pub fn install_nats(bin: &Path) {
     script(
         bin,
@@ -158,8 +159,10 @@ s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.
 threading.Thread(target=lambda: [s.accept()[0].close() for _ in iter(int, 1)], daemon=True).start()
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        sick = os.path.exists(os.path.join(os.environ.get("REVIEW_FIXTURE", "/nonexistent"), "nats-unhealthy"))
+        fixture = os.environ.get("REVIEW_FIXTURE", "/nonexistent")
+        sick = os.path.exists(os.path.join(fixture, "nats-unhealthy"))
         self.send_response(503 if sick else 200); self.end_headers(); self.wfile.write(b"ok")
+        if sick: open(os.path.join(fixture, "nats-503-served"), "w").close()
     def log_message(self, *a): pass
 http.server.HTTPServer(("127.0.0.1", monitor), H).serve_forever()
 ' "$port" "$monitor"
