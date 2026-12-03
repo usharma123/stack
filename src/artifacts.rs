@@ -1069,7 +1069,7 @@ pub fn embed(mise_lock: Table) -> Table {
 /// A mise.lock mise wrote, read back. Sidecar references are removed (the rendered lock must
 /// never point at a file stack does not ship) and the releases that had one are returned.
 pub fn capture(text: &str) -> std::result::Result<(Table, Vec<PinKey>), String> {
-    let mut lock: Table = toml::from_str(text).map_err(|e| e.message().trim().to_string())?;
+    let mut lock: Table = toml::from_str(text).map_err(|e| crate::manifest::located_message(text, &e))?;
     check_mise_shape(&lock).map_err(|e| e.message)?;
     if let Some(at) = templated_path(&lock, "") {
         return Err(format!("{at} contains template syntax"));
