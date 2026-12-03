@@ -2889,7 +2889,7 @@ pub fn init_data(p: &Preset, data_dir: &Path, pinned: Option<&str>, templates: O
     }
     let staging = tempfile::Builder::new().prefix(".stack-init-").tempdir_in(parent).map_err(|e| format!("cannot create a directory in {}: {e}", parent.display()))?;
     let target = staging.path().join("data");
-    let env = |name: &str| std::env::var_os(name);
+    let env = crate::pgtemplate::process_env();
     for note in crate::pgtemplate::make(templates, &marker, &target, &env)? {
         eprintln!("stack: {note}");
     }
@@ -3021,7 +3021,7 @@ fn warm_template(p: &Preset, pinned: Option<&str>, templates: Option<&Path>, bud
     });
     let _deadline = crate::process::deadline_scope(Some(Instant::now() + budget));
     let _cancel = crate::process::cancellation_scope(Some(cancel));
-    let env = |name: &str| std::env::var_os(name);
+    let env = crate::pgtemplate::process_env();
     // A version probe its deadline or its parent's exit killed is said as stopped, whatever it
     // wrote first: a version it printed before it hung is no reason to go on past the budget.
     let marker = preset_marker(p, pinned);
