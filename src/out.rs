@@ -1,0 +1,126 @@
+//! Text for people on stdout, written so that a closed or failing stdout never panics.
+//!
+//! `println!` panics when a write fails (a pipe whose reader is gone: `stack ps | head -1`), and
+//! std's stdout hides `EBADF` (a descriptor open for reading only) and keeps what a failed write
+//! left in its buffer for a flush at exit. [`outln!`](crate::outln) and [`out!`](crate::out)
+//! write each piece with `write(2)` itself instead (see [`write_fd`]). The first failure is said
+//! on stderr, best effort, and latched: nothing is written to stdout after it, so a reader can
+//! never get output from past the point it was reported lost. The CLI decides the exit code from
+//! [`failed`]: a command that did work keeps its code, one whose only product was the text exits
+//! 70 as an undelivered `--json` result does.
+
+use std::os::fd::RawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Set by the first write to stdout that failed. Nothing is written to stdout after it.
+static FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Write all of `bytes` to `fd` with `write(2)` itself: no buffer that could deliver them later,
+/// and every error the system reports comes back. std's `Stdout` is not used for results because
+/// it reports success for a descriptor that is not open for writing (it discards `EBADF`), and
+/// because its line buffer keeps what a failed write left behind and flushes it at exit, after
+/// the failure was reported.
+///
+/// A short write continues and `EINTR` retries. Anything else ends the write, including `EAGAIN`
+/// from a non-blocking descriptor that is full: whoever made stdout non-blocking asked that
+/// writers not wait, std's `write_all` fails there too, and waiting would hold a timed command
+/// past its deadline for a reader that may never come. No write is repeated after an error, so
+/// nothing can follow a reported failure; at most a prefix was written before it.
+pub fn write_fd(fd: RawFd, mut bytes: &[u8]) -> std::io::Result<()> {
+    while !bytes.is_empty() {
+        // Darwin refuses a single write of more than `INT_MAX` bytes.
+        let len = bytes.len().min(i32::MAX as usize - 1);
+        // SAFETY: `bytes` is valid for `len` bytes, and `write` only reads them.
+        let written = unsafe { libc::write(fd, bytes.as_ptr().cast(), len) };
+        match written {
+            n if n > 0 => bytes = &bytes[n as usize..],
+            0 => return Err(std::io::ErrorKind::WriteZero.into()),
+            _ => {
+                let e = std::io::Error::last_os_error();
+                if e.kind() != std::io::ErrorKind::Interrupted {
+                    return Err(e);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether a write to stdout has failed in this process.
+pub fn failed() -> bool {
+    FAILED.load(Ordering::Relaxed)
+}
+
+/// Write `bytes` to stdout unless an earlier write failed. The first failure is said on stderr
+/// (never panicking) and returned; every later call returns an error without writing.
+pub fn write_bytes(bytes: &[u8]) -> std::io::Result<()> {
+    write_bytes_to(libc::STDOUT_FILENO, bytes)
+}
+
+/// [`write_bytes`] on `fd` (stdout, but for a test).
+fn write_bytes_to(fd: RawFd, bytes: &[u8]) -> std::io::Result<()> {
+    if FAILED.load(Ordering::Relaxed) {
+        return Err(std::io::Error::other("an earlier write to stdout failed"));
+    }
+    write_fd(fd, bytes).inspect_err(|e| {
+        if !FAILED.swap(true, Ordering::Relaxed) {
+            let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("error[io]: cannot write to stdout: {e}\n"));
+        }
+    })
+}
+
+/// Format and write to stdout, as [`write_bytes`].
+pub fn try_print(args: std::fmt::Arguments) -> std::io::Result<()> {
+    match args.as_str() {
+        Some(s) => write_bytes(s.as_bytes()),
+        None => write_bytes(args.to_string().as_bytes()),
+    }
+}
+
+/// [`try_print`] for a caller with nothing to do about a failure: it was said, and latched.
+pub fn print(args: std::fmt::Arguments) {
+    let _ = try_print(args);
+}
+
+/// `println!` that cannot panic: see the [module](crate::out).
+#[macro_export]
+macro_rules! outln {
+    () => {
+        $crate::out::print(format_args!("\n"))
+    };
+    ($($arg:tt)*) => {
+        $crate::out::print(format_args!("{}\n", format_args!($($arg)*)))
+    };
+}
+
+/// `print!` that cannot panic: see the [module](crate::out).
+#[macro_export]
+macro_rules! out {
+    ($($arg:tt)*) => {
+        $crate::out::print(format_args!($($arg)*))
+    };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+
+    /// After one failed write nothing more is written, even to a descriptor that would take it.
+    #[test]
+    fn nothing_is_written_after_the_first_failure() {
+        let (mut reader, writer) = std::io::pipe().unwrap();
+        write_bytes_to(writer.as_raw_fd(), b"before\n").unwrap();
+        // A pipe whose reader is gone: EPIPE (Rust ignores SIGPIPE).
+        let (gone_r, gone_w) = std::io::pipe().unwrap();
+        drop(gone_r);
+        assert!(write_bytes_to(gone_w.as_raw_fd(), b"lost\n").is_err());
+        assert!(failed());
+        assert!(write_bytes_to(writer.as_raw_fd(), b"after\n").is_err());
+        drop(writer);
+        let mut got = String::new();
+        reader.read_to_string(&mut got).unwrap();
+        assert_eq!(got, "before\n");
+    }
+}

@@ -492,24 +492,27 @@ fn main() -> ExitCode {
         };
     }
     if let Cmd::Completions { shell } = &cli.cmd {
-        clap_complete::generate(*shell, &mut Cli::command(), "stack", &mut std::io::stdout());
-        return ExitCode::SUCCESS;
+        // Into a buffer: clap_complete panics on a failed write.
+        let mut script = Vec::new();
+        clap_complete::generate(*shell, &mut Cli::command(), "stack", &mut script);
+        let _ = stack::out::write_bytes(&script);
+        return printed(ExitCode::SUCCESS);
     }
     if let Cmd::Hook { tool } = &cli.cmd {
-        print!("{}", stack::shell::hook(*tool));
-        return ExitCode::SUCCESS;
+        stack::out!("{}", stack::shell::hook(*tool));
+        return printed(ExitCode::SUCCESS);
     }
     if let Cmd::Errors { markdown } = cli.cmd {
         if markdown {
-            print!("{}", stack::error::registry_markdown());
-            return ExitCode::SUCCESS;
+            stack::out!("{}", stack::error::registry_markdown());
+            return printed(ExitCode::SUCCESS);
         }
-        return emit(cli.json, &stack::error::registry_json(), || {
+        return printed(emit(cli.json, &stack::error::registry_json(), || {
             for i in stack::error::REGISTRY {
-                println!("{:<22} {}{}", i.code, i.meaning, if i.retryable { " (retryable)" } else { "" });
-                println!("{:<22} hint: {}", "", i.hint);
+                stack::outln!("{:<22} {}{}", i.code, i.meaning, if i.retryable { " (retryable)" } else { "" });
+                stack::outln!("{:<22} hint: {}", "", i.hint);
             }
-        });
+        }));
     }
     // Without -C, the nearest stack.toml at or above the working directory. Commands then run
     // in the caller's directory, as they did before when it held stack.toml.
@@ -544,10 +547,10 @@ fn main() -> ExitCode {
         Cmd::Init { tools, services, detect } => stack::init::init(&root, tools, services, *detect).map(|r| {
             emit(cli.json, &r, || {
                 for d in &r.detected {
-                    println!("detected {} {} = {} ({})", d.kind, d.name, d.value, d.source);
+                    stack::outln!("detected {} {} = {} ({})", d.kind, d.name, d.value, d.source);
                 }
-                println!("wrote {}", r.path.display());
-                println!("next: {}", r.next.join(", then "));
+                stack::outln!("wrote {}", r.path.display());
+                stack::outln!("next: {}", r.next.join(", then "));
             })
         }),
         Cmd::Compile { update, locked, reassign_ports } => {
@@ -573,7 +576,7 @@ fn main() -> ExitCode {
         Cmd::Skill { tool, name } => stack::skills::pinned(&root, &ctx.cache, &ctx.state, tool, name.as_deref()).map(|skill| {
             emit(cli.json, &skill, || {
                 eprintln!("# {} {} skill {} ({})", skill.tool, skill.version, skill.name, skill.entrypoint.display());
-                print!("{}", skill.text);
+                stack::out!("{}", skill.text);
             })
         }),
         Cmd::Up { ttl, owner_pid, timeout, reassign_ports, no_init, reinit, from_snapshot, labels } => ttl
@@ -591,17 +594,17 @@ fn main() -> ExitCode {
             .map(|r| {
                 emit(cli.json, &r, || {
                     for p in &r.reassigned_ports {
-                        println!("{:<12} port {} -> {} (reassigned: another program held {})", p.service, p.old, p.new, p.old);
+                        stack::outln!("{:<12} port {} -> {} (reassigned: another program held {})", p.service, p.old, p.new, p.old);
                     }
                     for c in &r.checks {
-                        println!("{:<12} port {:<5}  {}", c.service, c.port_label(), identity_label(c.identity));
+                        stack::outln!("{:<12} port {:<5}  {}", c.service, c.port_label(), identity_label(c.identity));
                         print_endpoints(c);
                     }
                     for (service, o) in &r.init {
                         let ran = if o.ran.is_empty() { String::new() } else { format!(" (ran {})", o.ran.join(", ")) };
-                        println!("{service:<12} init {}{ran}", o.status);
+                        stack::outln!("{service:<12} init {}{ran}", o.status);
                     }
-                    println!("session {}", r.session.id);
+                    stack::outln!("session {}", r.session.id);
                     for w in &r.warnings {
                         eprintln!("warning: {w}");
                     }
@@ -610,7 +613,7 @@ fn main() -> ExitCode {
         Cmd::Install => session::install(&ctx).map(|r| {
             emit(cli.json, &r, || {
                 for v in &r.versions {
-                    println!("{:<12} {}", v.name, v.resolved.as_deref().unwrap_or("-"));
+                    stack::outln!("{:<12} {}", v.name, v.resolved.as_deref().unwrap_or("-"));
                 }
                 if let Some(detail) = r.steps.iter().find(|s| s["step"] == "install").map(|s| &s["detail"]) {
                     let names = |key: &str| detail[key].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(" ")).unwrap_or_default();
@@ -618,20 +621,20 @@ fn main() -> ExitCode {
                     for (label, key) in [("checked (mise install --locked)", "locked"), ("unchecked (mise install)", "plain")] {
                         let names = names(key);
                         if !names.is_empty() {
-                            println!("{label}: {names}");
+                            stack::outln!("{label}: {names}");
                         }
                     }
                     if let Some(templates) = detail["postgres_template"].as_object() {
                         for (service, t) in templates {
                             let status = t["status"].as_str().unwrap_or_default();
                             match t["reason"].as_str() {
-                                Some(why) => println!("{service:<12} postgres template {status}: {why}"),
-                                None => println!("{service:<12} postgres template {status}"),
+                                Some(why) => stack::outln!("{service:<12} postgres template {status}: {why}"),
+                                None => stack::outln!("{service:<12} postgres template {status}"),
                             }
                         }
                     }
                 }
-                println!("installed; nothing started");
+                stack::outln!("installed; nothing started");
                 for w in &r.warnings {
                     eprintln!("warning: {w}");
                 }
@@ -659,10 +662,10 @@ fn main() -> ExitCode {
                 emit(cli.json, &r, || {
                     for c in &r.checks {
                         let note = if r.restarted.contains(&c.service) { "restarted" } else { "" };
-                        println!("{}", format!("{:<12} port {:<5}  {:<18} {note}", c.service, c.port_label(), identity_label(c.identity)).trim_end());
+                        stack::outln!("{}", format!("{:<12} port {:<5}  {:<18} {note}", c.service, c.port_label(), identity_label(c.identity)).trim_end());
                         print_endpoints(c);
                     }
-                    println!("session {}", r.session.id);
+                    stack::outln!("session {}", r.session.id);
                 })
             }),
         Cmd::Status { project, all, labels } if project.is_some() || *all || !labels.is_empty() => fleet_filter(&root, project.as_ref(), labels, *all)
@@ -677,52 +680,52 @@ fn main() -> ExitCode {
             let passed = r.healthy || !r.started;
             let code = emit(cli.json, &r, || {
                 match &r.session {
-                    _ if !r.started => println!("not started; run `stack up`"),
-                    Some(s) => println!("session {}{}", s.id, if r.stale { " (stale: compiled configuration changed)" } else { "" }),
-                    None => println!("no session"),
+                    _ if !r.started => stack::outln!("not started; run `stack up`"),
+                    Some(s) => stack::outln!("session {}{}", s.id, if r.stale { " (stale: compiled configuration changed)" } else { "" }),
+                    None => stack::outln!("no session"),
                 }
                 if let Some(why) = &r.lease_expired {
-                    println!("lease: {why}");
+                    stack::outln!("lease: {why}");
                 } else if let Some(line) = r.lease.line() {
-                    println!("lease: {line}");
+                    stack::outln!("lease: {line}");
                 }
                 for c in &r.checks {
                     match &c.reason {
                         None => {
-                            println!("{:<12} ready  port {}  {}", c.service, c.port_label(), identity_label(c.identity));
+                            stack::outln!("{:<12} ready  port {}  {}", c.service, c.port_label(), identity_label(c.identity));
                             print_endpoints(c);
                         }
                         // Not started, a service is only worth a line when there is more to it
                         // than that (another program on its port, say).
                         Some(_) if !r.started => {
                             if let Some(note) = session::beyond_not_launched(c) {
-                                println!("{:<12} {note}", c.service);
+                                stack::outln!("{:<12} {note}", c.service);
                             }
                         }
                         Some(reason) => {
-                            println!("{:<12} NOT READY  {reason}", c.service);
+                            stack::outln!("{:<12} NOT READY  {reason}", c.service);
                             if !c.withheld.is_empty() {
-                                println!("{:<12}   withheld from commands: {}", "", c.withheld.join(", "));
+                                stack::outln!("{:<12}   withheld from commands: {}", "", c.withheld.join(", "));
                             }
                         }
                     }
                 }
                 for (service, state) in r.init.iter().filter(|(_, s)| **s != stack::init_tasks::InitState::None) {
-                    println!("{service:<12} init {state}");
+                    stack::outln!("{service:<12} init {state}");
                 }
                 for c in &r.commands {
                     let pid = c.pid.map_or_else(|| "starting".to_string(), |p| format!("pid {p}"));
                     let running = c.running_secs.map(|s| format!("  running {s}s")).unwrap_or_default();
-                    println!("{:<12} {pid}  {} ({}){running}", "command", c.program, c.started_by);
+                    stack::outln!("{:<12} {pid}  {} ({}){running}", "command", c.program, c.started_by);
                 }
                 if let Some(why) = &r.commands_error {
-                    println!("{:<12} unknown: {why}", "command");
+                    stack::outln!("{:<12} unknown: {why}", "command");
                 }
                 for what in &r.found {
-                    println!("{:<12} {what}", "found");
+                    stack::outln!("{:<12} {what}", "found");
                 }
                 for what in &r.other_checkout {
-                    println!("{:<12} {what}", "other");
+                    stack::outln!("{:<12} {what}", "other");
                 }
                 warn_changed(&r.checks);
             });
@@ -762,44 +765,44 @@ fn main() -> ExitCode {
         Cmd::Down { keep_supervisor, stop_supervisor: _, purge, forget_unrecorded, .. } => session::down_forgetting(&ctx, !*keep_supervisor, *purge, *forget_unrecorded).map(|r| {
             emit(cli.json, &r, || {
                 if r.forgotten_unrecorded > 0 {
-                    println!("forgot {} unrecorded command(s)", r.forgotten_unrecorded);
+                    stack::outln!("forgot {} unrecorded command(s)", r.forgotten_unrecorded);
                 }
-                println!("stopped {} service(s); confirmed", r.stopped.len());
+                stack::outln!("stopped {} service(s); confirmed", r.stopped.len());
                 for w in &r.warnings {
                     // Not `eprintln!`: a closed stderr must not abort a stop that is already done.
                     let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("warning: {w}\n"));
                 }
                 for record in &r.removed_unreadable {
-                    println!("removed unreadable session record {}", record.display());
+                    stack::outln!("removed unreadable session record {}", record.display());
                 }
                 if let Some(checked) = &r.recovery_checked {
-                    println!("checked: {checked}");
+                    stack::outln!("checked: {checked}");
                 }
                 if let Some(p) = &r.purge {
                     for d in &p.data {
-                        println!("{} {}: {}", if d.kept { "kept" } else { "data" }, d.service, d.outcome);
+                        stack::outln!("{} {}: {}", if d.kept { "kept" } else { "data" }, d.service, d.outcome);
                     }
                     if p.data.is_empty() {
-                        println!("no service data recorded for this checkout");
+                        stack::outln!("no service data recorded for this checkout");
                     }
                     let ports: Vec<String> = p.released_ports.iter().map(|r| format!("{} {}", r["service"].as_str().unwrap_or_default(), r["port"])).collect();
                     if !ports.is_empty() {
-                        println!("released ports: {}", ports.join(", "));
+                        stack::outln!("released ports: {}", ports.join(", "));
                     }
                     if p.released_identities > 0 {
-                        println!("released {} identity token(s)", p.released_identities);
+                        stack::outln!("released {} identity token(s)", p.released_identities);
                     }
                 }
                 if let Some(supervisor) = &r.supervisor {
                     match (supervisor["stopped"].as_bool(), supervisor["reason"].as_str()) {
-                        (Some(true), Some(_)) => println!("supervisor not running"),
-                        (Some(true), None) => println!("supervisor stopped"),
-                        (_, Some(reason)) => println!("supervisor kept: {reason}"),
+                        (Some(true), Some(_)) => stack::outln!("supervisor not running"),
+                        (Some(true), None) => stack::outln!("supervisor stopped"),
+                        (_, Some(reason)) => stack::outln!("supervisor kept: {reason}"),
                         _ => {}
                     }
                 }
                 for c in &r.conflicts {
-                    println!("note: port {} reserved for {} is held by another program{}", c.port, c.service,
+                    stack::outln!("note: port {} reserved for {} is held by another program{}", c.port, c.service,
                         c.holder.as_ref().map(|h| format!(" (pid {} {})", h.pid, h.command)).unwrap_or_default());
                 }
             })
@@ -809,7 +812,7 @@ fn main() -> ExitCode {
             .map(parse_duration)
             .transpose()
             .and_then(|ttl_secs| session::renew_with(&ctx, ttl_secs))
-            .map(|s| emit(cli.json, &s, || println!("renewed session {}", s.id))),
+            .map(|s| emit(cli.json, &s, || stack::outln!("renewed session {}", s.id))),
         Cmd::Gc { watch: true, interval, max_passes, reclaim_data, stop_orphans, .. } => {
             gc_watch(&ctx.state, cli.json, interval.as_deref(), *max_passes, *reclaim_data, *stop_orphans)
         }
@@ -834,14 +837,14 @@ fn main() -> ExitCode {
             .and_then(|cwd| stack::fleet::mv(&ctx.state, &cwd, old, new))
             .map(|r| emit(cli.json, &r, || stack::fleet::print_mv(&r))),
         Cmd::Publish { bundle, target, force } => publish(bundle, target, *force).map(|r| {
-            emit(cli.json, &r, || println!("published {}\nuse: bundle = \"{}\"", r["digest"], r["pinned"].as_str().unwrap_or_default()))
+            emit(cli.json, &r, || stack::outln!("published {}\nuse: bundle = \"{}\"", r["digest"], r["pinned"].as_str().unwrap_or_default()))
         }),
         Cmd::Setup { gc_agent: true, print, remove, enable, .. } => gc_agent(cli.json, *print, *remove, *enable),
         Cmd::Setup { force, .. } => stack::setup::run(*force).map(|r| {
             emit(cli.json, &r, || {
                 let how = if r.installed { "installed" } else { "already available" };
-                println!("mise {} {how} at {}", r.version, r.mise.display());
-                println!("ready; run `stack doctor` to check the rest");
+                stack::outln!("mise {} {how} at {}", r.version, r.mise.display());
+                stack::outln!("ready; run `stack doctor` to check the rest");
             })
         }),
         Cmd::Env { shell } if cli.json && shell.is_some() => Err(stack::shell::json_conflict()),
@@ -851,14 +854,14 @@ fn main() -> ExitCode {
                     eprintln!("stack: not verified: {} ({}); withheld: {}", w.service, w.reason.as_deref().unwrap_or("unknown"),
                         if w.vars.is_empty() { "nothing".to_string() } else { w.vars.join(", ") });
                 }
-                print!("{}", stack::shell::render(&r, shell.unwrap_or_else(stack::shell::default_shell)));
+                stack::out!("{}", stack::shell::render(&r, shell.unwrap_or_else(stack::shell::default_shell)));
             })
         }),
         Cmd::Hook { .. } | Cmd::Completions { .. } => unreachable!("handled above"),
         Cmd::Doctor => stack::doctor::run(&root, &ctx.cache, &ctx.state).map(|checks| {
             emit(cli.json, &checks, || {
                 for c in &checks {
-                    println!("ok    {:<13} {}", c.name, c.detail);
+                    stack::outln!("ok    {:<13} {}", c.name, c.detail);
                 }
             })
         }),
@@ -872,6 +875,7 @@ fn main() -> ExitCode {
     });
     stack::process::wait_for_deferred_shutdown();
     match result {
+        Ok(code) if text_only(&cli.cmd) => printed(code),
         Ok(code) => code,
         // `fail` gives `timed_out` 124, like `timeout(1)` and `exec --timeout`.
         // A start the caller's signal cancelled ends as that signal would have ended it.
@@ -984,21 +988,21 @@ fn gc_agent(as_json: bool, print: bool, remove: bool, enable: bool) -> Result<Ex
     // With --json, stdout is the result line's alone: what launchctl or systemctl prints there is dropped.
     let r = stack::gc_agent::run(action, enable, &home, as_json)?;
     Ok(emit(as_json, &r, || match action {
-        Action::Print => print!("{}", r.content.as_deref().unwrap_or_default()),
+        Action::Print => stack::out!("{}", r.content.as_deref().unwrap_or_default()),
         Action::Remove => {
-            println!("{} {}", if r.removed { "removed" } else { "nothing to remove at" }, r.path.display());
+            stack::outln!("{} {}", if r.removed { "removed" } else { "nothing to remove at" }, r.path.display());
             if r.ran {
-                println!("unloaded with: {}", r.command);
+                stack::outln!("unloaded with: {}", r.command);
             } else {
-                println!("if it was loaded, unload it with:\n  {}", r.command);
+                stack::outln!("if it was loaded, unload it with:\n  {}", r.command);
             }
         }
         Action::Write => {
-            println!("wrote {}", r.path.display());
+            stack::outln!("wrote {}", r.path.display());
             if r.ran {
-                println!("loaded with: {}", r.command);
+                stack::outln!("loaded with: {}", r.command);
             } else {
-                println!("load it with:\n  {}", r.command);
+                stack::outln!("load it with:\n  {}", r.command);
             }
         }
     }))
@@ -1007,9 +1011,9 @@ fn gc_agent(as_json: bool, print: bool, remove: bool, enable: bool) -> Result<Ex
 fn snapshot(ctx: &Ctx, as_json: bool, action: &SnapshotCmd) -> Result<ExitCode> {
     use stack::snapshot;
     let steps = |r: &snapshot::SnapshotReport, verb: &str| {
-        println!("{verb} snapshot {} ({})", r.name, r.services.join(", "));
+        stack::outln!("{verb} snapshot {} ({})", r.name, r.services.join(", "));
         if !r.restarted.is_empty() {
-            println!("restarted and verified {}", r.restarted.join(", "));
+            stack::outln!("restarted and verified {}", r.restarted.join(", "));
         }
         for w in &r.warnings {
             eprintln!("warning: {w}");
@@ -1024,14 +1028,14 @@ fn snapshot(ctx: &Ctx, as_json: bool, action: &SnapshotCmd) -> Result<ExitCode> 
             emit(as_json, &r, || {
                 for m in &r.snapshots {
                     let services: Vec<String> = m.services.iter().map(|(n, s)| format!("{n} {} {} init {}", s.preset, s.version, s.init)).collect();
-                    println!("{:<20} {}  from {}", m.name, services.join("; "), m.source.display());
+                    stack::outln!("{:<20} {}  from {}", m.name, services.join("; "), m.source.display());
                 }
                 if r.snapshots.is_empty() {
-                    println!("no snapshots for this project");
+                    stack::outln!("no snapshots for this project");
                 }
             })
         }),
-        SnapshotCmd::Rm { name } => snapshot::rm(ctx, name).map(|r| emit(as_json, &r, || println!("removed snapshot {name}"))),
+        SnapshotCmd::Rm { name } => snapshot::rm(ctx, name).map(|r| emit(as_json, &r, || stack::outln!("removed snapshot {name}"))),
     }
 }
 
@@ -1047,37 +1051,37 @@ fn startup_timeout(timeout: Option<&str>) -> Result<Duration> {
 fn print_gc_plan(plan: &session::GcDryRun) {
     for p in &plan.would_reclaim {
         let busy = if p.busy { ", busy: a command is running" } else { "" };
-        println!("{}: {} (would {}{busy})", p.project.display(), p.reason, p.action.replace('_', " "));
+        stack::outln!("{}: {} (would {}{busy})", p.project.display(), p.reason, p.action.replace('_', " "));
         for s in &p.services {
             let pid = s.pid.map(|pid| format!(" pid {pid}{}", if s.pid_alive == Some(true) { " (alive)" } else { "" })).unwrap_or_default();
-            println!("  {} port {}{pid}", s.service, s.port);
+            stack::outln!("  {} port {}{pid}", s.service, s.port);
         }
     }
     for u in &plan.unreadable {
-        println!("{}: {} (left alone; run `stack down` in it)", u.project.display(), u.reason);
+        stack::outln!("{}: {} (left alone; run `stack down` in it)", u.project.display(), u.reason);
     }
     for u in &plan.unavailable {
-        println!("{}: checkout unavailable: {} (left alone)", u.project.display(), u.reason);
+        stack::outln!("{}: checkout unavailable: {} (left alone)", u.project.display(), u.reason);
     }
     for d in &plan.deleted_checkouts {
         let after = if d.after_session { " (once its session is reclaimed)" } else { "" };
-        println!("{}: deleted checkout{after}", d.project.display());
+        stack::outln!("{}: deleted checkout{after}", d.project.display());
         for p in &d.ports {
-            println!("  {} port {} would be released", p.service, p.port);
+            stack::outln!("  {} port {} would be released", p.service, p.port);
         }
         for data in &d.data {
             let what = if data.action == "remove_if_safe" { "would be removed if safe" } else { "would be reported and kept" };
-            println!("  {} data {} {what}", data.service, data.dir.display());
+            stack::outln!("  {} data {} {what}", data.service, data.dir.display());
         }
     }
     for t in &plan.templates {
-        println!("{}: Postgres template, {} MB, a pass would try to remove it: {}", t.dir.display(), t.bytes / 1_000_000, t.reason);
+        stack::outln!("{}: Postgres template, {} MB, a pass would try to remove it: {}", t.dir.display(), t.bytes / 1_000_000, t.reason);
     }
     for w in &plan.warnings {
         eprintln!("warning: {w}");
     }
     if plan.would_reclaim.is_empty() && plan.deleted_checkouts.is_empty() && plan.unreadable.is_empty() && plan.unavailable.is_empty() && plan.templates.is_empty() {
-        println!("nothing to reclaim");
+        stack::outln!("nothing to reclaim");
     }
 }
 
@@ -1090,18 +1094,18 @@ fn print_gc(entries: &[session::GcEntry]) {
         } else {
             "not stopped"
         };
-        println!("{}: {} ({outcome})", e.project.display(), e.reason);
+        stack::outln!("{}: {} ({outcome})", e.project.display(), e.reason);
         if let Some(error) = &e.error {
-            println!("  {error}");
+            stack::outln!("  {error}");
         }
         for service in &e.services {
             if let Some(outcome) = &service.outcome {
-                println!("  {}: {outcome}", service.service);
+                stack::outln!("  {}: {outcome}", service.service);
             }
         }
     }
     if entries.is_empty() {
-        println!("nothing to reclaim");
+        stack::outln!("nothing to reclaim");
     }
 }
 
@@ -1141,8 +1145,6 @@ fn gc_watch(state: &Path, as_json: bool, interval: Option<&str>, max_passes: Opt
                 Ok(entries) => print_gc(entries),
                 Err(e) => print_error(e),
             }
-            use std::io::Write;
-            let _ = std::io::stdout().flush();
         }
         if max_passes.is_some_and(|max| pass >= max) {
             return Ok(if ok { ExitCode::SUCCESS } else { ExitCode::from(contract::exit::ERROR) });
@@ -1165,7 +1167,7 @@ fn emit<T: Serialize>(as_json: bool, value: &T, human: impl FnOnce()) -> ExitCod
 /// A verified service's addresses under its line, as commands get them with credentials masked.
 fn print_endpoints(c: &session::Check) {
     for line in c.endpoint_lines() {
-        println!("{:<12}   {line}", "");
+        stack::outln!("{:<12}   {line}", "");
     }
 }
 
@@ -1186,43 +1188,43 @@ fn report(as_json: bool, r: &Report) -> ExitCode {
                 .or(b.digest.as_deref())
                 .map(|c| &c[..19.min(c.len())])
                 .unwrap_or("local");
-            println!("bundle {} @ {pin}  ({})", b.name, b.source);
+            stack::outln!("bundle {} @ {pin}  ({})", b.name, b.source);
             if let Some(from) = &b.moved_from {
-                println!("  moved from {}", &from[..19.min(from.len())]);
+                stack::outln!("  moved from {}", &from[..19.min(from.len())]);
             }
         }
         let s = &r.stack;
         // Counts what is listed below, including the supervisor tool stack adds for services.
         let tools = r.versions.iter().filter(|v| v.kind == "tool").count().max(s.tools.len());
-        println!("{tools} tools, {} env, {} services, {} tasks", s.env.len(), s.services.len(), s.tasks.len());
+        stack::outln!("{tools} tools, {} env, {} services, {} tasks", s.env.len(), s.services.len(), s.tasks.len());
         for v in &r.versions {
             let resolved = v.resolved.as_deref().unwrap_or("(not locked yet)");
             let moved = v.moved_from.as_deref().map(|m| format!("  (moved from {m})")).unwrap_or_default();
-            println!("{} {} {} -> {resolved}{moved}", v.kind, v.name, v.requested);
+            stack::outln!("{} {} {} -> {resolved}{moved}", v.kind, v.name, v.requested);
             if let Some(artifacts) = &v.artifacts {
                 let states: Vec<String> = artifacts
                     .iter()
                     .map(|(platform, a)| format!("{platform} {}{}", a.state.name(), a.change.map(|c| format!(" ({c})")).unwrap_or_default()))
                     .collect();
-                println!("  artifacts: {}", states.join(", "));
+                stack::outln!("  artifacts: {}", states.join(", "));
             }
         }
         // Custom services have no release to resolve; list them too.
         for (name, entry) in &s.services {
             if !r.versions.iter().any(|v| v.kind == "service" && v.name == *name) {
                 let kind = if entry.value.preset.is_some() { "preset" } else { "custom" };
-                println!("service {name} ({kind}, {})", entry.origin);
+                stack::outln!("service {name} ({kind}, {})", entry.origin);
             }
         }
         for (name, port) in &r.ports {
-            println!("port {name} = {port}");
+            stack::outln!("port {name} = {port}");
         }
         for (name, e) in &r.init {
-            println!("init {name} = [{}] ({})", e.value.join(", "), e.origin);
+            stack::outln!("init {name} = [{}] ({})", e.value.join(", "), e.origin);
         }
         for o in &s.overrides {
             let replaced = if o.replaced.is_empty() { "nothing".into() } else { o.replaced.join(", ") };
-            println!("override {}.{} (replaced: {replaced})", o.kind, o.key);
+            stack::outln!("override {}.{} (replaced: {replaced})", o.kind, o.key);
         }
         for (list, label) in [(&r.skills, "skill"), (&r.provider_skills, "provider skill")] {
             for k in list.iter().flatten() {
@@ -1230,9 +1232,9 @@ fn report(as_json: bool, r: &Report) -> ExitCode {
                 let status = serde_json::to_value(k.status).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
                 match (&k.name, &k.entrypoint) {
                     (Some(name), Some(entry)) if k.status == stack::skills::Status::Available => {
-                        println!("{label} {}{at} {name}: {}", k.tool, entry.display())
+                        stack::outln!("{label} {}{at} {name}: {}", k.tool, entry.display())
                     }
-                    _ => println!("{label} {}{at} {status}{}", k.tool, k.reason.as_deref().map(|r| format!(" ({r})")).unwrap_or_default()),
+                    _ => stack::outln!("{label} {}{at} {status}{}", k.tool, k.reason.as_deref().map(|r| format!(" ({r})")).unwrap_or_default()),
                 }
             }
         }
@@ -1240,7 +1242,7 @@ fn report(as_json: bool, r: &Report) -> ExitCode {
             eprintln!("warning: {w}");
         }
         if r.written {
-            println!("wrote {}{}", r.output.display(), if r.lock_changed { " and stack.lock" } else { "" });
+            stack::outln!("wrote {}{}", r.output.display(), if r.lock_changed { " and stack.lock" } else { "" });
         }
     })
 }
@@ -1270,36 +1272,38 @@ fn note(line: std::fmt::Arguments) {
     let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("{line}\n"));
 }
 
-/// Write all of `bytes` to `fd` with `write(2)` itself: no buffer that could deliver them later,
-/// and every error the system reports comes back. std's `Stdout` is not used for results because
-/// it reports success for a descriptor that is not open for writing (it discards `EBADF`), and
-/// because its line buffer keeps what a failed write left behind and flushes it at exit, after
-/// the failure was reported.
-///
-/// A short write continues and `EINTR` retries. Anything else ends the write, including `EAGAIN`
-/// from a non-blocking descriptor that is full: whoever made stdout non-blocking asked that
-/// writers not wait, std's `write_all` fails there too, and waiting would hold a timed command
-/// past its deadline for a reader that may never come. No write is repeated after an error, so
-/// nothing can follow a reported failure; at most a prefix was written before it.
-fn write_fd(fd: std::os::fd::RawFd, mut bytes: &[u8]) -> std::io::Result<()> {
-    while !bytes.is_empty() {
-        // Darwin refuses a single write of more than `INT_MAX` bytes.
-        let len = bytes.len().min(i32::MAX as usize - 1);
-        // SAFETY: `bytes` is valid for `len` bytes, and `write` only reads them.
-        let written = unsafe { libc::write(fd, bytes.as_ptr().cast(), len) };
-        match written {
-            n if n > 0 => bytes = &bytes[n as usize..],
-            0 => return Err(std::io::ErrorKind::WriteZero.into()),
-            _ => {
-                let e = std::io::Error::last_os_error();
-                if e.kind() != std::io::ErrorKind::Interrupted {
-                    return Err(e);
-                }
-            }
-        }
+/// The exit code of a command whose only product is its text for people: like an undelivered
+/// `--json` result, text stdout could not take turns success into 70 (the failure was said on
+/// stderr when it happened); a call that failed anyway keeps its own code.
+fn printed(code: ExitCode) -> ExitCode {
+    if stack::out::failed() && code == ExitCode::SUCCESS {
+        ExitCode::from(contract::exit::ERROR)
+    } else {
+        code
     }
-    Ok(())
 }
+
+/// Commands whose only product, without `--json`, is what they print: a failed write to stdout
+/// fails them (see [`printed`]). Every other command did its work whatever stdout took, and
+/// keeps that work's exit code.
+fn text_only(cmd: &Cmd) -> bool {
+    matches!(
+        cmd,
+        Cmd::Inspect { .. }
+            | Cmd::Skill { .. }
+            | Cmd::Status { .. }
+            | Cmd::Logs { .. }
+            | Cmd::Ps { .. }
+            | Cmd::Env { .. }
+            | Cmd::Doctor
+            | Cmd::Gc { dry_run: true, watch: false, .. }
+            | Cmd::Setup { gc_agent: true, print: true, .. }
+            | Cmd::Snapshot { action: SnapshotCmd::List }
+    )
+}
+
+/// Shared with text for people on stdout.
+use stack::out::write_fd;
 
 /// Set by the first JSON result that could not be written. Nothing is written to stdout after it.
 static RESULT_UNDELIVERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

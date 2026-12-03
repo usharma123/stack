@@ -27,6 +27,7 @@ pub mod manifest;
 pub mod mcp;
 pub mod mounts;
 pub mod oci;
+pub mod out;
 pub mod pgtemplate;
 pub mod ports;
 pub mod process;

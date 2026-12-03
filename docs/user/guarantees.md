@@ -171,7 +171,9 @@ the lease is kept and `owner_unknown` says
   cannot start) are dropped and counted internally (not shown in CLI or MCP results) rather than
   accumulating blocked threads.
   Outside deferred shutdown and cancelled-call warnings, normal CLI stderr diagnostics and
-  stdout/MCP responses assume writable output streams; a closed stderr does not change the exit
+  MCP responses assume writable output streams. A CLI write to stdout that fails (`--json` result
+  or text for people) never panics and is followed by nothing more on stdout; see
+  [commands](commands.md) for the exit status. A closed stderr does not change the exit
   status of a plain `exec` or `run` (124 on timeout, the command's code otherwise) or of a
   reported error, though a full stderr pipe can still block its diagnostics.
   **Limits:** `cleanup.status: "confirmed"` means two consecutive complete scans of the process

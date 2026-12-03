@@ -578,7 +578,7 @@ pub fn human_bytes(bytes: u64) -> String {
 /// `ps` for people: one line per checkout, one aligned line per service under it.
 pub fn print_ps(report: &PsReport) {
     if report.checkouts.is_empty() {
-        println!("no checkouts recorded on this machine");
+        crate::outln!("no checkouts recorded on this machine");
         return;
     }
     let width = |f: &dyn Fn(&ServiceRow) -> usize| report.checkouts.iter().flat_map(|c| &c.services).map(f).max().unwrap_or(0);
@@ -620,9 +620,9 @@ pub fn print_ps(report: &PsReport) {
         if c.reclaimable {
             line.push_str("  reclaimable by `stack gc`");
         }
-        println!("{line}");
+        crate::outln!("{line}");
         if !c.watch_changed.is_empty() {
-            println!("  watch changed: {} (run `stack restart --changed` in it)", c.watch_changed.join(", "));
+            crate::outln!("  watch changed: {} (run `stack restart --changed` in it)", c.watch_changed.join(", "));
         }
         for r in &c.services {
             let live = match (r.pid_alive, r.port_accepting) {
@@ -646,11 +646,11 @@ pub fn print_ps(report: &PsReport) {
                 let size = r.data_bytes.map(human_bytes).unwrap_or_else(|| "-".into());
                 row.push_str(&format!("  {size:>9}  {dir}"));
             }
-            println!("{}", row.trim_end());
+            crate::outln!("{}", row.trim_end());
         }
     }
     let t = &report.totals;
-    println!(
+    crate::outln!(
         "{} checkout(s), {} running; {} service(s), {} live; {} port(s) reserved; {} of data ({} reclaimable)",
         t.checkouts,
         t.running,
@@ -660,7 +660,7 @@ pub fn print_ps(report: &PsReport) {
         human_bytes(t.data_bytes),
         human_bytes(t.reclaimable_bytes)
     );
-    println!("liveness only; run `stack status` in a checkout to verify its services");
+    crate::outln!("liveness only; run `stack status` in a checkout to verify its services");
 }
 
 // ---- fleet status, logs and down ------------------------------------------------------------
@@ -871,7 +871,7 @@ pub fn down(state: &Path, cache: &Path, filter: &FleetFilter, stop_supervisor: b
 /// A fleet status for people: a line per checkout, and one per service that did not verify.
 pub fn print_fleet_status(r: &FleetStatusReport) {
     if r.checkouts.is_empty() {
-        println!("no checkout matches");
+        crate::outln!("no checkout matches");
         return;
     }
     for c in &r.checkouts {
@@ -882,21 +882,19 @@ pub fn print_fleet_status(r: &FleetStatusReport) {
             (Some(s), _) => format!("NOT HEALTHY{}", if s.stale { " (stale: compiled configuration changed)" } else { "" }),
             (None, None) => unreachable!("a status or an error"),
         };
-        println!("{}  [{}]  {what}", c.checkout.path.display(), c.checkout.name());
+        crate::outln!("{}  [{}]  {what}", c.checkout.path.display(), c.checkout.name());
         for check in c.status.iter().filter(|s| s.started).flat_map(|s| &s.checks) {
             if let Some(reason) = &check.reason {
-                println!("  {:<12} NOT READY  {reason}", check.service);
+                crate::outln!("  {:<12} NOT READY  {reason}", check.service);
             }
         }
     }
-    println!("{} checkout(s): {} started, {} healthy", r.total, r.running, r.healthy);
+    crate::outln!("{} checkout(s): {} started, {} healthy", r.total, r.running, r.healthy);
 }
 
 /// Fleet logs for people: each line prefixed `[<branch or directory>:<service>]`; what could
 /// not be read on stderr. Fails when stdout does.
 pub fn print_fleet_logs(r: &FleetLogsReport) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut out = std::io::stdout().lock();
     for c in &r.checkouts {
         let name = c.checkout.name();
         if let Some(e) = &c.error {
@@ -914,17 +912,17 @@ pub fn print_fleet_logs(r: &FleetLogsReport) -> std::io::Result<()> {
         };
         for (service, lines) in services {
             for line in lines {
-                writeln!(out, "[{name}:{service}] {line}")?;
+                crate::out::try_print(format_args!("[{name}:{service}] {line}\n"))?;
             }
         }
     }
-    out.flush()
+    Ok(())
 }
 
 /// A fleet down for people: a line per checkout and a total.
 pub fn print_fleet_down(r: &FleetDownReport) {
     if r.checkouts.is_empty() {
-        println!("no checkout matches");
+        crate::outln!("no checkout matches");
         return;
     }
     for c in &r.checkouts {
@@ -933,14 +931,14 @@ pub fn print_fleet_down(r: &FleetDownReport) {
             (Some(d), _) => format!("stopped {} service(s); {}", d.stopped.len(), if d.confirmed { "confirmed" } else { "NOT confirmed" }),
             (None, None) => unreachable!("a report or an error"),
         };
-        println!("{}  [{}]  {what}", c.checkout.path.display(), c.checkout.name());
+        crate::outln!("{}  [{}]  {what}", c.checkout.path.display(), c.checkout.name());
         if let Some(purge) = c.down.as_ref().and_then(|d| d.purge.as_ref()) {
             for d in &purge.data {
-                println!("  {} {}: {}", if d.kept { "kept" } else { "data" }, d.service, d.outcome);
+                crate::outln!("  {} {}: {}", if d.kept { "kept" } else { "data" }, d.service, d.outcome);
             }
         }
     }
-    println!("{} checkout(s) stopped and confirmed, {} failed", r.confirmed, r.failed);
+    crate::outln!("{} checkout(s) stopped and confirmed, {} failed", r.confirmed, r.failed);
 }
 
 // ---- mv ------------------------------------------------------------------------------------
@@ -1361,16 +1359,16 @@ fn undo_moves(done: &[(datadirs::Entry, PathBuf)]) {
 }
 
 pub fn print_mv(r: &MvReport) {
-    println!("moved {} -> {}", r.from.display(), r.to.display());
+    crate::outln!("moved {} -> {}", r.from.display(), r.to.display());
     if let Some(id) = &r.session {
-        println!("session {id}");
+        crate::outln!("session {id}");
     }
-    println!("{} port reservation(s), {} identity token(s)", r.ports, r.identity_tokens);
+    crate::outln!("{} port reservation(s), {} identity token(s)", r.ports, r.identity_tokens);
     for d in &r.data {
-        println!("data {}: {} -> {}", d.service, d.from.display(), d.to.display());
+        crate::outln!("data {}: {} -> {}", d.service, d.from.display(), d.to.display());
     }
     for n in &r.notes {
-        println!("note: {n}");
+        crate::outln!("note: {n}");
     }
 }
 

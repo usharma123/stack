@@ -306,15 +306,13 @@ pub fn fetch(ctx: &Ctx, q: &Query) -> Result<Logs> {
 /// Lines for people, prefixed with the service when several are shown. Fails when stdout
 /// does, such as a pipe whose reader is gone.
 pub fn print_lines(service: &str, width: Option<usize>, lines: &[String]) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut out = std::io::stdout().lock();
     for line in lines {
         match width {
-            Some(w) => writeln!(out, "{service:<w$} | {line}")?,
-            None => writeln!(out, "{line}")?,
+            Some(w) => crate::out::try_print(format_args!("{service:<w$} | {line}\n"))?,
+            None => crate::out::try_print(format_args!("{line}\n"))?,
         }
     }
-    out.flush()
+    Ok(())
 }
 
 /// Lines of `cur` written after the ones `prev` ended with. Both are windows of one output, and

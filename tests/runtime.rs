@@ -8459,3 +8459,86 @@ fn a_supervisor_record_of_a_newer_stack_is_refused_and_left_as_it_is() {
     fs::write(&state_file, &written).unwrap();
     fixture.ok(&["down"]);
 }
+
+/// How a text command's stdout is broken before Stack starts.
+#[derive(Clone, Copy, Debug)]
+enum BrokenStdout {
+    /// Descriptor 1 closed in the child before exec.
+    Closed,
+    /// A pipe whose reader was closed before the child was spawned: every write fails (EPIPE).
+    ReaderGone,
+    /// A file open for reading only: every write fails (EBADF, which std's stdout hides).
+    ReadOnly,
+}
+
+/// Run `args` without `--json` and with stdout broken as `how`, returning the exit status and
+/// what Stack said on stderr, which must not be a panic.
+fn text_into(fixture: &Fixture, args: &[&str], how: BrokenStdout) -> (std::process::ExitStatus, String) {
+    use std::os::unix::process::CommandExt;
+    let mut command = fixture.command(args);
+    command.stdin(Stdio::null()).stderr(Stdio::piped());
+    match how {
+        BrokenStdout::Closed => {
+            command.stdout(Stdio::null());
+            // SAFETY: close is async-signal-safe.
+            unsafe {
+                command.pre_exec(|| {
+                    libc::close(libc::STDOUT_FILENO);
+                    Ok(())
+                })
+            };
+        }
+        BrokenStdout::ReaderGone => {
+            let (reader, writer) = std::io::pipe().unwrap();
+            drop(reader);
+            command.stdout(writer);
+        }
+        BrokenStdout::ReadOnly => {
+            let sentinel = fixture.dir.path().join("read-only-stdout");
+            fs::write(&sentinel, "sentinel\n").unwrap();
+            command.stdout(fs::File::open(&sentinel).unwrap());
+        }
+    }
+    let run = command.output().unwrap();
+    let said = String::from_utf8_lossy(&run.stderr).into_owned();
+    assert!(!said.contains("panicked"), "{args:?} {how:?}: {said}");
+    assert_ne!(run.status.code(), Some(101), "{args:?} {how:?}: {said}");
+    (run.status, said)
+}
+
+#[test]
+fn text_output_stdout_cannot_take_never_panics() {
+    let fixture = Fixture::new();
+    // Commands whose only product is their text, each of which succeeds into a pipe.
+    let text: &[&[&str]] = &[
+        &["hook", "direnv"],
+        &["completions", "bash"],
+        &["errors"],
+        &["errors", "--markdown"],
+        &["ps"],
+        &["status"],
+        &["snapshot", "list"],
+    ];
+    for args in text {
+        let out = fixture.command(args).stdin(Stdio::null()).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(!out.stdout.is_empty(), "{args:?}");
+        // A closed descriptor 1 is reopened on /dev/null when Stack starts: the text is
+        // discarded, as it was asked to be, and that is success.
+        let (status, said) = text_into(&fixture, args, BrokenStdout::Closed);
+        assert_eq!(status.code(), Some(0), "{args:?}: {said}");
+        // Text that cannot be delivered fails the call, as an undelivered `--json` result does:
+        // exit 70, said once on stderr.
+        for how in [BrokenStdout::ReaderGone, BrokenStdout::ReadOnly] {
+            let (status, said) = text_into(&fixture, args, how);
+            assert_eq!(status.code(), Some(70), "{args:?} {how:?}: {said}");
+            assert_eq!(said.matches("error[io]: cannot write to stdout").count(), 1, "{args:?} {how:?}: {said}");
+        }
+    }
+    // A command that did its work keeps that work's exit code; the lost text is still said.
+    for how in [BrokenStdout::ReaderGone, BrokenStdout::ReadOnly] {
+        let (status, said) = text_into(&fixture, &["down"], how);
+        assert_eq!(status.code(), Some(0), "{how:?}: {said}");
+        assert!(said.contains("error[io]: cannot write to stdout"), "{how:?}: {said}");
+    }
+}

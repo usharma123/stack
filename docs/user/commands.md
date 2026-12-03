@@ -87,6 +87,15 @@ one that failed. And a stdout closed
 outright (`>&-`) is, by the time Stack runs, `/dev/null`: the write succeeds, as it does for
 `>/dev/null`.
 
+Text for people (without `--json`) follows the same rule. A write to stdout that fails (a pipe
+whose reader is gone, as in `stack ps | head -1` once `head` has exited, or a descriptor open
+only for reading) is said once on stderr as `error[io]: cannot write to stdout: ...`, and
+nothing more is written to stdout. A command whose only product is its text (`hook`,
+`completions`, `errors`, `env`, `inspect`, `skill`, `status`, `ps`, `logs`, `doctor`,
+`gc --dry-run`, `snapshot list`, `setup --gc-agent --print`) then exits 70 where it would have
+exited 0, and keeps its own code otherwise. A command that did work (`up`, `down`, `exec`,
+`gc`, ...) keeps the exit code of that work. `logs --follow` stops at the first failed write.
+
 ## Which command does what
 
 `compile`, `install` and `up` overlap: each does everything the one before it does, then more.

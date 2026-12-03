@@ -3028,7 +3028,7 @@ fn warm_template(p: &Preset, pinned: Option<&str>, templates: Option<&Path>, bud
     let marker = crate::pgtemplate::stopped().map_or(marker, Err);
     match marker.and_then(|marker| crate::pgtemplate::warm(templates, &marker, &env)) {
         Ok(warmed) => {
-            println!("{}", serde_json::to_string(&warmed).expect("the outcome serializes"));
+            crate::outln!("{}", serde_json::to_string(&warmed).expect("the outcome serializes"));
             0
         }
         Err(e) => {
