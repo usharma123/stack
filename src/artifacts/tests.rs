@@ -608,6 +608,12 @@ fn mises_reasons_for_a_generated_variant_are_kept() {
     assert!(r.is_empty(), "{r:?}");
 }
 
+#[test]
+fn a_mise_lock_stack_cannot_read_is_reported_at_its_line_and_column() {
+    let e = capture("lockfile_version = 3\n[[tools.jq]]\nversion = \"1.7.1\"\nversion = \"1.8.0\"\n").unwrap_err();
+    assert_eq!(e, "line 4, column 1: duplicate key");
+}
+
 /// The bytes of the lock mise reads and of a scratch root's seed are pinned: mise reads them,
 /// so a change of TOML library that changes them must be deliberate.
 #[test]

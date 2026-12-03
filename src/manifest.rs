@@ -412,16 +412,37 @@ fn parse_shown<T: serde::de::DeserializeOwned>(text: &str, untrusted: bool) -> s
     toml::from_str(text).map_err(|e| {
         let raw = e.message().trim_end();
         let message = if untrusted { crate::error::shown_archive_text(raw) } else { raw.to_string() };
-        // Only a key missing from the document itself has no place in the text to show; it is
-        // reported at an empty span. Every other error, syntax errors included, is located,
-        // even one spanning the whole document: a key missing from a table points at the table.
-        let whole_document = raw.starts_with("missing field ") && e.span().is_some_and(|span| span.is_empty());
-        let at = e.span().filter(|_| !whole_document).map(|span| match untrusted {
-            true => locate_shown(text, span.start, true),
-            false => locate(text, span.start),
-        });
-        ParseFailure { at, message }
+        ParseFailure { at: error_location(text, &e, untrusted), message }
     })
+}
+
+/// Where a TOML error is in `text`. Only a key missing from the document itself has no place
+/// in the text to show; it is reported at an empty span. Every other error, syntax errors
+/// included, is located, even one spanning the whole document: a key missing from a table
+/// points at the table.
+fn error_location(text: &str, e: &toml::de::Error, untrusted: bool) -> Option<Location> {
+    let whole_document = e.message().starts_with("missing field ") && e.span().is_some_and(|span| span.is_empty());
+    e.span().filter(|_| !whole_document).map(|span| match untrusted {
+        true => locate_shown(text, span.start, true),
+        false => locate(text, span.start),
+    })
+}
+
+/// The line and column of a TOML error in a file whose errors are reported without an
+/// excerpt. Some parser messages name neither the key nor its table (a duplicate key is only
+/// "duplicate key"): the location says which.
+pub(crate) fn error_line_column(text: &str, e: &toml::de::Error) -> Option<(usize, usize)> {
+    error_location(text, e, false).map(|at| (at.line, at.column))
+}
+
+/// A TOML error's message, after its line and column when it has them, for a sentence about
+/// a file: `line 3, column 1: duplicate key`.
+pub(crate) fn located_message(text: &str, e: &toml::de::Error) -> String {
+    let message = e.message().trim();
+    match error_line_column(text, e) {
+        Some((line, column)) => format!("line {line}, column {column}: {message}"),
+        None => message.to_string(),
+    }
 }
 
 impl ParseFailure {
@@ -521,13 +542,13 @@ mod tests {
 
     #[test]
     fn project_syntax_errors_render_as_written() {
-        // The project's own file is the reader's: the parser's line breaks and the excerpt are
-        // shown as they always were, byte for byte.
+        // The project's own file is the reader's: the parser's message and the excerpt are
+        // shown as written, byte for byte. A missing token is shown where it belongs.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(PROJECT_FILE);
         for (text, expected) in [
-            ("[project\nname = 'x'\n", "1:9: invalid table header\nexpected `.`, `]`\n  |\n1 | [project\n  |         ^"),
-            ("[project]\nname = \n", "2:8: invalid string\nexpected `\"`, `'`\n  |\n2 | name = \n  |        ^"),
+            ("[project\nname = 'x'\n", "1:9: unclosed table, expected `]`\n  |\n1 | [project\n  |         ^"),
+            ("[project]\nname = \n", "2:8: string values must be quoted, expected literal string\n  |\n2 | name = \n  |        ^"),
         ] {
             fs::write(&path, text).unwrap();
             let err = read_project(dir.path()).unwrap_err();
@@ -557,7 +578,7 @@ mod tests {
         let at = f.at.unwrap();
         assert_eq!((at.line, at.column), (3, 14));
         assert_eq!(at.excerpt, "  |\n3 | [services.api\n  |              ^");
-        assert!(f.message.contains("invalid table header"), "{}", f.message);
+        assert_eq!(f.message, "unclosed table, expected `]`");
     }
 
     #[test]
@@ -578,21 +599,25 @@ mod tests {
 
     #[test]
     fn errors_at_the_start_of_a_short_document_are_located_in_projects_and_bundles() {
+        // An error that names what is missing points where it belongs: after `@`, read as a
+        // key, an `=`; after `[`, the table's name.
         for (text, message, column) in [
-            ("@", "invalid key", 1),
-            ("@\n", "invalid key", 1),
-            ("[", "invalid table header", 1),
+            ("@", "key with no value, expected `=`", 2),
+            ("@\n", "key with no value, expected `=`", 2),
+            ("[", "unquoted keys cannot be empty", 2),
+            ("@ = 1", "invalid unquoted key", 1),
             ("x = 1", "unknown field `x`", 1),
         ] {
             for (kind, f) in [("project", failure(text)), ("bundle", parse::<BundleManifest>(text).unwrap_err())] {
                 assert!(f.message.contains(message), "{kind} {text:?}: {f:?}");
                 let at = f.at.as_ref().unwrap_or_else(|| panic!("{kind} {text:?} lost its location: {f:?}"));
                 assert_eq!((at.line, at.column), (1, column), "{kind} {text:?}");
-                assert_eq!(at.excerpt, format!("  |\n1 | {}\n  | ^", text.trim_end()), "{kind} {text:?}");
+                let pad = " ".repeat(column - 1);
+                assert_eq!(at.excerpt, format!("  |\n1 | {}\n  | {pad}^", text.trim_end()), "{kind} {text:?}");
                 let path = Path::new("/p/stack.toml");
                 let e = f.into_error("manifest_invalid", path, None);
-                assert!(e.message.starts_with("/p/stack.toml:1:1: "), "{kind} {text:?}: {}", e.message);
-                assert_eq!((e.details[0]["line"].as_u64(), e.details[0]["column"].as_u64()), (Some(1), Some(1)));
+                assert!(e.message.starts_with(&format!("/p/stack.toml:1:{column}: ")), "{kind} {text:?}: {}", e.message);
+                assert_eq!((e.details[0]["line"].as_u64(), e.details[0]["column"].as_u64()), (Some(1), Some(column as u64)));
             }
         }
     }
@@ -614,6 +639,77 @@ mod tests {
         let at = f.at.unwrap();
         assert_eq!((at.line, at.column), (2, 15), "{at:?}");
         assert_eq!(at.excerpt, format!("  |\n2 | NAME = \"ünï✓\" x\n  | {}^", " ".repeat(14)));
+    }
+
+    #[test]
+    fn syntax_errors_are_located_across_lines_line_endings_tabs_and_wide_characters() {
+        // Each caret is where the reader fixes the file: where the missing token belongs, or
+        // under the duplicate. A CR is never shown, a tab is kept so the caret lines up, and a
+        // column counts characters, not bytes.
+        for (text, message, line, column, excerpt) in [
+            ("x = [1, 2\n", "unclosed array, expected `]`", 1, 10, "1 | x = [1, 2\n  |          ^"),
+            ("x = 'a'\r\ny =\r\n", "string values must be quoted, expected literal string", 2, 4, "2 | y =\n  |    ^"),
+            ("\tx = @\n", "string values must be quoted, expected literal string", 1, 6, "1 | \tx = @\n  | \t    ^"),
+            ("x = '日本' @\n", "unexpected key or value, expected newline, `#`", 1, 10, "1 | x = '日本' @\n  |          ^"),
+            ("[project", "unclosed table, expected `]`", 1, 9, "1 | [project\n  |         ^"),
+            ("x = 1\n\n\n@\n", "key with no value, expected `=`", 4, 2, "4 | @\n  |  ^"),
+            ("[env]\nA = '1'\nA = '2'\n", "duplicate key", 3, 1, "3 | A = '2'\n  | ^"),
+            ("[env]\nA = '1'\n[env]\n", "duplicate key", 3, 2, "3 | [env]\n  |  ^"),
+        ] {
+            let f = failure(text);
+            assert_eq!(f.message, message, "{text:?}");
+            let at = f.at.unwrap_or_else(|| panic!("{text:?} lost its location"));
+            assert_eq!((at.line, at.column), (line, column), "{text:?}");
+            assert_eq!(at.excerpt, format!("  |\n{excerpt}"), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn toml_1_1_syntax_reads_in_projects_and_bundles() {
+        // Multi-line inline tables with a trailing comma, and the `\e` and `\xHH` escapes. A
+        // file that uses them cannot be read by Stack 0.1.27 or older.
+        let tables = "[tools]\nrust = {\n  version = \"1.93\",\n  mr_boxington = true,\n}\n[env]\nESC = \"\\e[0m\"\nHEX = \"\\x41\\x7f\"\n";
+        let project: ProjectManifest = parse(tables).unwrap();
+        let bundle: BundleManifest = parse_untrusted(&format!("[bundle]\nname = 'b'\n{tables}")).unwrap();
+        for (tools, env) in [(&project.tools, &project.env), (&bundle.tools, &bundle.env)] {
+            let rust = crate::tool::ToolSpec::parse("rust", &tools["rust"], "stack.toml").unwrap();
+            assert_eq!(rust.version, "1.93");
+            assert_eq!(rust.options.get("mr_boxington"), Some(&crate::tool::OptionValue::Bool(true)));
+            assert_eq!(env["ESC"], "\u{1b}[0m");
+            assert_eq!(env["HEX"], "A\u{7f}");
+        }
+    }
+
+    #[test]
+    fn control_characters_spelled_with_the_new_escapes_stay_escaped_in_bundle_errors() {
+        let err = parse_bundle(Some(b"[bundle]\nname = 'b'\n\"\\e]52;c;x\\x07\" = 1\n"), Path::new("/cache/oci-x"), "oci:x").unwrap_err();
+        assert_eq!(err.code, "bundle_invalid");
+        assert!(!err.message.chars().any(|c| c.is_control() && c != '\n'), "{:?}", err.message);
+        assert!(err.message.contains("unknown field `\\u{1b}]52;c;x\\u{7}`"), "{}", err.message);
+    }
+
+    #[test]
+    fn datetimes_are_still_refused_where_a_string_version_or_port_is_expected() {
+        // TOML 1.1 makes the seconds optional, so `07:32` is now a time rather than a syntax
+        // error; it is refused as every other datetime was.
+        for value in ["07:32", "1979-05-27T07:32", "1979-05-27 07:32:00", "1979-05-27T07:32:00Z"] {
+            let f = failure(&format!("[env]\nA = {value}\n"));
+            assert_eq!(f.message, "invalid type: map, expected a string", "{value}");
+            assert_eq!(f.at.map(|at| (at.line, at.column)), Some((2, 5)), "{value}");
+            let f = parse_untrusted::<BundleManifest>(&format!("[bundle]\nname = 'b'\nversion = {value}\n")).unwrap_err();
+            assert_eq!(f.message, "invalid type: map, expected a string", "{value}");
+
+            let project: ProjectManifest = parse(&format!("[tools]\nnode = {value}\nrust = {{ version = {value} }}\n")).unwrap();
+            let refused = |name: &str| crate::tool::ToolSpec::parse(name, &project.tools[name], "stack.toml").unwrap_err().message;
+            assert!(refused("node").ends_with("found datetime"), "{value}: {}", refused("node"));
+            assert!(refused("rust").ends_with("`version` must be a string, found datetime"), "{value}: {}", refused("rust"));
+
+            let project: ProjectManifest = parse(&format!("[services.s]\nrun = 'x'\nport = {value}\n")).unwrap();
+            let e = project.services["s"].validate("s", "stack.toml").unwrap_err();
+            // Shown in TOML's own spelling (a space before the time is written `T`).
+            let shown = value.replace(' ', "T");
+            assert_eq!(e.message, format!("service 's' in stack.toml has port {shown}; use \"auto\" or 1-65535"));
+        }
     }
 
     #[test]

@@ -925,7 +925,7 @@ fn malformed_manifests_are_located_by_file_line_and_column() {
     let err = sb.compile(&root, Mode::UseLock).unwrap_err();
     assert_eq!(err.code, "manifest_invalid");
     let file = root.join("stack.toml");
-    assert!(err.message.starts_with(&format!("{}:3:14: invalid table header", file.display())), "{}", err.message);
+    assert!(err.message.starts_with(&format!("{}:3:14: unclosed table, expected `]`", file.display())), "{}", err.message);
     assert!(err.message.ends_with("3 | [services.api\n  |              ^"), "{}", err.message);
     assert_eq!((err.details[0]["line"].as_u64(), err.details[0]["column"].as_u64()), (Some(3), Some(14)));
 

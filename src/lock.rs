@@ -127,8 +127,10 @@ pub fn read(root: &Path) -> Result<Option<Lockfile>> {
         return Ok(None);
     }
     let text = fs::read_to_string(&path).map_err(|e| io_error(path.display(), e))?;
-    let lock: Lockfile = toml::from_str(&text)
-        .map_err(|e| StackError::new("lock_invalid", format!("{LOCK_FILE}: {}", e.message())))?;
+    let lock: Lockfile = toml::from_str(&text).map_err(|e| {
+        let at = crate::manifest::error_line_column(&text, &e).map(|(line, column)| format!(":{line}:{column}")).unwrap_or_default();
+        StackError::new("lock_invalid", format!("{LOCK_FILE}{at}: {}", e.message()))
+    })?;
     if ![LOCK_VERSION, V2, LEGACY_VERSION].contains(&lock.version) {
         return Err(StackError::new(
             "lock_invalid",
@@ -272,6 +274,30 @@ checksum = "sha256:f109"
             let e = crate::artifacts::validate(lock.provider_lock.as_ref().unwrap(), &[]).unwrap_err();
             assert_eq!(e.code, "lock_invalid", "{bad}: {e:?}");
         }
+    }
+
+    #[test]
+    fn errors_name_the_line_and_column_unless_about_the_whole_file() {
+        // A merge can leave a key twice; the parser's message does not say which.
+        let e = parse("version = 3\n\n[[tool]]\nname = \"jq\"\nname = \"yq\"\n").unwrap_err();
+        assert_eq!((e.code, e.message.as_str()), ("lock_invalid", "stack.lock:5:1: duplicate key"));
+        let e = parse("version = 3\n[provider_lock\n").unwrap_err();
+        assert_eq!(e.message, "stack.lock:2:15: unclosed table, expected `]`");
+        let e = parse("written_by = \"stack 0.1.27\"\n").unwrap_err();
+        assert_eq!(e.message, "stack.lock: missing field `version`");
+    }
+
+    #[test]
+    fn toml_1_1_syntax_is_read_and_written_back_as_toml_1_0() {
+        // Hand-edited with TOML 1.1 syntax, a lock is read; Stack writes it back in the syntax
+        // Stack 0.1.27 and mise read: `\u001B` escapes and one-line inline tables.
+        let text = "version = 3\n[[tool]]\nname = \"rust\"\nrequested = \"1\"\nresolved = \"1.93.1\"\noptions = {\n  pubkey = \"k\\e\\x41\",\n}\n";
+        let lock = parse(text).unwrap();
+        assert_eq!(lock.tools[0].options.get("pubkey"), Some(&crate::tool::OptionValue::String("k\u{1b}A".into())));
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), &lock).unwrap();
+        let written = fs::read_to_string(dir.path().join(LOCK_FILE)).unwrap();
+        assert!(written.ends_with("[tool.options]\npubkey = \"k\\u001BA\"\n"), "{written}");
     }
 
     /// Every shape a lock holds, as stack 0.1.27 (toml 0.8) read it: bundles of each source
