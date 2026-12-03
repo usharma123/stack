@@ -175,7 +175,10 @@ the lease is kept and `owner_unknown` says
   or text for people) never panics and is followed by nothing more on stdout; see
   [commands](commands.md) for the exit status. A closed stderr does not change the exit
   status of a plain `exec` or `run` (124 on timeout, the command's code otherwise) or of a
-  reported error, though a full stderr pipe can still block its diagnostics.
+  reported error. A full stderr whose reader does not read holds the CLI's diagnostics for 2 s
+  at most in all per process; what did not fit by then is dropped, and the exit status is
+  unchanged (another writer filling the same pipe between Stack's `poll` and its write can
+  still block one).
   **Limits:** `cleanup.status: "confirmed"` means two consecutive complete scans of the process
   table (assuming a stable `/proc` view on Linux) observed no remaining live processes or thread
   groups in the session within the sweep's limits (reducing a fork race, though two clean

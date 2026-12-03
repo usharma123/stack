@@ -770,7 +770,7 @@ fn main() -> ExitCode {
                 stack::outln!("stopped {} service(s); confirmed", r.stopped.len());
                 for w in &r.warnings {
                     // Not `eprintln!`: a closed stderr must not abort a stop that is already done.
-                    let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("warning: {w}\n"));
+                    stack::out::write_stderr_bounded(format!("warning: {w}\n").as_bytes());
                 }
                 for record in &r.removed_unreadable {
                     stack::outln!("removed unreadable session record {}", record.display());
@@ -1269,9 +1269,10 @@ fn run_command(
 }
 
 /// `eprintln!` that cannot panic. A closed or failing stderr must not turn the exit status of a
-/// command that ran (124 on timeout, its own code otherwise) into a panic's 101.
+/// command that ran (124 on timeout, its own code otherwise) into a panic's 101, and a full one
+/// holds it for a bounded time only (see [`stack::out::write_stderr_bounded`]).
 fn note(line: std::fmt::Arguments) {
-    let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("{line}\n"));
+    stack::out::write_stderr_bounded(format!("{line}\n").as_bytes());
 }
 
 /// The exit code of a command whose only product is its text for people: like an undelivered
@@ -1388,7 +1389,7 @@ fn exec(ctx: &Ctx, plan: session::ExecPlan, timeout: Option<Duration>) -> Result
     }
     command.args(&plan.args).envs(&plan.env).current_dir(plan.dir.as_deref().unwrap_or(&ctx.root));
     let start_error = |e: std::io::Error| mcp::exec_failed(&plan.program, "start", e);
-    // A warning above can block on stderr past the deadline: launch nothing then.
+    // A warning above can wait on a full stderr past the deadline: launch nothing then.
     if let Some(timeout) = timeout.filter(|_| stack::process::expired()) {
         return Err(session::not_started(timeout, "raise --timeout"));
     }

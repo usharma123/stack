@@ -2260,7 +2260,8 @@ fn exit_within(mut child: std::process::Child, stderr: &mut std::io::PipeReader,
 
 /// The shutdown flush that once followed a failed result: stdout is a full non-blocking pipe
 /// with room for part of the result, emptied only after Stack has begun writing, while a full
-/// stderr keeps Stack from exiting until stdout has been emptied.
+/// stderr keeps Stack from exiting until stdout has been emptied (for up to the 2 s a full stderr
+/// can hold a diagnostic).
 ///
 /// The test process never blocks on a pipe (its ends are non-blocking and sized from what the
 /// pipe actually took), and both waits are bounded: 60 s for the first bytes, 60 s for the exit
@@ -2403,39 +2404,74 @@ fn a_json_gc_watch_stops_when_its_reader_is_gone() {
 
 #[test]
 fn a_deadline_spent_blocked_on_stderr_before_launch_starts_nothing() {
-    use std::io::{Read, Write};
-    use std::os::fd::AsRawFd;
     let fixture = Fixture::new();
     let marker = fixture.dir.path().join("ran");
-    // A stderr pipe already full: Stack's pre-run note blocks until it is drained.
-    let (mut reader, mut writer) = std::io::pipe().unwrap();
-    // SAFETY: fcntl on a descriptor this test owns.
-    let flags = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_GETFL) };
-    unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) };
-    let mut filled = 0;
-    while let Ok(n) = writer.write(&[b'x'; 4096]) {
-        filled += n;
-    }
-    unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETFL, flags) };
+    // A stderr pipe already full, whose reader stays open and never reads: Stack's pre-run note
+    // waits for room for its bound (2 s), longer than the 1 s the command has.
+    let (_reader, mut writer) = std::io::pipe().unwrap();
+    fill(&mut writer);
+    set_nonblocking(&writer, false);
     let script = format!("touch {}", marker.display());
-    let mut child = fixture
-        .command(&["exec", "--up", "--timeout", "4s", "--", "sh", "-c", &script])
+    let started = Instant::now();
+    let child = fixture
+        .command(&["exec", "--up", "--timeout", "1s", "--", "sh", "-c", &script])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(writer)
         .spawn()
         .unwrap();
-    // Planning (an `up` with no services) has 4 s to reach the blocked note; drained after 5 s.
-    thread::sleep(Duration::from_secs(5));
-    assert!(child.try_wait().unwrap().is_none(), "Stack did not block on its full stderr");
+    let status = wait_within(child, Duration::from_secs(30));
+    assert!(started.elapsed() >= Duration::from_millis(1900), "Stack did not wait for room on its stderr: {:?}", started.elapsed());
+    assert_eq!(status.code(), Some(124), "{status:?}");
+    assert!(!marker.exists(), "the command ran after its deadline");
+}
+
+/// What `a_deadline_spent_blocked_on_stderr_before_launch_starts_nothing` cannot see, as its
+/// stderr is never read: the note held past the deadline is the pre-run one (planning finished
+/// within the deadline), and once the reader makes room both it and the "nothing ran" error
+/// reach it. The pipe is emptied after the 1 s deadline and before the 2 s a full stderr may
+/// hold a note.
+#[test]
+fn a_pre_run_note_held_past_the_deadline_is_delivered_and_nothing_launches() {
+    use std::io::Read;
+    let fixture = Fixture::new();
+    let marker = fixture.dir.path().join("ran");
+    let session = fixture.dir.path().join("app/.stack/session.json");
+    let (mut reader, mut writer) = std::io::pipe().unwrap();
+    let filled = fill(&mut writer);
+    set_nonblocking(&writer, false);
+    let script = format!("touch {}", marker.display());
+    let started = Instant::now();
+    let mut child = fixture
+        .command(&["exec", "--up", "--timeout", "1s", "--", "sh", "-c", &script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(writer)
+        .spawn()
+        .unwrap();
+    // `--up` has written the session once it is done: the pre-run note comes next, into the
+    // full pipe.
+    while !session.exists() {
+        if started.elapsed() > Duration::from_secs(30) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("`--up` did not finish");
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    let up_done = started.elapsed();
+    assert!(up_done < Duration::from_millis(900), "planning took {up_done:?}: the deadline passed before the note");
+    // Past the deadline, and well inside the 2 s the note may wait from `up_done` on.
+    thread::sleep(Duration::from_millis(1200).max(up_done + Duration::from_millis(100)).saturating_sub(started.elapsed()));
+    assert!(child.try_wait().unwrap().is_none(), "Stack did not wait for room on its stderr");
     let mut prefill = vec![0; filled];
     reader.read_exact(&mut prefill).unwrap();
     let mut said = String::new();
     reader.read_to_string(&mut said).unwrap();
     let status = child.wait().unwrap();
-    assert!(said.contains("ran `stack up` first"), "planning did not finish before the block: {said}");
+    assert!(said.contains("ran `stack up` first"), "planning did not finish before the note: {said}");
     assert_eq!(status.code(), Some(124), "{said}");
-    assert!(said.contains("did not start within 4s; nothing ran"), "{said}");
+    assert!(said.contains("did not start within 1s; nothing ran"), "{said}");
     assert!(!marker.exists(), "the command ran after its deadline");
 }
 
@@ -8546,4 +8582,47 @@ fn text_output_stdout_cannot_take_never_panics() {
     let (status, said) = text_into(&fixture, &["down"], BrokenStdout::ReadOnly);
     assert_eq!(status.code(), Some(0), "{said}");
     assert_eq!(said.matches("error[io]: cannot write to stdout").count(), 1, "{said}");
+}
+
+/// Wait for `child` for at most `limit`, reading none of its output. Past the limit it is killed
+/// and reaped, and the test fails.
+fn wait_within(mut child: std::process::Child, limit: Duration) -> std::process::ExitStatus {
+    let started = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if started.elapsed() > limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("Stack was still running after {limit:?}");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A full stderr whose reader stays open and never reads holds Stack's diagnostics for a bounded
+/// time (2 s per process), then Stack exits with the status it would have had.
+#[test]
+fn a_full_stderr_nobody_reads_does_not_hold_a_commands_exit() {
+    let fixture = Fixture::new();
+    // The timeout report, then a failure report: the exit code each would have had.
+    for (args, code) in [(&["exec", "--timeout", "1s", "--", "sleep", "30"][..], 124), (&["run", "missing"], 70), (&["exec", "--", "/nonexistent/stack-test-command"], 70)] {
+        let (mut reader, mut writer) = std::io::pipe().unwrap();
+        let filled = fill(&mut writer);
+        set_nonblocking(&writer, false);
+        let started = Instant::now();
+        let child = fixture.command(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(writer).spawn().unwrap();
+        let status = wait_within(child, Duration::from_secs(30));
+        let took = started.elapsed();
+        assert_eq!(status.code(), Some(code), "{args:?}: {status:?}");
+        // A second for the timeout, two for the stalled report, and room for a loaded machine.
+        assert!(took < Duration::from_secs(20), "{args:?}: {took:?}");
+        // The reader was alive all along; what Stack wrote, if anything, is no panic.
+        set_nonblocking(&reader, true);
+        let mut said = Vec::new();
+        take(&mut reader, &mut said);
+        let said = String::from_utf8_lossy(&said[filled.min(said.len())..]).into_owned();
+        assert!(!said.contains("panicked"), "{args:?}: {said}");
+    }
 }
