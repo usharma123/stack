@@ -409,6 +409,47 @@ mod tests {
         assert_eq!(left, ["elsewhere", "project"]);
     }
 
+    /// The bytes of a task's copy are pinned: mise reads it, so a change of TOML library that
+    /// changes them must be deliberate.
+    #[test]
+    fn copied_bytes_are_pinned() {
+        let config = "# Generated\n[tools]\nnode = \"24.13.0\"\nrust = { version = \"1.93.1\", mr_boxington = true }\n\n[env]\nASSET = \"{{ config_root }}/x\"\nESC = \"\\u001b[0m\"\n\"a.b\" = \"dotted\"\nMULTI = \"\"\"\none\ntwo\n\"\"\"\n\n[env._]\npath = [\"bin\", \"tools/bin\"]\n\n[tasks.a]\nrun = \"echo a\"\ndescription = \"A \\\"task\\\"\"\n";
+        let planned = |key: &str| (key == "ASSET").then(|| "/planned".to_string());
+        let (copy, declared) = inheriting_planned_env(config.as_bytes(), planned, never, Path::new("/p/stack.toml")).unwrap();
+        assert_eq!(declared, ["ASSET"]);
+        let copy = String::from_utf8(copy).unwrap();
+        assert_eq!(copy, COPIED, "\n{copy}");
+    }
+
+    const COPIED: &str = concat!(
+        "# Copied by stack for one task run, declaring the [env] values the run inherits.\n",
+        "[tools]\n",
+        "node = \"24.13.0\"\n",
+        "\n",
+        "[tools.rust]\n",
+        "version = \"1.93.1\"\n",
+        "mr_boxington = true\n",
+        "\n",
+        "[env]\n",
+        "ASSET = '{{ env[\"ASSET\"] }}'\n",
+        "ESC = \"\\u001B[0m\"\n",
+        "\"a.b\" = \"dotted\"\n",
+        "MULTI = \"\"\"\n",
+        "one\n",
+        "two\n",
+        "\"\"\"\n",
+        "\n",
+        "[env._]\n",
+        "path = [\n",
+        "    \"bin\",\n",
+        "    \"tools/bin\",\n",
+        "]\n",
+        "\n",
+        "[tasks.a]\n",
+        "run = \"echo a\"\n",
+        "description = 'A \"task\"'\n",
+    );
+
     #[test]
     fn planned_env_values_are_declared_as_inherited_and_everything_else_is_kept() {
         let config = "[tools]\nnode = \"24.13.0\"\n\n[env]\nASSET = \"{{ config_source }}/x\"\nKEPT = \"{{ config_root }}\"\nPATH = \"/scalar-bin:{{ env.PATH }}\"\n\"x\\\"y\" = \"odd\"\n\n[env._]\npath = [\"bin\"]\n\n[tasks.a]\nrun = \"\"\"\necho {{env.ASSET}}\n\"\"\"\n";
