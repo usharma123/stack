@@ -132,7 +132,7 @@ stack init --tool python=3.13 --tool uv --service postgres@17 --service cache=re
 | `rust-toolchain.toml` (a numeric `channel`), `rust-toolchain`, `Cargo.toml` | `rust` |
 | `go.mod` | `go`, at its `go` directive |
 | `.mise.toml` (or `mise.toml`) `[tools]`, `.tool-versions` | each plain pin (not `system`, a template or a backend such as `npm:`) |
-| `compose.yaml`, `compose.yml`, `docker-compose.yaml`, `docker-compose.yml` | a preset service for each `image:` of Postgres (and pgvector, PostGIS), Redis (and Valkey), CockroachDB, NATS or SpiceDB, at the image tag's major version when it starts with one |
+| `compose.yaml`, `compose.yml`, `docker-compose.yaml`, `docker-compose.yml` | a preset service for each `image:` of Postgres (and pgvector, PostGIS), Redis (and Valkey), CockroachDB, NATS, SpiceDB or Mailpit, at the image tag's major version when it starts with one |
 | `.env.example`, `.env.sample` | `postgres`, `redis` or `nats` for a `DATABASE_URL`, `REDIS_URL` or `NATS_URL` with that scheme |
 
 A version file wins over a manifest, and a found version over none. `--tool` and `--service`
@@ -329,7 +329,8 @@ with the values they get (in `up`'s and `restart`'s checks too): Postgres's `DAT
 `PGHOST`, `PGPORT`, `PGUSER` and `PGDATABASE`; Redis's `REDIS_URL`; CockroachDB's
 `COCKROACH_URL`, `COCKROACH_HOST` and `CRDB_HTTP_PORT`; NATS's `NATS_URL`, `NATS_MONITOR_PORT`
 and `NATS_MONITORING_URL`; SpiceDB's `SPICEDB_ENDPOINT`, `SPICEDB_HTTP_PORT` and
-`SPICEDB_METRICS_PORT`; and `<NAME>_URL` and `<NAME>_PORT` of a service of your own. A project's
+`SPICEDB_METRICS_PORT`; Mailpit's `SMTP_URL`, `SMTP_HOST`, `SMTP_PORT`, `MAILPIT_URL` and
+`MAILPIT_HTTP_PORT`; and `<NAME>_URL` and `<NAME>_PORT` of a service of your own. A project's
 `[env]` value for one of them is what is listed. Only addresses appear: SpiceDB's preshared key
 is left out, and a password inside a URL is shown as `***`. A service that does not verify has
 no `endpoints`; what it would have had is under `withheld`.

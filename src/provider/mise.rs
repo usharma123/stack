@@ -30,6 +30,7 @@ pub fn preset_tool(preset: &str) -> Option<&'static str> {
         "cockroachdb" => Some("cockroach"),
         "nats" => Some("nats-server"),
         "spicedb" => Some("spicedb"),
+        "mailpit" => Some("mailpit"),
         _ => None,
     }
 }
@@ -355,7 +356,7 @@ pub fn exact_release(tool: &str, version: &str) -> bool {
     let name = tool.rsplit([':', '/']).next().unwrap_or(tool);
     let components = match name {
         "python" | "node" | "nodejs" | "ruby" | "rust" | "uv" | "redis" | "pitchfork"
-        | "cockroach" | "nats-server" | "spicedb" => 3,
+        | "cockroach" | "nats-server" | "spicedb" | "mailpit" => 3,
         "postgres" | "postgresql" | "jq" | "go" => 2,
         _ => return !version.bytes().all(|b| b.is_ascii_digit()) || version.len() >= 8,
     };

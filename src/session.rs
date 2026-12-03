@@ -719,7 +719,16 @@ fn endpoints(name: &str, service: &Service, port: u16, env: &IndexMap<String, St
                 || actual.contains(&format!("port={port}"));
             let companion_var = matches!(
                 key.as_str(),
-                "PGHOST" | "PGUSER" | "PGDATABASE" | "CRDB_HTTP_PORT" | "NATS_MONITOR_PORT" | "SPICEDB_HTTP_PORT" | "SPICEDB_METRICS_PORT"
+                "PGHOST"
+                    | "PGUSER"
+                    | "PGDATABASE"
+                    | "CRDB_HTTP_PORT"
+                    | "NATS_MONITOR_PORT"
+                    | "SPICEDB_HTTP_PORT"
+                    | "SPICEDB_METRICS_PORT"
+                    | "SMTP_HOST"
+                    | "MAILPIT_URL"
+                    | "MAILPIT_HTTP_PORT"
             );
             if !(matches_port || companion_var && primary_matches) {
                 return None;
@@ -940,7 +949,7 @@ fn service_specs(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>) -> 
             Some(name_of) => {
                 let preset = supervisor::preset(name_of).ok_or_else(|| {
                     StackError::new("start_failed", format!("services.{name} uses preset {name_of:?}, which Stack does not run"))
-                        .hint("use one of postgres, redis, cockroachdb, nats, spicedb, or give the service a `run` command")
+                        .hint("use one of postgres, redis, cockroachdb, nats, spicedb, mailpit, or give the service a `run` command")
                 })?;
                 let dir = data_dir_for(ctx, name);
                 let pinned = report.versions.iter().find(|v| v.kind == "service" && v.name == *name).and_then(|v| v.resolved.as_deref());
@@ -7625,6 +7634,7 @@ mod tests {
             ("crdb", Some("cockroachdb"), 41002, vec![("crdb.http", 41012)]),
             ("nats", Some("nats"), 41003, vec![("nats.monitor", 41013)]),
             ("authz", Some("spicedb"), 41004, vec![("authz.http", 41014), ("authz.metrics", 41024)]),
+            ("mail", Some("mailpit"), 41006, vec![("mail.http", 41016)]),
             ("api-gw", None, 41005, vec![]),
         ] {
             let ports: IndexMap<String, u16> = ports.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
@@ -7656,6 +7666,17 @@ mod tests {
         let spicedb = endpoints("authz", &preset("spicedb"), 41004, &env);
         assert_eq!(spicedb.keys().collect::<Vec<_>>(), ["SPICEDB_ENDPOINT", "SPICEDB_HTTP_PORT", "SPICEDB_METRICS_PORT"]);
         assert!(!spicedb.values().any(|v| v.contains("mise-dev-key")), "{spicedb:?}");
+        // Mailpit: its SMTP address, with its web UI on the checkout's own `mail.http` port.
+        assert_eq!(
+            pairs(endpoints("mail", &preset("mailpit"), 41006, &env)),
+            owned(&[
+                ("MAILPIT_HTTP_PORT", "41016"),
+                ("MAILPIT_URL", "http://127.0.0.1:41016"),
+                ("SMTP_HOST", "127.0.0.1"),
+                ("SMTP_PORT", "41006"),
+                ("SMTP_URL", "smtp://127.0.0.1:41006"),
+            ])
+        );
         let custom = Service { run: Some("serve".into()), ..Service::default() };
         assert_eq!(
             pairs(endpoints("api-gw", &custom, 41005, &env)),

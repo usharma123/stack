@@ -2681,6 +2681,7 @@ pub fn preset(name: &str) -> Option<Preset> {
         "cockroachdb" => ("cockroach", libc::SIGTERM, true),
         "nats" => ("nats-server", libc::SIGTERM, true),
         "spicedb" => ("spicedb", libc::SIGTERM, true),
+        "mailpit" => ("mailpit", libc::SIGTERM, true),
         _ => return None,
     };
     let name = match name {
@@ -2688,6 +2689,7 @@ pub fn preset(name: &str) -> Option<Preset> {
         "redis" => "redis",
         "cockroachdb" => "cockroachdb",
         "nats" => "nats",
+        "mailpit" => "mailpit",
         _ => "spicedb",
     };
     Some(Preset { name, server, stop_signal, keeps_data })
@@ -2701,6 +2703,7 @@ fn default_secondary(role: &str) -> u16 {
         "http" => 8080,
         "monitor" => 8222,
         "spicedb_http" => 8443,
+        "mailpit_http" => 8025,
         _ => 9090,
     }
 }
@@ -2715,6 +2718,8 @@ pub fn secondary_roles(preset: &str) -> &'static [&'static str] {
         "cockroachdb" => &["http"],
         "nats" => &["monitor"],
         "spicedb" => &["http", "metrics"],
+        // Its web UI and REST API.
+        "mailpit" => &["http"],
         _ => &[],
     }
 }
@@ -2723,7 +2728,13 @@ pub fn secondary_roles(preset: &str) -> &'static [&'static str] {
 pub type Secondary = IndexMap<String, u16>;
 
 fn role(secondary: &Secondary, preset: &str, role: &str) -> u16 {
-    secondary.get(role).copied().unwrap_or_else(|| default_secondary(if preset == "spicedb" && role == "http" { "spicedb_http" } else { role }))
+    secondary.get(role).copied().unwrap_or_else(|| {
+        default_secondary(match (preset, role) {
+            ("spicedb", "http") => "spicedb_http",
+            ("mailpit", "http") => "mailpit_http",
+            _ => role,
+        })
+    })
 }
 
 /// The connection variables a preset exports for its ports, as mise's presets did. A project's
@@ -2755,6 +2766,14 @@ pub fn preset_exports(preset: &str, port: u16, secondary: &Secondary) -> Vec<(&'
             ("SPICEDB_METRICS_PORT", r("metrics").to_string()),
             ("SPICEDB_PRESHARED_KEY", SPICEDB_KEY.into()),
         ],
+        // Its SMTP server accepts any credentials, so none is exported.
+        "mailpit" => vec![
+            ("SMTP_URL", format!("smtp://127.0.0.1:{port}")),
+            ("SMTP_HOST", "127.0.0.1".into()),
+            ("SMTP_PORT", port.to_string()),
+            ("MAILPIT_URL", format!("http://127.0.0.1:{}", r("http"))),
+            ("MAILPIT_HTTP_PORT", r("http").to_string()),
+        ],
         _ => Vec::new(),
     }
 }
@@ -2768,6 +2787,9 @@ pub fn preset_ready(preset: &str, port: u16, secondary: &Secondary) -> Ready {
         "cockroachdb" => Ready::Command { command: format!("cockroach sql --insecure --host=127.0.0.1:{port} -e 'SELECT 1'") },
         "nats" => Ready::Command { command: format!("curl -fsS http://127.0.0.1:{}/healthz", r("monitor")) },
         "spicedb" => Ready::Command { command: format!("curl -fsS http://127.0.0.1:{}/healthz", r("http")) },
+        // `/readyz` answers once its database is open and it serves requests (`/livez` only
+        // says the process is up).
+        "mailpit" => Ready::Command { command: format!("curl -fsS http://127.0.0.1:{}/readyz", r("http")) },
         _ => Ready::Port { port },
     }
 }
@@ -2789,6 +2811,20 @@ fn server_args(preset: &str, data_dir: &str, port: u16, secondary: &Secondary) -
             format!("--http-addr=127.0.0.1:{}", r("http")),
         ],
         "nats" => s(&["--addr", "127.0.0.1", "--port", &port_s, "--http_port", &r("monitor").to_string(), "--jetstream", "--store_dir", data_dir]),
+        // Both listeners on loopback (its defaults are `[::]`); POP3 stays off without an auth
+        // file. Any SMTP credentials are accepted, over plain text, so an app configured with
+        // dummy ones can send; and no online check for a newer release.
+        "mailpit" => vec![
+            "--smtp".into(),
+            format!("127.0.0.1:{port}"),
+            "--listen".into(),
+            format!("127.0.0.1:{}", r("http")),
+            "--database".into(),
+            format!("{data_dir}/mailpit.db"),
+            "--smtp-auth-accept-any".into(),
+            "--smtp-auth-allow-insecure".into(),
+            "--disable-version-check".into(),
+        ],
         _ => vec![
             "serve".into(),
             "--grpc-addr".into(),
@@ -2808,10 +2844,12 @@ fn server_args(preset: &str, data_dir: &str, port: u16, secondary: &Secondary) -
 
 /// The version of the preset's server first on PATH, from its version output
 /// (`postgres (PostgreSQL) 17.12`, `Redis server v=8.10.3`, `Build Tag: v25.4.20`,
-/// `nats-server: v2.15.3`, `spicedb v1.57.1`).
+/// `nats-server: v2.15.3`, `spicedb v1.57.1`, `mailpit v1.34.1 compiled with go1.27.4 on
+/// darwin/arm64`). Mailpit's `version` checks online for a newer release unless told not to.
 fn server_version(p: &Preset) -> std::result::Result<String, String> {
     let args: &[&str] = match p.name {
         "cockroachdb" | "spicedb" => &["version"],
+        "mailpit" => &["version", "--no-release-check"],
         _ => &["--version"],
     };
     // Bounded by this thread's deadline and cancellation, which only a warm has (see `WARM_ARG`).
@@ -3703,6 +3741,46 @@ mod tests {
         assert!(spice.contains(&"127.0.0.1:21002".to_string()) && spice.contains(&"127.0.0.1:21003".to_string()), "{spice:?}");
         assert!(server_args("cockroachdb", "/d", 9, &own).contains(&"--http-addr=127.0.0.1:21002".to_string()));
         assert!(preset_exports("nats", 9, &own).contains(&("NATS_MONITORING_URL", "http://127.0.0.1:21001".to_string())));
+    }
+
+    #[test]
+    fn mailpit_serves_smtp_and_its_web_ui_on_loopback_from_the_data_directory() {
+        let own: Secondary = [("http".to_string(), 21002)].into_iter().collect();
+        assert_eq!(
+            preset_exports("mailpit", 21001, &own),
+            vec![
+                ("SMTP_URL", "smtp://127.0.0.1:21001".to_string()),
+                ("SMTP_HOST", "127.0.0.1".to_string()),
+                ("SMTP_PORT", "21001".to_string()),
+                ("MAILPIT_URL", "http://127.0.0.1:21002".to_string()),
+                ("MAILPIT_HTTP_PORT", "21002".to_string()),
+            ]
+        );
+        assert_eq!(
+            server_args("mailpit", "/d", 21001, &own),
+            vec![
+                "--smtp",
+                "127.0.0.1:21001",
+                "--listen",
+                "127.0.0.1:21002",
+                "--database",
+                "/d/mailpit.db",
+                "--smtp-auth-accept-any",
+                "--smtp-auth-allow-insecure",
+                "--disable-version-check",
+            ]
+        );
+        assert_eq!(preset_ready("mailpit", 21001, &own), Ready::Command { command: "curl -fsS http://127.0.0.1:21002/readyz".into() });
+        assert_eq!(secondary_roles("mailpit"), ["http"]);
+        // Its web UI's own default without a reservation, not CockroachDB's 8080.
+        assert_eq!(preset_exports("mailpit", 1025, &Secondary::new())[3], ("MAILPIT_URL", "http://127.0.0.1:8025".to_string()));
+        assert_eq!(role(&Secondary::new(), "cockroachdb", "http"), 8080);
+        let p = preset("mailpit").unwrap();
+        assert_eq!((p.name, p.server, p.stop_signal, p.keeps_data), ("mailpit", "mailpit", libc::SIGTERM, true));
+        // `mailpit version --no-release-check`, as Mailpit 1.34.1 prints it.
+        let out = "/opt/mise/installs/mailpit/1.34.1/mailpit v1.34.1 compiled with go1.27.4 on darwin/arm64";
+        assert_eq!(parse_version(out).as_deref(), Some("1.34.1"));
+        assert_eq!(parse_major("mailpit v1.34.1 compiled with go1.27.4 on linux/amd64").as_deref(), Some("1"));
     }
 
     #[test]

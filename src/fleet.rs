@@ -1642,6 +1642,8 @@ mod tests {
         assert_eq!(endpoint(Some(&manifest), "cache", dir.path().to_str(), 6379).as_deref(), Some("redis://127.0.0.1:6379"));
         assert_eq!(endpoint(None, "web", None, 8080).as_deref(), Some("http://127.0.0.1:8080"));
         assert_eq!(preset_endpoint("spicedb", 50051).as_deref(), Some("127.0.0.1:50051"));
+        // Mailpit's primary endpoint is its SMTP server, not its web UI.
+        assert_eq!(preset_endpoint("mailpit", 1025).as_deref(), Some("smtp://127.0.0.1:1025"));
         assert_eq!(preset_endpoint("nope", 1), None);
     }
 }

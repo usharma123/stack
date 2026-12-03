@@ -100,7 +100,7 @@ may not be a service endpoint, an `[env]` key or a variable stack reserves. See
 
 ## Services
 
-A service is a preset (`postgres`, `redis`, `cockroachdb`, `nats`, `spicedb`) or a command of
+A service is a preset (`postgres`, `redis`, `cockroachdb`, `nats`, `spicedb`, `mailpit`) or a command of
 your own. Stack's own supervisor runs both, one per checkout (see
 [worktrees](worktrees.md#services-and-the-supervisor)); mise installs their tools.
 

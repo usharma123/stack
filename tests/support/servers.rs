@@ -164,3 +164,38 @@ http.server.HTTPServer(("127.0.0.1", monitor), H).serve_forever()
 "#,
     );
 }
+
+/// `mailpit`: its SMTP port, which greets as an SMTP server does, and its HTTP port, which
+/// answers `GET /readyz`. It creates its `--database` file, as the real one does, and answers
+/// `mailpit version --no-release-check` as Mailpit 1.34.1 does (`version` alone would check online).
+pub fn install_mailpit(bin: &Path) {
+    script(
+        bin,
+        "mailpit",
+        r#"#!/bin/sh
+case "$1 ${2-}" in "version --no-release-check") echo "$0 v1.34.1 compiled with go1.27.4 on linux/amd64"; exit 0 ;; esac
+case "$1" in version) echo "mailpit: version would check online" >&2; exit 1 ;; esac
+while test $# -gt 0; do case "$1" in --smtp) smtp=$2; shift 2 ;; --listen) http=$2; shift 2 ;; --database) db=$2; shift 2 ;; *) shift ;; esac; done
+case "$smtp $http" in 127.0.0.1:*" 127.0.0.1:"*) ;; *) echo "mailpit: not on loopback: $smtp $http" >&2; exit 1 ;; esac
+: >"$db" || exit 1
+exec "${REVIEW_PYTHON:-python3}" -c '
+import http.server, os, signal, socket, sys, threading
+smtp, http_port = int(sys.argv[1]), int(sys.argv[2])
+signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", smtp)); s.listen()
+def greet():
+    while True:
+        c = s.accept()[0]
+        try: c.sendall(b"220 fake-mailpit ESMTP\r\n")
+        except OSError: pass
+        c.close()
+threading.Thread(target=greet, daemon=True).start()
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200 if self.path in ("/readyz", "/livez") else 404); self.end_headers()
+    def log_message(self, *a): pass
+http.server.HTTPServer(("127.0.0.1", http_port), H).serve_forever()
+' "${smtp##*:}" "${http##*:}"
+"#,
+    );
+}

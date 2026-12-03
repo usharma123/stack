@@ -165,7 +165,7 @@ pub fn inspect_mode(root: &Path) -> Mode {
 
 /// Presets Stack's supervisor runs (`stack __preset`, see [`crate::supervisor::main_preset`]).
 /// Another name only warns here; `stack up` fails on it.
-const KNOWN_PRESETS: &[&str] = &["cockroachdb", "nats", "postgres", "redis", "spicedb"];
+const KNOWN_PRESETS: &[&str] = &["cockroachdb", "mailpit", "nats", "postgres", "redis", "spicedb"];
 
 fn warnings(stack: &Composed) -> Vec<String> {
     let mut out = unpinnable_tools(stack);

@@ -66,7 +66,8 @@ output (mise's answer when no release matches) is an error, not a version.
   rejects a lock rewritten this way (`lock_outdated`): going back to it means `compile` with it
   first, which pins Pitchfork again.
 - Preset mappings (mise 2026.9.18) are postgres → postgres, redis → redis,
-  cockroachdb → cockroach, nats → nats-server and spicedb → spicedb. An omitted service
+  cockroachdb → cockroach, nats → nats-server, spicedb → spicedb and mailpit → mailpit
+  (`aqua:axllent/mailpit`, verified on mise 2026.11.9). An omitted service
   version becomes a `latest` request, resolved and pinned once. Unknown presets fail in
   locked mode. Nonrelease requests remain explicitly warned exceptions.
 - Reused release pins are validated offline with provider-specific version shapes. Floating,
@@ -355,12 +356,19 @@ output (mise's answer when no release matches) is an error, not a version.
   fixed 8080, 8222, 8443 and 9090) are reserved per checkout in the port registry, as
   `<service>.http` (CockroachDB, SpiceDB), `<service>.monitor` (NATS) and `<service>.metrics`
   (SpiceDB), exported in their variables (`NATS_MONITOR_PORT`, ...) and used by their readiness
-  checks, so two checkouts run them at once and each check reaches its own server. Each
+  checks, so two checkouts run them at once and each check reaches its own server. Mailpit,
+  which mise never ran: `mailpit --smtp 127.0.0.1:<port> --listen 127.0.0.1:<http> --database
+  <dir>/mailpit.db --smtp-auth-accept-any --smtp-auth-allow-insecure --disable-version-check`,
+  stopped with `SIGTERM`; its web UI and API port is `<service>.http` (default 8025), its
+  readiness check `curl -fsS http://127.0.0.1:<http>/readyz`, its version read from `mailpit
+  version --no-release-check` (plain `version` checks online). POP3 stays off (it needs an
+  auth file). Each
   directory records `<preset>:<major>` in `.mise-daemon-version`;
   existing data whose record differs is refused (`incompatible ... data`), one without a record
   is refused as not initialised completely, and a server on PATH whose major version is not the
   pinned one initialises nothing. The connection variables mise exported for a preset
-  (`DATABASE_URL`, `PG*`, `REDIS_URL`, `COCKROACH_*`, `NATS_*`, `SPICEDB_*`) and a custom service's
+  (`DATABASE_URL`, `PG*`, `REDIS_URL`, `COCKROACH_*`, `NATS_*`, `SPICEDB_*`; Mailpit's `SMTP_URL`,
+  `SMTP_HOST`, `SMTP_PORT`, `MAILPIT_URL`, `MAILPIT_HTTP_PORT`) and a custom service's
   `<NAME>_URL` and `<NAME>_PORT` are rendered into the generated `[env]`; a project's own value
   wins. Each preset's server is a `[tools]` entry at its pinned release.
 - **Postgres templates.** `initdb` costs about half a second of CPU and disk per new data

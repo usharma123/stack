@@ -36,6 +36,7 @@ impl Upstream {
             ("cockroach", &["25.2.0"]),
             ("nats-server", &["2.11.0"]),
             ("spicedb", &["1.45.0"]),
+            ("mailpit", &["1.34.1"]),
             ("rust", &["1.92.0", "1.93.0", "1.93.1"]),
             ("mbx", &["1.22.0"]),
             ("packslip:example.com/acme/tool", &["2.0.0", "2.1.0"]),
@@ -896,25 +897,29 @@ fn exact_release_rules_preserve_provider_specific_and_non_semver_releases() {
     for bad in ["3", "3.13", "latest", "stable", "nightly", "system", "ref:main", "lts-22", "sub-1", "3.*"] {
         assert!(!mise::exact_release("python", bad), "{bad}");
     }
+    // Mailpit's releases have three components: `1.34` is a request, not a release.
+    assert!(mise::exact_release("mailpit", "1.34.1"));
+    assert!(!mise::exact_release("mailpit", "1.34"));
 }
 
 #[test]
 fn every_known_preset_and_omitted_version_gets_a_reusable_exact_pin() {
     let sb = Sandbox::new();
-    let root = sb.project("[services.pg]\npreset='postgres'\n[services.redis]\npreset='redis'\n[services.cr]\npreset='cockroachdb'\n[services.nats]\npreset='nats'\n[services.spice]\npreset='spicedb'\n");
+    let root = sb.project("[services.pg]\npreset='postgres'\n[services.redis]\npreset='redis'\n[services.cr]\npreset='cockroachdb'\n[services.nats]\npreset='nats'\n[services.spice]\npreset='spicedb'\n[services.mail]\npreset='mailpit'\n");
     let first = sb.compile(&root, Mode::UseLock).unwrap();
-    for (name, version) in [("pg", "17.2"), ("redis", "8.2.1"), ("cr", "25.2.0"), ("nats", "2.11.0"), ("spice", "1.45.0")] {
+    for (name, version) in [("pg", "17.2"), ("redis", "8.2.1"), ("cr", "25.2.0"), ("nats", "2.11.0"), ("spice", "1.45.0"), ("mail", "1.34.1")] {
         assert_eq!(resolved(&first, name), version);
     }
-    for (tool, version) in [("postgres", "18.1"), ("redis", "9.0.0"), ("cockroach", "26.0.0"), ("nats-server", "3.0.0"), ("spicedb", "2.0.0")] {
+    for (tool, version) in [("postgres", "18.1"), ("redis", "9.0.0"), ("cockroach", "26.0.0"), ("nats-server", "3.0.0"), ("spicedb", "2.0.0"), ("mailpit", "1.35.0")] {
         sb.upstream.publish(tool, &[version]);
     }
     let calls = sb.upstream.calls();
     let frozen = sb.compile(&root, Mode::Frozen).unwrap();
     assert_eq!(sb.upstream.calls(), calls);
-    for name in ["pg", "redis", "cr", "nats", "spice"] { assert_eq!(resolved(&frozen, name), resolved(&first, name)); }
+    for name in ["pg", "redis", "cr", "nats", "spice", "mail"] { assert_eq!(resolved(&frozen, name), resolved(&first, name)); }
     let updated = sb.compile(&root, Mode::Update).unwrap();
     assert_eq!(resolved(&updated, "nats"), "3.0.0");
+    assert_eq!(resolved(&updated, "mail"), "1.35.0");
     assert_eq!(resolved(&updated, "pg"), "18.1");
 }
 
@@ -1189,7 +1194,7 @@ fn a_lock_with_the_pitchfork_pin_an_older_stack_added_stays_valid_until_compile_
 #[test]
 fn service_names_colliding_with_preset_secondary_ports_are_rejected() {
     let sb = Sandbox::new();
-    for (preset, role) in [("cockroachdb", "http"), ("nats", "monitor"), ("spicedb", "http"), ("spicedb", "metrics")] {
+    for (preset, role) in [("cockroachdb", "http"), ("nats", "monitor"), ("spicedb", "http"), ("spicedb", "metrics"), ("mailpit", "http")] {
         let root = sb.project(&format!(
             "[services.db]\npreset = \"{preset}\"\n[services.\"db.{role}\"]\nrun = \"true\"\n"
         ));

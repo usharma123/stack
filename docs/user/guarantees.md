@@ -9,13 +9,13 @@ differs.
   Stack's supervisor on loopback, verified before every command to be this checkout's own server
   (over the app's `DATABASE_URL` or `REDIS_URL`, by the data directory it reports), and covered
   by init tasks, snapshots and `down --purge`.
-- **Experimental presets: CockroachDB, NATS and SpiceDB.** They are locked, started and given
+- **Experimental presets: CockroachDB, NATS, SpiceDB and Mailpit.** They are locked, started and given
   their extra ports like the others, but are checked for liveness only (unless the project adds
   an [identity probe](identity-probes.md)), are not covered by snapshots, and run in development
   modes: CockroachDB `--insecure`, SpiceDB with a fixed development preshared key and an
-  in-memory datastore (its data does not survive a restart). Their arguments, readiness checks
-  and variables may change in any release. NATS's and SpiceDB's readiness checks run `curl`,
-  which must be on `PATH`.
+  in-memory datastore (its data does not survive a restart), Mailpit accepting any SMTP
+  credentials over plain text. Their arguments, readiness checks and variables may change in any
+  release. NATS's, SpiceDB's and Mailpit's readiness checks run `curl`, which must be on `PATH`.
 - **Services of your own** (`run = ...`) are checked for liveness only unless they declare an
   identity probe, and labelled that way.
 - **Platforms.** macOS 13+ and Linux on x64 and arm64; Windows is not supported. Where a
@@ -52,8 +52,8 @@ differs.
   never a service's default) and stay the same across restarts. They stay clear of the ports
   the system gives outgoing connections, which could otherwise keep a stopped service from
   starting again; a port an earlier version assigned there is replaced. Bundles cannot pin ports.
-  A preset's further ports (the HTTP, monitoring and metrics ports of CockroachDB, NATS and
-  SpiceDB) are reserved per checkout the same way, so their readiness checks reach this
+  A preset's further ports (the HTTP, monitoring and metrics ports of CockroachDB, NATS,
+  SpiceDB and Mailpit) are reserved per checkout the same way, so their readiness checks reach this
   checkout's server.
 - **A command never reaches the wrong instance.** Before every `exec` and `run`, each service is
   checked live. Postgres and Redis are confirmed, over the app's own `DATABASE_URL` and
@@ -255,7 +255,8 @@ Stack isolates checkouts from each other's mistakes, not users or processes from
 
 - **Loopback is trusted.** Services listen on `127.0.0.1` without authentication: Postgres
   with `trust` authentication, Redis without a password, CockroachDB `--insecure`, SpiceDB with
-  a well-known development key. Any process on the machine, of any user, can connect to them.
+  a well-known development key, Mailpit accepting any SMTP credentials and serving its web UI
+  and API without a password. Any process on the machine, of any user, can connect to them.
   Do not put data in them that other local users must not read or change, and do not run
   Stack on a host shared with users you do not trust.
 - **Your user is the boundary.** Stack, its supervisors, its services and `stack mcp` run as

@@ -60,7 +60,7 @@ run) rather than let the command reach the wrong server. See the [agent guide](h
 ## Some notes
 
 Stack is early. Expect rough edges, and pin a version in CI. Postgres and Redis are the generally
-available service presets; CockroachDB, NATS and SpiceDB are experimental. Services listen on
+available service presets; CockroachDB, NATS, SpiceDB and Mailpit are experimental. Services listen on
 loopback without authentication: Stack keeps checkouts apart, not local users (see
 [SECURITY.md](https://github.com/usharma123/stack/blob/main/SECURITY.md)).
 

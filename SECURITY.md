@@ -17,8 +17,8 @@ Stack keeps checkouts from reaching each other's services and data by mistake. I
 security boundary between users or processes on one machine:
 
 - Services listen on `127.0.0.1` without authentication (Postgres `trust`, Redis without a
-  password, CockroachDB `--insecure`, SpiceDB with a development key). Any local process, of any
-  user, can connect to them.
+  password, CockroachDB `--insecure`, SpiceDB with a development key, Mailpit accepting any
+  SMTP credentials). Any local process, of any user, can connect to them.
 - Stack, its supervisors, services, tasks and `stack mcp` run as your user. Anything else
   running as you can read or change Stack's state and call fnox for secrets that were not
   granted. Secret grants control what Stack injects; they are not access control.

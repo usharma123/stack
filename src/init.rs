@@ -34,7 +34,7 @@ pub struct DetectedItem {
 }
 
 /// Presets `--service` accepts, as `NAME`, `NAME=PRESET` or either with `@VERSION`.
-const PRESETS: &[&str] = &["postgres", "redis", "cockroachdb", "nats", "spicedb"];
+const PRESETS: &[&str] = &["postgres", "redis", "cockroachdb", "nats", "spicedb", "mailpit"];
 
 /// Write `root/stack.toml` with `tools` (`NAME` or `NAME=VERSION`, `latest` when no version is
 /// given) and preset `services` (`NAME[=PRESET][@VERSION]`). The file is parsed back as a
@@ -477,6 +477,7 @@ fn compose_image(line: &str) -> Option<(&'static str, Option<String>)> {
         "cockroach" | "cockroachdb" => "cockroachdb",
         "nats" => "nats",
         "spicedb" => "spicedb",
+        "mailpit" => "mailpit",
         _ => return None,
     };
     // Valkey's versions are not Redis's: the preset is right, the number would not be.
@@ -609,7 +610,7 @@ mod tests {
 
     #[test]
     fn detect_finds_preset_services_in_compose_files_and_example_envs() {
-        let compose = "services:\n  db:\n    image: \"pgvector/pgvector:pg17\"\n  cache:\n    image: valkey/valkey:8\n  q:\n    image: nats:2.10-alpine\n  authz:\n    image: authzed/spicedb:v1.35.0\n  crdb:\n    image: cockroachdb/cockroach:latest\n  web:\n    image: nginx:1.27\n  other:\n    image: ${PG_IMAGE:-postgres:16}\n";
+        let compose = "services:\n  db:\n    image: \"pgvector/pgvector:pg17\"\n  cache:\n    image: valkey/valkey:8\n  q:\n    image: nats:2.10-alpine\n  authz:\n    image: authzed/spicedb:v1.35.0\n  crdb:\n    image: cockroachdb/cockroach:latest\n  mail:\n    image: axllent/mailpit:v1.21\n  web:\n    image: nginx:1.27\n  other:\n    image: ${PG_IMAGE:-postgres:16}\n";
         let dir = project(&[("docker-compose.yml", compose)]);
         assert_eq!(
             found(dir.path()),
@@ -619,6 +620,7 @@ mod tests {
                 item("service", "nats", "nats@2", "docker-compose.yml"),
                 item("service", "spicedb", "spicedb@1", "docker-compose.yml"),
                 item("service", "cockroachdb", "cockroachdb", "docker-compose.yml"),
+                item("service", "mailpit", "mailpit@1", "docker-compose.yml"),
             ]
         );
         let dir = project(&[("compose.yaml", "services:\n  db:\n    image: postgres:16.4-bookworm\n  r:\n    image: 'redis:7'\n")]);

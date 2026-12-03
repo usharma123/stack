@@ -7958,6 +7958,61 @@ fn two_checkouts_run_a_preset_with_further_ports_at_once() {
     assert!(fixture.command_at(&other, &["down"]).output().unwrap().status.success());
 }
 
+/// A Mailpit service: `up` starts it on this checkout's SMTP and HTTP ports, keeping its
+/// database in the service's data directory; `status` verifies it through `/readyz`; commands
+/// get its addresses; `down` stops it. A second checkout runs its own at once.
+#[test]
+fn a_mailpit_service_runs_on_the_checkouts_own_smtp_and_http_ports() {
+    let fixture = Fixture::with_bundle("[bundle]\nname='test'\n[services.mail]\npreset='mailpit'\nversion='1.34.1'\n");
+    servers::install_mailpit(&fixture.dir.path().join("bin"));
+    fixture.ok(&["compile"]);
+    fixture.ok(&["install"]);
+    let report = json_result(&fixture.ok(&["compile", "--json"]));
+    let smtp = report["data"]["ports"]["mail"].as_u64().unwrap() as u16;
+    let http = report["data"]["secondary_ports"]["mail.http"].as_u64().unwrap() as u16;
+    assert_ne!(smtp, http);
+    assert!(![1025, 8025].contains(&http), "{report}");
+    fixture.ok(&["up"]);
+    let status = json_result(&fixture.ok(&["status", "--json"]));
+    assert_eq!(status["data"]["healthy"], json!(true), "{status}");
+    let state = fixture.supervisor_state();
+    let data_dir = Path::new(state["services"]["mail"]["data_dir"].as_str().unwrap());
+    assert!(data_dir.join("mailpit.db").is_file(), "{state}");
+    // What compile rendered for mise, which (the fake standing in) hands it to commands.
+    let config: toml::Table = fs::read_to_string(fixture.dir.path().join("app/.config/mise/conf.d/stack.toml")).unwrap().parse().unwrap();
+    let rendered: Vec<(&str, String)> = ["SMTP_URL", "SMTP_HOST", "SMTP_PORT", "MAILPIT_URL", "MAILPIT_HTTP_PORT"]
+        .into_iter()
+        .map(|k| (k, config["env"][k].as_str().unwrap_or_else(|| panic!("{k}: {config}")).to_string()))
+        .collect();
+    assert_eq!(
+        rendered.iter().map(|(_, v)| v.as_str()).collect::<Vec<_>>(),
+        [format!("smtp://127.0.0.1:{smtp}"), "127.0.0.1".into(), smtp.to_string(), format!("http://127.0.0.1:{http}"), http.to_string()]
+    );
+    fixture.set_env(&rendered);
+    let out = fixture.ok(&["exec", "--", "sh", "-c", "echo \"$SMTP_URL $MAILPIT_URL ${STACK_UNVERIFIED-}\""]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), format!("smtp://127.0.0.1:{smtp} http://127.0.0.1:{http}"));
+    let greeting = {
+        use std::io::Read;
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", smtp)).unwrap();
+        let mut b = [0u8; 4];
+        s.read_exact(&mut b).unwrap();
+        b
+    };
+    assert_eq!(&greeting, b"220 ");
+
+    let other = fixture.dir.path().join("app2");
+    fs::create_dir(&other).unwrap();
+    fs::copy(fixture.dir.path().join("app/stack.toml"), other.join("stack.toml")).unwrap();
+    let theirs = json_result(&fixture.command_at(&other, &["compile", "--json"]).output().unwrap());
+    assert_ne!(theirs["data"]["secondary_ports"]["mail.http"], json!(http), "{theirs}");
+    let out = fixture.command_at(&other, &["up", "--json"]).output().unwrap();
+    assert!(out.status.success(), "{}", json_result(&out));
+    assert!(fixture.command_at(&other, &["down"]).output().unwrap().status.success());
+
+    fixture.ok(&["down"]);
+    assert!(std::net::TcpStream::connect(("127.0.0.1", http)).is_err(), "its web UI still answers after down");
+}
+
 /// Council item 12: at the deadline a healthy service is reported as it last verified, and the
 /// one still starting as not verified in time.
 #[test]
