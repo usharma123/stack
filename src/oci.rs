@@ -1012,11 +1012,12 @@ fn auth_err(realm: &Url, registry: &str, e: ureq::Error) -> StackError {
 
 /// `registry` is the origin whose credentials would apply, named in the hint for 401 and 403.
 /// The body is previewed: only for requests that carried no secret it could echo (see
-/// [`oci_status_codes_err`]).
+/// [`oci_status_codes_err`]), escaped and bounded like any other untrusted text.
 fn oci_status_err(context: &str, registry: &str, resp: Response<ureq::Body>) -> StackError {
     let (code, body) = read_error_body(resp);
-    let preview: String = String::from_utf8_lossy(&body).chars().take(200).collect();
-    status_err(context, registry, code, &format!(" {}", preview.escape_debug()))
+    let preview = shown_archive_text(&String::from_utf8_lossy(&body));
+    let detail = if preview.is_empty() { preview } else { format!(" {preview}") };
+    status_err(context, registry, code, &detail)
 }
 
 /// [`oci_status_err`] for a request that carried credentials or went to a location the registry
@@ -4757,9 +4758,32 @@ mod diagnostic_tests {
         let mut body = b"a".to_vec();
         body.extend("é".repeat(600).as_bytes());
         assert_eq!(body[MAX_ERROR_BODY as usize - 1], 0xc3, "the read limit cuts an é in half");
-        assert_eq!(preview_of(&body), format!("a{}", "é".repeat(199)));
+        assert_eq!(preview_of(&body), format!("a{}...", "é".repeat(196)));
         let wide = "😀".repeat(300);
-        assert_eq!(preview_of(wide.as_bytes()), "😀".repeat(200));
+        assert_eq!(preview_of(wide.as_bytes()), format!("{}...", "😀".repeat(197)));
+    }
+
+    #[test]
+    fn registry_error_previews_are_bounded_after_escaping() {
+        // Every character escapes to six: the preview still fits the shared limit, cut with
+        // the shared marker and never inside an escape.
+        let preview = preview_of(&[0x1b; 1000]);
+        assert_eq!(preview, format!("{}...", "\\u{1b}".repeat((MAX_SHOWN_ARCHIVE_TEXT - 3) / 6)));
+        let preview = preview_of(format!("{}\x1b[31m", "a".repeat(195)).as_bytes());
+        assert_eq!(preview, format!("{}...", "a".repeat(195)));
+        let preview = preview_of("\u{9b}\t\r\n".repeat(300).as_bytes());
+        assert!(preview.chars().count() <= MAX_SHOWN_ARCHIVE_TEXT, "{preview}");
+        assert!(!preview.contains(|c: char| c.is_control()), "{preview:?}");
+        // A short reply is shown whole, as before.
+        assert_eq!(preview_of(b"upstream connect error"), "upstream connect error");
+        assert_eq!(preview_of(&[b'a'; MAX_SHOWN_ARCHIVE_TEXT]), "a".repeat(MAX_SHOWN_ARCHIVE_TEXT));
+    }
+
+    #[test]
+    fn a_registry_error_with_an_empty_body_ends_at_its_status() {
+        let resp = Response::builder().status(502).body(ureq::Body::builder().reader(Cursor::new(Vec::new()))).unwrap();
+        let err = oci_status_err("GET https://registry.example/v2/x", "https://registry.example", resp);
+        assert_eq!(err.message, "GET https://registry.example/v2/x: HTTP 502");
     }
 
     #[test]

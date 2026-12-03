@@ -68,9 +68,9 @@ by its origin alone, since its path or query may be a signed capability. When th
 carried credentials, went to an upload location, or followed any redirect, the error shows only
 the HTTP status and up to four of the error codes the OCI Distribution Specification defines
 (such as `DENIED` or `NAME_UNKNOWN`) that the reply lists, because the reply could echo the token,
-signed URL or capability path; any other code is dropped. Otherwise it previews the first 200
-characters of the reply, with control characters then escaped (so the preview itself can be
-longer). Either
+signed URL or capability path; any other code is dropped. Otherwise it previews the reply with
+control characters escaped, in at most 200 characters counted after escaping and ending in `...`
+when cut, like other untrusted text in errors; an empty reply shows the status alone. Either
 way Stack decodes at most 1 KiB of the reply and hands at most 16 KiB more of the connection's
 bytes to the decoder than arrived with its headers, compressed or not.
 
