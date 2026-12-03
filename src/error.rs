@@ -343,8 +343,12 @@ codes! {
         "Run the snapshot command again or `stack up`: Stack first finishes or undoes the interrupted restore. Data marked `manual_recovery` must be moved back where details say, then the journal they name removed.";
     "root_unsupported", false, [], "PostgreSQL refuses to run as root, and Stack is running as root.",
         "Run Stack as an unprivileged user that owns the checkout (e.g. `su dev -c 'stack up'`); installs and tools-only commands work as root.";
-    "secret_missing", false, [], "fnox does not know a granted secret.",
-        "Define the key in fnox.toml for the active profile (FNOX_PROFILE), or remove the grant.";
+    "secret_import_invalid", false, [], "A dotenv file or value given to `stack secrets` is malformed, not UTF-8, holds a NUL byte, or exceeds a size or count limit; nothing was stored.",
+        "Fix the line the details name (KEY=value, optional `export `, quotes, # comments) and run `stack secrets import` again.";
+    "secret_missing", false, [], "Neither the built-in secret store nor fnox holds a granted secret.",
+        "Store it with `stack secrets set <KEY>` or `stack secrets import <file>`, define it in fnox.toml, or remove the grant.";
+    "secret_store_invalid", false, [], "The built-in secret store is a link, has the wrong type, owner or mode, is inside a worktree or .git, or is unreadable; it was not read or changed.",
+        "Fix what the message names (`chmod 700` the directory, `chmod 600` its files, or set STACK_STATE_DIR outside the repository), or remove the store file.";
     "secret_unavailable", true, [], "fnox could not be run or could not resolve the secrets.",
         "Run `stack doctor`, then `fnox env --json --describe` in the project to see fnox's own message.";
     "secret_unsupported", false, [], "A granted secret cannot be injected or redacted safely.",

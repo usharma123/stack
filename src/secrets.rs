@@ -18,6 +18,10 @@
 //! report. They live in the planned environment of one command and in the [`Redactor`] that
 //! replaces them in captured output.
 
+pub mod dotenv;
+pub mod input;
+pub mod store;
+
 use crate::compose::Composed;
 use crate::error::{Result, StackError};
 use crate::process::{self, Captured, Redactor};
