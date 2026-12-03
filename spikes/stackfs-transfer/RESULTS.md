@@ -3,6 +3,45 @@
 Recorded with `python3 bench.py --iterations 7 --warmup 1 --json results.json` (raw samples, sanitised
 commands and per-iteration verification are in `results.json`).
 
+## Provenance
+
+- The full benchmark below was measured at commit **`ba354ab`**. It was **not** re-run after review round 1,
+  on purpose: the machine was shared and heavily loaded, and the wire bytes are the result that matters. A
+  full re-run I had started after the fixes was stopped partway through scenario Z, before it wrote any
+  results.
+- Changes since `ba354ab` that touch the capture or transfer path (commit `f0fd748`):
+  - capture now hashes blobs in Python (`git hash-object --path --stdin` only for files with conversion
+    attributes; the fixture has none) and builds the synthetic commit in Python;
+  - the source-side git environment is an allow-list;
+  - the worker receives into a quarantine with `index-pack --strict`, checks containment, and verifies the
+    checkout (`git status` plus a file count) after `worktree add`.
+- What goes on the wire is unchanged: identical object ids, so an identical pack. The spot check below
+  confirms this.
+- **Host load:** the original run did not record load. A reviewer spot-checking during the same period saw
+  a load average of about 19 on 18 cores. `bench.py` now records `uptime` and the load average at start and
+  end (`machine.load_at_start` / `load_at_end` in its JSON). Wall-clock numbers below are therefore **not
+  rankable**.
+
+### Spot check at `f0fd748`
+
+`fleet-run python3 bench.py --iterations 1 --warmup 0 --scenarios S,L --arms stackfs-thin,stackfs-nonthin`
+(output kept out of `results.json`). Load average at start: 9.69 / 23.14 / 24.45 (1/5/15 min); at end:
+8.73 / 22.49 / 24.21. All four runs passed tree verification.
+
+| scenario | arm | tx bytes @ba354ab → @f0fd748 | rx bytes | pack bytes |
+|---|---|---:|---:|---:|
+| S | stackfs-thin | 1,837 → **1,837** | 565 → 561 | 1,592 → **1,592** |
+| S | stackfs-nonthin | 44,791 → **44,791** | 569 → 568 | 44,546 → **44,546** |
+| L | stackfs-thin | 15,595 → **15,595** | 566 → 564 | 15,350 → **15,350** |
+| L | stackfs-nonthin | 598,325 → **598,325** | 570 → 567 | 598,044 → **598,044** |
+
+- Client→worker bytes and pack bytes are identical.
+- Worker→client differs by 1–4 bytes. That is the JSON ack's timing fields, whose decimal lengths vary
+  from run to run.
+- In this spot check the worker's `worktree add` phase took 365–594 ms, versus 138–288 ms in the recorded
+  medians below. This is consistent with the new post-checkout check, but on a loaded host one sample is
+  not a measurement.
+
 ## Environment
 
 | | |
@@ -112,7 +151,7 @@ stackfs phase breakdown (medians, ms; pack+tx overlaps index-pack because the pa
 - **`--thin` matters**: non-thin packs are 28× (S), 148× (M, Cargo.lock), 39× (L) larger, because every
   changed blob is sent whole instead of as a delta against the base the worker already has.
 - **Z (clean)**: 737 B total, no pack (`commit == base`), worker materialises the base.
-- **Wall times are noisy and should not be used to rank arms.** The machine was not idle (see the
+- **Wall times are noisy and should not be used to rank arms.** The machine was not idle (load unrecorded at the time; see Provenance; and see the
   min–max spreads; e.g. Z stackfs-thin vs stackfs-nonthin run the identical code path — no pack — yet
   their medians differ by 0.5 s). Roughly: stackfs is 0.7–0.9 s per sync here, dominated by fixed costs —
   ~12 git subprocesses in capture (250–600 ms), three Python interpreter start-ups (client, transport,
