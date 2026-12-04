@@ -2149,17 +2149,19 @@ fn run_ready_cmd(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, nam
 
 /// Whether `name` passes the readiness check its definition declares, as the supervisor would
 /// run it (`sh -c` in the project, with the app's environment and `$PORT`). Postgres and
-/// Redis without one are checked by verification itself, through their protocol. `None` when
-/// stack cannot tell: another preset's check is the provider's own. A `ready_cmd` that cannot
-/// be run does not pass.
+/// Redis without one are checked by verification itself, through their protocol; a declared
+/// `ready_port`, of any service, by connecting to it now. `None` when stack cannot tell: another
+/// preset with neither is checked by the supervisor, with the preset's own check. A `ready_cmd`
+/// that cannot be run does not pass.
 fn declared_ready(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, name: &str) -> Option<bool> {
     let service = &report.stack.services.get(name)?.value;
     if let Some(command) = &service.ready_cmd {
         return Some(run_ready_cmd(ctx, report, env, name, command).is_ok_and(|out| !out.timed_out && out.exit_code == Some(0)));
     }
-    match service.preset.as_deref() {
-        Some("postgres" | "redis") | None => Some(service.ready_port.is_none_or(accepting)),
-        Some(_) => None,
+    match (service.preset.as_deref(), service.ready_port) {
+        (_, Some(port)) => Some(accepting(port)),
+        (Some("postgres" | "redis") | None, None) => Some(true),
+        (Some(_), None) => None,
     }
 }
 
