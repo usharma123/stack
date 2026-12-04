@@ -8222,7 +8222,7 @@ mod tests {
 
         // 4. Standalone consuming-wait (`try_reap`) non-ECHILD failure on both attempts hands the
         //    child off to the background reaper and propagates post-spawn `WaitError` with
-        //    `reap_error` on `capture_redacted` and `run_with_deadline`.
+        //    `reap_error` on `capture_redacted`, `run_with_deadline` and `run_attached`.
         {
             let mut q = TEST_REAP_ERRORS.lock().unwrap();
             q.push_back(libc::EINVAL);
@@ -8242,6 +8242,16 @@ mod tests {
         }
         let err = run_with_deadline(&mut Command::new("true"), Duration::from_secs(10))
             .expect_err("standalone try_reap error must fail run_with_deadline as WaitError");
+        let detail = wait_error_detail(&err).expect("standalone reap error must be wrapped in WaitError");
+        assert!(detail.reap_error.is_some(), "reap_error must be attached: {detail:?}");
+        assert!(detail.cleanup.as_ref().is_some_and(|c| !c.confirmed()), "{detail:?}");
+
+        {
+            let mut q = TEST_REAP_ERRORS.lock().unwrap();
+            q.push_back(libc::EINVAL);
+            q.push_back(libc::EINVAL);
+        }
+        let err = run_attached(&mut Command::new("true")).expect_err("standalone try_reap error must fail run_attached as WaitError");
         let detail = wait_error_detail(&err).expect("standalone reap error must be wrapped in WaitError");
         assert!(detail.reap_error.is_some(), "reap_error must be attached: {detail:?}");
         assert!(detail.cleanup.as_ref().is_some_and(|c| !c.confirmed()), "{detail:?}");
