@@ -291,6 +291,71 @@ fn a_link_added_to_a_cached_bundle_is_refused_when_it_is_read() {
     assert!(result["error"]["message"].as_str().unwrap().contains("bin/hosts is a symbolic link"), "{result}");
 }
 
+#[test]
+fn an_over_long_paths_bin_in_a_fetched_bundle_still_says_what_was_expected() {
+    let source = bundle();
+    // Characters that each escape to eight, then a terminal escape and a long run of text.
+    let value = format!("{}\\u001b[2J{}", "\u{202e}".repeat(150), "a".repeat(300));
+    std::fs::write(source.path().join("bundle.toml"), format!("[bundle]\nname='shared'\n[paths]\nbin = \"{value}\"\n")).unwrap();
+    let blob = stack::oci::archive(source.path()).unwrap();
+    let (manifest, digest) = manifest_for(&blob);
+    let registry = Registry::new(manifest, blob, 1);
+    let machine = tempfile::tempdir().unwrap();
+    let (project_dir, mut compile) = project(machine.path(), &registry, &digest);
+    let output = compile.output().unwrap();
+    assert!(!output.status.success());
+    let error = error_of(&output);
+    assert_eq!(error["code"], "bundle_invalid", "{error}");
+    let json = error["message"].as_str().unwrap().to_string();
+    // The JSON hint and details carry no manifest text: the details are Stack's cache path, the
+    // source and numeric coordinates.
+    const HINT: &str = "Fix bundle.toml at the file, line and column the message names, then retry.";
+    assert_eq!(error["hint"], HINT, "{error}");
+    let details = error["details"].as_array().unwrap();
+    assert_eq!(details.len(), 1, "{error}");
+    let detail = details[0].as_object().unwrap();
+    let mut keys: Vec<&str> = detail.keys().map(String::as_str).collect();
+    keys.sort();
+    assert_eq!(keys, ["column", "file", "line", "source"], "{error}");
+    assert_eq!((detail["line"].as_u64(), detail["column"].as_u64()), (Some(4), Some(7)), "{error}");
+    let file = std::path::PathBuf::from(detail["file"].as_str().unwrap());
+    assert_eq!(file, cached(machine.path(), &digest).0.join("bundle.toml"), "{error}");
+    assert_eq!(detail["source"], format!("oci:{}/shared@{digest}", registry.host), "{error}");
+    // The same failure in text output.
+    let text = Command::new(env!("CARGO_BIN_EXE_stack"))
+        .args(["-C", project_dir.path().to_str().unwrap(), "compile"])
+        .env("STACK_CACHE_DIR", machine.path().join("cache"))
+        .env("STACK_STATE_DIR", machine.path().join("state"))
+        .env_remove("STACK_OCI_PLAIN_HTTP")
+        .output()
+        .unwrap();
+    assert!(!text.status.success());
+    for (label, raw) in [("json", &output), ("text", &text)] {
+        assert!(!raw.stdout.contains(&0x1b) && !raw.stderr.contains(&0x1b), "{label}: no raw escape in the output");
+    }
+    let text = format!("{}{}", String::from_utf8_lossy(&text.stdout), String::from_utf8_lossy(&text.stderr));
+    assert!(text.contains("bundle.toml:4:7: "), "{text}");
+    assert!(text.lines().any(|line| line == format!("  hint: {HINT}")), "{text}");
+    for (label, diagnostic) in [("json", json.as_str()), ("text", text.as_str())] {
+        assert!(!diagnostic.chars().any(|c| c.is_control() && c != '\n'), "{label}: {diagnostic:?}");
+        // The heading, the excerpt row and the caret row are all there. The parser's message
+        // keeps its explanation within the limit; every other line is short.
+        let lines: Vec<&str> = diagnostic.lines().collect();
+        let heading = lines.iter().position(|l| l.contains("bundle.toml:4:7: ")).unwrap_or_else(|| panic!("{label}: {diagnostic}"));
+        assert!(lines.get(heading + 2).is_some_and(|l| l.starts_with("4 | bin = \"\\u{202e}")), "{label}: no excerpt row: {diagnostic}");
+        assert!(lines.get(heading + 3).is_some_and(|l| l.starts_with("  | ") && l.ends_with('^')), "{label}: no caret row: {diagnostic}");
+        for line in lines {
+            if let Some((_, parser)) = line.split_once("bundle.toml:4:7: ") {
+                assert!(parser.starts_with("invalid type: string") && parser.ends_with("..., expected a sequence"), "{label}: {parser}");
+                assert!(parser.chars().count() <= stack::error::MAX_SHOWN_ARCHIVE_TEXT, "{label}: {}", parser.chars().count());
+            } else if !line.trim_start().starts_with("file: ") {
+                // (The details line names Stack's own cache path and the source.)
+                assert!(line.chars().count() <= 110, "{label}: {} characters: {line}", line.chars().count());
+            }
+        }
+    }
+}
+
 /// The cache directory and its evidence file for `digest`.
 fn cached(machine: &Path, digest: &str) -> (std::path::PathBuf, std::path::PathBuf) {
     let hex = digest.trim_start_matches("sha256:");

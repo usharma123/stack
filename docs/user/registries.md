@@ -68,17 +68,26 @@ by its origin alone, since its path or query may be a signed capability. When th
 carried credentials, went to an upload location, or followed any redirect, the error shows only
 the HTTP status and up to four of the error codes the OCI Distribution Specification defines
 (such as `DENIED` or `NAME_UNKNOWN`) that the reply lists, because the reply could echo the token,
-signed URL or capability path; any other code is dropped. Otherwise it previews the first 200
-characters of the reply, with control characters then escaped (so the preview itself can be
-longer). Either
+signed URL or capability path; any other code is dropped. Otherwise it previews the reply with
+control characters escaped, in at most 200 characters counted after escaping and ending in `...`
+when cut, like other untrusted text in errors; an empty reply shows the status alone. Either
 way Stack decodes at most 1 KiB of the reply and hands at most 16 KiB more of the connection's
 bytes to the decoder than arrived with its headers, compressed or not.
+
+Stack installs no logger for the HTTP library it uses. A program that embeds Stack and installs a
+`log` logger must keep the `ureq` and `ureq_proto` targets below trace level: at trace they can
+log unredacted HTTP traffic, including request paths and queries, redirect locations and request
+headers such as `Authorization`.
 
 Errors about a bundle layer show at most 200 characters of an entry name or archive error,
 counted after escaping control characters, ending in `...` when cut. The same holds for a path
 inside a pulled bundle when it is later hashed, checked for `.git` or `.stack`, or named by
-`paths.bin`. A `bundle.toml` that fails to parse is quoted with its control characters escaped,
-and the caret still points at the reported line and column.
+`paths.bin` (an error naming two such paths shows at most 200 characters of both together), and
+for an unsupported tool option a bundle sets. A `bundle.toml` that fails to parse is quoted with
+its control characters escaped, in an excerpt of at most 100 characters of the line counted after
+escaping, and the caret still points at the reported line and column; when the parser's message
+is cut, what the field expected (such as `expected a sequence`) is kept and the value it echoes is
+shortened instead.
 
 ## References, digests and the cache
 

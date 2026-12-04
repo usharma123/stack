@@ -3,7 +3,7 @@
 //! Rule: two layers may define the same key only if they agree. Any disagreement is a conflict
 //! unless the project resolves it in `[override.*]`. Nothing is silently "last one wins".
 
-use crate::error::{shown_archive_text, Result, StackError};
+use crate::error::{shown_archive_text, shown_archive_text_within, Result, StackError, MAX_SHOWN_ARCHIVE_TEXT};
 use crate::manifest::{BundleManifest, Overrides, ProjectManifest, Service, Task};
 use crate::tool::{self, ToolSpec};
 use indexmap::IndexMap;
@@ -95,17 +95,21 @@ impl LoadedBundle {
 /// (`.git`, `.stack`), each a real directory rather than a symbolic link. Checked on the tree as
 /// it is, so neither spelling nor a link can put a directory outside the bundle on PATH.
 fn bin_dir(dir: &Path, bin: &str, origin: &str) -> Result<()> {
-    let escapes = |why: &str| {
-        StackError::new("bundle_invalid", format!("{origin} declares paths.bin '{}', which {why}", shown_archive_text(bin)))
+    // `why` may show `shown` characters of bundle text too: both share the one limit.
+    let escapes_showing = |why: &str, shown: usize| {
+        let bin = shown_archive_text_within(bin, MAX_SHOWN_ARCHIVE_TEXT - shown);
+        StackError::new("bundle_invalid", format!("{origin} declares paths.bin '{bin}', which {why}"))
             .hint("name a directory inside the bundle by a relative path, e.g. paths.bin = [\"bin\"]")
     };
+    let escapes = |why: &str| escapes_showing(why, 0);
     let mut path = dir.to_path_buf();
     let mut named = false;
     for part in Path::new(bin).components() {
         match part {
             Component::CurDir => continue,
             Component::Normal(name) if crate::hash::excluded(name) => {
-                return Err(escapes(&format!("is inside {}, which is not bundle content", shown_archive_text(&name.to_string_lossy()))))
+                let name = shown_excluded_name(&name.to_string_lossy());
+                return Err(escapes_showing(&format!("is inside {name}, which is not bundle content"), name.chars().count()));
             }
             Component::Normal(name) => path.push(name),
             Component::ParentDir => return Err(escapes("leaves the bundle through '..'")),
@@ -114,11 +118,13 @@ fn bin_dir(dir: &Path, bin: &str, origin: &str) -> Result<()> {
         named = true;
         match fs::symlink_metadata(&path) {
             Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(escapes(&format!(
-                    "passes through the symbolic link {}/{}",
-                    dir.display(),
-                    shown_archive_text(&path.strip_prefix(dir).unwrap_or(&path).to_string_lossy())
-                )))
+                // A leading part of `bin`, so given half the limit, cut at its start: it ends
+                // in the link's own name.
+                let link = shown_tail_within(&path.strip_prefix(dir).unwrap_or(&path).to_string_lossy(), MAX_SHOWN_ARCHIVE_TEXT / 2);
+                return Err(escapes_showing(
+                    &format!("passes through the symbolic link {}/{link}", dir.display()),
+                    link.chars().count(),
+                ));
             }
             Ok(meta) if meta.is_dir() => {}
             _ => {
@@ -133,6 +139,44 @@ fn bin_dir(dir: &Path, bin: &str, origin: &str) -> Result<()> {
         return Err(escapes("names the bundle root rather than a directory in it"));
     }
     Ok(())
+}
+
+/// An excluded directory's name (`.git`, `.stack`, folded) as an error shows it: escaped, or,
+/// when padded past a quarter of the limit with the invisible code points `excluded` ignores
+/// (the only characters of such a name that are shown escaped), its visible letters and how
+/// many were left out.
+fn shown_excluded_name(name: &str) -> String {
+    let shown = shown_archive_text_within(name, MAX_SHOWN_ARCHIVE_TEXT / 4);
+    // An excluded name never ends in `...` itself.
+    if !shown.ends_with("...") {
+        return shown;
+    }
+    let escaped = |c: &char| c.escape_debug().nth(1).is_some();
+    let visible: String = name.chars().filter(|c| !escaped(c)).take(MAX_SHOWN_ARCHIVE_TEXT / 8).collect();
+    format!("{visible} (padded with {} invisible characters)", name.chars().filter(escaped).count())
+}
+
+/// `text` escaped as [`shown_archive_text_within`] shows it, but cut at its start, so that its
+/// end stays: `...` and then as much of the end as fits in `budget` (at least 3) characters.
+fn shown_tail_within(text: &str, budget: usize) -> String {
+    let mut pieces: Vec<String> = Vec::new();
+    let (mut count, mut keep) = (0, 0);
+    for c in text.chars().rev() {
+        let piece: String = c.escape_debug().collect();
+        let len = piece.chars().count();
+        if count + len > budget {
+            pieces.truncate(keep);
+            pieces.reverse();
+            return format!("...{}", pieces.concat());
+        }
+        count += len;
+        pieces.push(piece);
+        if count + 3 <= budget {
+            keep = pieces.len();
+        }
+    }
+    pieces.reverse();
+    pieces.concat()
 }
 
 pub fn compose(bundles: &[LoadedBundle], project: &ProjectManifest) -> Result<Composed> {
@@ -412,6 +456,53 @@ mod tests {
             assert!(err.message.contains("\\u{1b}[2J\\n"), "{bin:?}: {}", err.message);
             assert!(!err.message.contains("after-the-limit"), "{bin:?}: {}", err.message);
         }
+    }
+
+    #[test]
+    fn a_bin_path_error_showing_two_pieces_of_bundle_text_keeps_them_within_one_limit() {
+        let (_root, bundle, _) = layout();
+        let cap = MAX_SHOWN_ARCHIVE_TEXT;
+        let error = |bin: &str| {
+            let toml_bin = toml::Value::String(bin.to_string()).to_string();
+            let parsed: BundleManifest = toml::from_str(&format!("[bundle]\nname = 'b'\n[paths]\nbin = [{toml_bin}]\n")).unwrap();
+            LoadedBundle::new(parsed, bundle.clone()).err().unwrap().message
+        };
+        // An excluded directory padded with characters `excluded` ignores, each shown escaped.
+        let padded = format!(".g{}it", "\u{200c}".repeat(60));
+        let message = error(&format!("{padded}/{}", "a".repeat(300)));
+        let fixed = "bundle:b declares paths.bin '', which is inside , which is not bundle content".chars().count();
+        assert!(message.chars().count() <= fixed + cap, "{} > {}: {message}", message.chars().count(), fixed + cap);
+        assert!(message.contains("...', which is inside .git (padded with 60 invisible characters), which"), "{message}");
+        // However long the padding, the directory's name stays visible.
+        let message = error(&format!(".{}STACK/bin", "\u{feff}".repeat(500)));
+        assert!(message.contains("which is inside .STACK (padded with 500 invisible characters), which"), "{message}");
+        assert!(message.chars().count() <= fixed + cap, "{message}");
+        // A symbolic link whose name escapes to more than the limit, inside a long path.
+        let link = "\x1b".repeat(40);
+        symlink(bundle.join("bin"), bundle.join(&link)).unwrap();
+        let message = error(&format!("{link}/{}", "a".repeat(300)));
+        let fixed = format!("bundle:b declares paths.bin '', which passes through the symbolic link {}/", bundle.display()).chars().count();
+        assert!(message.chars().count() <= fixed + cap, "{} > {}: {message}", message.chars().count(), fixed + cap);
+        // Cut at its start: the end of the link's name is what shows.
+        assert!(message.ends_with(&format!("symbolic link {}/...{}", bundle.display(), "\\u{1b}".repeat(16))), "{message}");
+        assert!(!message.chars().any(char::is_control), "{message:?}");
+        // A long parent before the link: the link's own name is still shown, at the end.
+        let parent = "p".repeat(120);
+        fs::create_dir(bundle.join(&parent)).unwrap();
+        symlink(bundle.join("bin"), bundle.join(&parent).join("link")).unwrap();
+        let message = error(&format!("{parent}/link/subdir"));
+        assert!(message.chars().count() <= fixed + cap, "{} > {}: {message}", message.chars().count(), fixed + cap);
+        assert!(message.ends_with("ppp/link"), "{message}");
+        assert!(message.contains("which passes through the symbolic link"), "{message}");
+        // Ordinary paths read as before.
+        assert_eq!(
+            error(".git/hooks"),
+            "bundle:b declares paths.bin '.git/hooks', which is inside .git, which is not bundle content"
+        );
+        assert_eq!(
+            error("out"),
+            format!("bundle:b declares paths.bin 'out', which passes through the symbolic link {}/out", bundle.display())
+        );
     }
 
     #[test]

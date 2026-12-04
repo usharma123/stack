@@ -162,6 +162,8 @@ fn download(url: &str) -> Result<Vec<u8>> {
 /// HTTPS only, for every hop: a redirect to plain HTTP is refused before it is requested, so a
 /// signed download location never crosses the network in the clear.
 fn download_config() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
+    // As for registry requests (see `oci::Client`): `ureq` and `ureq_proto` must stay below
+    // trace under any logger, or signed redirect locations reach the log.
     ureq::Agent::config_builder()
         .timeout_global(Some(DOWNLOAD_TIMEOUT))
         .timeout_connect(Some(std::time::Duration::from_secs(30)))
@@ -698,6 +700,44 @@ mod tests {
         assert_eq!(err.code, "setup_failed", "{err:?}");
         assert!(err.message.contains("too many redirects"), "{}", err.message);
         assert!(!err.message.contains("secret-hop"), "{}", err.message);
+    }
+
+    #[test]
+    fn one_deadline_covers_every_redirect_hop() {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        // Each hop answers after at least `HOP`, so the five redirects and the final reply need
+        // at least 1.2 s, more than `TIMEOUT` on any machine: only a deadline shared by every hop
+        // stops the chain. The second request arrives once the first reply (200 ms) and two
+        // loopback connections are done, leaving 800 ms of slack for a loaded machine: a stall
+        // of more than about 800 ms before the second request fails even a correct build.
+        const HOP: Duration = Duration::from_millis(200);
+        const TIMEOUT: Duration = Duration::from_secs(1);
+        let final_served = std::sync::Arc::new(AtomicBool::new(false));
+        let served_200 = final_served.clone();
+        let fixture = RedirectFixture::spawn(move |n, mut stream, stop_rx| {
+            // Released early when the fixture is dropped.
+            let _ = stop_rx.recv_timeout(HOP);
+            let response = if n < MAX_REDIRECTS as usize {
+                format!("HTTP/1.1 302 Found\r\nLocation: /hop{n}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            } else {
+                served_200.store(true, Ordering::SeqCst);
+                "HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\npayload".into()
+            };
+            let _ = stream.write_all(response.as_bytes());
+        });
+        let config = ureq::Agent::config_builder().timeout_global(Some(TIMEOUT)).proxy(None).build();
+        let result = download_with(&format!("http://{}/mise.tar.gz", fixture.addr), config);
+        let served = fixture.served();
+        drop(fixture);
+        let err = result.unwrap_err();
+        assert_eq!(err.code, "setup_failed", "{err:?}");
+        assert!(err.message.contains("timeout: global"), "{}", err.message);
+        assert!(!final_served.load(Ordering::SeqCst), "the final target was never answered");
+        // At least one redirect was followed before the deadline passed, and the chain was cut.
+        assert!(served >= 2, "{served} requests: no redirect was followed");
+        assert!(served < 1 + MAX_REDIRECTS as usize, "{served} requests: the chain did not run out");
     }
 
     /// Reports every connection as TLS, so loopback fixtures can stand in for HTTPS servers.

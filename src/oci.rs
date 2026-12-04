@@ -18,7 +18,7 @@
 //! and a manifest's layer. A cached bundle is reused only with evidence tying it to the manifest
 //! asked for (see [`Client::pull`] and `source::fetch_oci`).
 
-use crate::error::{io_error, shown_archive_text, shown_archive_text_within, Result, StackError, MAX_SHOWN_ARCHIVE_TEXT};
+use crate::error::{io_error, shown_archive_display, shown_archive_text, shown_archive_text_within, Result, StackError, MAX_SHOWN_ARCHIVE_TEXT};
 use crate::hash::{is_executable, list_files, sha256_hex};
 use crate::state::FileLock;
 use flate2::{Compression, GzBuilder};
@@ -161,13 +161,12 @@ pub fn is_digest(value: &str) -> bool {
 }
 
 /// `value`, checked to be a digest (see [`is_digest`]); `code` and `what` (where it came from)
-/// make the error otherwise, which shows at most a bounded, escaped part of the value.
+/// make the error otherwise, which shows the value escaped and bounded (see [`shown_archive_text`]).
 pub fn digest(value: &str, code: &'static str, what: &str) -> Result<()> {
     if is_digest(value) {
         return Ok(());
     }
-    let shown: String = value.chars().take(80).collect();
-    Err(StackError::new(code, format!("{what} is not a sha256 digest: \"{}\"", shown.escape_debug()))
+    Err(StackError::new(code, format!("{what} is not a sha256 digest: \"{}\"", shown_archive_text(value)))
         .hint("a digest is sha256: followed by 64 lowercase hex digits"))
 }
 
@@ -224,6 +223,11 @@ impl Default for Client {
 
 impl Client {
     fn with_resolver(resolver: impl ureq::unversioned::resolver::Resolver) -> Self {
+        // Stack installs no `log` logger, so ureq's own logging goes nowhere. At trace level
+        // ureq can log full request paths and queries and `Location` values, and ureq-proto
+        // the raw HTTP bytes it handles, request headers such as `Authorization` included: a
+        // program embedding Stack with a logger installed must keep `ureq` and `ureq_proto`
+        // below trace.
         // Handle redirects explicitly so they cannot carry auth to another origin.
         let config = ureq::Agent::config_builder()
             .max_redirects(0)
@@ -1012,11 +1016,12 @@ fn auth_err(realm: &Url, registry: &str, e: ureq::Error) -> StackError {
 
 /// `registry` is the origin whose credentials would apply, named in the hint for 401 and 403.
 /// The body is previewed: only for requests that carried no secret it could echo (see
-/// [`oci_status_codes_err`]).
+/// [`oci_status_codes_err`]), escaped and bounded like any other untrusted text.
 fn oci_status_err(context: &str, registry: &str, resp: Response<ureq::Body>) -> StackError {
     let (code, body) = read_error_body(resp);
-    let preview: String = String::from_utf8_lossy(&body).chars().take(200).collect();
-    status_err(context, registry, code, &format!(" {}", preview.escape_debug()))
+    let preview = shown_archive_text(&String::from_utf8_lossy(&body));
+    let detail = if preview.is_empty() { preview } else { format!(" {preview}") };
+    status_err(context, registry, code, &detail)
 }
 
 /// [`oci_status_err`] for a request that carried credentials or went to a location the registry
@@ -1688,7 +1693,7 @@ fn extract(blob: &[u8], into: &Path, limits: ExtractLimits) -> Result<()> {
         if exceeded.get() {
             too_large(format!("{} bytes when expanded", limits.bytes))
         } else {
-            StackError::new("bundle_invalid", format!("cannot extract layer: {}", shown_archive_text(&e.to_string())))
+            StackError::new("bundle_invalid", format!("cannot extract layer: {}", shown_archive_display(&e)))
         }
     };
     let malformed = |what: &str| StackError::new("bundle_invalid", format!("layer {what}"));
@@ -1972,7 +1977,15 @@ mod tests {
         }
         // A value is shown bounded and escaped.
         let err = digest(&format!("x\u{1b}[31m{}", "y".repeat(500)), "oci_failed", "it").unwrap_err();
-        assert!(!err.message.contains('\u{1b}') && err.message.len() < 200, "{}", err.message);
+        let shown = err.message.strip_prefix("it is not a sha256 digest: \"").and_then(|m| m.strip_suffix('"')).unwrap();
+        assert!(!shown.contains('\u{1b}') && shown.chars().count() <= MAX_SHOWN_ARCHIVE_TEXT && shown.ends_with("..."), "{shown}");
+        // The limit counts escaped characters: 80 DEL characters, 480 once escaped, are cut.
+        let err = digest(&"\u{7f}".repeat(80), "bundle_invalid", "the layer").unwrap_err();
+        let shown = err.message.strip_prefix("the layer is not a sha256 digest: \"").and_then(|m| m.strip_suffix('"')).unwrap();
+        assert_eq!(shown, format!("{}...", "\\u{7f}".repeat((MAX_SHOWN_ARCHIVE_TEXT - 3) / 6)));
+        // A short value reads as before.
+        let err = digest("sha256:abc\"", "lock_invalid", "the digest").unwrap_err();
+        assert_eq!(err.message, "the digest is not a sha256 digest: \"sha256:abc\\\"\"");
         for good in ["ghcr.io/acme/pybase:1.0.0", "localhost:5000/a/b-c/d__e:v_1.2-rc", "127.0.0.1:5000/x:Latest", "[::1]:5000/x:1"] {
             assert!(Reference::parse(good).is_ok(), "{good}");
         }
@@ -4757,9 +4770,32 @@ mod diagnostic_tests {
         let mut body = b"a".to_vec();
         body.extend("é".repeat(600).as_bytes());
         assert_eq!(body[MAX_ERROR_BODY as usize - 1], 0xc3, "the read limit cuts an é in half");
-        assert_eq!(preview_of(&body), format!("a{}", "é".repeat(199)));
+        assert_eq!(preview_of(&body), format!("a{}...", "é".repeat(196)));
         let wide = "😀".repeat(300);
-        assert_eq!(preview_of(wide.as_bytes()), "😀".repeat(200));
+        assert_eq!(preview_of(wide.as_bytes()), format!("{}...", "😀".repeat(197)));
+    }
+
+    #[test]
+    fn registry_error_previews_are_bounded_after_escaping() {
+        // Every character escapes to six: the preview still fits the shared limit, cut with
+        // the shared marker and never inside an escape.
+        let preview = preview_of(&[0x1b; 1000]);
+        assert_eq!(preview, format!("{}...", "\\u{1b}".repeat((MAX_SHOWN_ARCHIVE_TEXT - 3) / 6)));
+        let preview = preview_of(format!("{}\x1b[31m", "a".repeat(195)).as_bytes());
+        assert_eq!(preview, format!("{}...", "a".repeat(195)));
+        let preview = preview_of("\u{9b}\t\r\n".repeat(300).as_bytes());
+        assert!(preview.chars().count() <= MAX_SHOWN_ARCHIVE_TEXT, "{preview}");
+        assert!(!preview.contains(|c: char| c.is_control()), "{preview:?}");
+        // A short reply is shown whole, as before.
+        assert_eq!(preview_of(b"upstream connect error"), "upstream connect error");
+        assert_eq!(preview_of(&[b'a'; MAX_SHOWN_ARCHIVE_TEXT]), "a".repeat(MAX_SHOWN_ARCHIVE_TEXT));
+    }
+
+    #[test]
+    fn a_registry_error_with_an_empty_body_ends_at_its_status() {
+        let resp = Response::builder().status(502).body(ureq::Body::builder().reader(Cursor::new(Vec::new()))).unwrap();
+        let err = oci_status_err("GET https://registry.example/v2/x", "https://registry.example", resp);
+        assert_eq!(err.message, "GET https://registry.example/v2/x: HTTP 502");
     }
 
     #[test]
