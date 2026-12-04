@@ -271,8 +271,9 @@ and `duration_ms` how long the call took:
 
 ## Timeouts
 
-`exec` and `run` take `--timeout`, counted from the call, so time spent compiling or
-installing comes out of the command's share. A `timed_out` saying "nothing ran" means the
+`exec` and `run` take `--timeout`, counted from the call (over MCP, not while it is queued
+behind other calls), so time spent compiling or installing comes out of the command's share.
+A `timed_out` saying "nothing ran" means the
 requested command never started, though preparation (`up: true`, `install: true`) may already
 have run; the plain CLI also checks the deadline just before launch, while `--json` and MCP can
 still launch a command whose deadline was spent just before spawn (the first wait check ends
