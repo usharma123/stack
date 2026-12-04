@@ -4868,6 +4868,55 @@ fn a_service_depending_on_a_preset_with_its_own_readiness_check_starts_once_it_i
     fixture.ok(&["down"]);
 }
 
+/// A preset's declared `ready_port` is its readiness, checked when `up` comes back to it: a
+/// running preset whose `ready_port` no longer accepts holds back what depends on it.
+#[test]
+fn up_again_holds_back_a_dependent_while_a_running_presets_ready_port_is_closed() {
+    let gate = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let gate_port = gate.local_addr().unwrap().port();
+    let fixture = Fixture::with_bundle(&format!(
+        "[bundle]\nname='test'\n[services.queue]\npreset='nats'\nversion='2.10.1'\nready_port={gate_port}\n[services.api]\nrun='''{LISTEN}'''\ndepends_on=['queue']\nsetup='test -f setup-ok'\n"
+    ));
+    servers::install_nats(&fixture.dir.path().join("bin"));
+    fixture.ok(&["compile"]);
+    // queue starts and passes its ready_port; api's setup fails, so api is not started.
+    let out = fixture.command(&["up", "--timeout", "20s", "--json"]).output().unwrap();
+    let result = json_result(&out);
+    assert!(!out.status.success(), "{result}");
+    let queue = fixture.supervisor_state()["services"]["queue"]["process"]["pid"].clone();
+    assert!(queue.is_u64() && fixture.supervisor_state()["services"].get("api").is_none(), "{result}");
+    // It failed at api's setup with queue ready and running, not by waiting for queue: so what
+    // holds api back below is the port checked again, not a queue still starting.
+    assert_eq!(result["error"]["code"], "setup_failed", "{result}");
+    let detail = &result["error"]["details"][0];
+    assert_eq!((detail["service"].as_str(), detail["exit_code"].as_i64()), (Some("api"), Some(1)), "{result}");
+    assert_eq!(supervised_status(&fixture, "queue").as_deref(), Some("running"), "{result}");
+
+    // queue still runs, but its ready_port no longer accepts.
+    drop(gate);
+    fs::write(fixture.dir.path().join("app/setup-ok"), "").unwrap();
+    let out = fixture.command(&["up", "--timeout", "5s", "--json"]).output().unwrap();
+    let result = json_result(&out);
+    assert!(!out.status.success(), "{result}");
+    assert!(result.to_string().contains("queue did not become ready") && result.to_string().contains("\"not_started\":[\"api\"]"), "{result}");
+    let state = fixture.supervisor_state();
+    assert_eq!(state["services"]["queue"]["process"]["pid"], queue, "queue was restarted: {state}");
+    assert!(state["services"].get("api").is_none(), "up started api while queue's ready_port was closed: {state}");
+
+    let gate = std::net::TcpListener::bind(("127.0.0.1", gate_port)).unwrap();
+    fixture.ok(&["up", "--timeout", "20s"]);
+    let api = fixture.supervisor_state()["services"]["api"]["process"]["pid"].clone();
+    assert!(api.is_u64());
+    // Restarting api alone checks what it depends on first, the same way, and stops nothing.
+    drop(gate);
+    let out = fixture.command(&["restart", "api", "--timeout", "5s", "--json"]).output().unwrap();
+    let result = json_result(&out);
+    assert_eq!(result["error"]["code"], "dependency_not_ready", "{result}");
+    assert!(result.to_string().contains("ready_port is not accepting"), "{result}");
+    assert_eq!(fixture.supervisor_state()["services"]["api"]["process"]["pid"], api, "restart replaced api while queue's ready_port was closed");
+    fixture.ok(&["down"]);
+}
+
 /// `up` that timed out while a preset's own check (the supervisor's) failed leaves the preset
 /// starting and what depends on it not started. Once the check passes, the supervisor promotes
 /// that same process to running, and `up` again starts the dependent.
