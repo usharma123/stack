@@ -3021,6 +3021,255 @@ exec sleep 60"#,
     drop(input);
 }
 
+/// Plain `stack exec --timeout` interrupted before its deadline, whose session sweep cannot
+/// confirm cleanup: Stack says so on stderr, naming the survivor, and still exits with the
+/// command's own code. Without `--timeout` no session is made or swept (`run_attached`), so this
+/// is the plain path that warns without a timeout firing.
+///
+/// A worker leaves the command's process group but stays in its session, where the sweep cannot
+/// bind it: on macOS it joins the group of Stack's in-session helper, which the helper must not
+/// signal; on Linux a seccomp filter on Stack makes `pidfd_open` fail with EPERM. Run with stderr
+/// read, then with stderr's reader closed before the spawn (the warning is best effort and the
+/// exit code must not change).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn an_interrupted_plain_timed_exec_warns_when_cleanup_is_unconfirmed_and_keeps_its_exit_code() {
+    require_perl();
+    let fixture = Fixture::new();
+    for stderr_closed in [false, true] {
+        interrupted_plain_timed_exec_with_an_unbindable_worker(&fixture, stderr_closed);
+    }
+}
+
+/// One run of [`an_interrupted_plain_timed_exec_warns_when_cleanup_is_unconfirmed_and_keeps_its_exit_code`].
+///
+/// Every wait is bounded (20 s for each worker line, 10 s for the helper, 30 s for Stack's exit,
+/// 5 s for the released worker) and no thread is left behind: the test reads its FIFOs without
+/// blocking. Each FIFO is opened read-write by every party, so no open blocks and a line written
+/// stays readable whoever has gone. The command's leader waits on a FIFO of its own instead of a
+/// timer, and the worker on another; both have a 60 s `alarm`. However the run ends, a guard
+/// releases both and waits for Stack, which then ends by itself; only if it has not within 10 s
+/// is it killed. The one PID ever signalled is Stack's, the test's own unreaped child.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn interrupted_plain_timed_exec_with_an_unbindable_worker(fixture: &Fixture, stderr_closed: bool) {
+    use std::io::{Read, Write};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    let tag = if stderr_closed { "closed" } else { "piped" };
+    let dir = fixture.dir.path().join(format!("unbindable-{tag}"));
+    fs::create_dir(&dir).unwrap();
+    let fifo = |name: &str| {
+        let path = dir.join(name);
+        let raw = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `raw` is a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(raw.as_ptr(), 0o600) }, 0, "mkfifo {}: {}", path.display(), std::io::Error::last_os_error());
+        let file = fs::OpenOptions::new().read(true).write(true).custom_flags(libc::O_NONBLOCK).open(&path).unwrap();
+        (path, file)
+    };
+    let (ready, ready_rw) = fifo("ready");
+    let (release, release_rw) = fifo("release");
+    let (leader_release, leader_rw) = fifo("leader-release");
+    // macOS: the worker reports first, then is told the helper's group to join.
+    let (started, started_rw) = fifo("started");
+    let (target, target_rw) = fifo("target");
+    let join = if cfg!(target_os = "macos") {
+        format!(
+            concat!(
+                "open my $st, '+<', '{started}' or die $!; print $st \"$$ $ARGV[0]\\n\"; close $st;\n",
+                "open my $tg, '+<', '{target}' or die $!; my $pgid = <$tg>; chomp $pgid;\n",
+                "defined setpgid(0, $pgid) or die \"setpgid($pgid): $!\";\n",
+            ),
+            started = started.display(),
+            target = target.display(),
+        )
+    } else {
+        "defined setpgid(0, 0) or die \"setpgid(0, 0): $!\";\n".to_string()
+    };
+    let worker = dir.join("worker.pl");
+    fs::write(
+        &worker,
+        format!(
+            concat!(
+                "use POSIX qw(setpgid getpgrp);\n",
+                "$SIG{{ALRM}} = sub {{ exit 0 }};\n",
+                "alarm(60);\n",
+                "{join}",
+                "open my $rd, '+<', '{ready}' or die $!; print $rd \"$$ \" . getpgrp() . \" $ARGV[0]\\n\"; close $rd;\n",
+                "open my $rel, '+<', '{release}' or die $!; scalar <$rel>;\n",
+            ),
+            join = join,
+            ready = ready.display(),
+            release = release.display(),
+        ),
+    )
+    .unwrap();
+    // The leader ends at SIGTERM (143), at its release, or after 60 s.
+    let script = format!(
+        "perl '{}' \"$$\" </dev/null >/dev/null 2>&1 &\nexec perl -e '$SIG{{ALRM}} = sub {{ exit 0 }}; alarm(60); open my $f, \"+<\", $ARGV[0] or die $!; scalar <$f>' '{}'",
+        worker.display(),
+        leader_release.display(),
+    );
+
+    /// Owns Stack and the FIFOs the leader and the worker wait on. On drop, however the run
+    /// ended: an empty group for a worker still waiting for one (`setpgid(0, 0)`), the worker's
+    /// release, the leader's release, then Stack's own exit, at most 10 s, before it is killed.
+    struct Release {
+        target: fs::File,
+        release: fs::File,
+        leader: fs::File,
+        stack: std::process::Child,
+    }
+    impl Release {
+        /// Stack's exit status within `limit`, taking what it writes to `stderr` meanwhile.
+        fn exit_within(&mut self, mut stderr: Option<&mut std::io::PipeReader>, limit: Duration) -> Option<(std::process::ExitStatus, Vec<u8>)> {
+            let deadline = Instant::now() + limit;
+            let mut said = Vec::new();
+            loop {
+                if let Some(stderr) = stderr.as_deref_mut() {
+                    take(stderr, &mut said);
+                }
+                if let Ok(Some(status)) = self.stack.try_wait() {
+                    if let Some(stderr) = stderr.as_deref_mut() {
+                        take(stderr, &mut said);
+                    }
+                    return Some((status, said));
+                }
+                if Instant::now() > deadline {
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+    impl Drop for Release {
+        fn drop(&mut self) {
+            let _ = writeln!(self.target);
+            let _ = writeln!(self.release, "go");
+            let _ = writeln!(self.leader, "go");
+            if self.exit_within(None, Duration::from_secs(10)).is_none() {
+                let _ = self.stack.kill();
+                let _ = self.stack.wait();
+            }
+        }
+    }
+    // The next line `file` (non-blocking) holds, within 20 s.
+    let line_within = |file: &mut fs::File, what: &str| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut line = Vec::new();
+        let mut byte = [0];
+        loop {
+            match file.read(&mut byte) {
+                Ok(1) if byte[0] == b'\n' => return String::from_utf8_lossy(&line).into_owned(),
+                Ok(1) => line.push(byte[0]),
+                _ => {
+                    assert!(Instant::now() < deadline, "{tag}: {what} within 20 s");
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+    };
+    let numbers = |line: &str| line.split_whitespace().map(|n| n.parse::<u32>().unwrap()).collect::<Vec<_>>();
+    let (mut ready_rw, mut started_rw) = (ready_rw, started_rw);
+
+    let (err_reader, err_writer) = std::io::pipe().unwrap();
+    set_nonblocking(&err_reader, true);
+    let mut command = fixture.command(&["exec", "--timeout", "60s", "--", "sh", "-c", &script]);
+    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(err_writer);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct SockFilter {
+            code: u16,
+            jt: u8,
+            jf: u8,
+            k: u32,
+        }
+        #[repr(C)]
+        struct SockFprog {
+            len: u16,
+            filter: *const SockFilter,
+        }
+        const BPF_LD_W_ABS: u16 = 0x20;
+        const BPF_JMP_JEQ_K: u16 = 0x15;
+        const BPF_RET_K: u16 = 0x06;
+        const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+        const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+        let filter = [
+            SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: 0 },
+            SockFilter { code: BPF_JMP_JEQ_K, jt: 0, jf: 1, k: libc::SYS_pidfd_open as u32 },
+            SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ERRNO | (libc::EPERM as u32 & 0xffff) },
+            SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ALLOW },
+        ];
+        let pre = move || {
+            let prog = SockFprog { len: filter.len() as u16, filter: filter.as_ptr() };
+            // SAFETY: two prctl calls on memory the closure owns; no allocation before exec.
+            unsafe {
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 || libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &prog as *const SockFprog, 0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        };
+        // SAFETY: `pre` only makes the async-signal-safe calls above.
+        unsafe { command.pre_exec(pre) };
+    }
+    // Closed before the spawn: every write to stderr fails.
+    let mut err_reader = if stderr_closed {
+        drop(err_reader);
+        None
+    } else {
+        Some(err_reader)
+    };
+    let stack = command.spawn().unwrap();
+    // The command holds the pipe's write end until it is dropped.
+    drop(command);
+    let mut guard = Release { target: target_rw, release: release_rw, leader: leader_rw, stack };
+
+    if cfg!(target_os = "macos") {
+        let line = line_within(&mut started_rw, "the worker started");
+        let [worker, leader] = numbers(&line)[..] else { panic!("started: {line:?}") };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let helper = loop {
+            let found = stack::procinfo::in_session(leader)
+                .ok()
+                .and_then(|scan| scan.members.into_iter().find(|p| p.pid != leader && p.pid != worker && p.group == p.pid));
+            if let Some(helper) = found {
+                break helper.group;
+            }
+            assert!(Instant::now() < deadline, "no in-session helper appeared in session {leader}");
+            thread::sleep(Duration::from_millis(10));
+        };
+        writeln!(guard.target, "{helper}").unwrap();
+    }
+    // A helper gone before the worker joined its group fails the join, and this wait.
+    let line = line_within(&mut ready_rw, "the worker left the command's group");
+    let [worker, group, leader] = numbers(&line)[..] else { panic!("ready: {line:?}") };
+    assert_ne!(group, leader, "{tag}: the worker is still in the command's group");
+    assert_eq!(stack::procinfo::session(worker), Some(leader), "{tag}: the worker left the command's session");
+
+    // SAFETY: signals the Stack process this test spawned and has not reaped.
+    unsafe { libc::kill(guard.stack.id() as libc::pid_t, libc::SIGTERM) };
+    let exited = guard.exit_within(err_reader.as_mut(), Duration::from_secs(30));
+    let Some((status, said)) = exited else { panic!("{tag}: Stack was still running after 30 s") };
+    let said = String::from_utf8_lossy(&said).into_owned();
+    let alive = pid_alive(worker);
+    writeln!(guard.release, "go").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while pid_alive(worker) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(status.code(), Some(143), "{tag}: {status:?}: {said}");
+    assert!(alive, "{tag}: worker {worker} was signalled by PID");
+    if !stderr_closed {
+        let warning = said.lines().find(|l| l.contains("cleanup after interruption could not be confirmed"));
+        assert!(warning.is_some_and(|w| w.contains(&worker.to_string())), "{tag}: no unconfirmed-cleanup warning naming worker {worker}: {said}");
+        assert!(!said.contains("panicked"), "{said}");
+    }
+    assert!(!pid_alive(worker), "{tag}: worker {worker} outlived its release");
+}
+
 #[test]
 fn mcp_sigterm_during_provider_overlap_sweeps_user_command_secondary_worker() {
     use std::io::Write;
