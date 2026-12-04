@@ -7,6 +7,11 @@
 //!   is not taken for a deletion; mounted again, the checkout is judged by the new mount's id;
 //! - a single file, or a directory, bind-mounted inside a data directory: its removal is refused
 //!   before anything is removed, the mounted file untouched; once unmounted, it is removed;
+//! - a directory bind-mounted inside a data directory: a snapshot save's copy of it, and the
+//!   restore check of it as a destination, are refused; the data directory bind-mounted on
+//!   itself is refused by the restore check as a destination; a directory bind-mounted at a
+//!   snapshot's stored service data (`data/<service>`) is refused by the restore check of the
+//!   snapshot; once unmounted, each goes ahead;
 //! - a fresh PID namespace with its own `/proc`: a lease owner named from outside, still running
 //!   but invisible here, is unknown, never exited; one named here is judged by its start time.
 //!
@@ -249,6 +254,53 @@ fn bind_mounts_inside_data(base: &Path) {
     assert_eq!(std::fs::read(elsewhere.join("kept")).unwrap(), b"6789");
 }
 
+/// A directory bind-mounted inside a data directory, then the data directory on itself, then at
+/// a snapshot's stored service data.
+fn bind_mounts_and_snapshots(base: &Path) {
+    let elsewhere = base.join("snapshot-elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    std::fs::write(elsewhere.join("kept"), "6789").unwrap();
+    let (parent, entry) = data_entry(base, "snapshotted");
+    let (data, sub, copy) = (parent.join("data"), parent.join("data/sub"), base.join("snapshot-copy"));
+    bind(&elsewhere, &sub);
+    let e = stack::snapshot::copy_data_dir(&data, &held(&entry), &copy).unwrap_err();
+    assert_eq!(e.code, "snapshot_unsupported", "{e}");
+    assert!(e.message.contains(&format!("{} is a mount point", sub.display())) && e.message.contains("of the same filesystem"), "{e}");
+    assert!(!copy.exists(), "nothing was copied");
+    let e = stack::snapshot::replaceable("postgres", &data, &held(&entry)).unwrap_err();
+    assert_eq!(e.code, "snapshot_unsupported", "{e}");
+    assert!(e.message.contains("inside postgres's data directory is a mount point"), "{e}");
+    unmount(&sub);
+
+    // Nothing mounted inside: copied whole, and replaceable.
+    assert!(!stack::snapshot::copy_data_dir(&data, &held(&entry), &copy).unwrap().is_empty());
+    assert_eq!(std::fs::read(copy.join("sub/more")).unwrap(), b"45");
+    assert!(!copy.join("sub/kept").exists());
+    stack::snapshot::replaceable("postgres", &data, &held(&entry)).unwrap();
+
+    // The data directory a mount point itself (bound on itself: the same directory, another
+    // mount): a restore never replaces it.
+    bind(&data, &data);
+    let e = stack::snapshot::replaceable("postgres", &data, &held(&entry)).unwrap_err();
+    assert_eq!(e.code, "snapshot_unsupported", "{e}");
+    assert!(e.message.contains("data directory") && e.message.contains("is a mount point") && e.message.contains("of the same filesystem"), "{e}");
+    unmount(&data);
+    stack::snapshot::replaceable("postgres", &data, &held(&entry)).unwrap();
+
+    // A snapshot whose stored service data is a bind mount: the restore check refuses it.
+    let generation = base.join("snapshot-generation");
+    let stored = generation.join("data/postgres");
+    std::fs::create_dir_all(&stored).unwrap();
+    std::fs::write(stored.join("PG_VERSION"), "17\n").unwrap();
+    stack::snapshot::stored_on_one_mount(&generation, "postgres").unwrap();
+    bind(&elsewhere, &stored);
+    let e = stack::snapshot::stored_on_one_mount(&generation, "postgres").unwrap_err();
+    assert_eq!(e.code, "snapshot_unsupported", "{e}");
+    assert!(e.message.contains(&format!("{} is a mount point", stored.display())) && e.message.contains("of the same filesystem"), "{e}");
+    unmount(&stored);
+    stack::snapshot::stored_on_one_mount(&generation, "postgres").unwrap();
+}
+
 /// This PID namespace's `/proc` is its own: the owner outside is not visible, and is unknown.
 fn pid_namespace_visibility() {
     let owner: u32 = std::env::var(OWNER).unwrap().parse().unwrap();
@@ -281,6 +333,7 @@ fn inside_namespaces() {
     assert_eq!(unsafe { libc::getuid() }, 0, "root of this user namespace only");
     same_device_directory_bind_mount(&base);
     bind_mounts_inside_data(&base);
+    bind_mounts_and_snapshots(&base);
     pid_namespace_visibility();
-    println!("{PASSED} same-device directory bind mount, file and directory bind mounts inside data, PID namespace visibility");
+    println!("{PASSED} same-device directory bind mount, file and directory bind mounts inside data, bind mounts and snapshots, PID namespace visibility");
 }
