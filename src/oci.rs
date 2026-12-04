@@ -654,6 +654,18 @@ impl<In: Transport, C: Connector<()>> Connector<In> for BoundedTcpConnector<C> {
         //   rather than failing early so a fast peer can connect within the deadline; if it
         //   stalls, ureq's 10 ms minimum can extend that final socket wait by up to 10 ms past
         //   the deadline before the post-attempt `remaining_timeout` check returns `Timeout`.
+        //
+        // The later addresses' reserve is a share of the *original* budget, so an earlier address
+        // that overruns its cap (a refusal or timeout that comes back late) takes the shortfall
+        // out of the next address while that address's cap has room above the 10 ms floor; the
+        // addresses after it keep their shares only that far. A larger overrun shrinks later caps
+        // too: a1 back at 900 ms leaves a2 the 10 ms floor and, once a2 stalls, a3 23.3 ms of its
+        // 133.3 ms share. Rebalancing that shortfall was evaluated for #76 and not adopted: it
+        // is zero-sum, so any redistribution times out a later fallback that connects today. With
+        // 4 addresses and 1 s, a1 back at 750 ms leaves a2 50 ms and a3 133 ms; an a3 that needs
+        // 120 ms connects at 920 ms, which spreading the shortfall over a2 and a3 (92 ms each)
+        // would time out. `bounded_tcp_connector_overrun_shortfall_falls_on_the_next_address`
+        // records this behavior.
         const MIN_PER_ADDRESS_TIMEOUT: Duration = Duration::from_millis(10);
         let num_addrs = details.addrs.len();
         let total_weight = 2.0 * (1.0 - 0.5_f64.powi(num_addrs as i32));
@@ -1122,6 +1134,24 @@ fn transport_reason(e: ureq::Error) -> String {
     }
 }
 
+/// Whether `status` is a success for a registry request with `method`.
+///
+/// `GET` of a manifest or blob succeeds with exactly 200: Stack never sends `Range`, so a 206 is
+/// only part of the content, a 204 has none, and a 202 says the request was accepted but not
+/// completed, whatever status text it carries; any of them would otherwise be taken for the
+/// content (a tag resolving to the digest of empty bytes, a partial layer reported as a digest
+/// mismatch). `HEAD` of a blob, which asks only whether it exists, also succeeds with exactly
+/// 200: publishing skips a blob's upload only then, and any other final status means the upload
+/// is attempted. Writes (`POST` and `PUT` of uploads and manifests) accept any 2xx, for
+/// compatibility with registries that answer with another success than the spec's 202 or 201;
+/// nothing is read from their bodies.
+fn accepts(method: &str, status: StatusCode) -> bool {
+    match method {
+        "GET" | "HEAD" => status == StatusCode::OK,
+        _ => status.is_success(),
+    }
+}
+
 fn response_header<'a>(resp: &'a Response<ureq::Body>, name: &str) -> Option<&'a str> {
     resp.headers().get(name)?.to_str().ok()
 }
@@ -1201,7 +1231,7 @@ impl Client {
                 challenged = false;
                 continue;
             }
-            if !status.is_success() {
+            if !accepts(method, status) {
                 // The reply may echo what this request carried: credentials, or a location the
                 // registry chose (an upload session or any redirect target, whose path alone
                 // can be a capability).
@@ -3821,6 +3851,123 @@ mod tests {
         assert_eq!(elapsed, Duration::from_millis(20));
     }
 
+    /// Records, rather than endorses, how an overrun is absorbed (see the comment in
+    /// `BoundedTcpConnector::connect`): the shortfall comes out of the next address while that
+    /// address's cap has room above the 10 ms floor, and the later addresses keep their shares of
+    /// the original budget only that far; a larger overrun shrinks their caps too.
+    #[test]
+    fn bounded_tcp_connector_overrun_shortfall_falls_on_the_next_address() {
+        use std::collections::VecDeque;
+        use ureq::unversioned::resolver::Resolver as UreqResolver;
+
+        /// a1 takes `first` whatever its cap and times out; later attempts wait as ureq 3.5.2's
+        /// socket connect does (cap converted with `(secs * 1000.0) as u64`, at least 10 ms),
+        /// connecting if they need no more than that (`needs`, from a2 on; absent = stall).
+        #[derive(Debug)]
+        struct LateFirst {
+            first: Duration,
+            clock: Arc<std::sync::Mutex<UreqInstant>>,
+            caps: Arc<std::sync::Mutex<Vec<Duration>>>,
+            needs: std::sync::Mutex<VecDeque<Duration>>,
+        }
+
+        impl Connector<()> for LateFirst {
+            type Out = ();
+
+            fn connect(
+                &self,
+                details: &ConnectionDetails,
+                _chained: Option<()>,
+            ) -> std::result::Result<Option<Self::Out>, ureq::Error> {
+                let UreqDuration::Exact(cap) = details.timeout.after else { panic!("inexact cap") };
+                let mut caps = self.caps.lock().unwrap();
+                caps.push(cap);
+                let waits = if caps.len() == 1 {
+                    self.first
+                } else {
+                    Duration::from_millis((cap.as_secs_f64() * 1000.0) as u64).max(Duration::from_millis(10))
+                };
+                let needed = if caps.len() == 1 {
+                    Duration::MAX
+                } else {
+                    self.needs.lock().unwrap().pop_front().unwrap_or(Duration::MAX)
+                };
+                let mut now = self.clock.lock().unwrap();
+                if needed <= waits {
+                    *now = *now + UreqDuration::from(needed);
+                    return Ok(Some(()));
+                }
+                *now = *now + UreqDuration::from(waits);
+                Err(ureq::Error::Timeout(ureq::Timeout::Connect))
+            }
+        }
+
+        let run = |first: Duration, needs: Vec<Duration>| {
+            let start = UreqInstant::now();
+            let clock = Arc::new(std::sync::Mutex::new(start));
+            let caps = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let connector = BoundedTcpConnector::new(LateFirst {
+                first,
+                clock: clock.clone(),
+                caps: caps.clone(),
+                needs: std::sync::Mutex::new(VecDeque::from(needs)),
+            });
+            let resolver = DefaultResolver::default();
+            let mut resolved = resolver.empty();
+            for i in 0..4u16 {
+                resolved.push(SocketAddr::from(([127, 0, 0, 1], 10300 + i)));
+            }
+            let uri: Uri = "http://registry.example/v2/x/manifests/1".parse().unwrap();
+            let config = ureq::Agent::config_builder().build();
+            let current_time = {
+                let clock = clock.clone();
+                Arc::new(move || *clock.lock().unwrap())
+            };
+            let details = ConnectionDetails {
+                uri: &uri,
+                addrs: resolved,
+                config: &config,
+                request_level: false,
+                resolver: &resolver,
+                now: start,
+                timeout: NextTimeout {
+                    after: Duration::from_secs(1).into(),
+                    reason: ureq::Timeout::Global,
+                    ..NextTimeout::default()
+                },
+                current_time,
+                run_connector: Arc::new(|_| Err(ureq::Error::ConnectionFailed)),
+                register_shutdown: Arc::new(|_| Ok(())),
+            };
+            let result = connector.connect(&details, None::<()>);
+            let caps = caps.lock().unwrap().clone();
+            let elapsed = match (*clock.lock().unwrap(), start) {
+                (UreqInstant::Exact(end), UreqInstant::Exact(begin)) => end.saturating_duration_since(begin),
+                _ => Duration::ZERO,
+            };
+            (result, caps, elapsed)
+        };
+        let ms = |caps: &[Duration]| caps.iter().map(|c| (c.as_secs_f64() * 1000.0).round() as u64).collect::<Vec<_>>();
+
+        // Four addresses, 1 s: shares 533.3 / 266.7 / 133.3 / 66.7 ms. a1 comes back at 750 ms,
+        // 216.7 ms past its cap; a2 absorbs all of it (50 ms), a3 and a4 keep their shares.
+        let (res, caps, elapsed) = run(Duration::from_millis(750), vec![]);
+        assert!(matches!(res, Err(ureq::Error::Timeout(_))), "{res:?}");
+        assert_eq!(ms(&caps), vec![533, 50, 133, 67], "{caps:?}");
+        assert_eq!(elapsed, Duration::from_secs(1));
+
+        // So an a3 that needs 120 ms still connects, at 920 ms.
+        let (res, caps, elapsed) = run(Duration::from_millis(750), vec![Duration::MAX, Duration::from_millis(120)]);
+        assert!(res.is_ok(), "{res:?}, caps {caps:?}");
+        assert_eq!(caps.len(), 3, "{caps:?}");
+        assert_eq!(elapsed, Duration::from_millis(920));
+
+        // A larger overrun reaches past the next address: a1 back at 900 ms leaves a2 the 10 ms
+        // floor (90 ms reserved), and after a2 stalls a3 gets 90 - 66.7 = 23.3 ms.
+        let (_, caps, _) = run(Duration::from_millis(900), vec![]);
+        assert_eq!(ms(&caps[..3]), vec![533, 10, 23], "{caps:?}");
+    }
+
     #[derive(Debug)]
     struct ScriptedProxyState {
         writes: Vec<NextTimeout>,
@@ -4100,7 +4247,12 @@ mod diagnostic_tests {
         fn spawn(handler: impl Fn(SocketAddr, &str, &str, &str) -> Reply + Send + Sync + 'static) -> Self {
             Self::spawn_raw(move |addr, method, path, headers| {
                 let (status, extra, body) = handler(addr, method, path, headers);
-                let mut reply = format!("HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\n", body.len());
+                // A 204 has no body and may not carry Content-Length (RFC 9110 §8.6).
+                assert!(status != 204 || body.is_empty(), "a 204 reply cannot have a body");
+                let mut reply = format!("HTTP/1.1 {status} Fixture\r\n");
+                if status != 204 {
+                    reply.push_str(&format!("Content-Length: {}\r\n", body.len()));
+                }
                 for (k, v) in extra {
                     reply.push_str(&format!("{k}: {v}\r\n"));
                 }
@@ -4248,6 +4400,108 @@ mod diagnostic_tests {
         assert_eq!(shown_url(&url), "https://registry.example/v2/x");
         let reason = transport_reason(ureq::Error::BadUri("https://registry.example/?sig=secret is missing host".into()));
         assert!(!reason.contains("secret"), "{reason}");
+    }
+
+    #[test]
+    fn oci_endpoints_reject_unexpected_2xx_status_codes() {
+        let layer = b"layer-bytes".to_vec();
+        let layer_digest = format!("sha256:{}", sha256_hex(&layer));
+        let manifest = Client::manifest(&layer, b"{}", "t", None);
+        let manifest_digest = format!("sha256:{}", sha256_hex(&manifest));
+        let partial_manifest = manifest[..manifest.len() / 2].to_vec();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log = seen.clone();
+        let (blob_path, manifest_path) =
+            (format!("/v2/x/blobs/{layer_digest}"), format!("/v2/x/manifests/{manifest_digest}"));
+        let (y_blob_path, y_manifest_path) =
+            (format!("/v2/y/blobs/{layer_digest}"), format!("/v2/y/manifests/{manifest_digest}"));
+        let (served_layer, head_path) = (layer.clone(), blob_path.clone());
+        let server = Registry::spawn(move |_, method, path, _| {
+            let (layer, blob_path) = (&served_layer, &head_path);
+            log.lock().unwrap().push(format!("{method} {path}"));
+            let upload = vec![("Location".to_string(), "/v2/x/blobs/uploads/session".to_string())];
+            match (method, path) {
+                ("GET", "/v2/x/manifests/t204") => (204, Vec::new(), Vec::new()),
+                ("GET", "/v2/x/manifests/t202") => (202, Vec::new(), b"accepted".to_vec()),
+                ("GET", "/v2/x/manifests/redirected") => {
+                    (302, vec![("Location".into(), "/storage/secret-path".into())], Vec::new())
+                }
+                ("GET", "/storage/secret-path") => (206, Vec::new(), b"secret-body".to_vec()),
+                ("GET", p) if p == manifest_path => (206, Vec::new(), partial_manifest.clone()),
+                // Repository y serves its manifest whole and its layer in part.
+                ("GET", p) if p == y_manifest_path => (200, Vec::new(), manifest.clone()),
+                ("GET", p) if p == y_blob_path => (206, Vec::new(), layer[..4].to_vec()),
+                ("HEAD", p) if p == *blob_path => (204, Vec::new(), Vec::new()),
+                ("POST", "/v2/x/blobs/uploads/") => (202, upload, Vec::new()),
+                ("PUT", p) if p.starts_with("/v2/x/blobs/uploads/session?") => (201, Vec::new(), Vec::new()),
+                // Repository w answers every write with 200 and has no tag or blob yet.
+                ("GET" | "HEAD", p) if p.starts_with("/v2/w/") => (404, Vec::new(), Vec::new()),
+                ("POST", "/v2/w/blobs/uploads/") => {
+                    (200, vec![("Location".into(), "/v2/w/blobs/uploads/session".into())], Vec::new())
+                }
+                ("PUT", p) if p.starts_with("/v2/w/") => (200, Vec::new(), Vec::new()),
+                // Repository z follows the spec: 404s until published, then 202 and 201s.
+                ("GET" | "HEAD", p) if p.starts_with("/v2/z/") => (404, Vec::new(), Vec::new()),
+                ("POST", "/v2/z/blobs/uploads/") => {
+                    (202, vec![("Location".into(), "/v2/z/blobs/uploads/session".into())], Vec::new())
+                }
+                ("PUT", p) if p.starts_with("/v2/z/") => (201, Vec::new(), Vec::new()),
+                _ => (500, Vec::new(), b"unexpected".to_vec()),
+            }
+        });
+        let origin = format!("http://{}", server.addr);
+        let reference = |name: &str| Reference::parse(&format!("{}/{name}", server.addr)).unwrap();
+
+        // A tag read that succeeds without the manifest names the status, not a digest of what
+        // it did not send.
+        for (tag, status, body) in [("t204", 204, ""), ("t202", 202, "accepted")] {
+            let err = client().resolve(&reference(&format!("x:{tag}"))).unwrap_err();
+            assert_eq!(err.code, "oci_failed", "{tag}: {err:?}");
+            assert_eq!(err.message.trim_end(), format!("GET {origin}/v2/x/manifests/{tag}: HTTP {status} {body}").trim_end());
+            assert!(!err.message.contains("sha256"), "{}", err.message);
+        }
+
+        // After a redirect the reply's body stays out, as for any other unexpected status.
+        let err = client().resolve(&reference("x:redirected")).unwrap_err();
+        assert_eq!(err.code, "oci_failed", "{err:?}");
+        assert_eq!(err.message, format!("GET {origin}/v2/x/manifests/redirected (redirected to {origin}): HTTP 206"));
+        assert_hidden(&err, "redirected 206", &["secret-path", "secret-body"]);
+
+        // Part of a manifest or of a layer is a status error, not a digest mismatch.
+        let err = client().layer(&reference("x:1"), &manifest_digest).unwrap_err();
+        assert_eq!(err.code, "oci_failed", "{err:?}");
+        assert!(err.message.starts_with(&format!("GET {origin}/v2/x/manifests/{manifest_digest}")), "{}", err.message);
+        assert!(err.message.contains(": HTTP 206"), "{}", err.message);
+        let err = client().layer(&reference("y:1"), &manifest_digest).unwrap_err();
+        assert_eq!(err.code, "oci_failed", "{err:?}");
+        assert!(err.message.starts_with(&format!("GET {origin}/v2/y/blobs/{layer_digest}")), "{}", err.message);
+        assert!(err.message.contains(": HTTP 206"), "{}", err.message);
+
+        // A 204 to a blob HEAD does not say the blob is there: it is uploaded.
+        seen.lock().unwrap().clear();
+        assert_eq!(client().upload(&reference("x:1"), &layer).unwrap(), layer_digest);
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        assert_eq!(requests[0], format!("HEAD {blob_path}"));
+        assert_eq!(requests[1], "POST /v2/x/blobs/uploads/");
+        assert!(requests[2].starts_with("PUT /v2/x/blobs/uploads/session?digest=sha256"), "{requests:?}");
+
+        // Writes accept the spec's 202 and 201, and any other success too.
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("bundle.toml"), "[bundle]\nname='t'\n").unwrap();
+        for repository in ["z", "w"] {
+            seen.lock().unwrap().clear();
+            let pushed = client().push(dir.path(), &reference(&format!("{repository}:1")), "t", None, false);
+            assert!(pushed.is_ok(), "{repository}: {pushed:?}, {:?}", seen.lock().unwrap());
+            let requests = seen.lock().unwrap().clone();
+            assert_eq!(
+                requests.iter().filter(|r| r.starts_with("PUT ")).count(),
+                3,
+                "{repository}: two blob uploads and the manifest: {requests:?}"
+            );
+            assert!(requests.last().unwrap().starts_with(&format!("PUT /v2/{repository}/manifests/1")), "{requests:?}");
+        }
+        drop(server);
     }
 
     #[test]
