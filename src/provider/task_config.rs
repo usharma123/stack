@@ -201,7 +201,7 @@ fn inheriting_planned_env(
             .hint("run `stack compile` to regenerate it")
     };
     let text = std::str::from_utf8(config).map_err(|e| unreadable(e.to_string()))?;
-    let mut doc: toml::Table = toml::from_str(text).map_err(|e| unreadable(e.message().trim().to_string()))?;
+    let mut doc: toml::Table = toml::from_str(text).map_err(|e| unreadable(crate::manifest::located_message(text, &e)))?;
     let Some(toml::Value::Table(env)) = doc.get_mut("env") else {
         return Ok((config.to_vec(), Vec::new()));
     };
@@ -408,6 +408,55 @@ mod tests {
         left.sort();
         assert_eq!(left, ["elsewhere", "project"]);
     }
+
+    #[test]
+    fn a_configuration_it_cannot_read_is_reported_at_its_line_and_column() {
+        let config = "[env]\nA = \"1\"\nA = \"2\"\n";
+        let e = inheriting_planned_env(config.as_bytes(), |_| None, never, Path::new("/p/stack.toml")).unwrap_err();
+        assert_eq!(e.code, "provider_failed");
+        assert_eq!(e.message, "cannot read the generated configuration /p/stack.toml: line 3, column 1: duplicate key");
+    }
+
+    /// The bytes of a task's copy are pinned: mise reads it, so a change of TOML library that
+    /// changes them must be deliberate.
+    #[test]
+    fn copied_bytes_are_pinned() {
+        let config = "# Generated\n[tools]\nnode = \"24.13.0\"\nrust = { version = \"1.93.1\", mr_boxington = true }\n\n[env]\nASSET = \"{{ config_root }}/x\"\nESC = \"\\u001b[0m\"\n\"a.b\" = \"dotted\"\nMULTI = \"\"\"\none\ntwo\n\"\"\"\n\n[env._]\npath = [\"bin\", \"tools/bin\"]\n\n[tasks.a]\nrun = \"echo a\"\ndescription = \"A \\\"task\\\"\"\n";
+        let planned = |key: &str| (key == "ASSET").then(|| "/planned".to_string());
+        let (copy, declared) = inheriting_planned_env(config.as_bytes(), planned, never, Path::new("/p/stack.toml")).unwrap();
+        assert_eq!(declared, ["ASSET"]);
+        let copy = String::from_utf8(copy).unwrap();
+        assert_eq!(copy, COPIED, "\n{copy}");
+    }
+
+    const COPIED: &str = concat!(
+        "# Copied by stack for one task run, declaring the [env] values the run inherits.\n",
+        "[tools]\n",
+        "node = \"24.13.0\"\n",
+        "\n",
+        "[tools.rust]\n",
+        "version = \"1.93.1\"\n",
+        "mr_boxington = true\n",
+        "\n",
+        "[env]\n",
+        "ASSET = '{{ env[\"ASSET\"] }}'\n",
+        "ESC = \"\\u001B[0m\"\n",
+        "\"a.b\" = \"dotted\"\n",
+        "MULTI = \"\"\"\n",
+        "one\n",
+        "two\n",
+        "\"\"\"\n",
+        "\n",
+        "[env._]\n",
+        "path = [\n",
+        "    \"bin\",\n",
+        "    \"tools/bin\",\n",
+        "]\n",
+        "\n",
+        "[tasks.a]\n",
+        "run = \"echo a\"\n",
+        "description = 'A \"task\"'\n",
+    );
 
     #[test]
     fn planned_env_values_are_declared_as_inherited_and_everything_else_is_kept() {

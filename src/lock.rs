@@ -127,8 +127,13 @@ pub fn read(root: &Path) -> Result<Option<Lockfile>> {
         return Ok(None);
     }
     let text = fs::read_to_string(&path).map_err(|e| io_error(path.display(), e))?;
-    let lock: Lockfile = toml::from_str(&text)
-        .map_err(|e| StackError::new("lock_invalid", format!("{LOCK_FILE}: {}", e.message())))?;
+    let mut lock: Lockfile = toml::from_str(&text).map_err(|e| {
+        let at = crate::manifest::error_line_column(&text, &e).map(|(line, column)| format!(":{line}:{column}")).unwrap_or_default();
+        StackError::new("lock_invalid", format!("{LOCK_FILE}{at}: {}", e.message()))
+    })?;
+    if let Some(embedded) = lock.provider_lock.as_mut() {
+        crate::artifacts::canonical_datetimes(embedded);
+    }
     if ![LOCK_VERSION, V2, LEGACY_VERSION].contains(&lock.version) {
         return Err(StackError::new(
             "lock_invalid",
@@ -273,4 +278,278 @@ checksum = "sha256:f109"
             assert_eq!(e.code, "lock_invalid", "{bad}: {e:?}");
         }
     }
+
+    #[test]
+    fn errors_name_the_line_and_column_unless_about_the_whole_file() {
+        // A merge can leave a key twice; the parser's message does not say which.
+        let e = parse("version = 3\n\n[[tool]]\nname = \"jq\"\nname = \"yq\"\n").unwrap_err();
+        assert_eq!((e.code, e.message.as_str()), ("lock_invalid", "stack.lock:5:1: duplicate key"));
+        let e = parse("version = 3\n[provider_lock\n").unwrap_err();
+        assert_eq!(e.message, "stack.lock:2:15: unclosed table, expected `]`");
+        let e = parse("written_by = \"stack 0.1.27\"\n").unwrap_err();
+        assert_eq!(e.message, "stack.lock: missing field `version`");
+    }
+
+    #[test]
+    fn toml_1_1_syntax_is_read_and_written_back_as_toml_1_0() {
+        // Hand-edited with TOML 1.1 syntax, a lock is read; Stack writes it back in the syntax
+        // Stack 0.1.27 and mise read: `\u001B` escapes and one-line inline tables.
+        let text = "version = 3\n[[tool]]\nname = \"rust\"\nrequested = \"1\"\nresolved = \"1.93.1\"\noptions = {\n  pubkey = \"k\\e\\x41\",\n}\n";
+        let lock = parse(text).unwrap();
+        assert_eq!(lock.tools[0].options.get("pubkey"), Some(&crate::tool::OptionValue::String("k\u{1b}A".into())));
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), &lock).unwrap();
+        let written = fs::read_to_string(dir.path().join(LOCK_FILE)).unwrap();
+        assert!(written.ends_with("[tool.options]\npubkey = \"k\\u001BA\"\n"), "{written}");
+    }
+
+    #[test]
+    fn toml_1_1_datetimes_in_the_provider_lock_are_written_with_their_seconds() {
+        // TOML 1.1 lets seconds be omitted; toml 0.8 (Stack 0.1.27 and older) cannot read a
+        // datetime without them, and wrote a zero fraction as no fraction.
+        let lock = parse("version = 3\n[provider_lock]\nprovider = \"mise\"\nt = 07:32\nldt = 1979-05-27T07:32\nodt = 1979-05-27 07:32Z\noff = 1979-05-27T07:32+05:30\nzero = 07:32:00.0\nzeros = 1979-05-27T07:32:00.000Z\nlist = [07:32, 07:32:00.0]\n").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), &lock).unwrap();
+        let written = fs::read_to_string(dir.path().join(LOCK_FILE)).unwrap();
+        let expected = "t = 07:32:00\nldt = 1979-05-27T07:32:00\nodt = 1979-05-27T07:32:00Z\noff = 1979-05-27T07:32:00+05:30\nzero = 07:32:00\nzeros = 1979-05-27T07:32:00Z\nlist = [\n    07:32:00,\n    07:32:00,\n]\n";
+        assert!(written.ends_with(&format!("provider = \"mise\"\n{expected}")), "{written}");
+        let embedded = lock.provider_lock.as_ref().unwrap();
+        assert!(crate::artifacts::render(embedded).ends_with(expected), "{}", crate::artifacts::render(embedded));
+        let seeded = crate::artifacts::seed(Some(embedded), &Default::default(), &[]);
+        assert!(seeded.ends_with(expected), "{seeded}");
+        // What the session digest hashes holds the same spelling.
+        let json = serde_json::to_string(&lock).unwrap();
+        assert!(json.contains("\"t\":{\"$__toml_private_datetime\":\"07:32:00\"}"), "{json}");
+        assert!(json.contains("\"zero\":{\"$__toml_private_datetime\":\"07:32:00\"}"), "{json}");
+    }
+
+    /// A datetime of every kind toml 0.8 read, in each spelling it accepted.
+    const DATETIMES: &str = "version = 3\n[provider_lock]\nprovider = \"mise\"\nodt_z = 1979-05-27T07:32:00Z\nodt_lower = 1979-05-27t07:32:00z\nodt_space = 1979-05-27 07:32:00+00:00\nodt_minus_zero = 1979-05-27T07:32:00-00:00\nodt_offset = 1979-05-27T07:32:00+05:30\nodt_zero_fraction = 1979-05-27T07:32:00.0Z\nodt_fraction = 1979-05-27T07:32:00.999999-07:00\nldt = 1979-05-27T07:32:00\nldt_fraction = 1979-05-27T07:32:00.50\nld = 1979-05-27\nlt = 07:32:00\nlt_zero = 07:32:00.00\nlt_half = 07:32:00.500\nlt_nanos = 07:32:00.123456789\nlt_truncated = 07:32:00.1234567891\nlt_one_nano = 07:32:00.000000001\n[[provider_lock.tools.x]]\nversion = \"1\"\nbackend = \"aqua:x/x\"\nchecked = [1979-05-27T07:32:00.0Z, 07:32:00.0]\n";
+
+    /// Datetimes are written and hashed (the session digest hashes the lock as JSON) as toml 0.8
+    /// wrote them: the expected bytes are those Stack 0.1.27 (toml 0.8.23) produced.
+    #[test]
+    fn provider_lock_datetimes_are_written_and_hashed_as_toml_0_8_did() {
+        let lock = parse(DATETIMES).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), &lock).unwrap();
+        let written = fs::read_to_string(dir.path().join(LOCK_FILE)).unwrap().replace(&writer(), "{writer}");
+        assert_eq!(written, DATETIMES_WRITTEN, "\n{written}");
+        let embedded = lock.provider_lock.as_ref().unwrap();
+        let rendered = crate::artifacts::render(embedded);
+        assert_eq!(rendered, DATETIMES_RENDERED, "\n{rendered}");
+        let json = serde_json::to_string(&lock).unwrap();
+        assert_eq!(json, DATETIMES_JSON, "\n{json}");
+    }
+
+    const DATETIMES_WRITTEN: &str = concat!(
+        "# Generated by `stack compile`. Commit this file.\n",
+        "version = 3\n",
+        "bundle = []\n",
+        "written_by = \"{writer}\"\n",
+        "\n",
+        "[provider_lock]\n",
+        "provider = \"mise\"\n",
+        "odt_z = 1979-05-27T07:32:00Z\n",
+        "odt_lower = 1979-05-27T07:32:00Z\n",
+        "odt_space = 1979-05-27T07:32:00+00:00\n",
+        "odt_minus_zero = 1979-05-27T07:32:00+00:00\n",
+        "odt_offset = 1979-05-27T07:32:00+05:30\n",
+        "odt_zero_fraction = 1979-05-27T07:32:00Z\n",
+        "odt_fraction = 1979-05-27T07:32:00.999999-07:00\n",
+        "ldt = 1979-05-27T07:32:00\n",
+        "ldt_fraction = 1979-05-27T07:32:00.5\n",
+        "ld = 1979-05-27\n",
+        "lt = 07:32:00\n",
+        "lt_zero = 07:32:00\n",
+        "lt_half = 07:32:00.5\n",
+        "lt_nanos = 07:32:00.123456789\n",
+        "lt_truncated = 07:32:00.123456789\n",
+        "lt_one_nano = 07:32:00.000000001\n",
+        "\n",
+        "[[provider_lock.tools.x]]\n",
+        "version = \"1\"\n",
+        "backend = \"aqua:x/x\"\n",
+        "checked = [\n",
+        "    1979-05-27T07:32:00Z,\n",
+        "    07:32:00,\n",
+        "]\n",
+    );
+
+    const DATETIMES_RENDERED: &str = concat!(
+        "# Generated by stack from stack.lock [provider_lock]. Do not edit; run `stack compile`.\n",
+        "odt_z = 1979-05-27T07:32:00Z\n",
+        "odt_lower = 1979-05-27T07:32:00Z\n",
+        "odt_space = 1979-05-27T07:32:00+00:00\n",
+        "odt_minus_zero = 1979-05-27T07:32:00+00:00\n",
+        "odt_offset = 1979-05-27T07:32:00+05:30\n",
+        "odt_zero_fraction = 1979-05-27T07:32:00Z\n",
+        "odt_fraction = 1979-05-27T07:32:00.999999-07:00\n",
+        "ldt = 1979-05-27T07:32:00\n",
+        "ldt_fraction = 1979-05-27T07:32:00.5\n",
+        "ld = 1979-05-27\n",
+        "lt = 07:32:00\n",
+        "lt_zero = 07:32:00\n",
+        "lt_half = 07:32:00.5\n",
+        "lt_nanos = 07:32:00.123456789\n",
+        "lt_truncated = 07:32:00.123456789\n",
+        "lt_one_nano = 07:32:00.000000001\n",
+        "\n",
+        "[[tools.x]]\n",
+        "version = \"1\"\n",
+        "backend = \"aqua:x/x\"\n",
+        "checked = [\n",
+        "    1979-05-27T07:32:00Z,\n",
+        "    07:32:00,\n",
+        "]\n",
+    );
+
+    const DATETIMES_JSON: &str =
+        "{\"version\":3,\"bundle\":[],\"provider_lock\":{\"provider\":\"mise\",\"odt_z\":{\"$__toml_private_datetime\":\"1979-05-27T07:32:00Z\"},\"odt_lower\":{\"$__toml_private_datetime\":\"1979-05-27T07:32:00Z\"},\"odt_space\":{\"$__toml_private_datetime\":\"1979-05-27T07:32:00+00:00\"},\"odt_minus_zero\":{\"$__toml_private_datetime\":\"1979-05-27T07:32:00+00:00\"},\"odt_offset\":{\"$__toml_private_datetime\":\"1979-05-27T07:32:00+05:30\"},\"odt_zero_fraction\":{\"$__toml_private_datetime\":\"1979-05-27T07:32:00Z\"},\"odt_fraction\":{\"$__toml_private_datetime\":\"1979-05-27T07:32:00.999999-07:00\"},\"ldt\":{\"$__toml_private_datetime\":\"1979-05-27T07:32:00\"},\"ldt_fraction\":{\"$__toml_private_datetime\":\"1979-05-27T07:32:00.5\"},\"ld\":{\"$__toml_private_datetime\":\"1979-05-27\"},\"lt\":{\"$__toml_private_datetime\":\"07:32:00\"},\"lt_zero\":{\"$__toml_private_datetime\":\"07:32:00\"},\"lt_half\":{\"$__toml_private_datetime\":\"07:32:00.5\"},\"lt_nanos\":{\"$__toml_private_datetime\":\"07:32:00.123456789\"},\"lt_truncated\":{\"$__toml_private_datetime\":\"07:32:00.123456789\"},\"lt_one_nano\":{\"$__toml_private_datetime\":\"07:32:00.000000001\"},\"tools\":{\"x\":[{\"version\":\"1\",\"backend\":\"aqua:x/x\",\"checked\":[{\"$__toml_private_datetime\":\"1979-05-27T07:32:00Z\"},{\"$__toml_private_datetime\":\"07:32:00\"}]}]}}}";
+
+    /// Every shape a lock holds, as stack 0.1.27 (toml 0.8) read it: bundles of each source
+    /// kind, tool options, services, and a provider lock with quoted and dotted keys, inline
+    /// and empty tables, and strings with control characters and line breaks.
+    const EVERY_SHAPE: &str = r#"
+version = 3
+
+[[bundle]]
+source = "git+https://example.invalid/b.git?ref=v1"
+name = "b"
+commit = "0123456789abcdef0123456789abcdef01234567"
+content_hash = "sha256:aa"
+
+[[bundle]]
+source = "oci://example.invalid/acme/base:1"
+name = "base"
+digest = "sha256:bb"
+content_hash = "sha256:cc"
+
+[[tool]]
+name = "rust"
+requested = "1.93"
+resolved = "1.93.1"
+resolved_on = "macos-arm64"
+options = { mr_boxington = true, "trust.key" = "k\u001b[0m" }
+
+[[tool]]
+name = "npm:prettier"
+requested = "latest"
+resolved = "3.6.2"
+
+[[service]]
+name = "db"
+tool = "postgres"
+requested = "17"
+resolved = "17.6"
+
+[provider_lock]
+provider = "mise"
+lockfile_version = 3
+inline = { a = 1, "b c" = [1, 2], d = { e = "f" } }
+empty = {}
+escapes = "esc \u001b bell \u0007 tab \t del \u007f nul \u0000 quote \" backslash \\"
+multi = """
+first line
+second line
+"""
+unicode = "é 日本 \u202e"
+
+[provider_lock.empty_table]
+
+[[provider_lock.tools."npm:prettier"]]
+version = "3.6.2"
+backend = "aube:prettier"
+specifiers = []
+
+[provider_lock.tools."npm:prettier"."platforms.linux-x64"]
+checksum = "sha256:0b89"
+"#;
+
+    /// The bytes stack writes for a lock are pinned: an older Stack and mise read this file,
+    /// so a change of TOML library that changes them must be deliberate.
+    #[test]
+    fn written_bytes_are_pinned() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), &parse(EVERY_SHAPE).unwrap()).unwrap();
+        let written = fs::read_to_string(dir.path().join(LOCK_FILE)).unwrap();
+        let expected = WRITTEN.replace("{writer}", &writer());
+        assert_eq!(written, expected, "\n{written}");
+        // What was written reads back as what was read, and writing it again changes nothing.
+        let again = parse(&written).unwrap();
+        assert!(again.same_pins(&parse(EVERY_SHAPE).unwrap()));
+        write(dir.path(), &again).unwrap();
+        assert_eq!(fs::read_to_string(dir.path().join(LOCK_FILE)).unwrap(), expected);
+    }
+
+    const WRITTEN: &str = concat!(
+        "# Generated by `stack compile`. Commit this file.\n",
+        "version = 3\n",
+        "written_by = \"{writer}\"\n",
+        "\n",
+        "[[bundle]]\n",
+        "source = \"git+https://example.invalid/b.git?ref=v1\"\n",
+        "name = \"b\"\n",
+        "commit = \"0123456789abcdef0123456789abcdef01234567\"\n",
+        "content_hash = \"sha256:aa\"\n",
+        "\n",
+        "[[bundle]]\n",
+        "source = \"oci://example.invalid/acme/base:1\"\n",
+        "name = \"base\"\n",
+        "digest = \"sha256:bb\"\n",
+        "content_hash = \"sha256:cc\"\n",
+        "\n",
+        "[[tool]]\n",
+        "name = \"rust\"\n",
+        "requested = \"1.93\"\n",
+        "resolved = \"1.93.1\"\n",
+        "resolved_on = \"macos-arm64\"\n",
+        "\n",
+        "[tool.options]\n",
+        "mr_boxington = true\n",
+        "\"trust.key\" = \"k\\u001B[0m\"\n",
+        "\n",
+        "[[tool]]\n",
+        "name = \"npm:prettier\"\n",
+        "requested = \"latest\"\n",
+        "resolved = \"3.6.2\"\n",
+        "\n",
+        "[[service]]\n",
+        "name = \"db\"\n",
+        "tool = \"postgres\"\n",
+        "requested = \"17\"\n",
+        "resolved = \"17.6\"\n",
+        "\n",
+        "[provider_lock]\n",
+        "provider = \"mise\"\n",
+        "lockfile_version = 3\n",
+        "escapes = \"esc \\u001B bell \\u0007 tab \\t del \\u007F nul \\u0000 quote \\\" backslash \\\\\"\n",
+        "multi = \"\"\"\n",
+        "first line\n",
+        "second line\n",
+        "\"\"\"\n",
+        "unicode = \"é 日本 \u{202e}\"\n",
+        "\n",
+        "[provider_lock.inline]\n",
+        "a = 1\n",
+        "\"b c\" = [\n",
+        "    1,\n",
+        "    2,\n",
+        "]\n",
+        "\n",
+        "[provider_lock.inline.d]\n",
+        "e = \"f\"\n",
+        "\n",
+        "[provider_lock.empty]\n",
+        "\n",
+        "[provider_lock.empty_table]\n",
+        "\n",
+        "[[provider_lock.tools.\"npm:prettier\"]]\n",
+        "version = \"3.6.2\"\n",
+        "backend = \"aube:prettier\"\n",
+        "specifiers = []\n",
+        "\n",
+        "[provider_lock.tools.\"npm:prettier\".\"platforms.linux-x64\"]\n",
+        "checksum = \"sha256:0b89\"\n",
+    );
 }

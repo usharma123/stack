@@ -1066,10 +1066,35 @@ pub fn embed(mise_lock: Table) -> Table {
     out
 }
 
+/// Provider-lock data in the form toml 0.8 (Stack 0.1.27 and older) gave it: every time with its
+/// seconds, which TOML 1.1 lets a file omit and toml 0.8 cannot read without, and a fraction of
+/// zero dropped, as toml 0.8 dropped it where toml 1.x writes `.0`. Applied where provider-lock
+/// data is read, so what Stack writes (stack.lock, the rendered lock, seeds) and hashes is what
+/// toml 0.8 wrote and reads.
+pub fn canonical_datetimes(table: &mut Table) {
+    fn value(v: &mut Value) {
+        match v {
+            Value::Datetime(dt) => {
+                if let Some(time) = dt.time.as_mut() {
+                    time.second.get_or_insert(0);
+                    if time.nanosecond == Some(0) {
+                        time.nanosecond = None;
+                    }
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(value),
+            Value::Table(t) => t.iter_mut().for_each(|(_, v)| value(v)),
+            _ => {}
+        }
+    }
+    table.iter_mut().for_each(|(_, v)| value(v));
+}
+
 /// A mise.lock mise wrote, read back. Sidecar references are removed (the rendered lock must
 /// never point at a file stack does not ship) and the releases that had one are returned.
 pub fn capture(text: &str) -> std::result::Result<(Table, Vec<PinKey>), String> {
-    let mut lock: Table = toml::from_str(text).map_err(|e| e.message().trim().to_string())?;
+    let mut lock: Table = toml::from_str(text).map_err(|e| crate::manifest::located_message(text, &e))?;
+    canonical_datetimes(&mut lock);
     check_mise_shape(&lock).map_err(|e| e.message)?;
     if let Some(at) = templated_path(&lock, "") {
         return Err(format!("{at} contains template syntax"));
