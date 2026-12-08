@@ -5097,7 +5097,7 @@ fn plan(ctx: &Ctx, target: Target<'_>) -> Result<ExecPlan> {
         .map(|c| json!({ "service": c.service, "reason": c.reason }))
         .collect();
     // Under the lock, against what this compile wrote and the stack.lock it validated.
-    if let Target::Task { name, .. } = target {
+    if let Target::Task { .. } = target {
         // A `ref:` request is no pin, so nothing above asked about it; `mise run` installed
         // one that was missing before a task started, and so does Stack, but not for a task
         // refused below for a service that is down.
