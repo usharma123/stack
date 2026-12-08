@@ -22,6 +22,16 @@
 //   per run, the real native.sh's field names, and what native.sh and the scenarios do (CI runs
 //   them) are not checked. Nor are drive.sh's build command, doctor.log, source.log, or the
 //   `(or pass2)` hints on the feature pages.
+// - Nor are transcript.log or SKILL.md's prose about the runs.
+// - The readers recognise the spelling drive.sh and the pages use today. They are there to catch
+//   ordinary drift (a scenario added, renamed or dropped; a page or command out of step), not an
+//   edit written to get past them: a clause on the `case` line itself, a nested `case`, a `#`
+//   after an escaped space, a map entry inside a code fence, a second page for one scenario, the
+//   exclusion list under a later heading, or an array declared with a trailing `;` are not
+//   detected. Quoting an array member, a link in a two-backtick code span, a parenthesised link
+//   title and a reference-style map entry are rejected though harmless.
+// - Refusal is probed with one unknown name and the empty and omitted argument only, and results
+//   are varied only for the scenarios asked for, not their prerequisites.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -36,7 +46,7 @@ const read = file => readFileSync(at(file), 'utf8');
 
 const skill = '.cursor/skills/verify-stack-cli';
 const features = `${skill}/features`;
-const scenarios = readdirSync(at('tests/e2e')).filter(f => /^\d+-.+\.sh$/.test(f) && statSync(at(`tests/e2e/${f}`)).isFile()).map(f => f.slice(0, -3));
+const scenarios = readdirSync(at('tests/e2e')).filter(f => /^\d+-.+\.sh$/.test(f) && statSync(at(`tests/e2e/${f}`), { throwIfNoEntry: false })?.isFile()).map(f => f.slice(0, -3));
 
 // What the skill documents: the original four run in order through the one asked for; `pass2`
 // runs the first, then 13, 14 and 15; any other driven scenario runs after the first only. The
@@ -136,12 +146,12 @@ function dispatch(arg, { odd = '', result = 'passed', exit = 0 } = {}) {
     for (const d of [bin, log, path.join(root, 'tests/e2e'), path.join(root, skill)]) mkdirSync(d, { recursive: true });
     copyFileSync(at(`${skill}/drive.sh`), path.join(root, skill, 'drive.sh'));
     const stub = (file, body) => writeFileSync(file, `#!/bin/sh\n${body}\n`, { mode: 0o755 });
-    stub(path.join(bin, 'git'), `case "$*" in
-  "-C $DRIVE_DIR rev-parse --show-toplevel") printf '%s\\n' "$DRIVE_ROOT" ;;
-  'rev-parse HEAD') echo 0000000000000000000000000000000000000000 ;;
-  'status --porcelain') ;;
-  *) echo "unexpected: git $*" >&2; exit 64 ;;
-esac`);
+    // Arguments are compared one by one, so a path split at a space is not put back together.
+    stub(path.join(bin, 'git'), `if [ $# -eq 4 ] && [ "$1" = -C ] && [ "$2" = "$DRIVE_DIR" ] && [ "$3" = rev-parse ] && [ "$4" = --show-toplevel ]; then printf '%s\\n' "$DRIVE_ROOT"
+elif [ $# -eq 2 ] && [ "$1" = rev-parse ] && [ "$2" = HEAD ]; then echo 0000000000000000000000000000000000000000
+elif [ $# -eq 2 ] && [ "$1" = status ] && [ "$2" = --porcelain ]; then :
+else echo "unexpected: git $*" >&2; exit 64
+fi`);
     stub(path.join(bin, 'cargo'), `printf '%s\\n' "$*" >>"$DRIVE_LOG/built"
 dir=
 while [ $# -gt 0 ]; do
@@ -169,7 +179,7 @@ exit "$DRIVE_EXIT"`);
       env: { PATH: `${bin}:/usr/bin:/bin`, HOME: dir, GIT_CEILING_DIRECTORIES: dir, CARGO: 'cargo', DRIVE_ROOT: root, DRIVE_DIR: path.join(root, skill), DRIVE_LOG: log,
         DRIVE_ODD: odd, DRIVE_ODD_RESULT: result, DRIVE_EXIT: String(exit) } });
     const lines = name => existsSync(path.join(log, name)) ? readFileSync(path.join(log, name), 'utf8').split('\n').filter(Boolean) : null;
-    return { status: run.status, output: `${run.stdout ?? ''}${run.stderr ?? ''}${run.error ?? ''}`, built: lines('built'), scenarios: lines('scenarios'), finished: existsSync(path.join(log, 'finished')) };
+    return { status: run.status, signal: run.signal, output: `${run.stdout ?? ''}${run.stderr ?? ''}${run.error ?? ''}`, built: lines('built'), scenarios: lines('scenarios'), finished: existsSync(path.join(log, 'finished')) };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -231,7 +241,7 @@ test('drive.sh fails unless each scenario it was asked for is recorded as passed
         const run = dispatch(arg, { odd: required, result });
         assert.deepEqual(run.scenarios, runFor(arg), `drive.sh ${arg}: scenarios run`);
         assert.ok(run.finished, `drive.sh ${arg}: native.sh (stub) did not finish: ${run.output}`);
-        assert.notEqual(run.status, 0, `drive.sh ${arg} succeeded with ${required} ${result}`);
+        assert.ok(Number.isInteger(run.status) && run.status !== 0, `drive.sh ${arg} did not exit non-zero with ${required} ${result} (status ${run.status}, signal ${run.signal})`);
       }
     }
   }
@@ -241,7 +251,7 @@ test('drive.sh fails when native.sh fails, even with every result passed', () =>
   for (const arg of [...driven, 'pass2']) {
     const run = dispatch(arg, { exit: 23 });
     assert.ok(run.finished, `drive.sh ${arg}: native.sh (stub) did not finish: ${run.output}`);
-    assert.notEqual(run.status, 0, `drive.sh ${arg} succeeded after native.sh exited 23`);
+    assert.ok(Number.isInteger(run.status) && run.status !== 0, `drive.sh ${arg} did not exit non-zero after native.sh exited 23 (status ${run.status}, signal ${run.signal})`);
   }
 });
 
