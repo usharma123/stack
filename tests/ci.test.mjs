@@ -378,6 +378,230 @@ const native = {
 };
 const linux = platform => platform.startsWith('linux-');
 
+// Every validation job's steps, in order and in full: each step's command (`run`, its whole
+// script), `env`, action inputs (`with`) and condition, and any other key a step sets, except
+// its display name, `id` and `timeout-minutes`. Steps are compared by content, never by name, so
+// a deleted line, a changed input or an added key fails. A maintainer changing a step copies the
+// new text here: the test's diff then shows the same change as the workflow's.
+const script = (...lines) => `${lines.join('\n')}\n`;
+const CHECKOUT = { uses: 'actions/checkout', with: { 'persist-credentials': false } };
+const SETUP_NODE = { uses: 'actions/setup-node', with: { 'node-version': '24.16.0', 'package-manager-cache': false } };
+const RUST = { run: 'rustup toolchain install 1.93.1 --profile minimal' };
+const RUST_FOR_TARGET = { run: 'rustup toolchain install 1.93.1 --profile minimal --component clippy --target "$TARGET"' };
+const MUSL = { if: "runner.os == 'Linux'", run: script(
+  'fetch() { sudo timeout -k 10 90 apt-get -qq "$@"; }',
+  'fetched=false',
+  'for attempt in 1 2 3; do',
+  '  if fetch update && fetch install -y --download-only musl-tools; then',
+  '    fetched=true',
+  '    break',
+  '  fi',
+  '  echo "::warning::musl-tools download attempt $attempt failed or timed out"',
+  '  if [ "$attempt" -lt 3 ]; then sleep 10; fi',
+  'done',
+  '[ "$fetched" = true ]',
+  'sudo timeout -k 10 90 apt-get -qq install -y --no-download musl-tools',
+  'command -v musl-gcc',
+) };
+const STEPS = {
+  checks: [
+    CHECKOUT,
+    SETUP_NODE,
+    RUST_FOR_TARGET,
+    MUSL,
+    { run: 'node --test tests/*.test.mjs' },
+    { run: 'cargo +1.93.1 clippy --locked --all-targets -- -D warnings' },
+    { if: "runner.os == 'Linux'", run: 'cargo +1.93.1 clippy --locked --all-targets --target "$TARGET" -- -D warnings' },
+    { run: 'cargo +1.93.1 test --locked --all-targets' },
+  ],
+  build: [
+    CHECKOUT,
+    SETUP_NODE,
+    RUST_FOR_TARGET,
+    MUSL,
+    { env: { MACOSX_DEPLOYMENT_TARGET: '13.0' }, run: 'cargo +1.93.1 build --locked --release --target "$TARGET"' },
+    { run: 'node scripts/artifact.mjs "$PLATFORM" "target/$TARGET/release/stack"' },
+    { uses: 'actions/upload-artifact', with: { name: 'native-${{ matrix.platform }}', path: 'artifacts/${{ matrix.platform }}/', 'if-no-files-found': 'error', 'retention-days': 7 } },
+  ],
+  services: [
+    CHECKOUT,
+    { uses: 'actions/download-artifact', with: { name: 'native-${{ matrix.platform }}', path: 'dist-bin' } },
+    { env: { PLATFORM: '${{ matrix.platform }}' }, run: script(
+      'chmod +x dist-bin/stack',
+      'info=dist-bin/build-info.json',
+      'test "$(jq -r .platform "$info")" = "$PLATFORM"',
+      'test "$(jq -r .commit "$info")" = "$(git rev-parse HEAD)"',
+      'if command -v sha256sum >/dev/null; then',
+      "  sum=$(sha256sum dist-bin/stack | cut -d' ' -f1)",
+      'else',
+      "  sum=$(shasum -a 256 dist-bin/stack | cut -d' ' -f1)",
+      'fi',
+      "test \"$sum\" = \"$(jq -r .sha256 \"$info\")\" || { echo \"dist-bin/stack has SHA-256 $sum, not build-info.json's\" >&2; exit 1; }",
+      "if [ \"$RUNNER_OS\" = Linux ]; then file -b dist-bin/stack | grep -Eq 'statically linked|static-pie linked'; fi",
+      'dist-bin/stack --version',
+      'mkdir -p "$RUNNER_TEMP/evidence/smoke" "$RUNNER_TEMP/evidence/scenarios"',
+    ) }, // Verify the packaged binary is the one built from this commit
+    { env: { STACK_SMOKE_EVIDENCE: '${{ runner.temp }}/evidence/smoke', STACK_SMOKE_SECONDS: '660' }, run: 'bash tests/e2e/clean-machine.sh dist-bin/stack' }, // Clean-machine smoke (setup, doctor, compile --locked, up, exec and run, down)
+    { env: { MISE_PLATFORM: '${{ matrix.mise }}', MISE_SHA256: '${{ matrix.mise_sha256 }}' }, run: script(
+      "version=$(sed -n 's/^pub const MISE_VERSION: &str = \"\\(.*\\)\";$/\\1/p' src/setup.rs)",
+      'test -n "$version"',
+      'scripts/ci/fetch-verified.sh "https://github.com/jdx/mise/releases/download/v$version/mise-v$version-$MISE_PLATFORM.tar.gz" "$MISE_SHA256" "$RUNNER_TEMP/mise.tgz"',
+      'tar -xzf "$RUNNER_TEMP/mise.tgz" -C "$RUNNER_TEMP"',
+      "if [ \"$RUNNER_OS\" = Linux ]; then file -b \"$RUNNER_TEMP/mise/bin/mise\" | grep -Eq 'statically linked|static-pie linked'; fi",
+      '"$RUNNER_TEMP/mise/bin/mise" --version',
+      'echo "$RUNNER_TEMP/mise/bin" >> "$GITHUB_PATH"',
+    ) }, // Install pinned mise
+    SETUP_NODE,
+    { run: 'STACK_TEST_MISE="$(command -v mise)" STACK_TEST_BINARY="$PWD/dist-bin/stack" node --test tests/provider-boundary.test.mjs' }, // Verify real mise configuration isolation
+    { if: 'matrix.registry', run: script(
+      'docker run -d --name stack-e2e-registry -p 127.0.0.1:5000:5000 registry:2.8.3',
+      'ready=false',
+      'for _ in $(seq 1 30); do',
+      '  if curl --connect-timeout 2 --max-time 3 -fsS http://127.0.0.1:5000/v2/; then',
+      '    ready=true',
+      '    break',
+      '  fi',
+      '  sleep 1',
+      'done',
+      'if [ "$ready" != true ]; then',
+      '  docker logs stack-e2e-registry',
+      '  exit 1',
+      'fi',
+      'echo "STACK_E2E_REGISTRY=localhost:5000" >> "$GITHUB_ENV"',
+    ) }, // Start a local OCI registry
+    { env: { STACK_E2E_RESULTS: '${{ runner.temp }}/evidence/e2e-results.jsonl', STACK_E2E_EVIDENCE: '${{ runner.temp }}/evidence/scenarios' }, run: 'bash tests/e2e/native.sh dist-bin/stack' },
+    { if: 'always()', run: 'cat "$RUNNER_TEMP/evidence/e2e-results.jsonl" || true' },
+    { env: { MISE_YES: '1' }, run: script(
+      'rustup toolchain install 1.93.1 --profile minimal',
+      'mise install postgres@17 redis@8',
+      'cargo +1.93.1 test --locked --no-run --lib --test worktree_isolation --test pg_template_preset --test data_lifecycle --test linux_namespaces',
+    ) }, // Install Rust, Postgres 17 and Redis 8 for the packaged-binary tests
+    { env: { STACK_TEST_BINARY: '${{ github.workspace }}/dist-bin/stack', STACK_REQUIRE_WORKTREE_ISOLATION: '1' }, run: 'cargo +1.93.1 test --locked --test worktree_isolation -- --nocapture' }, // Real multi-worktree isolation against the packaged binary
+    { env: { STACK_TEST_BINARY: '${{ github.workspace }}/dist-bin/stack', STACK_REQUIRE_PGTEMPLATE: '1', STACK_PGTEMPLATE_CLONE: '${{ matrix.clone }}' }, run: 'cargo +1.93.1 test --locked --test pg_template_preset -- --nocapture' }, // Postgres template clone on the runner's filesystem (${{ matrix.clone }})
+    { env: { STACK_TEST_BINARY: '${{ github.workspace }}/dist-bin/stack', STACK_SNAPSHOT_CLONE: '${{ matrix.clone }}' }, run: script(
+      'if [ "$RUNNER_OS" = Linux ]; then',
+      '  fs=$(findmnt -no FSTYPE -T "${TMPDIR:-/tmp}")',
+      '  echo "fixture filesystem: $fs"',
+      '  [ "$fs" = ext4 ]',
+      'fi',
+      'cargo +1.93.1 test --locked --test data_lifecycle -- snapshot_copies_say_how_they_were_made_and_warn_of_a_full_copy --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/snapshot-copy.log"',
+      "grep -q 'test result: ok. 1 passed' \"$RUNNER_TEMP/snapshot-copy.log\"",
+    ) }, // Snapshot copy on the runner's filesystem (${{ matrix.clone }})
+    { if: "runner.os == 'Linux'", env: { STACK_TEST_BINARY: '${{ github.workspace }}/dist-bin/stack', STACK_REQUIRE_PGTEMPLATE: '1', STACK_PGTEMPLATE_CLONE: 'reflink' }, run: script(
+      'if ! command -v mkfs.xfs >/dev/null; then',
+      '  sudo apt-get update -qq && sudo apt-get install -yqq xfsprogs',
+      'fi',
+      'image="$RUNNER_TEMP/reflink.img" mnt="$RUNNER_TEMP/reflink"',
+      'mounted=false',
+      'cleanup() {',
+      '  local status=$?',
+      '  if [ "$mounted" = true ]; then',
+      '    sudo umount "$mnt" || sudo umount -l "$mnt" || exit 1',
+      '  fi',
+      '  rm -f "$image" || exit 1',
+      '  exit "$status"',
+      '}',
+      'trap cleanup EXIT',
+      'truncate -s 1G "$image"',
+      'mkfs.xfs -q -f -m reflink=1 "$image"',
+      'mkdir -p "$mnt"',
+      'sudo mount -o loop "$image" "$mnt"',
+      'mounted=true',
+      'sudo chown "$(id -u):$(id -g)" "$mnt"',
+      'findmnt -no FSTYPE,OPTIONS "$mnt"',
+      "sudo xfs_info \"$mnt\" | grep -o 'reflink=1'",
+      'STACK_PGTEMPLATE_DIR="$mnt" cargo +1.93.1 test --locked --test pg_template_preset -- --nocapture',
+      'STACK_SNAPSHOT_TEST_DIR="$mnt" STACK_SNAPSHOT_CLONE=reflink \\',
+      '  cargo +1.93.1 test --locked --test data_lifecycle -- snapshot_copies_say_how_they_were_made_and_warn_of_a_full_copy --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/snapshot-reflink.log"',
+      "grep -q 'test result: ok. 1 passed' \"$RUNNER_TEMP/snapshot-reflink.log\"",
+    ) }, // Postgres template clone and snapshot on XFS with reflink (FICLONE)
+    { if: "runner.os == 'Linux'", env: { STACK_REQUIRE_LINUX_NAMESPACES: '1' }, run: script(
+      'restricted=$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo absent)',
+      'echo "kernel $(uname -r); apparmor_restrict_unprivileged_userns=$restricted"',
+      'if [ "$restricted" = 1 ]; then sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0; fi',
+      'cargo +1.93.1 test --locked --test linux_namespaces -- --nocapture',
+      'cargo +1.93.1 test --locked --lib -- process::tests::linux_pid1_deferred_shutdown_exits_128_plus_signal_with_single_warning --exact --nocapture',
+    ) }, // Real bind mounts and PID namespace visibility (Linux namespaces)
+    { if: 'always()', uses: 'actions/upload-artifact', with: { name: 'services-evidence-${{ matrix.platform }}', path: '${{ runner.temp }}/evidence/', 'if-no-files-found': 'warn', 'retention-days': 7 } },
+  ],
+  lint: [
+    CHECKOUT,
+    { run: 'scripts/ci/lint.sh' },
+  ],
+  dependencies: [
+    CHECKOUT,
+    RUST,
+    { env: { CARGO: 'cargo +1.93.1' }, run: 'scripts/ci/dependency-policy.sh pinned' },
+  ],
+  oci: [
+    CHECKOUT,
+    RUST,
+    { run: 'cargo +1.93.1 build --locked' },
+    { run: 'bash tests/e2e/ci-oci.sh target/debug/stack' },
+  ],
+  formal: [
+    CHECKOUT,
+    RUST,
+    { run: script(
+      'test -x "$JAVA_HOME_17_X64/bin/java" || { echo "no Java 17 at JAVA_HOME_17_X64=$JAVA_HOME_17_X64" >&2; exit 1; }',
+      'echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"',
+      '"$JAVA_HOME_17_X64/bin/java" -version',
+      'if ! command -v psql >/dev/null; then',
+      '  sudo apt-get update -qq && sudo apt-get install -yqq postgresql-client',
+      'fi',
+      'psql --version',
+    ) },
+    { run: 'verification/check.sh "$SKILL"' },
+    { if: 'always()', uses: 'actions/upload-artifact', with: { name: 'verification-${{ matrix.skill }}', path: script(
+      'target/verification/${{ matrix.skill }}.*/',
+      '!target/verification/**/*.states',
+      '!target/verification/**/*.states/**',
+    ), 'if-no-files-found': 'warn', 'retention-days': 14 } },
+  ],
+  package: [
+    CHECKOUT,
+    SETUP_NODE,
+    { uses: 'actions/download-artifact', with: { pattern: 'native-*', path: 'downloads' } },
+    { env: { RELEASE_TAG: "${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}" }, run: script(
+      'mkdir artifacts',
+      'for platform in linux-x64 linux-arm64 darwin-x64 darwin-arm64; do',
+      '  mv "downloads/native-$platform" "artifacts/$platform"',
+      'done',
+      'node scripts/package.mjs',
+      'mkdir dist',
+      'npm pack ./npm --pack-destination dist --ignore-scripts',
+    ) },
+    { uses: 'actions/upload-artifact', with: { name: 'npm-package', path: 'dist/*.tgz', 'if-no-files-found': 'error', 'retention-days': 30 } },
+  ],
+  install: [
+    CHECKOUT,
+    SETUP_NODE,
+    { uses: 'actions/download-artifact', with: { name: 'npm-package', path: 'dist' } },
+    { run: 'node scripts/smoke-install.mjs dist/*.tgz' },
+  ],
+  verdict: [
+    { env: { NEEDS: '${{ toJSON(needs) }}' }, run: script(
+      'jq -r \'to_entries[] | "\\(.key): \\(.value.result)"\' <<<"$NEEDS"',
+      'if ! jq -e -s \'length == 1 and (.[0] | type == "object" and length > 0 and all(.[]; .result == "success"))\' <<<"$NEEDS" >/dev/null; then exit 1; fi',
+      'echo verdict=passed >> "$GITHUB_OUTPUT"',
+    ) },
+  ],
+};
+// The table each validation job's steps must match.
+const stepsFor = name => STEPS[name.replace(/^(build|services)-.*$/, '$1')];
+// A step as the table holds it.
+const content = step => {
+  const { name, id, 'timeout-minutes': timeout, ...rest } = step;
+  return rest.uses === undefined ? rest : { ...rest, uses: rest.uses.replace(/@.*/, '') };
+};
+
+// Each validation job's environment for a matrix leg, evaluated: no job has one but these.
+const JOB_ENV = {
+  checks: leg => ({ TARGET: native[leg.platform].target, PLATFORM: leg.platform }),
+  build: leg => ({ TARGET: native[leg.platform].target, PLATFORM: leg.platform }),
+  formal: leg => ({ SKILL: leg.skill, CARGO: 'cargo +1.93.1', CARGO_BUILD_JOBS: '4', STACK_REQUIRE_PSQL: '1' }),
+};
+
 // Every job of every workflow, with its steps, for the policies that hold everywhere.
 const allJobs = Object.entries(workflows).flatMap(([file, w]) => Object.entries(w.jobs).map(([name, job]) => ({ file, name, job })));
 
@@ -587,6 +811,29 @@ test('every platform runs every check, and builds its release binary once for pa
   assert.deepEqual(needsOf(validate.jobs.package).sort(), builds.slice().sort(), 'package waits for every build and nothing else');
 });
 
+test('every validation job\'s steps are pinned in full, by content', () => {
+  for (const [name, job] of Object.entries(validate.jobs)) {
+    const expected = stepsFor(name);
+    assert.ok(expected, `${name}: no pinned steps; add them to STEPS`);
+    assert.equal(job.steps.length, expected.length, `${name}: step count`);
+    job.steps.forEach((step, i) => assert.deepEqual(content(step), expected[i], `${name}: step ${i + 1} (${step.name ?? stepId(step)})`));
+  }
+  // ci.yml passes validate.yml nothing that could change what it tests.
+  assert.deepEqual(Object.keys(workflows['ci.yml'].jobs.validate).sort(), ['permissions', 'uses']);
+});
+
+test('every validation job\'s environment, evaluated per matrix leg', () => {
+  for (const [name, job] of Object.entries(validate.jobs)) {
+    const expected = JOB_ENV[name.replace(/^build-.*$/, 'build')];
+    for (const leg of legs(name, job)) {
+      if (!expected) { assert.equal(job.env, undefined, `${name}: an environment`); continue; }
+      assert.ok(job.env && typeof job.env === 'object', `${name}: env`);
+      const env = Object.fromEntries(Object.entries(job.env).map(([k, v]) => [k, interpolate(v, { matrix: leg })]));
+      assert.deepEqual(env, expected(leg), `${name} (${JSON.stringify(leg)}): environment`);
+    }
+  }
+});
+
 test('every other validation job runs exactly its steps, and every job is pinned step by step', () => {
   const checkout = 'actions/checkout';
   const rust = 'rustup toolchain install 1.93.1 --profile minimal';
@@ -721,7 +968,16 @@ test('"CI passed" requires every validation job to succeed, none skipped', () =>
   // A failed validation: the gate job still runs; its only step, with no if:, follows no failed
   // step and so runs; and it fails.
   assert.equal(condition(required.if, { needs: { validate: { result: 'failure' } }, $status: { failed: true } }), true, 'the gate runs after a failed validation');
-  const gateExit = (result, verdictOutput) => spawnSync('bash', ['-e', '-c', gate.run], { env: { PATH: process.env.PATH, RESULT: result, VERDICT: verdictOutput }, encoding: 'utf8' }).status;
+  const gateExit = (result, verdictOutput) => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'stack-gate-'));
+    try {
+      const r = spawnSync('bash', ['-e', '-c', gate.run], { cwd: dir, timeout: 10000, killSignal: 'SIGKILL', env: { PATH: process.env.PATH, RESULT: result, VERDICT: verdictOutput }, encoding: 'utf8' });
+      assert.equal(r.error, undefined, `the gate script: ${r.error}`);
+      return r.status;
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
   assert.equal(gateExit('success', 'passed'), 0);
   assert.notEqual(gateExit('failure', ''), 0, 'a failed validation fails the gate');
   assert.notEqual(gateExit('success', ''), 0, 'no verdict fails the gate');
@@ -731,7 +987,7 @@ test('"CI passed" requires every validation job to succeed, none skipped', () =>
 // The verdict step's script from validate.yml, run under bash with and without -e (the runner's
 // default shell is bash -e; the script must not depend on it): only all-success passes.
 test('the verdict step passes only when every job succeeded', t => {
-  if (spawnSync('jq', ['--version']).status !== 0) {
+  if (spawnSync('jq', ['--version'], { timeout: 10000 }).status !== 0) {
     t.skip('jq is not installed here (the runner images list it on all four platforms; the verdict runs on Ubuntu)');
     return;
   }
@@ -745,13 +1001,17 @@ test('the verdict step passes only when every job succeeded', t => {
     ['malformed JSON', '{"lint": {"result": "success"', false],
     ['an empty object', '{}', false],
     ['empty input', '', false],
+    // Neither can come from toJSON(needs); the check still refuses them.
+    ['an array of success records', JSON.stringify([{ result: 'success' }]), false],
+    ['a failed object, then a successful one', `${results({ lint: 'failure' })}\n${results({ lint: 'success' })}`, false],
   ];
   for (const flags of [['-e'], []]) {
     for (const [why, needs, passes] of cases) {
       const dir = mkdtempSync(path.join(tmpdir(), 'stack-verdict-'));
       try {
         const output = path.join(dir, 'output');
-        const r = spawnSync('bash', [...flags, '-c', step.run], { env: { PATH: process.env.PATH, NEEDS: needs, GITHUB_OUTPUT: output }, encoding: 'utf8' });
+        const r = spawnSync('bash', [...flags, '-c', step.run], { cwd: dir, timeout: 10000, killSignal: 'SIGKILL', env: { PATH: process.env.PATH, NEEDS: needs, GITHUB_OUTPUT: output }, encoding: 'utf8' });
+        assert.equal(r.error, undefined, `${why}: ${r.error}`);
         const written = existsSync(output) ? readFileSync(output, 'utf8') : '';
         const shell = flags.length ? 'bash -e' : 'bash';
         if (passes) {
