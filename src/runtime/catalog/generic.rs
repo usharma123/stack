@@ -113,10 +113,15 @@ fn file_name(spec: &ArtifactSpec) -> String {
     }
 }
 
-/// The last path segment of `url` (placeholders kept as written).
+/// The last path segment of `url` (placeholders kept as written): empty when the URL has no
+/// path, so a host name (`download.example.zip?v=1`) is never read as a file name.
 fn url_file(url: &str) -> String {
-    let path = url.split(['?', '#']).next().unwrap_or_default();
-    path.rsplit('/').next().unwrap_or_default().to_string()
+    let before = url.split(['?', '#']).next().unwrap_or_default();
+    let rest = before.split_once("://").map_or(before, |(_, rest)| rest);
+    match rest.split_once('/') {
+        Some((_, path)) => path.rsplit('/').next().unwrap_or_default().to_string(),
+        None => String::new(),
+    }
 }
 
 /// The URL `spec`'s artifact has on `platform` at `version` (under `tag` for `github`), or why

@@ -379,6 +379,14 @@ fn a_query_in_a_generic_url_does_not_change_the_format() {
     let r = resolve(&mut s, &Wanted::artifact("tool", "2.0.0", spec), &["macos-arm64".to_string()]).unwrap();
     let a = &r.pin.targets[0].artifacts[0];
     assert_eq!((a.format, a.name.as_deref(), a.url.as_str()), (lock::Format::TarGz, None, "https://example.com/tool-2.0.0.tar.gz?download=1"));
+
+    // A URL with no path has no file name: its host is never read as one.
+    let spec = ArtifactSpec { url: Some("https://download.example.zip?version={version}".into()), ..Default::default() };
+    let mut fetch = Recorded::offline();
+    fetch.digest.insert("https://download.example.zip?version=2.0.0".into(), (format!("{:064x}", 4), 10));
+    let mut s = Session::new(&fetch);
+    let r = resolve(&mut s, &Wanted::artifact("tool", "2.0.0", spec), &["macos-arm64".to_string()]).unwrap();
+    assert_eq!(r.pin.targets[0].artifacts[0].format, lock::Format::Bin);
 }
 
 #[test]
