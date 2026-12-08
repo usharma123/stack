@@ -63,7 +63,7 @@ an active publication. Release runs queue instead of replacing pending
 releases. Set the `CI passed` job as a required branch protection check. It requires every job
 in `validate.yml` to succeed, through that workflow's verdict job: a job skipped by a condition
 counts as a failure, though GitHub would count it towards a successful workflow. A cancelled
-(superseded) run reports no `CI passed`.
+(superseded) run records `CI passed` as cancelled, never as a pass.
 The Docker-based `tests/e2e/run.sh` remains an additional manual check.
 
 ## npm account setup

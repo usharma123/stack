@@ -1,350 +1,184 @@
-// Policies the workflows must keep, read from their text: what actionlint and zizmor do not
+// Policies the workflows must keep, read from their structure: what actionlint and zizmor do not
 // enforce on their own, or what only this repository requires.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 
+// A strict reader for the YAML the workflows use: block mappings and sequences (sequences
+// indented under their key), plain and single-quoted scalars, `|`/`|-`/`>`/`>-` block scalars,
+// one-line flow sequences and mappings of scalars, comments, and anchors and aliases to an
+// anchor defined earlier. Anything else throws (tabs, merge keys, tags, double quotes, complex
+// keys, multi-line plain scalars, documents, duplicate keys), so a spelling it does not
+// understand fails instead of being read wrongly.
+function readYaml(source, file = 'input') {
+  const fail = (n, why) => { throw new Error(`${file}:${n + 1}: ${why}`); };
+  const lines = source.split('\n').map((raw, n) => {
+    if (raw.includes('\t')) fail(n, 'tab');
+    return { n, raw, indent: raw.match(/^ */)[0].length, text: raw.trim() };
+  });
+  const anchors = new Map();
+  const meaningful = l => l.text !== '' && !l.text.startsWith('#');
+  const next = i => { while (i < lines.length && !meaningful(lines[i])) i++; return i; };
+
+  // A value without its trailing ` #` comment: quotes count only in quoted and flow values.
+  const uncomment = (s, n) => {
+    const quotes = /^['\[{]/.test(s);
+    let q = false;
+    for (let i = 0; i < s.length; i++) {
+      if (quotes && s[i] === "'") q = !q;
+      else if (!q && s[i] === '#' && (i === 0 || s[i - 1] === ' ')) return s.slice(0, i).trimEnd();
+    }
+    if (q) fail(n, 'unterminated quote');
+    return s;
+  };
+  const plain = (s, n) => {
+    if (/^[!%@`"?|>&*\[\]{},]/.test(s) || /^- /.test(s) || s === '-') fail(n, `unsupported scalar: ${s}`);
+    if (/: |:$/.test(s)) fail(n, `a colon in a plain scalar: ${s}`);
+    if (/^(?:yes|no|on|off|y|n|true|false|null)$/i.test(s) && !/^(?:true|false|null)$/.test(s)) fail(n, `ambiguous scalar: ${s}`);
+    if (s === 'true') return true;
+    if (s === 'false') return false;
+    if (s === 'null' || s === '~') return null;
+    if (/^-?(?:0|[1-9]\d*)$/.test(s)) return Number(s);
+    if (/^[-+.\d]/.test(s) && /^[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?$/i.test(s)) fail(n, `unsupported number: ${s}`);
+    return s;
+  };
+  const quoted = (s, n) => {
+    const m = s.match(/^'((?:[^']|'')*)'$/);
+    if (!m) fail(n, `unsupported quoting: ${s}`);
+    return m[1].replace(/''/g, "'");
+  };
+  const scalar = (s, n) => s.startsWith("'") ? quoted(s, n) : plain(s, n);
+  // `[a, b]` or `{ k: v, k: v }` on one line, of scalars only.
+  const flow = (s, n) => {
+    const open = s[0];
+    const close = open === '[' ? ']' : '}';
+    if (s.at(-1) !== close) fail(n, `unterminated flow collection: ${s}`);
+    const body = s.slice(1, -1).trim();
+    const items = [];
+    let item = '';
+    let q = false;
+    for (const c of body) {
+      if (c === "'") q = !q;
+      if (!q && '[]{}'.includes(c)) fail(n, `nested flow collection: ${s}`);
+      if (!q && c === ',') { items.push(item.trim()); item = ''; } else item += c;
+    }
+    if (body !== '') items.push(item.trim());
+    if (items.some(i => i === '')) fail(n, `empty flow item: ${s}`);
+    if (open === '[') return items.map(i => scalar(i, n));
+    const map = {};
+    for (const i of items) {
+      const m = i.match(/^([A-Za-z0-9_][\w.-]*): (.+)$/);
+      if (!m) fail(n, `unsupported flow mapping entry: ${i}`);
+      if (m[1] in map) fail(n, `duplicate key ${m[1]}`);
+      map[m[1]] = scalar(m[2], n);
+    }
+    return map;
+  };
+  // A block scalar's lines after line i, more indented than parent.
+  const blockScalar = (header, i, parent) => {
+    const m = header.match(/^([|>])(-?)$/);
+    if (!m) fail(i, `unsupported block scalar header: ${header}`);
+    const body = [];
+    let j = i + 1;
+    while (j < lines.length && (lines[j].text === '' || lines[j].indent > parent)) body.push(lines[j++]);
+    while (body.length && body.at(-1).text === '') { body.pop(); j--; }
+    if (!body.length) fail(i, 'empty block scalar');
+    const indent = body[0].indent;
+    const content = body.map(l => {
+      if (l.text !== '' && l.indent < indent) fail(l.n, 'block scalar line less indented than its first');
+      return l.text === '' ? '' : l.raw.slice(indent);
+    });
+    let value;
+    if (m[1] === '|') value = content.join('\n');
+    else {
+      if (content.some(c => c.startsWith(' '))) fail(i, 'more-indented lines in a folded scalar');
+      value = content.reduce((out, c, k) => k === 0 ? c : out + (c === '' ? '\n' : content[k - 1] === '' ? c : ` ${c}`), '');
+    }
+    return { value: m[2] === '-' ? value : `${value}\n`, end: j };
+  };
+  // The value after `key:` or `- ` on line i (rest), whose block children are deeper than parent.
+  const value = (rest, i, parent) => {
+    let anchor = null;
+    const a = rest.match(/^&([\w-]+)(?: +(.*))?$/);
+    if (a) { anchor = a[1]; rest = a[2] ?? ''; if (anchors.has(anchor)) fail(i, `anchor ${anchor} defined twice`); }
+    let result;
+    if (rest === '') {
+      const j = next(i + 1);
+      if (j < lines.length && lines[j].indent > parent) result = block(j, lines[j].indent);
+      else { if (anchor) fail(i, 'anchor on an empty value'); result = { value: null, end: i + 1 }; }
+    } else if (rest.startsWith('*')) {
+      const m = rest.match(/^\*([\w-]+)$/);
+      if (!m || !anchors.has(m[1])) fail(i, `alias to an unknown anchor: ${rest}`);
+      if (anchor) fail(i, 'anchor on an alias');
+      result = { value: anchors.get(m[1]), end: i + 1 };
+    } else if (/^[|>]/.test(rest)) result = blockScalar(rest, i, parent);
+    else if (/^[\[{]/.test(rest)) result = { value: flow(rest, i), end: i + 1 };
+    else result = { value: scalar(rest, i), end: i + 1 };
+    if (anchor) anchors.set(anchor, result.value);
+    const j = next(result.end);
+    if (j < lines.length && lines[j].indent > parent && result.end === i + 1 && rest !== '') fail(j, 'unexpected indentation (a multi-line plain scalar?)');
+    return result;
+  };
+  const block = (i, indent) => (/^-( |$)/.test(lines[i].text) ? sequence : mapping)(i, indent);
+  const mapping = (i, indent) => {
+    const map = {};
+    while (i < lines.length) {
+      const l = lines[i];
+      if (l.indent < indent) break;
+      if (l.indent > indent) fail(l.n, 'unexpected indentation');
+      if (/^-( |$)/.test(l.text)) fail(l.n, 'a sequence item where a mapping key was expected (sequences must be indented under their key)');
+      const m = l.text.match(/^([A-Za-z0-9_$][^\s:'"{}\[\],#&*!|>]*):(?: +(.*))?$/);
+      if (!m) fail(l.n, `unsupported mapping entry: ${l.text}`);
+      if (m[1] === '<<') fail(l.n, 'merge key');
+      if (Object.hasOwn(map, m[1])) fail(l.n, `duplicate key ${m[1]}`);
+      const r = value(uncomment(m[2] ?? '', l.n), i, indent);
+      map[m[1]] = r.value;
+      i = next(r.end);
+    }
+    return { value: map, end: i };
+  };
+  const sequence = (i, indent) => {
+    const seq = [];
+    while (i < lines.length) {
+      const l = lines[i];
+      if (l.indent < indent) break;
+      if (l.indent > indent) fail(l.n, 'unexpected indentation');
+      if (!/^-( |$)/.test(l.text)) fail(l.n, 'a mapping key where a sequence item was expected');
+      const rest = uncomment(l.text.slice(1).trim(), l.n);
+      let r;
+      if (/^[A-Za-z0-9_$][^\s:'"{}\[\],#&*!|>]*:( |$)/.test(rest)) {
+        // A mapping that starts on the item's line: read it as if `- ` were indentation.
+        lines[i] = { ...l, indent: indent + 2, text: rest };
+        r = mapping(i, indent + 2);
+      } else r = value(rest, i, indent);
+      seq.push(r.value);
+      i = next(r.end);
+    }
+    return { value: seq, end: i };
+  };
+
+  for (const l of lines) if (/^(?:---|\.\.\.|%)/.test(l.text) && l.indent === 0) fail(l.n, 'document markers and directives');
+  const start = next(0);
+  if (start >= lines.length) fail(0, 'empty document');
+  if (lines[start].indent !== 0) fail(start, 'the document must start at column 0');
+  const doc = block(start, 0);
+  if (next(doc.end) < lines.length) fail(next(doc.end), 'content after the document');
+  return doc.value;
+}
+
 const dir = '.github/workflows';
-const workflows = Object.fromEntries(readdirSync(dir).filter(f => /\.ya?ml$/.test(f))
+const texts = Object.fromEntries(readdirSync(dir).filter(f => /\.ya?ml$/.test(f))
   .map(f => [f, readFileSync(`${dir}/${f}`, 'utf8')]));
+// Every assertion below on a workflow's structure reads it through readYaml: anchors and aliases
+// resolved, block scalars folded. Only the pinned actions' version comments are read as text.
+const workflows = Object.fromEntries(Object.entries(texts).map(([f, text]) => [f, readYaml(text, f)]));
+const validate = workflows['validate.yml'];
 
-// The `run:` scripts of a workflow, each with the line it starts on.
-function runScripts(text) {
-  const lines = text.split('\n');
-  const scripts = [];
-  for (let i = 0; i < lines.length; i++) {
-    const m = lines[i].match(/^(\s*)(?:- )?run:\s?(.*)$/);
-    if (!m) continue;
-    const line = i + 1;
-    const indent = m[1].length;
-    const body = [m[2]];
-    if (/^[|>][-+]?\s*$/.test(m[2])) {
-      while (i + 1 < lines.length && (lines[i + 1].trim() === '' || lines[i + 1].match(/^\s*/)[0].length > indent)) body.push(lines[++i]);
-    }
-    scripts.push({ line, text: body.join('\n') });
-  }
-  return scripts;
-}
+// GitHub's expression truthiness, and its conversion of a value to a string.
+const truthy = v => !(v === false || v === null || v === undefined || v === 0 || v === '' || Number.isNaN(v));
+const text = v => v === null || v === undefined ? '' : String(v);
 
-// The jobs of a workflow: name and text, from two-space keys under `jobs:`.
-function jobs(text) {
-  const after = text.split(/^jobs:\n/m)[1] ?? '';
-  return after.split(/^(?=  [A-Za-z0-9_-]+:\s*$)/m).filter(j => /^  [A-Za-z0-9_-]+:/.test(j))
-    .map(j => ({ name: j.match(/^  ([A-Za-z0-9_-]+):/)[1], text: j }));
-}
-
-// A job's `needs`, as a list.
-function needs(job) {
-  const m = job.text.match(/^    needs: (?:\[([^\]]*)\]|(\S+))$/m);
-  return m ? (m[1] ?? m[2]).split(',').map(s => s.trim()).filter(Boolean) : [];
-}
-
-// A job's steps, following a YAML alias (`steps: *name`) to the anchored list it names.
-function steps(text, job) {
-  const alias = job.text.match(/^    steps: \*([\w-]+)$/m);
-  if (!alias) {
-    // A step that is itself an alias (`- *name`): the step anchored as `- &name`.
-    return (job.text.split(/^    steps:.*$/m)[1] ?? '').replace(/^      - \*([\w-]+)$/gm, (_, name) => {
-      const step = text.match(new RegExp(`^      - &${name}\n((?:        .*\n|\s*\n)+)`, 'm'));
-      assert.ok(step, `job ${job.name}: no step anchored as ${name}`);
-      return `      - ${step[1].trimStart()}`.trimEnd();
-    });
-  }
-  const anchored = jobs(text).find(j => new RegExp(`^    steps: &${alias[1]}$`, 'm').test(j.text));
-  assert.ok(anchored, `job ${job.name}: no steps anchored as ${alias[1]}`);
-  return steps(text, anchored);
-}
-
-// A job's matrix legs: the product of its axes (`key: [a, b]`), or its `include:` rows, one leg
-// for a job with no matrix. Any other matrix form throws, so none slips past the checks below.
-function legs(job) {
-  const strategy = job.text.match(/^    strategy:\n((?:      .*\n)+)/m);
-  if (!strategy) return [{}];
-  const matrix = strategy[1].split(/^      matrix:\n/m)[1];
-  assert.ok(matrix !== undefined, `${job.name}: a strategy with no matrix`);
-  const axes = [];
-  const include = [];
-  let inInclude = false;
-  for (const line of matrix.split('\n')) {
-    if (!line.trim() || /^\s*#/.test(line)) continue;
-    if (!line.startsWith('        ')) break;
-    let m;
-    if (line === '        include:') inInclude = true;
-    else if ((m = line.match(/^        ([\w-]+): \[([^\]]*)\]$/))) { inInclude = false; axes.push([m[1], m[2].split(',').map(v => v.trim())]); }
-    else if (inInclude && (m = line.match(/^          - \{ (.*) \}$/))) include.push(Object.fromEntries(m[1].split(', ').map(kv => kv.split(': '))));
-    else assert.fail(`${job.name}: unsupported matrix line: ${line}`);
-  }
-  assert.ok(!(axes.length && include.length), `${job.name}: a matrix with both axes and include rows`);
-  if (include.length) return include;
-  return axes.reduce((all, [key, values]) => all.flatMap(leg => values.map(v => ({ ...leg, [key]: v }))), [{}]);
-}
-
-// The runner a leg of a job takes.
-function runner(job, leg) {
-  const runsOn = job.text.match(/^    runs-on: (.*)$/m);
-  assert.ok(runsOn, `${job.name}: no runs-on`);
-  return interpolate(runsOn[1], { matrix: leg });
-}
-
-// A job-level mapping such as `env:`, as {key: raw value}, following a YAML alias (`env: *name`)
-// to the mapping anchored as `<key>: &name` anywhere in the workflow, at any depth.
-function mapping(text, job, key) {
-  const alias = job.text.match(new RegExp(`^    ${key}: \\*([\\w-]+)$`, 'm'));
-  const m = alias ? text.match(new RegExp(`^( +)[\\w-]+: &${alias[1]}\\n((?:\\1  .*\\n)+)`, 'm'))
-    : job.text.match(new RegExp(`^(    )${key}:(?: &[\\w-]+)?\\n((?:      .*\\n)+)`, 'm'));
-  assert.ok(m || !alias, `job ${job.name}: no mapping anchored as ${alias?.[1]}`);
-  if (!m) return {};
-  const depth = m[1].length + 2;
-  return Object.fromEntries(m[2].split('\n').map(l => l.match(new RegExp(`^ {${depth}}([\\w-]+): ?(.*)$`))).filter(Boolean).map(([, k, v]) => [k, v]));
-}
-
-// Steps as objects of their own keys (`run: |` gives '|'), with `env:` and `with:` as objects.
-function stepList(stepsText) {
-  return stepsText.split(/^      - /m).slice(1).map(block => {
-    const step = {};
-    let parent = null;
-    block.split('\n').forEach((line, n) => {
-      const own = n === 0 ? line.match(/^([\w-]+):(?: (.*))?$/) : line.match(/^        ([\w-]+):(?: (.*))?$/);
-      if (own) { parent = own[1]; step[own[1]] = own[2] === undefined || /^&[\w-]+$/.test(own[2]) ? {} : own[2]; return; }
-      const child = line.match(/^          ([\w-]+): (.*)$/);
-      if (child && typeof step[parent] === 'object') step[parent][child[1]] = child[2];
-    });
-    return step;
-  });
-}
-
-// The steps a leg runs (their `if:` evaluated against its runner OS and matrix), each named by
-// its action, its one-line command, or the name of a multi-line one.
-function ran(text, job, leg, os) {
-  return stepList(steps(text, job))
-    .filter(step => step.if === undefined || truthy(interpolate(/\$\{\{/.test(step.if) ? step.if : `\${{ ${step.if} }}`, { runner: { os }, matrix: leg })))
-    .map(step => step.uses?.replace(/@.*/, '') ?? (step.run && step.run !== '|' ? step.run : step.name));
-}
-
-const platforms = ['linux-x64', 'linux-arm64', 'darwin-x64', 'darwin-arm64'];
-// Each platform's runner, release target and runner OS.
-const native = {
-  'linux-x64': { runner: 'ubuntu-24.04', target: 'x86_64-unknown-linux-musl', os: 'Linux' },
-  'linux-arm64': { runner: 'ubuntu-24.04-arm', target: 'aarch64-unknown-linux-musl', os: 'Linux' },
-  'darwin-x64': { runner: 'macos-15-intel', target: 'x86_64-apple-darwin', os: 'macOS' },
-  'darwin-arm64': { runner: 'macos-15', target: 'aarch64-apple-darwin', os: 'macOS' },
-};
-
-test('every workflow starts with no permissions, and every job asks for its own', () => {
-  for (const [file, text] of Object.entries(workflows)) {
-    assert.match(text, /^permissions: \{\}$/m, `${file}: no top-level permissions: {}`);
-    for (const job of jobs(text)) assert.match(job.text, /^    permissions:/m, `${file}: job ${job.name} declares no permissions`);
-  }
-});
-
-test('only the release jobs that need them may write or mint tokens', () => {
-  const allowed = { 'release.yml': { 'id-token: write': ['publish'], 'contents: write': ['github-release'] } };
-  for (const [file, text] of Object.entries(workflows)) {
-    for (const job of jobs(text)) {
-      for (const grant of job.text.match(/^\s+[a-z-]+: write/gm) ?? []) {
-        const scope = grant.trim();
-        assert.ok(allowed[file]?.[scope]?.includes(job.name), `${file}: job ${job.name} is granted ${scope}`);
-      }
-    }
-  }
-});
-
-test('every action is pinned by a full commit SHA, or is this repository at the running commit', () => {
-  for (const [file, text] of Object.entries(workflows)) {
-    for (const [, ref] of text.matchAll(/^\s*(?:- )?uses:\s*(\S+)/gm)) {
-      assert.ok(/^\$\//.test(ref) || /^[\w.-]+\/[\w./-]+@[0-9a-f]{40}$/.test(ref), `${file}: uses ${ref}`);
-    }
-    for (const [line, ref] of text.matchAll(/^\s*(?:- )?uses:\s*([^\s$][^\s#]*@[0-9a-f]{40})(.*)$/gm)) {
-      assert.match(line, /# v\d+(\.\d+)*$/, `${file}: ${ref} names no version tag in a comment`);
-    }
-  }
-});
-
-test('no run script interpolates an expression; values reach scripts through env', () => {
-  for (const [file, text] of Object.entries(workflows)) {
-    for (const script of runScripts(text)) {
-      assert.ok(!script.text.includes('${{'), `${file}:${script.line}: expression in a run script`);
-    }
-  }
-});
-
-test('the services job installs the mise builds stack setup installs, by the same checksums', () => {
-  const setup = readFileSync('src/setup.rs', 'utf8');
-  const assets = Object.fromEntries([...setup.matchAll(/\("(linux|macos)", "(\w+)"\) => Some\(\("([\w-]+)", "([0-9a-f]{64})"\)\)/g)]
-    .map(([, os, arch, asset, sha]) => [`${os === 'macos' ? 'darwin' : 'linux'}-${arch === 'x86_64' ? 'x64' : 'arm64'}`, { asset, sha }]));
-  assert.equal(Object.keys(assets).length, 4, 'src/setup.rs names four mise builds');
-  const validate = workflows['validate.yml'];
-  const services = jobs(validate).filter(j => j.name.startsWith('services'));
-  assert.deepEqual(services.map(j => j.name).sort(), ['services-darwin-arm64', 'services-linux-arm64', 'services-linux-x64']);
-  const serviceRows = [];
-  for (const job of services) {
-    assert.match(steps(validate, job), /uses: actions\/setup-node@[0-9a-f]{40}[\s\S]*?node-version: '24\.16\.0'[\s\S]*?node --test tests\/provider-boundary\.test\.mjs/, job.name);
-    const found = [...job.text.matchAll(/platform: ([\w-]+), mise: ([\w-]+), mise_sha256: ([0-9a-f]{64})/g)];
-    assert.equal(found.length, 1, `${job.name}: one platform`);
-    assert.equal(job.name, `services-${found[0][1]}`);
-    assert.deepEqual(needs(job), [`build-${found[0][1]}`], `${job.name} waits for its own build`);
-    serviceRows.push(...found);
-  }
-  for (const [, platform, mise, sha] of serviceRows) {
-    assert.equal(mise, assets[platform].asset, `${platform}: CI installs ${mise}, stack setup ${assets[platform].asset}`);
-    assert.equal(sha, assets[platform].sha, `${platform}: checksum differs from stack setup's`);
-    if (platform.startsWith('linux-')) assert.match(mise, /-musl$/, `${platform}: the static build`);
-  }
-});
-
-test('every platform runs every check, and builds its release binary once for package', () => {
-  const validate = workflows['validate.yml'];
-  const all = jobs(validate);
-  const rust = 'rustup toolchain install 1.93.1 --profile minimal --component clippy --target "$TARGET"';
-  const musl = os => os === 'Linux' ? ['Install musl toolchain'] : [];
-  const setup = os => ['actions/checkout', 'actions/setup-node', rust, ...musl(os)];
-  // The platform's environment, evaluated for a leg: exactly its target and platform.
-  const environment = (job, leg, platform) => {
-    const env = Object.fromEntries(Object.entries(mapping(validate, job, 'env')).map(([k, v]) => [k, interpolate(v, { matrix: leg })]));
-    assert.deepEqual(env, { TARGET: native[platform].target, PLATFORM: platform }, `${job.name} (${platform}): environment`);
-  };
-
-  const checks = all.find(j => j.name === 'checks');
-  assert.deepEqual(legs(checks).map(leg => leg.platform), platforms, 'checks platforms');
-  for (const leg of legs(checks)) {
-    const { os } = native[leg.platform];
-    assert.equal(runner(checks, leg), native[leg.platform].runner, `checks (${leg.platform}): runner`);
-    environment(checks, leg, leg.platform);
-    assert.deepEqual(ran(validate, checks, leg, os), [
-      ...setup(os),
-      'node --test tests/*.test.mjs',
-      'cargo +1.93.1 clippy --locked --all-targets -- -D warnings',
-      ...(os === 'Linux' ? ['cargo +1.93.1 clippy --locked --all-targets --target "$TARGET" -- -D warnings'] : []),
-      'cargo +1.93.1 test --locked --all-targets',
-    ], `checks (${leg.platform}): the steps that run`);
-  }
-  const muslInstall = stepList(steps(validate, checks)).find(step => step.name === 'Install musl toolchain');
-  assert.match(steps(validate, checks), /apt-get -qq install -y --no-download musl-tools/);
-  assert.equal(muslInstall.if, "runner.os == 'Linux'");
-
-  const builds = all.filter(j => j.name.startsWith('build'));
-  assert.deepEqual(builds.map(j => j.name), platforms.map(p => `build-${p}`));
-  for (const job of builds) {
-    const platform = job.name.slice('build-'.length);
-    const [leg, ...more] = legs(job);
-    assert.equal(more.length, 0, `${job.name}: one leg`);
-    assert.equal(leg.platform, platform, `${job.name}: its platform`);
-    assert.equal(runner(job, leg), native[platform].runner, `${job.name}: runner`);
-    environment(job, leg, platform);
-    assert.deepEqual(ran(validate, job, leg, native[platform].os), [
-      ...setup(native[platform].os),
-      'cargo +1.93.1 build --locked --release --target "$TARGET"',
-      'node scripts/artifact.mjs "$PLATFORM" "target/$TARGET/release/stack"',
-      'actions/upload-artifact',
-    ], `${job.name}: the steps that run`);
-    const list = stepList(steps(validate, job));
-    const build = list.find(step => step.run?.startsWith('cargo +1.93.1 build'));
-    assert.deepEqual(build.env, { MACOSX_DEPLOYMENT_TARGET: "'13.0'" }, `${job.name}: build environment`);
-    const upload = list.find(step => step.uses?.startsWith('actions/upload-artifact@'));
-    assert.equal(interpolate(upload.with.name, { matrix: leg }), `native-${platform}`);
-    assert.equal(interpolate(upload.with.path, { matrix: leg }), `artifacts/${platform}/`);
-    assert.equal(upload.with['if-no-files-found'], 'error');
-    assert.doesNotMatch(steps(validate, job), /actions\/cache|nextest|CARGO_PROFILE/, `${job.name}: built as the release always was`);
-  }
-  assert.deepEqual(needs(all.find(j => j.name === 'package')).sort(), builds.map(j => j.name).sort(), 'package waits for every build and nothing else');
-});
-
-test('install waits for macOS Services but runs whatever its result, once package succeeds', () => {
-  const install = jobs(workflows['validate.yml']).find(j => j.name === 'install');
-  assert.deepEqual(needs(install), ['package', 'services-darwin-arm64']);
-  const condition = install.text.match(/^    if: (.*)$/m)[1];
-  const runs = (pkg, services, cancelled = false) => truthy(interpolate(condition,
-    { needs: { package: { result: pkg }, 'services-darwin-arm64': { result: services } }, $status: { cancelled, failed: pkg !== 'success' || services !== 'success' } }));
-  assert.equal(runs('success', 'success'), true);
-  assert.equal(runs('success', 'failure'), true, 'install runs when Services fails');
-  assert.equal(runs('success', 'skipped'), true);
-  assert.equal(runs('failure', 'success'), false);
-  assert.equal(runs('skipped', 'success'), false);
-  assert.equal(runs('success', 'success', true), false, 'a cancelled run stops');
-  assert.deepEqual(legs(install).map(leg => runner(install, leg)), platforms.map(p => native[p].runner), 'install on every platform');
-});
-
-// Weighted by its macOS matrix legs, the largest set of validate jobs none of which waits on
-// another (directly or not): the most macOS jobs one run can have in progress at once.
-test('no run has more than four macOS jobs in progress at once', () => {
-  const all = jobs(workflows['validate.yml']);
-  const weight = job => legs(job).filter(leg => runner(job, leg).startsWith('macos-')).length;
-  const ancestors = new Map();
-  const ancestorsOf = name => {
-    if (!ancestors.has(name)) {
-      const job = all.find(j => j.name === name);
-      assert.ok(job, `no job ${name}`);
-      ancestors.set(name, new Set(needs(job).flatMap(n => [n, ...ancestorsOf(n)])));
-    }
-    return ancestors.get(name);
-  };
-  const mac = all.filter(j => weight(j) > 0);
-  assert.deepEqual(Object.fromEntries(mac.map(j => [j.name, weight(j)])),
-    { checks: 2, 'build-darwin-x64': 1, 'build-darwin-arm64': 1, 'services-darwin-arm64': 1, install: 2 });
-  let most = 0;
-  for (let set = 1; set < 1 << mac.length; set++) {
-    const chosen = mac.filter((_, i) => set & (1 << i));
-    const independent = chosen.every(a => chosen.every(b => a === b || !ancestorsOf(a.name).has(b.name)));
-    if (independent) most = Math.max(most, chosen.reduce((n, j) => n + weight(j), 0));
-  }
-  assert.ok(most <= 4, `${most} macOS jobs can run at once`);
-});
-
-// A job skipped by a condition still lets its workflow succeed: the verdict job must wait for
-// every job, fail unless each succeeded, and "CI passed" must require it.
-test('"CI passed" requires every validation job to succeed, none skipped', () => {
-  const validate = workflows['validate.yml'];
-  const all = jobs(validate);
-  const verdict = all.find(j => j.name === 'verdict');
-  assert.ok(verdict, 'validate.yml has a verdict job');
-  assert.deepEqual(needs(verdict).sort(), all.filter(j => j !== verdict).map(j => j.name).sort(), 'the verdict waits for every job');
-  const runsAfter = (failed, cancelled) => truthy(interpolate(verdict.text.match(/^    if: (.*)$/m)[1], { $status: { failed, cancelled } }));
-  assert.equal(runsAfter(true, false), true, 'the verdict runs after a failure');
-  assert.equal(runsAfter(false, true), false, 'a cancelled run reports nothing');
-  const [step, ...more] = stepList(steps(validate, verdict));
-  assert.equal(more.length, 0);
-  assert.equal(step.env.NEEDS, '${{ toJSON(needs) }}');
-  assert.match(steps(validate, verdict), /^          jq -e 'length > 0 and all\(\.\[\]; \.result == "success"\)' <<<"\$NEEDS" >\/dev\/null\n          echo verdict=passed >> "\$GITHUB_OUTPUT"$/m);
-  assert.equal(mapping(validate, verdict, 'outputs').verdict, `\${{ steps.${step.id}.outputs.verdict }}`);
-  assert.match(validate, /^on:\n  workflow_call:\n    outputs:\n      verdict:\n(?:        description: .*\n)?        value: \$\{\{ jobs\.verdict\.outputs\.verdict \}\}$/m);
-
-  // Jobs may be conditional only on the results of those they need, never on the event.
-  const conditional = Object.fromEntries(all.filter(j => /^    if:/m.test(j.text)).map(j => [j.name, j.text.match(/^    if: (.*)$/m)[1]]));
-  assert.deepEqual(conditional, {
-    install: "${{ !cancelled() && needs.package.result == 'success' }}",
-    verdict: '${{ !cancelled() }}',
-  });
-  for (const [, condition] of validate.matchAll(/^\s+(?:- )?if: (.*)$/gm)) {
-    assert.doesNotMatch(condition, /\b(?:github|inputs|vars|env|secrets)\./, `a condition on the event or its inputs: ${condition}`);
-  }
-
-  const required = jobs(workflows['ci.yml']).find(j => j.name === 'required');
-  assert.match(required.text, /^    name: CI passed$/m);
-  assert.deepEqual(needs(required), ['validate']);
-  assert.match(required.text, /^    if: \$\{\{ always\(\) && !cancelled\(\) \}\}$/m);
-  const [gate] = stepList(steps(workflows['ci.yml'], required));
-  assert.deepEqual(gate.env, { RESULT: '${{ needs.validate.result }}', VERDICT: '${{ needs.validate.outputs.verdict }}' });
-  assert.match(required.text, /^          test "\$RESULT" = success\n          test "\$VERDICT" = passed$/m);
-});
-
-test('the release keeps one ordered queue and promotes only the tested main artifact', () => {
-  const release = workflows['release.yml'];
-  assert.match(release, /^concurrency:\n  group: npm-release\n  queue: max\n  cancel-in-progress: false$/m);
-  assert.match(release, /git merge-base --is-ancestor HEAD origin\/main/, 'the ancestry gate');
-  assert.match(release, /node scripts\/promote\.mjs select/);
-  assert.equal((release.match(/node scripts\/promote\.mjs verify dist\/\*\.tgz/g) ?? []).length, 2, 'both jobs verify the package');
-  assert.equal((release.match(/digest-mismatch: error/g) ?? []).length, 2, 'both downloads refuse a digest mismatch');
-  assert.doesNotMatch(release, /cargo (build|test)|npm pack \.\/npm/, 'the release never rebuilds');
-});
-
-// GitHub's expression truthiness.
-const truthy = v => !(v === false || v === null || v === 0 || v === '' || Number.isNaN(v));
-
-// GitHub's expression syntax, the subset the workflows' tested expressions use: string, number
-// and boolean literals, context paths, ! == != && ||, parentheses, format(), startsWith() and the
-// status functions. Strings compare and startsWith() matches ignoring case, as GitHub's do;
-// anything else throws.
-function evaluate(expression, context) {
+function tokenize(expression) {
   const tokens = [];
   const lexer = /\s*(?:('(?:[^']|'')*')|(\d+)|(true|false|null)\b|([A-Za-z_][\w-]*(?:\.[A-Za-z_][\w-]*)*)|(==|!=|&&|\|\||[!(),]))\s*/y;
   while (lexer.lastIndex < expression.length) {
@@ -357,7 +191,15 @@ function evaluate(expression, context) {
     else if (m[4]) tokens.push({ name: m[4] });
     else tokens.push({ op: m[5] });
   }
-  const text = v => v === null ? '' : String(v);
+  return tokens;
+}
+
+// GitHub's expression syntax, the subset the workflows' tested expressions use: string, number
+// and boolean literals, context paths, ! == != && ||, parentheses, format(), startsWith() and the
+// status functions. Strings compare and startsWith() matches ignoring case, as GitHub's do;
+// anything else throws.
+function evaluate(expression, context) {
+  const tokens = tokenize(expression);
   const number = v => v === null ? 0 : typeof v === 'boolean' ? Number(v) : typeof v === 'string' ? (v.trim() === '' ? 0 : Number(v)) : v;
   const equal = (a, b) => typeof a === 'string' && typeof b === 'string' ? a.toLowerCase() === b.toLowerCase()
     : typeof a === typeof b ? a === b : number(a) === number(b);
@@ -409,23 +251,434 @@ function evaluate(expression, context) {
   return value;
 }
 
-// A workflow value with `${{ }}`: one expression alone gives its value, otherwise a string.
-function interpolate(template, context) {
-  const parts = template.split(/\$\{\{([\s\S]*?)\}\}/);
-  if (parts.length === 3 && parts[0] === '' && parts[2] === '') return evaluate(parts[1], context);
-  return parts.map((part, n) => n % 2 ? (v => v === null ? '' : String(v))(evaluate(part, context)) : part).join('');
+// The `${{ }}` expressions of a workflow value, in order, with the literal text around them. An
+// expression ends at the first `}}` outside a string literal.
+function segments(template) {
+  const parts = [];
+  let i = 0;
+  while (i < template.length) {
+    const start = template.indexOf('${{', i);
+    if (start < 0) { parts.push({ text: template.slice(i) }); break; }
+    parts.push({ text: template.slice(i, start) });
+    let j = start + 3;
+    let quoted = false;
+    for (; j < template.length; j++) {
+      if (template[j] === "'") quoted = !quoted;
+      else if (!quoted && template.startsWith('}}', j)) break;
+    }
+    assert.ok(j < template.length, `unterminated expression in ${template}`);
+    parts.push({ expression: template.slice(start + 3, j) });
+    i = j + 2;
+  }
+  return parts.filter(p => p.expression !== undefined || p.text !== '');
 }
 
-test('concurrency: a pull request replaces only its own runs, and no main or tag run is ever replaced', () => {
-  const block = workflows['ci.yml'].match(/^concurrency:\n((?:  .*\n)+)/m)[1];
-  const value = key => {
-    const m = block.match(new RegExp(`^  ${key}: (?:>-\\n((?:    .*\\n)+)|(.*)\\n)`, 'm'));
-    assert.ok(m, `concurrency has no ${key}`);
-    return m[1] ? m[1].split('\n').map(l => l.trim()).filter(Boolean).join(' ') : m[2];
+// A workflow value: one expression alone gives its value, otherwise a string; non-strings as is.
+function interpolate(template, context) {
+  if (typeof template !== 'string') return template;
+  const parts = segments(template);
+  if (parts.length === 1 && parts[0].expression !== undefined) return evaluate(parts[0].expression, context);
+  return parts.map(p => p.expression !== undefined ? text(evaluate(p.expression, context)) : p.text).join('');
+}
+
+// An `if:` (with or without `${{ }}`), evaluated; no `if:` means success().
+function condition(value, context) {
+  if (value === undefined) return !context.$status?.failed && !context.$status?.cancelled;
+  assert.equal(typeof value, 'string', `a condition that is not an expression: ${JSON.stringify(value)}`);
+  return truthy(segments(value).some(p => p.expression !== undefined) ? interpolate(value, context) : evaluate(value, context));
+}
+
+// The context paths an `if:` reads, and the functions it calls.
+function references(value) {
+  const parts = segments(value);
+  const expressions = parts.some(p => p.expression !== undefined) ? parts.map(p => p.expression ?? '') : [value];
+  const tokens = expressions.flatMap(tokenize);
+  return {
+    paths: tokens.filter((t, i) => t.name && tokens[i + 1]?.op !== '(').map(t => t.name),
+    functions: tokens.filter((t, i) => t.name && tokens[i + 1]?.op === '(').map(t => t.name),
   };
-  assert.deepEqual([...block.matchAll(/^  ([\w-]+):/gm)].map(m => m[1]), ['group', 'cancel-in-progress']);
-  const group = value('group');
-  const cancel = value('cancel-in-progress');
+}
+
+// A job's `needs`, as a list.
+const needsOf = job => job.needs === undefined ? [] : Array.isArray(job.needs) ? job.needs : [job.needs];
+
+// A job's matrix legs: the product of its axes, or its `include:` rows; one leg with no matrix.
+// Forms the workflows do not use (exclude, both axes and include, an expression for a matrix,
+// an empty axis, other strategy keys) throw, so none slips past the checks below.
+function legs(name, job) {
+  if (job.strategy === undefined) return [{}];
+  const strategy = job.strategy;
+  assert.ok(strategy && typeof strategy === 'object', `${name}: strategy`);
+  for (const key of Object.keys(strategy)) assert.ok(['fail-fast', 'matrix'].includes(key), `${name}: unsupported strategy key ${key}`);
+  const matrix = strategy.matrix;
+  assert.ok(matrix && typeof matrix === 'object' && !Array.isArray(matrix), `${name}: matrix must be a mapping`);
+  const scalar = v => ['string', 'number', 'boolean'].includes(typeof v);
+  const axes = Object.entries(matrix).filter(([key]) => key !== 'include');
+  for (const [key, values] of axes) {
+    assert.notEqual(key, 'exclude', `${name}: unsupported matrix exclude`);
+    assert.ok(Array.isArray(values) && values.length > 0 && values.every(scalar), `${name}: matrix axis ${key} must be a non-empty list of scalars`);
+  }
+  if (matrix.include !== undefined) {
+    assert.equal(axes.length, 0, `${name}: a matrix with both axes and include rows`);
+    assert.ok(Array.isArray(matrix.include) && matrix.include.length > 0, `${name}: include must be a non-empty list`);
+    for (const row of matrix.include) assert.ok(row && typeof row === 'object' && Object.values(row).every(scalar), `${name}: include rows are mappings of scalars`);
+    return matrix.include;
+  }
+  assert.ok(axes.length > 0, `${name}: an empty matrix`);
+  return axes.reduce((all, [key, values]) => all.flatMap(leg => values.map(v => ({ ...leg, [key]: v }))), [{}]);
+}
+
+// The runner a leg of a job takes, and its OS.
+function runner(name, job, leg) {
+  assert.equal(typeof job['runs-on'], 'string', `${name}: runs-on`);
+  const value = interpolate(job['runs-on'], { matrix: leg });
+  assert.equal(typeof value, 'string', `${name}: runs-on`);
+  return value;
+}
+function osOf(runnerName) {
+  if (runnerName.startsWith('ubuntu-')) return 'Linux';
+  if (runnerName.startsWith('macos-')) return 'macOS';
+  assert.fail(`unknown runner ${runnerName}`);
+}
+
+// A step named by its action, its one-line command, or the name (or id) of a multi-line one.
+function stepId(step) {
+  if (step.uses !== undefined) return step.uses.replace(/@.*/, '');
+  assert.equal(typeof step.run, 'string', `a step with neither uses nor run: ${JSON.stringify(step)}`);
+  if (!step.run.trimEnd().includes('\n')) return step.run.trimEnd();
+  const id = step.name ?? step.id;
+  assert.equal(typeof id, 'string', `a multi-line step needs a name or id: ${step.run.slice(0, 60)}`);
+  return id;
+}
+
+// The steps a leg of a job runs, their `if:` evaluated against its runner OS and matrix.
+function ran(name, job, leg) {
+  const os = osOf(runner(name, job, leg));
+  assert.ok(Array.isArray(job.steps), `${name}: steps`);
+  return job.steps.filter(step => condition(step.if, { runner: { os }, matrix: leg })).map(stepId);
+}
+
+const platforms = ['linux-x64', 'linux-arm64', 'darwin-x64', 'darwin-arm64'];
+// Each platform's runner and release target.
+const native = {
+  'linux-x64': { runner: 'ubuntu-24.04', target: 'x86_64-unknown-linux-musl' },
+  'linux-arm64': { runner: 'ubuntu-24.04-arm', target: 'aarch64-unknown-linux-musl' },
+  'darwin-x64': { runner: 'macos-15-intel', target: 'x86_64-apple-darwin' },
+  'darwin-arm64': { runner: 'macos-15', target: 'aarch64-apple-darwin' },
+};
+const linux = platform => platform.startsWith('linux-');
+
+// Every job of every workflow, with its steps, for the policies that hold everywhere.
+const allJobs = Object.entries(workflows).flatMap(([file, w]) => Object.entries(w.jobs).map(([name, job]) => ({ file, name, job })));
+
+test('the reader refuses YAML it does not understand', () => {
+  const refuses = [
+    ['a tab', 'a:\n\tb: 1\n'],
+    ['a merge key', 'a: &x\n  b: 1\nc:\n  <<: *x\n'],
+    ['an alias to an unknown anchor', 'a: *x\n'],
+    ['an alias before its anchor', 'a: *x\nb: &x 1\n'],
+    ['a duplicate key', 'a: 1\na: 2\n'],
+    ['a double-quoted scalar', 'a: "b"\n'],
+    ['a multi-line plain scalar', 'a: b\n  c\n'],
+    ['a sequence at its key\'s indent', 'a:\n- b\n'],
+    ['a nested flow collection', 'a: [b, [c]]\n'],
+    ['a tag', 'a: !!str b\n'],
+    ['a YAML 1.1 boolean', 'a: yes\n'],
+    ['a float', 'a: 1.5\n'],
+    ['a document marker', '---\na: 1\n'],
+    ['a complex key', '? a\n: b\n'],
+    ['a colon in a plain scalar', 'a: b: c\n'],
+    ['a block scalar keep indicator', 'a: |+\n  b\n'],
+    ['more-indented folded lines', 'a: >-\n  b\n    c\n'],
+  ];
+  for (const [why, source] of refuses) assert.throws(() => readYaml(source, why), Error, why);
+  assert.deepEqual(readYaml("a: &x\n  b: 'c''d' # note\n  e: [f, 'g, h']\ni: *x\nj: >-\n  k\n  l\n\n  m\nn: |\n  o\n  p\nq:\n  - &y\n    r: 1\n  - *y\n  - { s: true, t: null }\n", 'fixture'),
+    { a: { b: "c'd", e: ['f', 'g, h'] }, i: { b: "c'd", e: ['f', 'g, h'] }, j: 'k l\nm', n: 'o\np\n', q: [{ r: 1 }, { r: 1 }, { s: true, t: null }] });
+});
+
+test('the expression evaluator reads `}}` inside a string as text', () => {
+  assert.equal(evaluate("format('{{{0}}}', 'x')", {}), '{x}');
+  assert.equal(interpolate("${{ format('{{{0}}}', 'x') }}", {}), '{x}');
+  assert.equal(interpolate("a-${{ format('}}{0}', 'x') }}-b", {}), 'a-}x-b');
+  assert.throws(() => evaluate("format('{0}-{1}', 'x')", {}), /\{1\} but 1 argument/);
+  assert.throws(() => evaluate("format('{x}', 'x')", {}), /unsupported brace/);
+});
+
+test('every workflow starts with no permissions, and every job asks for its own', () => {
+  for (const [file, w] of Object.entries(workflows)) {
+    assert.deepEqual(w.permissions, {}, `${file}: no top-level permissions: {}`);
+    for (const [name, job] of Object.entries(w.jobs)) {
+      assert.ok(job.permissions && typeof job.permissions === 'object' && !Array.isArray(job.permissions), `${file}: job ${name} declares no permissions mapping`);
+    }
+  }
+});
+
+test('only the release jobs that need them may write or mint tokens', () => {
+  const allowed = { 'release.yml': { 'id-token': ['publish'], contents: ['github-release'] } };
+  for (const { file, name, job } of allJobs) {
+    for (const [scope, level] of Object.entries(job.permissions)) {
+      assert.ok(['read', 'write', 'none'].includes(level), `${file}: job ${name}: ${scope}: ${level}`);
+      if (level === 'write') assert.ok(allowed[file]?.[scope]?.includes(name), `${file}: job ${name} is granted ${scope}: write`);
+    }
+  }
+});
+
+test('every action is pinned by a full commit SHA, or is this repository at the running commit', () => {
+  for (const { file, name, job } of allJobs) {
+    for (const ref of [job.uses, ...(job.steps ?? []).map(s => s.uses)].filter(r => r !== undefined)) {
+      assert.ok(/^\$\//.test(ref) || /^[\w.-]+\/[\w./-]+@[0-9a-f]{40}$/.test(ref), `${file}: ${name}: uses ${ref}`);
+    }
+  }
+  // The version a SHA stands for is a comment, so only the text shows it.
+  for (const [file, source] of Object.entries(texts)) {
+    for (const [line, ref] of source.matchAll(/^\s*(?:- )?uses:\s*([^\s$][^\s#]*@[0-9a-f]{40})(.*)$/gm)) {
+      assert.match(line, /# v\d+(\.\d+)*$/, `${file}: ${ref} names no version tag in a comment`);
+    }
+  }
+});
+
+test('no run script interpolates an expression; values reach scripts through env', () => {
+  for (const { file, name, job } of allJobs) {
+    for (const step of job.steps ?? []) {
+      if (step.run !== undefined) assert.ok(!String(step.run).includes('${{'), `${file}: ${name}: expression in a run script: ${step.run}`);
+    }
+  }
+});
+
+test('every runner job and step has a timeout, and none continues on error', () => {
+  for (const { file, name, job } of allJobs) {
+    // A job may fail its run only by failing: none, and no step, may continue on error.
+    assert.ok(!('continue-on-error' in job), `${file}: job ${name} sets continue-on-error`);
+    if (job.uses !== undefined) continue;
+    assert.ok(Number.isInteger(job['timeout-minutes']) && job['timeout-minutes'] > 0, `${file}: job ${name} has no timeout`);
+    for (const step of job.steps) {
+      assert.ok(!('continue-on-error' in step), `${file}: ${name}: step ${stepId(step)} sets continue-on-error`);
+      assert.ok(Number.isInteger(step['timeout-minutes']) && step['timeout-minutes'] > 0, `${file}: ${name}: step ${stepId(step)} has no timeout`);
+    }
+  }
+});
+
+test('a matrix with several legs runs them all to the end', () => {
+  for (const { file, name, job } of allJobs) {
+    if (job.strategy === undefined) continue;
+    if (legs(name, job).length > 1) assert.equal(job.strategy['fail-fast'], false, `${file}: ${name}: fail-fast: false`);
+  }
+});
+
+test('the services jobs install the mise builds stack setup installs, by the same checksums, and run every scenario', () => {
+  const setup = readFileSync('src/setup.rs', 'utf8');
+  const assets = Object.fromEntries([...setup.matchAll(/\("(linux|macos)", "(\w+)"\) => Some\(\("([\w-]+)", "([0-9a-f]{64})"\)\)/g)]
+    .map(([, os, arch, asset, sha]) => [`${os === 'macos' ? 'darwin' : 'linux'}-${arch === 'x86_64' ? 'x64' : 'arm64'}`, { asset, sha }]));
+  assert.equal(Object.keys(assets).length, 4, 'src/setup.rs names four mise builds');
+  const services = Object.keys(validate.jobs).filter(name => name.startsWith('services'));
+  assert.deepEqual(services.sort(), ['services-darwin-arm64', 'services-linux-arm64', 'services-linux-x64']);
+  for (const name of services) {
+    const job = validate.jobs[name];
+    const platform = name.slice('services-'.length);
+    const [leg, ...more] = legs(name, job);
+    assert.equal(more.length, 0, `${name}: one leg`);
+    assert.equal(leg.platform, platform);
+    assert.equal(runner(name, job, leg), native[platform].runner, `${name}: runner`);
+    assert.deepEqual(needsOf(job), [`build-${platform}`], `${name} waits for its own build`);
+    assert.equal(leg.mise, assets[platform].asset, `${platform}: CI installs ${leg.mise}, stack setup ${assets[platform].asset}`);
+    assert.equal(leg.mise_sha256, assets[platform].sha, `${platform}: checksum differs from stack setup's`);
+    if (linux(platform)) assert.match(leg.mise, /-musl$/, `${platform}: the static build`);
+    assert.equal(leg.registry, linux(platform), `${name}: a registry where Docker provides one`);
+    assert.equal(leg.clone, linux(platform) ? 'copy' : 'clonefile', `${name}: clone path`);
+    assert.deepEqual(ran(name, job, leg), [
+      'actions/checkout',
+      'actions/download-artifact',
+      'Verify the packaged binary is the one built from this commit',
+      'bash tests/e2e/clean-machine.sh dist-bin/stack',
+      'Install pinned mise',
+      'actions/setup-node',
+      'STACK_TEST_MISE="$(command -v mise)" STACK_TEST_BINARY="$PWD/dist-bin/stack" node --test tests/provider-boundary.test.mjs',
+      ...(linux(platform) ? ['Start a local OCI registry'] : []),
+      'bash tests/e2e/native.sh dist-bin/stack',
+      'cat "$RUNNER_TEMP/evidence/e2e-results.jsonl" || true',
+      'Install Rust, Postgres 17 and Redis 8 for the packaged-binary tests',
+      'cargo +1.93.1 test --locked --test worktree_isolation -- --nocapture',
+      'cargo +1.93.1 test --locked --test pg_template_preset -- --nocapture',
+      "Snapshot copy on the runner's filesystem (${{ matrix.clone }})",
+      ...(linux(platform) ? ['Postgres template clone and snapshot on XFS with reflink (FICLONE)', 'Real bind mounts and PID namespace visibility (Linux namespaces)'] : []),
+      'actions/upload-artifact',
+    ], `${name}: the steps that run`);
+    const setupNode = job.steps.find(step => step.uses?.startsWith('actions/setup-node@'));
+    assert.equal(setupNode.with['node-version'], '24.16.0');
+  }
+});
+
+test('every platform runs every check, and builds its release binary once for package', () => {
+  const rust = 'rustup toolchain install 1.93.1 --profile minimal --component clippy --target "$TARGET"';
+  const setup = platform => ['actions/checkout', 'actions/setup-node', rust, ...(linux(platform) ? ['Install musl toolchain'] : [])];
+  // The platform's environment, evaluated for a leg: exactly its target and platform.
+  const environment = (name, job, leg, platform) => {
+    assert.ok(job.env && typeof job.env === 'object', `${name}: env`);
+    const env = Object.fromEntries(Object.entries(job.env).map(([k, v]) => [k, interpolate(v, { matrix: leg })]));
+    assert.deepEqual(env, { TARGET: native[platform].target, PLATFORM: platform }, `${name} (${platform}): environment`);
+  };
+
+  const checks = validate.jobs.checks;
+  assert.deepEqual(legs('checks', checks).map(leg => leg.platform), platforms, 'checks platforms');
+  for (const leg of legs('checks', checks)) {
+    assert.equal(runner('checks', checks, leg), native[leg.platform].runner, `checks (${leg.platform}): runner`);
+    environment('checks', checks, leg, leg.platform);
+    assert.deepEqual(ran('checks', checks, leg), [
+      ...setup(leg.platform),
+      'node --test tests/*.test.mjs',
+      'cargo +1.93.1 clippy --locked --all-targets -- -D warnings',
+      ...(linux(leg.platform) ? ['cargo +1.93.1 clippy --locked --all-targets --target "$TARGET" -- -D warnings'] : []),
+      'cargo +1.93.1 test --locked --all-targets',
+    ], `checks (${leg.platform}): the steps that run`);
+  }
+  const musl = checks.steps.find(step => step.name === 'Install musl toolchain');
+  assert.match(musl.run, /^sudo timeout -k 10 90 apt-get -qq install -y --no-download musl-tools$/m);
+
+  const builds = Object.keys(validate.jobs).filter(name => name.startsWith('build'));
+  assert.deepEqual(builds, platforms.map(p => `build-${p}`));
+  for (const name of builds) {
+    const job = validate.jobs[name];
+    const platform = name.slice('build-'.length);
+    const [leg, ...more] = legs(name, job);
+    assert.equal(more.length, 0, `${name}: one leg`);
+    assert.equal(leg.platform, platform, `${name}: its platform`);
+    assert.equal(runner(name, job, leg), native[platform].runner, `${name}: runner`);
+    environment(name, job, leg, platform);
+    assert.deepEqual(ran(name, job, leg), [
+      ...setup(platform),
+      'cargo +1.93.1 build --locked --release --target "$TARGET"',
+      'node scripts/artifact.mjs "$PLATFORM" "target/$TARGET/release/stack"',
+      'actions/upload-artifact',
+    ], `${name}: the steps that run`);
+    const build = job.steps.find(step => step.run === 'cargo +1.93.1 build --locked --release --target "$TARGET"');
+    assert.deepEqual(build.env, { MACOSX_DEPLOYMENT_TARGET: '13.0' }, `${name}: build environment`);
+    const upload = job.steps.find(step => step.uses?.startsWith('actions/upload-artifact@'));
+    assert.equal(interpolate(upload.with.name, { matrix: leg }), `native-${platform}`);
+    assert.equal(interpolate(upload.with.path, { matrix: leg }), `artifacts/${platform}/`);
+    assert.equal(upload.with['if-no-files-found'], 'error');
+    assert.doesNotMatch(JSON.stringify(job.steps), /actions\/cache|nextest|CARGO_PROFILE/, `${name}: built as the release always was`);
+  }
+  assert.deepEqual(needsOf(validate.jobs.package).sort(), builds.slice().sort(), 'package waits for every build and nothing else');
+});
+
+test('every other validation job runs every step on every leg', () => {
+  const platformSpecific = new Set(['checks', ...platforms.map(p => `build-${p}`), 'services-linux-x64', 'services-linux-arm64', 'services-darwin-arm64']);
+  for (const [name, job] of Object.entries(validate.jobs)) {
+    if (platformSpecific.has(name)) continue;
+    for (const leg of legs(name, job)) assert.deepEqual(ran(name, job, leg), job.steps.map(stepId), `${name}: every step runs`);
+  }
+});
+
+test('install waits for macOS Services but runs whatever its result, once package succeeds', () => {
+  const install = validate.jobs.install;
+  assert.deepEqual(needsOf(install), ['package', 'services-darwin-arm64']);
+  const runs = (pkg, services, cancelled = false) => condition(install.if,
+    { needs: { package: { result: pkg }, 'services-darwin-arm64': { result: services } }, $status: { cancelled, failed: pkg !== 'success' || services !== 'success' } });
+  assert.equal(runs('success', 'success'), true);
+  assert.equal(runs('success', 'failure'), true, 'install runs when Services fails');
+  assert.equal(runs('success', 'skipped'), true);
+  assert.equal(runs('failure', 'success'), false);
+  assert.equal(runs('skipped', 'success'), false);
+  assert.equal(runs('success', 'success', true), false, 'a cancelled run stops');
+  assert.deepEqual(legs('install', install).map(leg => runner('install', install, leg)), platforms.map(p => native[p].runner), 'install on every platform');
+});
+
+// Weighted by its macOS matrix legs, the largest set of validate jobs none of which waits on
+// another (directly or not): the most macOS jobs one run can have in progress at once.
+test('no run has more than four macOS jobs in progress at once', () => {
+  const jobs = validate.jobs;
+  const weight = name => legs(name, jobs[name]).filter(leg => osOf(runner(name, jobs[name], leg)) === 'macOS').length;
+  const ancestors = new Map();
+  const ancestorsOf = name => {
+    if (!ancestors.has(name)) {
+      assert.ok(jobs[name], `no job ${name}`);
+      ancestors.set(name, new Set(needsOf(jobs[name]).flatMap(n => [n, ...ancestorsOf(n)])));
+    }
+    return ancestors.get(name);
+  };
+  const mac = Object.keys(jobs).filter(name => weight(name) > 0);
+  assert.deepEqual(Object.fromEntries(mac.map(name => [name, weight(name)])),
+    { checks: 2, 'build-darwin-x64': 1, 'build-darwin-arm64': 1, 'services-darwin-arm64': 1, install: 2 });
+  let most = 0;
+  for (let set = 1; set < 1 << mac.length; set++) {
+    const chosen = mac.filter((_, i) => set & (1 << i));
+    const independent = chosen.every(a => chosen.every(b => a === b || !ancestorsOf(a).has(b)));
+    if (independent) most = Math.max(most, chosen.reduce((n, name) => n + weight(name), 0));
+  }
+  assert.ok(most <= 4, `${most} macOS jobs can run at once`);
+});
+
+// A job skipped by a condition still lets its workflow succeed: the verdict job must wait for
+// every job, fail unless each succeeded, and "CI passed" must require it.
+test('"CI passed" requires every validation job to succeed, none skipped', () => {
+  const { verdict } = validate.jobs;
+  assert.ok(verdict, 'validate.yml has a verdict job');
+  assert.deepEqual(needsOf(verdict).slice().sort(), Object.keys(validate.jobs).filter(name => name !== 'verdict').sort(), 'the verdict waits for every job');
+  assert.equal(condition(verdict.if, { $status: { failed: true } }), true, 'the verdict runs after a failure');
+  assert.equal(condition(verdict.if, { $status: { cancelled: true } }), false, 'a cancelled run reports nothing');
+  assert.equal(verdict.steps.length, 1);
+  const [step] = verdict.steps;
+  assert.deepEqual(step.env, { NEEDS: '${{ toJSON(needs) }}' });
+  assert.equal(step.run, [
+    'jq -r \'to_entries[] | "\\(.key): \\(.value.result)"\' <<<"$NEEDS"',
+    'jq -e \'length > 0 and all(.[]; .result == "success")\' <<<"$NEEDS" >/dev/null',
+    'echo verdict=passed >> "$GITHUB_OUTPUT"',
+    '',
+  ].join('\n'));
+  assert.deepEqual(verdict.outputs, { verdict: `\${{ steps.${step.id}.outputs.verdict }}` });
+  assert.equal(validate.on.workflow_call.outputs.verdict.value, '${{ jobs.verdict.outputs.verdict }}');
+
+  // Jobs may be conditional only on the results of those they need, never on the event; steps
+  // only on the runner and the matrix (the real differences between platforms) or on status.
+  const conditional = Object.fromEntries(Object.entries(validate.jobs).filter(([, job]) => 'if' in job).map(([name, job]) => [name, job.if]));
+  assert.deepEqual(conditional, {
+    install: "${{ !cancelled() && needs.package.result == 'success' }}",
+    verdict: '${{ !cancelled() }}',
+  });
+  const status = ['always', 'cancelled', 'failure', 'success'];
+  const allowed = (value, roots, where) => {
+    assert.equal(typeof value, 'string', `${where}: a condition that is not an expression: ${JSON.stringify(value)}`);
+    const { paths, functions } = references(value);
+    assert.ok(paths.length + functions.length > 0, `${where}: a condition that reads nothing: ${value}`);
+    for (const path of paths) assert.ok(roots.some(root => path.startsWith(`${root}.`)), `${where}: a condition on ${path}: ${value}`);
+    for (const f of functions) assert.ok(status.includes(f), `${where}: a condition calling ${f}(): ${value}`);
+  };
+  for (const [name, job] of Object.entries(validate.jobs)) {
+    if ('if' in job) allowed(job.if, ['needs'], name);
+    for (const step of job.steps) if ('if' in step) allowed(step.if, ['runner', 'matrix'], `${name}: ${stepId(step)}`);
+  }
+
+  const ci = workflows['ci.yml'];
+  assert.deepEqual(Object.keys(ci.jobs), ['validate', 'required'], 'every job of the run lives in validate.yml, which the verdict covers');
+  assert.equal(ci.jobs.validate.uses, '$/.github/workflows/validate.yml');
+  const required = ci.jobs.required;
+  assert.equal(required.name, 'CI passed');
+  assert.deepEqual(needsOf(required), ['validate']);
+  assert.equal(required.if, '${{ always() && !cancelled() }}');
+  assert.equal(required.steps.length, 1);
+  const [gate] = required.steps;
+  assert.deepEqual(gate.env, { RESULT: '${{ needs.validate.result }}', VERDICT: '${{ needs.validate.outputs.verdict }}' });
+  assert.equal(gate.run, 'echo "validate: $RESULT, verdict: ${VERDICT:-none}"\ntest "$RESULT" = success\ntest "$VERDICT" = passed\n');
+});
+
+test('the release keeps one ordered queue and promotes only the tested main artifact', () => {
+  const release = workflows['release.yml'];
+  assert.deepEqual(release.concurrency, { group: 'npm-release', queue: 'max', 'cancel-in-progress': false });
+  const runs = Object.values(release.jobs).flatMap(job => job.steps.map(step => text(step.run)));
+  const all = runs.join('\n');
+  assert.match(all, /git merge-base --is-ancestor HEAD origin\/main/, 'the ancestry gate');
+  assert.match(all, /node scripts\/promote\.mjs select/);
+  assert.equal(runs.filter(run => /node scripts\/promote\.mjs verify dist\/\*\.tgz/.test(run)).length, 2, 'both jobs verify the package');
+  const downloads = Object.values(release.jobs).flatMap(job => job.steps).filter(step => step.uses?.startsWith('actions/download-artifact@'));
+  assert.equal(downloads.length, 2);
+  for (const download of downloads) assert.equal(download.with['digest-mismatch'], 'error', 'both downloads refuse a digest mismatch');
+  assert.doesNotMatch(all, /cargo (build|test)|npm pack \.\/npm/, 'the release never rebuilds');
+});
+
+test('concurrency: a pull request replaces only its own runs, and no main or tag run is ever replaced', () => {
+  const { concurrency } = workflows['ci.yml'];
+  assert.deepEqual(Object.keys(concurrency), ['group', 'cancel-in-progress']);
+  const { group, 'cancel-in-progress': cancel } = concurrency;
 
   const repository = 'usharma123/stack';
   // A run's context; `attempt` > 1 is a rerun, with its original's run ID and SHA.
@@ -484,14 +737,6 @@ test('concurrency: a pull request replaces only its own runs, and no main or tag
   }
 });
 
-test('the CI check that gates merging depends on all of validation', () => {
-  const ci = workflows['ci.yml'];
-  assert.match(ci, /uses: \$\/\.github\/workflows\/validate\.yml$/m);
-  assert.match(ci, /needs: validate/);
-  // Every job of the workflow lives in validate.yml, which the verdict covers.
-  assert.deepEqual(jobs(ci).map(j => j.name), ['validate', 'required']);
-});
-
 test('the formal verification jobs run every skill the verifier knows', () => {
   const known = readFileSync('verification/check.sh', 'utf8').match(/\|\| skills=\(([^)]+)\)$/m)[1].split(/\s+/).filter(Boolean);
   const skillRoot = '.cursor/skills';
@@ -499,8 +744,7 @@ test('the formal verification jobs run every skill the verifier knows', () => {
     .filter(name => name.startsWith('verify-stack-') && existsSync(`${skillRoot}/${name}/check.sh`))
     .map(name => name.slice('verify-stack-'.length));
   assert.deepEqual(known.sort(), onDisk.sort());
-  const formal = jobs(workflows['validate.yml']).find(j => j.name === 'formal').text;
-  const listed = formal.match(/skill: \[([^\]]+)\]/)[1].split(',').map(s => s.trim());
-  assert.deepEqual(listed.sort(), onDisk);
-  assert.match(formal, /STACK_REQUIRE_PSQL: '1'/);
+  const { formal } = validate.jobs;
+  assert.deepEqual(legs('formal', formal).map(leg => leg.skill).sort(), onDisk);
+  assert.equal(formal.env.STACK_REQUIRE_PSQL, '1');
 });

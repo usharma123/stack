@@ -71,9 +71,9 @@ jobs:
       - name: Install Rust
         timeout-minutes: 5
         run: rustup toolchain install 1.93.1 --profile minimal --component clippy --target "$TARGET"
-      # The archive has stalled this step until its timeout. Every apt command is bounded; only the
-      # network phases (update, download) retry, under the image's own apt acquire settings (on x64
-      # they fail over between mirrors within seconds). Installing what was downloaded runs once.
+      # This step has reached its timeout twice. Every apt command is bounded; only the network
+      # phases (update, download) retry, under the image's own apt acquire settings (on x64 they
+      # fail over between mirrors within seconds). Installing what was downloaded runs once.
       - &install-musl
         name: Install musl toolchain
         timeout-minutes: 13
@@ -551,7 +551,7 @@ jobs:
   # Every job above must succeed. A job skipped by a condition still lets the workflow succeed, so
   # the workflow's result alone would not notice a job that stopped running; this verdict, which
   # ci.yml's "CI passed" requires, counts a skipped job as a failure. No job is allowed to skip.
-  # It does not run in a cancelled (superseded) run, and neither does "CI passed".
+  # It does not run in a cancelled (superseded) run, whose "CI passed" is cancelled, never a pass.
   verdict:
     name: Every validation job passed
     permissions: {}
