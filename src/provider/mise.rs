@@ -1360,10 +1360,20 @@ pitchfork ERROR Daemon app-9df2/api failed to start
 
     #[test]
     fn summarizing_a_long_start_takes_linear_time() {
-        let text: String = (0..200_000).map(|n| format!("\u{2022} [app-1/s{}] line {n}\n", n % 50)).collect();
-        let started = std::time::Instant::now();
-        let kept = tail(&output(&text, "pitchfork ERROR Daemon app-1/s7 failed to start\n"));
-        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+        // Ten times the lines may take about ten times as long, never a hundred (quadratic): a
+        // ratio of two sizes, not a wall-clock bound a slow runner can miss. The small size is
+        // the best of three runs, so one stalled run cannot make the bound tighter; the slack
+        // absorbs timer noise when both are fast.
+        let lines = |count: usize| -> String { (0..count).map(|n| format!("\u{2022} [app-1/s{}] line {n}\n", n % 50)).collect() };
+        let timed = |text: &str| {
+            let started = std::time::Instant::now();
+            let kept = tail(&output(text, "pitchfork ERROR Daemon app-1/s7 failed to start\n"));
+            (started.elapsed(), kept)
+        };
+        let small_text = lines(20_000);
+        let small = (0..3).map(|_| timed(&small_text).0).min().unwrap();
+        let (large, kept) = timed(&lines(200_000));
+        assert!(large < small * 30 + std::time::Duration::from_millis(100), "20k lines: {small:?}, 200k lines: {large:?}");
         assert!(kept.ends_with("pitchfork ERROR Daemon app-1/s7 failed to start") && kept.contains("[s7] line 199957"), "{kept}");
     }
 

@@ -7224,7 +7224,17 @@ fn a_stalled_cold_install_is_cut_short_by_the_runs_timeout_and_the_next_call_run
     let (fixture, _) = artifact_fixture("[tasks.q]\nrun='jq --version'\n");
     let dir = fixture.dir.path();
     let stalled_ended = || {
-        let pid: i32 = fs::read_to_string(dir.join("install-stalled-pid")).unwrap().trim().parse().unwrap();
+        // The installer records its pid as it starts; on a slow machine it may not have yet.
+        let mut pid = None;
+        wait_until(
+            "the stalled installer records its pid",
+            || {
+                pid = fs::read_to_string(dir.join("install-stalled-pid")).ok().and_then(|s| s.trim().parse::<i32>().ok());
+                pid.is_some()
+            },
+            || format!(": install.log: {:?}", fs::read_to_string(dir.join("install.log")).unwrap_or_default()),
+        );
+        let pid = pid.unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
         // SAFETY: signal 0 only checks that the process exists.
         while unsafe { libc::kill(pid, 0) } == 0 && Instant::now() < deadline {
