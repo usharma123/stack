@@ -245,7 +245,7 @@ fn scripts_dir(cache: &Path) -> Result<PathBuf> {
     }
     let meta = std::fs::symlink_metadata(&parent).map_err(|e| io_error(parent.display(), e))?;
     if !meta.file_type().is_dir() {
-        return Err(StackError::new("io_error", format!("{} is not a directory; Stack keeps task scripts there and will not follow a link", parent.display()))
+        return Err(StackError::new("io", format!("{} is not a directory; Stack keeps task scripts there and will not follow a link", parent.display()))
             .hint("remove it; Stack recreates the directory on the next task run"));
     }
     Ok(parent)

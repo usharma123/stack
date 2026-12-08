@@ -511,6 +511,7 @@ fn a_linked_scripts_directory_is_refused_not_followed() {
     let abandoned = entry(elsewhere.path(), &format!("{ENTRY_PREFIX}{}", "a".repeat(ENTRY_RANDOM)));
     std::os::unix::fs::symlink(elsewhere.path(), cache.path().join(PURPOSE)).unwrap();
     let e = command("#!/bin/sh\ntrue\n", &[], cache.path()).unwrap_err();
+    assert_eq!(e.code, "io", "a registered code: {e:?}");
     assert!(e.message.contains("will not follow a link"), "{e:?}");
     assert!(abandoned.join(SCRIPT).exists(), "nothing behind the link is swept");
     assert_eq!(names(elsewhere.path()), [abandoned.file_name().unwrap().to_str().unwrap()]);
