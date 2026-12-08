@@ -14,6 +14,7 @@ VARIABLES
     dl,          \* what each install downloaded: "none", "good", "bad" (fails the size or digest in stack.lock)
     entry,       \* what was published at the entry's path: "absent", "valid", "bad" (unpacked from a bad download)
     sealed,      \* the entry is sealed: top directory 0555, manifest and read-only receipt in it
+                 \* (Rust's lookup checks the directory and receipt, not the manifest: see SKILL.md)
     changed,     \* the entry's content differs from its manifest (an edit after publication)
     extracted,   \* installs that unpacked an artifact
     tampered,    \* someone changed the entry (at most once)
