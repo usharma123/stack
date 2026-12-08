@@ -483,11 +483,27 @@ neither mark, and `[env]` cannot set it.
 
 ## run
 
-Runs a `[tasks.<name>]` through `mise run`, so mise's task rules apply (templates, shebangs,
-arguments after `--`). Every service must verify first, whatever the task's `services` list
-says; for a command that should run with services down, use `exec`. A task gets the secrets it
-declares, and installs any missing pinned tool before it starts. `unknown_task` lists the
-tasks the project defines. `--up` and `--ttl` work as for [`exec`](#exec).
+Runs a `[tasks.<name>]` itself, in the project root with the stack's environment. Every service
+must verify first, whatever the task's `services` list says; for a command that should run with
+services down, use `exec`. A task gets the secrets it declares, and installs any missing pinned
+tool before it starts. `unknown_task` lists the tasks the project defines. `--up` and `--ttl`
+work as for [`exec`](#exec).
+
+A body whose first characters are `#!` is a script: Stack writes it to a private file under its
+cache, runs it with the task's arguments as its arguments, and removes it when the task ends.
+Any other body, one line or many, runs as `sh -o errexit -c '<body>'` (`sh` from the stack's
+PATH), so the first command that fails stops it. The task's arguments are added to the end of
+the body, each quoted as one word: with `run = "pytest -q"`, `stack run test -k 'a or b'` runs
+`pytest -q -k 'a or b'`. They are not positional parameters (`$1` and `"$@"` are empty), so a
+body that ends in a comment or a `;` does not pass them on. This is how `mise run` ran tasks in
+Stack 0.1.28 and earlier, except that an argument such as `{a,b}` now reaches the task as written,
+the `MISE_*` variables mise set (`MISE_TASK_NAME`, `MISE_PROJECT_ROOT`, ...) are not set (use
+`$STACK_PROJECT` for the checkout root), and nothing is printed besides the task's own output.
+
+Task bodies are not templates. A body containing `{{`, `{%` or `{#` fails `stack compile` with
+`manifest_invalid`: mise evaluated these as Tera templates, and Stack does not. Use shell `$VAR`
+expansion instead. A bundle's `{{bundle_dir}}` is still expanded, before this check. To write a
+literal `{{` (a `docker --format` template, say), split it across quotes: `'{''{.Id}}'`.
 
 Stack's options, global ones such as `--json` included, go before the task's name. Every
 argument after the name is the task's: `stack run test --timeout 3` gives the task `--timeout 3`,
