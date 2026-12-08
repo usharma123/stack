@@ -6080,6 +6080,41 @@ fn exec_and_run_find_cargo_through_the_wrapper_mise_puts_first() {
     assert_eq!(doc["tools"]["rust"]["mr_boxington"].as_bool(), Some(true), "{rendered}");
 }
 
+#[test]
+fn a_tasks_shell_is_the_first_executable_sh_on_its_path_found_from_the_project_root() {
+    let fixture = Fixture::with_bundle("[bundle]\nname = 'shells'\n[tasks.which]\nrun = 'echo task-ran'\n");
+    let dir = fixture.dir.path();
+    let set_path = |path: String| fs::write(dir.join("env.json"), json!({ "PATH": path }).to_string()).unwrap();
+    let rest = format!("{}:{}", dir.join("bin").display(), std::env::var("PATH").unwrap());
+    let script = |path: &Path, body: &str, mode: u32| {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    // An `sh` this user may not run (0644), ahead of the real one, is skipped.
+    let plain = dir.join("plain");
+    script(&plain.join("sh"), "#!/bin/sh\necho wrong-sh\n", 0o644);
+    set_path(format!("{}:{rest}", plain.display()));
+    for route in ["cli", "mcp"] {
+        let data = match route {
+            "cli" => json_result(&fixture.ok(&["--json", "run", "which"]))["data"].clone(),
+            _ => fixture.mcp(&[("stack_run", json!({ "task": "which" }))], &[])[0]["structuredContent"]["data"].clone(),
+        };
+        assert_eq!((data["exit_code"].clone(), data["stdout"].clone()), (json!(0), json!("task-ran\n")), "{route}: {data}");
+    }
+    // A relative entry is found from the project root, where the task runs, not from the
+    // directory Stack was started in.
+    script(&dir.join("app/tools/sh"), "#!/bin/sh\necho via-project-tools\nexec /bin/sh \"$@\"\n", 0o755);
+    assert!(!std::env::current_dir().unwrap().join("tools/sh").exists());
+    set_path(format!("{}:tools:{rest}", plain.display()));
+    let data = json_result(&fixture.ok(&["--json", "run", "which"]))["data"].clone();
+    assert_eq!(data["stdout"], "via-project-tools\ntask-ran\n", "{data}");
+    // No `sh` at all: not found, before anything runs.
+    set_path(plain.display().to_string());
+    let (envelope, text, _) = json_run(&fixture, &["run", "which"]);
+    assert_eq!(envelope["error"]["code"], "command_not_found", "{text}");
+}
+
 // ---- secret grants -----------------------------------------------------------------------
 
 const DEPLOY_VALUE: &str = "leak-sentinel-deploy-0001";
@@ -6627,15 +6662,27 @@ fn a_tasks_script_is_removed_after_a_timeout_a_failed_plan_and_a_terminal_run() 
     assert!(task_scripts(&fixture).is_empty(), "failed plan");
     fs::remove_file(fixture.dir.path().join("fnox-keys-mode")).unwrap();
     // On the terminal: the script is removed once the task exits, with one left by a run
-    // killed before it could clean up. A live process's is kept.
+    // killed before it could clean up (its lock free). One whose lock is held is kept, by
+    // whatever process holds it, and so is anything not named as Stack names an entry.
     let scripts = fixture.dir.path().join("cache/tasks");
-    let (killed, live) = (scripts.join("999999999-killed"), scripts.join(format!("{}-live", std::process::id())));
-    fs::create_dir_all(&killed).unwrap();
-    fs::create_dir_all(&live).unwrap();
+    let entry = |name: &str| {
+        let dir = scripts.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("lock"), "").unwrap();
+        fs::write(dir.join("script"), "#!/bin/sh\n").unwrap();
+        dir
+    };
+    let (killed, live, foreign) = (entry("stack-task-killed0000000000"), entry("stack-task-live00000000000a"), entry("999999999-killed"));
+    let held = fs::File::open(live.join("lock")).unwrap();
+    fs2::FileExt::try_lock_exclusive(&held).unwrap();
     let out = fixture.command(&["run", "showenv"]).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(ran.exists(), "terminal run");
-    assert_eq!(task_scripts(&fixture), [live], "terminal run");
+    let mut left = task_scripts(&fixture);
+    left.sort();
+    assert!(!killed.exists(), "terminal run");
+    assert_eq!(left, [foreign, live], "terminal run");
+    drop(held);
     assert_no_leak_on_disk(&fixture);
 }
 

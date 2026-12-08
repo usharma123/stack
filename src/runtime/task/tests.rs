@@ -76,12 +76,14 @@ const ROWS: &[Row] = &[
     Row { case: "shebang gets no errexit", body: "#!/bin/sh\nfalse\necho after\n", args: &[], stdout: "after\n", exit: 0 },
 ];
 
-/// Run `body` with `args` as the task runner builds it, in `cwd` with `env` added.
+/// Run `body` with `args` as the task runner builds it, in `cwd` with `env` added and `sh`
+/// found on this process's `PATH`.
 fn run(body: &str, args: &[&str], cache: &Path, env: &[(&str, &str)]) -> (String, i32, TaskCommand) {
     let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
     let task = command(body, &args, cache).unwrap();
-    let out = Command::new(&task.argv[0])
-        .args(&task.argv[1..])
+    let program = task.program.resolve(std::env::var("PATH").ok().as_deref(), cache).unwrap();
+    let out = Command::new(program)
+        .args(&task.args)
         .envs(env.iter().copied())
         .current_dir(cache)
         .stdin(Stdio::null())
@@ -90,6 +92,35 @@ fn run(body: &str, args: &[&str], cache: &Path, env: &[(&str, &str)]) -> (String
     (String::from_utf8(out.stdout).unwrap(), out.status.code().expect("exited"), task)
 }
 
+/// A body whose outcome differs from mise 2026.9.18's, deliberately: what that release did
+/// (recorded as for [`ROWS`]) and what Stack does.
+struct Difference {
+    case: &'static str,
+    body: &'static str,
+    args: &'static [&'static str],
+    /// The task's `PATH` holds only these programs (from the system's), when not `None`.
+    path_only: Option<&'static [&'static str]>,
+    mise: (&'static str, i32),
+    stack: std::result::Result<(&'static str, i32), &'static str>,
+}
+
+const KNOWN_DIFFERENCES: &[Difference] = &[
+    // mise left `{a,b}` unquoted; bash as `sh` (macOS) expanded it into two words.
+    Difference { case: "braces in an argument", body: "printf '[%s]'", args: &["{a,b}"], path_only: None, mise: ("[a][b]", 0), stack: Ok(("[{a,b}]", 0)) },
+    // mise ran a body it judged one simple external command directly, without `sh`, printing
+    // `[direct] $ basename /tmp/example x` on stderr; Stack runs every body without `#!` in
+    // `sh`, so with no `sh` on the task's PATH it is not found. (A body with a pipe failed
+    // under mise too.)
+    Difference {
+        case: "a simple command with no `sh` on PATH",
+        body: "basename /tmp/example",
+        args: &["x"],
+        path_only: Some(&["basename"]),
+        mise: ("example\n", 0),
+        stack: Err("command_not_found"),
+    },
+];
+
 #[test]
 fn task_bodies_run_as_mise_2026_9_18_ran_them() {
     let cache = tempfile::tempdir().unwrap();
@@ -97,13 +128,37 @@ fn task_bodies_run_as_mise_2026_9_18_ran_them() {
         let (stdout, exit, _) = run(row.body, row.args, cache.path(), &[]);
         assert_eq!((stdout.as_str(), exit), (row.stdout, row.exit), "{}: {:?} {:?}", row.case, row.body, row.args);
     }
+    for row in KNOWN_DIFFERENCES {
+        let args: Vec<String> = row.args.iter().map(|a| a.to_string()).collect();
+        let task = command(row.body, &args, cache.path()).unwrap();
+        let path = match row.path_only {
+            None => std::env::var("PATH").unwrap(),
+            Some(programs) => {
+                let only = cache.path().join(format!("path-{}", row.case.len()));
+                std::fs::create_dir_all(&only).unwrap();
+                for program in programs {
+                    let found = crate::session::which_in(std::env::var("PATH").ok().as_deref(), program).unwrap();
+                    let _ = std::os::unix::fs::symlink(found, only.join(program));
+                }
+                only.to_str().unwrap().to_string()
+            }
+        };
+        let outcome = task.program.resolve(Some(&path), cache.path()).map_err(|e| e.code).map(|program| {
+            let out = Command::new(program).args(&task.args).env("PATH", &path).current_dir(cache.path()).stdin(Stdio::null()).output().unwrap();
+            (String::from_utf8(out.stdout).unwrap(), out.status.code().expect("exited"))
+        });
+        let outcome = outcome.as_ref().map(|(stdout, exit)| (stdout.as_str(), *exit)).map_err(|code| *code);
+        assert_eq!(outcome, row.stack, "{} (mise 2026.9.18: {:?})", row.case, row.mise);
+        assert_ne!(outcome, Ok(row.mise), "{}", row.case);
+    }
 }
 
 #[test]
 fn a_shell_body_runs_in_sh_with_errexit_and_the_script_as_one_argument() {
     let args = ["a".to_string(), "b c".to_string()];
     let task = command("  printf '[%s]'\n", &args, Path::new("/nonexistent")).unwrap();
-    assert_eq!(task.argv, ["sh", "-o", "errexit", "-c", "printf '[%s]' a 'b c'", "sh"]);
+    assert_eq!(task.program, Program::Shell);
+    assert_eq!(task.args, ["-o", "errexit", "-c", "printf '[%s]' a 'b c'", "sh"]);
     assert!(task.script.is_none());
     // As the shell reports its own options: errexit set.
     let cache = tempfile::tempdir().unwrap();
@@ -118,7 +173,8 @@ fn a_value_in_the_environment_is_not_expanded_again() {
     assert_eq!((stdout.as_str(), exit), ("FOO=a $HOME b\n", 0));
 }
 
-/// The one deliberate difference: mise left `{a,b}` unquoted, and bash as `sh` expanded it.
+/// A deliberate difference (see [`KNOWN_DIFFERENCES`]): mise left `{a,b}` unquoted, and bash
+/// as `sh` expanded it.
 #[test]
 fn braces_reach_the_task_as_written() {
     assert_eq!(quote("{a,b}"), "'{a,b}'");
@@ -143,34 +199,176 @@ fn a_shebang_script_is_private_and_removed_with_its_plan() {
     let cache = tempfile::tempdir().unwrap();
     let (stdout, exit, task) = run("  #!/bin/sh\necho \"$0\"\n", &[], cache.path(), &[]);
     let script = task.script.as_ref().unwrap().path();
-    assert_eq!(task.argv, [script.to_string_lossy().into_owned()]);
+    assert_eq!((&task.program, task.args.is_empty()), (&Program::Script(script.clone()), true));
     assert_eq!((stdout.trim_end(), exit), (script.to_str().unwrap(), 0));
     assert!(script.starts_with(cache.path().canonicalize().unwrap().join("tasks")), "{}", script.display());
     // Written trimmed, as mise wrote it: the `#!` first, no trailing newline.
     assert_eq!(std::fs::read_to_string(&script).unwrap(), "#!/bin/sh\necho \"$0\"");
     let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-    assert_eq!((mode(&script), mode(script.parent().unwrap())), (0o700, 0o700));
+    let entry = script.parent().unwrap();
+    assert_eq!((mode(&script), mode(entry), mode(&entry.join(LOCK))), (0o700, 0o700, 0o600));
+    assert!(recognised(entry.file_name().unwrap()), "{}", entry.display());
+    // Nothing else in the directory: the entry was renamed whole, after its lock was held.
+    assert_eq!(names(entry.parent().unwrap()), [entry.file_name().unwrap().to_str().unwrap()]);
     drop(task);
-    assert!(!script.parent().unwrap().exists());
+    assert!(!entry.exists());
+}
+
+/// The names in `dir`, sorted.
+fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    names.sort();
+    names
+}
+
+/// An entry as a plan leaves it in `parent`, under `name`, with its lock file not held.
+fn entry(parent: &Path, name: &str) -> PathBuf {
+    let dir = parent.join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(LOCK), "").unwrap();
+    std::fs::write(dir.join(SCRIPT), "#!/bin/sh\n").unwrap();
+    dir
+}
+
+/// A process other than this one that holds `lock` (an exclusive `flock`) until it is killed,
+/// as another Stack's plan holds its entry's, whatever its PID or PID namespace.
+fn held_elsewhere(lock: &Path) -> std::process::Child {
+    use std::os::unix::io::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    let file = std::fs::OpenOptions::new().read(true).open(lock).unwrap();
+    fs2::FileExt::try_lock_exclusive(&file).unwrap();
+    let fd = file.as_raw_fd();
+    let mut command = Command::new("sleep");
+    command.arg("60");
+    // SAFETY: only `fcntl` between fork and exec. The child inherits the open file, and with
+    // it the lock; this process then closes its own descriptor.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = command.spawn().unwrap();
+    drop(file);
+    child
 }
 
 #[test]
-fn scripts_left_by_ended_processes_are_swept_and_live_ones_kept() {
+fn an_entry_whose_lock_is_held_survives_a_sweep_and_an_abandoned_one_is_reclaimed() {
     let cache = tempfile::tempdir().unwrap();
-    let parent = cache.path().join("tasks");
-    // A process that has ended: a child already reaped.
-    let mut child = Command::new("true").spawn().unwrap();
-    let ended = child.id();
-    child.wait().unwrap();
-    let stale = parent.join(format!("{ended}-stale"));
-    let live = parent.join(format!("{}-live", std::process::id()));
-    let other = parent.join("not-a-pid");
-    for dir in [&stale, &live, &other] {
-        std::fs::create_dir_all(dir).unwrap();
+    let parent = scripts_dir(cache.path()).unwrap();
+    let name = |c: char| format!("{ENTRY_PREFIX}{}", c.to_string().repeat(ENTRY_RANDOM));
+    let (held, abandoned) = (entry(&parent, &name('a')), entry(&parent, &name('b')));
+    // Held by another process: the sweep cannot take its lock, whatever that process's PID.
+    let mut holder = held_elsewhere(&held.join(LOCK));
+    // And this process's own live plan, holding its entry's lock on another descriptor.
+    let live = command("#!/bin/sh\ntrue\n", &[], cache.path()).unwrap();
+    let live_entry = live.script.as_ref().unwrap().path().parent().unwrap().to_path_buf();
+    assert!(!abandoned.exists(), "the sweep run by that plan reclaims an entry nobody holds");
+    let other = command("#!/bin/sh\ntrue\n", &[], cache.path()).unwrap();
+    assert!(held.join(SCRIPT).exists() && live_entry.join(SCRIPT).exists(), "a held entry is never touched");
+    // Its holder gone, the entry is abandoned: the next plan reclaims it.
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+    drop(other);
+    let next = command("#!/bin/sh\ntrue\n", &[], cache.path()).unwrap();
+    assert!(!held.exists(), "an entry whose holder died is reclaimed");
+    assert!(live_entry.exists());
+    drop((live, next));
+    assert_eq!(names(&parent), Vec::<String>::new());
+}
+
+#[test]
+fn a_sweep_leaves_anything_it_does_not_recognise() {
+    let cache = tempfile::tempdir().unwrap();
+    let parent = scripts_dir(cache.path()).unwrap();
+    let random = "x".repeat(ENTRY_RANDOM);
+    // Each has a lock file nobody holds, so only its name or kind keeps it.
+    let foreign = [
+        "not-ours".to_string(),
+        "12345-abcdef".to_string(),
+        format!("{ENTRY_PREFIX}short"),
+        format!("{ENTRY_PREFIX}{random}x"),
+        format!("{ENTRY_PREFIX}{}", "-".repeat(ENTRY_RANDOM)),
+        // Being written: its name is not yet an entry's.
+        format!(".{ENTRY_PREFIX}{random}"),
+    ];
+    for name in &foreign {
+        entry(&parent, name);
     }
+    // A recognised name that is no entry: a file, a link to a directory elsewhere, a directory
+    // without a lock file, and one whose lock file is a link.
+    let outside = tempfile::tempdir().unwrap();
+    let target = entry(outside.path(), "target");
+    let file = parent.join(format!("{ENTRY_PREFIX}{}", "f".repeat(ENTRY_RANDOM)));
+    std::fs::write(&file, "").unwrap();
+    let link = parent.join(format!("{ENTRY_PREFIX}{}", "l".repeat(ENTRY_RANDOM)));
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let unlocked = parent.join(format!("{ENTRY_PREFIX}{}", "u".repeat(ENTRY_RANDOM)));
+    std::fs::create_dir(&unlocked).unwrap();
+    let linked_lock = parent.join(format!("{ENTRY_PREFIX}{}", "k".repeat(ENTRY_RANDOM)));
+    std::fs::create_dir(&linked_lock).unwrap();
+    std::os::unix::fs::symlink(target.join(LOCK), linked_lock.join(LOCK)).unwrap();
+    let before = names(&parent);
     let task = command("#!/bin/sh\ntrue\n", &[], cache.path()).unwrap();
-    assert!(!stale.exists() && live.exists() && other.exists());
     drop(task);
+    assert_eq!(names(&parent), before);
+    assert!(target.join(SCRIPT).exists() && target.join(LOCK).exists());
+}
+
+#[test]
+fn a_linked_scripts_directory_is_refused_not_followed() {
+    let cache = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let abandoned = entry(elsewhere.path(), &format!("{ENTRY_PREFIX}{}", "a".repeat(ENTRY_RANDOM)));
+    std::os::unix::fs::symlink(elsewhere.path(), cache.path().join(PURPOSE)).unwrap();
+    let e = command("#!/bin/sh\ntrue\n", &[], cache.path()).unwrap_err();
+    assert!(e.message.contains("will not follow a link"), "{e:?}");
+    assert!(abandoned.join(SCRIPT).exists(), "nothing behind the link is swept");
+    assert_eq!(names(elsewhere.path()), [abandoned.file_name().unwrap().to_str().unwrap()]);
+}
+
+#[test]
+fn the_shell_is_the_first_executable_sh_on_path_found_from_the_task_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let write = |path: &Path, mode: u32| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "#!/bin/sh\necho fake\n").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    // Not executable (0644), ahead of a real one: skipped, as the OS skips it.
+    write(&root.join("plain/sh"), 0o644);
+    let system = std::env::var("PATH").unwrap();
+    let real = crate::session::which_in(Some(&system), SHELL).unwrap();
+    let path = format!("{}:{system}", root.join("plain").display());
+    assert_eq!(Program::Shell.resolve(Some(&path), &root).unwrap(), real);
+    // A relative entry is found from the task's directory, not from where Stack started.
+    let task_dir = root.join("project");
+    write(&task_dir.join("tools/sh"), 0o755);
+    assert_ne!(std::env::current_dir().unwrap(), task_dir);
+    let path = format!("{}:tools:{system}", root.join("plain").display());
+    assert_eq!(Program::Shell.resolve(Some(&path), &task_dir).unwrap(), task_dir.join("tools/sh"));
+    // None at all: refused with the code `stack exec` uses.
+    let none = Program::Shell.resolve(Some(root.join("plain").to_str().unwrap()), &root).unwrap_err();
+    assert_eq!(none.code, "command_not_found");
+    assert_eq!(Program::Shell.resolve(None, &root).unwrap_err().code, "command_not_found");
+}
+
+/// The script's path reaches the program unchanged, though it is no UTF-8 (Linux allows such
+/// names; macOS file systems refuse them).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_script_under_a_cache_path_that_is_not_utf8_runs() {
+    use std::os::unix::ffi::OsStrExt;
+    let root = tempfile::tempdir().unwrap();
+    let cache = root.path().join(std::ffi::OsStr::from_bytes(b"cache-\xff\xfe"));
+    let (stdout, exit, task) = run("#!/bin/sh\necho ran \"$@\"\n", &["a"], &cache, &[]);
+    assert_eq!((stdout.as_str(), exit), ("ran a\n", 0));
+    let Program::Script(script) = &task.program else { panic!("{:?}", task.program) };
+    assert!(script.to_str().is_none() && script.starts_with(cache.canonicalize().unwrap()), "{}", script.display());
 }
 
 #[test]

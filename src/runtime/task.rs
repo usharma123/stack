@@ -10,21 +10,29 @@
 //!   read, write or run (see [`Script`]), which runs directly with the arguments as its argv.
 //!   Its interpreter decides everything else: no shell flag is added.
 //! - Any other body, one line or many, is a shell script run as `sh -o errexit -c <script> sh`,
-//!   `sh` found on the task's `PATH`. The arguments are not positional parameters (`$#` is 0,
-//!   `"$@"` and `$1` are empty, `$0` is `sh`): each is shell-quoted and appended to the end of
-//!   the script, after one space, so `printf '[%s]'` given `a 'b c'` prints `[a][b c]`. In a
-//!   body of many lines they extend its last line, and are swallowed when that line is a
-//!   comment. `errexit` is in effect whatever the number of lines; `pipefail` and `nounset`
-//!   are not.
+//!   `sh` being the first executable file of that name on the task's `PATH` (a relative entry
+//!   found from the project root, where the task runs). The arguments are not positional
+//!   parameters (`$#` is 0, `"$@"` and `$1` are empty, `$0` is `sh`): each is shell-quoted and
+//!   appended to the end of the script, after one space, so `printf '[%s]'` given `a 'b c'`
+//!   prints `[a][b c]`. In a body of many lines they extend its last line, and are swallowed
+//!   when that line is a comment. `errexit` is in effect whatever the number of lines;
+//!   `pipefail` and `nounset` are not.
 //! - The task runs in the project root, with the planned environment, standard input
 //!   inherited, and exits with the status of the shell or script.
 //!
-//! One difference is deliberate: mise left some arguments unquoted, so a shell that expands
-//! braces (bash as `sh`, as on macOS) turned `{a,b}` into two arguments. Every argument here
-//! that is not made only of characters no shell treats specially is single-quoted, and reaches
-//! the task as written. Nothing mise added to the task's environment (`MISE_TASK_NAME`,
-//! `MISE_PROJECT_ROOT` and the like) is set, and nothing is printed besides what the task
-//! prints.
+//! Two differences are deliberate (the known-difference rows of the parity table):
+//!
+//! - mise left some arguments unquoted, so a shell that expands braces (bash as `sh`, as on
+//!   macOS) turned `{a,b}` into two arguments. Every argument here that is not made only of
+//!   characters no shell treats specially is single-quoted, and reaches the task as written.
+//! - mise ran a body it judged to be one simple external command (such as
+//!   `basename /tmp/example`; one with a pipe it gave to `sh`) directly, without a shell. Here
+//!   every body without `#!` runs in `sh`, so such a task fails with `command_not_found` when
+//!   the task's `PATH` has no `sh`, where mise ran it. Stack does not reproduce that
+//!   judgement.
+//!
+//! Nothing mise added to the task's environment (`MISE_TASK_NAME`, `MISE_PROJECT_ROOT` and the
+//! like) is set, and mise's own `[task] $ …` lines are not printed.
 //!
 //! Task bodies are not templates: [`check_body`] refuses template syntax at compile time, so a
 //! body written for mise's Tera templates fails with a migration message instead of running
@@ -50,11 +58,34 @@ const SCRIPT: &str = "script";
 /// The syntax a body may not contain: mise's Tera templates, which Stack does not evaluate.
 const TEMPLATE_SYNTAX: [&str; 3] = ["{{", "{%", "{#"];
 
-/// The command a task runs: `argv[0]` is [`SHELL`] (to find on the task's `PATH`) or the
-/// absolute path of the body's script, and `script` holds that file while the plan lives.
+/// What a task runs: [`SHELL`], found on the task's `PATH` when the plan is made, or the body's
+/// own script, by its absolute path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Program {
+    Shell,
+    Script(PathBuf),
+}
+
+impl Program {
+    /// The file to run, for a task run in `cwd` with `path` as its `PATH`: the script, or the
+    /// first `sh` on `path` this process may execute, as the OS would search for it from `cwd`.
+    pub fn resolve(&self, path: Option<&str>, cwd: &Path) -> Result<PathBuf> {
+        match self {
+            Self::Script(script) => Ok(script.clone()),
+            Self::Shell => path.and_then(|p| crate::setup::find_executable(std::ffi::OsStr::new(p), cwd, SHELL)).ok_or_else(|| {
+                StackError::new("command_not_found", format!("'{SHELL}' is not on the stack's PATH"))
+                    .hint("a task body without a `#!` line runs in `sh`, found on the task's PATH; give the task a `#!` line, or put a shell on the stack's PATH")
+            }),
+        }
+    }
+}
+
+/// The command a task runs: `program` with `args`, and `script` holding the body's file while
+/// the plan lives.
 #[derive(Debug)]
 pub struct TaskCommand {
-    pub argv: Vec<String>,
+    pub program: Program,
+    pub args: Vec<String>,
     pub script: Option<Script>,
 }
 
@@ -64,15 +95,10 @@ pub fn command(body: &str, args: &[String], cache: &Path) -> Result<TaskCommand>
     let body = body.trim();
     if body.starts_with("#!") {
         let script = Script::write(cache, body)?;
-        let argv = std::iter::once(script.path().to_string_lossy().into_owned()).chain(args.iter().cloned()).collect();
-        return Ok(TaskCommand { argv, script: Some(script) });
+        return Ok(TaskCommand { program: Program::Script(script.path()), args: args.to_vec(), script: Some(script) });
     }
-    let argv = std::iter::once(SHELL)
-        .chain(SHELL_FLAGS)
-        .map(String::from)
-        .chain([shell_script(body, args), SHELL.to_string()])
-        .collect();
-    Ok(TaskCommand { argv, script: None })
+    let args = SHELL_FLAGS.into_iter().map(String::from).chain([shell_script(body, args), SHELL.to_string()]).collect();
+    Ok(TaskCommand { program: Program::Shell, args, script: None })
 }
 
 /// The script a shell body runs: the trimmed body, then each argument shell-quoted after one
@@ -104,61 +130,143 @@ pub fn check_body(name: &str, origin: &str, body: &str) -> Result<()> {
         "manifest_invalid",
         format!("tasks.{name} ({origin}) contains template syntax `{syntax}`; Stack no longer evaluates templates (`{{{{`, `{{%`, `{{#`) in task bodies"),
     )
-    .hint("use shell `$VAR` expansion in task scripts (for example \"$STACK_PROJECT\" for the checkout root); a bundle's `{{bundle_dir}}` is still expanded. To pass a literal `{{`, split it across quotes: '{''{'")
+    .hint("use shell `$VAR` expansion in task scripts: \"$STACK_PROJECT\" for the checkout root, ${#VAR} for a value's length; a bundle's `{{bundle_dir}}` is still expanded. To pass a literal `{{`, split it across quotes: '{''{'")
     .with_detail(serde_json::json!({ "task": name, "origin": origin, "syntax": syntax })))
 }
 
-/// A shebang body written to `<cache>/tasks/<pid>-<random>/script`: the directory and the file
-/// are this user's only (0700), created new, and removed when this is dropped (at command
-/// completion, timeout or error, or when planning fails after it is written). Directories of
-/// Stack processes that ended without dropping theirs are removed when the next is written.
+/// A shebang body written to `<cache>/tasks/stack-task-<random>/script`, beside the entry's
+/// `lock`. The directory and the script are this user's only (0700, the lock 0600), created
+/// new, and removed when this is dropped (at command completion, timeout or error, or when
+/// planning fails after it is written).
+///
+/// The entry's lock is held (`flock`, exclusive) from before the entry gets its name until
+/// it is removed, so a plan's script is in use exactly while its lock is held, by whichever
+/// process holds it, whatever its PID or PID namespace. An entry is written under a name
+/// [`sweep`] never takes (`.stack-task-<random>`) and renamed once its lock is held and its
+/// script written. Entries whose lock nobody holds (left by a Stack killed before it could
+/// remove its own) are removed by the next plan that writes a script.
 #[derive(Debug)]
 pub struct Script {
-    dir: tempfile::TempDir,
+    dir: PathBuf,
+    /// Held while the plan lives; released, by closing, after `dir` is removed.
+    lock: Option<std::fs::File>,
 }
+
+/// The name an entry gets once it is complete: this prefix and [`ENTRY_RANDOM`] ASCII letters
+/// and digits. Anything else in the scripts directory is not Stack's to remove.
+const ENTRY_PREFIX: &str = "stack-task-";
+
+/// Random characters in an entry's name.
+const ENTRY_RANDOM: usize = 16;
+
+/// The lock file inside an entry.
+const LOCK: &str = "lock";
 
 impl Script {
     fn write(cache: &Path, body: &str) -> Result<Self> {
-        let parent = cache.join(PURPOSE);
-        std::fs::create_dir_all(&parent).map_err(|e| io_error(parent.display(), e))?;
-        // Absolute: the task runs from the project root, not from where Stack started.
-        let parent = parent.canonicalize().map_err(|e| io_error(parent.display(), e))?;
+        let parent = scripts_dir(cache)?;
         sweep(&parent);
-        let prefix = format!("{}-", std::process::id());
+        let prefix = format!(".{ENTRY_PREFIX}");
         let mut builder = tempfile::Builder::new();
-        builder.prefix(&prefix);
+        builder.prefix(&prefix).rand_bytes(ENTRY_RANDOM);
         #[cfg(unix)]
         builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
-        let dir = builder.tempdir_in(&parent).map_err(|e| io_error(parent.display(), e))?;
-        let path = dir.path().join(SCRIPT);
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o700);
-        let mut file = options.open(&path).map_err(|e| io_error(path.display(), e))?;
-        std::io::Write::write_all(&mut file, body.as_bytes()).map_err(|e| io_error(path.display(), e))?;
-        Ok(Self { dir })
+        let staging = builder.tempdir_in(&parent).map_err(|e| io_error(parent.display(), e))?;
+        let lock = staging.path().join(LOCK);
+        let lock = create_new(&lock, 0o600).map_err(|e| io_error(lock.display(), e))?;
+        // Nobody else can know this file yet, so this cannot wait.
+        fs2::FileExt::try_lock_exclusive(&lock).map_err(|e| io_error(staging.path().display(), e))?;
+        let script = staging.path().join(SCRIPT);
+        let mut file = create_new(&script, 0o700).map_err(|e| io_error(script.display(), e))?;
+        std::io::Write::write_all(&mut file, body.as_bytes()).map_err(|e| io_error(script.display(), e))?;
+        drop(file);
+        let staged = staging.path().file_name().expect("a temporary directory has a name").to_os_string();
+        let name = staged.to_str().and_then(|n| n.strip_prefix('.')).expect("named from an ASCII prefix and random ASCII").to_string();
+        let dir = parent.join(name);
+        // A failed rename leaves `staging` to remove itself.
+        std::fs::rename(staging.path(), &dir).map_err(|e| io_error(dir.display(), e))?;
+        let _ = staging.keep();
+        Ok(Self { dir, lock: Some(lock) })
     }
 
     /// The script file.
     pub fn path(&self) -> PathBuf {
-        self.dir.path().join(SCRIPT)
+        self.dir.join(SCRIPT)
     }
 }
 
-/// Remove scripts left by Stack processes that exited without dropping them (killed by a
-/// signal). A directory is named after the process that made it; a live one's is never touched.
+impl Drop for Script {
+    fn drop(&mut self) {
+        // Removed while still locked, so no sweep can take the name meanwhile; one that cannot
+        // be removed now is left unlocked, for the next sweep.
+        let _ = std::fs::remove_dir_all(&self.dir);
+        drop(self.lock.take());
+    }
+}
+
+/// `<cache>/tasks`, created this user's only if missing, and absolute (the task runs from the
+/// project root, not from where Stack started). A symlink there is refused, not followed: it
+/// could make the sweep, or a script, land outside Stack's cache.
+fn scripts_dir(cache: &Path) -> Result<PathBuf> {
+    std::fs::create_dir_all(cache).map_err(|e| io_error(cache.display(), e))?;
+    let parent = cache.canonicalize().map_err(|e| io_error(cache.display(), e))?.join(PURPOSE);
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    match builder.create(&parent) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(io_error(parent.display(), e)),
+        _ => {}
+    }
+    let meta = std::fs::symlink_metadata(&parent).map_err(|e| io_error(parent.display(), e))?;
+    if !meta.file_type().is_dir() {
+        return Err(StackError::new("io_error", format!("{} is not a directory; Stack keeps task scripts there and will not follow a link", parent.display()))
+            .hint("remove it; Stack recreates the directory on the next task run"));
+    }
+    Ok(parent)
+}
+
+/// Whether `name` is a complete entry's (see [`ENTRY_PREFIX`]).
+fn recognised(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .and_then(|n| n.strip_prefix(ENTRY_PREFIX))
+        .is_some_and(|random| random.len() == ENTRY_RANDOM && random.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+/// Remove the entries in `parent` whose lock nobody holds: their plans ended without removing
+/// them. Only a directory (not a link) with a recognised name and a lock file of its own is
+/// considered; its lock is taken before it is removed, so a live plan's, held by any process,
+/// is never touched, and nothing else in `parent` is.
 fn sweep(parent: &Path) {
     let Ok(entries) = std::fs::read_dir(parent) else { return };
     for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(pid) = name.to_str().and_then(|n| n.split_once('-')).and_then(|(pid, _)| pid.parse::<u32>().ok()) else {
+        if !recognised(&entry.file_name()) || !entry.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
-        };
-        if pid != std::process::id() && !crate::state::pid_alive(pid) {
+        }
+        let Ok(lock) = open_unfollowed(&entry.path().join(LOCK)) else { continue };
+        if fs2::FileExt::try_lock_exclusive(&lock).is_ok() {
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
+}
+
+/// `path` created new, with `mode` on Unix, never through a link.
+fn create_new(path: &Path, mode: u32) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, mode);
+    #[cfg(not(unix))]
+    let _ = mode;
+    options.open(path)
+}
+
+/// An existing file opened for locking, refusing a link in its place.
+fn open_unfollowed(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
+    options.open(path)
 }
 
 #[cfg(all(test, unix))]

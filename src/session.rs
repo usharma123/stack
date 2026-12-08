@@ -4926,7 +4926,9 @@ pub fn plan_env(ctx: &Ctx) -> Result<ExecPlan> {
 /// its script file), its environment in the plan, and pins that were not installed are
 /// installed under the lock, against the stack.lock that compile validated (see
 /// [`install_task_tools`]), before any grant resolves. The plan runs the body, env, tool pins
-/// and grant it was planned with, whatever is compiled while it waits or runs.
+/// and grant it was planned with, whatever is compiled while it waits or runs. What the task
+/// itself reads is its own: its environment names the project's mise configuration, so a task
+/// that runs `mise exec` or `mise env` reads that configuration as it is then.
 pub fn plan_task(ctx: &Ctx, name: &str, args: &[String], captured: bool) -> Result<ExecPlan> {
     plan(ctx, Target::Task { name, args, captured })
 }
@@ -5011,7 +5013,8 @@ fn plan(ctx: &Ctx, target: Target<'_>) -> Result<ExecPlan> {
     timings.mark("compile");
     let all = Require::All;
     let task_grant;
-    let task_cmd: Vec<String>;
+    let task_args: Vec<String>;
+    let mut task_program = None;
     let mut task_script = None;
     let (cmd, require, grant, origin) = match target {
         Target::Command { cmd, require, grant, .. } => (cmd, require, grant, secrets::Origin::Command),
@@ -5020,11 +5023,12 @@ fn plan(ctx: &Ctx, target: Target<'_>) -> Result<ExecPlan> {
             // Built from this compile's definition, under the lock: a shebang body is written
             // to its private file now, and removed with the plan.
             let command = crate::runtime::task::command(&task.value.run, args, &ctx.cache)?;
-            task_cmd = command.argv;
+            task_program = Some(command.program);
+            task_args = command.args;
             task_script = command.script;
             task_grant = Grant { keys: task.value.secrets.clone(), captured };
             // Every service, whatever the task's `services` lists, as `stack run` promises.
-            (task_cmd.as_slice(), &all, &task_grant, secrets::Origin::Task(name))
+            (task_args.as_slice(), &all, &task_grant, secrets::Origin::Task(name))
         }
     };
     secrets::validate(&grant.keys, &report.stack, origin)?;
@@ -5171,15 +5175,22 @@ fn plan(ctx: &Ctx, target: Target<'_>) -> Result<ExecPlan> {
             env.insert(key.clone(), value.clone());
         }
     }
-    let (head, args) = cmd
-        .split_first()
-        .ok_or_else(|| StackError::new("usage", "no command given"))?;
-    let program = which_in(env.get("PATH").map(String::as_str), head).ok_or_else(|| {
-        StackError::new(
-            "command_not_found",
-            format!("'{head}' is not on the stack's PATH"),
-        )
-    })?;
+    let (program, args) = match &task_program {
+        // A task runs in the project root: its shell is found from there.
+        Some(task) => (task.resolve(env.get("PATH").map(String::as_str), &ctx.root)?, cmd),
+        None => {
+            let (head, args) = cmd
+                .split_first()
+                .ok_or_else(|| StackError::new("usage", "no command given"))?;
+            let program = which_in(env.get("PATH").map(String::as_str), head).ok_or_else(|| {
+                StackError::new(
+                    "command_not_found",
+                    format!("'{head}' is not on the stack's PATH"),
+                )
+            })?;
+            (program, args)
+        }
+    };
 
     // Reserve execution before releasing the same lock used by GC. This closes the
     // verify/start race without holding an exclusive lock throughout a long command.
