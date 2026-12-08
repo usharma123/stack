@@ -2790,8 +2790,11 @@ fn http_probe_command(exe: &Path, port: u16, path: &str) -> String {
 /// (a redirect is an answer, never followed, as `curl -fsS` without `-L`) and a body that ended,
 /// read to its end as ureq frames it and dropped (memory stays bounded; time is bounded by
 /// `timeout`). Loopback only, no proxy whatever the environment names, and no compression asked
-/// for. It replaces `curl -fsS` of that URL, and differs from it in three cases ureq 3.5 decides,
-/// accepted, each pinned by a test whose name ends in `_known_difference`:
+/// for. It replaces `curl -fsS` of that URL but is not the same check: ureq 3.5 reads the
+/// response, and where ureq gives up or accepts, so does this (a response head over ureq's
+/// size limit fails, for one, where curl took it). These are the known body-handling
+/// differences, accepted, each pinned by a test whose name ends in `_known_difference`; the list
+/// is not a complete account of how the two differ:
 ///
 /// - a body labelled `Content-Encoding: gzip` unasked, complete but not gzip, fails here and
 ///   passed curl: ureq decodes such a body whatever was asked, and has no setting to stop it;
@@ -4450,8 +4453,58 @@ mod tests {
 
     // ---- the preset HTTP readiness check ([`http_ready`]) ----
 
-    /// A loopback server that answers one connection with `answer`, then closes it; the request
-    /// head it read.
+    /// The path the checks below ask for, which nothing else asks a port: a connection asking
+    /// for another (from a process that kept a port number this test's listener was then given)
+    /// is not the check's.
+    const PROBE_PATH: &str = "/stack-http-probe-test";
+    /// How long a test's server waits for the check, and the check's timeout where that is not
+    /// what is tested: long enough for a loaded machine, and a test fails rather than hangs.
+    const BOUND: Duration = Duration::from_secs(30);
+
+    /// The first connection on `listener` that asks for [`PROBE_PATH`], with its request head,
+    /// accepted by `until`; others are dropped. Panics past `until`.
+    fn accept_check(listener: &std::net::TcpListener, until: Instant) -> (std::net::TcpStream, String) {
+        listener.set_nonblocking(true).unwrap();
+        loop {
+            match listener.accept() {
+                Ok((mut conn, _)) => {
+                    conn.set_nonblocking(false).unwrap();
+                    conn.set_read_timeout(Some(until.saturating_duration_since(Instant::now()).max(Duration::from_millis(1)))).unwrap();
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") && head.len() < 65_536 && conn.read(&mut byte).unwrap_or(0) == 1 {
+                        head.push(byte[0]);
+                    }
+                    let head = String::from_utf8_lossy(&head).into_owned();
+                    if head.starts_with(&format!("GET {PROBE_PATH} ")) {
+                        return (conn, head);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => panic!("accept: {e}"),
+            }
+            assert!(Instant::now() < until, "the check never came");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Whether anything connected to `listener` asked for [`PROBE_PATH`], directly or through it
+    /// as a proxy; what is still queued is read, briefly.
+    fn asked_for_the_check(listener: &std::net::TcpListener) -> bool {
+        listener.set_nonblocking(true).unwrap();
+        let mut asked = false;
+        while let Ok((mut conn, _)) = listener.accept() {
+            conn.set_nonblocking(false).unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            let mut head = Vec::new();
+            let _ = (&mut conn).take(65_536).read_to_end(&mut head);
+            asked |= String::from_utf8_lossy(&head).contains(PROBE_PATH);
+        }
+        asked
+    }
+
+    /// A loopback server that answers the check with `answer`, then closes the connection; the
+    /// request head it read. Its thread ends by [`BOUND`] whatever the check does.
     fn http_server(answer: impl Into<String>) -> (u16, std::thread::JoinHandle<String>) {
         http_server_then(answer, |_| {})
     }
@@ -4461,16 +4514,12 @@ mod tests {
         let answer = answer.into();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
+        let until = Instant::now() + BOUND;
         let server = std::thread::spawn(move || {
-            let (mut conn, _) = listener.accept().unwrap();
-            let mut head = Vec::new();
-            let mut byte = [0u8; 1];
-            while !head.ends_with(b"\r\n\r\n") && conn.read(&mut byte).unwrap_or(0) == 1 {
-                head.push(byte[0]);
-            }
+            let (mut conn, head) = accept_check(&listener, until);
             let _ = conn.write_all(answer.as_bytes());
             end(conn);
-            String::from_utf8_lossy(&head).into_owned()
+            head
         });
         (port, server)
     }
@@ -4478,9 +4527,9 @@ mod tests {
     #[test]
     fn http_probe_passes_on_a_success_status() {
         let (port, server) = http_server("HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok");
-        assert_eq!(http_ready(port, "/healthz", Duration::from_secs(5)), Ok(()));
+        assert_eq!(http_ready(port, PROBE_PATH, BOUND), Ok(()));
         let head = server.join().unwrap().to_ascii_lowercase();
-        assert!(head.starts_with("get /healthz http/1.1\r\n"), "{head:?}");
+        assert!(head.starts_with(&format!("get {PROBE_PATH} http/1.1\r\n")), "{head:?}");
         assert!(head.contains(&format!("host: 127.0.0.1:{port}\r\n")), "{head:?}");
         // No compression asked for, as curl without `--compressed`.
         assert!(!head.contains("accept-encoding"), "{head:?}");
@@ -4488,33 +4537,31 @@ mod tests {
 
     #[test]
     fn http_probe_fails_when_nothing_listens() {
-        // The port stays taken, so no other test can listen on it and answer; nothing listens on
-        // it, so a connection to it is refused.
-        let (_held, port) = held_unlistened_port();
-        let e = http_ready(port, "/healthz", Duration::from_secs(5)).unwrap_err();
-        assert!(e.contains("Connection refused"), "{e}");
-        assert_eq!(main_http_probe(&[port.to_string().into(), "/healthz".into()]), 1);
-        assert_eq!(main_http_probe(&[port.to_string().into()]), 2);
-        assert_eq!(main_http_probe(&["port".into(), "/healthz".into()]), 2);
+        // Port 0, which nothing can listen on, whatever runs alongside: the connection fails at
+        // once (macOS: EADDRNOTAVAIL; Linux: ECONNREFUSED), rather than waiting for an answer.
+        let e = http_ready(0, PROBE_PATH, BOUND).unwrap_err();
+        assert!(e.starts_with("http://127.0.0.1:0/") && !e.contains("no complete answer"), "{e}");
+        assert_eq!(main_http_probe(&["0".into(), PROBE_PATH.into()]), 1);
+        assert_eq!(main_http_probe(&["0".into()]), 2);
+        assert_eq!(main_http_probe(&["port".into(), PROBE_PATH.into()]), 2);
     }
 
     #[test]
     fn http_probe_fails_on_an_error_status_and_takes_a_redirect_as_an_answer() {
         // As `curl -f`: 400 and above fail.
-        for answer in ["HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\r\n", "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n"] {
+        for (answer, code) in [("HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\r\n", 503), ("HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n", 404)] {
             let (port, server) = http_server(answer);
-            let e = http_ready(port, "/healthz", Duration::from_secs(5)).unwrap_err();
-            assert!(e.contains(&answer[9..12]), "{e}");
+            let e = http_ready(port, PROBE_PATH, BOUND).unwrap_err();
+            assert!(e.ends_with(&format!("the server answered HTTP {code}")), "{e}");
             server.join().unwrap();
         }
         // As `curl` without `-L`: a redirect is an answer, and where it points is never asked.
         let elsewhere = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        elsewhere.set_nonblocking(true).unwrap();
-        let answer = format!("HTTP/1.1 302 Found\r\nlocation: http://127.0.0.1:{}/healthz\r\ncontent-length: 0\r\n\r\n", elsewhere.local_addr().unwrap().port());
+        let answer = format!("HTTP/1.1 302 Found\r\nlocation: http://127.0.0.1:{}{PROBE_PATH}\r\ncontent-length: 0\r\n\r\n", elsewhere.local_addr().unwrap().port());
         let (port, server) = http_server(answer);
-        assert_eq!(http_ready(port, "/healthz", Duration::from_secs(5)), Ok(()));
+        assert_eq!(http_ready(port, PROBE_PATH, BOUND), Ok(()));
         server.join().unwrap();
-        assert!(matches!(elsewhere.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+        assert!(!asked_for_the_check(&elsewhere));
     }
 
     #[test]
@@ -4522,12 +4569,13 @@ mod tests {
         // A body one byte short of its length, the connection closed: curl's exit 18.
         let body = "a".repeat(65_536);
         let (port, server) = http_server(format!("HTTP/1.1 200 OK\r\ncontent-length: 65537\r\n\r\n{body}"));
-        assert!(http_ready(port, "/healthz", Duration::from_secs(5)).is_err());
+        let e = http_ready(port, PROBE_PATH, BOUND).unwrap_err();
+        assert!(!e.contains("no complete answer") && !e.contains("answered HTTP"), "{e}");
         server.join().unwrap();
         // A complete one passes, whatever its length.
         let body = "a".repeat(300_000);
         let (port, server) = http_server(format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{body}", body.len()));
-        assert_eq!(http_ready(port, "/healthz", Duration::from_secs(5)), Ok(()));
+        assert_eq!(http_ready(port, PROBE_PATH, BOUND), Ok(()));
         server.join().unwrap();
     }
 
@@ -4536,56 +4584,54 @@ mod tests {
         // Listening but never accepting: the connection queues and nothing ever answers.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let e = http_ready(port, "/healthz", Duration::from_millis(300)).unwrap_err();
-        assert_eq!(e, format!("http://127.0.0.1:{port}/healthz: no complete answer within 300ms"));
+        let e = http_ready(port, PROBE_PATH, Duration::from_millis(300)).unwrap_err();
+        assert_eq!(e, format!("http://127.0.0.1:{port}{PROBE_PATH}: no complete answer within 300ms"));
         drop(listener);
     }
 
-    /// A known difference from `curl -fsS`, accepted (see [`http_ready`]): a complete body
-    /// labelled gzip, unasked, that is not gzip fails (curl passed it).
+    /// A known body-handling difference from `curl -fsS`, accepted (see [`http_ready`]): a
+    /// complete body labelled gzip, unasked, that is not gzip fails (curl passed it).
     #[test]
     fn http_probe_rejects_an_unasked_invalid_gzip_body_known_difference() {
         let (port, server) = http_server("HTTP/1.1 200 OK\r\ncontent-encoding: gzip\r\ncontent-length: 4\r\n\r\nnope");
-        assert!(http_ready(port, "/healthz", Duration::from_secs(5)).is_err());
+        let e = http_ready(port, PROBE_PATH, BOUND).unwrap_err();
+        assert!(e.contains("gzip decompression failed"), "{e}");
         server.join().unwrap();
     }
 
-    /// A known difference from `curl -fsS`, accepted (see [`http_ready`]): a chunked body closed
-    /// after its final `0` chunk line, before the blank line that ends it, passes (curl: exit 18).
+    /// A known body-handling difference from `curl -fsS`, accepted (see [`http_ready`]): a
+    /// chunked body closed after its final `0` chunk line, before the blank line that ends it,
+    /// passes (curl: exit 18).
     #[test]
     fn http_probe_accepts_an_unterminated_final_chunk_known_difference() {
         let (port, server) = http_server("HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n");
-        assert_eq!(http_ready(port, "/healthz", Duration::from_secs(5)), Ok(()));
+        assert_eq!(http_ready(port, PROBE_PATH, BOUND), Ok(()));
         server.join().unwrap();
     }
 
-    /// A known difference from `curl -fsS`, accepted (see [`http_ready`]): a body framed by the
-    /// connection's close that ends in a reset passes (curl: exit 56).
+    /// A known body-handling difference from `curl -fsS`, accepted (see [`http_ready`]): a body
+    /// framed by the connection's close that ends in a reset passes (curl: exit 56).
     #[test]
     fn http_probe_accepts_a_reset_ending_a_close_delimited_body_known_difference() {
-        let (port, server) = http_server_then("HTTP/1.1 200 OK\r\nconnection: close\r\n\r\npartial", |conn| {
+        // Far more body than the socket buffers between the two ends can hold (some MiB each on
+        // macOS and Linux), so every write completes only while the check reads the body: a
+        // check that stopped at the head would close the connection and fail a write. Only then
+        // is the connection reset (SO_LINGER 0), so the reset ends a body being read.
+        const BODY: usize = 64 * 1024 * 1024;
+        let (port, server) = http_server_then("HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n", |mut conn| {
             use std::os::fd::AsRawFd;
-            // Let the client read what was sent, so the reset ends the body rather than racing
-            // the head; then close with SO_LINGER 0, which resets the connection.
-            std::thread::sleep(Duration::from_millis(200));
+            conn.set_write_timeout(Some(BOUND)).unwrap();
+            let chunk = vec![b'a'; 64 * 1024];
+            for written in (0..BODY).step_by(chunk.len()) {
+                conn.write_all(&chunk).unwrap_or_else(|e| panic!("the check stopped reading the body after {written} bytes: {e}"));
+            }
             let linger = libc::linger { l_onoff: 1, l_linger: 0 };
             // SAFETY: a valid socket and a `linger` of the size given.
             let set = unsafe { libc::setsockopt(conn.as_raw_fd(), libc::SOL_SOCKET, libc::SO_LINGER, (&linger as *const libc::linger).cast(), std::mem::size_of::<libc::linger>() as libc::socklen_t) };
             assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
         });
-        assert_eq!(http_ready(port, "/healthz", Duration::from_secs(5)), Ok(()));
+        assert_eq!(http_ready(port, PROBE_PATH, BOUND), Ok(()));
         server.join().unwrap();
-    }
-
-    /// A loopback port nothing listens on that stays taken while what is returned lives: the
-    /// local end of an established connection (to a listener already gone). A socket merely
-    /// bound to it would not do: macOS drops a connection to one unanswered instead of refusing it.
-    fn held_unlistened_port() -> ((std::net::TcpStream, std::net::TcpStream), u16) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (server, _) = listener.accept().unwrap();
-        let port = client.local_addr().unwrap().port();
-        ((client, server), port)
     }
 
     /// The command [`preset_ready`] gives reaches the executable whole through `sh`, whatever
@@ -4598,9 +4644,9 @@ mod tests {
         let exe = odd.join("stack");
         fs::write(&exe, "#!/bin/sh\nprintf '%s\\n' \"$0\" \"$@\"\n").unwrap();
         fs::set_permissions(&exe, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-        let out = std::process::Command::new("/bin/sh").args(["-c", &http_probe_command(&exe, 21001, "/healthz")]).output().unwrap();
+        let out = std::process::Command::new("/bin/sh").args(["-c", &http_probe_command(&exe, 21001, PROBE_PATH)]).output().unwrap();
         assert!(out.status.success(), "{out:?}");
-        assert_eq!(String::from_utf8(out.stdout).unwrap(), format!("{}\n{HTTP_PROBE}\n21001\n/healthz\n", exe.display()));
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), format!("{}\n{HTTP_PROBE}\n21001\n{PROBE_PATH}\n", exe.display()));
     }
 
     /// Run again as a child with every proxy variable naming a server of its own: the check
@@ -4610,7 +4656,7 @@ mod tests {
         const CHILD: &str = "STACK_TEST_HTTP_PROBE_PORT";
         if let Some(port) = std::env::var_os(CHILD) {
             let port: u16 = port.to_str().unwrap().parse().unwrap();
-            assert_eq!(http_ready(port, "/healthz", Duration::from_secs(2)), Ok(()));
+            assert_eq!(http_ready(port, PROBE_PATH, BOUND), Ok(()));
             return;
         }
         let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -4626,8 +4672,7 @@ mod tests {
         let out = child.output().unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
-        assert!(server.join().unwrap().starts_with("GET /healthz "));
-        proxy.set_nonblocking(true).unwrap();
-        assert!(matches!(proxy.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+        server.join().unwrap();
+        assert!(!asked_for_the_check(&proxy));
     }
 }

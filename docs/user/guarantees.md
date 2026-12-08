@@ -15,9 +15,11 @@ differs.
   modes: CockroachDB `--insecure`, SpiceDB with a fixed development preshared key and an
   in-memory datastore (its data does not survive a restart). Their arguments, readiness checks
   and variables may change in any release. NATS's and SpiceDB's readiness checks are an HTTP
-  request Stack makes itself, so they need no `curl`: each passes once the server's health
-  endpoint on loopback answers within five seconds with a success status (below 400; a
-  redirect is not followed) and a body that ended, with no proxy used.
+  request Stack makes itself, so they need no `curl`: each passes once Stack has read, within
+  five seconds, a response from the server's health endpoint on loopback with a success status
+  (below 400; a redirect is not followed) and its body to the end, with no proxy used. A
+  response Stack cannot read, such as one with an oversized header or a body it cannot
+  decode, does not pass.
 - **Services of your own** (`run = ...`) are checked for liveness only unless they declare an
   identity probe, and labelled that way.
 - **Platforms.** macOS 13+ and Linux on x64 and arm64; Windows is not supported. Where a
