@@ -158,7 +158,7 @@ fn an_install_downloads_unpacks_seals_and_publishes_one_entry() {
         [
             "README f 444 6 ".to_string() + &crate::hash::sha256_hex(b"readme"),
             "bin d 555".into(),
-            "bin/alias l tool".into(),
+            format!("bin/alias l {LINK_MODE:o} tool"),
             "bin/tool f 555 19 ".to_string() + &crate::hash::sha256_hex(b"#!/bin/sh\necho one\n"),
             "lib d 555".into(),
             "lib/data.txt f 444 4 ".to_string() + &crate::hash::sha256_hex(b"data"),
@@ -174,7 +174,9 @@ fn an_install_downloads_unpacks_seals_and_publishes_one_entry() {
     // Only the entry, its lock and the store's own directories are left.
     assert!(scratch(root.path()).is_empty(), "{:?}", scratch(root.path()));
     assert!(listing(&root.path().join(TMP)).is_empty(), "downloads leave nothing");
-    assert_eq!(listing(&root.path().join(LOCKS)), [format!("demo-1.0.0-macos-arm64-{}.lock", &key[..16]), STAGING_LOCK.to_string()]);
+    let lock = lock_name("demo", "1.0.0", &format!("macos-arm64-{}", &key[..16]));
+    assert_eq!(lock.len(), 64 + ".lock".len());
+    assert_eq!(listing(&root.path().join(LOCKS)), [lock, STAGING_LOCK.to_string()]);
     cleanup(root);
 }
 
@@ -561,7 +563,7 @@ fn a_same_size_edit_passes_lookup_and_fails_verify() {
 fn an_entry_changed_after_install_is_refused_and_nothing_is_returned() {
     // Each change is made, then the entry sealed again so lookup passes; verify must name it.
     type Tamper = fn(&Path);
-    let cases: &[(&str, Tamper, &str)] = &[
+    let mut cases: Vec<(&str, Tamper, &str)> = vec![
         ("a file added at the top", |dir| unsealed(dir, || fs::write(dir.join("extra"), b"x").unwrap()), "extra was added"),
         ("a file deleted from the top", |dir| unsealed(dir, || fs::remove_file(dir.join("demo-raw")).unwrap()), "demo-raw is missing"),
         ("a file deleted below", |dir| unsealed(&dir.join("lib"), || fs::remove_file(dir.join("lib/data.txt")).unwrap()), "lib/data.txt is missing"),
@@ -594,7 +596,28 @@ fn an_entry_changed_after_install_is_refused_and_nothing_is_returned() {
             "its manifest is",
         ),
         ("the manifest removed", |dir| unsealed(dir, || fs::remove_file(dir.join(MANIFEST)).unwrap()), "its manifest cannot be read"),
+        ("the manifest made writable", |dir| chmod(&dir.join(MANIFEST), 0o644), "its manifest is not read-only (mode 644)"),
+        (
+            "the receipt's path count changed",
+            |dir| {
+                let mut receipt: Receipt = serde_json::from_slice(&fs::read(dir.join(RECEIPT)).unwrap()).unwrap();
+                receipt.manifest.entries += 1;
+                replace_receipt(dir, &serde_json::to_vec(&receipt).unwrap(), 0o444);
+            },
+            "its receipt counts 8 paths, its manifest and tree have 7",
+        ),
     ];
+    // macOS lets a link's owner change the link's own mode; sealing fixes it, verify checks it.
+    #[cfg(target_os = "macos")]
+    cases.push((
+        "a link's own mode changed",
+        |dir| {
+            let path = std::ffi::CString::new(dir.join("bin/alias").as_os_str().as_bytes()).unwrap();
+            // SAFETY: a valid NUL-terminated path; the link itself is changed.
+            assert_eq!(unsafe { libc::fchmodat(libc::AT_FDCWD, path.as_ptr(), 0o700, libc::AT_SYMLINK_NOFOLLOW) }, 0);
+        },
+        "bin/alias was changed",
+    ));
     for (label, tamper, words) in cases {
         let (root, req, entry) = installed();
         tamper(&entry.dir);
@@ -752,17 +775,32 @@ fn every_output_shaping_field_is_in_the_key() {
 
 #[test]
 fn a_different_artifact_digest_installs_a_different_entry() {
+    // One URL, two bodies of the same size: only the recorded digest tells the rows apart.
     let root = tempfile::tempdir().unwrap();
-    let (one, two) = (tool_archive("first"), tool_archive("second"));
-    let (f1, f2) = (serve(ok(&one)), serve(ok(&two)));
-    let first = store(root.path()).install(&lock_row(vec![artifact(format!("http://{}/demo.tar.gz", f1.addr), &one)]), Check::Lookup).unwrap();
-    // The same URL serving other bytes, recorded with their digest: a new entry, not the old.
-    let mut a = artifact(format!("http://{}/demo.tar.gz", f1.addr), &two);
-    a.url = format!("http://{}/demo.tar.gz", f2.addr);
-    let second = store(root.path()).install(&lock_row(vec![a]), Check::Lookup).unwrap();
+    let (one, two) = (b"#!/bin/sh\necho AAAA\n".to_vec(), b"#!/bin/sh\necho BBBB\n".to_vec());
+    let bodies = [one.clone(), two.clone()];
+    let fixture = RedirectFixture::spawn(move |n, mut stream, _| {
+        use std::io::Write;
+        let _ = stream.write_all(&ok(&bodies[n.min(1)]));
+    });
+    let url = format!("http://{}/tool", fixture.addr);
+    let row = |body: &[u8]| {
+        let mut a = artifact(url.clone(), body);
+        a.format = Format::Bin;
+        a.strip = 0;
+        a.name = Some("tool".into());
+        let mut req = lock_row(vec![a]);
+        req.bin = vec!["tool".into()];
+        req
+    };
+    let (first_row, second_row) = (row(&one), row(&two));
+    assert_eq!((first_row.artifacts[0].url.as_str(), first_row.artifacts[0].size), (second_row.artifacts[0].url.as_str(), second_row.artifacts[0].size));
+    let first = store(root.path()).install(&first_row, Check::Lookup).unwrap();
+    let second = store(root.path()).install(&second_row, Check::Lookup).unwrap();
+    assert_eq!(fixture.served(), 2, "the second row was not served the first entry");
     assert_ne!(first.dir, second.dir);
-    assert_eq!(fs::read(second.dir.join("bin/tool")).unwrap(), b"#!/bin/sh\necho second\n");
-    assert_eq!(fs::read(first.dir.join("bin/tool")).unwrap(), b"#!/bin/sh\necho first\n");
+    assert_eq!(fs::read(first.dir.join("tool")).unwrap(), one);
+    assert_eq!(fs::read(second.dir.join("tool")).unwrap(), two);
     cleanup(root);
 }
 
@@ -844,4 +882,178 @@ fn requests_with_unsafe_names_are_refused() {
         let err = store.entry_dir(&req).unwrap_err();
         assert_eq!(err.code, "install_failed", "{label}: {err:?}");
     }
+}
+
+/// Moves `path` into `outside` and puts a link to it where it was.
+fn replace_with_link(path: &Path, outside: &Path) -> PathBuf {
+    let moved = outside.join(path.file_name().unwrap());
+    fs::rename(path, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, path).unwrap();
+    moved
+}
+
+/// Every path under `dir` with its mode, to show nothing changed there.
+fn snapshot(dir: &Path) -> Vec<(String, u32)> {
+    listing(dir).into_iter().map(|rel| (rel.clone(), mode(&dir.join(&rel)))).collect()
+}
+
+#[test]
+fn a_link_in_place_of_a_store_directory_is_refused_and_never_followed() {
+    for which in ["tool", "version", "locks", "tmp"] {
+        let (root, req, _entry) = installed();
+        let s = store(root.path());
+        let listed = s.entries().unwrap().remove(0);
+        let outside = tempfile::tempdir().unwrap();
+        let replaced = match which {
+            "tool" => root.path().join("demo"),
+            "version" => root.path().join("demo/1.0.0"),
+            "locks" => root.path().join(LOCKS),
+            _ => root.path().join(TMP),
+        };
+        replace_with_link(&replaced, outside.path());
+        let before = snapshot(outside.path());
+        let mut other = req.clone();
+        other.platform = "linux-x64".into();
+        let mut results = vec![("install", s.install(&other, Check::Lookup).map(|_| ()))];
+        // A removal uses no downloads directory.
+        if which != "tmp" {
+            results.push(("remove", s.remove(&listed)));
+        }
+        if matches!(which, "tool" | "version") {
+            results.push(("lookup", s.lookup(&req).map(|_| ())));
+            results.push(("verify", s.verify(&req).map(|_| ())));
+            // Listing reads only real directories: the link is skipped, not followed.
+            assert!(s.entries().unwrap().is_empty(), "{which}: entries followed the link");
+        }
+        for (op, result) in results {
+            match result {
+                Err(err) => {
+                    assert_eq!(err.details[0]["reason"], "store_corrupted", "{which}/{op}: {err:?}");
+                    assert!(err.message.contains("is not a directory"), "{which}/{op}: {}", err.message);
+                }
+                Ok(()) => panic!("{which}/{op} went through the link"),
+            }
+        }
+        assert_eq!(snapshot(outside.path()), before, "{which}: nothing outside the store was touched");
+        let moved: Vec<String> = listing(outside.path());
+        fs::remove_file(&replaced).unwrap();
+        fs::rename(outside.path().join(replaced.file_name().unwrap()), &replaced).unwrap();
+        assert!(!moved.is_empty() || matches!(which, "tmp"), "{which}");
+        cleanup(root);
+    }
+}
+
+#[test]
+fn the_manifest_limit_holds_for_writer_and_reader_alike() {
+    // The size of this tree's manifest, from a first install.
+    let (root, req, entry) = installed();
+    let size = entry.receipt.manifest.size;
+    let limited = |limit: u64| {
+        let mut s = store(root.path());
+        s.manifest_limit = limit;
+        s
+    };
+    // Reader: the receipt names a manifest within the limit, or not.
+    assert!(limited(size).verify(&req).unwrap().is_some());
+    let err = limited(size - 1).verify(&req).unwrap_err();
+    assert!(err.message.contains(&format!("its receipt names a manifest of {size} bytes, more than the {}", size - 1)), "{}", err.message);
+    // Reader, the tree's side: a path added (and sealed again) makes the tree's manifest pass
+    // the limit before anything is compared.
+    unsealed(&entry.dir, || fs::write(entry.dir.join("extra"), b"x").unwrap());
+    let err = limited(size).verify(&req).unwrap_err();
+    assert!(err.message.contains(&format!("its tree's manifest would be more than the {size} bytes")), "{}", err.message);
+    cleanup(root);
+
+    // Writer: a limit one byte short of the manifest fails the install; the exact size passes.
+    let (root2, _, _) = installed();
+    let body = tool_archive("tamper");
+    let raw = b"\x7fELF raw".to_vec();
+    let (f1, f2) = (serve(ok(&body)), serve(ok(&raw)));
+    let mut raw_artifact = artifact(format!("http://{}/demo-raw", f2.addr), &raw);
+    raw_artifact.format = Format::Bin;
+    raw_artifact.strip = 0;
+    raw_artifact.role = "helper".into();
+    raw_artifact.name = Some("demo-raw".into());
+    let mut fresh = lock_row(vec![artifact(format!("http://{}/demo.tar.gz", f1.addr), &body), raw_artifact]);
+    fresh.bin = vec!["bin".into(), ".".into()];
+    let target = tempfile::tempdir().unwrap();
+    let mut s = store(target.path());
+    s.manifest_limit = size - 1;
+    let err = s.install(&fresh, Check::Lookup).unwrap_err();
+    assert!(err.message.contains(&format!("its manifest would be more than the {} bytes", size - 1)), "{}", err.message);
+    assert!(listing(&target.path().join("demo/1.0.0")).is_empty(), "nothing published");
+    s.manifest_limit = size;
+    assert_eq!(s.install(&fresh, Check::Lookup).unwrap().receipt.manifest.size, size);
+    cleanup(target);
+    cleanup(root2);
+}
+
+#[test]
+fn hard_links_are_listed_under_every_name() {
+    let root = tempfile::tempdir().unwrap();
+    let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()));
+    let mut header = tar::Header::new_gnu();
+    header.set_size(4);
+    header.set_mode(0o755);
+    header.set_cksum();
+    builder.append_data(&mut header, "pkg/bin/tool", &b"tool"[..]).unwrap();
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(tar::EntryType::Link);
+    header.set_size(0);
+    header.set_mode(0o755);
+    builder.append_link(&mut header, "pkg/bin/again", "pkg/bin/tool").unwrap();
+    let body = builder.into_inner().unwrap().finish().unwrap();
+    let fixture = serve(ok(&body));
+    let req = lock_row(vec![artifact(format!("http://{}/demo.tar.gz", fixture.addr), &body)]);
+    let s = store(root.path());
+    let entry = s.install(&req, Check::Lookup).unwrap();
+    let text = String::from_utf8(fs::read(entry.dir.join(MANIFEST)).unwrap()).unwrap();
+    let sha = crate::hash::sha256_hex(b"tool");
+    assert_eq!(text, format!("bin d 555\nbin/again f 555 4 {sha}\nbin/tool f 555 4 {sha}\n"));
+    assert!(s.verify(&req).unwrap().is_some());
+    cleanup(root);
+}
+
+#[test]
+fn the_longest_accepted_platform_installs_lists_and_removes() {
+    let root = tempfile::tempdir().unwrap();
+    let body = b"\x7fELF raw".to_vec();
+    let fixture = serve(ok(&body));
+    let mut a = artifact(format!("http://{}/tool", fixture.addr), &body);
+    a.format = Format::Bin;
+    a.strip = 0;
+    a.name = Some("tool".into());
+    let mut req = lock_row(vec![a]);
+    req.bin = vec!["tool".into()];
+    req.platform = format!("linux-x64-{}", "q".repeat(128 - "linux-x64-".len()));
+    assert_eq!(req.platform.len(), 128);
+    let s = store(root.path());
+    let entry = s.install(&req, Check::Lookup).unwrap();
+    assert_eq!(entry.dir.file_name().unwrap().len(), 128 + 17);
+    let listed = s.entries().unwrap();
+    assert_eq!(listed.len(), 1, "an entry `entries` cannot see is one GC cannot remove");
+    assert_eq!(listed[0].dir, entry.dir);
+    s.remove(&listed[0]).unwrap();
+    assert!(!entry.dir.exists());
+    assert!(s.entries().unwrap().is_empty());
+    // One character more is refused before anything is made.
+    req.platform.push('q');
+    assert!(s.entry_dir(&req).is_err());
+    cleanup(root);
+}
+
+#[test]
+fn a_bin_given_with_a_trailing_slash_must_be_a_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let body = tool_archive("slash");
+    let fixture = serve(ok(&body));
+    let mut req = lock_row(vec![artifact(format!("http://{}/demo.tar.gz", fixture.addr), &body)]);
+    for bad in ["bin/tool/", "bin/tool/."] {
+        req.bin = vec![bad.into()];
+        let err = store(root.path()).install(&req, Check::Lookup).unwrap_err();
+        assert!(err.message.contains("is not in what its artifacts unpack"), "{bad}: {}", err.message);
+    }
+    req.bin = vec!["bin/".into()];
+    assert!(store(root.path()).install(&req, Check::Lookup).unwrap().dir.join("bin/tool").is_file());
+    cleanup(root);
 }

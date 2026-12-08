@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! store/
-//! ├── locks/<tool>-<version>-<platform>-<key16>.lock   advisory flock, one per entry
+//! ├── locks/<sha256 of tool/version/name>.lock         advisory flock, one per entry
 //! ├── locks/staging.lock                               orders scratch creation and sweeps
 //! ├── tmp/                                             downloads, unnamed (gone once closed)
 //! └── <tool>/<version>/
@@ -39,6 +39,16 @@
 //! - **Removed in one step for readers.** [`Store::remove`] renames the entry to a hidden trash
 //!   name in the same directory before touching anything in it, then deletes it without
 //!   following links.
+//!
+//! **Threat model.** The store defends against untrusted archive contents and download bytes,
+//! crashes and kills at any point, concurrent cooperating Stack processes, and damage or oddities
+//! already in the store tree when Stack looks: those are refused, never followed and never hung
+//! on (a link where a store directory or receipt should be, a FIFO in an entry, a receipt for
+//! another request). It does not defend against a process running as the same user that changes
+//! the store while Stack is working in it: that user can rewrite anything the store holds, so
+//! Stack checks paths (no `openat` chains held from the root) rather than racing them. Every
+//! store directory from the root down to an entry (the root, `locks`, `tmp`, `<tool>`,
+//! `<tool>/<version>`) must be a real directory before Stack uses or creates anything under it.
 //!
 //! `stack gc` is not written yet. [`Store::remove`] takes the entry's lock, which keeps
 //! installs out, but nothing stops a process that already holds a path inside the entry from
@@ -94,6 +104,13 @@ const STAGE: &str = ".stage-";
 const TRASH: &str = ".trash-";
 /// Random characters in a stage or trash name.
 const RANDOM_LEN: usize = 8;
+/// A link's own mode once sealed. Linux fixes every link at `0o777`; macOS gives a link the
+/// creator's umask and lets its owner change it, so sealing sets it, and the manifest records
+/// and verify checks it, on both.
+#[cfg(target_os = "macos")]
+const LINK_MODE: u32 = 0o755;
+#[cfg(not(target_os = "macos"))]
+const LINK_MODE: u32 = 0o777;
 
 /// One artifact of a lock row: what to download and how to unpack it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -223,6 +240,8 @@ pub(crate) struct Store {
     root: PathBuf,
     download: ureq::config::Config,
     limits: Limits,
+    /// [`MAX_MANIFEST`], lowered by tests.
+    manifest_limit: u64,
     #[cfg(test)]
     hook: Option<tests::Hook>,
 }
@@ -234,6 +253,7 @@ impl Store {
             root,
             download: fetch::config(DOWNLOAD_TIMEOUT).build(),
             limits: Limits::default(),
+            manifest_limit: MAX_MANIFEST,
             #[cfg(test)]
             hook: None,
         }
@@ -303,7 +323,7 @@ impl Store {
         let name = format!("{}-{}", req.platform, &key[..16]);
         let parent = self.root.join(&req.tool).join(&req.version);
         let dir = parent.join(&name);
-        let lock = self.root.join(LOCKS).join(format!("{}-{}-{name}.lock", req.tool, req.version));
+        let lock = self.root.join(LOCKS).join(lock_name(&req.tool, &req.version, &name));
         Ok(Plan { req, identity, key, parent, dir, lock })
     }
 
@@ -322,9 +342,11 @@ impl Store {
     }
 
     /// [`Store::lookup`], then a full comparison of the entry with its manifest: every path's
-    /// type and mode, every file's size and SHA-256 and every link's target, with nothing extra
-    /// and nothing missing. Any difference is `artifact_mismatch` (`store_corrupted`), naming
-    /// the first path that differs. Reads every file in the entry.
+    /// type and mode (a link's own mode as sealed, [`LINK_MODE`]), every file's size and SHA-256
+    /// and every link's target, with nothing extra and nothing missing; the manifest itself must
+    /// be the read-only file the receipt names, holding as many paths as the receipt counts. Any
+    /// difference is `artifact_mismatch` (`store_corrupted`), naming the first path that differs.
+    /// Reads every file in the entry (each hard-linked file once).
     pub(crate) fn verify(&self, req: &Request) -> Result<Option<Entry>> {
         self.check(&self.plan(req)?, Check::Verify)
     }
@@ -332,12 +354,15 @@ impl Store {
     fn check(&self, plan: &Plan, check: Check) -> Result<Option<Entry>> {
         let Some(entry) = self.look(plan)? else { return Ok(None) };
         if check == Check::Verify {
-            verify_tree(plan, &entry.receipt)?;
+            verify_tree(plan, &entry.receipt, self.manifest_limit)?;
         }
         Ok(Some(entry))
     }
 
     fn look(&self, plan: &Plan) -> Result<Option<Entry>> {
+        if !self.real_dirs(&[&plan.req.tool, &plan.req.version])? {
+            return Ok(None);
+        }
         match fs::symlink_metadata(&plan.dir) {
             Ok(meta) if !meta.is_dir() => return Err(corrupted(plan, "it is not a directory")),
             Ok(meta) if meta.mode() & 0o7777 != 0o555 => {
@@ -364,9 +389,9 @@ impl Store {
         }
         #[cfg(test)]
         self.at(tests::Point::ColdMiss);
-        for dir in [self.root.join(LOCKS), self.root.join(TMP), plan.parent.clone()] {
-            fs::create_dir_all(&dir).map_err(|e| io_error(dir.display(), e))?;
-        }
+        self.ensure_dirs(&[LOCKS])?;
+        self.ensure_dirs(&[TMP])?;
+        self.ensure_dirs(&[&plan.req.tool, &plan.req.version])?;
         let lock = lock_file(&plan.lock)?;
         lock.lock_exclusive().map_err(|e| io_error(plan.lock.display(), e))?;
         #[cfg(test)]
@@ -408,24 +433,26 @@ impl Store {
             }
         }
         seal(stage).map_err(|e| io_error(stage.display(), e))?;
-        let (manifest, entries) = manifest(stage).map_err(|e| io_error(stage.display(), e))?;
-        if manifest.len() as u64 > MAX_MANIFEST {
-            return Err(failed(format!("its manifest would be {} bytes, more than the {MAX_MANIFEST} a store entry may have", manifest.len())));
-        }
+        let limit = self.manifest_limit;
+        let manifest = match manifest(stage, limit) {
+            Ok(manifest) => manifest,
+            Err(ManifestError::TooLarge) => return Err(failed(format!("its manifest would be more than the {limit} bytes a store entry may have"))),
+            Err(ManifestError::Io(e)) => return Err(io_error(stage.display(), e)),
+        };
+        let sha256 = write_manifest(&stage.join(MANIFEST), &manifest).map_err(|e| io_error(stage.join(MANIFEST).display(), e))?;
         let receipt = Receipt {
             format: FORMAT.into(),
             key: plan.key.clone(),
             identity: plan.identity.clone(),
-            manifest: ManifestRef { sha256: crate::hash::sha256_hex(&manifest), size: manifest.len() as u64, entries },
+            manifest: ManifestRef { sha256, size: manifest.bytes, entries: manifest.lines.len() as u64 },
         };
         let mut text = serde_json::to_vec_pretty(&receipt).map_err(|e| failed(format!("cannot write its receipt: {e}")))?;
         text.push(b'\n');
         if text.len() as u64 > MAX_RECEIPT {
             return Err(failed(format!("its receipt would be {} bytes, more than the {MAX_RECEIPT} a store entry may have", text.len())));
         }
-        write_sealed(&stage.join(MANIFEST), &manifest, false).map_err(|e| io_error(stage.join(MANIFEST).display(), e))?;
         // Flushed to stable storage, and with it everything written before.
-        write_sealed(&stage.join(RECEIPT), &text, true).map_err(|e| io_error(stage.join(RECEIPT).display(), e))?;
+        write_sealed(&stage.join(RECEIPT), &text).map_err(|e| io_error(stage.join(RECEIPT).display(), e))?;
         fs::set_permissions(stage, fs::Permissions::from_mode(0o555)).map_err(|e| io_error(stage.display(), e))?;
         sync_dir(stage).map_err(|e| io_error(stage.display(), e))?;
         #[cfg(test)]
@@ -454,8 +481,8 @@ impl Store {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
             Err(e) => return Err(io_error(parent.display(), e)),
         };
+        self.ensure_dirs(&[LOCKS])?;
         let locks = self.root.join(LOCKS);
-        fs::create_dir_all(&locks).map_err(|e| io_error(locks.display(), e))?;
         // No install or removal is between creating its lock file and creating (or renaming
         // into) its directory while this is held, so every directory listed has its lock file,
         // held while its owner lives.
@@ -497,24 +524,59 @@ impl Store {
     pub(crate) fn sweep_staging(&self) -> Result<usize> {
         let mut swept = 0;
         for tool in self.tools()? {
-            for version in subdirs(&self.root.join(&tool))? {
+            for version in subdirs(&self.root.join(&tool), component)? {
                 swept += self.sweep(&self.root.join(&tool).join(&version))?;
             }
         }
         Ok(swept)
     }
 
-    /// The tool directories: plain components that are not the store's own.
+    /// The tool directories: plain components that are not the store's own. Nothing if there is
+    /// no store; refused if its root is not a real directory.
     fn tools(&self) -> Result<Vec<String>> {
-        Ok(subdirs(&self.root)?.into_iter().filter(|t| !RESERVED.iter().any(|r| t.eq_ignore_ascii_case(r))).collect())
+        if !self.real_dirs(&[])? {
+            return Ok(Vec::new());
+        }
+        Ok(subdirs(&self.root, component)?.into_iter().filter(|t| !RESERVED.iter().any(|r| t.eq_ignore_ascii_case(r))).collect())
+    }
+
+    /// Refuses unless the store root and each of `parts` below it, as far as they exist, are real
+    /// directories: a link or a file there is refused, never followed (see the threat model in
+    /// the module documentation). Returns whether all of them exist.
+    fn real_dirs(&self, parts: &[&str]) -> Result<bool> {
+        let mut path = self.root.clone();
+        for part in std::iter::once("").chain(parts.iter().copied()) {
+            if !part.is_empty() {
+                path.push(part);
+            }
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => return Err(not_a_store_directory(&path)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(e) => return Err(io_error(path.display(), e)),
+            }
+        }
+        Ok(true)
+    }
+
+    /// [`Store::real_dirs`], creating what is missing, then checked again.
+    fn ensure_dirs(&self, parts: &[&str]) -> Result<()> {
+        if !self.real_dirs(parts)? {
+            let path = parts.iter().fold(self.root.clone(), |path, part| path.join(part));
+            fs::create_dir_all(&path).map_err(|e| io_error(path.display(), e))?;
+            if !self.real_dirs(parts)? {
+                return Err(io_error(path.display(), std::io::Error::from(std::io::ErrorKind::NotFound)));
+            }
+        }
+        Ok(())
     }
 
     /// Every entry in the store, unchecked, for `stack gc`.
     pub(crate) fn entries(&self) -> Result<Vec<Listed>> {
         let mut out = Vec::new();
         for tool in self.tools()? {
-            for version in subdirs(&self.root.join(&tool))? {
-                for name in subdirs(&self.root.join(&tool).join(&version))? {
+            for version in subdirs(&self.root.join(&tool), component)? {
+                for name in subdirs(&self.root.join(&tool).join(&version), entry_name)? {
                     let dir = self.root.join(&tool).join(&version).join(&name);
                     let receipt = read_receipt(&dir.join(RECEIPT)).ok();
                     out.push(Listed { tool: tool.clone(), version: version.clone(), name, dir, receipt });
@@ -531,13 +593,15 @@ impl Store {
     /// hold exclusion over every user of the entry (see the module documentation).
     pub(crate) fn remove(&self, entry: &Listed) -> Result<()> {
         let parent = self.root.join(&entry.tool).join(&entry.version);
-        let valid = component(&entry.tool) && component(&entry.version) && component(&entry.name) && !RESERVED.iter().any(|r| entry.tool.eq_ignore_ascii_case(r));
+        let valid = component(&entry.tool) && component(&entry.version) && entry_name(&entry.name) && !RESERVED.iter().any(|r| entry.tool.eq_ignore_ascii_case(r));
         if !valid || entry.dir != parent.join(&entry.name) {
             return Err(StackError::new("io", format!("{} is not a store entry", entry.dir.display())));
         }
-        let locks = self.root.join(LOCKS);
-        fs::create_dir_all(&locks).map_err(|e| io_error(locks.display(), e))?;
-        let lock_path = locks.join(format!("{}-{}-{}.lock", entry.tool, entry.version, entry.name));
+        if !self.real_dirs(&[&entry.tool, &entry.version])? {
+            return Ok(());
+        }
+        self.ensure_dirs(&[LOCKS])?;
+        let lock_path = self.root.join(LOCKS).join(lock_name(&entry.tool, &entry.version, &entry.name));
         let lock = lock_file(&lock_path)?;
         lock.lock_exclusive().map_err(|e| io_error(lock_path.display(), e))?;
         let trash = match Scratch::new(&self.root, &parent, TRASH, false) {
@@ -652,6 +716,25 @@ fn component(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
 }
 
+/// An entry's directory name as [`Store::plan`] makes it: `<platform>-<key16>`, the platform a
+/// [`component`] and the key 16 lowercase hex digits.
+fn entry_name(name: &str) -> bool {
+    name.rsplit_once('-').is_some_and(|(platform, key)| component(platform) && key.len() == 16 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
+
+/// The lock file of the entry `<tool>/<version>/<name>`: named by a SHA-256 of that path, so its
+/// name is the same length whatever the fields' (within `NAME_MAX`), and a removal can take it
+/// without reading the entry's receipt.
+fn lock_name(tool: &str, version: &str, name: &str) -> String {
+    format!("{}.lock", crate::hash::sha256_hex(format!("{tool}/{version}/{name}").as_bytes()))
+}
+
+fn not_a_store_directory(path: &Path) -> StackError {
+    StackError::new("artifact_mismatch", format!("{} in the store is not a directory (a link or a file is there); Stack follows nothing in its store", path.display()))
+        .hint("move it aside and run the command again; Stack makes the store's directories itself")
+        .with_detail(json!({ "reason": "store_corrupted", "path": path }))
+}
+
 /// A relative path without `..` (`.` is the entry itself).
 fn relative_path(path: &str) -> bool {
     !path.is_empty() && Path::new(path).components().all(|c| matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir))
@@ -701,13 +784,17 @@ fn read_receipt(path: &Path) -> std::result::Result<Receipt, String> {
     serde_json::from_slice(&bytes).map_err(|e| format!("is not valid ({e})"))
 }
 
-/// The manifest of `plan`'s entry, checked against `receipt`, compared with the entry's tree.
-fn verify_tree(plan: &Plan, receipt: &Receipt) -> Result<()> {
+/// The manifest of `plan`'s entry, checked against `receipt`, compared with the entry's tree,
+/// with manifests held to `limit` bytes.
+fn verify_tree(plan: &Plan, receipt: &Receipt, limit: u64) -> Result<()> {
     let wanted = &receipt.manifest;
-    if wanted.size > MAX_MANIFEST {
-        return Err(corrupted(plan, &format!("its receipt names a manifest of {} bytes, more than the {MAX_MANIFEST} it may be", wanted.size)));
+    if wanted.size > limit {
+        return Err(corrupted(plan, &format!("its receipt names a manifest of {} bytes, more than the {limit} it may be", wanted.size)));
     }
     let (file, meta) = open_regular(&plan.dir.join(MANIFEST)).map_err(|why| corrupted(plan, &format!("its manifest {why}")))?;
+    if meta.mode() & 0o7777 != 0o444 {
+        return Err(corrupted(plan, &format!("its manifest is not read-only (mode {:o})", meta.mode() & 0o7777)));
+    }
     if meta.len() != wanted.size {
         return Err(corrupted(plan, &format!("its manifest is {} bytes, its receipt says {}", meta.len(), wanted.size)));
     }
@@ -715,22 +802,25 @@ fn verify_tree(plan: &Plan, receipt: &Receipt) -> Result<()> {
     if crate::hash::sha256_hex(&stored) != wanted.sha256 {
         return Err(corrupted(plan, "its manifest is not the one its receipt names"));
     }
-    let (actual, _) = manifest(&plan.dir).map_err(|e| corrupted(plan, &format!("it cannot be read ({e})")))?;
-    if actual != stored {
-        return Err(corrupted(plan, &first_difference(&stored, &actual)));
+    let actual = match manifest(&plan.dir, limit) {
+        Ok(actual) => actual,
+        Err(ManifestError::TooLarge) => return Err(corrupted(plan, &format!("its tree's manifest would be more than the {limit} bytes it may be, so something was added"))),
+        Err(ManifestError::Io(e)) => return Err(corrupted(plan, &format!("it cannot be read ({e})"))),
+    };
+    if !actual.is(&stored) {
+        return Err(corrupted(plan, &first_difference(&stored, &actual.lines)));
+    }
+    if actual.lines.len() as u64 != wanted.entries {
+        return Err(corrupted(plan, &format!("its receipt counts {} paths, its manifest and tree have {}", wanted.entries, actual.lines.len())));
     }
     Ok(())
 }
 
-/// The first path at which two manifests differ, said as a change to the tree.
-fn first_difference(stored: &[u8], actual: &[u8]) -> String {
-    let index = |text: &[u8]| -> BTreeMap<Vec<u8>, Vec<u8>> {
-        text.split(|b| *b == b'\n')
-            .filter(|l| !l.is_empty())
-            .map(|l| (l.split(|b| *b == b' ').next().unwrap_or_default().to_vec(), l.to_vec()))
-            .collect()
-    };
-    let (stored, actual) = (index(stored), index(actual));
+/// The first path at which a stored manifest and the tree's differ, said as a change to the tree.
+fn first_difference(stored: &[u8], actual: &[Vec<u8>]) -> String {
+    let key = |line: &[u8]| line.split(|b| *b == b' ').next().unwrap_or_default().to_vec();
+    let stored: BTreeMap<Vec<u8>, &[u8]> = stored.split(|b| *b == b'\n').filter(|l| !l.is_empty()).map(|l| (key(l), l)).collect();
+    let actual: BTreeMap<Vec<u8>, &[u8]> = actual.iter().map(|l| (key(l), l.as_slice())).collect();
     let paths: std::collections::BTreeSet<&Vec<u8>> = stored.keys().chain(actual.keys()).collect();
     for path in paths {
         let shown = String::from_utf8_lossy(path);
@@ -744,13 +834,51 @@ fn first_difference(stored: &[u8], actual: &[u8]) -> String {
     "its manifest is in another form".into()
 }
 
+/// A tree's manifest: its lines, sorted, without their newlines, and the bytes they make with
+/// them.
+struct Manifest {
+    lines: Vec<Vec<u8>>,
+    bytes: u64,
+}
+
+impl Manifest {
+    /// Whether `text` is exactly these lines, each ended by a newline.
+    fn is(&self, text: &[u8]) -> bool {
+        if text.len() as u64 != self.bytes {
+            return false;
+        }
+        let mut rest = text;
+        for line in &self.lines {
+            let Some(after) = rest.strip_prefix(line.as_slice()).and_then(|r| r.strip_prefix(b"\n")) else { return false };
+            rest = after;
+        }
+        rest.is_empty()
+    }
+}
+
+enum ManifestError {
+    /// The manifest would pass its byte limit; the walk stopped there.
+    TooLarge,
+    Io(std::io::Error),
+}
+
+impl From<std::io::Error> for ManifestError {
+    fn from(e: std::io::Error) -> Self {
+        ManifestError::Io(e)
+    }
+}
+
 /// The manifest of the tree at `dir`: one line per path under it (its receipt and manifest
-/// aside), sorted, each `<path> d <mode>`, `<path> f <mode> <size> <sha256>`, `<path> l
+/// aside), sorted, each `<path> d <mode>`, `<path> f <mode> <size> <sha256>`, `<path> l <mode>
 /// <target>` or `<path> o <mode>` (anything else), paths and targets escaped ([`escaped`]) and
-/// modes in octal. Nothing is followed and nothing blocks: a file is opened as
-/// [`open_regular`] opens one. Returns the text and its line count.
-fn manifest(dir: &Path) -> std::io::Result<(Vec<u8>, u64)> {
+/// modes in octal. Held to `limit` bytes while it is collected, so a tree too large for one is
+/// refused without building it. Nothing is followed and nothing blocks: a file is opened as
+/// [`open_regular`] opens one. A file with several names (hard links) is read once; each name
+/// still has its line.
+fn manifest(dir: &Path, limit: u64) -> std::result::Result<Manifest, ManifestError> {
     let mut lines: Vec<Vec<u8>> = Vec::new();
+    let mut bytes = 0u64;
+    let mut hashed: std::collections::HashMap<(u64, u64), (u64, String)> = std::collections::HashMap::new();
     let mut pending: Vec<PathBuf> = Vec::new();
     for found in fs::read_dir(dir)? {
         let name = found?.file_name();
@@ -764,7 +892,7 @@ fn manifest(dir: &Path) -> std::io::Result<(Vec<u8>, u64)> {
         let mode = meta.mode() & 0o7777;
         let mut line = escaped(rel.as_os_str().as_bytes());
         if meta.file_type().is_symlink() {
-            line.extend_from_slice(b" l ");
+            line.extend_from_slice(format!(" l {mode:o} ").as_bytes());
             line.extend_from_slice(&escaped(fs::read_link(&path)?.as_os_str().as_bytes()));
         } else if meta.is_dir() {
             line.extend_from_slice(format!(" d {mode:o}").as_bytes());
@@ -772,22 +900,30 @@ fn manifest(dir: &Path) -> std::io::Result<(Vec<u8>, u64)> {
                 pending.push(rel.join(found?.file_name()));
             }
         } else if meta.is_file() {
-            let (file, _) = open_regular(&path).map_err(std::io::Error::other)?;
-            let (size, sha256) = hash_file(file)?;
+            let id = (meta.dev(), meta.ino());
+            let (size, sha256) = match hashed.get(&id) {
+                Some(known) => known.clone(),
+                None => {
+                    let (file, _) = open_regular(&path).map_err(std::io::Error::other)?;
+                    let digest = hash_file(file)?;
+                    if meta.nlink() > 1 {
+                        hashed.insert(id, digest.clone());
+                    }
+                    digest
+                }
+            };
             line.extend_from_slice(format!(" f {mode:o} {size} {sha256}").as_bytes());
         } else {
             line.extend_from_slice(format!(" o {mode:o}").as_bytes());
         }
+        bytes += line.len() as u64 + 1;
+        if bytes > limit {
+            return Err(ManifestError::TooLarge);
+        }
         lines.push(line);
     }
     lines.sort();
-    let count = lines.len() as u64;
-    let mut text = Vec::new();
-    for line in lines {
-        text.extend_from_slice(&line);
-        text.push(b'\n');
-    }
-    Ok((text, count))
+    Ok(Manifest { lines, bytes })
 }
 
 fn hash_file(mut file: fs::File) -> std::io::Result<(u64, String)> {
@@ -821,17 +957,37 @@ fn escaped(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Writes a new read-only file at `path` (`0o444`, set explicitly: the mode `open` takes is cut
-/// by the umask) and flushes it, to stable storage when `full`.
-fn write_sealed(path: &Path, bytes: &[u8], full: bool) -> std::io::Result<()> {
-    let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o444).custom_flags(libc::O_NOFOLLOW).open(path)?;
-    file.write_all(bytes)?;
+/// A new read-only file at `path`: `0o444`, set explicitly, since the mode `open` takes is cut
+/// by the umask.
+fn create_sealed(path: &Path) -> std::io::Result<fs::File> {
+    let file = fs::OpenOptions::new().write(true).create_new(true).mode(0o444).custom_flags(libc::O_NOFOLLOW).open(path)?;
     file.set_permissions(fs::Permissions::from_mode(0o444))?;
-    if full {
-        full_flush(&file)
-    } else {
-        archive::flush(&file)
+    Ok(file)
+}
+
+/// Writes `manifest` to a new sealed file at `path` line by line, hashing as it goes, and
+/// flushes it. Returns its SHA-256.
+fn write_manifest(path: &Path, manifest: &Manifest) -> std::io::Result<String> {
+    let file = create_sealed(path)?;
+    let mut hasher = Sha256::new();
+    let mut out = std::io::BufWriter::new(&file);
+    for line in &manifest.lines {
+        for part in [line.as_slice(), b"\n"] {
+            hasher.update(part);
+            out.write_all(part)?;
+        }
     }
+    out.flush()?;
+    drop(out);
+    archive::flush(&file)?;
+    Ok(crate::hash::hex(&hasher.finalize()))
+}
+
+/// Writes `bytes` to a new sealed file at `path` and flushes it to stable storage.
+fn write_sealed(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = create_sealed(path)?;
+    file.write_all(bytes)?;
+    full_flush(&file)
 }
 
 /// Flushes `file` to stable storage: `F_FULLFSYNC` on macOS, which also flushes the drive's
@@ -858,8 +1014,8 @@ fn sync_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 /// Makes everything under `dir` read-only (`0o555` for directories and executables, `0o444`
-/// for other files; links are left alone) and flushes every directory below it. `dir` itself is
-/// left as it is, for the manifest and receipt.
+/// for other files, [`LINK_MODE`] for links) and flushes every directory below it. `dir` itself
+/// is left as it is, for the manifest and receipt.
 fn seal(dir: &Path) -> std::io::Result<()> {
     let mut pending: Vec<PathBuf> = Vec::new();
     for found in fs::read_dir(dir)? {
@@ -876,8 +1032,27 @@ fn seal(dir: &Path) -> std::io::Result<()> {
         } else if meta.is_file() {
             let mode = if meta.mode() & 0o111 != 0 { 0o555 } else { 0o444 };
             fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+        } else if meta.file_type().is_symlink() {
+            seal_link(&path)?;
         }
     }
+    Ok(())
+}
+
+/// Sets the link at `path` itself (not its target) to [`LINK_MODE`].
+#[cfg(target_os = "macos")]
+fn seal_link(path: &Path) -> std::io::Result<()> {
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
+    // SAFETY: a valid NUL-terminated path; AT_SYMLINK_NOFOLLOW changes the link, not its target.
+    if unsafe { libc::fchmodat(libc::AT_FDCWD, c_path.as_ptr(), LINK_MODE as libc::mode_t, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Links are always [`LINK_MODE`] here: nothing to set.
+#[cfg(not(target_os = "macos"))]
+fn seal_link(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
@@ -906,9 +1081,9 @@ fn remove_forcibly(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// The names of the directories in `dir` that are plain store components (none if it is
+/// The names of the real directories (not links) in `dir` that `valid` accepts (none if it is
 /// missing).
-fn subdirs(dir: &Path) -> Result<Vec<String>> {
+fn subdirs(dir: &Path, valid: fn(&str) -> bool) -> Result<Vec<String>> {
     let listed = match fs::read_dir(dir) {
         Ok(listed) => listed,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -918,7 +1093,7 @@ fn subdirs(dir: &Path) -> Result<Vec<String>> {
     for found in listed {
         let found = found.map_err(|e| io_error(dir.display(), e))?;
         let Some(name) = found.file_name().to_str().map(str::to_string) else { continue };
-        if component(&name) && found.file_type().is_ok_and(|t| t.is_dir()) {
+        if valid(&name) && found.file_type().is_ok_and(|t| t.is_dir()) {
             out.push(name);
         }
     }
