@@ -4,8 +4,9 @@
 //! - [`platform`]: the machine's platform name, C library and CPU baseline.
 //! - [`fetch`]: HTTPS-only streaming downloads, hashed and counted as they are written.
 //! - [`archive`]: the tool-profile extractor (`.tar.gz` and raw executables).
-//! - [`store`]: `$STACK_DATA_DIR/store/`, immutable entries installed under a lock and checked
-//!   again on every lookup.
+//! - [`store`]: `$STACK_DATA_DIR/store/`, entries installed once under a lock and sealed
+//!   read-only before they appear, found by their receipt and verified against their content
+//!   manifest on request.
 //!
 //! mise is still the provider: only `stack setup`'s download of mise itself goes through
 //! [`fetch`] and [`archive`] so far, and nothing reads the store yet.

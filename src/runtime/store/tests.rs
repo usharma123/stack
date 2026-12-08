@@ -1,25 +1,28 @@
 use super::*;
 use crate::runtime::testutil::{ok, plain_http, serve, RedirectFixture};
-use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Barrier, Mutex};
+use std::time::Instant;
 
-type Hook = Box<dyn Fn(&Path)>;
+/// Where an install is, for a test's hook ([`Store::at`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Point {
+    /// The first look, without the lock, found nothing.
+    ColdMiss,
+    /// The entry's lock is held; the second look comes next.
+    Locked,
+    /// The stage is sealed, with its manifest and receipt; the rename comes next.
+    Sealed,
+    /// The entry is in place; the lock is still held.
+    Published,
+}
+
+pub(super) type Hook = Arc<dyn Fn(Point) + Send + Sync>;
+
 /// A change to a request, named for the assertion that fails.
 type Change = (&'static str, Box<dyn Fn(&mut Request)>);
-
-thread_local! {
-    /// Run in `build` just before the finished tree is renamed into place, on this thread.
-    static BEFORE_PUBLISH: RefCell<Option<Hook>> = RefCell::new(None);
-}
-
-pub(super) fn before_publish(dir: &Path) {
-    BEFORE_PUBLISH.with(|hook| {
-        if let Some(hook) = &*hook.borrow() {
-            hook(dir)
-        }
-    });
-}
+/// A change to an installed entry, given its directory and receipt.
+type EntryChange = Box<dyn Fn(&Path, &Receipt)>;
 
 /// A tool archive: `pkg-1.0/{bin/tool, bin/alias -> tool, lib/data.txt, README}`.
 fn tool_archive(tag: &str) -> Vec<u8> {
@@ -43,7 +46,16 @@ fn tool_archive(tag: &str) -> Vec<u8> {
 }
 
 fn artifact(url: String, body: &[u8]) -> Artifact {
-    Artifact { url, sha256: crate::hash::sha256_hex(body), size: body.len() as u64, format: Format::TarGz, strip: 1, include: Vec::new() }
+    Artifact {
+        url,
+        sha256: crate::hash::sha256_hex(body),
+        size: body.len() as u64,
+        format: Format::TarGz,
+        role: "main".into(),
+        strip: 1,
+        include: Vec::new(),
+        name: None,
+    }
 }
 
 /// A request as a stack.lock row would make it. (Not `request`: the error registry's source scan
@@ -54,6 +66,12 @@ fn lock_row(artifacts: Vec<Artifact>) -> Request {
 
 fn store(root: &Path) -> Store {
     Store::open(root.to_path_buf()).with_download_config(plain_http())
+}
+
+fn hooked(root: &Path, hook: Hook) -> Store {
+    let mut store = store(root);
+    store.hook = Some(hook);
+    store
 }
 
 /// Everything under `dir`, relative, sorted (nothing if it is missing).
@@ -75,10 +93,35 @@ fn listing(dir: &Path) -> Vec<String> {
     out
 }
 
+/// What is in `<tool>/<version>/` besides entries: stages, trash and their locks.
+fn scratch(root: &Path) -> Vec<String> {
+    let parent = root.join("demo/1.0.0");
+    let mut out: Vec<String> = fs::read_dir(parent).into_iter().flatten().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with('.')).collect();
+    out.sort();
+    out
+}
+
 /// Removes a store root, read-only entries included.
 fn cleanup(root: tempfile::TempDir) {
     remove_forcibly(root.path()).unwrap();
     drop(root);
+}
+
+fn mode(path: &Path) -> u32 {
+    fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777
+}
+
+fn chmod(path: &Path, mode: u32) {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// Waits for `path` to exist, for a handshake between processes.
+fn wait_for(path: &Path, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !path.exists() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[test]
@@ -90,25 +133,47 @@ fn an_install_downloads_unpacks_seals_and_publishes_one_entry() {
     let store = store(root.path());
     assert_eq!(store.lookup(&req).unwrap(), None, "nothing is installed yet");
 
-    let entry = store.install(&req).unwrap();
+    let entry = store.install(&req, Check::Lookup).unwrap();
     let key = key(&req);
     assert_eq!(entry.dir, root.path().join(format!("demo/1.0.0/macos-arm64-{}", &key[..16])));
     assert_eq!(entry.bin, vec![entry.dir.join("bin")]);
     assert_eq!(fs::read(entry.dir.join("bin/alias")).unwrap(), b"#!/bin/sh\necho one\n");
-    let mode = |rel: &str| fs::symlink_metadata(entry.dir.join(rel)).unwrap().permissions().mode() & 0o777;
-    assert_eq!((mode(""), mode("bin"), mode("bin/tool"), mode("lib/data.txt"), mode(RECEIPT)), (0o555, 0o555, 0o555, 0o444, 0o444), "read-only");
+    let m = |rel: &str| mode(&entry.dir.join(rel));
+    assert_eq!(
+        (m(""), m("bin"), m("bin/tool"), m("lib/data.txt"), m(RECEIPT), m(MANIFEST)),
+        (0o555, 0o555, 0o555, 0o444, 0o444, 0o444),
+        "read-only, receipt and manifest included, whatever the umask"
+    );
     assert_eq!(fs::read_link(entry.dir.join("bin/alias")).unwrap(), Path::new("tool"));
     let receipt: Receipt = serde_json::from_slice(&fs::read(entry.dir.join(RECEIPT)).unwrap()).unwrap();
     assert_eq!(receipt, entry.receipt);
-    assert_eq!((receipt.key.as_str(), receipt.bin.as_slice(), receipt.artifacts.as_slice()), (key.as_str(), req.bin.as_slice(), req.artifacts.as_slice()));
-    assert_eq!(receipt.tree_digest, tree_digest(&entry.dir).unwrap().0);
+    assert_eq!((receipt.key.as_str(), &receipt.identity), (key.as_str(), &Identity::of(&req)));
+    // The manifest names every path but the receipt and itself, and the receipt names it.
+    let manifest_text = fs::read(entry.dir.join(MANIFEST)).unwrap();
+    assert_eq!(receipt.manifest, ManifestRef { sha256: crate::hash::sha256_hex(&manifest_text), size: manifest_text.len() as u64, entries: 6 });
+    let text = String::from_utf8(manifest_text).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "README f 444 6 ".to_string() + &crate::hash::sha256_hex(b"readme"),
+            "bin d 555".into(),
+            "bin/alias l tool".into(),
+            "bin/tool f 555 19 ".to_string() + &crate::hash::sha256_hex(b"#!/bin/sh\necho one\n"),
+            "lib d 555".into(),
+            "lib/data.txt f 444 4 ".to_string() + &crate::hash::sha256_hex(b"data"),
+        ]
+    );
 
     // Found again, checked, without another download.
     assert_eq!(store.lookup(&req).unwrap().as_ref(), Some(&entry));
-    assert_eq!(store.install(&req).unwrap(), entry);
+    assert_eq!(store.verify(&req).unwrap().as_ref(), Some(&entry));
+    assert_eq!(store.install(&req, Check::Lookup).unwrap(), entry);
+    assert_eq!(store.install(&req, Check::Verify).unwrap(), entry);
     assert_eq!(fixture.served(), 1);
     // Only the entry, its lock and the store's own directories are left.
-    assert!(listing(&root.path().join(STAGING)).is_empty(), "{:?}", listing(&root.path().join(STAGING)));
+    assert!(scratch(root.path()).is_empty(), "{:?}", scratch(root.path()));
+    assert!(listing(&root.path().join(TMP)).is_empty(), "downloads leave nothing");
     assert_eq!(listing(&root.path().join(LOCKS)), [format!("demo-1.0.0-macos-arm64-{}.lock", &key[..16]), STAGING_LOCK.to_string()]);
     cleanup(root);
 }
@@ -119,24 +184,37 @@ fn a_reader_never_sees_a_partial_entry() {
     let body = tool_archive("partial");
     let fixture = serve(ok(&body));
     let req = lock_row(vec![artifact(format!("http://{}/demo.tar.gz", fixture.addr), &body)]);
-    let checked = Arc::new(AtomicBool::new(false));
-    let seen = checked.clone();
-    let reader = store(root.path());
-    let req_in_hook = req.clone();
-    BEFORE_PUBLISH.with(|hook| {
-        *hook.borrow_mut() = Some(Box::new(move |dir: &Path| {
-            // The whole tree, receipt included, is in staging; the entry is not there.
-            assert!(!dir.exists());
-            assert_eq!(reader.lookup(&req_in_hook).unwrap(), None);
-            let staged = listing(&reader.root().join(STAGING));
-            assert!(staged.iter().any(|p| p.ends_with(&format!("tree/{RECEIPT}"))), "{staged:?}");
-            seen.store(true, Ordering::SeqCst);
-        }))
+    let dir = store(root.path()).entry_dir(&req).unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (root_path, req_in_hook, seen_in_hook) = (root.path().to_path_buf(), req.clone(), seen.clone());
+    let hook: Hook = Arc::new(move |point| {
+        let reader = store(&root_path);
+        match point {
+            Point::Sealed => {
+                // The whole entry, sealed, receipt and manifest included, is in its stage beside
+                // the entry's name; nothing is at that name.
+                assert!(fs::symlink_metadata(&dir).is_err());
+                assert_eq!(reader.lookup(&req_in_hook).unwrap(), None);
+                let stages: Vec<PathBuf> = fs::read_dir(dir.parent().unwrap()).unwrap().map(|e| e.unwrap().path()).filter(|p| p.is_dir()).collect();
+                assert_eq!(stages.len(), 1, "{stages:?}");
+                let stage = &stages[0];
+                assert!(scratch_name(stage.file_name().unwrap().as_bytes()), "{stage:?}");
+                assert_eq!((mode(stage), mode(&stage.join(RECEIPT)), mode(&stage.join(MANIFEST))), (0o555, 0o444, 0o444));
+                for rel in listing(stage) {
+                    let m = fs::symlink_metadata(stage.join(&rel)).unwrap();
+                    assert!(m.file_type().is_symlink() || m.permissions().mode() & 0o222 == 0, "{rel} is writable before the rename");
+                }
+            }
+            Point::Published => {
+                // At the entry's name, before the lock is released: whole and verified.
+                assert!(reader.verify(&req_in_hook).unwrap().is_some());
+            }
+            _ => return,
+        }
+        seen_in_hook.lock().unwrap().push(point);
     });
-    let entry = store(root.path()).install(&req);
-    BEFORE_PUBLISH.with(|hook| *hook.borrow_mut() = None);
-    entry.unwrap();
-    assert!(checked.load(Ordering::SeqCst));
+    hooked(root.path(), hook).install(&req, Check::Lookup).unwrap();
+    assert_eq!(*seen.lock().unwrap(), [Point::Sealed, Point::Published]);
     cleanup(root);
 }
 
@@ -163,11 +241,11 @@ fn over_limit_wrong_size_and_wrong_digest_downloads_leave_nothing() {
         let root = tempfile::tempdir().unwrap();
         let fixture = serve(response);
         let req = lock_row(vec![artifact(format!("http://{}/demo.tar.gz", fixture.addr), &body)]);
-        let err = store(root.path()).install(&req).unwrap_err();
+        let err = store(root.path()).install(&req, Check::Lookup).unwrap_err();
         assert_eq!(err.code, "artifact_mismatch", "{label}: {err:?}");
         assert!(err.message.contains("differs from stack.lock"), "{label}: {}", err.message);
-        assert!(listing(&root.path().join(STAGING)).is_empty(), "{label}: {:?}", listing(&root.path().join(STAGING)));
-        assert!(!root.path().join("demo").exists(), "{label}: no entry, not even its parents");
+        assert_eq!(listing(&root.path().join("demo")), ["1.0.0"], "{label}: no entry, no stage");
+        assert!(listing(&root.path().join(TMP)).is_empty(), "{label}");
         assert_eq!(store(root.path()).lookup(&req).unwrap(), None, "{label}");
         cleanup(root);
     }
@@ -184,7 +262,7 @@ fn a_refused_archive_or_a_missing_bin_publishes_nothing() {
     builder.append_link(&mut header, "pkg/bin/sh", "/bin/sh").unwrap();
     let hostile = builder.into_inner().unwrap().finish().unwrap();
     let fixture = serve(ok(&hostile));
-    let err = store(root.path()).install(&lock_row(vec![artifact(format!("http://{}/a.tar.gz", fixture.addr), &hostile)])).unwrap_err();
+    let err = store(root.path()).install(&lock_row(vec![artifact(format!("http://{}/a.tar.gz", fixture.addr), &hostile)]), Check::Lookup).unwrap_err();
     assert_eq!(err.code, "install_failed", "{err:?}");
     assert!(err.message.contains("absolute target"), "{}", err.message);
 
@@ -192,12 +270,16 @@ fn a_refused_archive_or_a_missing_bin_publishes_nothing() {
     let fixture = serve(ok(&body));
     let mut req = lock_row(vec![artifact(format!("http://{}/demo.tar.gz", fixture.addr), &body)]);
     req.bin = vec!["sbin".into()];
-    let err = store(root.path()).install(&req).unwrap_err();
+    let err = store(root.path()).install(&req, Check::Lookup).unwrap_err();
     assert!(err.message.contains("bin \"sbin\" is not in what its artifacts unpack"), "{}", err.message);
     req.bin = vec!["../bin".into()];
-    assert!(store(root.path()).install(&req).unwrap_err().message.contains("not a relative path"));
-    assert!(listing(&root.path().join(STAGING)).is_empty());
-    assert!(!root.path().join("demo").exists());
+    assert!(store(root.path()).install(&req, Check::Lookup).unwrap_err().message.contains("not a relative path"));
+    // The store's unpack limits apply.
+    req.bin = vec!["bin".into()];
+    let err = store(root.path()).with_limits(Limits { entries: 2, bytes: 1 << 20 }).install(&req, Check::Lookup).unwrap_err();
+    assert!(err.message.contains("more than 2 entries"), "{}", err.message);
+    assert!(scratch(root.path()).is_empty(), "{:?}", scratch(root.path()));
+    assert!(listing(&root.path().join("demo/1.0.0")).is_empty());
     cleanup(root);
 }
 
@@ -205,100 +287,147 @@ fn a_refused_archive_or_a_missing_bin_publishes_nothing() {
 fn eight_concurrent_installs_extract_once_and_share_the_entry() {
     let root = tempfile::tempdir().unwrap();
     let body = tool_archive("eight");
-    let slow = body.clone();
-    // Slow enough that the installs overlap: the first holds the lock while the rest wait.
-    let fixture = RedirectFixture::spawn(move |_, mut stream, stop| {
-        use std::io::Write;
-        let _ = stop.recv_timeout(Duration::from_millis(300));
-        let _ = stream.write_all(&ok(&slow));
-    });
+    let fixture = serve(ok(&body));
     let req = lock_row(vec![artifact(format!("http://{}/demo.tar.gz", fixture.addr), &body)]);
     let dir = store(root.path()).entry_dir(&req).unwrap();
-    let done = Arc::new(AtomicBool::new(false));
-    let watcher = {
-        let (done, root, req, dir) = (done.clone(), root.path().to_path_buf(), req.clone(), dir.clone());
-        std::thread::spawn(move || {
-            let mut whole = 0;
-            while !done.load(Ordering::SeqCst) {
-                // Whenever the entry is there, it is whole: its receipt and every file.
-                if dir.exists() {
-                    let entry = store(&root).lookup(&req).unwrap().expect("an entry that exists is complete");
-                    assert!(entry.dir.join("bin/tool").is_file() && entry.dir.join(RECEIPT).is_file());
-                    whole += 1;
-                }
-                std::thread::sleep(Duration::from_millis(2));
+    // Every install passes its first look before any takes the lock, so all eight miss and seven
+    // must find the entry on their second look, under the lock. At the publication boundary the
+    // building install waits for the watcher to look: before the rename and after it.
+    let missed = Arc::new(Barrier::new(8));
+    let (to_watcher, observations) = mpsc::channel::<(Point, mpsc::Sender<()>)>();
+    let to_watcher = Mutex::new(to_watcher);
+    let locked = Arc::new(AtomicUsize::new(0));
+    let hook: Hook = {
+        let (missed, locked) = (missed.clone(), locked.clone());
+        Arc::new(move |point| match point {
+            Point::ColdMiss => {
+                missed.wait();
             }
-            whole
+            Point::Locked => {
+                locked.fetch_add(1, Ordering::SeqCst);
+            }
+            Point::Sealed | Point::Published => {
+                let (ack, acked) = mpsc::channel();
+                to_watcher.lock().unwrap().send((point, ack)).unwrap();
+                acked.recv().unwrap();
+            }
+        })
+    };
+    let watcher = {
+        let (root, req, dir) = (root.path().to_path_buf(), req.clone(), dir.clone());
+        std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for (point, ack) in observations {
+                let found = store(&root).verify(&req).unwrap();
+                match point {
+                    Point::Sealed => assert!(found.is_none() && fs::symlink_metadata(&dir).is_err(), "an entry before its rename"),
+                    _ => assert!(found.is_some_and(|e| e.dir.join("bin/tool").is_file()), "no whole entry after its rename"),
+                }
+                seen.push(point);
+                ack.send(()).unwrap();
+            }
+            seen
         })
     };
     let installs: Vec<_> = (0..8)
         .map(|_| {
-            let (root, req) = (root.path().to_path_buf(), req.clone());
-            std::thread::spawn(move || store(&root).install(&req).unwrap())
+            let (root, req, hook) = (root.path().to_path_buf(), req.clone(), hook.clone());
+            std::thread::spawn(move || hooked(&root, hook).install(&req, Check::Lookup).unwrap())
         })
         .collect();
+    drop(hook);
     let entries: Vec<Entry> = installs.into_iter().map(|t| t.join().unwrap()).collect();
-    done.store(true, Ordering::SeqCst);
-    watcher.join().unwrap();
+    let seen = watcher.join().unwrap();
+    assert_eq!(seen, [Point::Sealed, Point::Published], "the watcher looked at both sides of the one rename");
+    assert_eq!(locked.load(Ordering::SeqCst), 8, "every install took the lock after missing");
     assert_eq!(fixture.served(), 1, "downloaded and unpacked once");
     assert!(entries.iter().all(|e| *e == entries[0] && e.dir == dir), "{entries:?}");
-    assert!(listing(&root.path().join(STAGING)).is_empty());
+    assert!(scratch(root.path()).is_empty());
     cleanup(root);
 }
 
 /// Runs [`child_install`] in a new process of this test binary.
-fn child(root: &Path, url: &str, body: &[u8]) -> std::process::Child {
-    std::process::Command::new(std::env::current_exe().unwrap())
+fn child(root: &Path, url: &str, body: &[u8], sync: Option<&Path>) -> std::process::Child {
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
         .args(["--ignored", "--exact", "runtime::store::tests::child_install", "--nocapture", "--test-threads=1"])
         .env("STACK_STORE_TEST_ROOT", root)
         .env("STACK_STORE_TEST_URL", url)
         .env("STACK_STORE_TEST_SHA256", crate::hash::sha256_hex(body))
         .env("STACK_STORE_TEST_SIZE", body.len().to_string())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap()
+        .stderr(std::process::Stdio::piped());
+    if let Some(sync) = sync {
+        command.env("STACK_STORE_TEST_SYNC", sync);
+    }
+    command.spawn().unwrap()
 }
 
-/// The install a two-process test runs in its child; does nothing in a normal run.
+/// The install a two-process test runs in its child; does nothing in a normal run. With a sync
+/// directory, it says when it holds the lock (`child-locked`), waits for `go`, and says when its
+/// entry is published (`child-published`), still holding the lock.
 #[test]
 #[ignore = "run by the two-process store tests as their child process"]
 fn child_install() {
     let Some(root) = std::env::var_os("STACK_STORE_TEST_ROOT") else { return };
     let var = |name: &str| std::env::var(name).unwrap();
-    let a = Artifact {
-        url: var("STACK_STORE_TEST_URL"),
-        sha256: var("STACK_STORE_TEST_SHA256"),
-        size: var("STACK_STORE_TEST_SIZE").parse().unwrap(),
-        format: Format::TarGz,
-        strip: 1,
-        include: Vec::new(),
+    let mut a = artifact(var("STACK_STORE_TEST_URL"), b"");
+    a.sha256 = var("STACK_STORE_TEST_SHA256");
+    a.size = var("STACK_STORE_TEST_SIZE").parse().unwrap();
+    let store = match std::env::var_os("STACK_STORE_TEST_SYNC").map(PathBuf::from) {
+        Some(sync) => hooked(
+            Path::new(&root),
+            Arc::new(move |point| match point {
+                Point::Locked => {
+                    fs::write(sync.join("child-locked"), "").unwrap();
+                    wait_for(&sync.join("go"), "go");
+                }
+                Point::Published => fs::write(sync.join("child-published"), "").unwrap(),
+                _ => {}
+            }),
+        ),
+        None => store(Path::new(&root)),
     };
-    let entry = store(Path::new(&root)).install(&lock_row(vec![a])).unwrap();
+    let entry = store.install(&lock_row(vec![a]), Check::Lookup).unwrap();
     println!("ENTRY={}", entry.dir.display());
 }
 
 #[test]
 fn installs_in_two_processes_extract_once_and_share_the_entry() {
     let root = tempfile::tempdir().unwrap();
+    let sync = tempfile::tempdir().unwrap();
     let body = tool_archive("two");
-    let slow = body.clone();
-    let fixture = RedirectFixture::spawn(move |_, mut stream, stop| {
-        use std::io::Write;
-        let _ = stop.recv_timeout(Duration::from_millis(500));
-        let _ = stream.write_all(&ok(&slow));
-    });
+    let fixture = serve(ok(&body));
     let url = format!("http://{}/demo.tar.gz", fixture.addr);
-    let other = child(root.path(), &url, &body);
-    let here = store(root.path()).install(&lock_row(vec![artifact(url, &body)])).unwrap();
+    // The child takes the lock and waits; this process then misses without the lock, lets the
+    // child go and waits on the lock. When it gets it, the child has published, so its second
+    // look finds the entry.
+    let other = child(root.path(), &url, &body, Some(sync.path()));
+    wait_for(&sync.path().join("child-locked"), "the child to take the lock");
+    let missed = Arc::new(AtomicBool::new(false));
+    let published_when_locked = Arc::new(Mutex::new(None));
+    let hook: Hook = {
+        let (sync, missed, published_when_locked) = (sync.path().to_path_buf(), missed.clone(), published_when_locked.clone());
+        Arc::new(move |point| match point {
+            Point::ColdMiss => {
+                missed.store(true, Ordering::SeqCst);
+                fs::write(sync.join("go"), "").unwrap();
+            }
+            Point::Locked => *published_when_locked.lock().unwrap() = Some(sync.join("child-published").exists()),
+            Point::Sealed | Point::Published => panic!("this process built the entry too"),
+        })
+    };
+    let here = hooked(root.path(), hook).install(&lock_row(vec![artifact(url, &body)]), Check::Lookup).unwrap();
     let out = other.wait_with_output().unwrap();
     assert!(out.status.success(), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     let stdout = String::from_utf8_lossy(&out.stdout);
     // The harness prints its own text on the same line.
     let theirs = stdout.split("ENTRY=").nth(1).and_then(|rest| rest.lines().next()).unwrap_or_else(|| panic!("{stdout}"));
     assert_eq!(Path::new(theirs), here.dir);
+    assert!(missed.load(Ordering::SeqCst), "this process looked before the child published");
+    assert_eq!(*published_when_locked.lock().unwrap(), Some(true), "the lock was granted only after the child published");
     assert_eq!(fixture.served(), 1, "downloaded and unpacked once across both processes");
-    assert!(listing(&root.path().join(STAGING)).is_empty());
+    assert!(scratch(root.path()).is_empty());
     cleanup(root);
 }
 
@@ -317,56 +446,74 @@ fn the_staging_left_by_a_killed_install_is_swept_by_the_next() {
             let _ = stop.recv_timeout(Duration::from_secs(60));
         }
     });
-    let mut killed = child(root.path(), &format!("http://{}/demo.tar.gz", stalled.addr), &body);
-    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let mut killed = child(root.path(), &format!("http://{}/demo.tar.gz", stalled.addr), &body, None);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while stalled.served() == 0 {
-        assert!(std::time::Instant::now() < deadline, "the child never asked for the archive");
+        assert!(Instant::now() < deadline, "the child never asked for the archive");
         std::thread::sleep(Duration::from_millis(10));
     }
     killed.kill().unwrap();
     killed.wait().unwrap();
     drop(stalled);
-    let left = listing(&root.path().join(STAGING));
-    assert_eq!(left.iter().filter(|p| p.ends_with(".lock")).count(), 1, "{left:?}");
-    assert!(left.iter().any(|p| !p.ends_with(".lock") && !p.contains('/')), "the killed install's directory: {left:?}");
+    let left = scratch(root.path());
+    assert_eq!(left.len(), 2, "the killed install's stage and its lock: {left:?}");
+    assert!(left.iter().all(|n| scratch_name(n.strip_suffix(".lock").unwrap_or(n).as_bytes())), "{left:?}");
 
-    // A live install's staging, held by this test, is left alone.
-    let live = Staging::new(root.path()).unwrap();
+    // A live install's stage, held by this test, is left alone.
+    let parent = root.path().join("demo/1.0.0");
+    let live = Scratch::new(root.path(), &parent, STAGE, true).unwrap();
     let fixture = serve(ok(&body));
-    let entry = store(root.path()).install(&lock_row(vec![artifact(format!("http://{}/demo.tar.gz", fixture.addr), &body)])).unwrap();
+    let entry = store(root.path()).install(&lock_row(vec![artifact(format!("http://{}/demo.tar.gz", fixture.addr), &body)]), Check::Lookup).unwrap();
     assert!(entry.dir.join("bin/tool").is_file());
-    let mut left = listing(&root.path().join(STAGING));
-    left.retain(|p| !p.contains('/'));
     let live_name = live.dir.file_name().unwrap().to_string_lossy().to_string();
-    assert_eq!(left, [live_name.clone(), format!("{live_name}.lock")], "only the live staging is left");
+    assert_eq!(scratch(root.path()), [live_name.clone(), format!("{live_name}.lock")], "only the live stage is left");
     drop(live);
-    assert!(listing(&root.path().join(STAGING)).is_empty());
+    assert!(scratch(root.path()).is_empty());
     cleanup(root);
 }
 
 #[test]
 fn staging_without_a_live_holder_is_swept() {
     let root = tempfile::tempdir().unwrap();
-    let staging = root.path().join(STAGING);
+    let parent = root.path().join("demo/1.0.0");
     fs::create_dir_all(root.path().join(LOCKS)).unwrap();
-    fs::create_dir_all(staging.join("1-dead/tree/sub")).unwrap();
-    fs::write(staging.join("1-dead/tree/sub/file"), "x").unwrap();
+    fs::create_dir_all(parent.join(".stage-1-deadAAAA/sub")).unwrap();
+    fs::write(parent.join(".stage-1-deadAAAA/sub/file"), "x").unwrap();
     // As an install killed after sealing leaves it: read-only.
-    seal(&staging.join("1-dead/tree"), false).unwrap();
-    fs::write(staging.join("1-dead.lock"), "").unwrap();
+    seal(&parent.join(".stage-1-deadAAAA")).unwrap();
+    chmod(&parent.join(".stage-1-deadAAAA"), 0o555);
+    fs::write(parent.join(".stage-1-deadAAAA.lock"), "").unwrap();
     // A directory whose lock file is gone, and a lock file whose directory is.
-    fs::create_dir_all(staging.join("2-orphan")).unwrap();
-    fs::write(staging.join("3-gone.lock"), "").unwrap();
-    let live = Staging::new(root.path()).unwrap();
+    fs::create_dir_all(parent.join(".stage-2-orphanBB")).unwrap();
+    fs::write(parent.join(".trash-3-goneCCCC.lock"), "").unwrap();
+    // Not in the generated form, or with a lock that cannot be opened: left alone.
+    for kept in [".stage-x", ".stage-4-short", ".stage-5-toolong12", ".hidden-6-abcdefgh", "macos-arm64-0123456789abcdef"] {
+        fs::create_dir_all(parent.join(kept)).unwrap();
+    }
+    fs::create_dir_all(parent.join(".stage-7-lockdirD")).unwrap();
+    fs::create_dir_all(parent.join(".stage-7-lockdirD.lock")).unwrap();
+    let live = Scratch::new(root.path(), &parent, STAGE, true).unwrap();
     assert_eq!(store(root.path()).sweep_staging().unwrap(), 3);
     let live_name = live.dir.file_name().unwrap().to_string_lossy().to_string();
-    assert_eq!(listing(&staging), [live_name.clone(), format!("{live_name}.lock")]);
+    let mut expected = vec![
+        ".hidden-6-abcdefgh".to_string(),
+        ".stage-4-short".into(),
+        ".stage-5-toolong12".into(),
+        ".stage-7-lockdirD".into(),
+        ".stage-7-lockdirD.lock".into(),
+        ".stage-x".into(),
+        live_name.clone(),
+        format!("{live_name}.lock"),
+    ];
+    expected.sort();
+    assert_eq!(scratch(root.path()), expected);
+    assert!(parent.join("macos-arm64-0123456789abcdef").is_dir());
     drop(live);
     cleanup(root);
 }
 
-/// A fresh install of a raw executable at the entry's top level and of a tool archive, to
-/// tamper with.
+/// A fresh install of a tool archive and a raw executable at the entry's top level, to tamper
+/// with.
 fn installed() -> (tempfile::TempDir, Request, Entry) {
     let root = tempfile::tempdir().unwrap();
     let body = tool_archive("tamper");
@@ -376,98 +523,214 @@ fn installed() -> (tempfile::TempDir, Request, Entry) {
     let mut raw_artifact = artifact(format!("http://{}/demo-raw", raw_fixture.addr), &raw);
     raw_artifact.format = Format::Bin;
     raw_artifact.strip = 0;
+    raw_artifact.role = "helper".into();
+    raw_artifact.name = Some("demo-raw".into());
     let mut req = lock_row(vec![artifact(format!("http://{}/demo.tar.gz", fixture.addr), &body), raw_artifact]);
     req.bin = vec!["bin".into(), ".".into()];
-    let entry = store(root.path()).install(&req).unwrap();
-    assert!(entry.dir.join("demo").is_file(), "the raw executable is named after its tool");
+    let entry = store(root.path()).install(&req, Check::Lookup).unwrap();
+    assert!(entry.dir.join("demo-raw").is_file(), "the raw executable is written under its own name");
     (root, req, entry)
 }
 
-fn writable(path: &Path) {
-    let mode = fs::symlink_metadata(path).unwrap().permissions().mode();
-    fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o200)).unwrap();
+/// Runs `change` on `path` with write access to it, then seals it again as it was.
+fn unsealed(path: &Path, change: impl FnOnce()) {
+    let before = mode(path);
+    chmod(path, before | 0o200);
+    change();
+    chmod(path, before);
+}
+
+#[test]
+fn a_same_size_edit_passes_lookup_and_fails_verify() {
+    // Lookup's promise stops at "verified when published, still sealed": an owner who makes a
+    // file writable, edits it and seals it again is found only by verify.
+    let (root, req, entry) = installed();
+    let file = entry.dir.join("lib/data.txt");
+    unsealed(&file, || fs::write(&file, b"DATA").unwrap());
+    let store = store(root.path());
+    assert_eq!(store.lookup(&req).unwrap().as_ref(), Some(&entry));
+    assert_eq!(store.install(&req, Check::Lookup).unwrap(), entry);
+    for err in [store.verify(&req).unwrap_err(), store.install(&req, Check::Verify).unwrap_err()] {
+        assert_eq!((err.code, err.details[0]["reason"].as_str()), ("artifact_mismatch", Some("store_corrupted")), "{err:?}");
+        assert!(err.message.contains("lib/data.txt was changed; nothing from it was used"), "{}", err.message);
+    }
+    cleanup(root);
 }
 
 #[test]
 fn an_entry_changed_after_install_is_refused_and_nothing_is_returned() {
+    // Each change is made, then the entry sealed again so lookup passes; verify must name it.
     type Tamper = fn(&Path);
-    let cases: &[(&str, Tamper)] = &[
-        ("corrupted in place, mode and times put back", |dir| {
-            let file = dir.join("lib/data.txt");
-            let before = fs::metadata(&file).unwrap();
-            writable(&file);
-            fs::write(&file, b"DATA").unwrap();
-            let mtime = std::time::SystemTime::UNIX_EPOCH + Duration::new(before.mtime() as u64, before.mtime_nsec() as u32);
-            fs::OpenOptions::new().write(true).open(&file).unwrap().set_modified(mtime).unwrap();
-            fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
-        }),
-        ("a file added at the top", |dir| {
-            writable(dir);
-            fs::write(dir.join("extra"), b"x").unwrap();
-        }),
-        ("a file deleted from the top", |dir| {
-            writable(dir);
-            fs::remove_file(dir.join("demo")).unwrap();
-        }),
-        ("a file deleted below", |dir| {
-            writable(&dir.join("lib"));
-            fs::remove_file(dir.join("lib/data.txt")).unwrap();
-        }),
-        ("a file chmod-ed", |dir| {
-            fs::set_permissions(dir.join("bin/tool"), fs::Permissions::from_mode(0o755)).unwrap();
-        }),
-        ("a link replaced", |dir| {
-            writable(&dir.join("bin"));
-            fs::remove_file(dir.join("bin/alias")).unwrap();
-            std::os::unix::fs::symlink("/bin/sh", dir.join("bin/alias")).unwrap();
-        }),
-        ("the receipt removed", |dir| {
-            writable(dir);
-            fs::remove_file(dir.join(RECEIPT)).unwrap();
-        }),
+    let cases: &[(&str, Tamper, &str)] = &[
+        ("a file added at the top", |dir| unsealed(dir, || fs::write(dir.join("extra"), b"x").unwrap()), "extra was added"),
+        ("a file deleted from the top", |dir| unsealed(dir, || fs::remove_file(dir.join("demo-raw")).unwrap()), "demo-raw is missing"),
+        ("a file deleted below", |dir| unsealed(&dir.join("lib"), || fs::remove_file(dir.join("lib/data.txt")).unwrap()), "lib/data.txt is missing"),
+        ("a file chmod-ed", |dir| chmod(&dir.join("bin/tool"), 0o755), "bin/tool was changed"),
+        ("a file made longer", |dir| unsealed(&dir.join("README"), || fs::write(dir.join("README"), b"readme!").unwrap()), "README was changed"),
+        (
+            "a link replaced",
+            |dir| {
+                unsealed(&dir.join("bin"), || {
+                    fs::remove_file(dir.join("bin/alias")).unwrap();
+                    std::os::unix::fs::symlink("/bin/sh", dir.join("bin/alias")).unwrap();
+                })
+            },
+            "bin/alias was changed",
+        ),
+        (
+            "a FIFO added below",
+            |dir| {
+                unsealed(&dir.join("lib"), || {
+                    let path = std::ffi::CString::new(dir.join("lib/pipe").as_os_str().as_bytes()).unwrap();
+                    // SAFETY: a valid NUL-terminated path.
+                    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o644) }, 0);
+                })
+            },
+            "lib/pipe was added",
+        ),
+        (
+            "the manifest rewritten",
+            |dir| unsealed(dir, || unsealed(&dir.join(MANIFEST), || fs::write(dir.join(MANIFEST), b"bin d 555\n").unwrap())),
+            "its manifest is",
+        ),
+        ("the manifest removed", |dir| unsealed(dir, || fs::remove_file(dir.join(MANIFEST)).unwrap()), "its manifest cannot be read"),
     ];
-    for (label, tamper) in cases {
+    for (label, tamper, words) in cases {
         let (root, req, entry) = installed();
         tamper(&entry.dir);
-        for result in [store(root.path()).lookup(&req).map(|e| e.map(|_| ())), store(root.path()).install(&req).map(|_| Some(()))] {
+        assert!(store(root.path()).lookup(&req).unwrap().is_some(), "{label}: lookup does not walk the tree");
+        let (tx, rx) = mpsc::channel();
+        let (root_path, req_copy) = (root.path().to_path_buf(), req.clone());
+        // On a thread, so a verify that blocked (on the FIFO) fails the test instead of hanging it.
+        std::thread::spawn(move || {
+            let s = store(&root_path);
+            let _ = tx.send([s.verify(&req_copy).map(|_| ()), s.install(&req_copy, Check::Verify).map(|_| ())]);
+        });
+        for result in rx.recv_timeout(Duration::from_secs(30)).unwrap_or_else(|_| panic!("{label}: verify hung")) {
             let err = result.unwrap_err();
             assert_eq!(err.code, "artifact_mismatch", "{label}: {err:?}");
             assert_eq!(err.details[0]["reason"], "store_corrupted", "{label}: {err:?}");
-            assert!(err.message.contains("nothing from it was used"), "{label}: {}", err.message);
+            assert!(err.message.contains(words) && err.message.contains("nothing from it was used"), "{label}: {}", err.message);
         }
         cleanup(root);
     }
 }
 
+/// Puts `bytes` in place of the entry's receipt, sealed (`0o444`) unless `mode` says otherwise.
+fn replace_receipt(dir: &Path, bytes: &[u8], mode: u32) {
+    unsealed(dir, || {
+        fs::remove_file(dir.join(RECEIPT)).unwrap();
+        fs::write(dir.join(RECEIPT), bytes).unwrap();
+        chmod(&dir.join(RECEIPT), mode);
+    });
+}
+
 #[test]
-fn a_receipt_for_another_key_is_refused() {
-    let (root, req, entry) = installed();
-    let mut receipt = entry.receipt.clone();
-    receipt.key = "0".repeat(64);
-    writable(&entry.dir);
-    writable(&entry.dir.join(RECEIPT));
-    fs::write(entry.dir.join(RECEIPT), serde_json::to_string(&receipt).unwrap()).unwrap();
-    let err = store(root.path()).lookup(&req).unwrap_err();
-    assert_eq!(err.code, "artifact_mismatch");
-    assert!(err.message.contains("another lock entry"), "{}", err.message);
+fn lookup_refuses_an_unsealed_entry_a_special_receipt_or_another_identity() {
+    let cases: Vec<(&str, EntryChange, &str)> = vec![
+        ("the top directory writable", Box::new(|dir, _| chmod(dir, 0o755)), "not sealed read-only (mode 755)"),
+        ("the entry a link", Box::new(|dir, _| {
+            let moved = dir.with_file_name("moved");
+            fs::rename(dir, &moved).unwrap();
+            std::os::unix::fs::symlink(&moved, dir).unwrap();
+        }), "it is not a directory"),
+        ("the receipt writable", Box::new(|dir, _| chmod(&dir.join(RECEIPT), 0o644)), "its receipt is not read-only"),
+        ("the receipt a link", Box::new(|dir, _| unsealed(dir, || {
+            let copy = dir.parent().unwrap().join("receipt-copy");
+            fs::rename(dir.join(RECEIPT), &copy).unwrap();
+            std::os::unix::fs::symlink(&copy, dir.join(RECEIPT)).unwrap();
+        })), "its receipt is a symbolic link"),
+        ("the receipt a FIFO", Box::new(|dir, _| unsealed(dir, || {
+            fs::remove_file(dir.join(RECEIPT)).unwrap();
+            let path = std::ffi::CString::new(dir.join(RECEIPT).as_os_str().as_bytes()).unwrap();
+            // SAFETY: a valid NUL-terminated path.
+            assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o444) }, 0);
+        })), "its receipt is not a regular file"),
+        ("the receipt over the limit", Box::new(|dir, receipt| {
+            let mut text = serde_json::to_vec(receipt).unwrap();
+            text.resize(MAX_RECEIPT as usize + 1, b' ');
+            replace_receipt(dir, &text, 0o444);
+        }), "more than the 1048576 it may be"),
+        ("another key", Box::new(|dir, receipt| {
+            let mut other = receipt.clone();
+            other.key = "0".repeat(64);
+            replace_receipt(dir, &serde_json::to_vec(&other).unwrap(), 0o444);
+        }), "for another lock entry"),
+        ("the same key, another identity", Box::new(|dir, receipt| {
+            let mut other = receipt.clone();
+            other.identity.bin.reverse();
+            replace_receipt(dir, &serde_json::to_vec(&other).unwrap(), 0o444);
+        }), "for another lock entry"),
+        ("a field it does not know", Box::new(|dir, receipt| {
+            let mut value = serde_json::to_value(receipt).unwrap();
+            value["trusted"] = json!(true);
+            replace_receipt(dir, &serde_json::to_vec(&value).unwrap(), 0o444);
+        }), "its receipt is not valid"),
+    ];
+    for (label, change, words) in cases {
+        let (root, req, entry) = installed();
+        change(&entry.dir, &entry.receipt);
+        let (tx, rx) = mpsc::channel();
+        let (root_path, req_copy) = (root.path().to_path_buf(), req.clone());
+        // On a thread, so a lookup that blocked (on the FIFO) fails the test instead of hanging it.
+        std::thread::spawn(move || {
+            let _ = tx.send(store(&root_path).lookup(&req_copy).map(|_| ()));
+        });
+        let err = rx.recv_timeout(Duration::from_secs(30)).unwrap_or_else(|_| panic!("{label}: lookup hung")).unwrap_err();
+        assert_eq!((err.code, err.details[0]["reason"].as_str()), ("artifact_mismatch", Some("store_corrupted")), "{label}: {err:?}");
+        assert!(err.message.contains(words), "{label}: {}", err.message);
+        cleanup(root);
+    }
+}
+
+#[test]
+fn a_receipt_that_would_be_over_the_limit_is_not_written() {
+    // The writer holds receipts to the limit the reader enforces: an identity too large to fit
+    // fails the install instead of publishing an entry no lookup would accept.
+    let root = tempfile::tempdir().unwrap();
+    let body = tool_archive("big");
+    let fixture = serve(ok(&body));
+    let mut a = artifact(format!("http://{}/demo.tar.gz", fixture.addr), &body);
+    a.include = std::iter::once("bin".to_string()).chain((0..2000).map(|i| format!("{i}/{}", "x".repeat(600)))).collect();
+    let err = store(root.path()).install(&lock_row(vec![a]), Check::Lookup).unwrap_err();
+    assert_eq!(err.code, "install_failed", "{err:?}");
+    assert!(err.message.contains("its receipt would be") && err.message.contains("more than the 1048576"), "{}", err.message);
+    assert!(listing(&root.path().join("demo/1.0.0")).is_empty());
     cleanup(root);
 }
 
 #[test]
-fn every_artifact_field_platform_and_bin_is_in_the_key() {
+fn every_output_shaping_field_is_in_the_key() {
+    let mut raw = Artifact {
+        url: "https://example.invalid/b".into(),
+        sha256: "b".repeat(64),
+        size: 20,
+        format: Format::Bin,
+        role: "helper".into(),
+        strip: 0,
+        include: Vec::new(),
+        name: Some("b".into()),
+    };
     let base = lock_row(vec![
-        Artifact { url: "https://example.invalid/a.tar.gz".into(), sha256: "a".repeat(64), size: 10, format: Format::TarGz, strip: 1, include: Vec::new() },
-        Artifact { url: "https://example.invalid/b".into(), sha256: "b".repeat(64), size: 20, format: Format::Bin, strip: 0, include: Vec::new() },
+        Artifact { url: "https://example.invalid/a.tar.gz".into(), sha256: "a".repeat(64), size: 10, format: Format::TarGz, role: "main".into(), strip: 1, include: Vec::new(), name: None },
+        raw.clone(),
     ]);
     let store = Store::open(PathBuf::from("/store"));
-    let dir = store.entry_dir(&base).unwrap();
+    let key = key(&base);
     let changed: Vec<Change> = vec![
+        ("tool", Box::new(|r| r.tool = "other".into())),
+        ("version", Box::new(|r| r.version = "2.0.0".into())),
         ("sha256", Box::new(|r| r.artifacts[0].sha256 = "c".repeat(64))),
         ("url", Box::new(|r| r.artifacts[0].url.push('x'))),
         ("size", Box::new(|r| r.artifacts[0].size += 1)),
-        ("format", Box::new(|r| r.artifacts[1].format = Format::TarGz)),
+        ("format", Box::new(|r| {
+            r.artifacts[1].format = Format::TarGz;
+            r.artifacts[1].name = None;
+        })),
+        ("role", Box::new(|r| r.artifacts[0].role = "rust-std".into())),
         ("strip", Box::new(|r| r.artifacts[0].strip = 2)),
         ("include", Box::new(|r| r.artifacts[0].include = vec!["bin".into()])),
+        ("output name", Box::new(|r| r.artifacts[1].name = Some("c".into()))),
         ("platform", Box::new(|r| r.platform = "linux-x64".into())),
         ("bin", Box::new(|r| r.bin = vec!["sbin".into()])),
         ("bin order", Box::new(|r| r.bin = vec!["bin".into(), ".".into()])),
@@ -476,12 +739,15 @@ fn every_artifact_field_platform_and_bin_is_in_the_key() {
     for (label, change) in changed {
         let mut req = base.clone();
         change(&mut req);
-        assert_ne!(store.entry_dir(&req).unwrap(), dir, "{label}");
+        assert_ne!(super::key(&req), key, "{label}");
+        store.entry_dir(&req).unwrap_or_else(|e| panic!("{label}: {e:?}"));
     }
     // The same artifacts listed in another order are the same entry.
     let mut reordered = base.clone();
     reordered.artifacts.reverse();
-    assert_eq!(store.entry_dir(&reordered).unwrap(), dir);
+    assert_eq!(store.entry_dir(&reordered).unwrap(), store.entry_dir(&base).unwrap());
+    raw.name = None;
+    assert!(store.entry_dir(&lock_row(vec![raw])).is_err(), "a raw executable needs its name");
 }
 
 #[test]
@@ -489,11 +755,11 @@ fn a_different_artifact_digest_installs_a_different_entry() {
     let root = tempfile::tempdir().unwrap();
     let (one, two) = (tool_archive("first"), tool_archive("second"));
     let (f1, f2) = (serve(ok(&one)), serve(ok(&two)));
-    let first = store(root.path()).install(&lock_row(vec![artifact(format!("http://{}/demo.tar.gz", f1.addr), &one)])).unwrap();
+    let first = store(root.path()).install(&lock_row(vec![artifact(format!("http://{}/demo.tar.gz", f1.addr), &one)]), Check::Lookup).unwrap();
     // The same URL serving other bytes, recorded with their digest: a new entry, not the old.
     let mut a = artifact(format!("http://{}/demo.tar.gz", f1.addr), &two);
     a.url = format!("http://{}/demo.tar.gz", f2.addr);
-    let second = store(root.path()).install(&lock_row(vec![a])).unwrap();
+    let second = store(root.path()).install(&lock_row(vec![a]), Check::Lookup).unwrap();
     assert_ne!(first.dir, second.dir);
     assert_eq!(fs::read(second.dir.join("bin/tool")).unwrap(), b"#!/bin/sh\necho second\n");
     assert_eq!(fs::read(first.dir.join("bin/tool")).unwrap(), b"#!/bin/sh\necho first\n");
@@ -511,23 +777,65 @@ fn entries_are_listed_and_removed_for_gc() {
     store.remove(&listed[0]).unwrap();
     assert!(!entry.dir.exists());
     assert_eq!(store.lookup(&req).unwrap(), None);
-    assert!(listing(&root.path().join(STAGING)).is_empty());
+    assert!(scratch(root.path()).is_empty(), "{:?}", scratch(root.path()));
     assert!(store.entries().unwrap().is_empty());
+    // Removing what is already gone is fine.
+    store.remove(&listed[0]).unwrap();
+    cleanup(root);
+}
+
+#[test]
+fn removing_an_entry_never_follows_a_link_at_its_path() {
+    // Something put a link where the entry was: removal takes the link away and leaves what it
+    // points to, modes included, as it was.
+    let (root, _req, entry) = installed();
+    let store = store(root.path());
+    let listed = store.entries().unwrap().remove(0);
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("keep"), b"keep").unwrap();
+    chmod(outside.path(), 0o555);
+    unsealed(entry.dir.parent().unwrap(), || {
+        remove_forcibly(&entry.dir).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &entry.dir).unwrap();
+    });
+    store.remove(&listed).unwrap();
+    assert!(fs::symlink_metadata(&entry.dir).is_err(), "the link is gone");
+    assert_eq!(mode(outside.path()), 0o555, "nothing outside was chmod-ed");
+    assert_eq!(fs::read(outside.path().join("keep")).unwrap(), b"keep");
+    assert!(scratch(root.path()).is_empty(), "{:?}", scratch(root.path()));
+    chmod(outside.path(), 0o755);
     cleanup(root);
 }
 
 #[test]
 fn requests_with_unsafe_names_are_refused() {
     let store = Store::open(PathBuf::from("/store"));
-    let base = lock_row(vec![Artifact { url: "https://example.invalid/a".into(), sha256: "a".repeat(64), size: 1, format: Format::Bin, strip: 0, include: Vec::new() }]);
+    let mut raw = artifact("https://example.invalid/a".into(), b"x");
+    raw.format = Format::Bin;
+    raw.strip = 0;
+    raw.name = Some("a".into());
+    let base = lock_row(vec![raw]);
+    store.entry_dir(&base).unwrap();
     let cases: Vec<Change> = vec![
         ("tool with a slash", Box::new(|r| r.tool = "a/b".into())),
         ("dot-dot version", Box::new(|r| r.version = "..".into())),
         ("hidden platform", Box::new(|r| r.platform = ".x".into())),
+        ("hidden tool, as a stage", Box::new(|r| r.tool = ".stage-1-abcdefgh".into())),
         ("reserved tool", Box::new(|r| r.tool = "staging".into())),
+        ("reserved tool in another case", Box::new(|r| r.tool = "LOCKS".into())),
+        ("the downloads directory", Box::new(|r| r.tool = "Tmp".into())),
         ("no artifacts", Box::new(|r| r.artifacts.clear())),
         ("uppercase digest", Box::new(|r| r.artifacts[0].sha256 = "A".repeat(64))),
         ("raw executable with strip", Box::new(|r| r.artifacts[0].strip = 1)),
+        ("raw executable without a name", Box::new(|r| r.artifacts[0].name = None)),
+        ("raw executable named into a directory", Box::new(|r| r.artifacts[0].name = Some("bin/a".into()))),
+        ("archive with an output name", Box::new(|r| r.artifacts[0].format = Format::TarGz)),
+        ("no role", Box::new(|r| r.artifacts[0].role = String::new())),
+        ("absolute include", Box::new(|r| {
+            r.artifacts[0].format = Format::TarGz;
+            r.artifacts[0].name = None;
+            r.artifacts[0].include = vec!["/bin".into()];
+        })),
         ("absolute bin", Box::new(|r| r.bin = vec!["/bin".into()])),
     ];
     for (label, change) in cases {
