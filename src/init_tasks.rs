@@ -494,7 +494,7 @@ fn run_task(ctx: &Ctx, task: &str) -> std::result::Result<Value, Box<(StackError
         Box::new((StackError::new("init_failed", message).hint(retry_hint(task)).with_detail(json!({ "cause": e })), None))
     };
     let mut plan = session::plan_task(ctx, task, &[], true).map_err(failed)?;
-    let result = crate::mcp::run_and_finish(ctx, &mut plan, remaining.max(Duration::from_secs(1))).map_err(failed)?;
+    let result = crate::run::run_and_finish(ctx, &mut plan, remaining.max(Duration::from_secs(1))).map_err(failed)?;
     if result["timed_out"] == true {
         return Err(Box::new((StackError::new("timed_out", format!("init task '{task}' did not finish before `up`'s deadline")), Some(result))));
     }

@@ -193,6 +193,14 @@ pub fn io_error(context: impl fmt::Display, err: std::io::Error) -> StackError {
     StackError::new("io", format!("{context}: {err}"))
 }
 
+/// Every `usage` error says where to look, even one raised without a hint of its own.
+pub fn with_usage_hint(e: StackError, help: &str) -> StackError {
+    if e.code == "usage" && e.hint.is_none() {
+        return e.hint(help.to_string());
+    }
+    e
+}
+
 // ---- registry ------------------------------------------------------------------------------
 
 /// One error code: what it means, what to do about it, and whether retrying can help.
