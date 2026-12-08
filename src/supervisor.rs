@@ -1016,7 +1016,7 @@ enum Lock {
 /// takes a shared lock, non-blocking, on a read-only descriptor opened as [`open_regular`] opens
 /// one (never blocking on a FIFO, never following a link), and releases it at once by closing
 /// the descriptor; a supervisor starting meanwhile retries its exclusive lock for two seconds
-/// (see [`supervise`]), so the probe cannot make it give up.
+/// (see [`supervise`]), so a probe normally only delays it.
 fn lock_held(dir: &Path) -> Lock {
     use std::os::fd::AsRawFd;
     let lock = match open_regular(&dir.join("lock")) {
@@ -1069,12 +1069,15 @@ fn wait_gone_with(dir: &Path, names: Option<&[String]>, accounted: Option<&Expec
             .filter_map(|(n, i)| i.live().map(|p| serde_json::json!({ "service": n, "pid": p.pid })))
             .collect();
         last_supervisor = state.supervisor.as_ref().map(|p| p.pid).or(last_supervisor);
-        let supervisor = names.is_none() && alive(&state);
-        let exiting = names.is_none() && !supervisor && lock_held(dir) != Lock::Free;
+        // One look at the supervisor per poll decides everything below: a second could see it
+        // gone where the first saw it alive, and recover without any probe of the lock.
+        let gone = !alive(&state);
+        let supervisor = names.is_none() && !gone;
+        let exiting = names.is_none() && gone && lock_held(dir) != Lock::Free;
         if left.is_empty() && !supervisor && !exiting {
             return Ok(());
         }
-        if !alive(&state) && !exiting {
+        if gone && !exiting {
             // Recovering: the expected token, never what the spec says now.
             let token = match accounted {
                 Some(expected) => Some(expected.token.to_string()),
