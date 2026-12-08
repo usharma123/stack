@@ -1,5 +1,13 @@
 // Policies the workflows must keep, read from their structure: what actionlint and zizmor do not
 // enforce on their own, or what only this repository requires.
+//
+// ci.yml and validate.yml are pinned deny-by-default (PINNED, below): every key at workflow, job
+// and step level must be one the test names, with exactly the literal value it names; any other
+// key fails. Expressions (`${{ }}`) are compared as raw text; where a test also evaluates one (per
+// matrix leg, or per event for concurrency), that is an additional check, never a substitute for
+// the pin. The only things left unpinned are step display names (`name`) and step ids (`id`);
+// an id that something references must exist. Renaming a step fails nothing; any other change
+// fails until the same change is made here.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
@@ -17,10 +25,13 @@ function readYaml(source, file = 'input') {
   const fail = (n, why) => {
     throw new Error(`${file}:${n + 1}: ${why}\n(readYaml reads only the YAML the workflows use: to use more, extend it and its fixtures in tests/ci.test.mjs first.)`);
   };
+  // Only spaces are trimmed (tabs are refused): any other whitespace, a no-break space say, stays
+  // part of the value, so a pin sees it.
+  const strip = s => s.replace(/^ +| +$/g, '');
   const lines = source.split('\n').map((raw, n) => {
     if (raw.includes('\t')) fail(n, 'tab');
     if (raw.includes('\r')) fail(n, 'a carriage return (CRLF line endings)');
-    return { n, raw, indent: raw.match(/^ */)[0].length, text: raw.trim() };
+    return { n, raw, indent: raw.match(/^ */)[0].length, text: strip(raw) };
   });
   const anchors = new Map();
   const meaningful = l => l.text !== '' && !l.text.startsWith('#');
@@ -32,7 +43,7 @@ function readYaml(source, file = 'input') {
     let q = false;
     for (let i = 0; i < s.length; i++) {
       if (quotes && s[i] === "'") q = !q;
-      else if (!q && s[i] === '#' && (i === 0 || s[i - 1] === ' ')) return s.slice(0, i).trimEnd();
+      else if (!q && s[i] === '#' && (i === 0 || s[i - 1] === ' ')) return strip(s.slice(0, i));
     }
     if (q) fail(n, 'unterminated quote');
     return s;
@@ -60,16 +71,16 @@ function readYaml(source, file = 'input') {
     const open = s[0];
     const close = open === '[' ? ']' : '}';
     if (s.at(-1) !== close) fail(n, `unterminated flow collection: ${s}`);
-    const body = s.slice(1, -1).trim();
+    const body = strip(s.slice(1, -1));
     const items = [];
     let item = '';
     let q = false;
     for (const c of body) {
       if (c === "'") q = !q;
       if (!q && '[]{}'.includes(c)) fail(n, `nested flow collection: ${s}`);
-      if (!q && c === ',') { items.push(item.trim()); item = ''; } else item += c;
+      if (!q && c === ',') { items.push(strip(item)); item = ''; } else item += c;
     }
-    if (body !== '') items.push(item.trim());
+    if (body !== '') items.push(strip(item));
     if (items.some(i => i === '')) fail(n, `empty flow item: ${s}`);
     if (open === '[') return items.map(i => scalar(i, n));
     const map = {};
@@ -154,7 +165,7 @@ function readYaml(source, file = 'input') {
       if (l.indent < indent) break;
       if (l.indent > indent) fail(l.n, 'unexpected indentation');
       if (!/^-( |$)/.test(l.text)) fail(l.n, 'a mapping key where a sequence item was expected');
-      const rest = uncomment(l.text.slice(1).trim(), l.n);
+      const rest = uncomment(strip(l.text.slice(1)), l.n);
       let r;
       if (/^[A-Za-z0-9_$][^\s:'"{}\[\],#&*!|>]*:( |$)/.test(rest)) {
         // A mapping that starts on the item's line: read it as if `- ` were indentation.
@@ -355,17 +366,19 @@ function osOf(runnerName) {
 function stepId(step) {
   if (step.uses !== undefined) return step.uses.replace(/@.*/, '');
   assert.equal(typeof step.run, 'string', `a step with neither uses nor run: ${JSON.stringify(step)}`);
-  if (!step.run.trimEnd().includes('\n')) return step.run.trimEnd();
+  const run = step.run.replace(/\n$/, '');
+  if (!run.includes('\n')) return run;
   const id = step.name ?? step.id;
   assert.equal(typeof id, 'string', `a multi-line step needs a name or id: ${step.run.slice(0, 60)}`);
   return id;
 }
 
-// The steps a leg of a job runs, their `if:` evaluated against its runner OS and matrix.
+// The steps a leg of a job runs, their `if:` evaluated against its runner OS and matrix, by
+// content (as STEPS holds them).
 function ran(name, job, leg) {
   const os = osOf(runner(name, job, leg));
   assert.ok(Array.isArray(job.steps), `${name}: steps`);
-  return job.steps.filter(step => condition(step.if, { runner: { os }, matrix: leg })).map(stepId);
+  return job.steps.filter(step => condition(step.if, { runner: { os }, matrix: leg })).map(step => content(step));
 }
 
 const platforms = ['linux-x64', 'linux-arm64', 'darwin-x64', 'darwin-arm64'];
@@ -378,17 +391,21 @@ const native = {
 };
 const linux = platform => platform.startsWith('linux-');
 
-// Every validation job's steps, in order and in full: each step's command (`run`, its whole
-// script), `env`, action inputs (`with`) and condition, and any other key a step sets, except
-// its display name, `id` and `timeout-minutes`. Steps are compared by content, never by name, so
-// a deleted line, a changed input or an added key fails. A maintainer changing a step copies the
-// new text here: the test's diff then shows the same change as the workflow's.
+// ci.yml and validate.yml, pinned in full (see the comment at the top of this file). Each step
+// below is a workflow step without its display name and id: its command (`run`, the whole
+// script), `env`, action (`uses`, with its commit SHA) and inputs (`with`), condition,
+// `timeout-minutes` and any other key. A maintainer changing a workflow copies the change here,
+// so the test's diff shows the same change as the workflow's.
 const script = (...lines) => `${lines.join('\n')}\n`;
-const CHECKOUT = { uses: 'actions/checkout', with: { 'persist-credentials': false } };
-const SETUP_NODE = { uses: 'actions/setup-node', with: { 'node-version': '24.16.0', 'package-manager-cache': false } };
-const RUST = { run: 'rustup toolchain install 1.93.1 --profile minimal' };
-const RUST_FOR_TARGET = { run: 'rustup toolchain install 1.93.1 --profile minimal --component clippy --target "$TARGET"' };
-const MUSL = { if: "runner.os == 'Linux'", run: script(
+const CHECKOUT_ACTION = 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1';
+const SETUP_NODE_ACTION = 'actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1';
+const UPLOAD_ACTION = 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9';
+const DOWNLOAD_ACTION = 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333';
+const CHECKOUT = { uses: CHECKOUT_ACTION, 'timeout-minutes': 5, with: { 'persist-credentials': false } };
+const SETUP_NODE = { uses: SETUP_NODE_ACTION, 'timeout-minutes': 5, with: { 'node-version': '24.16.0', 'package-manager-cache': false } };
+const RUST = { 'timeout-minutes': 5, run: 'rustup toolchain install 1.93.1 --profile minimal' };
+const RUST_FOR_TARGET = { 'timeout-minutes': 5, run: 'rustup toolchain install 1.93.1 --profile minimal --component clippy --target "$TARGET"' };
+const MUSL = { 'timeout-minutes': 13, if: "runner.os == 'Linux'", run: script(
   'fetch() { sudo timeout -k 10 90 apt-get -qq "$@"; }',
   'fetched=false',
   'for attempt in 1 2 3; do',
@@ -403,30 +420,84 @@ const MUSL = { if: "runner.os == 'Linux'", run: script(
   'sudo timeout -k 10 90 apt-get -qq install -y --no-download musl-tools',
   'command -v musl-gcc',
 ) };
+const CLIPPY_MUSL = { if: "runner.os == 'Linux'", run: 'cargo +1.93.1 clippy --locked --all-targets --target "$TARGET" -- -D warnings', 'timeout-minutes': 15 };
+const REGISTRY = { 'timeout-minutes': 5, if: 'matrix.registry', run: script(
+  'docker run -d --name stack-e2e-registry -p 127.0.0.1:5000:5000 registry:2.8.3',
+  'ready=false',
+  'for _ in $(seq 1 30); do',
+  '  if curl --connect-timeout 2 --max-time 3 -fsS http://127.0.0.1:5000/v2/; then',
+  '    ready=true',
+  '    break',
+  '  fi',
+  '  sleep 1',
+  'done',
+  'if [ "$ready" != true ]; then',
+  '  docker logs stack-e2e-registry',
+  '  exit 1',
+  'fi',
+  'echo "STACK_E2E_REGISTRY=localhost:5000" >> "$GITHUB_ENV"',
+) }; // Start a local OCI registry
+const XFS = { if: "runner.os == 'Linux'", 'timeout-minutes': 10, env: { STACK_TEST_BINARY: '${{ github.workspace }}/dist-bin/stack', STACK_REQUIRE_PGTEMPLATE: '1', STACK_PGTEMPLATE_CLONE: 'reflink' }, run: script(
+  'if ! command -v mkfs.xfs >/dev/null; then',
+  '  sudo apt-get update -qq && sudo apt-get install -yqq xfsprogs',
+  'fi',
+  'image="$RUNNER_TEMP/reflink.img" mnt="$RUNNER_TEMP/reflink"',
+  'mounted=false',
+  'cleanup() {',
+  '  local status=$?',
+  '  if [ "$mounted" = true ]; then',
+  '    sudo umount "$mnt" || sudo umount -l "$mnt" || exit 1',
+  '  fi',
+  '  rm -f "$image" || exit 1',
+  '  exit "$status"',
+  '}',
+  'trap cleanup EXIT',
+  'truncate -s 1G "$image"',
+  'mkfs.xfs -q -f -m reflink=1 "$image"',
+  'mkdir -p "$mnt"',
+  'sudo mount -o loop "$image" "$mnt"',
+  'mounted=true',
+  'sudo chown "$(id -u):$(id -g)" "$mnt"',
+  'findmnt -no FSTYPE,OPTIONS "$mnt"',
+  "sudo xfs_info \"$mnt\" | grep -o 'reflink=1'",
+  'STACK_PGTEMPLATE_DIR="$mnt" cargo +1.93.1 test --locked --test pg_template_preset -- --nocapture',
+  'STACK_SNAPSHOT_TEST_DIR="$mnt" STACK_SNAPSHOT_CLONE=reflink \\',
+  '  cargo +1.93.1 test --locked --test data_lifecycle -- snapshot_copies_say_how_they_were_made_and_warn_of_a_full_copy --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/snapshot-reflink.log"',
+  "grep -q 'test result: ok. 1 passed' \"$RUNNER_TEMP/snapshot-reflink.log\"",
+) }; // Postgres template clone and snapshot on XFS with reflink (FICLONE)
+const NAMESPACES = { if: "runner.os == 'Linux'", 'timeout-minutes': 10, env: { STACK_REQUIRE_LINUX_NAMESPACES: '1' }, run: script(
+  'restricted=$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo absent)',
+  'echo "kernel $(uname -r); apparmor_restrict_unprivileged_userns=$restricted"',
+  'if [ "$restricted" = 1 ]; then sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0; fi',
+  'cargo +1.93.1 test --locked --test linux_namespaces -- --nocapture',
+  'cargo +1.93.1 test --locked --lib -- process::tests::linux_pid1_deferred_shutdown_exits_128_plus_signal_with_single_warning --exact --nocapture',
+) }; // Real bind mounts and PID namespace visibility (Linux namespaces)
+// The steps only Linux legs run; every leg runs every other step of its job.
+const LINUX_ONLY = [MUSL, CLIPPY_MUSL, REGISTRY, XFS, NAMESPACES];
 const STEPS = {
   checks: [
     CHECKOUT,
     SETUP_NODE,
     RUST_FOR_TARGET,
     MUSL,
-    { run: 'node --test tests/*.test.mjs' },
-    { run: 'cargo +1.93.1 clippy --locked --all-targets -- -D warnings' },
-    { if: "runner.os == 'Linux'", run: 'cargo +1.93.1 clippy --locked --all-targets --target "$TARGET" -- -D warnings' },
-    { run: 'cargo +1.93.1 test --locked --all-targets' },
+    { run: 'node --test tests/*.test.mjs', 'timeout-minutes': 5 },
+    { run: 'cargo +1.93.1 clippy --locked --all-targets -- -D warnings', 'timeout-minutes': 15 },
+    CLIPPY_MUSL,
+    { run: 'cargo +1.93.1 test --locked --all-targets', 'timeout-minutes': 15 },
   ],
   build: [
     CHECKOUT,
     SETUP_NODE,
     RUST_FOR_TARGET,
     MUSL,
-    { env: { MACOSX_DEPLOYMENT_TARGET: '13.0' }, run: 'cargo +1.93.1 build --locked --release --target "$TARGET"' },
-    { run: 'node scripts/artifact.mjs "$PLATFORM" "target/$TARGET/release/stack"' },
-    { uses: 'actions/upload-artifact', with: { name: 'native-${{ matrix.platform }}', path: 'artifacts/${{ matrix.platform }}/', 'if-no-files-found': 'error', 'retention-days': 7 } },
+    { 'timeout-minutes': 15, env: { MACOSX_DEPLOYMENT_TARGET: '13.0' }, run: 'cargo +1.93.1 build --locked --release --target "$TARGET"' },
+    { 'timeout-minutes': 5, run: 'node scripts/artifact.mjs "$PLATFORM" "target/$TARGET/release/stack"' },
+    { uses: UPLOAD_ACTION, 'timeout-minutes': 5, with: { name: 'native-${{ matrix.platform }}', path: 'artifacts/${{ matrix.platform }}/', 'if-no-files-found': 'error', 'retention-days': 7 } },
   ],
   services: [
     CHECKOUT,
-    { uses: 'actions/download-artifact', with: { name: 'native-${{ matrix.platform }}', path: 'dist-bin' } },
-    { env: { PLATFORM: '${{ matrix.platform }}' }, run: script(
+    { uses: DOWNLOAD_ACTION, 'timeout-minutes': 5, with: { name: 'native-${{ matrix.platform }}', path: 'dist-bin' } },
+    { 'timeout-minutes': 1, env: { PLATFORM: '${{ matrix.platform }}' }, run: script(
       'chmod +x dist-bin/stack',
       'info=dist-bin/build-info.json',
       'test "$(jq -r .platform "$info")" = "$PLATFORM"',
@@ -441,8 +512,8 @@ const STEPS = {
       'dist-bin/stack --version',
       'mkdir -p "$RUNNER_TEMP/evidence/smoke" "$RUNNER_TEMP/evidence/scenarios"',
     ) }, // Verify the packaged binary is the one built from this commit
-    { env: { STACK_SMOKE_EVIDENCE: '${{ runner.temp }}/evidence/smoke', STACK_SMOKE_SECONDS: '660' }, run: 'bash tests/e2e/clean-machine.sh dist-bin/stack' }, // Clean-machine smoke (setup, doctor, compile --locked, up, exec and run, down)
-    { env: { MISE_PLATFORM: '${{ matrix.mise }}', MISE_SHA256: '${{ matrix.mise_sha256 }}' }, run: script(
+    { 'timeout-minutes': 25, env: { STACK_SMOKE_EVIDENCE: '${{ runner.temp }}/evidence/smoke', STACK_SMOKE_SECONDS: '660' }, run: 'bash tests/e2e/clean-machine.sh dist-bin/stack' }, // Clean-machine smoke (setup, doctor, compile --locked, up, exec and run, down)
+    { 'timeout-minutes': 5, env: { MISE_PLATFORM: '${{ matrix.mise }}', MISE_SHA256: '${{ matrix.mise_sha256 }}' }, run: script(
       "version=$(sed -n 's/^pub const MISE_VERSION: &str = \"\\(.*\\)\";$/\\1/p' src/setup.rs)",
       'test -n "$version"',
       'scripts/ci/fetch-verified.sh "https://github.com/jdx/mise/releases/download/v$version/mise-v$version-$MISE_PLATFORM.tar.gz" "$MISE_SHA256" "$RUNNER_TEMP/mise.tgz"',
@@ -452,33 +523,18 @@ const STEPS = {
       'echo "$RUNNER_TEMP/mise/bin" >> "$GITHUB_PATH"',
     ) }, // Install pinned mise
     SETUP_NODE,
-    { run: 'STACK_TEST_MISE="$(command -v mise)" STACK_TEST_BINARY="$PWD/dist-bin/stack" node --test tests/provider-boundary.test.mjs' }, // Verify real mise configuration isolation
-    { if: 'matrix.registry', run: script(
-      'docker run -d --name stack-e2e-registry -p 127.0.0.1:5000:5000 registry:2.8.3',
-      'ready=false',
-      'for _ in $(seq 1 30); do',
-      '  if curl --connect-timeout 2 --max-time 3 -fsS http://127.0.0.1:5000/v2/; then',
-      '    ready=true',
-      '    break',
-      '  fi',
-      '  sleep 1',
-      'done',
-      'if [ "$ready" != true ]; then',
-      '  docker logs stack-e2e-registry',
-      '  exit 1',
-      'fi',
-      'echo "STACK_E2E_REGISTRY=localhost:5000" >> "$GITHUB_ENV"',
-    ) }, // Start a local OCI registry
-    { env: { STACK_E2E_RESULTS: '${{ runner.temp }}/evidence/e2e-results.jsonl', STACK_E2E_EVIDENCE: '${{ runner.temp }}/evidence/scenarios' }, run: 'bash tests/e2e/native.sh dist-bin/stack' },
-    { if: 'always()', run: 'cat "$RUNNER_TEMP/evidence/e2e-results.jsonl" || true' },
-    { env: { MISE_YES: '1' }, run: script(
+    { 'timeout-minutes': 5, run: 'STACK_TEST_MISE="$(command -v mise)" STACK_TEST_BINARY="$PWD/dist-bin/stack" node --test tests/provider-boundary.test.mjs' }, // Verify real mise configuration isolation
+    REGISTRY,
+    { 'timeout-minutes': 25, env: { STACK_E2E_RESULTS: '${{ runner.temp }}/evidence/e2e-results.jsonl', STACK_E2E_EVIDENCE: '${{ runner.temp }}/evidence/scenarios' }, run: 'bash tests/e2e/native.sh dist-bin/stack' },
+    { if: 'always()', 'timeout-minutes': 1, run: 'cat "$RUNNER_TEMP/evidence/e2e-results.jsonl" || true' },
+    { 'timeout-minutes': 15, env: { MISE_YES: '1' }, run: script(
       'rustup toolchain install 1.93.1 --profile minimal',
       'mise install postgres@17 redis@8',
       'cargo +1.93.1 test --locked --no-run --lib --test worktree_isolation --test pg_template_preset --test data_lifecycle --test linux_namespaces',
     ) }, // Install Rust, Postgres 17 and Redis 8 for the packaged-binary tests
-    { env: { STACK_TEST_BINARY: '${{ github.workspace }}/dist-bin/stack', STACK_REQUIRE_WORKTREE_ISOLATION: '1' }, run: 'cargo +1.93.1 test --locked --test worktree_isolation -- --nocapture' }, // Real multi-worktree isolation against the packaged binary
-    { env: { STACK_TEST_BINARY: '${{ github.workspace }}/dist-bin/stack', STACK_REQUIRE_PGTEMPLATE: '1', STACK_PGTEMPLATE_CLONE: '${{ matrix.clone }}' }, run: 'cargo +1.93.1 test --locked --test pg_template_preset -- --nocapture' }, // Postgres template clone on the runner's filesystem (${{ matrix.clone }})
-    { env: { STACK_TEST_BINARY: '${{ github.workspace }}/dist-bin/stack', STACK_SNAPSHOT_CLONE: '${{ matrix.clone }}' }, run: script(
+    { 'timeout-minutes': 15, env: { STACK_TEST_BINARY: '${{ github.workspace }}/dist-bin/stack', STACK_REQUIRE_WORKTREE_ISOLATION: '1' }, run: 'cargo +1.93.1 test --locked --test worktree_isolation -- --nocapture' }, // Real multi-worktree isolation against the packaged binary
+    { 'timeout-minutes': 10, env: { STACK_TEST_BINARY: '${{ github.workspace }}/dist-bin/stack', STACK_REQUIRE_PGTEMPLATE: '1', STACK_PGTEMPLATE_CLONE: '${{ matrix.clone }}' }, run: 'cargo +1.93.1 test --locked --test pg_template_preset -- --nocapture' }, // Postgres template clone on the runner's filesystem (${{ matrix.clone }})
+    { 'timeout-minutes': 10, env: { STACK_TEST_BINARY: '${{ github.workspace }}/dist-bin/stack', STACK_SNAPSHOT_CLONE: '${{ matrix.clone }}' }, run: script(
       'if [ "$RUNNER_OS" = Linux ]; then',
       '  fs=$(findmnt -no FSTYPE -T "${TMPDIR:-/tmp}")',
       '  echo "fixture filesystem: $fs"',
@@ -487,62 +543,29 @@ const STEPS = {
       'cargo +1.93.1 test --locked --test data_lifecycle -- snapshot_copies_say_how_they_were_made_and_warn_of_a_full_copy --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/snapshot-copy.log"',
       "grep -q 'test result: ok. 1 passed' \"$RUNNER_TEMP/snapshot-copy.log\"",
     ) }, // Snapshot copy on the runner's filesystem (${{ matrix.clone }})
-    { if: "runner.os == 'Linux'", env: { STACK_TEST_BINARY: '${{ github.workspace }}/dist-bin/stack', STACK_REQUIRE_PGTEMPLATE: '1', STACK_PGTEMPLATE_CLONE: 'reflink' }, run: script(
-      'if ! command -v mkfs.xfs >/dev/null; then',
-      '  sudo apt-get update -qq && sudo apt-get install -yqq xfsprogs',
-      'fi',
-      'image="$RUNNER_TEMP/reflink.img" mnt="$RUNNER_TEMP/reflink"',
-      'mounted=false',
-      'cleanup() {',
-      '  local status=$?',
-      '  if [ "$mounted" = true ]; then',
-      '    sudo umount "$mnt" || sudo umount -l "$mnt" || exit 1',
-      '  fi',
-      '  rm -f "$image" || exit 1',
-      '  exit "$status"',
-      '}',
-      'trap cleanup EXIT',
-      'truncate -s 1G "$image"',
-      'mkfs.xfs -q -f -m reflink=1 "$image"',
-      'mkdir -p "$mnt"',
-      'sudo mount -o loop "$image" "$mnt"',
-      'mounted=true',
-      'sudo chown "$(id -u):$(id -g)" "$mnt"',
-      'findmnt -no FSTYPE,OPTIONS "$mnt"',
-      "sudo xfs_info \"$mnt\" | grep -o 'reflink=1'",
-      'STACK_PGTEMPLATE_DIR="$mnt" cargo +1.93.1 test --locked --test pg_template_preset -- --nocapture',
-      'STACK_SNAPSHOT_TEST_DIR="$mnt" STACK_SNAPSHOT_CLONE=reflink \\',
-      '  cargo +1.93.1 test --locked --test data_lifecycle -- snapshot_copies_say_how_they_were_made_and_warn_of_a_full_copy --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/snapshot-reflink.log"',
-      "grep -q 'test result: ok. 1 passed' \"$RUNNER_TEMP/snapshot-reflink.log\"",
-    ) }, // Postgres template clone and snapshot on XFS with reflink (FICLONE)
-    { if: "runner.os == 'Linux'", env: { STACK_REQUIRE_LINUX_NAMESPACES: '1' }, run: script(
-      'restricted=$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo absent)',
-      'echo "kernel $(uname -r); apparmor_restrict_unprivileged_userns=$restricted"',
-      'if [ "$restricted" = 1 ]; then sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0; fi',
-      'cargo +1.93.1 test --locked --test linux_namespaces -- --nocapture',
-      'cargo +1.93.1 test --locked --lib -- process::tests::linux_pid1_deferred_shutdown_exits_128_plus_signal_with_single_warning --exact --nocapture',
-    ) }, // Real bind mounts and PID namespace visibility (Linux namespaces)
-    { if: 'always()', uses: 'actions/upload-artifact', with: { name: 'services-evidence-${{ matrix.platform }}', path: '${{ runner.temp }}/evidence/', 'if-no-files-found': 'warn', 'retention-days': 7 } },
+    XFS,
+    NAMESPACES,
+    { if: 'always()', uses: UPLOAD_ACTION, 'timeout-minutes': 5, with: { name: 'services-evidence-${{ matrix.platform }}', path: '${{ runner.temp }}/evidence/', 'if-no-files-found': 'warn', 'retention-days': 7 } },
   ],
   lint: [
     CHECKOUT,
-    { run: 'scripts/ci/lint.sh' },
+    { run: 'scripts/ci/lint.sh', 'timeout-minutes': 8 },
   ],
   dependencies: [
     CHECKOUT,
     RUST,
-    { env: { CARGO: 'cargo +1.93.1' }, run: 'scripts/ci/dependency-policy.sh pinned' },
+    { run: 'scripts/ci/dependency-policy.sh pinned', 'timeout-minutes': 8, env: { CARGO: 'cargo +1.93.1' } },
   ],
   oci: [
     CHECKOUT,
     RUST,
-    { run: 'cargo +1.93.1 build --locked' },
-    { run: 'bash tests/e2e/ci-oci.sh target/debug/stack' },
+    { run: 'cargo +1.93.1 build --locked', 'timeout-minutes': 15 },
+    { run: 'bash tests/e2e/ci-oci.sh target/debug/stack', 'timeout-minutes': 10 },
   ],
   formal: [
     CHECKOUT,
     RUST,
-    { run: script(
+    { 'timeout-minutes': 5, run: script(
       'test -x "$JAVA_HOME_17_X64/bin/java" || { echo "no Java 17 at JAVA_HOME_17_X64=$JAVA_HOME_17_X64" >&2; exit 1; }',
       'echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"',
       '"$JAVA_HOME_17_X64/bin/java" -version',
@@ -550,9 +573,9 @@ const STEPS = {
       '  sudo apt-get update -qq && sudo apt-get install -yqq postgresql-client',
       'fi',
       'psql --version',
-    ) },
-    { run: 'verification/check.sh "$SKILL"' },
-    { if: 'always()', uses: 'actions/upload-artifact', with: { name: 'verification-${{ matrix.skill }}', path: script(
+    ) }, // Require Java 17 and psql
+    { run: 'verification/check.sh "$SKILL"', 'timeout-minutes': 40 },
+    { if: 'always()', uses: UPLOAD_ACTION, 'timeout-minutes': 5, with: { name: 'verification-${{ matrix.skill }}', path: script(
       'target/verification/${{ matrix.skill }}.*/',
       '!target/verification/**/*.states',
       '!target/verification/**/*.states/**',
@@ -561,8 +584,8 @@ const STEPS = {
   package: [
     CHECKOUT,
     SETUP_NODE,
-    { uses: 'actions/download-artifact', with: { pattern: 'native-*', path: 'downloads' } },
-    { env: { RELEASE_TAG: "${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}" }, run: script(
+    { uses: DOWNLOAD_ACTION, 'timeout-minutes': 5, with: { pattern: 'native-*', path: 'downloads' } },
+    { 'timeout-minutes': 5, env: { RELEASE_TAG: "${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}" }, run: script(
       'mkdir artifacts',
       'for platform in linux-x64 linux-arm64 darwin-x64 darwin-arm64; do',
       '  mv "downloads/native-$platform" "artifacts/$platform"',
@@ -570,32 +593,154 @@ const STEPS = {
       'node scripts/package.mjs',
       'mkdir dist',
       'npm pack ./npm --pack-destination dist --ignore-scripts',
-    ) },
-    { uses: 'actions/upload-artifact', with: { name: 'npm-package', path: 'dist/*.tgz', 'if-no-files-found': 'error', 'retention-days': 30 } },
+    ) }, // Assemble checked binaries
+    { uses: UPLOAD_ACTION, 'timeout-minutes': 5, with: { name: 'npm-package', path: 'dist/*.tgz', 'if-no-files-found': 'error', 'retention-days': 30 } },
   ],
   install: [
     CHECKOUT,
     SETUP_NODE,
-    { uses: 'actions/download-artifact', with: { name: 'npm-package', path: 'dist' } },
-    { run: 'node scripts/smoke-install.mjs dist/*.tgz' },
+    { uses: DOWNLOAD_ACTION, 'timeout-minutes': 5, with: { name: 'npm-package', path: 'dist' } },
+    { run: 'node scripts/smoke-install.mjs dist/*.tgz', 'timeout-minutes': 5 },
   ],
   verdict: [
-    { env: { NEEDS: '${{ toJSON(needs) }}' }, run: script(
+    // Its id, verdict, is the one the job's outputs read (checked below).
+    { 'timeout-minutes': 1, env: { NEEDS: '${{ toJSON(needs) }}' }, run: script(
       'jq -r \'to_entries[] | "\\(.key): \\(.value.result)"\' <<<"$NEEDS"',
       'if ! jq -e -s \'length == 1 and (.[0] | type == "object" and length > 0 and all(.[]; .result == "success"))\' <<<"$NEEDS" >/dev/null; then exit 1; fi',
       'echo verdict=passed >> "$GITHUB_OUTPUT"',
     ) },
   ],
+  // ci.yml's "CI passed".
+  required: [
+    { 'timeout-minutes': 5, run: script(
+      'echo "validate: $RESULT, verdict: ${VERDICT:-none}"',
+      'test "$RESULT" = success',
+      'test "$VERDICT" = passed',
+    ), env: { RESULT: '${{ needs.validate.result }}', VERDICT: '${{ needs.validate.outputs.verdict }}' } },
+  ],
 };
-// The table each validation job's steps must match.
-const stepsFor = name => STEPS[name.replace(/^(build|services)-.*$/, '$1')];
-// A step as the table holds it.
+// A step as the table holds it: everything but its display name and id.
 const content = step => {
-  const { name, id, 'timeout-minutes': timeout, ...rest } = step;
-  return rest.uses === undefined ? rest : { ...rest, uses: rest.uses.replace(/@.*/, '') };
+  const { name, id, ...rest } = step;
+  return rest;
 };
 
-// Each validation job's environment for a matrix leg, evaluated: no job has one but these.
+const READ = { contents: 'read' };
+const NATIVE_ENV = { TARGET: '${{ matrix.target }}', PLATFORM: '${{ matrix.platform }}' };
+const nativeRow = platform => ({ runner: native[platform].runner, platform, target: native[platform].target });
+// Each Services leg's matrix row beyond its runner and platform. The mise builds and checksums
+// are also checked against src/setup.rs's below.
+const SERVICES = {
+  'linux-x64': { mise: 'linux-x64-musl', mise_sha256: 'f7530faed716ec24457609c0278618770a1b4b8f856b61686ac685c148e3ffd1', registry: true, clone: 'copy' },
+  'linux-arm64': { mise: 'linux-arm64-musl', mise_sha256: '581eff012396884044ba97b9e30c446492d2ee40bbf78388eecc0fc17973856d', registry: true, clone: 'copy' },
+  'darwin-arm64': { mise: 'macos-arm64', mise_sha256: 'b3539de1a9823505269481b71d09a9cf86e141c63ebfc6101b3cf561766a83e8', registry: false, clone: 'clonefile' },
+};
+const buildJob = platform => ({
+  permissions: READ, name: 'Build (${{ matrix.platform }})', strategy: { matrix: { include: [nativeRow(platform)] } },
+  'runs-on': '${{ matrix.runner }}', 'timeout-minutes': 25, env: NATIVE_ENV, steps: STEPS.build,
+});
+const servicesJob = platform => ({
+  permissions: READ, needs: `build-${platform}`, name: 'Services (${{ matrix.platform }})',
+  strategy: { matrix: { include: [{ runner: native[platform].runner, platform, ...SERVICES[platform] }] } },
+  'runs-on': '${{ matrix.runner }}', 'timeout-minutes': 75, steps: STEPS.services,
+});
+// Each workflow in full, every key at every level: nothing else may be set. Folded scalars are
+// pinned as the reader folds them, their lines joined by spaces.
+const PINNED = {
+  'ci.yml': {
+    name: 'CI',
+    on: { push: { branches: ['main'] }, pull_request: null, workflow_dispatch: null },
+    permissions: {},
+    concurrency: {
+      group: [
+        'ci-${{',
+        "github.event_name == 'pull_request' && format('pr-{0}', github.ref)",
+        "|| github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/') && github.ref != 'refs/heads/main' && format('dispatch-{0}', github.ref)",
+        "|| format('run-{0}', github.run_id)",
+        '}}',
+      ].join(' '),
+      'cancel-in-progress': [
+        '${{',
+        "github.event_name == 'pull_request'",
+        "|| github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/') && github.ref != 'refs/heads/main'",
+        '}}',
+      ].join(' '),
+    },
+    jobs: {
+      validate: { permissions: READ, uses: '$/.github/workflows/validate.yml' },
+      required: {
+        name: 'CI passed', permissions: {}, if: '${{ always() && !cancelled() }}', needs: 'validate',
+        'runs-on': 'ubuntu-24.04', 'timeout-minutes': 5, steps: STEPS.required,
+      },
+    },
+  },
+  'validate.yml': {
+    name: 'Validate and package',
+    on: { workflow_call: { outputs: { verdict: { description: '`passed` when every job in this workflow succeeded (job verdict)', value: '${{ jobs.verdict.outputs.verdict }}' } } } },
+    permissions: {},
+    jobs: {
+      lint: { name: 'Workflow and script lint', permissions: READ, 'runs-on': 'ubuntu-24.04', 'timeout-minutes': 10, steps: STEPS.lint },
+      dependencies: { name: 'Dependency policy', permissions: READ, 'runs-on': 'ubuntu-24.04', 'timeout-minutes': 10, steps: STEPS.dependencies },
+      checks: {
+        permissions: READ, name: 'Checks (${{ matrix.platform }})',
+        strategy: { 'fail-fast': false, matrix: { include: platforms.map(nativeRow) } },
+        'runs-on': '${{ matrix.runner }}', 'timeout-minutes': 35, env: NATIVE_ENV, steps: STEPS.checks,
+      },
+      'build-linux-x64': buildJob('linux-x64'),
+      'build-linux-arm64': buildJob('linux-arm64'),
+      'build-darwin-x64': buildJob('darwin-x64'),
+      'build-darwin-arm64': buildJob('darwin-arm64'),
+      oci: { permissions: READ, 'runs-on': 'ubuntu-24.04', 'timeout-minutes': 15, steps: STEPS.oci },
+      formal: {
+        permissions: READ, name: 'Formal verification (${{ matrix.skill }})',
+        strategy: { 'fail-fast': false, matrix: { skill: ['pgtemplate', 'session', 'snapshot', 'endpoints', 'bundles', 'ports-mcp'] } },
+        'runs-on': 'ubuntu-24.04', 'timeout-minutes': 50,
+        env: { SKILL: '${{ matrix.skill }}', CARGO: 'cargo +1.93.1', CARGO_BUILD_JOBS: '4', STACK_REQUIRE_PSQL: '1' },
+        steps: STEPS.formal,
+      },
+      'services-linux-x64': servicesJob('linux-x64'),
+      'services-linux-arm64': servicesJob('linux-arm64'),
+      'services-darwin-arm64': servicesJob('darwin-arm64'),
+      package: {
+        permissions: READ, needs: ['build-linux-x64', 'build-linux-arm64', 'build-darwin-x64', 'build-darwin-arm64'],
+        'runs-on': 'ubuntu-24.04', 'timeout-minutes': 10, steps: STEPS.package,
+      },
+      install: {
+        permissions: READ, needs: ['package', 'services-darwin-arm64'], if: "${{ !cancelled() && needs.package.result == 'success' }}",
+        strategy: { 'fail-fast': false, matrix: { runner: ['ubuntu-24.04', 'ubuntu-24.04-arm', 'macos-15-intel', 'macos-15'] } },
+        'runs-on': '${{ matrix.runner }}', 'timeout-minutes': 10, steps: STEPS.install,
+      },
+      verdict: {
+        name: 'Every validation job passed', permissions: {}, if: '${{ !cancelled() }}',
+        needs: ['lint', 'dependencies', 'checks', 'build-linux-x64', 'build-linux-arm64', 'build-darwin-x64', 'build-darwin-arm64', 'oci', 'formal', 'services-linux-x64', 'services-linux-arm64', 'services-darwin-arm64', 'package', 'install'],
+        'runs-on': 'ubuntu-24.04', 'timeout-minutes': 5, outputs: { verdict: '${{ steps.verdict.outputs.verdict }}' }, steps: STEPS.verdict,
+      },
+    },
+  },
+};
+
+// actual equals expected exactly: the same keys at every level (none missing, none extra), the
+// same array lengths, and the same scalars (===, so 5 is not '5'). Fails naming where.
+function pin(actual, expected, where) {
+  if (expected === null || typeof expected !== 'object') {
+    assert.equal(actual, expected, where);
+    return;
+  }
+  assert.ok(actual !== null && typeof actual === 'object' && Array.isArray(actual) === Array.isArray(expected),
+    `${where}: ${JSON.stringify(actual)}, expected ${JSON.stringify(expected)}`);
+  if (Array.isArray(expected)) {
+    assert.equal(actual.length, expected.length, `${where}: ${JSON.stringify(actual)}, expected ${JSON.stringify(expected)}`);
+    expected.forEach((e, i) => pin(actual[i], e, `${where}[${i}]`));
+    return;
+  }
+  assert.deepEqual(Object.keys(actual).sort(), Object.keys(expected).sort(), `${where}: its keys`);
+  for (const key of Object.keys(expected)) pin(actual[key], expected[key], `${where}.${key}`);
+}
+// A step's label in failure messages: its name, id, action or first line.
+const label = step => step.name ?? step.id ?? step.uses ?? String(step.run).split('\n')[0];
+
+// Each validation job's environment for a matrix leg, evaluated: an additional check on the raw
+// text pinned above.
 const JOB_ENV = {
   checks: leg => ({ TARGET: native[leg.platform].target, PLATFORM: leg.platform }),
   build: leg => ({ TARGET: native[leg.platform].target, PLATFORM: leg.platform }),
@@ -636,6 +781,8 @@ test('the reader refuses YAML it does not understand', () => {
   assert.deepEqual(Object.keys(readYaml('jobs:\n  constructor: 1\n  toString: 2\n  hasOwnProperty: 3\n  lint: 4\n', 'keys').jobs), ['constructor', 'toString', 'hasOwnProperty', 'lint']);
   assert.deepEqual(Object.keys(readYaml('a: { constructor: 1, toString: 2 }\n', 'flow keys').a), ['constructor', 'toString']);
   for (const [why, source] of refuses) assert.throws(() => readYaml(source, why), Error, why);
+  // Only spaces are trimmed: a no-break space stays in the value.
+  assert.deepEqual(readYaml('a: [main\u00a0, b ]\nc: d\u00a0 \ne: f # g\n', 'no-break space'), { a: ['main\u00a0', 'b'], c: 'd\u00a0', e: 'f' });
   assert.deepEqual(readYaml("a: &x\n  b: 'c''d' # note\n  e: [f, 'g, h']\ni: *x\nj: >-\n  k\n  l\n\n  m\nn: |\n  o\n  p\nq:\n  - &y\n    r: 1\n  - *y\n  - { s: true, t: null }\n", 'fixture'),
     { a: { b: "c'd", e: ['f', 'g, h'] }, i: { b: "c'd", e: ['f', 'g, h'] }, j: 'k l\nm', n: 'o\np\n', q: [{ r: 1 }, { r: 1 }, { s: true, t: null }] });
 });
@@ -715,7 +862,7 @@ test('a matrix with several legs runs them all to the end', () => {
   }
 });
 
-test('the services jobs install the mise builds stack setup installs, by the same checksums, and run every scenario', () => {
+test('the services jobs install the mise builds stack setup installs, by the same checksums', () => {
   const setup = readFileSync('src/setup.rs', 'utf8');
   const assets = Object.fromEntries([...setup.matchAll(/\("(linux|macos)", "(\w+)"\) => Some\(\("([\w-]+)", "([0-9a-f]{64})"\)\)/g)]
     .map(([, os, arch, asset, sha]) => [`${os === 'macos' ? 'darwin' : 'linux'}-${arch === 'x86_64' ? 'x64' : 'arm64'}`, { asset, sha }]));
@@ -735,54 +882,16 @@ test('the services jobs install the mise builds stack setup installs, by the sam
     if (linux(platform)) assert.match(leg.mise, /-musl$/, `${platform}: the static build`);
     assert.equal(leg.registry, linux(platform), `${name}: a registry where Docker provides one`);
     assert.equal(leg.clone, linux(platform) ? 'copy' : 'clonefile', `${name}: clone path`);
-    assert.deepEqual(ran(name, job, leg), [
-      'actions/checkout',
-      'actions/download-artifact',
-      'Verify the packaged binary is the one built from this commit',
-      'bash tests/e2e/clean-machine.sh dist-bin/stack',
-      'Install pinned mise',
-      'actions/setup-node',
-      'STACK_TEST_MISE="$(command -v mise)" STACK_TEST_BINARY="$PWD/dist-bin/stack" node --test tests/provider-boundary.test.mjs',
-      ...(linux(platform) ? ['Start a local OCI registry'] : []),
-      'bash tests/e2e/native.sh dist-bin/stack',
-      'cat "$RUNNER_TEMP/evidence/e2e-results.jsonl" || true',
-      'Install Rust, Postgres 17 and Redis 8 for the packaged-binary tests',
-      'cargo +1.93.1 test --locked --test worktree_isolation -- --nocapture',
-      'cargo +1.93.1 test --locked --test pg_template_preset -- --nocapture',
-      "Snapshot copy on the runner's filesystem (${{ matrix.clone }})",
-      ...(linux(platform) ? ['Postgres template clone and snapshot on XFS with reflink (FICLONE)', 'Real bind mounts and PID namespace visibility (Linux namespaces)'] : []),
-      'actions/upload-artifact',
-    ], `${name}: the steps that run`);
-    const setupNode = job.steps.find(step => step.uses?.startsWith('actions/setup-node@'));
-    assert.equal(setupNode.with['node-version'], '24.16.0');
   }
 });
 
 test('every platform runs every check, and builds its release binary once for package', () => {
-  const rust = 'rustup toolchain install 1.93.1 --profile minimal --component clippy --target "$TARGET"';
-  const setup = platform => ['actions/checkout', 'actions/setup-node', rust, ...(linux(platform) ? ['Install musl toolchain'] : [])];
-  // The platform's environment, evaluated for a leg: exactly its target and platform.
-  const environment = (name, job, leg, platform) => {
-    assert.ok(job.env && typeof job.env === 'object', `${name}: env`);
-    const env = Object.fromEntries(Object.entries(job.env).map(([k, v]) => [k, interpolate(v, { matrix: leg })]));
-    assert.deepEqual(env, { TARGET: native[platform].target, PLATFORM: platform }, `${name} (${platform}): environment`);
-  };
-
   const checks = validate.jobs.checks;
   assert.deepEqual(legs('checks', checks).map(leg => leg.platform), platforms, 'checks platforms');
   for (const leg of legs('checks', checks)) {
     assert.equal(runner('checks', checks, leg), native[leg.platform].runner, `checks (${leg.platform}): runner`);
-    environment('checks', checks, leg, leg.platform);
-    assert.deepEqual(ran('checks', checks, leg), [
-      ...setup(leg.platform),
-      'node --test tests/*.test.mjs',
-      'cargo +1.93.1 clippy --locked --all-targets -- -D warnings',
-      ...(linux(leg.platform) ? ['cargo +1.93.1 clippy --locked --all-targets --target "$TARGET" -- -D warnings'] : []),
-      'cargo +1.93.1 test --locked --all-targets',
-    ], `checks (${leg.platform}): the steps that run`);
   }
-  const musl = checks.steps.find(step => step.name === 'Install musl toolchain');
-  assert.match(musl.run, /^sudo timeout -k 10 90 apt-get -qq install -y --no-download musl-tools$/m);
+  assert.match(MUSL.run, /^sudo timeout -k 10 90 apt-get -qq install -y --no-download musl-tools$/m);
 
   const builds = Object.keys(validate.jobs).filter(name => name.startsWith('build'));
   assert.deepEqual(builds, platforms.map(p => `build-${p}`));
@@ -793,13 +902,6 @@ test('every platform runs every check, and builds its release binary once for pa
     assert.equal(more.length, 0, `${name}: one leg`);
     assert.equal(leg.platform, platform, `${name}: its platform`);
     assert.equal(runner(name, job, leg), native[platform].runner, `${name}: runner`);
-    environment(name, job, leg, platform);
-    assert.deepEqual(ran(name, job, leg), [
-      ...setup(platform),
-      'cargo +1.93.1 build --locked --release --target "$TARGET"',
-      'node scripts/artifact.mjs "$PLATFORM" "target/$TARGET/release/stack"',
-      'actions/upload-artifact',
-    ], `${name}: the steps that run`);
     const build = job.steps.find(step => step.run === 'cargo +1.93.1 build --locked --release --target "$TARGET"');
     assert.deepEqual(build.env, { MACOSX_DEPLOYMENT_TARGET: '13.0' }, `${name}: build environment`);
     const upload = job.steps.find(step => step.uses?.startsWith('actions/upload-artifact@'));
@@ -808,21 +910,54 @@ test('every platform runs every check, and builds its release binary once for pa
     assert.equal(upload.with['if-no-files-found'], 'error');
     assert.doesNotMatch(JSON.stringify(job.steps), /actions\/cache|nextest|CARGO_PROFILE/, `${name}: built as the release always was`);
   }
-  assert.deepEqual(needsOf(validate.jobs.package).sort(), builds.slice().sort(), 'package waits for every build and nothing else');
+  assert.deepEqual(needsOf(validate.jobs.package).toSorted(), builds.toSorted(), 'package waits for every build and nothing else');
 });
 
-test('every validation job\'s steps are pinned in full, by content', () => {
-  for (const [name, job] of Object.entries(validate.jobs)) {
-    const expected = stepsFor(name);
-    assert.ok(expected, `${name}: no pinned steps; add them to STEPS`);
-    assert.equal(job.steps.length, expected.length, `${name}: step count`);
-    job.steps.forEach((step, i) => assert.deepEqual(content(step), expected[i], `${name}: step ${i + 1} (${step.name ?? stepId(step)})`));
+test('ci.yml and validate.yml are printable ASCII: no look-alike or invisible character in a pinned value', () => {
+  for (const file of Object.keys(PINNED)) {
+    texts[file].split('\n').forEach((line, n) => {
+      const other = line.match(/[^\x20-\x7e]/);
+      assert.equal(other, null, `${file}:${n + 1}: U+${other?.[0].codePointAt(0).toString(16).toUpperCase().padStart(4, '0')}, not printable ASCII`);
+    });
   }
-  // ci.yml passes validate.yml nothing that could change what it tests.
-  assert.deepEqual(Object.keys(workflows['ci.yml'].jobs.validate).sort(), ['permissions', 'uses']);
 });
 
-test('every validation job\'s environment, evaluated per matrix leg', () => {
+test('ci.yml and validate.yml are pinned in full: every key at workflow, job and step level, and its value', () => {
+  assert.deepEqual(Object.keys(PINNED).sort(), ['ci.yml', 'validate.yml']);
+  for (const [file, expected] of Object.entries(PINNED)) {
+    const { jobs, ...workflow } = workflows[file];
+    const { jobs: expectedJobs, ...expectedWorkflow } = expected;
+    // At workflow level: no env, defaults, run-name or anything else the table does not name.
+    pin(workflow, expectedWorkflow, `${file}: the workflow`);
+    assert.deepEqual(Object.keys(jobs).sort(), Object.keys(expectedJobs).sort(), `${file}: its jobs`);
+    for (const [name, job] of Object.entries(jobs)) {
+      const { steps, ...fields } = job;
+      const { steps: expectedSteps, ...expectedFields } = expectedJobs[name];
+      // Every job-level key: runs-on, needs, timeout-minutes, strategy, env, defaults,
+      // permissions, if, continue-on-error, concurrency, outputs, uses, name, and any other.
+      pin(fields, expectedFields, `${file}: job ${name}`);
+      if (expectedSteps === undefined) { assert.equal(steps, undefined, `${file}: job ${name}: steps`); continue; }
+      assert.ok(Array.isArray(steps), `${file}: job ${name}: steps`);
+      assert.equal(steps.length, expectedSteps.length, `${file}: job ${name}: ${steps.length} steps, expected ${expectedSteps.length}: ${steps.map(label).join(', ')}`);
+      steps.forEach((step, i) => pin(content(step), expectedSteps[i], `${file}: job ${name}: step ${i + 1} (${label(step)})`));
+    }
+  }
+});
+
+test('step ids are unique in their job, and every step id an expression references exists', () => {
+  for (const file of Object.keys(PINNED)) {
+    for (const [name, job] of Object.entries(workflows[file].jobs)) {
+      const ids = (job.steps ?? []).filter(step => 'id' in step).map(step => step.id);
+      assert.equal(new Set(ids).size, ids.length, `${file}: job ${name}: duplicate step ids ${ids}`);
+      for (const [, id] of JSON.stringify(job).matchAll(/\bsteps\.([\w-]+)\./g)) {
+        assert.ok(ids.includes(id), `${file}: job ${name}: reads steps.${id}, but no step has id ${id}`);
+      }
+    }
+  }
+  assert.deepEqual(validate.jobs.verdict.steps.map(step => step.id), ['verdict'], 'the verdict job\'s outputs read its step verdict');
+});
+
+test('every validation job\'s environment, evaluated per matrix leg (beside its pinned raw text)', () => {
   for (const [name, job] of Object.entries(validate.jobs)) {
     const expected = JOB_ENV[name.replace(/^build-.*$/, 'build')];
     for (const leg of legs(name, job)) {
@@ -834,40 +969,20 @@ test('every validation job\'s environment, evaluated per matrix leg', () => {
   }
 });
 
-test('every other validation job runs exactly its steps, and every job is pinned step by step', () => {
-  const checkout = 'actions/checkout';
-  const rust = 'rustup toolchain install 1.93.1 --profile minimal';
-  const expected = {
-    lint: [checkout, 'scripts/ci/lint.sh'],
-    dependencies: [checkout, rust, 'scripts/ci/dependency-policy.sh pinned'],
-    oci: [checkout, rust, 'cargo +1.93.1 build --locked', 'bash tests/e2e/ci-oci.sh target/debug/stack'],
-    formal: [checkout, rust, 'Require Java 17 and psql', 'verification/check.sh "$SKILL"', 'actions/upload-artifact'],
-    package: [checkout, 'actions/setup-node', 'actions/download-artifact', 'Assemble checked binaries', 'actions/upload-artifact'],
-    install: [checkout, 'actions/setup-node', 'actions/download-artifact', 'node scripts/smoke-install.mjs dist/*.tgz'],
-    verdict: ['verdict'],
-  };
-  for (const [name, steps] of Object.entries(expected)) {
-    const job = validate.jobs[name];
-    assert.ok(job, `no job ${name}`);
-    for (const leg of legs(name, job)) assert.deepEqual(ran(name, job, leg), steps, `${name}: the steps that run`);
+// Compared by content, so renaming a step fails nothing here either.
+test('every matrix leg runs exactly its job\'s steps: on macOS, all but the Linux-only ones', () => {
+  for (const file of Object.keys(PINNED)) {
+    for (const [name, job] of Object.entries(workflows[file].jobs)) {
+      if (job.uses !== undefined) continue;
+      const steps = PINNED[file].jobs[name]?.steps;
+      assert.ok(steps, `${file}: job ${name} is not pinned`);
+      for (const leg of legs(name, job)) {
+        const os = osOf(runner(name, job, leg));
+        assert.deepEqual(ran(name, job, leg), steps.filter(step => os === 'Linux' || !LINUX_ONLY.includes(step)),
+          `${file}: job ${name} (${JSON.stringify(leg)}, ${os}): the steps that run`);
+      }
+    }
   }
-  // A job added to validate.yml must be pinned here or in the tests above.
-  const pinned = ['checks', ...platforms.map(p => `build-${p}`), 'services-linux-x64', 'services-linux-arm64', 'services-darwin-arm64', ...Object.keys(expected)];
-  assert.deepEqual(Object.keys(validate.jobs).sort(), pinned.sort(), 'every validation job has its steps pinned');
-
-  // package assembles the four checked binaries into the npm-package artifact releases promote.
-  const pkg = validate.jobs.package.steps;
-  assert.equal(pkg.find(step => step.uses?.startsWith('actions/download-artifact@')).with.pattern, 'native-*');
-  const assemble = pkg.find(step => step.name === 'Assemble checked binaries').run.split('\n');
-  for (const line of [
-    'for platform in linux-x64 linux-arm64 darwin-x64 darwin-arm64; do',
-    '  mv "downloads/native-$platform" "artifacts/$platform"',
-    'node scripts/package.mjs',
-    'npm pack ./npm --pack-destination dist --ignore-scripts',
-  ]) assert.ok(assemble.includes(line), `package: ${line}`);
-  const upload = pkg.find(step => step.uses?.startsWith('actions/upload-artifact@')).with;
-  assert.deepEqual([upload.name, upload.path, upload['if-no-files-found']], ['npm-package', 'dist/*.tgz', 'error']);
-  assert.equal(validate.jobs.install.steps.find(step => step.uses?.startsWith('actions/download-artifact@')).with.name, 'npm-package');
 });
 
 test('install waits for macOS Services but runs whatever its result, once package succeeds', () => {
@@ -914,7 +1029,7 @@ test('no run has more than four macOS jobs in progress at once', () => {
 test('"CI passed" requires every validation job to succeed, none skipped', () => {
   const { verdict } = validate.jobs;
   assert.ok(verdict, 'validate.yml has a verdict job');
-  assert.deepEqual(needsOf(verdict).slice().sort(), Object.keys(validate.jobs).filter(name => name !== 'verdict').sort(), 'the verdict waits for every job');
+  assert.deepEqual(needsOf(verdict).toSorted(), Object.keys(validate.jobs).filter(name => name !== 'verdict').sort(), 'the verdict waits for every job');
   assert.equal(condition(verdict.if, { $status: { failed: true } }), true, 'the verdict runs after a failure');
   assert.equal(condition(verdict.if, { $status: { cancelled: true } }), false, 'a cancelled run reports nothing');
   assert.equal(verdict.steps.length, 1);
