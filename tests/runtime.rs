@@ -4756,19 +4756,20 @@ fn accepts(port: u16) -> bool {
     std::net::TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_millis(500)).is_ok()
 }
 
-/// The readiness command the supervisor runs for NATS, run here once: curl gives up after 5
-/// seconds and is killed after 10. Its output goes to files, so nothing it started can keep
-/// this waiting on a pipe; whatever cannot be run or read is said instead of failing here.
+/// The readiness check the supervisor runs for NATS (`stack __http-probe <monitor> /healthz`),
+/// run here once: it gives up after 5 seconds and is killed after 10. Its output goes to files,
+/// so nothing it started can keep this waiting on a pipe; whatever cannot be run or read is said
+/// instead of failing here.
 fn healthz_by_hand(fixture: &Fixture, monitor: u16) -> String {
-    let url = format!("http://127.0.0.1:{monitor}/healthz");
+    let stack = std::env::var("STACK_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_stack").to_string());
     let (out_path, err_path) = (fixture.dir.path().join("healthz-by-hand.out"), fixture.dir.path().join("healthz-by-hand.err"));
     let (out, err) = match (fs::File::create(&out_path), fs::File::create(&err_path)) {
         (Ok(out), Ok(err)) => (out, err),
-        (out, err) => return format!("cannot keep curl's output: {:?} {:?}", out.err(), err.err()),
+        (out, err) => return format!("cannot keep the check's output: {:?} {:?}", out.err(), err.err()),
     };
-    let mut child = match Command::new("curl").args(["-fsS", "--max-time", "5", &url]).stdin(Stdio::null()).stdout(out).stderr(err).spawn() {
+    let mut child = match Command::new(&stack).args(["__http-probe", &monitor.to_string(), "/healthz"]).stdin(Stdio::null()).stdout(out).stderr(err).spawn() {
         Ok(child) => child,
-        Err(e) => return format!("curl could not be run: {e}"),
+        Err(e) => return format!("{stack} could not be run: {e}"),
     };
     let started = Instant::now();
     let status = loop {
@@ -4804,7 +4805,7 @@ fn nats_diagnostics(fixture: &Fixture, (client, monitor): (u16, u16), since: Ins
          supervisor's record: {}\n\
          status over time: [{}]\n\
          client port {client} accepts: {}; monitoring port {monitor} accepts: {}\n\
-         `curl -fsS http://127.0.0.1:{monitor}/healthz` by hand: {}\n\
+         `stack __http-probe {monitor} /healthz` by hand: {}\n\
          its health check answered {} times, the last {:?}; the fake's monitoring port listened: {}; its getfqdn(127.0.0.1) took: {}\n\
          --- logs/queue.log ---\n{}\n--- supervisor.log ---\n{}\n---",
         since.elapsed(),
