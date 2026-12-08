@@ -10,10 +10,12 @@
 //! mise is still the provider: only `stack setup`'s download of mise itself goes through
 //! [`fetch`] and [`archive`] so far, and nothing reads the store yet.
 
-pub mod archive;
+#[cfg_attr(not(test), allow(dead_code, reason = "the store is its other caller, and nothing calls the store until the native install path lands"))]
+pub(crate) mod archive;
 pub mod fetch;
 pub mod platform;
-pub mod store;
+#[cfg_attr(not(test), allow(dead_code, reason = "nothing calls the store until the native install path lands"))]
+pub(crate) mod store;
 
 #[cfg(test)]
 pub(crate) mod testutil;

@@ -9,25 +9,51 @@
 //!   links to a file already extracted into it.
 //! - **Refused:** absolute paths and `..` components (in entry names and hard-link targets),
 //!   symbolic links that are absolute, climb out lexically or, once everything is unpacked,
-//!   resolve outside the tree or nowhere ([`Extractor::finish`]), anything written through a
-//!   link or onto an existing entry, devices, FIFOs, sparse and other special entries, and more
-//!   entries or bytes than [`Limits`] allows.
+//!   climb above the tree at any step of their resolution or resolve nowhere
+//!   ([`Extractor::finish`], [`resolve`]), anything written through a link or onto an existing
+//!   entry, devices, FIFOs, sparse and other special entries, and more entries, file bytes or
+//!   expanded bytes than [`Limits`] allows.
 //! - **Shaped:** `strip` leading components are removed from every name (and hard-link target),
 //!   entries left with nothing are skipped, and with an `include` list only entries under one
 //!   of its paths (after `strip`) are kept.
 //!
+//! The tar reader runs in raw mode: GNU long-name and long-link records and PAX extended headers
+//! are read here, each held to [`MAX_METADATA`] bytes, rather than buffered whole by the reader.
+//! A name described two ways (a GNU long name and a PAX `path`, or a key given twice), a PAX
+//! `size` that disagrees with its header and GNU sparse records are refused, so no other tar
+//! reader can see a different archive in the same bytes.
+//!
 //! Several archives may be unpacked into one tree (a toolchain's components); links are checked
 //! once all are in, when [`Extractor::finish`] is called.
 
+use std::cell::Cell;
 use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{Read, Write};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
 
-/// How an artifact is packed.
+/// Most bytes one GNU long-name or long-link record, or one PAX extended header, may hold.
+/// Linux's `PATH_MAX` is 4,096 bytes, so no usable name comes close, and the PAX headers of tool
+/// archives carry a path, a link path, times, ids and now and then an extended attribute: a few
+/// hundred bytes. Sixteen times `PATH_MAX` leaves room without letting one header ask for much.
+pub(crate) const MAX_METADATA: u64 = 64 * 1024;
+
+/// Expanded bytes allowed per entry on top of the file bytes, as in `oci.rs`: the 512-byte
+/// header and up to 511 bytes of padding, with room to spare for the metadata records. See
+/// [`Limits::expanded`].
+const ENTRY_OVERHEAD: u64 = 8 * 1024;
+
+/// Most symbolic links one resolution follows: Linux's `MAXSYMLINKS`.
+const MAX_HOPS: u32 = 40;
+
+/// How an artifact is packed. More formats come (ZIP for Windows toolchains), so match on it
+/// with that in mind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
-pub enum Format {
+pub(crate) enum Format {
     /// A gzip-compressed tar archive.
     #[serde(rename = "tar.gz")]
     TarGz,
@@ -36,28 +62,10 @@ pub enum Format {
     Bin,
 }
 
-impl Format {
-    /// The name stack.lock records (`tar.gz`, `bin`).
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Format::TarGz => "tar.gz",
-            Format::Bin => "bin",
-        }
-    }
-
-    pub fn parse(name: &str) -> Option<Format> {
-        match name {
-            "tar.gz" => Some(Format::TarGz),
-            "bin" => Some(Format::Bin),
-            _ => None,
-        }
-    }
-}
-
 /// Bounds on what one [`Extractor`] unpacks, across every archive added to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Limits {
-    /// Archive entries read, skipped ones included.
+pub(crate) struct Limits {
+    /// Archive entries read, skipped and metadata ones included.
     pub entries: u64,
     /// Bytes of file content written.
     pub bytes: u64,
@@ -71,9 +79,19 @@ impl Default for Limits {
     }
 }
 
+impl Limits {
+    /// Bytes of decompressed tar stream allowed across every archive: `bytes` plus
+    /// [`ENTRY_OVERHEAD`] for each entry and the end marker. Bodies `strip` or `include` skip and
+    /// metadata records are read through it too, so an archive cannot make the extractor
+    /// decompress much more than it may write.
+    pub(crate) fn expanded(&self) -> u64 {
+        self.bytes.saturating_add(self.entries.saturating_add(1).saturating_mul(ENTRY_OVERHEAD))
+    }
+}
+
 /// How to unpack one artifact.
 #[derive(Debug, Clone, Copy)]
-pub struct Unpack<'a> {
+pub(crate) struct Unpack<'a> {
     pub format: Format,
     /// Leading path components removed from every entry name (archives only).
     pub strip: usize,
@@ -86,7 +104,7 @@ pub struct Unpack<'a> {
 
 /// Why an artifact was not unpacked.
 #[derive(Debug)]
-pub enum Error {
+pub(crate) enum Error {
     /// The archive breaks a rule (see the module documentation).
     Refused(String),
     /// Reading the archive or writing the tree failed.
@@ -120,16 +138,21 @@ fn shown(path: &Path) -> String {
 
 /// What an [`Extractor`] unpacked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Summary {
+pub(crate) struct Summary {
     pub entries: u64,
     pub bytes: u64,
 }
 
 /// Unpacks artifacts into `root`, which the caller created empty and no one else writes.
-pub struct Extractor {
+pub(crate) struct Extractor {
     root: PathBuf,
     limits: Limits,
     done: Summary,
+    /// Decompressed bytes still allowed ([`Limits::expanded`]), shared with the reader of the
+    /// archive being added.
+    expanded: Rc<Cell<u64>>,
+    /// Set by that reader when it runs out, so the read error it caused is reported as such.
+    exceeded: Rc<Cell<bool>>,
     /// Directories under `root` this extractor created or found to be directories (not links).
     /// Nothing else writes the tree, so they stay directories.
     dirs: HashSet<PathBuf>,
@@ -138,14 +161,31 @@ pub struct Extractor {
 }
 
 impl Extractor {
-    pub fn new(root: &Path, limits: Limits) -> Self {
-        Extractor { root: root.to_path_buf(), limits, done: Summary::default(), dirs: HashSet::new(), links: Vec::new() }
+    pub(crate) fn new(root: &Path, limits: Limits) -> Self {
+        Extractor {
+            root: root.to_path_buf(),
+            limits,
+            done: Summary::default(),
+            expanded: Rc::new(Cell::new(limits.expanded())),
+            exceeded: Rc::new(Cell::new(false)),
+            dirs: HashSet::new(),
+            links: Vec::new(),
+        }
     }
 
     /// Unpacks one artifact read from `src`.
-    pub fn add(&mut self, src: impl Read, unpack: &Unpack) -> Result<(), Error> {
+    pub(crate) fn add(&mut self, src: impl Read, unpack: &Unpack) -> Result<(), Error> {
         match unpack.format {
-            Format::TarGz => self.add_tar(flate2::read::GzDecoder::new(src), unpack),
+            Format::TarGz => {
+                let stream = Budget { inner: flate2::read::GzDecoder::new(src), left: self.expanded.clone(), exceeded: self.exceeded.clone() };
+                match self.add_tar(stream, unpack) {
+                    // Whatever failed reading past the budget failed because of it.
+                    Err(Error::Io(_)) if self.exceeded.get() => {
+                        refused(format!("archive expands to more than {} bytes", self.limits.expanded()))
+                    }
+                    other => other,
+                }
+            }
             Format::Bin => {
                 if unpack.strip != 0 || !unpack.include.is_empty() {
                     return refused("a raw executable takes no strip or include");
@@ -161,15 +201,14 @@ impl Extractor {
     }
 
     /// Checks every symbolic link in the tree now that everything is unpacked: each must resolve,
-    /// through any other links, to an entry inside the tree. Returns what was unpacked.
-    pub fn finish(self) -> Result<Summary, Error> {
-        let root = self.root.canonicalize()?;
+    /// step by step through any other links, to an entry inside the tree without climbing above
+    /// it on the way ([`resolve`]). Returns what was unpacked.
+    pub(crate) fn finish(self) -> Result<Summary, Error> {
         for link in &self.links {
-            match self.root.join(link).canonicalize() {
-                Ok(target) if target.starts_with(&root) => {}
-                Ok(_) => return refused(format!("link {} resolves outside the extracted tree", shown(link))),
-                Err(_) => return refused(format!("link {} does not resolve inside the extracted tree", shown(link))),
-            }
+            resolve(&self.root, link).map_err(|e| match e {
+                Error::Refused(why) => Error::Refused(format!("link {} {why}", shown(link))),
+                io => io,
+            })?;
         }
         Ok(self.done)
     }
@@ -189,14 +228,22 @@ impl Extractor {
             .map(|i| relative(Path::new(i)).ok_or_else(|| Error::Refused(format!("include path {} is not relative", shown(Path::new(i))))))
             .collect::<Result<Vec<_>, _>>()?;
         let mut archive = tar::Archive::new(src);
-        for entry in archive.entries()? {
+        let mut pending = Pending::default();
+        for entry in archive.entries()?.raw(true) {
             let mut entry = entry?;
             self.count_entry()?;
             let kind = entry.header().entry_type();
-            if matches!(kind, tar::EntryType::XGlobalHeader | tar::EntryType::XHeader | tar::EntryType::GNULongName | tar::EntryType::GNULongLink) {
+            if let Some(what) = Pending::record_kind(kind) {
+                let size = entry.size();
+                if size > MAX_METADATA {
+                    return refused(format!("archive has a {what} of {size} bytes, more than the {MAX_METADATA} allowed"));
+                }
+                let mut body = Vec::with_capacity(size as usize);
+                (&mut entry).take(MAX_METADATA).read_to_end(&mut body)?;
+                pending.record(kind, what, body)?;
                 continue;
             }
-            let name = entry.path()?.into_owned();
+            let (name, link) = pending.describe(entry.header(), entry.size())?;
             let Some(rel) = relative(&name) else {
                 return refused(format!("entry {} is absolute or climbs out with ..", shown(&name)));
             };
@@ -208,15 +255,15 @@ impl Extractor {
                 tar::EntryType::Directory => self.make_dir(&rel)?,
                 tar::EntryType::Regular | tar::EntryType::Continuous => {
                     let executable = entry.header().mode()? & 0o111 != 0;
-                    let size = entry.header().size()?;
+                    let size = entry.size();
                     self.write_file(&rel, &mut entry, executable, Some(size))?;
                 }
                 tar::EntryType::Symlink => {
-                    let target = entry.link_name()?.ok_or_else(|| Error::Refused(format!("link {} has no target", shown(&rel))))?.into_owned();
+                    let target = link.ok_or_else(|| Error::Refused(format!("link {} has no target", shown(&rel))))?;
                     self.make_symlink(&rel, &target)?;
                 }
                 tar::EntryType::Link => {
-                    let target = entry.link_name()?.ok_or_else(|| Error::Refused(format!("hard link {} has no target", shown(&rel))))?.into_owned();
+                    let target = link.ok_or_else(|| Error::Refused(format!("hard link {} has no target", shown(&rel))))?;
                     let target = relative(&target)
                         .and_then(|t| stripped(&t, unpack.strip))
                         .filter(|t| include.is_empty() || include.iter().any(|i| t.starts_with(i)))
@@ -225,6 +272,9 @@ impl Extractor {
                 }
                 other => return refused(format!("entry {} is a {other:?} entry, which a tool archive may not hold", shown(&rel))),
             }
+        }
+        if !pending.is_empty() {
+            return refused("archive ends with a long-name or PAX record describing an entry that never comes");
         }
         Ok(())
     }
@@ -342,6 +392,198 @@ impl Extractor {
             Err(e) => Err(e.into()),
         }
     }
+}
+
+/// The GNU long-name and long-link records and the PAX extended header read so far for the
+/// entry that follows them.
+#[derive(Default)]
+struct Pending {
+    name: Option<Vec<u8>>,
+    link: Option<Vec<u8>>,
+    pax: Option<Vec<u8>>,
+}
+
+impl Pending {
+    /// What a metadata entry of `kind` is called, if it is one.
+    fn record_kind(kind: tar::EntryType) -> Option<&'static str> {
+        if kind.is_gnu_longname() {
+            Some("GNU long-name record")
+        } else if kind.is_gnu_longlink() {
+            Some("GNU long-link record")
+        } else if kind.is_pax_local_extensions() {
+            Some("PAX extended header")
+        } else if kind.is_pax_global_extensions() {
+            Some("PAX global header")
+        } else {
+            None
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.name.is_none() && self.link.is_none() && self.pax.is_none()
+    }
+
+    /// Keeps a record for the next entry. A global header says nothing Stack uses (it is
+    /// bounded and read like the others, then dropped).
+    fn record(&mut self, kind: tar::EntryType, what: &str, body: Vec<u8>) -> Result<(), Error> {
+        let slot = if kind.is_gnu_longname() {
+            &mut self.name
+        } else if kind.is_gnu_longlink() {
+            &mut self.link
+        } else if kind.is_pax_local_extensions() {
+            &mut self.pax
+        } else {
+            return Ok(());
+        };
+        if slot.is_some() {
+            return refused(format!("archive has two {what}s for one entry"));
+        }
+        *slot = Some(body);
+        Ok(())
+    }
+
+    /// The name and link target of the entry with `header` and `size`, after the records before
+    /// it, which this consumes.
+    fn describe(&mut self, header: &tar::Header, size: u64) -> Result<(PathBuf, Option<PathBuf>), Error> {
+        let mut name = self.name.take().map(trim_nul);
+        let mut link = self.link.take().map(trim_nul);
+        if let Some(pax) = self.pax.take() {
+            let (mut path_set, mut link_set, mut size_set) = (false, false, false);
+            for ext in tar::PaxExtensions::new(&pax) {
+                let ext = ext.map_err(|_| Error::Refused("archive has a malformed PAX extended header".into()))?;
+                let (key, value) = (ext.key_bytes(), ext.value_bytes());
+                let (slot, set, field) = match key {
+                    b"path" => (&mut name, &mut path_set, "path"),
+                    b"linkpath" => (&mut link, &mut link_set, "linkpath"),
+                    b"size" => {
+                        if std::mem::replace(&mut size_set, true) {
+                            return refused("archive's PAX extended header gives size twice");
+                        }
+                        // The reader runs raw and moves on by the header's size, so a PAX size
+                        // that differs would split the archive differently from other readers.
+                        if std::str::from_utf8(value).ok().and_then(|v| v.parse::<u64>().ok()) != Some(size) {
+                            return refused("archive's PAX size disagrees with its entry header");
+                        }
+                        continue;
+                    }
+                    k if k.starts_with(b"GNU.sparse") => return refused("archive has a GNU sparse entry, which a tool archive may not hold"),
+                    _ => continue,
+                };
+                if std::mem::replace(set, true) || slot.is_some() {
+                    return refused(format!("archive gives an entry's {field} twice (PAX and GNU records)"));
+                }
+                *slot = Some(value.to_vec());
+            }
+        }
+        let name = name.unwrap_or_else(|| header.path_bytes().into_owned());
+        let link = link.or_else(|| header.link_name_bytes().map(|l| l.into_owned())).filter(|l| !l.is_empty());
+        let path = |bytes: Vec<u8>| {
+            if bytes.contains(&0) {
+                return refused(format!("entry {} has a NUL byte in its name", shown(Path::new(OsStr::from_bytes(&bytes)))));
+            }
+            Ok(PathBuf::from(OsString::from_vec(bytes)))
+        };
+        Ok((path(name)?, link.map(path).transpose()?))
+    }
+}
+
+/// A GNU long-name record's text without the NULs that end it.
+fn trim_nul(mut bytes: Vec<u8>) -> Vec<u8> {
+    while bytes.last() == Some(&0) {
+        bytes.pop();
+    }
+    bytes
+}
+
+/// A reader that fails once more than `left` bytes have come through it, setting `exceeded`.
+struct Budget<R> {
+    inner: R,
+    left: Rc<Cell<u64>>,
+    exceeded: Rc<Cell<bool>>,
+}
+
+impl<R: Read> Read for Budget<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        match self.left.get().checked_sub(n as u64) {
+            Some(left) => {
+                self.left.set(left);
+                Ok(n)
+            }
+            None => {
+                self.exceeded.set(true);
+                Err(std::io::Error::other("archive exceeds its expansion budget"))
+            }
+        }
+    }
+}
+
+/// One step of a path being resolved.
+enum Step {
+    Up,
+    Name(OsString),
+}
+
+/// `path`'s steps, last first (so the next one is popped off the end). `.` is no step.
+fn steps(path: &Path) -> Result<Vec<Step>, Error> {
+    let mut out = Vec::new();
+    for part in path.components() {
+        match part {
+            Component::Normal(name) => out.push(Step::Name(name.to_os_string())),
+            Component::ParentDir => out.push(Step::Up),
+            Component::CurDir => {}
+            Component::RootDir | Component::Prefix(_) => return refused("has an absolute target"),
+        }
+    }
+    out.reverse();
+    Ok(out)
+}
+
+/// What `rel`, a path in the tree under `root`, leads to with every symbolic link on the way
+/// followed, as the kernel would follow them, but one component at a time from `root` and
+/// refusing any step that would climb above it, even if a later step would come back in (a link
+/// to `../<the tree's own name>/x` resolves inside by the end, through a directory that is not
+/// the tree's). Returns the path, relative to `root`, of the file or directory reached.
+///
+/// The tree must be one nothing else is changing (a staging tree, a sealed entry).
+pub(crate) fn resolve(root: &Path, rel: &Path) -> Result<PathBuf, Error> {
+    let mut todo = steps(rel)?;
+    let mut at = PathBuf::new();
+    let mut at_file = false;
+    let mut hops = 0;
+    while let Some(step) = todo.pop() {
+        if at_file {
+            return refused("does not resolve inside the extracted tree (it passes through a file)");
+        }
+        match step {
+            Step::Up => {
+                if !at.pop() {
+                    return refused("resolves outside the extracted tree");
+                }
+            }
+            Step::Name(name) => {
+                let next = at.join(&name);
+                let meta = match fs::symlink_metadata(root.join(&next)) {
+                    Ok(meta) => meta,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return refused("does not resolve inside the extracted tree");
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+                if meta.file_type().is_symlink() {
+                    hops += 1;
+                    if hops > MAX_HOPS {
+                        return refused(format!("does not resolve inside the extracted tree (more than {MAX_HOPS} links)"));
+                    }
+                    todo.extend(steps(&fs::read_link(root.join(&next))?)?);
+                } else {
+                    at_file = !meta.is_dir();
+                    at = next;
+                }
+            }
+        }
+    }
+    Ok(at)
 }
 
 /// `path` without `.` components, if it is relative and has no `..`; `None` otherwise. An empty

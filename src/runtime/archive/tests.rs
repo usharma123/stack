@@ -8,6 +8,8 @@ enum E<'a> {
     Link(&'a str, &'a str),
     Hard(&'a str, &'a str),
     Kind(&'a str, tar::EntryType),
+    /// A metadata record (GNU long name or link, PAX header) with this body.
+    Meta(tar::EntryType, &'a [u8]),
 }
 
 fn tar_gz(entries: &[E]) -> Vec<u8> {
@@ -20,6 +22,7 @@ fn tar_gz(entries: &[E]) -> Vec<u8> {
             E::Link(name, target) => (name, tar::EntryType::Symlink, 0o777, b"", Some(target)),
             E::Hard(name, target) => (name, tar::EntryType::Link, 0o644, b"", Some(target)),
             E::Kind(name, kind) => (name, kind, 0o644, b"", None),
+            E::Meta(kind, body) => ("././@LongLink", kind, 0o644, body, None),
         };
         header.as_old_mut().name[..name.len()].copy_from_slice(name.as_bytes());
         if let Some(link) = link {
@@ -34,6 +37,21 @@ fn tar_gz(entries: &[E]) -> Vec<u8> {
     builder.into_inner().unwrap().finish().unwrap()
 }
 
+/// A PAX extended header's body: `<length> <key>=<value>\n` records, the length counting the
+/// whole record, itself included.
+fn pax(records: &[(&str, &str)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (key, value) in records {
+        let rest = format!(" {key}={value}\n");
+        let mut len = rest.len() + 1;
+        while format!("{len}").len() + rest.len() != len {
+            len += 1;
+        }
+        out.extend_from_slice(format!("{len}{rest}").as_bytes());
+    }
+    out
+}
+
 fn unpack(strip: usize, include: &[String]) -> Unpack<'_> {
     Unpack { format: Format::TarGz, strip, include, name: None }
 }
@@ -44,6 +62,12 @@ fn extract_with(entries: &[E], unpack: &Unpack, limits: Limits) -> (tempfile::Te
     let mut extractor = Extractor::new(dir.path(), limits);
     let result = extractor.add(&tar_gz(entries)[..], unpack).and_then(|()| extractor.finish());
     (dir, result)
+}
+
+/// Unpacks `entries` into `root`, which exists and is empty.
+fn extract_into(root: &Path, entries: &[E]) -> Result<Summary, Error> {
+    let mut extractor = Extractor::new(root, Limits::default());
+    extractor.add(&tar_gz(entries)[..], &unpack(0, &[])).and_then(|()| extractor.finish())
 }
 
 fn extract(entries: &[E]) -> (tempfile::TempDir, Result<Summary, Error>) {
@@ -234,4 +258,103 @@ fn a_raw_executable_is_written_executable_under_its_name() {
 #[test]
 fn names_in_messages_are_escaped() {
     refused_with(&[E::File("../\x1b[31mred", 0o644, b"x")], "\\u{1b}[31mred");
+}
+
+#[test]
+fn a_link_chain_may_not_leave_the_tree_and_come_back_in_through_its_name() {
+    // `x/y/p` leads to the tree's root, so `q` climbs above it at `..` and comes back in through
+    // the tree's own name. Resolved as a whole (`canonicalize`), `q` ends at `bin/tool`, inside;
+    // step by step it leaves the tree first, through a directory that is not the tree's.
+    let dir = tempfile::tempdir().unwrap();
+    let name = dir.path().file_name().unwrap().to_str().unwrap().to_string();
+    let target = format!("x/y/p/../{name}/bin/tool");
+    let entries =
+        [E::File("bin/tool", 0o755, b"tool"), E::Dir("x/y/"), E::Link("x/y/p", "../.."), E::Link("q", &target)];
+    match extract_into(dir.path(), &entries) {
+        Err(Error::Refused(why)) => assert!(why.contains("link \"q\" resolves outside"), "{why}"),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    assert_eq!(fs::canonicalize(dir.path().join("q")).unwrap(), fs::canonicalize(dir.path().join("bin/tool")).unwrap(), "the case the old check let through");
+
+    // The same chain without the climb is fine, and `resolve` names the file it reaches.
+    let dir = tempfile::tempdir().unwrap();
+    extract_into(dir.path(), &[E::File("bin/tool", 0o755, b"tool"), E::Dir("x/y/"), E::Link("x/y/p", "../.."), E::Link("q", "x/y/p/bin/tool")]).unwrap();
+    assert_eq!(resolve(dir.path(), Path::new("q")).unwrap(), Path::new("bin/tool"));
+    assert_eq!(resolve(dir.path(), Path::new("x/y/p")).unwrap(), Path::new(""));
+}
+
+#[test]
+fn bodies_skipped_by_strip_or_include_count_against_the_expansion_budget() {
+    let limits = Limits { entries: 10, bytes: 100 };
+    let budget = limits.expanded();
+    // A body nothing writes, which gzip shrinks to almost nothing.
+    let zeros = vec![0u8; budget as usize + 4096];
+    let message = format!("expands to more than {budget} bytes");
+    let (dir, result) = extract_with(&[E::File("README", 0o644, &zeros), E::File("pkg/tool", 0o755, b"x")], &unpack(1, &[]), limits);
+    assert!(matches!(result, Err(Error::Refused(ref why)) if why.contains(&message)), "{result:?}");
+    assert!(!dir.path().join("tool").exists(), "nothing after the bomb is unpacked");
+    let include = vec!["bin".to_string()];
+    let (_dir, result) = extract_with(&[E::File("docs/big", 0o644, &zeros)], &unpack(0, &include), limits);
+    assert!(matches!(result, Err(Error::Refused(ref why)) if why.contains(&message)), "{result:?}");
+    // Within the budget, the same kind of archive unpacks.
+    let small = vec![0u8; 50_000];
+    let (dir, result) = extract_with(&[E::File("README", 0o644, &small), E::File("pkg/tool", 0o755, b"x")], &unpack(1, &[]), limits);
+    result.unwrap();
+    assert!(dir.path().join("tool").is_file());
+}
+
+#[test]
+fn long_name_long_link_and_pax_records_are_capped() {
+    let over = vec![b'a'; MAX_METADATA as usize + 1];
+    for (kind, what) in [
+        (tar::EntryType::GNULongName, "GNU long-name record"),
+        (tar::EntryType::GNULongLink, "GNU long-link record"),
+        (tar::EntryType::XHeader, "PAX extended header"),
+        (tar::EntryType::XGlobalHeader, "PAX global header"),
+    ] {
+        refused_with(&[E::Meta(kind, &over), E::File("f", 0o644, b"x")], &format!("{what} of {} bytes", over.len()));
+    }
+    // At the cap, a long name is read whole (and here, as a name, then refused for its `..`).
+    let mut at_cap = vec![b'n'; MAX_METADATA as usize - 3];
+    at_cap.extend_from_slice(b"/..");
+    refused_with(&[E::Meta(tar::EntryType::GNULongName, &at_cap), E::File("f", 0o644, b"x")], "climbs out");
+}
+
+#[test]
+fn long_names_and_pax_paths_are_honoured_and_never_ambiguous() {
+    let long = format!("pkg/{}/tool", "d".repeat(150));
+    let long_link = format!("{}/tool", "d".repeat(150));
+    let mut name_rec = long.clone().into_bytes();
+    name_rec.push(0);
+    let pax_rec = pax(&[("path", "pkg/pax-named"), ("linkpath", &long_link), ("mtime", "1700000000.5")]);
+    let (dir, result) = extract_with(
+        &[
+            E::Meta(tar::EntryType::GNULongName, &name_rec),
+            E::File("short-name-ignored", 0o755, b"tool"),
+            E::Meta(tar::EntryType::XHeader, &pax_rec),
+            E::Link("also-ignored", "x"),
+        ],
+        &unpack(1, &[]),
+        Limits::default(),
+    );
+    result.unwrap();
+    assert_eq!(fs::read(dir.path().join(&long[4..])).unwrap(), b"tool");
+    assert_eq!(fs::read_link(dir.path().join("pax-named")).unwrap(), Path::new(&long_link));
+    assert!(!dir.path().join("short-name-ignored").exists());
+
+    let path = pax(&[("path", "b")]);
+    let name = b"a\0".to_vec();
+    // One name two ways, or twice.
+    refused_with(&[E::Meta(tar::EntryType::GNULongName, &name), E::Meta(tar::EntryType::XHeader, &path), E::File("f", 0o644, b"x")], "path twice");
+    refused_with(&[E::Meta(tar::EntryType::XHeader, &pax(&[("path", "a"), ("path", "b")])), E::File("f", 0o644, b"x")], "path twice");
+    refused_with(&[E::Meta(tar::EntryType::GNULongName, &name), E::Meta(tar::EntryType::GNULongName, &name), E::File("f", 0o644, b"x")], "two GNU long-name records");
+    // A PAX size other than the header's: other readers would split the archive elsewhere.
+    refused_with(&[E::Meta(tar::EntryType::XHeader, &pax(&[("size", "0")])), E::File("f", 0o644, b"x")], "PAX size disagrees");
+    refused_with(&[E::Meta(tar::EntryType::XHeader, &pax(&[("GNU.sparse.map", "0,1")])), E::File("f", 0o644, b"x")], "sparse");
+    refused_with(&[E::Meta(tar::EntryType::XHeader, b"garbage\n"), E::File("f", 0o644, b"x")], "malformed PAX");
+    refused_with(&[E::Meta(tar::EntryType::GNULongName, b"a\0b\0"), E::File("f", 0o644, b"x")], "NUL byte");
+    refused_with(&[E::File("f", 0o644, b"x"), E::Meta(tar::EntryType::GNULongName, &name)], "never comes");
+    // A matching PAX size is fine.
+    let (_dir, result) = extract(&[E::Meta(tar::EntryType::XHeader, &pax(&[("size", "1")])), E::File("f", 0o644, b"x")]);
+    result.unwrap();
 }
