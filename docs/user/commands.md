@@ -548,8 +548,9 @@ release it pins (2026.9.18) did, measured against that release, with these diffe
   that itself runs `mise exec` or `mise env` reads the project's configuration as it is when that
   command runs, which may come from a `stack compile` made after the task was planned. The body
   Stack starts, and the secrets it grants, are always the ones planned with the task.
-- Task bodies are not templates. A body containing `{{`, `{%` or `{#` fails `stack compile` with
-  `manifest_invalid`: mise evaluated these as Tera templates, and Stack does not. Use shell
+- Task bodies are not templates. A body containing `{{`, `{%` or `{#` (other than in the shell's
+  `${#name}`) fails `stack compile` with `manifest_invalid`: mise evaluated these as Tera
+  templates, and Stack does not. Use shell
   expansion instead: `{{ env.HOME }}` becomes `"$HOME"`, `{{ config_root }}` becomes
   `"$STACK_PROJECT"`, and a length such as `{{ name | length }}` becomes `${#name}`. A bundle's
   `{{bundle_dir}}` is still expanded, before this check. To write a literal `{{` (a

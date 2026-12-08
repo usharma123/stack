@@ -34,10 +34,19 @@
 //! Nothing mise added to the task's environment (`MISE_TASK_NAME`, `MISE_PROJECT_ROOT` and the
 //! like) is set, and mise's own `[task] $ …` lines are not printed.
 //!
-//! Task bodies are not templates: [`check_body`] refuses template syntax at compile time, so a
-//! body written for mise's Tera templates fails with a migration message instead of running
-//! with its template text. `{{bundle_dir}}` in a bundle's task is expanded by Stack when the
-//! bundle is loaded, before that check.
+//! Task bodies are not templates: [`check_body`] refuses template syntax (`{{`, `{%`, and `{#`
+//! other than in the shell's `${#name}`) at compile time, so a body written for mise's Tera
+//! templates fails with a migration message instead of running with its template text.
+//! `{{bundle_dir}}` in a bundle's task is expanded by Stack when the bundle is loaded, before
+//! that check.
+//!
+//! Known leak: a shebang script's directory is reclaimed only when it is complete and its lock
+//! free (see [`Script`]). A Stack killed while writing one leaves a hidden `.stack-task-…`
+//! directory, and one killed while removing its own can leave a directory whose lock file is
+//! already gone; neither is ever removed, since nothing tells it from one being written or
+//! removed right now (its age cannot: its writer may be paused). Reclaiming them needs a lock
+//! on the scripts directory itself, held by writers from before an entry is created until it
+//! is renamed and by removers throughout, and by the sweep while it looks.
 
 use crate::error::{io_error, Result, StackError};
 use std::borrow::Cow;
@@ -125,13 +134,21 @@ pub fn quote(arg: &str) -> Cow<'_, str> {
 /// Refuse template syntax in task `name`'s `body` (defined by `origin`): Stack runs a body as
 /// written, and mise's templates are no longer evaluated.
 pub fn check_body(name: &str, origin: &str, body: &str) -> Result<()> {
-    let Some(syntax) = TEMPLATE_SYNTAX.iter().find(|s| body.contains(*s)) else { return Ok(()) };
+    let Some(syntax) = template_syntax(body) else { return Ok(()) };
     Err(StackError::new(
         "manifest_invalid",
         format!("tasks.{name} ({origin}) contains template syntax `{syntax}`; Stack no longer evaluates templates (`{{{{`, `{{%`, `{{#`) in task bodies"),
     )
     .hint("use shell `$VAR` expansion in task scripts: \"$STACK_PROJECT\" for the checkout root, ${#VAR} for a value's length; a bundle's `{{bundle_dir}}` is still expanded. To pass a literal `{{`, split it across quotes: '{''{'")
     .with_detail(serde_json::json!({ "task": name, "origin": origin, "syntax": syntax })))
+}
+
+/// The first template syntax in `body`. A `{#` right after `$` is the shell's length expansion
+/// (`${#name}`), not a Tera comment.
+fn template_syntax(body: &str) -> Option<&'static str> {
+    TEMPLATE_SYNTAX
+        .into_iter()
+        .find(|syntax| body.match_indices(syntax).any(|(at, _)| !(*syntax == "{#" && body[..at].ends_with('$'))))
 }
 
 /// A shebang body written to `<cache>/tasks/stack-task-<random>/script`, beside the entry's
@@ -260,13 +277,20 @@ fn create_new(path: &Path, mode: u32) -> std::io::Result<std::fs::File> {
     options.open(path)
 }
 
-/// An existing file opened for locking, refusing a link in its place.
+/// An existing regular file opened for locking: refused when a link, a directory, a FIFO or
+/// anything else is in its place. Opened for writing too, which an exclusive lock needs on
+/// some file systems (NFS), and without blocking, so a FIFO cannot hold the open up; what was
+/// opened is checked on the descriptor itself.
 fn open_unfollowed(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
-    options.read(true);
+    options.read(true).write(true);
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
-    options.open(path)
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    Ok(file)
 }
 
 #[cfg(all(test, unix))]

@@ -6103,11 +6103,13 @@ fn a_tasks_shell_is_the_first_executable_sh_on_its_path_found_from_the_project_r
         assert_eq!((data["exit_code"].clone(), data["stdout"].clone()), (json!(0), json!("task-ran\n")), "{route}: {data}");
     }
     // A relative entry is found from the project root, where the task runs, not from the
-    // directory Stack was started in.
+    // directory Stack was started in, which has a `tools/sh` of its own.
     script(&dir.join("app/tools/sh"), "#!/bin/sh\necho via-project-tools\nexec /bin/sh \"$@\"\n", 0o755);
-    assert!(!std::env::current_dir().unwrap().join("tools/sh").exists());
+    let started_in = dir.join("started-in");
+    script(&started_in.join("tools/sh"), "#!/bin/sh\necho via-start-directory\nexec /bin/sh \"$@\"\n", 0o755);
     set_path(format!("{}:tools:{rest}", plain.display()));
-    let data = json_result(&fixture.ok(&["--json", "run", "which"]))["data"].clone();
+    let out = fixture.command(&["--json", "run", "which"]).current_dir(&started_in).output().unwrap();
+    let data = json_result(&out)["data"].clone();
     assert_eq!(data["stdout"], "via-project-tools\ntask-ran\n", "{data}");
     // No `sh` at all: not found, before anything runs.
     set_path(plain.display().to_string());

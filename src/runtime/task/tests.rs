@@ -138,8 +138,10 @@ fn task_bodies_run_as_mise_2026_9_18_ran_them() {
                 std::fs::create_dir_all(&only).unwrap();
                 for program in programs {
                     let found = crate::session::which_in(std::env::var("PATH").ok().as_deref(), program).unwrap();
-                    let _ = std::os::unix::fs::symlink(found, only.join(program));
+                    std::os::unix::fs::symlink(&found, only.join(program)).unwrap();
+                    assert!(crate::hash::is_executable(&only.join(program)), "{}", found.display());
                 }
+                assert_eq!(names(&only).len(), programs.len());
                 only.to_str().unwrap().to_string()
             }
         };
@@ -230,16 +232,17 @@ fn entry(parent: &Path, name: &str) -> PathBuf {
     dir
 }
 
-/// A process other than this one that holds `lock` (an exclusive `flock`) until it is killed,
-/// as another Stack's plan holds its entry's, whatever its PID or PID namespace.
+/// A process other than this one that holds `lock` (an exclusive `flock`) until its standard
+/// input closes, as another Stack's plan holds its entry's, whatever its PID or PID namespace.
+/// Close it with [`release`].
 fn held_elsewhere(lock: &Path) -> std::process::Child {
     use std::os::unix::io::AsRawFd;
     use std::os::unix::process::CommandExt;
-    let file = std::fs::OpenOptions::new().read(true).open(lock).unwrap();
+    let file = std::fs::OpenOptions::new().read(true).write(true).open(lock).unwrap();
     fs2::FileExt::try_lock_exclusive(&file).unwrap();
     let fd = file.as_raw_fd();
-    let mut command = Command::new("sleep");
-    command.arg("60");
+    let mut command = Command::new("cat");
+    command.stdin(Stdio::piped()).stdout(Stdio::null());
     // SAFETY: only `fcntl` between fork and exec. The child inherits the open file, and with
     // it the lock; this process then closes its own descriptor.
     unsafe {
@@ -255,6 +258,12 @@ fn held_elsewhere(lock: &Path) -> std::process::Child {
     child
 }
 
+/// End a [`held_elsewhere`] holder: close its input, and reap it once it has exited.
+fn release(mut holder: std::process::Child) {
+    drop(holder.stdin.take());
+    assert!(holder.wait().unwrap().success());
+}
+
 #[test]
 fn an_entry_whose_lock_is_held_survives_a_sweep_and_an_abandoned_one_is_reclaimed() {
     let cache = tempfile::tempdir().unwrap();
@@ -262,7 +271,7 @@ fn an_entry_whose_lock_is_held_survives_a_sweep_and_an_abandoned_one_is_reclaime
     let name = |c: char| format!("{ENTRY_PREFIX}{}", c.to_string().repeat(ENTRY_RANDOM));
     let (held, abandoned) = (entry(&parent, &name('a')), entry(&parent, &name('b')));
     // Held by another process: the sweep cannot take its lock, whatever that process's PID.
-    let mut holder = held_elsewhere(&held.join(LOCK));
+    let holder = held_elsewhere(&held.join(LOCK));
     // And this process's own live plan, holding its entry's lock on another descriptor.
     let live = command("#!/bin/sh\ntrue\n", &[], cache.path()).unwrap();
     let live_entry = live.script.as_ref().unwrap().path().parent().unwrap().to_path_buf();
@@ -270,8 +279,7 @@ fn an_entry_whose_lock_is_held_survives_a_sweep_and_an_abandoned_one_is_reclaime
     let other = command("#!/bin/sh\ntrue\n", &[], cache.path()).unwrap();
     assert!(held.join(SCRIPT).exists() && live_entry.join(SCRIPT).exists(), "a held entry is never touched");
     // Its holder gone, the entry is abandoned: the next plan reclaims it.
-    holder.kill().unwrap();
-    holder.wait().unwrap();
+    release(holder);
     drop(other);
     let next = command("#!/bin/sh\ntrue\n", &[], cache.path()).unwrap();
     assert!(!held.exists(), "an entry whose holder died is reclaimed");
@@ -319,6 +327,37 @@ fn a_sweep_leaves_anything_it_does_not_recognise() {
 }
 
 #[test]
+fn a_sweep_skips_an_entry_whose_lock_is_a_directory_or_a_fifo_without_waiting() {
+    use std::os::unix::fs::FileTypeExt;
+    let cache = tempfile::tempdir().unwrap();
+    let parent = scripts_dir(cache.path()).unwrap();
+    let dir_lock = parent.join(format!("{ENTRY_PREFIX}{}", "d".repeat(ENTRY_RANDOM)));
+    std::fs::create_dir_all(dir_lock.join(LOCK)).unwrap();
+    std::fs::write(dir_lock.join(SCRIPT), "").unwrap();
+    let fifo_lock = parent.join(format!("{ENTRY_PREFIX}{}", "p".repeat(ENTRY_RANDOM)));
+    std::fs::create_dir(&fifo_lock).unwrap();
+    let fifo = fifo_lock.join(LOCK);
+    let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: a NUL-terminated path, only read.
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0, "{}", std::io::Error::last_os_error());
+    // Bounded: a sweep blocked opening the FIFO is released by a writer, then fails the test.
+    let (done, swept) = std::sync::mpsc::channel();
+    let sweeping = parent.clone();
+    let sweeper = std::thread::spawn(move || {
+        sweep(&sweeping);
+        let _ = done.send(());
+    });
+    if swept.recv_timeout(std::time::Duration::from_secs(10)).is_err() {
+        let _ = std::fs::OpenOptions::new().write(true).open(&fifo);
+        let _ = sweeper.join();
+        panic!("the sweep waited on a FIFO named `lock`");
+    }
+    sweeper.join().unwrap();
+    assert!(dir_lock.join(LOCK).is_dir() && dir_lock.join(SCRIPT).exists(), "a directory named `lock` is no lock");
+    assert!(std::fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo(), "a FIFO named `lock` is no lock");
+}
+
+#[test]
 fn a_linked_scripts_directory_is_refused_not_followed() {
     let cache = tempfile::tempdir().unwrap();
     let elsewhere = tempfile::tempdir().unwrap();
@@ -339,12 +378,12 @@ fn the_shell_is_the_first_executable_sh_on_path_found_from_the_task_directory() 
         std::fs::write(path, "#!/bin/sh\necho fake\n").unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
     };
-    // Not executable (0644), ahead of a real one: skipped, as the OS skips it.
+    // Not executable (0644), ahead of one that is: skipped, as the OS skips it.
     write(&root.join("plain/sh"), 0o644);
+    write(&root.join("runnable/sh"), 0o755);
     let system = std::env::var("PATH").unwrap();
-    let real = crate::session::which_in(Some(&system), SHELL).unwrap();
-    let path = format!("{}:{system}", root.join("plain").display());
-    assert_eq!(Program::Shell.resolve(Some(&path), &root).unwrap(), real);
+    let path = format!("{}:{}:{system}", root.join("plain").display(), root.join("runnable").display());
+    assert_eq!(Program::Shell.resolve(Some(&path), &root).unwrap(), root.join("runnable/sh"));
     // A relative entry is found from the task's directory, not from where Stack started.
     let task_dir = root.join("project");
     write(&task_dir.join("tools/sh"), 0o755);
@@ -381,5 +420,20 @@ fn template_syntax_is_refused_with_a_migration_message() {
     }
     for body in ["printf '[%s]'", "echo \"${HOME}\" { a; }", "echo '{''{'"] {
         check_body("t", "project", body).unwrap();
+    }
+}
+
+/// The hint's `${#VAR}` is the shell's, and passes; a Tera comment does not, alone or beside it.
+#[test]
+fn a_shell_length_passes_and_a_template_comment_does_not() {
+    for body in ["echo ${#name}", "n=${#1}; echo \"$n\"", "printf '%s' \"${#HOME}\"\necho ${#PATH}\n"] {
+        check_body("t", "project", body).unwrap_or_else(|e| panic!("{body}: {e:?}"));
+    }
+    let cache = tempfile::tempdir().unwrap();
+    let (stdout, exit, _) = run("name=abcd; echo ${#name}", &[], cache.path(), &[]);
+    assert_eq!((stdout.as_str(), exit), ("4\n", 0));
+    for body in ["echo hi {# note #}", "{#- note -#}", "echo ${#name} {# note #}", "echo {# a #} ${#name}"] {
+        let e = check_body("t", "project", body).unwrap_err();
+        assert_eq!(e.details[0]["syntax"], "{#", "{body}: {e:?}");
     }
 }
