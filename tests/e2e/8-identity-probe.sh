@@ -5,20 +5,25 @@ set -Eeuo pipefail
 # shellcheck source=tests/e2e/assert.sh
 source "${STACK_E2E_ASSERT:-/tmp/stack-e2e-assert.sh}"
 echo 'A custom service with an identity probe verifies as its own instance'
-# appG uses a copy of the bundle whose probe asks the port its app's connection settings name:
-# WEB_PORT, or the port in $redirect once that file holds one. Writing the file points the app
-# at another server without changing its configuration, so each command below checks the same
-# verified launch.
-redirect="$T/appG-web-port"
-cp -r "$EX/bundles/webid" "$W/webid-redirect"
-cat >"$W/webid-redirect/redirect.sh" <<EOF
-if [ -s "$redirect" ]; then WEB_PORT=\$(cat "$redirect"); export WEB_PORT; fi
-exec python3 "\$(dirname "\$0")/probe.py"
+# Both checkouts use one copy of the bundle whose identity probe runs through a wrapper: in a
+# checkout holding a `probe-port` file, the probe asks that port instead of the WEB_PORT Stack
+# supplies. Only appG's first start uses the file, to verify a launch before its connection
+# settings are shown to point at appF; every probe after that asks through Stack's environment.
+bundle="$W/webid-probe-override"
+cp -r "$EX/bundles/webid" "$bundle"
+cat >"$bundle/probe-override.sh" <<'EOF'
+# The probe runs in the checkout: prefer the port in its `probe-port` file, if any.
+if [ -s probe-port ]; then WEB_PORT=$(cat probe-port); export WEB_PORT; fi
+exec "$@"
 EOF
-edit 's|^command = .*|command = "sh {{bundle_dir}}/redirect.sh"|' "$W/webid-redirect/bundle.toml"
-mkdir -p "$W/appF" "$W/appG"
-printf '[[use]]\nbundle = "path:%s"\n' "$EX/bundles/webid" >"$W/appF/stack.toml"
-printf '[[use]]\nbundle = "path:%s"\n' "$W/webid-redirect" >"$W/appG/stack.toml"
+probe='command = "python3 {{bundle_dir}}/probe.py"'
+grep -qxF "$probe" "$bundle/bundle.toml" || fail "webid's identity probe is no longer '$probe'; update the wrapper"
+edit 's|^command = "(python3 \{\{bundle_dir\}\}/probe\.py)"$|command = "sh {{bundle_dir}}/probe-override.sh $1"|' "$bundle/bundle.toml"
+grep -qxF 'command = "sh {{bundle_dir}}/probe-override.sh python3 {{bundle_dir}}/probe.py"' "$bundle/bundle.toml" || fail "the identity probe was not wrapped"
+for a in appF appG; do
+  mkdir -p "$W/$a"
+  printf '[[use]]\nbundle = "path:%s"\n' "$bundle" >"$W/$a/stack.toml"
+done
 cd "$W/appF" || exit 1
 stack compile >/dev/null
 stack up --json >"$T/up-appF.json"
@@ -29,12 +34,18 @@ f_port=$(checked web port "$T/up-appF.json")
 
 echo "A healthy server of another checkout cannot satisfy this checkout's probe"
 cd "$W/appG" || exit 1
-stack compile >/dev/null
+# The app's connection settings point at appF's (healthy, running) server.
+printf '[env]\nWEB_PORT = "%s"\n' "$f_port" >>stack.toml
+stack compile --json >"$T/compile-appG.json"
+g_port=$(jq -r '.data.ports.web' "$T/compile-appG.json")
+[[ "$g_port" =~ ^[0-9]+$ && "$g_port" != "$f_port" ]] || fail "appG's assigned port '$g_port' (appF's: $f_port)"
+# Started and verified against its own server first, so the checks below compare one launch.
+printf '%s\n' "$g_port" >probe-port
 stack up --json >"$T/up-appG.json"
 assert_json '.ok and .data.checks[0].ready and .data.checks[0].identity == "instance"' "$T/up-appG.json"
-# The app's connection settings now point at appF's (healthy, running) server.
-printf '%s\n' "$f_port" >"$redirect"
-# One probe each, with its full time: the exact answer, before `up` waits on it.
+rm probe-port
+# One probe each, with its full time, through the WEB_PORT Stack supplies: the exact answer,
+# before `up` waits on it.
 wrong="identity probe reached a different instance (reported '$f_token')"
 # assert_wrong FILTER FILE: assert_json, with the expected reason as $wrong.
 assert_wrong() { jq -e --arg wrong "$wrong" "$1" "$2" >/dev/null || fail "JSON assertion $1 in $2 (\$wrong: $wrong)"; }
@@ -46,8 +57,8 @@ assert_wrong '.error.details[0].service == "web" and .error.details[0].reason ==
 # steps before verifying on a slow runner. A probe its deadline cuts short says it did not
 # answer, so only the step and the service are asserted here; the answer is checked above, and
 # again after, on the same launch.
-if stack up --timeout 30s --json >"$T/up-appG-redirected.json"; then fail "appG verified against appF's server"; fi
-assert_json '.ok == false and .error.code == "timed_out" and .error.details[0].cause.code == "not_ready" and .error.details[0].cause.details[0].service == "web"' "$T/up-appG-redirected.json"
+if stack up --timeout 30s --json >"$T/up-appG-refused.json"; then fail "appG verified against appF's server"; fi
+assert_json '.ok == false and .error.code == "timed_out" and .error.details[0].cause.code == "not_ready" and .error.details[0].cause.details[0].service == "web"' "$T/up-appG-refused.json"
 if stack status --json >"$T/status-appG.json"; then fail "status called appG healthy after up was refused"; fi
 assert_wrong '.data.checks[0] | .ready == false and .reason_code == "wrong_instance" and .reason == $wrong' "$T/status-appG.json"
 stack down --json >"$T/down-appG.json"
