@@ -2771,8 +2771,7 @@ pub fn preset_ready(preset: &str, port: u16, secondary: &Secondary) -> Result<Re
     let r = |name: &str| role(secondary, preset, name);
     let healthz = |port: u16| -> Result<Ready> {
         let exe = std::env::current_exe().map_err(|e| StackError::new("start_failed", format!("cannot find the stack executable: {e}")))?;
-        let exe = exe.to_string_lossy();
-        Ok(Ready::Command { command: format!("'{}' {HTTP_PROBE} {port} /healthz", exe.replace('\'', r"'\''")) })
+        Ok(Ready::Command { command: http_probe_command(&exe, port, "/healthz") })
     };
     Ok(match preset {
         "cockroachdb" => Ready::Command { command: format!("cockroach sql --insecure --host=127.0.0.1:{port} -e 'SELECT 1'") },
@@ -2782,35 +2781,47 @@ pub fn preset_ready(preset: &str, port: u16, secondary: &Secondary) -> Result<Re
     })
 }
 
-/// How long one [`HTTP_PROBE`] check may take, connecting through reading the response: within
-/// [`READY_CMD_TIMEOUT`], so it answers before the supervisor would kill it.
-const HTTP_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
-/// Bytes of a health response's body an [`HTTP_PROBE`] check reads at most; the rest is left.
-const HTTP_PROBE_BODY_LIMIT: u64 = 64 * 1024;
+/// The `sh -c` command that runs `exe`'s [`HTTP_PROBE`] mode for `port` and `path`.
+fn http_probe_command(exe: &Path, port: u16, path: &str) -> String {
+    format!("'{}' {HTTP_PROBE} {port} {path}", exe.to_string_lossy().replace('\'', r"'\''"))
+}
 
-/// Whether `GET http://127.0.0.1:<port><path>` answers within `timeout`, as `curl -fsS` (no
-/// `-L`) of that URL succeeds: a status below 400 (a redirect is an answer, never followed) and
-/// a body read without error (up to [`HTTP_PROBE_BODY_LIMIT`]). Loopback only, and no proxy,
-/// whatever the environment names.
+/// Whether `GET http://127.0.0.1:<port><path>` answers in full within `timeout`, as `curl -fsS`
+/// (no `-L`, no `--compressed`) of that URL succeeds: a status below 400 (a redirect is an
+/// answer, never followed) and the whole body received as framed, read to its end and dropped
+/// (memory stays bounded; time is bounded by `timeout`). Loopback only, no proxy whatever the
+/// environment names, and no compression asked for.
+///
+/// One difference from curl remains: ureq 3.5 decodes a body labelled `Content-Encoding: gzip`
+/// whatever was asked, and has no setting to stop it, so a server that labels a complete body
+/// gzip unasked and sends one that is not gzip fails here where curl passed.
 fn http_ready(port: u16, path: &str, timeout: Duration) -> std::result::Result<(), String> {
     if !path.starts_with('/') {
         return Err(format!("{path:?} is not an absolute path"));
     }
     let url = format!("http://127.0.0.1:{port}{path}");
+    let timed_out = || format!("{url}: no complete answer within {}ms", timeout.as_millis());
     // As for registry requests (see `oci::Client`): no proxy, no redirects, statuses read here.
     let config = ureq::Agent::config_builder()
         .max_redirects(0)
         .http_status_as_error(false)
         .proxy(None)
+        .accept_encoding(ureq::config::AutoHeaderValue::None)
         .timeout_global(Some(timeout))
         .build();
     let agent = ureq::Agent::new_with_config(config);
-    let response = agent.get(&url).call().map_err(|e| format!("{url}: {e}"))?;
+    let response = agent.get(&url).call().map_err(|e| match e {
+        ureq::Error::Timeout(_) => timed_out(),
+        e => format!("{url}: {e}"),
+    })?;
     let status = response.status().as_u16();
     if status >= 400 {
         return Err(format!("{url}: the server answered HTTP {status}"));
     }
-    std::io::copy(&mut response.into_body().into_reader().take(HTTP_PROBE_BODY_LIMIT), &mut std::io::sink()).map_err(|e| format!("{url}: {e}"))?;
+    std::io::copy(&mut response.into_body().into_reader(), &mut std::io::sink()).map_err(|e| match e.get_ref().and_then(|e| e.downcast_ref::<ureq::Error>()) {
+        Some(ureq::Error::Timeout(_)) => timed_out(),
+        _ => format!("{url}: {e}"),
+    })?;
     Ok(())
 }
 
@@ -2825,7 +2836,8 @@ pub fn main_http_probe(args: &[std::ffi::OsString]) -> i32 {
         eprintln!("usage: stack {HTTP_PROBE} <port> <path>");
         return 2;
     };
-    match http_ready(port, path, HTTP_PROBE_TIMEOUT) {
+    // The bound the supervisor gives the check (it kills the probe then), as curl had.
+    match http_ready(port, path, READY_CMD_TIMEOUT) {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("stack: {e}");
@@ -3760,7 +3772,7 @@ mod tests {
         // The further ports are the checkout's own.
         let own: Secondary = [("monitor".to_string(), 21001), ("http".to_string(), 21002), ("metrics".to_string(), 21003)].into_iter().collect();
         let exe = std::env::current_exe().unwrap();
-        let probe = |port: u16| Ready::Command { command: format!("'{}' {HTTP_PROBE} {port} /healthz", exe.display()) };
+        let probe = |port: u16| Ready::Command { command: http_probe_command(&exe, port, "/healthz") };
         assert_eq!(preset_ready("nats", 9, &own).unwrap(), probe(21001));
         assert_eq!(preset_ready("spicedb", 9, &own).unwrap(), probe(21002));
         assert!(server_args("nats", "/d", 9, &own).contains(&"21001".to_string()));
@@ -4434,9 +4446,9 @@ mod tests {
 
     // ---- the preset HTTP readiness check ([`http_ready`]) ----
 
-    /// A loopback server that answers one connection with `answer` after `delay`; the request
-    /// head it read.
-    fn http_server(delay: Duration, answer: impl Into<String>) -> (u16, std::thread::JoinHandle<String>) {
+    /// A loopback server that answers one connection with `answer` once `release` (if any)
+    /// says so, then closes it; the request head it read.
+    fn http_server(release: Option<std::sync::mpsc::Receiver<()>>, answer: impl Into<String>) -> (u16, std::thread::JoinHandle<String>) {
         let answer = answer.into();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -4447,7 +4459,9 @@ mod tests {
             while !head.ends_with(b"\r\n\r\n") && conn.read(&mut byte).unwrap_or(0) == 1 {
                 head.push(byte[0]);
             }
-            std::thread::sleep(delay);
+            if let Some(release) = release {
+                let _ = release.recv();
+            }
             let _ = conn.write_all(answer.as_bytes());
             String::from_utf8_lossy(&head).into_owned()
         });
@@ -4456,11 +4470,13 @@ mod tests {
 
     #[test]
     fn http_probe_passes_on_a_success_status() {
-        let (port, server) = http_server(Duration::ZERO, "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok");
+        let (port, server) = http_server(None, "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok");
         assert_eq!(http_ready(port, "/healthz", Duration::from_secs(5)), Ok(()));
-        let head = server.join().unwrap();
-        assert!(head.starts_with("GET /healthz HTTP/1.1\r\n"), "{head:?}");
-        assert!(head.to_ascii_lowercase().contains(&format!("host: 127.0.0.1:{port}\r\n")), "{head:?}");
+        let head = server.join().unwrap().to_ascii_lowercase();
+        assert!(head.starts_with("get /healthz http/1.1\r\n"), "{head:?}");
+        assert!(head.contains(&format!("host: 127.0.0.1:{port}\r\n")), "{head:?}");
+        // No compression asked for, as curl without `--compressed`.
+        assert!(!head.contains("accept-encoding"), "{head:?}");
     }
 
     #[test]
@@ -4476,7 +4492,7 @@ mod tests {
     fn http_probe_fails_on_an_error_status_and_takes_a_redirect_as_an_answer() {
         // As `curl -f`: 400 and above fail.
         for answer in ["HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\r\n", "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n"] {
-            let (port, server) = http_server(Duration::ZERO, answer);
+            let (port, server) = http_server(None, answer);
             let e = http_ready(port, "/healthz", Duration::from_secs(5)).unwrap_err();
             assert!(e.contains(&answer[9..12]), "{e}");
             server.join().unwrap();
@@ -4485,19 +4501,49 @@ mod tests {
         let elsewhere = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         elsewhere.set_nonblocking(true).unwrap();
         let answer = format!("HTTP/1.1 302 Found\r\nlocation: http://127.0.0.1:{}/healthz\r\ncontent-length: 0\r\n\r\n", elsewhere.local_addr().unwrap().port());
-        let (port, server) = http_server(Duration::ZERO, answer);
+        let (port, server) = http_server(None, answer);
         assert_eq!(http_ready(port, "/healthz", Duration::from_secs(5)), Ok(()));
         server.join().unwrap();
         assert!(matches!(elsewhere.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
     }
 
     #[test]
+    fn http_probe_needs_the_whole_body_however_long() {
+        // A body one byte short of its length, the connection closed: curl's exit 18.
+        let body = "a".repeat(65_536);
+        let (port, server) = http_server(None, format!("HTTP/1.1 200 OK\r\ncontent-length: 65537\r\n\r\n{body}"));
+        assert!(http_ready(port, "/healthz", Duration::from_secs(5)).is_err());
+        server.join().unwrap();
+        // A complete one passes, whatever its length.
+        let body = "a".repeat(300_000);
+        let (port, server) = http_server(None, format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{body}", body.len()));
+        assert_eq!(http_ready(port, "/healthz", Duration::from_secs(5)), Ok(()));
+        server.join().unwrap();
+    }
+
+    #[test]
     fn http_probe_gives_up_at_its_timeout() {
-        let (port, _server) = http_server(Duration::from_secs(3), "HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
-        let start = Instant::now();
-        assert!(http_ready(port, "/healthz", Duration::from_millis(300)).is_err());
-        assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
-        assert!(HTTP_PROBE_TIMEOUT < READY_CMD_TIMEOUT);
+        let (release, released) = std::sync::mpsc::channel();
+        let (port, server) = http_server(Some(released), "HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
+        let e = http_ready(port, "/healthz", Duration::from_millis(300)).unwrap_err();
+        assert_eq!(e, format!("http://127.0.0.1:{port}/healthz: no complete answer within 300ms"));
+        release.send(()).unwrap();
+        server.join().unwrap();
+    }
+
+    /// The command [`preset_ready`] gives reaches the executable whole through `sh`, whatever
+    /// its path holds.
+    #[test]
+    fn http_probe_command_reaches_its_executable_through_sh() {
+        let dir = tempfile::tempdir().unwrap();
+        let odd = dir.path().join("it's a $HOME dir");
+        fs::create_dir(&odd).unwrap();
+        let exe = odd.join("stack");
+        fs::write(&exe, "#!/bin/sh\nprintf '%s\\n' \"$0\" \"$@\"\n").unwrap();
+        fs::set_permissions(&exe, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let out = std::process::Command::new("/bin/sh").args(["-c", &http_probe_command(&exe, 21001, "/healthz")]).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), format!("{}\n{HTTP_PROBE}\n21001\n/healthz\n", exe.display()));
     }
 
     /// Run again as a child with every proxy variable naming a server of its own: the check
@@ -4512,7 +4558,7 @@ mod tests {
         }
         let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let proxy_url = format!("http://127.0.0.1:{}", proxy.local_addr().unwrap().port());
-        let (port, server) = http_server(Duration::ZERO, "HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
+        let (port, server) = http_server(None, "HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
         let name = format!("{}::http_probe_ignores_proxy_variables", module_path!().split_once("::").unwrap().1);
         let mut child = std::process::Command::new(std::env::current_exe().unwrap());
         child.args([name.as_str(), "--exact", "--test-threads=1"]).env(CHILD, port.to_string());
