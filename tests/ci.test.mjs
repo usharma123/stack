@@ -2,7 +2,10 @@
 // enforce on their own, or what only this repository requires.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 
 // A strict reader for the YAML the workflows use: block mappings and sequences (sequences
 // indented under their key), plain and single-quoted scalars, `|`/`|-`/`>`/`>-` block scalars,
@@ -11,9 +14,12 @@ import { existsSync, readFileSync, readdirSync } from 'node:fs';
 // keys, multi-line plain scalars, documents, duplicate keys), so a spelling it does not
 // understand fails instead of being read wrongly.
 function readYaml(source, file = 'input') {
-  const fail = (n, why) => { throw new Error(`${file}:${n + 1}: ${why}`); };
+  const fail = (n, why) => {
+    throw new Error(`${file}:${n + 1}: ${why}\n(readYaml reads only the YAML the workflows use: to use more, extend it and its fixtures in tests/ci.test.mjs first.)`);
+  };
   const lines = source.split('\n').map((raw, n) => {
     if (raw.includes('\t')) fail(n, 'tab');
+    if (raw.includes('\r')) fail(n, 'a carriage return (CRLF line endings)');
     return { n, raw, indent: raw.match(/^ */)[0].length, text: raw.trim() };
   });
   const anchors = new Map();
@@ -39,6 +45,7 @@ function readYaml(source, file = 'input') {
     if (s === 'false') return false;
     if (s === 'null' || s === '~') return null;
     if (/^-?(?:0|[1-9]\d*)$/.test(s)) return Number(s);
+    if (/^[-+]?0[\doxb]|^\+\d|^[-+]?\.(?:inf|nan)$/i.test(s)) fail(n, `unsupported number: ${s}`);
     if (/^[-+.\d]/.test(s) && /^[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?$/i.test(s)) fail(n, `unsupported number: ${s}`);
     return s;
   };
@@ -69,7 +76,8 @@ function readYaml(source, file = 'input') {
     for (const i of items) {
       const m = i.match(/^([A-Za-z0-9_][\w.-]*): (.+)$/);
       if (!m) fail(n, `unsupported flow mapping entry: ${i}`);
-      if (m[1] in map) fail(n, `duplicate key ${m[1]}`);
+      if (m[1] === '__proto__') fail(n, 'the key __proto__');
+      if (Object.hasOwn(map, m[1])) fail(n, `duplicate key ${m[1]}`);
       map[m[1]] = scalar(m[2], n);
     }
     return map;
@@ -83,6 +91,7 @@ function readYaml(source, file = 'input') {
     while (j < lines.length && (lines[j].text === '' || lines[j].indent > parent)) body.push(lines[j++]);
     while (body.length && body.at(-1).text === '') { body.pop(); j--; }
     if (!body.length) fail(i, 'empty block scalar');
+    if (body[0].text === '') fail(i, 'a block scalar starting with a blank line');
     const indent = body[0].indent;
     const content = body.map(l => {
       if (l.text !== '' && l.indent < indent) fail(l.n, 'block scalar line less indented than its first');
@@ -130,6 +139,7 @@ function readYaml(source, file = 'input') {
       const m = l.text.match(/^([A-Za-z0-9_$][^\s:'"{}\[\],#&*!|>]*):(?: +(.*))?$/);
       if (!m) fail(l.n, `unsupported mapping entry: ${l.text}`);
       if (m[1] === '<<') fail(l.n, 'merge key');
+      if (m[1] === '__proto__') fail(l.n, 'the key __proto__');
       if (Object.hasOwn(map, m[1])) fail(l.n, `duplicate key ${m[1]}`);
       const r = value(uncomment(m[2] ?? '', l.n), i, indent);
       map[m[1]] = r.value;
@@ -390,7 +400,17 @@ test('the reader refuses YAML it does not understand', () => {
     ['a colon in a plain scalar', 'a: b: c\n'],
     ['a block scalar keep indicator', 'a: |+\n  b\n'],
     ['more-indented folded lines', 'a: >-\n  b\n    c\n'],
+    ['the key __proto__', 'jobs:\n  a: 1\n  __proto__:\n    b: 1\n'],
+    ['__proto__ in a flow mapping', 'a: { __proto__: 1 }\n'],
+    ['CRLF line endings', 'a: 1\r\nb: 2\r\n'],
+    ['a literal starting with a blank line', 'a: |\n\n  b\n'],
+    ['an octal number', 'a: 0o77\n'],
+    ['a hexadecimal number', 'a: 0x1F\n'],
+    ['a leading-zero number', 'a: 0777\n'],
   ];
+  // Keys Object.prototype has are ordinary keys.
+  assert.deepEqual(Object.keys(readYaml('jobs:\n  constructor: 1\n  toString: 2\n  hasOwnProperty: 3\n  lint: 4\n', 'keys').jobs), ['constructor', 'toString', 'hasOwnProperty', 'lint']);
+  assert.deepEqual(Object.keys(readYaml('a: { constructor: 1, toString: 2 }\n', 'flow keys').a), ['constructor', 'toString']);
   for (const [why, source] of refuses) assert.throws(() => readYaml(source, why), Error, why);
   assert.deepEqual(readYaml("a: &x\n  b: 'c''d' # note\n  e: [f, 'g, h']\ni: *x\nj: >-\n  k\n  l\n\n  m\nn: |\n  o\n  p\nq:\n  - &y\n    r: 1\n  - *y\n  - { s: true, t: null }\n", 'fixture'),
     { a: { b: "c'd", e: ['f', 'g, h'] }, i: { b: "c'd", e: ['f', 'g, h'] }, j: 'k l\nm', n: 'o\np\n', q: [{ r: 1 }, { r: 1 }, { s: true, t: null }] });
@@ -445,14 +465,20 @@ test('no run script interpolates an expression; values reach scripts through env
   }
 });
 
-test('every runner job and step has a timeout, and none continues on error', () => {
+test('every runner job and step has a timeout, runs a command, and none continues on error or changes the shell', () => {
+  for (const [file, w] of Object.entries(workflows)) assert.equal(w.defaults?.run?.shell, undefined, `${file}: a default shell`);
   for (const { file, name, job } of allJobs) {
+    // Every run step uses the runner's default shell (bash -e on Linux and macOS): a `shell:`
+    // without -e would let a failing command pass. None is allowed.
+    assert.equal(job.defaults?.run?.shell, undefined, `${file}: job ${name} sets a default shell`);
     // A job may fail its run only by failing: none, and no step, may continue on error.
     assert.ok(!('continue-on-error' in job), `${file}: job ${name} sets continue-on-error`);
     if (job.uses !== undefined) continue;
     assert.ok(Number.isInteger(job['timeout-minutes']) && job['timeout-minutes'] > 0, `${file}: job ${name} has no timeout`);
+    assert.ok(Array.isArray(job.steps) && job.steps.some(step => typeof step.run === 'string'), `${file}: job ${name} runs no command`);
     for (const step of job.steps) {
       assert.ok(!('continue-on-error' in step), `${file}: ${name}: step ${stepId(step)} sets continue-on-error`);
+      assert.ok(!('shell' in step), `${file}: ${name}: step ${stepId(step)} sets shell: ${step.shell}`);
       assert.ok(Number.isInteger(step['timeout-minutes']) && step['timeout-minutes'] > 0, `${file}: ${name}: step ${stepId(step)} has no timeout`);
     }
   }
@@ -561,12 +587,40 @@ test('every platform runs every check, and builds its release binary once for pa
   assert.deepEqual(needsOf(validate.jobs.package).sort(), builds.slice().sort(), 'package waits for every build and nothing else');
 });
 
-test('every other validation job runs every step on every leg', () => {
-  const platformSpecific = new Set(['checks', ...platforms.map(p => `build-${p}`), 'services-linux-x64', 'services-linux-arm64', 'services-darwin-arm64']);
-  for (const [name, job] of Object.entries(validate.jobs)) {
-    if (platformSpecific.has(name)) continue;
-    for (const leg of legs(name, job)) assert.deepEqual(ran(name, job, leg), job.steps.map(stepId), `${name}: every step runs`);
+test('every other validation job runs exactly its steps, and every job is pinned step by step', () => {
+  const checkout = 'actions/checkout';
+  const rust = 'rustup toolchain install 1.93.1 --profile minimal';
+  const expected = {
+    lint: [checkout, 'scripts/ci/lint.sh'],
+    dependencies: [checkout, rust, 'scripts/ci/dependency-policy.sh pinned'],
+    oci: [checkout, rust, 'cargo +1.93.1 build --locked', 'bash tests/e2e/ci-oci.sh target/debug/stack'],
+    formal: [checkout, rust, 'Require Java 17 and psql', 'verification/check.sh "$SKILL"', 'actions/upload-artifact'],
+    package: [checkout, 'actions/setup-node', 'actions/download-artifact', 'Assemble checked binaries', 'actions/upload-artifact'],
+    install: [checkout, 'actions/setup-node', 'actions/download-artifact', 'node scripts/smoke-install.mjs dist/*.tgz'],
+    verdict: ['verdict'],
+  };
+  for (const [name, steps] of Object.entries(expected)) {
+    const job = validate.jobs[name];
+    assert.ok(job, `no job ${name}`);
+    for (const leg of legs(name, job)) assert.deepEqual(ran(name, job, leg), steps, `${name}: the steps that run`);
   }
+  // A job added to validate.yml must be pinned here or in the tests above.
+  const pinned = ['checks', ...platforms.map(p => `build-${p}`), 'services-linux-x64', 'services-linux-arm64', 'services-darwin-arm64', ...Object.keys(expected)];
+  assert.deepEqual(Object.keys(validate.jobs).sort(), pinned.sort(), 'every validation job has its steps pinned');
+
+  // package assembles the four checked binaries into the npm-package artifact releases promote.
+  const pkg = validate.jobs.package.steps;
+  assert.equal(pkg.find(step => step.uses?.startsWith('actions/download-artifact@')).with.pattern, 'native-*');
+  const assemble = pkg.find(step => step.name === 'Assemble checked binaries').run.split('\n');
+  for (const line of [
+    'for platform in linux-x64 linux-arm64 darwin-x64 darwin-arm64; do',
+    '  mv "downloads/native-$platform" "artifacts/$platform"',
+    'node scripts/package.mjs',
+    'npm pack ./npm --pack-destination dist --ignore-scripts',
+  ]) assert.ok(assemble.includes(line), `package: ${line}`);
+  const upload = pkg.find(step => step.uses?.startsWith('actions/upload-artifact@')).with;
+  assert.deepEqual([upload.name, upload.path, upload['if-no-files-found']], ['npm-package', 'dist/*.tgz', 'error']);
+  assert.equal(validate.jobs.install.steps.find(step => step.uses?.startsWith('actions/download-artifact@')).with.name, 'npm-package');
 });
 
 test('install waits for macOS Services but runs whatever its result, once package succeeds', () => {
@@ -618,13 +672,8 @@ test('"CI passed" requires every validation job to succeed, none skipped', () =>
   assert.equal(condition(verdict.if, { $status: { cancelled: true } }), false, 'a cancelled run reports nothing');
   assert.equal(verdict.steps.length, 1);
   const [step] = verdict.steps;
+  assert.ok(!('if' in step) && !('shell' in step), 'the verdict step always runs, in the default shell');
   assert.deepEqual(step.env, { NEEDS: '${{ toJSON(needs) }}' });
-  assert.equal(step.run, [
-    'jq -r \'to_entries[] | "\\(.key): \\(.value.result)"\' <<<"$NEEDS"',
-    'jq -e \'length > 0 and all(.[]; .result == "success")\' <<<"$NEEDS" >/dev/null',
-    'echo verdict=passed >> "$GITHUB_OUTPUT"',
-    '',
-  ].join('\n'));
   assert.deepEqual(verdict.outputs, { verdict: `\${{ steps.${step.id}.outputs.verdict }}` });
   assert.equal(validate.on.workflow_call.outputs.verdict.value, '${{ jobs.verdict.outputs.verdict }}');
 
@@ -636,19 +685,26 @@ test('"CI passed" requires every validation job to succeed, none skipped', () =>
     verdict: '${{ !cancelled() }}',
   });
   const status = ['always', 'cancelled', 'failure', 'success'];
-  const allowed = (value, roots, where) => {
+  // `exact` are the single paths allowed outside `roots`: of the runner, only runner.os, the one
+  // property ran() models. Model another in ran() before allowing it here.
+  const allowed = (value, roots, where, exact = []) => {
     assert.equal(typeof value, 'string', `${where}: a condition that is not an expression: ${JSON.stringify(value)}`);
     const { paths, functions } = references(value);
     assert.ok(paths.length + functions.length > 0, `${where}: a condition that reads nothing: ${value}`);
-    for (const path of paths) assert.ok(roots.some(root => path.startsWith(`${root}.`)), `${where}: a condition on ${path}: ${value}`);
+    for (const p of paths) {
+      assert.ok(exact.includes(p) || roots.some(root => p.startsWith(`${root}.`)),
+        p.startsWith('runner.') ? `${where}: a condition on ${p}, which the test does not model: add it to ran() and allow it here first` : `${where}: a condition on ${p}: ${value}`);
+    }
     for (const f of functions) assert.ok(status.includes(f), `${where}: a condition calling ${f}(): ${value}`);
   };
   for (const [name, job] of Object.entries(validate.jobs)) {
     if ('if' in job) allowed(job.if, ['needs'], name);
-    for (const step of job.steps) if ('if' in step) allowed(step.if, ['runner', 'matrix'], `${name}: ${stepId(step)}`);
+    for (const step of job.steps) if ('if' in step) allowed(step.if, ['matrix'], `${name}: ${stepId(step)}`, ['runner.os']);
   }
 
   const ci = workflows['ci.yml'];
+  // Every pull request, every main push and any dispatch: no filter may drop a run.
+  assert.deepEqual(ci.on, { push: { branches: ['main'] }, pull_request: null, workflow_dispatch: null });
   assert.deepEqual(Object.keys(ci.jobs), ['validate', 'required'], 'every job of the run lives in validate.yml, which the verdict covers');
   assert.equal(ci.jobs.validate.uses, '$/.github/workflows/validate.yml');
   const required = ci.jobs.required;
@@ -657,8 +713,59 @@ test('"CI passed" requires every validation job to succeed, none skipped', () =>
   assert.equal(required.if, '${{ always() && !cancelled() }}');
   assert.equal(required.steps.length, 1);
   const [gate] = required.steps;
+  // The gate's one assertion must run whenever the job does, in the default shell (bash -e).
+  assert.ok(!('if' in gate), `the gate step is conditional: ${gate.if}`);
+  assert.ok(!('shell' in gate), `the gate step sets shell: ${gate.shell}`);
   assert.deepEqual(gate.env, { RESULT: '${{ needs.validate.result }}', VERDICT: '${{ needs.validate.outputs.verdict }}' });
   assert.equal(gate.run, 'echo "validate: $RESULT, verdict: ${VERDICT:-none}"\ntest "$RESULT" = success\ntest "$VERDICT" = passed\n');
+  // A failed validation: the gate job still runs; its only step, with no if:, follows no failed
+  // step and so runs; and it fails.
+  assert.equal(condition(required.if, { needs: { validate: { result: 'failure' } }, $status: { failed: true } }), true, 'the gate runs after a failed validation');
+  const gateExit = (result, verdictOutput) => spawnSync('bash', ['-e', '-c', gate.run], { env: { PATH: process.env.PATH, RESULT: result, VERDICT: verdictOutput }, encoding: 'utf8' }).status;
+  assert.equal(gateExit('success', 'passed'), 0);
+  assert.notEqual(gateExit('failure', ''), 0, 'a failed validation fails the gate');
+  assert.notEqual(gateExit('success', ''), 0, 'no verdict fails the gate');
+  assert.notEqual(gateExit('failure', 'passed'), 0);
+});
+
+// The verdict step's script from validate.yml, run under bash with and without -e (the runner's
+// default shell is bash -e; the script must not depend on it): only all-success passes.
+test('the verdict step passes only when every job succeeded', t => {
+  if (spawnSync('jq', ['--version']).status !== 0) {
+    t.skip('jq is not installed here (the runner images list it on all four platforms; the verdict runs on Ubuntu)');
+    return;
+  }
+  const [step] = validate.jobs.verdict.steps;
+  const results = names => JSON.stringify(Object.fromEntries(Object.entries(names).map(([job, result]) => [job, { result, outputs: {} }])));
+  const cases = [
+    ['all succeeded', results({ lint: 'success', checks: 'success', install: 'success' }), true],
+    ['one skipped', results({ lint: 'success', checks: 'skipped', install: 'success' }), false],
+    ['one failed', results({ lint: 'success', checks: 'failure', install: 'success' }), false],
+    ['one cancelled', results({ lint: 'success', checks: 'cancelled', install: 'success' }), false],
+    ['malformed JSON', '{"lint": {"result": "success"', false],
+    ['an empty object', '{}', false],
+    ['empty input', '', false],
+  ];
+  for (const flags of [['-e'], []]) {
+    for (const [why, needs, passes] of cases) {
+      const dir = mkdtempSync(path.join(tmpdir(), 'stack-verdict-'));
+      try {
+        const output = path.join(dir, 'output');
+        const r = spawnSync('bash', [...flags, '-c', step.run], { env: { PATH: process.env.PATH, NEEDS: needs, GITHUB_OUTPUT: output }, encoding: 'utf8' });
+        const written = existsSync(output) ? readFileSync(output, 'utf8') : '';
+        const shell = flags.length ? 'bash -e' : 'bash';
+        if (passes) {
+          assert.equal(r.status, 0, `${shell}, ${why}: exit ${r.status}: ${r.stderr}`);
+          assert.equal(written, 'verdict=passed\n', `${shell}, ${why}: output`);
+        } else {
+          assert.notEqual(r.status, 0, `${shell}, ${why}: exits 0`);
+          assert.equal(written, '', `${shell}, ${why}: writes ${JSON.stringify(written)}`);
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  }
 });
 
 test('the release keeps one ordered queue and promotes only the tested main artifact', () => {

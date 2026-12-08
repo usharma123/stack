@@ -34,7 +34,8 @@ jobs:
   required:
     name: CI passed
     permissions: {}
-    # Superseded runs are cancelled, not validation failures: a cancelled run reports no result.
+    # Superseded runs are cancelled, not validation failures: a cancelled run records this check as
+    # cancelled, never as a pass.
     if: ${{ always() && !cancelled() }}
     needs: validate
     runs-on: ubuntu-24.04
