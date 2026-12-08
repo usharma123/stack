@@ -754,7 +754,8 @@ fn relative_path(path: &str) -> bool {
 
 /// Opens (creating if missing) the lock file at `path`: refused if something other than a
 /// regular file is there (a link, dangling or not, a directory, a FIFO), opened without following
-/// a link or blocking, and checked again through the descriptor before anyone locks it.
+/// a link or blocking, and checked again through the descriptor before anyone locks it: a regular
+/// file with one name, since two lock paths sharing a file would make Stack wait on itself.
 fn open_lock(path: &Path) -> Result<fs::File> {
     match fs::symlink_metadata(path) {
         Ok(meta) if !meta.is_file() => return Err(not_a_store_file(path)),
@@ -771,14 +772,15 @@ fn open_lock(path: &Path) -> Result<fs::File> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
         .map_err(|e| if e.raw_os_error() == Some(libc::ELOOP) { not_a_store_file(path) } else { io_error(path.display(), e) })?;
-    if !file.metadata().map_err(|e| io_error(path.display(), e))?.is_file() {
+    let meta = file.metadata().map_err(|e| io_error(path.display(), e))?;
+    if !meta.is_file() || meta.nlink() != 1 {
         return Err(not_a_store_file(path));
     }
     Ok(file)
 }
 
 fn not_a_store_file(path: &Path) -> StackError {
-    StackError::new("artifact_mismatch", format!("{} in the store is not a regular file (a link, a directory or a special file is there); Stack follows nothing in its store", path.display()))
+    StackError::new("artifact_mismatch", format!("{} in the store is not a regular file with one name (a link, a directory, a special file or another name of a file is there); Stack follows nothing in its store", path.display()))
         .hint("move it aside and run the command again; Stack makes the store's lock files itself")
         .with_detail(json!({ "reason": "store_corrupted", "path": path }))
 }

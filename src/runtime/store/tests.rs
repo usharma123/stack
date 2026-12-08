@@ -947,6 +947,11 @@ fn a_link_in_place_of_a_store_directory_is_refused_and_never_followed() {
             _ => root.path().join(TMP),
         };
         replace_with_link(&replaced, outside.path());
+        // An orphan stage beyond the link: a sweep that followed it would remove it.
+        if matches!(which, "tool" | "version") {
+            let beyond = if which == "tool" { outside.path().join("demo/1.0.0") } else { outside.path().join("1.0.0") };
+            fs::create_dir(beyond.join(".stage-1-orphanAA")).unwrap();
+        }
         let before = snapshot(outside.path());
         let mut other = req.clone();
         other.platform = "linux-x64".into();
@@ -1183,18 +1188,13 @@ fn an_install_and_a_removal_spelled_in_different_cases_share_the_entry_lock() {
     let listed = s.entries().unwrap().remove(0);
     assert_eq!((listed.tool.as_str(), listed.name.as_str()), ("Demo", entry.dir.file_name().unwrap().to_str().unwrap()));
 
-    // Held through the install's spelling, the lock keeps out a removal through the listing's.
-    let held = open_lock(&entry.dir.with_file_name(entry_lock(&listed.name))).unwrap();
-    held.lock_exclusive().unwrap();
-    let (tx, rx) = mpsc::channel();
-    let (root_path, listed_copy) = (root.path().to_path_buf(), listed.clone());
-    std::thread::spawn(move || {
-        let _ = tx.send(store(&root_path).remove(&listed_copy));
-    });
-    assert!(matches!(rx.recv_timeout(Duration::from_millis(300)), Err(mpsc::RecvTimeoutError::Timeout)), "the removal took another lock");
-    assert!(entry.dir.join("bin/tool").is_file(), "nothing was removed under the install's lock");
-    drop(held);
-    rx.recv_timeout(Duration::from_secs(30)).expect("the removal finishes once the lock is free").unwrap();
+    // The install's spelling (its plan's parent) and the removal's (the listing's) open one file.
+    let lock_at = |parent: &Path| {
+        let meta = open_lock(&parent.join(entry_lock(&listed.name))).unwrap().metadata().unwrap();
+        (meta.dev(), meta.ino())
+    };
+    assert_eq!(lock_at(entry.dir.parent().unwrap()), lock_at(&root.path().join(&listed.tool).join(&listed.version)), "the removal takes another lock");
+    s.remove(&listed).unwrap();
     assert_eq!(s.lookup(&req).unwrap(), None);
     assert!(s.entries().unwrap().is_empty());
 
@@ -1230,4 +1230,21 @@ fn a_directory_too_wide_for_the_manifest_limit_is_refused_while_it_is_listed() {
     let size = manifest(small.path(), u64::MAX).unwrap().bytes;
     assert_eq!(manifest(small.path(), size).unwrap().bytes, size);
     assert!(matches!(manifest(small.path(), size - 1), Err(ManifestError::TooLarge)));
+}
+
+#[test]
+fn a_lock_file_with_another_name_is_refused() {
+    // An entry lock and `staging.lock` sharing a file would make an install that holds one
+    // wait on itself for the other.
+    let dir = tempfile::tempdir().unwrap();
+    let (one, two) = (dir.path().join(STAGING_LOCK), dir.path().join(entry_lock("macos-arm64-0123456789abcdef")));
+    open_lock(&one).unwrap();
+    fs::hard_link(&one, &two).unwrap();
+    for path in [&one, &two] {
+        let err = open_lock(path).unwrap_err();
+        assert_eq!(err.details[0]["reason"], "store_corrupted", "{}: {err:?}", path.display());
+        assert!(err.message.contains("is not a regular file with one name"), "{}", err.message);
+    }
+    fs::remove_file(&two).unwrap();
+    open_lock(&one).unwrap();
 }
