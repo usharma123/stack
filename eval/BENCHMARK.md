@@ -35,7 +35,7 @@ Run the offline checks without installing tools or starting services:
 ```sh
 python3 -m unittest discover -s eval/harness -p test_paired_host.py -v
 python3 -m compileall -q eval/harness
-python3 eval/harness/verify-comparison.py eval/results/latest-2026-10-05
+python3 eval/archive/legacy-eval-20261005/harness/verify-comparison.py eval/results/latest-2026-10-05
 ```
 
 # Historical comparison
@@ -44,4 +44,4 @@ python3 eval/harness/verify-comparison.py eval/results/latest-2026-10-05
 
 The historical runners require prepared `ev-*` ARM64 Linux images and downloaded tools. `current-benchmark.py` measures Docker exec transport as part of command entry. Setup steps differ between tools and must not be ranked. Correctly configured mise, Flox, Devbox and devenv recipes isolated services; initial configuration mistakes do not establish fundamental defects. Nix covers a toolchain shell, Compose covers private service networks without the Python fixture, and Pixi uses explicitly scripted manual service lifecycle.
 
-Use a new results directory with the prepared package and tools to replay those runners. `release-native.py` and `release-contract.py` now choose the matching host artifact. `verify-comparison.py` checks saved historical claims read-only. `render-comparison.py RESULTS --report PATH` renders derived outputs and refuses existing report/summary files unless `--overwrite` is explicitly supplied. Rendering does not rerun workloads or refresh original evidence.
+Use a new results directory with the prepared package and tools to replay those runners. `release-native.py` and `release-contract.py` now choose the matching host artifact. `archive/legacy-eval-20261005/harness/verify-comparison.py` checks saved historical claims read-only. `archive/legacy-eval-20261005/harness/render-comparison.py RESULTS --report PATH` renders derived outputs and refuses existing report/summary files unless `--overwrite` is explicitly supplied. Rendering does not rerun workloads or refresh original evidence.
