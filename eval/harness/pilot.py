@@ -10,8 +10,10 @@ Usage:
   python3 eval/harness/pilot.py --stack target/release/stack [--projects 3] [--rounds 2]
       [--phases fresh,cached] [--out eval/results/pilot-<run id>]
 
-Needs mise and jq-free Python 3.9+. HOME/XDG are isolated in a short /tmp directory, so the
-fresh phase downloads every tool; the cached phase reuses those installs in new projects.
+Needs Python 3.9+ (no jq). Stack 0.1.x also needs mise on PATH; without it, metadata records
+mise_version as null and the Pitchfork supervisor stop is skipped. HOME/XDG are isolated in a
+short /tmp directory, so the fresh phase downloads every tool; the cached phase reuses those
+installs in new projects.
 Raw events and logs go to a NEW output directory; existing results are never touched.
 """
 import argparse
@@ -21,6 +23,7 @@ import json
 import os
 import pathlib
 import platform
+import shlex
 import shutil
 import signal
 import socket
@@ -33,7 +36,15 @@ import time
 import uuid
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-TASK = "set -e; uv sync -q; uv run pytest -q; mise run seed; acme"
+
+
+def task_command(stack):
+    """The bundled task and tests, run inside `stack exec --require-all -- bash -c`.
+
+    `stack exec` releases the project lock once the command is planned, so the nested
+    `stack run seed` can plan the bundle's [tasks.seed] while the outer command runs.
+    """
+    return f"set -e; uv sync -q; uv run pytest -q; {shlex.quote(stack)} run seed; acme"
 
 
 def utc():
@@ -56,12 +67,13 @@ def isolated_env(work, inherited=None):
     """Keep authentication/PATH, but discard all inherited provider selectors and state."""
     env = {k: v for k, v in (os.environ if inherited is None else inherited).items()
            if not k.startswith(("MISE_", "__MISE", "PITCHFORK_"))
-           and k not in {"STACK_STATE_DIR", "STACK_CACHE_DIR"}}
+           and k not in {"STACK_STATE_DIR", "STACK_CACHE_DIR", "STACK_DATA_DIR"}}
     home = work / "h"
     env.update(HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"),
                XDG_CACHE_HOME=str(home / ".cache"), XDG_DATA_HOME=str(home / ".local/share"),
                XDG_STATE_HOME=str(home / ".local/state"), STACK_STATE_DIR=str(home / ".local/state/stack"),
-               STACK_CACHE_DIR=str(home / ".cache/stack"), PITCHFORK_STATE_DIR=str(work / "pf"),
+               STACK_CACHE_DIR=str(home / ".cache/stack"),
+               STACK_DATA_DIR=str(home / ".local/share/stack"), PITCHFORK_STATE_DIR=str(work / "pf"),
                # Pitchfork registers projects in its config directory; name it rather than rely on HOME.
                PITCHFORK_CONFIG_DIR=str(home / ".config/pitchfork"),
                MISE_DATA_DIR=str(home / ".local/share/mise"), MISE_CACHE_DIR=str(home / ".cache/mise"),
@@ -70,6 +82,48 @@ def isolated_env(work, inherited=None):
                MISE_SYSTEM_CONFIG_FILE=str(home / ".config/mise/system.toml"),
                MISE_CEILING_PATHS=str(work), MISE_YES="1", NO_COLOR="1")
     return env
+
+
+def tool_version(name, env):
+    """First line of `<name> --version` on the env's PATH, or None when it is absent or fails."""
+    path = shutil.which(name, path=env.get("PATH"))
+    if path is None:
+        return None
+    try:
+        out = subprocess.run([path, "--version"], capture_output=True, text=True, env=env, timeout=60).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out.splitlines()[0] if out.strip() else None
+
+
+def stop_supervisor(run, apps):
+    """Stop the Pitchfork supervisor Stack 0.1.x started in the isolated work directory.
+
+    Returns what happened. Without mise, or without a pitchfork it resolves, there is no
+    supervisor of this run's to stop, so the step is skipped rather than failed.
+    """
+    if not apps:
+        return "no projects"
+    mise = shutil.which("mise", path=run.env.get("PATH"))
+    if mise is None:
+        return "skipped: mise not found"
+    try:
+        found = subprocess.run([mise, "which", "pitchfork"], cwd=apps[0], env=run.env,
+                               capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as e:
+        return f"skipped: mise which pitchfork failed: {e}"
+    if not (found.returncode == 0 and found.stdout.strip()):
+        return "skipped: pitchfork not found"
+    supervisor = pathlib.Path(found.stdout.strip()).resolve()
+    try:
+        supervisor.relative_to(run.work)
+    except ValueError:
+        run.event(step="cleanup", error="refused supervisor binary outside isolated work directory")
+        return "refused"
+    subprocess.run([str(supervisor), "supervisor", "stop"],
+                   env=dict(run.env, PITCHFORK_STATE_DIR=str(run.work / "pf")),
+                   capture_output=True, timeout=60)
+    return "stopped"
 
 
 class Run:
@@ -138,7 +192,7 @@ def metadata(run):
         "stack_binary_sha256": hashlib.sha256(binary).hexdigest(),
         "source_commit": cmd("git", "rev-parse", "HEAD", cwd=ROOT),
         "source_dirty": bool(cmd("git", "status", "--porcelain", "--untracked-files=no", cwd=ROOT)),
-        "mise_version": cmd("mise", "--version").splitlines()[0] if cmd("mise", "--version") else None,
+        "mise_version": tool_version("mise", run.env),
         "platform": {"system": platform.system(), "release": platform.release(), "machine": platform.machine(),
                      "python": platform.python_version(), "cpus": os.cpu_count()},
         "isolated_home": str(run.home),
@@ -167,7 +221,7 @@ def worker(run, phase, rnd, index, app, failure):
         # The record every release writes; `up` reports only part of it.
         session = json.loads((pathlib.Path(app) / ".stack/session.json").read_text())
         pids = [s["pid"] for s in session["services"].values() if s.get("pid")]
-        code, _, result["task_ms"] = run.sh(ctx, "task", [run.stack, "exec", "--require-all", "--", "bash", "-c", TASK], app)
+        code, _, result["task_ms"] = run.sh(ctx, "task", [run.stack, "exec", "--require-all", "--", "bash", "-c", task_command(run.stack)], app)
         result["task_ok"] = code == 0
         # Which instances did the app's own settings reach?
         expect = {name: s.get("data_dir") for name, s in session["services"].items()}
@@ -295,20 +349,7 @@ def main():
     finally:
         for app in (run.work.glob("*/p*")):
             subprocess.run([run.stack, "-C", str(app), "down", "--json"], env=run.env, capture_output=True, timeout=120)
-        apps = sorted(run.work.glob("*/p*"))
-        if apps:
-            found = subprocess.run(["mise", "which", "pitchfork"], cwd=apps[0], env=run.env,
-                                   capture_output=True, text=True, timeout=60)
-            if found.returncode == 0 and found.stdout.strip():
-                supervisor = pathlib.Path(found.stdout.strip()).resolve()
-                try:
-                    supervisor.relative_to(run.work)
-                except ValueError:
-                    run.event(step="cleanup", error="refused supervisor binary outside isolated work directory")
-                else:
-                    subprocess.run([str(supervisor), "supervisor", "stop"],
-                                   env=dict(run.env, PITCHFORK_STATE_DIR=str(run.work / "pf")),
-                                   capture_output=True, timeout=60)
+        stop_supervisor(run, sorted(run.work.glob("*/p*")))
         run.events.close()
 
     phases = {}
