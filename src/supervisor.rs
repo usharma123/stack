@@ -999,25 +999,50 @@ pub fn shutdown(dir: &Path) -> Result<()> {
     wait_gone(dir, None)
 }
 
-/// Whether a supervisor still holds `dir`'s lifetime lock: [`supervise`] takes `dir/lock` for
-/// life and the kernel releases it when that process exits, whatever its record says. No lock
-/// file (or one that cannot be opened or locked at all) means no supervisor holds it: one that
-/// could not open and take it never ran. The probe holds the lock for an instant at most, which
-/// a supervisor starting meanwhile waits out (see [`supervise`]).
-fn lock_held(dir: &Path) -> bool {
+/// What a probe of a supervisor directory's lifetime lock establishes (see [`lock_held`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lock {
+    /// A supervisor process holds it: it still runs.
+    Held,
+    /// No lock file, or a shared lock on it was taken: no supervisor process holds it.
+    Free,
+    /// Neither could be shown (the path is not a regular file, or opening or locking it
+    /// failed otherwise). Never taken for the supervisor being gone.
+    Unknown,
+}
+
+/// Probe `dir`'s lifetime lock: [`supervise`] takes `dir/lock` exclusively for life and the
+/// kernel releases it only when that process is torn down, whatever its record says. The probe
+/// takes a shared lock, non-blocking, on a read-only descriptor opened as [`open_regular`] opens
+/// one (never blocking on a FIFO, never following a link), and releases it at once by closing
+/// the descriptor; a supervisor starting meanwhile retries its exclusive lock for two seconds
+/// (see [`supervise`]), so the probe cannot make it give up.
+fn lock_held(dir: &Path) -> Lock {
     use std::os::fd::AsRawFd;
-    let Ok(lock) = fs::File::open(dir.join("lock")) else { return false };
-    // SAFETY: flock on a descriptor this function owns; closing it releases what it took.
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-        return false;
+    let lock = match open_regular(&dir.join("lock")) {
+        Ok(Some((lock, _))) => lock,
+        Ok(None) => return Lock::Free,
+        Err(_) => return Lock::Unknown,
+    };
+    loop {
+        // SAFETY: flock on a descriptor this function owns; closing it releases what it took.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
+            return Lock::Free;
+        }
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::EWOULDBLOCK) => return Lock::Held,
+            _ => return Lock::Unknown,
+        }
     }
-    matches!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EWOULDBLOCK | libc::EINTR))
 }
 
 /// Wait until the named services' processes (every one's, and the supervisor, with `None`)
 /// are gone. What a supervisor that died meanwhile left is stopped here. With `None`, the
-/// supervisor is gone once its record says so and its process released its lifetime lock
-/// ([`lock_held`]): it records itself gone just before it exits.
+/// supervisor is gone once its record says so and a probe of its lifetime lock shows it free
+/// ([`lock_held`]): it records itself gone before it exits, and a lock held, or one whose
+/// state is unknown, never confirms. Past the deadline that is `stop_unconfirmed`, naming the
+/// last supervisor pid a look saw during this wait, or `null` when none did.
 fn wait_gone(dir: &Path, names: Option<&[String]>) -> Result<()> {
     wait_gone_with(dir, names, None)
 }
@@ -1027,7 +1052,8 @@ fn wait_gone(dir: &Path, names: Option<&[String]>) -> Result<()> {
 fn wait_gone_with(dir: &Path, names: Option<&[String]>, accounted: Option<&Expected>) -> Result<()> {
     let deadline = Instant::now() + crate::process::bounded(STOP_WAIT);
     let mut pause = Duration::from_millis(2);
-    // The last supervisor pid a look found, named if its process outlives the deadline.
+    // The last supervisor pid a look of this wait found (none from before it), named if the
+    // supervisor outlives the deadline.
     let mut last_supervisor = None;
     loop {
         seam("wait_poll");
@@ -1044,7 +1070,7 @@ fn wait_gone_with(dir: &Path, names: Option<&[String]>, accounted: Option<&Expec
             .collect();
         last_supervisor = state.supervisor.as_ref().map(|p| p.pid).or(last_supervisor);
         let supervisor = names.is_none() && alive(&state);
-        let exiting = names.is_none() && !supervisor && lock_held(dir);
+        let exiting = names.is_none() && !supervisor && lock_held(dir) != Lock::Free;
         if left.is_empty() && !supervisor && !exiting {
             return Ok(());
         }
@@ -1794,6 +1820,10 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
+    // Held until the kernel tears this process down, never dropped on a return from here:
+    // commands take the lock's release as this process having exited (see [`lock_held`]), and
+    // after this function returns `main_supervise` and `main` still have to.
+    let _ = std::os::fd::IntoRawFd::into_raw_fd(lock);
     let (wake_read, wake_write) = wake_pipe()?;
     WAKE.store(wake_write, std::sync::atomic::Ordering::SeqCst);
     // SAFETY: plain signal disposition changes at startup, before any thread exists.
