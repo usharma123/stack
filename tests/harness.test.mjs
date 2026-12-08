@@ -473,7 +473,7 @@ case "$*" in
     fault=${fault}
     first_down || fault=none
     case "$fault" in
-      fails) echo '{"ok":false,"error":{"code":"provider"}}'; exit 1 ;;
+      fails) echo '{"ok":false,"error":{"code":"provider_failed"}}'; exit 1 ;;
       unconfirmed) stop_listener; ${ok('{"confirmed":false}')} ;;
       leaves-listener) ${ok('{"confirmed":true}')} ;;
       *) stop_listener; ${ok('{"confirmed":true}')} ;;
