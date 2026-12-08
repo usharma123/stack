@@ -992,29 +992,32 @@ pub fn shutdown(dir: &Path) -> Result<()> {
     if read_spec(dir)?.is_none() && read_state(dir)?.is_none() {
         return Ok(());
     }
-    // The supervisor records itself gone just before it exits: its process is waited for too.
-    let supervisor = read_state(dir).ok().flatten().and_then(|s| s.supervisor);
     apply(dir, |spec| {
         spec.shutdown = true;
         spec.services.values_mut().for_each(|s| s.want = false);
     })?;
-    let deadline = Instant::now() + crate::process::bounded(STOP_WAIT);
-    wait_gone(dir, None)?;
-    let mut pause = Duration::from_millis(2);
-    while let Some(process) = supervisor.as_ref().filter(|p| p.alive()) {
-        if Instant::now() >= deadline {
-            return Err(StackError::new("stop_unconfirmed", "services did not stop")
-                .hint("retry `stack down`; stopping is safe to repeat")
-                .details(vec![serde_json::json!({ "supervisor": process.pid })]));
-        }
-        std::thread::sleep(pause);
-        pause = (pause * 2).min(Duration::from_millis(20));
+    wait_gone(dir, None)
+}
+
+/// Whether a supervisor still holds `dir`'s lifetime lock: [`supervise`] takes `dir/lock` for
+/// life and the kernel releases it when that process exits, whatever its record says. No lock
+/// file (or one that cannot be opened or locked at all) means no supervisor holds it: one that
+/// could not open and take it never ran. The probe holds the lock for an instant at most, which
+/// a supervisor starting meanwhile waits out (see [`supervise`]).
+fn lock_held(dir: &Path) -> bool {
+    use std::os::fd::AsRawFd;
+    let Ok(lock) = fs::File::open(dir.join("lock")) else { return false };
+    // SAFETY: flock on a descriptor this function owns; closing it releases what it took.
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return false;
     }
-    Ok(())
+    matches!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EWOULDBLOCK | libc::EINTR))
 }
 
 /// Wait until the named services' processes (every one's, and the supervisor, with `None`)
-/// are gone. What a supervisor that died meanwhile left is stopped here.
+/// are gone. What a supervisor that died meanwhile left is stopped here. With `None`, the
+/// supervisor is gone once its record says so and its process released its lifetime lock
+/// ([`lock_held`]): it records itself gone just before it exits.
 fn wait_gone(dir: &Path, names: Option<&[String]>) -> Result<()> {
     wait_gone_with(dir, names, None)
 }
@@ -1024,6 +1027,8 @@ fn wait_gone(dir: &Path, names: Option<&[String]>) -> Result<()> {
 fn wait_gone_with(dir: &Path, names: Option<&[String]>, accounted: Option<&Expected>) -> Result<()> {
     let deadline = Instant::now() + crate::process::bounded(STOP_WAIT);
     let mut pause = Duration::from_millis(2);
+    // The last supervisor pid a look found, named if its process outlives the deadline.
+    let mut last_supervisor = None;
     loop {
         seam("wait_poll");
         // One that cannot be read is no evidence that anything stopped.
@@ -1037,11 +1042,13 @@ fn wait_gone_with(dir: &Path, names: Option<&[String]>, accounted: Option<&Expec
             .filter(|(n, _)| names.is_none_or(|names| names.contains(n)))
             .filter_map(|(n, i)| i.live().map(|p| serde_json::json!({ "service": n, "pid": p.pid })))
             .collect();
+        last_supervisor = state.supervisor.as_ref().map(|p| p.pid).or(last_supervisor);
         let supervisor = names.is_none() && alive(&state);
-        if left.is_empty() && !supervisor {
+        let exiting = names.is_none() && !supervisor && lock_held(dir);
+        if left.is_empty() && !supervisor && !exiting {
             return Ok(());
         }
-        if !alive(&state) {
+        if !alive(&state) && !exiting {
             // Recovering: the expected token, never what the spec says now.
             let token = match accounted {
                 Some(expected) => Some(expected.token.to_string()),
@@ -1062,8 +1069,8 @@ fn wait_gone_with(dir: &Path, names: Option<&[String]>, accounted: Option<&Expec
         }
         if Instant::now() >= deadline {
             let mut details = left;
-            if supervisor {
-                details.push(serde_json::json!({ "supervisor": state.supervisor.as_ref().map(|p| p.pid) }));
+            if supervisor || exiting {
+                details.push(serde_json::json!({ "supervisor": last_supervisor }));
             }
             return Err(StackError::new("stop_unconfirmed", "services did not stop")
                 .hint("retry `stack down`; stopping is safe to repeat")

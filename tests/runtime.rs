@@ -8488,6 +8488,17 @@ fn an_unreadable_session_record_stops_every_command_but_down_which_recovers_it()
     assert_eq!((status["ok"].clone(), status["data"]["session"].clone()), (json!(true), json!(null)), "{status}");
 }
 
+/// `down` recovering an unreadable record confirms only once the supervisor process itself has
+/// exited, not as soon as its record says it is gone.
+#[test]
+fn down_recovering_an_unreadable_record_returns_once_the_supervisor_has_exited() {
+    let (fixture, _index) = unreadable_with_service();
+    let supervisor = supervisor_pid(&fixture);
+    let down = json_result(&fixture.ok(&["--json", "down"]));
+    assert_eq!(down["data"]["confirmed"], true, "{down}");
+    assert!(!pid_alive(supervisor), "down returned while the supervisor {supervisor} still ran");
+}
+
 #[test]
 fn an_unreadable_project_copy_is_not_overridden_by_a_readable_index_nor_reclaimed_by_gc() {
     let fixture = Fixture::with_bundle(WEB);
