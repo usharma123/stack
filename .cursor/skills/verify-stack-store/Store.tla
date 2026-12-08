@@ -72,7 +72,7 @@ Check(i) ==
     /\ Looked
     /\ UNCHANGED <<holder, stage, dl, entry, sealed, changed, extracted, tampered>>
 
-\* `lock.lock_exclusive()` on locks/<...>.lock. "NoLock" takes nothing.
+\* `lock.lock_exclusive()` on <tool>/<version>/.lock-<entry>. "NoLock" takes nothing.
 Lock(i) ==
     /\ pc[i] = "wantlock"
     /\ IF "NoLock" \in Faults THEN UNCHANGED holder ELSE holder = 0 /\ holder' = i
