@@ -24,8 +24,9 @@ mkapp() {
 mkapp appA
 mkapp appB
 # Each service and the process serving it, as `stack status` reports it: its name, PID and the
-# time that PID started, one line each. Fails unless both services are verified, each with a
-# live PID, so two listings compare equal only when the same processes still run.
+# time that PID started (to the second, as `ps -o lstart` gives it), one line each. Fails unless
+# both services are verified, each with a live PID. Two listings compare equal only when the
+# same processes still run, or when a PID was reused within the second its process started.
 running_services() {
   local json="$T/status-running.json" svc pid when lines=()
   stack status --json >"$json" || true
