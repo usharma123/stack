@@ -16,8 +16,14 @@ printf '\n[override.services.redis]\npreset = "redis"\nversion = "7"\n' >>stack.
 stack compile --json >"$T/generation-compile.json"
 # The fixture is the example app: both bundles from their v1 tags, and pybase's Redis replaced
 # by the override, so the comparisons below are about bundle-supplied pins and services.
-jq -e --arg srv "$SRV" '[.data.bundles[] | {name, source}] == [{name: "pybase", source: "git+file://\($srv)/pybase?ref=v1"}, {name: "obs", source: "git+file://\($srv)/obs?ref=v1"}] and all(.data.bundles[]; .commit | type == "string")' "$T/generation-compile.json" >/dev/null \
+jq -e --arg srv "$SRV" '[.data.bundles[] | {name, source}] == [{name: "pybase", source: "git+file://\($srv)/pybase?ref=v1"}, {name: "obs", source: "git+file://\($srv)/obs?ref=v1"}]' "$T/generation-compile.json" >/dev/null \
   || fail "the app does not use both v1 bundles: $(jq -c '[.data.bundles[] | {name, source, commit}]' "$T/generation-compile.json")"
+# Each pin is the commit its v1 tag names, read from the bundle's own repository.
+for bundle in pybase obs; do
+  tagged=$(git -C "$SRV/$bundle" rev-parse 'v1^{commit}')
+  jq -e --arg name "$bundle" --arg commit "$tagged" 'any(.data.bundles[]; .name == $name and .commit == $commit)' "$T/generation-compile.json" >/dev/null \
+    || fail "$bundle is not pinned at its v1 commit $tagged: $(jq -c '[.data.bundles[] | {name, commit}]' "$T/generation-compile.json")"
+done
 jq -e '.data.stack.services.redis.origin == "override" and any(.data.stack.overrides[]; .kind == "services" and .key == "redis" and .replaced == ["bundle:pybase"])' "$T/generation-compile.json" >/dev/null \
   || fail "the override did not replace pybase's Redis: $(jq -c '.data.stack.overrides' "$T/generation-compile.json")"
 stack up --json >"$T/old-generation.json"
@@ -36,7 +42,7 @@ expect_error service_unavailable stack exec --require-all --json -- touch "$T/st
 # mise's preset deliberately rejects data created under another major version.
 # Stack must report that rejection, never adopt the old process as the new generation.
 if stack up --json >"$T/new-generation.json"; then fail 'version change bypassed the provider data migration gate'; fi
-assert_json '.ok == false and .error.code == "start_failed" and any(.error.details[]; .changed == true)' "$T/new-generation.json"
+assert_json '.ok == false and .error.code == "start_failed" and any(.error.details[]; .changed == true) and any(.error.details[]; .service == "redis")' "$T/new-generation.json"
 old_pid=$(checked redis pid "$T/old-generation.json")
 if kill -0 "$old_pid" 2>/dev/null; then fail 'old Redis process survived the generation change'; fi
 expect_error service_unavailable stack exec --require-all --json -- true
