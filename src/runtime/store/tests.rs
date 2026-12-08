@@ -16,9 +16,12 @@ pub(super) enum Point {
     ColdMiss,
     /// The entry's lock is held; the second look comes next.
     Locked,
-    /// The stage is sealed, with its manifest and receipt; the rename comes next.
+    /// Everything below the stage's top directory is sealed, with its manifest and receipt; the
+    /// rename comes next.
     Sealed,
-    /// The entry is in place; the lock is still held.
+    /// The entry is at its name, its top directory not sealed yet; the lock is held.
+    Renamed,
+    /// The entry is in place and sealed; the lock is still held.
     Published,
 }
 
@@ -222,22 +225,30 @@ fn a_reader_never_sees_a_partial_entry() {
         let reader = store(&root_path);
         match point {
             Point::Sealed => {
-                // The whole entry, sealed, receipt and manifest included, is in its stage beside
-                // the entry's name; nothing is at that name.
+                // The whole entry, sealed below its top directory, receipt and manifest included,
+                // is in its stage beside the entry's name; nothing is at that name.
                 assert!(fs::symlink_metadata(&dir).is_err());
                 assert_eq!(reader.lookup(&req_in_hook).unwrap(), None);
                 let stages: Vec<PathBuf> = fs::read_dir(dir.parent().unwrap()).unwrap().map(|e| e.unwrap().path()).filter(|p| p.is_dir()).collect();
                 assert_eq!(stages.len(), 1, "{stages:?}");
                 let stage = &stages[0];
                 assert!(scratch_name(stage.file_name().unwrap().as_bytes()), "{stage:?}");
-                assert_eq!((mode(stage), mode(&stage.join(RECEIPT)), mode(&stage.join(MANIFEST))), (0o555, 0o444, 0o444));
+                assert_eq!((mode(&stage.join(RECEIPT)), mode(&stage.join(MANIFEST))), (0o444, 0o444));
                 for rel in listing(stage) {
                     let m = fs::symlink_metadata(stage.join(&rel)).unwrap();
                     assert!(m.file_type().is_symlink() || m.permissions().mode() & 0o222 == 0, "{rel} is writable before the rename");
                 }
             }
+            Point::Renamed => {
+                // At the entry's name, its top directory not sealed yet: under the install's
+                // lock, not there for readers.
+                assert_ne!(mode(&dir), 0o555);
+                assert_eq!(reader.lookup(&req_in_hook).unwrap(), None);
+                assert_eq!(reader.verify(&req_in_hook).unwrap(), None);
+            }
             Point::Published => {
                 // At the entry's name, before the lock is released: whole and verified.
+                assert_eq!(mode(&dir), 0o555);
                 assert!(reader.verify(&req_in_hook).unwrap().is_some());
             }
             _ => return,
@@ -245,7 +256,7 @@ fn a_reader_never_sees_a_partial_entry() {
         seen_in_hook.lock().unwrap().push(point);
     });
     hooked(root.path(), hook).install(&req, Check::Lookup).unwrap();
-    assert_eq!(*seen.lock().unwrap(), [Point::Sealed, Point::Published]);
+    assert_eq!(*seen.lock().unwrap(), [Point::Sealed, Point::Renamed, Point::Published]);
     cleanup(root);
 }
 
@@ -337,7 +348,7 @@ fn eight_concurrent_installs_extract_once_and_share_the_entry() {
             Point::Locked => {
                 locked.fetch_add(1, Ordering::SeqCst);
             }
-            Point::Sealed | Point::Published => {
+            Point::Sealed | Point::Renamed | Point::Published => {
                 let (ack, acked) = mpsc::channel();
                 to_watcher.lock().unwrap().send((point, ack)).unwrap();
                 acked.recv().unwrap();
@@ -352,6 +363,7 @@ fn eight_concurrent_installs_extract_once_and_share_the_entry() {
                 let found = store(&root).verify(&req).unwrap();
                 match point {
                     Point::Sealed => assert!(found.is_none() && fs::symlink_metadata(&dir).is_err(), "an entry before its rename"),
+                    Point::Renamed => assert!(found.is_none() && dir.is_dir(), "an entry not sealed yet, its lock held, is not there"),
                     _ => assert!(found.is_some_and(|e| e.dir.join("bin/tool").is_file()), "no whole entry after its rename"),
                 }
                 seen.push(point);
@@ -369,7 +381,7 @@ fn eight_concurrent_installs_extract_once_and_share_the_entry() {
     drop(hook);
     let entries: Vec<Entry> = installs.into_iter().map(|t| t.join().unwrap()).collect();
     let seen = watcher.join().unwrap();
-    assert_eq!(seen, [Point::Sealed, Point::Published], "the watcher looked at both sides of the one rename");
+    assert_eq!(seen, [Point::Sealed, Point::Renamed, Point::Published], "the watcher looked before the rename, before the seal and after both");
     assert_eq!(locked.load(Ordering::SeqCst), 8, "every install took the lock after missing");
     assert_eq!(fixture.served(), 1, "downloaded and unpacked once");
     assert!(entries.iter().all(|e| *e == entries[0] && e.dir == dir), "{entries:?}");
@@ -445,7 +457,7 @@ fn installs_in_two_processes_extract_once_and_share_the_entry() {
                 fs::write(sync.join("go"), "").unwrap();
             }
             Point::Locked => *published_when_locked.lock().unwrap() = Some(sync.join("child-published").exists()),
-            Point::Sealed | Point::Published => panic!("this process built the entry too"),
+            Point::Sealed | Point::Renamed | Point::Published => panic!("this process built the entry too"),
         })
     };
     let here = hooked(root.path(), hook).install(&lock_row(vec![artifact(url, &body)]), Check::Lookup).unwrap();
@@ -1247,4 +1259,35 @@ fn a_lock_file_with_another_name_is_refused() {
     }
     fs::remove_file(&two).unwrap();
     open_lock(&one).unwrap();
+}
+
+#[test]
+fn an_install_killed_between_its_rename_and_its_seal_leaves_an_entry_that_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let body = tool_archive("killed");
+    let fixture = serve(ok(&body));
+    let req = lock_row(vec![artifact(format!("http://{}/demo.tar.gz", fixture.addr), &body)]);
+    // Unwinding drops the install's lock as a kill would, between the rename and the seal.
+    let (root_path, req_copy) = (root.path().to_path_buf(), req.clone());
+    let killed = std::thread::spawn(move || {
+        let hook: Hook = Arc::new(|point| assert_ne!(point, Point::Renamed, "killed between the rename and the seal"));
+        let _ = hooked(&root_path, hook).install(&req_copy, Check::Lookup);
+    });
+    assert!(killed.join().is_err());
+    let s = store(root.path());
+    let dir = s.entry_dir(&req).unwrap();
+    assert!(dir.join(RECEIPT).is_file() && mode(&dir) != 0o555, "the unsealed entry is at its name");
+    // With no install holding its lock, every reader and the next install refuse it.
+    let results = [("lookup", s.lookup(&req).map(|_| ())), ("verify", s.verify(&req).map(|_| ())), ("install", s.install(&req, Check::Lookup).map(|_| ()))];
+    for (op, result) in results {
+        let err = result.unwrap_err();
+        assert_eq!(err.details[0]["reason"], "store_corrupted", "{op}: {err:?}");
+        assert!(err.message.contains("it is not sealed read-only"), "{op}: {}", err.message);
+    }
+    // Removing it, as the error's hint says, lets the next install publish a sealed one.
+    s.remove(&s.entries().unwrap().remove(0)).unwrap();
+    assert_eq!(s.install(&req, Check::Verify).unwrap().dir, dir);
+    assert_eq!(mode(&dir), 0o555);
+    assert_eq!(fixture.served(), 2);
+    cleanup(root);
 }

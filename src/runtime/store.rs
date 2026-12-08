@@ -20,15 +20,21 @@
 //!   order, and the artifacts in canonical order with every field that changes what is unpacked
 //!   (url, sha256, size, format, role, strip, include, output name). An entry built for one lock
 //!   row is never found for another.
-//! - **Installed once, sealed before it appears.** An install takes the entry's lock, looks
+//! - **Installed once, sealed before anyone uses it.** An install takes the entry's lock, looks
 //!   again, then builds in a hidden sibling of the entry (`.stage-…`, in the same directory):
 //!   downloads every artifact (size and digest checked before a byte is unpacked), unpacks them,
-//!   makes everything read-only (`0o555` directories and executables, `0o444` other files),
-//!   writes the manifest and the receipt (`0o444`, set explicitly whatever the umask), seals the
-//!   top directory, flushes, and renames the stage to the entry's name. The rename stays within
-//!   one directory, so nothing is chmod-ed once the entry is visible: moving a directory to
-//!   another parent needs write access to it (its `..` changes), renaming it in place does not.
-//!   A reader sees no entry or a whole, sealed one; installs that waited on the lock find it.
+//!   makes everything below the top directory read-only (`0o555` directories and executables,
+//!   `0o444` other files), writes the manifest and the receipt (`0o444`, set explicitly whatever
+//!   the umask) and flushes; then, still holding the lock, renames the stage to the entry's name
+//!   and seals the top directory (`0o555`). The top directory is renamed while writable because
+//!   macOS before 26 asks for write access to any directory renamed, even within its parent
+//!   (XNU's `vn_authorize_renamex_with_paths` checks `KAUTH_VNODE_ADD_SUBDIRECTORY` on it until
+//!   `xnu-12377`, which checks it only when the parent changes). A reader that finds the entry
+//!   unsealed takes its lock shared without waiting: while an install holds it the entry is not
+//!   there yet ([`Store::lookup`] returns nothing); once it is free the reader looks again, and an
+//!   entry still unsealed (its install killed before the seal, or its owner made it writable) is
+//!   refused. A reader sees no entry or a whole, sealed one; installs that waited on the lock
+//!   find it.
 //! - **Looked up cheaply, verified on request.** [`Store::lookup`] checks the receipt and the
 //!   top directory and walks nothing; [`Store::verify`] compares the whole tree with the
 //!   manifest. What each promises is on each.
@@ -350,7 +356,7 @@ impl Store {
     /// and is still sealed read-only. Lookup does not detect a later change by the user who owns
     /// the store (who can make it writable again); [`Store::verify`] does.
     pub(crate) fn lookup(&self, req: &Request) -> Result<Option<Entry>> {
-        self.look(&self.plan(req)?)
+        self.look(&self.plan(req)?, false)
     }
 
     /// [`Store::lookup`], then a full comparison of the entry with its manifest: every path's
@@ -360,29 +366,38 @@ impl Store {
     /// difference is `artifact_mismatch` (`store_corrupted`), naming the first path that differs.
     /// Reads every file in the entry (each hard-linked file once).
     pub(crate) fn verify(&self, req: &Request) -> Result<Option<Entry>> {
-        self.check(&self.plan(req)?, Check::Verify)
+        self.check(&self.plan(req)?, Check::Verify, false)
     }
 
-    fn check(&self, plan: &Plan, check: Check) -> Result<Option<Entry>> {
-        let Some(entry) = self.look(plan)? else { return Ok(None) };
+    /// `held`: the caller holds the entry's lock (see [`Store::look`]).
+    fn check(&self, plan: &Plan, check: Check, held: bool) -> Result<Option<Entry>> {
+        let Some(entry) = self.look(plan, held)? else { return Ok(None) };
         if check == Check::Verify {
             verify_tree(plan, &entry.receipt, self.manifest_limit)?;
         }
         Ok(Some(entry))
     }
 
-    fn look(&self, plan: &Plan) -> Result<Option<Entry>> {
+    /// The entry of `plan` if it is there and sealed. One found unsealed while another process
+    /// holds its lock (`held`: not the caller) is an install between its rename and its seal:
+    /// not there yet. One unsealed while no install is in that step is refused.
+    fn look(&self, plan: &Plan, held: bool) -> Result<Option<Entry>> {
         if !self.real_dirs(&[&plan.req.tool, &plan.req.version])? {
             return Ok(None);
         }
-        match fs::symlink_metadata(&plan.dir) {
-            Ok(meta) if !meta.is_dir() => return Err(corrupted(plan, "it is not a directory")),
-            Ok(meta) if meta.mode() & 0o7777 != 0o555 => {
-                return Err(corrupted(plan, &format!("it is not sealed read-only (mode {:o})", meta.mode() & 0o7777)))
+        let Some(mut meta) = entry_metadata(plan)? else { return Ok(None) };
+        // Kept until the entry has been looked at again.
+        let mut _shared = None;
+        if meta.mode() & 0o7777 != 0o555 && !held {
+            match probe_lock(&plan.lock)? {
+                Probe::Held => return Ok(None),
+                Probe::Free(lock) => _shared = lock,
             }
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(io_error(plan.dir.display(), e)),
+            let Some(again) = entry_metadata(plan)? else { return Ok(None) };
+            meta = again;
+        }
+        if meta.mode() & 0o7777 != 0o555 {
+            return Err(corrupted(plan, &format!("it is not sealed read-only (mode {:o})", meta.mode() & 0o7777)));
         }
         let receipt = read_receipt(&plan.dir.join(RECEIPT)).map_err(|why| corrupted(plan, &format!("its receipt {why}")))?;
         if receipt.format != FORMAT || receipt.key != plan.key || receipt.identity != plan.identity {
@@ -396,7 +411,7 @@ impl Store {
     /// download and unpack it once and return the same one.
     pub(crate) fn install(&self, req: &Request, check: Check) -> Result<Entry> {
         let plan = self.plan(req)?;
-        if let Some(entry) = self.check(&plan, check)? {
+        if let Some(entry) = self.check(&plan, check, false)? {
             return Ok(entry);
         }
         #[cfg(test)]
@@ -408,7 +423,7 @@ impl Store {
         lock.lock_exclusive().map_err(|e| io_error(plan.lock.display(), e))?;
         #[cfg(test)]
         self.at(tests::Point::Locked);
-        if let Some(entry) = self.check(&plan, check)? {
+        if let Some(entry) = self.check(&plan, check, true)? {
             return Ok(entry);
         }
         // Best effort: a sweep that fails leaves what it could not remove for the next one.
@@ -466,13 +481,18 @@ impl Store {
         }
         // Flushed to stable storage, and with it everything written before.
         write_sealed(&stage.join(RECEIPT), &text).map_err(|e| io_error(stage.join(RECEIPT).display(), e))?;
-        fs::set_permissions(stage, fs::Permissions::from_mode(0o555)).map_err(|e| io_error(stage.display(), e))?;
         sync_dir(stage).map_err(|e| io_error(stage.display(), e))?;
         #[cfg(test)]
         self.at(tests::Point::Sealed);
-        // Within one directory: needs no write access to the sealed stage itself.
+        // Within one directory, its top still writable (see the module documentation), then
+        // sealed under the lock: readers take an unsealed entry whose lock is held for one not
+        // there yet.
         fs::rename(stage, &plan.dir).map_err(|e| io_error(plan.dir.display(), e))?;
         sync_dir(&plan.parent).map_err(|e| io_error(plan.parent.display(), e))?;
+        #[cfg(test)]
+        self.at(tests::Point::Renamed);
+        fs::set_permissions(&plan.dir, fs::Permissions::from_mode(0o555)).map_err(|e| io_error(plan.dir.display(), e))?;
+        sync_dir(&plan.dir).map_err(|e| io_error(plan.dir.display(), e))?;
         #[cfg(test)]
         self.at(tests::Point::Published);
         Ok(receipt)
@@ -777,6 +797,45 @@ fn open_lock(path: &Path) -> Result<fs::File> {
         return Err(not_a_store_file(path));
     }
     Ok(file)
+}
+
+/// The metadata of the entry's directory, if there is one; refused if something else is there.
+fn entry_metadata(plan: &Plan) -> Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(&plan.dir) {
+        Ok(meta) if !meta.is_dir() => Err(corrupted(plan, "it is not a directory")),
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io_error(plan.dir.display(), e)),
+    }
+}
+
+/// What a reader that found an entry unsealed learns from its lock.
+enum Probe {
+    /// An install holds it: the entry is between its rename and its seal.
+    Held,
+    /// No one does; the lock, taken shared, keeps installs out while the reader looks again
+    /// (none if there is no lock file, which every install makes before it builds).
+    Free(Option<fs::File>),
+}
+
+/// Takes the lock at `path` shared without waiting or creating it, as [`open_lock`] would open
+/// it otherwise: refused if it is not a regular file with one name.
+fn probe_lock(path: &Path) -> Result<Probe> {
+    let file = match fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Probe::Free(None)),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Err(not_a_store_file(path)),
+        Err(e) => return Err(io_error(path.display(), e)),
+    };
+    let meta = file.metadata().map_err(|e| io_error(path.display(), e))?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err(not_a_store_file(path));
+    }
+    match FileExt::try_lock_shared(&file) {
+        Ok(()) => Ok(Probe::Free(Some(file))),
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.raw_os_error() == Some(libc::EWOULDBLOCK) => Ok(Probe::Held),
+        Err(e) => Err(io_error(path.display(), e)),
+    }
 }
 
 fn not_a_store_file(path: &Path) -> StackError {
