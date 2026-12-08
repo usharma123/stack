@@ -658,7 +658,9 @@ impl Store {
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             // A link or a file at its path: renamed itself, and nothing it points to is changed.
-            Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => None,
+            // A directory its owner cannot read (0300, say) is renamed as it is: only the
+            // rename's own refusal is an error.
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR | libc::EACCES)) => None,
             Err(e) => return Err(io_error(entry.dir.display(), e)),
         };
         #[cfg(test)]

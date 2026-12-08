@@ -1345,23 +1345,60 @@ fn a_removal_whose_rename_fails_leaves_the_entry_sealed_and_usable() {
     cleanup(root);
 }
 
+/// How the removal [`child_remove`] runs dies: exiting at the hook, without unwinding.
+const KILLED: i32 = 17;
+
+/// The removal a test runs in its child process; does nothing in a normal run. It exits at
+/// [`Point::Removing`], as a kill would leave it: no destructor runs, the kernel drops its lock.
+#[test]
+#[ignore = "run by a_removal_killed_before_its_rename_leaves_an_entry_another_removal_takes as its child process"]
+fn child_remove() {
+    let Some(root) = std::env::var_os("STACK_STORE_TEST_REMOVE_ROOT") else { return };
+    let hook: Hook = Arc::new(|point| {
+        if point == Point::Removing {
+            std::process::exit(KILLED);
+        }
+    });
+    let s = hooked(Path::new(&root), hook);
+    let _ = s.remove(&s.entries().unwrap().remove(0));
+}
+
 #[test]
 fn a_removal_killed_before_its_rename_leaves_an_entry_another_removal_takes() {
     let (root, req, entry) = installed();
-    // Unwinding drops the removal's lock as a kill would, after the top directory is unsealed.
-    let root_path = root.path().to_path_buf();
-    let killed = std::thread::spawn(move || {
-        let hook: Hook = Arc::new(|point| assert_ne!(point, Point::Removing, "killed before the rename"));
-        let s = hooked(&root_path, hook);
-        let _ = s.remove(&s.entries().unwrap().remove(0));
-    });
-    assert!(killed.join().is_err());
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "runtime::store::tests::child_remove", "--nocapture", "--test-threads=1"])
+        .env("STACK_STORE_TEST_REMOVE_ROOT", root.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(KILLED), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    // Killed with the top directory unsealed and its trash lock made, before the rename.
     assert_eq!(mode(&entry.dir), 0o755);
+    let left = scratch(root.path());
+    assert!(left.len() == 1 && left[0].starts_with(TRASH) && left[0].ends_with(".lock"), "{left:?}");
     let s = store(root.path());
     let err = s.lookup(&req).unwrap_err();
     assert!(err.message.contains("it is not sealed read-only") && err.hint.as_deref().is_some_and(|h| h.contains("remove the entry")), "{err:?}");
     s.remove(&s.entries().unwrap().remove(0)).unwrap();
     assert!(fs::symlink_metadata(&entry.dir).is_err());
+    // The dead removal's lock file stays until a sweep, which finds no one holding it.
+    assert_eq!(scratch(root.path()), left);
+    assert_eq!(s.sweep_staging().unwrap(), 1);
+    assert!(scratch(root.path()).is_empty(), "{:?}", scratch(root.path()));
+    cleanup(root);
+}
+
+#[test]
+fn an_entry_its_owner_cannot_read_is_listed_and_removed() {
+    let (root, _req, entry) = installed();
+    chmod(&entry.dir, 0o300);
+    let s = store(root.path());
+    let listed = s.entries().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].dir, entry.dir);
+    s.remove(&listed[0]).unwrap();
+    assert!(fs::symlink_metadata(&entry.dir).is_err());
+    assert!(s.entries().unwrap().is_empty());
     assert!(scratch(root.path()).is_empty(), "{:?}", scratch(root.path()));
     cleanup(root);
 }
