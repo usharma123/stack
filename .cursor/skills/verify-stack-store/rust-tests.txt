@@ -1,0 +1,9 @@
+# Library tests of src/runtime/store.rs and src/runtime/fetch.rs behind the model's actions (see SKILL.md).
+runtime::store::tests::eight_concurrent_installs_extract_once_and_share_the_entry
+runtime::store::tests::installs_in_two_processes_extract_once_and_share_the_entry
+runtime::store::tests::the_staging_left_by_a_killed_install_is_swept_by_the_next
+runtime::store::tests::staging_without_a_live_holder_is_swept
+runtime::store::tests::over_limit_wrong_size_and_wrong_digest_downloads_leave_nothing
+runtime::store::tests::a_reader_never_sees_a_partial_entry
+runtime::store::tests::an_entry_changed_after_install_is_refused_and_nothing_is_returned
+runtime::fetch::tests::a_download_of_the_wrong_size_or_digest_fails_and_leaves_nothing
