@@ -4,6 +4,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Barrier, Mutex};
 use std::time::Instant;
 
+thread_local! {
+    /// How many paths [`manifest`] has queued on this thread.
+    pub(super) static QUEUED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Where an install is, for a test's hook ([`Store::at`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Point {
@@ -93,12 +98,36 @@ fn listing(dir: &Path) -> Vec<String> {
     out
 }
 
-/// What is in `<tool>/<version>/` besides entries: stages, trash and their locks.
+/// [`listing`] without entries' lock files, which outlive installs that fail and entries that are
+/// removed (see the module documentation).
+fn listing_unlocked(dir: &Path) -> Vec<String> {
+    listing(dir).into_iter().filter(|rel| !Path::new(rel).file_name().unwrap().to_string_lossy().starts_with(ENTRY_LOCK)).collect()
+}
+
+/// What is in `<tool>/<version>/` besides entries and their locks: stages, trash and theirs.
 fn scratch(root: &Path) -> Vec<String> {
     let parent = root.join("demo/1.0.0");
-    let mut out: Vec<String> = fs::read_dir(parent).into_iter().flatten().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with('.')).collect();
+    let mut out: Vec<String> = fs::read_dir(parent)
+        .into_iter()
+        .flatten()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with('.') && !n.starts_with(ENTRY_LOCK))
+        .collect();
     out.sort();
     out
+}
+
+/// `locks/staging.lock` of the store at `root`, opened as an install opens it, for
+/// [`Scratch::new`].
+fn ordering(root: &Path) -> fs::File {
+    open_lock(&root.join(LOCKS).join(STAGING_LOCK)).unwrap()
+}
+
+/// Makes a FIFO at `path`.
+fn mkfifo(path: &Path) {
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: a valid NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o644) }, 0);
 }
 
 /// Removes a store root, read-only entries included.
@@ -174,9 +203,9 @@ fn an_install_downloads_unpacks_seals_and_publishes_one_entry() {
     // Only the entry, its lock and the store's own directories are left.
     assert!(scratch(root.path()).is_empty(), "{:?}", scratch(root.path()));
     assert!(listing(&root.path().join(TMP)).is_empty(), "downloads leave nothing");
-    let lock = lock_name("demo", "1.0.0", &format!("macos-arm64-{}", &key[..16]));
-    assert_eq!(lock.len(), 64 + ".lock".len());
-    assert_eq!(listing(&root.path().join(LOCKS)), [lock, STAGING_LOCK.to_string()]);
+    // The entry's lock is beside it, named after it; `locks/` holds only the ordering lock.
+    assert!(entry.dir.with_file_name(format!("{ENTRY_LOCK}macos-arm64-{}", &key[..16])).is_file());
+    assert_eq!(listing(&root.path().join(LOCKS)), [STAGING_LOCK]);
     cleanup(root);
 }
 
@@ -246,7 +275,7 @@ fn over_limit_wrong_size_and_wrong_digest_downloads_leave_nothing() {
         let err = store(root.path()).install(&req, Check::Lookup).unwrap_err();
         assert_eq!(err.code, "artifact_mismatch", "{label}: {err:?}");
         assert!(err.message.contains("differs from stack.lock"), "{label}: {}", err.message);
-        assert_eq!(listing(&root.path().join("demo")), ["1.0.0"], "{label}: no entry, no stage");
+        assert_eq!(listing_unlocked(&root.path().join("demo")), ["1.0.0"], "{label}: no entry, no stage");
         assert!(listing(&root.path().join(TMP)).is_empty(), "{label}");
         assert_eq!(store(root.path()).lookup(&req).unwrap(), None, "{label}");
         cleanup(root);
@@ -281,7 +310,7 @@ fn a_refused_archive_or_a_missing_bin_publishes_nothing() {
     let err = store(root.path()).with_limits(Limits { entries: 2, bytes: 1 << 20 }).install(&req, Check::Lookup).unwrap_err();
     assert!(err.message.contains("more than 2 entries"), "{}", err.message);
     assert!(scratch(root.path()).is_empty(), "{:?}", scratch(root.path()));
-    assert!(listing(&root.path().join("demo/1.0.0")).is_empty());
+    assert!(listing_unlocked(&root.path().join("demo/1.0.0")).is_empty());
     cleanup(root);
 }
 
@@ -463,7 +492,7 @@ fn the_staging_left_by_a_killed_install_is_swept_by_the_next() {
 
     // A live install's stage, held by this test, is left alone.
     let parent = root.path().join("demo/1.0.0");
-    let live = Scratch::new(root.path(), &parent, STAGE, true).unwrap();
+    let live = Scratch::new(ordering(root.path()), &parent, STAGE, true).unwrap();
     let fixture = serve(ok(&body));
     let entry = store(root.path()).install(&lock_row(vec![artifact(format!("http://{}/demo.tar.gz", fixture.addr), &body)]), Check::Lookup).unwrap();
     assert!(entry.dir.join("bin/tool").is_file());
@@ -494,7 +523,9 @@ fn staging_without_a_live_holder_is_swept() {
     }
     fs::create_dir_all(parent.join(".stage-7-lockdirD")).unwrap();
     fs::create_dir_all(parent.join(".stage-7-lockdirD.lock")).unwrap();
-    let live = Scratch::new(root.path(), &parent, STAGE, true).unwrap();
+    fs::create_dir_all(parent.join(".stage-8-lockfifo")).unwrap();
+    mkfifo(&parent.join(".stage-8-lockfifo.lock"));
+    let live = Scratch::new(ordering(root.path()), &parent, STAGE, true).unwrap();
     assert_eq!(store(root.path()).sweep_staging().unwrap(), 3);
     let live_name = live.dir.file_name().unwrap().to_string_lossy().to_string();
     let mut expected = vec![
@@ -503,6 +534,8 @@ fn staging_without_a_live_holder_is_swept() {
         ".stage-5-toolong12".into(),
         ".stage-7-lockdirD".into(),
         ".stage-7-lockdirD.lock".into(),
+        ".stage-8-lockfifo".into(),
+        ".stage-8-lockfifo.lock".into(),
         ".stage-x".into(),
         live_name.clone(),
         format!("{live_name}.lock"),
@@ -563,7 +596,7 @@ fn a_same_size_edit_passes_lookup_and_fails_verify() {
 fn an_entry_changed_after_install_is_refused_and_nothing_is_returned() {
     // Each change is made, then the entry sealed again so lookup passes; verify must name it.
     type Tamper = fn(&Path);
-    let mut cases: Vec<(&str, Tamper, &str)> = vec![
+    let cases: Vec<(&str, Tamper, &str)> = vec![
         ("a file added at the top", |dir| unsealed(dir, || fs::write(dir.join("extra"), b"x").unwrap()), "extra was added"),
         ("a file deleted from the top", |dir| unsealed(dir, || fs::remove_file(dir.join("demo-raw")).unwrap()), "demo-raw is missing"),
         ("a file deleted below", |dir| unsealed(&dir.join("lib"), || fs::remove_file(dir.join("lib/data.txt")).unwrap()), "lib/data.txt is missing"),
@@ -582,11 +615,7 @@ fn an_entry_changed_after_install_is_refused_and_nothing_is_returned() {
         (
             "a FIFO added below",
             |dir| {
-                unsealed(&dir.join("lib"), || {
-                    let path = std::ffi::CString::new(dir.join("lib/pipe").as_os_str().as_bytes()).unwrap();
-                    // SAFETY: a valid NUL-terminated path.
-                    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o644) }, 0);
-                })
+                unsealed(&dir.join("lib"), || mkfifo(&dir.join("lib/pipe")))
             },
             "lib/pipe was added",
         ),
@@ -606,18 +635,18 @@ fn an_entry_changed_after_install_is_refused_and_nothing_is_returned() {
             },
             "its receipt counts 8 paths, its manifest and tree have 7",
         ),
+        // macOS lets a link's owner change the link's own mode; sealing fixes it, verify checks it.
+        #[cfg(target_os = "macos")]
+        (
+            "a link's own mode changed",
+            |dir| {
+                let path = std::ffi::CString::new(dir.join("bin/alias").as_os_str().as_bytes()).unwrap();
+                // SAFETY: a valid NUL-terminated path; the link itself is changed.
+                assert_eq!(unsafe { libc::fchmodat(libc::AT_FDCWD, path.as_ptr(), 0o700, libc::AT_SYMLINK_NOFOLLOW) }, 0);
+            },
+            "bin/alias was changed",
+        ),
     ];
-    // macOS lets a link's owner change the link's own mode; sealing fixes it, verify checks it.
-    #[cfg(target_os = "macos")]
-    cases.push((
-        "a link's own mode changed",
-        |dir| {
-            let path = std::ffi::CString::new(dir.join("bin/alias").as_os_str().as_bytes()).unwrap();
-            // SAFETY: a valid NUL-terminated path; the link itself is changed.
-            assert_eq!(unsafe { libc::fchmodat(libc::AT_FDCWD, path.as_ptr(), 0o700, libc::AT_SYMLINK_NOFOLLOW) }, 0);
-        },
-        "bin/alias was changed",
-    ));
     for (label, tamper, words) in cases {
         let (root, req, entry) = installed();
         tamper(&entry.dir);
@@ -718,7 +747,7 @@ fn a_receipt_that_would_be_over_the_limit_is_not_written() {
     let err = store(root.path()).install(&lock_row(vec![a]), Check::Lookup).unwrap_err();
     assert_eq!(err.code, "install_failed", "{err:?}");
     assert!(err.message.contains("its receipt would be") && err.message.contains("more than the 1048576"), "{}", err.message);
-    assert!(listing(&root.path().join("demo/1.0.0")).is_empty());
+    assert!(listing_unlocked(&root.path().join("demo/1.0.0")).is_empty());
     cleanup(root);
 }
 
@@ -899,12 +928,19 @@ fn snapshot(dir: &Path) -> Vec<(String, u32)> {
 
 #[test]
 fn a_link_in_place_of_a_store_directory_is_refused_and_never_followed() {
-    for which in ["tool", "version", "locks", "tmp"] {
+    // The root is given as the store's directory, with a trailing `/` or `/.` that would make
+    // the system resolve a link there before Stack looked at it.
+    for which in ["root/", "root/.", "tool", "version", "locks", "tmp"] {
         let (root, req, _entry) = installed();
-        let s = store(root.path());
+        let given = match which.strip_prefix("root") {
+            Some(suffix) => PathBuf::from(format!("{}{suffix}", root.path().display())),
+            None => root.path().to_path_buf(),
+        };
+        let s = store(&given);
         let listed = s.entries().unwrap().remove(0);
         let outside = tempfile::tempdir().unwrap();
         let replaced = match which {
+            "root/" | "root/." => root.path().to_path_buf(),
             "tool" => root.path().join("demo"),
             "version" => root.path().join("demo/1.0.0"),
             "locks" => root.path().join(LOCKS),
@@ -919,11 +955,19 @@ fn a_link_in_place_of_a_store_directory_is_refused_and_never_followed() {
         if which != "tmp" {
             results.push(("remove", s.remove(&listed)));
         }
-        if matches!(which, "tool" | "version") {
+        if which.starts_with("root") {
             results.push(("lookup", s.lookup(&req).map(|_| ())));
             results.push(("verify", s.verify(&req).map(|_| ())));
-            // Listing reads only real directories: the link is skipped, not followed.
+            results.push(("entries", s.entries().map(|_| ())));
+            results.push(("sweep", s.sweep_staging().map(|_| ())));
+        } else if matches!(which, "tool" | "version") {
+            results.push(("lookup", s.lookup(&req).map(|_| ())));
+            results.push(("verify", s.verify(&req).map(|_| ())));
+            // Listing and sweeping read only real directories: the link is skipped, not followed.
             assert!(s.entries().unwrap().is_empty(), "{which}: entries followed the link");
+            assert_eq!(s.sweep_staging().unwrap(), 0, "{which}: the sweep followed the link");
+        } else if which == "locks" {
+            results.push(("sweep", s.sweep_staging().map(|_| ())));
         }
         for (op, result) in results {
             match result {
@@ -981,7 +1025,7 @@ fn the_manifest_limit_holds_for_writer_and_reader_alike() {
     s.manifest_limit = size - 1;
     let err = s.install(&fresh, Check::Lookup).unwrap_err();
     assert!(err.message.contains(&format!("its manifest would be more than the {} bytes", size - 1)), "{}", err.message);
-    assert!(listing(&target.path().join("demo/1.0.0")).is_empty(), "nothing published");
+    assert!(listing_unlocked(&target.path().join("demo/1.0.0")).is_empty(), "nothing published");
     s.manifest_limit = size;
     assert_eq!(s.install(&fresh, Check::Lookup).unwrap().receipt.manifest.size, size);
     cleanup(target);
@@ -1029,13 +1073,23 @@ fn the_longest_accepted_platform_installs_lists_and_removes() {
     assert_eq!(req.platform.len(), 128);
     let s = store(root.path());
     let entry = s.install(&req, Check::Lookup).unwrap();
-    assert_eq!(entry.dir.file_name().unwrap().len(), 128 + 17);
+    let name = entry.dir.file_name().unwrap().to_str().unwrap().to_string();
+    assert_eq!(name.len(), 128 + 17);
+    // Its lock, beside it, is within `NAME_MAX` too.
+    let lock = entry.dir.with_file_name(entry_lock(&name));
+    assert_eq!(lock.file_name().unwrap().len(), 151);
+    assert!(lock.is_file());
     let listed = s.entries().unwrap();
     assert_eq!(listed.len(), 1, "an entry `entries` cannot see is one GC cannot remove");
     assert_eq!(listed[0].dir, entry.dir);
     s.remove(&listed[0]).unwrap();
     assert!(!entry.dir.exists());
     assert!(s.entries().unwrap().is_empty());
+    // The lock file is kept, and is no entry, stage or obstacle to the next install.
+    assert!(lock.is_file());
+    assert_eq!(s.sweep_staging().unwrap(), 0);
+    assert_eq!(s.install(&req, Check::Verify).unwrap().dir, entry.dir);
+    assert_eq!(s.entries().unwrap().len(), 1);
     // One character more is refused before anything is made.
     req.platform.push('q');
     assert!(s.entry_dir(&req).is_err());
@@ -1056,4 +1110,124 @@ fn a_bin_given_with_a_trailing_slash_must_be_a_directory() {
     req.bin = vec!["bin/".into()];
     assert!(store(root.path()).install(&req, Check::Lookup).unwrap().dir.join("bin/tool").is_file());
     cleanup(root);
+}
+
+#[test]
+fn a_lock_path_that_is_not_a_regular_file_is_refused_and_never_followed() {
+    for lock in ["entry", "staging"] {
+        for what in ["a dangling link", "a link to a file outside", "a directory", "a FIFO"] {
+            let label = format!("{what} at the {lock} lock");
+            let root = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            fs::write(outside.path().join("keep"), b"keep").unwrap();
+            let body = tool_archive("lock");
+            let fixture = serve(ok(&body));
+            let req = lock_row(vec![artifact(format!("http://{}/demo.tar.gz", fixture.addr), &body)]);
+            let dir = store(root.path()).entry_dir(&req).unwrap();
+            fs::create_dir_all(root.path().join(LOCKS)).unwrap();
+            fs::create_dir_all(dir.parent().unwrap()).unwrap();
+            let name = dir.file_name().unwrap().to_str().unwrap().to_string();
+            let path = match lock {
+                "entry" => dir.with_file_name(entry_lock(&name)),
+                _ => root.path().join(LOCKS).join(STAGING_LOCK),
+            };
+            match what {
+                "a dangling link" => std::os::unix::fs::symlink(outside.path().join("made"), &path).unwrap(),
+                "a link to a file outside" => std::os::unix::fs::symlink(outside.path().join("keep"), &path).unwrap(),
+                "a directory" => fs::create_dir(&path).unwrap(),
+                _ => mkfifo(&path),
+            }
+            let before = snapshot(outside.path());
+            let listed = Listed { tool: "demo".into(), version: "1.0.0".into(), name, dir: dir.clone(), receipt: None };
+            let (tx, rx) = mpsc::channel();
+            let root_path = root.path().to_path_buf();
+            // On a thread, so an open that blocked (on the FIFO) fails the test instead of hanging it.
+            std::thread::spawn(move || {
+                let s = store(&root_path);
+                let mut results = vec![("install", s.install(&req, Check::Lookup).map(|_| ())), ("remove", s.remove(&listed))];
+                if lock == "staging" {
+                    results.push(("sweep", s.sweep_staging().map(|_| ())));
+                }
+                let _ = tx.send(results);
+            });
+            for (op, result) in rx.recv_timeout(Duration::from_secs(30)).unwrap_or_else(|_| panic!("{label}: hung")) {
+                let err = result.expect_err(&format!("{label}: {op} went through"));
+                assert_eq!(err.details[0]["reason"], "store_corrupted", "{label}/{op}: {err:?}");
+                assert!(err.message.contains("is not a regular file"), "{label}/{op}: {}", err.message);
+            }
+            assert_eq!(snapshot(outside.path()), before, "{label}: nothing outside the store was made or changed");
+            assert!(!outside.path().join("made").exists(), "{label}");
+            assert_eq!(fixture.served(), 0, "{label}: nothing was downloaded");
+            assert!(fs::symlink_metadata(&dir).is_err(), "{label}: nothing was published");
+            cleanup(root);
+        }
+    }
+}
+
+#[test]
+fn an_install_and_a_removal_spelled_in_different_cases_share_the_entry_lock() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("probe"), b"").unwrap();
+    if !root.path().join("PROBE").exists() {
+        eprintln!("skipped: the test filesystem is case-sensitive, so `demo` and `Demo` are different directories");
+        return;
+    }
+    fs::remove_file(root.path().join("probe")).unwrap();
+    // Someone made `Demo/`; an install asked for `demo` lands in it, and listing names it `Demo`.
+    fs::create_dir(root.path().join("Demo")).unwrap();
+    let body = tool_archive("case");
+    let fixture = serve(ok(&body));
+    let req = lock_row(vec![artifact(format!("http://{}/demo.tar.gz", fixture.addr), &body)]);
+    let s = store(root.path());
+    let entry = s.install(&req, Check::Lookup).unwrap();
+    let listed = s.entries().unwrap().remove(0);
+    assert_eq!((listed.tool.as_str(), listed.name.as_str()), ("Demo", entry.dir.file_name().unwrap().to_str().unwrap()));
+
+    // Held through the install's spelling, the lock keeps out a removal through the listing's.
+    let held = open_lock(&entry.dir.with_file_name(entry_lock(&listed.name))).unwrap();
+    held.lock_exclusive().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let (root_path, listed_copy) = (root.path().to_path_buf(), listed.clone());
+    std::thread::spawn(move || {
+        let _ = tx.send(store(&root_path).remove(&listed_copy));
+    });
+    assert!(matches!(rx.recv_timeout(Duration::from_millis(300)), Err(mpsc::RecvTimeoutError::Timeout)), "the removal took another lock");
+    assert!(entry.dir.join("bin/tool").is_file(), "nothing was removed under the install's lock");
+    drop(held);
+    rx.recv_timeout(Duration::from_secs(30)).expect("the removal finishes once the lock is free").unwrap();
+    assert_eq!(s.lookup(&req).unwrap(), None);
+    assert!(s.entries().unwrap().is_empty());
+
+    // The kept lock file is in the way of nothing.
+    assert_eq!(s.install(&req, Check::Verify).unwrap().dir, entry.dir);
+    assert_eq!(fixture.served(), 2);
+    cleanup(root);
+}
+
+#[test]
+fn a_directory_too_wide_for_the_manifest_limit_is_refused_while_it_is_listed() {
+    let tree = tempfile::tempdir().unwrap();
+    let (flat, nested) = (tree.path().join("flat"), tree.path().join("nested"));
+    fs::create_dir_all(&flat).unwrap();
+    fs::create_dir_all(nested.join("wide")).unwrap();
+    for i in 0..2000 {
+        fs::write(flat.join(format!("f{i:04}")), b"").unwrap();
+        fs::write(nested.join(format!("wide/f{i:04}")), b"").unwrap();
+    }
+    // At the top and below: each path is charged before it is queued, so the walk stops after
+    // about as many as the limit holds (a thousand bytes, at least ten a path), not 2000.
+    for dir in [flat, nested] {
+        QUEUED.with(|n| n.set(0));
+        assert!(matches!(manifest(&dir, 1000), Err(ManifestError::TooLarge)), "{}", dir.display());
+        let queued = QUEUED.with(std::cell::Cell::get);
+        assert!(queued <= 100, "{}: {queued} paths queued", dir.display());
+    }
+    // Within the limit, the charge adds up to the manifest's size exactly.
+    let small = tempfile::tempdir().unwrap();
+    fs::create_dir(small.path().join("sub")).unwrap();
+    fs::write(small.path().join("sub/file"), b"x").unwrap();
+    std::os::unix::fs::symlink("file", small.path().join("sub/link")).unwrap();
+    let size = manifest(small.path(), u64::MAX).unwrap().bytes;
+    assert_eq!(manifest(small.path(), size).unwrap().bytes, size);
+    assert!(matches!(manifest(small.path(), size - 1), Err(ManifestError::TooLarge)));
 }

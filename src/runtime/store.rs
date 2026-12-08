@@ -2,10 +2,10 @@
 //!
 //! ```text
 //! store/
-//! ├── locks/<sha256 of tool/version/name>.lock         advisory flock, one per entry
 //! ├── locks/staging.lock                               orders scratch creation and sweeps
 //! ├── tmp/                                             downloads, unnamed (gone once closed)
 //! └── <tool>/<version>/
+//!     ├── .lock-<platform>-<key16>                     advisory flock, one per entry (kept)
 //!     ├── .stage-<pid>-<random>.lock                   held by the install building:
 //!     ├── .stage-<pid>-<random>/                       the entry being built and sealed
 //!     ├── .trash-<pid>-<random>.lock                   held by the removal deleting:
@@ -48,7 +48,14 @@
 //! the store while Stack is working in it: that user can rewrite anything the store holds, so
 //! Stack checks paths (no `openat` chains held from the root) rather than racing them. Every
 //! store directory from the root down to an entry (the root, `locks`, `tmp`, `<tool>`,
-//! `<tool>/<version>`) must be a real directory before Stack uses or creates anything under it.
+//! `<tool>/<version>`) must be a real directory before Stack uses or creates anything under it,
+//! and every lock file a regular file, opened without following a link or blocking.
+//!
+//! An entry's lock lives beside it, in the version directory both an install and a removal have
+//! just checked, named after the entry's directory: on a case-insensitive filesystem an install
+//! asked for `demo` that lands under an existing `Demo/` and a removal that lists `Demo` open
+//! the same file, and a removal needs no receipt to find it. Lock files are never deleted
+//! (deleting one another process waits on would split the lock); a removal leaves its entry's.
 //!
 //! `stack gc` is not written yet. [`Store::remove`] takes the entry's lock, which keeps
 //! installs out, but nothing stops a process that already holds a path inside the entry from
@@ -102,6 +109,9 @@ const RESERVED: &[&str] = &[LOCKS, TMP, "staging"];
 const STAGE: &str = ".stage-";
 /// The prefix of an entry being removed.
 const TRASH: &str = ".trash-";
+/// The prefix of an entry's lock file, beside it: `.lock-<platform>-<key16>`, at most
+/// 6 + 128 + 17 = 151 bytes, within every filesystem's `NAME_MAX` (255).
+const ENTRY_LOCK: &str = ".lock-";
 /// Random characters in a stage or trash name.
 const RANDOM_LEN: usize = 8;
 /// A link's own mode once sealed. Linux fixes every link at `0o777`; macOS gives a link the
@@ -250,7 +260,9 @@ impl Store {
     /// The store at `root` (Stack's is `runtime::data_dir()/store`), downloading over HTTPS only.
     pub(crate) fn open(root: PathBuf) -> Store {
         Store {
-            root,
+            // Without trailing separators or `.` components: `store/` or `store/.` would make
+            // the system resolve a link at `store` before `symlink_metadata` saw it.
+            root: root.components().collect(),
             download: fetch::config(DOWNLOAD_TIMEOUT).build(),
             limits: Limits::default(),
             manifest_limit: MAX_MANIFEST,
@@ -323,7 +335,7 @@ impl Store {
         let name = format!("{}-{}", req.platform, &key[..16]);
         let parent = self.root.join(&req.tool).join(&req.version);
         let dir = parent.join(&name);
-        let lock = self.root.join(LOCKS).join(lock_name(&req.tool, &req.version, &name));
+        let lock = parent.join(entry_lock(&name));
         Ok(Plan { req, identity, key, parent, dir, lock })
     }
 
@@ -392,7 +404,7 @@ impl Store {
         self.ensure_dirs(&[LOCKS])?;
         self.ensure_dirs(&[TMP])?;
         self.ensure_dirs(&[&plan.req.tool, &plan.req.version])?;
-        let lock = lock_file(&plan.lock)?;
+        let lock = open_lock(&plan.lock)?;
         lock.lock_exclusive().map_err(|e| io_error(plan.lock.display(), e))?;
         #[cfg(test)]
         self.at(tests::Point::Locked);
@@ -401,7 +413,8 @@ impl Store {
         }
         // Best effort: a sweep that fails leaves what it could not remove for the next one.
         let _ = self.sweep(&plan.parent);
-        let stage = Scratch::new(&self.root, &plan.parent, STAGE, true).map_err(|e| io_error(plan.parent.display(), e))?;
+        let order = open_lock(&self.root.join(LOCKS).join(STAGING_LOCK))?;
+        let stage = Scratch::new(order, &plan.parent, STAGE, true).map_err(|e| io_error(plan.parent.display(), e))?;
         let receipt = self.build(&plan, &stage.dir)?;
         drop(stage);
         drop(lock);
@@ -486,7 +499,7 @@ impl Store {
         // No install or removal is between creating its lock file and creating (or renaming
         // into) its directory while this is held, so every directory listed has its lock file,
         // held while its owner lives.
-        let order = lock_file(&locks.join(STAGING_LOCK))?;
+        let order = open_lock(&locks.join(STAGING_LOCK))?;
         order.lock_exclusive().map_err(|e| io_error(STAGING_LOCK, e))?;
         let mut swept = std::collections::BTreeSet::new();
         for found in listed.flatten() {
@@ -500,7 +513,7 @@ impl Store {
             let lock_path = parent.join(OsStr::from_bytes(&[base, b".lock"].concat()));
             // Kept open, and locked, while its directory is removed.
             let _held = match fs::OpenOptions::new().read(true).write(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&lock_path) {
-                Ok(file) if file.try_lock_exclusive().is_ok() => Some(file),
+                Ok(file) if file.metadata().is_ok_and(|m| m.is_file()) && file.try_lock_exclusive().is_ok() => Some(file),
                 Ok(_) => continue,
                 // An owner makes its lock file before its directory and removes it after, so a
                 // directory without one is no one's.
@@ -601,10 +614,11 @@ impl Store {
             return Ok(());
         }
         self.ensure_dirs(&[LOCKS])?;
-        let lock_path = self.root.join(LOCKS).join(lock_name(&entry.tool, &entry.version, &entry.name));
-        let lock = lock_file(&lock_path)?;
+        let lock_path = parent.join(entry_lock(&entry.name));
+        let lock = open_lock(&lock_path)?;
         lock.lock_exclusive().map_err(|e| io_error(lock_path.display(), e))?;
-        let trash = match Scratch::new(&self.root, &parent, TRASH, false) {
+        let order = open_lock(&self.root.join(LOCKS).join(STAGING_LOCK))?;
+        let trash = match Scratch::new(order, &parent, TRASH, false) {
             Ok(trash) => trash,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(io_error(parent.display(), e)),
@@ -632,9 +646,9 @@ struct Scratch {
 
 impl Scratch {
     /// Makes the lock file, locked, then (`make_dir`) the directory; a removal renames the entry
-    /// to the directory's name instead.
-    fn new(root: &Path, parent: &Path, kind: &str, make_dir: bool) -> std::io::Result<Scratch> {
-        let order = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(root.join(LOCKS).join(STAGING_LOCK))?;
+    /// to the directory's name instead. `order` is `locks/staging.lock`, opened by [`open_lock`]
+    /// and held shared until the names exist.
+    fn new(order: fs::File, parent: &Path, kind: &str, make_dir: bool) -> std::io::Result<Scratch> {
         // Shared: installs make scratch names side by side; a sweep waits for them.
         FileExt::lock_shared(&order)?;
         let (lock, lock_path) = tempfile::Builder::new()
@@ -722,11 +736,9 @@ fn entry_name(name: &str) -> bool {
     name.rsplit_once('-').is_some_and(|(platform, key)| component(platform) && key.len() == 16 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
 }
 
-/// The lock file of the entry `<tool>/<version>/<name>`: named by a SHA-256 of that path, so its
-/// name is the same length whatever the fields' (within `NAME_MAX`), and a removal can take it
-/// without reading the entry's receipt.
-fn lock_name(tool: &str, version: &str, name: &str) -> String {
-    format!("{}.lock", crate::hash::sha256_hex(format!("{tool}/{version}/{name}").as_bytes()))
+/// The name of the lock file of the entry named `name`, beside it in its version directory.
+fn entry_lock(name: &str) -> String {
+    format!("{ENTRY_LOCK}{name}")
 }
 
 fn not_a_store_directory(path: &Path) -> StackError {
@@ -740,8 +752,35 @@ fn relative_path(path: &str) -> bool {
     !path.is_empty() && Path::new(path).components().all(|c| matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir))
 }
 
-fn lock_file(path: &Path) -> Result<fs::File> {
-    fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path).map_err(|e| io_error(path.display(), e))
+/// Opens (creating if missing) the lock file at `path`: refused if something other than a
+/// regular file is there (a link, dangling or not, a directory, a FIFO), opened without following
+/// a link or blocking, and checked again through the descriptor before anyone locks it.
+fn open_lock(path: &Path) -> Result<fs::File> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_file() => return Err(not_a_store_file(path)),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io_error(path.display(), e)),
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o644)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| if e.raw_os_error() == Some(libc::ELOOP) { not_a_store_file(path) } else { io_error(path.display(), e) })?;
+    if !file.metadata().map_err(|e| io_error(path.display(), e))?.is_file() {
+        return Err(not_a_store_file(path));
+    }
+    Ok(file)
+}
+
+fn not_a_store_file(path: &Path) -> StackError {
+    StackError::new("artifact_mismatch", format!("{} in the store is not a regular file (a link, a directory or a special file is there); Stack follows nothing in its store", path.display()))
+        .hint("move it aside and run the command again; Stack makes the store's lock files itself")
+        .with_detail(json!({ "reason": "store_corrupted", "path": path }))
 }
 
 /// Opens `path` for reading if it is a regular file: without following a link, and without
@@ -856,6 +895,7 @@ impl Manifest {
     }
 }
 
+#[derive(Debug)]
 enum ManifestError {
     /// The manifest would pass its byte limit; the walk stopped there.
     TooLarge,
@@ -867,6 +907,9 @@ impl From<std::io::Error> for ManifestError {
         ManifestError::Io(e)
     }
 }
+
+/// The fewest bytes a manifest line takes beyond its path: ` o 0` and the newline.
+const MIN_LINE: u64 = 5;
 
 /// The manifest of the tree at `dir`: one line per path under it (its receipt and manifest
 /// aside), sorted, each `<path> d <mode>`, `<path> f <mode> <size> <sha256>`, `<path> l <mode>
@@ -880,10 +923,24 @@ fn manifest(dir: &Path, limit: u64) -> std::result::Result<Manifest, ManifestErr
     let mut bytes = 0u64;
     let mut hashed: std::collections::HashMap<(u64, u64), (u64, String)> = std::collections::HashMap::new();
     let mut pending: Vec<PathBuf> = Vec::new();
+    // Every path queued is charged its line's least cost (`<path> o 0` and the newline) before it
+    // is pushed, so a directory too wide for the limit is refused while it is being listed, not
+    // after: `pending` never holds more than the limit allows.
+    let least = |rel: &Path| rel.as_os_str().len() as u64 + MIN_LINE;
+    let queue = |rel: PathBuf, pending: &mut Vec<PathBuf>, bytes: &mut u64| {
+        *bytes += least(&rel);
+        if *bytes > limit {
+            return Err(ManifestError::TooLarge);
+        }
+        #[cfg(test)]
+        tests::QUEUED.with(|n| n.set(n.get() + 1));
+        pending.push(rel);
+        Ok(())
+    };
     for found in fs::read_dir(dir)? {
         let name = found?.file_name();
         if name != RECEIPT && name != MANIFEST {
-            pending.push(PathBuf::from(name));
+            queue(PathBuf::from(name), &mut pending, &mut bytes)?;
         }
     }
     while let Some(rel) = pending.pop() {
@@ -897,7 +954,7 @@ fn manifest(dir: &Path, limit: u64) -> std::result::Result<Manifest, ManifestErr
         } else if meta.is_dir() {
             line.extend_from_slice(format!(" d {mode:o}").as_bytes());
             for found in fs::read_dir(&path)? {
-                pending.push(rel.join(found?.file_name()));
+                queue(rel.join(found?.file_name()), &mut pending, &mut bytes)?;
             }
         } else if meta.is_file() {
             let id = (meta.dev(), meta.ino());
@@ -916,7 +973,8 @@ fn manifest(dir: &Path, limit: u64) -> std::result::Result<Manifest, ManifestErr
         } else {
             line.extend_from_slice(format!(" o {mode:o}").as_bytes());
         }
-        bytes += line.len() as u64 + 1;
+        // The rest of its line: it was charged `least` when queued.
+        bytes += line.len() as u64 + 1 - least(&rel);
         if bytes > limit {
             return Err(ManifestError::TooLarge);
         }
