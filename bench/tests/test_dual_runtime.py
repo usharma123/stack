@@ -319,7 +319,7 @@ class PitchforkTest(unittest.TestCase):
 class ExistingArmIsolationTest(unittest.TestCase):
     def test_both_existing_arm_files_carry_the_marker_on_line_one(self):
         for name in ['arm.py', 'dev.py']:
-            self.assertEqual((HERE / 'existing' / name).read_bytes().split(b'\n', 1)[0], MARKER)
+            self.assertEqual((HERE / 'existing' / name).read_bytes().splitlines()[0], MARKER)
             self.assertTrue(MARKER.isascii())
 
     def test_arms_has_no_existing_arm_helpers(self):
@@ -330,7 +330,7 @@ class ExistingArmIsolationTest(unittest.TestCase):
 
     def test_agent_gets_dev_py_without_the_marker(self):
         data = existing_arm.dev_py()
-        self.assertTrue(data.startswith(b'#!/usr/bin/env python3\n'))
+        self.assertEqual(data.splitlines()[0], b'#!/usr/bin/env python3')
         self.assertNotIn(b'EXTERNAL-COMPETITOR', data)
         self.assertNotIn(b'stack', data.lower())
         self.assertEqual(data, (HERE / 'existing/dev.py').read_bytes().split(b'\n', 1)[1])
