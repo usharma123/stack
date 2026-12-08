@@ -23,6 +23,21 @@ mkapp() {
 }
 mkapp appA
 mkapp appB
+# Each service and the process serving it, as `stack status` reports it: its name, PID and the
+# time that PID started, one line each. Fails unless both services are verified, each with a
+# live PID, so two listings compare equal only when the same processes still run.
+running_services() {
+  local json="$T/status-running.json" svc pid when lines=()
+  stack status --json >"$json" || true
+  assert_json '.ok and .data.healthy and (.data.checks | length == 2) and all(.data.checks[]; .ready and (.pid | type == "number"))' "$json"
+  for svc in $(jq -r '.data.checks[].service' "$json"); do
+    pid=$(checked "$svc" pid "$json")
+    when=$(started "$pid")
+    [[ -n "$when" ]] || fail "$svc's process $pid is not running"
+    lines+=("$svc $pid $when")
+  done
+  printf '%s\n' "${lines[@]}"
+}
 echo 'Exact tool and service versions are locked and rendered'
 cd "$W/appA" || exit 1
 stack compile --locked --json >"$T/versions.json"
@@ -39,9 +54,12 @@ for a in appA appB; do
   stack up --json > "$T/up-$a.json"
   assert_json '.ok and (.data.checks | length == 2) and all(.data.checks[]; .ready and .identity == "instance" and .port >= 20000 and .port <= 29999)' "$T/up-$a.json"
   stack exec --require-all -- bash -c 'set -euo pipefail; uv sync -q; uv run pytest -q'
-  # The declared task, through mise's task runner, without mise starting the daemons again.
+  # The declared task runs against the services already running: the same processes serve
+  # before and after it, however the task itself is launched.
+  before=$(running_services)
   stack run test >"$T/run-$a.out" 2>&1 || { cat "$T/run-$a.out"; fail "stack run test failed in $a"; }
-  if grep -q 'already running' "$T/run-$a.out"; then cat "$T/run-$a.out"; fail "mise run restarted daemons in $a"; fi
+  after=$(running_services)
+  [[ "$after" == "$before" ]] || fail "stack run restarted services in $a: before: $before; after: $after"
   # uv uses the locked interpreter on PATH, not a Python build it manages itself.
   py=$(stack exec -- python -c 'import sys; print(sys.executable)')
   uvpy=$(stack exec -- uv run --no-project python -c 'import sys; print(sys.executable)')
