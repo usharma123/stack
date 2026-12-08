@@ -1,7 +1,7 @@
 """The two arms: build a trial workspace, drive it from the harness, and tear it down.
 
 Nothing in this module is copied into an agent's workspace except the existing arm's
-`existing/dev.py` and the fixture files.
+`existing/dev.py` and the fixture files. The existing arm's own setup is `existing/arm.py`.
 """
 import hashlib
 import json
@@ -14,16 +14,15 @@ import socket
 import subprocess
 import sys
 import time
-import uuid
+from urllib.parse import urlsplit
+
+from existing import arm as existing_arm
 
 HERE = Path(__file__).resolve().parent
 TASKS = {task['id']: task for task in json.loads((HERE / 'tasks.json').read_text())['tasks']}
 ARMS = ('stack', 'existing')
 
 PINS = {'python': '3.13.16', 'uv': '0.12.23', 'node': '22.23.3', 'postgres': '17.11', 'redis': '7.4.7'}
-# The mise backends Stack 0.1.22's postgres and redis presets lock these versions to
-# (provider_lock in stack.lock). The existing arm installs the same artifacts directly.
-NATIVE_BACKENDS = {'postgres': 'conda:postgresql', 'redis': 'conda:redis-server'}
 
 PROJECTS = {
     'ledger': {'tools': ['python', 'uv'], 'services': ['postgres', 'redis'], 'app': 'api',
@@ -35,8 +34,8 @@ PROJECTS = {
 }
 
 # Files the grader always takes from the benchmark, never from a submission.
-PROTECTED = {'stack.toml', 'stack.lock', 'mise.toml', 'mise.lock', 'dev.py', '.dev.json', 'seed.py', 'smoke.py',
-             'smoke.mjs', 'products.json', 'README.md', '.gitignore'}
+PROTECTED = {'stack.toml', 'stack.lock', 'seed.py', 'smoke.py', 'smoke.mjs', 'products.json', 'README.md',
+             '.gitignore'} | existing_arm.PROTECTED
 # Grader-only data copied into each grading workspace, by declared name. Nothing else under
 # `hidden/` is copied: an interpreter cache or editor file there is not benchmark data.
 HIDDEN_ROOT = HERE / 'hidden'
@@ -97,13 +96,6 @@ def stack_toml(project):
     return '\n'.join(lines) + '\n'
 
 
-def mise_toml(project):
-    spec = PROJECTS[project]
-    lines = ['[tools]'] + [f'{tool} = "{PINS[tool]}"' for tool in spec['tools']]
-    lines += [f'"{NATIVE_BACKENDS[service]}" = "{PINS[service]}"' for service in spec['services']]
-    return '\n'.join(lines) + '\n'
-
-
 def readme(project, arm):
     spec = PROJECTS[project]
     title = {'ledger': 'Invoice ledger API (Python, PostgreSQL, Redis)', 'catalog': 'Product catalog API (Node)',
@@ -124,18 +116,7 @@ def readme(project, arm):
         if spec['app']:
             body += ['- `stack down` stops everything. The data is kept.']
     else:
-        body = ['Tools are pinned in `mise.toml`. `dev.py` runs the services natively; `python3 dev.py` lists its commands.', '',
-                '- `python3 dev.py setup` installs the pinned tools and dependencies.']
-        if spec['app']:
-            body += ['- `python3 dev.py up` starts ' + ', '.join(spec['services'] + [spec['app']]) + '.']
-            if project == 'ledger':
-                body += ['  Before serving, it loads the existing data (`seed.py`) and runs `migrate.py`.']
-            body += ['- After you change the app, run `python3 dev.py down` and `python3 dev.py up` again.',
-                     '- `python3 dev.py status` shows endpoints and process IDs; logs are in `.dev/`.']
-        body += ['- `python3 dev.py test` runs the existing smoke test.',
-                 '- `python3 dev.py exec <command>` runs any command with the pinned tools' + (' and the service URLs.' if spec['app'] else '.')]
-        if spec['app']:
-            body += ['- `python3 dev.py down` stops everything. The data is kept.']
+        body = existing_arm.readme_body(project, spec)
     variables = {'ledger': '`DATABASE_URL`, `REDIS_URL`, `API_URL`', 'catalog': '`WEB_URL`'}.get(project)
     if variables:
         body += ['', f'The app and tests read {variables} from the environment. The smoke test is `{smoke}`.']
@@ -184,12 +165,9 @@ def prepare(task_id, arm, root, binary, env):
         (root / 'prepare-compile.json').write_text(json.dumps(attempts, indent=2))
         if compiled.returncode:
             raise RuntimeError(f'stack compile failed while preparing: {compiled.stdout[-2000:]} {compiled.stderr[-2000:]}')
-        # A fresh clone has stack.toml and stack.lock but not the generated provider config.
-        shutil.rmtree(workspace / '.config')
+        drop_generated_config(workspace)
     else:
-        (workspace / 'mise.toml').write_text(mise_toml(project))
-        shutil.copy2(HERE / 'existing' / 'dev.py', workspace / 'dev.py')
-        (workspace / '.dev.json').write_text(json.dumps({'project': project, 'identity': uuid.uuid4().hex}))
+        existing_arm.prepare(project, PROJECTS[project], PINS, workspace)
     git = ['git', '-c', 'user.name=bench', '-c', 'user.email=bench@example.invalid', '-c', 'core.hooksPath=/dev/null',
            '-c', 'init.defaultBranch=main', '-c', 'commit.gpgsign=false']
     for argv in [[*git, 'init', '-q'], [*git, 'add', '-A'], [*git, 'commit', '-q', '-m', 'Starting point']]:
@@ -199,15 +177,50 @@ def prepare(task_id, arm, root, binary, env):
     return workspace
 
 
-def lock_backends(workspace):
-    """Backends Stack actually locked for its services, to keep the native arm matched."""
+def drop_generated_config(workspace):
+    """A fresh clone has stack.toml and stack.lock but not the generated provider config.
+
+    Stack 0.1.x writes that config under `.config/` at compile; a Stack that
+    installs tools itself writes none, so a missing directory is the expected fresh state.
+    """
+    generated = workspace / '.config'
+    if generated.exists():
+        shutil.rmtree(generated)
+
+
+def read_lock(workspace):
     import tomllib
     path = workspace / 'stack.lock'
-    if not path.exists():
-        return {}
-    tools = tomllib.loads(path.read_text()).get('provider_lock', {}).get('tools', {})
+    return tomllib.loads(path.read_text()) if path.exists() else None
+
+
+def lock_backends(workspace):
+    """Backends a version 3 stack.lock (`provider_lock`) locked for the services, to keep the
+    native arm matched. Empty for a lock without `provider_lock` (version 4)."""
+    lock = read_lock(workspace) or {}
+    tools = lock.get('provider_lock', {}).get('tools', {})
     return {name: [entry.get('backend') for entry in entries] for name, entries in tools.items()
-            if name in NATIVE_BACKENDS}
+            if name in existing_arm.NATIVE_BACKENDS}
+
+
+def lock_sources(workspace):
+    """Where a version 4 stack.lock downloads each tool and service from: per name, every
+    target's artifacts as platform, URL host and path, and sha256. Empty for any other version."""
+    lock = read_lock(workspace) or {}
+    if lock.get('version') != 4:
+        return {}
+    sources = {}
+    for kind in ['tool', 'service']:
+        for row in lock.get(kind, []):
+            artifacts = []
+            for target in row.get('target', []):
+                for artifact in target.get('artifact', []):
+                    url = urlsplit(artifact.get('url', ''))
+                    artifacts.append({'platform': target.get('platform'), 'host': url.hostname, 'path': url.path,
+                                      'sha256': artifact.get('sha256')})
+            if artifacts:
+                sources.setdefault(kind + 's', {})[row.get('name')] = artifacts
+    return sources
 
 
 def tree_files(directory):
@@ -298,12 +311,7 @@ def commands(arm, project, binary, verifier_argv=None):
         if verifier_argv:
             steps['verify'] = [str(binary), 'exec', *require, '--', *verifier_argv]
     else:
-        dev = [sys.executable, 'dev.py']
-        steps = {'setup': [dev + ['setup']], 'up': [dev + ['up']] if spec['app'] else [],
-                 'smoke_exec': dev + ['exec', *spec['smoke']], 'smoke_task_loop': dev + ['test'],
-                 'down': dev + ['down']}
-        if verifier_argv:
-            steps['verify'] = dev + ['exec', *verifier_argv]
+        steps = existing_arm.commands(spec, verifier_argv)
     return steps
 
 
@@ -519,14 +527,41 @@ def left_services(residue):
             'service_processes': services, 'supervisor_processes': infrastructure}
 
 
+def pitchfork_state(root):
+    """Whether Stack 0.1.x left Pitchfork supervisor state under `root` to stop.
+
+    A Stack that supervises services itself never writes it, so the stop is skipped.
+    """
+    state = root / 'pf/state'
+    return state.is_dir() and any(state.iterdir())
+
+
+def stack_service_data(root):
+    """Stack's preset service data: `$STACK_STATE_DIR/data` (Stack 0.1.24 and later), else the
+    Stack 0.1.x daemon directory."""
+    current = root / 'stack/state/data'
+    return current if current.exists() else root / 'mise/state/daemons'
+
+
+def stack_tool_installs(root):
+    """Stack's tool installs: its own store at `$STACK_DATA_DIR/store` when present, else Stack 0.1.x's."""
+    store = root / 'stack/data/store'
+    return store if store.exists() else root / 'mise/data'
+
+
+def kilobytes(path):
+    if not path.exists():
+        return 0
+    out = subprocess.run(['du', '-sk', str(path)], capture_output=True, text=True).stdout.split()
+    return int(out[0]) if out else None
+
+
 def disk_usage(root, arm, workspace):
-    def kilobytes(path):
-        if not path.exists():
-            return 0
-        out = subprocess.run(['du', '-sk', str(path)], capture_output=True, text=True).stdout.split()
-        return int(out[0]) if out else None
-    data = root / 'mise/state/daemons' if arm == 'stack' else workspace / '.dev'
-    usage = {'runtime_root_kb': kilobytes(root), 'service_data_kb': kilobytes(data), 'tool_installs_kb': kilobytes(root / 'mise/data')}
+    if arm == 'stack':
+        data, installs = stack_service_data(root), stack_tool_installs(root)
+    else:
+        data, installs = existing_arm.disk_paths(root, workspace)
+    usage = {'runtime_root_kb': kilobytes(root), 'service_data_kb': kilobytes(data), 'tool_installs_kb': kilobytes(installs)}
     ports = root / 'stack/state/ports.json'
     if ports.exists():
         try:
