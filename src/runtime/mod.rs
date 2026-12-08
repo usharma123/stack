@@ -2,7 +2,30 @@
 //! machine-wide store, with no provider in between.
 //!
 //! - [`platform`]: the machine's platform name, C library and CPU baseline.
+//! - [`fetch`]: HTTPS-only streaming downloads, hashed and counted as they are written.
+//! - [`archive`]: the tool-profile extractor (`.tar.gz` and raw executables).
 //!
-//! mise is still the provider.
+//! mise is still the provider: only `stack setup`'s download of mise itself goes through
+//! [`fetch`] and [`archive`] so far.
 
+pub mod archive;
+pub mod fetch;
 pub mod platform;
+
+#[cfg(test)]
+pub(crate) mod testutil;
+
+use std::path::PathBuf;
+
+/// Stack's data directory: `$STACK_DATA_DIR`, else `$XDG_DATA_HOME/stack`, else
+/// `~/.local/share/stack`. `stack setup`'s binaries go in its `bin`.
+pub fn data_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("STACK_DATA_DIR") {
+        return PathBuf::from(dir);
+    }
+    if let Some(dir) = std::env::var_os("XDG_DATA_HOME") {
+        return PathBuf::from(dir).join("stack");
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    home.join(".local/share/stack")
+}
