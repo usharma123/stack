@@ -98,6 +98,7 @@ print(json.dumps(out))' "$REVIEW_FIXTURE"
       sh -c 'echo $$ >"$1/install-stalled-pid"; exec sleep "$(cat "$1/install-stall")"' sh "$REVIEW_FIXTURE"
     fi
     if test "$2" = --locked && test -f "$REVIEW_FIXTURE/install-locked-fail"; then cat "$REVIEW_FIXTURE/install-locked-fail" >&2; exit 1; fi
+    if test -f "$REVIEW_FIXTURE/install-fail"; then cat "$REVIEW_FIXTURE/install-fail" >&2; exit 1; fi
     # Record what was installed: the named tools (every one when none is named), each at every
     # version the configuration gives it.
     shift 1

@@ -567,6 +567,12 @@ release it pins (2026.9.18) did, measured against that release, with these diffe
 
   To write a literal `{{`, `{%` or `{#` (a `docker --format` template, say), split it across
   quotes: `'{''{.Id}}'`. A bundle's `{{bundle_dir}}` is still expanded, before this check.
+- A `ref:` tool (one a preset service names included) that is missing when a task starts is
+  still installed first, as `mise run` installed it, and the body does not start when that
+  fails, as before. The failure is now Stack's, as it already was for a missing pin: `stack run`
+  exits 70 with `install_failed` (it exited 1), and `stack_run` returns `isError: true` with
+  `error.code: install_failed` (it returned `isError: false` with `data.exit_code: 1`). Fix what
+  mise's output in the error's details shows, then run the task again.
 
 ## logs
 

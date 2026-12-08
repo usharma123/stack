@@ -7267,6 +7267,37 @@ fn a_tasks_cold_preset_ref_server_installs_before_it_runs() {
     fixture.ok(&["down"]);
 }
 
+/// A task whose cold `ref:` server cannot be installed fails with `install_failed` before its body
+/// starts, and says to run the task again: `stack install` does not install a preset's server.
+#[test]
+fn a_tasks_failed_ref_install_says_to_run_the_task_again() {
+    let fixture = Fixture::with_bundle(&format!(
+        "[bundle]\nname='test'\n[services.queue]\npreset='nats'\nversion='ref:main'\n[services.api]\nrun='''{LISTEN}'''\ndepends_on=['queue']\n[tasks.t]\nrun='touch ran'\n"
+    ));
+    let dir = fixture.dir.path();
+    servers::install_nats(&dir.join("bin"));
+    let ports = nats_ports(&json_result(&fixture.ok(&["compile", "--json"])));
+    let spawned = Instant::now();
+    let out = fixture.command(&["up", "--json"]).output().unwrap();
+    assert!(out.status.success(), "{}{}", json_result(&out), nats_diagnostics(&fixture, ports, spawned, &[]));
+    let _ = fs::remove_file(dir.join("installed"));
+    fs::write(dir.join("install-fail"), "mise ERROR failed to clone nats-server@ref:main\n").unwrap();
+    let out = fixture.command(&["--json", "run", "t"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(70), "{}", String::from_utf8_lossy(&out.stdout));
+    let cli = json_result(&out)["error"].clone();
+    let mcp = &fixture.mcp(&[("stack_run", json!({ "task": "t" }))], &[])[0];
+    assert_eq!(mcp["isError"], true, "{mcp}");
+    for (route, error) in [("cli", &cli), ("mcp", &mcp["structuredContent"]["error"])] {
+        assert_eq!(error["code"], "install_failed", "{route}: {error}");
+        assert!(error["details"].to_string().contains("failed to clone"), "{route}: mise's output: {error}");
+        let hint = error["hint"].as_str().unwrap();
+        assert_eq!(hint, "Read mise's output in details; fix the problem it shows, then run the task again (`stack run t`).", "{route}");
+    }
+    assert_eq!(cli["hint"], mcp["structuredContent"]["error"]["hint"]);
+    assert!(!dir.join("app/ran").exists(), "the body never starts");
+    fixture.ok(&["down"]);
+}
+
 #[test]
 fn a_tasks_missing_pins_install_before_it_runs_and_a_warm_run_installs_nothing() {
     let (fixture, _) = artifact_fixture("[tasks.q]\nrun='jq --version'\n");
