@@ -72,10 +72,13 @@ done
 IFS=$old_ifs
 
 # Device and inode of a path itself (stat does not follow symlinks here), BSD or GNU.
+# devstat prints "<device> <path>" for each path given.
 if stat -c '%d:%i' / >/dev/null 2>&1; then
   ident() { stat -c '%d:%i' -- "$1" 2>/dev/null; }
+  devstat=(stat -c '%d %n' --)
 else
   ident() { stat -f '%d:%i' -- "$1" 2>/dev/null; }
+  devstat=(stat -f '%d %N' --)
 fi
 # Whether $1 is still a real directory (not a symlink) with identity $2.
 same() { [ -d "$1" ] && [ ! -L "$1" ] && [ "$(ident "$1")" = "$2" ]; }
@@ -146,25 +149,35 @@ restore_locked() {
   out=$(rmdir "$locked" 2>&1) || fail "cannot remove $locked: $out"
 }
 
-# Mount points at or below $1, one per line; fails when they cannot be listed. Linux reads
-# /proc/self/mountinfo, which lists bind mounts on the same device too; macOS and the BSDs
-# parse mount(8). NO_MISE_TRIPWIRE_MOUNTS names a file of mount points to use instead (for
-# self-test.sh; the command cannot set the harness's environment).
+# Mount points at or below $1, one per line; fails when they cannot all be checked.
+# - Every directory below $1 is walked without following symlinks or crossing into another
+#   file system's contents (find -P), and its device compared with $1's: a mount point has a
+#   different device. Any line that is not "<$1's device> <path>" (another device, a find or
+#   stat error, a name with a newline) counts as one. This is complete on macOS, which has no
+#   same-device bind mounts.
+# - Linux also reads /proc/self/mountinfo, which lists same-device bind mounts too; on Linux
+#   without it, the check fails.
+# - NO_MISE_TRIPWIRE_MOUNTS may name a file of further mount points (for self-test.sh). It only
+#   adds: both checks above always run. The command cannot set the harness's environment.
 mounts_under() {
-  local list
-  if [ -n "${NO_MISE_TRIPWIRE_MOUNTS:-}" ]; then
-    list=$(cat "$NO_MISE_TRIPWIRE_MOUNTS") || return 1
-  elif [ -r /proc/self/mountinfo ]; then
+  local list='' extra dev out
+  if [ -r /proc/self/mountinfo ]; then
     list=$(awk '{ print $5 }' /proc/self/mountinfo) || return 1
-  else
-    list=$(mount) || return 1
-    list=$(printf '%s\n' "$list" | sed -n 's/^.* on \(.*\) (.*$/\1/p')
-    [ -n "$list" ] || return 1
+  elif [ "$(uname -s)" = Linux ]; then
+    return 1
+  fi
+  if [ -n "${NO_MISE_TRIPWIRE_MOUNTS:-}" ]; then
+    extra=$(cat "$NO_MISE_TRIPWIRE_MOUNTS") || return 1
+    list="$list
+$extra"
   fi
   printf '%s\n' "$list" | W=$1 awk '$0 == ENVIRON["W"] || index($0, ENVIRON["W"] "/") == 1'
+  dev=$(ident "$1") && dev=${dev%%:*} && [ -n "$dev" ] || return 1
+  out=$(find -P "$1" -type d -exec "${devstat[@]}" {} + 2>&1) || return 1
+  printf '%s\n' "$out" | D=$dev awk 'index($0, ENVIRON["D"] " ") != 1'
 }
 # shellcheck disable=SC2329 # run by the EXIT trap
-on_exit() { restore; [ "$failed" -eq 0 ] || exit 3; }
+on_exit() { restore; [ -z "${walkfile:-}" ] || rm -f "$walkfile"; [ "$failed" -eq 0 ] || exit 3; }
 trap on_exit EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -255,32 +268,29 @@ fi
 restore
 
 # Every provider name under the work directory (provider-files.txt), but the sentinels. Found
-# paths are printed with an F prefix and captured together with find's errors, so no file is
-# needed: anything else in the output is an error.
-walk_out=$(find "$work" \( -path "$locked" -prune \) -o \( -path "$bin/mise" -o -path "$bin/pitchfork" \) \
-  -o \( "${names[@]}" \) -exec printf 'F%s\n' {} + 2>&1)
+# paths go NUL-terminated into a new file outside the work directory (mktemp, so the command
+# cannot have planted it), find's errors into a variable: a found path is never taken for an
+# error, whatever characters it holds.
+walkfile=$(mktemp "${base%/}/stack-tripwire-walk.XXXXXX") || { fail "cannot make a file for the final walk"; exit 3; }
+errors=$(find "$work" \( -path "$locked" -prune \) -o \( -path "$bin/mise" -o -path "$bin/pitchfork" \) \
+  -o \( "${names[@]}" \) -print0 2>&1 >"$walkfile")
 walk=$?
-found=$(printf '%s\n' "$walk_out" | sed -n 's|^F/|/|p')
-errors=$(printf '%s\n' "$walk_out" | grep -v '^F/' | grep -v '^$')
 if [ "$walk" -ne 0 ] || [ -n "$errors" ]; then
   fail "the final walk of $work was incomplete (find exit $walk):"
   printf '%s\n' "$errors" | sed 's/^/  /' >&2
 fi
-if [ -n "$found" ]; then
-  while IFS= read -r path; do
-    declared=$(P=$path awk -F'\t' '$2 == ENVIRON["P"] { s = $1 } END { print s }' "$fixtures")
-    if [ -n "$declared" ] && [ -f "$path" ] && [ ! -L "$path" ] && [ "$(cksum <"$path")" = "$declared" ]; then continue; fi
-    if [ -d "$path" ] && [ ! -L "$path" ]; then
-      fail "a mise or Pitchfork directory was created: ${path#"$work"/}/"
-    elif [ -n "$declared" ]; then
-      fail "a declared fixture was changed: ${path#"$work"/}"
-    else
-      fail "a mise or Pitchfork file was created: ${path#"$work"/}"
-    fi
-  done <<EOF
-$found
-EOF
-fi
+while IFS= read -r -d '' path; do
+  declared=$(P=$path awk -F'\t' '$2 == ENVIRON["P"] { s = $1 } END { print s }' "$fixtures")
+  if [ -n "$declared" ] && [ -f "$path" ] && [ ! -L "$path" ] && [ "$(cksum <"$path")" = "$declared" ]; then continue; fi
+  if [ -d "$path" ] && [ ! -L "$path" ]; then
+    fail "a mise or Pitchfork directory was created: ${path#"$work"/}/"
+  elif [ -n "$declared" ]; then
+    fail "a declared fixture was changed: ${path#"$work"/}"
+  else
+    fail "a mise or Pitchfork file was created: ${path#"$work"/}"
+  fi
+done <"$walkfile"
+rm -f "$walkfile"
 
 if [ "$failed" -ne 0 ]; then
   echo "no-mise tripwire failed (command exit $status); work directory kept: $work" >&2
@@ -300,7 +310,8 @@ if ! mounts=$(mounts_under "$work"); then
   exit 3
 fi
 if [ -n "$mounts" ]; then
-  fail "mount points under $work, so it is kept: $(printf '%s ' "$mounts")"
+  fail "mount points (or entries that could not be checked) under $work, so it is kept:"
+  printf '%s\n' "$mounts" | sed 's/^/  /' >&2
   exit 3
 fi
 if ! out=$(rm -rf "$work" 2>&1); then

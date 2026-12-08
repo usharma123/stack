@@ -159,6 +159,20 @@ if run 0 --list --allow "$root/allow.tsv" && [ "$(printf '%s\n' "$out" | cut -f3
 else bad 'bounded flag names' "$out"; fi
 g reset -q --hard "$c3"
 
+# ---- whole-word names at the start and end of a line, and as a whole path name --------------
+mkdir -p "$repo/flags"
+printf 'skip_deps = true\nx = --no-timings\nno_timings\n' >"$repo/flags/no_timings"
+commit edges
+check 'bounded: a match at column one, at end of line and as a path name counts' 0 --list --allow "$root/allow.tsv" <<EOF
+area${TAB}kind${TAB}path${TAB}line${TAB}token${TAB}text
+flags/${TAB}path${TAB}flags/no_timings${TAB}-${TAB}no_timings${TAB}flags/no_timings
+flags/${TAB}content${TAB}flags/no_timings${TAB}1${TAB}skip_deps${TAB}skip_deps = true
+flags/${TAB}content${TAB}flags/no_timings${TAB}2${TAB}no-timings${TAB}x = --no-timings
+flags/${TAB}content${TAB}flags/no_timings${TAB}3${TAB}no_timings${TAB}no_timings
+EOF
+contains 'bounded: such a file fails enforce' 1 '4 undisposed' --enforce --allow "$root/allow.tsv"
+g reset -q --hard "$c3"
+
 # ---- directories are scanned too -----------------------------------------------------------
 repo="$root/emptytree"; git init -q "$repo"
 empty=$(g hash-object -t tree -w /dev/null)

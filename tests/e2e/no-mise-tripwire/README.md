@@ -81,11 +81,19 @@ to a directory elsewhere, the harness leaves it alone and fails the run.
 - The mode-000 directories are restored to mode 700 and removed with `rmdir`. A directory the
   command wrote into is not empty, so it stays, readable.
 - After a clean run the work directory is removed with `rm -r`, but only once a check shows no
-  mount point at or below it. On Linux the check reads `/proc/self/mountinfo`, which includes
-  same-device bind mounts; on macOS it parses `mount`. If there is a mount point there, or the
-  mounts can't be listed, the directory is kept and the run fails. After a failed run the
+  mount point at or below it:
+  - every directory below it is walked without following symlinks (`find -P`), and its device
+    ID is compared with the work directory's. That is complete on macOS, which has no
+    same-device bind mounts;
+  - on Linux, `/proc/self/mountinfo` is also read, which lists same-device bind mounts too.
+
+  If a mount point turns up, or any part of the check fails, the directory is kept and the run
+  fails. The self-test hook `NO_MISE_TRIPWIRE_MOUNTS` can only add mount points; both checks
+  always run. After a failed run the
   directory is kept as well, and its path is printed.
 - Cleanup diagnostics are kept in variables, never in a file the command could have replaced.
+  The final walk writes found paths NUL-terminated to a fresh `mktemp` file outside the work
+  directory, so a found name containing a newline is reported as found, not as a `find` error.
 - Signals that arrive while the mode-000 directories are being restored wait until that is
   done.
 - If the harness gets TERM or INT, it sends TERM to the command, waits for it, cleans up and

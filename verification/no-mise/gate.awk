@@ -37,7 +37,9 @@ function scan(kind, path, lineno, text,   lc, off, rest, s, e, n, m) {
   while (match(rest, PAT)) {
     s = off + RSTART; e = s + RLENGTH - 1
     m = substr(lc, s, RLENGTH)
-    if (m ~ ("^(" BOUND ")$") && (substr(text, s - 1, 1) ~ /[A-Za-z0-9_]/ || substr(text, e + 1, 1) ~ /[A-Za-z0-9_]/)) {
+    # A whole-word name: nothing word-like before it (unless it starts the line) or after it
+    # (unless it ends the line). substr(t, 0, 1) is t's first character, so guard both ends.
+    if (m ~ ("^(" BOUND ")$") && ((s > 1 && substr(text, s - 1, 1) ~ /[A-Za-z0-9_]/) || (e < n && substr(text, e + 1, 1) ~ /[A-Za-z0-9_]/))) {
       off = e; rest = substr(lc, off + 1); continue
     }
     while (s > 1 && joins(text, s - 1, s)) s--

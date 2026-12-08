@@ -24,7 +24,7 @@ PATH="$root/callerbin:$PATH"
 # failed run may leave behind on purpose: "locked" (a replaced mode-000 directory is left
 # alone), "unreadable" (the command's own unreadable directory, in the kept work directory) or
 # "all".
-opts='' leave=''
+opts='' leave='' absent=''
 # expect <name> <exit> <output regex> <command...>: run the harness on the command.
 expect() {
   local name=$1 want=$2 regex=$3; shift 3
@@ -33,6 +33,7 @@ expect() {
   out=$(TMPDIR="$root/tmp" "$harness" $opts "$fake" "$@" 2>&1); got=$?
   [ "$got" -eq "$want" ] || why="exit $got, wanted $want"
   [ -z "$why" ] && ! printf '%s\n' "$out" | grep -Eq -- "$regex" && why="output does not match /$regex/"
+  [ -z "$why" ] && [ -n "$absent" ] && printf '%s\n' "$out" | grep -Eq -- "$absent" && why="output matches /$absent/"
   # No run may leave a directory behind that its owner cannot read, or a mode-000 directory.
   if [ -z "$why" ] && [ "$leave" != unreadable ] && [ "$leave" != all ] && [ -n "$(find "$root/tmp" -type d ! -perm -u+rx -print 2>&1 | head -1)" ]; then
     why="an unreadable directory is left"
@@ -47,7 +48,7 @@ expect() {
     failed=$((failed + 1)); echo "FAIL $name: $why"; printf '%s\n' "$out" | sed 's/^/     /'
   fi
   chmod -R u+rwx "$root/tmp" 2>/dev/null; rm -rf "${root:?}/tmp/"*
-  opts='' leave=''
+  opts='' leave='' absent=''
 }
 pass() { passed=$((passed + 1)); echo "ok   $1"; }
 flunk() { failed=$((failed + 1)); echo "FAIL $1"; [ -z "${2:-}" ] || printf '%s\n' "$2" | sed 's/^/     /'; }
@@ -108,6 +109,9 @@ expect 'the mise.first switch fails' 3 'file was created: stack/data/bin/mise\.f
   sh -c 'mkdir -p "$STACK_DATA_DIR/bin" && touch "$STACK_DATA_DIR/bin/mise.first"'
 expect 'a .stack/provider-config directory fails' 3 'directory was created: project/\.stack/provider-config/' \
   sh -c 'mkdir -p .stack/provider-config && touch .stack/provider-config/global.toml'
+absent='incomplete|find:'
+expect 'a provider name with a newline is reported as found, not as a find error' 3 'file was created: project/\.mise\.x' \
+  sh -c 'touch "$(printf ".mise.x\ny.toml")"'
 expect 'ordinary names containing mise pass (promises.js, premise.toml)' 0 'tripwire clean' \
   sh -c 'touch promises.js premise.toml mise-en-place.md compromise provider-config.md && mkdir -p .stack/other'
 
@@ -158,10 +162,28 @@ rm -f "$root/outside/target"
 # kept. The mount table is a file the command fills in (NO_MISE_TRIPWIRE_MOUNTS).
 : >"$root/mounts"
 # shellcheck disable=SC2016
-NO_MISE_TRIPWIRE_MOUNTS="$root/mounts" expect 'a mount point below the work directory keeps it' 3 'mount points under .*project/mnt' \
+NO_MISE_TRIPWIRE_MOUNTS="$root/mounts" expect 'a mount point below the work directory keeps it' 3 '^  /.*/project/mnt$' \
   sh -c 'mkdir mnt && echo "$TRIPWIRE_WORK/project/mnt" >"'"$root/mounts"'"'
 NO_MISE_TRIPWIRE_MOUNTS="$root/no-such-mount-table" expect 'an unreadable mount table keeps the work directory' 3 'cannot list mount points' \
   sh -c 'exit 0'
+
+# A real mount point below the work directory, named with " on " (which defeated parsing
+# mount(8)), found by the device walk even with an empty NO_MISE_TRIPWIRE_MOUNTS file: the hook
+# only adds. macOS mounts a disk image without root; elsewhere this case is skipped.
+if [ "$(uname -s)" = Darwin ] && command -v hdiutil >/dev/null 2>&1 \
+  && hdiutil create -quiet -size 2m -fs HFS+ -volname tripwire "$root/disk.dmg" 2>/dev/null; then
+  : >"$root/empty-mounts"
+  # shellcheck disable=SC2016
+  out=$(TMPDIR="$root/tmp" NO_MISE_TRIPWIRE_MOUNTS="$root/empty-mounts" "$harness" "$fake" \
+    sh -c 'mkdir "cache on disk" && hdiutil attach -quiet -nobrowse -noautoopen -mountpoint "$PWD/cache on disk" "'"$root/disk.dmg"'"' 2>&1); got=$?
+  for m in "$root"/tmp/*/project/cache\ on\ disk; do [ -d "$m" ] && hdiutil detach -quiet "$m" 2>/dev/null; done
+  if [ "$got" -eq 3 ] && printf '%s\n' "$out" | grep -q '^  [0-9]* .*/project/cache on disk$' && [ -d "$(echo "$root"/tmp/*/project)" ]; then
+    pass 'a real mount point below the work directory keeps it, despite an empty mounts hook'
+  else flunk "real mount: exit $got" "$out"; fi
+  chmod -R u+rwx "$root/tmp" 2>/dev/null; rm -rf "${root:?}/tmp/"*
+else
+  echo "skip a real mount point below the work directory (needs macOS hdiutil)"
+fi
 
 # The work directory itself moved aside and replaced: nothing in either is touched.
 leave=all
