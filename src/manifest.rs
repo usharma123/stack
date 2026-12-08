@@ -108,7 +108,7 @@ impl IdentityProbe {
     pub fn timeout_secs(&self) -> u64 {
         self.timeout
             .as_deref()
-            .and_then(|t| crate::mcp::parse_duration(t).ok())
+            .and_then(|t| crate::duration::parse_duration(t).ok())
             .unwrap_or(IDENTITY_TIMEOUT_DEFAULT)
     }
 }
@@ -197,7 +197,7 @@ impl ProjectManifest {
                 .hint("write a positive duration such as \"30m\", \"2h\" or \"90s\", as `--ttl` takes")
                 .with_detail(serde_json::json!({ "file": PROJECT_FILE, "key": "session.default_ttl", "value": text }))
         };
-        match crate::mcp::parse_duration(text) {
+        match crate::duration::parse_duration(text) {
             Ok(0) => Err(invalid("a session would expire as soon as it started".into())),
             Ok(secs) => Ok(Some(secs)),
             Err(e) => Err(invalid(e.message)),
@@ -293,7 +293,7 @@ impl Service {
                 ));
             }
             if let Some(t) = &probe.timeout {
-                let secs = crate::mcp::parse_duration(t).map_err(|e| {
+                let secs = crate::duration::parse_duration(t).map_err(|e| {
                     StackError::new("invalid_service", format!("service '{name}' in {origin}: identity timeout: {}", e.message))
                 })?;
                 if !(1..=IDENTITY_TIMEOUT_MAX).contains(&secs) {
