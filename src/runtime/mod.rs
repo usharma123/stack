@@ -4,13 +4,16 @@
 //! - [`platform`]: the machine's platform name, C library and CPU baseline.
 //! - [`fetch`]: HTTPS-only streaming downloads, hashed and counted as they are written.
 //! - [`archive`]: the tool-profile extractor (`.tar.gz` and raw executables).
+//! - [`store`]: `$STACK_DATA_DIR/store/`, immutable entries installed under a lock and checked
+//!   again on every lookup.
 //!
 //! mise is still the provider: only `stack setup`'s download of mise itself goes through
-//! [`fetch`] and [`archive`] so far.
+//! [`fetch`] and [`archive`] so far, and nothing reads the store yet.
 
 pub mod archive;
 pub mod fetch;
 pub mod platform;
+pub mod store;
 
 #[cfg(test)]
 pub(crate) mod testutil;
@@ -18,7 +21,7 @@ pub(crate) mod testutil;
 use std::path::PathBuf;
 
 /// Stack's data directory: `$STACK_DATA_DIR`, else `$XDG_DATA_HOME/stack`, else
-/// `~/.local/share/stack`. `stack setup`'s binaries go in its `bin`.
+/// `~/.local/share/stack`. `stack setup`'s binaries go in its `bin`, the store in its `store`.
 pub fn data_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("STACK_DATA_DIR") {
         return PathBuf::from(dir);
