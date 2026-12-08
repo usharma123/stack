@@ -18,4 +18,4 @@ The session file names Stack's own supervisor and its state directory before the
 
 ## Gotchas
 
-`gc` looks at every checkout in the fixture's Stack state, not only `appE`. Under `drive.sh` the only others are scenario 1's, which still exist and are left alone.
+`gc` looks at every checkout in the fixture's Stack state, not only `appE`. Under `drive.sh` the only others are scenario 1's, which still exist; the scenario checks what `gc` did to `appE` and does not recheck theirs.
