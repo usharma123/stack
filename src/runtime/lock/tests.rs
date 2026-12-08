@@ -1,0 +1,184 @@
+use super::*;
+
+fn golden() -> String {
+    std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/runtime/lock-v4.toml")).unwrap()
+}
+
+#[test]
+fn the_golden_lock_round_trips_byte_for_byte() {
+    let text = golden();
+    let lock = parse(&text).unwrap();
+    assert_eq!(render(&lock).unwrap(), text);
+    assert_eq!(parse(&render(&lock).unwrap()).unwrap(), lock);
+    assert_eq!(lock.written_by.as_deref(), Some("stack 0.2.0"));
+    assert_eq!(lock.tools.len(), 9);
+    assert_eq!(lock.services.len(), 3);
+}
+
+#[test]
+fn rendering_sorts_pins_targets_and_env_but_keeps_artifact_and_bin_order() {
+    let mut lock = parse(&golden()).unwrap();
+    let canonical = render(&lock).unwrap();
+    lock.tools.reverse();
+    lock.services.reverse();
+    for p in lock.tools.iter_mut().chain(lock.services.iter_mut()) {
+        p.targets.reverse();
+    }
+    assert_eq!(render(&lock).unwrap(), canonical);
+    let rust = lock.tools.iter_mut().find(|p| p.name == "rust").unwrap();
+    rust.targets[0].artifacts.reverse();
+    assert_ne!(render(&lock).unwrap(), canonical, "artifact order is meaningful");
+}
+
+#[test]
+fn a_minimal_hand_written_lock_parses() {
+    let text = r#"
+version = 4
+
+[[bundle]]
+source = "path:../bundles/pybase"
+name = "pybase"
+content_hash = "sha256:00"
+
+[[tool]]
+name = "mailpit"
+kind = "artifact"
+github = "axllent/mailpit"
+asset = "mailpit-{os}-{arch}.tar.gz"
+strip = 0
+bin = ["."]
+requested = "1.22.3"
+resolved = "1.22.3"
+
+[[tool.target]]
+platform = "linux-x64"
+bin = ["."]
+env = { MAILPIT_HOME = "{state}/mailpit", TOOL_ROOT = "{entry}" }
+
+[[tool.target.artifact]]
+role = "main"
+url = "https://github.com/axllent/mailpit/releases/download/v1.22.3/mailpit-linux-amd64.tar.gz"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+size = 1
+format = "tar.gz"
+checksum = "computed"
+"#;
+    let lock = parse(text).unwrap();
+    let pin = &lock.tools[0];
+    assert_eq!(pin.kind, Some(Kind::Artifact));
+    assert_eq!(pin.spec.as_ref().unwrap().github.as_deref(), Some("axllent/mailpit"));
+    assert_eq!(pin.targets[0].artifacts[0].strip, 0);
+    assert_eq!(pin.targets[0].env["TOOL_ROOT"], "{entry}");
+    let again = render(&lock).unwrap();
+    assert_eq!(parse(&again).unwrap(), lock);
+    assert_eq!(render(&parse(&again).unwrap()).unwrap(), again);
+}
+
+/// The golden lock with `from` replaced by `to` (exactly once).
+fn edited(from: &str, to: &str) -> String {
+    let text = golden();
+    assert_eq!(text.matches(from).count(), 1, "{from:?} must occur once in the golden lock");
+    text.replacen(from, to, 1)
+}
+
+fn refused(text: &str, why: &str) {
+    match parse(text) {
+        Ok(_) => panic!("accepted a lock that should fail with {why:?}"),
+        Err(e) => assert!(e.0.contains(why), "expected {why:?} in {e}"),
+    }
+}
+
+#[test]
+fn other_versions_are_refused_before_their_fields_are_read() {
+    refused(&golden().replacen("version = 4", "version = 3\n[provider_lock]\nprovider = \"mise\"", 1), "version 3, not 4");
+    refused(&golden().replacen("version = 4", "version = \"4\"", 1), "integer");
+    refused(&golden().replacen("version = 4\n", "", 1), "no version");
+    refused("version = 4\nversion = 4\n", "stack.lock");
+}
+
+#[test]
+fn unknown_fields_are_refused_at_every_level() {
+    let text = golden();
+    refused(&text.replacen("written_by =", "resolved_on = \"macos-arm64\"\nwritten_by =", 1), "unknown field");
+    refused(&edited("name = \"bun\"\n", "name = \"bun\"\noptions = {}\n"), "unknown field");
+    refused(&edited("name = \"uv\"\nkind = \"catalog\"\n", "name = \"uv\"\nkind = \"catalog\"\nlibc = \"gnu\"\n"), "unknown field");
+    let first_target = text.find("[[tool.target]]\nplatform = ").unwrap();
+    let mut t = text.clone();
+    t.insert_str(first_target + "[[tool.target]]\n".len(), "exempt = true\n");
+    refused(&t, "unknown field");
+    let first_artifact = text.find("  role = ").unwrap();
+    let mut t = text.clone();
+    t.insert_str(first_artifact, "  signature = \"x\"\n");
+    refused(&t, "unknown field");
+}
+
+#[test]
+fn unknown_enum_values_are_refused() {
+    let text = golden();
+    refused(&text.replacen("format = \"zip\"", "format = \"tar.xz\"", 1), "tar.xz");
+    refused(&text.replacen("checksum = \"upstream\"", "checksum = \"signed\"", 1), "signed");
+    refused(&text.replacen("role = \"main\"", "role = \"docs\"", 1), "docs");
+    refused(&text.replacen("kind = \"catalog\"", "kind = \"system\"", 1), "system");
+}
+
+#[test]
+fn bin_artifacts_need_a_name_and_take_no_strip_and_archives_take_no_name() {
+    let text = golden();
+    refused(&text.replacen("  name = \"jq\"\n", "", 1), "needs a name");
+    refused(&text.replacen("  name = \"jq\"\n", "  name = \"jq\"\n  strip = 0\n", 1), "no strip or include");
+    refused(&text.replacen("  name = \"jq\"\n", "  name = \"bin/jq\"\n", 1), "not a file name");
+    refused(&text.replacen("  name = \"jq\"\n", "  name = \"..\"\n", 1), "not a file name");
+    refused(&text.replacen("  format = \"zip\"\n", "  format = \"zip\"\n  name = \"bun\"\n", 1), "only a bin artifact takes a name");
+}
+
+#[test]
+fn malformed_values_are_refused() {
+    let text = golden();
+    let sha = text.split("sha256 = \"").nth(1).unwrap().split('"').next().unwrap().to_string();
+    refused(&text.replacen(&sha, &sha.to_uppercase(), 1), "64 lowercase hex");
+    refused(&text.replacen(&sha, &sha[..63], 1), "64 lowercase hex");
+    refused(&text.replacen("url = \"https://", "url = \"http://", 1), "not an https URL");
+    refused(&text.replacen("platform = \"linux-arm64\"", "platform = \"linux-sparc\"", 1), "unknown platform");
+    refused(&text.replacen("bin = [\"bin\"]", "bin = [\"../bin\"]", 1), "bin");
+    refused(&text.replacen("bin = [\"bin\"]", "bin = []", 1), "at least one");
+    refused(&text.replacen("include = [\"bin\"", "include = [\"/bin\"", 1), "include");
+    refused(&edited("skills_dir = \"skills\"\n\n  [[tool.target.artifact]]\n  role = \"main\"\n  url = \"https://github.com/jdx/fnox/releases/download/v1.39.0/fnox-aarch64-unknown-linux-gnu.tar.gz\"", "skills_dir = \"../skills\"\n\n  [[tool.target.artifact]]\n  role = \"main\"\n  url = \"https://github.com/jdx/fnox/releases/download/v1.39.0/fnox-aarch64-unknown-linux-gnu.tar.gz\""), "skills_dir");
+    refused(&text.replacen("GOROOT = \"{entry}\"", "GOROOT = \"{home}\"", 1), "brace");
+    refused(&text.replacen("GOROOT = \"{entry}\"", "goroot = \"{entry}\"", 1), "variable name");
+    refused(&text.replacen("size = ", "size = -", 1), "stack.lock");
+}
+
+#[test]
+fn rows_must_fit_their_section() {
+    let text = golden();
+    refused(&text.replacen("name = \"crdb\"\n", "name = \"crdb\"\nkind = \"catalog\"\n", 1), "a service takes no kind");
+    refused(&text.replacen("name = \"go\"\nkind = \"catalog\"\n", "name = \"go\"\n", 1), "kind is required");
+    refused(&text.replacen("name = \"go\"\nkind = \"catalog\"\n", "name = \"go\"\nkind = \"catalog\"\ntool = \"go\"\n", 1), "tool belongs to services");
+    refused(&text.replacen("name = \"go\"\nkind = \"catalog\"\n", "name = \"go\"\nkind = \"catalog\"\ngithub = \"golang/go\"\n", 1), "belong to kind = \"artifact\"");
+    refused(&text.replacen("name = \"go\"\nkind = \"catalog\"\n", "name = \"go\"\nkind = \"artifact\"\n", 1), "exactly one of github and url");
+    refused(&text.replacen("name = \"go\"\nkind = \"catalog\"\n", "name = \"go\"\nkind = \"artifact\"\ngithub = \"a/b\"\nurl = \"https://x/y\"\n", 1), "exactly one of github and url");
+    refused(&text.replacen("name = \"go\"\n", "name = \"jq\"\n", 1), "pinned twice");
+    let target = text.find("\n[[tool.target]]\nplatform = \"linux-arm64\"").unwrap();
+    let mut t = text.clone();
+    t.insert_str(target, "\n[[tool.target]]\nplatform = \"linux-arm64\"\nbin = [\".\"]\n\n[[tool.target.artifact]]\nrole = \"main\"\nurl = \"https://x/y\"\nsha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"\nsize = 1\nformat = \"tar.gz\"\nchecksum = \"computed\"\n");
+    refused(&t, "appears twice");
+}
+
+#[test]
+fn templates_allow_only_the_two_placeholders() {
+    assert!(template("{entry}").is_ok());
+    assert!(template("{state}/cargo").is_ok());
+    assert!(template("literal").is_ok());
+    assert!(template("{entry}{state}").is_ok());
+    for bad in ["{", "}", "{entry", "{HOME}", "${HOME}", "{{entry}}", "a\nb"] {
+        assert!(template(bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn strings_are_quoted_as_toml_basic_strings() {
+    assert_eq!(quote("a\"b\\c\nd\u{7f}"), "\"a\\\"b\\\\c\\nd\\u007F\"");
+    let s = "tab\there \u{1} é";
+    let parsed: toml::Table = toml::from_str(&format!("x = {}", quote(s))).unwrap();
+    assert_eq!(parsed["x"].as_str(), Some(s));
+}
