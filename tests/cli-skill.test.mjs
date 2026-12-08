@@ -13,25 +13,29 @@
 // - drive.sh is read as text, for one `case "$1"` with simple `label) ... ;;` clauses. Comments
 //   and `;` inside quotes are set aside first. Heredocs or multi-line strings containing `;;` or
 //   `esac`, line continuations, functions, and aliases of the argument (such as `arg=$1`) are not
-//   understood, and a clause hidden by them is not detected. A string containing `case ... in` is
-//   taken for a case.
-// - Markdown: commands inside HTML comments, a wrong path to drive.sh, links after a
-//   four-backtick fence, undefined references and heading fragments are not checked. Whether a
+//   understood, and a clause hidden by them is not detected. A string containing `case "$1" in`
+//   is taken for a case.
+// - Markdown: a command inside an HTML comment counts as given, a wrong path to drive.sh, a link
+//   masked by a fence nested in a four-backtick fence, undefined references and heading fragments
+//   are not checked. Whether a
 //   page's prose matches what its scenario does is not checked; that is a human review.
 // - The harness is stubbed, so the spelling of `STACK_E2E_EVIDENCE`, whether the results path is
 //   per run, the real native.sh's field names, and what native.sh and the scenarios do (CI runs
-//   them) are not checked. Nor are drive.sh's build command, doctor.log, source.log, or the
+//   them) are not checked. Nor are drive.sh's build command beyond its `--target-dir`, doctor.log,
+//   source.log, or the
 //   `(or pass2)` hints on the feature pages.
 // - Nor are transcript.log or SKILL.md's prose about the runs.
 // - The readers recognise the spelling drive.sh and the pages use today. They are there to catch
 //   ordinary drift (a scenario added, renamed or dropped; a page or command out of step), not an
-//   edit written to get past them: a clause on the `case` line itself, a nested `case`, a `#`
-//   after an escaped space, a map entry inside a code fence, a second page for one scenario, the
-//   exclusion list under a later heading, or an array declared with a trailing `;` are not
-//   detected. Quoting an array member, a link in a two-backtick code span, a parenthesised link
-//   title and a reference-style map entry are rejected though harmless.
-// - Refusal is probed with one unknown name and the empty and omitted argument only, and results
-//   are varied only for the scenarios asked for, not their prerequisites.
+//   edit written to get past them: a clause on the `case` line itself, a nested `case` whose `in`
+//   is on the next line, a `#` after an escaped space, a map entry inside a code fence, a second
+//   page for one scenario that the map does not link, the exclusion list under a later heading,
+//   or a new array declared with a trailing `;` are not detected. Nor are a second argument on a
+//   documented command, what drive.sh does with two arguments, or a repeated array member.
+//   Quoting an array member, a parenthesised link title and a reference-style map entry are
+//   rejected though harmless, and a link written inside a two-backtick code span is followed.
+// - Refusal is probed with every excluded scenario, one unknown name, and the empty and omitted
+//   argument. Results are varied only for the scenarios asked for, not their prerequisites.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -138,7 +142,8 @@ const jq = (process.env.PATH ?? '').split(path.delimiter).filter(Boolean).map(di
 // is a scenario whose result the stub native.sh writes as `result` (`missing`: no line at all);
 // every other one passed. The stub then exits with `exit`.
 function dispatch(arg, { odd = '', result = 'passed', exit = 0 } = {}) {
-  const dir = mkdtempSync(path.join(tmpdir(), 'stack-drive-'));
+  // The space is there so that an unquoted path in drive.sh splits, whatever TMPDIR is.
+  const dir = mkdtempSync(path.join(tmpdir(), 'stack drive-'));
   try {
     const bin = path.join(dir, 'bin');
     const root = path.join(dir, 'root');
