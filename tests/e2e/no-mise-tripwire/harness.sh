@@ -1,105 +1,230 @@
 #!/usr/bin/env bash
 # The no-mise tripwire: run a command (a scenario script, usually) against a Stack binary on a
 # machine where mise cannot be used, and fail if Stack tried to.
-#   tests/e2e/no-mise-tripwire/harness.sh <stack-binary> <command> [args...]
-# The command runs with a clean environment (only PATH, TMPDIR, LANG/LC_ALL and TERM are kept
-# from the caller) in which:
-# - HOME, XDG_{CONFIG,DATA,STATE,CACHE}_HOME and STACK_{STATE,DATA,CACHE}_DIR are new, empty
-#   directories under one work directory;
-# - `mise` and `pitchfork` (sentinel.sh) come first on PATH, with `stack` (the binary) and
-#   `tripwire-fixture` beside them;
+#   tests/e2e/no-mise-tripwire/harness.sh [--path-dir DIR]... <stack-binary> <command> [args...]
+# The command runs with a clean environment (only LANG/LC_ALL and TERM are kept from the
+# caller) in which:
+# - PATH is built here, not inherited: the sentinel directory (`mise` and `pitchfork`, generated
+#   from sentinel.sh with the log path written in, plus `stack` and `tripwire-fixture`), the
+#   directory of the Stack binary, /usr/bin:/bin:/usr/sbin:/sbin, then each --path-dir in order.
+#   A `mise` or `pitchfork` anywhere on that PATH but in the sentinel directory is exit 2;
+# - HOME, TMPDIR, XDG_{CONFIG,DATA,STATE,CACHE}_HOME and STACK_{STATE,DATA,CACHE}_DIR are new,
+#   empty directories under one work directory;
 # - MISE_DATA_DIR, MISE_CACHE_DIR, MISE_CONFIG_DIR and MISE_STATE_DIR name directories with
 #   mode 000;
 # - the working directory is $TRIPWIRE_PROJECT, an empty directory; STACK_BIN names the binary
 #   and TRIPWIRE_WORK the work directory.
-# The run fails (exit 3) when a sentinel was run, when a mise or Pitchfork file or directory
-# (any name containing "mise" or "pitchfork": mise.toml, .mise.toml, mise.lock,
-# .config/mise/**, pitchfork.toml, ...) exists afterwards under the work directory, or when a
-# mode-000 directory was changed. A file the command planted on purpose (a `.mise.toml` for
-# `stack init --detect`, say) is declared with `tripwire-fixture <path>...` and allowed while
-# its content is unchanged. It exits 1 when the command failed and the tripwire is clean, 2 on
-# bad arguments, 0 otherwise. The mode-000 directories are always restored and removed; the work
+# The run fails (exit 3) when a sentinel ran, its log is missing or unwritable afterwards, a
+# mode-000 directory was changed or replaced, a file or directory named in provider-files.txt
+# exists under the work directory afterwards (unless declared with `tripwire-fixture <path>...`
+# and unchanged), or the final walk or cleanup reports any error. It exits 1 when the command
+# failed and the tripwire is clean, 2 on bad arguments or an unsafe setup, 0 otherwise.
+#
+# What it proves: no provider ran through PATH and no provider file persists. A file written
+# and removed during the command is not seen; that it is never written at all is the whole-tree
+# gate's claim (verification/no-mise/), which shows no code that writes one remains.
+#
+# Cleanup only ever touches what the harness made: the device and inode of the work directory
+# and of each mode-000 directory are recorded at creation, and every chmod or rm first checks
+# (without following symlinks) that the path is still that directory. A path that is not is
+# left alone and fails the run. The mode-000 directories are restored and removed; the work
 # directory is removed after a clean run and kept, with its path printed, after a failed one.
+# On TERM or INT the command is sent TERM (a background command cannot receive INT), waited for,
+# and cleaned up after; a command that ignores TERM delays cleanup until it exits.
 # Runs as a non-root user (root ignores mode 000). macOS (bash 3.2, BSD) and Linux (GNU).
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-[ $# -ge 2 ] || { sed -n '4p' "$0" | sed 's/^# /usage: /' >&2; exit 2; }
-binary=$1; shift
-case "$binary" in /*) ;; *) binary="$PWD/$binary" ;; esac
-[ -f "$binary" ] && [ -x "$binary" ] || { echo "$binary is not an executable file" >&2; exit 2; }
-[ "$(id -u)" -ne 0 ] || echo "warning: running as root, so mode 000 does not stop reads" >&2
+usage() { sed -n '4p' "$0" | sed 's/^#  */usage: /' >&2; exit 2; }
+die() { echo "no-mise tripwire: $*" >&2; exit 2; }
 
-work=$(mktemp -d "${TMPDIR:-/tmp}/stack-tripwire.XXXXXX") || exit 2
-work=$(cd "$work" && pwd -P)
-bin="$work/bin" locked="$work/locked" home="$work/home" project="$work/project"
-log="$work/sentinel.log" fixtures="$work/fixtures"
-locked_dirs="data cache config state"
+extra=
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --path-dir)
+      [ $# -ge 2 ] || usage
+      case "$2" in /*) ;; *) die "--path-dir needs an absolute path: $2" ;; esac
+      case "$2" in *:*) die "--path-dir cannot contain a colon: $2" ;; esac
+      [ -d "$2" ] || die "--path-dir is not a directory: $2"
+      extra="$extra:$2"; shift 2 ;;
+    --) shift; break ;;
+    -*) usage ;;
+    *) break ;;
+  esac
+done
+[ $# -ge 2 ] || usage
+bindir=$(cd "$(dirname "$1")" 2>/dev/null && pwd -P) || die "no directory for $1"
+binary="$bindir/${1##*/}"; shift
+[ -f "$binary" ] && [ -x "$binary" ] || die "$binary is not an executable file"
+case "$bindir" in *:*) die "the binary's directory cannot contain a colon: $bindir" ;; esac
+[ "$(id -u)" -ne 0 ] || echo "warning: running as root, so mode 000 does not stop reads" >&2
+bash_path=$(command -v bash) || die "no bash on PATH"
+case "$bash_path" in /*) ;; *) die "bash is not an absolute path: $bash_path" ;; esac
+
+# The child's PATH, and no mise or pitchfork on it but the sentinels.
+system=/usr/bin:/bin:/usr/sbin:/sbin
+old_ifs=$IFS; IFS=:
+for d in $bindir:$system$extra; do
+  for name in mise pitchfork; do
+    if [ -e "$d/$name" ] || [ -L "$d/$name" ]; then IFS=$old_ifs; die "$d/$name is on the command's PATH"; fi
+  done
+done
+IFS=$old_ifs
+
+# Device and inode of a path itself (stat does not follow symlinks here), BSD or GNU.
+if stat -c '%d:%i' / >/dev/null 2>&1; then
+  ident() { stat -c '%d:%i' -- "$1" 2>/dev/null; }
+else
+  ident() { stat -f '%d:%i' -- "$1" 2>/dev/null; }
+fi
+# Whether $1 is still a real directory (not a symlink) with identity $2.
+same() { [ -d "$1" ] && [ ! -L "$1" ] && [ "$(ident "$1")" = "$2" ]; }
+
+base=${TMPDIR:-/tmp}
+work=$(mktemp -d "${base%/}/stack-tripwire.XXXXXX") || die "cannot make a work directory under $base"
+canon=$(cd "$work" 2>/dev/null && pwd -P) || die "cannot canonicalise $work"
+# Written into generated scripts and handed to chmod and rm: a plain, absolute, nested path only.
+case "$canon" in
+  /*/*) ;;
+  *) die "unsafe work directory: '$canon'" ;;
+esac
+case "$canon" in *[!A-Za-z0-9/._+-]*) rmdir "$work"; die "the work directory has unusual characters: $canon" ;; esac
+work=$canon
+work_id=$(ident "$work") && [ -n "$work_id" ] || die "cannot stat $work"
+
+bin="$work/tripwire/bin" locked="$work/locked" home="$work/home"
+project="$work/project" log="$work/tripwire/sentinel.log" fixtures="$work/tripwire/fixtures"
+err="$work/tripwire/errors"
+dirs=(data cache config state)
+ids=(- - - -)
+locked_id=
+failed=0 restored=0 child=
+fail() { echo "no-mise tripwire: $*" >&2; failed=1; }
+
+# Restore and remove the mode-000 directories, each only while it is the directory made here.
+# Runs once: from the end of the run, or from the EXIT trap after an early exit.
 restore() {
-  # Undo mode 000 before anything else, so nothing is left behind unreadable.
-  for d in $locked_dirs; do [ ! -d "$locked/$d" ] || chmod 700 "$locked/$d"; done
-  rm -rf "$locked"
+  [ "$restored" -eq 0 ] || return 0
+  restored=1
+  [ -n "$locked_id" ] || return 0
+  if ! same "$work" "$work_id" || ! same "$locked" "$locked_id"; then
+    fail "$locked is no longer the directory the harness made; left alone"
+    return 0
+  fi
+  local i p mode ok=1
+  for i in 0 1 2 3; do
+    p="$locked/${dirs[i]}"
+    [ "${ids[i]}" != - ] || continue
+    if ! same "$p" "${ids[i]}"; then
+      fail "MISE_$(echo "${dirs[i]}" | tr '[:lower:]' '[:upper:]')_DIR ($p) was replaced or removed; left alone"
+      ok=0; continue
+    fi
+    # ls, not find: BSD find reports an error instead of testing a directory it cannot read.
+    # shellcheck disable=SC2012
+    mode=$(ls -ld "$p" | cut -c1-10)
+    [ "$mode" = d--------- ] || fail "the mode of $p is no longer 000 ($mode)"
+    chmod 700 "$p" || { fail "cannot restore the mode of $p"; ok=0; continue; }
+    if ! ls -A "$p" >"$err" 2>&1; then fail "cannot list $p: $(cat "$err")"; ok=0
+    elif [ -s "$err" ]; then fail "something was written into $p"; fi
+  done
+  [ "$ok" -eq 1 ] || return 0
+  rm -rf "$locked" 2>"$err" || fail "cannot remove $locked: $(cat "$err")"
 }
-trap restore EXIT
-trap 'exit 130' INT TERM
+# shellcheck disable=SC2329 # run by the EXIT trap
+on_exit() { restore; [ "$failed" -eq 0 ] || exit 3; }
+trap on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 mkdir -p "$bin" "$home/.config" "$home/.local/share" "$home/.local/state" "$home/.cache" \
-  "$work/stack/state" "$work/stack/data" "$work/stack/cache" "$project" || exit 2
+  "$work/stack/state" "$work/stack/data" "$work/stack/cache" "$work/tmp" "$project" "$locked" || exit 2
+locked_id=$(ident "$locked")
 : >"$log"; : >"$fixtures"
-ln -s "$here/sentinel.sh" "$bin/mise"
-ln -s "$here/sentinel.sh" "$bin/pitchfork"
+# The sentinel, with an absolute bash and its log path written in: it needs no environment.
+{
+  printf '#!%s\n' "$bash_path"
+  printf "log='%s'\n" "$log"
+  sed '1d; /^log=/d' "$here/sentinel.sh"
+} >"$bin/sentinel" || exit 2
+chmod +x "$bin/sentinel"
+ln -s sentinel "$bin/mise"
+ln -s sentinel "$bin/pitchfork"
 ln -s "$binary" "$bin/stack"
-cat >"$bin/tripwire-fixture" <<'EOF'
+cat >"$bin/tripwire-fixture" <<EOF
 #!/bin/sh
-# Declare files the scenario planted on purpose: path and checksum, checked after the run.
-for f in "$@"; do
-  case "$f" in /*) p=$f ;; *) p="$PWD/$f" ;; esac
-  sum=$(cksum <"$p") || exit 1
-  printf '%s\t%s\n' "$sum" "$p" >>"$TRIPWIRE_FIXTURES"
+# Declare files the scenario planted on purpose: checksum and path, checked after the run.
+for f in "\$@"; do
+  case "\$f" in /*) p=\$f ;; *) p="\$PWD/\$f" ;; esac
+  case "\$p" in *[![:print:]]*) echo "tripwire-fixture: unprintable path" >&2; exit 1 ;; esac
+  sum=\$(cksum <"\$p") || exit 1
+  printf '%s\t%s\n' "\$sum" "\$p" >>'$fixtures'
 done
 EOF
 chmod +x "$bin/tripwire-fixture"
-for d in $locked_dirs; do mkdir -p "$locked/$d" && chmod 000 "$locked/$d" || exit 2; done
+for i in 0 1 2 3; do
+  p="$locked/${dirs[i]}"
+  mkdir "$p" || exit 2
+  ids[i]=$(ident "$p")
+  chmod 000 "$p" || exit 2
+done
 
-# The command's own status is kept; the tripwire's checks decide the rest.
+# The command, in the background so a signal to the harness can be passed on; stdin is kept.
+exec 3<&0
 (
   cd "$project" || exit 2
   exec env -i \
-    PATH="$bin:$PATH" TMPDIR="${TMPDIR:-/tmp}" LANG="${LANG:-C}" LC_ALL="${LC_ALL:-}" TERM="${TERM:-dumb}" \
+    PATH="$bin:$bindir:$system$extra" TMPDIR="$work/tmp" LANG="${LANG:-C}" LC_ALL="${LC_ALL:-}" TERM="${TERM:-dumb}" \
     HOME="$home" USER="$(id -un)" \
     XDG_CONFIG_HOME="$home/.config" XDG_DATA_HOME="$home/.local/share" \
     XDG_STATE_HOME="$home/.local/state" XDG_CACHE_HOME="$home/.cache" \
     STACK_STATE_DIR="$work/stack/state" STACK_DATA_DIR="$work/stack/data" STACK_CACHE_DIR="$work/stack/cache" \
     MISE_DATA_DIR="$locked/data" MISE_CACHE_DIR="$locked/cache" \
     MISE_CONFIG_DIR="$locked/config" MISE_STATE_DIR="$locked/state" \
-    TRIPWIRE_LOG="$log" TRIPWIRE_FIXTURES="$fixtures" TRIPWIRE_WORK="$work" TRIPWIRE_PROJECT="$project" \
-    STACK_BIN="$binary" \
+    TRIPWIRE_WORK="$work" TRIPWIRE_PROJECT="$project" STACK_BIN="$binary" \
     "$@"
-)
-status=$?
+) <&3 &
+child=$!
+signal=
+trap 'signal=TERM; kill -TERM "$child" 2>/dev/null' TERM
+trap 'signal=INT; kill -TERM "$child" 2>/dev/null' INT
+while :; do
+  wait "$child"; status=$?
+  kill -0 "$child" 2>/dev/null || break
+done
+trap - INT TERM
+if [ -n "$signal" ]; then
+  restore
+  echo "no-mise tripwire: stopped by $signal; work directory kept: $work" >&2
+  [ "$signal" = INT ] && exit 130
+  exit 143
+fi
 
-failed=0
-fail() { echo "no-mise tripwire: $*" >&2; failed=1; }
-if [ -s "$log" ]; then
+if ! [ -f "$log" ] || [ -L "$log" ] || ! [ -w "$log" ]; then
+  fail "the sentinel log $log is missing or unwritable, so a run of mise may have gone unrecorded"
+elif [ -s "$log" ]; then
   fail "mise or pitchfork was run:"
   sed 's/^/  /' "$log" >&2
 fi
-for d in $locked_dirs; do
-  # ls, not find: BSD find reports an error instead of testing a directory it cannot read.
-  # shellcheck disable=SC2012
-  mode=$(ls -ld "$locked/$d" | cut -c1-10)
-  [ "$mode" = d--------- ] || fail "the mode of $locked/$d is no longer 000 ($mode)"
-  chmod 700 "$locked/$d"
-  [ -z "$(ls -A "$locked/$d")" ] || fail "something was written into $locked/$d"
-done
-# Every mise or Pitchfork name under the work directory, the sentinels and the mode-000
-# directories aside, unless it is a declared fixture whose content has not changed.
-found=$(find "$work" \( -path "$bin" -o -path "$locked" -o -path "$log" -o -path "$fixtures" \) -prune -o -print \
-  | awk -F/ 'tolower($NF) ~ /mise|pitchfork/')
+restore
+
+# Every provider name under the work directory (provider-files.txt), but the sentinels.
+names=()
+while IFS= read -r glob; do
+  case "$glob" in ''|'#'*) continue ;; esac
+  [ ${#names[@]} -eq 0 ] || names+=(-o)
+  names+=(-name "$glob")
+done <"$here/provider-files.txt"
+found=$(find "$work" \( -path "$locked" -prune \) -o \( -path "$bin/mise" -o -path "$bin/pitchfork" \) \
+  -o \( "${names[@]}" \) -print 2>"$err")
+walk=$?
+if [ "$walk" -ne 0 ] || [ -s "$err" ]; then
+  fail "the final walk of $work was incomplete (find exit $walk):"
+  sed 's/^/  /' "$err" >&2
+fi
 if [ -n "$found" ]; then
   while IFS= read -r path; do
-    declared=$(awk -F'\t' -v p="$path" '$2 == p { print $1 }' "$fixtures" | tail -1)
-    if [ -n "$declared" ] && [ -f "$path" ] && [ "$(cksum <"$path")" = "$declared" ]; then continue; fi
-    if [ -d "$path" ]; then
+    declared=$(P=$path awk -F'\t' '$2 == ENVIRON["P"] { s = $1 } END { print s }' "$fixtures")
+    if [ -n "$declared" ] && [ -f "$path" ] && [ ! -L "$path" ] && [ "$(cksum <"$path")" = "$declared" ]; then continue; fi
+    if [ -d "$path" ] && [ ! -L "$path" ]; then
       fail "a mise or Pitchfork directory was created: ${path#"$work"/}/"
     elif [ -n "$declared" ]; then
       fail "a declared fixture was changed: ${path#"$work"/}"
@@ -111,7 +236,6 @@ $found
 EOF
 fi
 
-restore
 if [ "$failed" -ne 0 ]; then
   echo "no-mise tripwire failed (command exit $status); work directory kept: $work" >&2
   exit 3
@@ -120,6 +244,13 @@ if [ "$status" -ne 0 ]; then
   echo "no-mise tripwire clean, but the command failed (exit $status); work directory kept: $work" >&2
   exit 1
 fi
-rm -rf "$work"
+if ! same "$work" "$work_id"; then
+  fail "$work is no longer the directory the harness made; left alone"
+  exit 3
+fi
+if ! out=$(rm -rf "$work" 2>&1); then
+  fail "cannot remove $work: $out"
+  exit 3
+fi
 echo "no-mise tripwire clean"
 exit 0

@@ -4,10 +4,13 @@
 #   phase=words   words.txt           ordinary words a matched token may be (filtered)
 #   phase=allow   allow.tsv           the allow-list (kind, path, key, reason)
 #   phase=tree    git ls-tree -r      "<mode> <type> <blob>\t<path>": blob IDs and the path scan
-#   phase=content git grep -z, NULs as tabs   "<sha>:<path>\t<line>\t<text>": the content scan
+#                                     (gate.sh has refused paths with control characters)
+#   phase=content git grep -z -a, NULs as tabs, plus symlink targets as line 1
+#                                     "<sha>:<path>\t<line>\t<text>": the content scan
 # It prints tab-separated records for gate.sh to format:
 #   U  area kind path line token text   an undisposed occurrence (kind: path or content)
-#   E  area problem entry-kind path key where   an allow-list entry that is stale or changed
+#   E  area problem entry-kind path key where
+#                                       an allow-list entry that is stale, changed or ambiguous
 #   S  name count                        totals: occurrences, filtered, disposed, undisposed
 # A malformed data file is reported on stderr and ends the run with status 2.
 
@@ -48,10 +51,18 @@ function occurrence(kind, path, lineno, text, token,   id, key, t) {
     if (BLOB[path] == KEY[id]) { used[id] = 1; disposed++; return }
   } else if (kind == "content") {
     key = path SUBSEP trim(text)
-    if (key in LINE_E) { used[LINE_E[key]] = 1; disposed++; return }
+    if (key in LINE_E) {
+      id = LINE_E[key]; used[id] = 1; disposed++
+      # A line entry may cover one source line; a second matching line makes it ambiguous.
+      if (!((id, lineno) in ON)) { ON[id, lineno] = 1; lines[id]++ }
+      return
+    }
   }
   undisposed++
-  t = text; gsub(/[\t\r]/, " ", t)
+  # Printable output: control characters (tabs, NULs of a binary blob, ...) as ?, and at most
+  # 300 bytes of a line.
+  t = text; gsub(/[\001-\037\177]/, "?", t)
+  if (length(t) > 300) t = substr(t, 1, 300) "..."
   print "U\t" area(path) "\t" kind "\t" path "\t" lineno "\t" token "\t" t
 }
 
@@ -117,6 +128,7 @@ END {
     if (KIND[i] != "line" && !(p in BLOB)) problem = "stale"
     else if (KIND[i] == "blob" && BLOB[p] != KEY[i]) problem = "changed"
     else if (!(i in used)) problem = "stale"
+    else if (KIND[i] == "line" && lines[i] > 1) problem = "ambiguous"
     else continue
     print "E\t" area(p) "\t" problem "\t" KIND[i] "\t" p "\t" KEY[i] "\t" LINE[i]
   }

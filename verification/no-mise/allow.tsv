@@ -1,7 +1,9 @@
 # The no-mise gate's allow-list (README.md here). Tab-separated: kind, path, key, reason.
 #   line  <path>  <the matched line, leading and trailing whitespace trimmed>  <reason>
-#         every occurrence on a line of <path> equal to the key; a kept compatibility or test
-#         occurrence. An edit to the line takes it out of the entry.
+#         every occurrence on the one line of <path> equal to the key; a kept compatibility or
+#         test occurrence. An edit to the line takes it out of the entry; a second equal line
+#         makes the entry ambiguous, an error. Only readers and lookups of old on-disk data
+#         are kept, never code or tests that write mise names fresh.
 #   blob  <path>  <full git blob ID>  <reason>
 #         every occurrence in <path>, path included, while the file has exactly that blob ID;
 #         retained historical evidence. Any edit to the file makes the entry an error (changed).
@@ -13,7 +15,6 @@
 # Kept by the #69 plan: on-disk data compatibility, `stack init --detect`.
 line	src/supervisor.rs	/// The file the data directory's preset and major version are recorded in. mise's presets	on-disk .mise-daemon-version marker reader, kept so data initialised by mise presets is recognised (#69 plan: user data compatibility)
 line	src/supervisor.rs	pub const VERSION_FILE: &str = ".mise-daemon-version";	on-disk .mise-daemon-version marker reader, kept so data initialised by mise presets is recognised (#69 plan: user data compatibility)
-line	src/pgtemplate.rs	//! `.mise-daemon-version`, and `template.json`). The key ([`Recipe`]) is: the `initdb` that runs	on-disk .mise-daemon-version marker reader, kept so data initialised by mise presets is recognised (#69 plan: user data compatibility)
 line	src/supervisor.rs	/// mise's state directory, as mise finds it.	legacy_data_dir lookup of mise preset data under mise's state directory, read-only, kept so existing databases are found (#69 plan: user data compatibility)
 line	src/supervisor.rs	fn mise_state_dir() -> Option<PathBuf> {	legacy_data_dir lookup of mise preset data under mise's state directory, read-only, kept so existing databases are found (#69 plan: user data compatibility)
 line	src/supervisor.rs	if let Some(dir) = std::env::var_os("MISE_STATE_DIR").filter(|d| !d.is_empty()) {	legacy_data_dir lookup of mise preset data under mise's state directory, read-only, kept so existing databases are found (#69 plan: user data compatibility)
@@ -22,9 +23,7 @@ line	src/supervisor.rs	std::env::var_os("HOME").filter(|h| !h.is_empty()).map(|h
 line	src/supervisor.rs	/// The data directory mise's preset kept for `service` of the checkout at `root`, when it	legacy_data_dir lookup of mise preset data under mise's state directory, read-only, kept so existing databases are found (#69 plan: user data compatibility)
 line	src/supervisor.rs	/// exists: `<mise state>/daemons/<hash>/data/<service>`, where `<hash>/state.json` names `root`.	legacy_data_dir lookup of mise preset data under mise's state directory, read-only, kept so existing databases are found (#69 plan: user data compatibility)
 line	src/supervisor.rs	let daemons = mise_state_dir()?.join("daemons");	legacy_data_dir lookup of mise preset data under mise's state directory, read-only, kept so existing databases are found (#69 plan: user data compatibility)
-line	tests/pg_template_preset.rs	assert_eq!(std::fs::read_to_string(tmp.path().join(d).join("postgres/.mise-daemon-version")).unwrap(), format!("postgres:{}", version.split('.').next().unwrap()));	test of the kept .mise-daemon-version marker (#69 plan: user data compatibility)
-line	tests/runtime.rs	fs::write(data.join(".mise-daemon-version"), "postgres:17").unwrap();	test of the kept .mise-daemon-version marker (#69 plan: user data compatibility)
-line	tests/runtime.rs	assert_eq!(fs::read_to_string(data.join(".mise-daemon-version")).unwrap(), "postgres:17");	test of the kept .mise-daemon-version marker (#69 plan: user data compatibility)
+line	tests/runtime.rs	fs::write(data.join(".mise-daemon-version"), "postgres:17").unwrap();	fixture planting old mise preset data for the legacy_data_dir lookup test; simulates data an older Stack left, not a fresh write (#69 plan: user data compatibility)
 line	src/init.rs	/// anything: language version files and manifests, `.mise.toml` and `.tool-versions` pins, the	stack init --detect keeps reading .mise.toml as a read-only onboarding hint (#69 plan: What Stays the Same)
 line	src/init.rs	if let Some(tools) = tree.toml(".mise.toml").or_else(|| tree.toml("mise.toml")).and_then(|t| t.get("tools")?.as_table().cloned()) {	stack init --detect keeps reading .mise.toml as a read-only onboarding hint (#69 plan: What Stays the Same)
 line	src/init.rs	let source = if tree.has(".mise.toml") { ".mise.toml" } else { "mise.toml" };	stack init --detect keeps reading .mise.toml as a read-only onboarding hint (#69 plan: What Stays the Same)
@@ -41,6 +40,7 @@ file	verification/no-mise/gate.sh	-	the gate; it carries the pattern
 file	verification/no-mise/self-test.sh	-	the gate's self-test; it plants hits on purpose
 file	verification/no-mise/words.txt	-	the gate's ordinary-word list
 file	tests/e2e/no-mise-tripwire/README.md	-	the tripwire's documentation
+file	tests/e2e/no-mise-tripwire/provider-files.txt	-	the tripwire's list of mise and Pitchfork file names
 file	tests/e2e/no-mise-tripwire/harness.sh	-	the tripwire harness; it sets MISE_* to unreadable directories and looks for mise files
 file	tests/e2e/no-mise-tripwire/scenarios.tsv	-	the tripwire's scenario list
 file	tests/e2e/no-mise-tripwire/self-test.sh	-	the tripwire's self-test; it runs the sentinels on purpose

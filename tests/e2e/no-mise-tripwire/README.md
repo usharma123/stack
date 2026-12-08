@@ -2,41 +2,89 @@
 
 The tripwire is the runtime half of the #69 "mise is gone" proof. The whole-tree half is
 [`verification/no-mise/`](../../../verification/no-mise/README.md). The tripwire runs Stack on a
-machine where mise can't be used and fails if Stack tries to use it anyway.
+machine where mise can't be used and fails if Stack used it anyway.
 
 ```sh
-tests/e2e/no-mise-tripwire/harness.sh <stack-binary> <command> [args...]
+tests/e2e/no-mise-tripwire/harness.sh [--path-dir DIR]... <stack-binary> <command> [args...]
 tests/e2e/no-mise-tripwire/self-test.sh     # needs no Stack binary
 ```
 
-- [`sentinel.sh`](sentinel.sh) is installed as both `mise` and `pitchfork`. It goes first on
-  `PATH`. Each time it runs, it appends one line to `$TRIPWIRE_LOG` with its name, the working
-  directory, the parent process ID and command, and the arguments (all shell-quoted). Then it
-  exits 87.
-- [`harness.sh`](harness.sh) runs the command with a clean environment:
-  - fresh `HOME`, XDG and `STACK_{STATE,DATA,CACHE}_DIR` directories;
-  - the sentinels on `PATH`, with `stack` (the binary under test) and `tripwire-fixture` beside
-    them;
-  - `MISE_{DATA,CACHE,CONFIG,STATE}_DIR` pointing at mode-000 directories;
-  - the empty directory `$TRIPWIRE_PROJECT` as the working directory.
+## What the harness sets up
 
-  The run fails (exit 3) if a sentinel was run, if a mode-000 directory was changed, or if any
-  file or directory whose name contains `mise` or `pitchfork` exists under the work directory
-  afterwards (`mise.toml`, `.mise.toml`, `mise.lock`, `.config/mise/**`, `pitchfork.toml`,
-  state directories and so on). A scenario that plants such a file on purpose, such as a
-  `.mise.toml` for `stack init --detect`, declares it with `tripwire-fixture <path>`. The file is
-  then allowed as long as its content doesn't change. If the command fails but nothing tripped,
-  the harness exits 1.
+The command runs with a clean environment. Only `LANG`, `LC_ALL` and `TERM` come from the
+caller.
 
-  The mode-000 directories are always restored and removed. After a clean run the work directory
-  is removed too. After a failed run it is kept, and its path is printed.
-- [`scenarios.tsv`](scenarios.tsv) lists what the cutover PR must run through the harness. Every
-  entry is `pending` for now: today's Stack needs mise, so none of them can pass yet.
+- **`PATH`** is built by the harness and not inherited from the caller. In order:
+  1. the sentinel directory;
+  2. the directory of the Stack binary;
+  3. `/usr/bin:/bin:/usr/sbin:/sbin`;
+  4. each `--path-dir`, in the order given.
 
-Run it as a non-root user, because root ignores mode 000. It runs on macOS (bash 3.2, BSD
-userland) and Linux (GNU userland).
+  If a `mise` or `pitchfork` exists anywhere on that `PATH` outside the sentinel directory, the
+  harness refuses to run (exit 2).
+- **The sentinel directory** holds `mise` and `pitchfork`, plus `stack` (the binary under test)
+  and `tripwire-fixture`. The `mise` and `pitchfork` sentinels are generated from
+  [`sentinel.sh`](sentinel.sh), with an absolute bash in the first line and the log path written
+  into the script. A command that clears its environment (`env -i PATH="$PATH" mise`, or
+  `env -i /abs/path/mise`) still leaves evidence.
 
-The tripwire covers what Stack runs through `PATH` and what it writes into the directories it is
-given. A mise binary that Stack finds by an absolute path outside those directories would not be
-caught by the sentinel. Any files that binary wrote under the work directory would still fail
-the run.
+  Each time a sentinel runs, it logs its name, working directory, parent process and arguments,
+  all shell-quoted. It says so on stderr and exits 87. If it can't write its log, it says that
+  too.
+- **Fresh directories.** `HOME`, `TMPDIR`, the XDG directories and
+  `STACK_{STATE,DATA,CACHE}_DIR` are new, empty directories inside one work directory.
+- **Locked mise directories.** `MISE_{DATA,CACHE,CONFIG,STATE}_DIR` point at directories with
+  mode 000.
+- **The project.** The working directory is `$TRIPWIRE_PROJECT`, an empty directory.
+  `STACK_BIN` names the binary and `TRIPWIRE_WORK` the work directory.
+
+## When it fails
+
+A run fails with exit 3 if any of these happen:
+
+- a sentinel ran;
+- the sentinel log is missing or unwritable at the end;
+- a mode-000 directory was changed, written into, replaced or removed;
+- a file or directory named in [`provider-files.txt`](provider-files.txt) exists anywhere under
+  the work directory afterwards, `TMPDIR` included.
+  - Names are matched exactly (`mise.toml`, `.mise.*.toml`, `mise.lock`, `.mise-daemon-version`,
+    a `mise` or `pitchfork` directory such as `.config/mise`, `pitchfork.toml` and so on), so
+    `promises.js` does not match.
+  - A scenario that plants such a file on purpose (a `.mise.toml` for `stack init --detect`)
+    declares it with `tripwire-fixture <path>`. The file is then allowed as long as its content
+    doesn't change.
+- the final walk or the cleanup reports any error, for example an unreadable subtree.
+
+If the command fails but nothing tripped, the harness exits 1.
+
+## What it proves, and what it doesn't
+
+The tripwire proves two things: no provider ran through `PATH` (or through the sentinel, however
+it was invoked), and no provider file **persists** after the run.
+
+It does not trace processes. A file written and removed during the command, or a mise binary
+that Stack runs by an absolute path outside the sentinel directory, is not seen directly.
+"Never written, even transiently" is proven by the whole-tree gate instead: it shows that no
+code that writes such files remains.
+
+## Cleanup safety
+
+The harness records the device and inode of the work directory and of each mode-000 directory
+when it creates them. Before every `chmod` or `rm`, it checks without following symlinks that
+the path is still that same directory. If a path has been replaced, for instance by a symlink
+to a directory elsewhere, the harness leaves it alone and fails the run.
+
+- The mode-000 directories are restored and removed.
+- After a clean run the work directory is removed too. After a failed run it is kept, and its
+  path is printed.
+- If the harness gets TERM or INT, it sends TERM to the command, waits for it, cleans up and
+  exits 143 or 130. It sends TERM even for INT, because a background command can't receive INT.
+  A command that ignores TERM delays cleanup until it exits.
+
+## Scenarios and platforms
+
+[`scenarios.tsv`](scenarios.tsv) lists what the cutover PR must run through the harness. Every
+entry is `pending` for now: today's Stack needs mise, so none of them can pass yet.
+
+Run it as a non-root user, because root ignores mode 000. It needs bash and `stat` (BSD or GNU).
+It is meant for macOS (bash 3.2, BSD userland) and Linux (GNU userland).
