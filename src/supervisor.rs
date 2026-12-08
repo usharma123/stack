@@ -4461,46 +4461,54 @@ mod tests {
     /// what is tested: long enough for a loaded machine, and a test fails rather than hangs.
     const BOUND: Duration = Duration::from_secs(30);
 
-    /// The first connection on `listener` that asks for [`PROBE_PATH`], with its request head,
-    /// accepted by `until`; others are dropped. Panics past `until`.
-    fn accept_check(listener: &std::net::TcpListener, until: Instant) -> (std::net::TcpStream, String) {
+    /// The first connection on `listener` whose request line asks for [`PROBE_PATH`] (directly
+    /// or as a proxy's absolute URL), found by `until` or `None`: with what it sent, its whole
+    /// request head when `whole_head`, else at least that line. No one peer is waited on: every
+    /// connection is read as its bytes come, and one asking for another path, or closing, is
+    /// dropped (a stray connection to a port number this listener was given is not the check).
+    fn find_check(listener: &std::net::TcpListener, until: Instant, whole_head: bool) -> Option<(std::net::TcpStream, String)> {
         listener.set_nonblocking(true).unwrap();
-        loop {
-            match listener.accept() {
-                Ok((mut conn, _)) => {
-                    conn.set_nonblocking(false).unwrap();
-                    conn.set_read_timeout(Some(until.saturating_duration_since(Instant::now()).max(Duration::from_millis(1)))).unwrap();
-                    let mut head = Vec::new();
-                    let mut byte = [0u8; 1];
-                    while !head.ends_with(b"\r\n\r\n") && head.len() < 65_536 && conn.read(&mut byte).unwrap_or(0) == 1 {
-                        head.push(byte[0]);
-                    }
-                    let head = String::from_utf8_lossy(&head).into_owned();
-                    if head.starts_with(&format!("GET {PROBE_PATH} ")) {
-                        return (conn, head);
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(e) => panic!("accept: {e}"),
+        let mut peers: Vec<(std::net::TcpStream, Vec<u8>)> = Vec::new();
+        while Instant::now() < until {
+            while let Ok((conn, _)) = listener.accept() {
+                conn.set_nonblocking(true).unwrap();
+                peers.push((conn, Vec::new()));
             }
-            assert!(Instant::now() < until, "the check never came");
-            std::thread::sleep(Duration::from_millis(5));
+            let mut i = 0;
+            while i < peers.len() {
+                let (conn, got) = &mut peers[i];
+                let mut buf = [0u8; 4096];
+                let open = match conn.read(&mut buf) {
+                    Ok(0) => false,
+                    Ok(n) => {
+                        got.extend_from_slice(&buf[..n]);
+                        true
+                    }
+                    Err(e) => e.kind() == std::io::ErrorKind::WouldBlock,
+                };
+                let line = got.windows(2).position(|w| w == b"\r\n").map(|end| String::from_utf8_lossy(&got[..end]).into_owned());
+                let asks = line.map(|l| l.split(' ').nth(1).is_some_and(|target| target.ends_with(PROBE_PATH)));
+                let found = asks == Some(true) && (!whole_head || got.windows(4).any(|w| w == b"\r\n\r\n"));
+                if found {
+                    let (conn, got) = peers.swap_remove(i);
+                    conn.set_nonblocking(false).unwrap();
+                    return Some((conn, String::from_utf8_lossy(&got).into_owned()));
+                }
+                if asks == Some(false) || !open || got.len() > 65_536 {
+                    peers.swap_remove(i);
+                } else {
+                    i += 1;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
         }
+        None
     }
 
-    /// Whether anything connected to `listener` asked for [`PROBE_PATH`], directly or through it
-    /// as a proxy; what is still queued is read, briefly.
+    /// Whether a connection to `listener` asked for [`PROBE_PATH`], directly or through it as a
+    /// proxy: what reached it is looked at for a second.
     fn asked_for_the_check(listener: &std::net::TcpListener) -> bool {
-        listener.set_nonblocking(true).unwrap();
-        let mut asked = false;
-        while let Ok((mut conn, _)) = listener.accept() {
-            conn.set_nonblocking(false).unwrap();
-            conn.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-            let mut head = Vec::new();
-            let _ = (&mut conn).take(65_536).read_to_end(&mut head);
-            asked |= String::from_utf8_lossy(&head).contains(PROBE_PATH);
-        }
-        asked
+        find_check(listener, Instant::now() + Duration::from_secs(1), false).is_some()
     }
 
     /// A loopback server that answers the check with `answer`, then closes the connection; the
@@ -4516,12 +4524,24 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let until = Instant::now() + BOUND;
         let server = std::thread::spawn(move || {
-            let (mut conn, head) = accept_check(&listener, until);
+            let (mut conn, head) = find_check(&listener, until, true).expect("the check never came");
             let _ = conn.write_all(answer.as_bytes());
             end(conn);
             head
         });
         (port, server)
+    }
+
+    /// The test server answers the check while an earlier connection, part of a request sent,
+    /// stays open and silent.
+    #[test]
+    fn http_probe_test_server_serves_the_check_past_an_idle_connection() {
+        let (port, server) = http_server("HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
+        let mut idle = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        idle.write_all(b"GET ").unwrap();
+        assert_eq!(http_ready(port, PROBE_PATH, BOUND), Ok(()));
+        server.join().unwrap();
+        drop(idle);
     }
 
     #[test]
