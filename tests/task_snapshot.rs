@@ -44,7 +44,7 @@ fn planning_env(fixture: &Path, path: &str, asset: &str) {
 
 /// Run the plan as MCP runs it: its standard output, which names the definition that ran.
 fn run(ctx: &Ctx, plan: &session::ExecPlan) -> String {
-    let result = stack::mcp::run_captured(ctx, plan, Duration::from_secs(20)).unwrap();
+    let result = stack::mcp::run_captured(ctx, plan, Duration::from_secs(20), "raise timeout_secs").unwrap();
     assert_eq!(result["exit_code"], 0, "{result}");
     let text = result.to_string();
     for sentinel in SENTINELS {

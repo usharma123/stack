@@ -147,7 +147,7 @@ fn template_syntax_in_a_task_body_is_a_compile_error_with_a_migration_message() 
         assert_eq!(refused["error"]["code"], "manifest_invalid", "{refused}");
         let message = refused["error"]["message"].as_str().unwrap();
         assert!(message.contains(&format!("tasks.probe ({origin}) contains template syntax")), "{message}");
-        assert!(message.contains("no longer evaluates templates"), "{message}");
+        assert!(message.contains("task bodies are no longer templates"), "{message}");
         assert!(refused["error"]["hint"].as_str().unwrap().contains("shell `$VAR` expansion"), "{refused}");
     }
     // Stack's own `{{bundle_dir}}` in a bundle task passes the check (and the compile reaches

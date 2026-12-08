@@ -427,6 +427,55 @@ fn no_attempt_follows_a_wait_that_outlasted_the_time_or_saw_the_call_cancelled()
     assert!(outcome.is_some_and(|o| o.is_err()) && attempts == BUSY_ATTEMPTS, "after {attempts}");
 }
 
+/// Every attempt busy, `during` run inside attempt number `n` (from 1) with the cancellation
+/// flag and the deadline's time left (`initially`), and waits made instantly: the outcome and
+/// how many attempts were made.
+fn busy_with(
+    timeout: Option<std::time::Duration>,
+    initially: Option<std::time::Duration>,
+    during: impl Fn(u32, &std::cell::Cell<bool>, &std::cell::Cell<Option<std::time::Duration>>),
+) -> (Option<std::io::Result<()>>, u32) {
+    let (cancelled, deadline_left) = (std::cell::Cell::new(false), std::cell::Cell::new(initially));
+    let mut attempts = 0;
+    let outcome = retry_busy_with(
+        timeout,
+        |_| {
+            attempts += 1;
+            during(attempts, &cancelled, &deadline_left);
+            Err(std::io::Error::from_raw_os_error(libc::ETXTBSY))
+        },
+        |_| {},
+        || deadline_left.get(),
+        || cancelled.get(),
+    );
+    (outcome, attempts)
+}
+
+#[test]
+fn a_busy_attempt_that_returns_after_the_time_or_a_cancellation_is_a_timeout_not_its_error() {
+    use std::time::Duration;
+    let ended = |outcome: &Option<std::io::Result<()>>| outcome.is_none();
+    // Cancelled while the first attempt ran.
+    let (outcome, attempts) = busy_with(None, None, |_, cancelled, _| cancelled.set(true));
+    assert!(ended(&outcome) && attempts == 1, "{outcome:?} after {attempts}");
+    // The thread's deadline passed while it ran.
+    let (outcome, attempts) = busy_with(None, Some(Duration::from_secs(60)), |_, _, left| left.set(Some(Duration::ZERO)));
+    assert!(ended(&outcome) && attempts == 1, "{outcome:?} after {attempts}");
+    // The run's own timeout passed while it ran.
+    let (outcome, attempts) = busy_with(Some(Duration::from_millis(20)), None, |_, _, _| std::thread::sleep(Duration::from_millis(40)));
+    assert!(ended(&outcome) && attempts == 1, "{outcome:?} after {attempts}");
+    // On the last attempt too: the time is up, whatever the attempts left.
+    let (outcome, attempts) = busy_with(None, Some(Duration::from_secs(60)), |n, _, left| {
+        if n == BUSY_ATTEMPTS {
+            left.set(Some(Duration::ZERO));
+        }
+    });
+    assert!(ended(&outcome) && attempts == BUSY_ATTEMPTS, "{outcome:?} after {attempts}");
+    // Time still left but too little for another wait: the busy error itself, as before.
+    let (outcome, attempts) = busy_with(None, Some(Duration::from_micros(500)), |_, _, _| {});
+    assert!(outcome.is_some_and(|o| o.unwrap_err().raw_os_error() == Some(libc::ETXTBSY)) && attempts == 1, "after {attempts}");
+}
+
 #[test]
 fn a_busy_script_is_started_again_with_bounded_waits_and_nothing_else_is() {
     use std::time::Duration;
@@ -444,8 +493,6 @@ fn a_busy_script_is_started_again_with_bounded_waits_and_nothing_else_is() {
     let (outcome, budgets, waits) = retried(1, Some(Duration::from_secs(5)), busy);
     assert_eq!((outcome.unwrap(), waits), (2, vec![ms(1)]));
     assert!(budgets.iter().all(|b| b.is_some_and(|b| b <= Duration::from_secs(5))) && budgets[1] <= budgets[0], "{budgets:?}");
-    let (outcome, budgets, waits) = retried(u32::MAX, Some(ms(1)), busy);
-    assert_eq!((outcome.unwrap_err().raw_os_error(), budgets.len(), waits.len()), (Some(libc::ETXTBSY), 1, 0));
     // Any other error, or `ETXTBSY` wrapped by a run that had started, is not retried.
     for error in [
         (|| std::io::Error::from_raw_os_error(libc::ENOENT)) as fn() -> std::io::Error,
@@ -509,32 +556,59 @@ fn a_script_under_a_cache_path_that_is_not_utf8_runs() {
     assert!(script.to_str().is_none() && script.starts_with(cache.canonicalize().unwrap()), "{}", script.display());
 }
 
+/// Every `{{`, `{%` and `{#` is refused, wherever it is: in shell syntax, in a comment, in
+/// quotes, in a script. Telling a template from shell text was wrong both ways (`${#x}` then a
+/// later `#}` was one Tera comment to mise; bash's `${#a[${i}]}` is no template at all), so
+/// until 0.2.0 none is accepted.
 #[test]
-fn template_syntax_is_refused_with_a_migration_message() {
-    for body in ["echo {{ env.HOME }}", "{% if x %}a{% endif %}", "echo ${#VAR} {# note #}"] {
+fn template_syntax_is_refused_wherever_it_appears() {
+    for (body, syntax) in [
+        ("echo {{ env.HOME }}", "{{"),
+        ("{% if x %}a{% endif %}", "{%"),
+        ("echo hi {# note #}", "{#"),
+        ("echo ${#x}", "{#"),
+        ("#!/bin/bash\na=(hello there); i=1; echo \"${#a[${i}]}\"", "{#"),
+        // mise 2026.9.18 printed `start $ end`: one Tera comment from `{#` to `#}`.
+        ("x=abc; echo \"start ${#x} body #} end\"", "{#"),
+        ("echo ${##}", "{#"),
+        ("echo '{{'", "{{"),
+        ("true\n# a comment: {% raw %}", "{%"),
+    ] {
         let e = check_body("t", "project", body).unwrap_err();
-        assert_eq!(e.code, "manifest_invalid", "{body}");
-        assert!(e.message.contains("tasks.t (project) contains template syntax"), "{}", e.message);
-        assert!(e.hint.as_deref().unwrap().contains("$VAR"), "{e:?}");
+        assert_eq!((e.code, e.details[0]["syntax"].as_str()), ("manifest_invalid", Some(syntax)), "{body}");
+        assert!(e.message.contains("tasks.t (project) contains template syntax") && e.message.contains("until Stack 0.2.0"), "{}", e.message);
+        let hint = e.hint.as_deref().unwrap();
+        assert!(hint.contains("shell `$VAR` expansion") && hint.contains(LENGTH_ALTERNATIVE) && hint.contains(LITERAL_ALTERNATIVE), "{hint}");
+        assert!(!hint.contains("${#"), "the hint recommends nothing it refuses: {hint}");
     }
-    for body in ["printf '[%s]'", "echo \"${HOME}\" { a; }", "echo '{''{'"] {
+    for body in ["printf '[%s]'", "echo \"${HOME}\" { a; }", "echo $#", "echo '{''{'"] {
         check_body("t", "project", body).unwrap();
     }
 }
 
-/// The hint's `${#VAR}` is the shell's, and passes; a Tera comment does not, alone or beside it.
+/// The length snippet `docs/user/commands.md` gives, for `$name`: the hint's, as documented.
+const DOCUMENTED_LENGTH: &str = r#"echo $(( $(expr "x$name" : '.*') - 1 ))"#;
+
+/// The alternatives the refusal and the docs name pass the check and print what they stand
+/// for, under the system's `sh`, and under `dash` where there is one.
 #[test]
-fn a_shell_length_passes_and_a_template_comment_does_not() {
-    for body in ["echo ${#name}", "echo \"${#1}\"", "echo ${#arr[@]}", "echo $((${#a}+1))", "echo ${#}", "echo $$${#x}","printf '%s' \"${#HOME}\"\necho ${#PATH}\n"] {
-        check_body("t", "project", body).unwrap_or_else(|e| panic!("{body}: {e:?}"));
-    }
+fn the_alternatives_the_refusal_suggests_pass_and_run() {
+    assert!(include_str!("../../../docs/user/commands.md").contains(DOCUMENTED_LENGTH));
+    assert_eq!(DOCUMENTED_LENGTH, format!("echo {}", LENGTH_ALTERNATIVE.replace("$VAR", "$name")));
+    let length = format!("for VAR in abcd '' -n 'a b  c'; do echo {LENGTH_ALTERNATIVE}; done");
+    let documented = format!("for name in abcd '' -n 'a b  c'; do {DOCUMENTED_LENGTH}; done");
+    let literal = "printf '%s\\n' '{''{' '{''%' '{''#'";
+    assert!(literal.contains(LITERAL_ALTERNATIVE));
     let cache = tempfile::tempdir().unwrap();
-    let (stdout, exit, _) = run("name=abcd; echo ${#name}", &[], cache.path(), &[]);
-    assert_eq!((stdout.as_str(), exit), ("4\n", 0));
-    // A whole comment after `$`, after `$$` (the shell's own PID, then a literal brace) or after
-    // an escaped `$` is no length expansion; nor is one left open.
-    for body in ["echo hi {# note #}", "{#- note -#}", "echo ${#name} {# note #}", "echo {# a #} ${#name}", "echo ${# note #}", "echo $${# note #}", "echo \\${# note #}", "echo $${#x}", "echo \\${#x}", "echo ${#x", "echo ${#arr[}]}"] {
-        let e = check_body("t", "project", body).unwrap_err();
-        assert_eq!(e.details[0]["syntax"], "{#", "{body}: {e:?}");
+    for (body, expected) in [(length.as_str(), "4\n0\n2\n6\n"), (documented.as_str(), "4\n0\n2\n6\n"), (literal, "{{\n{%\n{#\n")] {
+        check_body("t", "project", body).unwrap_or_else(|e| panic!("{body}: {e:?}"));
+        let (stdout, exit, _) = run(body, &[], cache.path(), &[]);
+        assert_eq!((stdout.as_str(), exit), (expected, 0), "sh: {body}");
+        let dash = Path::new("/bin/dash");
+        if dash.exists() {
+            let args: Vec<String> = SHELL_FLAGS.iter().map(|f| f.to_string()).chain([shell_script(body, &[]), SHELL.to_string()]).collect();
+            let (stdout, exit) = launch(dash, &args, SYSTEM_PATH, &[], cache.path());
+            assert_eq!((stdout.as_str(), exit), (expected, 0), "dash: {body}");
+        }
     }
 }

@@ -8139,6 +8139,77 @@ mod tests {
         assert_ne!(supervisor_lock(&dir.path().join("other/state")), lock);
     }
 
+    /// A plan that runs `/bin/true`, holding a task's script (written in `cache`) when `script`.
+    #[cfg(unix)]
+    fn plan_running(cache: &Path, script: bool) -> ExecPlan {
+        let task = crate::runtime::task::command(if script { "#!/bin/sh\ntrue" } else { "true" }, &[], cache).unwrap();
+        ExecPlan {
+            prepared: Vec::new(),
+            program: PathBuf::from("/bin/true"),
+            args: Vec::new(),
+            env: IndexMap::new(),
+            removed: Vec::new(),
+            checks: Vec::new(),
+            execution: None,
+            secrets: Vec::new(),
+            secret_warnings: Vec::new(),
+            redactor: Default::default(),
+            task_script: task.script,
+            dir: None,
+            command: None,
+        }
+    }
+
+    /// `start` with every spawn busy: the thread's deadline passes while the second one runs.
+    #[cfg(unix)]
+    #[test]
+    fn a_task_script_busy_until_its_deadline_is_timed_out_and_nothing_ran() {
+        let cache = tempfile::tempdir().unwrap();
+        let plan = plan_running(cache.path(), true);
+        let busy = || std::io::Error::from_raw_os_error(libc::ETXTBSY);
+        let _deadline = crate::process::deadline_scope(Some(Instant::now() + Duration::from_millis(200)));
+        let mut attempts = 0;
+        let e = plan
+            .start(cache.path(), Some(Duration::from_secs(1)), "raise --timeout", |_, _| {
+                attempts += 1;
+                if attempts == 2 {
+                    sleep(Duration::from_millis(300));
+                }
+                Err::<(), _>(busy())
+            })
+            .unwrap_err();
+        assert_eq!((e.code, attempts), ("timed_out", 2), "{e:?}");
+        assert!(e.message.contains("did not start within 1s; nothing ran"), "{e:?}");
+        assert!(e.hint.as_deref().unwrap().starts_with("raise --timeout"), "{e:?}");
+        drop(_deadline);
+        // The same run's own timeout, with no thread deadline.
+        let mut attempts = 0;
+        let e = plan
+            .start(cache.path(), Some(Duration::from_millis(100)), "raise timeout_secs", |_, _| {
+                attempts += 1;
+                sleep(Duration::from_millis(150));
+                Err::<(), _>(busy())
+            })
+            .unwrap_err();
+        assert_eq!((e.code, attempts), ("timed_out", 1), "{e:?}");
+        assert!(e.hint.as_deref().unwrap().starts_with("raise timeout_secs"), "{e:?}");
+        // Busy with time left on every attempt: the error itself, for the caller to report.
+        let mut attempts = 0;
+        let outcome = plan.start(cache.path(), Some(Duration::from_secs(60)), "raise --timeout", |_, _| {
+            attempts += 1;
+            Err::<(), _>(busy())
+        });
+        assert_eq!((outcome.unwrap().unwrap_err().raw_os_error(), attempts), (Some(libc::ETXTBSY), crate::runtime::task::BUSY_ATTEMPTS));
+        // A plan holding no script is never started again.
+        let plain = plan_running(cache.path(), false);
+        let mut attempts = 0;
+        let outcome = plain.start(cache.path(), Some(Duration::from_secs(60)), "raise --timeout", |_, _| {
+            attempts += 1;
+            Err::<(), _>(busy())
+        });
+        assert_eq!((outcome.unwrap().unwrap_err().raw_os_error(), attempts), (Some(libc::ETXTBSY), 1));
+    }
+
     #[test]
     fn pitchfork_commands_name_the_recorded_supervisor_and_id() {
         let provider = ProviderRecord { pitchfork: Some("/opt/pf/bin/pitchfork".into()), state_dir: "/tmp/pf state".into(), supervisor: None };

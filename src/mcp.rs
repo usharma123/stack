@@ -997,7 +997,7 @@ fn captured(args: &Value, ctx: &Ctx, plan: impl FnOnce() -> Result<session::Exec
     let timeout = timeout_arg(args, Duration::from_secs(DEFAULT_EXEC_TIMEOUT))?;
     let (plan, _deadline) = session::plan_within(Some(timeout), "raise timeout_secs", plan)?;
     let mut plan = plan;
-    let result = run_and_finish(ctx, &mut plan, timeout)?;
+    let result = run_and_finish(ctx, &mut plan, timeout, "raise timeout_secs")?;
     if result["timed_out"] == true {
         return Err(timed_out(timeout, result, "raise timeout_secs"));
     }
@@ -1006,8 +1006,8 @@ fn captured(args: &Value, ctx: &Ctx, plan: impl FnOnce() -> Result<session::Exec
 
 /// [`run_captured`], then release `plan`'s execution, before the result is returned and the
 /// next call can start the stack again: also when the command could not be run at all.
-pub fn run_and_finish(ctx: &Ctx, plan: &mut session::ExecPlan, timeout: Duration) -> Result<Value> {
-    let outcome = run_captured(ctx, plan, timeout);
+pub fn run_and_finish(ctx: &Ctx, plan: &mut session::ExecPlan, timeout: Duration, raise: &str) -> Result<Value> {
+    let outcome = run_captured(ctx, plan, timeout, raise);
     reported(outcome, plan.finish())
 }
 
@@ -1222,12 +1222,13 @@ pub fn exec_failed(program: &std::path::Path, verb: &str, err: std::io::Error) -
 }
 
 /// Run a planned command with bounded output capture; MCP and `stack exec --json` call it
-/// through [`run_and_finish`], which also releases the execution.
-pub fn run_captured(ctx: &Ctx, plan: &session::ExecPlan, timeout: Duration) -> Result<Value> {
+/// through [`run_and_finish`], which also releases the execution. `raise` says how the caller
+/// gives a command more time, should it not start in time.
+pub fn run_captured(ctx: &Ctx, plan: &session::ExecPlan, timeout: Duration, raise: &str) -> Result<Value> {
     // Granted values are replaced as the output streams in, before it is bounded.
     let _recorded = plan.record_spawn();
     let output = plan
-        .start(&ctx.root, Some(timeout), "raise timeout_secs", |command, left| crate::process::capture_redacted(command, left.unwrap_or(timeout), OUTPUT_LIMIT, Some(&plan.redactor)))?
+        .start(&ctx.root, Some(timeout), raise, |command, left| crate::process::capture_redacted(command, left.unwrap_or(timeout), OUTPUT_LIMIT, Some(&plan.redactor)))?
         .map_err(|e| exec_failed(&plan.program, "execute", e))?;
     let mut result = json!({
         "exit_code": output.exit_code,

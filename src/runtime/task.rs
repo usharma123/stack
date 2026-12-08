@@ -34,9 +34,9 @@
 //! Nothing mise added to the task's environment (`MISE_TASK_NAME`, `MISE_PROJECT_ROOT` and the
 //! like) is set, and mise's own `[task] $ …` lines are not printed.
 //!
-//! Task bodies are not templates: [`check_body`] refuses template syntax (`{{`, `{%`, and `{#`
-//! other than in the shell's `${#name}`) at compile time, so a body written for mise's Tera
-//! templates fails with a migration message instead of running with its template text.
+//! Task bodies are not templates: until 0.2.0, [`check_body`] refuses every `{{`, `{%` and
+//! `{#` at compile time (shell text such as `${#name}` included), so a body written for mise's
+//! Tera templates fails with a migration message instead of running with another meaning.
 //! `{{bundle_dir}}` in a bundle's task is expanded by Stack when the bundle is loaded, before
 //! that check.
 //!
@@ -131,57 +131,31 @@ pub fn quote(arg: &str) -> Cow<'_, str> {
     Cow::Owned(format!("'{}'", arg.replace('\'', r"'\''")))
 }
 
+/// What the refusal suggests for a value's length, `${#VAR}` being refused with the rest: the
+/// shell's own `expr`, counting the value behind a leading `x` so that no value reads as one
+/// of `expr`'s operators, less that `x`. Any POSIX `sh` (bash, dash) runs it as written.
+pub const LENGTH_ALTERNATIVE: &str = r#"$(( $(expr "x$VAR" : '.*') - 1 ))"#;
+
+/// What the refusal suggests for a literal `{{`, `{%` or `{#`: the pair split across two
+/// single-quoted words, which the shell joins.
+pub const LITERAL_ALTERNATIVE: &str = "'{''{'";
+
 /// Refuse template syntax in task `name`'s `body` (defined by `origin`): Stack runs a body as
 /// written, and mise's templates are no longer evaluated.
+///
+/// Every `{{`, `{%` and `{#` is refused, wherever it is, shell syntax such as `${#VAR}`
+/// included: telling a Tera tag from shell text is not reliably possible (`${##}` is both), and
+/// a body mise would have rewritten must never run with a different meaning. Every body this
+/// refuses either failed or was rewritten by mise 2026.9.18, so no task that worked is broken.
+/// Temporary: removed at the cutover from mise (0.2.0), tracked in issue #69.
 pub fn check_body(name: &str, origin: &str, body: &str) -> Result<()> {
-    let Some(syntax) = template_syntax(body) else { return Ok(()) };
+    let Some(syntax) = TEMPLATE_SYNTAX.iter().find(|s| body.contains(*s)) else { return Ok(()) };
     Err(StackError::new(
         "manifest_invalid",
-        format!("tasks.{name} ({origin}) contains template syntax `{syntax}`; Stack no longer evaluates templates (`{{{{`, `{{%`, `{{#`) in task bodies"),
+        format!("tasks.{name} ({origin}) contains template syntax `{syntax}`; task bodies are no longer templates, and until Stack 0.2.0 a body containing `{{{{`, `{{%` or `{{#` is refused, so that one mise would have rewritten never runs with a different meaning"),
     )
-    .hint("use shell `$VAR` expansion in task scripts: \"$STACK_PROJECT\" for the checkout root, ${#VAR} for a value's length; a bundle's `{{bundle_dir}}` is still expanded. To pass a literal `{{`, split it across quotes: '{''{'")
+    .hint(format!("use shell `$VAR` expansion in task scripts (\"$STACK_PROJECT\" for the checkout root); for the length of $VAR's value, {LENGTH_ALTERNATIVE}; for a literal pair such as `{{{{`, split it across quotes: {LITERAL_ALTERNATIVE}. A bundle's `{{{{bundle_dir}}}}` is still expanded"))
     .with_detail(serde_json::json!({ "task": name, "origin": origin, "syntax": syntax })))
-}
-
-/// The first template syntax in `body`. A `{#` that opens the shell's length expansion (see
-/// [`shell_length`]) is not a Tera comment.
-fn template_syntax(body: &str) -> Option<&'static str> {
-    TEMPLATE_SYNTAX
-        .into_iter()
-        .find(|syntax| body.match_indices(syntax).any(|(at, _)| !(*syntax == "{#" && shell_length(body.as_bytes(), at))))
-}
-
-/// Whether the `{#` at `at` in `body` opens a shell parameter-length expansion: `${#` whose
-/// `$` is neither escaped by a backslash nor the second of `$$`, then a parameter (a name,
-/// digits, or one of `@*#?-$!`) with an optional `[subscript]`, and `}`. So `${#name}`,
-/// `${#1}`, `${#arr[@]}` and `${#}` are; `${# note #}`, `$${#x}` and a backslash before the
-/// `$` are not.
-fn shell_length(body: &[u8], at: usize) -> bool {
-    let before = &body[..at];
-    let dollars = before.iter().rev().take_while(|&&b| b == b'$').count();
-    let backslashes = before[..before.len() - dollars].iter().rev().take_while(|&&b| b == b'\\').count();
-    // An odd run of backslashes escapes the first `$`; the rest pair off as `$$`, so the last
-    // starts an expansion only when an odd number is left.
-    let unescaped = dollars - usize::from(dollars > 0 && backslashes % 2 == 1);
-    if unescaped % 2 == 0 {
-        return false;
-    }
-    let rest = &body[at + 2..];
-    let parameter = match rest.first() {
-        Some(b'}') => return true,
-        Some(b) if b.is_ascii_alphabetic() || *b == b'_' => rest.iter().take_while(|b| b.is_ascii_alphanumeric() || **b == b'_').count(),
-        Some(b) if b.is_ascii_digit() => rest.iter().take_while(|b| b.is_ascii_digit()).count(),
-        Some(b) if b"@*#?-$!".contains(b) => 1,
-        _ => return false,
-    };
-    let mut rest = &rest[parameter..];
-    if rest.first() == Some(&b'[') {
-        match rest.iter().position(|&b| b == b']' || b == b'}') {
-            Some(close) if close > 1 && rest[close] == b']' => rest = &rest[close + 1..],
-            _ => return false,
-        }
-    }
-    rest.first() == Some(&b'}')
 }
 
 /// A shebang body written to `<cache>/tasks/stack-task-<random>/script`, beside the entry's
@@ -327,7 +301,7 @@ fn open_unfollowed(path: &Path) -> std::io::Result<std::fs::File> {
 }
 
 /// Most attempts at starting a task's script the kernel calls busy ([`retry_busy`]).
-const BUSY_ATTEMPTS: u32 = 10;
+pub(crate) const BUSY_ATTEMPTS: u32 = 10;
 
 /// The first wait after a busy start; each later one doubles, up to [`BUSY_WAIT_MOST`].
 const BUSY_WAIT_FIRST: std::time::Duration = std::time::Duration::from_millis(1);
@@ -339,9 +313,10 @@ const BUSY_WAIT_MOST: std::time::Duration = std::time::Duration::from_millis(50)
 /// script, and the copy keeps that descriptor until it runs its own program or exits, which
 /// takes moments. That error comes from the spawn itself, raw, before anything of the task has
 /// run, so starting again cannot run it twice. Attempts are bounded in number, and by
-/// `timeout` and this thread's deadline: a wait that would pass either is not made, and no
-/// attempt follows a wait once either has passed or the call was cancelled meanwhile. That is
-/// `None`: nothing ran. Otherwise the last attempt's outcome.
+/// `timeout` and this thread's deadline: a wait that would pass either is not made. Once
+/// either has passed, or the call was cancelled, no attempt follows a wait, and a busy attempt
+/// (the last one too) ends the retry with `None`: nothing ran, and the run's time is up.
+/// Otherwise the last attempt's outcome.
 pub fn retry_busy<T>(timeout: Option<std::time::Duration>, attempt: impl FnMut(Option<std::time::Duration>) -> std::io::Result<T>) -> Option<std::io::Result<T>> {
     retry_busy_with(timeout, attempt, std::thread::sleep, crate::process::remaining, crate::process::cancelled)
 }
@@ -366,8 +341,13 @@ fn retry_busy_with<T>(
             return None;
         }
         match attempt(left()) {
-            Err(e) if busy(&e) && tried < BUSY_ATTEMPTS => {
-                if room().is_some_and(|room| room <= wait) {
+            Err(e) if busy(&e) => {
+                // Nothing ran. The time ran out or the call was cancelled while trying: that
+                // is the outcome, whatever the number of attempts left.
+                if cancelled() || room().is_some_and(|room| room.is_zero()) {
+                    return None;
+                }
+                if tried == BUSY_ATTEMPTS || room().is_some_and(|room| room <= wait) {
                     return Some(Err(e));
                 }
                 sleep(wait);

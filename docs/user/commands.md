@@ -548,13 +548,23 @@ release it pins (2026.9.18) did, measured against that release, with these diffe
   that itself runs `mise exec` or `mise env` reads the project's configuration as it is when that
   command runs, which may come from a `stack compile` made after the task was planned. The body
   Stack starts, and the secrets it grants, are always the ones planned with the task.
-- Task bodies are not templates. A body containing `{{`, `{%` or `{#` (other than in the shell's
-  `${#name}`) fails `stack compile` with `manifest_invalid`: mise evaluated these as Tera
-  templates, and Stack does not. Use shell
-  expansion instead: `{{ env.HOME }}` becomes `"$HOME"`, `{{ config_root }}` becomes
-  `"$STACK_PROJECT"`, and a length such as `{{ name | length }}` becomes `${#name}`. A bundle's
-  `{{bundle_dir}}` is still expanded, before this check. To write a literal `{{` (a
-  `docker --format` template, say), split it across quotes: `'{''{.Id}}'`.
+- Task bodies are no longer templates. While Stack moves off mise, a body containing `{{`, `{%`
+  or `{#` anywhere fails `stack compile` with `manifest_invalid`, so that a body mise would have
+  rewritten as a Tera template never runs with a different meaning. That includes shell text
+  such as `${#name}`: telling the two apart is not reliable (mise read `{#` up to a later `#}` as
+  a comment). Every such body failed or was rewritten under mise 2026.9.18, so no task that ran
+  as written is refused. This restriction is temporary and is removed in 0.2.0.
+
+  Use shell expansion instead: `{{ env.HOME }}` becomes `"$HOME"` and `{{ config_root }}`
+  becomes `"$STACK_PROJECT"`. For a value's length, use `expr` (here, of `$name`; this works in
+  any POSIX `sh`, bash and dash included):
+
+  ```sh
+  echo $(( $(expr "x$name" : '.*') - 1 ))
+  ```
+
+  To write a literal `{{`, `{%` or `{#` (a `docker --format` template, say), split it across
+  quotes: `'{''{.Id}}'`. A bundle's `{{bundle_dir}}` is still expanded, before this check.
 
 ## logs
 

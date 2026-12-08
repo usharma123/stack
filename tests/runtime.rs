@@ -851,7 +851,7 @@ fn cannot_start_cannot_record_holder() {
     let command = [var("CANNOT_RECORD_COMMAND").into_string().unwrap()];
     let mut plan = stack::session::plan_exec(&ctx, &command, &stack::session::Require::Nothing).unwrap();
     let lock = stack::state::project_lock(&ctx.state, &ctx.root).unwrap();
-    let error = stack::mcp::run_and_finish(&ctx, &mut plan, Duration::from_secs(30)).unwrap_err();
+    let error = stack::mcp::run_and_finish(&ctx, &mut plan, Duration::from_secs(30), "raise timeout_secs").unwrap_err();
     drop(lock);
     let stack = std::env::var("STACK_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_stack").to_string());
     // Bounded well inside the wait the test gives this process, which so never leaves it behind.
