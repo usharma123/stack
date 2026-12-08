@@ -13,7 +13,7 @@ use stack::session::{self, Ctx, LeaseOptions, Require};
 use stack::source::Mode;
 use stack::state::default_state_dir;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 use std::time::Duration;
 
 #[derive(Parser)]
@@ -1377,11 +1377,6 @@ fn exec(ctx: &Ctx, plan: session::ExecPlan, timeout: Option<Duration>) -> Result
     for warning in &plan.secret_warnings {
         note(format_args!("stack: {warning}"));
     }
-    let mut command = Command::new(&plan.program);
-    for var in &plan.removed {
-        command.env_remove(var);
-    }
-    command.args(&plan.args).envs(&plan.env).current_dir(plan.dir.as_deref().unwrap_or(&ctx.root));
     let start_error = |e: std::io::Error| mcp::exec_failed(&plan.program, "start", e);
     // A warning above can block on stderr past the deadline: launch nothing then.
     if let Some(timeout) = timeout.filter(|_| stack::process::expired()) {
@@ -1392,12 +1387,14 @@ fn exec(ctx: &Ctx, plan: session::ExecPlan, timeout: Option<Duration>) -> Result
         None => {
             // Like a shell: a command ended by a signal reports 128 + its number.
             use std::os::unix::process::ExitStatusExt;
-            let status = stack::process::run_attached(&mut command).map_err(start_error)?;
+            let status = plan.start(&ctx.root, None, |command, _| stack::process::run_attached(command)).map_err(start_error)?;
             status.code().or_else(|| status.signal().map(|s| 128 + s))
         }
         Some(timeout) => {
             // What planning left of the timeout, spent from before the spawn.
-            let run = stack::process::run_with_deadline(&mut command, stack::process::bounded(timeout)).map_err(start_error)?;
+            let run = plan
+                .start(&ctx.root, Some(stack::process::bounded(timeout)), |command, left| stack::process::run_with_deadline(command, left.unwrap_or_default()))
+                .map_err(start_error)?;
             if run.timed_out {
                 note(format_args!("stack: {}", mcp::timed_out_message(timeout, &run.cleanup)));
                 if let Some(reap_err) = &run.reap_error {

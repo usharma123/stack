@@ -293,5 +293,56 @@ fn open_unfollowed(path: &Path) -> std::io::Result<std::fs::File> {
     Ok(file)
 }
 
+/// Most attempts at starting a task's script the kernel calls busy ([`retry_busy`]).
+const BUSY_ATTEMPTS: u32 = 10;
+
+/// The first wait after a busy start; each later one doubles, up to [`BUSY_WAIT_MOST`].
+const BUSY_WAIT_FIRST: std::time::Duration = std::time::Duration::from_millis(1);
+const BUSY_WAIT_MOST: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Start a task's script with `attempt`, given what is left of `timeout`, again while the
+/// kernel refuses to run the script because a file descriptor open for writing it exists
+/// (`ETXTBSY`, Linux): another thread of this process forked while Stack was writing the
+/// script, and the copy keeps that descriptor until it runs its own program or exits, which
+/// takes moments. That error comes from the spawn itself, raw, before anything of the task has
+/// run, so starting again cannot run it twice. Attempts are bounded in number, and by
+/// `timeout` and this thread's deadline: a wait that would pass either is not made.
+pub fn retry_busy<T>(timeout: Option<std::time::Duration>, attempt: impl FnMut(Option<std::time::Duration>) -> std::io::Result<T>) -> std::io::Result<T> {
+    retry_busy_with(timeout, attempt, std::thread::sleep)
+}
+
+fn retry_busy_with<T>(
+    timeout: Option<std::time::Duration>,
+    mut attempt: impl FnMut(Option<std::time::Duration>) -> std::io::Result<T>,
+    mut sleep: impl FnMut(std::time::Duration),
+) -> std::io::Result<T> {
+    let started = std::time::Instant::now();
+    let left = || timeout.map(|t| t.saturating_sub(started.elapsed()));
+    let mut wait = BUSY_WAIT_FIRST;
+    for tried in 1.. {
+        match attempt(left()) {
+            Err(e) if busy(&e) && tried < BUSY_ATTEMPTS => {
+                let room = [left(), crate::process::remaining()].into_iter().flatten().min();
+                if room.is_some_and(|room| room <= wait) {
+                    return Err(e);
+                }
+                sleep(wait);
+                wait = (wait * 2).min(BUSY_WAIT_MOST);
+            }
+            outcome => return outcome,
+        }
+    }
+    unreachable!("the attempts end")
+}
+
+/// Whether `e` is the spawn's own `ETXTBSY`: raw, as the failed exec reports it. A wrapped
+/// error (from waiting on a started command) never is.
+fn busy(e: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    return e.get_ref().is_none() && e.raw_os_error() == Some(libc::ETXTBSY);
+    #[cfg(not(unix))]
+    return false;
+}
+
 #[cfg(all(test, unix))]
 mod tests;

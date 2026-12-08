@@ -11,7 +11,6 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Duration;
 
 mod server;
@@ -1225,24 +1224,11 @@ pub fn exec_failed(program: &std::path::Path, verb: &str, err: std::io::Error) -
 /// Run a planned command with bounded output capture; MCP and `stack exec --json` call it
 /// through [`run_and_finish`], which also releases the execution.
 pub fn run_captured(ctx: &Ctx, plan: &session::ExecPlan, timeout: Duration) -> Result<Value> {
-    // Inherit the server's environment as raw bytes, like `stack exec`; `std::env::vars`
-    // panics on values that are not Unicode.
-    let mut command = Command::new(&plan.program);
-    for var in &plan.removed {
-        command.env_remove(var);
-    }
     // Granted values are replaced as the output streams in, before it is bounded.
     let _recorded = plan.record_spawn();
-    let output = crate::process::capture_redacted(
-        command
-            .args(&plan.args)
-            .envs(&plan.env)
-            .current_dir(plan.dir.as_deref().unwrap_or(&ctx.root)),
-        timeout,
-        OUTPUT_LIMIT,
-        Some(&plan.redactor),
-    )
-    .map_err(|e| exec_failed(&plan.program, "execute", e))?;
+    let output = plan
+        .start(&ctx.root, Some(timeout), |command, left| crate::process::capture_redacted(command, left.unwrap_or(timeout), OUTPUT_LIMIT, Some(&plan.redactor)))
+        .map_err(|e| exec_failed(&plan.program, "execute", e))?;
     let mut result = json!({
         "exit_code": output.exit_code,
         "timed_out": output.timed_out,

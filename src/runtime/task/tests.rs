@@ -357,6 +357,50 @@ fn a_sweep_skips_an_entry_whose_lock_is_a_directory_or_a_fifo_without_waiting() 
     assert!(std::fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo(), "a FIFO named `lock` is no lock");
 }
 
+/// What [`retry_busy_with`] did: each attempt's budget, and each wait between attempts.
+fn retried(busy_first: u32, timeout: Option<std::time::Duration>, error: fn() -> std::io::Error) -> (std::io::Result<u32>, Vec<Option<std::time::Duration>>, Vec<std::time::Duration>) {
+    let (mut budgets, mut waits) = (Vec::new(), Vec::new());
+    let outcome = retry_busy_with(
+        timeout,
+        |left| {
+            budgets.push(left);
+            if budgets.len() as u32 <= busy_first { Err(error()) } else { Ok(budgets.len() as u32) }
+        },
+        |wait| waits.push(wait),
+    );
+    (outcome, budgets, waits)
+}
+
+#[test]
+fn a_busy_script_is_started_again_with_bounded_waits_and_nothing_else_is() {
+    use std::time::Duration;
+    let busy = || std::io::Error::from_raw_os_error(libc::ETXTBSY);
+    let ms = Duration::from_millis;
+    // Busy three times, then started: the fourth attempt's result, after waits that double.
+    let (outcome, budgets, waits) = retried(3, None, busy);
+    assert_eq!((outcome.unwrap(), budgets, waits), (4, vec![None; 4], vec![ms(1), ms(2), ms(4)]));
+    // Never free: given up after the most attempts, with the error itself, waits capped.
+    let (outcome, budgets, waits) = retried(u32::MAX, None, busy);
+    assert_eq!(outcome.unwrap_err().raw_os_error(), Some(libc::ETXTBSY));
+    assert_eq!(budgets.len() as u32, BUSY_ATTEMPTS);
+    assert_eq!(waits, [1, 2, 4, 8, 16, 32, 50, 50, 50].map(ms));
+    // Within the timeout: each attempt gets what is left, and no wait outlasts it.
+    let (outcome, budgets, waits) = retried(1, Some(Duration::from_secs(5)), busy);
+    assert_eq!((outcome.unwrap(), waits), (2, vec![ms(1)]));
+    assert!(budgets.iter().all(|b| b.is_some_and(|b| b <= Duration::from_secs(5))) && budgets[1] <= budgets[0], "{budgets:?}");
+    let (outcome, budgets, waits) = retried(u32::MAX, Some(ms(1)), busy);
+    assert_eq!((outcome.unwrap_err().raw_os_error(), budgets.len(), waits.len()), (Some(libc::ETXTBSY), 1, 0));
+    // Any other error, or `ETXTBSY` wrapped by a run that had started, is not retried.
+    for error in [
+        (|| std::io::Error::from_raw_os_error(libc::ENOENT)) as fn() -> std::io::Error,
+        || std::io::Error::from_raw_os_error(libc::EACCES),
+        || std::io::Error::other(std::io::Error::from_raw_os_error(libc::ETXTBSY)),
+    ] {
+        let (outcome, budgets, waits) = retried(1, None, error);
+        assert!(outcome.is_err() && budgets.len() == 1 && waits.is_empty(), "{outcome:?}");
+    }
+}
+
 #[test]
 fn a_linked_scripts_directory_is_refused_not_followed() {
     let cache = tempfile::tempdir().unwrap();

@@ -6855,6 +6855,34 @@ impl ExecPlan {
     pub fn record_spawn(&self) -> Option<crate::process::SpawnHook> {
         self.command.as_ref().map(commands::Registration::record_next_spawn)
     }
+
+    /// Start the planned command (run in `root` unless the plan names its own directory) with
+    /// `run`, given a command built from the plan and what is left of `timeout`. A task's
+    /// script the kernel calls busy is started again, with a command built anew (see
+    /// [`crate::runtime::task::retry_busy`]); any other outcome is `run`'s.
+    pub fn start<T>(
+        &self,
+        root: &Path,
+        timeout: Option<Duration>,
+        mut run: impl FnMut(&mut Command, Option<Duration>) -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
+        if self.task_script.is_none() {
+            return run(&mut self.command_in(root), timeout);
+        }
+        crate::runtime::task::retry_busy(timeout, |left| run(&mut self.command_in(root), left))
+    }
+
+    /// The planned command, not yet started. Stack's own environment is inherited as raw
+    /// bytes (`std::env::vars` panics on values that are not Unicode), less what the plan
+    /// removes, with the plan's on top.
+    fn command_in(&self, root: &Path) -> Command {
+        let mut command = Command::new(&self.program);
+        for var in &self.removed {
+            command.env_remove(var);
+        }
+        command.args(&self.args).envs(&self.env).current_dir(self.dir.as_deref().unwrap_or(root));
+        command
+    }
 }
 
 fn now_ms() -> u64 {
