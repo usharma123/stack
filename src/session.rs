@@ -3148,18 +3148,14 @@ pub struct LogsReport {
     pub pos: Option<supervisor::LogPos>,
 }
 
-/// The last `tail` lines of a service's output, as the supervisor stored them. Bounded in
-/// time and size; never follows. With `since_start`, only output of the current process.
-pub fn logs(ctx: &Ctx, service: &str, tail: usize, since_start: bool) -> Result<LogsReport> {
-    logs_since(ctx, service, tail, since_start, None)
-}
-
 /// Every service the project defines, in order.
 pub fn service_names(ctx: &Ctx) -> Result<Vec<String>> {
     Ok(ctx.compile(false)?.stack.services.keys().cloned().collect())
 }
 
-/// [`logs`], also keeping only output written at or after `since` (Unix seconds) when given.
+/// The last `tail` lines of a service's output, as the supervisor stored them. Bounded in
+/// time and size; never follows. With `since_start`, only output of the current process; with
+/// `since` (Unix seconds), only output written at or after it.
 pub fn logs_since(ctx: &Ctx, service: &str, tail: usize, since_start: bool, since: Option<u64>) -> Result<LogsReport> {
     let report = ctx.compile(false)?;
     if !report.stack.services.contains_key(service) {
@@ -3253,16 +3249,8 @@ fn unknown_service(report: &Report, name: &str) -> StackError {
 
 /// Device and inode of a directory, identifying it beyond its path.
 pub fn dir_id(path: &Path) -> Option<(u64, u64)> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        None
-    }
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
 }
 
 pub(crate) fn dir_created(path: &Path) -> Option<std::time::SystemTime> {
@@ -3387,17 +3375,8 @@ pub struct PortConflict {
 
 /// Stop the project's services. Succeeds only once their processes are gone and ports closed.
 /// Then stops the supervisor that ran them when Stack started it and nothing else uses it
-/// (see [`stop_owned_supervisor`]).
-pub fn down(ctx: &Ctx) -> Result<DownReport> {
-    down_with(ctx, true)
-}
-
-/// [`down`]; with `stop_supervisor` false the supervisor is kept whoever started it.
-pub fn down_with(ctx: &Ctx, stop_supervisor: bool) -> Result<DownReport> {
-    down_purging(ctx, stop_supervisor, false)
-}
-
-/// [`down_with`]; with `purge`, once every service is confirmed stopped, also remove the data
+/// (see [`stop_owned_supervisor`]); with `stop_supervisor` false the supervisor is kept whoever
+/// started it. With `purge`, once every service is confirmed stopped, also remove the data
 /// directories `up` recorded for this checkout and release its ports and identity tokens (see
 /// [`purge_locked`]), under the same project lock.
 pub fn down_purging(ctx: &Ctx, stop_supervisor: bool, purge: bool) -> Result<DownReport> {
@@ -5295,11 +5274,8 @@ fn plan(ctx: &Ctx, target: Target<'_>) -> Result<ExecPlan> {
 /// Refuse to start services that never run as root when Stack runs as root, before anything is
 /// downloaded: PostgreSQL's `initdb` and server exit at once for root, after every install.
 fn refuse_root(report: &Report) -> Result<()> {
-    #[cfg(unix)]
     // SAFETY: geteuid only reads the process's credentials.
     let euid = unsafe { libc::geteuid() };
-    #[cfg(not(unix))]
-    let euid = 1;
     refused_as_root(euid, &report.stack.services)
 }
 
@@ -5420,12 +5396,8 @@ fn resolve_secrets(
     secrets::resolve(&request, grant, protected)
 }
 
-pub fn renew(ctx: &Ctx) -> Result<Session> {
-    renew_with(ctx, None)
-}
-
-/// [`renew`], setting the lease's TTL to `ttl_secs` when given (giving a session without a
-/// lease one; an owner process, if any, is kept).
+/// Renew this project's session lease, setting its TTL to `ttl_secs` when given (giving a
+/// session without a lease one; an owner process, if any, is kept).
 pub fn renew_with(ctx: &Ctx, ttl_secs: Option<u64>) -> Result<Session> {
     let _guard = project_lock(&ctx.state, &ctx.root)?;
     let mut session = load(ctx)?.ok_or_else(|| {
@@ -6148,15 +6120,9 @@ impl RecordCopy {
     }
 }
 
-#[cfg(unix)]
 fn file_identity(meta: &fs::Metadata) -> (u64, u64) {
     use std::os::unix::fs::MetadataExt;
     (meta.dev(), meta.ino())
-}
-
-#[cfg(not(unix))]
-fn file_identity(_: &fs::Metadata) -> (u64, u64) {
-    (0, 0)
 }
 
 /// Remove each of `copies` that is still exactly what was read (same file, same bytes); keep any

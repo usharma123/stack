@@ -740,15 +740,9 @@ pub(crate) fn reserved(root: &Path, dir: &Path) -> bool {
 }
 
 /// What `path` is, following links: its device and inode.
-#[cfg(unix)]
 fn file_id(path: &Path) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
-}
-
-#[cfg(not(unix))]
-fn file_id(path: &Path) -> Option<PathBuf> {
-    path.canonicalize().ok()
 }
 
 /// Whether `<root>/<dir>` is a real directory inside the project, checked component by
@@ -857,14 +851,8 @@ fn write_registry(dir: &Path, links: &BTreeMap<String, PathBuf>) -> std::result:
     Ok(())
 }
 
-#[cfg(unix)]
 fn symlink(target: &Path, link: &Path) -> std::io::Result<()> {
     std::os::unix::fs::symlink(target, link)
-}
-
-#[cfg(not(unix))]
-fn symlink(_: &Path, _: &Path) -> std::io::Result<()> {
-    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "skill links require Unix"))
 }
 
 /// Point stack's link at `target`: a new link beside it, renamed over it once it is confirmed
