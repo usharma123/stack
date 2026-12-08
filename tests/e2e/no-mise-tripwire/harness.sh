@@ -27,7 +27,8 @@
 # Cleanup only ever touches what the harness made: the device and inode of the work directory
 # and of each mode-000 directory are recorded at creation, and every chmod or rm first checks
 # (without following symlinks) that the path is still that directory. A path that is not is
-# left alone and fails the run. The mode-000 directories are restored and removed; the work
+# left alone and fails the run. The mode-000 directories are removed with rmdir; the work
+# directory is removed with rm -r only when no mount point lies at or below it. The mode-000 directories are restored and removed; the work
 # directory is removed after a clean run and kept, with its path printed, after a failed one.
 # On TERM or INT the command is sent TERM (a background command cannot receive INT), waited for,
 # and cleaned up after; a command that ignores TERM delays cleanup until it exits.
@@ -93,27 +94,40 @@ work_id=$(ident "$work") && [ -n "$work_id" ] || die "cannot stat $work"
 
 bin="$work/tripwire/bin" locked="$work/locked" home="$work/home"
 project="$work/project" log="$work/tripwire/sentinel.log" fixtures="$work/tripwire/fixtures"
-err="$work/tripwire/errors"
 dirs=(data cache config state)
 ids=(- - - -)
 locked_id=
-failed=0 restored=0 child=
+failed=0 restored=0 child='' pending=''
 fail() { echo "no-mise tripwire: $*" >&2; failed=1; }
 
-# Restore and remove the mode-000 directories, each only while it is the directory made here.
-# Runs once: from the end of the run, or from the EXIT trap after an early exit.
+# Restore and remove the mode-000 directories, each only while it is the directory made here,
+# with rmdir (they must be empty) and never rm -r. Runs once: from the end of the run, or from
+# the EXIT trap after an early exit. TERM and INT wait until it is done, so a second signal
+# cannot leave a directory at mode 000.
 restore() {
   [ "$restored" -eq 0 ] || return 0
   restored=1
+  trap 'pending=130' INT
+  trap 'pending=143' TERM
+  restore_locked
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  [ -z "$pending" ] || exit "$pending"
+}
+restore_locked() {
   [ -n "$locked_id" ] || return 0
   if ! same "$work" "$work_id" || ! same "$locked" "$locked_id"; then
     fail "$locked is no longer the directory the harness made; left alone"
     return 0
   fi
-  local i p mode ok=1
+  local i p mode listing out ok=1
   for i in 0 1 2 3; do
     p="$locked/${dirs[i]}"
-    [ "${ids[i]}" != - ] || continue
+    if [ "${ids[i]}" = - ]; then
+      # Made but never locked (the setup stopped first): empty, so rmdir.
+      if [ -d "$p" ] && [ ! -L "$p" ]; then rmdir "$p" 2>/dev/null || { fail "cannot remove $p"; ok=0; }; fi
+      continue
+    fi
     if ! same "$p" "${ids[i]}"; then
       fail "MISE_$(echo "${dirs[i]}" | tr '[:lower:]' '[:upper:]')_DIR ($p) was replaced or removed; left alone"
       ok=0; continue
@@ -123,11 +137,31 @@ restore() {
     mode=$(ls -ld "$p" | cut -c1-10)
     [ "$mode" = d--------- ] || fail "the mode of $p is no longer 000 ($mode)"
     chmod 700 "$p" || { fail "cannot restore the mode of $p"; ok=0; continue; }
-    if ! ls -A "$p" >"$err" 2>&1; then fail "cannot list $p: $(cat "$err")"; ok=0
-    elif [ -s "$err" ]; then fail "something was written into $p"; fi
+    # Diagnostics are captured in variables, never in a file the command could have replaced.
+    if ! listing=$(ls -A "$p" 2>&1); then fail "cannot list $p: $listing"; ok=0; continue; fi
+    if [ -n "$listing" ]; then fail "something was written into $p"; ok=0; continue; fi
+    out=$(rmdir "$p" 2>&1) || { fail "cannot remove $p: $out"; ok=0; }
   done
   [ "$ok" -eq 1 ] || return 0
-  rm -rf "$locked" 2>"$err" || fail "cannot remove $locked: $(cat "$err")"
+  out=$(rmdir "$locked" 2>&1) || fail "cannot remove $locked: $out"
+}
+
+# Mount points at or below $1, one per line; fails when they cannot be listed. Linux reads
+# /proc/self/mountinfo, which lists bind mounts on the same device too; macOS and the BSDs
+# parse mount(8). NO_MISE_TRIPWIRE_MOUNTS names a file of mount points to use instead (for
+# self-test.sh; the command cannot set the harness's environment).
+mounts_under() {
+  local list
+  if [ -n "${NO_MISE_TRIPWIRE_MOUNTS:-}" ]; then
+    list=$(cat "$NO_MISE_TRIPWIRE_MOUNTS") || return 1
+  elif [ -r /proc/self/mountinfo ]; then
+    list=$(awk '{ print $5 }' /proc/self/mountinfo) || return 1
+  else
+    list=$(mount) || return 1
+    list=$(printf '%s\n' "$list" | sed -n 's/^.* on \(.*\) (.*$/\1/p')
+    [ -n "$list" ] || return 1
+  fi
+  printf '%s\n' "$list" | W=$1 awk '$0 == ENVIRON["W"] || index($0, ENVIRON["W"] "/") == 1'
 }
 # shellcheck disable=SC2329 # run by the EXIT trap
 on_exit() { restore; [ "$failed" -eq 0 ] || exit 3; }
@@ -137,7 +171,7 @@ trap 'exit 143' TERM
 
 mkdir -p "$bin" "$home/.config" "$home/.local/share" "$home/.local/state" "$home/.cache" \
   "$work/stack/state" "$work/stack/data" "$work/stack/cache" "$work/tmp" "$project" "$locked" || exit 2
-locked_id=$(ident "$locked")
+locked_id=$(ident "$locked") && [ -n "$locked_id" ] || exit 2
 : >"$log"; : >"$fixtures"
 # The sentinel, with an absolute bash and its log path written in: it needs no environment.
 {
@@ -160,12 +194,26 @@ for f in "\$@"; do
 done
 EOF
 chmod +x "$bin/tripwire-fixture"
+# Every identity is read, and must be non-empty, before any directory is made mode 000.
+read_ids=()
 for i in 0 1 2 3; do
-  p="$locked/${dirs[i]}"
-  mkdir "$p" || exit 2
-  ids[i]=$(ident "$p")
-  chmod 000 "$p" || exit 2
+  mkdir "$locked/${dirs[i]}" || exit 2
+  read_ids[i]=$(ident "$locked/${dirs[i]}") && [ -n "${read_ids[i]}" ] || exit 2
 done
+for i in 0 1 2 3; do
+  ids[i]=${read_ids[i]}
+  chmod 000 "$locked/${dirs[i]}" || exit 2
+done
+
+# The provider names the final walk looks for (provider-files.txt), as find tests.
+names=()
+while read -r kind glob rest; do
+  case "$kind" in ''|'#'*) continue ;; esac
+  case "$kind" in name|path) ;; *) die "provider-files.txt: unknown kind $kind" ;; esac
+  [ -n "$glob" ] && [ -z "$rest" ] || die "provider-files.txt: bad line: $kind $glob $rest"
+  [ ${#names[@]} -eq 0 ] || names+=(-o)
+  names+=("-$kind" "$glob")
+done <"$here/provider-files.txt"
 
 # The command, in the background so a signal to the harness can be passed on; stdin is kept.
 exec 3<&0
@@ -206,19 +254,17 @@ elif [ -s "$log" ]; then
 fi
 restore
 
-# Every provider name under the work directory (provider-files.txt), but the sentinels.
-names=()
-while IFS= read -r glob; do
-  case "$glob" in ''|'#'*) continue ;; esac
-  [ ${#names[@]} -eq 0 ] || names+=(-o)
-  names+=(-name "$glob")
-done <"$here/provider-files.txt"
-found=$(find "$work" \( -path "$locked" -prune \) -o \( -path "$bin/mise" -o -path "$bin/pitchfork" \) \
-  -o \( "${names[@]}" \) -print 2>"$err")
+# Every provider name under the work directory (provider-files.txt), but the sentinels. Found
+# paths are printed with an F prefix and captured together with find's errors, so no file is
+# needed: anything else in the output is an error.
+walk_out=$(find "$work" \( -path "$locked" -prune \) -o \( -path "$bin/mise" -o -path "$bin/pitchfork" \) \
+  -o \( "${names[@]}" \) -exec printf 'F%s\n' {} + 2>&1)
 walk=$?
-if [ "$walk" -ne 0 ] || [ -s "$err" ]; then
+found=$(printf '%s\n' "$walk_out" | sed -n 's|^F/|/|p')
+errors=$(printf '%s\n' "$walk_out" | grep -v '^F/' | grep -v '^$')
+if [ "$walk" -ne 0 ] || [ -n "$errors" ]; then
   fail "the final walk of $work was incomplete (find exit $walk):"
-  sed 's/^/  /' "$err" >&2
+  printf '%s\n' "$errors" | sed 's/^/  /' >&2
 fi
 if [ -n "$found" ]; then
   while IFS= read -r path; do
@@ -246,6 +292,15 @@ if [ "$status" -ne 0 ]; then
 fi
 if ! same "$work" "$work_id"; then
   fail "$work is no longer the directory the harness made; left alone"
+  exit 3
+fi
+# rm -r must not cross into a file system mounted below the work directory.
+if ! mounts=$(mounts_under "$work"); then
+  fail "cannot list mount points, so $work is kept"
+  exit 3
+fi
+if [ -n "$mounts" ]; then
+  fail "mount points under $work, so it is kept: $(printf '%s ' "$mounts")"
   exit 3
 fi
 if ! out=$(rm -rf "$work" 2>&1); then

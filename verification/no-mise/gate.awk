@@ -5,8 +5,9 @@
 #   phase=allow   allow.tsv           the allow-list (kind, path, key, reason)
 #   phase=tree    git ls-tree -r      "<mode> <type> <blob>\t<path>": blob IDs and the path scan
 #                                     (gate.sh has refused paths with control characters)
-#   phase=content git grep -z -a, NULs as tabs, plus symlink targets as line 1
-#                                     "<sha>:<path>\t<line>\t<text>": the content scan
+#   phase=content git grep -z -a, NULs as \001 (\001s as \002), plus symlink targets as line 1
+#                                     "<sha>:<path>\001<line>\001<text>": the content scan
+# and -v BOUND=<ERE>: the names that count only as whole words (see gate.sh).
 # It prints tab-separated records for gate.sh to format:
 #   U  area kind path line token text   an undisposed occurrence (kind: path or content)
 #   E  area problem entry-kind path key where
@@ -31,10 +32,14 @@ function joins(t, i, j,   a, b) {
 }
 
 # Every token occurrence of PAT in text: each match, widened to the token around it.
-function scan(kind, path, lineno, text,   lc, off, rest, s, e, n) {
+function scan(kind, path, lineno, text,   lc, off, rest, s, e, n, m) {
   lc = tolower(text); n = length(text); off = 0; rest = lc
   while (match(rest, PAT)) {
     s = off + RSTART; e = s + RLENGTH - 1
+    m = substr(lc, s, RLENGTH)
+    if (m ~ ("^(" BOUND ")$") && (substr(text, s - 1, 1) ~ /[A-Za-z0-9_]/ || substr(text, e + 1, 1) ~ /[A-Za-z0-9_]/)) {
+      off = e; rest = substr(lc, off + 1); continue
+    }
     while (s > 1 && joins(text, s - 1, s)) s--
     while (e < n && joins(text, e, e + 1)) e++
     occurrence(kind, path, lineno, text, substr(lc, s, e - s + 1))
@@ -49,7 +54,7 @@ function occurrence(kind, path, lineno, text, token,   id, key, t) {
   if (path in BLOB_E) {
     id = BLOB_E[path]
     if (BLOB[path] == KEY[id]) { used[id] = 1; disposed++; return }
-  } else if (kind == "content") {
+  } else if (kind == "content" && index(text, "\001") == 0) {
     key = path SUBSEP trim(text)
     if (key in LINE_E) {
       id = LINE_E[key]; used[id] = 1; disposed++
@@ -81,6 +86,7 @@ phase == "allow" {
   nf = split($0, f, "\t")
   if (nf != 4) { bad("an entry is four tab-separated fields: kind, path, key, reason"); next }
   k = f[1]; p = f[2]; key = trim(f[3]); r = trim(f[4])
+  if (key ~ /[\001-\037\177]/) { bad("entry for " p " has a control character in its key"); next }
   if (r == "" || r == "-") { bad("entry for " p " has no reason"); next }
   if (p == "" || p ~ /^\// || p ~ /(^|\/)\.\.?(\/|$)/) { bad("bad path " p); next }
   entries++
@@ -95,7 +101,7 @@ phase == "allow" {
     BLOB_E[p] = entries
   } else if (k == "file") {
     # Only the gate's own files and the tripwire may be exempted whole, unpinned.
-    if (p !~ /^verification\/no-mise\// && p !~ /^tests\/e2e\/no-mise-tripwire\//) { bad("file entries are only for the gate and the tripwire: " p); next }
+    if (p !~ /^verification\/no-mise(\/|$)/ && p !~ /^tests\/e2e\/no-mise-tripwire(\/|$)/) { bad("file entries are only for the gate and the tripwire: " p); next }
     if (key != "-") { bad("file entry for " p " takes - as its key"); next }
     if ((p in BLOB_E) || (p in FILE_E)) { bad("more than one blob or file entry for " p); next }
     FILE_E[p] = entries
@@ -116,8 +122,8 @@ phase == "tree" {
 
 phase == "content" {
   rec = substr($0, PREFIXLEN + 1)
-  t1 = index(rec, "\t"); p = substr(rec, 1, t1 - 1); rec = substr(rec, t1 + 1)
-  t2 = index(rec, "\t"); scan("content", p, substr(rec, 1, t2 - 1), substr(rec, t2 + 1))
+  t1 = index(rec, "\001"); p = substr(rec, 1, t1 - 1); rec = substr(rec, t1 + 1)
+  t2 = index(rec, "\001"); scan("content", p, substr(rec, 1, t2 - 1), substr(rec, t2 + 1))
   next
 }
 

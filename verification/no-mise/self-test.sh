@@ -61,11 +61,13 @@ allow \
   'line|src/compat.rs|let f = ".mise-daemon-version";|kept marker' \
   "blob|docs/old.md|$blob|historical evidence" \
   'file|verification/no-mise/own.txt|-|the gate' \
+  'file|verification/no-mise|-|the gate directory' \
   'line|src/compat.rs|gone();|nothing has this line'
 
 check 'list: undisposed occurrences and the stale entry, nothing else' 0 --list --allow "$root/allow.tsv" <<EOF
 area${TAB}kind${TAB}path${TAB}line${TAB}token${TAB}text
 assets/${TAB}path${TAB}assets/pitchfork.bin${TAB}-${TAB}pitchfork${TAB}assets/pitchfork.bin
+tools/${TAB}path${TAB}tools/mise${TAB}-${TAB}mise${TAB}tools/mise
 tools/${TAB}path${TAB}tools/mise/run.txt${TAB}-${TAB}mise${TAB}tools/mise/run.txt
 assets/${TAB}content${TAB}assets/data.bin${TAB}1${TAB}mise${TAB}x?mise?
 src/${TAB}content${TAB}src/compat.rs${TAB}2${TAB}mise${TAB}mise_run();
@@ -79,7 +81,7 @@ src/${TAB}content${TAB}src/variants.rs${TAB}1${TAB}skip_deps${TAB}provider-lock 
 bin/${TAB}content${TAB}bin/tool${TAB}1${TAB}mise${TAB}/usr/local/bin/mise
 src/${TAB}stale${TAB}src/compat.rs${TAB}-${TAB}line${TAB}gone();
 EOF
-contains 'report: totals' 0 '^  22 occurrences: 5 ordinary words filtered, 5 allow-listed, 12 undisposed$' --allow "$root/allow.tsv"
+contains 'report: totals' 0 '^  24 occurrences: 5 ordinary words filtered, 6 allow-listed, 13 undisposed$' --allow "$root/allow.tsv"
 contains 'report: grouped by area' 0 '^  src/ +0 +8 +5$' --allow "$root/allow.tsv"
 contains 'report: names the stale entry' 0 'stale line entry for src/compat.rs \(gone\(\);\)' --allow "$root/allow.tsv"
 contains 'enforce: fails on findings' 1 'no-mise gate failed' --enforce --allow "$root/allow.tsv"
@@ -88,8 +90,9 @@ contains 'enforce: fails on findings' 1 'no-mise gate failed' --enforce --allow 
 allow \
   'line|src/compat.rs|let f = ".mise-daemon-version";|kept marker' \
   "blob|docs/old.md|$blob|historical evidence" \
-  'file|verification/no-mise/own.txt|-|the gate'
-contains 'enforce: real hits alone fail' 1 '12 undisposed' --enforce --allow "$root/allow.tsv"
+  'file|verification/no-mise/own.txt|-|the gate' \
+  'file|verification/no-mise|-|the gate directory'
+contains 'enforce: real hits alone fail' 1 '13 undisposed' --enforce --allow "$root/allow.tsv"
 
 # ---- an edit to a blob-pinned file ---------------------------------------------------------
 echo 'and again' >>"$repo/docs/old.md"; commit c2
@@ -97,7 +100,7 @@ contains 'blob: an edited file is a changed entry' 1 "changed blob entry for doc
 if run 0 --list --allow "$root/allow.tsv" && printf '%s\n' "$out" | grep -q "^docs/${TAB}content${TAB}docs/old.md${TAB}1${TAB}mise${TAB}"; then
   ok 'blob: the edited file'"'"'s occurrences are findings again'
 else bad 'blob: edited file occurrences' "$out"; fi
-contains 'commit argument: the pinned blob still matches at c1' 0 '^  22 occurrences: 5 ordinary words filtered, 5 allow-listed, 12 undisposed$' --allow "$root/allow.tsv" "$c1"
+contains 'commit argument: the pinned blob still matches at c1' 0 '^  24 occurrences: 5 ordinary words filtered, 6 allow-listed, 13 undisposed$' --allow "$root/allow.tsv" "$c1"
 
 # ---- a clean commit passes enforce ---------------------------------------------------------
 g rm -q src/real.rs src/mixed.rs src/variants.rs src/hidden.txt tools/mise/run.txt assets/pitchfork.bin bin/tool
@@ -108,7 +111,8 @@ allow \
   'line|src/compat.rs|let f = ".mise-daemon-version";|kept marker' \
   "blob|docs/old.md|$(g rev-parse HEAD:docs/old.md)|historical evidence" \
   "blob|assets/data.bin|$(g rev-parse HEAD:assets/data.bin)|a binary blob is allow-listed by its blob ID" \
-  'file|verification/no-mise/own.txt|-|the gate'
+  'file|verification/no-mise/own.txt|-|the gate' \
+  'file|verification/no-mise|-|the gate directory'
 contains 'enforce: a fully disposed commit passes (binary blob allow-listed)' 0 '^no-mise gate passed$' --enforce --allow "$root/allow.tsv"
 check 'list: nothing to list' 0 --list --allow "$root/allow.tsv" <<EOF
 area${TAB}kind${TAB}path${TAB}line${TAB}token${TAB}text
@@ -134,6 +138,41 @@ commit many
 contains 'report: thousands of distinct tokens do not end it early' 0 '^    1 mise1006$' --allow "$root/allow.tsv"
 contains 'enforce: thousands of distinct tokens exit 1, not 141' 1 'no-mise gate failed' --enforce --allow "$root/allow.tsv"
 g reset -q --hard "$c3"
+
+# ---- a line holding a NUL never matches a line entry ---------------------------------------
+printf 'read mise\000\n' >"$repo/src/nul.rs"
+printf 'read mise\n' >"$repo/src/text.rs"
+commit nul
+check 'NUL: a line with a NUL is a finding, and its line entry is stale' 0 --list --allow <(cat "$root/allow.tsv"
+  printf 'line\tsrc/nul.rs\tread mise\twould hide a binary line\nline\tsrc/text.rs\tread mise\ta text line\n') <<EOF
+area${TAB}kind${TAB}path${TAB}line${TAB}token${TAB}text
+src/${TAB}content${TAB}src/nul.rs${TAB}1${TAB}mise${TAB}read mise?
+src/${TAB}stale${TAB}src/nul.rs${TAB}-${TAB}line${TAB}read mise
+EOF
+g reset -q --hard "$c3"
+
+# ---- flag names that are English phrases count only as whole words -------------------------
+printf 'assert_no_timings shows_skip_deps\n--no-timings no_timings Skip-Deps is_mr_boxington\n' >"$repo/src/flags.rs"
+commit flags
+if run 0 --list --allow "$root/allow.tsv" && [ "$(printf '%s\n' "$out" | cut -f3-5 | grep '^src/flags.rs' | tr '\n' ' ')" = "src/flags.rs${TAB}2${TAB}no-timings src/flags.rs${TAB}2${TAB}no_timings src/flags.rs${TAB}2${TAB}skip-deps src/flags.rs${TAB}2${TAB}mr_boxington " ]; then
+  ok 'bounded: --no-timings, no_timings, Skip-Deps and is_mr_boxington count; assert_no_timings does not'
+else bad 'bounded flag names' "$out"; fi
+g reset -q --hard "$c3"
+
+# ---- directories are scanned too -----------------------------------------------------------
+repo="$root/emptytree"; git init -q "$repo"
+empty=$(g hash-object -t tree -w /dev/null)
+tree=$(printf '040000 tree %s\tmise\n' "$empty" | g mktree)
+g update-ref HEAD "$(echo 'empty mise' | g commit-tree "$tree")"
+check 'an empty directory named mise is a path finding' 0 --list --allow <(printf '# empty\n') <<EOF
+area${TAB}kind${TAB}path${TAB}line${TAB}token${TAB}text
+(root)${TAB}path${TAB}mise${TAB}-${TAB}mise${TAB}mise
+EOF
+contains 'an empty directory named mise fails enforce' 1 'no-mise gate failed' --enforce --allow <(printf '# empty\n')
+tree=$(printf '040000 tree %s\ta\nb\000' "$empty" | g mktree -z)
+g update-ref HEAD "$(echo 'newline dir' | g commit-tree "$tree")"
+contains 'a directory name with a newline is refused' 2 'control character .*: a\?b' --allow <(printf '# empty\n')
+repo="$root/repo"
 
 # ---- trees the gate cannot represent: exit 2 -----------------------------------------------
 # refused <name> <regex>: a fresh repository, set up by the commands on stdin, is refused.
@@ -168,6 +207,7 @@ done
 contains 'malformed: a file entry outside the gate' 2 'only for the gate and the tripwire' --allow <(printf 'file\tsrc/compat.rs\t-\twhy\n')
 contains 'malformed: an abbreviated blob ID' 2 'needs a full blob ID' --allow <(printf 'blob\tdocs/old.md\tabc123\twhy\n')
 contains 'malformed: an unknown kind' 2 'unknown entry kind glob' --allow <(printf 'glob\tsrc/*\t-\twhy\n')
+contains 'malformed: a control character in a key' 2 'control character in its key' --allow <(printf 'line\tsrc/compat.rs\ta\001b\twhy\n')
 contains 'malformed: three fields' 2 'four tab-separated fields' --allow <(printf 'line\tsrc/compat.rs\tx\n')
 contains 'malformed: a word that cannot match' 2 'does not match the pattern' --allow "$root/allow.tsv" --words <(printf 'banana\n')
 contains 'malformed: not a commit' 2 'not a commit' --allow "$root/allow.tsv" no-such-ref

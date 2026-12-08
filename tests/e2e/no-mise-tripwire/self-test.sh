@@ -100,8 +100,16 @@ expect 'pitchfork state under HOME fails' 3 'directory was created: home/\.local
   sh -c 'mkdir -p "$HOME/.local/state/pitchfork"'
 expect 'a provider file in TMPDIR fails' 3 'file was created: tmp/mise\.toml' \
   sh -c 'touch "$TMPDIR/mise.toml"'
+expect 'Stack'"'"'s mise-version.json cache fails' 3 'file was created: stack/state/mise-version\.json' \
+  sh -c 'echo {} >"$STACK_STATE_DIR/mise-version.json"'
+expect 'a provider-env.json cache fails' 3 'file was created: stack/state/projects/app-1234\.provider-env\.json' \
+  sh -c 'mkdir -p "$STACK_STATE_DIR/projects" && echo {} >"$STACK_STATE_DIR/projects/app-1234.provider-env.json"'
+expect 'the mise.first switch fails' 3 'file was created: stack/data/bin/mise\.first' \
+  sh -c 'mkdir -p "$STACK_DATA_DIR/bin" && touch "$STACK_DATA_DIR/bin/mise.first"'
+expect 'a .stack/provider-config directory fails' 3 'directory was created: project/\.stack/provider-config/' \
+  sh -c 'mkdir -p .stack/provider-config && touch .stack/provider-config/global.toml'
 expect 'ordinary names containing mise pass (promises.js, premise.toml)' 0 'tripwire clean' \
-  sh -c 'touch promises.js premise.toml mise-en-place.md compromise'
+  sh -c 'touch promises.js premise.toml mise-en-place.md compromise provider-config.md && mkdir -p .stack/other'
 
 expect 'declared fixture passes' 0 'tripwire clean' \
   sh -c 'echo "[tools]" >.mise.toml && tripwire-fixture .mise.toml'
@@ -114,10 +122,11 @@ expect 'MISE dirs are unreadable' 0 'tripwire clean' \
   sh -c 'for d in "$MISE_DATA_DIR" "$MISE_CACHE_DIR" "$MISE_CONFIG_DIR" "$MISE_STATE_DIR"; do ls "$d" 2>/dev/null && exit 1; touch "$d/x" 2>/dev/null && exit 1; done; exit 0'
 expect 'a chmod of a MISE dir fails' 3 'no longer 000' \
   sh -c 'chmod 700 "$MISE_STATE_DIR"'
+leave=locked  # restored to 700 and kept: a non-empty directory is not rm -r'd
 expect 'a write into a MISE dir fails' 3 'something was written into .*/locked/cache' \
   sh -c 'chmod 700 "$MISE_CACHE_DIR" && touch "$MISE_CACHE_DIR/x" && chmod 000 "$MISE_CACHE_DIR"'
 leave=unreadable
-expect 'an unreadable subtree fails the final walk' 3 'find: .*project/hide: Permission denied' \
+expect 'an unreadable subtree fails the final walk' 3 'final walk of .* was incomplete' \
   sh -c 'mkdir -p hide/deep && chmod 000 hide'
 expect 'a failing command fails without a trip' 1 'tripwire clean, but the command failed \(exit 4\)' \
   sh -c 'exit 4'
@@ -134,6 +143,25 @@ mode=$(ls -ld "$root/outside" | cut -c1-10)
 if [ "$mode" = drwxr-xr-x ] && [ "$(cat "$root/outside/file")" = keep ] && [ "$(ls -A "$root/outside")" = file ]; then
   pass 'the symlinked outside directory is untouched'
 else flunk "the outside directory changed: $mode" "$(ls -la "$root/outside")"; fi
+
+# A cleanup diagnostic cannot be redirected through a symlink the command planted.
+echo untouched >"$root/outside/target"
+leave=locked  # restored to 700 and kept: a non-empty directory is not rm -r'd
+# shellcheck disable=SC2016
+expect 'diagnostics are not written through a planted symlink' 3 'something was written into' \
+  sh -c 'ln -sf "'"$root/outside/target"'" "$TRIPWIRE_WORK/tripwire/errors" && chmod 700 "$MISE_CACHE_DIR" && touch "$MISE_CACHE_DIR/x" && chmod 000 "$MISE_CACHE_DIR"'
+if [ "$(cat "$root/outside/target")" = untouched ]; then pass 'the planted symlink'"'"'s target is unchanged'
+else flunk 'the planted symlink target was written' "$(cat "$root/outside/target")"; fi
+rm -f "$root/outside/target"
+
+# A mount point below the work directory: rm -r is not run, the run fails, the directory is
+# kept. The mount table is a file the command fills in (NO_MISE_TRIPWIRE_MOUNTS).
+: >"$root/mounts"
+# shellcheck disable=SC2016
+NO_MISE_TRIPWIRE_MOUNTS="$root/mounts" expect 'a mount point below the work directory keeps it' 3 'mount points under .*project/mnt' \
+  sh -c 'mkdir mnt && echo "$TRIPWIRE_WORK/project/mnt" >"'"$root/mounts"'"'
+NO_MISE_TRIPWIRE_MOUNTS="$root/no-such-mount-table" expect 'an unreadable mount table keeps the work directory' 3 'cannot list mount points' \
+  sh -c 'exit 0'
 
 # The work directory itself moved aside and replaced: nothing in either is touched.
 leave=all

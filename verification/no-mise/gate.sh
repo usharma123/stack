@@ -40,15 +40,21 @@ repo=$(git -C "$repo" rev-parse --show-toplevel) || exit 2
 sha=$(git -C "$repo" rev-parse --verify --quiet "${commit:-HEAD}^{commit}") \
   || { echo "not a commit: ${commit:-HEAD}" >&2; exit 2; }
 lower=$(printf '%s' "$pattern" | tr '[:upper:]' '[:lower:]')
+# Flag names that are also English phrases count only as a whole word: no letter, digit or
+# underscore right before or after them, so `--no-timings` and `no_timings` count but
+# `assert_no_timings` does not. Every other name counts inside a longer identifier too
+# (`is_mr_boxington`, `FAKE_MISE`).
+bounded='no[-_]timings|skip[-_]deps'
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/no-mise-gate.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 TAB=$(printf '\t')
 
-# Every tracked entry, NUL-delimited. Newlines become \001 and NULs newlines, so a path with a
-# newline, a tab or any other control character shows up as one and is refused: the gate does
-# not try to represent it. A submodule (gitlink) cannot be scanned and is refused too.
-git -C "$repo" ls-tree -r --full-tree -z "$sha" >"$work/tree.z" || { echo "git ls-tree failed" >&2; exit 2; }
+# Every tracked entry, directories (-t) included so their names are scanned too, NUL-delimited.
+# Newlines become \001 and NULs newlines, so a path with a newline, a tab or any other control
+# character shows up as one and is refused: the gate does not try to represent it. A submodule
+# (gitlink) cannot be scanned and is refused too.
+git -C "$repo" ls-tree -r -t --full-tree -z "$sha" >"$work/tree.z" || { echo "git ls-tree failed" >&2; exit 2; }
 tr '\n\000' '\001\n' <"$work/tree.z" >"$work/tree"
 awk -F'\t' -v TAB="$TAB" '
   { p = substr($0, index($0, TAB) + 1); split($1, m, " ") }
@@ -65,7 +71,10 @@ awk -F'\t' -v TAB="$TAB" '
 status=0
 git -C "$repo" grep -z -a -n -i -E "$pattern" "$sha" -- >"$work/grep" || status=$?
 [ "$status" -le 1 ] || { echo "git grep failed ($status)" >&2; exit 2; }
-tr '\000' '\t' <"$work/grep" >"$work/content"
+# Fields are NUL-separated and a binary line may hold NULs of its own: NULs become \001 (and
+# \001s \002), so the first two \001s are the separators and a later one marks a line that held
+# a NUL. Such a line never matches a `line` entry, only a `blob` entry.
+tr '\000\001' '\001\002' <"$work/grep" >"$work/content"
 # git grep skips symlinks: each link's target text is scanned as line 1 of the link's path. A
 # target with a control character is refused.
 while IFS="$TAB" read -r id path; do
@@ -73,10 +82,10 @@ while IFS="$TAB" read -r id path; do
   size=$(git -C "$repo" cat-file -s "$id")
   case "$target" in *[[:cntrl:]]*) echo "a symlink target has a control character: $path" >&2; exit 2 ;; esac
   [ "${#target}" -eq "$size" ] || { echo "a symlink target has a control character: $path" >&2; exit 2; }
-  printf '%s:%s\t1\t%s\n' "$sha" "$path" "$target" >>"$work/content"
+  printf '%s:%s\001%s\001%s\n' "$sha" "$path" 1 "$target" >>"$work/content"
 done <"$work/links"
 
-awk -v PAT="$lower" -v PREFIXLEN=$((${#sha} + 1)) -f "$here/gate.awk" \
+awk -v PAT="$lower" -v BOUND="$bounded" -v PREFIXLEN=$((${#sha} + 1)) -f "$here/gate.awk" \
   phase=words "$words" phase=allow "$allow" phase=tree "$work/tree" phase=content "$work/content" \
   >"$work/out" || exit 2
 

@@ -9,7 +9,7 @@
 #         retained historical evidence. Any edit to the file makes the entry an error (changed).
 #   file  <path>  -  <reason>
 #         every occurrence in <path>, path included; only for the gate's and the tripwire's
-#         own files, which cannot pin their own blob IDs.
+#         own files and their two directories, which cannot pin their own blob IDs.
 # An entry that disposes of nothing is an error (stale). Every entry needs a reason.
 
 # Kept by the #69 plan: on-disk data compatibility, `stack init --detect`.
@@ -33,6 +33,8 @@ line	src/init.rs	item("tool", "node", "20", ".mise.toml"),	test of stack init --
 line	src/init.rs	item("tool", "jq", "1.7.1", ".mise.toml"),	test of stack init --detect reading .mise.toml (#69 plan: What Stays the Same)
 
 # The gate and the tripwire.
+file	verification/no-mise	-	the gate's directory
+file	tests/e2e/no-mise-tripwire	-	the tripwire's directory
 file	verification/no-mise/README.md	-	the gate's own documentation
 file	verification/no-mise/allow.tsv	-	the gate's allow-list; it names what it allows
 file	verification/no-mise/gate.awk	-	the gate's scanner; it carries the pattern

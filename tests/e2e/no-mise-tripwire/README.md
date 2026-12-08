@@ -47,8 +47,12 @@ A run fails with exit 3 if any of these happen:
 - a mode-000 directory was changed, written into, replaced or removed;
 - a file or directory named in [`provider-files.txt`](provider-files.txt) exists anywhere under
   the work directory afterwards, `TMPDIR` included.
-  - Names are matched exactly (`mise.toml`, `.mise.*.toml`, `mise.lock`, `.mise-daemon-version`,
-    a `mise` or `pitchfork` directory such as `.config/mise`, `pitchfork.toml` and so on), so
+  - Names are matched exactly. They cover:
+    - mise and Pitchfork files: `mise.toml`, `.mise.*.toml`, `mise.lock`, `.mise-daemon-version`,
+      `pitchfork.toml`, and any directory named `mise` or `pitchfork` such as `.config/mise`;
+    - Stack's own provider caches: `mise-version.json`, `*.provider-env.json`, `mise.first`;
+    - any `.stack/provider-config` directory, matched by path.
+
     `promises.js` does not match.
   - A scenario that plants such a file on purpose (a `.mise.toml` for `stack init --detect`)
     declares it with `tripwire-fixture <path>`. The file is then allowed as long as its content
@@ -74,9 +78,16 @@ when it creates them. Before every `chmod` or `rm`, it checks without following 
 the path is still that same directory. If a path has been replaced, for instance by a symlink
 to a directory elsewhere, the harness leaves it alone and fails the run.
 
-- The mode-000 directories are restored and removed.
-- After a clean run the work directory is removed too. After a failed run it is kept, and its
-  path is printed.
+- The mode-000 directories are restored to mode 700 and removed with `rmdir`. A directory the
+  command wrote into is not empty, so it stays, readable.
+- After a clean run the work directory is removed with `rm -r`, but only once a check shows no
+  mount point at or below it. On Linux the check reads `/proc/self/mountinfo`, which includes
+  same-device bind mounts; on macOS it parses `mount`. If there is a mount point there, or the
+  mounts can't be listed, the directory is kept and the run fails. After a failed run the
+  directory is kept as well, and its path is printed.
+- Cleanup diagnostics are kept in variables, never in a file the command could have replaced.
+- Signals that arrive while the mode-000 directories are being restored wait until that is
+  done.
 - If the harness gets TERM or INT, it sends TERM to the command, waits for it, cleans up and
   exits 143 or 130. It sends TERM even for INT, because a background command can't receive INT.
   A command that ignores TERM delays cleanup until it exits.

@@ -36,13 +36,21 @@ env[-_]shell[-_]expand|skip[-_]deps|no[-_]timings|installs/<tool>|PREFER[-_]MANA
 `-` and `_` are interchangeable inside every multi-word name, so `provider-lock` counts as
 well as `provider_lock`.
 
+Two of the names are flags that are also English phrases: `no-timings` and `skip-deps`. They
+count only as whole words, meaning no letter, digit or underscore immediately before or after.
+So `--no-timings` and `no_timings` count, but `assert_no_timings` does not. Every other name
+counts inside a longer identifier too, as in `is_mr_boxington`, `has_provider_config` and
+`FAKE_MISE`.
+
 The gate scans:
 
-- every path in `git ls-tree -r <commit>`;
+- every path in `git ls-tree -r -t <commit>`, directories included, so an empty directory
+  named `mise` counts;
 - every line of every tracked blob, via `git grep -a <commit>`. `.gitattributes` can't hide a
   file: `binary` and `-diff` are ignored. A binary blob that contains a name is a finding like
   any other. Its line is printed with control characters shown as `?`, and it is allow-listed
-  with a `blob` entry;
+  with a `blob` entry. A line that holds a NUL never matches a `line` entry, only a `blob`
+  entry;
 - the target of every symlink, as line 1 of the link's path. `git grep` skips symlinks. Each match is widened to its
 **token**: the letters and digits on either side of it. A token ends at any other character
 (`_`, `.`, `-`, `/` and so on) and at a lower-to-upper-case step. So `FAKE_MISE`,
