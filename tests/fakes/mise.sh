@@ -87,17 +87,12 @@ print(json.dumps(out))' "$REVIEW_FIXTURE"
     { echo "dir=$(pwd -P) args=$*"; cat .config/mise/conf.d/stack.toml; echo '--- seed'; cat .config/mise/mise.lock; } >>"$REVIEW_FIXTURE/lock.log"
     if test -f "$REVIEW_FIXTURE/mise-lock.toml"; then cp "$REVIEW_FIXTURE/mise-lock.toml" .config/mise/mise.lock; fi ;;
   'install --locked'|'install --yes')
-    # The configuration mise loads, as `run` below picks it, and the lock beside it as the
-    # install saw it: a task's copy when stack installs a task's tools from it.
+    # The configuration mise loads (the project file the override names, from the working
+    # directory, else the global one), and the lock beside it as the install saw it.
     config=$MISE_OVERRIDE_CONFIG_FILENAMES
     test -f "$config" || config=$MISE_GLOBAL_CONFIG_FILE
     echo "config=$config $*" >>"$REVIEW_FIXTURE/install.log"
     if test -f "${config%/conf.d/*}/mise.lock"; then cp "${config%/conf.d/*}/mise.lock" "$REVIEW_FIXTURE/rendered-at-install"; fi
-    # Like mise, link the configuration it loaded under its state directory, when a test asks.
-    if test -f "$REVIEW_FIXTURE/track-configs"; then
-      mkdir -p "$MISE_STATE_DIR/tracked-configs"
-      ln -sf "$config" "$MISE_STATE_DIR/tracked-configs/install-$(printf %s "$config" | cksum | cut -d' ' -f1)"
-    fi
     # A stalled download: a child that sleeps `install-stall` seconds, its PID recorded.
     if test -f "$REVIEW_FIXTURE/install-stall"; then
       sh -c 'echo $$ >"$1/install-stalled-pid"; exec sleep "$(cat "$1/install-stall")"' sh "$REVIEW_FIXTURE"
@@ -107,19 +102,11 @@ print(json.dumps(out))' "$REVIEW_FIXTURE"
     # version the configuration gives it.
     shift 1
     "$py" -c '
-import os, re, sys, tomllib
+import os, sys, tomllib
 try:
     config = tomllib.load(open(sys.argv[2], "rb"))
 except FileNotFoundError:
     config = {}
-# Like mise, every [env] value is rendered when the configuration loads: a variable the copy
-# declares as inherited must be in the environment, or nothing installs.
-for key, value in config.get("env", {}).items():
-    for name in re.findall(r"env\[\"([^\"]+)\"\]", value if isinstance(value, str) else ""):
-        if name not in os.environ:
-            sys.exit("mise ERROR Failed to render [env] %s: Tried to render a variable that is undefined" % key)
-        with open(os.path.join(sys.argv[1], "install-env.log"), "a") as f:
-            f.write("%s=%s\n" % (name, os.environ[name]))
 tools = {k: v if isinstance(v, list) else [v] for k, v in config.get("tools", {}).items()}
 # A preset service installs its tool at the version the daemon names.
 for daemon in config.get("daemons", {}).values():
@@ -229,35 +216,8 @@ with open(os.path.join(sys.argv[1], "installed"), "a") as f:
       echo $$ >"$REVIEW_FIXTURE/hung-client"; exec sleep "$(cat "$REVIEW_FIXTURE/hang-after-start")"
     fi ;;
   'run --skip-deps')
-    # `mise run --skip-deps --no-timings <task> -- <args>`: echo what the task would receive.
-    shift 3; task=$1; shift 2; printf '%s|' "$task" "$@"
-    # Held by a test while it edits and compiles the project: after stack planned the task,
-    # before mise reads its configuration. Bounded at 30 seconds.
-    if test -f "$REVIEW_FIXTURE/run-gate"; then
-      touch "$REVIEW_FIXTURE/run-waiting"; n=0
-      while test -f "$REVIEW_FIXTURE/run-gate" && test $n -lt 600; do sleep 0.05; n=$((n + 1)); done
-    fi
-    # The configuration mise loads, as mise picks it: the project file the override names
-    # (from the working directory, or absolute), else the global one.
-    config=$MISE_OVERRIDE_CONFIG_FILENAMES
-    test -f "$config" || config=$MISE_GLOBAL_CONFIG_FILE
-    echo "config=$config root=${MISE_GLOBAL_CONFIG_ROOT-unset} dir=$(pwd -P)" >>"$REVIEW_FIXTURE/run.log"
-    # The generated config the task ran from: its definition as stack planned it.
-    cp "$config" "$REVIEW_FIXTURE/run-config" 2>/dev/null
-    # The provider lock mise finds beside it, if any.
-    rm -f "$REVIEW_FIXTURE/run-lock"
-    cp "${config%/conf.d/*}/mise.lock" "$REVIEW_FIXTURE/run-lock" 2>/dev/null
-    # Like mise, link the configuration it loaded under its state directory, when a test asks.
-    if test -f "$REVIEW_FIXTURE/track-configs"; then
-      mkdir -p "$MISE_STATE_DIR/tracked-configs"
-      ln -sf "$config" "$MISE_STATE_DIR/tracked-configs/$(printf %s "$config" | cksum | cut -d' ' -f1)"
-    fi
-    if test "$task" = hang; then sleep 30; fi
-    if test "$task" = fail; then exit 3; fi
-    # A task whose tools mise could not install: what mise printed, as a test gives it.
-    if test "$task" = refused; then cat "$REVIEW_FIXTURE/run-refusal" >&2; exit 1; fi
-    # A task that shows the environment it was given, on both streams.
-    if test "$task" = showenv; then echo; env | sort; env | sort >&2; fi ;;
+    # Stack runs task bodies itself and never asks mise to: a call here is a regression.
+    echo 'fake mise: stack must not run a task through `mise run`' >&2; exit 98 ;;
   'x --')
     # The supervisor stack starts on its own: which mise it is told to run daemons with.
     echo "$*|${PITCHFORK_MISE_BIN-unset}" >>"$REVIEW_FIXTURE/supervisor-start.log"

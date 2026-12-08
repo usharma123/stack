@@ -462,21 +462,6 @@ pub fn render(
         doc.insert("env".into(), Value::Table(env));
     }
 
-    if !stack.tasks.is_empty() {
-        let tasks = stack
-            .tasks
-            .iter()
-            .map(|(name, e)| {
-                let mut t = Table::new();
-                let task = &e.value;
-                t.insert("run".into(), Value::String(task.run.clone()));
-                put(&mut t, "description", task.description.clone().map(Value::String));
-                (name.clone(), Value::Table(t))
-            })
-            .collect();
-        doc.insert("tasks".into(), Value::Table(tasks));
-    }
-
     let body = toml::to_string_pretty(&doc).expect("mise config serializes");
     format!("{HEADER}\n{body}")
 }
@@ -544,12 +529,6 @@ pub fn service_urls(name: &str, preset: Option<&str>, port: u16, ports: &IndexMa
     }
 }
 
-fn put(t: &mut Table, key: &str, value: Option<Value>) {
-    if let Some(v) = value {
-        t.insert(key.into(), v);
-    }
-}
-
 // ---- runtime -------------------------------------------------------------------------------
 
 use crate::error::{Result, StackError};
@@ -605,12 +584,10 @@ pub fn configure_command(command: &mut Command, root: &Path) {
 /// command inherits.
 pub const BINDING_VAR: &str = "STACK_SUPERVISOR_BINDING";
 
-/// A mise command, bounded by the caller's deadline (see `process::output`), with `overrides` set after the provider selection (to point mise at another
-/// configuration, such as a task's copy).
-fn mise_with(root: &Path, args: &[&str], overrides: &[(String, String)]) -> Result<Output> {
+/// A mise command, bounded by the caller's deadline (see `process::output`).
+fn mise_with(root: &Path, args: &[&str]) -> Result<Output> {
     let mut command = Command::new("mise");
     configure_command(&mut command, root);
-    command.envs(overrides.iter().map(|(k, v)| (k, v)));
     command.args(args)
         .current_dir(root)
         .env("MISE_YES", "1")
@@ -623,11 +600,7 @@ fn mise_with(root: &Path, args: &[&str], overrides: &[(String, String)]) -> Resu
 }
 
 fn checked(root: &Path, args: &[&str], code: &'static str) -> Result<Output> {
-    checked_with(root, args, code, &[])
-}
-
-fn checked_with(root: &Path, args: &[&str], code: &'static str, overrides: &[(String, String)]) -> Result<Output> {
-    let out = mise_with(root, args, overrides)?;
+    let out = mise_with(root, args)?;
     if out.status.success() {
         return Ok(out);
     }
@@ -832,18 +805,13 @@ pub fn trust(root: &Path) -> Result<()> {
 /// A download mise refuses because it does not match the rendered lock is `artifact_mismatch`
 /// with what mise said parsed into details; any other failure is `install_failed`.
 pub fn install_tools(root: &Path, tools: &[String], locked: bool) -> Result<()> {
-    install_tools_with(root, &[], tools, locked)
-}
-
-/// [`install_tools`] with `overrides` naming the configuration (see [`mise_with`]).
-pub fn install_tools_with(root: &Path, overrides: &[(String, String)], tools: &[String], locked: bool) -> Result<()> {
     let mut args = vec!["install"];
     if locked {
         args.push("--locked");
     }
     args.extend(["--yes", "--quiet"]);
     args.extend(tools.iter().map(String::as_str));
-    let out = mise_with(root, &args, overrides)?;
+    let out = mise_with(root, &args)?;
     if out.status.success() {
         return Ok(());
     }
@@ -1037,20 +1005,6 @@ fn provide_some(state: &Path, cache: &Path, root: &Path, pins: &[Pin], want_env:
         }
     }
     (raw.map(|r| r.map(|env| finish_env(root, env))), installed.map(|r| r.map(|found| found.missing)))
-}
-
-/// Whether mise expands `$VAR` in `[env]` values after rendering their templates (its
-/// `env_shell_expand` setting), as it reads its settings for `root`.
-pub fn shell_expands(root: &Path) -> Result<bool> {
-    let out = checked(root, &["settings", "get", "env_shell_expand"], "provider_failed")?;
-    match String::from_utf8_lossy(&out.stdout).trim() {
-        "true" => Ok(true),
-        "false" => Ok(false),
-        other => Err(StackError::new(
-            "provider_failed",
-            format!("unexpected `mise settings get env_shell_expand` output: {other:?}"),
-        )),
-    }
 }
 
 /// What Pitchfork reports about one qualified daemon id.

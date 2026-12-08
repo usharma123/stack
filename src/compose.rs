@@ -236,7 +236,7 @@ pub fn compose(bundles: &[LoadedBundle], project: &ProjectManifest) -> Result<Co
         .details(details));
     }
 
-    validate_task_services(&out)?;
+    validate_tasks(&out)?;
     validate_service_dependencies(&out)?;
     crate::init_tasks::validate(&out)?;
     validate_tool_options(&out)?;
@@ -370,8 +370,12 @@ fn validate_service_dependencies(out: &Composed) -> Result<()> {
     Ok(())
 }
 
-fn validate_task_services(out: &Composed) -> Result<()> {
+/// Each task names services that exist, and its body holds no template syntax (see
+/// [`crate::runtime::task::check_body`]): checked on the composed stack, so a bundle's
+/// `{{bundle_dir}}`, expanded when the bundle was loaded, is not refused.
+fn validate_tasks(out: &Composed) -> Result<()> {
     for (name, task) in &out.tasks {
+        crate::runtime::task::check_body(name, &task.origin, &task.value.run)?;
         for service in &task.value.services {
             if !out.services.contains_key(service) {
                 return Err(StackError::new(
