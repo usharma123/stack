@@ -5,25 +5,62 @@ set -Eeuo pipefail
 # shellcheck source=tests/e2e/assert.sh
 source "${STACK_E2E_ASSERT:-/tmp/stack-e2e-assert.sh}"
 echo 'A custom service with an identity probe verifies as its own instance'
+# Both checkouts use one copy of the bundle whose identity probe runs through a wrapper: in a
+# checkout holding a `probe-port` file, the probe asks that port instead of the WEB_PORT Stack
+# supplies. Only appG's first start uses the file, to verify a launch before its connection
+# settings are shown to point at appF; every probe after that asks through Stack's environment.
+bundle="$W/webid-probe-override"
+cp -r "$EX/bundles/webid" "$bundle"
+cat >"$bundle/probe-override.sh" <<'EOF'
+# The probe runs in the checkout: prefer the port in its `probe-port` file, if any.
+if [ -s probe-port ]; then WEB_PORT=$(cat probe-port); export WEB_PORT; fi
+exec "$@"
+EOF
+probe='command = "python3 {{bundle_dir}}/probe.py"'
+grep -qxF "$probe" "$bundle/bundle.toml" || fail "webid's identity probe is no longer '$probe'; update the wrapper"
+edit 's|^command = "(python3 \{\{bundle_dir\}\}/probe\.py)"$|command = "sh {{bundle_dir}}/probe-override.sh $1"|' "$bundle/bundle.toml"
+grep -qxF 'command = "sh {{bundle_dir}}/probe-override.sh python3 {{bundle_dir}}/probe.py"' "$bundle/bundle.toml" || fail "the identity probe was not wrapped"
 for a in appF appG; do
   mkdir -p "$W/$a"
-  printf '[[use]]\nbundle = "path:%s"\n' "$EX/bundles/webid" >"$W/$a/stack.toml"
+  printf '[[use]]\nbundle = "path:%s"\n' "$bundle" >"$W/$a/stack.toml"
 done
 cd "$W/appF" || exit 1
 stack compile >/dev/null
 stack up --json >"$T/up-appF.json"
 assert_json '.ok and .data.checks[0].ready and .data.checks[0].identity == "instance"' "$T/up-appF.json"
-stack exec --require web -- python3 -c 'import os,urllib.request; urllib.request.urlopen("http://127.0.0.1:%s/identity" % os.environ["WEB_PORT"]).read()'
+f_token=$(stack exec --require web -- python3 -c 'import os,urllib.request; print(urllib.request.urlopen("http://127.0.0.1:%s/identity" % os.environ["WEB_PORT"]).read().decode())')
+[[ "$f_token" == stack-* ]] || fail "appF's server answered '$f_token', not an instance token"
 f_port=$(checked web port "$T/up-appF.json")
 
 echo "A healthy server of another checkout cannot satisfy this checkout's probe"
 cd "$W/appG" || exit 1
 # The app's connection settings point at appF's (healthy, running) server.
 printf '[env]\nWEB_PORT = "%s"\n' "$f_port" >>stack.toml
-stack compile >/dev/null
-if stack up --json >"$T/up-appG.json"; then fail "appG verified against appF's server"; fi
-assert_json '.ok == false and .error.code == "not_ready" and (.error.details[0].reason | contains("reached a different instance"))' "$T/up-appG.json"
+stack compile --json >"$T/compile-appG.json"
+g_port=$(jq -r '.data.ports.web' "$T/compile-appG.json")
+[[ "$g_port" =~ ^[0-9]+$ && "$g_port" != "$f_port" ]] || fail "appG's assigned port '$g_port' (appF's: $f_port)"
+# Started and verified against its own server first, so the checks below compare one launch.
+printf '%s\n' "$g_port" >probe-port
+stack up --json >"$T/up-appG.json"
+assert_json '.ok and .data.checks[0].ready and .data.checks[0].identity == "instance"' "$T/up-appG.json"
+rm probe-port
+# One probe each, with its full time, through the WEB_PORT Stack supplies: the exact answer,
+# before `up` waits on it.
+wrong="identity probe reached a different instance (reported '$f_token')"
+# assert_wrong FILTER FILE: assert_json, with the expected reason as $wrong.
+assert_wrong() { jq -e --arg wrong "$wrong" "$1" "$2" >/dev/null || fail "JSON assertion $1 in $2 (\$wrong: $wrong)"; }
+if stack status --json >"$T/status-appG.json"; then fail "status called appG healthy against appF's server"; fi
+assert_wrong '.ok and (.data.healthy | not) and (.data.checks[0] | .service == "web" and .ready == false and .reason_code == "wrong_instance" and .reason == $wrong)' "$T/status-appG.json"
 expect_error service_unavailable stack exec --require web --json -- true
+assert_wrong '.error.details[0].service == "web" and .error.details[0].reason == $wrong' "$T/expect-error.out"
+# `up` refuses too. It keeps probing until its deadline (90 s by default); 30 s is room for the
+# steps before verifying on a slow runner. A probe its deadline cuts short says it did not
+# answer, so only the step and the service are asserted here; the answer is checked above, and
+# again after, on the same launch.
+if stack up --timeout 30s --json >"$T/up-appG-refused.json"; then fail "appG verified against appF's server"; fi
+assert_json '.ok == false and .error.code == "timed_out" and .error.details[0].cause.code == "not_ready" and .error.details[0].cause.details[0].service == "web"' "$T/up-appG-refused.json"
+if stack status --json >"$T/status-appG.json"; then fail "status called appG healthy after up was refused"; fi
+assert_wrong '.data.checks[0] | .ready == false and .reason_code == "wrong_instance" and .reason == $wrong' "$T/status-appG.json"
 stack down --json >"$T/down-appG.json"
 assert_json '.ok and .data.confirmed' "$T/down-appG.json"
 cd "$W/appF" || exit 1
