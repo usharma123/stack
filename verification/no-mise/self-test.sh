@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# Self-test of the no-mise gate (gate.sh): builds throwaway git repositories with planted cases
+# and checks every mode's exit status and output. Needs bash, git and awk; no network.
+#   verification/no-mise/self-test.sh
+set -uo pipefail
+export LC_ALL=C
+here=$(cd "$(dirname "$0")" && pwd)
+gate="$here/gate.sh" words="$here/words.txt"
+root=$(mktemp -d "${TMPDIR:-/tmp}/gate-test.XXXXXX") || exit 2
+trap 'rm -rf "$root"' EXIT
+passed=0 failed=0
+ok() { passed=$((passed + 1)); echo "ok   $1"; }
+bad() { failed=$((failed + 1)); echo "FAIL $1"; [ -z "${2:-}" ] || printf '%s\n' "$2" | sed 's/^/     /'; }
+TAB=$(printf '\t')
+
+g() { git -C "$repo" -c user.name=gate-test -c user.email=gate-test@example.invalid "$@"; }
+commit() { g add -A && g commit -qm "$1"; }
+# run <want-exit> <args...>: the gate's output in $out, its exit status checked.
+run() {
+  local want=$1; shift
+  out=$("$gate" -C "$repo" --words "$words" "$@" 2>&1); got=$?
+  [ "$got" -eq "$want" ]
+}
+# check <name> <want-exit> <args...> then a here-doc of the expected output.
+check() {
+  local name=$1 want=$2; shift 2
+  local expected; expected=$(cat)
+  if ! run "$want" "$@"; then bad "$name: exit $got, wanted $want" "$out"
+  elif [ "$out" != "$expected" ]; then bad "$name: output differs" "$(diff <(printf '%s\n' "$expected") <(printf '%s\n' "$out"))"
+  else ok "$name"; fi
+}
+# contains <name> <want-exit> <regex> <args...>: exit status and one matching output line.
+contains() {
+  local name=$1 want=$2 regex=$3; shift 3
+  if ! run "$want" "$@"; then bad "$name: exit $got, wanted $want" "$out"
+  elif ! printf '%s\n' "$out" | grep -Eq -- "$regex"; then bad "$name: no line matches /$regex/" "$out"
+  else ok "$name"; fi
+}
+allow() { printf '%s\n' "$@" | tr '|' '\t' >"$root/allow.tsv"; }
+
+# ---- one repository with every kind of case ------------------------------------------------
+repo="$root/repo"; git init -q "$repo"
+mkdir -p "$repo/src" "$repo/docs" "$repo/tools/mise" "$repo/assets" "$repo/verification/no-mise"
+echo 'call mise here' >"$repo/src/real.rs"                                   # real hit
+echo 'a Promise and a premise; compromised.' >"$repo/src/words.rs"           # words only
+printf 'the promise of mise\nPromiseLike FakeMise\n' >"$repo/src/mixed.rs"   # mixed lines
+printf '  let f = ".mise-daemon-version";  \nmise_run();\n' >"$repo/src/compat.rs"  # allow-listed line, then not
+echo 'ran mise install' >"$repo/docs/old.md"                                 # blob-pinned evidence
+echo 'nothing here' >"$repo/tools/mise/run.txt"                              # path-only hit
+printf 'x\000mise\000' >"$repo/assets/data.bin"                              # binary: no content scan
+printf '\000\000' >"$repo/assets/pitchfork.bin"                              # binary, path hit
+echo 'mise mise' >"$repo/verification/no-mise/own.txt"                       # the gate's own file
+commit c1
+c1=$(g rev-parse HEAD)
+blob=$(g rev-parse HEAD:docs/old.md)
+allow \
+  'line|src/compat.rs|let f = ".mise-daemon-version";|kept marker' \
+  "blob|docs/old.md|$blob|historical evidence" \
+  'file|verification/no-mise/own.txt|-|the gate' \
+  'line|src/compat.rs|gone();|nothing has this line'
+
+check 'list: undisposed occurrences and the stale entry, nothing else' 0 --list --allow "$root/allow.tsv" <<EOF
+area${TAB}kind${TAB}path${TAB}line${TAB}token${TAB}text
+assets/${TAB}path${TAB}assets/pitchfork.bin${TAB}-${TAB}pitchfork${TAB}assets/pitchfork.bin
+tools/${TAB}path${TAB}tools/mise/run.txt${TAB}-${TAB}mise${TAB}tools/mise/run.txt
+src/${TAB}content${TAB}src/compat.rs${TAB}2${TAB}mise${TAB}mise_run();
+src/${TAB}content${TAB}src/mixed.rs${TAB}1${TAB}mise${TAB}the promise of mise
+src/${TAB}content${TAB}src/mixed.rs${TAB}2${TAB}mise${TAB}PromiseLike FakeMise
+src/${TAB}content${TAB}src/real.rs${TAB}1${TAB}mise${TAB}call mise here
+src/${TAB}stale${TAB}src/compat.rs${TAB}-${TAB}line${TAB}gone();
+EOF
+contains 'report: totals' 0 '^  16 occurrences: 5 ordinary words filtered, 5 allow-listed, 6 undisposed$' --allow "$root/allow.tsv"
+contains 'report: grouped by area' 0 '^  src/ +0 +4 +3$' --allow "$root/allow.tsv"
+contains 'report: names the stale entry' 0 'stale line entry for src/compat.rs \(gone\(\);\)' --allow "$root/allow.tsv"
+contains 'enforce: fails on findings' 1 'no-mise gate failed' --enforce --allow "$root/allow.tsv"
+
+# The same commit without the stale entry still fails enforce on the real hits.
+allow \
+  'line|src/compat.rs|let f = ".mise-daemon-version";|kept marker' \
+  "blob|docs/old.md|$blob|historical evidence" \
+  'file|verification/no-mise/own.txt|-|the gate'
+contains 'enforce: real hits alone fail' 1 '6 undisposed' --enforce --allow "$root/allow.tsv"
+
+# ---- an edit to a blob-pinned file ---------------------------------------------------------
+echo 'and again' >>"$repo/docs/old.md"; commit c2
+contains 'blob: an edited file is a changed entry' 1 "changed blob entry for docs/old.md \\($blob\\)" --enforce --allow "$root/allow.tsv"
+if run 0 --list --allow "$root/allow.tsv" && printf '%s\n' "$out" | grep -q "^docs/${TAB}content${TAB}docs/old.md${TAB}1${TAB}mise${TAB}"; then
+  ok 'blob: the edited file'"'"'s occurrences are findings again'
+else bad 'blob: edited file occurrences' "$out"; fi
+contains 'commit argument: the pinned blob still matches at c1' 0 '^  16 occurrences: 5 ordinary words filtered, 5 allow-listed, 6 undisposed$' --allow "$root/allow.tsv" "$c1"
+
+# ---- a clean commit passes enforce ---------------------------------------------------------
+g rm -q src/real.rs src/mixed.rs tools/mise/run.txt assets/pitchfork.bin
+printf '  let f = ".mise-daemon-version";  \n' >"$repo/src/compat.rs"
+commit c3
+allow \
+  'line|src/compat.rs|let f = ".mise-daemon-version";|kept marker' \
+  "blob|docs/old.md|$(g rev-parse HEAD:docs/old.md)|historical evidence" \
+  'file|verification/no-mise/own.txt|-|the gate'
+contains 'enforce: a fully disposed commit passes' 0 '^no-mise gate passed$' --enforce --allow "$root/allow.tsv"
+check 'list: nothing to list' 0 --list --allow "$root/allow.tsv" <<EOF
+area${TAB}kind${TAB}path${TAB}line${TAB}token${TAB}text
+EOF
+echo 'mise' >"$repo/src/uncommitted.rs"
+contains 'the commit is scanned, not the working tree' 0 '^no-mise gate passed$' --enforce --allow "$root/allow.tsv"
+rm "$repo/src/uncommitted.rs"
+contains 'a file entry for a removed file is stale' 1 'stale file entry for verification/no-mise/gone.txt' \
+  --enforce --allow <(cat "$root/allow.tsv"; printf 'file\tverification/no-mise/gone.txt\t-\tthe gate\n')
+
+# ---- malformed data files: exit 2 in every mode --------------------------------------------
+for mode in --report --enforce --list; do
+  contains "malformed ($mode): an entry without a reason" 2 'has no reason' $mode --allow <(printf 'line\tsrc/compat.rs\tx\t\n')
+done
+contains 'malformed: a file entry outside the gate' 2 'only for the gate and the tripwire' --allow <(printf 'file\tsrc/compat.rs\t-\twhy\n')
+contains 'malformed: an abbreviated blob ID' 2 'needs a full blob ID' --allow <(printf 'blob\tdocs/old.md\tabc123\twhy\n')
+contains 'malformed: an unknown kind' 2 'unknown entry kind glob' --allow <(printf 'glob\tsrc/*\t-\twhy\n')
+contains 'malformed: three fields' 2 'four tab-separated fields' --allow <(printf 'line\tsrc/compat.rs\tx\n')
+contains 'malformed: a word that cannot match' 2 'does not match the pattern' --allow "$root/allow.tsv" --words <(printf 'banana\n')
+contains 'malformed: not a commit' 2 'not a commit' --allow "$root/allow.tsv" no-such-ref
+
+echo "$passed passed, $failed failed"
+[ "$failed" -eq 0 ]
