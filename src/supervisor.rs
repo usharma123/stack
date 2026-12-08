@@ -992,11 +992,25 @@ pub fn shutdown(dir: &Path) -> Result<()> {
     if read_spec(dir)?.is_none() && read_state(dir)?.is_none() {
         return Ok(());
     }
+    // The supervisor records itself gone just before it exits: its process is waited for too.
+    let supervisor = read_state(dir).ok().flatten().and_then(|s| s.supervisor);
     apply(dir, |spec| {
         spec.shutdown = true;
         spec.services.values_mut().for_each(|s| s.want = false);
     })?;
-    wait_gone(dir, None)
+    let deadline = Instant::now() + crate::process::bounded(STOP_WAIT);
+    wait_gone(dir, None)?;
+    let mut pause = Duration::from_millis(2);
+    while let Some(process) = supervisor.as_ref().filter(|p| p.alive()) {
+        if Instant::now() >= deadline {
+            return Err(StackError::new("stop_unconfirmed", "services did not stop")
+                .hint("retry `stack down`; stopping is safe to repeat")
+                .details(vec![serde_json::json!({ "supervisor": process.pid })]));
+        }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(20));
+    }
+    Ok(())
 }
 
 /// Wait until the named services' processes (every one's, and the supervisor, with `None`)
