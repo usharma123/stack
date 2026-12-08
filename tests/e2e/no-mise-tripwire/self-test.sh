@@ -9,7 +9,34 @@ here=$(cd "$(dirname "$0")" && pwd)
 harness="$here/harness.sh"
 root=$(mktemp -d "${TMPDIR:-/tmp}/tripwire-test.XXXXXX") || exit 2
 root=$(cd "$root" && pwd -P)
-trap 'chmod -R u+rwx "$root" 2>/dev/null; rm -rf "$root"' EXIT
+
+# Device ID of a path, GNU or BSD stat.
+devof() { stat -c %d -- "$1" 2>/dev/null || stat -f %d -- "$1" 2>/dev/null; }
+# Detach every disk image the mount test attached below the test root, and confirm each is
+# gone (the mount point's device is its parent's again). Prints and fails for any that stays.
+detach_images() {
+  local m ok=0
+  for m in "$root"/tmp/*/project/cache\ on\ disk; do
+    [ -d "$m" ] || continue
+    [ "$(devof "$m")" != "$(devof "${m%/*}")" ] || continue
+    hdiutil detach -quiet "$m" 2>/dev/null || hdiutil detach -quiet -force "$m" 2>/dev/null
+    if [ "$(devof "$m")" != "$(devof "${m%/*}")" ]; then
+      echo "cannot detach the disk image at $m (device $(df "$m" 2>/dev/null | awk 'NR == 2 { print $1 }'))" >&2
+      ok=1
+    fi
+  done
+  return "$ok"
+}
+# The test root is deleted only once no disk image is attached below it; otherwise it is kept,
+# with its path printed, and the run fails.
+cleanup() {
+  if ! detach_images; then
+    echo "test root kept, a disk image is still attached: $root" >&2
+    exit 1
+  fi
+  chmod -R u+rwx "$root" 2>/dev/null; rm -rf "$root"
+}
+trap cleanup EXIT
 mkdir "$root/tmp" "$root/fake" "$root/callerbin" "$root/misebin" "$root/outside"
 fake="$root/fake/stack"
 printf '#!/bin/sh\necho fake stack "$@"\n' >"$fake"; chmod +x "$fake"
@@ -169,20 +196,39 @@ NO_MISE_TRIPWIRE_MOUNTS="$root/no-such-mount-table" expect 'an unreadable mount 
 
 # A real mount point below the work directory, named with " on " (which defeated parsing
 # mount(8)), found by the device walk even with an empty NO_MISE_TRIPWIRE_MOUNTS file: the hook
-# only adds. macOS mounts a disk image without root; elsewhere this case is skipped.
-if [ "$(uname -s)" = Darwin ] && command -v hdiutil >/dev/null 2>&1 \
-  && hdiutil create -quiet -size 2m -fs HFS+ -volname tripwire "$root/disk.dmg" 2>/dev/null; then
-  : >"$root/empty-mounts"
-  # shellcheck disable=SC2016
-  out=$(TMPDIR="$root/tmp" NO_MISE_TRIPWIRE_MOUNTS="$root/empty-mounts" "$harness" "$fake" \
-    sh -c 'mkdir "cache on disk" && hdiutil attach -quiet -nobrowse -noautoopen -mountpoint "$PWD/cache on disk" "'"$root/disk.dmg"'"' 2>&1); got=$?
-  for m in "$root"/tmp/*/project/cache\ on\ disk; do [ -d "$m" ] && hdiutil detach -quiet "$m" 2>/dev/null; done
-  if [ "$got" -eq 3 ] && printf '%s\n' "$out" | grep -q '^  [0-9]* .*/project/cache on disk$' && [ -d "$(echo "$root"/tmp/*/project)" ]; then
-    pass 'a real mount point below the work directory keeps it, despite an empty mounts hook'
-  else flunk "real mount: exit $got" "$out"; fi
-  chmod -R u+rwx "$root/tmp" 2>/dev/null; rm -rf "${root:?}/tmp/"*
+# only adds. macOS mounts a disk image without root. Skipped only without hdiutil; a failure to
+# create or attach the image fails the test. The EXIT trap detaches it if the run stops early.
+if command -v hdiutil >/dev/null 2>&1; then
+  if ! hdiutil create -quiet -size 2m -fs HFS+ -volname tripwire "$root/disk.dmg"; then
+    flunk 'real mount: hdiutil cannot create the disk image'
+  else
+    : >"$root/empty-mounts"
+    # shellcheck disable=SC2016
+    out=$(TMPDIR="$root/tmp" NO_MISE_TRIPWIRE_MOUNTS="$root/empty-mounts" "$harness" "$fake" \
+      sh -c 'mkdir "cache on disk" && hdiutil attach -quiet -nobrowse -noautoopen -mountpoint "$PWD/cache on disk" "'"$root/disk.dmg"'"' 2>&1); got=$?
+    if ! printf '%s\n' "$out" | grep -q '^  [0-9]* .*/project/cache on disk$'; then
+      flunk "real mount: not attached, or not reported (exit $got)" "$out"
+    elif [ "$got" -ne 3 ] || [ ! -d "$(echo "$root"/tmp/*/project)" ]; then
+      flunk "real mount: exit $got, or the work directory was not kept" "$out"
+    else
+      pass 'a real mount point below the work directory keeps it, despite an empty mounts hook'
+    fi
+    # A detach that fails is reported, with the device, and fails: hdiutil stubbed to fail.
+    mkdir "$root/stubbin" && printf '#!/bin/sh\nexit 1\n' >"$root/stubbin/hdiutil" && chmod +x "$root/stubbin/hdiutil"
+    if out=$(PATH="$root/stubbin:$PATH"; detach_images 2>&1); then
+      flunk 'real mount: a failed detach was not reported' "$out"
+    elif printf '%s\n' "$out" | grep -q 'cannot detach the disk image at .*cache on disk (device /dev/disk'; then
+      pass 'a failed detach is reported with its device'
+    else flunk 'real mount: failed detach message' "$out"; fi
+    if detach_images; then
+      pass 'the disk image is detached'
+      chmod -R u+rwx "$root/tmp" 2>/dev/null; rm -rf "${root:?}/tmp/"*
+    else
+      flunk 'real mount: the disk image is still attached; the test root is kept'
+    fi
+  fi
 else
-  echo "skip a real mount point below the work directory (needs macOS hdiutil)"
+  echo "skip a real mount point below the work directory (needs hdiutil)"
 fi
 
 # The work directory itself moved aside and replaced: nothing in either is touched.
@@ -196,8 +242,10 @@ if [ "$got" -eq 2 ]; then pass 'a missing binary is a usage error'
 else flunk "a missing binary: exit $got" "$out"; fi
 
 # TERM to the harness: passed on to the command, which is waited for; then cleanup, exit 143.
+# A walkfile the caller exported is not the harness's: it must survive the early exit.
+echo victim >"$root/victim"
 # shellcheck disable=SC2016
-TMPDIR="$root/tmp" "$harness" "$fake" sh -c 'trap "exit 0" TERM; echo $$ >"$TRIPWIRE_WORK/started"; while :; do sleep 1; done' >/dev/null 2>&1 &
+TMPDIR="$root/tmp" walkfile="$root/victim" "$harness" "$fake" sh -c 'trap "exit 0" TERM; echo $$ >"$TRIPWIRE_WORK/started"; while :; do sleep 1; done' >/dev/null 2>&1 &
 hpid=$!
 started=
 for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
@@ -210,7 +258,8 @@ if [ -z "$started" ]; then flunk 'signal: the command never started'
 elif [ "$got" -ne 143 ]; then flunk "signal: exit $got, wanted 143"
 elif kill -0 "$started" 2>/dev/null; then flunk 'signal: the command is still running'
 elif [ -n "$(find "$root/tmp" -name locked -print)" ]; then flunk 'signal: a locked directory is left'
-else pass 'TERM is passed on, waited for, and cleaned up after (exit 143)'; fi
+elif [ "$(cat "$root/victim" 2>/dev/null)" != victim ]; then flunk 'signal: the caller'"'"'s walkfile was deleted'
+else pass 'TERM is passed on, waited for, and cleaned up after (exit 143); a caller walkfile survives'; fi
 chmod -R u+rwx "$root/tmp" 2>/dev/null; rm -rf "${root:?}/tmp/"*
 
 # The sentinel template alone: one quoted line per run, exit 87, and loud when it cannot log.

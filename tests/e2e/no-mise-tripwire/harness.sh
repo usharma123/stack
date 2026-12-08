@@ -100,7 +100,9 @@ project="$work/project" log="$work/tripwire/sentinel.log" fixtures="$work/tripwi
 dirs=(data cache config state)
 ids=(- - - -)
 locked_id=
-failed=0 restored=0 child='' pending=''
+# Everything the traps read is assigned here, before any trap is installed: a variable the
+# caller exported (walkfile, say) must never steer cleanup.
+failed=0 restored=0 child='' pending='' walkfile='' signal=''
 fail() { echo "no-mise tripwire: $*" >&2; failed=1; }
 
 # Restore and remove the mode-000 directories, each only while it is the directory made here,
@@ -150,8 +152,9 @@ restore_locked() {
 }
 
 # Mount points at or below $1, one per line; fails when they cannot all be checked.
-# - Every directory below $1 is walked without following symlinks or crossing into another
-#   file system's contents (find -P), and its device compared with $1's: a mount point has a
+# - Every directory below $1 is walked without following symlinks or descending into another
+#   file system (find -P -xdev: a mount point is listed, its volume is not), and its device
+#   compared with $1's: a mount point has a
 #   different device. Any line that is not "<$1's device> <path>" (another device, a find or
 #   stat error, a name with a newline) counts as one. This is complete on macOS, which has no
 #   same-device bind mounts.
@@ -173,7 +176,7 @@ $extra"
   fi
   printf '%s\n' "$list" | W=$1 awk '$0 == ENVIRON["W"] || index($0, ENVIRON["W"] "/") == 1'
   dev=$(ident "$1") && dev=${dev%%:*} && [ -n "$dev" ] || return 1
-  out=$(find -P "$1" -type d -exec "${devstat[@]}" {} + 2>&1) || return 1
+  out=$(find -P "$1" -xdev -type d -exec "${devstat[@]}" {} + 2>&1) || return 1
   printf '%s\n' "$out" | D=$dev awk 'index($0, ENVIRON["D"] " ") != 1'
 }
 # shellcheck disable=SC2329 # run by the EXIT trap
@@ -244,7 +247,6 @@ exec 3<&0
     "$@"
 ) <&3 &
 child=$!
-signal=
 trap 'signal=TERM; kill -TERM "$child" 2>/dev/null' TERM
 trap 'signal=INT; kill -TERM "$child" 2>/dev/null' INT
 while :; do
@@ -291,6 +293,7 @@ while IFS= read -r -d '' path; do
   fi
 done <"$walkfile"
 rm -f "$walkfile"
+walkfile=''
 
 if [ "$failed" -ne 0 ]; then
   echo "no-mise tripwire failed (command exit $status); work directory kept: $work" >&2
