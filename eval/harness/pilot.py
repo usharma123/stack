@@ -97,10 +97,11 @@ def tool_version(name, env):
 def stop_supervisor(run, apps):
     """Stop the Pitchfork supervisor Stack 0.1.x started in the isolated work directory.
 
-    Returns what happened. Without mise, or without a pitchfork it resolves, there is no
-    supervisor of this run's to stop, so the step is skipped. Any other failure (a lookup or
-    stop that cannot run, times out or exits non-zero, or a supervisor outside the work
-    directory) is recorded as a cleanup error event.
+    Returns what happened. Only a missing mise binary is a silent skip: there is no supervisor
+    of this run's to stop. Every other failure is recorded as a cleanup error event: a lookup
+    that cannot run, times out or exits non-zero (pitchfork not installed included), a
+    supervisor outside the work directory, or a stop that cannot run, times out or exits
+    non-zero. Events do not change the run's result or exit status.
     """
     if not apps:
         return "no projects"
@@ -113,8 +114,13 @@ def stop_supervisor(run, apps):
     except (OSError, subprocess.SubprocessError) as e:
         run.event(step="cleanup", error=f"mise which pitchfork failed: {e}")
         return "lookup failed"
-    if not (found.returncode == 0 and found.stdout.strip()):
-        return "skipped: pitchfork not found"
+    if found.returncode != 0:
+        first = (found.stderr.strip().splitlines() or [""])[0]
+        run.event(step="cleanup", error=f"mise which pitchfork exited {found.returncode}: {first}")
+        return "lookup failed"
+    if not found.stdout.strip():
+        run.event(step="cleanup", error="mise which pitchfork printed no path")
+        return "lookup failed"
     supervisor = pathlib.Path(found.stdout.strip()).resolve()
     try:
         supervisor.relative_to(run.work)

@@ -82,10 +82,32 @@ class AbsentMiseTests(unittest.TestCase):
         self.assertEqual(pilot.stop_supervisor(self.run_ns(), [self.app]), 'skipped: mise not found')
         self.assertEqual(self.events, [])
 
-    def test_supervisor_stop_is_skipped_without_pitchfork(self):
+    def test_absent_pitchfork_is_recorded(self):
         script(self.bin / 'mise', 'echo "mise ERROR pitchfork is not a mise bin" >&2; exit 1\n')
-        self.assertEqual(pilot.stop_supervisor(self.run_ns(), [self.app]), 'skipped: pitchfork not found')
-        self.assertEqual(self.events, [])
+        self.assertEqual(pilot.stop_supervisor(self.run_ns(), [self.app]), 'lookup failed')
+        self.assertEqual(self.events, [{'step': 'cleanup',
+                                        'error': 'mise which pitchfork exited 1: mise ERROR pitchfork is not a mise bin'}])
+
+    def test_any_failed_lookup_is_recorded_and_nothing_is_stopped(self):
+        log = self.work / 'stopped'
+        (self.work / 'h').mkdir()
+        pitchfork = script(self.work / 'h/pitchfork', f'echo "$*" > "{log}"\n')
+        script(self.bin / 'mise', f'echo "{pitchfork}"\n'
+                                  'printf "mise ERROR config: Permission denied\\nsecond line\\n" >&2; exit 2\n')
+        self.assertEqual(pilot.stop_supervisor(self.run_ns(), [self.app]), 'lookup failed')
+        self.assertEqual(self.events, [{'step': 'cleanup',
+                                        'error': 'mise which pitchfork exited 2: mise ERROR config: Permission denied'}])
+        self.assertFalse(log.exists())
+
+    def test_failed_lookup_without_stderr_is_recorded(self):
+        script(self.bin / 'mise', 'exit 3\n')
+        self.assertEqual(pilot.stop_supervisor(self.run_ns(), [self.app]), 'lookup failed')
+        self.assertEqual(self.events, [{'step': 'cleanup', 'error': 'mise which pitchfork exited 3: '}])
+
+    def test_lookup_without_a_path_is_recorded(self):
+        script(self.bin / 'mise', 'exit 0\n')
+        self.assertEqual(pilot.stop_supervisor(self.run_ns(), [self.app]), 'lookup failed')
+        self.assertEqual(self.events, [{'step': 'cleanup', 'error': 'mise which pitchfork printed no path'}])
 
     def test_supervisor_inside_work_is_stopped(self):
         log = self.work / 'stopped'
