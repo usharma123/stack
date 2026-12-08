@@ -1361,9 +1361,9 @@ pitchfork ERROR Daemon app-9df2/api failed to start
     #[test]
     fn summarizing_a_long_start_takes_linear_time() {
         // Ten times the lines may take about ten times as long, never a hundred (quadratic): a
-        // ratio of two sizes, not a wall-clock bound a slow runner can miss. The small size is
-        // the best of three runs, so one stalled run cannot make the bound tighter; the slack
-        // absorbs timer noise when both are fast.
+        // ratio of two sizes, not a wall-clock bound a slow runner can miss. Each size is its
+        // best run (of three, of two), so a run the runner paused neither loosens the bound nor
+        // fails it; the slack absorbs timer noise when both are fast.
         let lines = |count: usize| -> String { (0..count).map(|n| format!("\u{2022} [app-1/s{}] line {n}\n", n % 50)).collect() };
         let timed = |text: &str| {
             let started = std::time::Instant::now();
@@ -1372,7 +1372,9 @@ pitchfork ERROR Daemon app-9df2/api failed to start
         };
         let small_text = lines(20_000);
         let small = (0..3).map(|_| timed(&small_text).0).min().unwrap();
-        let (large, kept) = timed(&lines(200_000));
+        let large_text = lines(200_000);
+        let (first, kept) = timed(&large_text);
+        let large = first.min(timed(&large_text).0);
         assert!(large < small * 30 + std::time::Duration::from_millis(100), "20k lines: {small:?}, 200k lines: {large:?}");
         assert!(kept.ends_with("pitchfork ERROR Daemon app-1/s7 failed to start") && kept.contains("[s7] line 199957"), "{kept}");
     }
