@@ -5,16 +5,18 @@ on:
   pull_request:
   workflow_dispatch:
 permissions: {}
-# A pull request's newer run replaces its older one. The group is keyed on its number, not its
-# refs: group names and expression comparisons ignore case. A dispatch on a branch replaces only
-# an earlier dispatch on that branch: it tests the branch head, not a pull request's merge ref,
-# so it cannot stand in for a pull request's run. Every main push, main dispatch and tag dispatch
-# has a group of its own (its run ID), so nothing cancels or replaces it: a release promotes a
-# main push's artifact, or a tag dispatch's. tests/ci.test.mjs evaluates these expressions.
+# A pull request's newer run replaces its older one. The group is keyed on its merge ref
+# (refs/pull/N/merge), which carries its number, not on its branches: group names and expression
+# comparisons ignore case, and the event payload can lack the number. A dispatch on a branch
+# replaces only an earlier dispatch on that branch (names compared ignoring case): it tests the
+# branch head, not a pull request's merge ref, so it cannot stand in for a pull request's run.
+# Every main push, dispatch on main (in any case) and tag dispatch has a group of its own (its
+# run ID), so no other CI run cancels or replaces it: a release promotes a main push's artifact,
+# or a tag dispatch's. tests/ci.test.mjs evaluates these expressions.
 concurrency:
   group: >-
     ci-${{
-    github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number)
+    github.event_name == 'pull_request' && format('pr-{0}', github.ref)
     || github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/') && github.ref != 'refs/heads/main' && format('dispatch-{0}', github.ref)
     || format('run-{0}', github.run_id)
     }}

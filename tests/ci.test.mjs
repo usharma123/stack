@@ -119,7 +119,14 @@ function evaluate(expression, context) {
   const equal = (a, b) => typeof a === 'string' && typeof b === 'string' ? a.toLowerCase() === b.toLowerCase()
     : typeof a === typeof b ? a === b : number(a) === number(b);
   const functions = {
-    format: (pattern, ...args) => text(pattern).replace(/\{(\d+)\}/g, (_, i) => text(args[Number(i)])),
+    // GitHub's format(): {N} for an argument that exists, {{ and }} for braces; anything else throws.
+    format: (pattern, ...args) => text(pattern).replace(/\{\{|\}\}|\{(\d+)\}|[{}]/g, (token, i) => {
+      if (token === '{{') return '{';
+      if (token === '}}') return '}';
+      assert.ok(i !== undefined, `format(): unsupported brace in ${pattern}`);
+      assert.ok(Number(i) < args.length, `format(): {${i}} but ${args.length} argument(s) in ${pattern}`);
+      return text(args[Number(i)]);
+    }),
     startsWith: (a, b) => text(a).toLowerCase().startsWith(text(b).toLowerCase()),
   };
   let i = 0;
@@ -173,37 +180,44 @@ test('concurrency: a pull request replaces only its own runs, and no main or tag
   const cancel = value('cancel-in-progress');
 
   const repository = 'usharma123/stack';
-  const pr = (number, head, base, run, fork = false) => ({ github: {
+  // A run's context; `attempt` > 1 is a rerun, with its original's run ID and SHA.
+  const pr = (number, head, base, run, { fork = false, payload = true, attempt = 1 } = {}) => ({ github: {
     event_name: 'pull_request', ref: `refs/pull/${number}/merge`, ref_name: `${number}/merge`, head_ref: head, base_ref: base,
-    sha: `merge${run}`, run_id: String(run), repository,
-    event: { pull_request: { number, head: { ref: head, repo: { full_name: fork ? 'someone/stack' : repository } }, base: { ref: base } } },
+    sha: `merge${run}`, run_id: String(run), run_attempt: String(attempt), repository,
+    // GitHub documents that a fork's pull request event can arrive with an empty payload.
+    event: payload ? { pull_request: { number, head: { ref: head, repo: { full_name: fork ? 'someone/stack' : repository } }, base: { ref: base } } } : {},
   } });
-  const dispatch = (ref, sha, run) => ({ github: {
+  const dispatch = (ref, sha, run, attempt = 1) => ({ github: {
     event_name: 'workflow_dispatch', ref, ref_name: ref.replace(/^refs\/(heads|tags)\//, ''), head_ref: '', base_ref: '',
-    sha, run_id: String(run), repository, event: {},
+    sha, run_id: String(run), run_attempt: String(attempt), repository, event: {},
   } });
-  const push = (sha, run) => ({ github: {
-    event_name: 'push', ref: 'refs/heads/main', ref_name: 'main', head_ref: '', base_ref: '', sha, run_id: String(run), repository, event: {},
+  const push = (sha, run, attempt = 1) => ({ github: {
+    event_name: 'push', ref: 'refs/heads/main', ref_name: 'main', head_ref: '', base_ref: '', sha, run_id: String(run), run_attempt: String(attempt), repository, event: {},
   } });
 
   // [description, context, expected group class (same class = same group), cancels in progress]
   const cases = [
     ['PR 5 (topic into main)', pr(5, 'topic', 'main', 1), 'pr5', true],
     ['PR 5, a newer push', pr(5, 'topic', 'main', 2), 'pr5', true],
+    ['PR 5, a rerun of that push', pr(5, 'topic', 'main', 2, { attempt: 2 }), 'pr5', true],
     ['PR 6 (Topic into main: head differs only in case)', pr(6, 'Topic', 'main', 3), 'pr6', true],
     ['PR 7 (topic into Main: base differs only in case)', pr(7, 'topic', 'Main', 4), 'pr7', true],
     ['PR 8 (topic into another base)', pr(8, 'topic', 'release', 5), 'pr8', true],
-    ['PR 9 (a fork\'s topic into main)', pr(9, 'topic', 'main', 6, true), 'pr9', true],
-    ['PR 10 (a fork\'s main into main)', pr(10, 'main', 'main', 7, true), 'pr10', true],
+    ['PR 9 (a fork\'s topic into main)', pr(9, 'topic', 'main', 6, { fork: true }), 'pr9', true],
+    ['PR 10 (a fork\'s main into main)', pr(10, 'main', 'main', 7, { fork: true }), 'pr10', true],
+    ['PR 11 (a fork\'s, empty payload)', pr(11, 'topic', 'main', 40, { fork: true, payload: false }), 'pr11', true],
+    ['PR 12 (a fork\'s, empty payload)', pr(12, 'topic', 'main', 41, { fork: true, payload: false }), 'pr12', true],
     ['PR 50', pr(50, 'pr-5', 'main', 8), 'pr50', true],
     ['dispatch on topic', dispatch('refs/heads/topic', 'a', 10), 'dispatch-topic', true],
     ['dispatch on topic, newer', dispatch('refs/heads/topic', 'b', 11), 'dispatch-topic', true],
+    ['dispatch on Topic (case only: the same group, accepted)', dispatch('refs/heads/Topic', 'c', 16), 'dispatch-topic', true],
     ['dispatch on pr-5', dispatch('refs/heads/pr-5', 'a', 12), 'dispatch-pr-5', true],
     ['dispatch on 5', dispatch('refs/heads/5', 'a', 14), 'dispatch-5', true],
     ['dispatch on 20', dispatch('refs/heads/20', 'a', 15), 'dispatch-20', true],
     ['dispatch on Main (case only: treated as main)', dispatch('refs/heads/Main', 'a', 13), 'run13', false],
     ['main push at a', push('a', 20), 'run20', false],
     ['main push at a, another run', push('a', 21), 'run21', false],
+    ['main push at a, a rerun of run 21', push('a', 21, 2), 'run21', false],
     ['main push at b', push('b', 22), 'run22', false],
     ['main dispatch at a', dispatch('refs/heads/main', 'a', 23), 'run23', false],
     ['tag dispatch v0.1.28 at a', dispatch('refs/tags/v0.1.28', 'a', 30), 'run30', false],
