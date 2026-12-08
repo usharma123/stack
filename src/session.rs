@@ -953,7 +953,10 @@ fn service_specs(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>) -> 
                     .iter()
                     .filter_map(|role| Some((role.to_string(), *report.secondary_ports.get(&format!("{name}.{role}"))?)))
                     .collect();
-                let ready = declared.unwrap_or_else(|| supervisor::preset_ready(preset.name, port, &secondary));
+                let ready = match declared {
+                    Some(ready) => ready,
+                    None => supervisor::preset_ready(preset.name, port, &secondary)?,
+                };
                 (supervisor::preset_argv(preset.name, &dir, port, pinned, &secondary, Some(&crate::pgtemplate::root(&ctx.state)))?, ready, preset.stop_signal, Some(dir))
             }
             None => {

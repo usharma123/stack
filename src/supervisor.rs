@@ -52,6 +52,9 @@ pub const SUPERVISE: &str = "__supervise";
 /// The hidden argument that initialises a preset's data and runs its server:
 /// `stack __preset <preset> <data dir> <port> [<pinned version>] [<role>=<port>...] [templates=<dir>]`.
 pub const PRESET: &str = "__preset";
+/// The hidden argument that runs a preset's HTTP readiness check: `stack __http-probe <port>
+/// <path>` (see [`main_http_probe`]).
+pub const HTTP_PROBE: &str = "__http-probe";
 
 /// How long a service may take to stop after its stop signal before its group is killed.
 pub const STOP_GRACE: Duration = Duration::from_secs(10);
@@ -2761,14 +2764,73 @@ pub fn preset_exports(preset: &str, port: u16, secondary: &Secondary) -> Vec<(&'
 
 /// How the supervisor tells a preset's server is ready. Postgres and Redis: their port, since
 /// Stack then verifies each through its protocol; the others: the check mise's presets ran,
-/// against this checkout's own ports.
-pub fn preset_ready(preset: &str, port: u16, secondary: &Secondary) -> Ready {
+/// against this checkout's own ports. NATS's and SpiceDB's `curl -fsS` of their health
+/// endpoint is this executable's [`HTTP_PROBE`] mode, so no `curl` is needed; it stays a
+/// command run as a probe, so the spec keeps its layout and the check its bound.
+pub fn preset_ready(preset: &str, port: u16, secondary: &Secondary) -> Result<Ready> {
     let r = |name: &str| role(secondary, preset, name);
-    match preset {
+    let healthz = |port: u16| -> Result<Ready> {
+        let exe = std::env::current_exe().map_err(|e| StackError::new("start_failed", format!("cannot find the stack executable: {e}")))?;
+        let exe = exe.to_string_lossy();
+        Ok(Ready::Command { command: format!("'{}' {HTTP_PROBE} {port} /healthz", exe.replace('\'', r"'\''")) })
+    };
+    Ok(match preset {
         "cockroachdb" => Ready::Command { command: format!("cockroach sql --insecure --host=127.0.0.1:{port} -e 'SELECT 1'") },
-        "nats" => Ready::Command { command: format!("curl -fsS http://127.0.0.1:{}/healthz", r("monitor")) },
-        "spicedb" => Ready::Command { command: format!("curl -fsS http://127.0.0.1:{}/healthz", r("http")) },
+        "nats" => healthz(r("monitor"))?,
+        "spicedb" => healthz(r("http"))?,
         _ => Ready::Port { port },
+    })
+}
+
+/// How long one [`HTTP_PROBE`] check may take, connecting through reading the response: within
+/// [`READY_CMD_TIMEOUT`], so it answers before the supervisor would kill it.
+const HTTP_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+/// Bytes of a health response's body an [`HTTP_PROBE`] check reads at most; the rest is left.
+const HTTP_PROBE_BODY_LIMIT: u64 = 64 * 1024;
+
+/// Whether `GET http://127.0.0.1:<port><path>` answers within `timeout`, as `curl -fsS` (no
+/// `-L`) of that URL succeeds: a status below 400 (a redirect is an answer, never followed) and
+/// a body read without error (up to [`HTTP_PROBE_BODY_LIMIT`]). Loopback only, and no proxy,
+/// whatever the environment names.
+fn http_ready(port: u16, path: &str, timeout: Duration) -> std::result::Result<(), String> {
+    if !path.starts_with('/') {
+        return Err(format!("{path:?} is not an absolute path"));
+    }
+    let url = format!("http://127.0.0.1:{port}{path}");
+    // As for registry requests (see `oci::Client`): no proxy, no redirects, statuses read here.
+    let config = ureq::Agent::config_builder()
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .proxy(None)
+        .timeout_global(Some(timeout))
+        .build();
+    let agent = ureq::Agent::new_with_config(config);
+    let response = agent.get(&url).call().map_err(|e| format!("{url}: {e}"))?;
+    let status = response.status().as_u16();
+    if status >= 400 {
+        return Err(format!("{url}: the server answered HTTP {status}"));
+    }
+    std::io::copy(&mut response.into_body().into_reader().take(HTTP_PROBE_BODY_LIMIT), &mut std::io::sink()).map_err(|e| format!("{url}: {e}"))?;
+    Ok(())
+}
+
+/// `stack __http-probe <port> <path>`: exits 0 when [`http_ready`] passes, else 1 with why on
+/// stderr (2 for a usage error).
+pub fn main_http_probe(args: &[std::ffi::OsString]) -> i32 {
+    let [port, path] = args else {
+        eprintln!("usage: stack {HTTP_PROBE} <port> <path>");
+        return 2;
+    };
+    let (Some(port), Some(path)) = (port.to_str().and_then(|p| p.parse::<u16>().ok()), path.to_str()) else {
+        eprintln!("usage: stack {HTTP_PROBE} <port> <path>");
+        return 2;
+    };
+    match http_ready(port, path, HTTP_PROBE_TIMEOUT) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("stack: {e}");
+            1
+        }
     }
 }
 
@@ -3692,12 +3754,15 @@ mod tests {
         assert_eq!((pg["PGHOST"].as_str(), pg["PGPORT"].as_str(), pg["PGUSER"].as_str()), ("127.0.0.1", "25085", "postgres"));
         assert_eq!(preset_exports("redis", 25282, &none), vec![("REDIS_URL", "redis://127.0.0.1:25282".to_string())]);
         assert!(preset_exports("custom", 1, &none).is_empty());
-        assert_eq!(preset_ready("redis", 9, &none), Ready::Port { port: 9 });
-        assert!(matches!(preset_ready("nats", 9, &none), Ready::Command { .. }));
+        assert_eq!(preset_ready("redis", 9, &none).unwrap(), Ready::Port { port: 9 });
+        assert!(matches!(preset_ready("nats", 9, &none).unwrap(), Ready::Command { .. }));
         assert_eq!(server_args("postgres", "/d", 5, &none), vec!["-D", "/d", "-p", "5", "-h", "127.0.0.1", "-k", ""]);
         // The further ports are the checkout's own.
         let own: Secondary = [("monitor".to_string(), 21001), ("http".to_string(), 21002), ("metrics".to_string(), 21003)].into_iter().collect();
-        assert_eq!(preset_ready("nats", 9, &own), Ready::Command { command: "curl -fsS http://127.0.0.1:21001/healthz".into() });
+        let exe = std::env::current_exe().unwrap();
+        let probe = |port: u16| Ready::Command { command: format!("'{}' {HTTP_PROBE} {port} /healthz", exe.display()) };
+        assert_eq!(preset_ready("nats", 9, &own).unwrap(), probe(21001));
+        assert_eq!(preset_ready("spicedb", 9, &own).unwrap(), probe(21002));
         assert!(server_args("nats", "/d", 9, &own).contains(&"21001".to_string()));
         let spice = server_args("spicedb", "/d", 9, &own);
         assert!(spice.contains(&"127.0.0.1:21002".to_string()) && spice.contains(&"127.0.0.1:21003".to_string()), "{spice:?}");
@@ -4365,5 +4430,101 @@ mod tests {
         fs::remove_file(&older).unwrap();
         let read = read_after(dir.path(), "db", at_c, 100, LOGS_LIMIT).unwrap();
         assert!(read.records.is_empty() && read.pos == Some(at_c) && read.gap.is_none());
+    }
+
+    // ---- the preset HTTP readiness check ([`http_ready`]) ----
+
+    /// A loopback server that answers one connection with `answer` after `delay`; the request
+    /// head it read.
+    fn http_server(delay: Duration, answer: impl Into<String>) -> (u16, std::thread::JoinHandle<String>) {
+        let answer = answer.into();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") && conn.read(&mut byte).unwrap_or(0) == 1 {
+                head.push(byte[0]);
+            }
+            std::thread::sleep(delay);
+            let _ = conn.write_all(answer.as_bytes());
+            String::from_utf8_lossy(&head).into_owned()
+        });
+        (port, server)
+    }
+
+    #[test]
+    fn http_probe_passes_on_a_success_status() {
+        let (port, server) = http_server(Duration::ZERO, "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok");
+        assert_eq!(http_ready(port, "/healthz", Duration::from_secs(5)), Ok(()));
+        let head = server.join().unwrap();
+        assert!(head.starts_with("GET /healthz HTTP/1.1\r\n"), "{head:?}");
+        assert!(head.to_ascii_lowercase().contains(&format!("host: 127.0.0.1:{port}\r\n")), "{head:?}");
+    }
+
+    #[test]
+    fn http_probe_fails_when_nothing_listens() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        assert!(http_ready(port, "/healthz", Duration::from_secs(5)).is_err());
+        assert_eq!(main_http_probe(&[port.to_string().into(), "/healthz".into()]), 1);
+        assert_eq!(main_http_probe(&[port.to_string().into()]), 2);
+        assert_eq!(main_http_probe(&["port".into(), "/healthz".into()]), 2);
+    }
+
+    #[test]
+    fn http_probe_fails_on_an_error_status_and_takes_a_redirect_as_an_answer() {
+        // As `curl -f`: 400 and above fail.
+        for answer in ["HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\r\n", "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n"] {
+            let (port, server) = http_server(Duration::ZERO, answer);
+            let e = http_ready(port, "/healthz", Duration::from_secs(5)).unwrap_err();
+            assert!(e.contains(&answer[9..12]), "{e}");
+            server.join().unwrap();
+        }
+        // As `curl` without `-L`: a redirect is an answer, and where it points is never asked.
+        let elsewhere = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        elsewhere.set_nonblocking(true).unwrap();
+        let answer = format!("HTTP/1.1 302 Found\r\nlocation: http://127.0.0.1:{}/healthz\r\ncontent-length: 0\r\n\r\n", elsewhere.local_addr().unwrap().port());
+        let (port, server) = http_server(Duration::ZERO, answer);
+        assert_eq!(http_ready(port, "/healthz", Duration::from_secs(5)), Ok(()));
+        server.join().unwrap();
+        assert!(matches!(elsewhere.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+    }
+
+    #[test]
+    fn http_probe_gives_up_at_its_timeout() {
+        let (port, _server) = http_server(Duration::from_secs(3), "HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
+        let start = Instant::now();
+        assert!(http_ready(port, "/healthz", Duration::from_millis(300)).is_err());
+        assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+        assert!(HTTP_PROBE_TIMEOUT < READY_CMD_TIMEOUT);
+    }
+
+    /// Run again as a child with every proxy variable naming a server of its own: the check
+    /// still goes straight to the port, and the proxy is never contacted.
+    #[test]
+    fn http_probe_ignores_proxy_variables() {
+        const CHILD: &str = "STACK_TEST_HTTP_PROBE_PORT";
+        if let Some(port) = std::env::var_os(CHILD) {
+            let port: u16 = port.to_str().unwrap().parse().unwrap();
+            assert_eq!(http_ready(port, "/healthz", Duration::from_secs(2)), Ok(()));
+            return;
+        }
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_url = format!("http://127.0.0.1:{}", proxy.local_addr().unwrap().port());
+        let (port, server) = http_server(Duration::ZERO, "HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
+        let name = format!("{}::http_probe_ignores_proxy_variables", module_path!().split_once("::").unwrap().1);
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args([name.as_str(), "--exact", "--test-threads=1"]).env(CHILD, port.to_string());
+        for var in ["http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"] {
+            child.env(var, &proxy_url);
+        }
+        child.env_remove("no_proxy").env_remove("NO_PROXY");
+        let out = child.output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+        assert!(server.join().unwrap().starts_with("GET /healthz "));
+        proxy.set_nonblocking(true).unwrap();
+        assert!(matches!(proxy.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
     }
 }

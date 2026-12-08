@@ -452,14 +452,16 @@ fn before_separator(words: &[String]) -> &[String] {
 }
 
 fn main() -> ExitCode {
-    // Stack's own supervisor and preset runner: hidden modes of this binary, dispatched before
-    // anything else runs (the supervisor forks, which needs a process with one thread).
+    // Stack's own supervisor, preset runner and preset HTTP probe: hidden modes of this binary,
+    // dispatched before anything else runs (the supervisor forks, which needs a process with one
+    // thread).
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     match args.get(1).and_then(|a| a.to_str()) {
         Some(stack::supervisor::SUPERVISE) if args.len() == 3 => {
             return ExitCode::from(stack::supervisor::main_supervise(std::path::Path::new(&args[2])) as u8);
         }
         Some(stack::supervisor::PRESET) => return ExitCode::from(stack::supervisor::main_preset(&args[2..]).clamp(0, 255) as u8),
+        Some(stack::supervisor::HTTP_PROBE) => return ExitCode::from(stack::supervisor::main_http_probe(&args[2..]).clamp(0, 255) as u8),
         _ => {}
     }
     update_call(|_| {});

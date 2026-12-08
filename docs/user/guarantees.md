@@ -14,8 +14,9 @@ differs.
   an [identity probe](identity-probes.md)), are not covered by snapshots, and run in development
   modes: CockroachDB `--insecure`, SpiceDB with a fixed development preshared key and an
   in-memory datastore (its data does not survive a restart). Their arguments, readiness checks
-  and variables may change in any release. NATS's and SpiceDB's readiness checks run `curl`,
-  which must be on `PATH`.
+  and variables may change in any release. NATS's and SpiceDB's readiness checks are an HTTP
+  request Stack makes itself to their health endpoint on loopback (no proxy, no redirects
+  followed), so they need no `curl`.
 - **Services of your own** (`run = ...`) are checked for liveness only unless they declare an
   identity probe, and labelled that way.
 - **Platforms.** macOS 13+ and Linux on x64 and arm64; Windows is not supported. Where a
