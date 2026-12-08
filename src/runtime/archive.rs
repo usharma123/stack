@@ -8,6 +8,8 @@
 //!   sticky bits dropped), directories, symbolic links that resolve inside the tree, and hard
 //!   links to a file already extracted into it.
 //! - **Refused:** absolute paths and `..` components (in entry names and hard-link targets),
+//!   hard links to an entry that comes later in the archive (a forward hard link: writers put
+//!   the file first, and accepting one would mean holding the link until its target appears),
 //!   symbolic links that are absolute, climb out lexically or, once everything is unpacked,
 //!   climb above the tree at any step of their resolution or resolve nowhere
 //!   ([`Extractor::finish`], [`resolve`]), anything written through a link or onto an existing
@@ -19,9 +21,13 @@
 //!
 //! The tar reader runs in raw mode: GNU long-name and long-link records and PAX extended headers
 //! are read here, each held to [`MAX_METADATA`] bytes, rather than buffered whole by the reader.
-//! A name described two ways (a GNU long name and a PAX `path`, or a key given twice), a PAX
-//! `size` that disagrees with its header and GNU sparse records are refused, so no other tar
-//! reader can see a different archive in the same bytes.
+//! PAX bodies are read record by record by their length fields, as POSIX defines them; a body
+//! that is not all well-formed records is refused. A name given two different ways (a GNU long
+//! name and a PAX `path` that disagree; agreeing ones are fine) or a key given twice, a PAX
+//! `size` that disagrees with its header, a base-256 size wider than 64 bits, GNU sparse
+//! records, and a global PAX header that sets `path`, `linkpath`, `size` or a sparse key are
+//! refused, so no other tar reader can see a different archive in the same bytes. Other global
+//! keys (`comment`, times, owners) are ignored.
 //!
 //! Several archives may be unpacked into one tree (a toolchain's components); links are checked
 //! once all are in, when [`Extractor::finish`] is called.
@@ -232,6 +238,12 @@ impl Extractor {
         for entry in archive.entries()?.raw(true) {
             let mut entry = entry?;
             self.count_entry()?;
+            // A base-256 size (high bit set) whose value needs more than the 64 bits the reader
+            // keeps: refused, since the reader would silently drop the high bytes.
+            let size_field = &entry.header().as_old().size;
+            if size_field[0] & 0x80 != 0 && (size_field[0] != 0x80 || size_field[1..4].iter().any(|b| *b != 0)) {
+                return refused("archive has an entry whose size does not fit in 64 bits");
+            }
             let kind = entry.header().entry_type();
             if let Some(what) = Pending::record_kind(kind) {
                 let size = entry.size();
@@ -423,16 +435,22 @@ impl Pending {
         self.name.is_none() && self.link.is_none() && self.pax.is_none()
     }
 
-    /// Keeps a record for the next entry. A global header says nothing Stack uses (it is
-    /// bounded and read like the others, then dropped).
+    /// Keeps a record for the next entry. A global header is parsed and checked (it may not
+    /// set anything that shapes extraction), then dropped.
     fn record(&mut self, kind: tar::EntryType, what: &str, body: Vec<u8>) -> Result<(), Error> {
         let slot = if kind.is_gnu_longname() {
             &mut self.name
         } else if kind.is_gnu_longlink() {
             &mut self.link
         } else if kind.is_pax_local_extensions() {
+            pax_records(&body, what)?;
             &mut self.pax
         } else {
+            for (key, _) in pax_records(&body, what)? {
+                if shapes_extraction(key) {
+                    return refused(format!("archive's PAX global header sets {}, which would apply to every entry after it", String::from_utf8_lossy(key)));
+                }
+            }
             return Ok(());
         };
         if slot.is_some() {
@@ -448,17 +466,18 @@ impl Pending {
         let mut name = self.name.take().map(trim_nul);
         let mut link = self.link.take().map(trim_nul);
         if let Some(pax) = self.pax.take() {
-            let (mut path_set, mut link_set, mut size_set) = (false, false, false);
-            for ext in tar::PaxExtensions::new(&pax) {
-                let ext = ext.map_err(|_| Error::Refused("archive has a malformed PAX extended header".into()))?;
-                let (key, value) = (ext.key_bytes(), ext.value_bytes());
-                let (slot, set, field) = match key {
-                    b"path" => (&mut name, &mut path_set, "path"),
-                    b"linkpath" => (&mut link, &mut link_set, "linkpath"),
+            let mut seen: Vec<&[u8]> = Vec::new();
+            for (key, value) in pax_records(&pax, "PAX extended header")? {
+                if shapes_extraction(key) {
+                    if seen.contains(&key) {
+                        return refused(format!("archive's PAX extended header gives {} twice", String::from_utf8_lossy(key)));
+                    }
+                    seen.push(key);
+                }
+                let (slot, field) = match key {
+                    b"path" => (&mut name, "path"),
+                    b"linkpath" => (&mut link, "linkpath"),
                     b"size" => {
-                        if std::mem::replace(&mut size_set, true) {
-                            return refused("archive's PAX extended header gives size twice");
-                        }
                         // The reader runs raw and moves on by the header's size, so a PAX size
                         // that differs would split the archive differently from other readers.
                         if std::str::from_utf8(value).ok().and_then(|v| v.parse::<u64>().ok()) != Some(size) {
@@ -469,10 +488,14 @@ impl Pending {
                     k if k.starts_with(b"GNU.sparse") => return refused("archive has a GNU sparse entry, which a tool archive may not hold"),
                     _ => continue,
                 };
-                if std::mem::replace(set, true) || slot.is_some() {
-                    return refused(format!("archive gives an entry's {field} twice (PAX and GNU records)"));
+                // A GNU record and a PAX record may both name the entry, as some writers do,
+                // but only if they agree.
+                match slot {
+                    Some(given) if given.as_slice() != value => {
+                        return refused(format!("archive gives an entry's {field} two different ways (PAX and GNU records)"));
+                    }
+                    _ => *slot = Some(value.to_vec()),
                 }
-                *slot = Some(value.to_vec());
             }
         }
         let name = name.unwrap_or_else(|| header.path_bytes().into_owned());
@@ -485,6 +508,41 @@ impl Pending {
         };
         Ok((path(name)?, link.map(path).transpose()?))
     }
+}
+
+/// Whether a PAX key changes what is extracted or where: `path`, `linkpath`, `size` and the GNU
+/// sparse keys. Times, owners, `comment`, character sets and vendor keys (extended attributes,
+/// which Stack does not apply) do not.
+fn shapes_extraction(key: &[u8]) -> bool {
+    matches!(key, b"path" | b"linkpath" | b"size") || key.starts_with(b"GNU.sparse")
+}
+
+/// The `(key, value)` records of a PAX header body, read by their length fields as POSIX defines
+/// them: `<length> <key>=<value>\n`, the decimal length counting the whole record, so a value
+/// may hold newlines. The whole body must be records; an empty, short, unterminated or
+/// keyless record is refused.
+fn pax_records<'a>(body: &'a [u8], what: &str) -> Result<Vec<(&'a [u8], &'a [u8])>, Error> {
+    let bad = || Error::Refused(format!("archive has a malformed {what}"));
+    let mut records = Vec::new();
+    let mut rest = body;
+    while !rest.is_empty() {
+        let space = rest.iter().position(|b| *b == b' ').ok_or_else(bad)?;
+        let digits = &rest[..space];
+        if digits.is_empty() || digits.len() > 19 || digits[0] == b'0' || !digits.iter().all(u8::is_ascii_digit) {
+            return Err(bad());
+        }
+        let len: usize = std::str::from_utf8(digits).ok().and_then(|d| d.parse().ok()).ok_or_else(bad)?;
+        // At least `<digits> k=\n`.
+        if len > rest.len() || len < space + 4 {
+            return Err(bad());
+        }
+        let (record, after) = rest.split_at(len);
+        let Some(pair) = record[space + 1..].strip_suffix(b"\n") else { return Err(bad()) };
+        let eq = pair.iter().position(|b| *b == b'=').filter(|eq| *eq > 0).ok_or_else(bad)?;
+        records.push((&pair[..eq], &pair[eq + 1..]));
+        rest = after;
+    }
+    Ok(records)
 }
 
 /// A GNU long-name record's text without the NULs that end it.
@@ -545,6 +603,10 @@ fn steps(path: &Path) -> Result<Vec<Step>, Error> {
 /// to `../<the tree's own name>/x` resolves inside by the end, through a directory that is not
 /// the tree's). Returns the path, relative to `root`, of the file or directory reached.
 ///
+/// The walk is for containment. The path as given must also resolve under the filesystem's own
+/// rules, which a component walk cannot see in full: `tool/` or `tool/.` where `tool` is a file,
+/// a target written with a trailing slash, the kernel's own link limit.
+///
 /// The tree must be one nothing else is changing (a staging tree, a sealed entry).
 pub(crate) fn resolve(root: &Path, rel: &Path) -> Result<PathBuf, Error> {
     let mut todo = steps(rel)?;
@@ -582,6 +644,15 @@ pub(crate) fn resolve(root: &Path, rel: &Path) -> Result<PathBuf, Error> {
                 }
             }
         }
+    }
+    // The walk above reads paths by their components, which drop a trailing `/` or `/.`; the
+    // kernel reads those as "must be a directory". So the path, exactly as given (and every link
+    // target on the way, exactly as written), must also resolve as the filesystem resolves it.
+    if let Err(e) = fs::metadata(root.join(rel)) {
+        return match e.kind() {
+            std::io::ErrorKind::PermissionDenied => Err(e.into()),
+            _ => refused(format!("does not resolve inside the extracted tree as the filesystem reads it ({e})")),
+        };
     }
     Ok(at)
 }

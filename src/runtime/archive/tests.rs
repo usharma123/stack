@@ -10,6 +10,8 @@ enum E<'a> {
     Kind(&'a str, tar::EntryType),
     /// A metadata record (GNU long name or link, PAX header) with this body.
     Meta(tar::EntryType, &'a [u8]),
+    /// An empty regular file whose header's size field holds these bytes.
+    Sized(&'a str, [u8; 12], &'a [u8]),
 }
 
 fn tar_gz(entries: &[E]) -> Vec<u8> {
@@ -23,6 +25,7 @@ fn tar_gz(entries: &[E]) -> Vec<u8> {
             E::Hard(name, target) => (name, tar::EntryType::Link, 0o644, b"", Some(target)),
             E::Kind(name, kind) => (name, kind, 0o644, b"", None),
             E::Meta(kind, body) => ("././@LongLink", kind, 0o644, body, None),
+            E::Sized(name, _, body) => (name, tar::EntryType::Regular, 0o644, body, None),
         };
         header.as_old_mut().name[..name.len()].copy_from_slice(name.as_bytes());
         if let Some(link) = link {
@@ -31,6 +34,9 @@ fn tar_gz(entries: &[E]) -> Vec<u8> {
         header.set_entry_type(kind);
         header.set_mode(mode);
         header.set_size(body.len() as u64);
+        if let E::Sized(_, size, _) = *entry {
+            header.as_old_mut().size = size;
+        }
         header.set_cksum();
         builder.append(&header, body).unwrap();
     }
@@ -345,7 +351,7 @@ fn long_names_and_pax_paths_are_honoured_and_never_ambiguous() {
     let path = pax(&[("path", "b")]);
     let name = b"a\0".to_vec();
     // One name two ways, or twice.
-    refused_with(&[E::Meta(tar::EntryType::GNULongName, &name), E::Meta(tar::EntryType::XHeader, &path), E::File("f", 0o644, b"x")], "path twice");
+    refused_with(&[E::Meta(tar::EntryType::GNULongName, &name), E::Meta(tar::EntryType::XHeader, &path), E::File("f", 0o644, b"x")], "path two different ways");
     refused_with(&[E::Meta(tar::EntryType::XHeader, &pax(&[("path", "a"), ("path", "b")])), E::File("f", 0o644, b"x")], "path twice");
     refused_with(&[E::Meta(tar::EntryType::GNULongName, &name), E::Meta(tar::EntryType::GNULongName, &name), E::File("f", 0o644, b"x")], "two GNU long-name records");
     // A PAX size other than the header's: other readers would split the archive elsewhere.
@@ -357,4 +363,80 @@ fn long_names_and_pax_paths_are_honoured_and_never_ambiguous() {
     // A matching PAX size is fine.
     let (_dir, result) = extract(&[E::Meta(tar::EntryType::XHeader, &pax(&[("size", "1")])), E::File("f", 0o644, b"x")]);
     result.unwrap();
+}
+
+#[test]
+fn pax_bodies_are_read_by_record_length() {
+    // A value may hold a newline: the length says where the record ends.
+    let (dir, result) = extract(&[E::Meta(tar::EntryType::XHeader, &pax(&[("path", "odd\nname"), ("comment", "a\nb")])), E::File("f", 0o644, b"x")]);
+    result.unwrap();
+    assert_eq!(fs::read(dir.path().join("odd\nname")).unwrap(), b"x");
+    // The whole body must be records: nothing empty, short, keyless or left over.
+    let good = pax(&[("path", "a")]);
+    for (label, body) in [
+        ("an empty record after a good one", [good.clone(), b"\n".to_vec()].concat()),
+        ("a length past the body", b"99 path=a\n".to_vec()),
+        ("a length too short", b"3 a\n".to_vec()),
+        ("no key", b"6 =ab\n".to_vec()),
+        ("no newline at the end", b"9 path=ab".to_vec()),
+        ("a length with a leading zero", b"010 path=a\n".to_vec()),
+        ("no length", b" path=a\n".to_vec()),
+    ] {
+        let (_dir, result) = extract(&[E::Meta(tar::EntryType::XHeader, &body), E::File("f", 0o644, b"x")]);
+        assert!(matches!(result, Err(Error::Refused(ref why)) if why.contains("malformed PAX extended header")), "{label}: {result:?}");
+    }
+    let (_dir, result) = extract(&[E::Meta(tar::EntryType::XGlobalHeader, b"garbage"), E::File("f", 0o644, b"x")]);
+    assert!(matches!(result, Err(Error::Refused(ref why)) if why.contains("malformed PAX global header")), "{result:?}");
+}
+
+#[test]
+fn global_pax_headers_may_not_shape_extraction() {
+    // Harmless keys (Git writes a `comment` with the commit) are read and ignored.
+    let harmless = pax(&[("comment", "52d4f2e"), ("mtime", "1700000000"), ("uname", "root")]);
+    let (dir, result) = extract(&[E::Meta(tar::EntryType::XGlobalHeader, &harmless), E::File("f", 0o644, b"x")]);
+    result.unwrap();
+    assert!(dir.path().join("f").is_file());
+    for key in ["path", "linkpath", "size", "GNU.sparse.size"] {
+        let body = pax(&[(key, "1")]);
+        refused_with(&[E::Meta(tar::EntryType::XGlobalHeader, &body), E::File("f", 0o644, b"x")], &format!("global header sets {key}"));
+    }
+}
+
+#[test]
+fn an_agreeing_gnu_and_pax_name_is_accepted() {
+    let name = b"pkg/tool\0".to_vec();
+    let path = pax(&[("path", "pkg/tool")]);
+    let (dir, result) = extract(&[E::Meta(tar::EntryType::GNULongName, &name), E::Meta(tar::EntryType::XHeader, &path), E::File("ignored", 0o755, b"x")]);
+    result.unwrap();
+    assert!(dir.path().join("pkg/tool").is_file());
+}
+
+#[test]
+fn a_base_256_size_wider_than_64_bits_is_refused() {
+    let mut fits = [0u8; 12];
+    fits[0] = 0x80;
+    fits[11] = 1;
+    let (dir, result) = extract(&[E::Sized("one", fits, b"x")]);
+    result.unwrap();
+    assert_eq!(fs::read(dir.path().join("one")).unwrap(), b"x");
+    // The reader keeps only the last 8 bytes: these would read as a size of 0 or 1.
+    let mut wide = fits;
+    wide[3] = 1;
+    refused_with(&[E::Sized("wide", wide, b"x")], "does not fit in 64 bits");
+    // GNU's negative form: the marker byte is all ones.
+    let mut negative = [0u8; 12];
+    negative[0] = 0xff;
+    refused_with(&[E::Sized("negative", negative, b"")], "does not fit in 64 bits");
+}
+
+#[test]
+fn a_trailing_slash_target_must_be_a_directory() {
+    // Components drop the slash; the filesystem does not: `tool/` on a file does not open.
+    refused_with(&[E::File("tool", 0o755, b"x"), E::Link("a", "tool/")], "as the filesystem reads it");
+    refused_with(&[E::File("tool", 0o755, b"x"), E::Link("a", "tool/.")], "as the filesystem reads it");
+    let (dir, result) = extract(&[E::Dir("lib/"), E::File("lib/f", 0o644, b"x"), E::Link("l", "lib/")]);
+    result.unwrap();
+    assert_eq!(fs::read(dir.path().join("l/f")).unwrap(), b"x");
+    assert!(resolve(dir.path(), Path::new("lib/f/")).is_err(), "a path given with a trailing slash too");
+    assert_eq!(resolve(dir.path(), Path::new("lib/")).unwrap(), Path::new("lib"));
 }
