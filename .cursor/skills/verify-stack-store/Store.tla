@@ -3,24 +3,30 @@
 EXTENDS Naturals, FiniteSets
 CONSTANTS Installers, Faults
 
-ASSUME Faults \subseteq {"SkipHash", "TrustReceipt", "NoLock", "NoRecheck", "PublishBeforeReceipt", "NoSweep"}
+ASSUME Faults \subseteq {"SkipHash", "NoLock", "NoRecheck", "SealAfterPublish", "NoSweep",
+                         "LookupIgnoresSeal", "VerifyTrustsReceipt"}
 
 VARIABLES
     pc,          \* each install's step
     holder,      \* who holds the entry's flock (0: no one)
-    stage,       \* each install's staging directory: "none", "partial" (downloading, unpacking), "complete" (sealed, receipt written)
+    stage,       \* each install's stage (a hidden sibling of the entry): "none", "partial"
+                 \* (downloading, unpacking), "sealed" (read-only, manifest and receipt written)
     dl,          \* what each install downloaded: "none", "good", "bad" (fails the size or digest in stack.lock)
-    entry,       \* the entry directory: "absent", "valid", "bad" (unpacked from a bad download), "tampered"
-    receipt,     \* the entry holds its receipt
+    entry,       \* what was published at the entry's path: "absent", "valid", "bad" (unpacked from a bad download)
+    sealed,      \* the entry is sealed: top directory 0555, manifest and read-only receipt in it
+    changed,     \* the entry's content differs from its manifest (an edit after publication)
     extracted,   \* installs that unpacked an artifact
-    tampered,    \* the entry was changed after install (at most once)
-    usedTampered,  \* some lookup handed out a tampered entry
-    falseRefusal   \* some lookup refused an entry no one changed
+    tampered,    \* someone changed the entry (at most once)
+    returnedUnsealed,       \* some lookup or verify handed out an entry that was not sealed
+    verifiedChanged,        \* some verify handed out an entry whose content differs from its manifest
+    lookupReturnedChanged   \* some lookup handed out such an entry (allowed: see LookupMissesResealedEdit)
 
-vars == <<pc, holder, stage, dl, entry, receipt, extracted, tampered, usedTampered, falseRefusal>>
+vars == <<pc, holder, stage, dl, entry, sealed, changed, extracted, tampered,
+          returnedUnsealed, verifiedChanged, lookupReturnedChanged>>
+verdicts == <<returnedUnsealed, verifiedChanged, lookupReturnedChanged>>
 
-Live == {"check", "wantlock", "recheck", "download", "seal", "publish", "receipt"}
-Building == {"seal", "publish", "receipt"}
+Live == {"check", "wantlock", "recheck", "download", "seal", "publish", "sealing"}
+Building == {"seal", "publish"}
 
 Init ==
     /\ pc = [i \in Installers |-> "check"]
@@ -28,45 +34,56 @@ Init ==
     /\ stage = [i \in Installers |-> "none"]
     /\ dl = [i \in Installers |-> "none"]
     /\ entry = "absent"
-    /\ receipt = FALSE
+    /\ sealed = FALSE
+    /\ changed = FALSE
     /\ extracted = {}
     /\ tampered = FALSE
-    /\ usedTampered = FALSE
-    /\ falseRefusal = FALSE
+    /\ returnedUnsealed = FALSE
+    /\ verifiedChanged = FALSE
+    /\ lookupReturnedChanged = FALSE
 
-\* `Store::check`: the receipt must be there and name the key, and the tree digest must be the
-\* one it records. A tree unpacked from a bad download has its own digest recorded, so only the
-\* install's check of the download keeps it out. "TrustReceipt" skips the tree digest.
-Accepts == /\ entry \in {"valid", "bad"} \/ (entry = "tampered" /\ "TrustReceipt" \in Faults)
-           /\ receipt
+\* `Store::lookup`: a real directory sealed 0555, with a read-only regular receipt naming this key
+\* and identity. Walks nothing, so an edit resealed by the owner passes. "LookupIgnoresSeal"
+\* accepts whatever directory is there.
+LookupAccepts == entry # "absent" /\ (sealed \/ "LookupIgnoresSeal" \in Faults)
 
-\* A lookup's verdict, recorded: an accepted tampered entry, or a refused entry no one changed.
+\* `Store::verify`: lookup, then the tree against the manifest. A tree unpacked from a bad
+\* download has its own manifest, so only the install's check of the download keeps it out.
+\* "VerifyTrustsReceipt" stops at lookup.
+VerifyAccepts == LookupAccepts /\ (~changed \/ "VerifyTrustsReceipt" \in Faults)
+
+\* A lookup's or a verify's verdict, recorded.
 Looked ==
-    /\ usedTampered' = (usedTampered \/ (Accepts /\ entry = "tampered"))
-    /\ falseRefusal' = (falseRefusal \/ (~Accepts /\ entry \in {"valid", "bad"}))
+    /\ returnedUnsealed' = (returnedUnsealed \/ (LookupAccepts /\ ~sealed))
+    /\ lookupReturnedChanged' = (lookupReturnedChanged \/ (LookupAccepts /\ changed))
+    /\ UNCHANGED verifiedChanged
+Verified ==
+    /\ returnedUnsealed' = (returnedUnsealed \/ (VerifyAccepts /\ ~sealed))
+    /\ verifiedChanged' = (verifiedChanged \/ (VerifyAccepts /\ changed))
+    /\ UNCHANGED lookupReturnedChanged
 
 Release(i) == holder' = IF holder = i THEN 0 ELSE holder
 
-\* `Store::install`'s first `check`, without the lock.
+\* `Store::install`'s first look (`Check::Lookup`), without the lock.
 Check(i) ==
     /\ pc[i] = "check"
-    /\ pc' = [pc EXCEPT ![i] = IF Accepts THEN "done" ELSE IF entry = "absent" THEN "wantlock" ELSE "failed"]
+    /\ pc' = [pc EXCEPT ![i] = IF LookupAccepts THEN "done" ELSE IF entry = "absent" THEN "wantlock" ELSE "failed"]
     /\ Looked
-    /\ UNCHANGED <<holder, stage, dl, entry, receipt, extracted, tampered>>
+    /\ UNCHANGED <<holder, stage, dl, entry, sealed, changed, extracted, tampered>>
 
 \* `lock.lock_exclusive()` on locks/<...>.lock. "NoLock" takes nothing.
 Lock(i) ==
     /\ pc[i] = "wantlock"
     /\ IF "NoLock" \in Faults THEN UNCHANGED holder ELSE holder = 0 /\ holder' = i
     /\ pc' = [pc EXCEPT ![i] = "recheck"]
-    /\ UNCHANGED <<stage, dl, entry, receipt, extracted, tampered, usedTampered, falseRefusal>>
+    /\ UNCHANGED <<stage, dl, entry, sealed, changed, extracted, tampered, verdicts>>
 
-\* The `check` under the lock; then `sweep_staging` and `Staging::new`. "NoRecheck" goes
-\* straight to building; "NoSweep" leaves what dead installs staged.
+\* The look under the lock; then `sweep` of the entry's directory and `Scratch::new` for the
+\* stage. "NoRecheck" goes straight to building; "NoSweep" leaves what dead installs staged.
 Recheck(i) ==
     /\ pc[i] = "recheck"
     /\ IF "NoRecheck" \notin Faults /\ entry # "absent"
-       THEN /\ pc' = [pc EXCEPT ![i] = IF Accepts THEN "done" ELSE "failed"]
+       THEN /\ pc' = [pc EXCEPT ![i] = IF LookupAccepts THEN "done" ELSE "failed"]
             /\ Looked
             /\ Release(i)
             /\ UNCHANGED stage
@@ -75,11 +92,11 @@ Recheck(i) ==
                            IF j = i THEN "partial"
                            ELSE IF pc[j] = "dead" /\ "NoSweep" \notin Faults THEN "none"
                            ELSE stage[j]]
-            /\ UNCHANGED <<holder, usedTampered, falseRefusal>>
-    /\ UNCHANGED <<dl, entry, receipt, extracted, tampered>>
+            /\ UNCHANGED <<holder, verdicts>>
+    /\ UNCHANGED <<dl, entry, sealed, changed, extracted, tampered>>
 
 \* `fetch::download` checks the size and digest before `Extractor::add` unpacks a byte; a bad
-\* download fails the install and its staging is removed. "SkipHash" unpacks it anyway.
+\* download fails the install and its stage is removed. "SkipHash" unpacks it anyway.
 Download(i) ==
     /\ pc[i] = "download"
     /\ \E got \in {"good", "bad"}:
@@ -92,66 +109,70 @@ Download(i) ==
             ELSE /\ pc' = [pc EXCEPT ![i] = "seal"]
                  /\ extracted' = extracted \cup {i}
                  /\ UNCHANGED <<stage, holder>>
-    /\ UNCHANGED <<entry, receipt, tampered, usedTampered, falseRefusal>>
+    /\ UNCHANGED <<entry, sealed, changed, tampered, verdicts>>
 
-\* `seal`, `tree_digest` and `write_receipt` in staging. "PublishBeforeReceipt" renames first and
-\* writes the receipt into the published entry after.
+\* `seal`, `manifest`, `write_sealed` (manifest, then the flushed receipt) and the top
+\* directory's chmod, all in the stage. "SealAfterPublish" renames first and seals the published
+\* entry after, as the code did before.
 Seal(i) ==
     /\ pc[i] = "seal"
-    /\ IF "PublishBeforeReceipt" \in Faults
+    /\ IF "SealAfterPublish" \in Faults
        THEN UNCHANGED stage
-       ELSE stage' = [stage EXCEPT ![i] = "complete"]
+       ELSE stage' = [stage EXCEPT ![i] = "sealed"]
     /\ pc' = [pc EXCEPT ![i] = "publish"]
-    /\ UNCHANGED <<holder, dl, entry, receipt, extracted, tampered, usedTampered, falseRefusal>>
+    /\ UNCHANGED <<holder, dl, entry, sealed, changed, extracted, tampered, verdicts>>
 
-\* `fs::rename(tree, entry)`: fails onto an entry already there (a non-empty directory).
+\* `fs::rename(stage, entry)` within the entry's directory: fails onto an entry already there (a
+\* non-empty directory).
 Publish(i) ==
     /\ pc[i] = "publish"
     /\ IF entry = "absent"
        THEN /\ entry' = IF dl[i] = "bad" THEN "bad" ELSE "valid"
-            /\ receipt' = (stage[i] = "complete")
-            /\ pc' = [pc EXCEPT ![i] = IF stage[i] = "complete" THEN "done" ELSE "receipt"]
+            /\ sealed' = (stage[i] = "sealed")
+            /\ pc' = [pc EXCEPT ![i] = IF stage[i] = "sealed" THEN "done" ELSE "sealing"]
             /\ UNCHANGED holder
        ELSE /\ pc' = [pc EXCEPT ![i] = "failed"]
             /\ Release(i)
-            /\ UNCHANGED <<entry, receipt>>
+            /\ UNCHANGED <<entry, sealed>>
     /\ stage' = [stage EXCEPT ![i] = "none"]
-    /\ UNCHANGED <<dl, extracted, tampered, usedTampered, falseRefusal>>
+    /\ UNCHANGED <<dl, changed, extracted, tampered, verdicts>>
 
-\* Only under "PublishBeforeReceipt": the receipt written into the published entry.
-WriteReceipt(i) ==
-    /\ pc[i] = "receipt"
-    /\ receipt' = TRUE
+\* Only under "SealAfterPublish": the published entry sealed, its receipt written.
+SealLate(i) ==
+    /\ pc[i] = "sealing"
+    /\ sealed' = TRUE
     /\ pc' = [pc EXCEPT ![i] = "done"]
-    /\ UNCHANGED <<holder, stage, dl, entry, extracted, tampered, usedTampered, falseRefusal>>
+    /\ UNCHANGED <<holder, stage, dl, entry, changed, extracted, tampered, verdicts>>
 
 \* An install that returned drops its lock.
 Finish(i) ==
     /\ pc[i] = "done"
     /\ holder = i
     /\ Release(i)
-    /\ UNCHANGED <<pc, stage, dl, entry, receipt, extracted, tampered, usedTampered, falseRefusal>>
+    /\ UNCHANGED <<pc, stage, dl, entry, sealed, changed, extracted, tampered, verdicts>>
 
-\* A kill: the kernel releases its flock; its staging stays where it was.
+\* A kill: the kernel releases its flock; its stage stays where it was.
 Crash(i) ==
     /\ pc[i] \in Live
     /\ pc' = [pc EXCEPT ![i] = "dead"]
     /\ Release(i)
-    /\ UNCHANGED <<stage, dl, entry, receipt, extracted, tampered, usedTampered, falseRefusal>>
+    /\ UNCHANGED <<stage, dl, entry, sealed, changed, extracted, tampered, verdicts>>
 
-\* Someone changes a file in the installed entry.
+\* The user who owns the store makes the entry writable, changes a file, and seals it again or
+\* leaves it writable.
 Tamper ==
     /\ ~tampered
-    /\ entry \in {"valid", "bad"}
-    /\ entry' = "tampered"
+    /\ entry # "absent"
+    /\ \E resealed \in BOOLEAN : sealed' = (sealed /\ resealed)
+    /\ changed' = TRUE
     /\ tampered' = TRUE
-    /\ UNCHANGED <<pc, holder, stage, dl, receipt, extracted, usedTampered, falseRefusal>>
+    /\ UNCHANGED <<pc, holder, stage, dl, entry, extracted, verdicts>>
 
-\* `Store::lookup` by anyone, at any time.
+\* `Store::lookup` or `Store::verify` by anyone, at any time.
 Read ==
     /\ entry # "absent"
-    /\ Looked
-    /\ UNCHANGED <<pc, holder, stage, dl, entry, receipt, extracted, tampered>>
+    /\ Looked \/ Verified
+    /\ UNCHANGED <<pc, holder, stage, dl, entry, sealed, changed, extracted, tampered>>
 
 \* Every install has returned, failed or died and no lock is held: the behavior may stop here.
 \* Anything else that cannot move is a deadlock TLC reports.
@@ -162,7 +183,7 @@ Terminated ==
 
 Next ==
     \/ \E i \in Installers: Check(i) \/ Lock(i) \/ Recheck(i) \/ Download(i) \/ Seal(i)
-                             \/ Publish(i) \/ WriteReceipt(i) \/ Finish(i) \/ Crash(i)
+                             \/ Publish(i) \/ SealLate(i) \/ Finish(i) \/ Crash(i)
     \/ Tamper
     \/ Read
     \/ Terminated
@@ -172,8 +193,9 @@ Spec == Init /\ [][Next]_vars
 TypeOK ==
     /\ pc \in [Installers -> Live \cup {"done", "failed", "dead"}]
     /\ holder \in Installers \cup {0}
-    /\ stage \in [Installers -> {"none", "partial", "complete"}]
-    /\ entry \in {"absent", "valid", "bad", "tampered"}
+    /\ stage \in [Installers -> {"none", "partial", "sealed"}]
+    /\ entry \in {"absent", "valid", "bad"}
+    /\ sealed \in BOOLEAN /\ changed \in BOOLEAN
 
 \* Installs that did not die unpack at most once between them: the others wait on the lock and
 \* find the entry.
@@ -182,18 +204,24 @@ LiveInstallsExtractOnce == Cardinality({i \in extracted : pc[i] # "dead"}) <= 1
 \* Nothing that failed its size or digest check is ever published.
 OnlyVerifiedDownloadsPublished == entry # "bad"
 
-\* A changed entry is never handed out.
-NothingTamperedIsUsed == ~usedTampered
+\* Whatever is published is whole and sealed from the moment it appears: until someone changes
+\* it, an entry at its path is sealed.
+NoPartialEntryPublished == (entry # "absent" /\ ~changed) => sealed
 
-\* A reader never sees a partial entry: anything at the entry's path is whole, so no lookup
-\* refuses an entry no one changed.
-NoPartialEntryObserved == ~falseRefusal
+\* No lookup or verify hands out an entry that is not sealed (partial, or made writable).
+NoUnsealedEntryReturned == ~returnedUnsealed
+
+\* No verify hands out an entry whose content differs from its manifest.
+VerifiedEntriesAreUnchanged == ~verifiedChanged
 
 \* While an install builds, under the lock, nothing a dead install staged is left.
 DeadStagingSweptBeforeBuild ==
     \A i, j \in Installers : (i # j /\ pc[i] \in Building) => stage[j] = "none"
+
 \* Witnesses (each config expects these violated, so the baseline is not vacuous): every install
-\* returns the one entry; an install killed after unpacking is followed by one that succeeds.
+\* returns the one entry; an install killed after unpacking is followed by one that succeeds; a
+\* lookup hands out an entry its owner edited and sealed again (lookup's documented limit).
 NotAllShareTheEntry == ~(\A i \in Installers : pc[i] = "done")
 NoRecoveryAfterKill == ~(\E i, j \in Installers : pc[i] = "dead" /\ i \in extracted /\ pc[j] = "done" /\ j \in extracted)
+LookupMissesResealedEdit == ~lookupReturnedChanged
 ====

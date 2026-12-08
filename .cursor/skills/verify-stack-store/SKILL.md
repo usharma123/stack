@@ -1,59 +1,69 @@
 ---
 name: verify-stack-store
-description: Model-check the native tool store (src/runtime/store.rs): installs of one entry racing across worktrees and processes, kills mid-install, the download check before unpacking, atomic publish, and a changed entry refused on reuse. Use when changing Store::install, build, check, sweep_staging, Staging, tree_digest or the fetch checks they rely on.
+description: Model-check the native tool store (src/runtime/store.rs): installs of one entry racing across worktrees and processes, kills mid-install, the download check before unpacking, sealing before the rename, what lookup and verify each hand out, and the sweep of dead stages. Use when changing Store::install, build, lookup, verify, sweep, Scratch, seal, manifest or the fetch checks they rely on.
 ---
 
 From the repository root, run `.cursor/skills/verify-stack-store/check.sh`, or `verification/check.sh store`. It needs bash, Java 11+, git, curl, sha256sum or shasum, and Cargo. It uses the shared runner in `verification/lib.sh`: the TLA+ v1.7.4 jar is downloaded to `target/verification/tla2tools.jar` on first use and its SHA-256 checked on every run, a cached copy included; `Store.tla` is checked under every config in `expected.tsv` with one worker (a few seconds), comparing each exit code, violated invariant and distinct-state count with the table; then the Rust tests in `rust-tests.txt` run. Set `VERIFY_SKIP_RUST=1` to check the model only, `CARGO="cargo +1.93.1"` to choose the toolchain and `CARGO_BUILD_JOBS` to bound the build. Evidence (each TLC log, `summary.tsv`, `rust.log`, `source.log`) stays under the printed `target/verification/store.*` directory. Read the TLC results with pstack `/statechart`.
 
 ## What it promises
 
-The store hands out an entry only if it is exactly what a verified install published, and installs of one entry do the work once.
+No partial or unverified entry is ever published or handed out, and installs of one entry do the work once. Lookup promises a sealed entry that was verified in full when it was published; detecting a later edit is verify's job, not lookup's.
 
 | Invariant | Promise | Harm if broken |
 |---|---|---|
 | `LiveInstallsExtractOnce` | Of installs that did not die, at most one downloads and unpacks; the rest wait on the entry's lock and find the entry. | Every worktree downloads the toolchain again, and a second rename fails an install that should have succeeded. |
-| `OnlyVerifiedDownloadsPublished` | Nothing that failed its size or digest check against stack.lock is published. A tree unpacked from a bad download gets its own digest in its receipt, so no later lookup could tell. | A tampered or truncated download runs as the locked tool on every later command. |
-| `NothingTamperedIsUsed` | An entry changed after install (a file written, added, removed, chmod-ed or replaced) is never handed out. | A corrupted or modified toolchain on `PATH` with no error. |
-| `NoPartialEntryObserved` | Whatever is at an entry's path is whole, so no lookup refuses an entry no one changed. | Spurious `artifact_mismatch` for readers that look while an install publishes. |
-| `DeadStagingSweptBeforeBuild` | While an install builds under the lock, nothing a killed install staged is left. | Staging directories of killed installs pile up in the store. |
+| `OnlyVerifiedDownloadsPublished` | Nothing that failed its size or digest check against stack.lock is published. A tree unpacked from a bad download gets its own manifest, so no later verify could tell. | A tampered or truncated download runs as the locked tool on every later command. |
+| `NoPartialEntryPublished` | An entry is sealed (read-only, manifest and receipt in place) from the moment it appears at its path, until someone changes it. | Readers find a half-sealed entry: refused spuriously, or used while still writable. |
+| `NoUnsealedEntryReturned` | No lookup or verify hands out an entry that is not sealed: partial, or made writable since. | A tree anyone with the owner's rights is in the middle of changing goes on `PATH`. |
+| `VerifiedEntriesAreUnchanged` | No verify hands out an entry whose content differs from its manifest (a file written, added, removed, chmod-ed or replaced, then sealed again). | A corrupted or modified toolchain passes the deep check. |
+| `DeadStagingSweptBeforeBuild` | While an install builds under the lock, nothing a killed install staged is left. | Stages of killed installs pile up in the store. |
 
-`TypeOK` holds throughout. Two witnesses show the baseline is not vacuous: every install can return the one entry (`WITNESS-AllShareTheEntry`), and an install killed after unpacking can be followed by one that succeeds (`WITNESS-RecoveryAfterKill`).
+`TypeOK` holds throughout. Three witnesses show the baseline is not vacuous: every install can return the one entry (`WITNESS-AllShareTheEntry`); an install killed after unpacking can be followed by one that succeeds (`WITNESS-RecoveryAfterKill`); and a lookup does hand out an entry its owner edited and sealed again (`WITNESS-LookupMissesResealedEdit`), which is lookup's documented limit, not a bug.
 
 ## Action table
 
 | Model action | Rust operation in `src/runtime/store.rs` |
 |---|---|
-| `Check` | `Store::install`'s first `check`, without the lock |
+| `Check` | `Store::install`'s first `check` (`Check::Lookup`), without the lock |
 | `Lock` | `lock_file` and `lock_exclusive` on `locks/<tool>-<version>-<platform>-<key16>.lock` |
-| `Recheck` | the `check` under the lock; then `sweep_staging` (removes staging whose lock file is unheld or missing) and `Staging::new` |
-| `Download` | `fetch::download` with the artifact's size and SHA-256 (`fetch::stream_via` checks both before returning), then `Extractor::add`; a failure drops `Staging`, which removes the directory |
-| `Seal` | `seal`, `tree_digest` and `write_receipt` (flushed) inside `staging/<name>/tree` |
-| `Publish` | `fs::rename(tree, entry)`, which fails onto an existing entry |
+| `Recheck` | the `check` under the lock; then `sweep` of `<tool>/<version>/` (removes stages and trash in the generated form whose lock file is unheld or missing) and `Scratch::new` for the stage |
+| `Download` | `fetch::download` with the artifact's size and SHA-256 (`fetch::stream_via` checks both before returning), then `Extractor::add`; a failure drops the `Scratch`, which removes the stage |
+| `Seal` | in the stage: `seal`, `manifest`, `write_sealed` for the manifest and then the receipt (flushed, `0o444` set explicitly), and the top directory's `0o555` |
+| `Publish` | `fs::rename(stage, entry)` within `<tool>/<version>/`, which fails onto an existing entry |
+| `SealLate` | only under `SealAfterPublish`: the order the code had before, sealing after the rename |
 | `Finish` | the entry lock dropped as `install` returns |
-| `Crash` | a kill: the kernel releases the flocks, staging stays |
-| `Tamper` | any change to the published tree after install |
-| `Read` | `Store::lookup` (`check`): the receipt must name the key, and `tree_digest` must equal the receipt's |
+| `Crash` | a kill: the kernel releases the flocks, the stage stays |
+| `Tamper` | the owner makes the entry writable, changes it, and seals it again or not |
+| `Read` | `Store::lookup` (`look`: sealed top directory, read-only regular receipt naming the key and identity) or `Store::verify` (that, then `verify_tree` against the manifest) |
 
-`Accepts` is `check`'s verdict: a published entry with its receipt whose tree is unchanged. `Looked` records a lookup that handed out a tampered entry or refused an unchanged one.
+`LookupAccepts` and `VerifyAccepts` are the two verdicts. `Looked` and `Verified` record a hand-out of an unsealed entry, and of a changed one.
 
 ## Mutants
 
 | Config | Fault | Violates |
 |---|---|---|
 | `TRUE-SkipHash` | the download is unpacked without its size and digest check | `OnlyVerifiedDownloadsPublished` |
-| `TRUE-TrustReceipt` | a lookup trusts the receipt and skips the tree digest (corrupt-on-reuse accepted) | `NothingTamperedIsUsed` |
 | `TRUE-NoLock` | installs take no entry lock | `LiveInstallsExtractOnce` |
 | `TRUE-NoRecheck` | an install that waited on the lock builds without looking again | `LiveInstallsExtractOnce` |
-| `TRUE-PublishBeforeReceipt` | the tree is renamed into place before its receipt is written | `NoPartialEntryObserved` |
-| `TRUE-NoSweep` | staging left by a killed install is not swept | `DeadStagingSweptBeforeBuild` |
+| `TRUE-SealAfterPublish` | the stage is renamed into place first and sealed after | `NoPartialEntryPublished` |
+| `TRUE-LookupIgnoresSeal` | lookup accepts any directory at the entry's path, sealed or not | `NoUnsealedEntryReturned` |
+| `TRUE-VerifyTrustsReceipt` | verify stops at lookup's checks and compares nothing with the manifest | `VerifiedEntriesAreUnchanged` |
+| `TRUE-NoSweep` | a stage left by a killed install is not swept | `DeadStagingSweptBeforeBuild` |
 
 ## Bounds and what is outside the model
 
-Three installs of one entry (one key), each downloading once with a good or bad result, at most one tamper, any number of lookups, and kills at any step before an install returns. Installs of other keys run beside these in the code and are not modelled: their staging is held by its own lock file, which `sweep_staging` leaves alone (`staging_without_a_live_holder_is_swept`), and they take other entry locks. Assumed rather than checked: `rename` is atomic and fails onto a non-empty directory; flock is released when a process dies; `tree_digest` changes whenever a file under the entry is written, chmod-ed, linked, added or removed (change times only the kernel sets; on whole-second filesystems after the `SETTLE` wait); the sweep's `staging.lock` orders a sweep after any install that is creating its staging. The extractor's own rules (links, special files, bombs) are tested in `runtime::archive::tests`, not modelled; so is root rewinding change times, which the store does not defend against.
+Three installs of one entry (one key), each downloading once with a good or bad result, at most one tamper, any number of lookups and verifies, and kills at any step before an install returns. Installs of other keys run beside these in the code and are not modelled: their stages are held by their own lock files, which the sweep leaves alone (`staging_without_a_live_holder_is_swept`), and they take other entry locks.
+
+Not covered:
+
+- **The steps of sealing.** `Seal` is one step. In the code it is many (chmods, the manifest walk, two file writes, flushes), all in the hidden stage before the rename; the model relies on nothing reading the stage, which nothing does by name (`a_reader_never_sees_a_partial_entry` checks the sealed stage and the absent entry at the boundary). That a rename within one directory needs no write access to the sealed directory moved is assumed: on Linux `vfs_rename` asks for it only when the parent changes; it is exercised on macOS by every install test and not run on Linux here.
+- **GC.** `Store::entries` and `Store::remove` (the trash rename, then deletion without following links) are tested (`entries_are_listed_and_removed_for_gc`, `removing_an_entry_never_follows_a_link_at_its_path`) but not modelled, and nothing keeps a running process from an entry being removed: that lease protocol is the GC change's.
+- **The staging-lock protocol.** That `locks/staging.lock`, shared by `Scratch::new` and exclusive in `sweep`, orders every sweep after any owner creating its lock file and directory is assumed, as are: `rename` is atomic and fails onto a non-empty directory; flock is released when a process dies; the manifest records every path, type, mode, size, digest and link target, so any change to a sealed tree is a manifest difference.
+- The extractor's own rules (links, special files, bombs, metadata records) are tested in `runtime::archive::tests`, not modelled; so is the receipt's open (`O_NOFOLLOW|O_NONBLOCK`, checked by descriptor), tested by `lookup_refuses_an_unsealed_entry_a_special_receipt_or_another_identity`.
 
 ## Rust regressions
 
-`rust-tests.txt` lists the library tests behind the actions: concurrent installs in eight threads and in two processes (`Lock`, `Recheck`, `LiveInstallsExtractOnce`), a killed child's staging swept by the next install and staging without a live holder swept while a held one is kept (`Crash`, `Recheck`'s sweep), over-limit, short and wrong-digest downloads leaving nothing (`Download`), a reader at the moment before the rename finding no entry while the whole tree and receipt are in staging (`Seal`, `Publish`), and an entry changed in seven ways refused on lookup and on install (`Tamper`, `Read`).
+`rust-tests.txt` lists the library tests behind the actions: concurrent installs in eight threads and in two processes, each with handshakes at the cold miss and the publication boundary (`Lock`, `Recheck`, `LiveInstallsExtractOnce`); a killed child's stage swept by the next install and stages without a live holder swept while a held one and names outside the generated form are kept (`Crash`, `Recheck`'s sweep); over-limit, short and wrong-digest downloads leaving nothing (`Download`); the sealed stage beside an absent entry just before the rename, and a verified entry just after (`Seal`, `Publish`); lookup refusing an unsealed entry, a writable, linked, FIFO, oversize or foreign receipt (`Read`, `NoUnsealedEntryReturned`); verify naming each of nine changes made and sealed again (`Tamper`, `VerifiedEntriesAreUnchanged`); and a same-size edit sealed again passing lookup and failing verify (`WITNESS-LookupMissesResealedEdit`).
 
 ## Reading a result
 
@@ -61,4 +71,4 @@ A counterexample is a real bug only if each step can happen in the code. Replay 
 
 ## Coverage record
 
-Written against `src/runtime/store.rs` and `src/runtime/fetch.rs` at `a489adeecf20` (the store's first commit, on `mise/runtime-foundation`). If `install`, `build`, `check`, `sweep_staging`, `Staging` or `tree_digest` change, recheck the action table, the bounds, `expected.tsv` and the Rust list, and record the commit confirmed here. Use `/maintain-formal-verification-skill` to reconcile intervening changes.
+Written against `src/runtime/store.rs` and `src/runtime/fetch.rs` at `7be0ea97` (sealing before the rename, lookup and verify split, on `mise/runtime-foundation`); first written at `a489adee`. If `install`, `build`, `look`, `verify_tree`, `sweep`, `Scratch`, `seal` or `manifest` change, recheck the action table, the bounds, `expected.tsv` and the Rust list, and record the commit confirmed here. Use `/maintain-formal-verification-skill` to reconcile intervening changes.
