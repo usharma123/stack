@@ -19,7 +19,7 @@ cd "$root"
 
 CARGO_DENY_VERSION=0.20.2
 # Move forward in the pull request that takes a new advisory into account (see deny.toml).
-ADVISORY_DB_COMMIT=10db6998b5d74ec438bcf0763125bd425a068a8f
+ADVISORY_DB_COMMIT=35cac1c5054654c38bccc4e77818412dd03f1f3d
 ADVISORY_DB_URL=https://github.com/rustsec/advisory-db
 # Where cargo-deny 0.20.2 keeps the database of that URL under its db-path.
 ADVISORY_DB_DIR=advisory-db-3157b0e258782691
