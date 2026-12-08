@@ -98,19 +98,21 @@ def stop_supervisor(run, apps):
     """Stop the Pitchfork supervisor Stack 0.1.x started in the isolated work directory.
 
     Returns what happened. Without mise, or without a pitchfork it resolves, there is no
-    supervisor of this run's to stop, so the step is skipped rather than failed. A stop that
-    exits non-zero or cannot run returns "stop failed: ...".
+    supervisor of this run's to stop, so the step is skipped. Any other failure (a lookup or
+    stop that cannot run, times out or exits non-zero, or a supervisor outside the work
+    directory) is recorded as a cleanup error event.
     """
     if not apps:
         return "no projects"
-    mise = shutil.which("mise", path=run.env.get("PATH"))
-    if mise is None:
-        return "skipped: mise not found"
     try:
-        found = subprocess.run([mise, "which", "pitchfork"], cwd=apps[0], env=run.env,
+        # Looked up as the child sees PATH from the project directory, as Stack runs it.
+        found = subprocess.run(["mise", "which", "pitchfork"], cwd=apps[0], env=run.env,
                                capture_output=True, text=True, timeout=60)
+    except FileNotFoundError:
+        return "skipped: mise not found"
     except (OSError, subprocess.SubprocessError) as e:
-        return f"skipped: mise which pitchfork failed: {e}"
+        run.event(step="cleanup", error=f"mise which pitchfork failed: {e}")
+        return "lookup failed"
     if not (found.returncode == 0 and found.stdout.strip()):
         return "skipped: pitchfork not found"
     supervisor = pathlib.Path(found.stdout.strip()).resolve()
@@ -124,9 +126,11 @@ def stop_supervisor(run, apps):
                                  env=dict(run.env, PITCHFORK_STATE_DIR=str(run.work / "pf")),
                                  capture_output=True, timeout=60)
     except (OSError, subprocess.SubprocessError) as e:
-        return f"stop failed: {e}"
+        run.event(step="cleanup", error=f"supervisor stop failed: {e}")
+        return "stop failed"
     if stopped.returncode != 0:
-        return f"stop failed: exit {stopped.returncode}"
+        run.event(step="cleanup", error=f"supervisor stop failed: exit {stopped.returncode}")
+        return "stop failed"
     return "stopped"
 
 
@@ -353,9 +357,7 @@ def main():
     finally:
         for app in (run.work.glob("*/p*")):
             subprocess.run([run.stack, "-C", str(app), "down", "--json"], env=run.env, capture_output=True, timeout=120)
-        stopped = stop_supervisor(run, sorted(run.work.glob("*/p*")))
-        if stopped.startswith("stop failed"):
-            run.event(step="cleanup", error=f"supervisor {stopped}")
+        stop_supervisor(run, sorted(run.work.glob("*/p*")))
         run.events.close()
 
     phases = {}

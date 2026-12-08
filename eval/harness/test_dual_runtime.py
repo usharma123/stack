@@ -4,6 +4,7 @@ Every fake tool lives in a temporary bin directory that is the whole PATH, so wh
 developer's machine has installed (a /usr/bin/mise, say) cannot leak in.
 """
 import importlib.util
+import os
 from pathlib import Path
 import tempfile
 import types
@@ -92,9 +93,34 @@ class AbsentMiseTests(unittest.TestCase):
         self.assertEqual(pilot.stop_supervisor(self.run_ns(), [self.app]), 'stopped')
         self.assertEqual(log.read_text().strip(), f'supervisor stop {self.work / "pf"}')
 
-    def test_failed_stop_is_not_reported_as_stopped(self):
+    def test_failed_stop_is_recorded_not_reported_as_stopped(self):
         self.pitchfork('exit 4\n')
-        self.assertEqual(pilot.stop_supervisor(self.run_ns(), [self.app]), 'stop failed: exit 4')
+        self.assertEqual(pilot.stop_supervisor(self.run_ns(), [self.app]), 'stop failed')
+        self.assertEqual(self.events, [{'step': 'cleanup', 'error': 'supervisor stop failed: exit 4'}])
+
+    def test_mise_is_looked_up_from_the_project_directory(self):
+        # A relative PATH entry names a different directory from the project than from where
+        # the pilot was launched: mise must be found the way the child sees PATH from the project.
+        launch = self.work / 'launch'
+        (launch / 'bin').mkdir(parents=True)
+        script(launch / 'bin/mise', 'exit 0\n')
+        log = self.work / 'stopped'
+        self.pitchfork(f'echo "$*" > "{log}"\n')
+        self.env['PATH'] = f'bin{os.pathsep}{self.bin}'
+        previous = os.getcwd()
+        os.chdir(launch)
+        self.addCleanup(os.chdir, previous)
+        self.assertEqual(pilot.stop_supervisor(self.run_ns(), [self.app]), 'stopped')
+        self.assertEqual(log.read_text().strip(), 'supervisor stop')
+        self.assertEqual(self.events, [])
+
+    def test_mise_that_cannot_run_is_recorded(self):
+        (self.bin / 'mise').write_text('#!/bin/sh\n')
+        (self.bin / 'mise').chmod(0o644)
+        self.assertEqual(pilot.stop_supervisor(self.run_ns(), [self.app]), 'lookup failed')
+        self.assertEqual(len(self.events), 1)
+        self.assertEqual(self.events[0]['step'], 'cleanup')
+        self.assertTrue(self.events[0]['error'].startswith('mise which pitchfork failed: '), self.events)
 
     def test_supervisor_outside_work_is_refused(self):
         with tempfile.TemporaryDirectory() as other:
