@@ -213,18 +213,20 @@ fn one_deadline_covers_every_redirect_hop() {
     use std::io::Write;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
-    // Each hop answers after at least `HOP`, so the five redirects and the final reply need
-    // at least 1.2 s, more than `TIMEOUT` on any machine: only a deadline shared by every hop
-    // stops the chain. The second request arrives once the first reply (200 ms) and two
-    // loopback connections are done, leaving 800 ms of slack for a loaded machine: a stall
-    // of more than about 800 ms before the second request fails even a correct build.
-    const HOP: Duration = Duration::from_millis(200);
-    const TIMEOUT: Duration = Duration::from_secs(1);
+    // The first hop answers at once, so the second request comes as soon as one loopback round
+    // trip is done: a whole `TIMEOUT` of slack for a loaded machine. Every later hop waits `HOP`,
+    // less than `TIMEOUT`, so a timeout per hop would never fire, but the four of them before the
+    // final reply need more than `TIMEOUT` together: only a deadline shared by every hop stops
+    // the chain.
+    const HOP: Duration = Duration::from_millis(700);
+    const TIMEOUT: Duration = Duration::from_secs(2);
     let final_served = std::sync::Arc::new(AtomicBool::new(false));
     let served_200 = final_served.clone();
     let fixture = RedirectFixture::spawn(move |n, mut stream, stop_rx| {
         // Released early when the fixture is dropped.
-        let _ = stop_rx.recv_timeout(HOP);
+        if n > 0 {
+            let _ = stop_rx.recv_timeout(HOP);
+        }
         let response = if n < MAX_REDIRECTS as usize {
             format!("HTTP/1.1 302 Found\r\nLocation: /hop{n}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
         } else {

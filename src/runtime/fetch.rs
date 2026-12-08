@@ -211,7 +211,7 @@ pub fn stream_via(
             return Err(Error::Size { expected: size, actual: announced });
         }
     }
-    let mut body = resp.into_body().into_reader().take(limit + 1);
+    let mut body = resp.into_body().into_reader().take(limit.saturating_add(1));
     let mut hasher = Sha256::new();
     let mut size = 0u64;
     let mut buf = vec![0u8; 64 * 1024];
