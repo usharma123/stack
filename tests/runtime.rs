@@ -7174,8 +7174,10 @@ fn a_tasks_cold_install_uses_the_lock_rendered_from_stack_lock_never_a_missing_o
 /// `path:` and `system` requests name what is on disk already, and are never installed.
 #[test]
 fn a_tasks_cold_ref_tool_installs_before_it_runs_and_path_and_system_requests_are_left_alone() {
-    let fixture = Fixture::with_bundle("[bundle]\nname = 'refs'\n[tasks.t]\nrun = 'true'\n");
+    // The task runs the tool: it starts only once the installed release is on its PATH.
+    let fixture = Fixture::with_bundle("[bundle]\nname = 'refs'\n[tasks.t]\nrun = 'reftool'\n");
     let dir = fixture.dir.path();
+    fs::write(dir.join("install-bins"), "").unwrap();
     let local = dir.join("local-tool");
     fs::create_dir(&local).unwrap();
     let manifest = format!("[[use]]\nbundle = 'path:../bundle'\n[tools]\nreftool = 'ref:main'\nlocal = 'path:{}'\nsys = 'system'\n", local.display());
@@ -7194,6 +7196,7 @@ fn a_tasks_cold_ref_tool_installs_before_it_runs_and_path_and_system_requests_ar
         let before = mise_log(&fixture).len();
         let data = run(route);
         assert_eq!(data["exit_code"], 0, "{route}: {data}");
+        assert_eq!(data["stdout"], "reftool@ref:main ran\n", "{route}: the installed release ran");
         // Only the ref request, from the project's own configuration, before the task ran.
         assert_eq!(installs(before), ["install --yes --quiet reftool"], "{route}: {data}");
         assert_eq!(fs::read_to_string(dir.join("installed")).unwrap(), "reftool@ref:main\n", "{route}");
@@ -7201,9 +7204,67 @@ fn a_tasks_cold_ref_tool_installs_before_it_runs_and_path_and_system_requests_ar
         let before = mise_log(&fixture).len();
         let data = run(route);
         assert_eq!(data["exit_code"], 0, "{route}: {data}");
+        assert_eq!(data["stdout"], "reftool@ref:main ran\n", "{route}: {data}");
         assert_eq!(installs(before), Vec::<String>::new(), "{route}: {data}");
     }
     assert!(!mise_log(&fixture).lines().any(|l| l.starts_with("run")), "no task goes through `mise run`");
+}
+
+/// A task refused because a service is down installs nothing first, as 0.1.28 did: its cold
+/// `ref:` tool is not looked up, and the installer never runs.
+#[test]
+fn a_task_refused_for_a_service_that_is_down_installs_no_cold_ref_tool() {
+    let fixture = Fixture::with_bundle("[bundle]\nname = 'refs'\n[services.web]\nrun = 'true'\n[tasks.t]\nrun = 'touch ran'\n");
+    let dir = fixture.dir.path();
+    fs::write(dir.join("app/stack.toml"), "[[use]]\nbundle = 'path:../bundle'\n[tools]\nreftool = 'ref:main'\n").unwrap();
+    fixture.ok(&["compile"]);
+    let before = mise_log(&fixture).len();
+    let out = fixture.command(&["--json", "run", "t"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(70), "{}", String::from_utf8_lossy(&out.stdout));
+    let cli = json_result(&out)["error"].clone();
+    let mcp = fixture.mcp(&[("stack_run", json!({ "task": "t" }))], &[])[0]["structuredContent"]["error"].clone();
+    for (route, error) in [("cli", cli), ("mcp", mcp)] {
+        assert_eq!(error["code"], "service_unavailable", "{route}: {error}");
+        assert_eq!(error["details"][0]["service"], "web", "{route}: {error}");
+    }
+    let calls = &mise_log(&fixture)[before..];
+    assert!(!calls.lines().any(|l| l.starts_with("install")), "no installer call: {calls}");
+    let asked = fs::read_to_string(dir.join("ls.log")).unwrap_or_default();
+    assert!(!asked.contains("reftool"), "the ref is not looked up: {asked}");
+    assert!(!dir.join("installed").exists() && !dir.join("app/ran").exists());
+}
+
+/// A preset service at a `ref:` version, with no `[tools]` entry of its own: the provider
+/// configuration lists its server, and `mise run` installed it before a task (0.1.28). Stack
+/// does too, and the task runs that executable, not another `nats-server` on PATH.
+#[test]
+fn a_tasks_cold_preset_ref_server_installs_before_it_runs() {
+    let fixture = Fixture::with_bundle(&format!(
+        "[bundle]\nname='test'\n[services.queue]\npreset='nats'\nversion='ref:main'\n[services.api]\nrun='''{LISTEN}'''\ndepends_on=['queue']\n[tasks.t]\nrun='nats-server --version'\n"
+    ));
+    let dir = fixture.dir.path();
+    servers::install_nats(&dir.join("bin"));
+    let ports = nats_ports(&json_result(&fixture.ok(&["compile", "--json"])));
+    let spawned = Instant::now();
+    let out = fixture.command(&["up", "--json"]).output().unwrap();
+    assert!(out.status.success(), "{}{}", json_result(&out), nats_diagnostics(&fixture, ports, spawned, &[]));
+    // Running on the fake server on PATH; its release is cold from here, and an install makes
+    // an executable of its own.
+    let _ = fs::remove_file(dir.join("installed"));
+    fs::write(dir.join("install-bins"), "").unwrap();
+    let installs = |before: usize| -> Vec<String> { mise_log(&fixture)[before..].lines().filter(|l| l.starts_with("install")).map(|l| l.trim().to_string()).collect() };
+    for route in ["cli", "mcp"] {
+        let _ = fs::remove_file(dir.join("installed"));
+        let before = mise_log(&fixture).len();
+        let data = match route {
+            "cli" => json_result(&fixture.command(&["--json", "run", "t"]).output().unwrap())["data"].clone(),
+            _ => fixture.mcp(&[("stack_run", json!({ "task": "t" }))], &[])[0]["structuredContent"]["data"].clone(),
+        };
+        assert_eq!(data["exit_code"], 0, "{route}: {data}");
+        assert_eq!(data["stdout"], "nats-server@ref:main ran\n", "{route}: the installed release ran");
+        assert_eq!(installs(before), ["install --yes --quiet nats-server"], "{route}: {data}");
+    }
+    fixture.ok(&["down"]);
 }
 
 #[test]

@@ -21,6 +21,16 @@ pub struct Versions {
     pub services: IndexMap<String, String>,
 }
 
+impl Versions {
+    /// What `lock` resolved, for each tool and each service by name.
+    pub fn of(lock: &crate::lock::Lockfile) -> Self {
+        Self {
+            tools: lock.tools.iter().map(|t| (t.name.clone(), t.resolved.clone())).collect(),
+            services: lock.services.iter().map(|t| (t.name.clone(), t.resolved.clone())).collect(),
+        }
+    }
+}
+
 /// The provider tool a service preset installs, for presets whose mapping stack has verified
 /// against mise (a `postgres` preset with `version = "17"` installs `postgres@17`).
 pub fn preset_tool(preset: &str) -> Option<&'static str> {
@@ -391,6 +401,36 @@ pub fn implicit_env(stack: &Composed, python: Option<&str>) -> IndexMap<String, 
     env
 }
 
+/// The provider configuration's `[tools]`, as [`render`] writes them: each tool the stack
+/// names, at the version `versions` pins, then each preset service's server at its pinned
+/// version, unless the stack names that tool itself. Services of one preset at different
+/// versions list each (mise installs every one; the first is first on PATH).
+pub fn provider_tools(stack: &Composed, versions: &Versions) -> IndexMap<String, Vec<ToolSpec>> {
+    let mut tools: IndexMap<String, Vec<ToolSpec>> = stack
+        .tools
+        .iter()
+        .map(|(k, e)| {
+            let version = versions.tools.get(k).unwrap_or(&e.value.version);
+            (k.clone(), vec![e.value.at(version.as_str())])
+        })
+        .collect();
+    let mut presets: IndexMap<String, Vec<ToolSpec>> = IndexMap::new();
+    for (name, e) in &stack.services {
+        let Some(tool) = e.value.preset.as_deref().and_then(preset_tool) else { continue };
+        if stack.tools.contains_key(tool) {
+            continue;
+        }
+        let version = versions.services.get(name).or(e.value.version.as_ref()).cloned().unwrap_or_else(|| "latest".into());
+        let spec = ToolSpec { version, options: Default::default() };
+        let listed = presets.entry(tool.to_string()).or_default();
+        if !listed.contains(&spec) {
+            listed.push(spec);
+        }
+    }
+    tools.extend(presets);
+    tools
+}
+
 /// The generated provider configuration. `checkout` is the checkout's token (see
 /// [`crate::checkout`]), given to every service in its own environment.
 pub fn render(
@@ -401,33 +441,13 @@ pub fn render(
     _checkout: Option<&str>,
 ) -> String {
     let mut doc = Table::new();
-    let mut tools: Table = stack
-        .tools
-        .iter()
-        .map(|(k, e)| {
-            let version = versions.tools.get(k).unwrap_or(&e.value.version);
-            (k.clone(), e.value.at(version.as_str()).to_toml())
+    let tools: Table = provider_tools(stack, versions)
+        .into_iter()
+        .map(|(tool, mut listed)| {
+            let value = if listed.len() == 1 { listed.remove(0).to_toml() } else { Value::Array(listed.iter().map(ToolSpec::to_toml).collect()) };
+            (tool, value)
         })
         .collect();
-    // Each preset service's server, at the version stack.lock pins, unless the stack names that
-    // tool itself. Services of one preset at different versions list each (mise installs every
-    // one; the first is first on PATH).
-    let mut presets: IndexMap<&str, Vec<String>> = IndexMap::new();
-    for (name, e) in &stack.services {
-        let Some(tool) = e.value.preset.as_deref().and_then(preset_tool) else { continue };
-        if stack.tools.contains_key(tool) {
-            continue;
-        }
-        let version = versions.services.get(name).or(e.value.version.as_ref()).cloned().unwrap_or_else(|| "latest".into());
-        let listed = presets.entry(tool).or_default();
-        if !listed.contains(&version) {
-            listed.push(version);
-        }
-    }
-    for (tool, mut listed) in presets {
-        let value = if listed.len() == 1 { Value::String(listed.remove(0)) } else { Value::Array(listed.into_iter().map(Value::String).collect()) };
-        tools.insert(tool.into(), value);
-    }
     if !tools.is_empty() {
         doc.insert("tools".into(), Value::Table(tools));
     }

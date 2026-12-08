@@ -5091,12 +5091,20 @@ fn plan(ctx: &Ctx, target: Target<'_>) -> Result<ExecPlan> {
             checks
         }
     };
+    let unavailable: Vec<Value> = checks
+        .iter()
+        .filter(|c| !c.ready && required.contains(&&c.service))
+        .map(|c| json!({ "service": c.service, "reason": c.reason }))
+        .collect();
     // Under the lock, against what this compile wrote and the stack.lock it validated.
     if let Target::Task { .. } = target {
         // A `ref:` request is no pin, so nothing above asked about it; `mise run` installed
-        // one that was missing before a task started, and so does Stack.
+        // one that was missing before a task started, and so does Stack, but not for a task
+        // refused below for a service that is down.
         let mut missing = missing;
-        missing.extend(scratch::not_installed(&ctx.cache, &ref_requests(&report))?);
+        if unavailable.is_empty() {
+            missing.extend(scratch::not_installed(&ctx.cache, &ref_requests(&report))?);
+        }
         if !missing.is_empty() {
             install_task_tools(ctx, &report, &missing)?;
             // A pin's directory joins the provider's PATH only once it is installed, and a
@@ -5107,11 +5115,6 @@ fn plan(ctx: &Ctx, target: Target<'_>) -> Result<ExecPlan> {
         }
     }
 
-    let unavailable: Vec<Value> = checks
-        .iter()
-        .filter(|c| !c.ready && required.contains(&&c.service))
-        .map(|c| json!({ "service": c.service, "reason": c.reason }))
-        .collect();
     if !unavailable.is_empty() {
         return Err(StackError::new(
             "service_unavailable",
@@ -5339,17 +5342,17 @@ fn install_task_tools(ctx: &Ctx, report: &Report, missing: &[scratch::Pin]) -> R
     Ok(())
 }
 
-/// The project's `[tools]` requests that name a git ref (`ref:…`). They name no release, so
-/// stack.lock pins none, but mise installs them: `stack install` does, and `mise run`, which
-/// tasks ran through until 0.1.28, did before a task started. `path:` and `system` name what is
-/// already on disk, and nothing installs them.
+/// The provider configuration's tools (see [`mise::provider_tools`]: the stack's `[tools]` and
+/// its presets' servers) whose version names a git ref (`ref:…`). They name no release, so
+/// stack.lock pins none, but mise installs them, and `mise run`, which tasks ran through until
+/// 0.1.28, did before a task started. `path:` and `system` name what is already on disk, and
+/// nothing installs them.
 fn ref_requests(report: &Report) -> Vec<scratch::Pin> {
-    report
-        .stack
-        .tools
-        .iter()
-        .filter(|(_, e)| e.value.version.trim().starts_with("ref:"))
-        .map(|(tool, e)| scratch::Pin { tool: tool.clone(), spec: e.value.clone() })
+    let versions = report.lock.as_ref().map(mise::Versions::of).unwrap_or_default();
+    mise::provider_tools(&report.stack, &versions)
+        .into_iter()
+        .flat_map(|(tool, specs)| specs.into_iter().map(move |spec| scratch::Pin { tool: tool.clone(), spec }))
+        .filter(|pin| pin.spec.version.trim().starts_with("ref:"))
         .collect()
 }
 

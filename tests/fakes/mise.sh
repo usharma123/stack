@@ -113,10 +113,20 @@ for daemon in config.get("daemons", {}).values():
     if "preset" in daemon and "version" in daemon:
         tools.setdefault(daemon["preset"], []).append(daemon["version"])
 named = [a for a in sys.argv[3:] if not a.startswith("-")] or list(tools)
+# With install-bins, each installed release also gets an executable named after its tool,
+# which says which release ran (env --json puts its directory on PATH).
+bins = os.path.exists(os.path.join(sys.argv[1], "install-bins"))
 with open(os.path.join(sys.argv[1], "installed"), "a") as f:
     for tool in named:
         for v in tools.get(tool, []):
-            f.write("%s@%s\n" % (tool, v["version"] if isinstance(v, dict) else v))' "$REVIEW_FIXTURE" "$config" "$@" ;;
+            v = v["version"] if isinstance(v, dict) else v
+            f.write("%s@%s\n" % (tool, v))
+            if bins:
+                # Its directory is a PATH entry, so it names no colon (as in ref:main).
+                exe = os.path.join(sys.argv[1], "installs", tool.replace(":", "_"), v.replace(":", "_"), "bin", tool)
+                os.makedirs(os.path.dirname(exe), exist_ok=True)
+                open(exe, "w").write("#!/bin/sh\necho %s@%s ran\n" % (tool, v))
+                os.chmod(exe, 0o755)' "$REVIEW_FIXTURE" "$config" "$@" ;;
   'version ')
     echo "no_config=${MISE_NO_CONFIG-unset}" >>"$REVIEW_FIXTURE/version.log"
     # A cold cache: mise asks GitHub for its latest release first, unless told not to warn.
@@ -134,8 +144,21 @@ with open(os.path.join(sys.argv[1], "installed"), "a") as f:
       touch "$REVIEW_FIXTURE/env-slowed"; sleep "$(cat "$REVIEW_FIXTURE/slow-env-after-start")"
     fi
     # Like mise, a pin's directory joins PATH once it is installed: `env-installed.json` stands for
-    # the environment after the install recorded fnox, when a test gives one.
-    if test -f "$REVIEW_FIXTURE/env-installed.json" && grep -q '^fnox@' "$REVIEW_FIXTURE/installed" 2>/dev/null; then
+    # the environment after the install recorded fnox, when a test gives one; with
+    # `install-bins`, every installed release's executable (see `install`) is first on PATH.
+    if test -f "$REVIEW_FIXTURE/install-bins"; then
+      "$py" -c '
+import json, os, sys
+fixture = sys.argv[1]
+env = json.load(open(os.path.join(fixture, "env.json")))
+try:
+    installed = open(os.path.join(fixture, "installed")).read().split()
+except FileNotFoundError:
+    installed = []
+bins = [os.path.join(fixture, "installs", *release.replace(":", "_").rsplit("@", 1), "bin") for release in installed]
+env["PATH"] = os.pathsep.join([b for b in bins if os.path.isdir(b)] + [env["PATH"]])
+print(json.dumps(env))' "$REVIEW_FIXTURE"
+    elif test -f "$REVIEW_FIXTURE/env-installed.json" && grep -q '^fnox@' "$REVIEW_FIXTURE/installed" 2>/dev/null; then
       cat "$REVIEW_FIXTURE/env-installed.json"
     elif test -f provider-target; then
       "$py" -c 'import json,sys; d=json.load(open(sys.argv[1])); d["PITCHFORK_STATE_DIR"]=sys.argv[2]; print(json.dumps(d))' "$REVIEW_FIXTURE/env.json" "$target"
