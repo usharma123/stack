@@ -1,0 +1,12 @@
+2b0c3a141c5af9ea19383ecfc42fd52158e9ef74cfdaf5a18050534436bf27b1  cpython-3.13.18+20261201-aarch64-apple-darwin-install_only.tar.gz
+268742d897c489ab565f7d6d00079ddf27cf5960abae4901dfb9abe51a774474  cpython-3.13.18+20261201-aarch64-apple-darwin-install_only_stripped.tar.gz
+2607b2f0e8ba0147d54cd84ae1f046d5acaadf3f0450322fac9e03b35e87d283  cpython-3.13.18+20261201-aarch64-unknown-linux-gnu-install_only.tar.gz
+13df21530cd9a7b6eb08dc9ee3d8a20ddfc68bf4ab8b06c209d026d59a893291  cpython-3.13.18+20261201-aarch64-unknown-linux-gnu-install_only_stripped.tar.gz
+74476ed07c13f985dec8d55715c71154c1b2e88c9bcd0ef3c3ed39e8e14fef0c  cpython-3.13.18+20261201-x86_64-unknown-linux-gnu-install_only.tar.gz
+6b9a3ca15bd1a14613d89ad374d7bd2e020e7a5ac7df2ad0159fd10d8605a182  cpython-3.13.18+20261201-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz
+ade4bddbbe48904b26c1ac6fd2f54e68e6a33c90ff8dc3f2d45e441a8a950937  cpython-3.14.10+20261201-aarch64-apple-darwin-install_only.tar.gz
+3106ec6408d5b9ebbb759ca09a1206e5191223d571af57de5fb34fe8c30fa703  cpython-3.14.10+20261201-aarch64-apple-darwin-install_only_stripped.tar.gz
+f413a2ffa1d4eedac2e2a8bff20a9940fc1a7f8e7710a9519fee6268180de8ec  cpython-3.14.10+20261201-aarch64-unknown-linux-gnu-install_only.tar.gz
+c621a9b25eeca6cd6f5d0d7c5b555c3a5d6035703986b0e14625cc181e83a34c  cpython-3.14.10+20261201-aarch64-unknown-linux-gnu-install_only_stripped.tar.gz
+aba74de36483922c75f15c424def465a0024885e5b01bf53cb56e465329af83c  cpython-3.14.10+20261201-x86_64-unknown-linux-gnu-install_only.tar.gz
+5fb0ad8fb10728de5e0edc7d70b816263cbeed6760cea9d0bcd9846fd2039589  cpython-3.14.10+20261201-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz

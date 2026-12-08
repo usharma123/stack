@@ -1,0 +1,61 @@
+//! Upstream checksum files, read strictly: the line for exactly one file name, with exactly one
+//! SHA-256 for it.
+//!
+//! Accepted lines are `sha256sum`'s: a digest, whitespace, an optional `*` (binary mode) and the
+//! file name, which must equal the one asked for byte for byte (`foo.tar.gz.sig`,
+//! `dist/foo.tar.gz` and `xfoo.tar.gz` are other files). Lines about other files are not
+//! looked at, so a file listing more than Stack needs is fine.
+
+/// Why a checksum file gives no digest for a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ChecksumError {
+    /// No line names the file.
+    Missing,
+    /// More than one line names it.
+    Duplicate,
+    /// Its digest is not 64 characters long.
+    Length(usize),
+    /// Its digest is not hexadecimal.
+    NotHex,
+}
+
+impl std::fmt::Display for ChecksumError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ChecksumError::Missing => f.write_str("no line names it"),
+            ChecksumError::Duplicate => f.write_str("more than one line names it"),
+            ChecksumError::Length(n) => write!(f, "its digest has {n} characters, not 64"),
+            ChecksumError::NotHex => f.write_str("its digest is not hexadecimal"),
+        }
+    }
+}
+
+/// The lowercase SHA-256 that `text` gives for `file`.
+pub(crate) fn find(text: &str, file: &str) -> Result<String, ChecksumError> {
+    let mut found = None;
+    for line in text.lines().map(str::trim_end) {
+        let Some((digest, rest)) = line.split_once([' ', '\t']) else { continue };
+        let name = rest.trim_start_matches([' ', '\t']);
+        let name = name.strip_prefix('*').unwrap_or(name);
+        if name != file {
+            continue;
+        }
+        if found.is_some() {
+            return Err(ChecksumError::Duplicate);
+        }
+        found = Some(digest);
+    }
+    let digest = found.ok_or(ChecksumError::Missing)?;
+    sha256(digest)
+}
+
+/// `digest` as lowercase hex, if it is a SHA-256 in hex.
+pub(crate) fn sha256(digest: &str) -> Result<String, ChecksumError> {
+    if digest.len() != 64 {
+        return Err(ChecksumError::Length(digest.chars().count()));
+    }
+    if !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ChecksumError::NotHex);
+    }
+    Ok(digest.to_ascii_lowercase())
+}

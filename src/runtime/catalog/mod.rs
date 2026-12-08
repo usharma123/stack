@@ -1,0 +1,355 @@
+//! Stack's tool catalog: for each tool it knows, how an exact release on one platform maps to
+//! the artifacts to download, how they unpack, and where their checksums come from.
+//!
+//! Recipes never call the GitHub API. Releases are listed from upstream indexes (nodejs.org,
+//! go.dev, static.rust-lang.org, CockroachDB's release data), from a repository's tag list as Git
+//! serves it over HTTPS, or from the redirect of `releases/latest`; checksums come from the
+//! files and indexes the upstreams publish, and only where none exists (pnpm, fnox's skills) from
+//! hashing the download itself (`checksum = "computed"`).
+//!
+//! Recipes are pure functions of what [`Session`] fetched; every request goes through it, so
+//! tests replay recorded upstream responses (see `resolve`).
+//!
+//! Postgres and Redis are not here: Stack is to build those itself.
+
+mod checksum;
+pub(crate) mod generic;
+mod github;
+mod python_releases;
+mod upstream;
+pub(crate) mod version;
+
+pub(crate) use checksum::{find as find_checksum, ChecksumError};
+
+use crate::runtime::lock::{Checksum, Format, Role};
+use crate::runtime::platform::Host;
+use crate::runtime::resolve::{Error, Session};
+use std::collections::BTreeMap;
+use version::Spec;
+
+/// The platforms a lock covers unless the project says otherwise.
+pub(crate) const DEFAULT_PLATFORMS: [&str; 3] = ["macos-arm64", "linux-x64", "linux-arm64"];
+
+/// Every catalog name, tools then services.
+pub(crate) const NAMES: [&str; 12] = ["bun", "fnox", "go", "jq", "node", "pnpm", "python", "rust", "uv", "cockroach", "nats-server", "spicedb"];
+
+/// A tool Stack knows how to resolve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Recipe {
+    Bun,
+    Fnox,
+    Go,
+    Jq,
+    Node,
+    Pnpm,
+    Python,
+    Rust,
+    Uv,
+    Cockroach,
+    Nats,
+    Spicedb,
+}
+
+/// The catalog recipe called `name`.
+pub(crate) fn find(name: &str) -> Option<Recipe> {
+    Some(match name {
+        "bun" => Recipe::Bun,
+        "fnox" => Recipe::Fnox,
+        "go" => Recipe::Go,
+        "jq" => Recipe::Jq,
+        "node" => Recipe::Node,
+        "pnpm" => Recipe::Pnpm,
+        "python" => Recipe::Python,
+        "rust" => Recipe::Rust,
+        "uv" => Recipe::Uv,
+        "cockroach" => Recipe::Cockroach,
+        "nats-server" => Recipe::Nats,
+        "spicedb" => Recipe::Spicedb,
+        _ => return None,
+    })
+}
+
+/// The platform key under which a lock holds `tool`'s artifacts for `host`: Bun's build
+/// variant key (`linux-x64-baseline` on a CPU without AVX2), otherwise the host's platform.
+pub(crate) fn host_key(tool: &str, host: &Host) -> String {
+    if find(tool) == Some(Recipe::Bun) {
+        host.bun_key()
+    } else {
+        host.name()
+    }
+}
+
+/// One platform a recipe can be asked about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Platform {
+    pub os: Os,
+    pub arch: Arch,
+    pub musl: bool,
+    /// Bun's build for x64 CPUs without AVX2.
+    pub baseline: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Os {
+    Macos,
+    Linux,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Arch {
+    X64,
+    Arm64,
+}
+
+impl Platform {
+    /// `macos-arm64`, `linux-x64`, `linux-arm64-musl`, `linux-x64-baseline`; anything else
+    /// (Windows, other architectures) is a platform no recipe supports.
+    pub(crate) fn parse(name: &str) -> Result<Platform, String> {
+        let mut parts = name.splitn(3, '-');
+        let os = match parts.next() {
+            Some("macos") => Os::Macos,
+            Some("linux") => Os::Linux,
+            _ => return Err(format!("Stack's catalog has no builds for {name}")),
+        };
+        let arch = match parts.next() {
+            Some("x64") => Arch::X64,
+            Some("arm64") => Arch::Arm64,
+            _ => return Err(format!("Stack's catalog has no builds for {name}")),
+        };
+        let (musl, baseline) = match parts.next() {
+            None => (false, false),
+            Some("musl") if os == Os::Linux => (true, false),
+            Some("baseline") if arch == Arch::X64 => (false, true),
+            Some("musl-baseline") if os == Os::Linux && arch == Arch::X64 => (true, true),
+            Some(_) => return Err(format!("Stack's catalog has no builds for {name}")),
+        };
+        Ok(Platform { os, arch, musl, baseline })
+    }
+
+    /// The Rust target triple (`aarch64-apple-darwin`, `x86_64-unknown-linux-musl`).
+    pub(crate) fn triple(&self) -> &'static str {
+        match (self.os, self.arch, self.musl) {
+            (Os::Macos, Arch::Arm64, _) => "aarch64-apple-darwin",
+            (Os::Macos, Arch::X64, _) => "x86_64-apple-darwin",
+            (Os::Linux, Arch::X64, false) => "x86_64-unknown-linux-gnu",
+            (Os::Linux, Arch::X64, true) => "x86_64-unknown-linux-musl",
+            (Os::Linux, Arch::Arm64, false) => "aarch64-unknown-linux-gnu",
+            (Os::Linux, Arch::Arm64, true) => "aarch64-unknown-linux-musl",
+        }
+    }
+
+    /// Go's names: `darwin`/`linux` and `amd64`/`arm64`.
+    pub(crate) fn go_os(&self) -> &'static str {
+        match self.os {
+            Os::Macos => "darwin",
+            Os::Linux => "linux",
+        }
+    }
+
+    pub(crate) fn go_arch(&self) -> &'static str {
+        match self.arch {
+            Arch::X64 => "amd64",
+            Arch::Arm64 => "arm64",
+        }
+    }
+}
+
+/// What a recipe says one target is, before checksums and sizes are filled in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Plan {
+    pub bin: Vec<String>,
+    pub skills_dir: Option<String>,
+    pub env: BTreeMap<String, String>,
+    pub downloads: Vec<Download>,
+}
+
+impl Plan {
+    fn new(bin: &[&str], downloads: Vec<Download>) -> Plan {
+        Plan { bin: bin.iter().map(|b| b.to_string()).collect(), skills_dir: None, env: BTreeMap::new(), downloads }
+    }
+
+    fn env(mut self, key: &str, value: &str) -> Plan {
+        self.env.insert(key.to_string(), value.to_string());
+        self
+    }
+}
+
+/// One artifact of a [`Plan`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Download {
+    pub role: Role,
+    pub url: String,
+    pub format: Format,
+    pub strip: u32,
+    pub include: Vec<String>,
+    pub name: Option<String>,
+    pub digest: Digest,
+}
+
+impl Download {
+    fn archive(url: String, format: Format, strip: u32, digest: Digest) -> Download {
+        Download { role: Role::Main, url, format, strip, include: Vec::new(), name: None, digest }
+    }
+
+    fn bin(url: String, name: &str, digest: Digest) -> Download {
+        Download { role: Role::Main, url, format: Format::Bin, strip: 0, include: Vec::new(), name: Some(name.to_string()), digest }
+    }
+}
+
+/// Where a download's SHA-256 (and size) come from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Digest {
+    /// Read from an index already fetched; the size too if the index gives it.
+    Known { sha256: String, size: Option<u64> },
+    /// The line for `file` in the checksum file at `url`.
+    Listed { url: String, file: String },
+    /// None published: download and hash.
+    Computed,
+    /// None published, and already downloaded and hashed while planning.
+    Hashed { sha256: String, size: u64 },
+}
+
+impl Digest {
+    pub(crate) fn checksum(&self) -> Checksum {
+        match self {
+            Digest::Computed | Digest::Hashed { .. } => Checksum::Computed,
+            _ => Checksum::Upstream,
+        }
+    }
+}
+
+/// What a recipe answers for one platform.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Planned {
+    Plan(Plan),
+    /// The upstream publishes no build for it, and why.
+    Unsupported(String),
+}
+
+/// An exact release, with whatever its index said that the targets need.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Release {
+    pub version: String,
+    pub(crate) data: ReleaseData,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ReleaseData {
+    None,
+    /// python-build-standalone's release tag.
+    Python { tag: String },
+    /// nodejs.org's `files` for the release.
+    Node { files: Vec<String> },
+    /// go.dev's archive files.
+    Go { files: Vec<upstream::GoFile> },
+    /// The release's channel manifest.
+    Rust { manifest: toml::Table },
+    /// fnox's release attestation.
+    Fnox(github::Packslip),
+}
+
+impl Release {
+    fn plain(version: impl Into<String>) -> Release {
+        Release { version: version.into(), data: ReleaseData::None }
+    }
+}
+
+impl Recipe {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Recipe::Bun => "bun",
+            Recipe::Fnox => "fnox",
+            Recipe::Go => "go",
+            Recipe::Jq => "jq",
+            Recipe::Node => "node",
+            Recipe::Pnpm => "pnpm",
+            Recipe::Python => "python",
+            Recipe::Rust => "rust",
+            Recipe::Uv => "uv",
+            Recipe::Cockroach => "cockroach",
+            Recipe::Nats => "nats-server",
+            Recipe::Spicedb => "spicedb",
+        }
+    }
+
+    /// Whether a `[[service]]` may run it.
+    pub(crate) fn is_service(self) -> bool {
+        matches!(self, Recipe::Cockroach | Recipe::Nats | Recipe::Spicedb)
+    }
+
+    /// The platform keys a lock holds for `requested` platforms: the same, except that Bun
+    /// adds its baseline build next to each x64 platform (see [`host_key`]).
+    pub(crate) fn lock_platforms(self, requested: &[String]) -> Vec<String> {
+        let mut out = Vec::new();
+        for p in requested {
+            out.push(p.clone());
+            if self == Recipe::Bun && Platform::parse(p).is_ok_and(|q| q.arch == Arch::X64 && !q.baseline) {
+                out.push(format!("{p}-baseline"));
+            }
+        }
+        out.dedup();
+        out
+    }
+
+    /// The exact release `spec` means now.
+    pub(crate) fn release(self, spec: &Spec, s: &mut Session) -> Result<Release, Error> {
+        match self {
+            Recipe::Python => upstream::python_release(spec, s),
+            Recipe::Node => upstream::node_release(spec, s),
+            Recipe::Go => upstream::go_release(spec, s),
+            Recipe::Rust => upstream::rust_release(spec, s),
+            Recipe::Cockroach => upstream::cockroach_release(spec, s),
+            Recipe::Fnox => github::fnox_release(spec, s),
+            _ => github::release(self, spec, s),
+        }
+    }
+
+    /// What `release` is on `platform`.
+    pub(crate) fn plan(self, release: &Release, platform: &str) -> Result<Planned, Error> {
+        let p = match Platform::parse(platform) {
+            Ok(p) => p,
+            Err(why) => return Ok(Planned::Unsupported(why)),
+        };
+        if p.baseline && self != Recipe::Bun {
+            return Ok(Planned::Unsupported(format!("{platform} is a Bun build variant")));
+        }
+        match self {
+            Recipe::Python => upstream::python_plan(release, p),
+            Recipe::Node => upstream::node_plan(release, p),
+            Recipe::Go => upstream::go_plan(release, p),
+            Recipe::Rust => upstream::rust_plan(release, p),
+            Recipe::Cockroach => upstream::cockroach_plan(release, p),
+            Recipe::Fnox => github::fnox_plan(release, p),
+            _ => github::plan(self, release, p),
+        }
+    }
+}
+
+/// Decodes standard base64 (with or without padding); `None` for anything else.
+pub(crate) fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    let text = text.trim_end_matches('=');
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let mut acc = 0u32;
+    let mut bits = 0;
+    for b in text.bytes() {
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        acc = (acc << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    (bits < 6).then_some(out)
+}
+
+#[cfg(test)]
+mod tests;
