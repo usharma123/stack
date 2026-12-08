@@ -2,12 +2,17 @@
 // enforce on their own, or what only this repository requires.
 //
 // ci.yml and validate.yml are pinned deny-by-default (PINNED, below): every key at workflow, job
-// and step level must be one the test names, with exactly the literal value it names; any other
-// key fails. Expressions (`${{ }}`) are compared as raw text; where a test also evaluates one (per
-// matrix leg, or per event for concurrency), that is an additional check, never a substitute for
-// the pin. The only things left unpinned are step display names (`name`) and step ids (`id`);
-// an id that something references must exist. Renaming a step fails nothing; any other change
-// fails until the same change is made here.
+// and step level must be one the test names, with exactly the value it names, as readYaml reads
+// it; any other key fails. readYaml accepts only spellings it cannot misread (see its comment),
+// and refuses the rest naming file and line, so the value it reads is the value GitHub reads.
+// Expressions (`${{ }}`) are compared as raw text; where a test also evaluates one (per matrix
+// leg, or per event for concurrency), that is an additional check, never a substitute for the pin.
+// The only things left unpinned are step display names (`name`) and step ids (`id`), within these
+// limits: a name may interpolate only `${{ matrix.<key> }}` for a key every leg defines; an id
+// matches [A-Za-z_][A-Za-z0-9_-]* and is unique in its job ignoring case; and every steps.<id>
+// read by an expression in a pinned field must exist (validate.yml's verdict reads its one step's
+// id). Within those limits, renaming a step, or adding or changing an id nothing reads, fails
+// nothing; any other change fails until the same change is made here.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
@@ -15,12 +20,16 @@ import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
-// A strict reader for the YAML the workflows use: block mappings and sequences (sequences
-// indented under their key), plain and single-quoted scalars, `|`/`|-`/`>`/`>-` block scalars,
-// one-line flow sequences and mappings of scalars, comments, and anchors and aliases to an
-// anchor defined earlier. Anything else throws (tabs, merge keys, tags, double quotes, complex
-// keys, multi-line plain scalars, documents, duplicate keys), so a spelling it does not
-// understand fails instead of being read wrongly.
+// A strict reader for the YAML the workflows use. It accepts only spellings it cannot misread,
+// in one line grammar: block mappings and sequences, each level indented exactly two spaces
+// deeper than its parent (sequences under their key); exactly one space after `key:`, after `- `
+// and before a trailing ` # comment`; plain and single-quoted scalars; block scalars only where
+// the workflows use them (`run: |`, `path: |`, `group: >-`, `cancel-in-progress: >-`), their
+// content exactly two spaces deeper than their key;
+// one-line flow collections of scalars spelled `[a, b]` and `{ k: v, k: v }`; and anchors and
+// aliases to an anchor defined earlier and not enclosing the alias. Anything else throws, naming
+// file and line: tabs, trailing spaces, whitespace-only lines, merge keys, tags, double quotes,
+// complex keys, multi-line plain scalars, documents, duplicate keys or anchors.
 function readYaml(source, file = 'input') {
   const fail = (n, why) => {
     throw new Error(`${file}:${n + 1}: ${why}\n(readYaml reads only the YAML the workflows use: to use more, extend it and its fixtures in tests/ci.test.mjs first.)`);
@@ -31,9 +40,15 @@ function readYaml(source, file = 'input') {
   const lines = source.split('\n').map((raw, n) => {
     if (raw.includes('\t')) fail(n, 'tab');
     if (raw.includes('\r')) fail(n, 'a carriage return (CRLF line endings)');
+    // Inside a block scalar a whitespace-only or space-ended line is content YAML keeps; refused
+    // everywhere, so the reader never has to decide whether it is.
+    if (raw.endsWith(' ')) fail(n, raw.trim() === '' ? 'a whitespace-only line (a blank line must be empty)' : 'trailing spaces');
     return { n, raw, indent: raw.match(/^ */)[0].length, text: strip(raw) };
   });
+  // The block scalar header each key may take: none other may take one.
+  const blockKeys = { run: '|', path: '|', group: '>-', 'cancel-in-progress': '>-' };
   const anchors = new Map();
+  const reserved = Symbol('an anchor being read');
   const meaningful = l => l.text !== '' && !l.text.startsWith('#');
   const next = i => { while (i < lines.length && !meaningful(lines[i])) i++; return i; };
 
@@ -43,7 +58,10 @@ function readYaml(source, file = 'input') {
     let q = false;
     for (let i = 0; i < s.length; i++) {
       if (quotes && s[i] === "'") q = !q;
-      else if (!q && s[i] === '#' && (i === 0 || s[i - 1] === ' ')) return strip(s.slice(0, i));
+      else if (!q && s[i] === '#' && (i === 0 || s[i - 1] === ' ')) {
+        if (i > 1 && s[i - 2] === ' ') fail(n, 'more than one space before a comment');
+        return s.slice(0, Math.max(i - 1, 0));
+      }
     }
     if (q) fail(n, 'unterminated quote');
     return s;
@@ -71,7 +89,13 @@ function readYaml(source, file = 'input') {
     const open = s[0];
     const close = open === '[' ? ']' : '}';
     if (s.at(-1) !== close) fail(n, `unterminated flow collection: ${s}`);
-    const body = strip(s.slice(1, -1));
+    let body = s.slice(1, -1);
+    // `{ k: v, k: v }` and `[a, b]` exactly: one space inside a mapping's braces, none inside
+    // brackets, `, ` between items.
+    if (open === '{' && body !== '') {
+      if (!/^ [^ ](?:.*[^ ])? $/.test(body)) fail(n, `a flow mapping must be spelled { k: v, k: v }: ${s}`);
+      body = body.slice(1, -1);
+    }
     const items = [];
     let item = '';
     let q = false;
@@ -82,10 +106,11 @@ function readYaml(source, file = 'input') {
     }
     if (body !== '') items.push(strip(item));
     if (items.some(i => i === '')) fail(n, `empty flow item: ${s}`);
+    if (items.join(', ') !== body) fail(n, `flow items must be separated by exactly ', ': ${s}`);
     if (open === '[') return items.map(i => scalar(i, n));
     const map = {};
     for (const i of items) {
-      const m = i.match(/^([A-Za-z0-9_][\w.-]*): (.+)$/);
+      const m = i.match(/^([A-Za-z0-9_][\w.-]*): ([^ ].*)$/);
       if (!m) fail(n, `unsupported flow mapping entry: ${i}`);
       if (m[1] === '__proto__') fail(n, 'the key __proto__');
       if (Object.hasOwn(map, m[1])) fail(n, `duplicate key ${m[1]}`);
@@ -95,8 +120,7 @@ function readYaml(source, file = 'input') {
   };
   // A block scalar's lines after line i, more indented than parent.
   const blockScalar = (header, i, parent) => {
-    const m = header.match(/^([|>])(-?)$/);
-    if (!m) fail(i, `unsupported block scalar header: ${header}`);
+    if (header !== '|' && header !== '>-') fail(i, `unsupported block scalar header (only | and >- are read): ${header}`);
     const body = [];
     let j = i + 1;
     while (j < lines.length && (lines[j].text === '' || lines[j].indent > parent)) body.push(lines[j++]);
@@ -104,34 +128,51 @@ function readYaml(source, file = 'input') {
     if (!body.length) fail(i, 'empty block scalar');
     if (body[0].text === '') fail(i, 'a block scalar starting with a blank line');
     const indent = body[0].indent;
+    if (indent !== parent + 2) fail(body[0].n, `block scalar content must be indented exactly two spaces deeper than its key (${parent + 2}), not ${indent}`);
     const content = body.map(l => {
       if (l.text !== '' && l.indent < indent) fail(l.n, 'block scalar line less indented than its first');
       return l.text === '' ? '' : l.raw.slice(indent);
     });
     let value;
-    if (m[1] === '|') value = content.join('\n');
+    if (header === '|') value = content.join('\n');
     else {
       if (content.some(c => c.startsWith(' '))) fail(i, 'more-indented lines in a folded scalar');
       value = content.reduce((out, c, k) => k === 0 ? c : out + (c === '' ? '\n' : content[k - 1] === '' ? c : ` ${c}`), '');
     }
-    return { value: m[2] === '-' ? value : `${value}\n`, end: j };
+    return { value: header === '>-' ? value : `${value}\n`, end: j };
   };
-  // The value after `key:` or `- ` on line i (rest), whose block children are deeper than parent.
-  const value = (rest, i, parent) => {
+  // The value after `key:` (or `- `, with no key) on line i (rest), whose block children are
+  // deeper than parent.
+  const value = (rest, i, parent, key) => {
     let anchor = null;
-    const a = rest.match(/^&([\w-]+)(?: +(.*))?$/);
-    if (a) { anchor = a[1]; rest = a[2] ?? ''; if (anchors.has(anchor)) fail(i, `anchor ${anchor} defined twice`); }
+    const a = rest.match(/^&([\w-]+)(?: ([^ ].*))?$/);
+    if (rest.startsWith('&') && !a) fail(i, `unsupported anchor spelling: ${rest}`);
+    if (a) {
+      anchor = a[1];
+      rest = a[2] ?? '';
+      if (anchors.has(anchor)) fail(i, `anchor ${anchor} defined twice`);
+      // Reserved while its own value is read: an anchor of the same name inside it is a duplicate,
+      // and an alias to it there a cycle.
+      anchors.set(anchor, reserved);
+    }
     let result;
     if (rest === '') {
       const j = next(i + 1);
-      if (j < lines.length && lines[j].indent > parent) result = block(j, lines[j].indent);
+      if (j < lines.length && lines[j].indent > parent) {
+        if (lines[j].indent !== parent + 2) fail(j, `indented ${lines[j].indent - parent} spaces deeper than its parent, not 2`);
+        result = block(j, lines[j].indent);
+      }
       else { if (anchor) fail(i, 'anchor on an empty value'); result = { value: null, end: i + 1 }; }
     } else if (rest.startsWith('*')) {
       const m = rest.match(/^\*([\w-]+)$/);
       if (!m || !anchors.has(m[1])) fail(i, `alias to an unknown anchor: ${rest}`);
+      if (anchors.get(m[1]) === reserved) fail(i, `alias to ${m[1]} inside its own anchor`);
       if (anchor) fail(i, 'anchor on an alias');
       result = { value: anchors.get(m[1]), end: i + 1 };
-    } else if (/^[|>]/.test(rest)) result = blockScalar(rest, i, parent);
+    } else if (/^[|>]/.test(rest)) {
+      if (!Object.hasOwn(blockKeys, key ?? '') || blockKeys[key] !== rest) fail(i, `a block scalar (${rest}) ${key === undefined ? 'as a sequence item' : `for ${key}`}: only ${Object.entries(blockKeys).map(([k, h]) => `${k}: ${h}`).join(', ')} are read`);
+      result = blockScalar(rest, i, parent);
+    }
     else if (/^[\[{]/.test(rest)) result = { value: flow(rest, i), end: i + 1 };
     else result = { value: scalar(rest, i), end: i + 1 };
     if (anchor) anchors.set(anchor, result.value);
@@ -147,12 +188,12 @@ function readYaml(source, file = 'input') {
       if (l.indent < indent) break;
       if (l.indent > indent) fail(l.n, 'unexpected indentation');
       if (/^-( |$)/.test(l.text)) fail(l.n, 'a sequence item where a mapping key was expected (sequences must be indented under their key)');
-      const m = l.text.match(/^([A-Za-z0-9_$][^\s:'"{}\[\],#&*!|>]*):(?: +(.*))?$/);
-      if (!m) fail(l.n, `unsupported mapping entry: ${l.text}`);
+      const m = l.text.match(/^([A-Za-z0-9_$][^\s:'"{}\[\],#&*!|>]*):(?: ([^ ].*))?$/);
+      if (!m) fail(l.n, /^[^\s:]+: {2}/.test(l.text) ? `more than one space after a key's colon: ${l.text}` : `unsupported mapping entry: ${l.text}`);
       if (m[1] === '<<') fail(l.n, 'merge key');
       if (m[1] === '__proto__') fail(l.n, 'the key __proto__');
       if (Object.hasOwn(map, m[1])) fail(l.n, `duplicate key ${m[1]}`);
-      const r = value(uncomment(m[2] ?? '', l.n), i, indent);
+      const r = value(uncomment(m[2] ?? '', l.n), i, indent, m[1]);
       map[m[1]] = r.value;
       i = next(r.end);
     }
@@ -165,13 +206,15 @@ function readYaml(source, file = 'input') {
       if (l.indent < indent) break;
       if (l.indent > indent) fail(l.n, 'unexpected indentation');
       if (!/^-( |$)/.test(l.text)) fail(l.n, 'a mapping key where a sequence item was expected');
-      const rest = uncomment(strip(l.text.slice(1)), l.n);
+      if (!/^-(?: [^ ]|$)/.test(l.text)) fail(l.n, 'more than one space after `-`');
+      const rest = l.text.slice(2);
       let r;
       if (/^[A-Za-z0-9_$][^\s:'"{}\[\],#&*!|>]*:( |$)/.test(rest)) {
-        // A mapping that starts on the item's line: read it as if `- ` were indentation.
+        // A mapping that starts on the item's line: read it as if `- ` were indentation. It
+        // strips its values' trailing comments itself (a `#` inside a quoted value is not one).
         lines[i] = { ...l, indent: indent + 2, text: rest };
         r = mapping(i, indent + 2);
-      } else r = value(rest, i, indent);
+      } else r = value(uncomment(rest, l.n), i, indent);
       seq.push(r.value);
       i = next(r.end);
     }
@@ -362,16 +405,9 @@ function osOf(runnerName) {
   assert.fail(`unknown runner ${runnerName}`);
 }
 
-// A step named by its action, its one-line command, or the name (or id) of a multi-line one.
-function stepId(step) {
-  if (step.uses !== undefined) return step.uses.replace(/@.*/, '');
-  assert.equal(typeof step.run, 'string', `a step with neither uses nor run: ${JSON.stringify(step)}`);
-  const run = step.run.replace(/\n$/, '');
-  if (!run.includes('\n')) return run;
-  const id = step.name ?? step.id;
-  assert.equal(typeof id, 'string', `a multi-line step needs a name or id: ${step.run.slice(0, 60)}`);
-  return id;
-}
+// A step's label in failure messages: its name, id, action or first line. It never fails, so a
+// step without a display name (they are optional) is still reported.
+const label = step => step.name ?? step.id ?? step.uses ?? String(step.run).split('\n')[0];
 
 // The steps a leg of a job runs, their `if:` evaluated against its runner OS and matrix, by
 // content (as STEPS holds them).
@@ -736,8 +772,6 @@ function pin(actual, expected, where) {
   assert.deepEqual(Object.keys(actual).sort(), Object.keys(expected).sort(), `${where}: its keys`);
   for (const key of Object.keys(expected)) pin(actual[key], expected[key], `${where}.${key}`);
 }
-// A step's label in failure messages: its name, id, action or first line.
-const label = step => step.name ?? step.id ?? step.uses ?? String(step.run).split('\n')[0];
 
 // Each validation job's environment for a matrix leg, evaluated: an additional check on the raw
 // text pinned above.
@@ -767,24 +801,48 @@ test('the reader refuses YAML it does not understand', () => {
     ['a document marker', '---\na: 1\n'],
     ['a complex key', '? a\n: b\n'],
     ['a colon in a plain scalar', 'a: b: c\n'],
-    ['a block scalar keep indicator', 'a: |+\n  b\n'],
-    ['more-indented folded lines', 'a: >-\n  b\n    c\n'],
+    ['a block scalar keep indicator', 'run: |+\n  b\n'],
+    ['more-indented folded lines', 'group: >-\n  b\n    c\n'],
     ['the key __proto__', 'jobs:\n  a: 1\n  __proto__:\n    b: 1\n'],
     ['__proto__ in a flow mapping', 'a: { __proto__: 1 }\n'],
     ['CRLF line endings', 'a: 1\r\nb: 2\r\n'],
-    ['a literal starting with a blank line', 'a: |\n\n  b\n'],
+    ['a literal starting with a blank line', 'run: |\n\n  b\n'],
     ['an octal number', 'a: 0o77\n'],
     ['a hexadecimal number', 'a: 0x1F\n'],
     ['a leading-zero number', 'a: 0777\n'],
+    ['trailing spaces', 'a: b \n'],
+    ['a whitespace-only line', 'a: b\n  \nc: d\n'],
+    ['a whitespace-only line deeper inside a folded scalar', 'group: >-\n  main\n    \n'],
+    ['a whitespace-only line inside a literal', 'run: |\n  b\n    \n'],
+    ['a block scalar as a sequence item', 'a:\n  - >-\n    main\n'],
+    ['a block scalar for uses', 'uses: >-\n  actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n'],
+    ['a literal where the workflows fold', 'group: |\n  a\n'],
+    ['two spaces after a dash', 'a:\n  -  b: 1\n'],
+    ['two spaces after a colon', 'a:  b\n'],
+    ['two spaces after a flow mapping colon', 'a: { b:  c }\n'],
+    ['two spaces after a flow mapping colon before true', 'a: { b:  true }\n'],
+    ['a flow mapping without inner spaces', 'a: {b: c}\n'],
+    ['a flow sequence with inner spaces', 'a: [ b ]\n'],
+    ['flow items without a space', 'a: [b,c]\n'],
+    ['flow items with two spaces', 'a: [b,  c]\n'],
+    ['two spaces before a comment', 'a: b  # c\n'],
+    ['a child indented four spaces', 'a:\n    b: 1\n'],
+    ['block scalar content indented four spaces', 'run: |\n    b\n'],
+    ['a block scalar header the workflows do not use (|-)', 'run: |-\n  b\n'],
+    ['a block scalar header the workflows do not use (>)', 'group: >\n  b\n'],
+    ['the same anchor nested inside itself', 'a: &x\n  b: &x 1\n'],
+    ['an alias inside its own anchor', 'a: &x\n  b: *x\n'],
   ];
   // Keys Object.prototype has are ordinary keys.
   assert.deepEqual(Object.keys(readYaml('jobs:\n  constructor: 1\n  toString: 2\n  hasOwnProperty: 3\n  lint: 4\n', 'keys').jobs), ['constructor', 'toString', 'hasOwnProperty', 'lint']);
   assert.deepEqual(Object.keys(readYaml('a: { constructor: 1, toString: 2 }\n', 'flow keys').a), ['constructor', 'toString']);
   for (const [why, source] of refuses) assert.throws(() => readYaml(source, why), Error, why);
   // Only spaces are trimmed: a no-break space stays in the value.
-  assert.deepEqual(readYaml('a: [main\u00a0, b ]\nc: d\u00a0 \ne: f # g\n', 'no-break space'), { a: ['main\u00a0', 'b'], c: 'd\u00a0', e: 'f' });
-  assert.deepEqual(readYaml("a: &x\n  b: 'c''d' # note\n  e: [f, 'g, h']\ni: *x\nj: >-\n  k\n  l\n\n  m\nn: |\n  o\n  p\nq:\n  - &y\n    r: 1\n  - *y\n  - { s: true, t: null }\n", 'fixture'),
-    { a: { b: "c'd", e: ['f', 'g, h'] }, i: { b: "c'd", e: ['f', 'g, h'] }, j: 'k l\nm', n: 'o\np\n', q: [{ r: 1 }, { r: 1 }, { s: true, t: null }] });
+  assert.deepEqual(readYaml('a: [main\u00a0, b]\nc: d\u00a0\ne: f # g\n', 'no-break space'), { a: ['main\u00a0', 'b'], c: 'd\u00a0', e: 'f' });
+  // A `#` inside a quoted value, on an item's first key or any other, is not a comment.
+  assert.deepEqual(readYaml("a:\n  - b: 'c #1' # d\n    e: 'f #2'\n  - 'g #3'\n", 'quoted #'), { a: [{ b: 'c #1', e: 'f #2' }, 'g #3'] });
+  assert.deepEqual(readYaml("a: &x\n  b: 'c''d' # note\n  e: [f, 'g, h']\ni: *x\ngroup: >-\n  k\n  l\n\n  m\nrun: |\n  o\n  p\nq:\n  - &y\n    r: 1\n  - *y\n  - { s: true, t: null }\n", 'fixture'),
+    { a: { b: "c'd", e: ['f', 'g, h'] }, i: { b: "c'd", e: ['f', 'g, h'] }, group: 'k l\nm', run: 'o\np\n', q: [{ r: 1 }, { r: 1 }, { s: true, t: null }] });
 });
 
 test('the expression evaluator reads `}}` inside a string as text', () => {
@@ -820,7 +878,15 @@ test('every action is pinned by a full commit SHA, or is this repository at the 
       assert.ok(/^\$\//.test(ref) || /^[\w.-]+\/[\w./-]+@[0-9a-f]{40}$/.test(ref), `${file}: ${name}: uses ${ref}`);
     }
   }
-  // The version a SHA stands for is a comment, so only the text shows it.
+  // The version a SHA stands for is a comment, so only the text shows it: each action a job or
+  // step uses is spelled `uses: <ref> # vN` on one line (the reader refuses a block scalar for
+  // uses, so no other spelling of it reads at all), and every such line names its version.
+  for (const { file, name, job } of allJobs) {
+    const lines = texts[file].split('\n');
+    for (const ref of [job.uses, ...(job.steps ?? []).map(s => s.uses)].filter(r => r !== undefined && !r.startsWith('$/'))) {
+      assert.ok(lines.some(line => line.replace(/^ *(?:- )?/, '').startsWith(`uses: ${ref} # v`)), `${file}: ${name}: uses ${ref}, and no line reads \`uses: ${ref} # vN\``);
+    }
+  }
   for (const [file, source] of Object.entries(texts)) {
     for (const [line, ref] of source.matchAll(/^\s*(?:- )?uses:\s*([^\s$][^\s#]*@[0-9a-f]{40})(.*)$/gm)) {
       assert.match(line, /# v\d+(\.\d+)*$/, `${file}: ${ref} names no version tag in a comment`);
@@ -848,9 +914,9 @@ test('every runner job and step has a timeout, runs a command, and none continue
     assert.ok(Number.isInteger(job['timeout-minutes']) && job['timeout-minutes'] > 0, `${file}: job ${name} has no timeout`);
     assert.ok(Array.isArray(job.steps) && job.steps.some(step => typeof step.run === 'string'), `${file}: job ${name} runs no command`);
     for (const step of job.steps) {
-      assert.ok(!('continue-on-error' in step), `${file}: ${name}: step ${stepId(step)} sets continue-on-error`);
-      assert.ok(!('shell' in step), `${file}: ${name}: step ${stepId(step)} sets shell: ${step.shell}`);
-      assert.ok(Number.isInteger(step['timeout-minutes']) && step['timeout-minutes'] > 0, `${file}: ${name}: step ${stepId(step)} has no timeout`);
+      assert.ok(!('continue-on-error' in step), `${file}: ${name}: step ${label(step)} sets continue-on-error`);
+      assert.ok(!('shell' in step), `${file}: ${name}: step ${label(step)} sets shell: ${step.shell}`);
+      assert.ok(Number.isInteger(step['timeout-minutes']) && step['timeout-minutes'] > 0, `${file}: ${name}: step ${label(step)} has no timeout`);
     }
   }
 });
@@ -908,7 +974,7 @@ test('every platform runs every check, and builds its release binary once for pa
     assert.equal(interpolate(upload.with.name, { matrix: leg }), `native-${platform}`);
     assert.equal(interpolate(upload.with.path, { matrix: leg }), `artifacts/${platform}/`);
     assert.equal(upload.with['if-no-files-found'], 'error');
-    assert.doesNotMatch(JSON.stringify(job.steps), /actions\/cache|nextest|CARGO_PROFILE/, `${name}: built as the release always was`);
+    assert.doesNotMatch(JSON.stringify(job.steps.map(content)), /actions\/cache|nextest|CARGO_PROFILE/, `${name}: built as the release always was`);
   }
   assert.deepEqual(needsOf(validate.jobs.package).toSorted(), builds.toSorted(), 'package waits for every build and nothing else');
 });
@@ -944,14 +1010,39 @@ test('ci.yml and validate.yml are pinned in full: every key at workflow, job and
   }
 });
 
-test('step ids are unique in their job, and every step id an expression references exists', () => {
+// Step names and ids are the only things left unpinned, so the test constrains what they can do.
+test('step ids are well formed and unique, step names read only the matrix, and every steps.<id> an expression reads exists', () => {
+  // The expressions of a value, recursively: the `${{ }}` parts of strings, and an `if:` written
+  // without `${{ }}` as a whole.
+  const expressions = (value, key) => {
+    if (typeof value === 'string') {
+      const parts = segments(value).filter(p => p.expression !== undefined).map(p => p.expression);
+      return parts.length || key !== 'if' ? parts : [value];
+    }
+    if (value && typeof value === 'object') return Object.entries(value).flatMap(([k, v]) => expressions(v, Array.isArray(value) ? key : k));
+    return [];
+  };
   for (const file of Object.keys(PINNED)) {
     for (const [name, job] of Object.entries(workflows[file].jobs)) {
-      const ids = (job.steps ?? []).filter(step => 'id' in step).map(step => step.id);
-      assert.equal(new Set(ids).size, ids.length, `${file}: job ${name}: duplicate step ids ${ids}`);
-      for (const [, id] of JSON.stringify(job).matchAll(/\bsteps\.([\w-]+)\./g)) {
-        assert.ok(ids.includes(id), `${file}: job ${name}: reads steps.${id}, but no step has id ${id}`);
+      const steps = job.steps ?? [];
+      const ids = steps.filter(step => 'id' in step).map(step => step.id);
+      for (const id of ids) assert.match(String(id), /^[A-Za-z_][A-Za-z0-9_-]*$/, `${file}: job ${name}: step id ${JSON.stringify(id)}`);
+      const folded = ids.map(id => String(id).toLowerCase());
+      assert.equal(new Set(folded).size, folded.length, `${file}: job ${name}: step ids ${ids.join(', ')} are not unique ignoring case`);
+      // A display name may interpolate only a key every matrix leg of its job defines.
+      for (const step of steps.filter(step => 'name' in step)) {
+        assert.equal(typeof step.name, 'string', `${file}: job ${name}: step name ${JSON.stringify(step.name)}`);
+        for (const { expression } of segments(step.name).filter(p => p.expression !== undefined)) {
+          const key = expression.match(/^ matrix\.([A-Za-z_][\w-]*) $/)?.[1];
+          assert.ok(key !== undefined && legs(name, job).every(leg => Object.hasOwn(leg, key)),
+            `${file}: job ${name}: step name ${step.name} interpolates \${{${expression}}}; a step name may read only \${{ matrix.<key> }} for a key of every leg`);
+        }
       }
+      // steps.<id> references, read only from expressions in pinned fields (never names or ids).
+      const { steps: _, ...fields } = job;
+      const read = [...expressions(fields), ...steps.flatMap(step => expressions(content(step)))]
+        .flatMap(tokenize).filter(t => t.name?.startsWith('steps.')).map(t => t.name.split('.')[1]);
+      for (const id of read) assert.ok(ids.includes(id), `${file}: job ${name}: reads steps.${id}, but no step has id ${id}`);
     }
   }
   assert.deepEqual(validate.jobs.verdict.steps.map(step => step.id), ['verdict'], 'the verdict job\'s outputs read its step verdict');
@@ -1061,13 +1152,13 @@ test('"CI passed" requires every validation job to succeed, none skipped', () =>
   };
   for (const [name, job] of Object.entries(validate.jobs)) {
     if ('if' in job) allowed(job.if, ['needs'], name);
-    for (const step of job.steps) if ('if' in step) allowed(step.if, ['matrix'], `${name}: ${stepId(step)}`, ['runner.os']);
+    for (const step of job.steps) if ('if' in step) allowed(step.if, ['matrix'], `${name}: ${label(step)}`, ['runner.os']);
   }
 
   const ci = workflows['ci.yml'];
   // Every pull request, every main push and any dispatch: no filter may drop a run.
   assert.deepEqual(ci.on, { push: { branches: ['main'] }, pull_request: null, workflow_dispatch: null });
-  assert.deepEqual(Object.keys(ci.jobs), ['validate', 'required'], 'every job of the run lives in validate.yml, which the verdict covers');
+  assert.deepEqual(Object.keys(ci.jobs).toSorted(), ['required', 'validate'], 'every job of the run lives in validate.yml, which the verdict covers');
   assert.equal(ci.jobs.validate.uses, '$/.github/workflows/validate.yml');
   const required = ci.jobs.required;
   assert.equal(required.name, 'CI passed');
