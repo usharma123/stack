@@ -553,14 +553,16 @@ release it pins (2026.9.18) did, measured against that release, with these diffe
   rewritten as a Tera template never runs with a different meaning. That includes shell text
   such as `${#name}`: telling the two apart is not reliable (mise read `{#` up to a later `#}` as
   a comment). Every such body failed or was rewritten under mise 2026.9.18, so no task that ran
-  as written is refused. This restriction is temporary and is removed in 0.2.0.
+  as written is refused. This restriction is temporary: it stays through 0.2.0 and is removed in
+  Stack 0.3.0.
 
   Use shell expansion instead: `{{ env.HOME }}` becomes `"$HOME"` and `{{ config_root }}`
-  becomes `"$STACK_PROJECT"`. For a value's length, use `expr` (here, of `$name`; this works in
-  any POSIX `sh`, bash and dash included):
+  becomes `"$STACK_PROJECT"`. For a value's length, count its characters with `wc -m`, which
+  counts in the active locale (`café` is 4 under a UTF-8 locale; under the `C` locale it counts
+  bytes). Here, of `$name`; this works in any POSIX `sh`, bash and dash included:
 
   ```sh
-  echo $(( $(expr "x$name" : '.*') - 1 ))
+  echo $(( $(printf '%s' "$name" | wc -m) ))
   ```
 
   To write a literal `{{`, `{%` or `{#` (a `docker --format` template, say), split it across

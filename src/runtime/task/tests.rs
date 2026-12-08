@@ -559,7 +559,7 @@ fn a_script_under_a_cache_path_that_is_not_utf8_runs() {
 /// Every `{{`, `{%` and `{#` is refused, wherever it is: in shell syntax, in a comment, in
 /// quotes, in a script. Telling a template from shell text was wrong both ways (`${#x}` then a
 /// later `#}` was one Tera comment to mise; bash's `${#a[${i}]}` is no template at all), so
-/// until 0.2.0 none is accepted.
+/// until 0.3.0 none is accepted.
 #[test]
 fn template_syntax_is_refused_wherever_it_appears() {
     for (body, syntax) in [
@@ -576,7 +576,7 @@ fn template_syntax_is_refused_wherever_it_appears() {
     ] {
         let e = check_body("t", "project", body).unwrap_err();
         assert_eq!((e.code, e.details[0]["syntax"].as_str()), ("manifest_invalid", Some(syntax)), "{body}");
-        assert!(e.message.contains("tasks.t (project) contains template syntax") && e.message.contains("until Stack 0.2.0"), "{}", e.message);
+        assert!(e.message.contains("tasks.t (project) contains template syntax") && e.message.contains("until Stack 0.3.0"), "{}", e.message);
         let hint = e.hint.as_deref().unwrap();
         assert!(hint.contains("shell `$VAR` expansion") && hint.contains(LENGTH_ALTERNATIVE) && hint.contains(LITERAL_ALTERNATIVE), "{hint}");
         assert!(!hint.contains("${#"), "the hint recommends nothing it refuses: {hint}");
@@ -587,7 +587,7 @@ fn template_syntax_is_refused_wherever_it_appears() {
 }
 
 /// The length snippet `docs/user/commands.md` gives, for `$name`: the hint's, as documented.
-const DOCUMENTED_LENGTH: &str = r#"echo $(( $(expr "x$name" : '.*') - 1 ))"#;
+const DOCUMENTED_LENGTH: &str = r#"echo $(( $(printf '%s' "$name" | wc -m) ))"#;
 
 /// The alternatives the refusal and the docs name pass the check and print what they stand
 /// for, under the system's `sh`, and under `dash` where there is one.
@@ -600,15 +600,27 @@ fn the_alternatives_the_refusal_suggests_pass_and_run() {
     let literal = "printf '%s\\n' '{''{' '{''%' '{''#'";
     assert!(literal.contains(LITERAL_ALTERNATIVE));
     let cache = tempfile::tempdir().unwrap();
-    for (body, expected) in [(length.as_str(), "4\n0\n2\n6\n"), (documented.as_str(), "4\n0\n2\n6\n"), (literal, "{{\n{%\n{#\n")] {
+    // Characters, not bytes, under a UTF-8 locale: `café` is 4, as mise's `length` gave.
+    let locales = std::process::Command::new("/usr/bin/locale").arg("-a").output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let utf8 = ["C.UTF-8", "C.utf8", "en_US.UTF-8", "en_US.utf8"].into_iter().find(|l| locales.lines().any(|have| have == *l));
+    let accented = (format!("VAR=café; echo {LENGTH_ALTERNATIVE}"), format!("name=café; {DOCUMENTED_LENGTH}"));
+    // Each body, what it prints, and the locale it runs under (`None`: the inherited one).
+    let mut cases = vec![(length.as_str(), "4\n0\n2\n6\n", None), (documented.as_str(), "4\n0\n2\n6\n", None), (literal, "{{\n{%\n{#\n", None)];
+    match utf8 {
+        Some(locale) => cases.extend([(accented.0.as_str(), "4\n", Some(locale)), (accented.1.as_str(), "4\n", Some(locale))]),
+        None => eprintln!("skipped `café`: no UTF-8 locale (C.UTF-8 or en_US.UTF-8) in `locale -a`"),
+    }
+    for (body, expected, locale) in &cases {
+        let env: Vec<(&str, &str)> = locale.map(|l| ("LC_ALL", l)).into_iter().collect();
+        let env = env.as_slice();
         check_body("t", "project", body).unwrap_or_else(|e| panic!("{body}: {e:?}"));
-        let (stdout, exit, _) = run(body, &[], cache.path(), &[]);
-        assert_eq!((stdout.as_str(), exit), (expected, 0), "sh: {body}");
+        let (stdout, exit, _) = run(body, &[], cache.path(), env);
+        assert_eq!((stdout.as_str(), exit), (*expected, 0), "sh: {body} {env:?}");
         let dash = Path::new("/bin/dash");
         if dash.exists() {
             let args: Vec<String> = SHELL_FLAGS.iter().map(|f| f.to_string()).chain([shell_script(body, &[]), SHELL.to_string()]).collect();
-            let (stdout, exit) = launch(dash, &args, SYSTEM_PATH, &[], cache.path());
-            assert_eq!((stdout.as_str(), exit), (expected, 0), "dash: {body}");
+            let (stdout, exit) = launch(dash, &args, SYSTEM_PATH, env, cache.path());
+            assert_eq!((stdout.as_str(), exit), (*expected, 0), "dash: {body} {env:?}");
         }
     }
 }

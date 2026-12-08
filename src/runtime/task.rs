@@ -34,7 +34,7 @@
 //! Nothing mise added to the task's environment (`MISE_TASK_NAME`, `MISE_PROJECT_ROOT` and the
 //! like) is set, and mise's own `[task] $ …` lines are not printed.
 //!
-//! Task bodies are not templates: until 0.2.0, [`check_body`] refuses every `{{`, `{%` and
+//! Task bodies are not templates: until 0.3.0, [`check_body`] refuses every `{{`, `{%` and
 //! `{#` at compile time (shell text such as `${#name}` included), so a body written for mise's
 //! Tera templates fails with a migration message instead of running with another meaning.
 //! `{{bundle_dir}}` in a bundle's task is expanded by Stack when the bundle is loaded, before
@@ -131,10 +131,11 @@ pub fn quote(arg: &str) -> Cow<'_, str> {
     Cow::Owned(format!("'{}'", arg.replace('\'', r"'\''")))
 }
 
-/// What the refusal suggests for a value's length, `${#VAR}` being refused with the rest: the
-/// shell's own `expr`, counting the value behind a leading `x` so that no value reads as one
-/// of `expr`'s operators, less that `x`. Any POSIX `sh` (bash, dash) runs it as written.
-pub const LENGTH_ALTERNATIVE: &str = r#"$(( $(expr "x$VAR" : '.*') - 1 ))"#;
+/// What the refusal suggests for a value's length, `${#VAR}` being refused with the rest: its
+/// characters counted by `wc -m` in the active locale (so `café` is 4 under a UTF-8 locale, as
+/// mise's `length` counted it), the arithmetic dropping the padding some `wc` prints. Any POSIX
+/// `sh` (bash, dash) runs it as written.
+pub const LENGTH_ALTERNATIVE: &str = r#"$(( $(printf '%s' "$VAR" | wc -m) ))"#;
 
 /// What the refusal suggests for a literal `{{`, `{%` or `{#`: the pair split across two
 /// single-quoted words, which the shell joins.
@@ -147,14 +148,15 @@ pub const LITERAL_ALTERNATIVE: &str = "'{''{'";
 /// included: telling a Tera tag from shell text is not reliably possible (`${##}` is both), and
 /// a body mise would have rewritten must never run with a different meaning. Every body this
 /// refuses either failed or was rewritten by mise 2026.9.18, so no task that worked is broken.
-/// Temporary: removed at the cutover from mise (0.2.0), tracked in issue #69.
+/// Temporary: kept through 0.2.0, so that upgrades from 0.1.28 meet this migration error, and
+/// removed in Stack 0.3.0, tracked in issue #69.
 pub fn check_body(name: &str, origin: &str, body: &str) -> Result<()> {
     let Some(syntax) = TEMPLATE_SYNTAX.iter().find(|s| body.contains(*s)) else { return Ok(()) };
     Err(StackError::new(
         "manifest_invalid",
-        format!("tasks.{name} ({origin}) contains template syntax `{syntax}`; task bodies are no longer templates, and until Stack 0.2.0 a body containing `{{{{`, `{{%` or `{{#` is refused, so that one mise would have rewritten never runs with a different meaning"),
+        format!("tasks.{name} ({origin}) contains template syntax `{syntax}`; task bodies are no longer templates, and until Stack 0.3.0 a body containing `{{{{`, `{{%` or `{{#` is refused, so that one mise would have rewritten never runs with a different meaning"),
     )
-    .hint(format!("use shell `$VAR` expansion in task scripts (\"$STACK_PROJECT\" for the checkout root); for the length of $VAR's value, {LENGTH_ALTERNATIVE}; for a literal pair such as `{{{{`, split it across quotes: {LITERAL_ALTERNATIVE}. A bundle's `{{{{bundle_dir}}}}` is still expanded"))
+    .hint(format!("use shell `$VAR` expansion in task scripts (\"$STACK_PROJECT\" for the checkout root); for the length of $VAR's value in characters (in the active locale), {LENGTH_ALTERNATIVE}; for a literal pair such as `{{{{`, split it across quotes: {LITERAL_ALTERNATIVE}. A bundle's `{{{{bundle_dir}}}}` is still expanded"))
     .with_detail(serde_json::json!({ "task": name, "origin": origin, "syntax": syntax })))
 }
 
