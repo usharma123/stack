@@ -1469,9 +1469,15 @@ fn an_up_that_restarts_a_dead_service_of_a_verified_launch_records_only_the_proc
     // its pid just before it listens, so wait for the port before judging the reason.
     let second = tracked();
     assert_ne!(second, first);
-    let status = || json_result(&fixture.command(&["status", "--json"]).output().unwrap());
-    wait_until("the restarted service listens", || status()["data"]["checks"][0]["reason_code"] != "port_closed", String::new);
-    let status = status();
+    let mut status = Value::Null;
+    wait_until(
+        "the restarted service listens",
+        || {
+            status = json_result(&fixture.command(&["status", "--json"]).output().unwrap());
+            status["data"]["checks"][0]["reason_code"] != "port_closed"
+        },
+        String::new,
+    );
     assert_eq!(status["data"]["checks"][0]["ready"], false, "{status}");
     assert_eq!(status["data"]["checks"][0]["reason_code"], "process_changed", "{status}");
 
