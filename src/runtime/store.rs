@@ -643,10 +643,34 @@ impl Store {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(io_error(parent.display(), e)),
         };
-        match fs::rename(&entry.dir, &trash.dir) {
-            Ok(()) => {}
+        // A sealed top directory is made writable for the rename (macOS before 26 asks for write
+        // access to a directory renamed, see the module documentation) through a handle that
+        // follows no link, and sealed again if the rename fails. While the lock is held, readers
+        // take the unsealed entry for one not there; a removal killed before its rename leaves it
+        // unsealed, which every look refuses and another removal takes.
+        let top = match fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_NONBLOCK).open(&entry.dir) {
+            Ok(top) => {
+                let mode = top.metadata().map_err(|e| io_error(entry.dir.display(), e))?.mode() & 0o7777;
+                if mode & 0o200 == 0 {
+                    top.set_permissions(fs::Permissions::from_mode(mode | 0o200)).map_err(|e| io_error(entry.dir.display(), e))?;
+                }
+                Some((top, mode))
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            // A link or a file at its path: renamed itself, and nothing it points to is changed.
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => None,
             Err(e) => return Err(io_error(entry.dir.display(), e)),
+        };
+        #[cfg(test)]
+        self.at(tests::Point::Removing);
+        if let Err(e) = fs::rename(&entry.dir, &trash.dir) {
+            if let Some((top, mode)) = &top {
+                let _ = top.set_permissions(fs::Permissions::from_mode(*mode));
+            }
+            return match e.kind() {
+                std::io::ErrorKind::NotFound => Ok(()),
+                _ => Err(io_error(entry.dir.display(), e)),
+            };
         }
         remove_forcibly(&trash.dir).map_err(|e| io_error(trash.dir.display(), e))?;
         drop(trash);

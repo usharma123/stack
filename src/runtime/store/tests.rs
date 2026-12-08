@@ -23,6 +23,9 @@ pub(super) enum Point {
     Renamed,
     /// The entry is in place and sealed; the lock is still held.
     Published,
+    /// A removal holds the entry's lock and has made its top directory writable; the rename to
+    /// trash comes next.
+    Removing,
 }
 
 pub(super) type Hook = Arc<dyn Fn(Point) + Send + Sync>;
@@ -353,6 +356,7 @@ fn eight_concurrent_installs_extract_once_and_share_the_entry() {
                 to_watcher.lock().unwrap().send((point, ack)).unwrap();
                 acked.recv().unwrap();
             }
+            Point::Removing => {}
         })
     };
     let watcher = {
@@ -458,6 +462,7 @@ fn installs_in_two_processes_extract_once_and_share_the_entry() {
             }
             Point::Locked => *published_when_locked.lock().unwrap() = Some(sync.join("child-published").exists()),
             Point::Sealed | Point::Renamed | Point::Published => panic!("this process built the entry too"),
+            Point::Removing => {}
         })
     };
     let here = hooked(root.path(), hook).install(&lock_row(vec![artifact(url, &body)]), Check::Lookup).unwrap();
@@ -695,6 +700,8 @@ fn lookup_refuses_an_unsealed_entry_a_special_receipt_or_another_identity() {
         ("the top directory writable", Box::new(|dir, _| chmod(dir, 0o755)), "not sealed read-only (mode 755)"),
         ("the entry a link", Box::new(|dir, _| {
             let moved = dir.with_file_name("moved");
+            // Writable first: macOS before 26 renames no directory its owner cannot write.
+            chmod(dir, 0o755);
             fs::rename(dir, &moved).unwrap();
             std::os::unix::fs::symlink(&moved, dir).unwrap();
         }), "it is not a directory"),
@@ -1289,5 +1296,72 @@ fn an_install_killed_between_its_rename_and_its_seal_leaves_an_entry_that_is_ref
     assert_eq!(s.install(&req, Check::Verify).unwrap().dir, dir);
     assert_eq!(mode(&dir), 0o555);
     assert_eq!(fixture.served(), 2);
+    cleanup(root);
+}
+
+#[test]
+fn removing_a_sealed_entry_unseals_only_its_top_directory_under_the_lock() {
+    // The case macOS 15 refused when the sealed entry was renamed as it was.
+    let (root, req, entry) = installed();
+    assert_eq!(mode(&entry.dir), 0o555);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (root_path, req_copy, dir, seen_in_hook) = (root.path().to_path_buf(), req.clone(), entry.dir.clone(), seen.clone());
+    let hook: Hook = Arc::new(move |point| {
+        if point == Point::Removing {
+            // Writable for its owner, nothing below it changed, and not there for readers while
+            // the removal holds the lock.
+            seen_in_hook.lock().unwrap().push((mode(&dir), mode(&dir.join("bin")), mode(&dir.join(RECEIPT))));
+            assert_eq!(store(&root_path).lookup(&req_copy).unwrap(), None);
+        }
+    });
+    let s = hooked(root.path(), hook);
+    s.remove(&s.entries().unwrap().remove(0)).unwrap();
+    assert_eq!(*seen.lock().unwrap(), [(0o755, 0o555, 0o444)]);
+    assert!(fs::symlink_metadata(&entry.dir).is_err());
+    assert!(scratch(root.path()).is_empty(), "{:?}", scratch(root.path()));
+    assert_eq!(s.lookup(&req).unwrap(), None);
+    cleanup(root);
+}
+
+#[test]
+fn a_removal_whose_rename_fails_leaves_the_entry_sealed_and_usable() {
+    let (root, req, entry) = installed();
+    let parent = entry.dir.parent().unwrap().to_path_buf();
+    // A non-empty directory at the trash name the removal chose: the rename onto it fails.
+    let hook: Hook = Arc::new(move |point| {
+        if point == Point::Removing {
+            let lock = fs::read_dir(&parent).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).find(|n| n.starts_with(TRASH) && n.ends_with(".lock")).unwrap();
+            let trash = parent.join(lock.strip_suffix(".lock").unwrap());
+            fs::create_dir(&trash).unwrap();
+            fs::write(trash.join("in-the-way"), b"").unwrap();
+        }
+    });
+    let s = hooked(root.path(), hook);
+    let err = s.remove(&s.entries().unwrap().remove(0)).unwrap_err();
+    assert_eq!(err.code, "io", "{err:?}");
+    assert_eq!(mode(&entry.dir), 0o555, "sealed again");
+    assert_eq!(store(root.path()).verify(&req).unwrap().as_ref(), Some(&entry));
+    assert!(scratch(root.path()).is_empty(), "{:?}", scratch(root.path()));
+    cleanup(root);
+}
+
+#[test]
+fn a_removal_killed_before_its_rename_leaves_an_entry_another_removal_takes() {
+    let (root, req, entry) = installed();
+    // Unwinding drops the removal's lock as a kill would, after the top directory is unsealed.
+    let root_path = root.path().to_path_buf();
+    let killed = std::thread::spawn(move || {
+        let hook: Hook = Arc::new(|point| assert_ne!(point, Point::Removing, "killed before the rename"));
+        let s = hooked(&root_path, hook);
+        let _ = s.remove(&s.entries().unwrap().remove(0));
+    });
+    assert!(killed.join().is_err());
+    assert_eq!(mode(&entry.dir), 0o755);
+    let s = store(root.path());
+    let err = s.lookup(&req).unwrap_err();
+    assert!(err.message.contains("it is not sealed read-only") && err.hint.as_deref().is_some_and(|h| h.contains("remove the entry")), "{err:?}");
+    s.remove(&s.entries().unwrap().remove(0)).unwrap();
+    assert!(fs::symlink_metadata(&entry.dir).is_err());
+    assert!(scratch(root.path()).is_empty(), "{:?}", scratch(root.path()));
     cleanup(root);
 }
