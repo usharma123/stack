@@ -7291,7 +7291,7 @@ fn a_tasks_failed_ref_install_says_to_run_the_task_again() {
         assert_eq!(error["code"], "install_failed", "{route}: {error}");
         assert!(error["details"].to_string().contains("failed to clone"), "{route}: mise's output: {error}");
         let hint = error["hint"].as_str().unwrap();
-        assert_eq!(hint, "Read mise's output in details; fix the problem it shows, then run the task again (`stack run t`).", "{route}");
+        assert_eq!(hint, "Read mise's output in details; fix the problem it shows, then run the same task command again.", "{route}");
     }
     assert_eq!(cli["hint"], mcp["structuredContent"]["error"]["hint"]);
     assert!(!dir.join("app/ran").exists(), "the body never starts");

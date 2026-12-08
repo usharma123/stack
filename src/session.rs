@@ -5106,7 +5106,7 @@ fn plan(ctx: &Ctx, target: Target<'_>) -> Result<ExecPlan> {
             missing.extend(scratch::not_installed(&ctx.cache, &ref_requests(&report))?);
         }
         if !missing.is_empty() {
-            install_task_tools(ctx, &report, &missing, name)?;
+            install_task_tools(ctx, &report, &missing)?;
             // A pin's directory joins the provider's PATH only once it is installed, and a
             // granted secret is resolved through the pinned fnox on that PATH: read the
             // environment again after installing.
@@ -5320,7 +5320,7 @@ fn refused_as_root(euid: u32, services: &IndexMap<String, Entry<Service>>) -> Re
 /// `artifact_mismatch` with stack's remedy, before the task runs, whether its output is
 /// captured or not. Called only with missing pins, and before any grant is resolved: nothing
 /// granted reaches the install.
-fn install_task_tools(ctx: &Ctx, report: &Report, missing: &[scratch::Pin], task: &str) -> Result<()> {
+fn install_task_tools(ctx: &Ctx, report: &Report, missing: &[scratch::Pin]) -> Result<()> {
     mise::require_in(&ctx.state, &ctx.root, &project::install_requirements(report))?;
     let plan = prepare_install(ctx, report)?;
     let wanted = |tools: &[String]| -> Vec<String> { tools.iter().filter(|t| missing.iter().any(|p| &p.tool == *t)).cloned().collect() };
@@ -5342,7 +5342,7 @@ fn install_task_tools(ctx: &Ctx, report: &Report, missing: &[scratch::Pin], task
         let refs = plain.iter().any(|t| missing.iter().any(|p| &p.tool == t && p.spec.version.trim().starts_with("ref:")));
         mise::install_tools(&ctx.root, &plain, false).map_err(|e| match e.code {
             "install_failed" if refs => {
-                e.hint(format!("Read mise's output in details; fix the problem it shows, then run the task again (`stack run {task}`)."))
+                e.hint("Read mise's output in details; fix the problem it shows, then run the same task command again.")
             }
             _ => e,
         })?;
