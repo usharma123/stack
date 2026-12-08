@@ -76,20 +76,28 @@ const ROWS: &[Row] = &[
     Row { case: "shebang gets no errexit", body: "#!/bin/sh\nfalse\necho after\n", args: &[], stdout: "after\n", exit: 0 },
 ];
 
-/// Run `body` with `args` as the task runner builds it, in `cwd` with `env` added and `sh`
-/// found on this process's `PATH`.
+/// The `PATH` tests run tasks with: the system's own directories, not the developer's `PATH`,
+/// so the shell is the system's `sh`, as the parity table was recorded with (`/bin/sh`).
+const SYSTEM_PATH: &str = "/bin:/usr/bin";
+
+/// Run `body` with `args` as the task runner builds it, in `cache` with `env` added and
+/// [`SYSTEM_PATH`].
 fn run(body: &str, args: &[&str], cache: &Path, env: &[(&str, &str)]) -> (String, i32, TaskCommand) {
     let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
     let task = command(body, &args, cache).unwrap();
-    let program = task.program.resolve(std::env::var("PATH").ok().as_deref(), cache).unwrap();
-    let out = Command::new(program)
-        .args(&task.args)
-        .envs(env.iter().copied())
-        .current_dir(cache)
-        .stdin(Stdio::null())
-        .output()
+    let program = task.program.resolve(Some(SYSTEM_PATH), cache).unwrap();
+    let (stdout, exit) = launch(&program, &task.args, SYSTEM_PATH, env, cache);
+    (stdout, exit, task)
+}
+
+/// Start `program` with `args` in `cwd`, with `env` added and `path` as its `PATH`, as Stack
+/// starts a task: a script the kernel calls busy (another test forked while its script was
+/// open for writing) is started again by the production policy, with the command built anew.
+fn launch(program: &Path, args: &[String], path: &str, env: &[(&str, &str)], cwd: &Path) -> (String, i32) {
+    let out = retry_busy(None, |_| Command::new(program).args(args).envs(env.iter().copied()).env("PATH", path).current_dir(cwd).stdin(Stdio::null()).output())
+        .expect("no deadline to pass")
         .unwrap();
-    (String::from_utf8(out.stdout).unwrap(), out.status.code().expect("exited"), task)
+    (String::from_utf8(out.stdout).unwrap(), out.status.code().expect("exited"))
 }
 
 /// A body whose outcome differs from mise 2026.9.18's, deliberately: what that release did
@@ -98,7 +106,8 @@ struct Difference {
     case: &'static str,
     body: &'static str,
     args: &'static [&'static str],
-    /// The task's `PATH` holds only these programs (from the system's), when not `None`.
+    /// The task's `PATH` holds only these programs, each a script the test writes, when not
+    /// `None` ([`SYSTEM_PATH`] then).
     path_only: Option<&'static [&'static str]>,
     mise: (&'static str, i32),
     stack: std::result::Result<(&'static str, i32), &'static str>,
@@ -132,23 +141,22 @@ fn task_bodies_run_as_mise_2026_9_18_ran_them() {
         let args: Vec<String> = row.args.iter().map(|a| a.to_string()).collect();
         let task = command(row.body, &args, cache.path()).unwrap();
         let path = match row.path_only {
-            None => std::env::var("PATH").unwrap(),
+            None => SYSTEM_PATH.to_string(),
             Some(programs) => {
                 let only = cache.path().join(format!("path-{}", row.case.len()));
                 std::fs::create_dir_all(&only).unwrap();
+                // Each prints its arguments' last components, as `basename` would; named by
+                // its absolute interpreter, so it runs with nothing else on PATH.
                 for program in programs {
-                    let found = crate::session::which_in(std::env::var("PATH").ok().as_deref(), program).unwrap();
-                    std::os::unix::fs::symlink(&found, only.join(program)).unwrap();
-                    assert!(crate::hash::is_executable(&only.join(program)), "{}", found.display());
+                    std::fs::write(only.join(program), "#!/bin/sh\nfor a; do echo \"${a##*/}\"; done\n").unwrap();
+                    std::fs::set_permissions(only.join(program), std::fs::Permissions::from_mode(0o755)).unwrap();
+                    assert_eq!(crate::setup::find_executable(only.as_os_str(), cache.path(), program), Some(only.join(program)));
                 }
                 assert_eq!(names(&only).len(), programs.len());
                 only.to_str().unwrap().to_string()
             }
         };
-        let outcome = task.program.resolve(Some(&path), cache.path()).map_err(|e| e.code).map(|program| {
-            let out = Command::new(program).args(&task.args).env("PATH", &path).current_dir(cache.path()).stdin(Stdio::null()).output().unwrap();
-            (String::from_utf8(out.stdout).unwrap(), out.status.code().expect("exited"))
-        });
+        let outcome = task.program.resolve(Some(&path), cache.path()).map_err(|e| e.code).map(|program| launch(&program, &task.args, &path, &[], cache.path()));
         let outcome = outcome.as_ref().map(|(stdout, exit)| (stdout.as_str(), *exit)).map_err(|code| *code);
         assert_eq!(outcome, row.stack, "{} (mise 2026.9.18: {:?})", row.case, row.mise);
         assert_ne!(outcome, Ok(row.mise), "{}", row.case);
@@ -241,7 +249,7 @@ fn held_elsewhere(lock: &Path) -> std::process::Child {
     let file = std::fs::OpenOptions::new().read(true).write(true).open(lock).unwrap();
     fs2::FileExt::try_lock_exclusive(&file).unwrap();
     let fd = file.as_raw_fd();
-    let mut command = Command::new("cat");
+    let mut command = Command::new("/bin/cat");
     command.stdin(Stdio::piped()).stdout(Stdio::null());
     // SAFETY: only `fcntl` between fork and exec. The child inherits the open file, and with
     // it the lock; this process then closes its own descriptor.
@@ -258,9 +266,19 @@ fn held_elsewhere(lock: &Path) -> std::process::Child {
     child
 }
 
-/// End a [`held_elsewhere`] holder: close its input, and reap it once it has exited.
+/// End a [`held_elsewhere`] holder: close its input, and reap it once it has exited. Bounded:
+/// one still running after 10 seconds is killed and reaped, and fails the test.
 fn release(mut holder: std::process::Child) {
     drop(holder.stdin.take());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while holder.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() > deadline {
+            let _ = holder.kill();
+            let _ = holder.wait();
+            panic!("the lock's holder did not exit when its input closed");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     assert!(holder.wait().unwrap().success());
 }
 
@@ -340,17 +358,17 @@ fn a_sweep_skips_an_entry_whose_lock_is_a_directory_or_a_fifo_without_waiting() 
     let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
     // SAFETY: a NUL-terminated path, only read.
     assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0, "{}", std::io::Error::last_os_error());
-    // Bounded: a sweep blocked opening the FIFO is released by a writer, then fails the test.
+    // Bounded: a sweep still blocked (or gone without a word) after the wait fails the test at
+    // once, leaving its thread behind rather than waiting on it.
     let (done, swept) = std::sync::mpsc::channel();
     let sweeping = parent.clone();
     let sweeper = std::thread::spawn(move || {
         sweep(&sweeping);
         let _ = done.send(());
     });
-    if swept.recv_timeout(std::time::Duration::from_secs(10)).is_err() {
-        let _ = std::fs::OpenOptions::new().write(true).open(&fifo);
-        let _ = sweeper.join();
-        panic!("the sweep waited on a FIFO named `lock`");
+    if let Err(e) = swept.recv_timeout(std::time::Duration::from_secs(10)) {
+        drop(sweeper);
+        panic!("the sweep did not finish ({e}): it waited on a FIFO named `lock`, or panicked");
     }
     sweeper.join().unwrap();
     assert!(dir_lock.join(LOCK).is_dir() && dir_lock.join(SCRIPT).exists(), "a directory named `lock` is no lock");
@@ -358,6 +376,7 @@ fn a_sweep_skips_an_entry_whose_lock_is_a_directory_or_a_fifo_without_waiting() 
 }
 
 /// What [`retry_busy_with`] did: each attempt's budget, and each wait between attempts.
+/// No thread deadline and no cancellation.
 fn retried(busy_first: u32, timeout: Option<std::time::Duration>, error: fn() -> std::io::Error) -> (std::io::Result<u32>, Vec<Option<std::time::Duration>>, Vec<std::time::Duration>) {
     let (mut budgets, mut waits) = (Vec::new(), Vec::new());
     let outcome = retry_busy_with(
@@ -367,8 +386,45 @@ fn retried(busy_first: u32, timeout: Option<std::time::Duration>, error: fn() ->
             if budgets.len() as u32 <= busy_first { Err(error()) } else { Ok(budgets.len() as u32) }
         },
         |wait| waits.push(wait),
+        || None,
+        || false,
     );
-    (outcome, budgets, waits)
+    (outcome.expect("nothing stops it"), budgets, waits)
+}
+
+/// Busy until stopped, and `stop` run in place of the first wait: how many attempts were made
+/// and what came of them.
+fn stopped_during_a_wait(timeout: Option<std::time::Duration>, stop: impl Fn(&std::cell::Cell<bool>, &std::cell::Cell<Option<std::time::Duration>>)) -> (Option<std::io::Result<()>>, u32) {
+    let (cancelled, deadline_left) = (std::cell::Cell::new(false), std::cell::Cell::new(None));
+    let mut attempts = 0;
+    let outcome = retry_busy_with(
+        timeout,
+        |_| {
+            attempts += 1;
+            Err(std::io::Error::from_raw_os_error(libc::ETXTBSY))
+        },
+        |_| stop(&cancelled, &deadline_left),
+        || deadline_left.get(),
+        || cancelled.get(),
+    );
+    (outcome, attempts)
+}
+
+#[test]
+fn no_attempt_follows_a_wait_that_outlasted_the_time_or_saw_the_call_cancelled() {
+    use std::time::Duration;
+    // Cancelled during the wait: nothing more is started.
+    let (outcome, attempts) = stopped_during_a_wait(None, |cancelled, _| cancelled.set(true));
+    assert!(outcome.is_none() && attempts == 1, "{outcome:?} after {attempts}");
+    // The thread's deadline passes during the wait (as cancelling an MCP call ends it too).
+    let (outcome, attempts) = stopped_during_a_wait(None, |_, left| left.set(Some(Duration::ZERO)));
+    assert!(outcome.is_none() && attempts == 1, "{outcome:?} after {attempts}");
+    // The run's own timeout passes during the wait.
+    let (outcome, attempts) = stopped_during_a_wait(Some(Duration::from_millis(20)), |_, _| std::thread::sleep(Duration::from_millis(40)));
+    assert!(outcome.is_none() && attempts == 1, "{outcome:?} after {attempts}");
+    // Time left and not cancelled: started again.
+    let (outcome, attempts) = stopped_during_a_wait(Some(Duration::from_secs(60)), |_, left| left.set(Some(Duration::from_secs(60))));
+    assert!(outcome.is_some_and(|o| o.is_err()) && attempts == BUSY_ATTEMPTS, "after {attempts}");
 }
 
 #[test]
@@ -425,14 +481,13 @@ fn the_shell_is_the_first_executable_sh_on_path_found_from_the_task_directory() 
     // Not executable (0644), ahead of one that is: skipped, as the OS skips it.
     write(&root.join("plain/sh"), 0o644);
     write(&root.join("runnable/sh"), 0o755);
-    let system = std::env::var("PATH").unwrap();
-    let path = format!("{}:{}:{system}", root.join("plain").display(), root.join("runnable").display());
+    let path = format!("{}:{}", root.join("plain").display(), root.join("runnable").display());
     assert_eq!(Program::Shell.resolve(Some(&path), &root).unwrap(), root.join("runnable/sh"));
     // A relative entry is found from the task's directory, not from where Stack started.
     let task_dir = root.join("project");
     write(&task_dir.join("tools/sh"), 0o755);
     assert_ne!(std::env::current_dir().unwrap(), task_dir);
-    let path = format!("{}:tools:{system}", root.join("plain").display());
+    let path = format!("{}:tools", root.join("plain").display());
     assert_eq!(Program::Shell.resolve(Some(&path), &task_dir).unwrap(), task_dir.join("tools/sh"));
     // None at all: refused with the code `stack exec` uses.
     let none = Program::Shell.resolve(Some(root.join("plain").to_str().unwrap()), &root).unwrap_err();
@@ -470,13 +525,15 @@ fn template_syntax_is_refused_with_a_migration_message() {
 /// The hint's `${#VAR}` is the shell's, and passes; a Tera comment does not, alone or beside it.
 #[test]
 fn a_shell_length_passes_and_a_template_comment_does_not() {
-    for body in ["echo ${#name}", "n=${#1}; echo \"$n\"", "printf '%s' \"${#HOME}\"\necho ${#PATH}\n"] {
+    for body in ["echo ${#name}", "echo \"${#1}\"", "echo ${#arr[@]}", "echo $((${#a}+1))", "echo ${#}", "echo $$${#x}","printf '%s' \"${#HOME}\"\necho ${#PATH}\n"] {
         check_body("t", "project", body).unwrap_or_else(|e| panic!("{body}: {e:?}"));
     }
     let cache = tempfile::tempdir().unwrap();
     let (stdout, exit, _) = run("name=abcd; echo ${#name}", &[], cache.path(), &[]);
     assert_eq!((stdout.as_str(), exit), ("4\n", 0));
-    for body in ["echo hi {# note #}", "{#- note -#}", "echo ${#name} {# note #}", "echo {# a #} ${#name}"] {
+    // A whole comment after `$`, after `$$` (the shell's own PID, then a literal brace) or after
+    // an escaped `$` is no length expansion; nor is one left open.
+    for body in ["echo hi {# note #}", "{#- note -#}", "echo ${#name} {# note #}", "echo {# a #} ${#name}", "echo ${# note #}", "echo $${# note #}", "echo \\${# note #}", "echo $${#x}", "echo \\${#x}", "echo ${#x", "echo ${#arr[}]}"] {
         let e = check_body("t", "project", body).unwrap_err();
         assert_eq!(e.details[0]["syntax"], "{#", "{body}: {e:?}");
     }

@@ -1387,13 +1387,13 @@ fn exec(ctx: &Ctx, plan: session::ExecPlan, timeout: Option<Duration>) -> Result
         None => {
             // Like a shell: a command ended by a signal reports 128 + its number.
             use std::os::unix::process::ExitStatusExt;
-            let status = plan.start(&ctx.root, None, |command, _| stack::process::run_attached(command)).map_err(start_error)?;
+            let status = plan.start(&ctx.root, None, "raise --timeout", |command, _| stack::process::run_attached(command))?.map_err(start_error)?;
             status.code().or_else(|| status.signal().map(|s| 128 + s))
         }
         Some(timeout) => {
             // What planning left of the timeout, spent from before the spawn.
             let run = plan
-                .start(&ctx.root, Some(stack::process::bounded(timeout)), |command, left| stack::process::run_with_deadline(command, left.unwrap_or_default()))
+                .start(&ctx.root, Some(timeout), "raise --timeout", |command, left| stack::process::run_with_deadline(command, left.unwrap_or_default()))?
                 .map_err(start_error)?;
             if run.timed_out {
                 note(format_args!("stack: {}", mcp::timed_out_message(timeout, &run.cleanup)));

@@ -1227,7 +1227,7 @@ pub fn run_captured(ctx: &Ctx, plan: &session::ExecPlan, timeout: Duration) -> R
     // Granted values are replaced as the output streams in, before it is bounded.
     let _recorded = plan.record_spawn();
     let output = plan
-        .start(&ctx.root, Some(timeout), |command, left| crate::process::capture_redacted(command, left.unwrap_or(timeout), OUTPUT_LIMIT, Some(&plan.redactor)))
+        .start(&ctx.root, Some(timeout), "raise timeout_secs", |command, left| crate::process::capture_redacted(command, left.unwrap_or(timeout), OUTPUT_LIMIT, Some(&plan.redactor)))?
         .map_err(|e| exec_failed(&plan.program, "execute", e))?;
     let mut result = json!({
         "exit_code": output.exit_code,

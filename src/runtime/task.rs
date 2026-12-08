@@ -143,12 +143,45 @@ pub fn check_body(name: &str, origin: &str, body: &str) -> Result<()> {
     .with_detail(serde_json::json!({ "task": name, "origin": origin, "syntax": syntax })))
 }
 
-/// The first template syntax in `body`. A `{#` right after `$` is the shell's length expansion
-/// (`${#name}`), not a Tera comment.
+/// The first template syntax in `body`. A `{#` that opens the shell's length expansion (see
+/// [`shell_length`]) is not a Tera comment.
 fn template_syntax(body: &str) -> Option<&'static str> {
     TEMPLATE_SYNTAX
         .into_iter()
-        .find(|syntax| body.match_indices(syntax).any(|(at, _)| !(*syntax == "{#" && body[..at].ends_with('$'))))
+        .find(|syntax| body.match_indices(syntax).any(|(at, _)| !(*syntax == "{#" && shell_length(body.as_bytes(), at))))
+}
+
+/// Whether the `{#` at `at` in `body` opens a shell parameter-length expansion: `${#` whose
+/// `$` is neither escaped by a backslash nor the second of `$$`, then a parameter (a name,
+/// digits, or one of `@*#?-$!`) with an optional `[subscript]`, and `}`. So `${#name}`,
+/// `${#1}`, `${#arr[@]}` and `${#}` are; `${# note #}`, `$${#x}` and a backslash before the
+/// `$` are not.
+fn shell_length(body: &[u8], at: usize) -> bool {
+    let before = &body[..at];
+    let dollars = before.iter().rev().take_while(|&&b| b == b'$').count();
+    let backslashes = before[..before.len() - dollars].iter().rev().take_while(|&&b| b == b'\\').count();
+    // An odd run of backslashes escapes the first `$`; the rest pair off as `$$`, so the last
+    // starts an expansion only when an odd number is left.
+    let unescaped = dollars - usize::from(dollars > 0 && backslashes % 2 == 1);
+    if unescaped % 2 == 0 {
+        return false;
+    }
+    let rest = &body[at + 2..];
+    let parameter = match rest.first() {
+        Some(b'}') => return true,
+        Some(b) if b.is_ascii_alphabetic() || *b == b'_' => rest.iter().take_while(|b| b.is_ascii_alphanumeric() || **b == b'_').count(),
+        Some(b) if b.is_ascii_digit() => rest.iter().take_while(|b| b.is_ascii_digit()).count(),
+        Some(b) if b"@*#?-$!".contains(b) => 1,
+        _ => return false,
+    };
+    let mut rest = &rest[parameter..];
+    if rest.first() == Some(&b'[') {
+        match rest.iter().position(|&b| b == b']' || b == b'}') {
+            Some(close) if close > 1 && rest[close] == b']' => rest = &rest[close + 1..],
+            _ => return false,
+        }
+    }
+    rest.first() == Some(&b'}')
 }
 
 /// A shebang body written to `<cache>/tasks/stack-task-<random>/script`, beside the entry's
@@ -306,33 +339,44 @@ const BUSY_WAIT_MOST: std::time::Duration = std::time::Duration::from_millis(50)
 /// script, and the copy keeps that descriptor until it runs its own program or exits, which
 /// takes moments. That error comes from the spawn itself, raw, before anything of the task has
 /// run, so starting again cannot run it twice. Attempts are bounded in number, and by
-/// `timeout` and this thread's deadline: a wait that would pass either is not made.
-pub fn retry_busy<T>(timeout: Option<std::time::Duration>, attempt: impl FnMut(Option<std::time::Duration>) -> std::io::Result<T>) -> std::io::Result<T> {
-    retry_busy_with(timeout, attempt, std::thread::sleep)
+/// `timeout` and this thread's deadline: a wait that would pass either is not made, and no
+/// attempt follows a wait once either has passed or the call was cancelled meanwhile. That is
+/// `None`: nothing ran. Otherwise the last attempt's outcome.
+pub fn retry_busy<T>(timeout: Option<std::time::Duration>, attempt: impl FnMut(Option<std::time::Duration>) -> std::io::Result<T>) -> Option<std::io::Result<T>> {
+    retry_busy_with(timeout, attempt, std::thread::sleep, crate::process::remaining, crate::process::cancelled)
 }
 
+/// [`retry_busy`], given how to wait, what is left of this thread's deadline (cancelling a
+/// call ends it too), and whether the call was cancelled.
 fn retry_busy_with<T>(
     timeout: Option<std::time::Duration>,
     mut attempt: impl FnMut(Option<std::time::Duration>) -> std::io::Result<T>,
     mut sleep: impl FnMut(std::time::Duration),
-) -> std::io::Result<T> {
+    deadline_left: impl Fn() -> Option<std::time::Duration>,
+    cancelled: impl Fn() -> bool,
+) -> Option<std::io::Result<T>> {
     let started = std::time::Instant::now();
     let left = || timeout.map(|t| t.saturating_sub(started.elapsed()));
+    let room = || [left(), deadline_left()].into_iter().flatten().min();
     let mut wait = BUSY_WAIT_FIRST;
-    for tried in 1.. {
+    for tried in 1..=BUSY_ATTEMPTS {
+        // Right before every attempt after the first: the wait may have outlasted the time
+        // left, or the call been cancelled during it.
+        if tried > 1 && (cancelled() || room().is_some_and(|room| room.is_zero())) {
+            return None;
+        }
         match attempt(left()) {
             Err(e) if busy(&e) && tried < BUSY_ATTEMPTS => {
-                let room = [left(), crate::process::remaining()].into_iter().flatten().min();
-                if room.is_some_and(|room| room <= wait) {
-                    return Err(e);
+                if room().is_some_and(|room| room <= wait) {
+                    return Some(Err(e));
                 }
                 sleep(wait);
                 wait = (wait * 2).min(BUSY_WAIT_MOST);
             }
-            outcome => return outcome,
+            outcome => return Some(outcome),
         }
     }
-    unreachable!("the attempts end")
+    unreachable!("the last attempt returns its outcome")
 }
 
 /// Whether `e` is the spawn's own `ETXTBSY`: raw, as the failed exec reports it. A wrapped

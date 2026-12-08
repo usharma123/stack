@@ -6091,16 +6091,19 @@ fn a_tasks_shell_is_the_first_executable_sh_on_its_path_found_from_the_project_r
         fs::write(path, body).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
     };
-    // An `sh` this user may not run (0644), ahead of the real one, is skipped.
+    // An `sh` this user may not run (0644), ahead of one the fixture owns that it may: that
+    // one runs the task, whatever shells the developer's PATH holds after it.
     let plain = dir.join("plain");
     script(&plain.join("sh"), "#!/bin/sh\necho wrong-sh\n", 0o644);
-    set_path(format!("{}:{rest}", plain.display()));
+    let runnable = dir.join("runnable");
+    script(&runnable.join("sh"), "#!/bin/sh\necho via-runnable\nexec /bin/sh \"$@\"\n", 0o755);
+    set_path(format!("{}:{}:{rest}", plain.display(), runnable.display()));
     for route in ["cli", "mcp"] {
         let data = match route {
             "cli" => json_result(&fixture.ok(&["--json", "run", "which"]))["data"].clone(),
             _ => fixture.mcp(&[("stack_run", json!({ "task": "which" }))], &[])[0]["structuredContent"]["data"].clone(),
         };
-        assert_eq!((data["exit_code"].clone(), data["stdout"].clone()), (json!(0), json!("task-ran\n")), "{route}: {data}");
+        assert_eq!((data["exit_code"].clone(), data["stdout"].clone()), (json!(0), json!("via-runnable\ntask-ran\n")), "{route}: {data}");
     }
     // A relative entry is found from the project root, where the task runs, not from the
     // directory Stack was started in, which has a `tools/sh` of its own.

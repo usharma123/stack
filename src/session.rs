@@ -6857,19 +6857,27 @@ impl ExecPlan {
     }
 
     /// Start the planned command (run in `root` unless the plan names its own directory) with
-    /// `run`, given a command built from the plan and what is left of `timeout`. A task's
-    /// script the kernel calls busy is started again, with a command built anew (see
-    /// [`crate::runtime::task::retry_busy`]); any other outcome is `run`'s.
+    /// `run`, given a command built from the plan and what is left of `timeout` (counted from
+    /// the call, as this thread's deadline counts it). A task's script the kernel calls busy is
+    /// started again, with a command built anew (see [`crate::runtime::task::retry_busy`]):
+    /// when the time runs out, or the call is cancelled, before it could be, that is
+    /// `timed_out` (`cancelled` without a timeout) and nothing ran (`raise` says how to give it
+    /// more time). Otherwise the outcome is `run`'s.
     pub fn start<T>(
         &self,
         root: &Path,
         timeout: Option<Duration>,
+        raise: &str,
         mut run: impl FnMut(&mut Command, Option<Duration>) -> std::io::Result<T>,
-    ) -> std::io::Result<T> {
+    ) -> Result<std::io::Result<T>> {
+        let budget = timeout.map(crate::process::bounded);
         if self.task_script.is_none() {
-            return run(&mut self.command_in(root), timeout);
+            return Ok(run(&mut self.command_in(root), budget));
         }
-        crate::runtime::task::retry_busy(timeout, |left| run(&mut self.command_in(root), left))
+        crate::runtime::task::retry_busy(budget, |left| run(&mut self.command_in(root), left)).ok_or_else(|| match timeout {
+            Some(timeout) => not_started(timeout, raise),
+            None => StackError::new("cancelled", "stack was cancelled before the task's script could start; nothing ran"),
+        })
     }
 
     /// The planned command, not yet started. Stack's own environment is inherited as raw
