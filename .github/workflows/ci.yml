@@ -5,21 +5,24 @@ on:
   pull_request:
   workflow_dispatch:
 permissions: {}
-# A pull request from this repository and a dispatch on its head branch share a group, so the
-# newer run replaces the older. A pull request into a base other than main (a stack) also keys
-# on its base, and a fork's on its own merge ref, so no two pull requests share a group. main and
-# tags (release dispatches) key on the commit and are never cancelled: a cancelled main run
-# leaves its commit without the artifact a release promotes.
+# A pull request's newer run replaces its older one. The group is keyed on its number, not its
+# refs: group names and expression comparisons ignore case. A dispatch on a branch replaces only
+# an earlier dispatch on that branch: it tests the branch head, not a pull request's merge ref,
+# so it cannot stand in for a pull request's run. Every main push, main dispatch and tag dispatch
+# has a group of its own (its run ID), so nothing cancels or replaces it: a release promotes a
+# main push's artifact, or a tag dispatch's. tests/ci.test.mjs evaluates these expressions.
 concurrency:
   group: >-
     ci-${{
-    github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && github.ref
-    || github.event_name == 'pull_request' && github.base_ref != 'main' && format('branch:{0}:into:{1}', github.head_ref, github.base_ref)
-    || github.event_name == 'pull_request' && format('branch:{0}', github.head_ref)
-    || github.ref != 'refs/heads/main' && startsWith(github.ref, 'refs/heads/') && format('branch:{0}', github.ref_name)
-    || format('{0}@{1}', github.ref, github.sha)
+    github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number)
+    || github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/') && github.ref != 'refs/heads/main' && format('dispatch-{0}', github.ref)
+    || format('run-{0}', github.run_id)
     }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/') }}
+  cancel-in-progress: >-
+    ${{
+    github.event_name == 'pull_request'
+    || github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/') && github.ref != 'refs/heads/main'
+    }}
 jobs:
   validate:
     permissions:

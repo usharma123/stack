@@ -66,25 +66,26 @@ jobs:
       - name: Install Rust
         timeout-minutes: 5
         run: rustup toolchain install 1.93.1 --profile minimal --component clippy --target "$TARGET"
-      # The archive mirror sometimes stalls without failing: bound each apt command, let apt retry
-      # its own downloads, and retry the whole install up to three times.
+      # The archive has stalled this step until its timeout. Only the network phases are bounded and
+      # retried, under the image's own apt acquire settings (on x64 they fail over between mirrors
+      # within seconds); installing from the downloaded packages runs once.
       - name: Install musl toolchain
-        timeout-minutes: 9
+        timeout-minutes: 13
         if: runner.os == 'Linux'
         run: |
-          apt_get() {
-            sudo timeout -k 5 75 apt-get -qq -o Acquire::Retries=3 -o Acquire::http::Timeout=20 \
-              -o Acquire::https::Timeout=20 -o DPkg::Lock::Timeout=30 "$@"
-          }
+          fetch() { sudo timeout -k 10 90 apt-get -qq "$@"; }
+          fetched=false
           for attempt in 1 2 3; do
-            if apt_get update && apt_get install -y musl-tools; then
-              command -v musl-gcc
-              exit 0
+            if fetch update && fetch install -y --download-only musl-tools; then
+              fetched=true
+              break
             fi
-            echo "::warning::musl-tools install attempt $attempt failed"
-            [ "$attempt" -lt 3 ] && sleep 10
+            echo "::warning::musl-tools download attempt $attempt failed or timed out"
+            if [ "$attempt" -lt 3 ]; then sleep 10; fi
           done
-          exit 1
+          [ "$fetched" = true ]
+          sudo timeout -k 10 90 apt-get -qq install -y --no-download musl-tools
+          command -v musl-gcc
       - run: node --test tests/*.test.mjs
         timeout-minutes: 5
       - run: cargo +1.93.1 clippy --locked --all-targets -- -D warnings
