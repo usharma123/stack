@@ -34,13 +34,19 @@ jobs:
   required:
     name: CI passed
     permissions: {}
-    # Superseded runs are cancelled, not validation failures.
+    # Superseded runs are cancelled, not validation failures: a cancelled run reports no result.
     if: ${{ always() && !cancelled() }}
     needs: validate
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - run: test "$RESULT" = success
+      # The workflow's result, and its verdict job's: every job in it succeeded, none skipped.
+      - name: Validation succeeded, every job of it
         timeout-minutes: 5
+        run: |
+          echo "validate: $RESULT, verdict: ${VERDICT:-none}"
+          test "$RESULT" = success
+          test "$VERDICT" = passed
         env:
           RESULT: ${{ needs.validate.result }}
+          VERDICT: ${{ needs.validate.outputs.verdict }}

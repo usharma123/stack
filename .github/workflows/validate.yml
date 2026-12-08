@@ -1,6 +1,10 @@
 name: Validate and package
 on:
   workflow_call:
+    outputs:
+      verdict:
+        description: '`passed` when every job in this workflow succeeded (job verdict)'
+        value: ${{ jobs.verdict.outputs.verdict }}
 permissions: {}
 jobs:
   lint:
@@ -35,22 +39,23 @@ jobs:
         timeout-minutes: 8
         env:
           CARGO: cargo +1.93.1
-  native:
+  # Tests and lints on each supported OS and CPU. Nothing waits on these but the result, so they
+  # run beside the release builds instead of before them.
+  checks:
     permissions:
       contents: read
-    name: Native (${{ matrix.platform }})
+    name: Checks (${{ matrix.platform }})
     strategy:
       fail-fast: false
       matrix:
         include:
-          # Linux binaries are static (musl), so they run on any distribution and libc.
           - { runner: ubuntu-24.04, platform: linux-x64, target: x86_64-unknown-linux-musl }
           - { runner: ubuntu-24.04-arm, platform: linux-arm64, target: aarch64-unknown-linux-musl }
           - { runner: macos-15-intel, platform: darwin-x64, target: x86_64-apple-darwin }
           - { runner: macos-15, platform: darwin-arm64, target: aarch64-apple-darwin }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
-    env:
+    env: &native-env
       TARGET: ${{ matrix.target }}
       PLATFORM: ${{ matrix.platform }}
     steps:
@@ -69,7 +74,8 @@ jobs:
       # The archive has stalled this step until its timeout. Every apt command is bounded; only the
       # network phases (update, download) retry, under the image's own apt acquire settings (on x64
       # they fail over between mirrors within seconds). Installing what was downloaded runs once.
-      - name: Install musl toolchain
+      - &install-musl
+        name: Install musl toolchain
         timeout-minutes: 13
         if: runner.os == 'Linux'
         run: |
@@ -97,6 +103,35 @@ jobs:
         timeout-minutes: 15
       - run: cargo +1.93.1 test --locked --all-targets
         timeout-minutes: 15
+  # The release binaries, one job per platform so that each consumer waits only for the binary it
+  # takes: Services for its own platform's, package for all four. Each job is a one-row matrix and
+  # runs the same steps (a YAML alias of build-linux-x64's).
+  build-linux-x64:
+    permissions:
+      contents: read
+    name: Build (${{ matrix.platform }})
+    strategy:
+      matrix:
+        include:
+          # Linux binaries are static (musl), so they run on any distribution and libc.
+          - { runner: ubuntu-24.04, platform: linux-x64, target: x86_64-unknown-linux-musl }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    env: *native-env
+    steps: &build-steps
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        timeout-minutes: 5
+        with:
+          node-version: '24.16.0'
+          package-manager-cache: false
+      - name: Install Rust
+        timeout-minutes: 5
+        run: rustup toolchain install 1.93.1 --profile minimal --component clippy --target "$TARGET"
+      - *install-musl
       - run: cargo +1.93.1 build --locked --release --target "$TARGET"
         timeout-minutes: 15
         env:
@@ -111,6 +146,42 @@ jobs:
           path: artifacts/${{ matrix.platform }}/
           if-no-files-found: error
           retention-days: 7
+  build-linux-arm64:
+    permissions:
+      contents: read
+    name: Build (${{ matrix.platform }})
+    strategy:
+      matrix:
+        include:
+          - { runner: ubuntu-24.04-arm, platform: linux-arm64, target: aarch64-unknown-linux-musl }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    env: *native-env
+    steps: *build-steps
+  build-darwin-x64:
+    permissions:
+      contents: read
+    name: Build (${{ matrix.platform }})
+    strategy:
+      matrix:
+        include:
+          - { runner: macos-15-intel, platform: darwin-x64, target: x86_64-apple-darwin }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    env: *native-env
+    steps: *build-steps
+  build-darwin-arm64:
+    permissions:
+      contents: read
+    name: Build (${{ matrix.platform }})
+    strategy:
+      matrix:
+        include:
+          - { runner: macos-15, platform: darwin-arm64, target: aarch64-apple-darwin }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    env: *native-env
+    steps: *build-steps
   oci:
     permissions:
       contents: read
@@ -175,30 +246,29 @@ jobs:
             !target/verification/**/*.states/**
           if-no-files-found: warn
           retention-days: 14
-  # The packaged binary from `native` (static musl on Linux) on a clean machine and against real
+  # The packaged binary from its platform's build job (static musl on Linux) on a clean machine and against real
   # mise and Postgres, natively on each OS. Linux x64 and arm64 are each a separately built musl
   # binary with its own mise build, and macOS arm64 the release most users run; darwin-x64 is
-  # built, unit-tested and install-smoked in `native` and `install`, not run here: Intel macOS
+  # built, unit-tested and install-smoked in `build-darwin-x64`, `checks` and `install`, not run here: Intel macOS
   # runners are scarce and slow, and its code paths are the arm64 build's.
   # Scenario 5 (OCI) runs where Docker provides a registry (Linux); elsewhere it is reported as
   # skipped. Each step that runs Stack gives it state of its own (a scenario's, a test's or the
   # smoke's isolated HOME); none shares a STACK_STATE_DIR with another.
-  services:
+  # One job per platform, so each waits only for its own build: each is a one-row matrix and
+  # runs the same steps (a YAML alias of services-linux-x64's).
+  services-linux-x64:
     permissions:
       contents: read
-    needs: native
+    needs: build-linux-x64
     name: Services (${{ matrix.platform }})
     strategy:
-      fail-fast: false
       matrix:
         include:
           # The mise builds `stack setup` installs (src/setup.rs; tests/ci.test.mjs checks they agree).
           - { runner: ubuntu-24.04, platform: linux-x64, mise: linux-x64-musl, mise_sha256: f7530faed716ec24457609c0278618770a1b4b8f856b61686ac685c148e3ffd1, registry: true, clone: copy }
-          - { runner: ubuntu-24.04-arm, platform: linux-arm64, mise: linux-arm64-musl, mise_sha256: 581eff012396884044ba97b9e30c446492d2ee40bbf78388eecc0fc17973856d, registry: true, clone: copy }
-          - { runner: macos-15, platform: darwin-arm64, mise: macos-arm64, mise_sha256: b3539de1a9823505269481b71d09a9cf86e141c63ebfc6101b3cf561766a83e8, registry: false, clone: clonefile }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 75
-    steps:
+    steps: &services-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         timeout-minutes: 5
         with:
@@ -383,10 +453,34 @@ jobs:
           path: ${{ runner.temp }}/evidence/
           if-no-files-found: warn
           retention-days: 7
+  services-linux-arm64:
+    permissions:
+      contents: read
+    needs: build-linux-arm64
+    name: Services (${{ matrix.platform }})
+    strategy:
+      matrix:
+        include:
+          - { runner: ubuntu-24.04-arm, platform: linux-arm64, mise: linux-arm64-musl, mise_sha256: 581eff012396884044ba97b9e30c446492d2ee40bbf78388eecc0fc17973856d, registry: true, clone: copy }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 75
+    steps: *services-steps
+  services-darwin-arm64:
+    permissions:
+      contents: read
+    needs: build-darwin-arm64
+    name: Services (${{ matrix.platform }})
+    strategy:
+      matrix:
+        include:
+          - { runner: macos-15, platform: darwin-arm64, mise: macos-arm64, mise_sha256: b3539de1a9823505269481b71d09a9cf86e141c63ebfc6101b3cf561766a83e8, registry: false, clone: clonefile }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 75
+    steps: *services-steps
   package:
     permissions:
       contents: read
-    needs: native
+    needs: [build-linux-x64, build-linux-arm64, build-darwin-x64, build-darwin-arm64]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -423,10 +517,14 @@ jobs:
           path: dist/*.tgz
           if-no-files-found: error
           retention-days: 30
+  # Also after macOS Services, whose result it does not use: then however the runners' timing
+  # falls, at most four macOS jobs of a run are in progress at once (the two macOS checks with the
+  # two macOS installs, or with two of the macOS builds and Services), under the account's five.
   install:
     permissions:
       contents: read
-    needs: package
+    needs: [package, services-darwin-arm64]
+    if: ${{ !cancelled() && needs.package.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
@@ -450,3 +548,25 @@ jobs:
           path: dist
       - run: node scripts/smoke-install.mjs dist/*.tgz
         timeout-minutes: 5
+  # Every job above must succeed. A job skipped by a condition still lets the workflow succeed, so
+  # the workflow's result alone would not notice a job that stopped running; this verdict, which
+  # ci.yml's "CI passed" requires, counts a skipped job as a failure. No job is allowed to skip.
+  # It does not run in a cancelled (superseded) run, and neither does "CI passed".
+  verdict:
+    name: Every validation job passed
+    permissions: {}
+    if: ${{ !cancelled() }}
+    needs: [lint, dependencies, checks, build-linux-x64, build-linux-arm64, build-darwin-x64, build-darwin-arm64, oci, formal, services-linux-x64, services-linux-arm64, services-darwin-arm64, package, install]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      verdict: ${{ steps.verdict.outputs.verdict }}
+    steps:
+      - id: verdict
+        timeout-minutes: 1
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<<"$NEEDS"
+          jq -e 'length > 0 and all(.[]; .result == "success")' <<<"$NEEDS" >/dev/null
+          echo verdict=passed >> "$GITHUB_OUTPUT"
