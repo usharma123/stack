@@ -5,6 +5,7 @@ runtime::store::tests::the_staging_left_by_a_killed_install_is_swept_by_the_next
 runtime::store::tests::staging_without_a_live_holder_is_swept
 runtime::store::tests::over_limit_wrong_size_and_wrong_digest_downloads_leave_nothing
 runtime::store::tests::a_reader_never_sees_a_partial_entry
+runtime::store::tests::an_install_killed_between_its_rename_and_its_seal_leaves_an_entry_that_is_refused
 runtime::store::tests::lookup_refuses_an_unsealed_entry_a_special_receipt_or_another_identity
 runtime::store::tests::an_entry_changed_after_install_is_refused_and_nothing_is_returned
 runtime::store::tests::a_same_size_edit_passes_lookup_and_fails_verify
