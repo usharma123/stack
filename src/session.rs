@@ -5093,6 +5093,10 @@ fn plan(ctx: &Ctx, target: Target<'_>) -> Result<ExecPlan> {
     };
     // Under the lock, against what this compile wrote and the stack.lock it validated.
     if let Target::Task { .. } = target {
+        // A `ref:` request is no pin, so nothing above asked about it; `mise run` installed
+        // one that was missing before a task started, and so does Stack.
+        let mut missing = missing;
+        missing.extend(scratch::not_installed(&ctx.cache, &ref_requests(&report))?);
         if !missing.is_empty() {
             install_task_tools(ctx, &report, &missing)?;
             // A pin's directory joins the provider's PATH only once it is installed, and a
@@ -5333,6 +5337,20 @@ fn install_task_tools(ctx: &Ctx, report: &Report, missing: &[scratch::Pin]) -> R
         mise::install_tools(&ctx.root, &plain, false)?;
     }
     Ok(())
+}
+
+/// The project's `[tools]` requests that name a git ref (`ref:…`). They name no release, so
+/// stack.lock pins none, but mise installs them: `stack install` does, and `mise run`, which
+/// tasks ran through until 0.1.28, did before a task started. `path:` and `system` name what is
+/// already on disk, and nothing installs them.
+fn ref_requests(report: &Report) -> Vec<scratch::Pin> {
+    report
+        .stack
+        .tools
+        .iter()
+        .filter(|(_, e)| e.value.version.trim().starts_with("ref:"))
+        .map(|(tool, e)| scratch::Pin { tool: tool.clone(), spec: e.value.clone() })
+        .collect()
 }
 
 /// `tools_not_installed` naming the pins mise does not report installed, if any. Nothing is

@@ -7169,6 +7169,43 @@ fn a_tasks_cold_install_uses_the_lock_rendered_from_stack_lock_never_a_missing_o
     }
 }
 
+/// A `ref:` request names no release, so stack.lock pins none; `mise run` installed a missing
+/// one before the task started (0.1.28), and Stack does, as `stack install` installs it.
+/// `path:` and `system` requests name what is on disk already, and are never installed.
+#[test]
+fn a_tasks_cold_ref_tool_installs_before_it_runs_and_path_and_system_requests_are_left_alone() {
+    let fixture = Fixture::with_bundle("[bundle]\nname = 'refs'\n[tasks.t]\nrun = 'true'\n");
+    let dir = fixture.dir.path();
+    let local = dir.join("local-tool");
+    fs::create_dir(&local).unwrap();
+    let manifest = format!("[[use]]\nbundle = 'path:../bundle'\n[tools]\nreftool = 'ref:main'\nlocal = 'path:{}'\nsys = 'system'\n", local.display());
+    fs::write(dir.join("app/stack.toml"), manifest).unwrap();
+    fixture.ok(&["compile"]);
+    let installs = |before: usize| -> Vec<String> { mise_log(&fixture)[before..].lines().filter(|l| l.starts_with("install")).map(|l| l.trim().to_string()).collect() };
+    let run = |route: &str| -> Value {
+        match route {
+            "cli" => json_result(&fixture.command(&["--json", "run", "t"]).output().unwrap())["data"].clone(),
+            _ => fixture.mcp(&[("stack_run", json!({ "task": "t" }))], &[])[0]["structuredContent"]["data"].clone(),
+        }
+    };
+    for route in ["cli", "mcp"] {
+        // Cold: nothing installed.
+        let _ = fs::remove_file(dir.join("installed"));
+        let before = mise_log(&fixture).len();
+        let data = run(route);
+        assert_eq!(data["exit_code"], 0, "{route}: {data}");
+        // Only the ref request, from the project's own configuration, before the task ran.
+        assert_eq!(installs(before), ["install --yes --quiet reftool"], "{route}: {data}");
+        assert_eq!(fs::read_to_string(dir.join("installed")).unwrap(), "reftool@ref:main\n", "{route}");
+        // Warm: installed, so nothing is installed again.
+        let before = mise_log(&fixture).len();
+        let data = run(route);
+        assert_eq!(data["exit_code"], 0, "{route}: {data}");
+        assert_eq!(installs(before), Vec::<String>::new(), "{route}: {data}");
+    }
+    assert!(!mise_log(&fixture).lines().any(|l| l.starts_with("run")), "no task goes through `mise run`");
+}
+
 #[test]
 fn a_tasks_missing_pins_install_before_it_runs_and_a_warm_run_installs_nothing() {
     let (fixture, _) = artifact_fixture("[tasks.q]\nrun='jq --version'\n");
