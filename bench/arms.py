@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 from existing import arm as existing_arm
 
 HERE = Path(__file__).resolve().parent
-TASKS = {task['id']: task for task in json.loads((HERE / 'tasks.json').read_text())['tasks']}
+TASKS = {task['id']: task for task in json.loads((HERE / 'tasks.json').read_text(encoding='utf-8'))['tasks']}
 ARMS = ('stack', 'existing')
 
 PINS = {'python': '3.13.16', 'uv': '0.12.23', 'node': '22.23.3', 'postgres': '17.11', 'redis': '7.4.7'}

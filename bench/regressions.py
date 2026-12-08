@@ -258,9 +258,15 @@ def secrets_before_install(rt):
 
 
 def fnox_installs(env):
-    """Any fnox already installed: in Stack's own store or, for Stack 0.1.x, its provider's."""
+    """Any fnox already installed: in Stack's own store or, for Stack 0.1.x, its provider's.
+
+    The store creates `fnox/<version>/` before downloading and stages under hidden names; only a
+    published entry, `fnox/<version>/<entry>/.stack-receipt.json`, is an install.
+    """
     store = Path(env['STACK_DATA_DIR']) / 'store' / 'fnox'
-    found = [store] if store.exists() else []
+    found = [receipt.parent for receipt in store.glob('*/*/.stack-receipt.json')
+             if not any(part.startswith('.') for part in receipt.parent.relative_to(store).parts)
+             and receipt.is_file()]
     if env.get('MISE_DATA_DIR'):
         found += (Path(env['MISE_DATA_DIR']) / 'installs').glob('*fnox*')
     return sorted(found)

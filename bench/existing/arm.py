@@ -1,4 +1,4 @@
-# EXTERNAL-COMPETITOR-ARM: mise — baseline comparison only; not used by Stack
+# EXTERNAL-COMPETITOR-ARM: mise - baseline comparison only; not used by Stack
 """The `existing` arm: a project's own `mise.toml` plus `dev.py`, the matched control for Stack.
 
 Everything the benchmark knows about this arm's mise setup lives here and in `dev.py`. The
@@ -12,7 +12,7 @@ import sys
 import uuid
 
 HERE = Path(__file__).resolve().parent
-MARKER = '# EXTERNAL-COMPETITOR-ARM:'
+MARKER = b'# EXTERNAL-COMPETITOR-ARM:'
 
 # The mise backends Stack 0.1.22's postgres and redis presets lock these versions to
 # (provider_lock in stack.lock). The existing arm installs the same artifacts directly.
@@ -28,11 +28,14 @@ def mise_toml(spec, pins):
     return '\n'.join(lines) + '\n'
 
 
-def dev_py():
-    """`dev.py` as the agent sees it: the benchmark's labelling marker is not part of the project."""
-    text = (HERE / 'dev.py').read_text()
-    first, _, rest = text.partition('\n')
-    return rest if first.startswith(MARKER) else text
+def dev_py(source=HERE / 'dev.py'):
+    """`dev.py` as the agent sees it, as bytes: the benchmark's labelling marker line (up to
+    and including its first newline) is not part of the project. Every other byte is kept."""
+    data = Path(source).read_bytes()
+    if not data.startswith(MARKER):
+        return data
+    end = data.find(b'\n')
+    return b'' if end < 0 else data[end + 1:]
 
 
 def readme_body(project, spec):
@@ -54,8 +57,8 @@ def readme_body(project, spec):
 def prepare(project, spec, pins, workspace):
     (workspace / 'mise.toml').write_text(mise_toml(spec, pins))
     target = workspace / 'dev.py'
-    target.write_text(dev_py())
-    shutil.copymode(HERE / 'dev.py', target)
+    target.write_bytes(dev_py())
+    shutil.copystat(HERE / 'dev.py', target)  # what the earlier copy2() preserved
     (workspace / '.dev.json').write_text(json.dumps({'project': project, 'identity': uuid.uuid4().hex}))
 
 

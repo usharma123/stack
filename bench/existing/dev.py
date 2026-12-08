@@ -1,4 +1,4 @@
-# EXTERNAL-COMPETITOR-ARM: mise — baseline comparison only; not used by Stack
+# EXTERNAL-COMPETITOR-ARM: mise - baseline comparison only; not used by Stack
 #!/usr/bin/env python3
 """Development helper for this project: pinned tools from mise.toml, services run natively.
 
