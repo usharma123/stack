@@ -374,6 +374,7 @@ fn pax_bodies_are_read_by_record_length() {
     // The whole body must be records: nothing empty, short, keyless or left over.
     let good = pax(&[("path", "a")]);
     for (label, body) in [
+        ("an empty body", Vec::new()),
         ("an empty record after a good one", [good.clone(), b"\n".to_vec()].concat()),
         ("a length past the body", b"99 path=a\n".to_vec()),
         ("a length too short", b"3 a\n".to_vec()),
@@ -385,8 +386,10 @@ fn pax_bodies_are_read_by_record_length() {
         let (_dir, result) = extract(&[E::Meta(tar::EntryType::XHeader, &body), E::File("f", 0o644, b"x")]);
         assert!(matches!(result, Err(Error::Refused(ref why)) if why.contains("malformed PAX extended header")), "{label}: {result:?}");
     }
-    let (_dir, result) = extract(&[E::Meta(tar::EntryType::XGlobalHeader, b"garbage"), E::File("f", 0o644, b"x")]);
-    assert!(matches!(result, Err(Error::Refused(ref why)) if why.contains("malformed PAX global header")), "{result:?}");
+    for body in [&b"garbage"[..], b""] {
+        let (_dir, result) = extract(&[E::Meta(tar::EntryType::XGlobalHeader, body), E::File("f", 0o644, b"x")]);
+        assert!(matches!(result, Err(Error::Refused(ref why)) if why.contains("malformed PAX global header")), "{body:?}: {result:?}");
+    }
 }
 
 #[test]

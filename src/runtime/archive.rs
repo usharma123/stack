@@ -526,6 +526,11 @@ type PaxRecord<'a> = (&'a [u8], &'a [u8]);
 /// keyless record is refused.
 fn pax_records<'a>(body: &'a [u8], what: &str) -> Result<Vec<PaxRecord<'a>>, Error> {
     let bad = || Error::Refused(format!("archive has a malformed {what}"));
+    // Every header record has at least one record: an empty body is as malformed as an empty
+    // record.
+    if body.is_empty() {
+        return Err(bad());
+    }
     let mut records = Vec::new();
     let mut rest = body;
     while !rest.is_empty() {
