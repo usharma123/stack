@@ -7,6 +7,7 @@ name = "bun"
 kind = "catalog"
 requested = "1.4.5"
 resolved = "1.4.5"
+platforms = ["linux-arm64", "linux-x64", "linux-x64-baseline", "macos-arm64"]
 
 [[tool.target]]
 platform = "linux-arm64"
@@ -65,11 +66,11 @@ name = "fnox"
 kind = "catalog"
 requested = "1.39.0"
 resolved = "1.39.0"
+platforms = ["linux-arm64", "linux-x64", "macos-arm64"]
 
 [[tool.target]]
 platform = "linux-arm64"
 bin = ["."]
-skills_dir = "skills"
 
   [[tool.target.artifact]]
   role = "main"
@@ -80,20 +81,9 @@ skills_dir = "skills"
   strip = 0
   checksum = "upstream"
 
-  [[tool.target.artifact]]
-  role = "skills"
-  url = "https://github.com/jdx/fnox/archive/cc06c75f35bbea98ea594ceba5f3ba94e77a0cdf.tar.gz"
-  sha256 = "23b275a10dde6c270d0209ed9363fcb8df21e894284f3a16d4b90f23013b620c"
-  size = 1234567
-  format = "tar.gz"
-  strip = 1
-  include = ["skills/fnox"]
-  checksum = "computed"
-
 [[tool.target]]
 platform = "linux-x64"
 bin = ["."]
-skills_dir = "skills"
 
   [[tool.target.artifact]]
   role = "main"
@@ -104,20 +94,9 @@ skills_dir = "skills"
   strip = 0
   checksum = "upstream"
 
-  [[tool.target.artifact]]
-  role = "skills"
-  url = "https://github.com/jdx/fnox/archive/cc06c75f35bbea98ea594ceba5f3ba94e77a0cdf.tar.gz"
-  sha256 = "23b275a10dde6c270d0209ed9363fcb8df21e894284f3a16d4b90f23013b620c"
-  size = 1234567
-  format = "tar.gz"
-  strip = 1
-  include = ["skills/fnox"]
-  checksum = "computed"
-
 [[tool.target]]
 platform = "macos-arm64"
 bin = ["."]
-skills_dir = "skills"
 
   [[tool.target.artifact]]
   role = "main"
@@ -128,21 +107,12 @@ skills_dir = "skills"
   strip = 0
   checksum = "upstream"
 
-  [[tool.target.artifact]]
-  role = "skills"
-  url = "https://github.com/jdx/fnox/archive/cc06c75f35bbea98ea594ceba5f3ba94e77a0cdf.tar.gz"
-  sha256 = "23b275a10dde6c270d0209ed9363fcb8df21e894284f3a16d4b90f23013b620c"
-  size = 1234567
-  format = "tar.gz"
-  strip = 1
-  include = ["skills/fnox"]
-  checksum = "computed"
-
 [[tool]]
 name = "go"
 kind = "catalog"
 requested = "1.27"
 resolved = "1.27.5"
+platforms = ["linux-arm64", "linux-x64", "macos-arm64"]
 
 [[tool.target]]
 platform = "linux-arm64"
@@ -191,6 +161,7 @@ name = "jq"
 kind = "catalog"
 requested = "1.8.2"
 resolved = "1.8.2"
+platforms = ["linux-arm64", "linux-x64", "macos-arm64"]
 
 [[tool.target]]
 platform = "linux-arm64"
@@ -236,6 +207,7 @@ name = "node"
 kind = "catalog"
 requested = "24"
 resolved = "24.23.0"
+platforms = ["linux-arm64", "linux-x64", "macos-arm64"]
 
 [[tool.target]]
 platform = "linux-arm64"
@@ -281,6 +253,7 @@ name = "pnpm"
 kind = "catalog"
 requested = "12.26.0"
 resolved = "12.26.0"
+platforms = ["linux-arm64", "linux-x64", "macos-arm64"]
 
 [[tool.target]]
 platform = "linux-arm64"
@@ -326,6 +299,7 @@ name = "python"
 kind = "catalog"
 requested = "3.13"
 resolved = "3.13.18"
+platforms = ["linux-arm64", "linux-x64", "macos-arm64"]
 
 [[tool.target]]
 platform = "linux-arm64"
@@ -371,21 +345,12 @@ name = "rust"
 kind = "catalog"
 requested = "1.93.1"
 resolved = "1.93.1"
+platforms = ["linux-arm64", "linux-x64", "macos-arm64"]
 
 [[tool.target]]
 platform = "linux-arm64"
 bin = ["bin"]
 env = { CARGO_HOME = "{state}" }
-
-  [[tool.target.artifact]]
-  role = "component"
-  url = "https://static.rust-lang.org/dist/2026-02-12/rustc-1.93.1-aarch64-unknown-linux-gnu.tar.gz"
-  sha256 = "9a4d637a9a35889e24093097c0751d9f308aefdf8c311fffd4611952a1639088"
-  size = 100277448
-  format = "tar.gz"
-  strip = 2
-  include = ["bin", "etc", "lib", "libexec", "share"]
-  checksum = "upstream"
 
   [[tool.target.artifact]]
   role = "component"
@@ -407,20 +372,20 @@ env = { CARGO_HOME = "{state}" }
   include = ["bin", "etc", "lib", "libexec", "share"]
   checksum = "upstream"
 
-[[tool.target]]
-platform = "linux-x64"
-bin = ["bin"]
-env = { CARGO_HOME = "{state}" }
-
   [[tool.target.artifact]]
   role = "component"
-  url = "https://static.rust-lang.org/dist/2026-02-12/rustc-1.93.1-x86_64-unknown-linux-gnu.tar.gz"
-  sha256 = "0b6ce0a22f7b536650a0349be0e2282aa9bcbd5090203254760c78265466fdc6"
-  size = 132141754
+  url = "https://static.rust-lang.org/dist/2026-02-12/rustc-1.93.1-aarch64-unknown-linux-gnu.tar.gz"
+  sha256 = "9a4d637a9a35889e24093097c0751d9f308aefdf8c311fffd4611952a1639088"
+  size = 100277448
   format = "tar.gz"
   strip = 2
   include = ["bin", "etc", "lib", "libexec", "share"]
   checksum = "upstream"
+
+[[tool.target]]
+platform = "linux-x64"
+bin = ["bin"]
+env = { CARGO_HOME = "{state}" }
 
   [[tool.target.artifact]]
   role = "component"
@@ -442,20 +407,20 @@ env = { CARGO_HOME = "{state}" }
   include = ["bin", "etc", "lib", "libexec", "share"]
   checksum = "upstream"
 
-[[tool.target]]
-platform = "macos-arm64"
-bin = ["bin"]
-env = { CARGO_HOME = "{state}" }
-
   [[tool.target.artifact]]
   role = "component"
-  url = "https://static.rust-lang.org/dist/2026-02-12/rustc-1.93.1-aarch64-apple-darwin.tar.gz"
-  sha256 = "3c9d8480d8f3fca5163327a1455b260ecd321821dba4ba968d60e373906271d4"
-  size = 111322650
+  url = "https://static.rust-lang.org/dist/2026-02-12/rustc-1.93.1-x86_64-unknown-linux-gnu.tar.gz"
+  sha256 = "0b6ce0a22f7b536650a0349be0e2282aa9bcbd5090203254760c78265466fdc6"
+  size = 132141754
   format = "tar.gz"
   strip = 2
   include = ["bin", "etc", "lib", "libexec", "share"]
   checksum = "upstream"
+
+[[tool.target]]
+platform = "macos-arm64"
+bin = ["bin"]
+env = { CARGO_HOME = "{state}" }
 
   [[tool.target.artifact]]
   role = "component"
@@ -477,11 +442,22 @@ env = { CARGO_HOME = "{state}" }
   include = ["bin", "etc", "lib", "libexec", "share"]
   checksum = "upstream"
 
+  [[tool.target.artifact]]
+  role = "component"
+  url = "https://static.rust-lang.org/dist/2026-02-12/rustc-1.93.1-aarch64-apple-darwin.tar.gz"
+  sha256 = "3c9d8480d8f3fca5163327a1455b260ecd321821dba4ba968d60e373906271d4"
+  size = 111322650
+  format = "tar.gz"
+  strip = 2
+  include = ["bin", "etc", "lib", "libexec", "share"]
+  checksum = "upstream"
+
 [[tool]]
 name = "uv"
 kind = "catalog"
 requested = "0.12.23"
 resolved = "0.12.23"
+platforms = ["linux-arm64", "linux-x64", "macos-arm64"]
 
 [[tool.target]]
 platform = "linux-arm64"
@@ -527,6 +503,7 @@ name = "authz"
 tool = "spicedb"
 requested = "1.57.1"
 resolved = "1.57.1"
+platforms = ["linux-arm64", "linux-x64", "macos-arm64"]
 
 [[service.target]]
 platform = "linux-arm64"
@@ -572,6 +549,7 @@ name = "crdb"
 tool = "cockroach"
 requested = "25.4"
 resolved = "25.4.16"
+platforms = ["linux-arm64", "linux-x64", "macos-arm64"]
 
 [[service.target]]
 platform = "linux-arm64"
@@ -617,6 +595,7 @@ name = "nats"
 tool = "nats-server"
 requested = "2.15"
 resolved = "2.15.3"
+platforms = ["linux-arm64", "linux-x64", "macos-arm64"]
 
 [[service.target]]
 platform = "linux-arm64"

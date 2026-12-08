@@ -9,8 +9,13 @@
 //! knows how to find, so every artifact is downloaded and hashed (`checksum = "computed"`), and a
 //! download that does not exist means the platform is not supported.
 //!
-//! A `github` release is looked for under the tag `v<version>`, then `<version>`.
+//! A `github` release's tag is found once, from the repository's tags: `v<version>` if it
+//! exists, else `<version>`. Every platform's asset is under that one tag, and the pin records
+//! it. Asset names are placed in the URL as one percent-encoded path segment, and may not hold
+//! `/`, `?`, `#` or control characters; a `url` template may not hold `#`, a user, or control
+//! characters.
 
+use super::github;
 use super::version::Spec;
 use super::{Digest, Download, Plan, Planned, Platform};
 use crate::runtime::lock::{rel_path, ArtifactSpec, Format};
@@ -18,7 +23,8 @@ use crate::runtime::resolve::{Error, Session};
 
 const PLACEHOLDERS: [&str; 4] = ["{version}", "{os}", "{arch}", "{triple}"];
 
-/// Refuses a declaration that could never resolve.
+/// Refuses a declaration that could never resolve, or could reach a different file than it
+/// names.
 pub(crate) fn validate(name: &str, spec: &ArtifactSpec) -> Result<(), Error> {
     let bad = |why: String| Err(Error::Invalid(format!("tools.{name}: {why}")));
     match (&spec.github, &spec.url) {
@@ -30,13 +36,26 @@ pub(crate) fn validate(name: &str, spec: &ArtifactSpec) -> Result<(), Error> {
             }
             match &spec.asset {
                 None => return bad("github needs an asset".into()),
-                Some(a) if a.is_empty() || a.contains('/') => return bad(format!("asset = {a:?} is not a file name")),
+                Some(a) if a.is_empty() || a.contains(['/', '?', '#', '\\']) || a.chars().any(char::is_control) => {
+                    return bad(format!("asset = {a:?} is not a file name (no /, ?, # or control characters)"))
+                }
                 Some(_) => {}
             }
         }
         (None, Some(url)) => {
-            if !url.starts_with("https://") {
-                return bad(format!("url = {url:?} is not https"));
+            if url.contains('#') || url.chars().any(|c| c.is_control() || c == ' ') {
+                return bad(format!("url = {url:?} may not hold #, spaces or control characters"));
+            }
+            if let Some(a) = &spec.asset {
+                if a.is_empty() || a.contains(['/', '?', '#', '\\']) || a.chars().any(char::is_control) {
+                    return bad(format!("asset = {a:?} is not a file name (no /, ?, # or control characters)"));
+                }
+            }
+            // With every placeholder filled, it must be an https URL with a host and no user.
+            let probe = url.replace("{version}", "1.0.0").replace("{os}", "linux").replace("{arch}", "amd64").replace("{triple}", "x86_64-unknown-linux-gnu");
+            match url::Url::parse(&probe) {
+                Ok(u) if u.scheme() == "https" && u.host_str().is_some() && u.username().is_empty() && u.password().is_none() => {}
+                _ => return bad(format!("url = {url:?} is not an https URL")),
             }
         }
         _ => return bad("declare exactly one of github and url".into()),
@@ -71,6 +90,19 @@ pub(crate) fn version(name: &str, requested: &str) -> Result<String, Error> {
     }
 }
 
+/// The release tag of a `github` artifact at `version`: `v<version>`, else `<version>`, as the
+/// repository's tags have it. `None` for a `url` artifact.
+pub(crate) fn tag(name: &str, spec: &ArtifactSpec, version: &str, s: &mut Session) -> Result<Option<String>, Error> {
+    let Some(repo) = &spec.github else { return Ok(None) };
+    let text = s.text(&github::tags_url(repo))?;
+    let tags = github::tags(&text);
+    [format!("v{version}"), version.to_string()]
+        .into_iter()
+        .find(|t| tags.contains(t))
+        .map(Some)
+        .ok_or_else(|| Error::Version { tool: name.to_string(), requested: version.to_string(), why: format!("{repo} has no tag v{version} or {version}") })
+}
+
 /// The file name template: the asset, else the URL's last segment.
 fn file_name(spec: &ArtifactSpec) -> String {
     match (&spec.asset, &spec.url) {
@@ -97,8 +129,17 @@ fn fill(template: &str, version: &str, p: Platform) -> String {
     template.replace("{version}", version).replace("{os}", p.go_os()).replace("{arch}", p.go_arch()).replace("{triple}", p.triple())
 }
 
-/// `spec` at `version` on `platform`: finds the download and hashes it.
-pub(crate) fn plan(name: &str, spec: &ArtifactSpec, version: &str, platform: &str, s: &mut Session) -> Result<Planned, Error> {
+/// `https://github.com/<owner>/<repo>/releases/download/<tag>/<file>`, every part one
+/// percent-encoded path segment.
+pub(crate) fn release_url(repo: &str, tag: &str, file: &str) -> String {
+    let mut u = url::Url::parse("https://github.com/").expect("a valid base");
+    u.path_segments_mut().expect("a base with a path").pop_if_empty().extend(repo.split('/')).extend(["releases", "download", tag, file]);
+    u.to_string()
+}
+
+/// `spec` at `version` (under `tag` for `github`) on `platform`: finds the download and hashes
+/// it.
+pub(crate) fn plan(name: &str, spec: &ArtifactSpec, version: &str, tag: Option<&str>, platform: &str, s: &mut Session) -> Result<Planned, Error> {
     validate(name, spec)?;
     let p = match Platform::parse(platform) {
         Ok(p) if !p.baseline => p,
@@ -107,26 +148,33 @@ pub(crate) fn plan(name: &str, spec: &ArtifactSpec, version: &str, platform: &st
     };
     let file = fill(&file_name(spec), version, p);
     let format = format_of(&file).map_err(|why| Error::Invalid(format!("tools.{name}: {why}")))?;
-    let candidates: Vec<String> = match (&spec.github, &spec.url) {
-        (Some(repo), _) => {
-            [format!("v{version}"), version.to_string()]
-                .iter().map(|tag| format!("https://github.com/{repo}/releases/download/{tag}/{file}")).collect()
-        }
-        (None, Some(url)) => vec![fill(url, version, p)],
-        (None, None) => unreachable!("validated"),
-    };
-    for url in &candidates {
-        let Some((sha256, size)) = s.digest(url)? else { continue };
-        let digest = Digest::Hashed { sha256, size };
-        let download = match format {
-            Format::Bin => {
-                let exe = spec.bin.first().filter(|b| !b.contains('/') && b.as_str() != ".").cloned().unwrap_or_else(|| name.to_string());
-                Download::bin(url.clone(), &exe, digest)
+    let url = match (&spec.github, &spec.url, tag) {
+        (Some(repo), _, Some(tag)) => release_url(repo, tag, &file),
+        (None, Some(url), None) => {
+            let filled = fill(url, version, p);
+            match &spec.asset {
+                // The URL names a directory; the asset is its file, encoded as one segment.
+                Some(_) => {
+                    let mut u = url::Url::parse(&filled).map_err(|e| Error::Invalid(format!("tools.{name}: {e}")))?;
+                    u.path_segments_mut().map_err(|_| Error::Invalid(format!("tools.{name}: url has no path")))?.pop_if_empty().push(&file);
+                    u.to_string()
+                }
+                None => filled,
             }
-            _ => Download::archive(url.clone(), format, spec.strip, digest),
-        };
-        let bin: Vec<&str> = if format == Format::Bin || spec.bin.is_empty() { vec!["."] } else { spec.bin.iter().map(String::as_str).collect() };
-        return Ok(Planned::Plan(Plan::new(&bin, vec![download])));
-    }
-    Ok(Planned::Unsupported(format!("no download at {}", candidates.join(" or "))))
+        }
+        _ => return Err(Error::Invalid(format!("tools.{name}: a github artifact needs its tag, a url artifact none"))),
+    };
+    let Some((sha256, size)) = s.digest(&url)? else {
+        return Ok(Planned::Unsupported(format!("{url} does not exist")));
+    };
+    let digest = Digest::Hashed { sha256, size };
+    let download = match format {
+        Format::Bin => {
+            let exe = spec.bin.first().filter(|b| !b.contains('/') && b.as_str() != ".").cloned().unwrap_or_else(|| name.to_string());
+            Download::bin(url, &exe, digest)
+        }
+        _ => Download::archive(url, format, spec.strip, digest),
+    };
+    let bin: Vec<&str> = if format == Format::Bin || spec.bin.is_empty() { vec!["."] } else { spec.bin.iter().map(String::as_str).collect() };
+    Ok(Planned::Plan(Plan::new(&bin, vec![download])))
 }

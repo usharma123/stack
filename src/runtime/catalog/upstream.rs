@@ -162,6 +162,22 @@ const RUST_DIST: &str = "https://static.rust-lang.org/dist";
 const RUST_INCLUDE: [&str; 5] = ["bin", "etc", "lib", "libexec", "share"];
 const RUST_COMPONENTS: [&str; 3] = ["rustc", "cargo", "rust-std"];
 
+/// Whether `url` is `https://static.rust-lang.org/dist/<YYYY-MM-DD>/<file>` exactly: parsed,
+/// with no user, port, query or fragment, and the real last path segment equal to `file`.
+pub(crate) fn rust_dist_url(url: &str, file: &str) -> bool {
+    let Ok(u) = url::Url::parse(url) else { return false };
+    let segments: Option<Vec<&str>> = u.path_segments().map(Iterator::collect);
+    let date = |d: &str| d.len() == 10 && d.bytes().enumerate().all(|(i, b)| if i == 4 || i == 7 { b == b'-' } else { b.is_ascii_digit() });
+    u.scheme() == "https"
+        && u.host_str() == Some("static.rust-lang.org")
+        && u.port().is_none()
+        && u.username().is_empty()
+        && u.password().is_none()
+        && u.query().is_none()
+        && u.fragment().is_none()
+        && matches!(segments.as_deref(), Some(["dist", d, f]) if date(d) && *f == file)
+}
+
 pub(crate) fn rust_manifest_url(channel: &str) -> String {
     format!("{RUST_DIST}/channel-rust-{channel}.toml")
 }
@@ -205,7 +221,8 @@ pub(super) fn rust_plan(release: &Release, p: Platform) -> Result<Planned, Error
             return Ok(Planned::Unsupported(format!("rust {} has no {component} for {triple}", release.version)));
         }
         let url = target.get("url").and_then(|u| u.as_str()).unwrap_or_default();
-        if !url.starts_with(&format!("{RUST_DIST}/")) || !url.ends_with(&format!("/{component}-{}-{triple}.tar.gz", release.version)) {
+        let file = format!("{component}-{}-{triple}.tar.gz", release.version);
+        if !rust_dist_url(url, &file) {
             return Err(Error::upstream(&url_of, format!("{component} for {triple} has an unexpected url {url:?}")));
         }
         let hash = target.get("hash").and_then(|h| h.as_str()).unwrap_or_default();

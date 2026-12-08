@@ -16,7 +16,7 @@ fn the_golden_lock_round_trips_byte_for_byte() {
 }
 
 #[test]
-fn rendering_sorts_pins_targets_and_env_but_keeps_artifact_and_bin_order() {
+fn rendering_sorts_pins_targets_artifacts_and_env_but_keeps_bin_order() {
     let mut lock = parse(&golden()).unwrap();
     let canonical = render(&lock).unwrap();
     lock.tools.reverse();
@@ -27,7 +27,15 @@ fn rendering_sorts_pins_targets_and_env_but_keeps_artifact_and_bin_order() {
     assert_eq!(render(&lock).unwrap(), canonical);
     let rust = lock.tools.iter_mut().find(|p| p.name == "rust").unwrap();
     rust.targets[0].artifacts.reverse();
-    assert_ne!(render(&lock).unwrap(), canonical, "artifact order is meaningful");
+    rust.platforms.reverse();
+    assert_eq!(render(&lock).unwrap(), canonical, "artifacts unpack into one tree: their order means nothing");
+    let urls: Vec<&str> = canonical.lines().filter(|l| l.contains("1.93.1-aarch64-apple-darwin")).collect();
+    assert!(urls[0].contains("/cargo-") && urls[1].contains("/rust-std-") && urls[2].contains("/rustc-"), "{urls:?}");
+    let rust = lock.tools.iter_mut().find(|p| p.name == "rust").unwrap();
+    rust.targets[0].bin = vec!["bin".into(), "libexec".into()];
+    let first = render(&lock).unwrap();
+    lock.tools.iter_mut().find(|p| p.name == "rust").unwrap().targets[0].bin.reverse();
+    assert_ne!(render(&lock).unwrap(), first, "bin order is PATH order");
 }
 
 #[test]
@@ -47,8 +55,10 @@ github = "axllent/mailpit"
 asset = "mailpit-{os}-{arch}.tar.gz"
 strip = 0
 bin = ["."]
+tag = "v1.22.3"
 requested = "1.22.3"
 resolved = "1.22.3"
+platforms = ["linux-x64", "macos-arm64"]
 
 [[tool.target]]
 platform = "linux-x64"
@@ -69,6 +79,10 @@ checksum = "computed"
     assert_eq!(pin.spec.as_ref().unwrap().github.as_deref(), Some("axllent/mailpit"));
     assert_eq!(pin.targets[0].artifacts[0].strip, 0);
     assert_eq!(pin.targets[0].env["TOOL_ROOT"], "{entry}");
+    assert_eq!(pin.tag.as_deref(), Some("v1.22.3"));
+    assert_eq!(pin.coverage("macos-arm64"), Coverage::Missing);
+    assert!(matches!(pin.coverage("linux-x64"), Coverage::Locked(_)));
+    assert_eq!(pin.coverage("linux-arm64"), Coverage::NotLocked);
     let again = render(&lock).unwrap();
     assert_eq!(parse(&again).unwrap(), lock);
     assert_eq!(render(&parse(&again).unwrap()).unwrap(), again);
@@ -138,11 +152,12 @@ fn malformed_values_are_refused() {
     refused(&text.replacen(&sha, &sha.to_uppercase(), 1), "64 lowercase hex");
     refused(&text.replacen(&sha, &sha[..63], 1), "64 lowercase hex");
     refused(&text.replacen("url = \"https://", "url = \"http://", 1), "not an https URL");
-    refused(&text.replacen("platform = \"linux-arm64\"", "platform = \"linux-sparc\"", 1), "unknown platform");
+    refused(&text.replacen("platform = \"linux-arm64\"", "platform = \"linux-sparc\"", 1), "not in the pin's platforms");
     refused(&text.replacen("bin = [\"bin\"]", "bin = [\"../bin\"]", 1), "bin");
     refused(&text.replacen("bin = [\"bin\"]", "bin = []", 1), "at least one");
     refused(&text.replacen("include = [\"bin\"", "include = [\"/bin\"", 1), "include");
-    refused(&edited("skills_dir = \"skills\"\n\n  [[tool.target.artifact]]\n  role = \"main\"\n  url = \"https://github.com/jdx/fnox/releases/download/v1.39.0/fnox-aarch64-unknown-linux-gnu.tar.gz\"", "skills_dir = \"../skills\"\n\n  [[tool.target.artifact]]\n  role = \"main\"\n  url = \"https://github.com/jdx/fnox/releases/download/v1.39.0/fnox-aarch64-unknown-linux-gnu.tar.gz\""), "skills_dir");
+    refused(&text.replacen("bin = [\"bin\"]", "bin = [\"bin\"]\nskills_dir = \"../skills\"", 1), "skills_dir");
+    refused(&text.replacen("size = ", &format!("size = {}\n  # ", crate::runtime::store::MAX_ARTIFACT + 1), 1), "more than the store downloads");
     refused(&text.replacen("GOROOT = \"{entry}\"", "GOROOT = \"{home}\"", 1), "brace");
     refused(&text.replacen("GOROOT = \"{entry}\"", "goroot = \"{entry}\"", 1), "variable name");
     refused(&text.replacen("size = ", "size = -", 1), "stack.lock");
@@ -162,6 +177,51 @@ fn rows_must_fit_their_section() {
     let mut t = text.clone();
     t.insert_str(target, "\n[[tool.target]]\nplatform = \"linux-arm64\"\nbin = [\".\"]\n\n[[tool.target.artifact]]\nrole = \"main\"\nurl = \"https://x/y\"\nsha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"\nsize = 1\nformat = \"tar.gz\"\nchecksum = \"computed\"\n");
     refused(&t, "appears twice");
+}
+
+#[test]
+fn platforms_are_listed_once_and_cover_every_target() {
+    let text = golden();
+    refused(&edited("platforms = [\"linux-arm64\", \"linux-x64\", \"linux-x64-baseline\", \"macos-arm64\"]", "platforms = [\"linux-arm64\", \"linux-x64\", \"macos-arm64\"]"), "not in the pin's platforms");
+    refused(&edited("platforms = [\"linux-arm64\", \"linux-x64\", \"linux-x64-baseline\", \"macos-arm64\"]", "platforms = [\"linux-arm64\", \"linux-x64\", \"linux-x64\", \"linux-x64-baseline\", \"macos-arm64\"]"), "listed twice");
+    refused(&edited("platforms = [\"linux-arm64\", \"linux-x64\", \"linux-x64-baseline\", \"macos-arm64\"]", "platforms = [\"beos-x64\", \"linux-arm64\", \"linux-x64\", \"linux-x64-baseline\", \"macos-arm64\"]"), "unknown platform");
+    refused(&text.replacen("platforms = [", "# platforms = [", 1), "platforms are required");
+}
+
+#[test]
+fn system_and_path_pins_carry_no_resolution() {
+    let ok = "version = 4\n\n[[tool]]\nname = \"java\"\nkind = \"path\"\npath = \"../jdk\"\n\n[[tool]]\nname = \"ruby\"\nkind = \"system\"\n";
+    let lock = parse(ok).unwrap();
+    assert!(lock.tools.iter().all(|p| p.is_local() && p.targets.is_empty()));
+    assert_eq!(render(&lock).unwrap(), format!("{HEADER}\n{ok}"));
+    refused("version = 4\n[[tool]]\nname = \"java\"\nkind = \"path\"\n", "needs its path");
+    refused("version = 4\n[[tool]]\nname = \"ruby\"\nkind = \"system\"\npath = \"/x\"\n", "path belongs");
+    refused("version = 4\n[[tool]]\nname = \"ruby\"\nkind = \"system\"\nrequested = \"3\"\n", "takes no requested");
+    refused("version = 4\n[[tool]]\nname = \"ruby\"\nkind = \"system\"\nplatforms = []\n", "takes no requested");
+}
+
+#[test]
+fn two_artifacts_may_not_claim_one_destination() {
+    let artifact = |url: &str, format: Format, name: Option<&str>, include: &[&str]| Artifact {
+        role: Role::Main,
+        url: url.into(),
+        sha256: "0".repeat(64),
+        size: 1,
+        format,
+        strip: 0,
+        include: include.iter().map(|s| s.to_string()).collect(),
+        name: name.map(String::from),
+        checksum: Checksum::Computed,
+    };
+    let target = |artifacts| Target { platform: "linux-x64".into(), bin: vec![".".into()], skills_dir: None, env: Default::default(), artifacts };
+    let a = artifact("https://x/a", Format::Bin, Some("tool"), &[]);
+    let b = artifact("https://x/b", Format::Bin, Some("tool"), &[]);
+    assert!(super::target(&target(vec![a.clone(), b])).unwrap_err().0.contains("two artifacts"));
+    let c = artifact("https://x/c", Format::TarGz, None, &["tool"]);
+    assert!(super::target(&target(vec![a.clone(), c])).unwrap_err().0.contains("where"));
+    let d = artifact("https://x/d", Format::TarGz, None, &["bin"]);
+    let e = artifact("https://x/e", Format::TarGz, None, &["bin"]);
+    assert!(super::target(&target(vec![a, d, e])).is_ok(), "archives may share directories (Rust's components do)");
 }
 
 #[test]

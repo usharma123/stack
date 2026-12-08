@@ -9,11 +9,22 @@
 //! This module only defines the structure and converts it to and from text. It reads nothing
 //! from disk, and the version 3 lock (`crate::lock`) is untouched by it.
 //!
-//! Text is canonical: [`render`] sorts pins by name, targets by platform and environment by
-//! name, keeps the order of artifacts and `bin` entries (both are meaningful), and writes every
-//! field in one fixed order, so rendering a parsed canonical lock gives back the same bytes.
-//! [`parse`] is strict: unknown fields, unknown enum values, malformed digests, unsafe paths and
-//! fields that do not belong to a row's kind are all errors.
+//! Every declared tool has a pin, including `system` and `path:` tools (no targets, nothing
+//! verified), so a manifest change is visible in the lock. Pins are sorted by name: the lock
+//! says nothing about `PATH` precedence, which comes from the composed manifest at env time.
+//!
+//! Each pin lists the platforms it was resolved for (`platforms`); its targets are a subset.
+//! A listed platform without a target is a recorded miss (the upstream publishes no build), so
+//! coverage is checked from the lock alone ([`Pin::coverage`]) and an unchanged request never
+//! goes back to the network for it.
+//!
+//! Text is canonical: [`render`] sorts pins by name, platforms and targets by platform name,
+//! artifacts by the key the store orders them by (their URL first; artifacts of a target unpack
+//! into one tree, so their order means nothing) and environment by name, keeps the order of
+//! `bin` entries (which is meaningful), and writes every field in one fixed order, so rendering a
+//! parsed canonical lock gives back the same bytes. [`parse`] is strict: unknown fields, unknown
+//! enum values, malformed digests, oversized artifacts, unsafe paths, two artifacts claiming one
+//! destination and fields that do not belong to a row's kind are all errors.
 //!
 //! # Layout and environment
 //!
@@ -68,6 +79,10 @@ pub(crate) enum Kind {
     Catalog,
     /// A generic verified artifact declared in `stack.toml` (`github` or `url`).
     Artifact,
+    /// `tool = "system"`: whatever the host has. Unverified; no targets.
+    System,
+    /// `tool = "path:<dir>"`: a local directory. Unverified; no targets.
+    Path,
 }
 
 impl Kind {
@@ -75,6 +90,8 @@ impl Kind {
         match self {
             Kind::Catalog => "catalog",
             Kind::Artifact => "artifact",
+            Kind::System => "system",
+            Kind::Path => "path",
         }
     }
 }
@@ -104,16 +121,47 @@ pub(crate) struct Pin {
     pub tool: Option<String>,
     /// `kind = "artifact"` only.
     pub spec: Option<ArtifactSpec>,
-    /// The version as requested (`3.13`, `latest`).
+    /// `kind = "artifact"` with `github` only: the release tag every platform's asset is under.
+    pub tag: Option<String>,
+    /// `kind = "path"` only: the directory as declared.
+    pub path: Option<String>,
+    /// The version as requested (`3.13`, `latest`). Empty for `system` and `path` pins.
     pub requested: String,
-    /// The exact release.
+    /// The exact release. Empty for `system` and `path` pins.
     pub resolved: String,
+    /// The platforms this pin was resolved for, sorted. Empty for `system` and `path` pins.
+    pub platforms: Vec<String>,
+    /// One per platform the upstream builds for; a subset of `platforms`.
     pub targets: Vec<Target>,
+}
+
+/// What a pin holds for one platform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Coverage<'a> {
+    /// Verified artifacts.
+    Locked(&'a Target),
+    /// Resolved for this platform, and the upstream had no build for it.
+    Missing,
+    /// Not resolved for this platform: the lock is out of date for it.
+    NotLocked,
 }
 
 impl Pin {
     pub(crate) fn target(&self, platform: &str) -> Option<&Target> {
         self.targets.iter().find(|t| t.platform == platform)
+    }
+
+    pub(crate) fn coverage(&self, platform: &str) -> Coverage<'_> {
+        match self.target(platform) {
+            Some(t) => Coverage::Locked(t),
+            None if self.platforms.iter().any(|p| p == platform) => Coverage::Missing,
+            None => Coverage::NotLocked,
+        }
+    }
+
+    /// Whether this pin installs nothing (`system`, `path`).
+    pub(crate) fn is_local(&self) -> bool {
+        matches!(self.kind, Some(Kind::System | Kind::Path))
     }
 }
 
@@ -259,8 +307,16 @@ struct RawPin {
     strip: Option<u32>,
     #[serde(default)]
     bin: Option<Vec<String>>,
-    requested: String,
-    resolved: String,
+    #[serde(default)]
+    tag: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    requested: Option<String>,
+    #[serde(default)]
+    resolved: Option<String>,
+    #[serde(default)]
+    platforms: Option<Vec<String>>,
     #[serde(default, rename = "target")]
     targets: Vec<RawTarget>,
 }
@@ -324,8 +380,10 @@ fn pin(raw: RawPin, service: bool) -> Result<Pin, Error> {
     } else {
         match raw.kind {
             None => return err(format!("{at}: kind is required")),
-            Some(Kind::Catalog) if spec_fields => return err(format!("{at}: github, url, asset, strip and bin belong to kind = \"artifact\"")),
-            Some(Kind::Catalog) => None,
+            Some(Kind::Catalog | Kind::System | Kind::Path) if spec_fields => {
+                return err(format!("{at}: github, url, asset, strip and bin belong to kind = \"artifact\""))
+            }
+            Some(Kind::Catalog | Kind::System | Kind::Path) => None,
             Some(Kind::Artifact) => Some(ArtifactSpec {
                 github: raw.github,
                 url: raw.url,
@@ -346,7 +404,25 @@ fn pin(raw: RawPin, service: bool) -> Result<Pin, Error> {
             Ok(Target { platform: t.platform, bin: t.bin, skills_dir: t.skills_dir, env: t.env, artifacts })
         })
         .collect::<Result<Vec<_>, Error>>()?;
-    Ok(Pin { name: raw.name, kind: raw.kind, tool: raw.tool, spec, requested: raw.requested, resolved: raw.resolved, targets })
+    let local = matches!(raw.kind, Some(Kind::System | Kind::Path));
+    if local && (raw.requested.is_some() || raw.resolved.is_some() || raw.platforms.is_some() || !targets.is_empty()) {
+        return err(format!("{at}: a system or path tool takes no requested, resolved, platforms or targets"));
+    }
+    if !local && (raw.requested.is_none() || raw.resolved.is_none() || raw.platforms.is_none()) {
+        return err(format!("{at}: requested, resolved and platforms are required"));
+    }
+    Ok(Pin {
+        name: raw.name,
+        kind: raw.kind,
+        tool: raw.tool,
+        spec,
+        tag: raw.tag,
+        path: raw.path,
+        requested: raw.requested.unwrap_or_default(),
+        resolved: raw.resolved.unwrap_or_default(),
+        platforms: raw.platforms.unwrap_or_default(),
+        targets,
+    })
 }
 
 fn artifact(raw: RawArtifact, at: &str) -> Result<Artifact, Error> {
@@ -385,8 +461,21 @@ pub(crate) fn validate(lock: &Lock) -> Result<(), Error> {
         let mut names = BTreeSet::new();
         for p in pins {
             let at = format!("{section} {}", p.name);
-            if p.name.is_empty() || p.requested.is_empty() || p.resolved.is_empty() {
-                return err(format!("{at}: name, requested and resolved must not be empty"));
+            if p.name.is_empty() {
+                return err(format!("{at}: name must not be empty"));
+            }
+            if p.is_local() {
+                if !p.requested.is_empty() || !p.resolved.is_empty() || !p.platforms.is_empty() || !p.targets.is_empty() {
+                    return err(format!("{at}: a system or path tool takes no requested, resolved, platforms or targets"));
+                }
+            } else if p.requested.is_empty() || p.resolved.is_empty() {
+                return err(format!("{at}: requested and resolved must not be empty"));
+            }
+            match (p.kind, &p.path) {
+                (Some(Kind::Path), Some(path)) if !path.is_empty() && !path.chars().any(char::is_control) => {}
+                (Some(Kind::Path), _) => return err(format!("{at}: a path tool needs its path")),
+                (_, Some(_)) => return err(format!("{at}: path belongs to kind = \"path\"")),
+                _ => {}
             }
             if !names.insert(p.name.as_str()) {
                 return err(format!("{at} is pinned twice"));
@@ -407,11 +496,27 @@ pub(crate) fn validate(lock: &Lock) -> Result<(), Error> {
                 (_, Some(_)) => return err(format!("{at}: github, url, asset, strip and bin belong to kind = \"artifact\"")),
                 _ => {}
             }
+            match (&p.spec, &p.tag) {
+                (Some(spec), Some(tag)) if spec.github.is_some() && !tag.is_empty() && !tag.contains(['/', '?', '#']) && !tag.chars().any(char::is_control) => {}
+                (Some(spec), None) if spec.github.is_none() => {}
+                (Some(_), _) => return err(format!("{at}: a github artifact needs its release tag, and only it takes one")),
+                (None, Some(_)) => return err(format!("{at}: tag belongs to a github artifact")),
+                (None, None) => {}
+            }
+            let mut listed = BTreeSet::new();
+            for platform in &p.platforms {
+                if !crate::runtime::platform::valid_platform(platform) {
+                    return err(format!("{at}: unknown platform {platform}"));
+                }
+                if !listed.insert(platform.as_str()) {
+                    return err(format!("{at}: platform {platform} is listed twice"));
+                }
+            }
             let mut platforms = BTreeSet::new();
             for t in &p.targets {
                 let at = format!("{at} target {}", t.platform);
-                if !crate::runtime::platform::valid_platform(&t.platform) {
-                    return err(format!("{at}: unknown platform"));
+                if !listed.contains(t.platform.as_str()) {
+                    return err(format!("{at}: the platform is not in the pin's platforms"));
                 }
                 if !platforms.insert(t.platform.as_str()) {
                     return err(format!("{at} appears twice"));
@@ -458,6 +563,9 @@ fn target(t: &Target) -> Result<(), Error> {
         if a.size == 0 {
             return err(format!("{}: size must be positive", a.url));
         }
+        if a.size > crate::runtime::store::MAX_ARTIFACT {
+            return err(format!("{}: {} bytes is more than the store downloads ({})", a.url, a.size, crate::runtime::store::MAX_ARTIFACT));
+        }
         match a.format {
             Format::Bin => {
                 if a.strip != 0 || !a.include.is_empty() {
@@ -478,7 +586,33 @@ fn target(t: &Target) -> Result<(), Error> {
             }
         }
     }
+    claims(&t.artifacts)
+}
+
+/// Refuses two artifacts claiming one destination: two raw executables with one name, or a raw
+/// executable written where an archive's `include` puts files. (Archives without an include
+/// list claim nothing that can be checked before unpacking; Rust's components share
+/// directories on purpose.)
+fn claims(artifacts: &[Artifact]) -> Result<(), Error> {
+    let mut names = BTreeSet::new();
+    for a in artifacts.iter().filter(|a| a.format == Format::Bin) {
+        let name = a.name.as_deref().unwrap_or_default();
+        if !names.insert(name) {
+            return err(format!("two artifacts are written as {name:?}"));
+        }
+        let under = |inc: &str| name == inc || name.starts_with(&format!("{inc}/"));
+        if let Some(other) = artifacts.iter().find(|o| o.format != Format::Bin && o.include.iter().any(|i| under(i))) {
+            return err(format!("{} is written as {name:?}, where {} unpacks", a.url, other.url));
+        }
+    }
     Ok(())
+}
+
+/// The order the store keeps a target's artifacts in (its `Identity`): by URL, then every other
+/// field in the store's field order.
+fn store_order(a: &Artifact, b: &Artifact) -> std::cmp::Ordering {
+    (&a.url, &a.sha256, a.size, a.format.as_str(), a.role.as_str(), a.strip, &a.include, &a.name)
+        .cmp(&(&b.url, &b.sha256, b.size, b.format.as_str(), b.role.as_str(), b.strip, &b.include, &b.name))
 }
 
 /// A relative path inside an entry: `/`-separated, no empty, `.` or `..` component (`.` alone
@@ -573,8 +707,19 @@ fn render_pin(w: &mut String, section: &str, p: &Pin) {
         let _ = writeln!(w, "strip = {}", spec.strip);
         let _ = writeln!(w, "bin = {}", list(&spec.bin));
     }
-    let _ = writeln!(w, "requested = {}", quote(&p.requested));
-    let _ = writeln!(w, "resolved = {}", quote(&p.resolved));
+    if let Some(tag) = &p.tag {
+        let _ = writeln!(w, "tag = {}", quote(tag));
+    }
+    if let Some(path) = &p.path {
+        let _ = writeln!(w, "path = {}", quote(path));
+    }
+    if !p.is_local() {
+        let _ = writeln!(w, "requested = {}", quote(&p.requested));
+        let _ = writeln!(w, "resolved = {}", quote(&p.resolved));
+        let mut platforms = p.platforms.clone();
+        platforms.sort();
+        let _ = writeln!(w, "platforms = {}", list(&platforms));
+    }
     let mut targets: Vec<&Target> = p.targets.iter().collect();
     targets.sort_by(|a, b| a.platform.cmp(&b.platform));
     for t in targets {
@@ -588,7 +733,9 @@ fn render_pin(w: &mut String, section: &str, p: &Pin) {
             let pairs: Vec<String> = t.env.iter().map(|(k, v)| format!("{k} = {}", quote(v))).collect();
             let _ = writeln!(w, "env = {{ {} }}", pairs.join(", "));
         }
-        for a in &t.artifacts {
+        let mut artifacts: Vec<&Artifact> = t.artifacts.iter().collect();
+        artifacts.sort_by(|a, b| store_order(a, b));
+        for a in artifacts {
             let _ = writeln!(w, "\n  [[{section}.target.artifact]]");
             let _ = writeln!(w, "  role = {}", quote(a.role.as_str()));
             let _ = writeln!(w, "  url = {}", quote(&a.url));

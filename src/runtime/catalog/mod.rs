@@ -4,13 +4,16 @@
 //! Recipes never call the GitHub API. Releases are listed from upstream indexes (nodejs.org,
 //! go.dev, static.rust-lang.org, CockroachDB's release data), from a repository's tag list as Git
 //! serves it over HTTPS, or from the redirect of `releases/latest`; checksums come from the
-//! files and indexes the upstreams publish, and only where none exists (pnpm, fnox's skills) from
+//! files and indexes the upstreams publish, and only where none exists (pnpm, generic artifacts) from
 //! hashing the download itself (`checksum = "computed"`).
 //!
 //! Recipes are pure functions of what [`Session`] fetched; every request goes through it, so
 //! tests replay recorded upstream responses (see `resolve`).
 //!
-//! Postgres and Redis are not here: Stack is to build those itself.
+//! Postgres and Redis are not here: Stack is to build those itself. Nor are fnox's skills: its
+//! release archives hold only the binary, and GitHub's generated source archives can be
+//! recompressed (changing their digest), so the skills are to come from an archive the publisher
+//! uploads to `usharma123/stack-binaries`, wired in a later change.
 
 mod checksum;
 pub(crate) mod generic;

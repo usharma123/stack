@@ -175,20 +175,17 @@ fn jq_is_a_raw_executable_named_jq() {
 }
 
 #[test]
-fn fnox_takes_digests_from_its_attestation_and_its_skills_from_the_release_commit() {
+fn fnox_takes_digests_and_sizes_from_its_attestation_and_ships_no_skills_yet() {
     let p = tool("fnox", "1.39.0");
     for (platform, triple, sha) in [
         ("macos-arm64", "aarch64-apple-darwin", "5604196e7a0aafb949251be1ae088bf0bb524edbfb45748d1be0cbc46e98b8f5"),
         ("linux-x64", "x86_64-unknown-linux-gnu", "0a623ed38907b9cb633d07593b4d19a4ba741a6a50d226eb243bd16f2f5ba81b"),
         ("linux-arm64", "aarch64-unknown-linux-gnu", "491bc3630b704691dd3076e8e4b84a8ee5c6062d6068b88ce49289e3093ca121"),
     ] {
-        let t = target(&p, platform);
-        assert_eq!((t.bin.as_slice(), t.skills_dir.as_deref()), (&[".".to_string()][..], Some("skills")));
-        let [main, skills] = t.artifacts.as_slice() else { panic!("{t:?}") };
-        assert_eq!(main.url, format!("https://github.com/jdx/fnox/releases/download/v1.39.0/fnox-{triple}.tar.gz"));
-        assert_eq!((main.role, main.format, main.strip, main.checksum, main.sha256.as_str()), (Role::Main, Format::TarGz, 0, Checksum::Upstream, sha));
-        assert_eq!(skills.url, "https://github.com/jdx/fnox/archive/cc06c75f35bbea98ea594ceba5f3ba94e77a0cdf.tar.gz");
-        assert_eq!((skills.role, skills.strip, skills.include.as_slice(), skills.checksum), (Role::Skills, 1, &["skills/fnox".to_string()][..], Checksum::Computed));
+        let a = main_artifact(&p, platform, &["."]);
+        assert_eq!(a.url, format!("https://github.com/jdx/fnox/releases/download/v1.39.0/fnox-{triple}.tar.gz"));
+        assert_eq!((a.format, a.strip, a.checksum, a.sha256.as_str()), (Format::TarGz, 0, Checksum::Upstream, sha));
+        assert_eq!(target(&p, platform).skills_dir, None);
     }
     assert_eq!(target(&p, "macos-arm64").artifacts[0].size, 22341326);
 }
@@ -287,6 +284,16 @@ fn checksum_files_are_read_strictly() {
     assert_eq!(find_checksum(&format!("{}  {file}\n", "a".repeat(63)), file), Err(ChecksumError::Length(63)));
     assert_eq!(find_checksum(&format!("{}  {file}\n", "a".repeat(128)), file), Err(ChecksumError::Length(128)));
     assert_eq!(find_checksum(&format!("{}  {file}\n", "g".repeat(64)), file), Err(ChecksumError::NotHex));
+    // A file literally named `*foo.tar.gz` (text mode) is another file, and so is one whose name
+    // has leading or trailing whitespace.
+    assert_eq!(find_checksum(&format!("{d}  *{file}\n"), file), Err(ChecksumError::Missing));
+    assert_eq!(find_checksum(&format!("{d}  *{file}\n"), &format!("*{file}")), Ok(d.clone()));
+    assert_eq!(find_checksum(&format!("{d}   {file}\n"), file), Err(ChecksumError::Missing));
+    assert_eq!(find_checksum(&format!("{d}  {file} \n"), file), Err(ChecksumError::Missing));
+    assert_eq!(find_checksum(&format!("{d} * {file}\n"), file), Err(ChecksumError::Missing));
+    assert_eq!(find_checksum(&format!("{d}\t{file}\n"), file), Err(ChecksumError::Missing));
+    assert_eq!(find_checksum(&format!("{d} {file}\n"), file), Err(ChecksumError::Missing));
+    assert_eq!(find_checksum(&format!("{d}  {file}"), file), Ok(d.clone()), "no final newline");
 }
 
 #[test]
@@ -295,9 +302,11 @@ fn version_requests_pick_exact_names_then_the_newest_stable_match() {
     let pick = |s: &str| Spec::parse(s).unwrap().pick(versions.iter().copied()).map(String::from);
     assert_eq!(pick("latest").as_deref(), Some("2.0.0"));
     assert_eq!(pick("1").as_deref(), Some("1.10.2"));
-    assert_eq!(pick("1.10").as_deref(), Some("1.10"), "an exact name wins");
+    assert_eq!(pick("1.10").as_deref(), Some("1.10.2"), "two components are a prefix, as Go's 1.20 means 1.20.x");
     assert_eq!(pick("1.9").as_deref(), Some("1.9.0"));
     assert_eq!(pick("1.11.0-rc.1").as_deref(), Some("1.11.0-rc.1"));
+    assert_eq!(pick("1.10.2").as_deref(), Some("1.10.2"));
+    assert_eq!(pick("1.10.9"), None, "three components name exactly one release");
     assert_eq!(pick("1.11"), None, "a pre-release never answers a prefix");
     assert_eq!(pick("3"), None);
     for bad in ["", "prefix:3.13", "ref:main", "sub-1:latest", "v1.2", ">=1.2", "1.2 3", "system"] {
@@ -332,6 +341,34 @@ fn tags_are_read_from_a_ref_advertisement() {
 }
 
 #[test]
+fn rust_component_urls_must_be_on_the_distribution_server_under_their_own_name() {
+    let file = "rustc-1.93.1-aarch64-apple-darwin.tar.gz";
+    assert!(upstream::rust_dist_url(&format!("https://static.rust-lang.org/dist/2026-02-12/{file}"), file));
+    for bad in [
+        format!("https://static.rust-lang.org.evil.example/dist/2026-02-12/{file}"),
+        format!("http://static.rust-lang.org/dist/2026-02-12/{file}"),
+        format!("https://static.rust-lang.org:8443/dist/2026-02-12/{file}"),
+        format!("https://user@static.rust-lang.org/dist/2026-02-12/{file}"),
+        format!("https://static.rust-lang.org/dist/2026-02-12/evil.tar.gz?x=/{file}"),
+        format!("https://static.rust-lang.org/dist/2026-02-12/evil.tar.gz#/{file}"),
+        format!("https://static.rust-lang.org/other/2026-02-12/{file}"),
+        format!("https://static.rust-lang.org/dist/latest/{file}"),
+        format!("https://static.rust-lang.org/dist/2026-02-12/x/{file}"),
+        format!("https://static.rust-lang.org/dist/2026-02-12/x{file}"),
+    ] {
+        assert!(!upstream::rust_dist_url(&bad, file), "{bad}");
+    }
+}
+
+#[test]
+fn a_github_latest_that_is_a_prerelease_falls_back_to_the_newest_stable_tag() {
+    let fetch = Recorded::load().location("https://github.com/nats-io/nats-server/releases/latest", "https://github.com/nats-io/nats-server/releases/tag/v2.15.0-RC.2");
+    let mut s = Session::new(&fetch);
+    assert_eq!(github::version(Recipe::Nats, &Spec::Latest, &mut s).unwrap(), "2.15.3");
+    assert!(fetch.asked("info/refs"));
+}
+
+#[test]
 fn every_name_finds_its_recipe() {
     for name in NAMES {
         assert_eq!(find(name).map(Recipe::name), Some(name));
@@ -349,6 +386,12 @@ fn generic_declarations_are_checked_before_any_request() {
     assert!(generic::validate("t", &gh("t-{platform}.tar.gz")).is_err(), "unknown placeholder");
     assert!(generic::validate("t", &gh("t.tar.xz")).is_err(), "a format Stack does not unpack");
     assert!(generic::validate("t", &gh("dir/t")).is_err());
+    assert!(generic::validate("t", &gh("t#x.tar.gz")).is_err(), "a fragment would be dropped from the request");
+    assert!(generic::validate("t", &gh("t?x.tar.gz")).is_err());
+    assert!(generic::validate("t", &gh("t\u{7}.tar.gz")).is_err());
+    assert!(generic::validate("t", &ArtifactSpec { url: Some("https://x/t#frag".into()), ..Default::default() }).is_err());
+    assert!(generic::validate("t", &ArtifactSpec { url: Some("https://u@x/t".into()), ..Default::default() }).is_err());
+    assert_eq!(generic::release_url("o/r", "v1.0", "t %25.tar.gz"), "https://github.com/o/r/releases/download/v1.0/t%20%2525.tar.gz");
     assert!(generic::validate("t", &ArtifactSpec { github: Some("o".into()), asset: Some("t".into()), ..Default::default() }).is_err());
     assert!(generic::validate("t", &ArtifactSpec { github: Some("o/r".into()), ..Default::default() }).is_err(), "github needs an asset");
     assert!(generic::validate("t", &ArtifactSpec { url: Some("http://x/t".into()), ..Default::default() }).is_err());

@@ -196,12 +196,29 @@ impl Wanted {
         Wanted { name: name.into(), requested: requested.into(), service: None, artifact: Some(spec) }
     }
 
-    /// The catalog recipe, for anything but a generic artifact.
+    /// `tool = "system"` or `tool = "path:<dir>"`: nothing to resolve or verify.
+    fn local(&self) -> Option<Kind> {
+        if self.service.is_some() || self.artifact.is_some() {
+            return None;
+        }
+        if self.requested == "system" {
+            Some(Kind::System)
+        } else if self.requested.starts_with("path:") {
+            Some(Kind::Path)
+        } else {
+            None
+        }
+    }
+
+    /// The catalog recipe, for a catalog tool or a service.
     fn recipe(&self) -> Result<Option<Recipe>, Error> {
         if self.artifact.is_some() {
             if self.service.is_some() {
                 return Err(Error::Invalid(format!("service {} must run a catalog tool", self.name)));
             }
+            return Ok(None);
+        }
+        if self.local().is_some() {
             return Ok(None);
         }
         let tool = self.service.as_deref().unwrap_or(&self.name);
@@ -212,22 +229,34 @@ impl Wanted {
         Ok(Some(recipe))
     }
 
-    /// The platform keys a row for this request holds.
+    /// The platform keys a row for this request holds, sorted.
     fn lock_platforms(&self, platforms: &[String]) -> Result<Vec<String>, Error> {
-        Ok(match self.recipe()? {
-            Some(r) => r.lock_platforms(platforms),
-            None => platforms.to_vec(),
-        })
+        let mut out = match (self.local(), self.recipe()?) {
+            (Some(_), _) => Vec::new(),
+            (None, Some(r)) => r.lock_platforms(platforms),
+            (None, None) => platforms.to_vec(),
+        };
+        out.sort();
+        out.dedup();
+        Ok(out)
+    }
+
+    fn kind(&self) -> Option<Kind> {
+        match (&self.service, &self.artifact) {
+            (Some(_), _) => None,
+            (None, Some(_)) => Some(Kind::Artifact),
+            (None, None) => Some(self.local().unwrap_or(Kind::Catalog)),
+        }
     }
 
     /// Whether `pin` was resolved from exactly this request.
     pub(crate) fn answered_by(&self, pin: &Pin) -> bool {
-        let kind = match (&self.service, &self.artifact) {
-            (Some(_), _) => None,
-            (None, Some(_)) => Some(Kind::Artifact),
-            (None, None) => Some(Kind::Catalog),
-        };
-        pin.name == self.name && pin.requested == self.requested && pin.tool == self.service && pin.kind == kind && pin.spec == self.artifact
+        let same = pin.name == self.name && pin.tool == self.service && pin.kind == self.kind() && pin.spec == self.artifact;
+        match self.local() {
+            Some(Kind::Path) => same && pin.path.as_deref() == self.requested.strip_prefix("path:"),
+            Some(_) => same,
+            None => same && pin.requested == self.requested,
+        }
     }
 }
 
@@ -248,22 +277,43 @@ pub(crate) struct Resolved {
 
 /// Resolves `wanted` afresh for `platforms` (lock platform names).
 pub(crate) fn resolve(s: &mut Session, wanted: &Wanted, platforms: &[String]) -> Result<Resolved, Error> {
-    let version = match (wanted.recipe()?, &wanted.artifact) {
+    if let Some(kind) = wanted.local() {
+        let path = wanted.requested.strip_prefix("path:").map(String::from);
+        if path.as_deref() == Some("") {
+            return Err(Error::Invalid(format!("tools.{} = \"path:\" names no directory", wanted.name)));
+        }
+        let pin = Pin {
+            name: wanted.name.clone(),
+            kind: Some(kind),
+            tool: None,
+            spec: None,
+            tag: None,
+            path,
+            requested: String::new(),
+            resolved: String::new(),
+            platforms: Vec::new(),
+            targets: Vec::new(),
+        };
+        return Ok(Resolved { pin, unsupported: Vec::new() });
+    }
+    let lock_platforms = wanted.lock_platforms(platforms)?;
+    let source = match (wanted.recipe()?, &wanted.artifact) {
         (Some(recipe), _) => {
             let spec = Spec::parse(&wanted.requested).map_err(|why| Error::Invalid(format!("{} = {:?}: {why}", wanted.name, wanted.requested)))?;
-            let release = recipe.release(&spec, s)?;
-            return complete(s, wanted, Source::Catalog(recipe, release), &wanted.lock_platforms(platforms)?, Vec::new());
+            Source::Catalog(recipe, recipe.release(&spec, s)?)
         }
         (None, Some(spec)) => {
             generic::validate(&wanted.name, spec)?;
-            generic::version(&wanted.name, &wanted.requested)?
+            let version = generic::version(&wanted.name, &wanted.requested)?;
+            let tag = generic::tag(&wanted.name, spec, &version, s)?;
+            Source::Generic { version, tag }
         }
-        (None, None) => unreachable!("a request is catalog or artifact"),
+        (None, None) => unreachable!("a request is local, catalog or artifact"),
     };
-    complete(s, wanted, Source::Generic(version), platforms, Vec::new())
+    complete(s, wanted, source, &lock_platforms, Vec::new(), Vec::new())
 }
 
-/// Adds targets for `missing` platforms to `pin`, at its resolved version.
+/// Adds `missing` platforms to `pin`, at its resolved version (and tag).
 fn extend(s: &mut Session, wanted: &Wanted, pin: &Pin, missing: &[String]) -> Result<Resolved, Error> {
     let source = match wanted.recipe()? {
         Some(recipe) => {
@@ -274,56 +324,61 @@ fn extend(s: &mut Session, wanted: &Wanted, pin: &Pin, missing: &[String]) -> Re
             }
             Source::Catalog(recipe, release)
         }
-        None => Source::Generic(pin.resolved.clone()),
+        None => Source::Generic { version: pin.resolved.clone(), tag: pin.tag.clone() },
     };
-    complete(s, wanted, source, missing, pin.targets.clone())
+    complete(s, wanted, source, missing, pin.platforms.clone(), pin.targets.clone())
 }
 
 enum Source {
     Catalog(Recipe, catalog::Release),
-    Generic(String),
+    Generic { version: String, tag: Option<String> },
 }
 
-fn complete(s: &mut Session, wanted: &Wanted, source: Source, platforms: &[String], mut targets: Vec<Target>) -> Result<Resolved, Error> {
+/// Resolves `platforms` and adds them, with their targets where there are builds, to the
+/// `listed` platforms and `targets` already pinned.
+fn complete(s: &mut Session, wanted: &Wanted, source: Source, platforms: &[String], mut listed: Vec<String>, mut targets: Vec<Target>) -> Result<Resolved, Error> {
     let mut unsupported = Vec::new();
     for platform in platforms {
         let planned = match &source {
             Source::Catalog(recipe, release) => recipe.plan(release, platform)?,
-            Source::Generic(version) => generic::plan(&wanted.name, wanted.artifact.as_ref().expect("generic"), version, platform, s)?,
+            Source::Generic { version, tag } => generic::plan(&wanted.name, wanted.artifact.as_ref().expect("generic"), version, tag.as_deref(), platform, s)?,
         };
         let outcome = match planned {
             Planned::Plan(plan) => materialize(s, platform, plan)?,
             Planned::Unsupported(reason) => Err(reason),
         };
+        listed.push(platform.clone());
         match outcome {
             Ok(target) => targets.push(target),
             Err(reason) => unsupported.push(Unsupported { name: wanted.name.clone(), platform: platform.clone(), reason }),
         }
     }
+    listed.sort();
+    listed.dedup();
     targets.sort_by(|a, b| a.platform.cmp(&b.platform));
-    let resolved = match &source {
-        Source::Catalog(_, release) => release.version.clone(),
-        Source::Generic(version) => version.clone(),
+    let (resolved, tag) = match source {
+        Source::Catalog(_, release) => (release.version, None),
+        Source::Generic { version, tag } => (version, tag),
     };
     let pin = Pin {
         name: wanted.name.clone(),
-        kind: match (&wanted.service, &wanted.artifact) {
-            (Some(_), _) => None,
-            (None, Some(_)) => Some(Kind::Artifact),
-            (None, None) => Some(Kind::Catalog),
-        },
+        kind: wanted.kind(),
         tool: wanted.service.clone(),
         spec: wanted.artifact.clone(),
+        tag,
+        path: None,
         requested: wanted.requested.clone(),
         resolved,
+        platforms: listed,
         targets,
     };
     Ok(Resolved { pin, unsupported })
 }
 
 /// Fills in every digest and size of `plan`. The inner `Err` is a platform without a build: an
-/// artifact the upstream does not serve.
+/// artifact the upstream does not serve (404).
 fn materialize(s: &mut Session, platform: &str, plan: Plan) -> Result<Result<Target, String>, Error> {
+    let gone = |url: &str| Ok(Err(format!("{url} does not exist")));
     let mut artifacts = Vec::new();
     for d in plan.downloads {
         let checksum = d.digest.checksum();
@@ -331,23 +386,36 @@ fn materialize(s: &mut Session, platform: &str, plan: Plan) -> Result<Result<Tar
             Digest::Known { sha256, size: Some(size) } | Digest::Hashed { sha256, size } => (sha256, size),
             Digest::Known { sha256, size: None } => match s.size(&d.url)? {
                 Some(size) => (sha256, size),
-                None => return Ok(Err(format!("{} does not exist", d.url))),
+                None => return gone(&d.url),
             },
             Digest::Listed { url, file } => {
                 let text = s.text(&url)?;
-                let sha256 = catalog::find_checksum(&text, &file).map_err(|why| Error::Checksum { url: url.clone(), file: file.clone(), why })?;
-                match s.size(&d.url)? {
-                    Some(size) => (sha256, size),
-                    None => return Ok(Err(format!("{} does not exist", d.url))),
+                match catalog::find_checksum(&text, &file) {
+                    Ok(sha256) => match s.size(&d.url)? {
+                        Some(size) => (sha256, size),
+                        None => return gone(&d.url),
+                    },
+                    // No line for it: a build the upstream does not publish is a miss, but one it
+                    // serves without a digest fails closed.
+                    Err(ChecksumError::Missing) => {
+                        return match s.size(&d.url)? {
+                            None => gone(&d.url),
+                            Some(_) => Err(Error::Checksum { url, file, why: ChecksumError::Missing }),
+                        };
+                    }
+                    Err(why) => return Err(Error::Checksum { url, file, why }),
                 }
             }
             Digest::Computed => match s.digest(&d.url)? {
                 Some(found) => found,
-                None => return Ok(Err(format!("{} does not exist", d.url))),
+                None => return gone(&d.url),
             },
         };
         if size == 0 {
             return Err(Error::upstream(&d.url, "is empty"));
+        }
+        if size > crate::runtime::store::MAX_ARTIFACT {
+            return Err(Error::upstream(&d.url, format!("is {size} bytes, more than the store downloads ({})", crate::runtime::store::MAX_ARTIFACT)));
         }
         artifacts.push(Artifact { role: d.role, url: d.url, sha256, size, format: d.format, strip: d.strip, include: d.include, name: d.name, checksum });
     }
@@ -378,11 +446,11 @@ impl Update {
 /// What [`refresh`] does with one request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Step {
-    /// The existing row answers it on every platform: kept as it is (targets for platforms no
-    /// longer locked dropped).
+    /// The existing row answers it and was resolved for every platform (whether or not each has
+    /// a build): kept as it is, with platforms no longer locked dropped.
     Keep(Pin),
-    /// The existing row answers it but lacks these platforms: kept, with targets added at the
-    /// pinned version.
+    /// The existing row answers it but was never resolved for these platforms: kept, with them
+    /// added at the pinned version.
     Extend(Pin, Vec<String>),
     /// No row answers it, or it is being updated.
     Resolve,
@@ -408,7 +476,8 @@ pub(crate) fn steps(existing: Option<&Lock>, wanted: &[Wanted], platforms: &[Str
                 let needed = w.lock_platforms(platforms)?;
                 let mut kept = pin.clone();
                 kept.targets.retain(|t| needed.contains(&t.platform));
-                let missing: Vec<String> = needed.into_iter().filter(|p| kept.target(p).is_none()).collect();
+                kept.platforms.retain(|p| needed.contains(p));
+                let missing: Vec<String> = needed.into_iter().filter(|p| !kept.platforms.contains(p)).collect();
                 if missing.is_empty() {
                     Step::Keep(kept)
                 } else {
@@ -478,12 +547,9 @@ pub(crate) struct Live {
 
 impl Default for Live {
     fn default() -> Self {
-        Live { timeout: std::time::Duration::from_secs(120), download_timeout: std::time::Duration::from_secs(30 * 60) }
+        Live { timeout: std::time::Duration::from_secs(120), download_timeout: crate::runtime::store::DOWNLOAD_TIMEOUT }
     }
 }
-
-/// Largest artifact hashed while locking.
-const MAX_ARTIFACT: u64 = 4 * 1024 * 1024 * 1024;
 
 fn status_404() -> String {
     ureq::Error::StatusCode(404).to_string()
@@ -502,18 +568,25 @@ impl Live {
         ureq::Agent::with_parts(config, crate::oci::bounded_connector(), ureq::unversioned::resolver::DefaultResolver::default())
     }
 
-    /// A HEAD request, following up to `follow` checked redirects; the final response's status
-    /// and headers.
+    /// A HEAD request, following up to `follow` checked redirects, all within one overall
+    /// timeout (as `fetch::stream_via` does for GET); the final response's status and headers.
     fn head(&self, url: &str, follow: u32) -> Result<(u16, ureq::http::HeaderMap, url::Url), FetchError> {
         use crate::runtime::fetch::{download_err, redirect_target, BAD_REDIRECT, MAX_REDIRECTS};
+        use std::time::{Duration, Instant};
         let agent = self.agent();
+        let deadline = Instant::now() + self.timeout;
         let mut target = url::Url::parse(url).map_err(|_| FetchError::Failed(BAD_REDIRECT.into()))?;
         for hop in 0..=MAX_REDIRECTS {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining == Duration::ZERO {
+                return Err(FetchError::Failed(ureq::Error::Timeout(ureq::Timeout::Global).to_string()));
+            }
             let resp = agent
                 .head(target.as_str())
                 .config()
                 .max_redirects(0)
                 .http_status_as_error(false)
+                .timeout_global(Some(remaining))
                 .build()
                 .call()
                 .map_err(|e| FetchError::Failed(download_err(e)))?;
@@ -566,7 +639,7 @@ impl Fetch for Live {
 
     fn digest(&self, url: &str) -> Result<(String, u64), FetchError> {
         use crate::runtime::fetch::{config, stream_via, Expect};
-        let fetched = stream_via(url, config(self.download_timeout).build(), crate::oci::bounded_connector(), &mut std::io::sink(), &Expect::limit(MAX_ARTIFACT))
+        let fetched = stream_via(url, config(self.download_timeout).build(), crate::oci::bounded_connector(), &mut std::io::sink(), &Expect::limit(crate::runtime::store::MAX_ARTIFACT))
             .map_err(from_fetch)?;
         Ok((fetched.sha256, fetched.size))
     }

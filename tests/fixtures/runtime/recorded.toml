@@ -70,7 +70,6 @@
 "https://github.com/astral-sh/uv/releases/latest" = "https://github.com/astral-sh/uv/releases/tag/0.13.13"
 
 [digest]
-"https://github.com/jdx/fnox/archive/cc06c75f35bbea98ea594ceba5f3ba94e77a0cdf.tar.gz" = { sha256 = "23b275a10dde6c270d0209ed9363fcb8df21e894284f3a16d4b90f23013b620c", size = 1234567 }
 "https://github.com/pnpm/pnpm/releases/download/v10.34.9/pnpm-linux-arm64" = { sha256 = "0828a948a6e6599f83ff78919a0acefa5bf3923156d532ff1e6e0f9c15bac73b", size = 60000016 }
 "https://github.com/pnpm/pnpm/releases/download/v10.34.9/pnpm-linux-x64" = { sha256 = "998e9bead32b3c00591f3239bc25827f39f1b97c7cc090ca0487bf682ffc0f9f", size = 60000014 }
 "https://github.com/pnpm/pnpm/releases/download/v10.34.9/pnpm-macos-arm64" = { sha256 = "98282e4542c80a70a60ffaa505a527103d755038820cfa406d5c909d904e1a37", size = 60000016 }

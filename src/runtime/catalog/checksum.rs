@@ -1,10 +1,12 @@
 //! Upstream checksum files, read strictly: the line for exactly one file name, with exactly one
 //! SHA-256 for it.
 //!
-//! Accepted lines are `sha256sum`'s: a digest, whitespace, an optional `*` (binary mode) and the
-//! file name, which must equal the one asked for byte for byte (`foo.tar.gz.sig`,
-//! `dist/foo.tar.gz` and `xfoo.tar.gz` are other files). Lines about other files are not
-//! looked at, so a file listing more than Stack needs is fine.
+//! Lines are `sha256sum`'s, read at fixed positions: the digest, then exactly two characters,
+//! `  ` (text mode) or ` *` (binary mode), then the file name up to the line ending (`\n` or
+//! `\r\n`), compared byte for byte with the one asked for. Nothing else is trimmed, so a file
+//! literally named `*jq` (text mode) or ` jq` is never `jq`, and `foo.tar.gz.sig`,
+//! `dist/foo.tar.gz` and `xfoo.tar.gz` are other files. Lines about other files, and lines not
+//! in this shape, are not looked at, so a file listing more than Stack needs is fine.
 
 /// Why a checksum file gives no digest for a file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,10 +35,15 @@ impl std::fmt::Display for ChecksumError {
 /// The lowercase SHA-256 that `text` gives for `file`.
 pub(crate) fn find(text: &str, file: &str) -> Result<String, ChecksumError> {
     let mut found = None;
-    for line in text.lines().map(str::trim_end) {
-        let Some((digest, rest)) = line.split_once([' ', '\t']) else { continue };
-        let name = rest.trim_start_matches([' ', '\t']);
-        let name = name.strip_prefix('*').unwrap_or(name);
+    for line in text.split('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        // The digest ends at the first space; the two characters from there are the separator.
+        let Some(end) = line.find(' ') else { continue };
+        let (digest, rest) = line.split_at(end);
+        let name = match rest.get(..2) {
+            Some("  ") | Some(" *") => &rest[2..],
+            _ => continue,
+        };
         if name != file {
             continue;
         }

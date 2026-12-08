@@ -54,6 +54,12 @@ impl Recorded {
         self
     }
 
+    /// `url` redirects to `to` instead.
+    pub(crate) fn location(mut self, url: &str, to: &str) -> Recorded {
+        self.location.insert(url.to_string(), to.to_string());
+        self
+    }
+
     /// `url` answers with `body` instead.
     pub(crate) fn body(mut self, url: &str, body: &str) -> Recorded {
         self.get.insert(url.to_string(), body.as_bytes().to_vec());
@@ -251,6 +257,7 @@ fn a_platform_without_a_build_is_reported_for_that_target_only() {
     assert_eq!(r.pin.targets.iter().map(|t| t.platform.as_str()).collect::<Vec<_>>(), ["linux-x64", "macos-arm64"]);
     let missing: Vec<&str> = r.unsupported.iter().map(|u| u.platform.as_str()).collect();
     assert_eq!(missing, ["linux-arm64-musl", "windows-x64"]);
+    assert_eq!(r.pin.platforms, ["linux-arm64-musl", "linux-x64", "macos-arm64", "windows-x64"]);
     assert!(r.unsupported[0].reason.contains("musl"), "{:?}", r.unsupported);
     // An asset the upstream does not serve is the same: pnpm has no checksum file to consult.
     let gone = "https://github.com/pnpm/pnpm/releases/download/v12.26.0/pnpm-linux-arm64.tar.gz";
@@ -261,6 +268,81 @@ fn a_platform_without_a_build_is_reported_for_that_target_only() {
     assert_eq!(r.unsupported.len(), 1);
     assert_eq!(r.unsupported[0].platform, "linux-arm64");
     assert!(r.unsupported[0].reason.contains(gone));
+    assert_eq!(r.pin.platforms, defaults_sorted(), "the miss is recorded");
+    assert_eq!(r.pin.coverage("linux-arm64"), lock::Coverage::Missing);
+    assert_eq!(r.pin.coverage("macos-x64"), lock::Coverage::NotLocked);
+}
+
+fn defaults_sorted() -> Vec<String> {
+    let mut d = defaults();
+    d.sort();
+    d
+}
+
+#[test]
+fn a_recorded_miss_survives_an_identical_offline_compile_and_another_tools_update() {
+    let gone = "https://github.com/pnpm/pnpm/releases/download/v12.26.0/pnpm-linux-arm64.tar.gz";
+    let wanted = vec![Wanted::tool("pnpm", "12.26.0"), Wanted::tool("uv", "latest")];
+    let fetch = Recorded::load().missing(gone);
+    let mut s = Session::new(&fetch);
+    let first = refresh(&mut s, None, &wanted, &defaults(), &Update::None).unwrap();
+    assert_eq!(first.unsupported.len(), 1);
+    let offline = Recorded::offline();
+    let mut s = Session::new(&offline);
+    let second = refresh(&mut s, Some(&first.lock), &wanted, &defaults(), &Update::None).unwrap();
+    assert_eq!(lock::render(&second.lock).unwrap(), lock::render(&first.lock).unwrap());
+    assert_eq!(s.requests(), 0);
+    // Updating uv leaves pnpm's row, miss included, alone, even if pnpm has published since.
+    let fetch = Recorded::load();
+    let mut s = Session::new(&fetch);
+    let third = refresh(&mut s, Some(&first.lock), &wanted, &defaults(), &Update::Only(["uv".to_string()].into())).unwrap();
+    assert_eq!(third.lock.tools[0], first.lock.tools[0]);
+    assert!(!fetch.asked("pnpm"));
+}
+
+#[test]
+fn a_missing_checksum_line_is_a_miss_only_if_the_asset_does_not_exist() {
+    let sums = "https://github.com/jqlang/jq/releases/download/jq-1.8.2/sha256sum.txt";
+    let asset = "https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-macos-arm64";
+    let body = "71b8d6e8f5fe81f6c6d0d110e3892251f6ce76ed095abd315e26e6e1193af3af  jq-1.8.2.tar.gz\n";
+    let fetch = Recorded::load().body(sums, body).missing(asset);
+    let mut s = Session::new(&fetch);
+    let r = resolve(&mut s, &Wanted::tool("jq", "1.8.2"), &["macos-arm64".to_string()]).unwrap();
+    assert!(r.pin.targets.is_empty());
+    assert_eq!(r.pin.platforms, ["macos-arm64"]);
+    let fetch = Recorded::load().body(sums, body);
+    let mut s = Session::new(&fetch);
+    let e = resolve(&mut s, &Wanted::tool("jq", "1.8.2"), &["macos-arm64".to_string()]).unwrap_err();
+    assert_eq!(e, Error::Checksum { url: sums.into(), file: "jq-macos-arm64".into(), why: ChecksumError::Missing });
+}
+
+#[test]
+fn an_artifact_larger_than_the_store_downloads_fails_at_lock_time() {
+    let asset = "https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-macos-arm64";
+    let mut fetch = Recorded::load();
+    fetch.size.insert(asset.into(), crate::runtime::store::MAX_ARTIFACT + 1);
+    let mut s = Session::new(&fetch);
+    let e = resolve(&mut s, &Wanted::tool("jq", "1.8.2"), &["macos-arm64".to_string()]).unwrap_err();
+    assert!(e.to_string().contains("more than the store downloads"), "{e}");
+}
+
+#[test]
+fn system_and_path_tools_are_pinned_without_targets_or_requests() {
+    let offline = Recorded::offline();
+    let mut s = Session::new(&offline);
+    let wanted = vec![Wanted::tool("ruby", "system"), Wanted::tool("java", "path:../jdk")];
+    let out = refresh(&mut s, None, &wanted, &defaults(), &Update::None).unwrap();
+    assert_eq!(s.requests(), 0);
+    let text = lock::render(&out.lock).unwrap();
+    assert!(text.contains("name = \"java\"\nkind = \"path\"\npath = \"../jdk\"\n"), "{text}");
+    assert!(text.contains("name = \"ruby\"\nkind = \"system\"\n"), "{text}");
+    assert_eq!(lock::render(&lock::parse(&text).unwrap()).unwrap(), text);
+    let plan = steps(Some(&out.lock), &wanted, &defaults(), &Update::None).unwrap();
+    assert!(plan.iter().all(|p| matches!(p, Step::Keep(_))), "{plan:?}");
+    // A changed path is a changed request.
+    let moved = [Wanted::tool("java", "path:../jdk21")];
+    assert_eq!(steps(Some(&out.lock), &moved, &defaults(), &Update::None).unwrap(), vec![Step::Resolve]);
+    assert!(resolve(&mut s, &Wanted::tool("java", "path:"), &defaults()).is_err());
 }
 
 #[test]
@@ -298,9 +380,10 @@ fn a_generic_artifact_resolves_through_the_same_path() {
         bin: vec![".".into()],
         ..Default::default()
     };
+    let tags = "https://github.com/axllent/mailpit.git/info/refs?service=git-upload-pack";
     let mut fetch = Recorded::offline()
-        .missing("https://github.com/axllent/mailpit/releases/download/v1.22.3/mailpit-linux-arm64.tar.gz")
-        .missing("https://github.com/axllent/mailpit/releases/download/1.22.3/mailpit-linux-arm64.tar.gz");
+        .body(tags, "003f0000000000000000000000000000000000000000 refs/tags/v1.22.3\n003f0000000000000000000000000000000000000000 refs/tags/1.22.3\n")
+        .missing("https://github.com/axllent/mailpit/releases/download/v1.22.3/mailpit-linux-arm64.tar.gz");
     for (platform, os, arch) in [("macos-arm64", "darwin", "arm64"), ("linux-x64", "linux", "amd64")] {
         let url = format!("https://github.com/axllent/mailpit/releases/download/v1.22.3/mailpit-{os}-{arch}.tar.gz");
         fetch.digest.insert(url, (format!("{:064x}", platform.len()), 1000));
@@ -313,9 +396,22 @@ fn a_generic_artifact_resolves_through_the_same_path() {
     assert_eq!(t.artifacts[0].checksum, lock::Checksum::Computed);
     assert_eq!(t.artifacts[0].format, lock::Format::TarGz);
     assert_eq!(t.bin, ["."]);
-    // linux-arm64: neither v1.22.3 nor 1.22.3 has the asset.
+    // One tag, v1.22.3, for every platform, recorded; linux-arm64 has no asset under it.
+    assert_eq!(r.pin.tag.as_deref(), Some("v1.22.3"));
     assert_eq!(r.unsupported.len(), 1);
-    assert!(fetch.asked("download/1.22.3/mailpit-linux-arm64"));
+    assert!(!fetch.asked("download/1.22.3/"));
+    // A tag the repository does not have fails the request.
+    let fetch2 = Recorded::offline().body(tags, "003f0000000000000000000000000000000000000000 refs/tags/v1.0.0\n");
+    let mut s2 = Session::new(&fetch2);
+    assert!(matches!(resolve(&mut s2, &Wanted::artifact("mailpit", "1.22.3", spec.clone()), &defaults()), Err(Error::Version { .. })));
+    // An asset name is one encoded path segment.
+    let hashy = ArtifactSpec { asset: Some("mailpit %{os}.tar.gz".into()), ..spec.clone() };
+    let url = "https://github.com/axllent/mailpit/releases/download/v1.22.3/mailpit%20%25darwin.tar.gz";
+    let mut fetch3 = Recorded::offline().body(tags, "003f0000000000000000000000000000000000000000 refs/tags/v1.22.3\n");
+    fetch3.digest.insert(url.into(), (format!("{:064x}", 1), 5));
+    let mut s3 = Session::new(&fetch3);
+    let r = resolve(&mut s3, &Wanted::artifact("mailpit", "1.22.3", hashy), &["macos-arm64".to_string()]).unwrap();
+    assert_eq!(r.pin.targets[0].artifacts[0].url, url);
     // latest is not an exact version.
     assert!(matches!(resolve(&mut s, &Wanted::artifact("mailpit", "latest", spec), &defaults()), Err(Error::Invalid(_))));
     // A raw executable takes its name from bin.
@@ -344,7 +440,15 @@ fn live_resolve_every_catalog_entry() {
     wanted.push(Wanted::tool("python", "3.13.16"));
     for w in &wanted {
         let before = s.requests();
+        let tool = w.service.as_deref().unwrap_or(&w.name);
+        let mut expected = crate::runtime::catalog::find(tool).unwrap().lock_platforms(&defaults());
+        expected.sort();
         match resolve(&mut s, w, &defaults()) {
+            Ok(r) if r.pin.targets.iter().map(|t| &t.platform).ne(expected.iter()) || !r.unsupported.is_empty() => {
+                let got: Vec<&str> = r.pin.targets.iter().map(|t| t.platform.as_str()).collect();
+                eprintln!("{} {}: FAILED targets {got:?}, expected {expected:?}, unsupported {:?}", w.name, w.requested, r.unsupported);
+                failures.push(format!("{}: targets {got:?}, expected {expected:?}", w.name));
+            }
             Ok(r) => eprintln!(
                 "{} {} -> {}: {} targets, unsupported {:?}, {} requests",
                 w.name,

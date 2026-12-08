@@ -1,10 +1,11 @@
 //! Version requests and how a list of releases answers them.
 //!
 //! A request is `latest`, a dotted numeric prefix (`3`, `3.13`, `3.13.16`), or an exact
-//! version with a suffix (`1.2.0-rc.1`), which only ever means itself. A release list answers a
-//! numeric request with the release of exactly that name if there is one, else the newest
-//! stable release (all-numeric components) whose components start with the request's. mise's
-//! selector forms (`prefix:`, `ref:`, `sub-1:`) and ranges are not version requests.
+//! version with a suffix (`1.2.0-rc.1`), which only ever means itself. A numeric request of
+//! three or more components names exactly that release. A shorter one is a prefix: the newest
+//! stable release (all-numeric components) whose components start with it, so Go's `1.20` is
+//! `1.20.14`, not the release once named `go1.20`. mise's selector forms (`prefix:`, `ref:`,
+//! `sub-1:`) and ranges are not version requests.
 
 use std::cmp::Ordering;
 
@@ -48,23 +49,17 @@ impl Spec {
     pub(crate) fn admits(&self, version: &str) -> bool {
         match self {
             Spec::Latest => numeric(version).is_some(),
-            Spec::Numeric { parts, text } => version == text || numeric(version).is_some_and(|v| v.starts_with(parts)),
+            Spec::Numeric { parts, text } if parts.len() >= 3 => version == text,
+            Spec::Numeric { parts, .. } => numeric(version).is_some_and(|v| v.starts_with(parts)),
             Spec::Exact(v) => version == v,
         }
     }
 
-    /// The release of `versions` this request means: an exact name match, else the newest
-    /// stable one it admits.
-    pub(crate) fn pick<'a>(&self, versions: impl IntoIterator<Item = &'a str> + Clone) -> Option<&'a str> {
-        let exact = match self {
-            Spec::Numeric { text, .. } | Spec::Exact(text) => Some(text.as_str()),
-            Spec::Latest => None,
-        };
-        if let Some(found) = exact.and_then(|e| versions.clone().into_iter().find(|v| *v == e)) {
-            return Some(found);
-        }
-        if matches!(self, Spec::Exact(_)) {
-            return None;
+    /// The release of `versions` this request means: the one it names exactly (see
+    /// [`Spec::exact`]), else the newest stable one it admits.
+    pub(crate) fn pick<'a>(&self, versions: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+        if let Some(exact) = self.exact(3) {
+            return versions.into_iter().find(|v| *v == exact);
         }
         versions.into_iter().filter(|v| numeric(v).is_some() && self.admits(v)).max_by(|a, b| compare(a, b))
     }
