@@ -255,6 +255,15 @@ impl Release {
     fn plain(version: impl Into<String>) -> Release {
         Release { version: version.into(), data: ReleaseData::None }
     }
+
+    /// What a pin records to resolve more platforms of this exact release later: Python's
+    /// standalone build.
+    pub(crate) fn tag(&self) -> Option<&str> {
+        match &self.data {
+            ReleaseData::Python { tag } => Some(tag),
+            _ => None,
+        }
+    }
 }
 
 impl Recipe {
@@ -307,6 +316,19 @@ impl Recipe {
         }
     }
 
+    /// The pinned release `version` exactly (whatever its component count; it is never a
+    /// prefix), with the build `tag` the pin recorded, for resolving more of its platforms.
+    pub(crate) fn pinned(self, version: &str, tag: Option<&str>, s: &mut Session) -> Result<Release, Error> {
+        if let (Recipe::Python, Some(tag)) = (self, tag) {
+            return Ok(Release { version: version.to_string(), data: ReleaseData::Python { tag: tag.to_string() } });
+        }
+        let release = self.release(&Spec::Exact(version.to_string()), s)?;
+        if release.version != version {
+            return Err(Error::version(self.name(), &Spec::Exact(version.to_string()), format!("resolves to {}", release.version)));
+        }
+        Ok(release)
+    }
+
     /// What `release` is on `platform`.
     pub(crate) fn plan(self, release: &Release, platform: &str) -> Result<Planned, Error> {
         let p = match Platform::parse(platform) {
@@ -325,6 +347,25 @@ impl Recipe {
             Recipe::Fnox => github::fnox_plan(release, p),
             _ => github::plan(self, release, p),
         }
+    }
+}
+
+/// Checks a pin's recorded tag against its resolution, without the network:
+/// - a GitHub artifact's `tag` is `<resolved>` or `v<resolved>`, and every target's artifact is
+///   the URL rebuilt from the repository, that tag and the asset expanded for the platform;
+/// - a Python pin's `tag` is its standalone build, and every target is that build's
+///   `install_only` archive for the platform;
+/// - nothing else carries a tag.
+pub(crate) fn check_pin(pin: &crate::runtime::lock::Pin) -> Result<(), String> {
+    use crate::runtime::lock::Kind;
+    match (pin.kind, &pin.spec, &pin.tag) {
+        (Some(Kind::Artifact), Some(spec), tag) => generic::check_pin(pin, spec, tag.as_deref()),
+        (Some(Kind::Catalog), None, tag) if find(&pin.name) == Some(Recipe::Python) => {
+            let Some(tag) = tag else { return Err("a python pin needs its standalone build tag".into()) };
+            upstream::check_python_pin(pin, tag)
+        }
+        (_, _, Some(_)) => Err("only a github artifact or a python pin takes a tag".into()),
+        _ => Ok(()),
     }
 }
 

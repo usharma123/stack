@@ -103,13 +103,61 @@ pub(crate) fn tag(name: &str, spec: &ArtifactSpec, version: &str, s: &mut Sessio
         .ok_or_else(|| Error::Version { tool: name.to_string(), requested: version.to_string(), why: format!("{repo} has no tag v{version} or {version}") })
 }
 
-/// The file name template: the asset, else the URL's last segment.
+/// The file name template: the asset, else the last path segment of the URL as parsed, so a
+/// query (`?download=1`) or anything after it plays no part in the format.
 fn file_name(spec: &ArtifactSpec) -> String {
     match (&spec.asset, &spec.url) {
         (Some(a), _) => a.clone(),
-        (None, Some(u)) => u.rsplit('/').next().unwrap_or_default().to_string(),
+        (None, Some(u)) => url_file(u),
         (None, None) => String::new(),
     }
+}
+
+/// The last path segment of `url` (placeholders kept as written).
+fn url_file(url: &str) -> String {
+    let path = url.split(['?', '#']).next().unwrap_or_default();
+    path.rsplit('/').next().unwrap_or_default().to_string()
+}
+
+/// The URL `spec`'s artifact has on `platform` at `version` (under `tag` for `github`), or why
+/// there is none.
+fn artifact_url(spec: &ArtifactSpec, version: &str, tag: Option<&str>, p: Platform) -> Result<String, String> {
+    let file = fill(&file_name(spec), version, p);
+    match (&spec.github, &spec.url, tag) {
+        (Some(repo), _, Some(tag)) => Ok(release_url(repo, tag, &file)),
+        (None, Some(url), None) => {
+            let filled = fill(url, version, p);
+            match &spec.asset {
+                // The URL names a directory; the asset is its file, encoded as one segment.
+                Some(_) => {
+                    let mut u = url::Url::parse(&filled).map_err(|e| e.to_string())?;
+                    u.path_segments_mut().map_err(|_| "url has no path".to_string())?.pop_if_empty().push(&file);
+                    Ok(u.to_string())
+                }
+                None => Ok(filled),
+            }
+        }
+        _ => Err("a github artifact needs its tag, a url artifact none".into()),
+    }
+}
+
+/// See `catalog::check_pin`.
+pub(crate) fn check_pin(pin: &crate::runtime::lock::Pin, spec: &ArtifactSpec, tag: Option<&str>) -> Result<(), String> {
+    match (&spec.github, tag) {
+        (Some(_), Some(tag)) if tag == pin.resolved || tag == format!("v{}", pin.resolved) => {}
+        (Some(_), Some(tag)) => return Err(format!("tag {tag:?} is not {0} or v{0}", pin.resolved)),
+        (Some(_), None) => return Err("a github artifact needs its release tag".into()),
+        (None, Some(_)) => return Err("only a github artifact takes a release tag".into()),
+        (None, None) => {}
+    }
+    for t in &pin.targets {
+        let p = Platform::parse(&t.platform)?;
+        let want = artifact_url(spec, &pin.resolved, tag, p)?;
+        if t.artifacts.iter().map(|a| a.url.as_str()).ne([want.as_str()]) {
+            return Err(format!("target {} is not {want}", t.platform));
+        }
+    }
+    Ok(())
 }
 
 fn format_of(file: &str) -> Result<Format, String> {
@@ -148,22 +196,7 @@ pub(crate) fn plan(name: &str, spec: &ArtifactSpec, version: &str, tag: Option<&
     };
     let file = fill(&file_name(spec), version, p);
     let format = format_of(&file).map_err(|why| Error::Invalid(format!("tools.{name}: {why}")))?;
-    let url = match (&spec.github, &spec.url, tag) {
-        (Some(repo), _, Some(tag)) => release_url(repo, tag, &file),
-        (None, Some(url), None) => {
-            let filled = fill(url, version, p);
-            match &spec.asset {
-                // The URL names a directory; the asset is its file, encoded as one segment.
-                Some(_) => {
-                    let mut u = url::Url::parse(&filled).map_err(|e| Error::Invalid(format!("tools.{name}: {e}")))?;
-                    u.path_segments_mut().map_err(|_| Error::Invalid(format!("tools.{name}: url has no path")))?.pop_if_empty().push(&file);
-                    u.to_string()
-                }
-                None => filled,
-            }
-        }
-        _ => return Err(Error::Invalid(format!("tools.{name}: a github artifact needs its tag, a url artifact none"))),
-    };
+    let url = artifact_url(spec, version, tag, p).map_err(|why| Error::Invalid(format!("tools.{name}: {why}")))?;
     let Some((sha256, size)) = s.digest(&url)? else {
         return Ok(Planned::Unsupported(format!("{url} does not exist")));
     };

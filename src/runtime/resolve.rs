@@ -316,14 +316,8 @@ pub(crate) fn resolve(s: &mut Session, wanted: &Wanted, platforms: &[String]) ->
 /// Adds `missing` platforms to `pin`, at its resolved version (and tag).
 fn extend(s: &mut Session, wanted: &Wanted, pin: &Pin, missing: &[String]) -> Result<Resolved, Error> {
     let source = match wanted.recipe()? {
-        Some(recipe) => {
-            let spec = Spec::parse(&pin.resolved).map_err(|why| Error::Invalid(format!("{} resolved = {:?}: {why}", pin.name, pin.resolved)))?;
-            let release = recipe.release(&spec, s)?;
-            if release.version != pin.resolved {
-                return Err(Error::version(recipe.name(), &spec, format!("now resolves to {}", release.version)));
-            }
-            Source::Catalog(recipe, release)
-        }
+        // A pinned version is exact whatever its component count, and keeps its build.
+        Some(recipe) => Source::Catalog(recipe, recipe.pinned(&pin.resolved, pin.tag.as_deref(), s)?),
         None => Source::Generic { version: pin.resolved.clone(), tag: pin.tag.clone() },
     };
     complete(s, wanted, source, missing, pin.platforms.clone(), pin.targets.clone())
@@ -357,7 +351,10 @@ fn complete(s: &mut Session, wanted: &Wanted, source: Source, platforms: &[Strin
     listed.dedup();
     targets.sort_by(|a, b| a.platform.cmp(&b.platform));
     let (resolved, tag) = match source {
-        Source::Catalog(_, release) => (release.version, None),
+        Source::Catalog(_, release) => {
+            let tag = release.tag().map(String::from);
+            (release.version, tag)
+        }
         Source::Generic { version, tag } => (version, tag),
     };
     let pin = Pin {
@@ -389,8 +386,12 @@ fn materialize(s: &mut Session, platform: &str, plan: Plan) -> Result<Result<Tar
                 None => return gone(&d.url),
             },
             Digest::Listed { url, file } => {
-                let text = s.text(&url)?;
-                match catalog::find_checksum(&text, &file) {
+                // A checksum file that does not exist is a missing line, as below.
+                let found = match s.text_opt(&url)? {
+                    Some(text) => catalog::find_checksum(&text, &file),
+                    None => Err(ChecksumError::Missing),
+                };
+                match found {
                     Ok(sha256) => match s.size(&d.url)? {
                         Some(size) => (sha256, size),
                         None => return gone(&d.url),

@@ -180,6 +180,26 @@ fn rows_must_fit_their_section() {
 }
 
 #[test]
+fn a_recorded_tag_must_be_the_one_every_target_was_resolved_under() {
+    let minimal = |tag: &str| {
+        format!(
+            "version = 4\n\n[[tool]]\nname = \"mailpit\"\nkind = \"artifact\"\ngithub = \"axllent/mailpit\"\nasset = \"mailpit-{{os}}-{{arch}}.tar.gz\"\nstrip = 0\nbin = [\".\"]\n{tag}requested = \"1.22.3\"\nresolved = \"1.22.3\"\nplatforms = [\"linux-x64\"]\n\n[[tool.target]]\nplatform = \"linux-x64\"\nbin = [\".\"]\n\n  [[tool.target.artifact]]\n  role = \"main\"\n  url = \"https://github.com/axllent/mailpit/releases/download/v1.22.3/mailpit-linux-amd64.tar.gz\"\n  sha256 = \"{}\"\n  size = 1\n  format = \"tar.gz\"\n  strip = 0\n  checksum = \"computed\"\n",
+            "0".repeat(64)
+        )
+    };
+    assert!(parse(&minimal("tag = \"v1.22.3\"\n")).is_ok());
+    refused(&minimal("tag = \"v1.22.4\"\n"), "is not 1.22.3 or v1.22.3");
+    refused(&minimal("tag = \"1.22.3\"\n"), "target linux-x64 is not https://github.com/axllent/mailpit/releases/download/1.22.3/");
+    refused(&minimal(""), "needs its release tag");
+    // Python's standalone build: recorded, and matching every target.
+    let text = golden();
+    assert!(text.contains("tag = \"20261201\"\n"));
+    refused(&text.replacen("tag = \"20261201\"\n", "tag = \"20261207\"\n", 1), "is not python 3.13.18 from build 20261207");
+    refused(&text.replacen("tag = \"20261201\"\n", "", 1), "needs its standalone build tag");
+    refused(&text.replacen("name = \"go\"\nkind = \"catalog\"\n", "name = \"go\"\nkind = \"catalog\"\ntag = \"go1\"\n", 1), "only a github artifact or a python pin");
+}
+
+#[test]
 fn platforms_are_listed_once_and_cover_every_target() {
     let text = golden();
     refused(&edited("platforms = [\"linux-arm64\", \"linux-x64\", \"linux-x64-baseline\", \"macos-arm64\"]", "platforms = [\"linux-arm64\", \"linux-x64\", \"macos-arm64\"]"), "not in the pin's platforms");
@@ -219,6 +239,9 @@ fn two_artifacts_may_not_claim_one_destination() {
     assert!(super::target(&target(vec![a.clone(), b])).unwrap_err().0.contains("two artifacts"));
     let c = artifact("https://x/c", Format::TarGz, None, &["tool"]);
     assert!(super::target(&target(vec![a.clone(), c])).unwrap_err().0.contains("where"));
+    let plugins = artifact("https://x/p", Format::TarGz, None, &["tool/plugins"]);
+    let a2 = artifact("https://x/a", Format::Bin, Some("tool"), &[]);
+    assert!(super::target(&target(vec![a2, plugins])).unwrap_err().0.contains("where"), "tool cannot be a file and a directory");
     let d = artifact("https://x/d", Format::TarGz, None, &["bin"]);
     let e = artifact("https://x/e", Format::TarGz, None, &["bin"]);
     assert!(super::target(&target(vec![a, d, e])).is_ok(), "archives may share directories (Rust's components do)");

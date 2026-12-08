@@ -496,13 +496,9 @@ pub(crate) fn validate(lock: &Lock) -> Result<(), Error> {
                 (_, Some(_)) => return err(format!("{at}: github, url, asset, strip and bin belong to kind = \"artifact\"")),
                 _ => {}
             }
-            match (&p.spec, &p.tag) {
-                (Some(spec), Some(tag)) if spec.github.is_some() && !tag.is_empty() && !tag.contains(['/', '?', '#']) && !tag.chars().any(char::is_control) => {}
-                (Some(spec), None) if spec.github.is_none() => {}
-                (Some(_), _) => return err(format!("{at}: a github artifact needs its release tag, and only it takes one")),
-                (None, Some(_)) => return err(format!("{at}: tag belongs to a github artifact")),
-                (None, None) => {}
-            }
+            // A recorded tag (a GitHub artifact's release tag, Python's standalone build) must
+            // be the one every target was resolved under.
+            crate::runtime::catalog::check_pin(p).map_err(|why| Error(format!("{at}: {why}")))?;
             let mut listed = BTreeSet::new();
             for platform in &p.platforms {
                 if !crate::runtime::platform::valid_platform(platform) {
@@ -590,7 +586,7 @@ fn target(t: &Target) -> Result<(), Error> {
 }
 
 /// Refuses two artifacts claiming one destination: two raw executables with one name, or a raw
-/// executable written where an archive's `include` puts files. (Archives without an include
+/// executable written where an archive's `include` puts files or directories. (Archives without an include
 /// list claim nothing that can be checked before unpacking; Rust's components share
 /// directories on purpose.)
 fn claims(artifacts: &[Artifact]) -> Result<(), Error> {
@@ -600,7 +596,9 @@ fn claims(artifacts: &[Artifact]) -> Result<(), Error> {
         if !names.insert(name) {
             return err(format!("two artifacts are written as {name:?}"));
         }
-        let under = |inc: &str| name == inc || name.starts_with(&format!("{inc}/"));
+        // The executable's name may be neither an include path, nor under one, nor above one
+        // (`jq` beside an include of `jq/plugins` would need `jq` to be a file and a directory).
+        let under = |inc: &str| name == inc || name.starts_with(&format!("{inc}/")) || inc.starts_with(&format!("{name}/"));
         if let Some(other) = artifacts.iter().find(|o| o.format != Format::Bin && o.include.iter().any(|i| under(i))) {
             return err(format!("{} is written as {name:?}, where {} unpacks", a.url, other.url));
         }

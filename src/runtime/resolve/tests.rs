@@ -326,6 +326,89 @@ fn an_artifact_larger_than_the_store_downloads_fails_at_lock_time() {
     assert!(e.to_string().contains("more than the store downloads"), "{e}");
 }
 
+/// jq's release `1.7`, on macOS and Linux x64, with the tags given.
+fn jq_17(tags: &[&str]) -> Recorded {
+    let dl = "https://github.com/jqlang/jq/releases/download/jq-1.7";
+    let refs: String = tags.iter().map(|t| format!("003f0000000000000000000000000000000000000000 refs/tags/{t}\n")).collect();
+    let mut fetch = Recorded::offline()
+        .body("https://github.com/jqlang/jq.git/info/refs?service=git-upload-pack", &refs)
+        .body(&format!("{dl}/sha256sum.txt"), &format!("{}  jq-macos-arm64\n{}  jq-linux-amd64\n", "1".repeat(64), "2".repeat(64)));
+    fetch.size.insert(format!("{dl}/jq-macos-arm64"), 10);
+    fetch.size.insert(format!("{dl}/jq-linux-amd64"), 20);
+    fetch
+}
+
+#[test]
+fn a_pinned_two_component_version_stays_exact_when_a_platform_is_added() {
+    let fetch = jq_17(&["jq-1.7"]);
+    let mut s = Session::new(&fetch);
+    let lock = refresh(&mut s, None, &[Wanted::tool("jq", "1.7")], &["macos-arm64".to_string()], &Update::None).unwrap().lock;
+    assert_eq!(lock.tools[0].resolved, "1.7");
+    // Upstream has since released 1.7.1; the pin is still 1.7.
+    let fetch = jq_17(&["jq-1.7", "jq-1.7.1"]);
+    let mut s = Session::new(&fetch);
+    let two = vec!["macos-arm64".to_string(), "linux-x64".to_string()];
+    let again = refresh(&mut s, Some(&lock), &[Wanted::tool("jq", "1.7")], &two, &Update::None).unwrap().lock;
+    assert_eq!(again.tools[0].resolved, "1.7");
+    assert!(again.tools[0].target("linux-x64").unwrap().artifacts[0].url.ends_with("/jq-1.7/jq-linux-amd64"));
+    assert!(!fetch.asked("info/refs"));
+}
+
+#[test]
+fn a_missing_checksum_file_is_a_miss_only_if_the_asset_does_not_exist() {
+    let arm = "https://binaries.cockroachdb.com/cockroach-v25.4.16.linux-arm64.tgz";
+    let fetch = Recorded::load().missing(&format!("{arm}.sha256sum")).missing(arm);
+    let mut s = Session::new(&fetch);
+    let out = refresh(&mut s, None, &[Wanted::service("crdb", "cockroach", "25.4")], &defaults(), &Update::None).unwrap();
+    let pin = &out.lock.services[0];
+    assert_eq!(pin.targets.iter().map(|t| t.platform.as_str()).collect::<Vec<_>>(), ["linux-x64", "macos-arm64"]);
+    assert_eq!(pin.coverage("linux-arm64"), lock::Coverage::Missing);
+    // The asset exists, but its checksum file does not: fails closed.
+    let fetch = Recorded::load().missing(&format!("{arm}.sha256sum"));
+    let mut s = Session::new(&fetch);
+    let e = refresh(&mut s, None, &[Wanted::service("crdb", "cockroach", "25.4")], &defaults(), &Update::None).unwrap_err();
+    assert!(matches!(e, Error::Checksum { why: ChecksumError::Missing, .. }), "{e}");
+}
+
+#[test]
+fn a_query_in_a_generic_url_does_not_change_the_format() {
+    let spec = ArtifactSpec { url: Some("https://example.com/tool-{version}.tar.gz?download=1".into()), ..Default::default() };
+    let mut fetch = Recorded::offline();
+    fetch.digest.insert("https://example.com/tool-2.0.0.tar.gz?download=1".into(), (format!("{:064x}", 3), 10));
+    let mut s = Session::new(&fetch);
+    let r = resolve(&mut s, &Wanted::artifact("tool", "2.0.0", spec), &["macos-arm64".to_string()]).unwrap();
+    let a = &r.pin.targets[0].artifacts[0];
+    assert_eq!((a.format, a.name.as_deref(), a.url.as_str()), (lock::Format::TarGz, None, "https://example.com/tool-2.0.0.tar.gz?download=1"));
+}
+
+#[test]
+fn an_added_platform_keeps_the_pinned_python_build_or_records_a_miss() {
+    let fetch = Recorded::load();
+    let mut s = Session::new(&fetch);
+    let mut lock = refresh(&mut s, None, &[Wanted::tool("python", "3.13")], &["macos-arm64".to_string()], &Update::None).unwrap().lock;
+    // As if it had been resolved from a later build that python-build-standalone has since
+    // superseded as its latest release.
+    let pin = &mut lock.tools[0];
+    assert_eq!(pin.tag.as_deref(), Some("20261201"));
+    pin.tag = Some("20261207".into());
+    let a = &mut pin.targets[0].artifacts[0];
+    a.url = a.url.replace("20261201", "20261207");
+    lock::validate(&lock).unwrap();
+    let base = "https://github.com/astral-sh/python-build-standalone/releases/download/20261207";
+    let linux = format!("{base}/cpython-3.13.18+20261207-x86_64-unknown-linux-gnu-install_only.tar.gz");
+    let mut fetch = Recorded::offline()
+        .body(&format!("{base}/SHA256SUMS"), &format!("{}  cpython-3.13.18+20261207-x86_64-unknown-linux-gnu-install_only.tar.gz\n", "4".repeat(64)))
+        .missing(&format!("{base}/cpython-3.13.18+20261207-aarch64-unknown-linux-gnu-install_only.tar.gz"));
+    fetch.size.insert(linux.clone(), 99);
+    let mut s = Session::new(&fetch);
+    let again = refresh(&mut s, Some(&lock), &[Wanted::tool("python", "3.13")], &defaults(), &Update::None).unwrap();
+    let pin = &again.lock.tools[0];
+    assert_eq!(pin.tag.as_deref(), Some("20261207"));
+    assert_eq!(pin.target("linux-x64").unwrap().artifacts[0].url, linux);
+    assert_eq!(pin.coverage("linux-arm64"), lock::Coverage::Missing, "a build without the platform is a miss, not another build");
+    assert!(!fetch.asked("latest-release.json"));
+}
+
 #[test]
 fn system_and_path_tools_are_pinned_without_targets_or_requests() {
     let offline = Recorded::offline();

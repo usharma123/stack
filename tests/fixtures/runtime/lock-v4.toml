@@ -297,6 +297,7 @@ bin = ["."]
 [[tool]]
 name = "python"
 kind = "catalog"
+tag = "20261201"
 requested = "3.13"
 resolved = "3.13.18"
 platforms = ["linux-arm64", "linux-x64", "macos-arm64"]

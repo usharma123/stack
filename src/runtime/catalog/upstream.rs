@@ -48,10 +48,28 @@ pub(super) fn python_release(spec: &Spec, s: &mut Session) -> Result<Release, Er
     Ok(release(chosen, tag))
 }
 
+fn python_url(version: &str, tag: &str, p: Platform) -> String {
+    format!("{PBS}/{tag}/cpython-{version}+{tag}-{}-install_only.tar.gz", p.triple())
+}
+
+pub(super) fn check_python_pin(pin: &crate::runtime::lock::Pin, tag: &str) -> Result<(), String> {
+    if tag.len() != 8 || !tag.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("python build tag {tag:?} is not 8 digits"));
+    }
+    for t in &pin.targets {
+        let p = Platform::parse(&t.platform)?;
+        let want = python_url(&pin.resolved, tag, p);
+        if t.artifacts.iter().map(|a| a.url.as_str()).ne([want.as_str()]) {
+            return Err(format!("target {} is not python {} from build {tag} ({want})", t.platform, pin.resolved));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn python_plan(release: &Release, p: Platform) -> Result<Planned, Error> {
     let ReleaseData::Python { tag } = &release.data else { unreachable!("a python release carries its tag") };
     let asset = format!("cpython-{}+{tag}-{}-install_only.tar.gz", release.version, p.triple());
-    let url = format!("{PBS}/{tag}/{asset}");
+    let url = python_url(&release.version, tag, p);
     let digest = Digest::Listed { url: pbs_sums(tag), file: asset };
     Ok(Planned::Plan(Plan::new(&["bin"], vec![Download::archive(url, Format::TarGz, 1, digest)])))
 }
