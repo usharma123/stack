@@ -224,7 +224,10 @@ if command -v hdiutil >/dev/null 2>&1; then
       pass 'the disk image is detached'
       chmod -R u+rwx "$root/tmp" 2>/dev/null; rm -rf "${root:?}/tmp/"*
     else
+      # Stop here: every later test cleans `$root/tmp` recursively, which would reach into
+      # the volume still mounted there. The EXIT trap retries the detach and keeps the root.
       flunk 'real mount: the disk image is still attached; the test root is kept'
+      exit 1
     fi
   fi
 else
