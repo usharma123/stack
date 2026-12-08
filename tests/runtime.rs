@@ -7224,7 +7224,17 @@ fn a_stalled_cold_install_is_cut_short_by_the_runs_timeout_and_the_next_call_run
     let (fixture, _) = artifact_fixture("[tasks.q]\nrun='jq --version'\n");
     let dir = fixture.dir.path();
     let stalled_ended = || {
-        let pid: i32 = fs::read_to_string(dir.join("install-stalled-pid")).unwrap().trim().parse().unwrap();
+        // The installer records its pid as it starts; on a slow machine it may not have yet.
+        let mut pid = None;
+        wait_until(
+            "the stalled installer records its pid",
+            || {
+                pid = fs::read_to_string(dir.join("install-stalled-pid")).ok().and_then(|s| s.trim().parse::<i32>().ok());
+                pid.is_some()
+            },
+            || format!(": install.log: {:?}", fs::read_to_string(dir.join("install.log")).unwrap_or_default()),
+        );
+        let pid = pid.unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
         // SAFETY: signal 0 only checks that the process exists.
         while unsafe { libc::kill(pid, 0) } == 0 && Instant::now() < deadline {
@@ -7234,6 +7244,8 @@ fn a_stalled_cold_install_is_cut_short_by_the_runs_timeout_and_the_next_call_run
     };
     let ran = || fs::read_to_string(dir.join("mise.log")).unwrap().lines().filter(|l| l.starts_with("run --skip-deps")).count();
     let task_configs = || fs::read_dir(dir.join("cache/task-config")).map(|d| d.count()).unwrap_or(0);
+    // A 2s deadline: one second could pass on a slow runner before the fake installer reached
+    // its stall, so nothing stalled and nothing recorded its pid.
     for route in ["cli", "terminal", "mcp"] {
         let _ = fs::remove_file(dir.join("installed"));
         let _ = fs::remove_file(dir.join("install-stalled-pid"));
@@ -7242,19 +7254,19 @@ fn a_stalled_cold_install_is_cut_short_by_the_runs_timeout_and_the_next_call_run
         let start = Instant::now();
         let error = match route {
             "cli" => {
-                let out = fixture.command(&["--json", "run", "--timeout", "1s", "q"]).output().unwrap();
+                let out = fixture.command(&["--json", "run", "--timeout", "2s", "q"]).output().unwrap();
                 assert_eq!(out.status.code(), Some(124), "{route}");
                 json_result(&out)["error"].clone()
             }
             "terminal" => {
-                let out = fixture.command(&["run", "--timeout", "1s", "q"]).output().unwrap();
+                let out = fixture.command(&["run", "--timeout", "2s", "q"]).output().unwrap();
                 assert_eq!(out.status.code(), Some(124), "{route}: {}", String::from_utf8_lossy(&out.stderr));
                 assert!(String::from_utf8_lossy(&out.stderr).contains("timed_out"), "{route}");
                 json!({ "code": "timed_out", "details": [{ "cause": {} }] })
             }
             _ => {
                 // The same server answers the next call once the stalled one gave up.
-                let results = fixture.mcp(&[("stack_run", json!({ "task": "q", "timeout_secs": 1 })), ("stack_status", json!({}))], &[]);
+                let results = fixture.mcp(&[("stack_run", json!({ "task": "q", "timeout_secs": 2 })), ("stack_status", json!({}))], &[]);
                 assert_eq!(results[1]["structuredContent"]["ok"], true, "{route}: {}", results[1]);
                 results[0]["structuredContent"]["error"].clone()
             }
