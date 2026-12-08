@@ -3,24 +3,40 @@
 // the reader to run it; or it is excluded in both drive.sh and the feature map.
 //
 // drive.sh runs as a copy in a scratch directory, from there, with a PATH of stubs, and git may not
-// look above that directory. The git stub names the scratch directory as the repository, cargo
-// builds a script, mise is only looked up, and a stub native.sh checks the binary it is given and
-// writes the results each case asks for. drive.sh's own jq predicate then reads them with the real
-// jq (the runner images of the Native job list it; without jq on PATH that test skips).
+// look above that directory. The git stub names the scratch directory as the repository when asked
+// from the copy's own directory, cargo builds a script, mise is only looked up, and a stub
+// native.sh checks the binary it is given and writes the results each case asks for. drive.sh's
+// own jq predicate then reads them with the real jq (the runner images of the Native job list it;
+// without jq on PATH that test skips). Every path is taken from this file's own checkout.
 //
-// Not checked here: what native.sh and the scenarios do (CI runs them), drive.sh's build command,
-// doctor.log and source.log, shell syntax beyond the case forms parsed below, Markdown beyond
-// inline links and reference definitions, and the `(or pass2)` hints on the feature pages.
+// What this test does not understand or check:
+// - drive.sh is read as text, for one `case "$1"` with simple `label) ... ;;` clauses. Comments
+//   and `;` inside quotes are set aside first. Heredocs or multi-line strings containing `;;` or
+//   `esac`, line continuations, functions, and aliases of the argument (such as `arg=$1`) are not
+//   understood, and a clause hidden by them is not detected. A string containing `case ... in` is
+//   taken for a case.
+// - Markdown: commands inside HTML comments, a wrong path to drive.sh, links after a
+//   four-backtick fence, undefined references and heading fragments are not checked. Whether a
+//   page's prose matches what its scenario does is not checked; that is a human review.
+// - The harness is stubbed, so the spelling of `STACK_E2E_EVIDENCE`, whether the results path is
+//   per run, the real native.sh's field names, and what native.sh and the scenarios do (CI runs
+//   them) are not checked. Nor are drive.sh's build command, doctor.log, source.log, or the
+//   `(or pass2)` hints on the feature pages.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { accessSync, constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const at = file => path.join(repo, file);
+const read = file => readFileSync(at(file), 'utf8');
 
 const skill = '.cursor/skills/verify-stack-cli';
 const features = `${skill}/features`;
-const scenarios = readdirSync('tests/e2e').filter(f => /^\d+-.+\.sh$/.test(f)).map(f => f.slice(0, -3));
+const scenarios = readdirSync(at('tests/e2e')).filter(f => /^\d+-.+\.sh$/.test(f) && statSync(at(`tests/e2e/${f}`)).isFile()).map(f => f.slice(0, -3));
 
 // What the skill documents: the original four run in order through the one asked for; `pass2`
 // runs the first, then 13, 14 and 15; any other driven scenario runs after the first only. The
@@ -45,21 +61,42 @@ const pages = {
   'run-and-logs.md': ['14-run-logs-cursor'],
 };
 
-const drive = readFileSync(`${skill}/drive.sh`, 'utf8');
+// drive.sh as this test reads it: comments dropped and `;` inside quotes blanked, so neither ends a
+// clause or names a case; everything else as written, line breaks included.
+function code(sh) {
+  let out = '';
+  let quote = '';
+  for (let i = 0; i < sh.length; i++) {
+    let c = sh[i];
+    if (quote) {
+      if (c === quote) quote = '';
+      else if (c === '\\' && quote === '"') { out += c; c = sh[++i] ?? ''; }
+      out += c === ';' ? '_' : c;
+    } else if (c === '#' && (i === 0 || /[\s;&|()]/.test(sh[i - 1]))) {
+      while (i + 1 < sh.length && sh[i + 1] !== '\n') i++;
+    } else {
+      if (c === '"' || c === "'") quote = c;
+      else if (c === '\\') { out += c; c = sh[++i] ?? ''; }
+      out += c;
+    }
+  }
+  return out;
+}
+const drive = code(read(`${skill}/drive.sh`));
 // Top-level arrays (`name=(a b c)` at the start of a line).
-const arrays = Object.fromEntries([...drive.matchAll(/^(\w+)=\(([^)]*)\)$/gm)]
+const arrays = Object.fromEntries([...drive.matchAll(/^(\w+)=\(([^)]*)\)[ \t]*$/gm)]
   .map(([, name, items]) => [name, items.split(/\s+/).filter(Boolean)]));
 const excluded = arrays.excluded ?? [];
-// Every `case` on the argument; there must be exactly one, read up to its `esac`.
+// Every `case` on the argument; there must be exactly one, read up to an `esac` on a line of its own.
 const dispatchCases = [...drive.matchAll(/\bcase\s+"?\$\{?1\b[^\n]*\bin\b/g)];
-const caseBody = dispatchCases.length === 1 ? drive.slice(dispatchCases[0].index).match(/\bin\b[^\n]*\n([\s\S]*?)^\s*esac\b/m)?.[1] : undefined;
+const caseBody = dispatchCases.length === 1 ? drive.slice(dispatchCases[0].index).match(/\bin\b[^\n]*\n([\s\S]*?)^[ \t]*esac[ \t]*$/m)?.[1] : undefined;
 
-// The case's clauses: each `PATTERN[|PATTERN...]) BODY ;;`, the rest of a `;;` line blank or a
-// comment, comment lines between clauses; anything else is a form this test does not read.
+// The case's clauses: each `PATTERN[|PATTERN...]) BODY ;;`, nothing after `;;` on its line, blank
+// lines between clauses; anything else is a form this test does not read.
 function clausesOf(body) {
   const problems = [];
   if (/;&/.test(body)) problems.push('a `;&` or `;;&` fall-through');
-  if (/^[ \t]*[^#\n]*\bcase\b.*\bin\b/m.test(body)) problems.push('a nested `case`');
+  if (/\bcase\b[^\n]*\bin\b/.test(body)) problems.push('a nested `case`');
   const pieces = body.split(';;');
   const clauses = [];
   pieces.forEach((piece, i) => {
@@ -87,19 +124,20 @@ const jq = (process.env.PATH ?? '').split(path.delimiter).filter(Boolean).map(di
   try { accessSync(file, constants.X_OK); return statSync(file).isFile(); } catch { return false; }
 });
 
-// Run a copy of drive.sh with ARG in a scratch directory, from there. `odd` is a scenario whose
-// result the stub native.sh writes as `result` (`missing`: no line at all); every other one passed.
-function dispatch(arg, odd = '', result = 'passed') {
+// Run a copy of drive.sh with ARG (none when undefined) in a scratch directory, from there. `odd`
+// is a scenario whose result the stub native.sh writes as `result` (`missing`: no line at all);
+// every other one passed. The stub then exits with `exit`.
+function dispatch(arg, { odd = '', result = 'passed', exit = 0 } = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), 'stack-drive-'));
   try {
     const bin = path.join(dir, 'bin');
     const root = path.join(dir, 'root');
     const log = path.join(dir, 'log');
     for (const d of [bin, log, path.join(root, 'tests/e2e'), path.join(root, skill)]) mkdirSync(d, { recursive: true });
-    copyFileSync(`${skill}/drive.sh`, path.join(root, skill, 'drive.sh'));
+    copyFileSync(at(`${skill}/drive.sh`), path.join(root, skill, 'drive.sh'));
     const stub = (file, body) => writeFileSync(file, `#!/bin/sh\n${body}\n`, { mode: 0o755 });
     stub(path.join(bin, 'git'), `case "$*" in
-  *'rev-parse --show-toplevel') printf '%s\\n' "$DRIVE_ROOT" ;;
+  "-C $DRIVE_DIR rev-parse --show-toplevel") printf '%s\\n' "$DRIVE_ROOT" ;;
   'rev-parse HEAD') echo 0000000000000000000000000000000000000000 ;;
   'status --porcelain') ;;
   *) echo "unexpected: git $*" >&2; exit 64 ;;
@@ -125,9 +163,11 @@ for name in "$@"; do
   if [ "$name" = "$DRIVE_ODD" ]; then result=$DRIVE_ODD_RESULT; fi
   if [ "$result" != missing ]; then printf '{"scenario":"%s","result":"%s","seconds":0}\\n' "$name" "$result" >>"$STACK_E2E_RESULTS"; fi
 done
-: >"$DRIVE_LOG/finished"`);
-    const run = spawnSync('bash', [path.join(root, skill, 'drive.sh'), arg], { cwd: root, encoding: 'utf8', timeout: 30000,
-      env: { PATH: `${bin}:/usr/bin:/bin`, HOME: dir, GIT_CEILING_DIRECTORIES: dir, CARGO: 'cargo', DRIVE_ROOT: root, DRIVE_LOG: log, DRIVE_ODD: odd, DRIVE_ODD_RESULT: result } });
+: >"$DRIVE_LOG/finished"
+exit "$DRIVE_EXIT"`);
+    const run = spawnSync('bash', [path.join(root, skill, 'drive.sh'), ...(arg === undefined ? [] : [arg])], { cwd: root, encoding: 'utf8', timeout: 30000,
+      env: { PATH: `${bin}:/usr/bin:/bin`, HOME: dir, GIT_CEILING_DIRECTORIES: dir, CARGO: 'cargo', DRIVE_ROOT: root, DRIVE_DIR: path.join(root, skill), DRIVE_LOG: log,
+        DRIVE_ODD: odd, DRIVE_ODD_RESULT: result, DRIVE_EXIT: String(exit) } });
     const lines = name => existsSync(path.join(log, name)) ? readFileSync(path.join(log, name), 'utf8').split('\n').filter(Boolean) : null;
     return { status: run.status, output: `${run.stdout ?? ''}${run.stderr ?? ''}${run.error ?? ''}`, built: lines('built'), scenarios: lines('scenarios'), finished: existsSync(path.join(log, 'finished')) };
   } finally {
@@ -136,20 +176,23 @@ done
 }
 const probes = [...new Set([...scenarios, ...labels.filter(l => l !== '*'), ...Object.values(arrays).flat(), 'pass2', '', 'no-such-scenario'])];
 const dispatched = Object.fromEntries(probes.map(arg => [arg, dispatch(arg)]));
+const omitted = dispatch(undefined);
 const driven = scenarios.filter(name => dispatched[name].scenarios !== null);
 
-// Link destinations in a Markdown file, resolved against its directory: inline links with an
-// optional title, and reference definitions. Code is skipped; any other `](` fails the test.
-function links(file) {
-  let text = readFileSync(file, 'utf8').replace(/^```[\s\S]*?^```/gm, '').replace(/`[^`\n]*`/g, '');
+// Link destinations in Markdown text: inline links with an optional title or `<destination>`, and
+// reference definitions. Code spans and ``` fences are skipped; any other `](` fails the test.
+function destinations(text, where) {
+  text = text.replace(/^```[\s\S]*?^```/gm, '').replace(/`[^`\n]*`/g, '');
   const found = [];
   text = text.replace(/\[[^\]\n]*\]\(\s*(<[^>\n]*>|[^\s()<>]+)(?:\s+(?:"[^"\n]*"|'[^'\n]*'))?\s*\)/g, (_, to) => { found.push(to); return ''; });
-  assert.ok(!text.includes(']('), `${file}: a link this test cannot read`);
+  assert.ok(!text.includes(']('), `${where}: a link this test cannot read`);
   for (const [, to] of text.matchAll(/^ {0,3}\[[^\]\n]+\]:\s*(<[^>\n]*>|\S+)/gm)) found.push(to);
-  return found.map(to => to.replace(/^<(.*)>$/, '$1')).filter(to => !/^[a-z][a-z0-9+.-]*:/i.test(to) && !to.startsWith('#'))
-    .map(to => path.normalize(path.join(path.dirname(file), decodeURI(to.split('#')[0]))));
+  return found.map(to => to.replace(/^<(.*)>$/, '$1'));
 }
-const index = readFileSync(`${features}/README.md`, 'utf8');
+// The relative links in FILE, resolved against its directory, without their fragments.
+const links = file => destinations(read(file), file).filter(to => !/^[a-z][a-z0-9+.-]*:/i.test(to) && !to.startsWith('#'))
+  .map(to => path.normalize(path.join(path.dirname(file), decodeURI(to.split('#')[0]))));
+const index = read(`${features}/README.md`);
 const [map, exclusions] = index.split(/^## Excluded scenarios$/m);
 const listed = [...(exclusions ?? '').matchAll(/`(\d+-[\w-]+)`/g)].map(([, name]) => name);
 
@@ -173,8 +216,7 @@ test('drive.sh runs each driven scenario after its documented prerequisites, and
     assert.deepEqual(run.scenarios, runFor(arg), `drive.sh ${arg}: scenarios run`);
     assert.ok(run.finished, `drive.sh ${arg}: native.sh (stub) did not finish`);
   }
-  for (const arg of [...scenarios.filter(name => !driven.includes(name)), '', 'no-such-scenario']) {
-    const run = dispatched[arg];
+  for (const [arg, run] of [...[...scenarios.filter(name => !driven.includes(name)), '', 'no-such-scenario'].map(arg => [arg, dispatched[arg]]), ['(no argument)', omitted]]) {
     assert.equal(run.status, 2, `drive.sh '${arg}' should refuse it: ${run.output}`);
     assert.equal(run.built, null, `drive.sh '${arg}' built the binary`);
     assert.equal(run.scenarios, null, `drive.sh '${arg}' ran scenarios`);
@@ -185,8 +227,8 @@ test('drive.sh runs each driven scenario after its documented prerequisites, and
 test('drive.sh fails unless each scenario it was asked for is recorded as passed', { skip: !jq && 'jq is not on PATH' }, () => {
   for (const arg of [...driven, 'pass2']) {
     for (const required of requiredFor(arg)) {
-      for (const result of ['skipped', 'missing']) {
-        const run = dispatch(arg, required, result);
+      for (const result of ['skipped', 'failed', 'missing']) {
+        const run = dispatch(arg, { odd: required, result });
         assert.deepEqual(run.scenarios, runFor(arg), `drive.sh ${arg}: scenarios run`);
         assert.ok(run.finished, `drive.sh ${arg}: native.sh (stub) did not finish: ${run.output}`);
         assert.notEqual(run.status, 0, `drive.sh ${arg} succeeded with ${required} ${result}`);
@@ -195,15 +237,23 @@ test('drive.sh fails unless each scenario it was asked for is recorded as passed
   }
 });
 
+test('drive.sh fails when native.sh fails, even with every result passed', () => {
+  for (const arg of [...driven, 'pass2']) {
+    const run = dispatch(arg, { exit: 23 });
+    assert.ok(run.finished, `drive.sh ${arg}: native.sh (stub) did not finish: ${run.output}`);
+    assert.notEqual(run.status, 0, `drive.sh ${arg} succeeded after native.sh exited 23`);
+  }
+});
+
 test('every numbered scenario is driven and its feature page runs it, or it is excluded in drive.sh and the map', () => {
   const linked = map.split('\n').filter(line => line.startsWith('- ')).map(line => {
-    const found = [...line.matchAll(/\]\(([^)\s]+)\)/g)].map(([, to]) => to);
+    const found = destinations(line, 'features/README.md');
     assert.equal(found.length, 1, `features/README.md: one page per entry: ${line}`);
     return path.normalize(found[0]);
   });
   assert.deepEqual([...linked].sort(), Object.keys(pages).sort(), 'the pages features/README.md links');
   for (const [page, want] of Object.entries(pages)) {
-    const said = [...readFileSync(`${features}/${page}`, 'utf8').matchAll(/drive\.sh\s+([^\s`)]+)/g)].map(([, arg]) => arg);
+    const said = [...read(`${features}/${page}`).matchAll(/drive\.sh\s+([^\s`)]+)/g)].map(([, arg]) => arg);
     assert.deepEqual([...said].sort(), [...want].sort(), `${page}: the drive.sh commands it gives`);
   }
   assert.deepEqual(Object.values(pages).flat().sort(), [...driven].sort(), 'each driven scenario is on exactly one page');
@@ -221,7 +271,7 @@ test('drive.sh and the map name only scenarios that exist, and every relative li
   for (const name of [...Object.values(arrays).flat(), ...excluded, ...listed]) {
     assert.ok(scenarios.includes(name), `${name} is not a scenario in tests/e2e`);
   }
-  for (const file of [`${skill}/SKILL.md`, `${features}/README.md`, ...readdirSync(features).filter(f => f.endsWith('.md')).map(f => `${features}/${f}`)]) {
-    for (const target of links(file)) assert.ok(existsSync(target), `${file} links ${target}, which does not exist`);
+  for (const file of [`${skill}/SKILL.md`, ...readdirSync(at(features)).filter(f => f.endsWith('.md')).map(f => `${features}/${f}`)]) {
+    for (const target of links(file)) assert.ok(existsSync(at(target)), `${file} links ${target}, which does not exist`);
   }
 });
