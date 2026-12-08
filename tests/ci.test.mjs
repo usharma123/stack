@@ -3,16 +3,18 @@
 //
 // ci.yml and validate.yml are pinned deny-by-default (PINNED, below): every key at workflow, job
 // and step level must be one the test names, with exactly the value it names, as readYaml reads
-// it; any other key fails. readYaml accepts only spellings it cannot misread (see its comment),
-// and refuses the rest naming file and line, so the value it reads is the value GitHub reads.
+// it; any other key fails. readYaml accepts a strict subset of YAML (see its comment) and refuses
+// the rest naming file and line. That GitHub reads the two files the same way is not checked
+// here: at this writing they parse to the same documents under @actions/workflow-parser 0.3.62.
 // Expressions (`${{ }}`) are compared as raw text; where a test also evaluates one (per matrix
 // leg, or per event for concurrency), that is an additional check, never a substitute for the pin.
 // The only things left unpinned are step display names (`name`) and step ids (`id`), within these
-// limits: a name may interpolate only `${{ matrix.<key> }}` for a key every leg defines; an id
-// matches [A-Za-z_][A-Za-z0-9_-]* and is unique in its job ignoring case; and every steps.<id>
-// read by an expression in a pinned field must exist (validate.yml's verdict reads its one step's
-// id). Within those limits, renaming a step, or adding or changing an id nothing reads, fails
-// nothing; any other change fails until the same change is made here.
+// limits: a name may interpolate only `${{ matrix.<key> }}` for a key every leg defines; an id is
+// a string matching [A-Za-z_][A-Za-z0-9_-]*, not starting with __, of at most 99 characters, and
+// unique in its job ignoring case; and every steps.<id> read by an expression in a pinned field
+// must exist, compared ignoring case (validate.yml's verdict reads its one step's id). Within
+// those limits, renaming a step, or adding or changing an id nothing reads, fails nothing; any
+// other change fails until the same change is made here.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
@@ -22,14 +24,16 @@ import path from 'node:path';
 
 // A strict reader for the YAML the workflows use. It accepts only spellings it cannot misread,
 // in one line grammar: block mappings and sequences, each level indented exactly two spaces
-// deeper than its parent (sequences under their key); exactly one space after `key:`, after `- `
-// and before a trailing ` # comment`; plain and single-quoted scalars; block scalars only where
-// the workflows use them (`run: |`, `path: |`, `group: >-`, `cancel-in-progress: >-`), their
-// content exactly two spaces deeper than their key;
-// one-line flow collections of scalars spelled `[a, b]` and `{ k: v, k: v }`; and anchors and
-// aliases to an anchor defined earlier and not enclosing the alias. Anything else throws, naming
-// file and line: tabs, trailing spaces, whitespace-only lines, merge keys, tags, double quotes,
-// complex keys, multi-line plain scalars, documents, duplicate keys or anchors.
+// deeper than its parent (sequences under their key); keys that are identifiers
+// ([A-Za-z_][A-Za-z0-9_-]*); exactly one space after `key:`, after `- ` and before a trailing
+// ` # comment`; plain and single-quoted scalars; block scalars only where the workflows use them
+// (`run: |`, `path: |`, `group: >-`, `cancel-in-progress: >-`), their first content line exactly
+// two spaces deeper than their key; one-line flow collections of scalars spelled `[a, b]` and
+// `{ k: v, k: v }`, an item or value single-quoted only as a whole and holding no other quote;
+// and anchors and aliases to an anchor defined earlier and not enclosing the alias. Anything
+// else throws, naming file and line: tabs, trailing spaces, whitespace-only lines, merge keys,
+// tags, double quotes, complex keys, multi-line plain scalars, documents, duplicate keys or
+// anchors.
 function readYaml(source, file = 'input') {
   const fail = (n, why) => {
     throw new Error(`${file}:${n + 1}: ${why}\n(readYaml reads only the YAML the workflows use: to use more, extend it and its fixtures in tests/ci.test.mjs first.)`);
@@ -52,9 +56,10 @@ function readYaml(source, file = 'input') {
   const meaningful = l => l.text !== '' && !l.text.startsWith('#');
   const next = i => { while (i < lines.length && !meaningful(lines[i])) i++; return i; };
 
-  // A value without its trailing ` #` comment: quotes count only in quoted and flow values.
+  // A value without its trailing ` #` comment: quotes count only in quoted and flow values (after
+  // any anchor: `&a 'b #c'` is quoted).
   const uncomment = (s, n) => {
-    const quotes = /^['\[{]/.test(s);
+    const quotes = /^(?:&[\w-]+ )?['\[{]/.test(s);
     let q = false;
     for (let i = 0; i < s.length; i++) {
       if (quotes && s[i] === "'") q = !q;
@@ -96,21 +101,37 @@ function readYaml(source, file = 'input') {
       if (!/^ [^ ](?:.*[^ ])? $/.test(body)) fail(n, `a flow mapping must be spelled { k: v, k: v }: ${s}`);
       body = body.slice(1, -1);
     }
+    // A quote opens only at the start of an item (or of a mapping entry's value): elsewhere YAML
+    // reads an apostrophe as text, so `[a'b, c'd]` is two items. Any other quote is refused, so
+    // no item can be read as more or fewer items than YAML reads.
     const items = [];
     let item = '';
     let q = false;
-    for (const c of body) {
-      if (c === "'") q = !q;
-      if (!q && '[]{}'.includes(c)) fail(n, `nested flow collection: ${s}`);
-      if (!q && c === ',') { items.push(strip(item)); item = ''; } else item += c;
+    for (let k = 0; k < body.length; k++) {
+      const c = body[k];
+      if (q) {
+        item += c;
+        if (c === "'") { if (body[k + 1] === "'") { item += "'"; k++; } else q = false; }
+        continue;
+      }
+      if (c === "'" || c === '"') {
+        const opens = c === "'" && (strip(item) === '' || (open === '{' && /^ ?[A-Za-z_][A-Za-z0-9_-]*: $/.test(item)));
+        if (!opens) fail(n, `a quote inside a flow item (only a whole item or value may be single-quoted): ${s}`);
+        q = true;
+        item += c;
+        continue;
+      }
+      if ('[]{}'.includes(c)) fail(n, `nested flow collection: ${s}`);
+      if (c === ',') { items.push(strip(item)); item = ''; } else item += c;
     }
+    if (q) fail(n, `unterminated quote: ${s}`);
     if (body !== '') items.push(strip(item));
     if (items.some(i => i === '')) fail(n, `empty flow item: ${s}`);
     if (items.join(', ') !== body) fail(n, `flow items must be separated by exactly ', ': ${s}`);
     if (open === '[') return items.map(i => scalar(i, n));
     const map = {};
     for (const i of items) {
-      const m = i.match(/^([A-Za-z0-9_][\w.-]*): ([^ ].*)$/);
+      const m = i.match(/^([A-Za-z_][A-Za-z0-9_-]*): ([^ ].*)$/);
       if (!m) fail(n, `unsupported flow mapping entry: ${i}`);
       if (m[1] === '__proto__') fail(n, 'the key __proto__');
       if (Object.hasOwn(map, m[1])) fail(n, `duplicate key ${m[1]}`);
@@ -188,9 +209,9 @@ function readYaml(source, file = 'input') {
       if (l.indent < indent) break;
       if (l.indent > indent) fail(l.n, 'unexpected indentation');
       if (/^-( |$)/.test(l.text)) fail(l.n, 'a sequence item where a mapping key was expected (sequences must be indented under their key)');
-      const m = l.text.match(/^([A-Za-z0-9_$][^\s:'"{}\[\],#&*!|>]*):(?: ([^ ].*))?$/);
-      if (!m) fail(l.n, /^[^\s:]+: {2}/.test(l.text) ? `more than one space after a key's colon: ${l.text}` : `unsupported mapping entry: ${l.text}`);
-      if (m[1] === '<<') fail(l.n, 'merge key');
+      // Keys are identifiers: none can be read as a number, a boolean or null.
+      const m = l.text.match(/^([A-Za-z_][A-Za-z0-9_-]*):(?: ([^ ].*))?$/);
+      if (!m) fail(l.n, /^[^\s:]+: {2}/.test(l.text) ? `more than one space after a key's colon: ${l.text}` : `unsupported mapping entry (keys match [A-Za-z_][A-Za-z0-9_-]*): ${l.text}`);
       if (m[1] === '__proto__') fail(l.n, 'the key __proto__');
       if (Object.hasOwn(map, m[1])) fail(l.n, `duplicate key ${m[1]}`);
       const r = value(uncomment(m[2] ?? '', l.n), i, indent, m[1]);
@@ -209,7 +230,7 @@ function readYaml(source, file = 'input') {
       if (!/^-(?: [^ ]|$)/.test(l.text)) fail(l.n, 'more than one space after `-`');
       const rest = l.text.slice(2);
       let r;
-      if (/^[A-Za-z0-9_$][^\s:'"{}\[\],#&*!|>]*:( |$)/.test(rest)) {
+      if (/^[^\s:'"{}\[\],#&*!|>]+:( |$)/.test(rest)) {
         // A mapping that starts on the item's line: read it as if `- ` were indentation. It
         // strips its values' trailing comments itself (a `#` inside a quoted value is not one).
         lines[i] = { ...l, indent: indent + 2, text: rest };
@@ -832,6 +853,14 @@ test('the reader refuses YAML it does not understand', () => {
     ['a block scalar header the workflows do not use (>)', 'group: >\n  b\n'],
     ['the same anchor nested inside itself', 'a: &x\n  b: &x 1\n'],
     ['an alias inside its own anchor', 'a: &x\n  b: *x\n'],
+    ['an apostrophe inside a flow mapping item', "a: { title: owners' note, editors' }\n"],
+    ['an apostrophe inside a flow sequence item', "a: [pre'one, two'end]\n"],
+    ['a double quote inside a flow item', 'a: [b"c]\n'],
+    ['text after a quoted flow item', "a: ['b'c, d]\n"],
+    ['an unterminated quoted flow item', "a: ['b, c]\n"],
+    ['a key that reads as a number', '01: a\n'],
+    ['a key with a dot', 'a.b: c\n'],
+    ['a flow mapping key that reads as a number', 'a: { 01: b }\n'],
   ];
   // Keys Object.prototype has are ordinary keys.
   assert.deepEqual(Object.keys(readYaml('jobs:\n  constructor: 1\n  toString: 2\n  hasOwnProperty: 3\n  lint: 4\n', 'keys').jobs), ['constructor', 'toString', 'hasOwnProperty', 'lint']);
@@ -840,7 +869,9 @@ test('the reader refuses YAML it does not understand', () => {
   // Only spaces are trimmed: a no-break space stays in the value.
   assert.deepEqual(readYaml('a: [main\u00a0, b]\nc: d\u00a0\ne: f # g\n', 'no-break space'), { a: ['main\u00a0', 'b'], c: 'd\u00a0', e: 'f' });
   // A `#` inside a quoted value, on an item's first key or any other, is not a comment.
-  assert.deepEqual(readYaml("a:\n  - b: 'c #1' # d\n    e: 'f #2'\n  - 'g #3'\n", 'quoted #'), { a: [{ b: 'c #1', e: 'f #2' }, 'g #3'] });
+  assert.deepEqual(readYaml("a:\n  - b: 'c #1' # d\n    e: 'f #2'\n  - 'g #3'\n  - &h 'i #4'\n", 'quoted #'), { a: [{ b: 'c #1', e: 'f #2' }, 'g #3', 'i #4'] });
+  // A whole flow item or value may be single-quoted, with '' for an apostrophe.
+  assert.deepEqual(readYaml("a: ['b, c', 'd''e', f]\ng: { h: 'i, j', k: l }\n", 'quoted flow'), { a: ['b, c', "d'e", 'f'], g: { h: 'i, j', k: 'l' } });
   assert.deepEqual(readYaml("a: &x\n  b: 'c''d' # note\n  e: [f, 'g, h']\ni: *x\ngroup: >-\n  k\n  l\n\n  m\nrun: |\n  o\n  p\nq:\n  - &y\n    r: 1\n  - *y\n  - { s: true, t: null }\n", 'fixture'),
     { a: { b: "c'd", e: ['f', 'g, h'] }, i: { b: "c'd", e: ['f', 'g, h'] }, group: 'k l\nm', run: 'o\np\n', q: [{ r: 1 }, { r: 1 }, { s: true, t: null }] });
 });
@@ -878,19 +909,16 @@ test('every action is pinned by a full commit SHA, or is this repository at the 
       assert.ok(/^\$\//.test(ref) || /^[\w.-]+\/[\w./-]+@[0-9a-f]{40}$/.test(ref), `${file}: ${name}: uses ${ref}`);
     }
   }
-  // The version a SHA stands for is a comment, so only the text shows it: each action a job or
-  // step uses is spelled `uses: <ref> # vN` on one line (the reader refuses a block scalar for
-  // uses, so no other spelling of it reads at all), and every such line names its version.
-  for (const { file, name, job } of allJobs) {
-    const lines = texts[file].split('\n');
-    for (const ref of [job.uses, ...(job.steps ?? []).map(s => s.uses)].filter(r => r !== undefined && !r.startsWith('$/'))) {
-      assert.ok(lines.some(line => line.replace(/^ *(?:- )?/, '').startsWith(`uses: ${ref} # v`)), `${file}: ${name}: uses ${ref}, and no line reads \`uses: ${ref} # vN\``);
-    }
-  }
+  // The version a SHA stands for is a comment, so only the text shows it. Every line that
+  // mentions `uses:` (outside comments) is one occurrence of it, spelled `uses: <ref> # vN` (or a
+  // local `$/` workflow, which has no version): so each occurrence carries its own version, and
+  // none can take its ref from an alias, an anchor, a flow mapping or a block scalar.
   for (const [file, source] of Object.entries(texts)) {
-    for (const [line, ref] of source.matchAll(/^\s*(?:- )?uses:\s*([^\s$][^\s#]*@[0-9a-f]{40})(.*)$/gm)) {
-      assert.match(line, /# v\d+(\.\d+)*$/, `${file}: ${ref} names no version tag in a comment`);
-    }
+    source.split('\n').forEach((line, n) => {
+      if (!line.includes('uses:') || /^ *#/.test(line)) return;
+      assert.match(line, /^ *(?:- )?uses: (?:\$\/[\w./-]+|[\w.-]+\/[\w./-]+@[0-9a-f]{40} # v\d+(?:\.\d+)*)$/,
+        `${file}:${n + 1}: a uses: line must read \`uses: <owner>/<repo>@<sha> # vN\` (or a $/ workflow): ${line.trim()}`);
+    });
   }
 });
 
@@ -960,7 +988,7 @@ test('every platform runs every check, and builds its release binary once for pa
   assert.match(MUSL.run, /^sudo timeout -k 10 90 apt-get -qq install -y --no-download musl-tools$/m);
 
   const builds = Object.keys(validate.jobs).filter(name => name.startsWith('build'));
-  assert.deepEqual(builds, platforms.map(p => `build-${p}`));
+  assert.deepEqual(builds.toSorted(), platforms.map(p => `build-${p}`).toSorted());
   for (const name of builds) {
     const job = validate.jobs[name];
     const platform = name.slice('build-'.length);
@@ -1026,8 +1054,12 @@ test('step ids are well formed and unique, step names read only the matrix, and 
     for (const [name, job] of Object.entries(workflows[file].jobs)) {
       const steps = job.steps ?? [];
       const ids = steps.filter(step => 'id' in step).map(step => step.id);
-      for (const id of ids) assert.match(String(id), /^[A-Za-z_][A-Za-z0-9_-]*$/, `${file}: job ${name}: step id ${JSON.stringify(id)}`);
-      const folded = ids.map(id => String(id).toLowerCase());
+      for (const id of ids) {
+        assert.equal(typeof id, 'string', `${file}: job ${name}: step id ${JSON.stringify(id)} is not a string`);
+        assert.ok(/^[A-Za-z_][A-Za-z0-9_-]*$/.test(id) && !id.startsWith('__') && id.length <= 99,
+          `${file}: job ${name}: step id ${JSON.stringify(id)} (an id matches [A-Za-z_][A-Za-z0-9_-]*, does not start with __ and has at most 99 characters)`);
+      }
+      const folded = ids.map(id => id.toLowerCase());
       assert.equal(new Set(folded).size, folded.length, `${file}: job ${name}: step ids ${ids.join(', ')} are not unique ignoring case`);
       // A display name may interpolate only a key every matrix leg of its job defines.
       for (const step of steps.filter(step => 'name' in step)) {
@@ -1040,9 +1072,11 @@ test('step ids are well formed and unique, step names read only the matrix, and 
       }
       // steps.<id> references, read only from expressions in pinned fields (never names or ids).
       const { steps: _, ...fields } = job;
-      const read = [...expressions(fields), ...steps.flatMap(step => expressions(content(step)))]
-        .flatMap(tokenize).filter(t => t.name?.startsWith('steps.')).map(t => t.name.split('.')[1]);
-      for (const id of read) assert.ok(ids.includes(id), `${file}: job ${name}: reads steps.${id}, but no step has id ${id}`);
+      // Context names and ids compare ignoring case, as GitHub's do; bracket access is not read.
+      const all = [...expressions(fields), ...steps.flatMap(step => expressions(content(step)))];
+      for (const e of all) assert.doesNotMatch(e, /\bsteps\s*\[/i, `${file}: job ${name}: bracket access in \${{${e}}} is not supported: write steps.<id>`);
+      const read = all.flatMap(tokenize).filter(t => /^steps\./i.test(t.name ?? '')).map(t => t.name.split('.')[1]);
+      for (const id of read) assert.ok(folded.includes(id.toLowerCase()), `${file}: job ${name}: reads steps.${id}, but no step has id ${id}`);
     }
   }
   assert.deepEqual(validate.jobs.verdict.steps.map(step => step.id), ['verdict'], 'the verdict job\'s outputs read its step verdict');
