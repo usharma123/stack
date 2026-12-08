@@ -121,7 +121,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        skill: [pgtemplate, session, snapshot, endpoints, bundles, ports-mcp]
+        skill: [pgtemplate, session, snapshot, endpoints, bundles, ports-mcp, store]
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     env:
