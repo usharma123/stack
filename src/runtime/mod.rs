@@ -7,6 +7,7 @@
 //! - [`store`]: `$STACK_DATA_DIR/store/`, entries installed once under a lock and sealed
 //!   read-only before they appear, found by their receipt and verified against their content
 //!   manifest on request.
+//! - [`task`]: a task's `run` body as the command Stack starts for it, as `mise run` did.
 //!
 //! mise is still the provider: only `stack setup`'s download of mise itself goes through
 //! [`fetch`] and [`archive`] so far, and nothing reads the store yet.
@@ -17,6 +18,7 @@ pub mod fetch;
 pub mod platform;
 #[cfg_attr(not(test), allow(dead_code, reason = "nothing calls the store until the native install path lands"))]
 pub(crate) mod store;
+pub mod task;
 
 #[cfg(test)]
 pub(crate) mod testutil;
