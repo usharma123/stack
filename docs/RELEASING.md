@@ -53,8 +53,9 @@ checks, 60 seconds for each GitHub API command, and three minutes for npm instal
 or publish. Workflows default to no token permissions; jobs grant only the reads
 they need, with OIDC limited to publication; `tests/ci.test.mjs` keeps these policies,
 and no `run:` script interpolates an expression. Checkouts never persist credentials.
-PR runs can cancel older runs; releases cannot cancel an active
-publication. Release runs queue instead of replacing pending releases. Set the
+A newer run replaces an older one of the same pull request, and a pull request into main
+from this repository shares its runs with dispatches on its head branch; main and
+release-tag runs are never cancelled, and releases cannot cancel an active publication. Release runs queue instead of replacing pending releases. Set the
 `CI passed` job as a required branch protection check.
 The Docker-based `tests/e2e/run.sh` remains an additional manual check.
 

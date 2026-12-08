@@ -66,10 +66,25 @@ jobs:
       - name: Install Rust
         timeout-minutes: 5
         run: rustup toolchain install 1.93.1 --profile minimal --component clippy --target "$TARGET"
+      # The archive mirror sometimes stalls without failing: bound each apt command, let apt retry
+      # its own downloads, and retry the whole install up to three times.
       - name: Install musl toolchain
-        timeout-minutes: 5
+        timeout-minutes: 9
         if: runner.os == 'Linux'
-        run: sudo apt-get update -qq && sudo apt-get install -yqq musl-tools
+        run: |
+          apt_get() {
+            sudo timeout -k 5 75 apt-get -qq -o Acquire::Retries=3 -o Acquire::http::Timeout=20 \
+              -o Acquire::https::Timeout=20 -o DPkg::Lock::Timeout=30 "$@"
+          }
+          for attempt in 1 2 3; do
+            if apt_get update && apt_get install -y musl-tools; then
+              command -v musl-gcc
+              exit 0
+            fi
+            echo "::warning::musl-tools install attempt $attempt failed"
+            [ "$attempt" -lt 3 ] && sleep 10
+          done
+          exit 1
       - run: node --test tests/*.test.mjs
         timeout-minutes: 5
       - run: cargo +1.93.1 clippy --locked --all-targets -- -D warnings

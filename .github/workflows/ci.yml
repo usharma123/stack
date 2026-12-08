@@ -5,9 +5,21 @@ on:
   pull_request:
   workflow_dispatch:
 permissions: {}
+# A pull request from this repository and a dispatch on its head branch share a group, so the
+# newer run replaces the older. A pull request into a base other than main (a stack) also keys
+# on its base, and a fork's on its own merge ref, so no two pull requests share a group. main and
+# tags (release dispatches) key on the commit and are never cancelled: a cancelled main run
+# leaves its commit without the artifact a release promotes.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: >-
+    ci-${{
+    github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && github.ref
+    || github.event_name == 'pull_request' && github.base_ref != 'main' && format('branch:{0}:into:{1}', github.head_ref, github.base_ref)
+    || github.event_name == 'pull_request' && format('branch:{0}', github.head_ref)
+    || github.ref != 'refs/heads/main' && startsWith(github.ref, 'refs/heads/') && format('branch:{0}', github.ref_name)
+    || format('{0}@{1}', github.ref, github.sha)
+    }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/') }}
 jobs:
   validate:
     permissions:
