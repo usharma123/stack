@@ -3154,8 +3154,9 @@ pub fn service_names(ctx: &Ctx) -> Result<Vec<String>> {
 }
 
 /// The last `tail` lines of a service's output, as the supervisor stored them. Bounded in
-/// time and size; never follows. With `since_start`, only output of the current process; with
-/// `since` (Unix seconds), only output written at or after it.
+/// time and size; never follows. With `since_start`, only output from the current process's
+/// recorded start on, at the precision of the supervisor's timestamps; with `since` (Unix
+/// seconds), only output written at or after it.
 pub fn logs_since(ctx: &Ctx, service: &str, tail: usize, since_start: bool, since: Option<u64>) -> Result<LogsReport> {
     let report = ctx.compile(false)?;
     if !report.stack.services.contains_key(service) {
@@ -3375,8 +3376,9 @@ pub struct PortConflict {
 
 /// Stop the project's services. Succeeds only once their processes are gone and ports closed.
 /// Then stops the supervisor that ran them when Stack started it and nothing else uses it
-/// (see [`stop_owned_supervisor`]); with `stop_supervisor` false the supervisor is kept whoever
-/// started it. With `purge`, once every service is confirmed stopped, also remove the data
+/// (see [`stop_owned_supervisor`]); with `stop_supervisor` false a legacy Pitchfork supervisor is
+/// kept whoever started it, while Stack's own supervisor exits with the last of its services
+/// either way. With `purge`, once every service is confirmed stopped, also remove the data
 /// directories `up` recorded for this checkout and release its ports and identity tokens (see
 /// [`purge_locked`]), under the same project lock.
 pub fn down_purging(ctx: &Ctx, stop_supervisor: bool, purge: bool) -> Result<DownReport> {
