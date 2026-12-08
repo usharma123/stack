@@ -217,7 +217,7 @@ with open(os.path.join(sys.argv[1], "installed"), "a") as f:
     fi ;;
   'run --skip-deps')
     # Stack runs task bodies itself and never asks mise to: a call here is a regression.
-    echo 'fake mise: stack must not run a task through `mise run`' >&2; exit 98 ;;
+    echo 'fake mise: stack must not run a task through mise run' >&2; exit 98 ;;
   'x --')
     # The supervisor stack starts on its own: which mise it is told to run daemons with.
     echo "$*|${PITCHFORK_MISE_BIN-unset}" >>"$REVIEW_FIXTURE/supervisor-start.log"
