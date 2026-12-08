@@ -5,7 +5,6 @@ use crate::error::{io_error, Result, StackError};
 use crate::runtime::archive::{self, Extractor, Format, Limits, Unpack};
 use crate::runtime::fetch;
 use serde::Serialize;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -150,18 +149,24 @@ fn version(mise: &Path) -> Option<String> {
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).lines().next().unwrap_or_default().trim().to_string())
 }
 
-/// Streams the release archive into an unnamed temporary file, checked against `sha256` before
-/// anything is unpacked, and returns it positioned at its start.
-fn download(url: &str, sha256: &str) -> Result<std::fs::File> {
-    download_with(url, sha256, fetch::config(DOWNLOAD_TIMEOUT).build())
+/// A release archive that matched its pinned SHA-256: the only thing [`install`] unpacks.
+#[derive(Debug)]
+struct Verified(std::fs::File);
+
+/// Streams the release archive into an unnamed file under Stack's data directory (`tmp`),
+/// checked against `sha256` before anything is unpacked.
+fn download(url: &str, sha256: &str) -> Result<Verified> {
+    download_with(url, sha256, fetch::config(DOWNLOAD_TIMEOUT).build(), &crate::runtime::data_dir().join("tmp"))
 }
 
 /// HTTPS only for every hop under `fetch::config`, through `oci::bounded_connector`, at most
-/// [`MAX_ARCHIVE`] bytes; see [`fetch::download`].
-fn download_with(url: &str, sha256: &str, config: ureq::config::Config) -> Result<std::fs::File> {
+/// [`MAX_ARCHIVE`] bytes, into an unnamed file in `tmp` (created if missing); see
+/// [`fetch::download`].
+fn download_with(url: &str, sha256: &str, config: ureq::config::Config, tmp: &Path) -> Result<Verified> {
+    std::fs::create_dir_all(tmp).map_err(|e| io_error(tmp.display(), e))?;
     let expect = fetch::Expect { limit: MAX_ARCHIVE, size: None, sha256: Some(sha256) };
-    match fetch::download(url, config, &std::env::temp_dir(), &expect) {
-        Ok((file, _)) => Ok(file),
+    match fetch::download(url, config, tmp, &expect) {
+        Ok((file, _)) => Ok(Verified(file)),
         Err(fetch::Error::Digest { expected, actual }) => {
             Err(StackError::new("setup_failed", format!("mise archive has SHA-256 {actual}, expected {expected}")))
         }
@@ -169,16 +174,16 @@ fn download_with(url: &str, sha256: &str, config: ureq::config::Config) -> Resul
     }
 }
 
-/// Atomically places the archive's `mise/bin/mise` in `dir`, unpacked by the tool-profile
-/// extractor into a staging directory beside it.
-pub fn install(archive: impl Read, dir: &Path) -> Result<PathBuf> {
+/// Atomically places the verified archive's `mise/bin/mise` in `dir`, unpacked by the
+/// tool-profile extractor into a staging directory beside it.
+fn install(archive: Verified, dir: &Path) -> Result<PathBuf> {
     std::fs::create_dir_all(dir).map_err(|e| io_error(dir.display(), e))?;
     let staging = tempfile::Builder::new().prefix(".mise-").tempdir_in(dir).map_err(|e| io_error(dir.display(), e))?;
     let include = ["mise/bin/mise".to_string()];
     let unpack = Unpack { format: Format::TarGz, strip: 0, include: &include, name: None };
     let unpacked = {
         let mut extractor = Extractor::new(staging.path(), Limits::default());
-        extractor.add(archive, &unpack).and_then(|()| extractor.finish())
+        extractor.add(std::io::BufReader::new(archive.0), &unpack).and_then(|()| extractor.finish())
     };
     match unpacked {
         Ok(_) => {}
@@ -273,8 +278,10 @@ mod tests {
         let bytes = builder.into_inner().unwrap().finish().unwrap();
         // Downloaded (streamed, checked against the digest) and unpacked, as `run` does.
         let fixture = OneShotFixture::spawn(ok(&bytes));
-        let archive = download_with(&format!("http://{}/mise.tar.gz", fixture.addr), &crate::hash::sha256_hex(&bytes), plain_http()).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = download_with(&format!("http://{}/mise.tar.gz", fixture.addr), &crate::hash::sha256_hex(&bytes), plain_http(), tmp.path()).unwrap();
         drop(fixture);
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0, "the download has no name");
         let path = install(archive, dir.path()).unwrap();
         assert_eq!(path, dir.path().join("mise"));
         assert_eq!(std::fs::read(&path).unwrap(), b"#!/bin/sh\n");
@@ -303,15 +310,20 @@ mod tests {
     fn rejects_a_mismatched_hash_or_a_missing_binary() {
         let dir = tempfile::tempdir().unwrap();
         let bytes = archive("mise/bin/mise", b"x");
+        let tmp = tempfile::tempdir().unwrap();
         let fixture = OneShotFixture::spawn(ok(&bytes));
-        let err = download_with(&format!("http://{}/mise.tar.gz", fixture.addr), &"0".repeat(64), plain_http()).unwrap_err();
+        let err = download_with(&format!("http://{}/mise.tar.gz", fixture.addr), &"0".repeat(64), plain_http(), tmp.path()).unwrap_err();
         drop(fixture);
         assert_eq!(err.code, "setup_failed", "{err:?}");
         assert!(err.to_string().contains("expected"), "{err}");
         assert!(!dir.path().join("mise").exists());
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0, "a refused download leaves nothing");
 
         let bytes = archive("mise/README.md", b"x");
-        let err = install(&bytes[..], dir.path()).unwrap_err();
+        let fixture = OneShotFixture::spawn(ok(&bytes));
+        let verified = download_with(&format!("http://{}/mise.tar.gz", fixture.addr), &crate::hash::sha256_hex(&bytes), plain_http(), tmp.path()).unwrap();
+        drop(fixture);
+        let err = install(verified, dir.path()).unwrap_err();
         assert!(err.to_string().contains("does not contain"), "{err}");
         assert!(!dir.path().join("mise").exists());
     }
@@ -320,7 +332,7 @@ mod tests {
     fn a_failed_download_is_setup_failed_with_the_install_hint() {
         // The transport, redirect and status rules themselves are tested in `runtime::fetch`.
         let fixture = OneShotFixture::spawn(b"HTTP/1.1 302 Found\r\nLocation: ../../escape?token=secret-escape\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec());
-        let err = download_with(&format!("http://{}/mise.tar.gz", fixture.addr), &"0".repeat(64), plain_http()).unwrap_err();
+        let err = download_with(&format!("http://{}/mise.tar.gz", fixture.addr), &"0".repeat(64), plain_http(), tempfile::tempdir().unwrap().path()).unwrap_err();
         drop(fixture);
         assert_eq!(err.code, "setup_failed", "{err:?}");
         assert_eq!(err.hint.as_deref(), Some(MISE_INSTALL_HINT), "{err:?}");
@@ -330,7 +342,7 @@ mod tests {
 
         // More than the cap is refused, here from the length the reply announces.
         let fixture = OneShotFixture::spawn(b"HTTP/1.1 200 OK\r\nContent-Length: 268435457\r\nConnection: close\r\n\r\n".to_vec());
-        let err = download_with(&format!("http://{}/mise.tar.gz", fixture.addr), &"0".repeat(64), plain_http()).unwrap_err();
+        let err = download_with(&format!("http://{}/mise.tar.gz", fixture.addr), &"0".repeat(64), plain_http(), tempfile::tempdir().unwrap().path()).unwrap_err();
         drop(fixture);
         assert_eq!(err.code, "setup_failed", "{err:?}");
         assert!(err.message.ends_with("archive exceeds 256 MiB"), "{}", err.message);
