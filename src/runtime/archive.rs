@@ -517,11 +517,14 @@ fn shapes_extraction(key: &[u8]) -> bool {
     matches!(key, b"path" | b"linkpath" | b"size") || key.starts_with(b"GNU.sparse")
 }
 
+/// One PAX record: its key and value.
+type PaxRecord<'a> = (&'a [u8], &'a [u8]);
+
 /// The `(key, value)` records of a PAX header body, read by their length fields as POSIX defines
 /// them: `<length> <key>=<value>\n`, the decimal length counting the whole record, so a value
 /// may hold newlines. The whole body must be records; an empty, short, unterminated or
 /// keyless record is refused.
-fn pax_records<'a>(body: &'a [u8], what: &str) -> Result<Vec<(&'a [u8], &'a [u8])>, Error> {
+fn pax_records<'a>(body: &'a [u8], what: &str) -> Result<Vec<PaxRecord<'a>>, Error> {
     let bad = || Error::Refused(format!("archive has a malformed {what}"));
     let mut records = Vec::new();
     let mut rest = body;
