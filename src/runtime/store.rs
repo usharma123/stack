@@ -109,7 +109,8 @@ pub(crate) const MANIFEST: &str = ".stack-manifest";
 pub(crate) const FORMAT: &str = "stack-store-1";
 /// Largest artifact the store downloads.
 pub(crate) const MAX_ARTIFACT: u64 = 4 * 1024 * 1024 * 1024;
-/// How long one artifact's download may take, redirects included.
+/// How long one artifact's download may take, redirects included; the command's own deadline
+/// cuts it shorter (see `fetch::stream_via`).
 pub(crate) const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// Largest receipt written or read. A receipt holds the identity (a few artifacts, their URLs
 /// and include lists) and the manifest's digest: a few KiB. An install whose receipt would be

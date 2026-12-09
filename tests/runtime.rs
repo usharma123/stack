@@ -6904,7 +6904,6 @@ fn a_task_whose_pins_mise_refuses_fails_with_stacks_remedy_before_it_runs() {
 }
 
 #[test]
-#[ignore = "a native cold download does not end at the run's timeout: the store's download timeout is a fixed 30 minutes (runtime::store::DOWNLOAD_TIMEOUT)"]
 fn a_stalled_cold_install_is_cut_short_by_the_runs_timeout_and_the_next_call_runs() {
     // The download stalls (a loopback server that answers nothing); the run's timeout cuts
     // the install short, the connection is dropped, and the next call (from the server
@@ -6949,6 +6948,14 @@ fn a_stalled_cold_install_is_cut_short_by_the_runs_timeout_and_the_next_call_run
         assert!(stall.accepted() > asked, "{route}: the download was asked for");
         assert!(stall.all_closed(), "{route}: the stalled download is dropped");
         assert!(!ran(), "{route}: the task never started");
+        // Nothing half-installed: no entry or stage for the pin (only its lock file), and no
+        // download left in the store's scratch.
+        let store = dir.join(format!("data-{route}/store"));
+        let names = |sub: &str| -> Vec<String> {
+            fs::read_dir(store.join(sub)).map_or(Vec::new(), |d| d.map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| !n.starts_with(".lock-")).collect())
+        };
+        assert_eq!(names("jq/1.7.1"), Vec::<String>::new(), "{route}: an entry was left");
+        assert_eq!(names("tmp"), Vec::<String>::new(), "{route}: a download was left");
         // Nothing is held: a call that can download installs and runs.
         let data = json_result(&fixture.command(&["--json", "run", "--timeout", "30s", "q"]).output().unwrap())["data"].clone();
         assert_eq!(data["exit_code"], 0, "{route}: {data}");

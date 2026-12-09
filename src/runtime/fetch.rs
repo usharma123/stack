@@ -154,7 +154,7 @@ pub(crate) fn redirect_target(from: &url::Url, location: &[u8]) -> Option<url::U
 
 /// Streams `url` into `out`, hashing and counting on the way. Follows up to [`MAX_REDIRECTS`]
 /// redirects itself (fewer when `config`'s `max_redirects` is lower, none at 0), all within
-/// `config`'s one overall timeout, dropping each redirect response unread rather than draining
+/// `config`'s one overall timeout (cut short by this thread's deadline), dropping each redirect response unread rather than draining
 /// its body. Every hop still goes through `config`, so its
 /// HTTPS-only setting applies to each target. Checks the limit before the body is read (from
 /// `Content-Length`) and while it is, then the exact size and digest.
@@ -170,7 +170,8 @@ pub fn stream_via(
     if expect.size.is_some_and(|size| size > expect.limit) {
         return Err(Error::TooLarge { limit: expect.limit });
     }
-    let deadline = config.timeouts().global.map(|t| Instant::now() + t);
+    // The command's own deadline (`--timeout`, an MCP call's) bounds the download too.
+    let deadline = config.timeouts().global.map(|t| Instant::now() + t).into_iter().chain(crate::process::deadline()).min();
     let max_redirects = MAX_REDIRECTS.min(config.max_redirects());
     let agent = ureq::Agent::with_parts(config, connector, ureq::unversioned::resolver::DefaultResolver::default());
     let mut target = url::Url::parse(url).map_err(|_| Error::Download(BAD_REDIRECT.into()))?;
