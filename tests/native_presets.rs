@@ -432,7 +432,7 @@ fn redis_data_is_refused_untouched_until_purged() {
 }
 
 /// Data a preset left only in the old provider's state directory (here NATS's, and the
-/// supervisor never reached) is refused before anything is claimed or started, through the CLI
+/// supervisor never reached) is always refused before anything is claimed or started, through the CLI
 /// and MCP, with where it is and where Stack keeps it; nothing there or in Stack's own data
 /// directory is written.
 #[test]
@@ -448,6 +448,10 @@ fn data_only_in_the_old_state_directory_is_refused_and_left_alone() {
 
     let up = |command: &mut std::process::Command| command.env("MISE_STATE_DIR", &old_state).output().unwrap();
     let cli = json_of(&up(&mut f.sandbox.command_at(&f.repo, &["--json", "up"])));
+    // The rule holds unconditionally: with the switch set as Stack 0.1.x read its default path,
+    // under which this data was writable, the refusal is the same.
+    let switched = json_of(&up(f.sandbox.command_at(&f.repo, &["--json", "up"]).env("STACK_RUNTIME", "")));
+    assert_eq!(switched["error"], cli["error"], "{switched}");
     let mut mcp_command = f.sandbox.command_at(&f.repo, &["mcp"]);
     mcp_command.env("MISE_STATE_DIR", &old_state);
     let [mcp]: [Value; 1] = mcp_session(mcp_command, &f.repo, &[("stack_up", json!({}))]).try_into().unwrap();

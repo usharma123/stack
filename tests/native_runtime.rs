@@ -366,12 +366,35 @@ fn compile_and_inspect_use_the_version_4_lock_alone() {
     f.assert_untouched();
 }
 
+/// Every locked command refuses a version 1, 2 or 3 lock (what Stack 0.1.x wrote) with
+/// `lock_outdated`, the same on the CLI and over MCP, and leaves the file as it is: only
+/// `stack compile` migrates it.
 #[test]
-fn a_locked_compile_on_a_lock_from_the_default_path_is_lock_outdated_on_both_routes() {
-    let f = Fixture::new("");
-    fs::write(f.app().join("stack.lock"), "version = 3\n\n[provider_lock]\nprovider = \"mise\"\n").unwrap();
-    let error = same_error(&f, &["--json", "compile", "--locked"], ("stack_compile", json!({ "locked": true })));
-    assert_eq!(error["code"], "lock_outdated", "{error}");
+fn every_locked_command_refuses_an_older_lock_with_lock_outdated_on_both_routes() {
+    let f = Fixture::new(TASKS);
+    let tool = "[[tool]]\nname = \"demo\"\nrequested = \"1.0.0\"\nresolved = \"1.0.0\"\n";
+    for (version, text) in [(1, "version = 1\n".to_string()), (2, format!("version = 2\n{tool}")), (3, format!("version = 3\n{tool}\n[provider_lock]\nprovider = \"mise\"\n"))] {
+        fs::write(f.app().join("stack.lock"), &text).unwrap();
+        let calls: [(&[&str], (&str, Value)); 7] = [
+            (&["--json", "compile", "--locked"], ("stack_compile", json!({ "locked": true }))),
+            (&["--json", "inspect"], ("stack_inspect", json!({}))),
+            (&["--json", "install"], ("stack_install", json!({}))),
+            (&["--json", "up"], ("stack_up", json!({}))),
+            (&["--json", "exec", "--", "true"], ("stack_exec", json!({ "command": ["true"] }))),
+            (&["--json", "run", "hello"], ("stack_run", json!({ "task": "hello" }))),
+            (&["--json", "status"], ("stack_status", json!({}))),
+        ];
+        for (cli, mcp) in calls {
+            let cli_error = f.error(cli);
+            let mcp_error = f.mcp(std::slice::from_ref(&mcp)).remove(0)["error"].clone();
+            assert_eq!(cli_error["code"], "lock_outdated", "v{version} {cli:?}: {cli_error}");
+            assert_eq!(mcp_error["code"], "lock_outdated", "v{version} {}: {mcp_error}", mcp.0);
+            assert_eq!(cli_error["message"], mcp_error["message"], "v{version} {cli:?}");
+            assert!(cli_error["message"].as_str().unwrap().contains(&format!("version {version}")), "v{version} {cli:?}: {cli_error}");
+            assert_eq!(fs::read_to_string(f.app().join("stack.lock")).unwrap(), text, "v{version} {cli:?} rewrote the lock");
+        }
+    }
+    assert_eq!(f.server.served(), 0, "nothing was downloaded");
     f.assert_untouched();
 }
 
@@ -519,6 +542,121 @@ fn a_session_matches_a_version_4_lock_by_its_content() {
     // The test's listener stands for the service's port: closed first, as the service's own.
     drop(listeners);
     f.ok(&["--json", "down"]);
+    f.assert_untouched();
+}
+
+/// The checkout's session records: the machine-wide index entry and `.stack/session.json`.
+fn session_records(f: &Fixture) -> Vec<PathBuf> {
+    let index: Vec<PathBuf> = fs::read_dir(f.work().join("state/sessions")).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "json")).collect();
+    assert_eq!(index.len(), 1, "{index:?}");
+    vec![index[0].clone(), f.app().join(".stack/session.json")]
+}
+
+/// A session Stack 0.1.24 to 0.1.28 started under Stack's own supervisor, in a checkout whose
+/// stack.lock is still version 3, is stopped by this Stack's `down` without compiling first.
+/// `status` asks for the lock to be migrated (it is a locked command).
+#[test]
+fn a_session_of_stack_0_1_24_to_0_1_28_on_a_version_3_lock_is_stopped_by_down() {
+    let f = Fixture::new(&sleeper("web"));
+    f.ok(&["--json", "compile"]);
+    let listeners = f.up(&["web"]);
+    // The record is what 0.1.24 to 0.1.28 wrote and read: Stack's supervisor, with the
+    // `pitchfork` field they require present and empty.
+    for record in session_records(&f) {
+        let v: Value = serde_json::from_str(&fs::read_to_string(&record).unwrap()).unwrap();
+        assert_eq!((v["provider"]["pitchfork"].clone(), v["provider"]["supervisor"].clone()), (json!(""), json!("stack")), "{}: {v}", record.display());
+    }
+    fs::write(f.app().join("stack.lock"), "version = 3\n\n[[tool]]\nname = \"demo\"\nrequested = \"1.0.0\"\nresolved = \"1.0.0\"\n\n[provider_lock]\nprovider = \"mise\"\n").unwrap();
+    assert_eq!(f.error(&["--json", "status"])["code"], "lock_outdated");
+    drop(listeners);
+    let down = f.ok(&["--json", "down"]);
+    assert_eq!(down["data"]["supervisor"]["stopped"], true, "{down}");
+    assert!(!f.app().join(".stack/session.json").exists(), "{down}");
+    assert!(fs::read_dir(f.work().join("state/sessions")).unwrap().flatten().all(|e| e.path().extension().is_none_or(|x| x != "json")));
+    f.assert_untouched();
+}
+
+/// A session Stack 0.1.23 or earlier started under Pitchfork is still read, and every command
+/// that would control it refuses with the same clear message on the CLI and over MCP: nothing
+/// is asked of Pitchfork and no program is run. `gc` keeps the record, even once the checkout is
+/// gone.
+#[test]
+fn a_session_under_the_retired_supervisor_is_read_and_refused_and_its_record_kept() {
+    let f = Fixture::new(&sleeper("web"));
+    f.ok(&["--json", "compile"]);
+    let listeners = f.up(&["web"]);
+    let records = session_records(&f);
+    let originals: Vec<String> = records.iter().map(|r| fs::read_to_string(r).unwrap()).collect();
+    for (record, text) in records.iter().zip(&originals) {
+        let mut v: Value = serde_json::from_str(text).unwrap();
+        v["provider"] = json!({ "pitchfork": "/opt/pf/bin/pitchfork", "state_dir": f.work().join("pf-state") });
+        fs::write(record, v.to_string()).unwrap();
+    }
+    let calls: [(&[&str], (&str, Value)); 5] = [
+        (&["--json", "down"], ("stack_down", json!({}))),
+        (&["--json", "up"], ("stack_up", json!({}))),
+        (&["--json", "status"], ("stack_status", json!({}))),
+        (&["--json", "logs", "web"], ("stack_logs", json!({ "service": "web" }))),
+        (&["--json", "restart", "web"], ("stack_restart", json!({ "services": ["web"] }))),
+    ];
+    for (cli, mcp) in calls {
+        let error = f.error(cli);
+        assert_eq!(error["code"], "session_stale", "{cli:?}: {error}");
+        assert!(error["message"].as_str().unwrap().contains("retired supervisor, which this Stack does not control"), "{cli:?}: {error}");
+        let hint = error["hint"].as_str().unwrap();
+        assert!(hint.contains("rm -f") && records.iter().all(|r| hint.contains(r.to_str().unwrap())), "{cli:?}: {hint}");
+        let mcp_error = f.mcp(std::slice::from_ref(&mcp)).remove(0)["error"].clone();
+        assert_eq!((&mcp_error["code"], &mcp_error["message"]), (&error["code"], &error["message"]), "{}: {mcp_error}", mcp.0);
+        for (record, text) in records.iter().zip(&originals) {
+            assert_ne!(&fs::read_to_string(record).unwrap(), text, "{cli:?}");
+            assert!(record.exists(), "{cli:?} dropped {}", record.display());
+        }
+    }
+    // Once the checkout is gone, gc keeps the record it cannot confirm stopped.
+    let moved = f.work().join("app-moved");
+    fs::rename(f.app(), &moved).unwrap();
+    let gc = f.command_at(&f.work(), &["--json", "gc"]).output().unwrap();
+    assert!(records[0].exists(), "gc dropped the record: {}", String::from_utf8_lossy(&gc.stdout));
+    fs::rename(&moved, f.app()).unwrap();
+    // Stopped through the records 0.2.0 wrote, so the test leaves nothing running.
+    for (record, text) in records.iter().zip(&originals) {
+        fs::write(record, text).unwrap();
+    }
+    drop(listeners);
+    f.ok(&["--json", "down"]);
+    f.assert_untouched();
+}
+
+/// `down --keep-supervisor` and `--stop-supervisor`, MCP `stop_supervisor` either way, and
+/// `inspect --all-skills` (MCP `all_skills`) are accepted and change nothing until 0.3.0:
+/// `down` stops the services and Stack's supervisor exits with them whatever was asked.
+#[test]
+fn the_retired_supervisor_and_skills_flags_are_accepted_and_change_nothing() {
+    let f = Fixture::new(&sleeper("web"));
+    f.ok(&["--json", "compile"]);
+    let plain = f.ok(&["--json", "inspect"]);
+    let all = f.ok(&["--json", "inspect", "--all-skills"]);
+    assert_eq!(plain["data"]["skills"], all["data"]["skills"]);
+    assert!(all["data"].get("provider_skills").is_none_or(|v| v.as_array().is_none_or(Vec::is_empty)), "{all}");
+    let [mcp_all]: [Value; 1] = f.mcp(&[("stack_inspect", json!({ "all_skills": true }))]).try_into().unwrap();
+    assert_eq!(mcp_all["data"]["skills"], plain["data"]["skills"]);
+    let downs: [&dyn Fn() -> Value; 4] = [
+        &|| f.ok(&["--json", "down", "--keep-supervisor"]),
+        &|| f.ok(&["--json", "down", "--stop-supervisor"]),
+        &|| f.mcp(&[("stack_down", json!({ "stop_supervisor": false }))]).remove(0),
+        &|| f.mcp(&[("stack_down", json!({ "stop_supervisor": true }))]).remove(0),
+    ];
+    for (i, down) in downs.iter().enumerate() {
+        let listeners = f.up(&["web"]);
+        drop(listeners);
+        let report = down();
+        assert_eq!(report["ok"], true, "{i}: {report}");
+        assert_eq!(report["data"]["supervisor"]["stopped"], true, "{i}: {report}");
+        assert!(!f.app().join(".stack/session.json").exists(), "{i}: {report}");
+        let supervisors = f.work().join("state/supervisors");
+        assert!(fs::read_dir(&supervisors).map_or(true, |d| d.flatten().all(|e| !e.path().join("sock").exists())), "{i}: a supervisor was kept");
+        let _ = fs::remove_file(f.work().join("started-web"));
+    }
     f.assert_untouched();
 }
 
