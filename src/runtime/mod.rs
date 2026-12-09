@@ -16,6 +16,8 @@
 pub(crate) mod archive;
 #[cfg_attr(not(test), allow(dead_code, reason = "nothing outside the runtime resolves tools until native compile lands"))]
 pub(crate) mod catalog;
+#[cfg_attr(not(test), allow(dead_code, reason = "the session wiring that runs commands natively calls it in a later change"))]
+pub(crate) mod env;
 pub mod fetch;
 #[cfg_attr(not(test), allow(dead_code, reason = "nothing outside the runtime reads or writes a version 4 lock until native compile lands"))]
 pub(crate) mod lock;
