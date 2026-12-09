@@ -153,8 +153,9 @@ pub(crate) fn redirect_target(from: &url::Url, location: &[u8]) -> Option<url::U
 }
 
 /// Streams `url` into `out`, hashing and counting on the way. Follows up to [`MAX_REDIRECTS`]
-/// redirects itself, all within `config`'s one overall timeout, dropping each redirect response
-/// unread rather than draining its body. Every hop still goes through `config`, so its
+/// redirects itself (fewer when `config`'s `max_redirects` is lower, none at 0), all within
+/// `config`'s one overall timeout, dropping each redirect response unread rather than draining
+/// its body. Every hop still goes through `config`, so its
 /// HTTPS-only setting applies to each target. Checks the limit before the body is read (from
 /// `Content-Length`) and while it is, then the exact size and digest.
 pub fn stream_via(
@@ -170,6 +171,7 @@ pub fn stream_via(
         return Err(Error::TooLarge { limit: expect.limit });
     }
     let deadline = config.timeouts().global.map(|t| Instant::now() + t);
+    let max_redirects = MAX_REDIRECTS.min(config.max_redirects());
     let agent = ureq::Agent::with_parts(config, connector, ureq::unversioned::resolver::DefaultResolver::default());
     let mut target = url::Url::parse(url).map_err(|_| Error::Download(BAD_REDIRECT.into()))?;
     let mut redirects = 0;
@@ -191,7 +193,7 @@ pub fn stream_via(
         if !status.is_redirection() || status == 304 {
             break resp;
         }
-        if redirects == MAX_REDIRECTS {
+        if redirects == max_redirects {
             return Err(Error::Download(ureq::Error::TooManyRedirects.to_string()));
         }
         let Some(location) = resp.headers().get("Location") else {
