@@ -249,12 +249,20 @@ scenarios, so the change can be shown when the native runtime becomes the only o
 separate from the agent trials and changes nothing they do.
 
 - **Arms.** `default` is the binary as shipped, whose runtime drives the external provider; it
-  stays the baseline. `native` is the same binary with `STACK_RUNTIME=native`.
+  stays the baseline. `native` is the same binary with `STACK_RUNTIME=native`. The provider's
+  path and version are recorded next to the Stack binary's SHA-256.
 - **Isolation.** Every phase starts in a fresh root (`arms.isolated_env`: Stack, provider, XDG,
-  uv and npm stores) with a fresh copy of the project, and is removed afterwards.
+  uv and npm stores) with a fresh copy of the project. Each copy is its own new Git
+  repository, so no compile reaches an outer checkout. The root is removed afterwards.
+- **Order.** With `--repeat`, the arms take turns going first (`order` in `results.json`).
 - **No network by default.** Verified artifacts are served from a loopback HTTP server through
-  `STACK_TEST_ARTIFACT_ORIGIN`, as in `tests/native_runtime.rs`. Only debug builds read that
-  variable, so use a debug binary. `--network` adds the scenarios that download real releases.
+  `STACK_TEST_ARTIFACT_ORIGIN`, as in `tests/native_runtime.rs`. Every proxy variable points at
+  a loopback trap that records and refuses what reaches it. A request there outside the
+  redirect probe fails the run; a program that ignores proxy variables is not contained.
+  `--network` adds the scenarios that download real releases.
+- **Redirect probe.** Before any artifact scenario, one untimed native install must reach the
+  loopback origin. Only debug builds read `STACK_TEST_ARTIFACT_ORIGIN`, so on a release build
+  the probe fails and the artifact scenarios are skipped with that reason (`redirect_probe`).
 - **Skips are recorded.** A scenario an arm cannot run is listed as skipped with its reason.
 
 | Scenario | Default arm | Native arm |
@@ -266,72 +274,104 @@ separate from the agent trials and changes nothing they do.
 | `bench-slug`, `bench-catalog`: the AgentDX projects, `node` from the catalog | `--network` only | `--network` only |
 | `bench-ledger`: python, uv, the `postgres` and `redis` presets | `--network` only | skipped: native compile refuses those presets |
 
-Each arm runs these steps. A cold step has an empty store (for `compile`, also no lock when
-compile can write one offline; the artifact scenarios ship a version 4 lock, because resolving
-them needs the real origin). A warm step repeats with everything in place.
+`services-only` is the only scenario both arms run offline, so it is the only paired offline
+comparison. The default runtime fails to install `system` and `path:` tools, so an offline
+pair with tools is not possible.
+
+Each arm runs these steps:
 
 | Phase (fresh root) | Steps |
 |---|---|
 | A | `compile` cold and warm, `compile --locked`, `install` cold and warm, `env`, `exec -- true` and `run hello` warm |
-| B | `exec --install -- true` cold |
-| C | `run hello` cold |
-| D | `up` cold, `down`, `up` warm, `down` (skipped for a project without services) |
+| B | `exec --install -- true` cold, after an untimed compile |
+| C | `run hello` cold, after an untimed compile |
+| D | `up` cold, `down`, `up` warm, `down`, after an untimed compile (skipped for a project without services) |
+
+- **Cold** means an empty store. For `compile`, it also means no lock when compile can write
+  one offline. The artifact scenarios ship a version 4 lock, because resolving them needs the
+  real origin.
+- **Warm** is established, not assumed. If a compile, install, `up` or `run` ran since the last
+  wait, a warm step first waits `--settle` seconds, untimed (default 2.5). The default
+  runtime's environment cache rejects install entries changed in the last two seconds. Then
+  one untimed priming run of the same command goes first: `up` and `down` for a warm `up`.
+- **A warm sample that downloads is invalid.** Every timed sample records the loopback
+  requests it caused (`downloads`).
+- **`--network` warm compiles are not guaranteed warm.** For the `--network` catalog
+  scenarios, a warm `compile` may still call the provider's lock command. With
+  `--count-processes`, `external_lock_in_warm_compile` on that row says whether it did.
 
 ```sh
 cargo build
 python3 bench/runtime_compare.py --stack target/debug/stack --out <new dir>
 python3 bench/runtime_compare.py ... --scenario artifact-large --arm native --repeat 5
-python3 bench/runtime_compare.py ... --count-processes     # adds one untimed counting pass
+python3 bench/runtime_compare.py ... --count-processes     # adds one untimed counting pass after all timing
 python3 -m unittest bench/tests/test_runtime_compare.py     # offline; STACK_BENCH_BIN=<debug stack> adds a real run
 ```
+
+An interrupt (SIGINT, SIGTERM or SIGHUP) runs `down` in every project that ran `up`, then
+removes the roots. Removal never follows a symbolic link.
 
 ### Reading the output
 
 `table.txt` (also printed) has one row per step. For each arm it shows the median wall-clock
-ms over `--repeat` iterations, the number of processes (`procs`) and the number of artifact
-downloads from the loopback origin (`dl`). `FAIL:<code>` is a step that failed, and the run
-then exits 1. `results.json` holds the same summary, every raw sample with Stack's own
-`duration_ms`, the step list `install` reports, the binary's SHA-256 and the host.
+ms of the valid samples, the process count (`procs`) and the most artifact downloads from the
+loopback origin in one sample (`dl`). A failed or invalid sample feeds no aggregate. The row
+shows `(n/m bad)`, or `FAIL` when no sample was valid. Any failed or invalid sample makes the
+run exit 1, whether it failed in a timed step, an untimed setup, priming or cleanup command,
+or the counting pass. `results.json` holds:
 
-- **`procs`** comes from the counting pass. Every executable name on PATH is shimmed to log
-  itself, and `STACK_TIMINGS=1` phase timings go into `results.json`. Only programs started
-  through a PATH lookup are counted, including the command run itself (`true`, the task's
-  `sh`). A program started by absolute path is missed, such as a service's command, so each
-  count is a lower bound. Timings from the counting pass are not used.
+- the summary;
+- every raw sample with Stack's own `duration_ms` and the reasons it is invalid;
+- every invocation in order (`seq`, `kind`: timed, prime, setup, cleanup or probe);
+- what `install` reports;
+- the binary's SHA-256, the provider, the host and the arm order.
+
+- **`procs`** counts programs started through PATH, by distinct PID. It comes from a separate,
+  untimed pass run after all timing, in which every executable name on PATH is a shim that
+  logs its PID and then `exec`s the real program. Two shims joined by `exec` share a PID and
+  count once. A program started by absolute path is not seen, such as a service's command.
+  In that pass the provider itself is a shell-script shim, and the default runtime will not
+  cache a provider that is not a Mach-O or ELF file. So the default arm's counts describe
+  slightly different behaviour from its timed runs. The pass also records `STACK_TIMINGS=1`
+  phase timings in `results.json`. None of its timings are used.
 - **`suspects.warm_verify`** compares the native arm's warm `install` and `up` with warm
   `exec`, `env` and `run` on `artifact-large`. `install` and `up` verify every store entry by
   hashing every file even when warm; the others only look entries up. The gap is that cost.
-- **`suspects.postgres_template`** records whether a cold `install` reports a
-  `postgres_template` step. The default runtime prewarms the template and native `install`
-  does not. Native compile refuses the postgres preset today, so only the default arm's
-  `bench-ledger` (with `--network`) can show the step until that changes.
+- **`suspects.postgres_template`** records whether a cold `install` reports
+  `install.detail.postgres_template`, and what it says. The default runtime prewarms the
+  template and native `install` does not. Native compile refuses the postgres preset today,
+  so only the default arm's `bench-ledger` (with `--network`) can show it until that changes.
 
 Times from a shared or busy machine, or from a debug build, are illustrative only. For a claim,
-use an idle host, `--repeat` of 5 or more, and a release build where possible. A release build
-ignores `STACK_TEST_ARTIFACT_ORIGIN`, so the artifact scenarios run only on a debug build for
-now, where unoptimized hashing inflates `warm_verify`. The services-only scenarios run on
-either build.
+use an idle host, `--repeat` of 5 or more, and a release build where possible. The artifact
+scenarios run only on a debug build (see the redirect probe), where unoptimized hashing
+inflates `warm_verify`. The services-only scenarios run on either build.
 
 An illustrative run on a shared macOS arm64 host with a debug build, `--count-processes`, one
-iteration:
+iteration (default arm first):
 
 ```text
 services-only
-  step                        default ms  procs  dl     native ms  procs  dl
-  compile           cold              34      1                17      1
-  install           warm              28      2                15      1
-  env               warm              51      2                16      1
-  exec              warm              22      3                20      2
-  run               warm              20      3                24      2
-  up                cold             154      4               119      1
-  up                warm             154      4               120      1
-
-artifact-large (native only)
-  install           cold            3680 ms, 1 download
-  install           warm            1562 ms (warm verify)
-  exec / env / run  warm              19 / 16 / 64 ms
-  up                warm            1674 ms (warm verify)
+  step                          default ms  procs  dl       native ms  procs  dl
+  compile           cold                13      0                   6      0
+  compile           warm                 8      0                   6      0
+  compile --locked  warm                11      0                   7      0
+  install           cold                32      1                   7      0
+  install           warm                25      1                   6      0
+  env               warm                 9      1                   7      0
+  exec              warm                11      2                  12      1
+  run               warm                13      2                  13      1
+  exec              cold                50      3                  13      1
+  run               cold                51      3                  14      1
+  up                cold               146      3                 101      0
+  down              cold                50      0                  54      0
+  up                warm               145      3                 118      0
+  down              warm                48      0                  53      0
 ```
+
+An earlier debug-build run of `artifact-large` (native only) gave 1,562 ms for a warm
+`install` and 1,674 ms for a warm `up`, against 19, 16 and 64 ms for a warm `exec`, `env` and
+`run`.
 
 ## Validation results on Stack 0.1.22
 

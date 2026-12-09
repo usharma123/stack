@@ -10,8 +10,9 @@ is recorded as skipped with its reason, never dropped.
 
 No network by default. Verified artifacts come from a loopback HTTP server, through the
 debug-build variable `STACK_TEST_ARTIFACT_ORIGIN` (as in `tests/native_runtime.rs`), so the
-native artifact scenarios need a debug build. Scenarios pinning catalog tools or presets need
-`--network`, which downloads real releases into each fresh root.
+native artifact scenarios need a debug build; an untimed redirect probe checks that first and
+skips them otherwise. Every proxy variable points at a loopback trap. Scenarios pinning catalog
+tools or presets need `--network`, which downloads real releases into each fresh root.
 
 Wall-clock times on a shared machine are illustrative. See bench/README.md, "Runtime
 comparison", for how to read the output.
@@ -26,6 +27,8 @@ from pathlib import Path
 import platform
 import shlex
 import shutil
+import signal
+import socketserver
 import statistics
 import subprocess
 import sys
@@ -38,12 +41,17 @@ sys.path.insert(0, str(HERE))
 import arms  # noqa: E402
 
 ARMS = ('default', 'native')
-SCHEMA = 'stack-runtime-compare/1'
+SCHEMA = 'stack-runtime-compare/2'
 FIXTURE_HOST = 'https://fixture.invalid'
 # Node 22's darwin-arm64 release unpacks to about 6,000 files and 190 MB; the synthetic large
 # tool defaults to roughly that, so warm verification hashes a realistic amount.
 LARGE_FILES = 6000
 LARGE_MB = 180
+# The default runtime's environment cache rejects install entries changed in the last two seconds.
+DEFAULT_SETTLE = 2.5
+# The default runtime's provider: its path and version are recorded, and its `lock` subcommand is
+# looked for in the process log of a warm compile.
+EXTERNAL_TOOL = 'mise'
 
 
 # ---- scenarios ----
@@ -179,10 +187,12 @@ def scenarios(large_files=LARGE_FILES, large_mb=LARGE_MB):
     ]
 
 
-# ---- loopback origin ----
+
+
+# ---- loopback servers ----
 
 class Origin:
-    """Serves the artifacts on 127.0.0.1 and counts every request it answers."""
+    """Serves the artifacts on 127.0.0.1 and records every request it answers."""
 
     def __init__(self, artifacts):
         files = {a.path(): a.data() for a in artifacts}
@@ -210,12 +220,42 @@ class Origin:
         self.server.server_close()
 
 
+class ProxyTrap:
+    """Without --network every proxy variable points here. A program that honours them (Stack's
+    downloads, Git, the external tool) reaches only this loopback listener, which records the
+    request line (a CONNECT names the host, which the client then never resolves) and refuses it."""
+
+    def __init__(self):
+        self.requests = []
+        trap = self
+
+        class Handler(socketserver.StreamRequestHandler):
+            def handle(self):
+                line = self.rfile.readline(4096).decode('latin-1').strip()
+                trap.requests.append(line)
+                self.wfile.write(b'HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+
+        self.server = socketserver.ThreadingTCPServer(('127.0.0.1', 0), Handler)
+        self.server.daemon_threads = True
+        self.url = f'http://127.0.0.1:{self.server.server_address[1]}'
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def env(self):
+        names = ('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY')
+        out = {name: self.url for name in names} | {name.lower(): self.url for name in names}
+        return out | {'NO_PROXY': '127.0.0.1,localhost', 'no_proxy': '127.0.0.1,localhost'}
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
 # ---- counting child processes ----
 
 def make_shims(directory, log, path):
-    """A shim for every executable name on `path` that logs its name to `log`, then runs the
-    real one. With `directory` first on PATH, the log counts every program started through a
-    PATH lookup; programs started by absolute path are not seen, so counts are a lower bound."""
+    """A shim for every executable name on `path` that logs its PID, its name and its first
+    argument to `log`, then `exec`s the real program. With `directory` first on PATH, the log
+    holds every program started through a PATH lookup. `directory` and `log` must be absolute."""
     directory.mkdir(parents=True, exist_ok=True)
     seen = set()
     for entry in path.split(os.pathsep):
@@ -228,34 +268,101 @@ def make_shims(directory, log, path):
                 continue
             seen.add(name)
             shim = directory / name
-            shim.write_text(f"#!/bin/sh\nprintf '%s\\n' '{name}' >> {shlex.quote(str(log))}\nexec {shlex.quote(str(candidate))} \"$@\"\n")
+            shim.write_text(f"#!/bin/sh\nprintf '%s\\t%s\\t%s\\n' \"$$\" '{name}' \"${{1:-}}\" >> {shlex.quote(str(log))}\n"
+                            f"exec {shlex.quote(str(candidate))} \"$@\"\n")
             shim.chmod(0o755)
     return len(seen)
+
+
+def read_process_log(text):
+    """Programs started through PATH, by distinct PID. A shim that `exec`s into another shimmed
+    program keeps its PID, so the pair is one process, named by the first name it logged."""
+    first = {}
+    calls = []
+    for line in text.splitlines():
+        parts = line.split('\t', 2)
+        if len(parts) < 2 or not parts[0].isdigit():
+            continue
+        name, arg = parts[1], parts[2] if len(parts) > 2 else ''
+        calls.append((name, arg))
+        first.setdefault(parts[0], name)
+    names = {}
+    for name in first.values():
+        names[name] = names.get(name, 0) + 1
+    return {'count': len(first), 'names': dict(sorted(names.items())),
+            'external_lock': any(name == EXTERNAL_TOOL and arg == 'lock' for name, arg in calls)}
 
 
 # ---- running one arm ----
 
 def writable_rmtree(path):
-    """Store entries are sealed read-only; open directories up before removing."""
+    """Store entries are sealed read-only: open directories up, then remove. Symbolic links are
+    never followed, neither to change a mode nor to remove."""
+    path = Path(path)
+    if path.is_symlink():
+        path.unlink()
+        return
     if not path.exists():
         return
-    for directory, dirs, _ in os.walk(path):
+    for directory, dirs, _ in os.walk(path, followlinks=False):
         for name in dirs:
+            child = os.path.join(directory, name)
+            if os.path.islink(child):
+                continue
             try:
-                os.chmod(os.path.join(directory, name), 0o755)
+                os.chmod(child, 0o755)
             except OSError:
                 pass
     shutil.rmtree(path, ignore_errors=True)
 
 
-class Runner:
-    def __init__(self, binary, arm, scenario, origin, work, shims=None, timeout=600):
-        self.binary, self.arm, self.scenario, self.origin = binary, arm, scenario, origin
-        self.work, self.shims, self.timeout = work, shims, timeout
+class Harness:
+    """What one harness run shares: the binary, its options, the order of every invocation, the
+    proxy trap, and each project that ran `up` and has not stopped."""
 
-    def fresh(self, label):
-        """A fresh root and a fresh copy of the project: empty state, cache and store."""
-        root = self.work / label
+    def __init__(self, binary, work, network, settle, timeout=600):
+        self.binary, self.work, self.network, self.settle, self.timeout = binary, work, network, settle, timeout
+        self.seq = 0
+        self.upped = {}
+        self.trap = None if network else ProxyTrap()
+        self.trap_expected = 0
+
+    def next_seq(self):
+        self.seq += 1
+        return self.seq
+
+    def down_all(self):
+        """`down` in every project that ran `up` and did not stop, whatever ended the run."""
+        for key, (app, env) in list(self.upped.items()):
+            try:
+                subprocess.run([str(self.binary), '--json', '-C', str(app), 'down'], env=env, capture_output=True,
+                               timeout=120, stdin=subprocess.DEVNULL)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            self.upped.pop(key, None)
+
+    def close(self):
+        if self.trap:
+            self.trap.close()
+
+
+# Commands after which a store entry or the lock may have just changed: the default runtime's
+# environment cache rejects entries changed in the last two seconds, so warm steps wait first.
+DIRTYING = {'compile', 'install', 'up', 'run'}
+
+
+class Runner:
+    def __init__(self, harness, arm, scenario, origin, label, shims=None):
+        self.h, self.arm, self.scenario, self.origin, self.shims = harness, arm, scenario, origin, shims
+        self.base = harness.work / f'{scenario.name}-{arm}-{label}'
+        self.invocations, self.steps, self.problems = [], [], []
+        self.pending = None
+        self.dirty = False
+
+    def fresh(self, phase):
+        """A fresh root and a fresh copy of the project, which is its own new Git repository:
+        empty state, cache and store, and no outer checkout for a compile to touch."""
+        root = self.base / phase
         writable_rmtree(root)
         app = root / 'app'
         if self.scenario.fixture:
@@ -270,29 +377,40 @@ class Runner:
         for sub in ('stack/state', 'stack/data', 'stack/cache'):
             (root / sub).mkdir(parents=True, exist_ok=True)
         env.pop('STACK_RUNTIME', None)
+        env.pop('STACK_TIMINGS', None)
         if self.arm == 'native':
             env['STACK_RUNTIME'] = 'native'
         if self.origin:
             env['STACK_TEST_ARTIFACT_ORIGIN'] = self.origin.url
+        if self.h.trap:
+            env.update(self.h.trap.env())
         if self.shims:
             env['PATH'] = f'{self.shims[0]}{os.pathsep}{env.get("PATH", "")}'
             env['STACK_TIMINGS'] = '1'
+        git = subprocess.run(['git', '-c', 'init.defaultBranch=main', 'init', '-q', str(app)], env=env,
+                             capture_output=True, text=True, timeout=60)
+        if git.returncode:
+            raise RuntimeError(f'git init {app} failed: {git.stderr}')
         return root, app, env
 
-    def run(self, app, env, args):
+    def invoke(self, app, env, args, kind):
         log = self.shims[1] if self.shims else None
         if log:
             log.write_text('')
         before = len(self.origin.requests) if self.origin else 0
-        argv = [str(self.binary), '--json', '-C', str(app), *args]
-        start = time.perf_counter()
+        if args[0] == 'up':
+            self.h.upped[str(app)] = (app, env)
+        argv = [str(self.h.binary), '--json', '-C', str(app), *args]
+        seq, start_unix, start = self.h.next_seq(), time.time(), time.perf_counter()
         try:
-            done = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=self.timeout, stdin=subprocess.DEVNULL)
+            done = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=self.h.timeout, stdin=subprocess.DEVNULL)
             code, stdout, stderr = done.returncode, done.stdout, done.stderr
         except subprocess.TimeoutExpired as e:
-            code, stdout, stderr = None, e.stdout or '', f'timed out after {self.timeout}s'
+            partial = e.stdout or ''
+            code, stdout, stderr = None, partial.decode(errors='replace') if isinstance(partial, bytes) else partial, f'timed out after {self.h.timeout}s'
         wall_ms = (time.perf_counter() - start) * 1000
-        record = {'args': args, 'exit_code': code, 'wall_ms': round(wall_ms, 1)}
+        record = {'args': args, 'kind': kind, 'seq': seq, 'start_unix': round(start_unix, 3), 'end_unix': round(time.time(), 3),
+                  'exit_code': code, 'wall_ms': round(wall_ms, 1)}
         try:
             envelope = json.loads(stdout.splitlines()[0]) if stdout else {}
         except (ValueError, IndexError):
@@ -306,96 +424,149 @@ class Runner:
         if steps:
             record['steps'] = [s.get('step') for s in steps]
             detail = next((s.get('detail') for s in steps if s.get('step') == 'install'), None) or {}
-            record['install'] = {k: detail[k] for k in ('installed', 'cached') if k in detail}
+            record['install'] = {k: detail[k] for k in ('installed', 'cached', 'postgres_template') if k in detail}
         if self.origin:
             record['downloads'] = len(self.origin.requests) - before
         if log:
-            names = [line for line in log.read_text().splitlines() if line]
-            record['processes'] = {'count': len(names), 'names': dict(sorted({n: names.count(n) for n in set(names)}.items()))}
+            record['processes'] = read_process_log(log.read_text())
             record['phases'] = [line.removeprefix('stack: timing ') for line in stderr.splitlines() if line.startswith('stack: timing ')]
+        if args[0] == 'down' and record['ok']:
+            self.h.upped.pop(str(app), None)
+        if args[0] in DIRTYING or '--install' in args:
+            self.dirty = True
+        self.invocations.append({k: record[k] for k in ('seq', 'kind', 'args', 'start_unix', 'end_unix', 'exit_code', 'ok')})
+        if kind != 'timed' and not record['ok']:
+            problem = f'{kind} `stack {" ".join(args)}` failed (exit {code}, {(record["error"] or {}).get("code")})'
+            if kind == 'cleanup':
+                self.problems.append(problem)
+            else:
+                self.pending = problem
         return record
 
-    def phases(self):
-        """Every measured step, in order, each in the root its phase starts fresh.
+    def timed(self, label, temp, app, env, args):
+        record = self.invoke(app, env, args, 'timed')
+        invalid = []
+        if self.pending:
+            invalid.append(self.pending)
+            self.pending = None
+        if not record['ok']:
+            invalid.append(f'exit {record["exit_code"]}: {record["error"]["code"]}')
+        if temp == 'warm' and record.get('downloads'):
+            invalid.append(f'warm sample downloaded {record["downloads"]} artifact(s)')
+        if self.shims and record.get('processes') is None:
+            invalid.append('no process log')
+        record.update(step=label, temp=temp, valid=not invalid)
+        if invalid:
+            record['invalid'] = invalid
+        self.steps.append(record)
 
-        A: compile (cold: no lock when compile can write one offline; empty state), compile
-           warm, compile --locked, install cold (empty store) and warm, env, exec and run warm.
+    def warm(self, label, app, env, args):
+        """A warm step: after the settle interval if anything may have just changed, and after
+        one untimed priming run of the same command."""
+        if self.dirty:
+            time.sleep(self.h.settle)
+            self.dirty = False
+        self.invoke(app, env, args, 'prime')
+        if args[0] == 'up':
+            self.invoke(app, env, ['down'], 'prime')
+        self.timed(label, 'warm', app, env, args)
+
+    def cleanup(self, app, env):
+        if str(app) in self.h.upped:
+            self.invoke(app, env, ['down'], 'cleanup')
+
+    def phases(self):
+        """Every measured step, in order, each phase in a fresh root.
+
+        A: compile cold (no lock when compile can write one offline; empty state) and warm,
+           compile --locked, install cold (empty store) and warm, env, exec and run warm.
         B: exec --install cold (empty store).   C: run cold (empty store).
         D: up cold (empty store), down, up warm, down.
         """
-        steps = []
-        root, app, env = self.fresh('a')
-        step = lambda label, temp, args: steps.append({'step': label, 'temp': temp, **self.run(app, env, args)})  # noqa: E731
-        step('compile', 'cold', ['compile'])
-        step('compile', 'warm', ['compile'])
-        step('compile --locked', 'warm', ['compile', '--locked'])
-        step('install', 'cold', ['install'])
-        step('install', 'warm', ['install'])
-        step('env', 'warm', ['env'])
-        step('exec', 'warm', ['exec', '--', 'true'])
-        step('run', 'warm', ['run', 'hello'])
-        self.cleanup(app, env)
-        for phase, label, temp, args in (('b', 'exec', 'cold', ['exec', '--install', '--', 'true']), ('c', 'run', 'cold', ['run', 'hello'])):
-            root, app, env = self.fresh(phase)
-            self.run(app, env, ['compile'])
-            step(label, temp, args)
+        try:
+            root, app, env = self.fresh('a')
+            self.timed('compile', 'cold', app, env, ['compile'])
+            self.warm('compile', app, env, ['compile'])
+            self.warm('compile --locked', app, env, ['compile', '--locked'])
+            self.timed('install', 'cold', app, env, ['install'])
+            self.warm('install', app, env, ['install'])
+            self.warm('env', app, env, ['env'])
+            self.warm('exec', app, env, ['exec', '--', 'true'])
+            self.warm('run', app, env, ['run', 'hello'])
             self.cleanup(app, env)
-        root, app, env = self.fresh('d')
-        self.run(app, env, ['compile'])
-        if self.scenario.has_services:
-            step('up', 'cold', ['up'])
-            step('down', 'cold', ['down'])
-            step('up', 'warm', ['up'])
-            step('down', 'warm', ['down'])
-        self.cleanup(app, env)
-        return steps
+            for phase, label, args in (('b', 'exec', ['exec', '--install', '--', 'true']), ('c', 'run', ['run', 'hello'])):
+                root, app, env = self.fresh(phase)
+                self.invoke(app, env, ['compile'], 'setup')
+                self.timed(label, 'cold', app, env, args)
+                self.cleanup(app, env)
+            if self.scenario.has_services:
+                root, app, env = self.fresh('d')
+                self.invoke(app, env, ['compile'], 'setup')
+                self.timed('up', 'cold', app, env, ['up'])
+                self.timed('down', 'cold', app, env, ['down'])
+                self.warm('up', app, env, ['up'])
+                self.timed('down', 'warm', app, env, ['down'])
+                self.cleanup(app, env)
+            if self.pending:
+                self.problems.append(self.pending)
+        finally:
+            self.h.down_all()
+            writable_rmtree(self.base)
+        return {'steps': self.steps, 'invocations': self.invocations, 'problems': self.problems}
 
-    def cleanup(self, app, env):
-        if (app / '.stack').exists():
-            self.run(app, env, ['down'])
 
-
-def run_arm(binary, arm, scenario, network, work, repeat, count_processes):
-    reason = scenario.skip_reason(arm, network)
-    if reason:
-        return {'status': 'skipped', 'reason': reason}
-    origin = Origin(scenario.artifacts) if scenario.artifacts else None
+def probe_redirect(harness):
+    """One untimed native install of a small artifact, which the loopback origin must see. A
+    binary that ignores STACK_TEST_ARTIFACT_ORIGIN (any release build) fails it; its attempt at
+    the fixture's own URL goes to the proxy trap (or, with --network, to an `.invalid` name that
+    never resolves) and is not counted against the run."""
+    artifact = Artifact('probe')
+    origin = Origin([artifact])
+    trapped = len(harness.trap.requests) if harness.trap else 0
     try:
-        iterations = [Runner(binary, arm, scenario, origin, work / f'{arm}-{i}').phases() for i in range(repeat)]
-        counted = None
-        if count_processes:
-            shim_dir, log = work / 'shims', work / 'shims.log'
-            if not shim_dir.exists():
-                make_shims(shim_dir, log, os.environ.get('PATH', ''))
-            counted = Runner(binary, arm, scenario, origin, work / f'{arm}-count', shims=(shim_dir, log)).phases()
+        runner = Runner(harness, 'native', Scenario('redirect-probe', '', task('true'), artifacts=[artifact]), origin, 'probe')
+        try:
+            root, app, env = runner.fresh('p')
+            runner.invoke(app, env, ['compile'], 'probe')
+            installed = runner.invoke(app, env, ['install'], 'probe')
+        finally:
+            writable_rmtree(runner.base)
     finally:
-        if origin:
-            origin.close()
-        writable_rmtree(work)
-    return {'status': 'ran', 'iterations': iterations, 'counted': counted}
+        origin.close()
+    if harness.trap:
+        harness.trap_expected += len(harness.trap.requests) - trapped
+    return {'honoured': bool(origin.requests), 'requests': len(origin.requests), 'install_ok': installed['ok'],
+            'error': (installed.get('error') or {}).get('code')}
 
 
 # ---- summary ----
 
 def summarize(arm_result):
-    """One row per measured step: median wall time over the iterations, and what the counting
-    pass saw."""
-    if arm_result.get('status') != 'ran':
+    """One row per measured step: the median wall time of the valid samples, how many samples
+    failed, and what the counting pass saw. A failed or invalid sample feeds no aggregate."""
+    if arm_result.get('status') != 'ran' or not arm_result.get('iterations'):
         return None
     rows = []
-    for index, first in enumerate(arm_result['iterations'][0]):
-        samples = [it[index] for it in arm_result['iterations'] if index < len(it)]
-        row = {'step': first['step'], 'temp': first['temp'], 'ok': all(s['ok'] for s in samples),
-               'wall_ms': round(statistics.median(s['wall_ms'] for s in samples), 1), 'samples': len(samples)}
+    counted = (arm_result.get('counted') or {}).get('steps')
+    for index, first in enumerate(arm_result['iterations'][0]['steps']):
+        samples = [it['steps'][index] for it in arm_result['iterations'] if index < len(it['steps'])]
+        valid = [s for s in samples if s['valid']]
+        row = {'step': first['step'], 'temp': first['temp'], 'samples': len(samples), 'failures': len(samples) - len(valid),
+               'ok': len(valid) == len(samples),
+               'wall_ms': round(statistics.median(s['wall_ms'] for s in valid), 1) if valid else None}
         if not row['ok']:
-            row['error'] = next(s['error']['code'] for s in samples if not s['ok'])
+            row['invalid'] = next(s['invalid'] for s in samples if not s['valid'])
         if 'downloads' in first:
-            row['downloads'] = first['downloads']
+            row['downloads'] = [s.get('downloads') for s in samples]
         if first.get('steps'):
             row['steps'] = first['steps']
-        counted = arm_result.get('counted')
+        if first.get('install'):
+            row['install'] = first['install']
         if counted and index < len(counted):
-            row['processes'] = counted[index]['processes']['count']
+            c = counted[index]
+            row['processes'] = c['processes']['count'] if c['valid'] else None
+            if c['step'] == 'compile' and c['temp'] == 'warm' and c['valid']:
+                row['external_lock_in_warm_compile'] = c['processes']['external_lock']
         rows.append(row)
     return rows
 
@@ -408,7 +579,8 @@ def suspects(results):
     if rows:
         out['warm_verify'] = {
             'what': 'native install and up verify every store entry on a warm run (hashing every file); exec, env and run only look it up',
-            'artifact-large native warm ms': {k: rows[(k, 'warm')]['wall_ms'] for k in ('install', 'up', 'exec', 'env', 'run') if (k, 'warm') in rows},
+            'artifact-large native warm ms': {k: rows[(k, 'warm')]['wall_ms'] for k in ('install', 'up', 'exec', 'env', 'run')
+                                              if (k, 'warm') in rows and rows[(k, 'warm')]['wall_ms'] is not None},
         }
     else:
         out['warm_verify'] = {'what': 'not measured: artifact-large did not run natively', 'detail': large.get('reason', 'artifact-large was not selected')}
@@ -416,14 +588,21 @@ def suspects(results):
     for name, arms_result in results.items():
         for arm, result in arms_result.items():
             for row in summarize(result) or []:
-                if row['step'] == 'install' and row['temp'] == 'cold' and row.get('steps'):
-                    template[f'{name}/{arm}'] = 'postgres_template' in row['steps']
+                if row['step'] == 'install' and row['temp'] == 'cold':
+                    reported = (row.get('install') or {}).get('postgres_template')
+                    template[f'{name}/{arm}'] = {'reported': reported is not None or 'postgres_template' in (row.get('steps') or []),
+                                                 'detail': reported}
     out['postgres_template'] = {
-        'what': 'whether a cold `stack install` reports a postgres_template step (the default runtime prewarms the template; native install does not)',
-        'install reports postgres_template': template,
-        'note': 'native compile refuses the postgres preset today, so no native run can show the step yet; bench-ledger (with --network) shows the default arm\'s',
+        'what': 'whether a cold `stack install` reports install.detail.postgres_template (the default runtime prewarms the template; native install does not)',
+        'by scenario/arm': template,
+        'note': "native compile refuses the postgres preset today, so no native run can show it yet; bench-ledger (with --network) shows the default arm's",
     }
     return out
+
+
+PROCS_NOTE = ('procs: programs started through PATH, by distinct PID, from a separate untimed pass run after all timing. '
+              "In that pass the external tool is a shell-script shim, which the default runtime will not cache as its provider, "
+              "so the default arm's counts describe slightly different behaviour.")
 
 
 def table(results):
@@ -439,17 +618,36 @@ def table(results):
             keys += [k for k in summaries[arm] if k not in keys]
         if not keys:
             continue
-        lines.append(f'  {"step":<18}{"":<6}' + ''.join(f'{arm + " ms":>14}{"procs":>7}{"dl":>4}' for arm in ARMS))
+        lines.append(f'  {"step":<18}{"":<6}' + ''.join(f'{arm + " ms":>16}{"procs":>7}{"dl":>4}' for arm in ARMS))
 
         def cell(row):
             if row is None:
-                return f'{"-":>14}{"":>7}{"":>4}'
-            ms = f'{row["wall_ms"]:.0f}' if row['ok'] else f'FAIL:{row.get("error")}'
+                return f'{"-":>16}{"":>7}{"":>4}'
+            ms = f'{row["wall_ms"]:.0f}' if row['wall_ms'] is not None else 'FAIL'
+            if row['failures']:
+                ms += f' ({row["failures"]}/{row["samples"]} bad)'
             procs = row.get('processes')
-            return f'{ms:>14}{"" if procs is None else procs:>7}{row.get("downloads", ""):>4}'
+            downloads = max((d or 0) for d in row['downloads']) if row.get('downloads') else ''
+            return f'{ms:>16}{"" if procs is None else procs:>7}{downloads:>4}'
         for key in keys:
             lines.append(f'  {key[0]:<18}{key[1]:<6}' + ''.join(cell(summaries[arm].get(key)) for arm in ARMS))
+    lines.append('\n' + PROCS_NOTE)
     return '\n'.join(lines) + '\n'
+
+
+def external_tool(env):
+    path = shutil.which(EXTERNAL_TOOL, path=env.get('PATH'))
+    version = None
+    if path:
+        try:
+            version = subprocess.run([path, '--version'], env=env, capture_output=True, text=True, timeout=60).stdout.strip() or None
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return {'name': EXTERNAL_TOOL, 'path': path, 'version': version}
+
+
+def raise_on_signal(signum, frame):
+    raise SystemExit(128 + signum)
 
 
 def main(argv=None):
@@ -458,50 +656,105 @@ def main(argv=None):
     parser.add_argument('--out', required=True, type=Path, help='a new directory for results.json and table.txt')
     parser.add_argument('--scenario', action='append', help='run only these scenarios (repeatable)')
     parser.add_argument('--arm', action='append', choices=ARMS, help='run only these arms (repeatable)')
-    parser.add_argument('--repeat', type=int, default=1, help='timed iterations per arm and scenario (median reported)')
-    parser.add_argument('--count-processes', action='store_true', help='one extra untimed pass counting programs started through PATH')
+    parser.add_argument('--repeat', type=int, default=1, help='timed iterations per arm and scenario; arm order alternates (median reported)')
+    parser.add_argument('--count-processes', action='store_true', help='one extra untimed pass, after all timing, counting programs started through PATH')
     parser.add_argument('--network', action='store_true', help='also run scenarios that download real releases (not run by default)')
+    parser.add_argument('--settle', type=float, default=DEFAULT_SETTLE, help='seconds to wait, untimed, before a warm step after a compile or install')
     parser.add_argument('--large-files', type=int, default=LARGE_FILES)
     parser.add_argument('--large-mb', type=int, default=LARGE_MB)
     args = parser.parse_args(argv)
     binary = args.stack.resolve()
-    if args.out.exists() and any(args.out.iterdir()):
-        parser.error(f'{args.out} is not empty')
-    args.out.mkdir(parents=True, exist_ok=True)
+    out = args.out.resolve()
+    if out.exists() and any(out.iterdir()):
+        parser.error(f'{out} is not empty')
+    out.mkdir(parents=True, exist_ok=True)
     chosen = [s for s in scenarios(args.large_files, args.large_mb) if not args.scenario or s.name in args.scenario]
     if args.scenario and len(chosen) != len(set(args.scenario)):
         parser.error(f'unknown scenario in {args.scenario}')
-    version = subprocess.run([str(binary), '--version'], capture_output=True, text=True).stdout.strip()
-    results = {}
-    for scenario in chosen:
-        results[scenario.name] = {}
-        for arm in ARMS:
-            if args.arm and arm not in args.arm:
-                results[scenario.name][arm] = {'status': 'skipped', 'reason': 'not selected (--arm)'}
-                continue
-            print(f'{scenario.name} / {arm} ...', file=sys.stderr, flush=True)
-            results[scenario.name][arm] = run_arm(binary, arm, scenario, args.network, args.out / 'work', args.repeat, args.count_processes)
+    selected = [arm for arm in ARMS if not args.arm or arm in args.arm]
+    harness = Harness(binary, out / 'work', args.network, args.settle)
+    previous = {sig: signal.signal(sig, raise_on_signal) for sig in (signal.SIGTERM, signal.SIGHUP)}
+    origins, results, order, probe = {}, {}, {}, None
+    try:
+        version = subprocess.run([str(binary), '--version'], capture_output=True, text=True, timeout=60).stdout.strip()
+        tool_env = arms.isolated_env(out / 'work' / 'tool-version') | (harness.trap.env() if harness.trap else {})
+        tool = external_tool(tool_env)
+        if 'native' in selected and any(s.artifacts and s.skip_reason('native', args.network) is None for s in chosen):
+            print('probing the loopback redirect ...', file=sys.stderr, flush=True)
+            probe = probe_redirect(harness)
+        for scenario in chosen:
+            results[scenario.name] = {}
+            runnable = []
+            for arm in ARMS:
+                reason = scenario.skip_reason(arm, args.network)
+                if arm not in selected:
+                    reason = 'not selected (--arm)'
+                elif reason is None and scenario.artifacts and probe and not probe['honoured']:
+                    reason = ('the binary did not fetch from the loopback origin in the redirect probe; only debug builds read '
+                              'STACK_TEST_ARTIFACT_ORIGIN, and without it the artifact URLs are not loopback')
+                results[scenario.name][arm] = {'status': 'skipped', 'reason': reason} if reason else {'status': 'ran', 'iterations': [], 'counted': None}
+                if not reason:
+                    runnable.append(arm)
+            origin = origins[scenario.name] = Origin(scenario.artifacts) if scenario.artifacts and runnable else None
+            order[scenario.name] = []
+            for i in range(args.repeat):
+                arms_now = runnable if i % 2 == 0 else runnable[::-1]
+                order[scenario.name].append(arms_now)
+                for arm in arms_now:
+                    print(f'{scenario.name} / {arm} / iteration {i + 1} ...', file=sys.stderr, flush=True)
+                    results[scenario.name][arm]['iterations'].append(Runner(harness, arm, scenario, origin, f'it{i}').phases())
+        if args.count_processes:
+            shim_dir, log = out / 'work' / 'shims', out / 'work' / 'shims.log'
+            make_shims(shim_dir, log, os.environ.get('PATH', ''))
+            for scenario in chosen:
+                for arm in ARMS:
+                    if results[scenario.name][arm]['status'] == 'ran':
+                        print(f'{scenario.name} / {arm} / counting ...', file=sys.stderr, flush=True)
+                        results[scenario.name][arm]['counted'] = Runner(harness, arm, scenario, origins[scenario.name], 'count',
+                                                                        shims=(shim_dir, log)).phases()
+    finally:
+        harness.down_all()
+        for origin in origins.values():
+            if origin:
+                origin.close()
+        harness.close()
+        writable_rmtree(out / 'work')
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+    trapped = harness.trap.requests[harness.trap_expected:] if harness.trap else []
     report = {
         'schema': SCHEMA,
         'stack': {'path': str(binary), 'sha256': hashlib.sha256(binary.read_bytes()).hexdigest(), 'version': version},
+        'external_tool': tool,
         'host': {'platform': host()[0], 'python': platform.python_version(), 'cpus': os.cpu_count()},
-        'options': {'repeat': args.repeat, 'count_processes': args.count_processes, 'network': args.network,
+        'options': {'repeat': args.repeat, 'count_processes': args.count_processes, 'network': args.network, 'settle_s': args.settle,
                     'large_files': args.large_files, 'large_mb': args.large_mb},
         'note': 'wall-clock times from one host; illustrative unless the host was otherwise idle',
         'scenarios': {s.name: s.summary for s in chosen},
+        'order': order,
+        'redirect_probe': probe,
+        'offline_trap': None if args.network else {'requests_outside_probe': trapped, 'probe_requests': harness.trap_expected},
         'summary': {name: {arm: summarize(r) or {'status': r.get('status'), 'reason': r.get('reason')} for arm, r in a.items()} for name, a in results.items()},
         'suspects': suspects(results),
         'results': results,
     }
-    (args.out / 'results.json').write_text(json.dumps(report, indent=2) + '\n')
+    (out / 'results.json').write_text(json.dumps(report, indent=2) + '\n')
     text = table(results)
-    (args.out / 'table.txt').write_text(text)
+    (out / 'table.txt').write_text(text)
     print(text)
-    failed = [f'{name}/{arm}' for name, a in results.items() for arm, r in a.items()
-              if r.get('status') == 'ran' and not all(row['ok'] for row in summarize(r))]
+    failed = []
+    for name, by_arm in results.items():
+        for arm, result in by_arm.items():
+            if result.get('status') != 'ran':
+                continue
+            passes = result['iterations'] + ([result['counted']] if result.get('counted') else [])
+            if any(p['problems'] or not all(s['valid'] for s in p['steps']) for p in passes):
+                failed.append(f'{name}/{arm}')
     if failed:
-        print(f'failed steps in: {", ".join(failed)}', file=sys.stderr)
-    return 1 if failed else 0
+        print(f'invalid steps or failed setup in: {", ".join(failed)}', file=sys.stderr)
+    if trapped:
+        print(f'an offline run tried to leave loopback: {trapped}', file=sys.stderr)
+    return 1 if failed or trapped else 0
 
 
 if __name__ == '__main__':
