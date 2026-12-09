@@ -1801,15 +1801,17 @@ fn take_leases(store: Option<&Path>, targets: &[crate::runtime::store::LeaseTarg
 
 /// Leases `s`'s store entries in `store` ([`take_leases`]), then spawns it: a lease that cannot
 /// be taken starts nothing, and a spawn that fails drops the leases.
-fn launch(name: &str, s: &ServiceSpec, log: LogSender, store: Option<&Path>) -> std::result::Result<(Proc, Vec<crate::runtime::store::Lease>), String> {
+fn launch(name: &str, s: &ServiceSpec, log: LogSender, store: Option<&Path>) -> std::result::Result<(Proc, std::sync::mpsc::Receiver<()>, Vec<crate::runtime::store::Lease>), String> {
     let leases = take_leases(store, &s.store_leases)?;
-    let process = spawn_service(name, s, log).map_err(|e| e.to_string())?;
-    Ok((process, leases))
+    let (process, output) = spawn_service(name, s, log).map_err(|e| e.to_string())?;
+    Ok((process, output, leases))
 }
 
 /// One service process the supervisor runs.
 struct Live {
     process: Proc,
+    /// Told once its log holds all of its output.
+    output: std::sync::mpsc::Receiver<()>,
     status: &'static str,
     port: u16,
     data_dir: Option<PathBuf>,
@@ -1951,6 +1953,10 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
         for name in exited {
             let l = live.shift_remove(&name).expect("listed");
             let how = finish(l.process.pid);
+            // Its output in the log before its exit in the state: whoever reads the exit reads
+            // why with it. Reaping killed its group, so its output is closed unless a process of
+            // another session holds it.
+            let _ = l.output.recv_timeout(OUTPUT_WRITTEN_WAIT);
             let was_stopping = l.stopping.is_some();
             orphan_probes.extend(l.probe.map(|(pid, _)| pid));
             let retries = spec.services.get(&name).map_or(0, |s| s.retries);
@@ -2033,12 +2039,13 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
                 started_seq.insert(name.clone(), s.start_seq);
                 let started_at_ms = now_ms();
                 match launch(name, s, writers.sender(dir, name), store.as_deref()) {
-                    Ok((process, leases)) => {
+                    Ok((process, output, leases)) => {
                         stopped.shift_remove(name);
                         live.insert(
                             name.clone(),
                             Live {
                                 process,
+                                output,
                                 status: if s.ready == Ready::Spawned { "running" } else { "starting" },
                                 port: s.port,
                                 data_dir: s.data_dir.clone(),
@@ -2347,7 +2354,9 @@ fn output_pipe() -> std::io::Result<(fs::File, fs::File)> {
     Ok(unsafe { (fs::File::from_raw_fd(fds[0]), fs::File::from_raw_fd(fds[1])) })
 }
 
-fn spawn_service(name: &str, s: &ServiceSpec, log: LogSender) -> std::io::Result<Proc> {
+/// Spawn `s`, its output pumped to `log`. Returns the process and what is told once the log
+/// holds all of its output (see [`OUTPUT_WRITTEN_WAIT`]).
+fn spawn_service(name: &str, s: &ServiceSpec, log: LogSender) -> std::io::Result<(Proc, std::sync::mpsc::Receiver<()>)> {
     use std::os::unix::process::CommandExt;
     let (program, args) = s.argv.split_first().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no command"))?;
     // Looked up on the service's PATH, not the supervisor's (which is empty).
@@ -2381,8 +2390,9 @@ fn spawn_service(name: &str, s: &ServiceSpec, log: LogSender) -> std::io::Result
     drop(child);
     let process = Proc::observe(pid).unwrap_or(Proc { pid, started: 0, boot: procinfo::boot_id() });
     let _ = name;
-    std::thread::spawn(move || pump(reader, log));
-    Ok(process)
+    let (written, output) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || pump(reader, log, Some(written)));
+    Ok((process, output))
 }
 
 /// Bytes of records one service's log queue holds at most; past it a pump waits (up to
@@ -2395,12 +2405,38 @@ const LOG_RECORD_BYTES: usize = 64 * 1024;
 /// service's own writes block meanwhile (its pipe fills), as they would on a slow terminal.
 const LOG_PUMP_WAIT: Duration = Duration::from_secs(1);
 
-/// One item of a [`LogQueue`]: a record, or how many records were dropped at that point.
+/// One item of a [`LogQueue`]: a record, how many records were dropped at that point, or a
+/// process's end of output, acknowledged once everything queued before it is in the log.
 #[derive(Debug, PartialEq, Eq)]
 enum Queued {
     Record(Vec<u8>),
     Dropped { records: u64, bytes: u64 },
+    Written(Written),
 }
+
+/// Told when the log holds every record a process's output queued (see [`pump`]).
+struct Written(std::sync::mpsc::SyncSender<()>);
+
+impl std::fmt::Debug for Written {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Written")
+    }
+}
+
+/// Any two are alike: a marker carries no record, only whom to tell.
+impl PartialEq for Written {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Written {}
+
+/// How long the supervisor waits, once a service process is reaped, for the log to hold its
+/// output before it records how the process ended. A command that finds the exit recorded then
+/// reads the output with it (`stack up`'s report of a service that exited at once). Bounded,
+/// because a process the service started in a session of its own can keep the output open.
+const OUTPUT_WRITTEN_WAIT: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
 struct QueueState {
@@ -2517,6 +2553,14 @@ impl LogSender {
     fn send(&self, record: Vec<u8>, wait: Duration) -> bool {
         self.0.push(record, wait)
     }
+
+    /// Queue a marker the writer acknowledges through `done` once everything queued before it
+    /// is in the log. Never waits and is never dropped: it holds no bytes.
+    fn written(&self, done: std::sync::mpsc::SyncSender<()>) {
+        let mut state = self.0.lock();
+        state.items.push_back(Queued::Written(Written(done)));
+        self.0.work.notify_one();
+    }
 }
 
 /// One writer per service log, for the supervisor's life: every process of the service (old
@@ -2584,15 +2628,20 @@ impl LogWriters {
 /// read (Unix ms) and a space. A line longer than [`LOG_RECORD_BYTES`] becomes several records,
 /// and output that ends without a newline (the process exited mid-line) is completed with one,
 /// so the log holds only whole records. Ends when every process of the service closed its
-/// output.
-fn pump(reader: fs::File, log: LogSender) {
+/// output; `written` is then told once the log holds all of it.
+fn pump(reader: fs::File, log: LogSender, written: Option<std::sync::mpsc::SyncSender<()>>) {
     let mut reader = std::io::BufReader::with_capacity(LOG_RECORD_BYTES, reader);
     let mut line = Vec::new();
     let mut dropping = false;
     loop {
         line.clear();
         match reader.by_ref().take(LOG_RECORD_BYTES as u64).read_until(b'\n', &mut line) {
-            Ok(0) | Err(_) => return,
+            Ok(0) | Err(_) => {
+                if let Some(done) = written {
+                    log.written(done);
+                }
+                return;
+            }
             Ok(_) => {}
         }
         if line.last() != Some(&b'\n') {
@@ -2705,6 +2754,18 @@ impl LogOut {
 /// lets it), the cut record is kept and its line ended before anything else is written, so the
 /// dropped-output note after it is always a record of its own; that cut record is then the only
 /// one in the log not as it was read.
+/// Debug builds only: `STACK_TEST_LOG_WRITE_DELAY_MS` in the supervisor's environment delays
+/// every record its log writers write, so a test can show what a reader finds while output is
+/// still on its way. Stack never sets it (it starts its supervisor with a cleared environment).
+#[cfg(debug_assertions)]
+fn test_write_delay() {
+    static DELAY: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    let delay = DELAY.get_or_init(|| std::env::var("STACK_TEST_LOG_WRITE_DELAY_MS").ok().and_then(|v| v.parse().ok()).map(Duration::from_millis));
+    if let Some(delay) = delay {
+        std::thread::sleep(*delay);
+    }
+}
+
 fn write_log(queue: &LogQueue, dir: &Path, service: &str) {
     let open = || LogOut::open(dir, service).ok();
     let mut log = open();
@@ -2717,7 +2778,15 @@ fn write_log(queue: &LogQueue, dir: &Path, service: &str) {
                 lost = (lost.0 + records, lost.1 + bytes);
                 continue;
             }
+            Queued::Written(Written(done)) => {
+                // Everything before it was appended above (or counted lost, and noted with the
+                // next record).
+                let _ = done.try_send(());
+                continue;
+            }
         };
+        #[cfg(debug_assertions)]
+        test_write_delay();
         if log.is_none() {
             log = open();
         }
@@ -4277,7 +4346,7 @@ mod tests {
         assert!(!started.exists(), "no process was spawned");
 
         // Leased before it runs, held while it runs, released once it is reaped and dropped.
-        let (process, leases) = launch("web", &spec(vec![target.clone()]), writers.sender(&logs, "web"), Some(&store)).unwrap();
+        let (process, _output, leases) = launch("web", &spec(vec![target.clone()]), writers.sender(&logs, "web"), Some(&store)).unwrap();
         assert_eq!(leases.len(), 1);
         assert!(leased(&target), "a collection cannot take the lease while the service runs");
         signal_group(process.pid, libc::SIGKILL);
@@ -4291,9 +4360,8 @@ mod tests {
         drop(leases);
         assert!(released(&target));
 
-        // A spec without leases (the default path) starts as before, and one from an older Stack
-        // reads with none.
-        let (process, leases) = launch("web", &spec(Vec::new()), writers.sender(&logs, "web"), Some(&store)).unwrap();
+        // A spec without leases starts as before, and one from an older Stack reads with none.
+        let (process, _output, leases) = launch("web", &spec(Vec::new()), writers.sender(&logs, "web"), Some(&store)).unwrap();
         assert!(leases.is_empty());
         signal_group(process.pid, libc::SIGKILL);
         while !has_exited(process.pid) {
@@ -4523,12 +4591,41 @@ mod tests {
     }
 
     #[test]
+    fn the_end_of_a_process_output_is_acknowledged_only_once_the_log_holds_it() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("logs")).unwrap();
+        let (reader, mut writer) = output_pipe().unwrap();
+        let q = LogQueue::new(LOG_QUEUE_BYTES);
+        let (written, output) = std::sync::mpsc::sync_channel(1);
+        let pumping = {
+            let s = q.sender();
+            std::thread::spawn(move || pump(reader, s, Some(written)))
+        };
+        writer.write_all(b"why it failed\nlast words").unwrap();
+        drop(writer);
+        pumping.join().unwrap();
+        // Read and queued, but no writer has written it: not acknowledged.
+        assert!(output.recv_timeout(Duration::from_millis(100)).is_err());
+        let log = dir.path().join("logs/web.log");
+        assert!(!log.exists());
+        let writing = {
+            let (q, dir) = (q.clone(), dir.path().to_path_buf());
+            std::thread::spawn(move || write_log(&q, &dir, "web"))
+        };
+        output.recv_timeout(Duration::from_secs(10)).expect("acknowledged once written");
+        let text = fs::read_to_string(&log).unwrap();
+        let bodies: Vec<&str> = text.lines().skip(1).map(|l| l.split_once(' ').unwrap().1).collect();
+        assert_eq!(bodies, ["why it failed", "last words"], "{text}");
+        writing.join().unwrap();
+    }
+
+    #[test]
     fn a_long_line_is_stored_as_bounded_records_and_a_last_partial_line_completed() {
         let (reader, mut writer) = output_pipe().unwrap();
         let q = LogQueue::new(LOG_QUEUE_BYTES);
         let pumping = {
             let s = q.sender();
-            std::thread::spawn(move || pump(reader, s))
+            std::thread::spawn(move || pump(reader, s, None))
         };
         let long = vec![b'a'; LOG_RECORD_BYTES + 10];
         writer.write_all(&long).unwrap();

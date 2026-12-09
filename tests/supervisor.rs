@@ -73,6 +73,13 @@ impl Supervisor {
         assert!(status.success());
     }
 
+    /// [`Self::start`] with `env` set for the supervisor (debug-build test hooks).
+    fn start_with(&self, env: &[(&str, &str)]) {
+        let bin = std::env::var("STACK_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_stack").to_string());
+        let status = Command::new(bin).arg("__supervise").arg(self.path()).env_clear().envs(env.iter().copied()).status().unwrap();
+        assert!(status.success());
+    }
+
     /// [`Self::start`] with its output appended to `supervisor.log`, as Stack starts one.
     fn start_logged(&self) {
         let bin = std::env::var("STACK_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_stack").to_string());
@@ -404,6 +411,23 @@ fn output_is_kept_per_service_with_when_each_line_was_read() {
     lines.sort_by_key(|(_, l)| *l);
     assert_eq!(lines.iter().map(|(_, l)| *l).collect::<Vec<_>>(), ["err", "out"]);
     assert!(lines.iter().all(|(t, _)| *t >= before), "{text}");
+    sup.shutdown();
+}
+
+/// A service that prints why and exits at once has that output in its log by the time the state
+/// records its exit, however slowly the log is written: `stack up` reads the exit, then the
+/// log, to report why the service did not start. The writer is slowed (a debug-build hook) far
+/// past the moment the exit is reaped, so a supervisor that recorded the exit first is caught
+/// every time.
+#[test]
+fn a_services_output_is_in_its_log_before_its_exit_is_recorded() {
+    let sup = Supervisor::new();
+    sup.spec(json!({ "db": sup.service("echo 'the store entry has no bin/initdb' >&2; exit 1") }), false);
+    sup.start_with(&[("STACK_TEST_LOG_WRITE_DELAY_MS", "400")]);
+    let state = sup.until(10, "db's exit is recorded", |s| s["services"]["db"]["exit"].is_string());
+    let log = fs::read_to_string(sup.path().join("logs/db.log")).unwrap_or_default();
+    assert_eq!(state["services"]["db"]["exit"], "exit code 1", "{state}");
+    assert!(log.contains(" the store entry has no bin/initdb\n"), "the exit was recorded before the output was written: {log:?}");
     sup.shutdown();
 }
 
