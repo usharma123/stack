@@ -306,8 +306,9 @@ checkout that runs Valkey (`snapshot_incompatible`).
 
 ### Data from Stack 0.1
 
-Stack 0.1 kept preset data in the state directory of the tool it ran services with, not under
-`$STACK_STATE_DIR`. Stack 0.2 still finds that data (through its own data record, the session's
+A checkout an older Stack ran may keep its preset data where the presets of the tool Stack 0.1
+used created it, in that tool's state directory, not under `$STACK_STATE_DIR`. Stack 0.2 still
+finds that data (through its own data record, the session's
 record, or that tool's state for the checkout's path), but treats it as read-only: it never
 starts a service on it, writes into it, moves it or removes it.
 
