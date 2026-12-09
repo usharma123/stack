@@ -252,18 +252,19 @@ fn tool_specs(tools: &IndexMap<String, toml::Value>, origin: &str) -> Result<Ind
     tools.iter().map(|(name, value)| Ok((name.clone(), ToolSpec::parse(name, value, origin)?))).collect()
 }
 
-/// Options that only take effect together with another tool. mise ignores `mr_boxington`
-/// unless Mr Boxington is among the active tools, and the user asked for caching.
+/// The 0.1.x build-cache option ([`tool::CACHE_WRAPPER_OPTION`]) took effect only with Mr
+/// Boxington among the tools; a stack that sets it without is refused for that reason, as it was
+/// before `check_native` refused the option itself.
 fn validate_tool_options(out: &Composed) -> Result<()> {
-    let has_mbx = out.tools.keys().any(|name| tool::is_mr_boxington(name));
-    if let Some((name, e)) = out.tools.iter().find(|(_, e)| e.value.mr_boxington()) {
+    let has_mbx = out.tools.keys().any(|name| tool::is_cache_wrapper(name));
+    if let Some((name, e)) = out.tools.iter().find(|(_, e)| e.value.wraps_cargo()) {
         if !has_mbx {
             return Err(StackError::new(
                 "invalid_tool",
                 format!("tools.{name} ({}) sets mr_boxington, but no layer adds Mr Boxington; mise requires mr-boxington in the active tools", e.origin),
             )
             .hint("add `mbx = \"<version>\"` to [tools], or use the rust-mbx bundle")
-            .with_detail(json!({ "tool": name, "origin": e.origin, "option": tool::MR_BOXINGTON })));
+            .with_detail(json!({ "tool": name, "origin": e.origin, "option": tool::CACHE_WRAPPER_OPTION })));
         }
     }
     Ok(())

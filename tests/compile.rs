@@ -1037,7 +1037,7 @@ fn layers_that_disagree_on_an_option_conflict_until_overridden() {
     let report = sb.compile(&root, Mode::UseLock).unwrap();
     let rust = &report.stack.tools["rust"];
     assert_eq!((rust.origin.as_str(), rust.value.version.as_str()), ("override", "1.92"));
-    assert!(!rust.value.mr_boxington());
+    assert!(!rust.value.wraps_cargo());
     let record = report.stack.overrides.iter().find(|o| o.key == "rust").unwrap();
     assert_eq!(record.replaced, ["bundle:rust-mbx", "project"]);
     assert_eq!(resolved(&report, "rust"), "1.92.0");

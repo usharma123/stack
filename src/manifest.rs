@@ -218,7 +218,7 @@ pub struct SkillsConfig {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LockSettings {
-    /// mise platform names (`macos-arm64`, `linux-x64`), or `current`.
+    /// Platform names (`macos-arm64`, `linux-x64`), or `current`.
     #[serde(default)]
     pub platforms: Option<Vec<String>>,
     /// `best-effort` (default) or `required`.
@@ -267,16 +267,15 @@ impl Service {
                 format!("service '{name}' in {origin} must set exactly one of `preset` or `run`"),
             ));
         }
-        // A preset service's version becomes a `[tools]` version mise renders as a template
-        // wherever it loads the config (resolution and locking included), so it must be literal
-        // like any tool request. The preset is a name, rendered beside it.
+        // A preset service's version is a version request, literal like any tool's (see
+        // `tool::TEMPLATE`); the preset is a name.
         for (field, value) in [("version", &self.version), ("preset", &self.preset)] {
             if value.as_deref().is_some_and(crate::tool::templated) {
                 return Err(StackError::new(
                     "invalid_service",
                     format!("service '{name}' in {origin}: `{field}` must not contain template syntax (`{{{{`, `{{%` or `{{#`)"),
                 )
-                .hint("mise evaluates templates in tool versions; write the literal version request")
+                .hint("Stack does not evaluate templates in versions; write the literal version request")
                 .with_detail(serde_json::json!({ "service": name, "origin": origin, "field": field })));
             }
         }
@@ -813,13 +812,12 @@ mod tests {
     fn toml_1_1_syntax_reads_in_projects_and_bundles() {
         // Multi-line inline tables with a trailing comma, and the `\e` and `\xHH` escapes. A
         // file that uses them cannot be read by Stack 0.1.27 or older.
-        let tables = "[tools]\nrust = {\n  version = \"1.93\",\n  mr_boxington = true,\n}\n[env]\nESC = \"\\e[0m\"\nHEX = \"\\x41\\x7f\"\n";
+        let tables = "[tools]\nrust = {\n  version = \"1.93\",\n  strip = 1,\n}\n[env]\nESC = \"\\e[0m\"\nHEX = \"\\x41\\x7f\"\n";
         let project: ProjectManifest = parse(tables).unwrap();
         let bundle: BundleManifest = parse_untrusted(&format!("[bundle]\nname = 'b'\n{tables}")).unwrap();
         for (tools, env) in [(&project.tools, &project.env), (&bundle.tools, &bundle.env)] {
-            let rust = crate::tool::ToolSpec::parse("rust", &tools["rust"], "stack.toml").unwrap();
-            assert_eq!(rust.version, "1.93");
-            assert_eq!(rust.options.get("mr_boxington"), Some(&crate::tool::OptionValue::Bool(true)));
+            assert_eq!(tools["rust"]["version"].as_str(), Some("1.93"));
+            assert_eq!(tools["rust"]["strip"].as_integer(), Some(1));
             assert_eq!(env["ESC"], "\u{1b}[0m");
             assert_eq!(env["HEX"], "A\u{7f}");
         }
