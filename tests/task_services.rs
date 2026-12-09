@@ -1,0 +1,436 @@
+#![cfg(unix)]
+//! `[tasks.<name>].services` on `stack run` and MCP `stack_run`: omitted, every service must
+//! verify; `[]`, none; a list, exactly those, without their `depends_on`. A service the task does
+//! not require runs it either way, with that service's endpoints withheld while it is
+//! unverified. A task refused for a required service installs nothing first.
+
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fs;
+use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+use tempfile::TempDir;
+
+#[path = "support/python.rs"]
+mod python;
+
+/// The provider as Stack drives it: answers from files a test writes under `$REVIEW_FIXTURE`.
+const FAKE_PROVIDER: &str = include_str!("fakes/mise.sh");
+/// fnox, installed under `installs/fnox/<version>/bin` (see the secret grant test).
+const FAKE_FNOX: &str = include_str!("fakes/fnox.sh");
+
+const UNVERIFIED: &str = "unverified.stack.invalid";
+
+/// A service that runs until stopped, recording that it started; the test listens on its port.
+fn sleeper(name: &str) -> String {
+    format!(r#"touch "$REVIEW_FIXTURE/started-{name}"; exec sleep 600"#)
+}
+
+/// `db`, and `api` that depends on it, with a task for each way of declaring `services`. The
+/// project pins a release and a `ref:` tool, neither installed.
+fn bundle() -> String {
+    format!(
+        "[bundle]\nname='test'\n\
+         [services.db]\nrun='''{}'''\n\
+         [services.api]\nrun='''{}'''\ndepends_on=['db']\n\
+         [tasks.every]\nrun='''{PRINT}'''\n\
+         [tasks.none]\nrun='''{PRINT}'''\nservices=[]\n\
+         [tasks.api]\nrun='''{PRINT}'''\nservices=['api']\n\
+         [tasks.db]\nrun='''{PRINT}'''\nservices=['db']\n",
+        sleeper("db"),
+        sleeper("api"),
+    )
+}
+
+const PRINT: &str = r#"for v in API_URL DB_URL STACK_UNVERIFIED STACK_SESSION; do eval "printf '%s=%s\n' $v \"\${$v-ABSENT}\""; done"#;
+
+struct Fixture {
+    dir: TempDir,
+}
+
+impl Fixture {
+    fn new(bundle: &str, project: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["bin", "bundle", "app"] {
+            fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        fs::write(dir.path().join("bundle/bundle.toml"), bundle).unwrap();
+        fs::write(dir.path().join("app/stack.toml"), format!("[[use]]\nbundle='path:../bundle'\n{project}")).unwrap();
+        fs::write(dir.path().join("daemons.json"), "[]").unwrap();
+        let path = format!("{}:{}", dir.path().join("bin").display(), std::env::var("PATH").unwrap());
+        fs::write(dir.path().join("env.json"), json!({ "PATH": path }).to_string()).unwrap();
+        write_exe(&dir.path().join("bin/mise"), FAKE_PROVIDER);
+        let fixture = Self { dir };
+        fixture.ok(&["compile"]);
+        fixture
+    }
+
+    fn app(&self) -> PathBuf {
+        self.dir.path().join("app")
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        self.command_at(&self.app(), args)
+    }
+
+    fn command_at(&self, dir: &Path, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_stack"));
+        command
+            .args(["-C", dir.to_str().unwrap()])
+            .args(args)
+            .env("PATH", format!("{}:{}", self.dir.path().join("bin").display(), std::env::var("PATH").unwrap()))
+            .env("REVIEW_FIXTURE", self.dir.path())
+            .env("REVIEW_PYTHON", python::python())
+            .env("STACK_STATE_DIR", self.dir.path().join("state"))
+            .env("STACK_CACHE_DIR", self.dir.path().join("cache"))
+            .env_remove("STACK_SESSION")
+            .env_remove("STACK_UNVERIFIED");
+        command
+    }
+
+    fn ok(&self, args: &[&str]) -> Output {
+        let out = self.command(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {} {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        out
+    }
+
+    fn port(&self, service: &str) -> u16 {
+        let inspect = json_result(&self.ok(&["inspect", "--json"]));
+        u16::try_from(inspect["data"]["ports"][service].as_u64().expect("port assigned")).unwrap()
+    }
+
+    /// What the provider's environment holds besides PATH (the fake answers from `env.json`).
+    fn set_env(&self, vars: &[(&str, String)]) {
+        let mut env: serde_json::Map<String, Value> = serde_json::from_slice(&fs::read(self.dir.path().join("env.json")).unwrap()).unwrap();
+        env.retain(|k, _| k == "PATH");
+        for (k, v) in vars {
+            env.insert(k.to_string(), json!(v));
+        }
+        fs::write(self.dir.path().join("env.json"), Value::Object(env).to_string()).unwrap();
+    }
+
+    /// `stack up`, listening on each service's port once it has started (a port taken before
+    /// would be a conflict). The listeners are the services' readiness: drop one to make its
+    /// service unverified.
+    fn up(&self, services: &[&str]) -> BTreeMap<String, TcpListener> {
+        let ports: Vec<(String, u16)> = services.iter().map(|s| (s.to_string(), self.port(s))).collect();
+        let up = self.command(&["up", "--json"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let mut listeners = BTreeMap::new();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while listeners.len() < ports.len() {
+            assert!(Instant::now() < deadline, "services never started: {listeners:?}");
+            for (service, port) in &ports {
+                if !listeners.contains_key(service) && self.dir.path().join(format!("started-{service}")).exists() {
+                    listeners.insert(service.clone(), TcpListener::bind(("127.0.0.1", *port)).unwrap());
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let out = up.wait_with_output().unwrap();
+        assert!(out.status.success(), "{} {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        listeners
+    }
+
+    fn provider_log(&self) -> String {
+        fs::read_to_string(self.dir.path().join("mise.log")).unwrap_or_default()
+    }
+
+    /// Installer calls made since the provider log was `before` bytes long.
+    fn installs_since(&self, before: usize) -> Vec<String> {
+        self.provider_log()[before..].lines().filter(|l| l.starts_with("install")).map(|l| l.trim().to_string()).collect()
+    }
+
+    /// One `stack mcp` session; each call's tool envelope, in order.
+    fn mcp(&self, calls: &[(&str, Value)], caller: &[(&str, &str)]) -> Vec<Value> {
+        let mut input = json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}).to_string();
+        input.push('\n');
+        for (i, (name, args)) in calls.iter().enumerate() {
+            let mut args = args.clone();
+            args["dir"] = json!(self.app());
+            input.push_str(&format!("{}\n", json!({"jsonrpc":"2.0","id":i + 1,"method":"tools/call","params":{"name":name,"arguments":args}})));
+        }
+        let mut child = self
+            .command(&["mcp"])
+            .envs(caller.iter().copied())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        use std::io::Write;
+        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "MCP server failed: {}", String::from_utf8_lossy(&out.stderr));
+        let responses: Vec<Value> = String::from_utf8_lossy(&out.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        (1..=calls.len()).map(|id| responses.iter().find(|r| r["id"] == id).unwrap()["result"]["structuredContent"].clone()).collect()
+    }
+
+    /// `stack run <task>` three ways (plain CLI, CLI `--json`, MCP `stack_run`), each with the
+    /// caller's `env`: what the task printed, which must agree, and the JSON results.
+    fn run_everywhere(&self, task: &str, caller: &[(&str, &str)]) -> (BTreeMap<String, String>, Vec<Value>) {
+        let plain = self.command(&["run", task]).envs(caller.iter().copied()).output().unwrap();
+        assert!(plain.status.success(), "plain {task}: {} {}", String::from_utf8_lossy(&plain.stdout), String::from_utf8_lossy(&plain.stderr));
+        let seen = printed(&String::from_utf8_lossy(&plain.stdout));
+        let cli = json_result(&self.command(&["--json", "run", task]).envs(caller.iter().copied()).output().unwrap());
+        let mcp = self.mcp(&[("stack_run", json!({ "task": task }))], caller).remove(0);
+        for (route, result) in [("cli", &cli), ("mcp", &mcp)] {
+            assert_eq!(result["data"]["exit_code"], 0, "{route} {task}: {result}");
+            let theirs = printed(result["data"]["stdout"].as_str().unwrap());
+            // A session id is the same; nothing else differs between routes.
+            assert_eq!(theirs, seen, "{route} {task}");
+        }
+        (seen, vec![cli, mcp])
+    }
+
+    /// `stack run <task>` on the CLI (`--json`, exit 70) and over MCP, both refused with
+    /// `service_unavailable`: the error of each.
+    fn refused_everywhere(&self, task: &str) -> Vec<Value> {
+        let out = self.command(&["--json", "run", task]).output().unwrap();
+        assert_eq!(out.status.code(), Some(70), "{task}: {}", String::from_utf8_lossy(&out.stdout));
+        let cli = json_result(&out)["error"].clone();
+        let mcp = self.mcp(&[("stack_run", json!({ "task": task }))], &[]).remove(0)["error"].clone();
+        for (route, error) in [("cli", &cli), ("mcp", &mcp)] {
+            assert_eq!(error["code"], "service_unavailable", "{route} {task}: {error}");
+            assert_eq!(error["retryable"], false, "{route} {task}: {error}");
+        }
+        vec![cli, mcp]
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        if self.app().join(".stack/session.json").exists() {
+            let _ = self.command(&["down"]).output();
+        }
+    }
+}
+
+fn write_exe(path: &Path, script: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, script).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn json_result(out: &Output) -> Value {
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {} {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+}
+
+fn printed(stdout: &str) -> BTreeMap<String, String> {
+    stdout.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect()
+}
+
+fn services_of(error: &Value) -> Vec<&str> {
+    error["details"].as_array().unwrap().iter().map(|d| d["service"].as_str().unwrap()).collect()
+}
+
+/// A fixture of [`bundle`] whose provider environment carries both services' URLs.
+fn endpoints_fixture(project: &str) -> (Fixture, String, String) {
+    let fixture = Fixture::new(&bundle(), project);
+    let (api, db) = (format!("http://127.0.0.1:{}/", fixture.port("api")), format!("http://127.0.0.1:{}/", fixture.port("db")));
+    fixture.set_env(&[("API_URL", api.clone()), ("DB_URL", db.clone())]);
+    (fixture, api, db)
+}
+
+#[test]
+fn a_task_runs_once_the_services_it_requires_verify_and_withholds_the_rest() {
+    let (fixture, api, db) = endpoints_fixture("");
+    let poisoned = |url: &str| url.replace("127.0.0.1", UNVERIFIED);
+
+    // Nothing started. A task that requires nothing runs, every endpoint withheld; on the
+    // terminal it is told which, as `stack exec` tells it.
+    let (seen, results) = fixture.run_everywhere("none", &[]);
+    assert_eq!(seen["API_URL"], poisoned(&api));
+    assert_eq!(seen["DB_URL"], poisoned(&db));
+    assert_eq!(seen["STACK_UNVERIFIED"], "db,api");
+    assert_eq!(seen["STACK_SESSION"], "ABSENT");
+    for result in &results {
+        assert_eq!(result["data"]["unverified"], json!(["db", "api"]), "{result}");
+    }
+    let stderr = String::from_utf8_lossy(&fixture.command(&["run", "none"]).output().unwrap().stderr).into_owned();
+    assert!(stderr.contains("stack: not verified: db, api ("), "{stderr}");
+    // The others are refused, each naming only what it requires.
+    for (task, required) in [("every", vec!["db", "api"]), ("api", vec!["api"]), ("db", vec!["db"])] {
+        for error in fixture.refused_everywhere(task) {
+            assert_eq!(services_of(&error), required, "{task}: {error}");
+        }
+    }
+
+    // Both verified, then `db` is not: `api` is required alone, without its `depends_on`.
+    let mut listeners = fixture.up(&["db", "api"]);
+    let session: Value = serde_json::from_slice(&fs::read(fixture.app().join(".stack/session.json")).unwrap()).unwrap();
+    let session = session["id"].as_str().unwrap().to_string();
+    let (seen, _) = fixture.run_everywhere("every", &[]);
+    assert_eq!((seen["API_URL"].as_str(), seen["DB_URL"].as_str(), seen["STACK_UNVERIFIED"].as_str()), (api.as_str(), db.as_str(), "ABSENT"));
+    drop(listeners.remove("db"));
+    let (seen, results) = fixture.run_everywhere("api", &[]);
+    assert_eq!(seen["API_URL"], api, "the required service's endpoint is passed through");
+    assert_eq!(seen["DB_URL"], poisoned(&db), "an unrequired unverified service is withheld");
+    assert_eq!(seen["STACK_UNVERIFIED"], "db");
+    assert_eq!(seen["STACK_SESSION"], session, "the session is still the task's");
+    for result in &results {
+        assert_eq!(result["data"]["unverified"], json!(["db"]), "{result}");
+    }
+    // A verified service the task does not require keeps its endpoint.
+    let (seen, _) = fixture.run_everywhere("none", &[]);
+    assert_eq!((seen["API_URL"].as_str(), seen["DB_URL"].as_str()), (api.as_str(), poisoned(&db).as_str()));
+    for task in ["every", "db"] {
+        for error in fixture.refused_everywhere(task) {
+            assert_eq!(services_of(&error), ["db"], "{task}: only the required service that is down: {error}");
+        }
+    }
+}
+
+#[test]
+fn a_task_refused_for_a_required_service_installs_no_pin_and_no_ref_tool() {
+    let (fixture, _, _) = endpoints_fixture("[tools]\njq = '1.7.1'\nreftool = 'ref:main'\n");
+    let dir = fixture.dir.path();
+    for task in ["every", "api", "db"] {
+        let before = fixture.provider_log().len();
+        fixture.refused_everywhere(task);
+        assert_eq!(fixture.installs_since(before), Vec::<String>::new(), "{task}: nothing is installed");
+        let asked = fs::read_to_string(dir.join("ls.log")).unwrap_or_default();
+        assert!(!asked.contains("reftool"), "{task}: the ref is not looked up: {asked}");
+        assert!(!dir.join("installed").exists(), "{task}");
+    }
+    // A task that requires nothing installs both before it runs.
+    let before = fixture.provider_log().len();
+    let out = fixture.command(&["--json", "run", "none"]).output().unwrap();
+    assert_eq!(json_result(&out)["data"]["exit_code"], 0, "{}", json_result(&out));
+    let installs = fixture.installs_since(before);
+    assert!(installs.iter().any(|l| l.contains("jq")), "{installs:?}");
+    assert!(installs.iter().any(|l| l.contains("reftool")), "{installs:?}");
+}
+
+/// A checkout with no session of its own, run from a shell that loaded another checkout's
+/// environment: a task that requires nothing gets none of the other checkout's endpoints or
+/// session.
+#[test]
+fn a_task_that_requires_nothing_withholds_another_checkouts_endpoints() {
+    let (fixture, api, db) = endpoints_fixture("");
+    let _listeners = fixture.up(&["db", "api"]);
+    let env = json_result(&fixture.ok(&["env", "--json"]));
+    let loaded = &env["data"]["env"];
+    let session = loaded["STACK_SESSION"].as_str().expect("a session").to_string();
+    assert_eq!((loaded["API_URL"].as_str(), loaded["DB_URL"].as_str()), (Some(api.as_str()), Some(db.as_str())));
+
+    let other = fixture.dir.path().join("other");
+    fs::create_dir(&other).unwrap();
+    fs::copy(fixture.app().join("stack.toml"), other.join("stack.toml")).unwrap();
+    let out = fixture.command_at(&other, &["compile"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let caller = [("API_URL", api.as_str()), ("DB_URL", db.as_str()), ("STACK_SESSION", session.as_str()), ("STACK_UNVERIFIED", "")];
+    let out = fixture.command_at(&other, &["--json", "run", "none"]).envs(caller).output().unwrap();
+    let result = json_result(&out);
+    assert_eq!(result["data"]["exit_code"], 0, "{result}");
+    let seen = printed(result["data"]["stdout"].as_str().unwrap());
+    for var in ["API_URL", "DB_URL"] {
+        assert!(seen[var].contains(UNVERIFIED), "{var}: {seen:?}");
+        assert!(!seen[var].contains("127.0.0.1"), "{var}: {seen:?}");
+    }
+    assert_eq!(seen["STACK_SESSION"], "ABSENT", "{seen:?}");
+    assert_eq!(seen["STACK_UNVERIFIED"], "db,api", "{seen:?}");
+}
+
+/// A `stack run` started while another command holds the project lock; killed if the test
+/// fails before it finishes.
+struct Queued(Option<std::process::Child>);
+
+impl Queued {
+    fn start(mut command: Command) -> Self {
+        let child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        thread::sleep(Duration::from_millis(750));
+        let mut queued = Self(Some(child));
+        assert!(queued.0.as_mut().unwrap().try_wait().unwrap().is_none(), "the run must wait for the held project lock");
+        queued
+    }
+
+    fn finish(mut self) -> Output {
+        let mut child = self.0.take().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("the queued run did not finish once the lock was released");
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        child.wait_with_output().unwrap()
+    }
+}
+
+impl Drop for Queued {
+    fn drop(&mut self) {
+        if let Some(child) = self.0.as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// The requirement is read from the compile that plans the task, under the project lock: a
+/// `services` list edited while the run waits for that lock decides.
+#[test]
+fn a_services_list_edited_while_the_run_waits_for_the_lock_decides() {
+    let fixture = Fixture::new(&format!("[bundle]\nname='test'\n[services.web]\nrun='''{}'''\n", sleeper("web")), "[tasks.t]\nrun='touch ran'\n");
+    let app = fixture.app().canonicalize().unwrap();
+    let edit = |services: &str| format!("[[use]]\nbundle='path:../bundle'\n[tasks.t]\nrun='touch ran'\n{services}");
+    for (services, runs) in [("services = []\n", true), ("services = ['web']\n", false)] {
+        fs::write(app.join("stack.toml"), edit(if runs { "" } else { "services = []\n" })).unwrap();
+        fixture.ok(&["compile"]);
+        let _ = fs::remove_file(app.join("ran"));
+        let held = stack::state::project_lock(&fixture.dir.path().join("state"), &app).unwrap();
+        let queued = Queued::start(fixture.command(&["--json", "run", "t"]));
+        fs::write(app.join("stack.toml"), edit(services)).unwrap();
+        drop(held);
+        let result = json_result(&queued.finish());
+        if runs {
+            assert_eq!(result["data"]["exit_code"], 0, "{services}: {result}");
+            assert!(app.join("ran").exists(), "{services}");
+        } else {
+            assert_eq!(result["error"]["code"], "service_unavailable", "{services}: {result}");
+            assert!(!app.join("ran").exists(), "{services}");
+        }
+    }
+}
+
+/// A task's secret grant cannot replace the withheld endpoint of a service it does not
+/// require: fnox's removal of the Postgres variables is refused and reported, and the grant
+/// still reaches the task.
+#[test]
+fn a_secret_grant_never_replaces_a_withheld_endpoint_of_an_unrequired_service() {
+    let root_project = "[tools]\nfnox = \"1.39.0\"\n[services.db]\npreset = 'postgres'\nversion = '17'\n\
+                        [tasks.t]\nrun = 'env | sort'\nservices = []\nsecrets = ['DEPLOY_KEY']\n";
+    let fixture = Fixture::new("[bundle]\nname='test'\n", root_project);
+    let root = fixture.dir.path();
+    let install = root.join("installs/fnox/1.39.0");
+    write_exe(&install.join("bin/fnox"), FAKE_FNOX);
+    let rows = json!([{ "version": "1.39.0", "install_path": install, "installed": true, "active": true }]);
+    fs::write(root.join("ls.json"), rows.to_string()).unwrap();
+    let path = format!("{}:{}:{}", install.join("bin").display(), root.join("bin").display(), std::env::var("PATH").unwrap());
+    fs::write(root.join("env.json"), json!({ "PATH": path }).to_string()).unwrap();
+    fixture.ok(&["compile"]);
+    fixture.ok(&["install"]);
+
+    let caller = [("DATABASE_URL", "postgresql://u@127.0.0.1:5432/db")];
+    let cli = json_result(&fixture.command(&["--json", "run", "t"]).envs(caller).output().unwrap());
+    let mcp = fixture.mcp(&[("stack_run", json!({ "task": "t" }))], &caller).remove(0);
+    for (route, result) in [("cli", &cli), ("mcp", &mcp)] {
+        let data = &result["data"];
+        assert_eq!(data["exit_code"], 0, "{route}: {result}");
+        assert_eq!(data["secrets"], json!(["DEPLOY_KEY"]), "{route}: {result}");
+        let stdout = data["stdout"].as_str().unwrap();
+        assert!(stdout.contains("\nDEPLOY_KEY=[redacted:DEPLOY_KEY]\n"), "{route}: {stdout}");
+        assert!(stdout.contains(&format!("\nPGHOST={UNVERIFIED}\n")), "{route}: {stdout}");
+        assert!(stdout.contains(&format!("\nDATABASE_URL=postgresql://u@{UNVERIFIED}:5432/")), "{route}: {stdout}");
+        assert!(stdout.contains("\nSTACK_UNVERIFIED=db\n"), "{route}: {stdout}");
+        let warnings: Vec<&str> = data["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap()).collect();
+        for name in ["PGHOST", "DATABASE_URL"] {
+            assert!(warnings.contains(&format!("fnox asked to remove {name}; kept").as_str()), "{route} {name}: {warnings:?}");
+        }
+    }
+}

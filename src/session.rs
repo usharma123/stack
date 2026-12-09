@@ -4913,8 +4913,10 @@ pub fn plan_env(ctx: &Ctx) -> Result<ExecPlan> {
     plan(ctx, Target::Command { cmd: &["sh".to_string()], require: &Require::Nothing, grant: &Grant::default(), register: false })
 }
 
-/// A declared task, planned with every service required, whatever its `services` list. Its
-/// body runs as Stack's task runner builds it (see [`crate::runtime::task`]): in `sh` or as a
+/// A declared task, planned with the services its `services` list requires: every service when
+/// the list is omitted, none when it is `[]`, exactly those listed otherwise (a listed service's
+/// `depends_on` is not added). A required service that does not verify refuses the task before
+/// anything is installed; any other unverified service has its endpoints withheld. Its body runs as Stack's task runner builds it (see [`crate::runtime::task`]): in `sh` or as a
 /// shebang script, never through the provider.
 ///
 /// The task is granted exactly the secrets it declares, read from the same compile, under the
@@ -5011,7 +5013,7 @@ fn plan(ctx: &Ctx, target: Target<'_>) -> Result<ExecPlan> {
         }
     };
     timings.mark("compile");
-    let all = Require::All;
+    let task_require;
     let task_grant;
     let task_args: Vec<String>;
     let mut task_program = None;
@@ -5027,8 +5029,12 @@ fn plan(ctx: &Ctx, target: Target<'_>) -> Result<ExecPlan> {
             task_args = command.args;
             task_script = command.script;
             task_grant = Grant { keys: task.value.secrets.clone(), captured };
-            // Every service, whatever the task's `services` lists, as `stack run` promises.
-            (task_args.as_slice(), &all, &task_grant, secrets::Origin::Task(name))
+            task_require = match &task.value.services {
+                None => Require::All,
+                Some(services) if services.is_empty() => Require::Nothing,
+                Some(services) => Require::Only(services.clone()),
+            };
+            (task_args.as_slice(), &task_require, &task_grant, secrets::Origin::Task(name))
         }
     };
     secrets::validate(&grant.keys, &report.stack, origin)?;
@@ -5096,15 +5102,22 @@ fn plan(ctx: &Ctx, target: Target<'_>) -> Result<ExecPlan> {
         .filter(|c| !c.ready && required.contains(&&c.service))
         .map(|c| json!({ "service": c.service, "reason": c.reason }))
         .collect();
+    // Before a task installs anything: a task refused for a required service that is down
+    // installs neither its missing pins nor its `ref:` tools.
+    if !unavailable.is_empty() {
+        return Err(StackError::new(
+            "service_unavailable",
+            format!("{} required service(s) not verified", unavailable.len()),
+        )
+        .hint("run `stack up`, or `stack status` to see why")
+        .details(unavailable));
+    }
     // Under the lock, against what this compile wrote and the stack.lock it validated.
     if let Target::Task { .. } = target {
-        // A `ref:` request is no pin, so nothing above asked about it; `mise run` installed
-        // one that was missing before a task started, and so does Stack, but not for a task
-        // refused below for a service that is down.
+        // A `ref:` request is no pin, so nothing above asked about it; a missing one is
+        // installed before the task starts.
         let mut missing = missing;
-        if unavailable.is_empty() {
-            missing.extend(scratch::not_installed(&ctx.cache, &ref_requests(&report))?);
-        }
+        missing.extend(scratch::not_installed(&ctx.cache, &ref_requests(&report))?);
         if !missing.is_empty() {
             install_task_tools(ctx, &report, &missing)?;
             // A pin's directory joins the provider's PATH only once it is installed, and a
@@ -5113,15 +5126,6 @@ fn plan(ctx: &Ctx, target: Target<'_>) -> Result<ExecPlan> {
             env = provider_env(ctx, &report)?;
             timings.mark("env");
         }
-    }
-
-    if !unavailable.is_empty() {
-        return Err(StackError::new(
-            "service_unavailable",
-            format!("{} required service(s) not verified", unavailable.len()),
-        )
-        .hint("run `stack up`, or `stack status` to see why")
-        .details(unavailable));
     }
 
     // Unsetting is not enough: apps often fall back to a default like localhost:5432, which may
