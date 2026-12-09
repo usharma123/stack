@@ -431,6 +431,51 @@ fn a_services_output_is_in_its_log_before_its_exit_is_recorded() {
     sup.shutdown();
 }
 
+/// A helper a service starts in a session of its own, keeping the service's output open (as a
+/// short-lived helper of a real service does) after the service ends; its pid in
+/// `$OUT/helper-<n>`. Python, whose environment macOS shows (see [`STUBBORN`]).
+const HELPER: &str = r#""$PY" -c 'import os,sys,time; os.setsid(); open(os.environ["OUT"]+"/helper-"+sys.argv[1],"w").write(str(os.getpid())); time.sleep(60)'"#;
+
+/// The helpers' pids, ended when dropped.
+struct Helpers(Vec<u32>);
+
+impl Drop for Helpers {
+    fn drop(&mut self) {
+        self.0.iter().for_each(|pid| end(*pid));
+    }
+}
+
+/// Many services whose helpers keep their output open stop within a stop's deadline: during a
+/// shutdown the supervisor waits on no service's output (its log writers are drained, bounded,
+/// before it exits). Waiting a second on each, one after another, kept `down` past its 15s.
+#[test]
+fn helpers_holding_output_open_never_hold_up_a_shutdown() {
+    let sup = Supervisor::new();
+    let services: serde_json::Map<String, Value> = (0..17).map(|i| (format!("s{i}"), sup.service(&format!("{HELPER} {i} & exec sleep 600")))).collect();
+    sup.spec(Value::Object(services), false);
+    sup.start();
+    let _helpers = Helpers((0..17).map(|i| sup.file_pid(&format!("helper-{i}"))).collect());
+    sup.until(10, "every service runs", |s| (0..17).all(|i| s["services"][format!("s{i}")]["status"] == "running"));
+    let asked = Instant::now();
+    sup.shutdown();
+    assert!(asked.elapsed() < Duration::from_secs(5), "the shutdown took {:?}", asked.elapsed());
+}
+
+/// Services that exit on their own together, their helpers keeping the output open, share one
+/// bounded wait for it before their exits are recorded, not one each.
+#[test]
+fn exits_reaped_together_share_one_bounded_wait_for_their_output() {
+    let sup = Supervisor::new();
+    let services: serde_json::Map<String, Value> = (0..6).map(|i| (format!("s{i}"), sup.service(&format!("{HELPER} {i} & sleep 0.5; exit 1")))).collect();
+    sup.spec(Value::Object(services), false);
+    sup.start();
+    let _helpers = Helpers((0..6).map(|i| sup.file_pid(&format!("helper-{i}"))).collect());
+    let started = Instant::now();
+    sup.until(20, "every exit is recorded", |s| (0..6).all(|i| s["services"][format!("s{i}")]["exit"].is_string()));
+    assert!(started.elapsed() < Duration::from_secs(4), "the exits took {:?} to be recorded", started.elapsed());
+    sup.shutdown();
+}
+
 /// End a process the test started (through the supervisor) that a test expects to survive.
 fn end(pid: u32) {
     unsafe { libc::kill(pid as i32, libc::SIGKILL) };

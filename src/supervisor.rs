@@ -1950,13 +1950,21 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
         // Exits first, so a stop or start below sees them. A leader that exited is killed with
         // its group while it is still unreaped, and only then reaped.
         let exited: Vec<String> = live.iter().filter(|(_, l)| has_exited(l.process.pid)).map(|(n, _)| n.clone()).collect();
+        // A service that ended on its own (one that failed to start, say) has its output in
+        // the log before its exit is in the state, so whoever reads the exit reads why with it.
+        // Reaping killed its group, so its output is closed unless a process of another session
+        // holds it: the exits reaped together share one bounded wait, and while anything is
+        // being stopped (a shutdown included) none is waited for, so no stop runs past its
+        // deadline on a pipe a surviving process holds. The writers are drained before the
+        // supervisor exits.
+        let stopping = shutting || live.values().any(|l| l.stopping.is_some());
+        let output_until = now + OUTPUT_WRITTEN_WAIT;
         for name in exited {
             let l = live.shift_remove(&name).expect("listed");
             let how = finish(l.process.pid);
-            // Its output in the log before its exit in the state: whoever reads the exit reads
-            // why with it. Reaping killed its group, so its output is closed unless a process of
-            // another session holds it.
-            let _ = l.output.recv_timeout(OUTPUT_WRITTEN_WAIT);
+            if !stopping {
+                let _ = l.output.recv_timeout(output_until.saturating_duration_since(Instant::now()));
+            }
             let was_stopping = l.stopping.is_some();
             orphan_probes.extend(l.probe.map(|(pid, _)| pid));
             let retries = spec.services.get(&name).map_or(0, |s| s.retries);
@@ -2432,10 +2440,12 @@ impl PartialEq for Written {
 
 impl Eq for Written {}
 
-/// How long the supervisor waits, once a service process is reaped, for the log to hold its
-/// output before it records how the process ended. A command that finds the exit recorded then
-/// reads the output with it (`stack up`'s report of a service that exited at once). Bounded,
-/// because a process the service started in a session of its own can keep the output open.
+/// How long the supervisor waits, once service processes that ended on their own are reaped,
+/// for the log to hold their output before it records how they ended: once for all reaped
+/// together, and not at all while a stop is in progress (see [`supervise`]). A command that
+/// finds the exit recorded then reads the output with it (`stack up`'s report of a service that
+/// exited at once). Bounded, because a process the service started in a session of its own can
+/// keep the output open.
 const OUTPUT_WRITTEN_WAIT: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
