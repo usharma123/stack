@@ -7,8 +7,8 @@
 \* second Postgres service `pg2` that another layer declares. Stack's commands are serialized by
 \* the project lock: `up` (start, then a verification loop that keeps each passing check), `down`
 \* and one action per planned surface (status, env, exec without --require, exec --require pg,
-\* exec --require-all, run), each of which compiles, checks every service live and builds the
-\* command's environment in one step. Between any two steps the machine can kill a service, let
+\* exec --require-all, and run of a task whose `services` is [], ["pg"] or omitted), each of
+\* which compiles, checks every service live and builds the command's environment in one step. Between any two steps the machine can kill a service, let
 \* another program take its port, replace a process outside Stack's lifecycle commands, or the
 \* project can edit its configuration. Each surface runs with a caller environment of its own.
 \*
@@ -26,7 +26,9 @@ All == {"pg", "rd", "pg2"}
 Postgres(s) == s # "rd"
 Gens == {"a", "b", "c"}          \* a: as compiled; b: [env] PGPORT names another port; c: [env] DATABASE_URL names another server
 Callers == {"clean", "hostaddr", "stale"}
-Surfaces == {"status", "env", "exec", "execPg", "execAll", "run"}
+Surfaces == {"status", "env", "exec", "execPg", "execAll", "runNone", "runPg", "runAll"}
+\* `stack run` (MCP stack_run) of a task declaring `services = []`, `["pg"]`, or no `services`.
+IsRun(surface) == surface \in {"runNone", "runPg", "runAll"}
 NoPid == [s \in All |-> 0]
 NoSession == [on |-> FALSE, gen |-> "a", launching |-> FALSE, pid |-> NoPid]
 
@@ -150,14 +152,15 @@ Poisoned(v) ==
     IF v = "PGPORT" \/ Fault("RemoveInsteadOfPoison") THEN "absent" ELSE "invalid"
 
 \* A variable's value in the command's environment: the provider's, else the caller's, else
-\* unset; withheld ones poisoned or removed. `run` executes `mise run`, which evaluates the
-\* provider configuration again and restores the provider's values.
+\* unset; withheld ones poisoned or removed. A task's body runs with the planned environment as
+\* it is (runtime::task); RunWithholdsNothing gives it every value as if nothing were withheld,
+\* as a runner that evaluates the provider configuration again would.
 Base(v, c) ==
     CASE v = "PGHOSTADDR" -> IF c = "hostaddr" THEN "caller" ELSE "absent"
       [] OTHER -> "prov"
 Val(v, c, W, surface) ==
     IF v \notin W THEN Base(v, c)
-    ELSE IF surface = "run" /\ Base(v, c) = "prov" THEN "prov"
+    ELSE IF IsRun(surface) /\ Fault("RunWithholdsNothing") THEN Base(v, c)
     ELSE Poisoned(v)
 
 \* Where the command's client connects for s, from its environment: libpq prefers PGHOSTADDR to
@@ -205,12 +208,15 @@ Listed(c, U) ==
     ELSE {}
 
 \* plan: exec's --require names (CLI) or `require` (MCP); --require-all / `require_all`; a task
-\* (`stack run`, MCP stack_run) always Require::All, because `mise run` restores what was withheld.
-Required(surface) ==
-    CASE surface = "execPg" -> {"pg"}
-      [] surface = "execAll" -> Svcs
-      [] surface = "run" -> IF Fault("RunRequiresNothing") THEN {} ELSE Svcs
+\* (`stack run`, MCP stack_run) its `services`: none for [], the listed ones (without their
+\* depends_on), every service when omitted. DeclaredRequired is what the surface asks for;
+\* EnforcedRequired is what plan refuses on, which RunRequiresNothing empties for a task.
+DeclaredRequired(surface) ==
+    CASE surface \in {"execPg", "runPg"} -> {"pg"}
+      [] surface \in {"execAll", "runAll"} -> Svcs
       [] OTHER -> {}
+EnforcedRequired(surface) ==
+    IF IsRun(surface) /\ Fault("RunRequiresNothing") THEN {} ELSE DeclaredRequired(surface)
 
 \* endpoints: the rendered variables of a ready service whose values name its port (or a
 \* companion when the URL does), sanitized. Before 023b6a7 every rendered variable was listed as
@@ -301,10 +307,10 @@ Plan(surface, c) ==
     /\ Begin
     /\ LET U == {s \in Svcs : ~Ready(s, c)}
            W == UNION {Withheld(s, c) : s \in U}
-           gives == surface # "status" /\ Required(surface) \cap U = {}
+           gives == surface # "status" /\ EnforcedRequired(surface) \cap U = {}
            R == Svcs \ U
        IN /\ uncheckedReach' = (uncheckedReach \/ (gives /\ \E s \in Svcs : Unchecked(s, c, W, surface)))
-          /\ requiredUnverified' = (requiredUnverified \/ (gives /\ \E s \in Required(surface) : ~Confirmed(s, c)))
+          /\ requiredUnverified' = (requiredUnverified \/ (gives /\ \E s \in DeclaredRequired(surface) : ~Confirmed(s, c)))
           /\ listWrong' = (listWrong \/ (gives /\ Listed(c, U) # WithheldFrom(c, W, surface)))
           /\ holding' = [s \in All |-> holding[s] \/ (gives /\ s \in Svcs /\ Confirmed(s, c) /\ UrlReach(s, c, W, surface) = s)]
           \* The report a ready service gets (status, up, exec --json), against what a command
@@ -379,8 +385,8 @@ Spec == Init /\ [][Next]_vars
 \* variables when it planned; otherwise every variable that could reach a server fails.
 NoUncheckedReach == ~uncheckedReach
 
-\* A command that required a service (exec --require, --require-all, run) ran only with it
-\* confirmed.
+\* A command that required a service (exec --require, --require-all, a task's `services`) ran
+\* only with it confirmed.
 RequireRefusesUnverified == ~requiredUnverified
 
 \* STACK_UNVERIFIED names exactly the services whose endpoints the command was denied.
