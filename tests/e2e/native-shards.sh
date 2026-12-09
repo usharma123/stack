@@ -32,7 +32,7 @@ command -v jq >/dev/null || { echo 'jq is not on PATH' >&2; exit 2; }
 command -v perl >/dev/null || { echo 'perl is not on PATH' >&2; exit 2; }
 shard_a_names=(1-independent-checkouts 2-wrong-instance 3-leases 4-mcp 5-oci 6-configuration-generation
   7-deleted-project 11-field-regressions 13-port-isolation)
-exclusive=(3-leases 7-deleted-project)
+exclusive=(3-leases 7-deleted-project 13-port-isolation)
 
 # member WORD WORD...: whether the first word is one of the others.
 member() {
