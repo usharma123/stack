@@ -31,14 +31,8 @@ pub struct EnvReport {
     pub unset: Vec<String>,
     /// Services that did not verify, and what was withheld for each.
     pub withheld: Vec<Withheld>,
-    /// Variables left out: names a shell cannot export, and Stack's own provider selection
-    /// (`MISE_*`), which would change how your shell's mise reads its configuration.
+    /// Variables left out: names a shell cannot export.
     pub skipped: Vec<String>,
-}
-
-/// Provider plumbing `exec` gives a command but a login shell should not inherit.
-fn provider_key(key: &str) -> bool {
-    key.starts_with("MISE_") || key.starts_with("__MISE")
 }
 
 fn exportable(key: &str) -> bool {
@@ -51,12 +45,10 @@ pub fn plan(ctx: &Ctx) -> Result<EnvReport> {
     // `sh` stands in for the command: planning needs one on the stack's PATH. Nothing runs, so
     // nothing is registered as running.
     let plan = session::plan_env(ctx)?;
-    // Stack's own runtime sets none of the provider's variables, and leaves the caller's alone.
-    let provider_key = |key: &str| ctx.runtime == crate::runtime::Mode::Default && provider_key(key);
     let mut env = IndexMap::new();
     let mut skipped = Vec::new();
     for (key, value) in &plan.env {
-        if provider_key(key) || !exportable(key) {
+        if !exportable(key) {
             skipped.push(key.clone());
         } else {
             env.insert(key.clone(), value.clone());
@@ -64,7 +56,7 @@ pub fn plan(ctx: &Ctx) -> Result<EnvReport> {
     }
     let mut unset: Vec<String> = Vec::new();
     for key in &plan.removed {
-        if !provider_key(key) && exportable(key) && !unset.contains(key) && !env.contains_key(key) {
+        if exportable(key) && !unset.contains(key) && !env.contains_key(key) {
             unset.push(key.clone());
         }
     }
@@ -191,8 +183,7 @@ mod tests {
     }
 
     #[test]
-    fn provider_selection_and_unexportable_names_are_not_exported() {
-        assert!(provider_key("MISE_CONFIG_DIR") && !provider_key("DATABASE_URL"));
+    fn unexportable_names_are_not_exported() {
         assert!(exportable("A_1") && !exportable("1A") && !exportable("A-B") && !exportable(""));
     }
 }

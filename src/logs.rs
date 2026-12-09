@@ -341,14 +341,11 @@ pub fn new_lines<'a>(prev: &[String], cur: &'a [String]) -> &'a [String] {
 /// Each poll reads only what each service wrote since the last (a cursor read of its log file:
 /// nothing is compiled, and no window is read again), so every line is printed once, repeated
 /// lines included; output a rotation or truncation took before it was read is said on stderr.
-/// Services an older Stack started under Pitchfork are polled through it, as before.
 pub fn follow(ctx: &Ctx, q: &Query, interval: Duration) -> Result<()> {
     let names = selected(ctx, q)?;
     let width = (names.len() > 1).then(|| names.iter().map(String::len).max().unwrap_or(0));
-    let legacy = session::legacy_logs(ctx)?;
     let dir = supervisor::dir(&ctx.state, &ctx.root);
-    // The raw window last read for each service (Pitchfork), or where its log was read to.
-    let mut seen: IndexMap<String, Vec<String>> = IndexMap::new();
+    // Where each service's log was read to.
     let mut pos: IndexMap<String, LogPos> = IndexMap::new();
     let mut from = crate::state::now();
     for name in &names {
@@ -368,28 +365,11 @@ pub fn follow(ctx: &Ctx, q: &Query, interval: Duration) -> Result<()> {
         if let Some(p) = report.and_then(|r| r.pos) {
             pos.insert(name.clone(), p);
         }
-        seen.insert(name.clone(), raw);
     }
     loop {
         std::thread::sleep(interval);
         let at = crate::state::now();
         for name in &names {
-            if legacy {
-                // Only output since the last read: a short window keeps polls cheap.
-                let cur = match session::logs_since(ctx, name, MAX_LINES, q.since_start, Some(from)) {
-                    Ok(r) => r.lines,
-                    // A service not started yet, or restarting: try again next time.
-                    Err(e) if e.code == "logs_failed" => continue,
-                    Err(e) => return Err(e),
-                };
-                let prev = seen.get(name).map(Vec::as_slice).unwrap_or_default();
-                let fresh: Vec<String> = new_lines(prev, &cur).iter().filter(|l| q.matches(l)).cloned().collect();
-                if print_lines(name, width, &fresh).is_err() {
-                    return Ok(());
-                }
-                seen.insert(name.clone(), cur);
-                continue;
-            }
             // Every line since the last read, in as many reads as a burst takes.
             while let Ok(step) = poll(&dir, name, pos.get(name).copied(), from * 1000) {
                 if let Some(gap) = step.gap {
@@ -515,7 +495,7 @@ mod tests {
 
     /// A context whose Stack state is `state`, for a checkout at `root` (nothing compiled).
     fn ctx(state: &std::path::Path, root: &std::path::Path) -> Ctx {
-        Ctx { root: root.to_path_buf(), cache: state.join("cache"), state: state.to_path_buf(), runtime: crate::runtime::Mode::Default, data: state.join("data") }
+        Ctx { root: root.to_path_buf(), cache: state.join("cache"), state: state.to_path_buf(), data: state.join("data") }
     }
 
     #[test]

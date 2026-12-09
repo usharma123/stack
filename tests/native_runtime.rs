@@ -1,5 +1,5 @@
 #![cfg(unix)]
-//! Stack's own runtime (`STACK_RUNTIME=native`) behind the session commands: `compile`,
+//! Stack's own runtime behind the session commands: `compile`,
 //! `inspect`, `install`, `env`, `exec`, `run`, `up` and `gc`, on the CLI and over MCP, from a
 //! version 4 lock and the store. Every command runs with a failing `mise` (and `pitchfork`)
 //! first on PATH, which logs any run; no test may leave a log or any of the default path's
@@ -182,7 +182,6 @@ impl Fixture {
             .env("STACK_STATE_DIR", work.join("state"))
             .env("STACK_CACHE_DIR", work.join("cache"))
             .env("STACK_DATA_DIR", &*self.data.borrow())
-            .env("STACK_RUNTIME", "native")
             .env("STACK_TEST_ARTIFACT_ORIGIN", format!("http://127.0.0.1:{}", self.server.port))
             .env("NATIVE_SENTINEL_LOG", work.join("sentinel.log"))
             .env("NATIVE_WORK", &work)
@@ -697,84 +696,16 @@ fn gc_dry_run_says_nothing_to_reclaim_only_when_the_store_has_nothing_either() {
     f.assert_untouched();
 }
 
+/// `STACK_RUNTIME`, the switch of 0.1.24 to 0.1.28, is no longer read: whatever it says
+/// (a value 0.1.x refused included), the one runtime runs.
 #[test]
-fn an_invalid_runtime_is_a_usage_error() {
+fn the_retired_runtime_switch_is_ignored() {
     let f = Fixture::new("");
-    let out = f.command(&["--json", "inspect"]).env("STACK_RUNTIME", "Native").output().unwrap();
-    assert_eq!(json_of(&out)["error"]["code"], "usage");
+    for value in ["native", "default", "Native", ""] {
+        let out = f.command(&["--json", "inspect"]).env("STACK_RUNTIME", value).output().unwrap();
+        let v = json_of(&out);
+        assert!(out.status.success(), "{value:?}: {v}");
+        assert_eq!(v["data"]["provider"], "native", "{value:?}");
+    }
     f.assert_untouched();
-}
-
-/// Opt-in: the default path (a real mise, `STACK_TEST_MISE`) and Stack's own runtime give the
-/// same `stack env --json` for one stack (a `path:` tool, a bundle `paths.bin` and literal
-/// `[env]`), apart from where tools live and the provider's own variables.
-#[test]
-fn differential_env_matches_the_default_path() {
-    let Some(mise) = std::env::var_os("STACK_TEST_MISE") else {
-        eprintln!("skipped: set STACK_TEST_MISE to a real mise binary");
-        return;
-    };
-    let mise = Path::new(&mise).canonicalize().unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let work = dir.path().canonicalize().unwrap();
-    let stack_toml = "[[use]]\nbundle = 'path:../bundle'\n\n[tools]\nlocal = 'path:tools/local'\n\n[env]\nGREETING = 'hello'\n";
-    for name in ["default", "native"] {
-        let app = work.join(name).join("app");
-        for sub in ["home", "state", "cache", "data"] {
-            fs::create_dir_all(work.join(name).join(sub)).unwrap();
-        }
-        fs::create_dir_all(work.join(name).join("bundle/bin")).unwrap();
-        fs::create_dir_all(&app).unwrap();
-        fs::create_dir_all(app.join("tools/local/bin")).unwrap();
-        fs::write(work.join(name).join("bundle/bundle.toml"), "[bundle]\nname = 'probe'\n[paths]\nbin = ['bin']\n").unwrap();
-        fs::write(app.join("stack.toml"), stack_toml).unwrap();
-    }
-    let env_of = |name: &str, native: bool| -> Value {
-        let base = work.join(name);
-        let run = |args: &[&str]| {
-            let mut command = Command::new(env!("CARGO_BIN_EXE_stack"));
-            command
-                .env_clear()
-                .args(["-C", base.join("app").to_str().unwrap()])
-                .args(args)
-                .env("PATH", format!("{}:/usr/bin:/bin", mise.parent().unwrap().display()))
-                .env("HOME", base.join("home"))
-                .env("STACK_STATE_DIR", base.join("state"))
-                .env("STACK_CACHE_DIR", base.join("cache"))
-                .env("STACK_DATA_DIR", base.join("data"));
-            if native {
-                command.env("STACK_RUNTIME", "native");
-            }
-            command.output().unwrap()
-        };
-        let compiled = run(&["--json", "compile"]);
-        assert!(compiled.status.success(), "{name}: {}", String::from_utf8_lossy(&compiled.stdout));
-        json_of(&run(&["--json", "env"]))["data"].clone()
-    };
-    let default = env_of("default", false);
-    let native = env_of("native", true);
-    let normalized = |data: &Value, name: &str| -> BTreeMap<String, String> {
-        data["env"]
-            .as_object()
-            .unwrap()
-            .iter()
-            .filter(|(k, _)| !k.starts_with("MISE_") && *k != "STACK_PROJECT")
-            .map(|(k, v)| (k.clone(), v.as_str().unwrap().replace(work.join(name).to_str().unwrap(), "<work>")))
-            .collect()
-    };
-    let (d, n) = (normalized(&default, "default"), normalized(&native, "native"));
-    assert_eq!(d.keys().collect::<Vec<_>>(), n.keys().collect::<Vec<_>>(), "variables differ");
-    for (k, v) in &d {
-        if k != "PATH" {
-            assert_eq!(Some(v), n.get(k), "{k}");
-        }
-    }
-    // The one known difference: the default path puts no `path:` tool's directory on PATH (the
-    // tool is not found), and Stack's own runtime puts it right after the bundle's.
-    let native_path: Vec<&str> = n["PATH"].split(':').collect();
-    assert_eq!(native_path.get(1), Some(&"<work>/app/tools/local/bin"), "{}", n["PATH"]);
-    let without_local: Vec<&str> = native_path.into_iter().filter(|p| *p != "<work>/app/tools/local/bin").collect();
-    assert_eq!(d["PATH"].split(':').collect::<Vec<_>>(), without_local, "PATH, apart from the path: tool");
-    assert_eq!(default["unset"], native["unset"]);
-    assert_eq!(default["withheld"], native["withheld"]);
 }

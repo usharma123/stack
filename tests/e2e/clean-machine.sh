@@ -175,8 +175,9 @@ ok setup setup
 assert_json '.data.installed == true and .data.first_on_path == true' setup
 [ "$(jq -r .data.mise "$out/setup.out")" = "$managed" ] || fail "setup installed $(jq -r .data.mise "$out/setup.out"), not $managed"
 [ -x "$managed" ] || fail "$managed is not an executable file"
-pinned=$(sed -n 's/^pub const MISE_VERSION: &str = "\(.*\)";$/\1/p' "$(dirname "$0")/../../src/setup.rs")
-[ -n "$pinned" ] || fail "cannot read MISE_VERSION from src/setup.rs"
+# TEMPORARY: the mise release Stack 0.1.x pinned, until this smoke is rewritten for 0.2.0, whose
+# `stack setup` installs nothing (tests/harness.test.mjs holds the same literal).
+pinned=2026.9.18
 case "$(jq -r .data.version "$out/setup.out")" in
   "$pinned "*|"$pinned") ;;
   *) fail "setup installed mise $(jq -r .data.version "$out/setup.out"), not the pinned $pinned" ;;

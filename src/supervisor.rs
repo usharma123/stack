@@ -68,36 +68,12 @@ const READY_CMD_TIMEOUT: Duration = Duration::from_secs(5);
 const LOG_ROTATE_BYTES: u64 = 16 * 1024 * 1024;
 /// Bytes of log `stack logs` reads at most.
 pub const LOGS_LIMIT: u64 = 1024 * 1024;
-/// The file the data directory's preset and major version are recorded in. mise's presets
-/// wrote the same file, so data they initialised is recognised, and theirs ours. The default
-/// path still writes it, until the cutover; the native runtime only reads it (see
-/// [`MarkerFile`] and [`read_version_marker`]).
+// TEMPORARY: read-only, kept until Stack no longer opens data directories 0.1.x initialised.
+/// The file data directories of Stack 0.1.x (and the presets it took over) record their preset
+/// and major version in: read (see [`read_version_marker`]), never written.
 pub const VERSION_FILE: &str = ".mise-daemon-version";
-/// The file a data directory the native runtime initialises records its preset and major
-/// version in, in place of [`VERSION_FILE`].
+/// The file a fresh data directory records its preset and major version in.
 pub const STACK_VERSION_FILE: &str = ".stack-daemon-version";
-
-/// Which file a preset records a fresh data directory's version in. Existing data is read by
-/// [`read_version_marker`] whichever wrote it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum MarkerFile {
-    /// [`VERSION_FILE`]: the default path, until the cutover.
-    #[default]
-    Legacy,
-    /// [`STACK_VERSION_FILE`]: the native runtime (`STACK_RUNTIME=native`), told by
-    /// [`MARKER_ARG`].
-    Stack,
-}
-
-impl MarkerFile {
-    /// The file's name in the data directory.
-    pub fn name(self) -> &'static str {
-        match self {
-            MarkerFile::Legacy => VERSION_FILE,
-            MarkerFile::Stack => STACK_VERSION_FILE,
-        }
-    }
-}
 
 /// The version recorded in the data directory `dir`, read from [`STACK_VERSION_FILE`] and
 /// [`VERSION_FILE`] (never written here): `None` when neither is there. Both there must agree,
@@ -2845,7 +2821,7 @@ fn default_secondary(role: &str) -> u16 {
     }
 }
 
-const SPICEDB_KEY: &str = "mise-dev-key";
+const SPICEDB_KEY: &str = "stack-dev-key";
 
 /// The further ports a preset listens on besides its own, by role: each is reserved per
 /// checkout, so two checkouts can run the preset at once and a readiness check reaches the
@@ -3065,25 +3041,15 @@ pub fn parse_major(text: &str) -> Option<String> {
 /// What a fresh data directory of `p` records, `<preset>:<major>`, by the version of the server
 /// on PATH; for the redis preset run by Valkey, `redis:valkey-<major>`, so data Redis wrote is
 /// never taken for Valkey's. A server whose version is not exactly the pinned one is an error
-/// (see [`init_data`]). `file`: [`MarkerFile::Stack`] is the native runtime, whose hint names
-/// no provider command.
-fn preset_marker(p: &Preset, pinned: Option<&str>, file: MarkerFile) -> std::result::Result<String, String> {
+/// (see [`init_data`]).
+fn preset_marker(p: &Preset, pinned: Option<&str>) -> std::result::Result<String, String> {
     let (version, valkey) = server_version(p)?;
     if let Some(pinned) = pinned.filter(|v| parse_version(v).as_deref() == Some(*v)) {
         if version != pinned {
-            return Err(match file {
-                MarkerFile::Legacy => {
-                    let tool = crate::provider::mise::preset_tool(p.name).unwrap_or(p.server);
-                    format!(
-                        "the {} this service found is version {version}, but stack.lock pins {pinned}: no install of {tool} {pinned} is on the stack's PATH, so another release was found. Run `stack install` if it is not installed (`mise where {tool}@{pinned}` says), then `stack up`",
-                        p.server
-                    )
-                }
-                MarkerFile::Stack => format!(
-                    "the {} this service found is version {version}, but stack.lock pins {pinned}: the pinned release is not first on the service's PATH, so another release was found. Run `stack install`, then `stack up`",
-                    p.server
-                ),
-            });
+            return Err(format!(
+                "the {} this service found is version {version}, but stack.lock pins {pinned}: the pinned release is not first on the service's PATH, so another release was found. Run `stack install`, then `stack up`",
+                p.server
+            ));
         }
     }
     Ok(marker_for(p.name, &version, valkey))
@@ -3118,9 +3084,10 @@ fn written_by_redis(data_dir: &Path, stored: &str, marker: &str) -> Option<Strin
 /// it is. A server whose version is not exactly the pinned one (the pinned release's install
 /// was not found on the service's PATH, so another release was) initialises and opens nothing.
 /// The version is read from either marker file ([`read_version_marker`]) and a fresh one written
-/// to `file`'s. Redis data refused by Valkey (see [`written_by_redis`]) is left as it is.
-pub fn init_data(p: &Preset, data_dir: &Path, pinned: Option<&str>, templates: Option<&Path>, file: MarkerFile) -> std::result::Result<(), String> {
-    let marker = preset_marker(p, pinned, file)?;
+/// to [`STACK_VERSION_FILE`]. Redis data refused by Valkey (see [`written_by_redis`]) is left as
+/// it is.
+pub fn init_data(p: &Preset, data_dir: &Path, pinned: Option<&str>, templates: Option<&Path>) -> std::result::Result<(), String> {
+    let marker = preset_marker(p, pinned)?;
     let fresh = match fs::read_dir(data_dir) {
         Ok(mut entries) => entries.next().is_none(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
@@ -3140,12 +3107,12 @@ pub fn init_data(p: &Preset, data_dir: &Path, pinned: Option<&str>, templates: O
     if p.name != "postgres" {
         use std::os::unix::fs::DirBuilderExt;
         fs::DirBuilder::new().recursive(true).mode(0o700).create(data_dir).map_err(|e| format!("cannot create {}: {e}", data_dir.display()))?;
-        return fs::write(data_dir.join(file.name()), &marker).map_err(|e| format!("cannot write {}: {e}", data_dir.display()));
+        return fs::write(data_dir.join(STACK_VERSION_FILE), &marker).map_err(|e| format!("cannot write {}: {e}", data_dir.display()));
     }
     let staging = tempfile::Builder::new().prefix(".stack-init-").tempdir_in(parent).map_err(|e| format!("cannot create a directory in {}: {e}", parent.display()))?;
     let target = staging.path().join("data");
     let env = crate::pgtemplate::process_env();
-    for note in crate::pgtemplate::make(templates, &marker, file, &target, &env)? {
+    for note in crate::pgtemplate::make(templates, &marker, &target, &env)? {
         eprintln!("stack: {note}");
     }
     if data_dir.exists() {
@@ -3174,11 +3141,10 @@ pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
     let mut secondary = Secondary::new();
     let mut templates = None;
     let mut warm = None;
-    let mut file = MarkerFile::Legacy;
     let mut bin = None;
     for arg in rest.iter().skip(1) {
+        // TEMPORARY: accepted and ignored until 0.3.0, for a supervisor spec Stack 0.1.x wrote.
         if arg == MARKER_ARG {
-            file = MarkerFile::Stack;
             continue;
         }
         if let Some(dir) = arg.to_str().and_then(|a| a.strip_prefix(BIN_ARG)) {
@@ -3226,10 +3192,10 @@ pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
         },
     };
     if let Some((budget, parent)) = warm {
-        return warm_template(&p, pinned, templates.as_deref(), file, budget, parent);
+        return warm_template(&p, pinned, templates.as_deref(), budget, parent);
     }
     let dir = PathBuf::from(data_dir);
-    if let Err(e) = init_data(&p, &dir, pinned, templates.as_deref(), file) {
+    if let Err(e) = init_data(&p, &dir, pinned, templates.as_deref()) {
         eprintln!("stack: {e}");
         return 1;
     }
@@ -3240,7 +3206,7 @@ pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
 
 /// How `stack __preset` is told where Postgres templates are kept (see [`crate::pgtemplate`]).
 pub const TEMPLATES_ARG: &str = "templates=";
-/// Appended to a preset's argv by the native runtime ([`preset_argv_marked`] with `bin`): the
+/// Appended to a preset's argv ([`preset_argv`] with `bin`): the
 /// absolute `bin` directory of the store entry the service runs, which the preset's programs
 /// are run from and nowhere else (see [`from_entry`]).
 pub const BIN_ARG: &str = "bin=";
@@ -3288,10 +3254,10 @@ fn from_entry(p: Preset, bin: &Path, path: Option<&std::ffi::OsStr>) -> std::res
     let server: &'static str = Box::leak(bin.join(p.server).to_string_lossy().into_owned().into_boxed_str());
     Ok(Preset { server, ..p })
 }
-/// Appended to a preset's argv by the native runtime ([`preset_argv_marked`] with
-/// [`MarkerFile::Stack`]): a fresh data directory records its version in
-/// [`STACK_VERSION_FILE`], and a Postgres template is keyed and built for that file. Removed at
-/// the cutover, when that file is the only one written.
+// TEMPORARY: removed in 0.3.0, once no supervisor spec Stack 0.1.x wrote can still be run.
+/// What Stack 0.1.x appended to a preset's argv on its native runtime, when a fresh data
+/// directory could record its version in either file. [`STACK_VERSION_FILE`] is now the only
+/// one written: the argument is accepted and ignored, and never written.
 pub const MARKER_ARG: &str = "marker=stack";
 /// Appended to a Postgres service's [`preset_argv`] (`stack install`) as `warm=<ms>,<pid>`: a
 /// budget in milliseconds and the pid of the install that runs it. Build the template the
@@ -3327,7 +3293,7 @@ fn parse_warm(value: &str) -> std::result::Result<(Duration, libc::pid_t), Strin
 }
 
 /// `stack __preset postgres ... warm=<ms>,<pid>`: see [`WARM_ARG`].
-fn warm_template(p: &Preset, pinned: Option<&str>, templates: Option<&Path>, file: MarkerFile, budget: Duration, parent: libc::pid_t) -> i32 {
+fn warm_template(p: &Preset, pinned: Option<&str>, templates: Option<&Path>, budget: Duration, parent: libc::pid_t) -> i32 {
     let Some(templates) = templates.filter(|_| p.name == "postgres") else {
         eprintln!("stack: {WARM_ARG} builds a Postgres template and needs {TEMPLATES_ARG}<dir>");
         return 2;
@@ -3352,9 +3318,9 @@ fn warm_template(p: &Preset, pinned: Option<&str>, templates: Option<&Path>, fil
     let env = crate::pgtemplate::process_env();
     // A version probe its deadline or its parent's exit killed is said as stopped, whatever it
     // wrote first: a version it printed before it hung is no reason to go on past the budget.
-    let marker = preset_marker(p, pinned, file);
+    let marker = preset_marker(p, pinned);
     let marker = crate::pgtemplate::stopped().map_or(marker, Err);
-    match marker.and_then(|marker| crate::pgtemplate::warm(templates, &marker, file, &env)) {
+    match marker.and_then(|marker| crate::pgtemplate::warm(templates, &marker, &env)) {
         Ok(warmed) => {
             println!("{}", serde_json::to_string(&warmed).expect("the outcome serializes"));
             0
@@ -3367,16 +3333,9 @@ fn warm_template(p: &Preset, pinned: Option<&str>, templates: Option<&Path>, fil
 }
 
 /// The argv the supervisor runs for a preset service. `templates`: where Stack keeps Postgres
-/// templates, passed to a Postgres service.
-pub fn preset_argv(preset: &str, data_dir: &Path, port: u16, pinned: Option<&str>, secondary: &Secondary, templates: Option<&Path>) -> Result<Vec<String>> {
-    preset_argv_marked(preset, data_dir, port, pinned, secondary, templates, MarkerFile::Legacy, None)
-}
-
-/// [`preset_argv`], recording a fresh data directory's version in `file`'s marker
-/// ([`MARKER_ARG`] for [`MarkerFile::Stack`]), and running the preset's programs from the store
-/// entry directory `bin` only ([`BIN_ARG`]) when given.
-#[allow(clippy::too_many_arguments)]
-pub fn preset_argv_marked(preset: &str, data_dir: &Path, port: u16, pinned: Option<&str>, secondary: &Secondary, templates: Option<&Path>, file: MarkerFile, bin: Option<&Path>) -> Result<Vec<String>> {
+/// templates, passed to a Postgres service; `bin`: the store entry directory the preset's
+/// programs are run from, and only from ([`BIN_ARG`]), when given.
+pub fn preset_argv(preset: &str, data_dir: &Path, port: u16, pinned: Option<&str>, secondary: &Secondary, templates: Option<&Path>, bin: Option<&Path>) -> Result<Vec<String>> {
     let exe = std::env::current_exe().map_err(|e| StackError::new("start_failed", format!("cannot find the stack executable: {e}")))?;
     let mut argv = vec![exe.to_string_lossy().into_owned(), PRESET.into(), preset.into(), data_dir.to_string_lossy().into_owned(), port.to_string()];
     argv.push(pinned.unwrap_or("-").to_string());
@@ -3384,30 +3343,10 @@ pub fn preset_argv_marked(preset: &str, data_dir: &Path, port: u16, pinned: Opti
     if let Some(dir) = templates.filter(|_| preset == "postgres") {
         argv.push(format!("{TEMPLATES_ARG}{}", dir.display()));
     }
-    if file == MarkerFile::Stack {
-        argv.push(MARKER_ARG.into());
-    }
     if let Some(bin) = bin {
         argv.push(format!("{BIN_ARG}{}", bin.display()));
     }
     Ok(argv)
-}
-
-/// `path` (a PATH value) with the directories of `tool`'s pinned `version` first and those of
-/// its other versions left out, so a service runs its own pin's server (and `initdb`) when the
-/// stack installs several releases of one preset. mise installs each release under
-/// `.../installs/<tool>/<version>/`. Unchanged when no directory of the pin is on it.
-pub fn pinned_path(path: &str, tool: &str, version: &str) -> String {
-    let release = |dir: &Path| -> Option<String> {
-        let parts: Vec<&std::ffi::OsStr> = dir.iter().collect();
-        parts.windows(3).find(|w| w[0] == "installs" && w[1] == tool).map(|w| w[2].to_string_lossy().into_owned())
-    };
-    let dirs: Vec<PathBuf> = std::env::split_paths(path).collect();
-    if !dirs.iter().any(|d| release(d).as_deref() == Some(version)) {
-        return path.to_string();
-    }
-    let (mine, rest): (Vec<PathBuf>, Vec<PathBuf>) = dirs.into_iter().filter(|d| release(d).is_none_or(|v| v == version)).partition(|d| release(d).is_some());
-    std::env::join_paths(mine.into_iter().chain(rest)).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| path.to_string())
 }
 
 // ---- data directories ----------------------------------------------------------------------
@@ -4049,15 +3988,6 @@ mod tests {
     }
 
     #[test]
-    fn each_service_runs_its_own_pin_when_several_releases_are_installed() {
-        let path = "/m/installs/postgres/17.6/bin:/m/installs/postgres/18.1/bin:/m/installs/redis/8.2.1/bin:/usr/bin";
-        assert_eq!(pinned_path(path, "postgres", "18.1"), "/m/installs/postgres/18.1/bin:/m/installs/redis/8.2.1/bin:/usr/bin");
-        assert_eq!(pinned_path(path, "postgres", "17.6"), "/m/installs/postgres/17.6/bin:/m/installs/redis/8.2.1/bin:/usr/bin");
-        // A pin with no install on PATH leaves it as it is (the server's version check refuses).
-        assert_eq!(pinned_path(path, "postgres", "16.4"), path);
-    }
-
-    #[test]
     fn a_preset_helper_without_an_execute_bit_is_refused() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
@@ -4111,21 +4041,22 @@ mod tests {
         let p = Preset { name: "nats", server: "placeholder", stop_signal: libc::SIGTERM, keeps_data: true };
         let p = Preset { server: Box::leak(script.to_string_lossy().into_owned().into_boxed_str()), ..p };
         let data = root.path().join("data/nats");
-        let e = init_data(&p, &data, Some("3.0.1"), None, MarkerFile::Legacy).unwrap_err();
-        assert!(e.contains("is version 2.15.3, but stack.lock pins 3.0.1") && e.contains("mise where nats-server@3.0.1"), "{e}");
+        let e = init_data(&p, &data, Some("3.0.1"), None).unwrap_err();
+        assert!(e.contains("is version 2.15.3, but stack.lock pins 3.0.1") && !e.contains("mise"), "{e}");
         // The same major, another release: refused too.
-        let e = init_data(&p, &data, Some("2.15.4"), None, MarkerFile::Legacy).unwrap_err();
+        let e = init_data(&p, &data, Some("2.15.4"), None).unwrap_err();
         assert!(e.contains("is version 2.15.3, but stack.lock pins 2.15.4"), "{e}");
         assert!(!data.exists(), "nothing initialised by the wrong server");
-        init_data(&p, &data, Some("2.15.3"), None, MarkerFile::Legacy).unwrap();
-        assert_eq!(fs::read_to_string(data.join(VERSION_FILE)).unwrap(), "nats:2");
-        init_data(&p, &data, None, None, MarkerFile::Legacy).unwrap();
-        fs::write(data.join(VERSION_FILE), "nats:1").unwrap();
-        let e = init_data(&p, &data, None, None, MarkerFile::Legacy).unwrap_err();
+        init_data(&p, &data, Some("2.15.3"), None).unwrap();
+        assert_eq!(fs::read_to_string(data.join(STACK_VERSION_FILE)).unwrap(), "nats:2");
+        assert!(!data.join(VERSION_FILE).exists(), "the old provider's marker is no longer written");
+        init_data(&p, &data, None, None).unwrap();
+        fs::write(data.join(STACK_VERSION_FILE), "nats:1").unwrap();
+        let e = init_data(&p, &data, None, None).unwrap_err();
         assert!(e.contains("incompatible nats data") && e.contains("stored nats:1, current nats:2"), "{e}");
-        fs::remove_file(data.join(VERSION_FILE)).unwrap();
+        fs::remove_file(data.join(STACK_VERSION_FILE)).unwrap();
         fs::write(data.join("x"), "").unwrap();
-        assert!(init_data(&p, &data, None, None, MarkerFile::Legacy).unwrap_err().contains("not initialized completely"));
+        assert!(init_data(&p, &data, None, None).unwrap_err().contains("not initialized completely"));
     }
 
     /// The preset `name` with a "server" that prints `version_output`, in `dir`.
@@ -4149,7 +4080,7 @@ mod tests {
     }
 
     #[test]
-    fn valkey_marks_redis_data_as_its_own_and_the_native_runtime_writes_only_the_stack_marker() {
+    fn valkey_marks_redis_data_as_its_own_and_only_the_stack_marker_is_written() {
         assert_eq!(marker_for("redis", "8.1.12", true), "redis:valkey-8");
         assert_eq!(marker_for("redis", "8.2.1", false), "redis:8");
         assert_eq!(marker_for("postgres", "17.12", false), "postgres:17");
@@ -4158,22 +4089,20 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let p = fake_server(&root.path().join("bin"), "redis", "redis-server", "Valkey server v=8.1.12 sha=00000000:0 malloc=libc bits=64 build=0");
         let data = root.path().join("data/cache");
-        init_data(&p, &data, Some("8.1.12"), None, MarkerFile::Stack).unwrap();
+        init_data(&p, &data, Some("8.1.12"), None).unwrap();
         assert_eq!(contents(&data), vec![(STACK_VERSION_FILE.to_string(), b"redis:valkey-8".to_vec())], "the stack marker alone");
-        // Opened again by either runtime: the same data.
-        init_data(&p, &data, None, None, MarkerFile::Stack).unwrap();
-        init_data(&p, &data, None, None, MarkerFile::Legacy).unwrap();
+        // Opened again: the same data.
+        init_data(&p, &data, None, None).unwrap();
         assert_eq!(read_version_marker(&data), Ok(Some("redis:valkey-8".into())));
 
-        // A pin the server is not: the native hint names no provider command.
-        let e = init_data(&p, &root.path().join("data/other"), Some("8.1.13"), None, MarkerFile::Stack).unwrap_err();
+        // A pin the server is not: the hint names no provider command.
+        let e = init_data(&p, &root.path().join("data/other"), Some("8.1.13"), None).unwrap_err();
         assert!(e.contains("is version 8.1.12, but stack.lock pins 8.1.13") && e.contains("Run `stack install`, then `stack up`") && !e.contains(" where "), "{e}");
         assert!(!root.path().join("data/other").exists());
 
-        let argv = |file| preset_argv_marked("redis", &data, 6379, Some("8.1.12"), &Secondary::new(), None, file, None).unwrap();
-        assert_eq!(argv(MarkerFile::Stack).last().map(String::as_str), Some(MARKER_ARG));
-        assert!(!argv(MarkerFile::Legacy).iter().any(|a| a.starts_with("marker=")), "the default path's argv is unchanged");
-        assert_eq!(argv(MarkerFile::Legacy), preset_argv("redis", &data, 6379, Some("8.1.12"), &Secondary::new(), None).unwrap());
+        // The argv names no marker: there is one marker file, and 0.1.x's argument is no longer written.
+        let argv = preset_argv("redis", &data, 6379, Some("8.1.12"), &Secondary::new(), None, None).unwrap();
+        assert!(!argv.iter().any(|a| a.starts_with("marker=")), "{argv:?}");
         // Any other marker argument is a usage error, before a data directory is touched.
         let args: Vec<std::ffi::OsString> = ["redis", "/nonexistent/data", "6379", "-", "marker=other"].iter().map(Into::into).collect();
         assert_eq!(main_preset(&args), 2);
@@ -4190,21 +4119,18 @@ mod tests {
             fs::write(data.join(VERSION_FILE), stored).unwrap();
             fs::write(data.join("dump.rdb"), b"REDIS0012").unwrap();
             let before = contents(&data);
-            for file in [MarkerFile::Stack, MarkerFile::Legacy] {
-                let e = init_data(&valkey, &data, Some("8.1.12"), None, file).unwrap_err();
-                assert!(e.contains(&format!("written by Redis {}", &stored[6..])) && e.contains(&format!("stored {stored}")), "{e}");
-                assert!(e.contains("Your data has not been changed") && e.contains("`stack down --purge`, then `stack up`"), "{e}");
-                assert!(e.contains("BGREWRITEAOF") && e.contains("redis:valkey-8"), "the manual conversion, in a sentence: {e}");
-                assert!(!e.contains("migrate-redis"), "{e}");
-                assert_eq!(contents(&data), before, "nothing converted, moved, written or deleted");
-            }
+            let e = init_data(&valkey, &data, Some("8.1.12"), None).unwrap_err();
+            assert!(e.contains(&format!("written by Redis {}", &stored[6..])) && e.contains(&format!("stored {stored}")), "{e}");
+            assert!(e.contains("Your data has not been changed") && e.contains("`stack down --purge`, then `stack up`"), "{e}");
+            assert!(e.contains("BGREWRITEAOF") && e.contains("redis:valkey-8"), "the manual conversion, in a sentence: {e}");
+            assert!(!e.contains("migrate-redis"), "{e}");
+            assert_eq!(contents(&data), before, "nothing converted, moved, written or deleted");
         }
-        // Real Redis on the default path opens its own data as before, and refuses Valkey's.
+        // A real Redis server (not one Stack installs) refuses Valkey's data.
         let redis = fake_server(&root.path().join("redis-bin"), "redis", "redis-server", "Redis server v=8.2.1 sha=00000000:0");
-        init_data(&redis, &root.path().join("data/redis:8"), None, None, MarkerFile::Legacy).unwrap();
         let theirs = root.path().join("data/valkey");
-        init_data(&valkey, &theirs, None, None, MarkerFile::Stack).unwrap();
-        let e = init_data(&redis, &theirs, None, None, MarkerFile::Legacy).unwrap_err();
+        init_data(&valkey, &theirs, None, None).unwrap();
+        let e = init_data(&redis, &theirs, None, None).unwrap_err();
         assert!(e.contains("incompatible redis data") && e.contains("stored redis:valkey-8, current redis:8"), "{e}");
     }
 
@@ -4214,31 +4140,28 @@ mod tests {
         let p = fake_server(&root.path().join("bin"), "nats", "nats-server", "nats-server: v2.15.3");
         let data = root.path().join("data/bus");
         assert_eq!(read_version_marker(&data), Ok(None));
-        // Data the default path initialised: reused by the native runtime as it is.
+        // Data an older Stack initialised under the old provider's marker: reused as it is.
         fs::create_dir_all(&data).unwrap();
         fs::write(data.join(VERSION_FILE), "nats:2\n").unwrap();
-        init_data(&p, &data, None, None, MarkerFile::Stack).unwrap();
+        init_data(&p, &data, None, None).unwrap();
         assert_eq!(contents(&data), vec![(VERSION_FILE.to_string(), b"nats:2\n".to_vec())], "no marker added, the old one untouched");
         // Both, agreeing: read as one.
         fs::write(data.join(STACK_VERSION_FILE), "nats:2").unwrap();
-        init_data(&p, &data, None, None, MarkerFile::Stack).unwrap();
-        init_data(&p, &data, None, None, MarkerFile::Legacy).unwrap();
-        // Disagreeing: refused by either runtime, both kept.
+        init_data(&p, &data, None, None).unwrap();
+        // Disagreeing: refused, both kept.
         fs::write(data.join(STACK_VERSION_FILE), "nats:3").unwrap();
         let before = contents(&data);
-        for file in [MarkerFile::Stack, MarkerFile::Legacy] {
-            let e = init_data(&p, &data, None, None, file).unwrap_err();
-            assert!(e.contains("conflicting version markers") && e.contains("says nats:3") && e.contains("says nats:2"), "{e}");
-        }
+        let e = init_data(&p, &data, None, None).unwrap_err();
+        assert!(e.contains("conflicting version markers") && e.contains("says nats:3") && e.contains("says nats:2"), "{e}");
         assert_eq!(contents(&data), before);
         // The stack marker alone, from an older major: refused as before.
         fs::remove_file(data.join(VERSION_FILE)).unwrap();
-        let e = init_data(&p, &data, None, None, MarkerFile::Stack).unwrap_err();
+        let e = init_data(&p, &data, None, None).unwrap_err();
         assert!(e.contains("stored nats:3, current nats:2"), "{e}");
         // No marker in data that is there: not initialized completely, left alone.
         fs::remove_file(data.join(STACK_VERSION_FILE)).unwrap();
         fs::write(data.join("x"), "").unwrap();
-        assert!(init_data(&p, &data, None, None, MarkerFile::Stack).unwrap_err().contains("not initialized completely"));
+        assert!(init_data(&p, &data, None, None).unwrap_err().contains("not initialized completely"));
         assert_eq!(contents(&data), vec![("x".to_string(), Vec::new())]);
     }
 

@@ -1,4 +1,4 @@
-//! A sandbox for running the `stack` binary on Stack's own runtime (`STACK_RUNTIME=native`),
+//! A sandbox for running the `stack` binary on Stack's own runtime (the only one since 0.2.0),
 //! shared by the integration tests that are moving off the fake provider (`tests/fakes/mise.sh`).
 //!
 //! Include it with `#[path = "support/native.rs"] mod native;` (the name `native` is what
@@ -9,7 +9,7 @@
 //! - [`Sandbox`]: a temporary directory with `bin/` (first on `PATH`, holding a failing `mise`
 //!   and `pitchfork` that log any run), `home/`, `state/`, `cache/` and `data/`, and a loopback
 //!   HTTP server serving the [`Tool`]s it was made with. [`Sandbox::command_at`] runs the CLI with
-//!   a cleared environment, `STACK_RUNTIME=native` and `STACK_TEST_ARTIFACT_ORIGIN` pointing at
+//!   a cleared environment and `STACK_TEST_ARTIFACT_ORIGIN` pointing at
 //!   that server; [`Sandbox::mcp`] runs one `stack mcp` session the same way.
 //! - [`Tool`]: one pinned release built on the fly from a [`Payload`] (`tar.gz`, `zip` or a raw
 //!   executable), with its sha256 and size. A tool is a catalog tool (`jq = "1.7.1"` in
@@ -27,7 +27,9 @@
 //!   presets instead, so a native test that trips on it has found a preset writing the default
 //!   path's file.
 //! - [`Runtime`] and [`both_runtimes!`]: run one scenario function as two tests, one per
-//!   runtime, while the default path is still the default.
+//!   runtime. Since 0.2.0 there is one runtime, and both arms run it: `Runtime::Default` stays so
+//!   the tests written against two runtimes compile until they are rewritten (TEMPORARY: removed
+//!   in 0.3.0 with the default arms).
 //!
 //! # Porting a test
 //!
@@ -93,8 +95,8 @@ use std::sync::Arc;
 use std::thread;
 use tempfile::TempDir;
 
-/// Which runtime a scenario runs on. `Default` is the provider path the scenario's own fixture
-/// sets up; `Native` is a [`Sandbox`].
+/// Which runtime a scenario runs on. `Native` is a [`Sandbox`]; `Default` was the provider path
+/// before 0.2.0, and [`both_runtimes!`] no longer passes it (TEMPORARY: removed in 0.3.0).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Runtime {
     Default,
@@ -127,13 +129,15 @@ impl Runtime {
     }
 }
 
-/// `both_runtimes! { a, b }` runs each scenario `fn a(runtime: Runtime)` as two tests:
-/// `default_runtime::a` and `native_runtime::a`. The including file names this module `native`.
+/// `both_runtimes! { a, b }` runs each scenario `fn a(runtime: Runtime)` as two tests,
+/// `default_runtime::a` and `native_runtime::a`, both on Stack's own runtime: the only one since
+/// 0.2.0 (TEMPORARY: the `default_runtime` arm is removed in 0.3.0). The including file names
+/// this module `native`.
 #[macro_export]
 macro_rules! both_runtimes {
     ($($name:ident),* $(,)?) => {
         mod default_runtime {
-            $(#[test] fn $name() { super::$name(super::native::Runtime::Default) })*
+            $(#[test] fn $name() { super::$name(super::native::Runtime::Native) })*
         }
         mod native_runtime {
             $(#[test] fn $name() { super::$name(super::native::Runtime::Native) })*
@@ -676,7 +680,6 @@ impl Sandbox {
             .env("STACK_STATE_DIR", self.state())
             .env("STACK_CACHE_DIR", self.cache())
             .env("STACK_DATA_DIR", self.data())
-            .env("STACK_RUNTIME", "native")
             .env("STACK_TEST_ARTIFACT_ORIGIN", self.server.origin())
             .env("NATIVE_SENTINEL_LOG", self.work.join("sentinel.log"))
             .env("NATIVE_WORK", &self.work)

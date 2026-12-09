@@ -10,10 +10,9 @@
 //! arguments; `LC_*`, `LANG` and `TZ`; `/etc/localtime`; the operating system release and, on
 //! Linux, the system C library and locale archive by file identity (see [`system`]) and
 //! NixOS's fallback archive (see `locale_env`; with a non-empty `LOCPATH` or `LOCALE_ARCHIVE*`
-//! there is no key); the user; the platform and [`FORMAT`]; and, for the native runtime, the
-//! marker file its clusters record their version in ([`crate::supervisor::MarkerFile`]; the
-//! default path's adds nothing, so its keys are unchanged). A different key is another
-//! template; nothing is updated in place.
+//! there is no key); the user; the platform and [`FORMAT`]; and the marker file its clusters
+//! record their version in ([`crate::supervisor::STACK_VERSION_FILE`]). A different key is
+//! another template; nothing is updated in place.
 //!
 //! - **Built once.** The first data directory that needs a template takes `<key>.lock`, runs
 //!   `initdb` into `.build-<key>-*`, flushes the marker it adds, records a digest of every entry
@@ -165,8 +164,6 @@ pub struct Recipe {
     pub install_snapshot: String,
     /// The latest change time among the recorded install entries.
     newest: Option<SystemTime>,
-    /// The file its clusters record their version in.
-    pub marker_file: crate::supervisor::MarkerFile,
 }
 
 /// One entry's identity and times, without following a link.
@@ -423,16 +420,10 @@ fn localtime() -> String {
 }
 
 impl Recipe {
-    /// The recipe for running `initdb` (found on PATH) with `env`, or why there is none, for
-    /// clusters marked as the default path marks them.
+    /// The recipe for running `initdb` (found on PATH) with `env`, or why there is none. Its
+    /// text names the marker file its clusters record their version in, so no template built for
+    /// the file Stack 0.1.x also wrote is ever used.
     pub fn new(initdb: &Path, env: &Env) -> Result<Self, String> {
-        Self::marked(initdb, env, crate::supervisor::MarkerFile::Legacy)
-    }
-
-    /// [`Recipe::new`] for clusters recording their version in `marker_file`. A recipe for
-    /// [`crate::supervisor::MarkerFile::Stack`] names the file in its text, so its template is
-    /// never one with the other marker.
-    pub fn marked(initdb: &Path, env: &Env, marker_file: crate::supervisor::MarkerFile) -> Result<Self, String> {
         let real = initdb.canonicalize().map_err(|e| format!("cannot resolve {}: {e}", initdb.display()))?;
         let bin = real.parent().ok_or("initdb has no directory")?;
         let install = bin.parent().ok_or("initdb's directory has no parent")?.to_path_buf();
@@ -468,11 +459,9 @@ impl Recipe {
         }
         #[cfg(target_os = "linux")]
         text.push_str(&format!("locale data {}\n", crate::hash::sha256_hex(locale_env(env, Path::new(NIX_ARCHIVE))?.as_bytes())));
-        if marker_file != crate::supervisor::MarkerFile::Legacy {
-            text.push_str(&format!("marker_file={}\n", marker_file.name()));
-        }
+        text.push_str(&format!("marker_file={}\n", crate::supervisor::STACK_VERSION_FILE));
         let key = crate::hash::sha256_hex(text.as_bytes())[..24].to_string();
-        Ok(Self { text, key, install, install_snapshot: snapshot, newest, marker_file })
+        Ok(Self { text, key, install, install_snapshot: snapshot, newest })
     }
 
     /// How much longer until the install settles (see [`Recipe::settled`]), at most [`SETTLE`].
@@ -575,9 +564,10 @@ fn run_initdb_quiet(initdb: &Path, dir: &Path, quiet: bool) -> Result<(), String
     Ok(())
 }
 
-/// Write the preset's marker into the cluster at `data`, in `marker_file`, flushed.
-pub fn write_marker(data: &Path, marker_file: crate::supervisor::MarkerFile, marker: &str) -> std::io::Result<()> {
-    let mut file = fs::File::create(data.join(marker_file.name()))?;
+/// Write the preset's marker into the cluster at `data`, in
+/// [`crate::supervisor::STACK_VERSION_FILE`], flushed.
+pub fn write_marker(data: &Path, marker: &str) -> std::io::Result<()> {
+    let mut file = fs::File::create(data.join(crate::supervisor::STACK_VERSION_FILE))?;
     file.write_all(marker.as_bytes())?;
     flush(&file)
 }
@@ -821,7 +811,7 @@ fn build(root: &Path, recipe: &Recipe, initdb: &Path, marker: &str, target: &Pat
     let made = (|| {
         let data = staging.join("data");
         run_initdb_quiet(initdb, &data, quiet).map_err(Failure::Initdb)?;
-        write_marker(&data, recipe.marker_file, marker).map_err(|e| fallback(format!("cannot write the marker: {e}")))?;
+        write_marker(&data, marker).map_err(|e| fallback(format!("cannot write the marker: {e}")))?;
         // A pg_control or WAL segment the identity edit refuses may be a damaged cluster: neither
         // a template nor this data directory.
         check_editable(&data).map_err(|e| fallback(format!("the template build cannot be given its copies' own identity, so it was discarded: {e}")))?;
@@ -832,7 +822,7 @@ fn build(root: &Path, recipe: &Recipe, initdb: &Path, marker: &str, target: &Pat
         let (digest, coarse, newest) = tree_digest(&data).map_err(|e| fallback(format!("cannot read the new template: {e}")))?;
         // The install must be the one keyed before the build: one changed meanwhile may have
         // given initdb files of either.
-        if Recipe::marked(initdb, env, recipe.marker_file).ok().as_ref() != Some(recipe) {
+        if Recipe::new(initdb, env).ok().as_ref() != Some(recipe) {
             return Err(fallback("the Postgres install changed while its template was built"));
         }
         let mut record = Record {
@@ -970,9 +960,8 @@ fn initialise_waiting(root: &Path, recipe: &Recipe, initdb: &Path, marker: &str,
 /// can be used (see [`initialise`]), else by `initdb` at `target`, which also runs once more
 /// when the template's own `initdb` failed (both errors are reported if it fails too). Returns
 /// what to say in the service's log. A release without a verified [`Layout`] (by the major in
-/// `marker`, `postgres:<major>`) makes no template: its build could never be published. The
-/// marker is written to `marker_file`, and only a template for that file is used.
-pub fn make(templates: Option<&Path>, marker: &str, marker_file: crate::supervisor::MarkerFile, target: &Path, env: &Env) -> Result<Vec<String>, String> {
+/// `marker`, `postgres:<major>`) makes no template: its build could never be published.
+pub fn make(templates: Option<&Path>, marker: &str, target: &Path, env: &Env) -> Result<Vec<String>, String> {
     let initdb = var(env, "PATH").and_then(|path| find(&path, "initdb"));
     let major = marker.rsplit_once(':').map_or(marker, |(_, m)| m);
     let verified = LAYOUTS.iter().any(|l| major.parse() == Ok(l.major));
@@ -980,7 +969,7 @@ pub fn make(templates: Option<&Path>, marker: &str, marker_file: crate::supervis
         (None, _) => Err(Failure::Fallback(String::new())),
         (Some(_), _) if !verified => Err(fallback(format!("no template for Postgres {major}: Stack has not verified its pg_control layout"))),
         (Some(_), None) => Err(fallback("initdb is not found on PATH by an absolute directory")),
-        (Some(root), Some(initdb)) => Recipe::marked(initdb, env, marker_file).map_err(Failure::Fallback).and_then(|recipe| initialise(root, &recipe, initdb, marker, target, env)),
+        (Some(root), Some(initdb)) => Recipe::new(initdb, env).map_err(Failure::Fallback).and_then(|recipe| initialise(root, &recipe, initdb, marker, target, env)),
     };
     let (notes, earlier) = match attempt {
         Ok(note) => return Ok(vec![note]),
@@ -991,7 +980,7 @@ pub fn make(templates: Option<&Path>, marker: &str, marker_file: crate::supervis
     // Whatever an attempt left in the caller's staging directory.
     let _ = fs::remove_dir_all(target);
     let program = initdb.unwrap_or_else(|| PathBuf::from("initdb"));
-    let made = run_initdb(&program, target).and_then(|()| write_marker(target, marker_file, marker).map_err(|e| format!("cannot write {}: {e}", target.display())));
+    let made = run_initdb(&program, target).and_then(|()| write_marker(target, marker).map_err(|e| format!("cannot write {}: {e}", target.display())));
     match (made, earlier) {
         (Ok(()), _) => Ok(notes),
         (Err(e), Some(first)) => Err(format!("the template's initdb failed ({first}), and the data directory could not be made either ({e})")),
@@ -1025,19 +1014,18 @@ pub enum Warmed {
 /// `initdb` are killed with their process groups when either ends them, and nothing is
 /// published after (see [`stopped`]). A build `initdb` chose constrained settings for is discarded, as a start
 /// would keep it for its one data directory only. A warm killed before its build is renamed into
-/// place publishes nothing; the next builder or `stack gc` removes what it left. The template is
-/// the one for `marker_file`, as a start with that file would clone.
-pub fn warm(root: &Path, marker: &str, marker_file: crate::supervisor::MarkerFile, env: &Env) -> Result<Warmed, String> {
+/// place publishes nothing; the next builder or `stack gc` removes what it left.
+pub fn warm(root: &Path, marker: &str, env: &Env) -> Result<Warmed, String> {
     let skipped = |reason: String| Ok(Warmed::Skipped { reason });
     let major = marker.rsplit_once(':').map_or(marker, |(_, m)| m);
     if !LAYOUTS.iter().any(|l| major.parse() == Ok(l.major)) {
         return skipped(format!("no template for Postgres {major}: Stack has not verified its pg_control layout"));
     }
     let initdb = var(env, "PATH").and_then(|path| find(&path, "initdb")).ok_or("initdb is not found on PATH by an absolute directory")?;
-    let mut recipe = Recipe::marked(&initdb, env, marker_file)?;
+    let mut recipe = Recipe::new(&initdb, env)?;
     if !recipe.settled() {
         std::thread::sleep(crate::process::bounded(recipe.settles_in()));
-        recipe = Recipe::marked(&initdb, env, marker_file)?;
+        recipe = Recipe::new(&initdb, env)?;
         if !recipe.settled() {
             return skipped(format!("the Postgres install in {} changed in the last {}s", recipe.install.display(), SETTLE.as_secs()));
         }

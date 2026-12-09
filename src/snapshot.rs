@@ -25,7 +25,7 @@ use crate::hash::sha256_hex;
 use crate::datadirs::{self, Found};
 use crate::init_tasks::{self, DirIdentity, InitState, Marker};
 use crate::project::Report;
-use crate::provider::mise::DaemonStatus;
+use crate::supervisor::DaemonStatus;
 use crate::session::{self, Ctx, UpOptions};
 use crate::state::{now, write_json, FileLock};
 use indexmap::IndexMap;
@@ -1995,7 +1995,7 @@ mod tests {
         fn new(names: &[&str], existing: bool) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let base = dir.path().canonicalize().unwrap();
-            let ctx = Ctx { root: base.join("checkout"), cache: base.join("cache"), state: base.join("state"), runtime: crate::runtime::Mode::Default, data: base.join("data") };
+            let ctx = Ctx { root: base.join("checkout"), cache: base.join("cache"), state: base.join("state"), data: base.join("data") };
             fs::create_dir_all(&ctx.root).unwrap();
             let snapshot = base.join("snap");
             for name in names {

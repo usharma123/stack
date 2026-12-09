@@ -742,9 +742,9 @@ pub fn select(state: &Path, filter: &FleetFilter, manifest: bool) -> Result<Vec<
 }
 
 /// The context of `target`'s checkout for a fleet command run from `base`: the same state,
-/// cache, runtime and data directory.
+/// cache and data directory.
 fn ctx_for(base: &Ctx, target: &Target) -> Ctx {
-    Ctx { root: target.path.clone(), cache: base.cache.clone(), state: base.state.clone(), runtime: base.runtime, data: base.data.clone() }
+    Ctx { root: target.path.clone(), cache: base.cache.clone(), state: base.state.clone(), data: base.data.clone() }
 }
 
 /// One checkout's `status` in a fleet status.

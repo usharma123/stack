@@ -720,8 +720,6 @@ fn ctx(project: Option<&Path>) -> Ctx {
         root: project.map(Path::to_path_buf).unwrap_or_default(),
         cache: default_cache_dir(),
         state: default_state_dir(),
-        // `stack mcp` refused a value it does not know before serving (see `main`).
-        runtime: crate::runtime::Mode::from_env().unwrap_or_default(),
         data: std::path::absolute(crate::runtime::data_dir()).unwrap_or_else(|_| crate::runtime::data_dir()),
     }
 }
@@ -742,10 +740,7 @@ fn dispatch(name: &str, args: &Value, ctx: &Ctx, here: Option<PathBuf>) -> Resul
                 cache: ctx.cache.clone(),
                 state: ctx.state.clone(),
                 reassign_ports,
-                resolver: None,
-                locker: None,
             },
-            ctx.runtime,
             &ctx.data,
         )
     };
@@ -873,8 +868,8 @@ fn dispatch(name: &str, args: &Value, ctx: &Ctx, here: Option<PathBuf>) -> Resul
             fleet if fleet.active() => crate::fleet::down(ctx, &fleet, args["stop_supervisor"] != false, args["purge"] == true).map(to_value),
             _ => session::down_forgetting(ctx, args["stop_supervisor"] != false, args["purge"] == true, args["forget_unrecorded"] == true).map(to_value),
         },
-        "stack_gc" if args["dry_run"] == true => session::gc_plan_in(&ctx.state, &ctx.data, ctx.runtime, args["reclaim_data"] == true).map(to_value),
-        "stack_gc" => session::gc_checked_in(&ctx.state, &ctx.data, ctx.runtime, args["reclaim_data"] == true, args["stop_orphans"] == true).map(to_value),
+        "stack_gc" if args["dry_run"] == true => session::gc_plan_in(&ctx.state, &ctx.data, args["reclaim_data"] == true).map(to_value),
+        "stack_gc" => session::gc_checked_in(&ctx.state, &ctx.data, args["reclaim_data"] == true, args["stop_orphans"] == true).map(to_value),
         "stack_ps" => {
             let given = (!ctx.root.as_os_str().is_empty()).then(|| ctx.root.clone());
             let project = match (args["project"] == true, &given) {
@@ -902,7 +897,7 @@ fn dispatch(name: &str, args: &Value, ctx: &Ctx, here: Option<PathBuf>) -> Resul
             };
             crate::fleet::mv(&ctx.state, &ctx.root, path("from")?, path("to")?).map(to_value)
         }
-        "stack_doctor" => crate::doctor::run_in(&ctx.root, &ctx.cache, &ctx.state, &ctx.data, ctx.runtime).map(to_value),
+        "stack_doctor" => crate::doctor::run_in(&ctx.root, &ctx.cache, &ctx.state, &ctx.data).map(to_value),
         "stack_errors" => Ok(crate::error::registry_json()),
         "stack_exec" => exec(args, ctx, here),
         "stack_run" => run(args, ctx),
@@ -933,7 +928,7 @@ fn skill(args: &Value, ctx: &Ctx) -> Result<crate::skills::SkillText> {
         Value::Null => None,
         v => Some(v.as_str().filter(|s| !s.is_empty()).ok_or_else(|| StackError::new("usage", "name must not be empty"))?),
     };
-    crate::skills::pinned_in(&ctx.root, &ctx.cache, &ctx.state, &ctx.data, ctx.runtime, tool, name)
+    crate::skills::pinned_in(&ctx.root, &ctx.cache, &ctx.state, &ctx.data, tool, name)
 }
 
 /// `timeout_secs` (whole seconds, at least 1) or `timeout` (a duration string, at least 1s) of

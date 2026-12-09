@@ -1,4 +1,4 @@
-//! The `postgres` and `redis` presets on Stack's own runtime (`STACK_RUNTIME=native`), end to end
+//! The `postgres` and `redis` presets on Stack's own runtime, end to end
 //! through the CLI and MCP, in the shared native sandbox (`tests/support/native.rs`): failing
 //! `mise` and `pitchfork` first on `PATH`, every artifact served from loopback.
 //!

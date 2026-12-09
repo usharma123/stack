@@ -185,7 +185,7 @@ mod tests {
             let seen = seen.clone();
             let _scope = scope(Some(std::sync::Arc::new(move |s: &str, st: &str| seen.lock().unwrap().push(format!("{s} {st}")))));
             started("install");
-            notify(Event { step: "install", phase: Phase::Failed, code: Some("install_failed"), detail: None });
+            notify(Event { step: "install", phase: Phase::Failed, code: Some("store_failed"), detail: None });
         }
         started("verify");
         assert_eq!(*seen.lock().unwrap(), ["install started", "install failed"]);

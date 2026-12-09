@@ -432,7 +432,9 @@ test('the clean-machine smoke, interrupted while Stack runs, stops Stack\'s grou
 // A fake Stack that passes every step of the smoke, with a TCP listener standing in for Postgres,
 // except that its first down behaves as FAULT says. Every call is appended to DIR/calls.
 function passingStack(dir, fault) {
-  const pinned = readFileSync('src/setup.rs', 'utf8').match(/^pub const MISE_VERSION: &str = "(.*)";$/m)[1];
+  // TEMPORARY: the mise release Stack 0.1.x pinned, until the clean-machine smoke is rewritten
+  // for 0.2.0 (src/setup.rs no longer names one; tests/e2e/clean-machine.sh holds the same literal).
+  const pinned = '2026.9.18';
   writeFileSync(path.join(dir, 'listener.js'), `const fs = require('fs');
 const server = require('net').createServer(socket => socket.end()).listen(0, '127.0.0.1', () => {
   fs.writeFileSync(process.argv[2] + '.new', String(server.address().port));

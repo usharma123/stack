@@ -29,8 +29,6 @@ impl Checkout {
             cache: self.base.join("cache"),
             state: self.base.join("state"),
             reassign_ports: false,
-            resolver: None,
-            locker: None,
         }
     }
 
@@ -56,17 +54,6 @@ fn linux() -> Host {
 }
 
 const JQ_ONLY: &str = "[tools]\njq = \"1.8.2\"\n";
-
-#[test]
-fn the_switch_is_unset_empty_or_exactly_native() {
-    use std::ffi::OsStr;
-    assert_eq!(crate::runtime::Mode::parse(None).unwrap(), crate::runtime::Mode::Default);
-    assert_eq!(crate::runtime::Mode::parse(Some(OsStr::new(""))).unwrap(), crate::runtime::Mode::Default);
-    assert_eq!(crate::runtime::Mode::parse(Some(OsStr::new("native"))).unwrap(), crate::runtime::Mode::Native);
-    for typo in ["Native", "1", "native ", "default"] {
-        assert_eq!(crate::runtime::Mode::parse(Some(OsStr::new(typo))).unwrap_err().code, "usage", "{typo}");
-    }
-}
 
 #[test]
 fn a_fresh_compile_writes_a_version_4_lock_and_nothing_for_a_provider() {
