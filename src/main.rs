@@ -872,7 +872,7 @@ fn main() -> ExitCode {
             })
         }),
         Cmd::Hook { .. } | Cmd::Completions { .. } => unreachable!("handled above"),
-        Cmd::Doctor => stack::doctor::run(&root, &ctx.cache, &ctx.state).map(|checks| {
+        Cmd::Doctor => stack::doctor::run_in(&root, &ctx.cache, &ctx.state, &ctx.data, ctx.runtime).map(|checks| {
             emit(cli.json, &checks, || {
                 for c in &checks {
                     println!("ok    {:<13} {}", c.name, c.detail);

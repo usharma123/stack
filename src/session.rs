@@ -29,6 +29,7 @@ pub use crate::commands::RunningCommand;
 pub use prepare::{needs_up, plan_prepared, up_with, Prepare, ReassignedPort, UpOptions};
 pub(crate) use gc_pass::readable_session;
 pub use native::StoreGc;
+pub(crate) use native::store as native_store;
 pub use gc_pass::{gc_plan, gc_with, DeletedPlan, GcDryRun, GcOptions, GcPass, GcPlanned, GcSkipped, PlannedData, PlannedPort, PlannedService};
 use crate::tool::ToolSpec;
 use indexmap::IndexMap;

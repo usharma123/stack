@@ -902,7 +902,7 @@ fn dispatch(name: &str, args: &Value, ctx: &Ctx, here: Option<PathBuf>) -> Resul
             };
             crate::fleet::mv(&ctx.state, &ctx.root, path("from")?, path("to")?).map(to_value)
         }
-        "stack_doctor" => crate::doctor::run(&ctx.root, &ctx.cache, &ctx.state).map(to_value),
+        "stack_doctor" => crate::doctor::run_in(&ctx.root, &ctx.cache, &ctx.state, &ctx.data, ctx.runtime).map(to_value),
         "stack_errors" => Ok(crate::error::registry_json()),
         "stack_exec" => exec(args, ctx, here),
         "stack_run" => run(args, ctx),

@@ -151,7 +151,7 @@ pub fn validate(keys: &[String], stack: &Composed, origin: Origin<'_>) -> Result
         None => Err(StackError::new("invalid_secret", format!("{where_} is granted secrets, but fnox is not among the stack's tools"))
             .hint("add `fnox = \"<version>\"` to [tools] in stack.toml; stack resolves secrets only through the fnox release stack.lock pins")
             .details(keys.iter().map(|k| json!({ "key": k, "operation": "declare", "reason": "fnox is not in [tools]" })).collect())),
-        Some(e) if mise::unversioned(&e.value.version) => Err(StackError::new(
+        Some(e) if crate::tool::unversioned(&e.value.version) => Err(StackError::new(
             "invalid_secret",
             format!("tools.fnox = \"{}\" ({}) names no release, so stack cannot bind secrets to a pinned fnox", e.value.version, e.origin),
         )
@@ -397,17 +397,24 @@ fn safe_kind(kind: &str) -> bool {
 pub struct DoctorReport {
     pub ok: bool,
     pub detail: String,
+    /// What to do about a failure, when it is not fnox's own configuration.
+    pub hint: Option<&'static str>,
 }
 
-pub fn doctor(root: &Path, cache: &Path, stack: &Composed, resolved: Option<&str>) -> Option<DoctorReport> {
-    let declared: Vec<String> = stack.tasks.values().flat_map(|e| e.value.secrets.iter().cloned()).fold(Vec::new(), |mut acc, k| {
+/// Every key the stack's tasks declare, each once, in order.
+fn declared(stack: &Composed) -> Vec<String> {
+    stack.tasks.values().flat_map(|e| e.value.secrets.iter().cloned()).fold(Vec::new(), |mut acc, k| {
         if !acc.contains(&k) {
             acc.push(k);
         }
         acc
-    });
+    })
+}
+
+pub fn doctor(root: &Path, cache: &Path, stack: &Composed, resolved: Option<&str>) -> Option<DoctorReport> {
+    let declared = declared(stack);
     let entry = stack.tools.get(FNOX)?;
-    let report = |ok: bool, detail: String| Some(DoctorReport { ok, detail });
+    let report = |ok: bool, detail: String| Some(DoctorReport { ok, detail, hint: None });
     let Some(version) = resolved else {
         return report(true, format!("fnox {} ({}) is not locked yet; `stack compile` pins it", entry.value.version, entry.origin));
     };
@@ -427,15 +434,79 @@ pub fn doctor(root: &Path, cache: &Path, stack: &Composed, resolved: Option<&str
     let Some(exe) = exe else {
         return report(false, format!("fnox {version} is installed at {} but stack finds no fnox executable in it", dir.display()));
     };
-    let env = IndexMap::new();
     let removed = mise::inherited_config_keys();
-    let request = Request { root, cache, pin, env: &env, removed: &removed, exe: None };
-    let described = match run(&request, &exe, &["env", "--json", "--describe"], "describe", &declared) {
+    Some(describe(root, cache, pin, &exe, &removed, &declared))
+}
+
+/// [`doctor`] on Stack's own runtime, with no provider: the build stack.lock pins for this
+/// machine is looked up in `store` and compared in full with its manifest (a changed file is a
+/// failure, and nothing from the entry runs), its fnox found in its `bin` directories as a
+/// command's secrets find it, and asked only for its value-free description. `lock` is the
+/// version 4 lock the stack compiled against, `None` when there is none yet.
+pub(crate) fn doctor_native(
+    root: &Path,
+    cache: &Path,
+    stack: &Composed,
+    lock: Option<&crate::runtime::lock::Lock>,
+    host: &crate::runtime::platform::Host,
+    store: &crate::runtime::store::Store,
+) -> Option<DoctorReport> {
+    use crate::runtime::lock::Coverage;
+    let declared = declared(stack);
+    let entry = stack.tools.get(FNOX)?;
+    let report = |ok: bool, detail: String, hint: Option<&'static str>| Some(DoctorReport { ok, detail, hint });
+    let Some(pin) = lock.and_then(|l| l.tools.iter().find(|p| p.name == FNOX)) else {
+        return report(true, format!("fnox {} ({}) is not locked yet; `stack compile` pins it", entry.value.version, entry.origin), None);
+    };
+    if pin.is_local() {
+        return report(true, format!("fnox {} ({}) names no release Stack installs; nothing to check", entry.value.version, entry.origin), None);
+    }
+    let version = pin.resolved.as_str();
+    if let Some(e) = crate::runtime::compile::undetermined_host(host, &[pin]) {
+        return report(false, format!("fnox {version}: {}", e.message), None);
+    }
+    let key = crate::runtime::compile::host_key(pin, host);
+    let target = match pin.coverage(&key) {
+        Coverage::Locked(target) => target,
+        Coverage::Missing => {
+            return report(false, format!("fnox {version} (pinned by stack.lock) has no build for this machine ({key})"), Some("pin a fnox release that builds for this machine"));
+        }
+        Coverage::NotLocked => {
+            return report(false, format!("stack.lock was not resolved for this machine ({key}), so it names no fnox {version} build here"), Some("run `stack compile` and commit stack.lock"));
+        }
+    };
+    let installed = match store.verify(&crate::runtime::store::request_for(pin, target)) {
+        Ok(Some(installed)) => installed,
+        Ok(None) => return report(true, format!("fnox {version} is pinned but not installed; `stack install` installs it"), None),
+        Err(e) => {
+            return report(false, e.message, Some("remove the entry (it is read-only: make it writable first) and run `stack install`; if it changes again, find what writes to it"));
+        }
+    };
+    let Some(exe) = in_entry(&installed.bin) else {
+        return report(false, format!("fnox {version} in Stack's store has no fnox executable in its bin directories"), Some("check the fnox pin's `bin` in stack.toml"));
+    };
+    Some(describe(root, cache, entry.value.at(version), &exe, &[], &declared))
+}
+
+/// The fnox executable in a store entry's `bin` directories (the first that has one), as a
+/// command's secrets run it.
+fn in_entry(bins: &[PathBuf]) -> Option<PathBuf> {
+    bins.iter().map(|b| b.join(FNOX)).find(|p| p.is_file())
+}
+
+/// fnox at `exe` asked for its value-free description, with `removed` taken out of its
+/// environment, checked against the `declared` keys.
+fn describe(root: &Path, cache: &Path, pin: ToolSpec, exe: &Path, removed: &[String], declared: &[String]) -> DoctorReport {
+    let version = pin.version.clone();
+    let env = IndexMap::new();
+    let request = Request { root, cache, pin, env: &env, removed, exe: None };
+    let report = |ok: bool, detail: String| DoctorReport { ok, detail, hint: None };
+    let described = match run(&request, exe, &["env", "--json", "--describe"], "describe", declared) {
         Ok(described) => described,
         Err(e) => return report(false, format!("fnox {version}: {}", e.message)),
     };
     let count = described.get("keys").and_then(Value::as_array).map_or(0, Vec::len);
-    match check_described(&described, &declared) {
+    match check_described(&described, declared) {
         Ok(()) => report(true, format!("fnox {version} at {}; {count} key(s) described, {} declared by tasks and injectable", exe.display(), declared.len())),
         Err(e) => report(false, format!("fnox {version}: {}", e.message)),
     }
@@ -709,6 +780,59 @@ mod tests {
         s.tasks.insert("t".into(), Entry { value: Task { run: "x".into(), description: None, services: None, secrets: vec!["K".into()] }, origin: "bundle:b".into() });
         let e = validate_tasks(&s).unwrap_err();
         assert!(e.message.ends_with("(bundle:b)"), "{}", e.message);
+    }
+
+    /// [`doctor_native`] for `stack()` against a lock holding `pin` (none: no lock), on `host`,
+    /// with an empty store that must stay untouched.
+    fn native_check(pin: Option<crate::runtime::lock::Pin>, host: &crate::runtime::platform::Host) -> DoctorReport {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::runtime::store::Store::open(dir.path().join("store"));
+        let lock = pin.map(|p| crate::runtime::lock::Lock { tools: vec![p], ..Default::default() });
+        let report = doctor_native(dir.path(), dir.path(), &stack(), lock.as_ref(), host, &store).expect("the stack lists fnox");
+        assert!(!dir.path().join("store").exists(), "the store was touched");
+        report
+    }
+
+    fn fnox_pin(platforms: &[&str]) -> crate::runtime::lock::Pin {
+        crate::runtime::lock::Pin {
+            name: FNOX.into(),
+            kind: Some(crate::runtime::lock::Kind::Artifact),
+            tool: None,
+            spec: None,
+            tag: None,
+            path: None,
+            requested: "1.39.0".into(),
+            resolved: "1.39.0".into(),
+            platforms: platforms.iter().map(|p| p.to_string()).collect(),
+            targets: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_native_fnox_check_names_each_reason_it_cannot_reach_the_store() {
+        use crate::runtime::platform::{Host, Libc};
+        let host = Host { os: "linux".into(), arch: "x64".into(), libc: Some(Libc::Gnu), avx2: true };
+
+        let unlocked = native_check(None, &host);
+        assert!(unlocked.ok && unlocked.detail.contains("is not locked yet"), "{}", unlocked.detail);
+
+        let local = native_check(Some(crate::runtime::lock::Pin { kind: Some(crate::runtime::lock::Kind::System), requested: String::new(), resolved: String::new(), ..fnox_pin(&[]) }), &host);
+        assert!(local.ok && local.detail.contains("names no release Stack installs"), "{}", local.detail);
+
+        // The C library cannot be told, so no build can be named.
+        let undetermined = Host { libc: Some(Libc::Undetected), ..host.clone() };
+        let r = native_check(Some(fnox_pin(&["linux-x64"])), &undetermined);
+        assert!(!r.ok && r.detail.starts_with("fnox 1.39.0: Stack cannot tell whether this linux-x64 machine uses glibc or musl"), "{}", r.detail);
+
+        // Resolved for this machine, and the upstream has no build for it.
+        let r = native_check(Some(fnox_pin(&["linux-x64"])), &host);
+        assert!(!r.ok && r.detail == "fnox 1.39.0 (pinned by stack.lock) has no build for this machine (linux-x64)", "{}", r.detail);
+        assert_eq!(r.hint, Some("pin a fnox release that builds for this machine"));
+
+        // Not resolved for this machine at all: the lock is out of date for it.
+        let r = native_check(Some(fnox_pin(&["macos-arm64"])), &host);
+        assert!(!r.ok && r.detail == "stack.lock was not resolved for this machine (linux-x64), so it names no fnox 1.39.0 build here", "{}", r.detail);
+        assert_eq!(r.hint, Some("run `stack compile` and commit stack.lock"));
     }
 
     fn captured(stdout: &str, exit_code: Option<i32>) -> Captured {

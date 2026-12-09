@@ -39,7 +39,7 @@ pub(super) fn compile(ctx: &Ctx, write: bool, preflight: crate::runtime::compile
 }
 
 /// The store this checkout's commands use.
-pub(super) fn store(ctx: &Ctx) -> Store {
+pub(crate) fn store(ctx: &Ctx) -> Store {
     let store = Store::open(ctx.data.join("store"));
     match test_origin() {
         // Plain HTTP to loopback, and no redirect followed: nothing leaves this machine.
