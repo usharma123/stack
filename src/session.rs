@@ -700,6 +700,10 @@ fn binding_vars(
         }
         vars.push(key);
     }
+    // The upper-cased spelling withheld before the renderer's was used. The two differ for a
+    // name such as `straße` (`STRASSE_HOST` here, `STRA_E_HOST` rendered); both stay withheld.
+    let folded = name.to_uppercase().replace('-', "_");
+    vars.extend(["HOST", "PORT", "URL"].map(|suffix| format!("{folded}_{suffix}")));
     let owned: Vec<u16> = port.into_iter().chain(secondary.values().copied()).collect();
     vars.extend(env.iter().filter(|(_, v)| owned.iter().any(|p| mentions_port(v, *p))).map(|(k, _)| k.clone()));
     let mut out: Vec<String> = Vec::new();
@@ -7002,7 +7006,7 @@ mod tests {
         }
     }
 
-    /// A session Stack 0.1.22 recorded took its digest over the tasks too, and left an empty
+    /// A session Stack 0.1.21 or earlier recorded took its digest over the tasks too, and left an empty
     /// `services` out of a task: a task declaring `services = []` still matches it.
     #[test]
     fn a_legacy_digest_with_tasks_spells_an_empty_services_list_as_omitted() {
@@ -7942,6 +7946,12 @@ mod tests {
         service.preset = Some("redis".into());
         let vars = binding_vars("cache", &service, None, &Default::default(), &env, &map(&[("CACHE_URL", "x")]));
         assert_eq!(vars, ["REDIS_URL", "CACHE_URL"]);
+
+        // Both spellings of a name whose upper case differs from the renderer's.
+        service.preset = None;
+        let set = map(&[("STRASSE_HOST", "127.0.0.1"), ("STRA_E_HOST", "127.0.0.1")]);
+        let vars = binding_vars("straße", &service, None, &Default::default(), &set, &IndexMap::new());
+        assert_eq!(vars, ["STRA_E_HOST", "STRASSE_HOST"]);
     }
 
     #[test]
