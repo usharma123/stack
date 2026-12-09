@@ -72,7 +72,7 @@ jobs:
         timeout-minutes: 5
         run: rustup toolchain install 1.93.1 --profile minimal --component clippy --target "$TARGET"
       # The compiled dependencies (never this crate's own output), keyed by runner, toolchain and
-      # Cargo.lock. Only these jobs restore it: the build jobs compile the release from nothing.
+      # Cargo.lock. Checks and Services restore one each; the build jobs compile the release from nothing.
       # Test builds keep line tables (file:line backtraces) but no other debug info: smaller
       # objects, faster links. Set per step because this job's env is the build jobs' too; the
       # cache keys on CARGO* variables, so it sees the setting the test run builds with. The test
