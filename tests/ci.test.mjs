@@ -1072,7 +1072,7 @@ test('checks run the tests under nextest\'s ci profile: every failure reported, 
   const overrides = settings.slice(8);
   assert.deepEqual(settings.slice(0, 8), [
     '[profile.ci]',
-    'test-threads = 16',
+    'test-threads = 12',
     'fail-fast = false',
     'retries = 0',
     'slow-timeout = { period = "60s", terminate-after = 4 }',
