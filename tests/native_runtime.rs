@@ -1,0 +1,656 @@
+#![cfg(unix)]
+//! Stack's own runtime (`STACK_RUNTIME=native`) behind the session commands: `compile`,
+//! `inspect`, `install`, `env`, `exec`, `run`, `up` and `gc`, on the CLI and over MCP, from a
+//! version 4 lock and the store. Every command runs with a failing `mise` (and `pitchfork`)
+//! first on PATH, which logs any run; no test may leave a log or any of the default path's
+//! files. Artifacts come from a loopback HTTP fixture that counts what it serves.
+
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+use tempfile::TempDir;
+
+/// The tripwire's stand-in for a provider: any run is logged and fails.
+const SENTINEL: &str = "#!/bin/sh\nprintf '%s %s\\n' \"${0##*/}\" \"$*\" >> \"$NATIVE_SENTINEL_LOG\"\necho \"sentinel: ${0##*/} was run\" >&2\nexit 87\n";
+
+/// The one tool the fixture serves: `bin/demo`, which says it ran and with what.
+const DEMO: &str = "#!/bin/sh\necho \"demo-ran $*\"\n";
+
+/// Files only the default path writes.
+const DEFAULT_PATH_FILES: [&str; 5] = ["mise-version.json", "mise.first", ".mise-daemon-version", "mise.lock", "mise.toml"];
+
+/// The platform this machine's builds are locked under, and the names the generic artifact
+/// template gives it.
+fn host() -> (String, &'static str, &'static str) {
+    let (os, go_os) = if cfg!(target_os = "macos") { ("macos", "darwin") } else { ("linux", "linux") };
+    let (arch, go_arch) = if cfg!(target_arch = "aarch64") { ("arm64", "arm64") } else { ("x64", "amd64") };
+    (format!("{os}-{arch}"), go_os, go_arch)
+}
+
+/// `bin/<name>` running `script`, packed as `.tar.gz`.
+fn archive(name: &str, script: &str) -> Vec<u8> {
+    let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default()));
+    let mut dir = tar::Header::new_gnu();
+    dir.set_entry_type(tar::EntryType::Directory);
+    dir.set_mode(0o755);
+    dir.set_size(0);
+    tar.append_data(&mut dir, "bin/", std::io::empty()).unwrap();
+    let mut file = tar::Header::new_gnu();
+    file.set_mode(0o755);
+    file.set_size(script.len() as u64);
+    tar.append_data(&mut file, format!("bin/{name}"), script.as_bytes()).unwrap();
+    tar.into_inner().unwrap().finish().unwrap()
+}
+
+/// A loopback HTTP server for a few files, counting the requests it answers.
+struct Server {
+    port: u16,
+    served: Arc<AtomicUsize>,
+}
+
+impl Server {
+    fn start(files: BTreeMap<String, Vec<u8>>) -> Server {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let served = Arc::new(AtomicUsize::new(0));
+        let count = served.clone();
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                count.fetch_add(1, Ordering::SeqCst);
+                let _ = answer(stream, &files);
+            }
+        });
+        Server { port, served }
+    }
+
+    fn served(&self) -> usize {
+        self.served.load(Ordering::SeqCst)
+    }
+}
+
+fn answer(mut stream: TcpStream, files: &BTreeMap<String, Vec<u8>>) -> std::io::Result<()> {
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut request = String::new();
+    reader.read_line(&mut request)?;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 || line == "\r\n" {
+            break;
+        }
+    }
+    let wanted = request.split_whitespace().nth(1).unwrap_or_default();
+    if let Some(body) = files.get(wanted) {
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len())?;
+        stream.write_all(body)
+    } else {
+        stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    }
+}
+
+struct Fixture {
+    dir: TempDir,
+    server: Server,
+    /// Each tool the stack pins (a verified artifact), with its archive.
+    tools: Vec<(String, Vec<u8>)>,
+    /// The data directory commands get: tests switch it to start from an empty store.
+    data: std::cell::RefCell<PathBuf>,
+}
+
+impl Fixture {
+    /// A checkout pinning `demo` (a verified artifact) with a version 4 lock, and the given
+    /// services and tasks.
+    fn new(rest: &str) -> Fixture {
+        Fixture::with_tools(rest, &[("demo", DEMO)])
+    }
+
+    /// [`Fixture::new`] pinning `tools` (name and script), each a verified artifact.
+    fn with_tools(rest: &str, tools: &[(&str, &str)]) -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().canonicalize().unwrap();
+        for sub in ["bin", "app", "home", "state", "cache", "data"] {
+            fs::create_dir_all(work.join(sub)).unwrap();
+        }
+        for name in ["mise", "pitchfork"] {
+            write_exe(&work.join("bin").join(name), SENTINEL);
+        }
+        let (platform, go_os, go_arch) = host();
+        let mut tools: Vec<(String, Vec<u8>)> = tools.iter().map(|(name, script)| (name.to_string(), archive(name, script))).collect();
+        tools.sort();
+        let server = Server::start(tools.iter().map(|(name, archive)| (format!("/{name}-1.0.0-{go_os}-{go_arch}.tar.gz"), archive.clone())).collect());
+        let declared: String = tools
+            .iter()
+            .map(|(name, _)| format!("{name} = {{ version = \"1.0.0\", url = \"https://fixture.invalid/{name}-{{version}}-{{os}}-{{arch}}.tar.gz\", bin = [\"bin\"] }}\n"))
+            .collect();
+        fs::write(work.join("app/stack.toml"), format!("[lock]\nplatforms = [\"{platform}\"]\n\n[tools]\n{declared}\n{rest}")).unwrap();
+        let fixture = Fixture { data: std::cell::RefCell::new(work.join("data")), dir, server, tools };
+        fs::write(fixture.app().join("stack.lock"), fixture.lock(None)).unwrap();
+        fixture
+    }
+
+    fn work(&self) -> PathBuf {
+        self.dir.path().canonicalize().unwrap()
+    }
+
+    fn app(&self) -> PathBuf {
+        self.work().join("app")
+    }
+
+    /// The version 4 lock pinning every tool at its archive (`demo` at `demo_sha256` when
+    /// given).
+    fn lock(&self, demo_sha256: Option<&str>) -> String {
+        let (platform, go_os, go_arch) = host();
+        let mut out = "# Generated by `stack compile`. Commit this file.\nversion = 4\n".to_string();
+        for (name, archive) in &self.tools {
+            let sha = demo_sha256.filter(|_| name == "demo").map_or_else(|| sha256(archive), String::from);
+            out.push_str(&format!(
+                "\n[[tool]]\nname = \"{name}\"\nkind = \"artifact\"\nurl = \"https://fixture.invalid/{name}-{{version}}-{{os}}-{{arch}}.tar.gz\"\nstrip = 0\nbin = [\"bin\"]\nrequested = \"1.0.0\"\nresolved = \"1.0.0\"\nplatforms = [\"{platform}\"]\n\n[[tool.target]]\nplatform = \"{platform}\"\nbin = [\"bin\"]\n\n  [[tool.target.artifact]]\n  role = \"main\"\n  url = \"https://fixture.invalid/{name}-1.0.0-{go_os}-{go_arch}.tar.gz\"\n  sha256 = \"{sha}\"\n  size = {}\n  format = \"tar.gz\"\n  strip = 0\n  checksum = \"computed\"\n",
+                archive.len()
+            ));
+        }
+        out
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        self.command_at(&self.app(), args)
+    }
+
+    fn command_at(&self, dir: &Path, args: &[&str]) -> Command {
+        let work = self.work();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_stack"));
+        command
+            .env_clear()
+            .args(["-C", dir.to_str().unwrap()])
+            .args(args)
+            .env("PATH", format!("{}:/usr/bin:/bin", work.join("bin").display()))
+            .env("HOME", work.join("home"))
+            .env("STACK_STATE_DIR", work.join("state"))
+            .env("STACK_CACHE_DIR", work.join("cache"))
+            .env("STACK_DATA_DIR", &*self.data.borrow())
+            .env("STACK_RUNTIME", "native")
+            .env("STACK_TEST_ARTIFACT_ORIGIN", format!("http://127.0.0.1:{}", self.server.port))
+            .env("NATIVE_SENTINEL_LOG", work.join("sentinel.log"))
+            .env("NATIVE_WORK", &work)
+            .env("REVIEW_FIXTURE", &work)
+            // A provider variable of the caller's: Stack's own runtime neither strips nor reads it.
+            .env("MISE_CALLER_MARK", "kept");
+        command
+    }
+
+    fn output(&self, args: &[&str]) -> Output {
+        self.command(args).output().unwrap()
+    }
+
+    fn ok(&self, args: &[&str]) -> Value {
+        let out = self.output(args);
+        assert!(out.status.success(), "{args:?}: {} {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        json_of(&out)
+    }
+
+    /// The error of a `--json` command that failed.
+    fn error(&self, args: &[&str]) -> Value {
+        let out = self.output(args);
+        assert!(!out.status.success(), "{args:?} succeeded: {}", String::from_utf8_lossy(&out.stdout));
+        json_of(&out)["error"].clone()
+    }
+
+    /// One `stack mcp` session; each call's tool envelope, in order.
+    fn mcp(&self, calls: &[(&str, Value)]) -> Vec<Value> {
+        let mut input = json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}).to_string();
+        input.push('\n');
+        for (i, (name, args)) in calls.iter().enumerate() {
+            let mut args = args.clone();
+            args["dir"] = json!(self.app());
+            input.push_str(&format!("{}\n", json!({"jsonrpc":"2.0","id":i + 1,"method":"tools/call","params":{"name":name,"arguments":args}})));
+        }
+        let mut child = self.command(&["mcp"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "MCP server failed: {}", String::from_utf8_lossy(&out.stderr));
+        let responses: Vec<Value> = String::from_utf8_lossy(&out.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        (1..=calls.len()).map(|id| responses.iter().find(|r| r["id"] == id).unwrap()["result"]["structuredContent"].clone()).collect()
+    }
+
+    fn port(&self, service: &str) -> u16 {
+        let inspect = self.ok(&["--json", "inspect"]);
+        u16::try_from(inspect["data"]["ports"][service].as_u64().expect("port assigned")).unwrap()
+    }
+
+    /// `stack up`, listening on each service's port once it has started; the listeners are the
+    /// services' readiness.
+    fn up(&self, services: &[&str]) -> BTreeMap<String, TcpListener> {
+        let ports: Vec<(String, u16)> = services.iter().map(|s| (s.to_string(), self.port(s))).collect();
+        let up = self.command(&["--json", "up"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let mut listeners = BTreeMap::new();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while listeners.len() < ports.len() {
+            assert!(Instant::now() < deadline, "services never started: {listeners:?}");
+            for (service, port) in &ports {
+                if !listeners.contains_key(service) && self.work().join(format!("started-{service}")).exists() {
+                    listeners.insert(service.clone(), TcpListener::bind(("127.0.0.1", *port)).unwrap());
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let out = up.wait_with_output().unwrap();
+        assert!(out.status.success(), "{} {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        listeners
+    }
+
+    /// The store's `demo` entries.
+    fn entries(&self) -> Vec<PathBuf> {
+        let dir = self.data.borrow().join("store/demo/1.0.0");
+        let Ok(listed) = fs::read_dir(&dir) else { return Vec::new() };
+        listed.flatten().map(|e| e.path()).filter(|p| !p.file_name().unwrap().to_string_lossy().starts_with('.')).collect()
+    }
+
+    /// The lease file of the one `demo` entry.
+    fn lease_file(&self) -> PathBuf {
+        let entries = self.entries();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        let name = entries[0].file_name().unwrap().to_string_lossy().into_owned();
+        entries[0].with_file_name(format!(".lease-{name}"))
+    }
+
+    /// No provider ran, and nothing of the default path's was written anywhere in the fixture.
+    fn assert_untouched(&self) {
+        let log = fs::read_to_string(self.work().join("sentinel.log")).unwrap_or_default();
+        assert!(log.is_empty(), "a provider ran: {log}");
+        let mut found = Vec::new();
+        walk(&self.work(), &mut |path| {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let s = path.to_string_lossy();
+            if DEFAULT_PATH_FILES.contains(&name.as_ref())
+                || name.ends_with(".provider-env.json")
+                || (name == "mise" && !path.starts_with(self.work().join("bin")))
+                || s.contains(".stack/provider-config")
+                || s.contains(".config/mise")
+            {
+                found.push(path.to_path_buf());
+            }
+        });
+        assert!(found.is_empty(), "the default path's files: {found:?}");
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        if self.app().join(".stack/session.json").exists() {
+            let _ = self.command(&["down"]).output();
+        }
+        // Store entries are sealed read-only.
+        walk(self.dir.path(), &mut |path| {
+            if fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+                let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o755));
+            }
+        });
+    }
+}
+
+fn walk(dir: &Path, visit: &mut dyn FnMut(&Path)) {
+    visit(dir);
+    if !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+        return;
+    }
+    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        walk(&entry.path(), visit);
+    }
+}
+
+fn write_exe(path: &Path, script: &str) {
+    fs::write(path, script).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn json_of(out: &Output) -> Value {
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {} {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The error the same call gives on the CLI and over MCP: they must be equal.
+fn same_error(fixture: &Fixture, cli: &[&str], mcp: (&str, Value)) -> Value {
+    let cli = fixture.error(cli);
+    let mcp = fixture.mcp(&[mcp]).remove(0)["error"].clone();
+    assert_eq!(cli, mcp, "CLI and MCP disagree");
+    cli
+}
+
+/// A service that runs until stopped, recording that it started; the test listens on its port.
+fn sleeper(name: &str) -> String {
+    format!("[services.{name}]\nrun = '''touch \"$NATIVE_WORK/started-{name}\"; exec sleep 600'''\n")
+}
+
+const TASKS: &str = "[tasks.hello]\nrun = 'demo hello'\nservices = []\n\n[tasks.web]\nrun = 'demo web; echo \"WEB=$WEB_URL\"'\n";
+
+#[test]
+fn compile_and_inspect_use_the_version_4_lock_alone() {
+    let f = Fixture::new("");
+    let lock = fs::read(f.app().join("stack.lock")).unwrap();
+    let compiled = f.ok(&["--json", "compile"]);
+    assert_eq!(compiled["data"]["provider"], "native", "{compiled}");
+    assert_eq!(fs::read(f.app().join("stack.lock")).unwrap(), lock, "an up-to-date lock is kept as it is");
+    let locked = f.ok(&["--json", "compile", "--locked"]);
+    assert_eq!(locked["data"]["versions"][0]["resolved"], "1.0.0", "{locked}");
+    let inspected = f.ok(&["--json", "inspect"]);
+    assert_eq!(inspected["data"]["versions"][0]["name"], "demo", "{inspected}");
+    let [compiled, inspected]: [Value; 2] = f.mcp(&[("stack_compile", json!({ "locked": true })), ("stack_inspect", json!({}))]).try_into().unwrap();
+    assert_eq!(compiled["data"]["provider"], "native", "{compiled}");
+    assert_eq!(inspected["data"]["versions"][0]["resolved"], "1.0.0", "{inspected}");
+    assert_eq!(f.server.served(), 0, "compile and inspect download nothing");
+
+    // A stack of local tools only compiles a fresh version 4 lock without the network.
+    fs::write(f.app().join("stack.toml"), "[tools]\nsh = \"system\"\n").unwrap();
+    fs::remove_file(f.app().join("stack.lock")).unwrap();
+    f.ok(&["--json", "compile"]);
+    let written = fs::read_to_string(f.app().join("stack.lock")).unwrap();
+    assert!(written.contains("version = 4") && written.contains("kind = \"system\""), "{written}");
+    f.assert_untouched();
+}
+
+#[test]
+fn a_locked_compile_on_a_lock_from_the_default_path_is_lock_outdated_on_both_routes() {
+    let f = Fixture::new("");
+    fs::write(f.app().join("stack.lock"), "version = 3\n\n[provider_lock]\nprovider = \"mise\"\n").unwrap();
+    let error = same_error(&f, &["--json", "compile", "--locked"], ("stack_compile", json!({ "locked": true })));
+    assert_eq!(error["code"], "lock_outdated", "{error}");
+    f.assert_untouched();
+}
+
+#[test]
+fn install_downloads_once_and_leases_on_every_run() {
+    let f = Fixture::new("");
+    let cold = f.ok(&["--json", "install"]);
+    let step = cold["data"]["steps"].as_array().unwrap().iter().find(|s| s["step"] == "install").unwrap().clone();
+    assert_eq!(step["detail"]["installed"], json!(["demo@1.0.0"]), "{cold}");
+    assert_eq!(step["detail"]["cached"], json!([]), "{cold}");
+    assert_eq!(f.server.served(), 1);
+    let lease = f.lease_file();
+    assert!(lease.is_file(), "the cold install leased its entry");
+
+    // Warm: verified, not downloaded, and leased again (the lease file touched).
+    let long_ago = SystemTime::now() - Duration::from_secs(3 * 3600);
+    fs::OpenOptions::new().write(true).open(&lease).unwrap().set_modified(long_ago).unwrap();
+    let [warm]: [Value; 1] = f.mcp(&[("stack_install", json!({}))]).try_into().unwrap();
+    let step = warm["data"]["steps"].as_array().unwrap().iter().find(|s| s["step"] == "install").unwrap().clone();
+    assert_eq!((step["detail"]["installed"].clone(), step["detail"]["cached"].clone()), (json!([]), json!(["demo@1.0.0"])), "{warm}");
+    assert_eq!(f.server.served(), 1, "a warm install downloads nothing");
+    assert!(fs::metadata(&lease).unwrap().modified().unwrap() > long_ago, "the warm install touched the lease");
+    f.assert_untouched();
+}
+
+#[test]
+fn env_and_exec_need_the_tools_installed_unless_asked_to_install() {
+    let f = Fixture::new("");
+    let error = same_error(&f, &["--json", "exec", "--", "demo"], ("stack_exec", json!({ "command": ["demo"] })));
+    assert_eq!(error["code"], "tools_not_installed", "{error}");
+    assert_eq!(error["details"], json!([{ "tool": "demo", "version": "1.0.0" }]), "{error}");
+    let env_error = same_error(&f, &["--json", "env"], ("stack_env", json!({})));
+    assert_eq!(env_error["code"], "tools_not_installed", "{env_error}");
+    assert_eq!(f.server.served(), 0);
+
+    let ran = f.ok(&["--json", "exec", "--install", "--", "sh", "-c", "demo x; echo \"MARK=$MISE_CALLER_MARK\""]);
+    let stdout = ran["data"]["stdout"].as_str().unwrap();
+    assert!(stdout.contains("demo-ran x") && stdout.contains("MARK=kept"), "{ran}");
+    assert_eq!(f.server.served(), 1);
+
+    let env = f.ok(&["--json", "env"]);
+    let path = env["data"]["env"]["PATH"].as_str().unwrap();
+    assert!(path.starts_with(f.entries()[0].join("bin").to_str().unwrap()), "{path}");
+    assert!(env["data"]["skipped"].as_array().unwrap().is_empty(), "{env}");
+    let [mcp_env]: [Value; 1] = f.mcp(&[("stack_env", json!({}))]).try_into().unwrap();
+    assert_eq!(mcp_env["data"]["env"], env["data"]["env"]);
+    f.assert_untouched();
+}
+
+#[test]
+fn a_caller_path_that_is_not_utf8_keeps_its_other_entries() {
+    use std::os::unix::ffi::OsStringExt;
+    let f = Fixture::new("");
+    f.ok(&["--json", "install"]);
+    let mut path = format!("{}:/usr/bin:/bin:", f.work().join("bin").display()).into_bytes();
+    path.extend_from_slice(b"/tmp/not-\xff-utf8");
+    let out = f.command(&["--json", "exec", "--", "sh", "-c", "demo y"]).env("PATH", std::ffi::OsString::from_vec(path)).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+    assert!(json_of(&out)["data"]["stdout"].as_str().unwrap().contains("demo-ran y"));
+    f.assert_untouched();
+}
+
+#[test]
+fn a_running_command_holds_its_lease_until_it_ends() {
+    use fs2::FileExt;
+    let f = Fixture::new("");
+    f.ok(&["--json", "install"]);
+    let lease = f.lease_file();
+    let mut child = f.command(&["exec", "--", "sh", "-c", "touch \"$NATIVE_WORK/running\"; sleep 2"]).stdout(Stdio::null()).spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !f.work().join("running").exists() {
+        assert!(Instant::now() < deadline, "the command never started");
+        thread::sleep(Duration::from_millis(10));
+    }
+    // `stack gc` removes an entry only once it takes its lease exclusively.
+    let file = fs::File::open(&lease).unwrap();
+    assert!(file.try_lock_exclusive().is_err(), "the lease is held while the command runs");
+    let gc = f.ok(&["--json", "gc"]);
+    assert_eq!(gc["data"]["store"]["removed"], json!([]), "{gc}");
+    assert!(child.wait().unwrap().success());
+    assert!(file.try_lock_exclusive().is_ok(), "the lease is released when the command ends");
+    f.assert_untouched();
+}
+
+#[test]
+fn run_uses_the_store_warm_and_cold() {
+    let f = Fixture::new(TASKS);
+    // Cold: installed before it runs.
+    let cold = f.ok(&["--json", "run", "hello"]);
+    assert!(cold["data"]["stdout"].as_str().unwrap().contains("demo-ran hello"), "{cold}");
+    assert_eq!(f.server.served(), 1);
+    // Warm, on both routes.
+    let [warm]: [Value; 1] = f.mcp(&[("stack_run", json!({ "task": "hello" }))]).try_into().unwrap();
+    assert!(warm["data"]["stdout"].as_str().unwrap().contains("demo-ran hello"), "{warm}");
+    assert_eq!(f.server.served(), 1);
+    f.assert_untouched();
+}
+
+#[test]
+fn a_cold_task_whose_required_service_is_down_installs_and_downloads_nothing() {
+    let f = Fixture::new(&format!("{}\n{TASKS}", sleeper("web")));
+    f.ok(&["--json", "compile"]);
+    let error = same_error(&f, &["--json", "run", "web"], ("stack_run", json!({ "task": "web" })));
+    assert_eq!(error["code"], "service_unavailable", "{error}");
+    assert_eq!(error["details"][0]["service"], "web", "{error}");
+    assert_eq!(f.server.served(), 0, "nothing was downloaded");
+    assert!(f.entries().is_empty(), "nothing was installed");
+    f.assert_untouched();
+}
+
+#[test]
+fn a_cold_task_with_its_services_up_installs_then_runs_with_their_endpoints() {
+    let f = Fixture::new(&format!("{}\n{TASKS}", sleeper("web")));
+    f.ok(&["--json", "compile"]);
+    let port = f.port("web");
+    let _listeners = f.up(&["web"]);
+    assert_eq!(f.server.served(), 1, "up installed the tool");
+    // A store of its own: the task starts cold.
+    *f.data.borrow_mut() = f.work().join("data-cold");
+    let ran = f.ok(&["--json", "run", "web"]);
+    let stdout = ran["data"]["stdout"].as_str().unwrap();
+    assert!(stdout.contains("demo-ran web") && stdout.contains(&format!("WEB=http://127.0.0.1:{port}")), "{ran}");
+    assert_eq!(f.server.served(), 2, "the task installed its tool");
+    assert_eq!(f.entries().len(), 1);
+    f.assert_untouched();
+}
+
+#[test]
+fn a_session_matches_a_version_4_lock_by_its_content() {
+    let f = Fixture::new(&sleeper("web"));
+    f.ok(&["--json", "compile"]);
+    let listeners = f.up(&["web"]);
+    let status = f.ok(&["--json", "status"]);
+    assert_eq!(status["data"]["checks"][0]["ready"], true, "{status}");
+    // Who last wrote the lock is no part of the configuration.
+    let lock = fs::read_to_string(f.app().join("stack.lock")).unwrap();
+    fs::write(f.app().join("stack.lock"), lock.replacen("version = 4\n", "version = 4\nwritten_by = \"stack 0.0.1\"\n", 1)).unwrap();
+    let status = f.ok(&["--json", "status"]);
+    assert_eq!(status["data"]["checks"][0]["ready"], true, "{status}");
+    // Another artifact is another configuration.
+    fs::write(f.app().join("stack.lock"), f.lock(Some(&"0".repeat(64)))).unwrap();
+    let out = f.output(&["--json", "status"]);
+    let status = json_of(&out);
+    assert_eq!(status["data"]["stale"], true, "{status}");
+    // The test's listener stands for the service's port: closed first, as the service's own.
+    drop(listeners);
+    f.ok(&["--json", "down"]);
+    f.assert_untouched();
+}
+
+#[test]
+fn a_recorded_miss_is_artifact_unlocked_with_no_download() {
+    let f = Fixture::new(TASKS);
+    let (platform, _, _) = host();
+    let lock = f.lock(None);
+    // Resolved for this machine, and the upstream had no build.
+    let start = lock.find("\n[[tool.target]]").unwrap();
+    fs::write(f.app().join("stack.lock"), &lock[..start + 1]).unwrap();
+    assert!(fs::read_to_string(f.app().join("stack.lock")).unwrap().contains(&format!("platforms = [\"{platform}\"]")));
+    for (cli, mcp) in [
+        (vec!["--json", "install"], ("stack_install", json!({}))),
+        (vec!["--json", "exec", "--", "demo"], ("stack_exec", json!({ "command": ["demo"] }))),
+        (vec!["--json", "run", "hello"], ("stack_run", json!({ "task": "hello" }))),
+        (vec!["--json", "env"], ("stack_env", json!({}))),
+    ] {
+        let error = same_error(&f, &cli, mcp);
+        assert_eq!(error["code"], "artifact_unlocked", "{cli:?}: {error}");
+    }
+    assert_eq!(f.server.served(), 0);
+    f.assert_untouched();
+}
+
+#[test]
+fn secrets_come_from_the_leased_fnox_in_the_store() {
+    let task = "[tasks.deploy]\nrun = 'echo \"KEY=$DEPLOY_KEY\"'\nservices = []\nsecrets = ['DEPLOY_KEY']\n";
+    let f = Fixture::with_tools(task, &[("demo", DEMO), ("fnox", include_str!("fakes/fnox.sh"))]);
+    let ran = f.ok(&["--json", "run", "deploy"]);
+    assert!(ran["data"]["stdout"].as_str().unwrap().contains("KEY=[redacted"), "{ran}");
+    let exec = f.ok(&["--json", "exec", "--secret", "DEPLOY_KEY", "--", "sh", "-c", "test -n \"$DEPLOY_KEY\" && echo granted"]);
+    assert!(exec["data"]["stdout"].as_str().unwrap().contains("granted"), "{exec}");
+    let log = fs::read_to_string(f.work().join("fnox.log")).unwrap();
+    assert_eq!(log.lines().count(), 4, "fnox described and resolved for each command: {log}");
+    f.assert_untouched();
+}
+
+#[test]
+fn gc_reads_every_known_checkouts_lock_and_holds_back_when_one_cannot_be_read() {
+    let f = Fixture::new("");
+    f.ok(&["--json", "install"]);
+    let planned = f.ok(&["--json", "gc", "--dry-run"]);
+    assert_eq!(planned["data"]["store"]["dry_run"], true, "{planned}");
+    assert_eq!(planned["data"]["store"]["removed"], json!([]), "{planned}");
+    let collected = f.ok(&["--json", "gc"]);
+    assert_eq!(collected["data"]["store"]["removed"], json!([]), "{collected}");
+    let [mcp]: [Value; 1] = f.mcp(&[("stack_gc", json!({ "dry_run": true }))]).try_into().unwrap();
+    assert_eq!(mcp["data"]["store"], planned["data"]["store"]);
+    assert_eq!(f.entries().len(), 1, "an entry used today is kept");
+
+    // A known checkout (it reserved ports) whose lock cannot be read: nothing is removed.
+    let other = f.work().join("other");
+    fs::create_dir_all(&other).unwrap();
+    fs::write(other.join("stack.toml"), "[services.api]\nrun = 'sleep 1'\n").unwrap();
+    let compiled = f.command_at(&other, &["--json", "compile"]).output().unwrap();
+    assert!(compiled.status.success(), "{}", String::from_utf8_lossy(&compiled.stdout));
+    fs::write(other.join("stack.lock"), "version = 4\nthis is not toml").unwrap();
+    let planned = f.ok(&["--json", "gc", "--dry-run"]);
+    let held = planned["data"]["store"]["held_back"].as_str().unwrap_or_default();
+    assert!(held.contains("other"), "{planned}");
+    f.assert_untouched();
+}
+
+#[test]
+fn an_invalid_runtime_is_a_usage_error() {
+    let f = Fixture::new("");
+    let out = f.command(&["--json", "inspect"]).env("STACK_RUNTIME", "Native").output().unwrap();
+    assert_eq!(json_of(&out)["error"]["code"], "usage");
+    f.assert_untouched();
+}
+
+/// Opt-in: the default path (a real mise, `STACK_TEST_MISE`) and Stack's own runtime give the
+/// same `stack env --json` for one stack (a `path:` tool, a bundle `paths.bin` and literal
+/// `[env]`), apart from where tools live and the provider's own variables.
+#[test]
+fn differential_env_matches_the_default_path() {
+    let Some(mise) = std::env::var_os("STACK_TEST_MISE") else {
+        eprintln!("skipped: set STACK_TEST_MISE to a real mise binary");
+        return;
+    };
+    let mise = Path::new(&mise).canonicalize().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().canonicalize().unwrap();
+    let stack_toml = "[[use]]\nbundle = 'path:../bundle'\n\n[tools]\nlocal = 'path:tools/local'\n\n[env]\nGREETING = 'hello'\n";
+    for name in ["default", "native"] {
+        let app = work.join(name).join("app");
+        for sub in ["home", "state", "cache", "data"] {
+            fs::create_dir_all(work.join(name).join(sub)).unwrap();
+        }
+        fs::create_dir_all(work.join(name).join("bundle/bin")).unwrap();
+        fs::create_dir_all(&app).unwrap();
+        fs::create_dir_all(app.join("tools/local/bin")).unwrap();
+        fs::write(work.join(name).join("bundle/bundle.toml"), "[bundle]\nname = 'probe'\n[paths]\nbin = ['bin']\n").unwrap();
+        fs::write(app.join("stack.toml"), stack_toml).unwrap();
+    }
+    let env_of = |name: &str, native: bool| -> Value {
+        let base = work.join(name);
+        let run = |args: &[&str]| {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_stack"));
+            command
+                .env_clear()
+                .args(["-C", base.join("app").to_str().unwrap()])
+                .args(args)
+                .env("PATH", format!("{}:/usr/bin:/bin", mise.parent().unwrap().display()))
+                .env("HOME", base.join("home"))
+                .env("STACK_STATE_DIR", base.join("state"))
+                .env("STACK_CACHE_DIR", base.join("cache"))
+                .env("STACK_DATA_DIR", base.join("data"));
+            if native {
+                command.env("STACK_RUNTIME", "native");
+            }
+            command.output().unwrap()
+        };
+        let compiled = run(&["--json", "compile"]);
+        assert!(compiled.status.success(), "{name}: {}", String::from_utf8_lossy(&compiled.stdout));
+        json_of(&run(&["--json", "env"]))["data"].clone()
+    };
+    let default = env_of("default", false);
+    let native = env_of("native", true);
+    let normalized = |data: &Value, name: &str| -> BTreeMap<String, String> {
+        data["env"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(k, _)| !k.starts_with("MISE_") && *k != "STACK_PROJECT")
+            .map(|(k, v)| (k.clone(), v.as_str().unwrap().replace(work.join(name).to_str().unwrap(), "<work>")))
+            .collect()
+    };
+    let (d, n) = (normalized(&default, "default"), normalized(&native, "native"));
+    assert_eq!(d.keys().collect::<Vec<_>>(), n.keys().collect::<Vec<_>>(), "variables differ");
+    for (k, v) in &d {
+        if k != "PATH" {
+            assert_eq!(Some(v), n.get(k), "{k}");
+        }
+    }
+    let first = |path: &str| path.split(':').take(2).map(String::from).collect::<Vec<_>>();
+    assert_eq!(first(&d["PATH"]), first(&n["PATH"]), "PATH order");
+    assert_eq!(default["unset"], native["unset"]);
+    assert_eq!(default["withheld"], native["withheld"]);
+}
