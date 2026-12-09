@@ -4012,6 +4012,14 @@ fn a_reused_directory_inode_does_not_inherit_the_old_sessions_authority() {
     assert_eq!(reclaimed(&result)[0]["reason"], "project directory replaced", "{result}");
     assert!(!running.service.alive(), "the recorded service was not stopped");
     assert_eq!(fixture.index_files(), 0);
+    // GC and the directory's own commands then give one account: nothing of the old session
+    // owns anything, though its copy is still in `.stack/`.
+    assert!(fixture.dir.path().join("app/.stack/session.json").exists());
+    for args in [&["status", "--json"][..], &["down", "--json"]] {
+        let out = fixture.command(args).output().unwrap();
+        let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_ne!(result["error"]["code"], "session_conflict", "{args:?}: {result}");
+    }
 }
 
 #[test]

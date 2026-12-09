@@ -6074,7 +6074,13 @@ fn load(ctx: &Ctx) -> Result<Option<Session>> {
         )));
     }
     // A different directory now at this path must not adopt (or stop) the old one's services.
+    // A copy the index no longer holds is discarded on the same terms as a moved one: once the
+    // supervisor confirms nothing it names runs (GC reclaimed the indexed record), it records
+    // nothing, as GC then says.
     if project_replaced(&session, &ctx.root) {
+        if !indexed && confirmed_gone(&session) {
+            return Ok(None);
+        }
         let err = StackError::new(
             "session_conflict",
             "a session recorded for a previous directory at this path still owns services",
