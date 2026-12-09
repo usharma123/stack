@@ -4276,6 +4276,19 @@ mod tests {
         file.try_lock_exclusive().is_err()
     }
 
+    /// Whether the lease on `target` is let go, waiting a little: a test running beside this
+    /// one may have forked a child that holds a copy of the lease's descriptor until it execs.
+    fn released(target: &crate::runtime::store::LeaseTarget) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while leased(target) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        true
+    }
+
     /// Makes everything under `root` writable again, so it can be removed.
     fn unseal(root: &Path) {
         assert!(std::process::Command::new("chmod").args(["-R", "u+w"]).arg(root).status().unwrap().success());
@@ -4308,7 +4321,7 @@ mod tests {
         missing.version = "9.9.9".into();
         let e = launch("web", &spec(vec![target.clone(), missing]), writers.sender(&logs, "web"), Some(&store)).map(|_| ()).unwrap_err();
         assert!(e.contains("tool/9.9.9/") && e.contains("is not installed") && e.contains("run `stack install`"), "{e}");
-        assert!(!leased(&target), "the lease taken before the refusal is dropped");
+        assert!(released(&target), "the lease taken before the refusal is dropped");
         // A target naming another store, or a relative one: refused, and no lease file is made
         // there.
         let other_store = tmp.path().join("other-store");
@@ -4325,7 +4338,7 @@ mod tests {
         // A supervisor not told its store leases nothing.
         let e = launch("web", &spec(vec![target.clone()]), writers.sender(&logs, "web"), None).map(|_| ()).unwrap_err();
         assert!(e.contains("not told where Stack's store is"), "{e}");
-        assert!(!leased(&target));
+        assert!(released(&target));
         // Told only an absolute path, once, at its start.
         assert_eq!(told_store(Some(store.clone().into_os_string())), Some(store.clone()));
         assert_eq!(told_store(Some("relative/store".into())), None);
@@ -4352,7 +4365,7 @@ mod tests {
         finish(process.pid);
         assert!(leased(&target), "held until the supervisor lets go, not when the process ends");
         drop(leases);
-        assert!(!leased(&target));
+        assert!(released(&target));
 
         // A spec without leases (the default path) starts as before, and one from an older Stack
         // reads with none.
