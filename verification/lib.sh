@@ -71,7 +71,9 @@ verify_evidence() {
 verify_model() {
   local dir=$1 spec=$2 failed=0 checked=0 cfg exit invariant states
   local jobs=${VERIFY_TLC_JOBS:-1}
-  case "$jobs" in ''|*[!0-9]*|0) echo "VERIFY_TLC_JOBS must be a positive integer, not '$jobs'" >&2; return 2 ;; esac
+  case "$jobs" in ''|*[!0-9]*) echo "VERIFY_TLC_JOBS must be a positive integer, not '$jobs'" >&2; return 2 ;; esac
+  jobs=$((10#$jobs)) # decimal, whatever its leading zeros
+  [ "$jobs" -gt 0 ] || { echo "VERIFY_TLC_JOBS must be a positive integer, not '$VERIFY_TLC_JOBS'" >&2; return 2; }
   tla_jar
   for cfg in "$dir"/*.cfg; do
     if ! cut -f1 "$dir/expected.tsv" | grep -qx "$(basename "$cfg")"; then
@@ -98,7 +100,8 @@ verify_model() {
     # Largest expected state count first, so the longest configs do not start last.
     while IFS=$'\t' read -r _ i; do order+=("$i"); done < <(
       for ((i = 0; i < n; i++)); do printf '%s\t%s\n' "${counts[i]}" "$i"; done | sort -t$'\t' -k1,1nr -k2,2n)
-    # Stop every TLC still running if this run fails or is interrupted.
+    # Stop every TLC still running if this run fails or is interrupted. These replace the
+    # caller's EXIT, INT and TERM traps and are cleared afterwards: no caller sets any.
     VERIFY_TLC_PIDS=()
     trap 'verify_tlc_stop' EXIT
     trap 'verify_tlc_stop; trap - EXIT; exit 130' INT
@@ -165,7 +168,8 @@ verify_tlc_report() {
   if [ "$invariant" = - ] && ! grep -q '^Model checking completed. No error has been found.$' "$log"; then
     verdict=MISMATCH
   fi
-  printf '%s\t%s\t%s\t%s\t%s\n' "$cfg" "$status" "$got_inv" "$got_states" "$verdict" >>"$EVIDENCE/summary.tsv"
+  # Checked here: the caller tests this function's status, which turns `set -e` off inside it.
+  printf '%s\t%s\t%s\t%s\t%s\n' "$cfg" "$status" "$got_inv" "$got_states" "$verdict" >>"$EVIDENCE/summary.tsv" || return 1
   printf '%-44s exit %-3s %-34s %10s distinct states  %s\n' "$cfg" "$status" "$got_inv" "$got_states" "$verdict"
   if [ "$verdict" != ok ]; then
     echo "  expected exit $exit, $invariant, $states distinct states; see $log" >&2
