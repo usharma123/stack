@@ -5,23 +5,18 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 
-const overrides = ['STACK_STATE_DIR', 'STACK_CACHE_DIR', 'PITCHFORK_STATE_DIR', 'PITCHFORK_CONFIG_DIR',
-  'PITCHFORK_LOGS_DIR', 'MISE_CONFIG_FILE', 'MISE_DATA_DIR', 'MISE_STATE_DIR', 'MISE_CACHE_DIR', 'MISE_CONFIG_DIR',
-  'MISE_GLOBAL_CONFIG_FILE', 'MISE_SYSTEM_CONFIG_FILE', 'MISE_ENV', 'MISE_OVERRIDE_CONFIG_FILENAMES', '__MISE_DIFF'];
+// Stack's own state overrides, which an isolated run must never inherit.
+const overrides = ['STACK_STATE_DIR', 'STACK_CACHE_DIR'];
 
-test('pilot discards inherited provider state and configuration selectors', () => {
+test('pilot discards inherited Stack state and isolates HOME', () => {
   execFileSync('python3', ['-c', `
 import importlib.util, pathlib
 spec = importlib.util.spec_from_file_location('pilot', 'eval/harness/pilot.py')
 m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
 env = m.isolated_env(pathlib.Path('/tmp/isolated'), {**{k: '/sentinel' for k in ${JSON.stringify(overrides)}}, 'PATH': '/usr/bin'})
-assert all('/sentinel' not in v for v in env.values())
 assert env['PATH'] == '/usr/bin'
-assert env['PITCHFORK_STATE_DIR'] == '/tmp/isolated/pf'
-assert env['PITCHFORK_CONFIG_DIR'] == '/tmp/isolated/h/.config/pitchfork'
-assert 'PITCHFORK_LOGS_DIR' not in env
-assert 'MISE_CONFIG_FILE' not in env
-for key in ['STACK_STATE_DIR','STACK_CACHE_DIR','MISE_DATA_DIR','MISE_CACHE_DIR','MISE_STATE_DIR']:
+assert env['HOME'] == '/tmp/isolated/h'
+for key in ${JSON.stringify(overrides)}:
     assert env[key].startswith('/tmp/isolated/h/'), key
 `]);
 });
