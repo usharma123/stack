@@ -38,7 +38,8 @@ enum NotNative {
     /// It starts a service preset (`postgres`, `redis`, `nats`), which the native runtime
     /// cannot install yet.
     Preset,
-    /// It installs tools or reads secrets, and needs a loopback download fixture.
+    /// It installs tools in ways the loopback download fixture here does not stand in for yet
+    /// (a stalled or refused install, a required-artifact policy over other platforms).
     Download,
     /// It tests only the external tool (or its supervisor, its lock or its version checks):
     /// deleted with it.
@@ -57,7 +58,7 @@ impl NotNative {
     fn reason(self) -> &'static str {
         match self {
             NotNative::Preset => "needs a service preset",
-            NotNative::Download => "needs a loopback download fixture",
+            NotNative::Download => "needs a download fixture this file lacks",
             NotNative::ExternalTool => "tests only the external tool (to be deleted)",
             NotNative::Rewrite => "checks Stack through the fakes' files (to be rewritten)",
             NotNative::Doctor => "needs the doctor rewrite",
@@ -108,8 +109,84 @@ fn compiled_env(fixture: &Fixture) -> serde_json::Map<String, Value> {
     serde_json::to_value(&config["env"]).unwrap().as_object().unwrap().clone()
 }
 
+/// The platform this machine's builds are locked under, and the names the generic artifact
+/// template gives its OS and architecture.
+fn host() -> (String, &'static str, &'static str) {
+    let (os, go_os) = if cfg!(target_os = "macos") { ("macos", "darwin") } else { ("linux", "linux") };
+    let (arch, go_arch) = if cfg!(target_arch = "aarch64") { ("arm64", "arm64") } else { ("x64", "amd64") };
+    (format!("{os}-{arch}"), go_os, go_arch)
+}
+
+/// A loopback HTTP server for the native runtime's downloads: `bin/<name>` running each
+/// script, packed as `<name>-<version>-<os>-<arch>.tar.gz`. It runs until the test process
+/// ends.
+struct Artifacts;
+
+impl Artifacts {
+    /// Serve `tools` (name, version, script) and return the origin to download them from.
+    fn serve(tools: &[(&str, &str, &str)]) -> String {
+        use std::io::{BufRead, Write};
+        let (_, go_os, go_arch) = host();
+        let files: std::collections::BTreeMap<String, Vec<u8>> =
+            tools.iter().map(|(name, version, script)| (format!("/{name}-{version}-{go_os}-{go_arch}.tar.gz"), Artifacts::archive(name, script))).collect();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let Ok(clone) = stream.try_clone() else { continue };
+                let mut reader = std::io::BufReader::new(clone);
+                let mut request = String::new();
+                let _ = reader.read_line(&mut request);
+                let mut line = String::new();
+                while reader.read_line(&mut line).is_ok_and(|n| n > 0) && line != "\r\n" {
+                    line.clear();
+                }
+                let _ = match files.get(request.split_whitespace().nth(1).unwrap_or_default()) {
+                    Some(body) => write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).and_then(|()| stream.write_all(body)),
+                    None => stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+                };
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    fn archive(name: &str, script: &str) -> Vec<u8> {
+        let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default()));
+        let mut dir = tar::Header::new_gnu();
+        dir.set_entry_type(tar::EntryType::Directory);
+        dir.set_mode(0o755);
+        dir.set_size(0);
+        tar.append_data(&mut dir, "bin/", std::io::empty()).unwrap();
+        let mut file = tar::Header::new_gnu();
+        file.set_mode(0o755);
+        file.set_size(script.len() as u64);
+        tar.append_data(&mut file, format!("bin/{name}"), script.as_bytes()).unwrap();
+        tar.into_inner().unwrap().finish().unwrap()
+    }
+
+    /// The version 4 lock entry of [`Artifacts::declared`] for `name` running `script`.
+    fn locked(name: &str, version: &str, script: &str) -> String {
+        use sha2::Digest;
+        let (platform, go_os, go_arch) = host();
+        let archive = Artifacts::archive(name, script);
+        let sha: String = sha2::Sha256::digest(&archive).iter().map(|b| format!("{b:02x}")).collect();
+        format!(
+            "\n[[tool]]\nname = \"{name}\"\nkind = \"artifact\"\nurl = \"https://fixture.invalid/{name}-{{version}}-{{os}}-{{arch}}.tar.gz\"\nstrip = 0\nbin = [\"bin\"]\nrequested = \"{version}\"\nresolved = \"{version}\"\nplatforms = [\"{platform}\"]\n\n[[tool.target]]\nplatform = \"{platform}\"\nbin = [\"bin\"]\n\n  [[tool.target.artifact]]\n  role = \"main\"\n  url = \"https://fixture.invalid/{name}-{version}-{go_os}-{go_arch}.tar.gz\"\n  sha256 = \"{sha}\"\n  size = {}\n  format = \"tar.gz\"\n  strip = 0\n  checksum = \"computed\"\n",
+            archive.len()
+        )
+    }
+
+    /// The `[tools]` entry pinning `name` at `version` from the server: a verified artifact.
+    fn declared(name: &str, version: &str) -> String {
+        format!("{name} = {{ version = \"{version}\", url = \"https://fixture.invalid/{name}-{{version}}-{{os}}-{{arch}}.tar.gz\", bin = [\"bin\"] }}")
+    }
+}
+
 struct Fixture {
     dir: TempDir,
+    /// On the native runtime, where downloads come from (`STACK_TEST_ARTIFACT_ORIGIN`): a
+    /// loopback [`Artifacts`] server, for a test that installs a tool.
+    origin: std::sync::OnceLock<String>,
 }
 
 impl Drop for Fixture {
@@ -155,7 +232,7 @@ impl Fixture {
                 fs::write(&sentinel, SENTINEL).unwrap();
                 fs::set_permissions(sentinel, fs::Permissions::from_mode(0o755)).unwrap();
             }
-            let fixture = Self { dir };
+            let fixture = Self { dir, origin: Default::default() };
             fixture.ok(&["compile"]);
             return fixture;
         }
@@ -214,7 +291,7 @@ esac
         )
         .unwrap();
         fs::set_permissions(pitchfork, fs::Permissions::from_mode(0o755)).unwrap();
-        let fixture = Self { dir };
+        let fixture = Self { dir, origin: Default::default() };
         fixture.ok(&["compile"]);
         fixture
     }
@@ -251,6 +328,9 @@ esac
                 .env("STACK_RUNTIME", "native")
                 .env("STACK_DATA_DIR", self.dir.path().join("data"))
                 .env("NATIVE_SENTINEL_LOG", self.dir.path().join("sentinel.log"));
+            if let Some(origin) = self.origin.get() {
+                command.env("STACK_TEST_ARTIFACT_ORIGIN", origin);
+            }
         }
         command
     }
@@ -326,10 +406,18 @@ fn cli_exec_runs_in_the_selected_project_directory() {
 
 #[test]
 fn exec_refuses_a_pin_that_is_not_installed_instead_of_running_another_release_on_path() {
-    if skip_native(NotNative::Download) {
-        return;
-    }
-    let fixture = Fixture::with_bundle("[bundle]\nname='test'\n[tools]\njq='1.8.2'\n[tasks.q]\nrun='echo task-ran'\n");
+    let fixture = if native() {
+        // jq 1.8.2 a loopback artifact the lock pins, not yet in the store.
+        let fixture = Fixture::new();
+        let root = fixture.dir.path();
+        fs::write(root.join("bundle/bundle.toml"), format!("[bundle]\nname='test'\n[tools]\n{}\n[tasks.q]\nrun='echo task-ran'\n", Artifacts::declared("jq", "1.8.2"))).unwrap();
+        fs::write(root.join("app/stack.toml"), format!("[[use]]\nbundle='path:../bundle'\n[lock]\nplatforms = [\"{}\"]\n", host().0)).unwrap();
+        lock_tools(&fixture, &[("jq", "1.8.2", "#!/bin/sh\necho jq-1.8.2\n")]);
+        fixture.ok(&["compile"]);
+        fixture
+    } else {
+        Fixture::with_bundle("[bundle]\nname='test'\n[tools]\njq='1.8.2'\n[tasks.q]\nrun='echo task-ran'\n")
+    };
     // Another jq on the stack's PATH, as a system one would be when the pin is missing.
     write_exe(&fixture.dir.path().join("bin/jq"), "#!/bin/sh\ntouch \"$REVIEW_FIXTURE/fallback-ran\"\necho jq-1.7.1\n");
     let ran = fixture.dir.path().join("fallback-ran");
@@ -348,12 +436,19 @@ fn exec_refuses_a_pin_that_is_not_installed_instead_of_running_another_release_o
     assert!(!ran.exists(), "MCP: the unpinned jq ran");
     // A task is not refused: its missing pin is installed before it runs.
     assert_eq!(String::from_utf8_lossy(&fixture.ok(&["run", "q"]).stdout), "task-ran\n");
-    assert!(fs::read_to_string(fixture.dir.path().join("installed")).unwrap().contains("jq@1.8.2"));
+    if native() {
+        assert!(fixture.dir.path().join("data/store/jq/1.8.2").is_dir());
+    } else {
+        assert!(fs::read_to_string(fixture.dir.path().join("installed")).unwrap().contains("jq@1.8.2"));
+    }
 
     fixture.ok(&["install"]);
     let out = fixture.ok(&["--json", "exec", "--", "sh", "-c", "jq --version"]);
     assert_eq!(json_result(&out)["data"]["exit_code"], 0);
     // What mise was asked: the pin as stack.lock records it, from a scratch root.
+    if native() {
+        return;
+    }
     let ls = fs::read_to_string(fixture.dir.path().join("ls.log")).unwrap();
     assert!(ls.contains("jq = \"1.8.2\"") && !ls.contains(&format!("dir={}", fixture.dir.path().join("app").canonicalize().unwrap().display())), "{ls}");
 }
@@ -6432,11 +6527,50 @@ fn write_exe(path: &Path, script: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+/// stack.toml's `[tools]` pinning fnox 1.39.0: on the native runtime the loopback artifact of
+/// [`secrets_fixture`], on the platform its lock lists.
+fn fnox_tools() -> String {
+    if native() {
+        return format!("[lock]\nplatforms = [\"{}\"]\n[tools]\n{}\n", host().0, Artifacts::declared("fnox", "1.39.0"));
+    }
+    "[tools]\nfnox = \"1.39.0\"\n".to_string()
+}
+
+/// On the native runtime, serve [`FAKE_FNOX`] as fnox 1.39.0 and write the version 4 lock
+/// pinning it. Compile resolves an artifact at its real address, so the lock is written as
+/// compile would; compile then keeps its pin.
+fn lock_fnox(fixture: &Fixture) {
+    lock_tools(fixture, &[("fnox", "1.39.0", FAKE_FNOX)]);
+}
+
+/// On the native runtime, serve `tools` (name, version, script) and write the version 4 lock
+/// pinning them (see [`lock_fnox`]).
+fn lock_tools(fixture: &Fixture, tools: &[(&str, &str, &str)]) {
+    fixture.origin.set(Artifacts::serve(tools)).unwrap();
+    let mut lock = "# Generated by `stack compile`. Commit this file.\nversion = 4\n".to_string();
+    for (name, version, script) in tools {
+        lock.push_str(&Artifacts::locked(name, version, script));
+    }
+    fs::write(fixture.dir.path().join("app/stack.lock"), lock).unwrap();
+}
+
 /// A project with fnox 1.39.0 in its tools, installed (as mise reports it) under
 /// `installs/fnox/1.39.0`, plus `extra` in stack.toml. The stack's PATH starts with the
 /// `.mise-bins` directory of `path_install` (the pinned release unless a test says otherwise).
 fn secrets_fixture(extra: &str) -> Fixture {
     let fixture = Fixture::new();
+    if native() {
+        // fnox in the store, downloaded from loopback and pinned in a version 4 lock.
+        fs::write(
+            fixture.dir.path().join("app/stack.toml"),
+            format!("[[use]]\nbundle='path:../bundle'\n{}{extra}", fnox_tools()),
+        )
+        .unwrap();
+        lock_fnox(&fixture);
+        fixture.ok(&["compile"]);
+        fixture.ok(&["install"]);
+        return fixture;
+    }
     let root = fixture.dir.path();
     let install = root.join("installs/fnox/1.39.0");
     write_exe(&install.join("fnox"), FAKE_FNOX);
@@ -6609,9 +6743,6 @@ fn a_grant_reaches_only_its_command_and_is_redacted_from_captured_output() {
 
 #[test]
 fn tasks_get_exactly_their_declared_secrets() {
-    if skip_native(NotNative::Download) {
-        return;
-    }
     let fixture = secrets_fixture("[tasks.showenv]\nrun = 'echo; env | sort; env | sort >&2'\nsecrets = ['DEPLOY_KEY']\n[tasks.plain]\nrun = 'true'\n");
     let (envelope, text, out) = json_run(&fixture, &["run", "showenv"]);
     assert!(out.status.success(), "{text}");
@@ -6646,8 +6777,11 @@ fn tasks_get_exactly_their_declared_secrets() {
     assert_eq!(inspect["data"]["stack"]["tasks"]["showenv"]["value"]["secrets"], json!(["DEPLOY_KEY"]));
     assert_no_leak(&text, "inspect");
     // The provider config never carries the grant: mise's own task `secrets` field is not used.
-    let rendered = fs::read_to_string(fixture.dir.path().join("app/.config/mise/conf.d/stack.toml")).unwrap();
-    assert!(!rendered.contains("secrets") && !rendered.contains("DEPLOY_KEY"), "{rendered}");
+    // (The native runtime writes no provider config.)
+    if !native() {
+        let rendered = fs::read_to_string(fixture.dir.path().join("app/.config/mise/conf.d/stack.toml")).unwrap();
+        assert!(!rendered.contains("secrets") && !rendered.contains("DEPLOY_KEY"), "{rendered}");
+    }
     assert_no_leak_on_disk(&fixture);
 }
 
@@ -6722,11 +6856,8 @@ fn run_queued_behind_an_edit(fixture: &Fixture, task: &str, edited: &str, mcp: b
 
 #[test]
 fn a_task_edited_while_its_run_waits_for_the_lock_runs_with_its_new_definition_and_grant() {
-    if skip_native(NotNative::Download) {
-        return;
-    }
     let manifest = |body: &str, secret: &str| {
-        format!("[[use]]\nbundle='path:../bundle'\n[tools]\nfnox = \"1.39.0\"\n[tasks.showenv]\nrun = 'echo ran={body}; env | sort'\nsecrets = ['{secret}']\n")
+        format!("[[use]]\nbundle='path:../bundle'\n{}[tasks.showenv]\nrun = 'echo ran={body}; env | sort'\nsecrets = ['{secret}']\n", fnox_tools())
     };
     let (old, new) = (manifest("old-definition", "DEPLOY_KEY"), manifest("new-definition", "SENTRY_DSN"));
     let fixture = secrets_fixture("");
@@ -6755,29 +6886,33 @@ fn a_task_edited_while_its_run_waits_for_the_lock_runs_with_its_new_definition_a
 
 #[test]
 fn a_task_installs_its_missing_pinned_fnox_before_resolving_its_secrets() {
-    if skip_native(NotNative::Download) {
-        return;
-    }
     let fixture = Fixture::new();
     let root = fixture.dir.path();
-    let install = root.join("installs/fnox/1.39.0");
-    write_exe(&install.join("fnox"), FAKE_FNOX);
-    fs::create_dir_all(install.join(".mise-bins")).unwrap();
-    std::os::unix::fs::symlink(install.join("fnox"), install.join(".mise-bins/fnox")).unwrap();
-    // As mise reports it before and after the install: not installed and off the stack's
-    // PATH, then installed with its directory first on PATH.
-    installed(&fixture, &[("1.39.0", true)]);
-    fs::rename(root.join("ls.json"), root.join("ls-installed.json")).unwrap();
-    installed(&fixture, &[("1.39.0", false)]);
-    path_first(&fixture, &install.join(".mise-bins"));
-    fs::rename(root.join("env.json"), root.join("env-installed.json")).unwrap();
-    fs::write(root.join("env.json"), json!({ "PATH": format!("{}:{}", root.join("bin").display(), std::env::var("PATH").unwrap()) }).to_string()).unwrap();
+    // On the native runtime: pinned in stack.lock, not yet in the store.
+    let in_store = root.join("data/store/fnox/1.39.0");
+    if native() {
+        lock_fnox(&fixture);
+    } else {
+        let install = root.join("installs/fnox/1.39.0");
+        write_exe(&install.join("fnox"), FAKE_FNOX);
+        fs::create_dir_all(install.join(".mise-bins")).unwrap();
+        std::os::unix::fs::symlink(install.join("fnox"), install.join(".mise-bins/fnox")).unwrap();
+        // As mise reports it before and after the install: not installed and off the stack's
+        // PATH, then installed with its directory first on PATH.
+        installed(&fixture, &[("1.39.0", true)]);
+        fs::rename(root.join("ls.json"), root.join("ls-installed.json")).unwrap();
+        installed(&fixture, &[("1.39.0", false)]);
+        path_first(&fixture, &install.join(".mise-bins"));
+        fs::rename(root.join("env.json"), root.join("env-installed.json")).unwrap();
+        fs::write(root.join("env.json"), json!({ "PATH": format!("{}:{}", root.join("bin").display(), std::env::var("PATH").unwrap()) }).to_string()).unwrap();
+    }
     fs::write(
         root.join("app/stack.toml"),
-        "[[use]]\nbundle='path:../bundle'\n[tools]\nfnox = \"1.39.0\"\n[tasks.sign]\nrun = 'true'\nsecrets = ['DEPLOY_KEY']\n",
+        format!("[[use]]\nbundle='path:../bundle'\n{}[tasks.sign]\nrun = 'true'\nsecrets = ['DEPLOY_KEY']\n", fnox_tools()),
     )
     .unwrap();
     fixture.ok(&["compile"]);
+    assert!(!in_store.exists(), "installed by compile");
     for route in ["cli", "mcp"] {
         let _ = fs::remove_file(root.join("installed"));
         let envelope = match route {
@@ -6787,7 +6922,11 @@ fn a_task_installs_its_missing_pinned_fnox_before_resolving_its_secrets() {
         assert_eq!(envelope["ok"], true, "{route}: {envelope}");
         assert_eq!(envelope["data"]["exit_code"], 0, "{route}: {envelope}");
         assert_eq!(envelope["data"]["secrets"], json!(["DEPLOY_KEY"]), "{route}: {envelope}");
-        assert!(fs::read_to_string(root.join("installed")).unwrap().contains("fnox@1.39.0"), "{route}: fnox was installed first");
+        if native() {
+            assert!(in_store.is_dir(), "{route}: fnox was installed first");
+        } else {
+            assert!(fs::read_to_string(root.join("installed")).unwrap().contains("fnox@1.39.0"), "{route}: fnox was installed first");
+        }
         assert_no_leak(&envelope.to_string(), route);
     }
     assert!(fnox_log(&fixture).iter().any(|l| l.contains("--keys")), "the pinned fnox resolved the grant");
@@ -6795,14 +6934,12 @@ fn a_task_installs_its_missing_pinned_fnox_before_resolving_its_secrets() {
 
 #[test]
 fn a_task_deleted_or_ungranted_while_its_run_waits_is_refused_or_runs_without_secrets() {
-    if skip_native(NotNative::Download) {
-        return;
-    }
-    let head = "[[use]]\nbundle='path:../bundle'\n[tools]\nfnox = \"1.39.0\"\n";
+    let head = format!("[[use]]\nbundle='path:../bundle'\n{}", fnox_tools());
     let granted = format!("{head}[tasks.showenv]\nrun = 'echo ran=old-definition; env | sort'\nsecrets = ['DEPLOY_KEY']\n[tasks.plain]\nrun = 'true'\n");
     let fixture = secrets_fixture("");
     let app = fixture.dir.path().join("app");
-    let generated = app.join(".config/mise/conf.d/stack.toml");
+    // What a compile writes: on the native runtime only stack.lock.
+    let generated = if native() { app.join("stack.lock") } else { app.join(".config/mise/conf.d/stack.toml") };
     for mcp in [false, true] {
         let context = if mcp { "MCP" } else { "CLI" };
 
@@ -6810,14 +6947,14 @@ fn a_task_deleted_or_ungranted_while_its_run_waits_is_refused_or_runs_without_se
         fs::write(app.join("stack.toml"), &granted).unwrap();
         fixture.ok(&["compile"]);
         let config = fs::read_to_string(&generated).unwrap();
-        let (fnox_before, mise_before) = (fnox_log(&fixture).len(), fs::read_to_string(fixture.dir.path().join("mise.log")).unwrap());
+        let (fnox_before, mise_before) = (fnox_log(&fixture).len(), provider_calls(&fixture));
         let deleted = format!("{head}[tasks.plain]\nrun = 'renamed'\n");
         let envelope = run_queued_behind_an_edit(&fixture, "showenv", &deleted, mcp);
         assert_eq!(envelope["error"]["code"], "unknown_task", "{context}: {envelope}");
         assert_eq!(envelope["error"]["hint"], "tasks: plain", "{context}");
         assert_eq!(fs::read_to_string(&generated).unwrap(), config, "{context}: the refused run wrote the generated config");
         assert_eq!(fnox_log(&fixture).len(), fnox_before, "{context}");
-        let mise_log = fs::read_to_string(fixture.dir.path().join("mise.log")).unwrap();
+        let mise_log = provider_calls(&fixture);
         assert!(!mise_log[mise_before.len()..].lines().any(|l| l.starts_with("run")), "{context}: {mise_log}");
 
         // Ungranted: runs its new definition with no secrets and no fnox call.
@@ -6901,10 +7038,7 @@ fn run_gated_across_a_compile(fixture: &Fixture, task: &str, edited: &str, mcp: 
 
 #[test]
 fn a_planned_task_runs_the_definition_and_grant_it_was_planned_with_whatever_is_compiled_before_it_starts() {
-    if skip_native(NotNative::Download) {
-        return;
-    }
-    let head = "[[use]]\nbundle='path:../bundle'\n[tools]\nfnox = \"1.39.0\"\n";
+    let head = format!("[[use]]\nbundle='path:../bundle'\n{}", fnox_tools());
     let manifest = |body: &str, secret: &str| format!("{head}[tasks.showenv]\nrun = '''\n{body}\n'''\nsecrets = ['{secret}']\n[tasks.other]\nrun = 'true'\n");
     let (old, new) = (manifest(&gated_body("old-definition"), "DEPLOY_KEY"), manifest("echo ran=new-definition; env | sort", "SENTRY_DSN"));
     let deleted = format!("{head}[tasks.other]\nrun = 'true'\n");
@@ -6949,9 +7083,6 @@ fn a_planned_task_runs_the_definition_and_grant_it_was_planned_with_whatever_is_
 
 #[test]
 fn a_tasks_script_is_removed_after_a_timeout_a_failed_plan_and_a_terminal_run() {
-    if skip_native(NotNative::Download) {
-        return;
-    }
     let fixture = secrets_fixture("[tasks.hang]\nrun = '''\n#!/bin/sh\nsleep 30\n'''\n[tasks.showenv]\nrun = '''\n#!/bin/sh\ntouch \"$REVIEW_FIXTURE/showenv-ran\"\nenv\n'''\nsecrets = ['DEPLOY_KEY']\n");
     let ran = fixture.dir.path().join("showenv-ran");
     // Timed out: the run's process group is killed, then the script removed.
@@ -6999,9 +7130,6 @@ fn a_tasks_script_is_removed_after_a_timeout_a_failed_plan_and_a_terminal_run() 
 
 #[test]
 fn short_values_are_refused_when_captured_and_allowed_on_the_terminal() {
-    if skip_native(NotNative::Download) {
-        return;
-    }
     let fixture = secrets_fixture("");
     let marker = fixture.dir.path().join("ran");
     let (envelope, text, _) = json_run(&fixture, &["exec", "--secret", "SHORT_KEY", "--", "touch", marker.to_str().unwrap()]);
@@ -7036,9 +7164,6 @@ fn assert_streams_clean(data: &Value, values: &[&str], context: &str) {
 
 #[test]
 fn a_redaction_marker_never_reproduces_a_granted_value() {
-    if skip_native(NotNative::Download) {
-        return;
-    }
     let fixture = secrets_fixture("");
     let marker = fixture.dir.path().join("ran");
 
@@ -7106,9 +7231,6 @@ fn a_redaction_marker_never_reproduces_a_granted_value() {
 
 #[test]
 fn fnox_failures_map_to_codes_and_nothing_fnox_printed_is_forwarded() {
-    if skip_native(NotNative::Download) {
-        return;
-    }
     let fixture = secrets_fixture("");
     let root = fixture.dir.path().to_path_buf();
     let marker = root.join("ran");
@@ -7166,7 +7288,7 @@ fn fnox_failures_map_to_codes_and_nothing_fnox_printed_is_forwarded() {
 
 #[test]
 fn only_the_fnox_release_stack_lock_pins_is_run() {
-    if skip_native(NotNative::Download) {
+    if skip_native(NotNative::ExternalTool) {
         return;
     }
     let fixture = secrets_fixture("");
@@ -7309,9 +7431,6 @@ fn doctor_reports_fnox_from_its_value_free_description_only() {
 
 #[test]
 fn templated_fnox_pins_never_reach_the_release_query() {
-    if skip_native(NotNative::Download) {
-        return;
-    }
     let fixture = secrets_fixture("");
     let root = fixture.dir.path().to_path_buf();
     let marker = root.join("template-ran");
