@@ -2143,3 +2143,38 @@ fn a_lease_taken_and_dropped_while_the_collection_makes_the_lease_file_keeps_the
     assert_eq!(store(root.path()).verify(&req).unwrap().as_ref(), Some(&entry));
     cleanup(root);
 }
+
+#[test]
+fn a_lease_target_names_its_store_by_an_absolute_path() {
+    // Made by a command whose store root is relative (a relative STACK_DATA_DIR), the target
+    // must still name the same store for a supervisor running in `/`.
+    let (root, req, entry) = installed();
+    let cwd = std::env::current_dir().unwrap();
+    let relative = pathdiff_relative(root.path(), &cwd);
+    assert!(relative.is_relative());
+    let target = store(&relative).lease_target(&entry);
+    assert!(target.store.is_absolute(), "{}", target.store.display());
+    assert_eq!(target.store, cwd.join(&relative).components().collect::<PathBuf>());
+    assert!(store(&target.store).lease_entry(&target).unwrap().is_some());
+    // A target naming a relative store is refused, whatever it resolves to here.
+    let mut relative_target = target.clone();
+    relative_target.store = relative.clone();
+    let err = store(&relative).lease_entry(&relative_target).map(|l| l.is_some()).unwrap_err();
+    assert_eq!(err.code, "store_refused", "{err:?}");
+    let _ = req;
+    cleanup(root);
+}
+
+/// `path` relative to `base`, through `..` as far as needed.
+fn pathdiff_relative(path: &Path, base: &Path) -> PathBuf {
+    let (path, base): (Vec<_>, Vec<_>) = (path.components().collect(), base.components().collect());
+    let common = path.iter().zip(&base).take_while(|(a, b)| a == b).count();
+    let mut out = PathBuf::new();
+    for _ in common..base.len() {
+        out.push("..");
+    }
+    for c in &path[common..] {
+        out.push(c);
+    }
+    out
+}

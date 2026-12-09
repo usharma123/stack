@@ -686,6 +686,7 @@ fn spawn(dir: &Path) -> Result<()> {
         .arg(SUPERVISE)
         .arg(dir)
         .env_clear()
+        .envs(store_root().map(|root| (STORE_VAR, root)))
         .current_dir("/")
         .stdin(std::process::Stdio::null())
         .stdout(log.try_clone().map_err(|e| io_error(dir.display(), e))?)
@@ -1750,14 +1751,36 @@ const READY_INTERVAL: Duration = Duration::from_millis(10);
 const READY_INTERVAL_MAX: Duration = Duration::from_secs(1);
 const READY_PATIENCE: Duration = Duration::from_secs(2);
 
-/// Leases on every store entry `targets` names, for a service about to start; why not, naming
-/// the entry, when one cannot be taken (the leases already taken are dropped).
-fn take_leases(targets: &[crate::runtime::store::LeaseTarget]) -> std::result::Result<Vec<crate::runtime::store::Lease>, String> {
+/// How the command starting a supervisor tells it where Stack's store is: an absolute path, set
+/// once in its otherwise empty environment ([`spawn`]). Leases are taken only in that store.
+const STORE_VAR: &str = "STACK_SUPERVISOR_STORE";
+
+/// Stack's store as this command finds it, absolute, for the supervisor it starts.
+fn store_root() -> Option<PathBuf> {
+    std::path::absolute(crate::runtime::data_dir().join("store")).ok()
+}
+
+/// The store a supervisor was told of at its start ([`STORE_VAR`]): only an absolute path.
+fn told_store(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    value.map(PathBuf::from).filter(|p| p.is_absolute())
+}
+
+/// Leases on every store entry `targets` names, all in `store` (this supervisor's store, as it
+/// was told at its start), for a service about to start; why not, naming the entry, when one
+/// cannot be taken (the leases already taken are dropped). A target naming another store, or a
+/// relative path, is refused before anything is opened: the spec does not choose the store.
+fn take_leases(store: Option<&Path>, targets: &[crate::runtime::store::LeaseTarget]) -> std::result::Result<Vec<crate::runtime::store::Lease>, String> {
     targets
         .iter()
         .map(|t| {
             let entry = format!("{}/{}/{} in {}", t.tool, t.version, t.name, t.store.display());
-            match crate::runtime::store::Store::open(t.store.clone()).lease_entry(t) {
+            let Some(root) = store else {
+                return Err(format!("its store entry {entry} cannot be leased: this supervisor was not told where Stack's store is; run `stack down`, then `stack up`"));
+            };
+            if !t.store.is_absolute() || t.store.components().collect::<PathBuf>() != root.components().collect::<PathBuf>() {
+                return Err(format!("its store entry {entry} names a store that is not this supervisor's ({}); run `stack down`, then `stack up`", root.display()));
+            }
+            match crate::runtime::store::Store::open(root.to_path_buf()).lease_entry(t) {
                 Ok(Some(lease)) => Ok(lease),
                 Ok(None) => Err(format!("its store entry {entry} is not installed; run `stack install`, then `stack up`")),
                 Err(e) => Err(format!("its store entry {entry} cannot be leased: {}; run `stack install`, then `stack up`", e.message)),
@@ -1766,10 +1789,10 @@ fn take_leases(targets: &[crate::runtime::store::LeaseTarget]) -> std::result::R
         .collect()
 }
 
-/// Leases `s`'s store entries ([`take_leases`]), then spawns it: a lease that cannot be taken
-/// starts nothing, and a spawn that fails drops the leases.
-fn launch(name: &str, s: &ServiceSpec, log: LogSender) -> std::result::Result<(Proc, Vec<crate::runtime::store::Lease>), String> {
-    let leases = take_leases(&s.store_leases)?;
+/// Leases `s`'s store entries in `store` ([`take_leases`]), then spawns it: a lease that cannot
+/// be taken starts nothing, and a spawn that fails drops the leases.
+fn launch(name: &str, s: &ServiceSpec, log: LogSender, store: Option<&Path>) -> std::result::Result<(Proc, Vec<crate::runtime::store::Lease>), String> {
+    let leases = take_leases(store, &s.store_leases)?;
     let process = spawn_service(name, s, log).map_err(|e| e.to_string())?;
     Ok((process, leases))
 }
@@ -1855,6 +1878,7 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
+    let store = told_store(std::env::var_os(STORE_VAR));
     let (wake_read, wake_write) = wake_pipe()?;
     WAKE.store(wake_write, std::sync::atomic::Ordering::SeqCst);
     // SAFETY: plain signal disposition changes at startup, before any thread exists.
@@ -1998,7 +2022,7 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
                 };
                 started_seq.insert(name.clone(), s.start_seq);
                 let started_at_ms = now_ms();
-                match launch(name, s, writers.sender(dir, name)) {
+                match launch(name, s, writers.sender(dir, name), store.as_deref()) {
                     Ok((process, leases)) => {
                         stopped.shift_remove(name);
                         live.insert(
@@ -4134,19 +4158,41 @@ mod tests {
         // An entry that is not installed: nothing is started, and why names it.
         let mut missing = target.clone();
         missing.version = "9.9.9".into();
-        let e = launch("web", &spec(vec![target.clone(), missing]), writers.sender(&logs, "web")).map(|_| ()).unwrap_err();
+        let e = launch("web", &spec(vec![target.clone(), missing]), writers.sender(&logs, "web"), Some(&store)).map(|_| ()).unwrap_err();
         assert!(e.contains("tool/9.9.9/") && e.contains("is not installed") && e.contains("run `stack install`"), "{e}");
         assert!(!leased(&target), "the lease taken before the refusal is dropped");
+        // A target naming another store, or a relative one: refused, and no lease file is made
+        // there.
+        let other_store = tmp.path().join("other-store");
+        assert!(std::process::Command::new("cp").arg("-Rp").arg(&store).arg(&other_store).status().unwrap().success());
+        let other_lease = other_store.join(format!("tool/1.0.0/.lease-{}", target.name));
+        fs::remove_file(&other_lease).unwrap();
+        let foreign = crate::runtime::store::LeaseTarget { store: other_store.clone(), ..target.clone() };
+        let e = launch("web", &spec(vec![foreign.clone()]), writers.sender(&logs, "web"), Some(&store)).map(|_| ()).unwrap_err();
+        assert!(e.contains("not this supervisor's"), "{e}");
+        assert!(!other_lease.exists(), "nothing made in the other store");
+        let relative = crate::runtime::store::LeaseTarget { store: PathBuf::from("store"), ..target.clone() };
+        let e = launch("web", &spec(vec![relative]), writers.sender(&logs, "web"), Some(&store)).map(|_| ()).unwrap_err();
+        assert!(e.contains("not this supervisor's"), "{e}");
+        // A supervisor not told its store leases nothing.
+        let e = launch("web", &spec(vec![target.clone()]), writers.sender(&logs, "web"), None).map(|_| ()).unwrap_err();
+        assert!(e.contains("not told where Stack's store is"), "{e}");
+        assert!(!leased(&target));
+        // Told only an absolute path, once, at its start.
+        assert_eq!(told_store(Some(store.clone().into_os_string())), Some(store.clone()));
+        assert_eq!(told_store(Some("relative/store".into())), None);
+        assert_eq!(told_store(None), None);
+        assert!(store_root().is_some_and(|root| root.is_absolute() && root.ends_with("store")));
         // A target that is not a store entry's name: refused, nothing started.
         let mut traversal = target.clone();
         traversal.name = "../../etc".into();
-        let e = launch("web", &spec(vec![traversal]), writers.sender(&logs, "web")).map(|_| ()).unwrap_err();
+        let e = launch("web", &spec(vec![traversal]), writers.sender(&logs, "web"), Some(&store)).map(|_| ()).unwrap_err();
         assert!(e.contains("cannot be leased"), "{e}");
         std::thread::sleep(Duration::from_millis(100));
         assert!(!started.exists(), "no process was spawned");
 
         // Leased before it runs, held while it runs, released once it is reaped and dropped.
-        let (process, leases) = launch("web", &spec(vec![target.clone()]), writers.sender(&logs, "web")).unwrap();
+        let (process, leases) = launch("web", &spec(vec![target.clone()]), writers.sender(&logs, "web"), Some(&store)).unwrap();
         assert_eq!(leases.len(), 1);
         assert!(leased(&target), "a collection cannot take the lease while the service runs");
         signal_group(process.pid, libc::SIGKILL);
@@ -4162,7 +4208,7 @@ mod tests {
 
         // A spec without leases (the default path) starts as before, and one from an older Stack
         // reads with none.
-        let (process, leases) = launch("web", &spec(Vec::new()), writers.sender(&logs, "web")).unwrap();
+        let (process, leases) = launch("web", &spec(Vec::new()), writers.sender(&logs, "web"), Some(&store)).unwrap();
         assert!(leases.is_empty());
         signal_group(process.pid, libc::SIGKILL);
         while !has_exited(process.pid) {
@@ -4175,6 +4221,7 @@ mod tests {
         assert_eq!(serde_json::from_value::<ServiceSpec>(with).unwrap().store_leases, vec![target]);
         writers.drain(Duration::from_secs(1));
         unseal(&store);
+        unseal(&other_store);
     }
 
     #[test]

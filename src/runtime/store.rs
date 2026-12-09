@@ -341,7 +341,7 @@ pub(crate) struct Lease {
 /// from an entry found by a lookup ([`Store::lease_target`]).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub(crate) struct LeaseTarget {
-    /// The store's root.
+    /// The store's root, absolute.
     pub store: PathBuf,
     pub tool: String,
     pub version: String,
@@ -538,11 +538,13 @@ impl Store {
         Ok(self.check(&plan, check, false)?.map(|entry| (entry, Lease { _file: file })))
     }
 
-    /// Where `entry` (found in this store) is, for [`Store::lease_entry`].
+    /// Where `entry` (found in this store) is, for [`Store::lease_entry`]. The store's root is
+    /// recorded absolute (resolved against the working directory, links kept), so a process
+    /// running elsewhere (a supervisor runs in `/`) reads it as the same store.
     pub(crate) fn lease_target(&self, entry: &Entry) -> LeaseTarget {
         let identity = &entry.receipt.identity;
         LeaseTarget {
-            store: self.root.clone(),
+            store: std::path::absolute(&self.root).map_or_else(|_| self.root.clone(), |p| p.components().collect()),
             tool: identity.tool.clone(),
             version: identity.version.clone(),
             name: entry.dir.file_name().unwrap_or_default().to_string_lossy().into_owned(),
@@ -563,6 +565,9 @@ impl Store {
     pub(crate) fn lease_entry(&self, target: &LeaseTarget) -> Result<Option<Lease>> {
         let LeaseTarget { store, tool, version, name, key } = target;
         let refused = |why: &str| StackError::new("store_refused", format!("cannot lease the store entry {tool}/{version}/{name}: {why}"));
+        if !store.is_absolute() {
+            return Err(refused(&format!("its store {} is not an absolute path", store.display())));
+        }
         if store.components().collect::<PathBuf>() != self.root {
             return Err(refused(&format!("it is in the store at {}, not this one at {}", store.display(), self.root.display())));
         }
