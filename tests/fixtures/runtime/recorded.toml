@@ -1,0 +1,78 @@
+# Recorded upstream responses for the resolver tests (see src/runtime/resolve/tests.rs).
+# `get` bodies are files next to this one, trimmed to the lines the tests need plus decoys.
+# `size` is the Content-Length a HEAD request returned. `digest` entries are synthetic: they
+# stand in for downloading and hashing artifacts that publish no checksum.
+
+[get]
+"https://binaries.cockroachdb.com/cockroach-v25.4.16.darwin-11.0-arm64.tgz.sha256sum" = "cockroach/cockroach-v25.4.16.darwin-11.0-arm64.tgz.sha256sum"
+"https://binaries.cockroachdb.com/cockroach-v25.4.16.linux-amd64.tgz.sha256sum" = "cockroach/cockroach-v25.4.16.linux-amd64.tgz.sha256sum"
+"https://binaries.cockroachdb.com/cockroach-v25.4.16.linux-arm64.tgz.sha256sum" = "cockroach/cockroach-v25.4.16.linux-arm64.tgz.sha256sum"
+"https://github.com/astral-sh/python-build-standalone/releases/download/20261020/SHA256SUMS" = "python/SHA256SUMS-20261020"
+"https://github.com/astral-sh/python-build-standalone/releases/download/20261201/SHA256SUMS" = "python/SHA256SUMS-20261201"
+"https://github.com/astral-sh/uv/releases/download/0.12.23/sha256.sum" = "uv/0.12.23/sha256.sum"
+"https://github.com/astral-sh/uv/releases/download/0.13.13/sha256.sum" = "uv/0.13.13/sha256.sum"
+"https://github.com/authzed/spicedb/releases/download/v1.57.1/checksums.txt" = "spicedb/v1.57.1/checksums.txt"
+"https://github.com/jdx/fnox/releases/download/v1.39.0/packslip.sigstore.json" = "fnox/v1.39.0/packslip.sigstore.json"
+"https://github.com/jqlang/jq/releases/download/jq-1.8.2/sha256sum.txt" = "jq/jq-1.8.2/sha256sum.txt"
+"https://github.com/nats-io/nats-server.git/info/refs?service=git-upload-pack" = "nats-server/info-refs.txt"
+"https://github.com/nats-io/nats-server/releases/download/v2.15.3/SHA256SUMS" = "nats-server/v2.15.3/SHA256SUMS"
+"https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/SHASUMS256.txt" = "bun/bun-v1.4.5/SHASUMS256.txt"
+"https://go.dev/dl/?mode=json&include=all" = "go/index.json"
+"https://nodejs.org/dist/index.json" = "node/index.json"
+"https://nodejs.org/dist/v24.23.0/SHASUMS256.txt" = "node/v24.23.0/SHASUMS256.txt"
+"https://raw.githubusercontent.com/astral-sh/python-build-standalone/latest-release/latest-release.json" = "python/latest-release.json"
+"https://raw.githubusercontent.com/cockroachdb/docs/main/src/current/_data/releases.yml" = "cockroach/releases.yml"
+"https://static.rust-lang.org/dist/channel-rust-1.93.1.toml" = "rust/channel-rust-1.93.1.toml"
+
+[size]
+"https://binaries.cockroachdb.com/cockroach-v25.4.16.darwin-11.0-arm64.tgz" = 138662040
+"https://binaries.cockroachdb.com/cockroach-v25.4.16.linux-amd64.tgz" = 141571317
+"https://binaries.cockroachdb.com/cockroach-v25.4.16.linux-arm64.tgz" = 131967310
+"https://github.com/astral-sh/python-build-standalone/releases/download/20261020/cpython-3.13.16+20261020-aarch64-apple-darwin-install_only.tar.gz" = 25400715
+"https://github.com/astral-sh/python-build-standalone/releases/download/20261020/cpython-3.13.16+20261020-aarch64-unknown-linux-gnu-install_only.tar.gz" = 58789103
+"https://github.com/astral-sh/python-build-standalone/releases/download/20261020/cpython-3.13.16+20261020-x86_64-unknown-linux-gnu-install_only.tar.gz" = 76909234
+"https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.13.18+20261201-aarch64-apple-darwin-install_only.tar.gz" = 25660261
+"https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.13.18+20261201-aarch64-unknown-linux-gnu-install_only.tar.gz" = 59088217
+"https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.13.18+20261201-x86_64-unknown-linux-gnu-install_only.tar.gz" = 77344379
+"https://github.com/astral-sh/uv/releases/download/0.12.23/uv-aarch64-apple-darwin.tar.gz" = 17044217
+"https://github.com/astral-sh/uv/releases/download/0.12.23/uv-aarch64-unknown-linux-gnu.tar.gz" = 18965616
+"https://github.com/astral-sh/uv/releases/download/0.12.23/uv-x86_64-unknown-linux-gnu.tar.gz" = 19906150
+"https://github.com/astral-sh/uv/releases/download/0.13.13/uv-aarch64-apple-darwin.tar.gz" = 14775736
+"https://github.com/astral-sh/uv/releases/download/0.13.13/uv-aarch64-unknown-linux-gnu.tar.gz" = 16264870
+"https://github.com/astral-sh/uv/releases/download/0.13.13/uv-x86_64-unknown-linux-gnu.tar.gz" = 17316400
+"https://github.com/authzed/spicedb/releases/download/v1.57.1/spicedb_1.57.1_darwin_arm64.tar.gz" = 24227365
+"https://github.com/authzed/spicedb/releases/download/v1.57.1/spicedb_1.57.1_linux_amd64.tar.gz" = 25268638
+"https://github.com/authzed/spicedb/releases/download/v1.57.1/spicedb_1.57.1_linux_arm64.tar.gz" = 22949831
+"https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-linux-amd64" = 2267912
+"https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-linux-arm64" = 1797688
+"https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-macos-arm64" = 841504
+"https://github.com/nats-io/nats-server/releases/download/v2.15.3/nats-server-v2.15.3-darwin-arm64.tar.gz" = 6864921
+"https://github.com/nats-io/nats-server/releases/download/v2.15.3/nats-server-v2.15.3-linux-amd64.tar.gz" = 7379211
+"https://github.com/nats-io/nats-server/releases/download/v2.15.3/nats-server-v2.15.3-linux-arm64.tar.gz" = 6656310
+"https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-darwin-aarch64.zip" = 39827261
+"https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-linux-aarch64.zip" = 51133631
+"https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-linux-x64-baseline.zip" = 51336091
+"https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-linux-x64.zip" = 51336055
+"https://nodejs.org/dist/v24.23.0/node-v24.23.0-darwin-arm64.tar.gz" = 53173205
+"https://nodejs.org/dist/v24.23.0/node-v24.23.0-linux-arm64.tar.gz" = 58175392
+"https://nodejs.org/dist/v24.23.0/node-v24.23.0-linux-x64.tar.gz" = 58497812
+"https://static.rust-lang.org/dist/2026-02-12/cargo-1.93.1-aarch64-apple-darwin.tar.gz" = 12491733
+"https://static.rust-lang.org/dist/2026-02-12/cargo-1.93.1-aarch64-unknown-linux-gnu.tar.gz" = 15054122
+"https://static.rust-lang.org/dist/2026-02-12/cargo-1.93.1-x86_64-unknown-linux-gnu.tar.gz" = 15118308
+"https://static.rust-lang.org/dist/2026-02-12/rust-std-1.93.1-aarch64-apple-darwin.tar.gz" = 46415350
+"https://static.rust-lang.org/dist/2026-02-12/rust-std-1.93.1-aarch64-unknown-linux-gnu.tar.gz" = 50810024
+"https://static.rust-lang.org/dist/2026-02-12/rust-std-1.93.1-x86_64-unknown-linux-gnu.tar.gz" = 52807215
+"https://static.rust-lang.org/dist/2026-02-12/rustc-1.93.1-aarch64-apple-darwin.tar.gz" = 111322650
+"https://static.rust-lang.org/dist/2026-02-12/rustc-1.93.1-aarch64-unknown-linux-gnu.tar.gz" = 100277448
+"https://static.rust-lang.org/dist/2026-02-12/rustc-1.93.1-x86_64-unknown-linux-gnu.tar.gz" = 132141754
+
+[location]
+"https://github.com/astral-sh/uv/releases/latest" = "https://github.com/astral-sh/uv/releases/tag/0.13.13"
+
+[digest]
+"https://github.com/pnpm/pnpm/releases/download/v10.34.9/pnpm-linux-arm64" = { sha256 = "0828a948a6e6599f83ff78919a0acefa5bf3923156d532ff1e6e0f9c15bac73b", size = 60000016 }
+"https://github.com/pnpm/pnpm/releases/download/v10.34.9/pnpm-linux-x64" = { sha256 = "998e9bead32b3c00591f3239bc25827f39f1b97c7cc090ca0487bf682ffc0f9f", size = 60000014 }
+"https://github.com/pnpm/pnpm/releases/download/v10.34.9/pnpm-macos-arm64" = { sha256 = "98282e4542c80a70a60ffaa505a527103d755038820cfa406d5c909d904e1a37", size = 60000016 }
+"https://github.com/pnpm/pnpm/releases/download/v12.26.0/pnpm-darwin-arm64.tar.gz" = { sha256 = "85ddee262558648fae29ab0d229ce7b150c6bf9f3a163c4b8ee6c7b7f1efba73", size = 60000024 }
+"https://github.com/pnpm/pnpm/releases/download/v12.26.0/pnpm-linux-arm64.tar.gz" = { sha256 = "93688a181779fa5085f95e4c328771faaa7a88659a4c3cdc2ab9389a9ee174a7", size = 60000023 }
+"https://github.com/pnpm/pnpm/releases/download/v12.26.0/pnpm-linux-x64.tar.gz" = { sha256 = "3d413e7af6a37626822ba5e23aff8b41dafae20f87b2ab3fbb2856de9bbb17f9", size = 60000021 }
