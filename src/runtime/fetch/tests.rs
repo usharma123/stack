@@ -45,10 +45,10 @@ fn download_rejects_unsuccessful_status_codes_before_reading_the_body() {
     );
     let err = download_with(&format!("http://{}/mise.tar.gz", fixture.addr), direct_download_config()).unwrap_err();
     drop(fixture);
-    assert!(matches!(err, Error::Download(_)), "{err:?}");
-    assert!(err.to_string().contains("http status: 600"), "{}", err.to_string());
+    assert!(matches!(err, Error::Status(600)), "{err:?}");
+    assert_eq!(err.to_string(), "http status: 600");
 
-    // Unsuccessful 3xx (304) and 4xx (404) fail as download errors, and so do the successes
+    // Unsuccessful 3xx (304) and 4xx (404) fail with their status, and so do the successes
     // that are not the whole archive: 204 (none of it) and 206 (part of it; Stack sends no
     // `Range`). Only 200 returns the body.
     for (status, body, expected_ok) in [
@@ -77,8 +77,8 @@ fn download_rejects_unsuccessful_status_codes_before_reading_the_body() {
             assert_eq!(result.unwrap(), body);
         } else {
             let err = result.unwrap_err();
-            assert!(matches!(err, Error::Download(_)), "status {status}: {err:?}");
-            assert!(err.to_string().contains(&format!("http status: {status}")), "{}", err.to_string());
+            assert!(matches!(err, Error::Status(s) if s == status), "status {status}: {err:?}");
+            assert_eq!(err.to_string(), format!("http status: {status}"));
         }
     }
 
@@ -95,8 +95,7 @@ fn download_rejects_unsuccessful_status_codes_before_reading_the_body() {
     drop(redirect);
     drop(target);
     let err = result.unwrap_err();
-    assert!(matches!(err, Error::Download(_)), "{err:?}");
-    assert!(err.to_string().contains("http status: 206"), "{}", err.to_string());
+    assert!(matches!(err, Error::Status(206)), "{err:?}");
 }
 
 #[test]

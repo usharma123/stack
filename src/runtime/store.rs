@@ -326,7 +326,7 @@ impl Store {
                         return Err(invalid(format!("{} is a raw executable and needs a plain file name to be written as", a.url)));
                     }
                 }
-                Format::TarGz => {
+                Format::TarGz | Format::Zip => {
                     if a.name.is_some() {
                         return Err(invalid(format!("{} is an archive and takes no output name", a.url)));
                     }
@@ -755,6 +755,8 @@ fn download_error(req: &Request, a: &Artifact, e: fetch::Error) -> StackError {
                 .with_detail(json!({ "url": a.url, "tool": req.tool, "version": req.version, "sha256": a.sha256, "size": a.size }))
         }
         fetch::Error::Download(why) => StackError::new("install_failed", format!("cannot download {} for {} {}: {why}", a.url, req.tool, req.version)),
+        fetch::Error::Status(code) => StackError::new("install_failed", format!("cannot download {} for {} {}: {e}", a.url, req.tool, req.version))
+            .with_detail(json!({ "url": a.url, "status": code, "tool": req.tool, "version": req.version })),
         fetch::Error::Io(e) => io_error(format!("downloading {}", a.url), e),
     }
 }

@@ -552,13 +552,9 @@ impl Default for Live {
     }
 }
 
-fn status_404() -> String {
-    ureq::Error::StatusCode(404).to_string()
-}
-
 fn from_fetch(e: crate::runtime::fetch::Error) -> FetchError {
     match e {
-        crate::runtime::fetch::Error::Download(why) if why == status_404() => FetchError::NotFound,
+        crate::runtime::fetch::Error::Status(404) => FetchError::NotFound,
         other => FetchError::Failed(other.to_string()),
     }
 }

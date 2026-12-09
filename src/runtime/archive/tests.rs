@@ -1,4 +1,5 @@
 use super::*;
+use std::io::Cursor;
 use std::os::unix::fs::PermissionsExt;
 
 /// One archive entry, written byte for byte (names are not checked, so hostile ones can be).
@@ -66,14 +67,14 @@ fn unpack(strip: usize, include: &[String]) -> Unpack<'_> {
 fn extract_with(entries: &[E], unpack: &Unpack, limits: Limits) -> (tempfile::TempDir, Result<Summary, Error>) {
     let dir = tempfile::tempdir().unwrap();
     let mut extractor = Extractor::new(dir.path(), limits);
-    let result = extractor.add(&tar_gz(entries)[..], unpack).and_then(|()| extractor.finish());
+    let result = extractor.add(Cursor::new(tar_gz(entries)), unpack).and_then(|()| extractor.finish());
     (dir, result)
 }
 
 /// Unpacks `entries` into `root`, which exists and is empty.
 fn extract_into(root: &Path, entries: &[E]) -> Result<Summary, Error> {
     let mut extractor = Extractor::new(root, Limits::default());
-    extractor.add(&tar_gz(entries)[..], &unpack(0, &[])).and_then(|()| extractor.finish())
+    extractor.add(Cursor::new(tar_gz(entries)), &unpack(0, &[])).and_then(|()| extractor.finish())
 }
 
 fn extract(entries: &[E]) -> (tempfile::TempDir, Result<Summary, Error>) {
@@ -238,7 +239,7 @@ fn entry_count_and_size_bombs_are_refused() {
     // A raw executable is bounded the same way.
     let dir = tempfile::tempdir().unwrap();
     let mut extractor = Extractor::new(dir.path(), Limits { entries: 10, bytes: 100 });
-    let result = extractor.add(&[1u8; 101][..], &Unpack { format: Format::Bin, strip: 0, include: &[], name: Some("tool") });
+    let result = extractor.add(Cursor::new([1u8; 101]), &Unpack { format: Format::Bin, strip: 0, include: &[], name: Some("tool") });
     assert!(matches!(result, Err(Error::Refused(ref why)) if why.contains("more than 100 bytes")), "{result:?}");
 }
 
@@ -246,18 +247,18 @@ fn entry_count_and_size_bombs_are_refused() {
 fn a_raw_executable_is_written_executable_under_its_name() {
     let dir = tempfile::tempdir().unwrap();
     let mut extractor = Extractor::new(dir.path(), Limits::default());
-    extractor.add(&b"\x7fELF binary"[..], &Unpack { format: Format::Bin, strip: 0, include: &[], name: Some("jq") }).unwrap();
+    extractor.add(Cursor::new(b"\x7fELF binary"), &Unpack { format: Format::Bin, strip: 0, include: &[], name: Some("jq") }).unwrap();
     assert_eq!(extractor.finish().unwrap(), Summary { entries: 1, bytes: 11 });
     assert_eq!(fs::read(dir.path().join("jq")).unwrap(), b"\x7fELF binary");
     assert_eq!(mode(&dir.path().join("jq")), 0o755);
 
     for name in ["", "../jq", "bin/jq", "/jq", "."] {
         let dir = tempfile::tempdir().unwrap();
-        let result = Extractor::new(dir.path(), Limits::default()).add(&b"x"[..], &Unpack { format: Format::Bin, strip: 0, include: &[], name: Some(name) });
+        let result = Extractor::new(dir.path(), Limits::default()).add(Cursor::new(b"x"), &Unpack { format: Format::Bin, strip: 0, include: &[], name: Some(name) });
         assert!(matches!(result, Err(Error::Refused(_))), "{name:?}: {result:?}");
     }
     let include = vec!["bin".to_string()];
-    let result = Extractor::new(dir.path(), Limits::default()).add(&b"x"[..], &Unpack { format: Format::Bin, strip: 1, include: &include, name: Some("x") });
+    let result = Extractor::new(dir.path(), Limits::default()).add(Cursor::new(b"x"), &Unpack { format: Format::Bin, strip: 1, include: &include, name: Some("x") });
     assert!(matches!(result, Err(Error::Refused(ref why)) if why.contains("no strip or include")), "{result:?}");
 }
 
@@ -442,4 +443,346 @@ fn a_trailing_slash_target_must_be_a_directory() {
     assert_eq!(fs::read(dir.path().join("l/f")).unwrap(), b"x");
     assert!(resolve(dir.path(), Path::new("lib/f/")).is_err(), "a path given with a trailing slash too");
     assert_eq!(resolve(dir.path(), Path::new("lib/")).unwrap(), Path::new("lib"));
+}
+
+// ---- hard links: one archive at a time ----
+
+#[test]
+fn pnpm_12_hard_links_point_back_to_files_the_same_archive_wrote() {
+    // The shape of pnpm 12.28's darwin-arm64 and linux-x64 archives (`tar -tvzf`): strip 0, the
+    // executable first, and six hard links in `dist/node_modules`, each to a regular file that
+    // comes earlier in the archive (two of them to the same file, two to the file just before).
+    let (dir, result) = extract(&[
+        E::File("pnpm", 0o755, b"pnpm"),
+        E::Dir("dist/"),
+        E::Dir("dist/node_modules/"),
+        E::File("dist/node_modules/isexe/dist/commonjs/package.json", 0o644, b"{\"type\":\"commonjs\"}"),
+        E::File("dist/node_modules/nopt/LICENSE", 0o644, b"ISC"),
+        E::Hard("dist/node_modules/which/LICENSE", "dist/node_modules/nopt/LICENSE"),
+        E::Hard("dist/node_modules/tar/dist/commonjs/package.json", "dist/node_modules/isexe/dist/commonjs/package.json"),
+        E::Hard("dist/node_modules/semver/LICENSE", "dist/node_modules/nopt/LICENSE"),
+        E::File("dist/node_modules/fdir/dist/index.d.mts", 0o644, b"export {}"),
+        E::Hard("dist/node_modules/fdir/dist/index.d.cts", "dist/node_modules/fdir/dist/index.d.mts"),
+    ]);
+    result.unwrap();
+    use std::os::unix::fs::MetadataExt;
+    let ino = |p: &str| fs::metadata(dir.path().join(p)).unwrap().ino();
+    let license = ino("dist/node_modules/nopt/LICENSE");
+    assert_eq!(ino("dist/node_modules/which/LICENSE"), license);
+    assert_eq!(ino("dist/node_modules/semver/LICENSE"), license);
+    assert_eq!(ino("dist/node_modules/tar/dist/commonjs/package.json"), ino("dist/node_modules/isexe/dist/commonjs/package.json"));
+    assert_eq!(ino("dist/node_modules/fdir/dist/index.d.cts"), ino("dist/node_modules/fdir/dist/index.d.mts"));
+    assert_eq!(mode(&dir.path().join("pnpm")), 0o755);
+    // The same layout with one link ahead of its target is refused: forward links stay out.
+    refused_with(
+        &[
+            E::Hard("dist/node_modules/which/LICENSE", "dist/node_modules/nopt/LICENSE"),
+            E::File("dist/node_modules/nopt/LICENSE", 0o644, b"ISC"),
+        ],
+        "extracted before it",
+    );
+}
+
+#[test]
+fn a_hard_link_may_not_point_into_another_archive_or_at_another_hard_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut extractor = Extractor::new(dir.path(), Limits::default());
+    extractor.add(Cursor::new(tar_gz(&[E::File("lib/f", 0o644, b"x")])), &unpack(0, &[])).unwrap();
+    // The file is in the tree, but the second archive did not write it.
+    match extractor.add(Cursor::new(tar_gz(&[E::Hard("bin/h", "lib/f")])), &unpack(0, &[])) {
+        Err(Error::Refused(why)) => assert!(why.contains("from the same archive"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(fs::symlink_metadata(dir.path().join("bin/h")).is_err());
+    // A link to a link (rather than to the file both name) is refused too.
+    refused_with(&[E::File("f", 0o644, b"x"), E::Hard("h1", "f"), E::Hard("h2", "h1")], "from the same archive");
+}
+
+#[test]
+fn archives_of_one_tree_share_directories_but_not_files_or_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut extractor = Extractor::new(dir.path(), Limits::default());
+    extractor.add(Cursor::new(tar_gz(&[E::Dir("bin/"), E::File("bin/rustc", 0o755, b"rustc"), E::File("lib/a", 0o644, b"a")])), &unpack(0, &[])).unwrap();
+    // A second archive adding files to the same directories is a toolchain's components.
+    extractor.add(Cursor::new(tar_gz(&[E::Dir("bin/"), E::File("bin/cargo", 0o755, b"cargo"), E::Link("lib/b", "a")])), &unpack(0, &[])).unwrap();
+    for (entries, words) in [
+        (vec![E::File("bin/rustc", 0o755, b"other")], "replaces an entry"),
+        (vec![E::Link("bin/cargo", "rustc")], "replaces an entry"),
+        (vec![E::File("lib/b", 0o644, b"b")], "replaces an entry"),
+        (vec![E::Dir("bin/rustc/")], "replaces an entry"),
+    ] {
+        match extractor.add(Cursor::new(tar_gz(&entries)), &unpack(0, &[])) {
+            Err(Error::Refused(why)) => assert!(why.contains(words), "{why}"),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(fs::read(dir.path().join("bin/rustc")).unwrap(), b"rustc");
+    extractor.finish().unwrap();
+}
+
+// ---- ZIP ----
+
+/// One ZIP entry, written byte for byte by [`zip_bytes`] (names are not checked).
+struct Z<'a> {
+    name: &'a [u8],
+    /// The Unix mode in the external attributes (made on Unix); `None` for a DOS-made entry
+    /// with no attributes.
+    mode: Option<u32>,
+    body: &'a [u8],
+    deflate: bool,
+    /// A compression method number other than the one `deflate` picks.
+    method: Option<u16>,
+    encrypted: bool,
+    /// An uncompressed size other than the body's.
+    size: Option<u32>,
+}
+
+impl<'a> Z<'a> {
+    fn file(name: &'a str, mode: u32, body: &'a [u8]) -> Self {
+        Z { name: name.as_bytes(), mode: Some(0o100000 | mode), body, deflate: true, method: None, encrypted: false, size: None }
+    }
+    fn dir(name: &'a str) -> Self {
+        Z { name: name.as_bytes(), mode: Some(0o040755), body: b"", deflate: false, method: None, encrypted: false, size: None }
+    }
+    fn link(name: &'a str, target: &'a str) -> Self {
+        Z { name: name.as_bytes(), mode: Some(0o120777), body: target.as_bytes(), deflate: false, method: None, encrypted: false, size: None }
+    }
+    fn raw(name: &'a [u8], mode: Option<u32>, body: &'a [u8]) -> Self {
+        Z { name, mode, body, deflate: false, method: None, encrypted: false, size: None }
+    }
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for b in bytes {
+        crc ^= u32::from(*b);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+        }
+    }
+    !crc
+}
+
+/// A ZIP archive of `entries`: local headers and bodies, then the central directory, local and
+/// central headers agreeing.
+fn zip_bytes(entries: &[Z]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for e in entries {
+        let data = if e.deflate {
+            let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+            enc.write_all(e.body).unwrap();
+            enc.finish().unwrap()
+        } else {
+            e.body.to_vec()
+        };
+        let method = e.method.unwrap_or(if e.deflate { 8 } else { 0 });
+        let flags: u16 = if e.encrypted { 1 } else { 0 };
+        let size = e.size.unwrap_or(e.body.len() as u32);
+        let offset = out.len() as u32;
+        let common = |v: &mut Vec<u8>| {
+            v.extend_from_slice(&20u16.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&method.to_le_bytes());
+            v.extend_from_slice(&0u16.to_le_bytes());
+            v.extend_from_slice(&0x21u16.to_le_bytes());
+            v.extend_from_slice(&crc32(e.body).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&size.to_le_bytes());
+            v.extend_from_slice(&(e.name.len() as u16).to_le_bytes());
+            v.extend_from_slice(&0u16.to_le_bytes());
+        };
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        common(&mut out);
+        out.extend_from_slice(e.name);
+        out.extend_from_slice(&data);
+        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        // Version made by: Unix (3) when there is a mode, else MS-DOS (0).
+        let made_by: u16 = if e.mode.is_some() { (3 << 8) | 20 } else { 20 };
+        central.extend_from_slice(&made_by.to_le_bytes());
+        common(&mut central);
+        central.extend_from_slice(&0u16.to_le_bytes()); // comment
+        central.extend_from_slice(&0u16.to_le_bytes()); // disk
+        central.extend_from_slice(&0u16.to_le_bytes()); // internal attributes
+        central.extend_from_slice(&(e.mode.unwrap_or(0) << 16).to_le_bytes());
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(e.name);
+    }
+    let start = out.len() as u32;
+    out.extend_from_slice(&central);
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(central.len() as u32).to_le_bytes());
+    out.extend_from_slice(&start.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+fn zip_unpack(strip: usize, include: &[String]) -> Unpack<'_> {
+    Unpack { format: Format::Zip, strip, include, name: None }
+}
+
+fn extract_zip_bytes(bytes: Vec<u8>, unpack: &Unpack, limits: Limits) -> (tempfile::TempDir, Result<Summary, Error>) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut extractor = Extractor::new(dir.path(), limits);
+    let result = extractor.add(Cursor::new(bytes), unpack).and_then(|()| extractor.finish());
+    (dir, result)
+}
+
+fn extract_zip(entries: &[Z]) -> (tempfile::TempDir, Result<Summary, Error>) {
+    extract_zip_bytes(zip_bytes(entries), &zip_unpack(0, &[]), Limits::default())
+}
+
+fn zip_refused(entries: &[Z], words: &str) {
+    let (_dir, result) = extract_zip(entries);
+    match result {
+        Err(Error::Refused(why)) => assert!(why.contains(words), "{why}"),
+        other => panic!("expected a refusal containing {words:?}, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_bun_zip_unpacks_its_executable_with_its_mode() {
+    // The shape of every Bun 1.4.5 release zip (`zipinfo`): made on Unix, a Stored directory
+    // `drwxr-xr-x` and the Deflated `bun` `-rwxr-xr-x` in it; the catalog strips 1.
+    let body = vec![0x7fu8; 64 * 1024];
+    let (dir, result) = extract_zip_bytes(
+        zip_bytes(&[Z::dir("bun-darwin-aarch64/"), Z::file("bun-darwin-aarch64/bun", 0o755, &body)]),
+        &zip_unpack(1, &[]),
+        Limits::default(),
+    );
+    let summary = result.unwrap();
+    assert_eq!(summary, Summary { entries: 2, bytes: body.len() as u64 });
+    assert_eq!(fs::read(dir.path().join("bun")).unwrap(), body);
+    assert_eq!(mode(&dir.path().join("bun")), 0o755);
+}
+
+#[test]
+fn zip_modes_links_and_dos_entries_are_kept_as_tar_entries_are() {
+    let mut stored = Z::file("pkg/lib/stored.txt", 0o600, b"stored");
+    stored.deflate = false;
+    let (dir, result) = extract_zip(&[
+        Z::file("pkg/bin/tool", 0o4755, b"#!/bin/sh\n"),
+        stored,
+        Z::link("pkg/bin/alias", "tool"),
+        Z::link("pkg/lib/up", "../bin/tool"),
+        // Made on DOS, with no Unix mode: a trailing `/` is a directory, anything else a file.
+        Z::raw(b"pkg/dos/", None, b""),
+        Z::raw(b"pkg/dos/readme", None, b"dos"),
+    ]);
+    result.unwrap();
+    let root = dir.path();
+    assert_eq!(mode(&root.join("pkg/bin/tool")), 0o755, "executable bits kept, set-id dropped");
+    assert_eq!(mode(&root.join("pkg/lib/stored.txt")), 0o644);
+    assert_eq!(fs::read_link(root.join("pkg/bin/alias")).unwrap(), Path::new("tool"));
+    assert_eq!(fs::read(root.join("pkg/lib/up")).unwrap(), b"#!/bin/sh\n");
+    assert!(root.join("pkg/dos").is_dir());
+    assert_eq!(mode(&root.join("pkg/dos/readme")), 0o644);
+}
+
+#[test]
+fn zip_include_keeps_only_the_listed_subtrees_after_strip() {
+    let include = vec!["bin".to_string()];
+    let (dir, result) =
+        extract_zip_bytes(zip_bytes(&[Z::file("t/bin/t", 0o755, b"t"), Z::file("t/src/x", 0o644, b"no")]), &zip_unpack(1, &include), Limits::default());
+    assert_eq!(result.unwrap().entries, 2, "skipped entries count");
+    assert!(dir.path().join("bin/t").is_file());
+    assert!(!dir.path().join("src").exists());
+}
+
+#[test]
+fn zip_names_are_checked_as_raw_bytes() {
+    zip_refused(&[Z::raw(b"a\\..\\..\\x", Some(0o100644), b"x")], "backslash");
+    zip_refused(&[Z::raw(b"a\0b", Some(0o100644), b"x")], "NUL");
+    zip_refused(&[Z::file("/etc/x", 0o644, b"x")], "absolute or climbs out");
+    zip_refused(&[Z::file("a/../../x", 0o644, b"x")], "absolute or climbs out");
+    // Two names that are the same after strip.
+    let (_dir, result) =
+        extract_zip_bytes(zip_bytes(&[Z::file("a/x", 0o644, b"1"), Z::file("b/x", 0o644, b"2")]), &zip_unpack(1, &[]), Limits::default());
+    assert!(matches!(result, Err(Error::Refused(ref why)) if why.contains("replaces an entry")), "{result:?}");
+}
+
+#[test]
+fn zip_entry_types_other_than_files_directories_and_links_are_refused() {
+    for (kind, name) in [(0o010000, "fifo"), (0o020000, "char"), (0o060000, "block"), (0o140000, "socket")] {
+        let (dir, result) = extract_zip(&[Z::raw(name.as_bytes(), Some(kind | 0o644), b"")]);
+        assert!(matches!(result, Err(Error::Refused(ref why)) if why.contains("may not hold")), "{name}: {result:?}");
+        assert!(fs::symlink_metadata(dir.path().join(name)).is_err());
+    }
+    zip_refused(&[Z::raw(b"d/", Some(0o040755), b"payload")], "bytes of content");
+    zip_refused(&[Z::raw(b"f/", Some(0o100644), b"")], "is not a directory");
+}
+
+#[test]
+fn zip_links_must_have_a_target_that_stays_in_the_tree() {
+    zip_refused(&[Z::link("l", "")], "target of 0 bytes");
+    zip_refused(&[Z::raw(b"l", Some(0o120777), b"a\0b")], "NUL byte in its target");
+    zip_refused(&[Z::link("l", "/etc/passwd")], "absolute target");
+    zip_refused(&[Z::link("d/l", "../../x")], "points outside");
+    zip_refused(&[Z::link("l", "missing")], "does not resolve");
+    let long = "a/".repeat(MAX_METADATA as usize);
+    zip_refused(&[Z::link("l", &long)], "target of");
+}
+
+#[test]
+fn encrypted_entries_and_methods_other_than_stored_and_deflated_are_refused() {
+    let mut encrypted = Z::file("f", 0o644, b"x");
+    encrypted.encrypted = true;
+    zip_refused(&[encrypted], "encrypted");
+    for method in [12u16, 14, 93, 99] {
+        let mut odd = Z::file("f", 0o644, b"x");
+        odd.method = Some(method);
+        let (_dir, result) = extract_zip(&[odd]);
+        assert!(matches!(result, Err(Error::Refused(ref why)) if why.contains("only Stored or Deflated")), "method {method}: {result:?}");
+    }
+}
+
+#[test]
+fn a_zip_body_must_be_as_long_as_its_entry_says_and_within_the_limits() {
+    // Declared smaller than it inflates to: never more than declared is written.
+    let body = vec![0u8; 4096];
+    let mut short = Z::file("f", 0o644, &body);
+    short.size = Some(10);
+    let (dir, result) = extract_zip(&[short]);
+    assert!(matches!(result, Err(Error::Refused(ref why)) if why.contains("larger than its declared")), "{result:?}");
+    assert!(fs::metadata(dir.path().join("f")).map_or(true, |m| m.len() <= 11));
+    // Declared larger than it is.
+    let mut long = Z::file("f", 0o644, b"abc");
+    long.size = Some(1000);
+    let (_dir, result) = extract_zip(&[long]);
+    assert!(matches!(result, Err(Error::Refused(ref why)) if why.contains("unpacks to 3 bytes, but the archive says 1000")), "{result:?}");
+    // A body that does not match its CRC-32.
+    let mut crc = zip_bytes(&[Z::raw(b"f", Some(0o100644), b"abc")]);
+    let at = crc.windows(3).position(|w| w == b"abc").unwrap();
+    crc[at] = b'x';
+    let (_dir, result) = extract_zip_bytes(crc, &zip_unpack(0, &[]), Limits::default());
+    assert!(matches!(result, Err(Error::Refused(ref why)) if why.contains("is corrupt")), "{result:?}");
+    // A bomb: a megabyte of zeros, refused by its declared size before it is inflated.
+    let zeros = vec![0u8; 1024 * 1024];
+    let (_dir, result) = extract_zip_bytes(zip_bytes(&[Z::file("bomb", 0o644, &zeros)]), &zip_unpack(0, &[]), Limits { entries: 10, bytes: 1024 });
+    assert!(matches!(result, Err(Error::Refused(ref why)) if why.contains("unpacks to more than 1024 bytes")), "{result:?}");
+    // Every entry counts, skipped ones too.
+    let (_dir, result) = extract_zip_bytes(
+        zip_bytes(&[Z::file("a/skip", 0o644, b"x"), Z::file("b/keep", 0o644, b"y")]),
+        &zip_unpack(0, &["b".to_string()]),
+        Limits { entries: 1, bytes: 1024 },
+    );
+    assert!(matches!(result, Err(Error::Refused(ref why)) if why.contains("more than 1 entries")), "{result:?}");
+}
+
+#[test]
+fn a_zip_another_reader_could_read_differently_is_refused() {
+    // A name listed twice: the reader keeps only one of them.
+    let (_dir, result) = extract_zip(&[Z::file("twice", 0o644, b"a"), Z::file("twice", 0o644, b"b")]);
+    assert!(matches!(result, Err(Error::Refused(ref why)) if why.contains("duplicate file names")), "{result:?}");
+    // Bytes before the first entry.
+    let mut prefixed = b"#!/bin/sh\nexit 0\n".to_vec();
+    prefixed.extend(zip_bytes(&[Z::file("f", 0o644, b"x")]));
+    let (_dir, result) = extract_zip_bytes(prefixed, &zip_unpack(0, &[]), Limits::default());
+    assert!(matches!(result, Err(Error::Refused(ref why)) if why.contains("before its first entry")), "{result:?}");
+    // Not a ZIP archive at all.
+    let (_dir, result) = extract_zip_bytes(b"not a zip".to_vec(), &zip_unpack(0, &[]), Limits::default());
+    assert!(matches!(result, Err(Error::Refused(ref why)) if why.contains("not a ZIP archive")), "{result:?}");
 }

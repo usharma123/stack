@@ -176,27 +176,8 @@ pub(crate) struct Target {
     pub artifacts: Vec<Artifact>,
 }
 
-/// How an artifact is packed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
-pub(crate) enum Format {
-    #[serde(rename = "tar.gz")]
-    TarGz,
-    #[serde(rename = "zip")]
-    Zip,
-    /// A single file stored as it is (written as `name`).
-    #[serde(rename = "bin")]
-    Bin,
-}
-
-impl Format {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Format::TarGz => "tar.gz",
-            Format::Zip => "zip",
-            Format::Bin => "bin",
-        }
-    }
-}
+/// How an artifact is packed: the store's own type, so the two cannot drift.
+pub(crate) use crate::runtime::archive::Format;
 
 /// What an artifact is to its tool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
