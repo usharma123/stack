@@ -26,27 +26,28 @@ for key in ['STACK_STATE_DIR','STACK_CACHE_DIR','MISE_DATA_DIR','MISE_CACHE_DIR'
 `]);
 });
 
-test('native runner isolates every override before any Stack or mise invocation', () => {
+test('native runner passes Stack only the variables it names, before any Stack invocation', () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'stack-harness-'));
   let work;
   try {
     const capture = path.join(dir, 'capture.json');
+    const isolated = ['STACK_STATE_DIR', 'STACK_CACHE_DIR', 'STACK_DATA_DIR', 'HOME', 'XDG_DATA_HOME'];
+    const keys = [...isolated, 'STACK_E2E_WORK', 'CALLER_TOOL_STATE_DIR', 'LANG', 'STACK_E2E_KEEP_THIS'];
     // Capture only test-related paths, never credentials from the inherited environment.
-    writeFileSync(path.join(dir, 'stack'), `#!/usr/bin/env python3\nimport os,json\njson.dump({k:os.environ.get(k) for k in ${JSON.stringify([...overrides, 'STACK_E2E_WORK'])}},open(${JSON.stringify(capture)},'w'))\nprint('stack fixture')\n`, { mode: 0o755 });
-    writeFileSync(path.join(dir, 'mise'), '#!/bin/sh\nprintf "mise fixture\\n"\n', { mode: 0o755 });
+    writeFileSync(path.join(dir, 'stack'), `#!/usr/bin/env python3\nimport os,json\njson.dump({k:os.environ.get(k) for k in ${JSON.stringify(keys)}},open(${JSON.stringify(capture)},'w'))\nprint('stack fixture')\n`, { mode: 0o755 });
     writeFileSync(path.join(dir, 'jq'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
     const result = spawnSync('bash', ['tests/e2e/native.sh', path.join(dir, 'stack'), '__isolation_probe_missing'], {
-      encoding: 'utf8', env: { ...process.env, ...Object.fromEntries(overrides.map(k => [k, '/sentinel'])), PATH: `${dir}:${process.env.PATH}` }
+      encoding: 'utf8', env: { ...process.env, ...Object.fromEntries([...isolated, 'CALLER_TOOL_STATE_DIR'].map(k => [k, '/sentinel'])),
+        LANG: 'C', STACK_E2E_KEEP_THIS: 'kept', PATH: `${dir}:${process.env.PATH}` }
     });
-    // No service scenario runs; the intentionally missing name ends after the version probes.
+    // No service scenario runs; the intentionally missing name ends after the version probe.
     assert.notEqual(result.status, 0);
     const env = JSON.parse(readFileSync(capture));
     work = path.dirname(env.STACK_E2E_WORK);
-    for (const key of overrides) assert.ok(env[key] === null || env[key].startsWith(`${work}/`), `${key}: ${env[key]}`);
-    assert.equal(env.MISE_CONFIG_FILE, null);
-    assert.equal(env.PITCHFORK_STATE_DIR, `${work}/pf`);
-    assert.equal(env.PITCHFORK_CONFIG_DIR, `${work}/h/.config/pitchfork`);
-    assert.equal(env.PITCHFORK_LOGS_DIR, null);
+    for (const key of isolated) assert.ok(env[key]?.startsWith(`${work}/`), `${key}: ${env[key]}`);
+    assert.equal(env.CALLER_TOOL_STATE_DIR, null, 'a variable the runner does not name reached Stack');
+    assert.equal(env.LANG, 'C');
+    assert.equal(env.STACK_E2E_KEEP_THIS, 'kept');
   } finally {
     if (work) rmSync(work, { recursive: true, force: true });
     rmSync(dir, { recursive: true, force: true });
@@ -273,7 +274,7 @@ test('scenarios 14 and 15 stop a setup command that stalls, and report it', () =
   }
 });
 
-for (const stalled of ['down', 'lookup']) test(`native runner stops a stalled ${stalled} during cleanup, keeps its output and fails the run`, () => {
+test('native runner stops a stalled down during cleanup, keeps its output and fails the run', () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'stack-harness-'));
   let work;
   try {
@@ -283,13 +284,7 @@ for (const stalled of ['down', 'lookup']) test(`native runner stops a stalled ${
     writeFileSync(path.join(dir, 'stack'), `#!/usr/bin/env bash
 case "$*" in
   --version) mkdir -p "$STACK_E2E_WORK/appZ"; touch "$STACK_E2E_WORK/appZ/stack.toml"; echo 'stack fixture' ;;
-  *' down --json') echo 'down started'; ${stalled === 'down' ? hang : 'exit 0'} ;;
-esac
-`, { mode: 0o755 });
-    writeFileSync(path.join(dir, 'mise'), `#!/bin/sh
-case "$1" in
-  --version) echo 'mise fixture' ;;
-  which) echo 'lookup started' >&2; ${stalled === 'lookup' ? hang : 'exit 1'} ;;
+  *' down --json') echo 'down started'; ${hang} ;;
 esac
 `, { mode: 0o755 });
     writeFileSync(path.join(dir, 'jq'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
@@ -303,12 +298,12 @@ esac
     assert.match(result.stdout, /5-oci: SKIPPED/);
     assert.equal(result.status, 1, result.stderr);
     assert.ok(work, result.stderr);
-    const log = stalled === 'down' ? 'cleanup-down-appZ.out' : 'cleanup-mise-appZ.out';
+    const log = 'cleanup-down-appZ.out';
     assert.match(result.stderr, /cleanup: still running after 1s, stopped:/);
-    assert.ok(result.stderr.includes(`--- ${path.join(work, log)}\n${stalled} started`));
-    assert.equal(readFileSync(path.join(work, log), 'utf8'), `${stalled} started\n`);
+    assert.ok(result.stderr.includes(`--- ${path.join(work, log)}\ndown started`));
+    assert.equal(readFileSync(path.join(work, log), 'utf8'), 'down started\n');
     assert.ok(Date.now() - started < 30000, 'cleanup outlived its bound');
-    assert.ok(allGone(pids), `the stalled ${stalled} survived cleanup`);
+    assert.ok(allGone(pids), 'the stalled down survived cleanup');
   } finally {
     if (work) rmSync(work, { recursive: true, force: true });
     rmSync(dir, { recursive: true, force: true });

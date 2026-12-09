@@ -96,7 +96,7 @@ assert_json '.ok and .data.confirmed and (.data.conflicts == null)' "$T/down-str
 assert_dead $(recorded_pids "$T/up-stray.json")
 cd "$W" && rm -rf appR-old
 
-echo "A service waiting for one declared after it still starts, though each start holds mise's lock until ready"
+echo "A service waiting for one declared after it still starts, though each start holds the start lock until ready"
 mkdir -p "$W/appD"
 cd "$W/appD" || exit 1
 git init -q

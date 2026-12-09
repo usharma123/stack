@@ -4,9 +4,9 @@
 set -Eeuo pipefail
 # shellcheck source=tests/e2e/assert.sh
 source "${STACK_E2E_ASSERT:-/tmp/stack-e2e-assert.sh}"
-# A task cut short at its deadline does nothing more. `mise run` gives each task a process
-# group of its own, so killing the group Stack started ends mise and misses the task, which
-# then finishes its work after Stack reported it killed. Judged by what the task does, not by
+# A task cut short at its deadline does nothing more. A task that puts work in a process group
+# of its own escapes a kill of the group Stack started, and would finish that work after Stack
+# reported it killed. Judged by what the task does, not by
 # what Stack reports: through `stack run`, `stack run --json` and MCP `stack_run`, a task that
 # also ignores SIGTERM is gone when the call returns and never writes its last line.
 # STACK_E2E_CALL_SECONDS (default 30) bounds each call and STACK_E2E_SETUP_SECONDS (default 600)
@@ -18,9 +18,8 @@ mkdir -p "$W/appD"
 cd "$W/appD" || exit 1
 git init -q
 # The task records its shell and a secondary-group worker (PID, PGID, parent PGID and start time)
-# so secondary-group session sweeping is proven on every mise release (both releases where mise
-# itself places each task in a new process group and newer releases that keep a single task in
-# mise's group). Each ignores SIGTERM, says it began, and eight seconds later — well after the
+# so secondary-group session sweeping is proven, whichever group the task's shell itself is in.
+# Each ignores SIGTERM, says it began, and eight seconds later — well after the
 # three-second deadline — would write `finished`. They are not tracked for teardown by PID: a
 # recorded PID can be reused before it is signalled, and each ends by itself within eight
 # seconds. The start times they record serve only the liveness checks below.
