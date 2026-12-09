@@ -542,7 +542,18 @@ const STEPS = {
     { run: 'node --test tests/*.test.mjs', 'timeout-minutes': 5 },
     { run: 'cargo +1.93.1 clippy --locked --all-targets -- -D warnings', 'timeout-minutes': 15 },
     CLIPPY_MUSL,
-    { run: 'cargo +1.93.1 test --locked --all-targets', 'timeout-minutes': 15 },
+    { 'timeout-minutes': 5, run: script(
+      'case "$PLATFORM" in',
+      '  linux-x64) asset=x86_64-unknown-linux-musl sha=521c5f790ed07ee69d0a88403d9d86a8c8ab27977f12fc73f22aa4e7e14a0f71 ;;',
+      '  linux-arm64) asset=aarch64-unknown-linux-musl sha=f168dbfe9c9c3a4b247cf10d9c260f3dac90a1373f5c4b1bfd3b0b8ac8d77095 ;;',
+      '  darwin-*) asset=universal-apple-darwin sha=2fadf57df4243e691f088ee3bff4f4ab9af16da0c95a1db84b5cb1685e098a76 ;;',
+      'esac',
+      'scripts/ci/fetch-verified.sh "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-$asset.tar.gz" "$sha" "$RUNNER_TEMP/nextest.tgz"',
+      'mkdir -p "$RUNNER_TEMP/nextest"',
+      'tar -xzf "$RUNNER_TEMP/nextest.tgz" -C "$RUNNER_TEMP/nextest"',
+      'echo "$RUNNER_TEMP/nextest" >> "$GITHUB_PATH"',
+    ) }, // Install nextest
+    { run: 'cargo +1.93.1 nextest run --locked --all-targets --profile ci --no-tests=fail', 'timeout-minutes': 15 },
   ],
   build: [
     CHECKOUT,
@@ -1007,6 +1018,22 @@ test('every platform runs every check, and builds its release binary once for pa
     assert.doesNotMatch(JSON.stringify(job.steps.map(content)), /actions\/cache|rust-cache|nextest|CARGO_PROFILE/, `${name}: built as the release always was`);
   }
   assert.deepEqual(needsOf(validate.jobs.package).toSorted(), builds.toSorted(), 'package waits for every build and nothing else');
+});
+
+// The checks job's test run: nextest's ci profile, pinned line by line (comments aside). No
+// retries, so a flaky test fails the run; a hung test is terminated well inside the step timeout.
+test('checks run the tests under nextest\'s ci profile: every failure reported, none retried, a hung test terminated', () => {
+  const settings = readFileSync('.config/nextest.toml', 'utf8').split('\n').map(l => l.trim()).filter(l => l && !l.startsWith('#'));
+  assert.deepEqual(settings, [
+    '[profile.ci]',
+    'test-threads = 8',
+    'fail-fast = false',
+    'retries = 0',
+    'slow-timeout = { period = "60s", terminate-after = 4 }',
+  ]);
+  const run = validate.jobs.checks.steps.filter(step => /^cargo \S+ (test|nextest)\b/m.test(step.run ?? ''));
+  assert.deepEqual(run.map(step => step.run), ['cargo +1.93.1 nextest run --locked --all-targets --profile ci --no-tests=fail'], 'one test run, under the ci profile, failing when it runs no test');
+  assert.equal(run[0]['timeout-minutes'], 15);
 });
 
 test('ci.yml and validate.yml are printable ASCII: no look-alike or invisible character in a pinned value', () => {
