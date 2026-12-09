@@ -54,7 +54,7 @@ test('a failed download is reported and leaves nothing behind', () => {
 const FAKE_JAVA = `#!/usr/bin/env bash
 cfg= flags=
 while [ $# -gt 0 ]; do
-  case $1 in -config) cfg=$2; shift ;; -XX:*|-Xmx*) flags="$flags $1" ;; esac
+  case $1 in -config) cfg=$2; shift ;; -XX:*|-Xmx*) flags="$flags $1" ;; -Djava.io.tmpdir=*) [ -d "\${1#*=}" ] && echo "$1" >>"$FAKE_DIR/tmpdirs" ;; esac
   shift
 done
 echo "start $cfg$flags" >>"$FAKE_DIR/events"
@@ -94,7 +94,8 @@ const events = fake => readFileSync(path.join(fake.dir, 'events'), 'utf8').trim(
 const ROWS = [
   ['A.cfg', '0.6', 0, 10, '-', 11], // a mismatch, reported first, and the others still run
   ['B.cfg', '0.1', 12, 30, 'Inv', 30],
-  ['C.cfg', '0.3', 0, 20, '-', 20],
+  // Outlasts the first look for finished configs (one a second), so A starts alone and D after.
+  ['C.cfg', '1.5', 0, 20, '-', 20],
   ['D.cfg', '0.1', 0, 5, '-', 5],
 ];
 const SUMMARY = [
@@ -128,6 +129,8 @@ test('with several jobs, configs run at once, largest first, and are reported an
     let running = 0, most = 0;
     for (const e of log) { running += e.startsWith('start ') ? 1 : -1; most = Math.max(most, running); }
     assert.equal(most, 2, 'two at once, never more');
+    const tmpdirs = readFileSync(path.join(fake.dir, 'tmpdirs'), 'utf8').trim().split('\n');
+    assert.equal(new Set(tmpdirs).size, 4, 'each config has a java.io.tmpdir of its own, which exists');
     assert.equal(readFileSync(path.join(fake.evidence, 'summary.tsv'), 'utf8'), SUMMARY);
     assert.deepEqual(result.stdout.trim().split('\n').map(line => line.split(/\s+/)[0]), ['A.cfg', 'B.cfg', 'C.cfg', 'D.cfg']);
     assert.match(result.stderr, /expected exit 0, -, 11 distinct states/);

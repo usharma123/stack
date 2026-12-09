@@ -87,11 +87,14 @@ verify_model() {
     n=$((n + 1))
   done <"$dir/expected.tsv"
   printf 'config\texit\tviolated\tdistinct_states\tverdict\n' >"$EVIDENCE/summary.tsv"
-  local i statuses=() order=() next=0 reported=0 running=0 pid java=(java -XX:+UseParallelGC)
+  local i statuses=() order=() next=0 reported=0 running=0 pid own_tmp='' java=(java -XX:+UseParallelGC)
   if [ "$jobs" -eq 1 ]; then
     for ((i = 0; i < n; i++)); do order+=("$i"); done
   else
     java=(java -XX:+UseSerialGC "-Xmx$(verify_tlc_heap_mb "$jobs")m")
+    # TLC unpacks its standard modules (Naturals.tla, ...) into java.io.tmpdir; two starting at
+    # once in one directory read each other's half-written files. Give each config its own.
+    own_tmp=1
     # Largest expected state count first, so the longest configs do not start last.
     while IFS=$'\t' read -r _ i; do order+=("$i"); done < <(
       for ((i = 0; i < n; i++)); do printf '%s\t%s\n' "${counts[i]}" "$i"; done | sort -t$'\t' -k1,1nr -k2,2n)
@@ -191,9 +194,13 @@ verify_tlc_heap_mb() {
 # subshell, `( … )` or `&`: it changes directory and replaces the shell, so a background
 # config's PID is its JVM's.
 verify_tlc_run() {
-  local dir=$1 spec=$2 cfg=$3
+  local dir=$1 spec=$2 cfg=$3 tmp=()
   shift 3
-  cd "$dir" && exec "$@" -cp "$TLA_JAR" tlc2.TLC -workers 1 -metadir "$EVIDENCE/${cfg%.cfg}.states" \
+  if [ -n "${own_tmp-}" ]; then
+    mkdir -p "$EVIDENCE/.tmp/${cfg%.cfg}" || return 1
+    tmp=("-Djava.io.tmpdir=$EVIDENCE/.tmp/${cfg%.cfg}")
+  fi
+  cd "$dir" && exec "$@" ${tmp[@]+"${tmp[@]}"} -cp "$TLA_JAR" tlc2.TLC -workers 1 -metadir "$EVIDENCE/${cfg%.cfg}.states" \
     -config "$cfg" "$spec" </dev/null >"$EVIDENCE/${cfg%.cfg}.log" 2>&1
 }
 
