@@ -103,6 +103,21 @@ fn inspect_without_a_lock_resolves_nothing_and_writes_nothing() {
     assert!(offline.log.borrow().is_empty());
 }
 
+/// With no stack.lock on disk a compile would write one, so inspect says the lock would change,
+/// still offline and writing nothing; once compiled, it says it would not.
+#[test]
+fn inspect_before_the_first_compile_says_the_lock_would_change() {
+    let c = Checkout::new(JQ_ONLY);
+    let offline = Recorded::offline();
+    let r = c.run(project::inspect_mode(&c.root), false, &offline, &linux()).unwrap();
+    assert!(r.lock_changed, "a compile now would write stack.lock");
+    assert!(!r.written && !c.root.join(LOCK_FILE).exists());
+    assert!(offline.log.borrow().is_empty(), "{:?}", offline.log.borrow());
+    c.run(Mode::UseLock, true, &Recorded::load(), &linux()).unwrap();
+    assert!(!c.run(project::inspect_mode(&c.root), false, &offline, &linux()).unwrap().lock_changed);
+    assert!(offline.log.borrow().is_empty(), "{:?}", offline.log.borrow());
+}
+
 #[test]
 fn locked_operations_refuse_a_missing_older_or_unreadable_lock() {
     let c = Checkout::new(JQ_ONLY);

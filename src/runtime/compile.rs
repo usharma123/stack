@@ -171,8 +171,10 @@ pub(crate) fn compile_checked(opts: &Options, native: &Native, preflight: Prefli
     };
     let lock_changed = match (&new_lock, current) {
         (Some(new), Some(old)) => canonical(new)? != canonical(old)?,
-        (Some(_), None) => true,
-        (None, _) => false,
+        // No version 4 lock on disk, so a compile would write one: inspect says so, without
+        // resolving anything to find out what it would hold.
+        (_, None) => true,
+        (None, Some(_)) => false,
     };
     let new_lock = new_lock.map(|mut l| {
         l.written_by = if lock_changed { Some(crate::lock::writer()) } else { current.and_then(|c| c.written_by.clone()) };
