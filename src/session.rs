@@ -4120,6 +4120,20 @@ pub fn status(ctx: &Ctx) -> Result<StatusReport> {
     status_with(ctx, true)
 }
 
+/// `status` refusing a lock an older Stack wrote (version 1 to 3) while this checkout has a
+/// session: what it started still runs, and `down` stops it without the lock.
+fn older_lock_with_session(e: StackError, session: Option<&Session>) -> StackError {
+    let older = e.code == "lock_outdated" && e.details.iter().any(|d| d.get("lock_version").is_some());
+    if !older || session.is_none() {
+        return e;
+    }
+    e.hint(
+        "this checkout has a session whose services may still run: `stack down` still stops them; \
+         `stack compile` migrates stack.lock to version 4 (bundle and pinned versions are preserved where supported), \
+         then commit stack.lock",
+    )
+}
+
 /// Like [`status`], without renewing TTL leases: used by fleet `status` so polling every
 /// checkout on the machine does not keep idle sessions alive indefinitely.
 pub(crate) fn status_readonly(ctx: &Ctx) -> Result<StatusReport> {
@@ -4132,7 +4146,7 @@ fn status_with(ctx: &Ctx, renew: bool) -> Result<StatusReport> {
     if let Some(session) = session.as_ref().filter(|s| legacy_provider(Some(s)).is_some()) {
         return Err(retired_supervisor(ctx, session));
     }
-    let report = ctx.compile(false)?;
+    let report = ctx.compile(false).map_err(|e| older_lock_with_session(e, session.as_ref()))?;
     let checks = if report.stack.services.is_empty() {
         Vec::new()
     } else if !has_provider_config(ctx, &report, session.is_some())? {

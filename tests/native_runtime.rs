@@ -554,7 +554,8 @@ fn session_records(f: &Fixture) -> Vec<PathBuf> {
 
 /// A session Stack 0.1.24 to 0.1.28 started under Stack's own supervisor, in a checkout whose
 /// stack.lock is still version 3, is stopped by this Stack's `down` without compiling first.
-/// `status` asks for the lock to be migrated (it is a locked command).
+/// `status` asks for the lock to be migrated (it is a locked command), and says, on the CLI and
+/// over MCP, that `down` still stops what runs.
 #[test]
 fn a_session_of_stack_0_1_24_to_0_1_28_on_a_version_3_lock_is_stopped_by_down() {
     let f = Fixture::new(&sleeper("web"));
@@ -567,12 +568,25 @@ fn a_session_of_stack_0_1_24_to_0_1_28_on_a_version_3_lock_is_stopped_by_down() 
         assert_eq!((v["provider"]["pitchfork"].clone(), v["provider"]["supervisor"].clone()), (json!(""), json!("stack")), "{}: {v}", record.display());
     }
     fs::write(f.app().join("stack.lock"), "version = 3\n\n[[tool]]\nname = \"demo\"\nrequested = \"1.0.0\"\nresolved = \"1.0.0\"\n\n[provider_lock]\nprovider = \"mise\"\n").unwrap();
-    assert_eq!(f.error(&["--json", "status"])["code"], "lock_outdated");
+    let cli = f.error(&["--json", "status"]);
+    let mcp = f.mcp(&[("stack_status", json!({}))]).remove(0)["error"].clone();
+    for error in [&cli, &mcp] {
+        assert_eq!(error["code"], "lock_outdated", "{error}");
+        let hint = error["hint"].as_str().unwrap_or_else(|| panic!("{error}"));
+        assert!(hint.contains("`stack down` still stops") && hint.contains("`stack compile`"), "{hint}");
+    }
+    assert_eq!(cli["hint"], mcp["hint"]);
+    let lock = fs::read(f.app().join("stack.lock")).unwrap();
     drop(listeners);
     let down = f.ok(&["--json", "down"]);
     assert_eq!(down["data"]["supervisor"]["stopped"], true, "{down}");
     assert!(!f.app().join(".stack/session.json").exists(), "{down}");
     assert!(fs::read_dir(f.work().join("state/sessions")).unwrap().flatten().all(|e| e.path().extension().is_none_or(|x| x != "json")));
+    assert_eq!(fs::read(f.app().join("stack.lock")).unwrap(), lock, "down left the lock as it was");
+    // Without a session there is nothing to stop: the hint is only about migrating.
+    let after = f.error(&["--json", "status"]);
+    assert_eq!(after["code"], "lock_outdated", "{after}");
+    assert!(!after["hint"].as_str().unwrap().contains("stack down"), "{after}");
     f.assert_untouched();
 }
 
