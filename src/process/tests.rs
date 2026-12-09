@@ -560,11 +560,15 @@ fn signal_before_watching(name: &str) {
 
 /// A user's command is passed SIGTERM, and that is fully handled, once it is named but before
 /// its run watches it. It ignores the signal. With no second signal, its group must still be
-/// killed once [`CANCEL_GRACE`] passes: not at the run's own deadline, and not never.
+/// killed once the cancel grace passes: not at the run's own deadline, and not never. The
+/// grace is shortened to 2 s (this runs in a process of its own), still far from the 40 s
+/// deadline and the 30 s bound.
 fn watched_after_a_signal(how: Watched) {
     use std::os::unix::process::ExitStatusExt;
     use std::sync::atomic::Ordering::SeqCst;
     let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
+    let grace = Duration::from_secs(2);
+    *CANCEL_GRACE_OVERRIDE.lock().unwrap() = Some(grace);
     forwarder().unwrap();
     let mut sentinel = Sentinel::start();
     let started = dir.join("started");
@@ -590,7 +594,7 @@ fn watched_after_a_signal(how: Watched) {
     };
     let took = start.elapsed();
     assert!(!timed_out && took < Duration::from_secs(30), "the grace never started: ended after {took:?}, timed out {timed_out}");
-    assert!(took >= CANCEL_GRACE, "killed after {took:?}, before the grace passed");
+    assert!(took >= grace, "killed after {took:?}, before the grace passed");
     assert_eq!(signal, Some(libc::SIGKILL), "the command was killed with its group");
     assert_eq!((ARRIVALS.load(SeqCst), passed_on()), (1, Some(libc::SIGTERM)), "one signal, owed");
     let child = pid_in(&started).unwrap();
