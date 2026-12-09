@@ -1372,7 +1372,8 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
 
     if ctx.native() {
         steps.begin("install");
-        match native::install(ctx, &report) {
+        // Warm entries are used as sealed; `stack install` checks them in full.
+        match native::install(ctx, &report, native::Trust::Lookup) {
             Ok(detail) => steps.ok("install", detail),
             Err(e) => return Err(steps.fail("install", e, false)),
         }
@@ -2898,7 +2899,7 @@ pub fn install(ctx: &Ctx) -> Result<InstallReport> {
     steps.ok("compile", json!({ "ports": report.ports }));
     if ctx.native() {
         steps.begin("install");
-        return match native::install(ctx, &report) {
+        return match native::install(ctx, &report, native::Trust::Verify) {
             Ok(detail) => {
                 steps.ok("install", detail);
                 Ok(InstallReport { steps: steps.0, ports: report.ports, versions: report.versions, warnings: Vec::new() })
@@ -5155,12 +5156,12 @@ fn plan(ctx: &Ctx, target: Target<'_>) -> Result<ExecPlan> {
     }
     // The store's entries this command uses, leased until it ends (native runtime only).
     let mut store_leases = Vec::new();
-    let mut store_dirs = BTreeMap::new();
+    let mut store_bins = BTreeMap::new();
     let (mut env, checks) = if ctx.native() {
         drop(writing.take());
         let provided = native::provide(ctx, &report, matches!(target, Target::Task { .. }), &required, session.as_ref(), &mut timings)?;
         store_leases = provided.leases;
-        store_dirs = provided.dirs;
+        store_bins = provided.bins;
         (provided.env, provided.checks)
     } else {
         // A pin that is not installed leaves its directory off the provider's PATH, and the
@@ -5281,7 +5282,7 @@ fn plan(ctx: &Ctx, target: Target<'_>) -> Result<ExecPlan> {
     let granted = if grant.keys.is_empty() {
         None
     } else {
-        let resolved = resolve_secrets(ctx, &report, &env, &removed, &checks, grant, &store_dirs)?;
+        let resolved = resolve_secrets(ctx, &report, &env, &removed, &checks, grant, &store_bins)?;
         timings.mark("secrets");
         Some(resolved)
     };
@@ -5516,7 +5517,7 @@ fn resolve_secrets(
     removed: &[String],
     checks: &[Check],
     grant: &Grant,
-    store_dirs: &BTreeMap<String, PathBuf>,
+    store_bins: &BTreeMap<String, Vec<PathBuf>>,
 ) -> Result<secrets::Resolved> {
     let resolved = report
         .versions
@@ -5529,18 +5530,28 @@ fn resolve_secrets(
                 .with_detail(json!({ "step": "locate", "kind": "not_locked", "timed_out": false }))
         })?;
     let spec = report.stack.tools.get(secrets::FNOX).map(|e| e.value.at(resolved.as_str())).unwrap_or_else(|| ToolSpec::new(resolved));
-    // On Stack's own runtime, fnox is its leased store entry, found without asking anything.
+    // On Stack's own runtime, fnox is the executable in its leased store entry: run by that
+    // path, found without asking anything and without the command's PATH.
     let resolved = spec.version.clone();
-    let install_dir = if ctx.native() {
-        Some(store_dirs.get(secrets::FNOX).cloned().ok_or_else(|| {
-            StackError::new("secret_unavailable", format!("fnox {resolved} (pinned by stack.lock) is not installed in Stack's store"))
-                .hint("run `stack install`")
-                .with_detail(json!({ "step": "locate", "kind": "not_installed", "timed_out": false }))
-        })?)
+    let exe = if ctx.native() {
+        let in_entry = store_bins.get(secrets::FNOX).map(|bins| bins.iter().map(|b| b.join(secrets::FNOX)).find(|p| p.is_file()));
+        Some(match in_entry {
+            Some(Some(exe)) => exe,
+            Some(None) => {
+                return Err(StackError::new("secret_unavailable", format!("fnox {resolved} in Stack's store has no fnox executable in its bin directories"))
+                    .hint("check the fnox pin's `bin` in stack.toml")
+                    .with_detail(json!({ "step": "locate", "kind": "not_in_entry", "timed_out": false })))
+            }
+            None => {
+                return Err(StackError::new("secret_unavailable", format!("fnox {resolved} (pinned by stack.lock) is not installed in Stack's store"))
+                    .hint("run `stack install`")
+                    .with_detail(json!({ "step": "locate", "kind": "not_installed", "timed_out": false })))
+            }
+        })
     } else {
         None
     };
-    let request = secrets::Request { root: &ctx.root, cache: &ctx.cache, pin: spec, env, removed, install_dir };
+    let request = secrets::Request { root: &ctx.root, cache: &ctx.cache, pin: spec, env, removed, exe };
     let protected = |key: &str| {
         secrets::protected(key, &report.stack).is_some()
             || env.contains_key(key)

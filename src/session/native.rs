@@ -20,7 +20,8 @@ use crate::project::Report;
 use crate::runtime::env::{self, Located};
 use crate::runtime::lock::{Coverage, Lock, Pin, Target};
 use crate::runtime::platform::Host;
-use crate::runtime::store::{self, Check as Trust, Entry, Lease, Store};
+use crate::runtime::store::{self, Entry, Lease, Store};
+pub(super) use crate::runtime::store::Check as Trust;
 use crate::timing::Timings;
 use indexmap::IndexMap;
 use serde::Serialize;
@@ -41,7 +42,8 @@ pub(super) fn compile(ctx: &Ctx, write: bool, preflight: crate::runtime::compile
 pub(super) fn store(ctx: &Ctx) -> Store {
     let store = Store::open(ctx.data.join("store"));
     match test_origin() {
-        Some(_) => store.with_download_config(crate::runtime::fetch::config(store::DOWNLOAD_TIMEOUT).https_only(false).proxy(None).build()),
+        // Plain HTTP to loopback, and no redirect followed: nothing leaves this machine.
+        Some(_) => store.with_download_config(crate::runtime::fetch::config(store::DOWNLOAD_TIMEOUT).https_only(false).proxy(None).max_redirects(0).build()),
         None => store,
     }
 }
@@ -202,9 +204,14 @@ pub(super) fn not_installed(missing: &[&Needed]) -> StackError {
 
 /// The caller's `PATH`, keeping only entries that are UTF-8 text: one that is not cannot be
 /// written into the command's environment, and is left out rather than failing the command.
+/// An empty entry (the current directory) is left out too, and `None` when nothing is left:
+/// the command's `PATH` then has no caller component at all.
 fn caller_path() -> Option<OsString> {
     let path = std::env::var_os("PATH")?;
-    let kept: Vec<PathBuf> = std::env::split_paths(&path).filter(|p| p.to_str().is_some()).collect();
+    let kept: Vec<PathBuf> = std::env::split_paths(&path).filter(|p| p.to_str().is_some_and(|s| !s.is_empty())).collect();
+    if kept.is_empty() {
+        return None;
+    }
     std::env::join_paths(kept).ok()
 }
 
@@ -250,8 +257,8 @@ pub(super) struct Provided {
     pub checks: Vec<Check>,
     /// Held while the command runs.
     pub leases: Vec<Lease>,
-    /// Each leased entry's directory, by tool.
-    pub dirs: BTreeMap<String, PathBuf>,
+    /// Each leased entry's `bin` directories, by tool.
+    pub bins: BTreeMap<String, Vec<PathBuf>>,
 }
 
 /// A command's (`task` false) or task's environment and service checks (see the module
@@ -291,8 +298,8 @@ pub(super) fn provide(ctx: &Ctx, report: &Report, task: bool, required: &[&Strin
         timings.mark("install");
         (env, checks) = pass(&leased, timings)?;
     }
-    let dirs = needed.iter().enumerate().filter_map(|(i, n)| Some((n.request.tool.clone(), leased.entries.get(&i)?.dir.clone()))).collect();
-    Ok(Provided { env, checks, leases: leased.leases, dirs })
+    let bins = needed.iter().enumerate().filter_map(|(i, n)| Some((n.request.tool.clone(), leased.entries.get(&i)?.bin.clone()))).collect();
+    Ok(Provided { env, checks, leases: leased.leases, bins })
 }
 
 /// Whether any entry the stack uses is not installed (`exec --install`).
@@ -308,20 +315,28 @@ pub(super) fn any_missing(ctx: &Ctx, report: &Report) -> Result<Vec<String>> {
     Ok(missing)
 }
 
-/// What `stack install` says it did on the native runtime.
-const BOUNDARY: &str = "every artifact is checked against the size and SHA-256 stack.lock records before it is unpacked; an entry already in Stack's store is checked against its manifest";
+/// What `stack install` says it did on the native runtime: every download is checked, and an
+/// entry already there as `trust` says.
+fn boundary(trust: Trust) -> &'static str {
+    match trust {
+        Trust::Verify => "every artifact is checked against the size and SHA-256 stack.lock records before it is unpacked; an entry already in Stack's store is checked against its manifest",
+        Trust::Lookup => "every artifact is checked against the size and SHA-256 stack.lock records before it is unpacked; an entry already in Stack's store is used as sealed (`stack install` checks it against its manifest)",
+    }
+}
 
-/// `stack install`'s install step: every entry installed, or verified when it is already there,
-/// and each leased once (its lease file touched) whichever it was.
-pub(super) fn install(ctx: &Ctx, report: &Report) -> Result<Value> {
+/// The install step of `stack install` (`trust` [`Trust::Verify`]: an entry already there is
+/// checked against its manifest) and of `up` ([`Trust::Lookup`]: used as sealed). Every
+/// missing entry is installed, and each is leased once (its lease file touched) whichever it
+/// was.
+pub(super) fn install(ctx: &Ctx, report: &Report, trust: Trust) -> Result<Value> {
     let needed = needed(report)?;
     let store = store(ctx);
-    let mut leased = lease_present(&store, &needed, Trust::Verify)?;
+    let mut leased = lease_present(&store, &needed, trust)?;
     let cached: Vec<String> = leased.entries.keys().map(|i| needed[*i].label()).collect();
     let mut installed = Vec::new();
     for i in 0..needed.len() {
         if !leased.entries.contains_key(&i) {
-            install_one(&store, &needed, i, Trust::Verify, &mut leased)?;
+            install_one(&store, &needed, i, trust, &mut leased)?;
             installed.push(needed[i].label());
         }
     }
@@ -333,7 +348,7 @@ pub(super) fn install(ctx: &Ctx, report: &Report) -> Result<Value> {
         "cached": cached,
         "local": local,
         "artifacts": report.artifact_policy.artifacts,
-        "boundary": BOUNDARY,
+        "boundary": boundary(trust),
     }))
 }
 
@@ -361,7 +376,11 @@ pub struct StoreGc {
 fn known_checkouts(state: &Path) -> (BTreeMap<PathBuf, crate::checkout::Recorded>, Vec<String>) {
     let mut out: BTreeMap<PathBuf, crate::checkout::Recorded> = BTreeMap::new();
     let mut unavailable = Vec::new();
-    for index in super::gc_pass::index_files(state) {
+    let indexes = session_indexes(state).unwrap_or_else(|why| {
+        unavailable.push(format!("session records: {why}"));
+        Vec::new()
+    });
+    for index in indexes {
         match super::gc_pass::readable_session(state, &index) {
             Ok(Ok(Some(session))) => match super::checkout_state(&session) {
                 super::CheckoutState::Present => {
@@ -395,7 +414,9 @@ fn known_checkouts(state: &Path) -> (BTreeMap<PathBuf, crate::checkout::Recorded
 }
 
 /// The store entries `root`'s lock references, on every platform it pins: none when the
-/// checkout has no version 4 lock.
+/// checkout has no lock, or a valid version 1 to 3 lock (neither can name a store entry). A
+/// lock that cannot be read, or is not a valid version 1 to 4 lock, is an error: what it
+/// references is not known.
 fn referenced_by(store: &Store, root: &Path, into: &mut BTreeSet<store::EntryName>) -> std::result::Result<(), String> {
     let path = root.join(crate::lock::LOCK_FILE);
     let text = match std::fs::read(&path) {
@@ -404,8 +425,10 @@ fn referenced_by(store: &Store, root: &Path, into: &mut BTreeSet<store::EntryNam
         Err(e) => return Err(io_error(path.display(), e).message),
     };
     let table: toml::Table = toml::from_str(&text).map_err(|e| format!("{}: {}", path.display(), e.message()))?;
-    if table.get("version").and_then(toml::Value::as_integer) != Some(i64::from(crate::runtime::lock::VERSION)) {
-        return Ok(());
+    match table.get("version").and_then(toml::Value::as_integer) {
+        Some(v) if v == i64::from(crate::runtime::lock::VERSION) => {}
+        Some(1..=3) => return crate::lock::read(root).map(drop).map_err(|e| format!("{}: {}", path.display(), e.message)),
+        _ => return Err(format!("{} is not a stack.lock of version 1 to {}", path.display(), crate::runtime::lock::VERSION)),
     }
     let lock = crate::runtime::lock::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
     for pin in lock.tools.iter().chain(&lock.services).filter(|p| !p.is_local()) {
@@ -414,6 +437,26 @@ fn referenced_by(store: &Store, root: &Path, into: &mut BTreeSet<store::EntryNam
         }
     }
     Ok(())
+}
+
+/// The session index files under `state`: none when there is no `sessions` directory, an error
+/// when it (or an entry of it) cannot be read.
+fn session_indexes(state: &Path) -> std::result::Result<Vec<PathBuf>, String> {
+    let dir = state.join("sessions");
+    let listed = match std::fs::read_dir(&dir) {
+        Ok(listed) => listed,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(io_error(dir.display(), e).message),
+    };
+    let mut paths = Vec::new();
+    for entry in listed {
+        let path = entry.map_err(|e| io_error(dir.display(), e).message)?.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("json") {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+    Ok(paths)
 }
 
 /// `stack gc` of Stack's store: the entries no known checkout's lock references, unused for

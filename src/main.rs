@@ -826,9 +826,10 @@ fn main() -> ExitCode {
         Cmd::Gc { dry_run: true, reclaim_data, .. } => session::gc_plan_in(&ctx.state, &ctx.data, runtime, *reclaim_data).map(|r| emit(cli.json, &r, || print_gc_plan(&r))),
         Cmd::Gc { reclaim_data, stop_orphans, .. } => session::gc_checked_in(&ctx.state, &ctx.data, runtime, *reclaim_data, *stop_orphans).map(|r| {
             emit(cli.json, &r, || {
-                print_gc(&r.entries);
-                if let Some(store) = &r.store {
-                    print_store_gc(store);
+                print_gc_entries(&r.entries);
+                let store_said = r.store.as_ref().is_some_and(print_store_gc);
+                if r.entries.is_empty() && !store_said {
+                    println!("nothing to reclaim");
                 }
             })
         }),
@@ -1092,15 +1093,15 @@ fn print_gc_plan(plan: &session::GcDryRun) {
     for w in &plan.warnings {
         eprintln!("warning: {w}");
     }
-    if let Some(store) = &plan.store {
-        print_store_gc(store);
-    }
-    if plan.would_reclaim.is_empty() && plan.deleted_checkouts.is_empty() && plan.unreadable.is_empty() && plan.unavailable.is_empty() && plan.templates.is_empty() {
+    let store_said = plan.store.as_ref().is_some_and(print_store_gc);
+    if plan.would_reclaim.is_empty() && plan.deleted_checkouts.is_empty() && plan.unreadable.is_empty() && plan.unavailable.is_empty() && plan.templates.is_empty() && !store_said {
         println!("nothing to reclaim");
     }
 }
 
-fn print_store_gc(store: &session::StoreGc) {
+/// Prints what `stack gc` did with Stack's store (or would do); whether it printed a line on
+/// stdout.
+fn print_store_gc(store: &session::StoreGc) -> bool {
     let verb = if store.dry_run { "would remove" } else { "removed" };
     for entry in &store.removed {
         println!("store: {verb} {entry}");
@@ -1111,9 +1112,17 @@ fn print_store_gc(store: &session::StoreGc) {
     for w in &store.warnings {
         eprintln!("warning: store: {w}");
     }
+    !store.removed.is_empty() || store.held_back.is_some()
 }
 
 fn print_gc(entries: &[session::GcEntry]) {
+    print_gc_entries(entries);
+    if entries.is_empty() {
+        println!("nothing to reclaim");
+    }
+}
+
+fn print_gc_entries(entries: &[session::GcEntry]) {
     for e in entries {
         let outcome = if e.left_alone {
             "left alone"
@@ -1131,9 +1140,6 @@ fn print_gc(entries: &[session::GcEntry]) {
                 println!("  {}: {outcome}", service.service);
             }
         }
-    }
-    if entries.is_empty() {
-        println!("nothing to reclaim");
     }
 }
 

@@ -206,9 +206,10 @@ pub struct Request<'a> {
     pub pin: ToolSpec,
     pub env: &'a IndexMap<String, String>,
     pub removed: &'a [String],
-    /// Where the pinned fnox is installed, when the caller already knows (Stack's own runtime:
-    /// its store entry). `None` asks the provider.
-    pub install_dir: Option<PathBuf>,
+    /// The pinned fnox executable, when the caller already knows it (Stack's own runtime: the
+    /// file in its store entry), run by that path. `None` asks the provider for its install
+    /// directory and accepts the fnox the command's PATH finds there.
+    pub exe: Option<PathBuf>,
 }
 
 fn unavailable(message: impl Into<String>, detail: Value) -> StackError {
@@ -220,22 +221,15 @@ fn unavailable(message: impl Into<String>, detail: Value) -> StackError {
 /// environment (a superset of the compile-time check: everything the planned environment sets
 /// or withholds).
 pub fn resolve(request: &Request<'_>, grant: &Grant, protected: impl Fn(&str) -> bool) -> Result<Resolved> {
-    let dir = install_dir(request)?;
-    let exe = locate(request, &dir)?;
+    let exe = match &request.exe {
+        Some(exe) => exe.clone(),
+        None => locate(request, &pinned_install_dir(request.cache, &request.pin)?)?,
+    };
     let described = run(request, &exe, &["env", "--json", "--describe"], "describe", &grant.keys)?;
     check_described(&described, &grant.keys)?;
     let joined = grant.keys.join(",");
     let answer = run(request, &exe, &["env", "--json", "--keys", &joined], "keys", &grant.keys)?;
     interpret(answer, grant, &protected)
-}
-
-/// The install directory mise reports for fnox at the pinned release, asked in a scratch root
-/// whose only configuration is that one tool (no project template is evaluated).
-fn install_dir(request: &Request<'_>) -> Result<PathBuf> {
-    if let Some(dir) = &request.install_dir {
-        return Ok(dir.clone());
-    }
-    pinned_install_dir(request.cache, &request.pin)
 }
 
 fn pinned_install_dir(cache: &Path, pin: &ToolSpec) -> Result<PathBuf> {
@@ -435,7 +429,7 @@ pub fn doctor(root: &Path, cache: &Path, stack: &Composed, resolved: Option<&str
     };
     let env = IndexMap::new();
     let removed = mise::inherited_config_keys();
-    let request = Request { root, cache, pin, env: &env, removed: &removed, install_dir: None };
+    let request = Request { root, cache, pin, env: &env, removed: &removed, exe: None };
     let described = match run(&request, &exe, &["env", "--json", "--describe"], "describe", &declared) {
         Ok(described) => described,
         Err(e) => return report(false, format!("fnox {version}: {}", e.message)),
@@ -873,7 +867,7 @@ mod tests {
         std::fs::write(&exe, format!("#!/bin/sh\necho SENTINEL-partial\necho SENTINEL-err >&2\nsleep 30 &\necho $! >{}\nwait\n", pid_file.display())).unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
         let env = IndexMap::new();
-        let request = Request { root: dir.path(), cache: dir.path(), pin: ToolSpec::new("1.39.0"), env: &env, removed: &[], install_dir: None };
+        let request = Request { root: dir.path(), cache: dir.path(), pin: ToolSpec::new("1.39.0"), env: &env, removed: &[], exe: None };
         let start = std::time::Instant::now();
         let e = run_within(&request, &exe, &["env", "--json", "--describe"], "describe", &["K".into()], Duration::from_millis(1500)).unwrap_err();
         assert!(start.elapsed() < Duration::from_secs(5));
