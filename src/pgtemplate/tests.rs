@@ -56,27 +56,19 @@ fn has_tools(dir: &Path) -> bool {
 }
 
 /// One Postgres `bin` directory per installed major (the newest release of each): from
-/// `STACK_TEST_PG_BIN` alone when set, else mise's installs, else the first on PATH. Empty
-/// skips the real-Postgres tests, which say so.
+/// `STACK_TEST_PG_BIN` alone when set, else Stack's store (see
+/// [`crate::runtime::testutil::store_bins`]), else the first on PATH. Empty skips the
+/// real-Postgres tests, which say so.
 fn pg_bins() -> Vec<PathBuf> {
     if let Some(dir) = std::env::var_os("STACK_TEST_PG_BIN").map(PathBuf::from).filter(|d| has_tools(d)) {
         return vec![dir.canonicalize().unwrap()];
     }
     let mut by_major: std::collections::BTreeMap<u32, (Vec<u32>, PathBuf)> = Default::default();
-    let data = std::env::var_os("MISE_DATA_DIR").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share/mise")));
-    if let Some(entries) = data.and_then(|d| fs::read_dir(d.join("installs").join("postgres")).ok()) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let parts: Option<Vec<u32>> = name.split('.').map(|p| p.parse().ok()).collect();
-            let Some(parts) = parts.filter(|p| p.len() >= 2) else { continue };
-            let bin = entry.path().join("bin");
-            if !has_tools(&bin) {
-                continue;
-            }
-            let slot = by_major.entry(parts[0]).or_insert_with(|| (Vec::new(), bin.clone()));
-            if parts > slot.0 {
-                *slot = (parts, bin);
-            }
+    let tools = ["initdb", "postgres", "psql", "pg_controldata", "pg_checksums", "pg_waldump"];
+    for (parts, bin) in crate::runtime::testutil::store_bins(&crate::runtime::data_dir(), "postgres", &tools).into_iter().filter(|(p, _)| p.len() >= 2) {
+        let slot = by_major.entry(parts[0]).or_insert_with(|| (Vec::new(), bin.clone()));
+        if parts > slot.0 {
+            *slot = (parts, bin);
         }
     }
     let mut bins: Vec<PathBuf> = by_major.into_values().map(|(_, b)| b.canonicalize().unwrap()).collect();
@@ -90,7 +82,7 @@ macro_rules! pg_or_skip {
     () => {{
         let bins = pg_bins();
         if bins.is_empty() {
-            eprintln!("skipping: no Postgres with initdb, psql, pg_controldata, pg_checksums and pg_waldump in mise's installs or on PATH");
+            eprintln!("skipping: no Postgres with initdb, psql, pg_controldata, pg_checksums and pg_waldump in Stack's store or on PATH");
             return;
         }
         bins
