@@ -80,7 +80,7 @@ class Runtime:
                 record = self.stack(f'cleanup-down-{checkout.name}', checkout, 'down', timeout=120)
                 result['down'][checkout.name] = ((record['json'] or {}).get('data') or {}).get('confirmed')
         alive_checkout = next((c for c in self.checkouts if c.exists()), None)
-        if alive_checkout is not None and (self.root / 'pf/state').is_dir():
+        if alive_checkout is not None and arms.pitchfork_state(self.root):
             record = invoke([str(self.binary), 'exec', '--', 'pitchfork', 'supervisor', 'stop'], alive_checkout, self.env, 60,
                             self.out / 'cleanup-supervisor-stop')
             result['supervisor_stop'] = record['exit_code']
@@ -195,14 +195,14 @@ def removed_checkout_reclaim(rt):
         if record['exit_code']:
             return {'error': f'{step} failed'}
     confirmed = data(record).get('confirmed') is True
-    # Stop the supervisor while a checkout still exists to run it from; gc does not need it.
-    invoke([str(rt.binary), 'exec', '--', 'pitchfork', 'supervisor', 'stop'], app, rt.env, 60, rt.out / 'supervisor-stop')
+    # Stop Stack 0.1.x's supervisor while a checkout still exists to run it from; gc does not need it.
+    if arms.pitchfork_state(rt.root):
+        invoke([str(rt.binary), 'exec', '--', 'pitchfork', 'supervisor', 'stop'], app, rt.env, 60, rt.out / 'supervisor-stop')
     shutil.rmtree(app)  # The check's own scratch checkout, after a confirmed `down`.
     gc = rt.stack('gc', rt.root, 'gc')
     registry = json.loads((rt.root / 'stack/state/ports.json').read_text())
     kept = [entry for entry in registry.get('reservations', []) if entry.get('project') == str(app)]
-    daemons = rt.root / 'mise/state/daemons'
-    data_kb = int(subprocess.run(['du', '-sk', str(daemons)], capture_output=True, text=True).stdout.split()[0]) if daemons.exists() else 0
+    data_kb = arms.kilobytes(arms.stack_service_data(rt.root))
     return {'passed': confirmed and not kept,
             'control': {'passed': confirmed and gc['exit_code'] == 0, 'what': '`down` confirmed and `gc` exited 0'},
             'observed': {'reservations_kept': kept, 'gc': data(gc), 'service_data_kb_kept': data_kb}}
@@ -215,7 +215,7 @@ def down_before_up(rt):
     if rt.stack('compile', app, 'compile')['exit_code']:
         return {'error': 'compile failed'}
     # A new clone has stack.toml and the committed stack.lock, not the generated provider config.
-    shutil.rmtree(app / '.config')
+    arms.drop_generated_config(app)
     down = rt.stack('down', app, 'down', timeout=120)
     # Control: the same project in a sibling checkout, after `up`, stops with a confirmed `down`.
     # It shows the fixture and `down` work, so a failure above is about never having run `up`.
@@ -246,7 +246,7 @@ def secrets_before_install(rt):
     app = sub.project('secrets', files)
     if sub.stack('compile', app, 'compile')['exit_code']:
         return {'error': 'compile failed'}
-    installed = sorted((Path(sub.env['MISE_DATA_DIR']) / 'installs').glob('*fnox*'))
+    installed = fnox_installs(sub.env)
     if installed:
         return {'error': f'precondition failed: fnox already installed at {installed}'}
     first = sub.stack('run-before-install', app, 'run', 'sign')
@@ -255,6 +255,21 @@ def secrets_before_install(rt):
     ok = lambda record: record['exit_code'] == 0 and 'key-length 29' in (data(record).get('stdout') or '')
     return {'passed': ok(first), 'control': {'passed': ok(second), 'what': 'the same task passes after `stack install`'},
             'observed': {'before_install': record_error(first), 'after_install_exit': second['exit_code']}}
+
+
+def fnox_installs(env):
+    """Any fnox already installed: in Stack's own store or, for Stack 0.1.x, its provider's.
+
+    The store creates `fnox/<version>/` before downloading and stages under hidden names; only a
+    published entry, `fnox/<version>/<entry>/.stack-receipt.json`, is an install.
+    """
+    store = Path(env['STACK_DATA_DIR']) / 'store' / 'fnox'
+    found = [receipt.parent for receipt in store.glob('*/*/.stack-receipt.json')
+             if not any(part.startswith('.') for part in receipt.parent.relative_to(store).parts)
+             and receipt.is_file()]
+    if env.get('MISE_DATA_DIR'):
+        found += (Path(env['MISE_DATA_DIR']) / 'installs').glob('*fnox*')
+    return sorted(found)
 
 
 def record_error(record):

@@ -15,6 +15,7 @@ import unittest
 HERE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(HERE))
 import arms  # noqa: E402
+from existing import arm as existing_arm  # noqa: E402
 import run as bench  # noqa: E402
 
 AGENT = json.dumps(['agent', '--model', '{model}', '--prompt-file', '{prompt_file}'])
@@ -167,13 +168,13 @@ class InvokeTest(unittest.TestCase):
 class ArmsTest(unittest.TestCase):
     def test_arms_pin_identical_versions_and_backends(self):
         for project, spec in arms.PROJECTS.items():
-            stack, native = arms.stack_toml(project), arms.mise_toml(project)
+            stack, native = arms.stack_toml(project), existing_arm.mise_toml(spec, arms.PINS)
             for tool in spec['tools']:
                 self.assertIn(f'{tool} = "{arms.PINS[tool]}"', stack)
                 self.assertIn(f'{tool} = "{arms.PINS[tool]}"', native)
             for service in spec['services']:
                 self.assertIn(f'version = "{arms.PINS[service]}"', stack)
-                self.assertIn(f'"{arms.NATIVE_BACKENDS[service]}" = "{arms.PINS[service]}"', native)
+                self.assertIn(f'"{existing_arm.NATIVE_BACKENDS[service]}" = "{arms.PINS[service]}"', native)
 
     def test_readmes_do_not_leak_the_other_arm(self):
         for project in arms.PROJECTS:

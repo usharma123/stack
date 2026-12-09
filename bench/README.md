@@ -14,7 +14,7 @@ competitor benchmark is retired to [eval/archive/competitor-20261006](../eval/ar
 |---|---|---|
 | 3 synthetic pilot tasks in 3 small apps | `tasks.json`, `fixtures/`, `oracles/`, `hidden/` | Validated in both arms (see below) |
 | Stack arm: `stack.toml` + `stack.lock`, agent uses `stack` directly | `arms.py` | Implemented |
-| Existing arm: `mise.toml` + project-written `dev.py` running native services | `existing/dev.py`, `arms.py` | Implemented |
+| Existing arm: `mise.toml` + project-written `dev.py` running native services | `existing/dev.py`, `existing/arm.py` | Implemented |
 | Hidden acceptance checks on grader-only data | `verify.py` | Implemented |
 | Validation: starting code fails, reference passes, same grading path as agents | `run.py validate` | Implemented |
 | Pre-registered plan, external agent trial, cleanup, grading | `run.py plan`, `run.py trial` | Exercised end to end with the scripted self-test agent only |
