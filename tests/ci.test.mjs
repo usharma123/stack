@@ -458,6 +458,7 @@ const CHECKOUT_ACTION = 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90
 const SETUP_NODE_ACTION = 'actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1';
 const UPLOAD_ACTION = 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9';
 const DOWNLOAD_ACTION = 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333';
+const RUST_CACHE = { uses: 'Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0', 'timeout-minutes': 5 };
 const CHECKOUT = { uses: CHECKOUT_ACTION, 'timeout-minutes': 5, with: { 'persist-credentials': false } };
 const SETUP_NODE = { uses: SETUP_NODE_ACTION, 'timeout-minutes': 5, with: { 'node-version': '24.16.0', 'package-manager-cache': false } };
 const RUST = { 'timeout-minutes': 5, run: 'rustup toolchain install 1.93.1 --profile minimal' };
@@ -536,6 +537,7 @@ const STEPS = {
     CHECKOUT,
     SETUP_NODE,
     RUST_FOR_TARGET,
+    RUST_CACHE,
     MUSL,
     { run: 'node --test tests/*.test.mjs', 'timeout-minutes': 5 },
     { run: 'cargo +1.93.1 clippy --locked --all-targets -- -D warnings', 'timeout-minutes': 15 },
@@ -1002,7 +1004,7 @@ test('every platform runs every check, and builds its release binary once for pa
     assert.equal(interpolate(upload.with.name, { matrix: leg }), `native-${platform}`);
     assert.equal(interpolate(upload.with.path, { matrix: leg }), `artifacts/${platform}/`);
     assert.equal(upload.with['if-no-files-found'], 'error');
-    assert.doesNotMatch(JSON.stringify(job.steps.map(content)), /actions\/cache|nextest|CARGO_PROFILE/, `${name}: built as the release always was`);
+    assert.doesNotMatch(JSON.stringify(job.steps.map(content)), /actions\/cache|rust-cache|nextest|CARGO_PROFILE/, `${name}: built as the release always was`);
   }
   assert.deepEqual(needsOf(validate.jobs.package).toSorted(), builds.toSorted(), 'package waits for every build and nothing else');
 });
