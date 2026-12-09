@@ -691,6 +691,17 @@ impl Sandbox {
         });
         assert!(found.is_empty(), "the default path's files: {found:?}");
     }
+
+    /// `program` with `args` as given (no `-C` added) in [`Sandbox::command_at`]'s environment:
+    /// for a CLI run from a directory, another build of Stack, or a shell that runs one.
+    pub fn command_of(&self, program: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> Command {
+        let mut command = Command::new(program);
+        command.env_clear().args(args);
+        for (key, value) in self.command_at(&self.work, &[]).get_envs() {
+            command.env(key, value.expect("command_at only sets variables"));
+        }
+        command
+    }
 }
 
 impl Default for Sandbox {
