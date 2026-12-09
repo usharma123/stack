@@ -19,8 +19,8 @@ tests/e2e/native.sh target/release/stack   # same scenarios on this macOS/Linux 
 python3 eval/harness/pilot.py --stack target/release/stack   # scripted concurrency pilot
 ```
 
-`eval/` holds the competitor evaluation (Flox, devbox, devenv and other tool managers) that shaped this design:
-[eval/REPORT.md](../../eval/REPORT.md).
+`eval/archive/` holds the competitor evaluation (Flox, devbox, devenv and other tool managers) that shaped this design,
+made with Stack 0.1.x: [eval/archive/REPORT.md](../../eval/archive/REPORT.md).
 
 ## Architecture and releases
 
