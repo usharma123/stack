@@ -2228,6 +2228,49 @@ fn a_skills_dir_must_be_a_directory_in_what_the_artifacts_unpack() {
     cleanup(root);
 }
 
+/// `tool_archive` with links that resolve to the archive's own top: `skills -> .` and
+/// `lib/up -> ..`.
+fn self_linked_archive() -> Vec<u8> {
+    let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()));
+    let mut header = tar::Header::new_gnu();
+    header.set_size(5);
+    header.set_mode(0o755);
+    header.set_cksum();
+    builder.append_data(&mut header, "pkg-1.0/bin/tool", &b"tool\n"[..]).unwrap();
+    let mut header = tar::Header::new_gnu();
+    header.set_size(9);
+    header.set_mode(0o644);
+    header.set_cksum();
+    builder.append_data(&mut header, "pkg-1.0/elsewhere/SKILL.md", &b"elsewhere"[..]).unwrap();
+    for (path, target) in [("pkg-1.0/skills", "."), ("pkg-1.0/lib/up", "..")] {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Symlink);
+        header.set_size(0);
+        header.set_mode(0o777);
+        builder.append_link(&mut header, path, target).unwrap();
+    }
+    builder.into_inner().unwrap().finish().unwrap()
+}
+
+#[test]
+fn a_skills_dir_that_resolves_to_the_entry_itself_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let body = self_linked_archive();
+    let fixture = serve(ok(&body));
+    let mut req = lock_row(vec![artifact(format!("http://{}/demo.tar.gz", fixture.addr), &body)]);
+    for bad in ["skills", "lib/up", "skills/."] {
+        req.skills_dir = Some(bad.into());
+        let err = store(root.path()).install(&req, Check::Lookup).unwrap_err();
+        assert_eq!(err.code, "store_refused", "{bad}: {err:?}");
+        assert!(err.message.contains(&format!("skills_dir {bad:?} is not a directory")), "{bad}: {}", err.message);
+        assert!(scratch(root.path()).is_empty() && listing_unlocked(&root.path().join("demo/1.0.0")).is_empty(), "{bad}");
+    }
+    // A directory below the top, reached through the self link, is fine.
+    req.skills_dir = Some("skills/elsewhere".into());
+    store(root.path()).install(&req, Check::Lookup).unwrap();
+    cleanup(root);
+}
+
 #[test]
 fn a_download_origin_moves_the_download_and_nothing_else() {
     let root = tempfile::tempdir().unwrap();

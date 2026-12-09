@@ -806,8 +806,11 @@ impl Store {
             }
         }
         if let Some(sd) = &req.skills_dir {
-            // `resolve` checked every step: what it reached is no link.
-            let found = archive::resolve(stage, Path::new(sd)).ok().filter(|found| fs::symlink_metadata(stage.join(found)).is_ok_and(|m| m.is_dir()));
+            // `resolve` checked every step: what it reached is no link. An empty path is the
+            // stage itself (`skills -> .`): the entry's root is never its skills directory.
+            let found = archive::resolve(stage, Path::new(sd))
+                .ok()
+                .filter(|found| !found.as_os_str().is_empty() && fs::symlink_metadata(stage.join(found)).is_ok_and(|m| m.is_dir()));
             if found.is_none() {
                 return Err(refused(format!("skills_dir {sd:?} is not a directory in what its artifacts unpack")));
             }

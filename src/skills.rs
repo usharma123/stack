@@ -404,7 +404,8 @@ type EntrySkill = (String, PathBuf, std::result::Result<PathBuf, String>);
 /// cannot be read or is not inside the entry.
 fn entry_skills(entry_dir: &Path, rel: &str) -> std::result::Result<Vec<EntrySkill>, String> {
     let root = entry_dir.join(rel).canonicalize().map_err(|e| format!("the skills directory {rel:?} of the store entry cannot be read: {e}"))?;
-    if !root.starts_with(entry_dir) || !root.is_dir() {
+    // Strictly below the entry: the entry itself would make its every directory a skill.
+    if !root.starts_with(entry_dir) || root == entry_dir || !root.is_dir() {
         return Err(format!("the skills directory {rel:?} is not a directory inside the store entry"));
     }
     let mut children: Vec<std::fs::DirEntry> = std::fs::read_dir(&root)
@@ -1666,6 +1667,23 @@ skills_dir = "skills"
         // The same entry named by both is still one row.
         let lock = crate::runtime::lock::parse(NATIVE_LOCK).unwrap();
         assert_eq!(discover_native(&store, Some(&lock), Some(&mac), &versions).skills.len(), 1);
+    }
+
+    #[test]
+    fn a_skills_directory_that_is_the_entry_itself_is_refused() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().canonicalize().unwrap().join("entry");
+        std::fs::create_dir_all(entry.join("elsewhere")).unwrap();
+        std::fs::write(entry.join("elsewhere").join(ENTRYPOINT), "elsewhere").unwrap();
+        symlink(".", entry.join("skills")).unwrap();
+        std::fs::create_dir_all(entry.join("lib")).unwrap();
+        symlink("..", entry.join("lib/up")).unwrap();
+        for rel in ["skills", "lib/up", ".", "skills/."] {
+            let why = entry_skills(&entry, rel).unwrap_err();
+            assert!(why.contains("is not a directory inside the store entry"), "{rel}: {why}");
+        }
+        assert_eq!(entry_skills(&entry, "skills/elsewhere").unwrap().len(), 0, "a directory below the entry is read");
     }
 
     #[test]
