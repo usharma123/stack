@@ -86,12 +86,24 @@ fn the_tripwire_notices_a_provider_run_whose_arguments_are_not_utf8() {
     assert!(tripped.is_err(), "assert_untouched missed a provider run with a non-UTF-8 argument");
 }
 
-/// Dropping the sandbox stops its artifact server: the port refuses connections.
+/// Dropping an artifact server stops it: it no longer serves its file. The port itself may be
+/// taken at once by another test's server, so the check is that this server's own file is gone,
+/// not that the port refuses.
 #[test]
-fn a_dropped_sandbox_stops_serving() {
-    let sandbox = Sandbox::serving(vec![Tool::artifact("demo", "1.0.0", Payload::tar_gz("demo", &say("demo")))]);
-    let port = sandbox.server().port;
-    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok(), "the server answers while the sandbox lives");
-    drop(sandbox);
-    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err(), "port {port} still accepts connections");
+fn a_dropped_server_stops_serving() {
+    use std::io::{Read, Write};
+    let path = format!("/only-this-server-{}", std::process::id());
+    let fetch = |port: u16| -> Option<String> {
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).ok()?;
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok()?;
+        write!(stream, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").ok()?;
+        let mut answer = String::new();
+        let _ = stream.read_to_string(&mut answer);
+        Some(answer)
+    };
+    let server = native::ArtifactServer::start([(path.clone(), b"here".to_vec())].into());
+    let port = server.port;
+    assert!(fetch(port).is_some_and(|a| a.starts_with("HTTP/1.1 200")), "the server answers while it lives");
+    drop(server);
+    assert!(!fetch(port).is_some_and(|a| a.starts_with("HTTP/1.1 200")), "port {port} still serves {path}");
 }
