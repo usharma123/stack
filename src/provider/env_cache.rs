@@ -75,8 +75,9 @@ const SCHEMA: &str = "stack-provider-env-2";
 /// Answers kept per checkout (one per distinct caller environment, mostly).
 const MAX_ENTRIES: usize = 8;
 /// A recorded directory entry must be at least this much older than the question. Covers
-/// coarse kernel clocks and filesystems with 1 or 2 second timestamps.
-pub const SETTLE: Duration = Duration::from_secs(2);
+/// coarse kernel clocks and filesystems with 1 or 2 second timestamps: the same margin
+/// Postgres templates wait for, defined there so nothing depends on this module.
+pub const SETTLE: Duration = crate::pgtemplate::SETTLE;
 
 /// Backends whose environment is a function of the install directory (and the environment).
 const PURE_BACKENDS: &[&str] = &[
