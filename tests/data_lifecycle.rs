@@ -454,9 +454,9 @@ fn snapshots_refuse_another_major_version_and_unsupported_services() {
     assert_eq!(up["error"]["code"], "snapshot_incompatible", "{up}");
 }
 
-/// Default path only: its refusals (`init_invalid`, `conflict`) come before native compile
-/// looks at the `postgres` preset, but each `inspect` that succeeds composes that preset, which
-/// native compile refuses (`tool_unsupported`).
+/// Default path only for now: each `inspect` that succeeds composes the `postgres` and `redis`
+/// presets, which natively need a lock pinning their `stack-binaries` releases, and this file's
+/// native fixture has none (not ported yet).
 #[test]
 fn init_lists_are_validated_composed_and_shown_with_their_origin() {
     let f = Fixture::new("[services.db]\npreset = 'postgres'\ninit = ['nope']\n");
