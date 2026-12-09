@@ -3352,7 +3352,7 @@ pub fn new_data_dir(state: &Path, root: &Path, service: &str) -> PathBuf {
 }
 
 /// mise's state directory, as mise finds it.
-fn mise_state_dir() -> Option<PathBuf> {
+pub(crate) fn mise_state_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("MISE_STATE_DIR").filter(|d| !d.is_empty()) {
         return Some(PathBuf::from(dir));
     }

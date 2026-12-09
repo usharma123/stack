@@ -3,9 +3,10 @@
 //! Postgres reports `-D`).
 //!
 //! The scenarios listed in `both_runtimes!` also run on Stack's own runtime (see
-//! `tests/support/native.rs`). The rest stay on the default path: they compose a `postgres` or
-//! `redis` preset, which native compile refuses (`tool_unsupported`), and snapshots copy those
-//! presets' data directories.
+//! `tests/support/native.rs`). The rest stay on the default path for now: they compose a
+//! `postgres` or `redis` preset run by this file's stand-in servers on the fake provider's
+//! `PATH`. Natively those presets run from Stack's store (`tests/native_presets.rs` covers
+//! them, snapshots included); these scenarios are not ported yet.
 #![cfg(unix)]
 
 use serde_json::{json, Value};

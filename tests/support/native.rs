@@ -23,9 +23,9 @@
 //! - [`Sandbox::assert_untouched`]: no `mise` or `pitchfork` ran, and none of the default
 //!   path's files (`mise.toml`, `mise.lock`, `.stack/provider-config`, `*.provider-env.json`,
 //!   ...) exist anywhere in the sandbox. Call it at the end of every native scenario. It also
-//!   rejects `.mise-daemon-version`: the native supervisor is to write `.stack-daemon-version`
-//!   for presets instead (a change in progress), so a native test that trips on it has found a
-//!   preset still writing the default path's file.
+//!   rejects `.mise-daemon-version`: the native supervisor writes `.stack-daemon-version` for
+//!   presets instead, so a native test that trips on it has found a preset writing the default
+//!   path's file.
 //! - [`Runtime`] and [`both_runtimes!`]: run one scenario function as two tests, one per
 //!   runtime, while the default path is still the default.
 //!
@@ -61,15 +61,15 @@
 //!
 //! Ported examples: `tests/task_services.rs` (rendered endpoints, tools pinned for a refused
 //! task, a preset's tool pinned with [`Tool::service`]) and `tests/data_lifecycle.rs` (a Git
-//! checkout).
+//! checkout). `tests/native_presets.rs` runs the `postgres` and `redis` presets from stand-in
+//! servers it packs as their releases are published ([`Tool::published`]).
 //!
 //! # Not available natively yet
 //!
-//! - The `postgres` and `redis` presets: native compile refuses them (`tool_unsupported`), so
-//!   init tasks and snapshots of their data directories, and anything that needs their
-//!   connection variables, stay on the default path.
-//! - Other presets (`nats`, `cockroachdb`, `spicedb`) compile only against a lock that pins their
-//!   tool ([`Tool::service`]); nothing here serves a working server for them.
+//! - A working preset server: a preset compiles against a lock that pins its tool
+//!   ([`Tool::service`]; a `postgres` or `redis` row names its `usharma123/stack-binaries`
+//!   asset, see [`Tool::published`]), but nothing here serves a server that runs. A test that
+//!   needs one packs it itself, as `tests/native_presets.rs` does for PostgreSQL and Valkey.
 //! - Skills (`stack skills`, `[skills]`).
 //! - Provider-only tool requests: a `<backend>:` tool name (`npm:x`), a `ref:` or `prefix:`
 //!   version, tool options. A native stack pins catalog tools (the name must be in Stack's
@@ -232,28 +232,39 @@ pub struct Tool {
     pub requested: String,
     pub version: String,
     pub payload: Payload,
+    /// The URL the lock names and the leading directories its archive strips, when it is not
+    /// the fixture's own (see [`Tool::published`]).
+    pub published: Option<(String, u32)>,
 }
 
 impl Tool {
     /// A catalog tool at `version`, requested as `version`.
     pub fn catalog(name: &str, version: &str, payload: Payload) -> Tool {
-        Tool { name: name.into(), kind: Kind::Catalog, requested: version.into(), version: version.into(), payload }
+        Tool { name: name.into(), kind: Kind::Catalog, requested: version.into(), version: version.into(), payload, published: None }
     }
 
     /// An artifact tool at `version`; its `stack.toml` line is [`Tool::declaration`].
     pub fn artifact(name: &str, version: &str, payload: Payload) -> Tool {
-        Tool { name: name.into(), kind: Kind::Artifact, requested: version.into(), version: version.into(), payload }
+        Tool { name: name.into(), kind: Kind::Artifact, requested: version.into(), version: version.into(), payload, published: None }
     }
 
     /// The catalog `tool` that preset service `service` runs, at `version` and requested as
     /// `latest` (a preset service with no `version`).
     pub fn service(service: &str, tool: &str, version: &str, payload: Payload) -> Tool {
-        Tool { name: tool.into(), kind: Kind::Service { service: service.into() }, requested: "latest".into(), version: version.into(), payload }
+        Tool { name: tool.into(), kind: Kind::Service { service: service.into() }, requested: "latest".into(), version: version.into(), payload, published: None }
     }
 
     /// The request `stack.toml` makes, when it is not the version (`17` for `17.11`).
     pub fn requested(mut self, requested: &str) -> Tool {
         self.requested = requested.into();
+        self
+    }
+
+    /// Locked at `url` (an `https://` URL; the sandbox serves its path), its archive stripping
+    /// `strip` leading directories: for a recipe whose lock rows must name the release's own
+    /// asset (`usharma123/stack-binaries`' PostgreSQL and Valkey).
+    pub fn published(mut self, url: &str, strip: u32) -> Tool {
+        self.published = Some((url.into(), strip));
         self
     }
 
@@ -267,12 +278,19 @@ impl Tool {
 
     /// The path the sandbox serves it at.
     pub fn path(&self) -> String {
+        if let Some((url, _)) = &self.published {
+            let rest = url.split_once("://").map_or(url.as_str(), |(_, rest)| rest);
+            return rest.find('/').map_or_else(|| "/".to_string(), |at| rest[at..].to_string());
+        }
         let (_, os, arch) = artifact_os_arch();
         format!("/{}-{}-{os}-{arch}{}", self.name, self.version, self.payload.format.suffix())
     }
 
     /// The URL the lock names for it; the sandbox serves it in place of this origin.
     pub fn url(&self) -> String {
+        if let Some((url, _)) = &self.published {
+            return url.clone();
+        }
         format!("https://fixture.invalid{}", self.path())
     }
 
@@ -311,7 +329,7 @@ impl Tool {
         };
         let shape = match p.format {
             Format::Bin => format!("  name = \"{}\"\n", p.name.as_deref().unwrap()),
-            _ => "  strip = 0\n".to_string(),
+            _ => format!("  strip = {}\n", self.published.as_ref().map_or(0, |(_, strip)| *strip)),
         };
         format!(
             "\n[[{table}]]\n{head}requested = \"{}\"\nresolved = \"{}\"\nplatforms = [{}]\n\n[[{table}.target]]\nplatform = \"{platform}\"\nbin = {}\n\n  [[{table}.target.artifact]]\n  role = \"main\"\n  url = \"{}\"\n  sha256 = \"{}\"\n  size = {}\n  format = \"{}\"\n{shape}  checksum = \"computed\"\n",

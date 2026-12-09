@@ -251,6 +251,86 @@ pub(super) fn environment(ctx: &Ctx, report: &Report) -> Result<IndexMap<String,
     compose(ctx, report, &needed, &leased)
 }
 
+/// One store entry a service environment put on `PATH`: whose it is and where it is.
+struct Slot {
+    /// The tool's name, or the preset service's.
+    name: String,
+    service: bool,
+    /// The catalog tool the entry is a release of.
+    tool: String,
+    located: Located,
+    target: store::LeaseTarget,
+}
+
+/// The environment `up`, `restart` and `install` give the supervisor's services: [`environment`]
+/// with the entries it was composed from, leased until this is dropped, so a service's own
+/// release can be put first on its `PATH` ([`ServiceEnv::preset_path`]) and the entries left on
+/// its `PATH` named for the supervisor to lease ([`ServiceEnv::leases_on`]). The caller holds it
+/// until the supervisor holds its own leases.
+pub(super) struct ServiceEnv {
+    pub env: IndexMap<String, String>,
+    slots: Vec<Slot>,
+    /// A `path:` tool's directory on `PATH`, by tool name.
+    local: Vec<(String, PathBuf)>,
+    _leases: Vec<Lease>,
+}
+
+/// [`ServiceEnv`] from the entries that are installed now.
+pub(super) fn service_environment(ctx: &Ctx, report: &Report) -> Result<ServiceEnv> {
+    let needed = needed(report)?;
+    let store = store(ctx);
+    let leased = lease_present(&store, &needed, Trust::Lookup)?;
+    let env = compose(ctx, report, &needed, &leased)?;
+    let slots = needed
+        .iter()
+        .enumerate()
+        .filter_map(|(i, n)| {
+            let entry = leased.entries.get(&i)?;
+            Some(Slot { name: n.name.clone(), service: n.service, tool: n.request.tool.clone(), located: Located::new(entry, &n.target), target: store.lease_target(entry) })
+        })
+        .collect();
+    let local = lock(report)?
+        .tools
+        .iter()
+        .filter(|p| report.stack.tools.contains_key(&p.name) && p.kind == Some(crate::runtime::lock::Kind::Path))
+        .filter_map(|p| {
+            let dir = ctx.root.join(p.path.as_deref()?);
+            let bin = dir.join("bin");
+            Some((p.name.clone(), if bin.is_dir() { bin } else { dir }))
+        })
+        .collect();
+    Ok(ServiceEnv { env, slots, local, _leases: leased.leases })
+}
+
+impl ServiceEnv {
+    /// `path` (preset service `service`'s `PATH`) with its own release's `bin` directories first
+    /// and no other release of its tool anywhere: not the stack's `[tools]` entry of that tool
+    /// (a `path:` one included), not another service's (see [`env::service_path`]).
+    /// `tools_not_installed` when its release is not installed.
+    pub(super) fn preset_path(&self, service: &str, path: &str) -> Result<String> {
+        let own = self.slots.iter().find(|s| s.service && s.name == service).ok_or_else(|| {
+            StackError::new("tools_not_installed", format!("the release services.{service} runs is not installed in Stack's store")).hint("run `stack install`, then `stack up`")
+        })?;
+        let local: Vec<Located> = self
+            .local
+            .iter()
+            .filter(|(name, _)| *name == own.tool)
+            .map(|(_, dir)| Located { dir: dir.clone(), bin: vec![dir.clone()], env: BTreeMap::new() })
+            .collect();
+        let others: Vec<&Located> = self.slots.iter().filter(|s| s.tool == own.tool && s.located.dir != own.located.dir).map(|s| &s.located).chain(&local).collect();
+        env::service_path(std::ffi::OsStr::new(path), &own.located, &others)
+    }
+
+    /// The store entries with a `bin` directory on `path` (a service's final `PATH`), each once:
+    /// what the supervisor leases while that service runs.
+    pub(super) fn leases_on(&self, path: &str) -> Vec<store::LeaseTarget> {
+        let on: BTreeSet<PathBuf> = std::env::split_paths(path).map(|p| p.components().collect()).collect();
+        let targets: BTreeSet<store::LeaseTarget> =
+            self.slots.iter().filter(|s| s.located.bin.iter().any(|b| on.contains(&b.components().collect::<PathBuf>()))).map(|s| s.target.clone()).collect();
+        targets.into_iter().collect()
+    }
+}
+
 /// What [`provide`] gives a planned command.
 pub(super) struct Provided {
     pub env: IndexMap<String, String>,
@@ -328,7 +408,9 @@ fn boundary(trust: Trust) -> &'static str {
 /// checked against its manifest) and of `up` ([`Trust::Lookup`]: used as sealed). Every
 /// missing entry is installed, and each is leased once (its lease file touched) whichever it
 /// was.
-pub(super) fn install(ctx: &Ctx, report: &Report, trust: Trust) -> Result<Value> {
+/// The entries' leases are returned, for the caller to hold until what it starts from them
+/// holds its own (the supervisor, a Postgres template build).
+pub(super) fn install(ctx: &Ctx, report: &Report, trust: Trust) -> Result<(Value, Vec<Lease>)> {
     let needed = needed(report)?;
     let store = store(ctx);
     let mut leased = lease_present(&store, &needed, trust)?;
@@ -342,14 +424,15 @@ pub(super) fn install(ctx: &Ctx, report: &Report, trust: Trust) -> Result<Value>
     }
     let lock = lock(report)?;
     let local: Vec<&String> = lock.tools.iter().filter(|p| p.is_local()).map(|p| &p.name).collect();
-    Ok(json!({
+    let detail = json!({
         "runtime": "native",
         "installed": installed,
         "cached": cached,
         "local": local,
         "artifacts": report.artifact_policy.artifacts,
         "boundary": boundary(trust),
-    }))
+    });
+    Ok((detail, leased.leases))
 }
 
 // ---- gc ----

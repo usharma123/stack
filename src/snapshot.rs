@@ -24,10 +24,9 @@ use crate::error::{io_error, Result, StackError};
 use crate::hash::sha256_hex;
 use crate::datadirs::{self, Found};
 use crate::init_tasks::{self, DirIdentity, InitState, Marker};
-use crate::project::{self, Options, Report};
+use crate::project::Report;
 use crate::provider::mise::DaemonStatus;
 use crate::session::{self, Ctx, UpOptions};
-use crate::source::Mode;
 use crate::state::{now, write_json, FileLock};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
@@ -1584,17 +1583,9 @@ fn roll_back(journal: &Journal, path: &Path, cause: StackError, failed: &str) ->
 
 // ---- operations ---------------------------------------------------------------------------
 
+/// The checkout's locked compile, writing nothing, on the runtime `ctx` selects.
 fn compile_readonly(ctx: &Ctx) -> Result<Report> {
-    project::compile_locked(&Options {
-        root: ctx.root.clone(),
-        mode: Mode::Frozen,
-        write: false,
-        cache: ctx.cache.clone(),
-        state: ctx.state.clone(),
-        reassign_ports: false,
-        resolver: None,
-        locker: None,
-    })
+    ctx.compile(false)
 }
 
 #[derive(Debug, Serialize)]

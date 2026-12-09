@@ -722,7 +722,7 @@ fn ctx(project: Option<&Path>) -> Ctx {
         state: default_state_dir(),
         // `stack mcp` refused a value it does not know before serving (see `main`).
         runtime: crate::runtime::Mode::from_env().unwrap_or_default(),
-        data: crate::runtime::data_dir(),
+        data: std::path::absolute(crate::runtime::data_dir()).unwrap_or_else(|_| crate::runtime::data_dir()),
     }
 }
 
@@ -839,7 +839,7 @@ fn dispatch(name: &str, args: &Value, ctx: &Ctx, here: Option<PathBuf>) -> Resul
                 return Err(StackError::new("usage", "cursor reads one checkout's logs").hint("drop `cursor`, or drop project/labels/all"));
             }
             if fleet.active() {
-                return crate::fleet::logs(&ctx.state, &ctx.cache, &fleet, &q).map(to_value);
+                return crate::fleet::logs(ctx, &fleet, &q).map(to_value);
             }
             crate::logs::fetch(ctx, &q).map(to_value)
         }
@@ -861,7 +861,7 @@ fn dispatch(name: &str, args: &Value, ctx: &Ctx, here: Option<PathBuf>) -> Resul
             }
         }
         "stack_status" => match fleet_filter(args, ctx)? {
-            fleet if fleet.active() => crate::fleet::status(&ctx.state, &ctx.cache, &fleet).map(to_value),
+            fleet if fleet.active() => crate::fleet::status(ctx, &fleet).map(to_value),
             _ => session::status(ctx).map(to_value),
         },
         "stack_env" => crate::shell::plan(ctx).map(to_value),
@@ -870,7 +870,7 @@ fn dispatch(name: &str, args: &Value, ctx: &Ctx, here: Option<PathBuf>) -> Resul
             session::renew_with(ctx, ttl_secs).map(to_value)
         }
         "stack_down" => match fleet_filter(args, ctx)? {
-            fleet if fleet.active() => crate::fleet::down(&ctx.state, &ctx.cache, &fleet, args["stop_supervisor"] != false, args["purge"] == true).map(to_value),
+            fleet if fleet.active() => crate::fleet::down(ctx, &fleet, args["stop_supervisor"] != false, args["purge"] == true).map(to_value),
             _ => session::down_forgetting(ctx, args["stop_supervisor"] != false, args["purge"] == true, args["forget_unrecorded"] == true).map(to_value),
         },
         "stack_gc" if args["dry_run"] == true => session::gc_plan_in(&ctx.state, &ctx.data, ctx.runtime, args["reclaim_data"] == true).map(to_value),
