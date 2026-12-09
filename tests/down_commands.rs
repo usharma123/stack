@@ -1,6 +1,7 @@
 #![cfg(unix)]
 //! `down` and `status` with commands Stack started for the checkout still running (`exec`, `run`,
-//! MCP calls), against the fake mise of tests/fakes: `down` stops the services but is not
+//! MCP calls), on both runtimes (the fake mise of tests/fakes, and Stack's own runtime in a
+//! native sandbox): `down` stops the services but is not
 //! confirmed while one runs, and never signals it; `status` lists the registered ones. The
 //! commands these tests run are this test binary's `holder` (below), whose environment macOS
 //! lets its owner read. Real services (stopped, data kept by `--purge`) are covered in
@@ -15,16 +16,24 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
+#[path = "support/native.rs"]
+mod native;
 #[path = "support/python.rs"]
 mod python;
+
+use native::{Payload, Runtime, Sandbox, Tool};
 
 const FAKE_MISE: &str = include_str!("fakes/mise.sh");
 
 /// An argument every held command gets, standing for a secret: no output may show it.
 const SECRET_ARG: &str = "hunter2-SECRET-ARG";
 
+/// `bundle/` and `app/` under one directory: on the default path a temporary directory holding
+/// the fake provider and the files it answers from, natively a [`Sandbox`].
 struct Fixture {
-    dir: TempDir,
+    _dir: Option<TempDir>,
+    sandbox: Option<Sandbox>,
+    root: PathBuf,
 }
 
 /// The Stack under test: `STACK_TEST_BIN` runs another build (to show a test fails without its fix).
@@ -33,30 +42,66 @@ fn bin() -> String {
 }
 
 impl Fixture {
-    fn new() -> Self {
-        Self::with_bundle("[bundle]\nname='test'\n")
+    fn new(runtime: Runtime) -> Self {
+        Self::with_bundle(runtime, "[bundle]\nname='test'\n")
     }
 
-    fn with_bundle(bundle: &str) -> Self {
-        let dir = tempfile::tempdir().unwrap();
+    fn with_bundle(runtime: Runtime, bundle: &str) -> Self {
+        Self::with_tools(runtime, bundle, Vec::new())
+    }
+
+    /// [`Fixture::with_bundle`]; natively serving `tools`, which the test pins itself.
+    fn with_tools(runtime: Runtime, bundle: &str, tools: Vec<Tool>) -> Self {
+        let (dir, sandbox, root) = match runtime {
+            Runtime::Default => {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path().to_path_buf();
+                (Some(dir), None, root)
+            }
+            Runtime::Native => {
+                let sandbox = Sandbox::serving(tools);
+                let root = sandbox.work().to_path_buf();
+                (None, Some(sandbox), root)
+            }
+        };
         for name in ["bin", "bundle", "app"] {
-            fs::create_dir(dir.path().join(name)).unwrap();
+            fs::create_dir_all(root.join(name)).unwrap();
         }
-        fs::write(dir.path().join("bundle/bundle.toml"), bundle).unwrap();
-        fs::write(dir.path().join("app/stack.toml"), "[[use]]\nbundle='path:../bundle'\n").unwrap();
-        fs::write(dir.path().join("daemons.json"), "[]").unwrap();
-        let path = format!("{}:{}", dir.path().join("bin").display(), std::env::var("PATH").unwrap());
-        fs::write(dir.path().join("env.json"), json!({ "PATH": path }).to_string()).unwrap();
-        let mise = dir.path().join("bin/mise");
-        fs::write(&mise, FAKE_MISE).unwrap();
-        fs::set_permissions(mise, fs::Permissions::from_mode(0o755)).unwrap();
-        let fixture = Self { dir };
+        fs::write(root.join("bundle/bundle.toml"), bundle).unwrap();
+        fs::write(root.join("app/stack.toml"), "[[use]]\nbundle='path:../bundle'\n").unwrap();
+        if sandbox.is_none() {
+            fs::write(root.join("daemons.json"), "[]").unwrap();
+            let path = format!("{}:{}", root.join("bin").display(), std::env::var("PATH").unwrap());
+            fs::write(root.join("env.json"), json!({ "PATH": path }).to_string()).unwrap();
+            let mise = root.join("bin/mise");
+            fs::write(&mise, FAKE_MISE).unwrap();
+            fs::set_permissions(mise, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let fixture = Self { _dir: dir, sandbox, root };
         fixture.ok(&["compile"]);
         fixture
     }
 
     fn path(&self, rel: &str) -> PathBuf {
-        self.dir.path().join(rel)
+        self.root.join(rel)
+    }
+
+    /// `/bin/sh -c <script>` with the environment `stack` gets.
+    fn shell(&self, script: &str) -> Command {
+        if let Some(sandbox) = &self.sandbox {
+            let mut command = sandbox.command_of("/bin/sh", &["-c", script]);
+            command.env("PATH", format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", sandbox.bin().display()));
+            return command;
+        }
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", script])
+            .env("STACK_STATE_DIR", self.path("state"))
+            .env("STACK_CACHE_DIR", self.path("cache"))
+            .env("PATH", format!("{}:{}", self.path("bin").display(), std::env::var("PATH").unwrap()))
+            .env("REVIEW_FIXTURE", &self.root)
+            .env("REVIEW_PYTHON", python::python());
+        command
     }
 
     /// Another checkout using the same bundle, compiled.
@@ -73,12 +118,19 @@ impl Fixture {
     }
 
     fn command_at(&self, dir: &Path, args: &[&str]) -> Command {
+        if let Some(sandbox) = &self.sandbox {
+            let mut command = sandbox.command_of(bin(), &["-C", dir.to_str().unwrap()]);
+            // `down` names a port's listener with `lsof`, which macOS keeps in /usr/sbin: a
+            // caller's PATH has it, as the default path's (this process's) does.
+            command.args(args).env("PATH", format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", sandbox.bin().display())).stdin(Stdio::null());
+            return command;
+        }
         let mut command = Command::new(bin());
         command
             .args(["-C", dir.to_str().unwrap()])
             .args(args)
             .env("PATH", format!("{}:{}", self.path("bin").display(), std::env::var("PATH").unwrap()))
-            .env("REVIEW_FIXTURE", self.dir.path())
+            .env("REVIEW_FIXTURE", &self.root)
             .env("REVIEW_PYTHON", python::python())
             .env("STACK_STATE_DIR", self.path("state"))
             .env("STACK_CACHE_DIR", self.path("cache"))
@@ -126,6 +178,15 @@ impl Fixture {
 
     fn hold(&self, mode: &str, secs: u64, pidfile: &Path) -> Child {
         self.hold_at(&self.path("app"), mode, secs, pidfile)
+    }
+}
+
+impl Drop for Fixture {
+    /// Natively, no provider ran and nothing of the default path's was written.
+    fn drop(&mut self) {
+        if let Some(sandbox) = self.sandbox.as_ref().filter(|_| !thread::panicking()) {
+            sandbox.assert_untouched();
+        }
     }
 }
 
@@ -365,14 +426,42 @@ fn recorded(fixture: &Fixture, dir: &Path, pid: u32) {
     }
 }
 
+both_runtimes! {
+    down_is_not_confirmed_while_an_exec_command_runs_and_never_signals_it,
+    a_command_in_a_checkout_without_a_session_keeps_down_purge_unconfirmed,
+    a_command_running_without_a_session_is_not_reported_as_not_started,
+    a_detached_child_in_its_own_group_or_session_keeps_down_unconfirmed,
+    status_is_not_not_started_while_a_detached_helper_of_a_command_runs,
+    an_unconfirmed_down_that_cannot_be_recorded_says_so,
+    a_command_carrying_the_service_token_is_reported_and_never_signalled,
+    only_the_down_process_itself_is_left_out,
+    run_tasks_and_mcp_calls_are_reported_per_command_and_per_checkout,
+    a_command_an_older_stack_started_is_known_only_to_the_first_down,
+    commands_follow_the_checkout_directory_not_its_path,
+    a_registry_that_cannot_be_read_or_written_never_confirms_and_never_runs_unregistered,
+    commands_carry_their_checkouts_mark_and_env_does_not,
+    an_unreadable_orphan_is_not_seen_and_never_signalled,
+    a_leftover_group_holding_another_checkouts_command_is_not_signalled_as_a_group,
+    a_late_worker_of_a_mixed_group_is_stopped_only_while_it_stays_in_the_group,
+    a_marker_that_cannot_be_removed_does_not_hide_a_confirmed_purge,
+    status_stays_started_after_an_unconfirmed_down_whose_process_hid_its_environment,
+    another_checkouts_command_holding_this_token_is_reported_as_such,
+    a_leftover_carrying_an_arbitrary_mark_is_stopped,
+    a_down_recognises_itself_before_its_pid_is_recorded,
+    a_provider_supplied_mark_is_stripped,
+    a_detached_helper_of_a_command_a_service_ran_is_never_signalled,
+    another_checkouts_detached_helper_holding_this_token_is_never_signalled,
+    with_an_unreadable_registry_down_signals_nothing_beyond_the_services,
+    forget_unrecorded_removes_only_unrecorded_entries,
+}
+
 /// A command run with `stack exec`: `status` lists it (its own PID, program, how it was started,
 /// its age; never its arguments); `down` reports it as `stop_unconfirmed` with a `kind: command`
 /// detail and a hint naming its PID, never signals it, and says the same on every later `down`
 /// until it has exited, after which `down` confirms.
-#[test]
-fn down_is_not_confirmed_while_an_exec_command_runs_and_never_signals_it() {
+fn down_is_not_confirmed_while_an_exec_command_runs_and_never_signals_it(runtime: Runtime) {
     let reaper = Reaper::default();
-    let fixture = Fixture::new();
+    let fixture = Fixture::new(runtime);
     fixture.ok(&["up"]);
     let pidfile = fixture.path("holder.pid");
     let exec = reaper.child(fixture.hold("sleep", 60, &pidfile));
@@ -428,10 +517,9 @@ fn down_is_not_confirmed_while_an_exec_command_runs_and_never_signals_it() {
 
 /// In a checkout that never ran `up` (no session), a command is registered all the same: here
 /// `/bin/sleep`, whose environment macOS hides, so only the registry can show it.
-#[test]
-fn a_command_in_a_checkout_without_a_session_keeps_down_purge_unconfirmed() {
+fn a_command_in_a_checkout_without_a_session_keeps_down_purge_unconfirmed(runtime: Runtime) {
     let reaper = Reaper::default();
-    let fixture = Fixture::new();
+    let fixture = Fixture::new(runtime);
     let exec = reaper.child(fixture.command(&["exec", "--", "/bin/sleep", "60"]).stdout(Stdio::null()).spawn().unwrap());
     let deadline = Instant::now() + Duration::from_secs(10);
     let sleep = loop {
@@ -456,10 +544,9 @@ fn a_command_in_a_checkout_without_a_session_keeps_down_purge_unconfirmed() {
 /// started for it runs: a registered command still running makes it `started`, and with a
 /// service that is not verified that is unhealthy (exit 1), as before. Once the command ends,
 /// it is not started again.
-#[test]
-fn a_command_running_without_a_session_is_not_reported_as_not_started() {
+fn a_command_running_without_a_session_is_not_reported_as_not_started(runtime: Runtime) {
     let reaper = Reaper::default();
-    let fixture = Fixture::with_bundle("[bundle]\nname='test'\n[services.web]\nrun='true'\n");
+    let fixture = Fixture::with_bundle(runtime, "[bundle]\nname='test'\n[services.web]\nrun='true'\n");
     let (code, status) = fixture.json(&["status"]);
     assert_eq!((code, &status["data"]["started"], &status["passed"]), (Some(0), &json!(false), &json!(true)), "{status}");
     let pidfile = fixture.path("holder.pid");
@@ -491,11 +578,10 @@ fn a_command_running_without_a_session_is_not_reported_as_not_started() {
 
 /// What a command started and left running when it exited (a child in a process group or a
 /// session of its own) carries the checkout's command mark: `down` finds it by that.
-#[test]
-fn a_detached_child_in_its_own_group_or_session_keeps_down_unconfirmed() {
+fn a_detached_child_in_its_own_group_or_session_keeps_down_unconfirmed(runtime: Runtime) {
     for mode in ["group", "session"] {
         let reaper = Reaper::default();
-        let fixture = Fixture::new();
+        let fixture = Fixture::new(runtime);
         fixture.ok(&["up"]);
         let pidfile = fixture.path("holder.pid");
         let exec = reaper.child(fixture.hold(mode, 60, &pidfile));
@@ -518,10 +604,9 @@ fn a_detached_child_in_its_own_group_or_session_keeps_down_unconfirmed() {
 /// it runs, `down` is not confirmed and `status` is not "not started": it is `started`, exits 1
 /// (a service is not verified) and names the helper; once it is gone, the checkout is not
 /// started.
-#[test]
-fn status_is_not_not_started_while_a_detached_helper_of_a_command_runs() {
+fn status_is_not_not_started_while_a_detached_helper_of_a_command_runs(runtime: Runtime) {
     let reaper = Reaper::default();
-    let fixture = Fixture::with_bundle("[bundle]\nname='test'\n[services.web]\nrun='true'\n");
+    let fixture = Fixture::with_bundle(runtime, "[bundle]\nname='test'\n[services.web]\nrun='true'\n");
     let pidfile = fixture.path("holder.pid");
     let exec = reaper.child(fixture.hold("group", 60, &pidfile));
     assert_eq!(reaper.wait(exec), Some(0));
@@ -548,10 +633,9 @@ fn status_is_not_not_started_while_a_detached_helper_of_a_command_runs() {
 /// A `down` that is not confirmed and cannot record that (where its marker's directory belongs
 /// is a regular file, which no privilege writes into) still fails, and says that `status` may
 /// not show it.
-#[test]
-fn an_unconfirmed_down_that_cannot_be_recorded_says_so() {
+fn an_unconfirmed_down_that_cannot_be_recorded_says_so(runtime: Runtime) {
     let reaper = Reaper::default();
-    let fixture = Fixture::with_bundle("[bundle]\nname='test'\n[services.web]\nrun='true'\n");
+    let fixture = Fixture::with_bundle(runtime, "[bundle]\nname='test'\n[services.web]\nrun='true'\n");
     let pidfile = fixture.path("holder.pid");
     let exec = reaper.child(fixture.hold("group", 60, &pidfile));
     assert_eq!(reaper.wait(exec), Some(0));
@@ -573,10 +657,9 @@ fn an_unconfirmed_down_that_cannot_be_recorded_says_so() {
 /// A `stack exec` started with the checkout's service token in its environment, as a service
 /// that runs `stack exec` starts it: `down`'s search for leftover service processes never takes
 /// it, or its command, for one. It is reported as a running command and never signalled.
-#[test]
-fn a_command_carrying_the_service_token_is_reported_and_never_signalled() {
+fn a_command_carrying_the_service_token_is_reported_and_never_signalled(runtime: Runtime) {
     let reaper = Reaper::default();
-    let fixture = Fixture::new();
+    let fixture = Fixture::new(runtime);
     fixture.ok(&["up"]);
     let token = stack::checkout::token(&fixture.path("app")).unwrap();
     let pidfile = fixture.path("holder.pid");
@@ -598,9 +681,8 @@ fn a_command_carrying_the_service_token_is_reported_and_never_signalled() {
 
 /// `stack exec -- stack down` does not wait for itself; a shell that runs `stack down --purge`
 /// and carries on does count: the `down` it runs is not confirmed and purges nothing.
-#[test]
-fn only_the_down_process_itself_is_left_out() {
-    let fixture = Fixture::new();
+fn only_the_down_process_itself_is_left_out(runtime: Runtime) {
+    let fixture = Fixture::new(runtime);
     fixture.ok(&["up"]);
     let app = fixture.path("app");
     let stack = bin();
@@ -623,10 +705,9 @@ fn only_the_down_process_itself_is_left_out() {
 /// `stack run` and MCP `stack_exec` calls are commands like any other, each reported by its own
 /// process and age, never by the MCP server's. A server serving two checkouts reports each
 /// command only in its own checkout; once a call is answered, the server no longer counts.
-#[test]
-fn run_tasks_and_mcp_calls_are_reported_per_command_and_per_checkout() {
+fn run_tasks_and_mcp_calls_are_reported_per_command_and_per_checkout(runtime: Runtime) {
     let reaper = Reaper::default();
-    let fixture = Fixture::with_bundle("[bundle]\nname='test'\n[tasks.hang]\nrun = 'sleep 30'\n");
+    let fixture = Fixture::with_bundle(runtime, "[bundle]\nname='test'\n[tasks.hang]\nrun = 'sleep 30'\n");
     let other = fixture.add_project("other");
     fixture.ok(&["up"]);
     let run = reaper.child(fixture.command(&["run", "hang"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
@@ -693,10 +774,9 @@ fn run_tasks_and_mcp_calls_are_reported_per_command_and_per_checkout() {
 /// no mark, no registry): the first `down` reports that process, and only it, with a hint to
 /// wait for it or run the command again under this Stack. The session goes with that `down`,
 /// so a later `down` no longer knows of it (a documented limit).
-#[test]
-fn a_command_an_older_stack_started_is_known_only_to_the_first_down() {
+fn a_command_an_older_stack_started_is_known_only_to_the_first_down(runtime: Runtime) {
     let reaper = Reaper::default();
-    let fixture = Fixture::new();
+    let fixture = Fixture::new(runtime);
     fixture.ok(&["up"]);
     let older = reaper.child(Command::new("/bin/sleep").arg("60").spawn().unwrap());
     for path in [fixture.path("app/.stack/session.json")].into_iter().chain(fs::read_dir(fixture.path("state/sessions")).unwrap().map(|e| e.unwrap().path())) {
@@ -720,10 +800,9 @@ fn a_command_an_older_stack_started_is_known_only_to_the_first_down() {
 /// is never reported or touched; one running in a directory that has since been replaced at the
 /// same path is the old directory's; and one running in a checkout moved with `stack mv` is
 /// still that checkout's.
-#[test]
-fn commands_follow_the_checkout_directory_not_its_path() {
+fn commands_follow_the_checkout_directory_not_its_path(runtime: Runtime) {
     let reaper = Reaper::default();
-    let fixture = Fixture::new();
+    let fixture = Fixture::new(runtime);
     let other = fixture.add_project("other");
     fixture.ok(&["up"]);
     fixture.ok_at(&other, &["up"]);
@@ -759,10 +838,9 @@ fn commands_follow_the_checkout_directory_not_its_path() {
 
 /// A registry that cannot be read makes every `down` unconfirmed with the reason (and `status`
 /// says so); one that cannot be written refuses to run the command at all.
-#[test]
-fn a_registry_that_cannot_be_read_or_written_never_confirms_and_never_runs_unregistered() {
+fn a_registry_that_cannot_be_read_or_written_never_confirms_and_never_runs_unregistered(runtime: Runtime) {
     let reaper = Reaper::default();
-    let fixture = Fixture::new();
+    let fixture = Fixture::new(runtime);
     fixture.ok(&["up"]);
     let pidfile = fixture.path("holder.pid");
     let exec = reaper.child(fixture.hold("sleep", 60, &pidfile));
@@ -797,9 +875,8 @@ fn a_registry_that_cannot_be_read_or_written_never_confirms_and_never_runs_unreg
 
 /// Every command Stack starts gets the checkout's command mark: one per checkout, never its
 /// token. `stack env` gives none, and `[env]` cannot set it.
-#[test]
-fn commands_carry_their_checkouts_mark_and_env_does_not() {
-    let fixture = Fixture::new();
+fn commands_carry_their_checkouts_mark_and_env_does_not(runtime: Runtime) {
+    let fixture = Fixture::new(runtime);
     let other = fixture.add_project("other");
     let mark = |dir: &Path| {
         let (_, exec) = fixture.json_at(dir, &["exec", "--", "/usr/bin/printenv", "STACK_COMMAND_MARK"]);
@@ -821,11 +898,13 @@ fn commands_carry_their_checkouts_mark_and_env_does_not() {
 /// macOS hides the environment of its own binaries: a `/bin/sleep` that a shell command left
 /// running after it exited is not seen (the documented limit), and `down` confirms without
 /// signalling it.
-#[cfg(target_os = "macos")]
-#[test]
-fn an_unreadable_orphan_is_not_seen_and_never_signalled() {
+fn an_unreadable_orphan_is_not_seen_and_never_signalled(runtime: Runtime) {
+    // macOS only: elsewhere a process's environment is readable, which this test is not about.
+    if !cfg!(target_os = "macos") {
+        return;
+    }
     let reaper = Reaper::default();
-    let fixture = Fixture::new();
+    let fixture = Fixture::new(runtime);
     fixture.ok(&["up"]);
     let pidfile = fixture.path("orphan.pid");
     let script = format!("/bin/sleep 60 >/dev/null 2>&1 & echo $! > '{}'", pidfile.display());
@@ -853,11 +932,10 @@ fn an_unreadable_orphan_is_not_seen_and_never_signalled() {
 /// record) shares its group with its worker (no token) and another checkout's registered `stack
 /// exec`: the group is not signalled; the leftover and its worker are stopped one by one and the
 /// other checkout's command is untouched.
-#[test]
-fn a_leftover_group_holding_another_checkouts_command_is_not_signalled_as_a_group() {
+fn a_leftover_group_holding_another_checkouts_command_is_not_signalled_as_a_group(runtime: Runtime) {
     use std::os::unix::process::CommandExt;
     let reaper = Reaper::default();
-    let fixture = Fixture::with_bundle("[bundle]\nname='test'\n[services.web]\nrun='true'\n");
+    let fixture = Fixture::with_bundle(runtime, "[bundle]\nname='test'\n[services.web]\nrun='true'\n");
     let other = fixture.add_project("other");
     let (_, inspect) = fixture.json(&["inspect"]);
     let port = inspect["data"]["ports"]["web"].as_u64().unwrap();
@@ -915,12 +993,11 @@ fn a_leftover_group_holding_another_checkouts_command_is_not_signalled_as_a_grou
 /// exits. A worker that stays in the group is stopped; one that leaves the group on its own first
 /// signal is no longer known to be the checkout's: it is left running and `down` is not
 /// confirmed. The other checkout's command survives both.
-#[test]
-fn a_late_worker_of_a_mixed_group_is_stopped_only_while_it_stays_in_the_group() {
+fn a_late_worker_of_a_mixed_group_is_stopped_only_while_it_stays_in_the_group(runtime: Runtime) {
     use std::os::unix::process::CommandExt;
     for worker_mode in ["sleep", "leave"] {
         let reaper = Reaper::default();
-        let fixture = Fixture::with_bundle("[bundle]\nname='test'\n[services.web]\nrun='true'\n");
+        let fixture = Fixture::with_bundle(runtime, "[bundle]\nname='test'\n[services.web]\nrun='true'\n");
         let other = fixture.add_project("other");
         let (_, inspect) = fixture.json(&["inspect"]);
         let port = inspect["data"]["ports"]["web"].as_u64().unwrap();
@@ -1002,9 +1079,8 @@ fn assert_confirmed_then_not_started(fixture: &Fixture) {
 /// (here a directory stands where it is) still returns its confirmed result, purge included,
 /// with a warning naming the marker; `status` keeps saying the last `down` was unconfirmed until
 /// the marker is gone.
-#[test]
-fn a_marker_that_cannot_be_removed_does_not_hide_a_confirmed_purge() {
-    let fixture = Fixture::with_bundle("[bundle]\nname='test'\n[services.web]\nrun='true'\n");
+fn a_marker_that_cannot_be_removed_does_not_hide_a_confirmed_purge(runtime: Runtime) {
+    let fixture = Fixture::with_bundle(runtime, "[bundle]\nname='test'\n[services.web]\nrun='true'\n");
     let identity = stack::checkout::identity(&fixture.path("app")).unwrap();
     let marker = fixture.path("state/unconfirmed").join(format!("{identity}.json"));
     fs::create_dir_all(marker.join("held")).unwrap();
@@ -1027,10 +1103,9 @@ fn a_marker_that_cannot_be_removed_does_not_hide_a_confirmed_purge() {
 /// mark), then replaced itself with `/bin/sleep` under the same PID: on macOS its environment is
 /// hidden from then on, so no search finds it (elsewhere the search still may). Either way the
 /// unconfirmed `down` keeps `status` started until a `down` confirms.
-#[test]
-fn status_stays_started_after_an_unconfirmed_down_whose_process_hid_its_environment() {
+fn status_stays_started_after_an_unconfirmed_down_whose_process_hid_its_environment(runtime: Runtime) {
     let reaper = Reaper::default();
-    let fixture = Fixture::with_bundle("[bundle]\nname='test'\n[services.web]\nrun='true'\n");
+    let fixture = Fixture::with_bundle(runtime, "[bundle]\nname='test'\n[services.web]\nrun='true'\n");
     let (pidfile, trigger) = (fixture.path("holder.pid"), fixture.path("trigger"));
     let holder = std::env::current_exe().unwrap();
     let exec = reaper.child(
@@ -1068,10 +1143,9 @@ fn status_stays_started_after_an_unconfirmed_down_whose_process_hid_its_environm
 /// Another checkout's registered command (and the Stack process running it) inherited this
 /// checkout's service token: `down` here is not confirmed, reports them as another checkout's,
 /// and names neither in its hint's PIDs, pointing at that checkout instead.
-#[test]
-fn another_checkouts_command_holding_this_token_is_reported_as_such() {
+fn another_checkouts_command_holding_this_token_is_reported_as_such(runtime: Runtime) {
     let reaper = Reaper::default();
-    let fixture = Fixture::new();
+    let fixture = Fixture::new(runtime);
     let other = fixture.add_project("other");
     fixture.ok(&["up"]);
     let token = stack::checkout::token(&fixture.path("app")).unwrap();
@@ -1098,10 +1172,9 @@ fn another_checkouts_command_holding_this_token_is_reported_as_such() {
 
 /// A leftover listener on this checkout's port that carries its token and a command mark no
 /// registry is for is no command: `down` stops it and confirms.
-#[test]
-fn a_leftover_carrying_an_arbitrary_mark_is_stopped() {
+fn a_leftover_carrying_an_arbitrary_mark_is_stopped(runtime: Runtime) {
     let reaper = Reaper::default();
-    let fixture = Fixture::with_bundle("[bundle]\nname='test'\n[services.web]\nrun='true'\n");
+    let fixture = Fixture::with_bundle(runtime, "[bundle]\nname='test'\n[services.web]\nrun='true'\n");
     let (_, inspect) = fixture.json(&["inspect"]);
     let port = inspect["data"]["ports"]["web"].as_u64().unwrap();
     let pidfile = fixture.path("leftover.pid");
@@ -1127,9 +1200,8 @@ fn a_leftover_carrying_an_arbitrary_mark_is_stopped() {
 /// The race in `stack exec -- stack down`: the inner `down` looks before the outer process
 /// recorded its PID. A `down` that is the direct child of a not-yet-recorded command's Stack
 /// process is that command; a grandchild (a shell's `down`) is not.
-#[test]
-fn a_down_recognises_itself_before_its_pid_is_recorded() {
-    let fixture = Fixture::new();
+fn a_down_recognises_itself_before_its_pid_is_recorded(runtime: Runtime) {
+    let fixture = Fixture::new(runtime);
     fixture.ok(&["up"]);
     let app = fixture.path("app");
     let me = stack::procinfo::process(std::process::id()).unwrap();
@@ -1144,27 +1216,33 @@ fn a_down_recognises_itself_before_its_pid_is_recorded() {
     fs::write(&registry, entry.to_string()).unwrap();
     // `; true` keeps the shell from replacing itself with its last command.
     let script = format!("'{}' -C '{}' --json down; true", bin(), app.display());
-    let out = Command::new("/bin/sh")
-        .args(["-c", &script])
-        .env("STACK_STATE_DIR", fixture.path("state"))
-        .env("STACK_CACHE_DIR", fixture.path("cache"))
-        .env("PATH", format!("{}:{}", fixture.path("bin").display(), std::env::var("PATH").unwrap()))
-        .env("REVIEW_FIXTURE", fixture.dir.path())
-        .env("REVIEW_PYTHON", python::python())
-        .output()
-        .unwrap();
+    let out = fixture.shell(&script).output().unwrap();
     let down: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(down["error"]["code"], "stop_unconfirmed", "{down}");
     fs::remove_file(&registry).unwrap();
 }
 
 /// A provider's environment that sets `STACK_COMMAND_MARK` never reaches `stack env`, and a
-/// command gets the checkout's own mark.
-#[test]
-fn a_provider_supplied_mark_is_stripped() {
-    let fixture = Fixture::new();
-    let path = format!("{}:{}", fixture.path("bin").display(), std::env::var("PATH").unwrap());
-    fs::write(fixture.path("env.json"), json!({ "PATH": path, "STACK_COMMAND_MARK": "from-the-provider" }).to_string()).unwrap();
+/// command gets the checkout's own mark. Natively the provider's environment is a tool's own:
+/// the variables its lock target declares.
+fn a_provider_supplied_mark_is_stripped(runtime: Runtime) {
+    let marker = Tool::artifact("marker", "1.0.0", Payload::tar_gz("marker", "#!/bin/sh\n"));
+    let fixture = Fixture::with_tools(runtime, "[bundle]\nname='test'\n", vec![marker.clone()]);
+    if let Some(sandbox) = &fixture.sandbox {
+        let target = "bin = [\"bin\"]\n\n  [[tool.target.artifact]]";
+        let lock = sandbox.lock();
+        assert_eq!(lock.matches(target).count(), 1, "{lock}");
+        let lock = lock.replace(target, "bin = [\"bin\"]\nenv = { STACK_COMMAND_MARK = \"from-the-provider\" }\n\n  [[tool.target.artifact]]");
+        fs::write(fixture.path("app/stack.lock"), lock).unwrap();
+        fs::write(fixture.path("app/stack.toml"), format!("[[use]]\nbundle='path:../bundle'\n{}[tools]\n{}", native::lock_table(), marker.declaration())).unwrap();
+        fixture.ok(&["compile"]);
+        let lock = fs::read_to_string(fixture.path("app/stack.lock")).unwrap();
+        assert!(lock.contains("from-the-provider"), "compile kept the pin: {lock}");
+        fixture.ok(&["install"]);
+    } else {
+        let path = format!("{}:{}", fixture.path("bin").display(), std::env::var("PATH").unwrap());
+        fs::write(fixture.path("env.json"), json!({ "PATH": path, "STACK_COMMAND_MARK": "from-the-provider" }).to_string()).unwrap();
+    }
     let (_, env) = fixture.json(&["env"]);
     assert!(!env.to_string().contains("from-the-provider"), "{env}");
     let (_, exec) = fixture.json(&["exec", "--", "/usr/bin/printenv", "STACK_COMMAND_MARK"]);
@@ -1175,10 +1253,9 @@ fn a_provider_supplied_mark_is_stripped() {
 /// exited: the helper keeps the checkout's command mark and the service token. With no live
 /// registered command left (and even with no registry file at all), `down` never signals it and
 /// reports it.
-#[test]
-fn a_detached_helper_of_a_command_a_service_ran_is_never_signalled() {
+fn a_detached_helper_of_a_command_a_service_ran_is_never_signalled(runtime: Runtime) {
     let reaper = Reaper::default();
-    let fixture = Fixture::new();
+    let fixture = Fixture::new(runtime);
     fixture.ok(&["up"]);
     let token = stack::checkout::token(&fixture.path("app")).unwrap();
     let pidfile = fixture.path("helper.pid");
@@ -1205,10 +1282,9 @@ fn a_detached_helper_of_a_command_a_service_ran_is_never_signalled() {
 /// The same helper started by another checkout's command, holding this checkout's token: after
 /// that checkout's last command ended, its registry's lock file still makes its mark known, so
 /// here the helper is never signalled, and is reported as another checkout's.
-#[test]
-fn another_checkouts_detached_helper_holding_this_token_is_never_signalled() {
+fn another_checkouts_detached_helper_holding_this_token_is_never_signalled(runtime: Runtime) {
     let reaper = Reaper::default();
-    let fixture = Fixture::new();
+    let fixture = Fixture::new(runtime);
     let other = fixture.add_project("other");
     fixture.ok(&["up"]);
     let token = stack::checkout::token(&fixture.path("app")).unwrap();
@@ -1234,10 +1310,9 @@ fn another_checkouts_detached_helper_holding_this_token_is_never_signalled() {
 /// A registry that cannot be read: `down` signals nothing outside the services' own recorded
 /// groups (here a command carrying the service token, which a search for leftovers would
 /// otherwise look at), and reports the registry error.
-#[test]
-fn with_an_unreadable_registry_down_signals_nothing_beyond_the_services() {
+fn with_an_unreadable_registry_down_signals_nothing_beyond_the_services(runtime: Runtime) {
     let reaper = Reaper::default();
-    let fixture = Fixture::new();
+    let fixture = Fixture::new(runtime);
     fixture.ok(&["up"]);
     let token = stack::checkout::token(&fixture.path("app")).unwrap();
     let pidfile = fixture.path("holder.pid");
@@ -1261,10 +1336,9 @@ fn with_an_unreadable_registry_down_signals_nothing_beyond_the_services() {
 /// An entry whose process was never recorded (its Stack process gone) keeps `down`
 /// unconfirmed; `status` still lists the other, live commands beside the error; `down
 /// --forget-unrecorded` removes that entry alone, and the live command still counts.
-#[test]
-fn forget_unrecorded_removes_only_unrecorded_entries() {
+fn forget_unrecorded_removes_only_unrecorded_entries(runtime: Runtime) {
     let reaper = Reaper::default();
-    let fixture = Fixture::new();
+    let fixture = Fixture::new(runtime);
     fixture.ok(&["up"]);
     let pidfile = fixture.path("holder.pid");
     let exec = reaper.child(fixture.hold("sleep", 60, &pidfile));
