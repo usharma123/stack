@@ -172,9 +172,15 @@ impl Fixture {
     }
 
     fn mcp_doctor(&self) -> (Value, String) {
+        self.mcp("stack_doctor", json!({}))
+    }
+
+    /// One `stack mcp` call of `name`: its tool envelope, and the server's raw output.
+    fn mcp(&self, name: &str, mut args: Value) -> (Value, String) {
+        args["dir"] = json!(self.app());
         let mut input = json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}).to_string();
         input.push('\n');
-        input.push_str(&format!("{}\n", json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"stack_doctor","arguments":{"dir":self.app()}}})));
+        input.push_str(&format!("{}\n", json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}})));
         let mut child = self.command(&["mcp"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
         let out = child.wait_with_output().unwrap();
@@ -396,5 +402,37 @@ fn a_relative_data_directory_never_runs_another_fnox_at_that_path_in_the_project
     assert!(exec["data"]["stdout"].as_str().unwrap().contains("granted"), "{exec}");
     assert_eq!(f.fnox_runs().len(), 4, "described and resolved by the store's fnox");
     assert!(!f.work().join("impostor-ran").exists(), "the project's fnox ran");
+    f.assert_untouched();
+}
+
+#[test]
+fn an_error_kind_stack_does_not_recognise_is_never_echoed() {
+    let f = Fixture::new(&["DEPLOY_KEY"]);
+    f.ok(&["--json", "install"]);
+    fs::write(f.work().join("fnox-describe-mode"), "file").unwrap();
+    fs::write(f.work().join("fnox-describe-exit"), "1").unwrap();
+    for value in ["hunter2", "qwertyuiop"] {
+        fs::write(f.work().join("fnox-describe.json"), format!("{{\"schema\":1,\"error\":{{\"kind\":\"{value}\",\"message\":\"x\"}}}}")).unwrap();
+        let (payload, text) = f.doctor();
+        assert_eq!(payload["error"]["code"], "doctor_failed", "{text}");
+        let fnox = check(&payload, "fnox");
+        assert!(fnox["detail"].as_str().unwrap().contains("failed with an error stack does not recognise"), "{fnox}");
+        assert!(!text.contains(value), "{value} echoed by doctor: {text}");
+        // The secrets of a command and of a task, on the CLI and over MCP.
+        let exec = ["--json", "exec", "--secret", "DEPLOY_KEY", "--", "true"];
+        let run = ["--json", "run", "deploy"];
+        for args in [&exec[..], &run[..]] {
+            let out = f.command(args).output().unwrap();
+            let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert_eq!(json_of(&out)["error"]["code"], "secret_unavailable", "{text}");
+            assert_eq!(json_of(&out)["error"]["details"][0]["kind"], "unknown", "{text}");
+            assert!(!text.contains(value), "{value} echoed by {args:?}: {text}");
+        }
+        for (name, args) in [("stack_exec", json!({ "secrets": ["DEPLOY_KEY"], "command": ["true"] })), ("stack_run", json!({ "task": "deploy" }))] {
+            let (result, text) = f.mcp(name, args);
+            assert_eq!(result["error"]["code"], "secret_unavailable", "{text}");
+            assert!(!text.contains(value), "{value} echoed by {name}: {text}");
+        }
+    }
     f.assert_untouched();
 }

@@ -363,7 +363,7 @@ fn protocol(out: Captured, step: &str, requested: &[String], timeout: Duration) 
         return Err(violation());
     }
     if let Some(error) = object.get("error") {
-        let kind = error["kind"].as_str().filter(|k| safe_kind(k)).unwrap_or("unknown");
+        let kind = error["kind"].as_str().and_then(known_kind).unwrap_or("unknown");
         if kind == "invalid_keys" {
             let unknown: Vec<&String> = requested
                 .iter()
@@ -377,7 +377,8 @@ fn protocol(out: Captured, step: &str, requested: &[String], timeout: Duration) 
             .hint("define the key in fnox.toml for the active profile (FNOX_PROFILE), or remove the grant")
             .details(listed.iter().map(|k| json!({ "key": k, "reason": "unknown" })).collect()));
         }
-        return Err(unavailable(format!("fnox env ({step}) failed with a {kind} error (exit {})", exit_text(out.exit_code)), detail(kind))
+        let what = if kind == "unknown" { "an error stack does not recognise".to_string() } else { format!("a {kind} error") };
+        return Err(unavailable(format!("fnox env ({step}) failed with {what} (exit {})", exit_text(out.exit_code)), detail(kind))
             .hint("run `fnox env --json --describe` in the project yourself to see fnox's own message; stack never shows it because it may quote secret values"));
     }
     if out.exit_code != Some(0) {
@@ -386,9 +387,13 @@ fn protocol(out: Captured, step: &str, requested: &[String], timeout: Duration) 
     Ok(object)
 }
 
-/// fnox error kinds are short identifiers; anything else is not echoed.
-fn safe_kind(kind: &str) -> bool {
-    (1..=40).contains(&kind.len()) && kind.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+/// The fnox error kinds stack recognises: `invalid_keys` (unknown keys, `secret_missing`) and
+/// `config` (a configuration error). Only these are echoed; any other value is reported as
+/// `unknown`, since a kind is fnox's text and may carry a configured value.
+const KNOWN_KINDS: &[&str] = &["config", "invalid_keys"];
+
+fn known_kind(kind: &str) -> Option<&'static str> {
+    KNOWN_KINDS.iter().find(|k| **k == kind).copied()
 }
 
 /// What `stack doctor` reports about fnox: whether the stack lists it, whether the pinned
@@ -890,6 +895,26 @@ mod tests {
         let mut big = captured("{}", Some(0));
         big.stdout_truncated = true;
         assert_eq!(protocol(big, "keys", &keys, RESOLVE_TIMEOUT).unwrap_err().details[0]["kind"], "oversized");
+    }
+
+    #[test]
+    fn only_error_kinds_stack_recognises_are_echoed() {
+        let keys = vec!["DEPLOY_KEY".to_string()];
+        let kind_of = |kind: &str| {
+            let stdout = json!({ "schema": 1, "error": { "kind": kind, "message": "x" } }).to_string();
+            let e = protocol(captured(&stdout, Some(1)), "describe", &keys, RESOLVE_TIMEOUT).unwrap_err();
+            (e.details[0]["kind"].as_str().unwrap().to_string(), e.message)
+        };
+        let (echoed, message) = kind_of("config");
+        assert_eq!(echoed, "config");
+        assert!(message.contains("failed with a config error"), "{message}");
+        let long = "k".repeat(33);
+        for kind in ["hunter2", "qwertyuiop", "provider", "provider-timeout", "unknown", long.as_str(), "Config", "has space", "", "a.b", "naïve", "x\ny"] {
+            let (echoed, message) = kind_of(kind);
+            assert_eq!(echoed, "unknown", "{kind:?}");
+            assert!(message.contains("failed with an error stack does not recognise"), "{message}");
+            assert!(kind.is_empty() || kind == "unknown" || !message.contains(kind), "{kind:?} echoed: {message}");
+        }
     }
 
     #[test]
