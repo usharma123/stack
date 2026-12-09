@@ -69,7 +69,7 @@ const LOG_ROTATE_BYTES: u64 = 16 * 1024 * 1024;
 /// Bytes of log `stack logs` reads at most.
 pub const LOGS_LIMIT: u64 = 1024 * 1024;
 // Not temporary: read-only data compatibility, kept as long as data directories Stack 0.1.x
-// initialised can be opened (a reader of old on-disk data, as the no-mise gate allows).
+// initialised can be opened (a reader of old on-disk data).
 /// The file data directories of Stack 0.1.x (and the presets it took over) record their preset
 /// and major version in: read (see [`read_version_marker`]), never written.
 pub const VERSION_FILE: &str = ".mise-daemon-version";
@@ -359,8 +359,8 @@ impl Instance {
 /// One supervised service as commands see it: what Stack's checks and records are made from.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct DaemonStatus {
-    /// The supervisor's id for the service, where it has one (Pitchfork's qualified id for a
-    /// session an older Stack started; none for Stack's own supervisor).
+    /// The supervisor's id for the service, where it has one (the retired supervisor's qualified
+    /// id for a session an older Stack started; none for Stack's own supervisor).
     #[serde(default)]
     pub id: Option<String>,
     pub name: String,
@@ -2874,7 +2874,7 @@ fn spawn_probe(command: &str, env: &IndexMap<String, String>, cwd: &Path) -> std
 
 // ---- presets -------------------------------------------------------------------------------
 
-/// What Stack runs for each service preset (as mise 2026.10.3's presets did, so data they
+/// What Stack runs for each service preset (as the presets Stack 0.1.x used did, so data they
 /// initialised keeps working): the server, its readiness check, the signal that stops it, and
 /// whether it keeps data.
 pub struct Preset {
@@ -2904,7 +2904,7 @@ pub fn preset(name: &str) -> Option<Preset> {
     Some(Preset { name, server, stop_signal, keeps_data })
 }
 
-/// The ports mise's presets fixed besides the service's own, by role, which Stack now reserves
+/// The ports the 0.1.x presets fixed besides the service's own, by role, which Stack now reserves
 /// per checkout (as `<service>.<role>`, see [`secondary_roles`]); these are only the defaults
 /// for a service whose reservation is missing.
 fn default_secondary(role: &str) -> u16 {
@@ -2937,7 +2937,7 @@ fn role(secondary: &Secondary, preset: &str, role: &str) -> u16 {
     secondary.get(role).copied().unwrap_or_else(|| default_secondary(if preset == "spicedb" && role == "http" { "spicedb_http" } else { role }))
 }
 
-/// The connection variables a preset exports for its ports, as mise's presets did. A project's
+/// The connection variables a preset exports for its ports, as the 0.1.x presets did. A project's
 /// own `[env]` value for one of them wins.
 pub fn preset_exports(preset: &str, port: u16, secondary: &Secondary) -> Vec<(&'static str, String)> {
     let r = |name: &str| role(secondary, preset, name);
@@ -2971,7 +2971,7 @@ pub fn preset_exports(preset: &str, port: u16, secondary: &Secondary) -> Vec<(&'
 }
 
 /// How the supervisor tells a preset's server is ready. Postgres and Redis: their port, since
-/// Stack then verifies each through its protocol; the others: the check mise's presets ran,
+/// Stack then verifies each through its protocol; the others: the check the 0.1.x presets ran,
 /// against this checkout's own ports. NATS's and SpiceDB's `curl -fsS` of their health
 /// endpoint is this executable's [`HTTP_PROBE`] mode, so no `curl` is needed; it stays a
 /// command run as a probe, so the spec keeps its layout and the check its bound.
@@ -3061,7 +3061,7 @@ pub fn main_http_probe(args: &[std::ffi::OsString]) -> i32 {
     }
 }
 
-/// The server's arguments for `data_dir` and its ports, as mise's presets ran it.
+/// The server's arguments for `data_dir` and its ports, as the 0.1.x presets ran it.
 fn server_args(preset: &str, data_dir: &str, port: u16, secondary: &Secondary) -> Vec<String> {
     let s = |v: &[&str]| v.iter().map(|a| a.to_string()).collect::<Vec<_>>();
     let r = |name: &str| role(secondary, preset, name);
@@ -3171,7 +3171,7 @@ fn written_by_redis(data_dir: &Path, stored: &str, marker: &str) -> Option<Strin
     ))
 }
 
-/// Make `data_dir` hold `p`'s data for the server on PATH, as mise's presets did: a fresh
+/// Make `data_dir` hold `p`'s data for the server on PATH, as the 0.1.x presets did: a fresh
 /// directory is initialised (Postgres: a copy of the template for this server and environment
 /// under `templates`, see [`crate::pgtemplate`], else `initdb -U postgres --auth=trust`, into a
 /// sibling directory renamed into place, so a failed one leaves nothing half made) and records
@@ -3447,7 +3447,7 @@ pub fn preset_argv(preset: &str, data_dir: &Path, port: u16, pinned: Option<&str
 // ---- data directories ----------------------------------------------------------------------
 
 /// Where a preset service of the checkout at `root` keeps its data when nothing recorded one:
-/// `<state>/data/<checkout key>/<service>`, keyed by the path as mise's were, so a checkout
+/// `<state>/data/<checkout key>/<service>`, keyed by the path as 0.1.x's were, so a checkout
 /// recreated at a path finds (and moves aside) its predecessor's data.
 pub fn new_data_dir(state: &Path, root: &Path, service: &str) -> PathBuf {
     state.join("data").join(crate::state::project_key(root)).join(service)
@@ -4100,7 +4100,7 @@ mod tests {
     }
 
     #[test]
-    fn presets_export_what_mise_exported() {
+    fn presets_export_what_the_0_1_presets_exported() {
         let none = Secondary::new();
         let pg: IndexMap<_, _> = preset_exports("postgres", 25085, &none).into_iter().collect();
         assert_eq!(pg["DATABASE_URL"], "postgresql://postgres@127.0.0.1:25085/postgres");
@@ -4137,7 +4137,7 @@ mod tests {
         let p = Preset { server: Box::leak(script.to_string_lossy().into_owned().into_boxed_str()), ..p };
         let data = root.path().join("data/nats");
         let e = init_data(&p, &data, Some("3.0.1"), None).unwrap_err();
-        assert!(e.contains("is version 2.15.3, but stack.lock pins 3.0.1") && !e.contains("mise"), "{e}");
+        assert!(e.contains("is version 2.15.3, but stack.lock pins 3.0.1") && !e.contains(VERSION_FILE), "{e}");
         // The same major, another release: refused too.
         let e = init_data(&p, &data, Some("2.15.4"), None).unwrap_err();
         assert!(e.contains("is version 2.15.3, but stack.lock pins 2.15.4"), "{e}");

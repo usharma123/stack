@@ -1,21 +1,15 @@
 //! Agent skills the stack's pinned tools ship, at exactly the releases stack.lock pins.
 //!
-//! Discovery asks mise, in a scratch provider root of its own whose only configuration is the
-//! lock's pins (`[tools]`, nothing else), which releases are installed (`mise ls --json`) and
-//! which skills the active releases declare (`mise skills ls --json`). Rows for tools or
-//! versions stack.lock does not pin are ignored. Nothing is installed and nothing is written
-//! into the project; the scratch root is removed afterwards. When the provider cannot answer,
-//! every entry is `unavailable` and a `skills_unavailable` warning says why: discovery never
-//! fails the command that asked.
+//! Discovery ([`discover_native`]) runs nothing: each pinned release's entry is looked up in the
+//! store from the lock alone, and its skills are the directories holding a `SKILL.md` under the
+//! `skills_dir` its lock target names. Nothing is installed and nothing is written into the
+//! project. An entry that cannot be read is `unavailable` and a `skills_unavailable` warning
+//! says why: discovery never fails the command that asked.
 //!
-//! On Stack's own runtime ([`discover_native`]) nothing runs: each pinned release's entry is
-//! looked up in the store from the lock alone, and its skills are the directories holding a
-//! `SKILL.md` under the `skills_dir` its lock target names.
-//!
-//! Skills of a provider tool (Pitchfork, which Stack 0.1.23 and earlier pinned to run services,
-//! as a lock such a release wrote may still) are never listed by default, never returned and
-//! never linked: Pitchfork's skill teaches an agent to drive daemons directly, around stack's
-//! ownership and identity checks.
+//! Skills of a tool Stack adds for itself (origin `provider`) are never listed by default, never
+//! returned and never linked. Stack adds none now; Stack 0.1.23 and earlier added a supervisor
+//! whose skill taught an agent to drive daemons directly, around stack's ownership and identity
+//! checks.
 //!
 //! Sync (`[skills] dir`, project only) links each available skill into a directory inside the
 //! project and records what it linked in `<dir>/.stack-skills.json`. Only a symbolic link whose
@@ -925,20 +919,20 @@ mod tests {
     fn a_case_alias_is_its_real_directory_and_never_one_inside_stack_or_git() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
-        for dir in [".config/mise", ".stack/skills", ".git/skills"] {
+        for dir in [".config/tool", ".stack/skills", ".git/skills"] {
             std::fs::create_dir_all(root.join(dir)).unwrap();
         }
-        assert_eq!(real_dir(&root, Path::new(".config/mise"), false), Ok(true));
+        assert_eq!(real_dir(&root, Path::new(".config/tool"), false), Ok(true));
         // stack's own directory is a real one inside the project: only skills stay out of it.
         assert_eq!(real_dir(&root, Path::new(".stack"), false), Ok(true));
         assert!(reserved(&root, Path::new(".stack/skills")) && reserved(&root, Path::new(".git")));
-        assert!(!reserved(&root, Path::new(".config/mise")) && !reserved(&root, Path::new("a/.stack")));
+        assert!(!reserved(&root, Path::new(".config/tool")) && !reserved(&root, Path::new("a/.stack")));
         // Only where the file system ignores case do these name the directories above.
         if !root.join(".CONFIG").exists() {
             assert!(!reserved(&root, Path::new(".Stack/skills")));
             return;
         }
-        assert_eq!(real_dir(&root, Path::new(".Config/MISE"), false), Ok(true));
+        assert_eq!(real_dir(&root, Path::new(".Config/TOOL"), false), Ok(true));
         for alias in [".Stack/skills", ".GIT/skills"] {
             assert!(reserved(&root, Path::new(alias)), "{alias}");
             assert_eq!(prepare_dir(&root, Path::new(alias)).unwrap_err().0, "invalid_path", "{alias}");
@@ -948,8 +942,8 @@ mod tests {
         let fresh = fresh.path().canonicalize().unwrap();
         assert_eq!(prepare_dir(&fresh, Path::new(".Stack/skills")).unwrap_err().0, "invalid_path");
         assert!(!fresh.join(".stack").exists());
-        prepare_dir(&fresh, Path::new(".Config/mise")).unwrap();
-        assert!(fresh.join(".config/mise").is_dir());
+        prepare_dir(&fresh, Path::new(".Config/tool")).unwrap();
+        assert!(fresh.join(".config/tool").is_dir());
     }
 
     #[test]
@@ -987,7 +981,7 @@ mod tests {
         let root = dir.path().join("app");
         let store = dir.path().join("store");
         std::fs::create_dir_all(&root).unwrap();
-        for n in ["a", "b", "c", "pitchfork"] {
+        for n in ["a", "b", "c", "supervisor"] {
             std::fs::create_dir_all(store.join(n)).unwrap();
         }
         let root = root.canonicalize().unwrap();
@@ -1014,7 +1008,7 @@ mod tests {
         let d = discovery(vec![
             available("fnox", "a", &p.store.join("a"), "project"),
             available("mbx", "b", &p.store.join("b"), "bundle:rust-mbx"),
-            available("pitchfork", "pitchfork", &p.store.join("pitchfork"), "provider"),
+            available("supervisor", "supervisor", &p.store.join("supervisor"), "provider"),
         ]);
         let dir = Path::new(".claude/skills");
         let r = sync(&p.root, dir, &d);
@@ -1022,7 +1016,7 @@ mod tests {
         assert!(r.warnings.is_empty(), "{r:?}");
         let skills = p.root.join(dir);
         assert_eq!(std::fs::read_link(skills.join("a")).unwrap(), p.store.join("a"));
-        assert!(std::fs::symlink_metadata(skills.join("pitchfork")).is_err(), "provider skill linked");
+        assert!(std::fs::symlink_metadata(skills.join("supervisor")).is_err(), "provider skill linked");
         assert_eq!(registry(&p, ".claude/skills").keys().collect::<Vec<_>>(), ["a", "b"]);
         let again = sync(&p.root, dir, &d);
         assert!(again.linked.is_empty() && again.pruned.is_empty());

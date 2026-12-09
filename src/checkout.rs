@@ -1,8 +1,7 @@
 //! Which directory a checkout is, beyond its path.
 //!
 //! Agents delete worktrees and create new ones at the same path all the time, and everything
-//! keyed by path alone (mise's daemon state, so each preset's data) would pass from one to the
-//! next. A checkout's token is derived from its path together with the directory's device,
+//! keyed by path alone (a preset's data directory, say) would pass from one to the next. A checkout's token is derived from its path together with the directory's device,
 //! inode and, where the filesystem records one, creation time: the same directory always has
 //! the same token, across restarts and without any state of its own, and a directory recreated
 //! at that path has another. Filesystems without creation times can reuse an inode, so there a

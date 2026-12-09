@@ -1,7 +1,7 @@
 //! Machine-wide record of the data directories this machine's checkouts' services used.
 //!
-//! mise keeps a service's data under its own state directory, keyed by the project's path, and
-//! nothing removes it when a checkout is deleted. `up` records each service's data directory
+//! A preset service's data directory is keyed by the project's path, and nothing removes it
+//! when a checkout is deleted. `up` records each service's data directory
 //! here with the checkout's token (see [`crate::checkout`]), which it also writes beside the
 //! directory as its marker. `stack gc` reports the data of checkouts that are gone, and removes
 //! it only when asked (`--reclaim-data`) and only while the directory still carries the marker
@@ -60,12 +60,15 @@ impl Entry {
 }
 
 /// A service's supervisor identity: Stack's supervisor directory and the service's name, or,
-/// for data an older Stack recorded, the Pitchfork binary, its state directory and the daemon id.
+/// for data an older Stack recorded, the retired supervisor's binary, its state directory and
+/// the daemon id.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Supervisor {
-    /// Empty for Stack's own supervisor (older releases require the field).
-    #[serde(default, with = "crate::state::required_path")]
-    pub pitchfork: Option<PathBuf>,
+    // TEMPORARY: read-only, removed in 0.3.0 with the field of data records this old.
+    /// The retired supervisor's binary; empty for Stack's own supervisor (older releases
+    /// require the field).
+    #[serde(default, rename = "pitchfork", with = "crate::state::required_path")]
+    pub retired_binary: Option<PathBuf>,
     pub state_dir: PathBuf,
     pub id: String,
 }
@@ -1222,7 +1225,7 @@ pub(crate) mod tests {
         let root = tempfile::tempdir().unwrap();
         let real = root.path().join("real");
         std::fs::create_dir(&real).unwrap();
-        // Recorded through an alias that was already there, as mise names `/tmp/...` on macOS.
+        // Recorded through an alias that was already there, as `/tmp/...` is on macOS.
         std::os::unix::fs::symlink(&real, root.path().join("alias")).unwrap();
         let (_, entry) = recorded(&root.path().join("alias"));
         assert!(entry.location.as_ref().unwrap().starts_with(real.canonicalize().unwrap()));

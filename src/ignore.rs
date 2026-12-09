@@ -4,8 +4,8 @@
 //! `<skills dir>/.gitignore` names `.stack-skills.json` and each link stack recorded there;
 //! `.stack/.gitignore` ignores everything in `.stack/`. Each names itself too, so it never shows
 //! up as untracked, and each holds exact paths, so nothing else in those directories (a skill of
-//! the user's) is ignored. A tracked file stays tracked. (The `.config/mise/.gitignore` Stack
-//! 0.1.x wrote is removed by `stack compile`, see
+//! the user's) is ignored. A tracked file stays tracked. (The `.gitignore` Stack 0.1.x wrote
+//! beside its generated tool configuration is removed by `stack compile`, see
 //! [`crate::runtime::compile::remove_generated_provider_files`].)
 //!
 //! A `.gitignore` covers its own checkout only. `info/exclude` cannot: git reads one for the

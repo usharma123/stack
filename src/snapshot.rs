@@ -1,7 +1,7 @@
 //! Snapshots of service data directories, shared by every checkout of a project.
 //!
-//! mise's Postgres and Redis presets keep each checkout's data in a directory under mise's
-//! state, which `mise daemons --json` reports, before the first start included. Neither server
+//! The Postgres and Redis presets keep each checkout's data in a directory of its own, which
+//! the supervisor reports, before the first start included. Neither server
 //! stores that path inside the directory: Postgres gets it from `-D` and Redis from `--dir` on
 //! the command line, and Stack's instance check compares what the server reports against what
 //! the supervisor reports for this checkout. A copy placed at another checkout's path therefore

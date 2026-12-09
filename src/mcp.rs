@@ -1912,23 +1912,12 @@ mod tests {
     fn a_cancelled_mcp_exec_with_up_warns_once_on_stderr_when_setup_cleanup_is_unconfirmed() {
         use std::fs::OpenOptions;
         use std::io::{BufRead, BufReader, Read, Write};
-        use std::os::unix::fs::PermissionsExt;
         use std::process::{Command, Stdio};
         use std::sync::mpsc;
 
         let dir = tempfile::tempdir().unwrap();
-        let bin_dir = dir.path().join("bin");
         let app_dir = dir.path().join("app");
-        std::fs::create_dir_all(&bin_dir).unwrap();
         std::fs::create_dir_all(&app_dir).unwrap();
-
-        let fake_mise = bin_dir.join("mise");
-        std::fs::write(
-            &fake_mise,
-            "#!/bin/sh\ncase \"$1\" in\n  trust) exit 0 ;;\n  ls) echo '{}' ;;\n  env) printf '{\"PATH\":\"%s\"}\\n' \"$PATH\" ;;\n  *) exit 0 ;;\nesac\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake_mise, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let ready_fifo = dir.path().join("ready.fifo");
         let release_fifo = dir.path().join("release.fifo");
@@ -2050,7 +2039,6 @@ mod tests {
                 }
             }
         }
-        let path_env = format!("{}:{}", bin_dir.display(), std::env::var("PATH").unwrap_or_default());
         let server = Command::new(std::env::current_exe().unwrap())
             .args([
                 "mcp::tests::cancelled_mcp_exec_with_up_server_child",
@@ -2060,11 +2048,8 @@ mod tests {
                 "--nocapture",
             ])
             .env("STACK_TEST_CANCELLED_SETUP_SERVER", "1")
-            .env("PATH", path_env)
             .env("STACK_STATE_DIR", dir.path().join("state"))
             .env("STACK_CACHE_DIR", dir.path().join("cache"))
-            .env("MISE_STATE_DIR", dir.path().join("mise-state"))
-            .env("PITCHFORK_STATE_DIR", dir.path().join("pfs"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
