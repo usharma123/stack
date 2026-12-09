@@ -12,7 +12,7 @@ use stack::source::Mode;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 #[path = "support/native.rs"]
@@ -29,6 +29,10 @@ const SENTINELS: &[&str] = &["leak-sentinel-deploy-0001", "leak-sentinel-sentry-
 /// Held by each scenario throughout: each sets this process's environment, which nothing else
 /// may read while it changes.
 static SERIAL: Mutex<()> = Mutex::new(());
+
+/// This process's PATH before any scenario changed it, for the default path's fake provider and
+/// Python whichever scenario ran first.
+static HOST_PATH: OnceLock<Option<std::ffi::OsString>> = OnceLock::new();
 
 fn write_exe(path: &Path, script: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -115,6 +119,7 @@ both_runtimes! {
 
 fn a_saved_task_plan_runs_its_planned_definition_and_grant_after_a_later_compile(runtime: Runtime) {
     let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let host_path = HOST_PATH.get_or_init(|| std::env::var_os("PATH"));
     let (dir, sandbox) = if runtime.is_native() { (None, Some(Sandbox::serving(vec![fnox_tool()]))) } else { (Some(tempfile::tempdir().unwrap()), None) };
     let fixture = match (&dir, &sandbox) {
         (Some(dir), _) => dir.path().canonicalize().unwrap(),
@@ -129,6 +134,9 @@ fn a_saved_task_plan_runs_its_planned_definition_and_grant_after_a_later_compile
         std::env::set_var("STACK_TEST_ARTIFACT_ORIGIN", sandbox.server().origin());
         std::env::set_var("NATIVE_SENTINEL_LOG", fixture.join("sentinel.log"));
     } else {
+        if let Some(path) = host_path {
+            std::env::set_var("PATH", path);
+        }
         write_exe(&fixture.join("bin/mise"), FAKE_MISE);
         let install = fixture.join("installs/fnox/1.39.0");
         write_exe(&install.join("fnox"), FAKE_FNOX);
