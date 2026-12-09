@@ -23,8 +23,9 @@ jobs:
         timeout-minutes: 5
       - run: tests/e2e/no-mise-tripwire/self-test.sh
         timeout-minutes: 5
-      # The whole-tree gate on this commit: every occurrence of a retired tool's name is accounted for.
-      - run: verification/no-mise/gate.sh
+      # The whole-tree gate on this commit: every occurrence of a retired tool's name is accounted
+      # for, and every allow-list entry still disposes of exactly what it names.
+      - run: verification/no-mise/gate.sh --enforce
         timeout-minutes: 2
   dependencies:
     name: Dependency policy

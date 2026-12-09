@@ -96,7 +96,7 @@ test('lint runs the retired-tool gate and both self-tests; services runs every t
   for (const script of [`${gate}/self-test.sh`, `${tripwire}/self-test.sh`]) {
     assert.ok(runs.includes(script), `lint does not run ${script}`);
   }
-  assert.ok(runs.some(r => r === `${gate}/gate.sh` || r === `${gate}/gate.sh --enforce`), 'lint does not run the gate');
+  assert.ok(runs.includes(`${gate}/gate.sh --enforce`), 'lint does not enforce the gate');
   const services = jobs(workflows['validate.yml']).find(j => j.name === 'services').text;
   assert.ok(runScripts(services).some(r => r.text.trim() === `${tripwire}/run.sh --network dist-bin/stack`),
     'services does not run every tripwire scenario against the packaged binary');
