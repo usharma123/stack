@@ -12,17 +12,48 @@
 # On exit every fixture checkout is brought down; STACK_E2E_CLEANUP_SECONDS (default 60) bounds
 # each command that does so. One that stalls is stopped, its output shown and kept in the work
 # directory, and the run fails.
+#
+# tests/e2e/native-shards.sh runs two of these at once, one Stack state between them, and sets:
+#   STACK_E2E_STATE_DIR  the shared Stack state directory, instead of one in the work directory;
+#   STACK_E2E_WORK_DIR   an existing work directory to use instead of a new one, left in place
+#                        (the caller removes it once neither shard can need it);
+#   STACK_E2E_GATE       a directory both shards coordinate through, and STACK_E2E_GATE_ROLE:
+#                        `lead` runs each scenario named in STACK_E2E_EXCLUSIVE only while the
+#                        `follow` shard is between scenarios or finished, and `follow` starts a
+#                        scenario only while the lead runs none of those. Port 5432 is then
+#                        checked only by the shard that runs scenario 2.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 binary="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
 shift
 command -v mise >/dev/null || { echo 'mise is not on PATH' >&2; exit 2; }
 command -v jq >/dev/null || { echo 'jq is not on PATH' >&2; exit 2; }
-if (exec 3<>/dev/tcp/127.0.0.1/5432) 2>/dev/null; then
+scenarios=("$@")
+if [ ${#scenarios[@]} -eq 0 ]; then
+  for t in "$root"/tests/e2e/[0-9]*-*.sh; do scenarios+=("$(basename "$t" .sh)"); done
+fi
+gate=${STACK_E2E_GATE:-} gate_role=${STACK_E2E_GATE_ROLE:-}
+case "$gate_role" in
+  '') [ -z "$gate" ] || { echo 'STACK_E2E_GATE needs STACK_E2E_GATE_ROLE' >&2; exit 2; } ;;
+  lead|follow) [ -d "$gate" ] || { echo "STACK_E2E_GATE is not a directory: '$gate'" >&2; exit 2; } ;;
+  *) echo "STACK_E2E_GATE_ROLE is lead or follow, not '$gate_role'" >&2; exit 2 ;;
+esac
+check_5432=true
+if [ -n "$gate_role" ]; then
+  check_5432=false
+  for name in ${scenarios[@]+"${scenarios[@]}"}; do
+    if [[ "$name" == 2-* ]]; then check_5432=true; fi
+  done
+fi
+if [ "$check_5432" = true ] && (exec 3<>/dev/tcp/127.0.0.1/5432) 2>/dev/null; then
   echo 'port 5432 is in use; scenario 2 starts its own foreign server there' >&2
   exit 2
 fi
-work=$(mktemp -d /tmp/se2e.XXXXXX)
+if [ -n "${STACK_E2E_WORK_DIR:-}" ]; then
+  work=$STACK_E2E_WORK_DIR own_work=false
+else
+  work=$(mktemp -d /tmp/se2e.XXXXXX) own_work=true
+fi
 work=$(cd "$work" && pwd -P)
 mkdir -p "$work/bin" "$work/h" "$work/srv" "$work/w" "$work/t"
 ln -s "$binary" "$work/bin/stack"
@@ -34,7 +65,7 @@ for variable in $(compgen -e); do
     MISE_*|__MISE*|PITCHFORK_*|GIT_*|STACK_STATE_DIR|STACK_CACHE_DIR) unset "$variable" ;;
   esac
 done
-export STACK_STATE_DIR="$work/state" STACK_CACHE_DIR="$work/cache" PITCHFORK_STATE_DIR="$work/pf"
+export STACK_STATE_DIR="${STACK_E2E_STATE_DIR:-$work/state}" STACK_CACHE_DIR="$work/cache" PITCHFORK_STATE_DIR="$work/pf"
 # Stack no longer runs services under Pitchfork; its state stays isolated in case a fixture pins
 # it. Pitchfork registers projects in its config directory; name it rather than rely on HOME.
 export PITCHFORK_CONFIG_DIR="$work/h/.config/pitchfork"
@@ -81,10 +112,39 @@ bounded() {
   done
   wait "$pid"
 }
+# The gate (see the top of this file). The lead marks `hold`, then waits for `idle` (the
+# follower is between scenarios) or `done`; the follower removes `idle`, then starts a scenario
+# only if it finds no `hold`, else marks `idle` and waits for `hold` to go. Each looks for the
+# other's mark only after changing its own, so they never both go ahead.
+gate_enter() {
+  case "$gate_role" in
+    lead)
+      case " ${STACK_E2E_EXCLUSIVE:-} " in *" $1 "*) ;; *) return 0 ;; esac
+      : >"$gate/hold"
+      if [ ! -e "$gate/idle" ] && [ ! -e "$gate/done" ]; then echo "=== $1: waiting for the other shard to pause"; fi
+      until [ -e "$gate/idle" ] || [ -e "$gate/done" ]; do sleep 0.1; done ;;
+    follow)
+      while :; do
+        rm -f "$gate/idle"
+        [ -e "$gate/hold" ] || break
+        : >"$gate/idle"
+        echo "=== $1: paused while the other shard runs a scenario alone"
+        while [ -e "$gate/hold" ]; do sleep 0.1; done
+      done ;;
+  esac
+}
+gate_leave() {
+  if [ "$gate_role" = lead ]; then rm -f "$gate/hold"; fi
+}
 # shellcheck disable=SC2329 # Invoked by the EXIT trap below.
 cleanup() {
   status=$?
   local supervisor app lookup
+  # From here this shard starts no scenario.
+  case "$gate_role" in
+    lead) rm -f "$gate/hold" ;;
+    follow) : >"$gate/done" ;;
+  esac
   # A command that fails is ignored, as before; one that stalls fails the run.
   for app in "$work"/w/*/; do
     [ -f "$app/stack.toml" ] || continue
@@ -111,16 +171,13 @@ cleanup() {
       bounded "$work/cleanup-pitchfork.out" env PITCHFORK_STATE_DIR="$work/pf" "$supervisor" supervisor stop \
         || if [ $? -eq 124 ]; then status=1; fi ;;
   esac
-  if [ "$status" -eq 0 ] && [ -z "${STACK_E2E_KEEP:-}" ]; then rm -rf "$work"; else echo "work dir kept: $work" >&2; fi
+  if [ "$own_work" = false ]; then :
+  elif [ "$status" -eq 0 ] && [ -z "${STACK_E2E_KEEP:-}" ]; then rm -rf "$work"; else echo "work dir kept: $work" >&2; fi
   exit "$status"
 }
 trap cleanup EXIT
 { "$binary" --version; mise --version 2>/dev/null | head -1; uname -sm; } >"$work/versions.txt"
 cat "$work/versions.txt"
-scenarios=("$@")
-if [ ${#scenarios[@]} -eq 0 ]; then
-  for t in "$root"/tests/e2e/[0-9]*-*.sh; do scenarios+=("$(basename "$t" .sh)"); done
-fi
 failed=0
 for name in "${scenarios[@]}"; do
   if [[ "$name" == 5-* && -z "${STACK_E2E_REGISTRY:-}" ]]; then
@@ -128,9 +185,11 @@ for name in "${scenarios[@]}"; do
     printf '{"scenario":"%s","result":"skipped","reason":"no OCI registry"}\n' "$name" >>"$results"
     continue
   fi
+  gate_enter "$name"
   echo "=== $name"
   start=$(date +%s)
   if bash "$root/tests/e2e/$name.sh"; then result=passed; else result=failed; failed=1; fi
+  gate_leave
   printf '{"scenario":"%s","result":"%s","seconds":%s}\n' "$name" "$result" "$(( $(date +%s) - start ))" >>"$results"
   if [ -n "${STACK_E2E_EVIDENCE:-}" ]; then
     mkdir -p "$STACK_E2E_EVIDENCE/$name"
