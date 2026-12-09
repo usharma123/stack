@@ -1,6 +1,11 @@
 //! Init tasks and snapshots, against the fake mise (tests/fakes/mise.sh), Stack running the
 //! init tasks' bodies itself, and a fake `psql` that reports the data directory the supervisor started the server with (as
 //! Postgres reports `-D`).
+//!
+//! The scenarios listed in `both_runtimes!` also run on Stack's own runtime (see
+//! `tests/support/native.rs`). The rest stay on the default path: they compose a `postgres` or
+//! `redis` preset, which native compile refuses (`tool_unsupported`), and snapshots copy those
+//! presets' data directories.
 #![cfg(unix)]
 
 use serde_json::{json, Value};
@@ -10,6 +15,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use tempfile::TempDir;
 
+use native::{Runtime, Sandbox};
+
+#[path = "support/native.rs"]
+mod native;
 #[path = "support/python.rs"]
 mod python;
 #[path = "support/servers.rs"]
@@ -34,7 +43,12 @@ services = ["db"]
 "#;
 
 struct Fixture {
-    dir: TempDir,
+    /// The default path's directory, removed with the fixture.
+    _dir: Option<TempDir>,
+    /// The native path's sandbox (which holds the directory).
+    sandbox: Option<Sandbox>,
+    /// Everything the fixture writes is under it: `repo/`, `state/`, `tasks.log`.
+    root: PathBuf,
     /// Each checkout's directory, by the name a test gives it (see `env_for`).
     roots: std::cell::RefCell<std::collections::HashMap<String, PathBuf>>,
 }
@@ -45,10 +59,14 @@ fn write_exe(path: &Path, text: &str) {
 }
 
 fn git(dir: &Path, args: &[&str]) {
+    // No global or system configuration and no hooks: nothing of the developer's runs or
+    // writes outside the fixture.
     let out = Command::new("git")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .arg("-C")
         .arg(dir)
-        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "init.defaultBranch=main"])
+        .args(["-c", "core.hooksPath=/dev/null", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "init.defaultBranch=main"])
         .args(args)
         .output()
         .unwrap();
@@ -65,45 +83,74 @@ impl Fixture {
         Self::new_in(stack, None)
     }
 
+    /// [`Fixture::new`] on `runtime`: natively, a [`Sandbox`] in place of the fake provider and
+    /// servers.
+    fn on(runtime: Runtime, stack: &str) -> Self {
+        match runtime {
+            Runtime::Default => Self::new(stack),
+            Runtime::Native => {
+                let sandbox = Sandbox::new();
+                let root = sandbox.work().to_path_buf();
+                Self::finish(None, Some(sandbox), root, stack)
+            }
+        }
+    }
+
     /// As [`Fixture::new`], with everything (state, data, snapshots) under `parent` when given.
     fn new_in(stack: &str, parent: Option<&Path>) -> Self {
         let dir = match parent {
             Some(parent) => tempfile::tempdir_in(parent).unwrap(),
             None => tempfile::tempdir().unwrap(),
         };
-        let root = dir.path();
+        let root = dir.path().to_path_buf();
         fs::create_dir(root.join("bin")).unwrap();
         write_exe(&root.join("bin/mise"), FAKE_MISE);
         servers::install(&root.join("bin"));
         // Knows no daemon by id, as once the fake supervisor stopped it.
         write_exe(&root.join("bin/pitchfork"), "#!/bin/sh\ncase \"$1 $2\" in 'status --json') echo 'daemon not found' >&2; exit 1 ;; esac\nexit 0\n");
         fs::write(root.join("daemons.json"), "[]").unwrap();
+        Self::finish(Some(dir), None, root, stack)
+    }
+
+    fn finish(dir: Option<TempDir>, sandbox: Option<Sandbox>, root: PathBuf, stack: &str) -> Self {
         fs::create_dir(root.join("repo")).unwrap();
         fs::write(root.join("repo/stack.toml"), stack).unwrap();
         git(&root.join("repo"), &["init", "-q"]);
         git(&root.join("repo"), &["add", "stack.toml"]);
         git(&root.join("repo"), &["commit", "-q", "-m", "stack"]);
-        let fixture = Self { dir, roots: Default::default() };
+        let fixture = Self { _dir: dir, sandbox, root, roots: Default::default() };
         fixture.env_for(&fixture.repo(), None);
         fixture
     }
 
     fn repo(&self) -> PathBuf {
-        self.dir.path().join("repo")
+        self.root.join("repo")
+    }
+
+    /// Natively, nothing of the default path's ran or was written.
+    fn assert_untouched(&self) {
+        if let Some(sandbox) = &self.sandbox {
+            sandbox.assert_untouched();
+        }
     }
 
     fn command(&self, at: &Path, args: &[&str]) -> Command {
+        if let Some(sandbox) = &self.sandbox {
+            let mut command = sandbox.command_at(at, args);
+            command.env("REVIEW_PYTHON", python::python());
+            return command;
+        }
         // `STACK_TEST_BINARY` runs a packaged binary in place of this build's.
         let binary = std::env::var_os("STACK_TEST_BINARY").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_stack")));
         let mut command = Command::new(binary);
         command
             .args(["-C", at.to_str().unwrap()])
             .args(args)
-            .env("PATH", format!("{}:{}", self.dir.path().join("bin").display(), std::env::var("PATH").unwrap()))
-            .env("REVIEW_FIXTURE", self.dir.path())
+            .env("PATH", format!("{}:{}", self.root.join("bin").display(), std::env::var("PATH").unwrap()))
+            .env("REVIEW_FIXTURE", &self.root)
             .env("REVIEW_PYTHON", python::python())
-            .env("STACK_STATE_DIR", self.dir.path().join("state"))
-            .env("STACK_CACHE_DIR", self.dir.path().join("cache"));
+            .env("STACK_STATE_DIR", self.root.join("state"))
+            .env("STACK_CACHE_DIR", self.root.join("cache"));
         command
     }
 
@@ -122,12 +169,19 @@ impl Fixture {
     /// Where Stack keeps `db`'s data for `checkout` (see `env_for`).
     fn data_dir(&self, checkout: &str) -> PathBuf {
         let root = self.roots.borrow()[checkout].clone();
-        self.dir.path().join("state/data").join(stack::state::project_key(&root)).join("db")
+        self.root.join("state/data").join(stack::state::project_key(&root)).join("db")
     }
 
     /// What the provider reports for `checkout`: its data directory, its port, its env.
+    /// Natively there is no provider to answer: only the checkout's directory is recorded.
     fn env_for(&self, at: &Path, checkout: Option<&str>) {
-        let mut env = json!({ "PATH": format!("{}:{}", self.dir.path().join("bin").display(), std::env::var("PATH").unwrap()) });
+        if self.sandbox.is_some() {
+            if let Some(checkout) = checkout {
+                self.roots.borrow_mut().insert(checkout.to_string(), at.canonicalize().unwrap());
+            }
+            return;
+        }
+        let mut env = json!({ "PATH": format!("{}:{}", self.root.join("bin").display(), std::env::var("PATH").unwrap()) });
         if let Some(checkout) = checkout {
             let ports = self.ok(at, &["inspect"])["ports"].clone();
             let port = ports["db"].as_u64().unwrap();
@@ -139,11 +193,11 @@ impl Fixture {
             env["DATABASE_URL"] = json!(format!("postgresql://postgres@127.0.0.1:{port}/postgres"));
             env["DB_DATA"] = json!(data);
         }
-        fs::write(self.dir.path().join("env.json"), env.to_string()).unwrap();
+        fs::write(self.root.join("env.json"), env.to_string()).unwrap();
     }
 
     fn tasks_log(&self) -> String {
-        fs::read_to_string(self.dir.path().join("tasks.log")).unwrap_or_default()
+        fs::read_to_string(self.root.join("tasks.log")).unwrap_or_default()
     }
 
     fn applied(&self, checkout: &str) -> String {
@@ -159,7 +213,7 @@ fn init_runs_once_per_data_directory_and_resumes_after_a_failure() {
     f.env_for(&a, Some("A"));
 
     // A failing init task fails `up`, leaves the services running and records where it stopped.
-    fs::write(f.dir.path().join("fail-seed"), "").unwrap();
+    fs::write(f.root.join("fail-seed"), "").unwrap();
     let failed = f.json(&a, &["up"]);
     let error = &failed["error"];
     assert_eq!(error["code"], "init_failed", "{failed}");
@@ -173,7 +227,7 @@ fn init_runs_once_per_data_directory_and_resumes_after_a_failure() {
     assert_eq!(f.applied("A"), "migrate\n");
 
     // The retry resumes from the failed task.
-    fs::remove_file(f.dir.path().join("fail-seed")).unwrap();
+    fs::remove_file(f.root.join("fail-seed")).unwrap();
     let up = f.ok(&a, &["up"]);
     assert_eq!(up["init"]["db"], json!({ "status": "done", "ran": ["seed"], "resumed_after": ["migrate"] }), "{up}");
     assert_eq!(f.applied("A"), "migrate\nseed\n");
@@ -293,12 +347,12 @@ fn snapshots_seed_a_worktree_without_running_init() {
     assert!(publish == "exchange" || publish == "rename", "{forced}");
     #[cfg(target_os = "macos")]
     assert_eq!(publish, "exchange", "APFS swaps directories: {forced}");
-    let store: Vec<String> = fs::read_dir(f.dir.path().join("state/snapshots")).unwrap().flatten().filter(|e| e.path().is_dir()).flat_map(|e| fs::read_dir(e.path()).unwrap().flatten().map(|e| e.file_name().into_string().unwrap())).collect();
+    let store: Vec<String> = fs::read_dir(f.root.join("state/snapshots")).unwrap().flatten().filter(|e| e.path().is_dir()).flat_map(|e| fs::read_dir(e.path()).unwrap().flatten().map(|e| e.file_name().into_string().unwrap())).collect();
     assert_eq!(store, ["base"], "nothing staged is left: {store:?}");
     f.ok(&a, &["down"]);
 
     // A new worktree of the same repository starts from it instead of running init.
-    let b = f.dir.path().join("wt");
+    let b = f.root.join("wt");
     git(&a, &["worktree", "add", "-q", b.to_str().unwrap()]);
     f.ok(&b, &["compile"]);
     let list = f.ok(&b, &["snapshot", "list"]);
@@ -399,6 +453,9 @@ fn snapshots_refuse_another_major_version_and_unsupported_services() {
     assert_eq!(up["error"]["code"], "snapshot_incompatible", "{up}");
 }
 
+/// Default path only: its refusals (`init_invalid`, `conflict`) come before native compile
+/// looks at the `postgres` preset, but each `inspect` that succeeds composes that preset, which
+/// native compile refuses (`tool_unsupported`).
 #[test]
 fn init_lists_are_validated_composed_and_shown_with_their_origin() {
     let f = Fixture::new("[services.db]\npreset = 'postgres'\ninit = ['nope']\n");
@@ -424,9 +481,9 @@ fn init_lists_are_validated_composed_and_shown_with_their_origin() {
 
     // A bundle declares a service with its init; the project adds nothing but an init-only
     // table for another service, and must override to change the bundle's list.
-    fs::create_dir(f.dir.path().join("bundle")).unwrap();
+    fs::create_dir(f.root.join("bundle")).unwrap();
     fs::write(
-        f.dir.path().join("bundle/bundle.toml"),
+        f.root.join("bundle/bundle.toml"),
         "[bundle]\nname = 'pg'\n[services.db]\npreset = 'postgres'\nversion = '17'\ninit = ['migrate']\n[services.cache]\npreset = 'redis'\n[tasks.migrate]\nrun = 'true'\nservices = ['db']\n[tasks.warm]\nrun = 'true'\n",
     )
     .unwrap();
@@ -450,10 +507,14 @@ fn init_lists_are_validated_composed_and_shown_with_their_origin() {
     assert_eq!(f.json(&f.repo(), &["inspect"])["error"]["code"], "init_invalid");
 }
 
-#[test]
-fn a_service_without_a_data_directory_runs_init_once_per_checkout() {
+both_runtimes! {
+    a_service_without_a_data_directory_runs_init_once_per_checkout,
+    mcp_exposes_snapshots_and_init_options,
+}
+
+fn a_service_without_a_data_directory_runs_init_once_per_checkout(runtime: Runtime) {
     let listen = r#"exec "$REVIEW_PYTHON" -c 'import os,socket,time; s=socket.socket(); s.bind(("127.0.0.1", int(os.environ["PORT"]))); s.listen(); time.sleep(600)'"#;
-    let f = Fixture::new(&format!("[services.web]\nrun = '''{listen}'''\ninit = ['setup']\n[tasks.setup]\nrun = 'echo setup >> \"$REVIEW_FIXTURE/tasks.log\"'\n"));
+    let f = Fixture::on(runtime, &format!("[services.web]\nrun = '''{listen}'''\ninit = ['setup']\n[tasks.setup]\nrun = 'echo setup >> \"$REVIEW_FIXTURE/tasks.log\"'\n"));
     let a = f.repo();
     f.ok(&a, &["compile"]);
     assert_eq!(f.ok(&a, &["up"])["init"]["web"]["ran"], json!(["setup"]));
@@ -466,18 +527,23 @@ fn a_service_without_a_data_directory_runs_init_once_per_checkout() {
     assert_eq!(f.ok(&a, &["up", "--reinit", "web"])["init"]["web"]["ran"], json!(["setup"]));
     assert_eq!(f.tasks_log(), "setup\nsetup\n");
     f.ok(&a, &["down"]);
+    f.assert_untouched();
 }
 
-#[test]
-fn mcp_exposes_snapshots_and_init_options() {
-    let f = Fixture::new(STACK);
+fn mcp_exposes_snapshots_and_init_options(runtime: Runtime) {
+    let f = Fixture::on(runtime, STACK);
     let repo = f.repo();
+    // A second checkout with no presets and no tools, compiled through the same session.
+    let plain = f.root.join("plain");
+    fs::create_dir(&plain).unwrap();
+    fs::write(plain.join("stack.toml"), "[tasks.t]\nrun = 'true'\nservices = []\n").unwrap();
     let calls = [
         json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}),
         json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
         json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"stack_snapshot_list","arguments":{"dir":repo}}}),
         json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"stack_up","arguments":{"dir":repo,"no_init":true,"reinit":["db"]}}}),
         json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"stack_snapshot_restore","arguments":{"dir":repo,"name":"none"}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"stack_compile","arguments":{"dir":plain}}}),
     ];
     let input: String = calls.iter().map(|c| format!("{c}\n")).collect();
     let mut child = f.command(&repo, &["mcp"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
@@ -494,6 +560,20 @@ fn mcp_exposes_snapshots_and_init_options() {
     assert_eq!(by_id(2)["structuredContent"]["data"]["project"]["kind"], "git");
     assert_eq!(by_id(3)["structuredContent"]["error"]["code"], "usage");
     assert_eq!(by_id(4)["structuredContent"]["error"]["code"], "snapshot_not_found");
+    // The session runs on the runtime the variant names: only the native path reports the
+    // `native` provider and writes a version 4 lock, so a lost `STACK_RUNTIME` fails here.
+    let compiled = by_id(5)["structuredContent"].clone();
+    assert_eq!(compiled["ok"], true, "{compiled}");
+    let lock = fs::read_to_string(plain.join("stack.lock")).unwrap();
+    let version_4 = lock.lines().any(|l| l.trim() == "version = 4");
+    if runtime.is_native() {
+        assert_eq!(compiled["data"]["provider"], "native", "{compiled}");
+        assert!(version_4, "{lock}");
+    } else {
+        assert_ne!(compiled["data"]["provider"], "native", "{compiled}");
+        assert!(!version_4, "{lock}");
+    }
+    f.assert_untouched();
 }
 
 /// `STACK` with a Redis service beside Postgres: two snapshotted services.
@@ -510,11 +590,11 @@ impl Fixture {
     /// The restore journal of `checkout` (see `snapshot::restore_services`).
     fn journal(&self, checkout: &str) -> PathBuf {
         let root = self.roots.borrow()[checkout].clone();
-        self.dir.path().join("state/init").join(format!("{}.restore.json", stack::state::project_key(&root)))
+        self.root.join("state/init").join(format!("{}.restore.json", stack::state::project_key(&root)))
     }
 
     fn snapshot_dir(&self, name: &str) -> PathBuf {
-        let store = self.dir.path().join("state/snapshots");
+        let store = self.root.join("state/snapshots");
         fs::read_dir(&store).unwrap().flatten().map(|e| e.path()).find(|p| p.is_dir()).unwrap().join(name)
     }
 }
@@ -531,7 +611,7 @@ fn restored_data_resumes_init_where_the_snapshot_stopped() {
     let a = f.repo();
     f.ok(&a, &["compile"]);
     f.env_for(&a, Some("A"));
-    fs::write(f.dir.path().join("fail-seed"), "").unwrap();
+    fs::write(f.root.join("fail-seed"), "").unwrap();
     assert_eq!(f.json(&a, &["up"])["error"]["code"], "init_failed");
     assert_eq!(f.applied("A"), "migrate\n");
     // Saved with init failed after `migrate`: the snapshot records where it stopped.
@@ -542,10 +622,10 @@ fn restored_data_resumes_init_where_the_snapshot_stopped() {
     assert_eq!(db["init_resume"]["completed"][0]["task"], "migrate", "{saved}");
     assert_eq!(db["init_resume"]["failed_task"], "seed", "{saved}");
     f.ok(&a, &["down"]);
-    fs::remove_file(f.dir.path().join("fail-seed")).unwrap();
+    fs::remove_file(f.root.join("fail-seed")).unwrap();
 
     // Restored, `up` resumes from the failed task, exactly as the source checkout would.
-    let b = f.dir.path().join("wt");
+    let b = f.root.join("wt");
     git(&a, &["worktree", "add", "-q", b.to_str().unwrap()]);
     f.ok(&b, &["compile"]);
     f.env_for(&b, Some("B"));
@@ -743,8 +823,8 @@ fn a_committed_restore_whose_copy_vanished_is_never_recorded() {
     f.env_for(&a, Some("A"));
     f.ok(&a, &["up"]);
     f.ok(&a, &["down"]);
-    let markers = || fs::read_to_string(f.dir.path().join("state/init").join(format!("{}.json", stack::state::project_key(&f.roots.borrow()["A"])))).unwrap_or_default();
-    let ledger = || fs::read_to_string(f.dir.path().join("state/data.json")).unwrap();
+    let markers = || fs::read_to_string(f.root.join("state/init").join(format!("{}.json", stack::state::project_key(&f.roots.borrow()["A"])))).unwrap_or_default();
+    let ledger = || fs::read_to_string(f.root.join("state/data.json")).unwrap();
     let (markers_before, ledger_before) = (markers(), ledger());
     // As a committed restore whose recording was interrupted leaves it, but the restored copy
     // is no longer at db's place: what is there is the data that was there before the restore.
