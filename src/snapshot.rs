@@ -1601,7 +1601,10 @@ fn roll_back(journal: &Journal, path: &Path, cause: StackError, failed: &str) ->
 // ---- operations ---------------------------------------------------------------------------
 
 /// The checkout's locked compile, writing nothing, on the runtime `ctx` selects.
+/// The project as compiled, without writing: refused first, before the lock is read, when the
+/// checkout's session is one under the retired supervisor (see [`session::refuse_retired`]).
 fn compile_readonly(ctx: &Ctx) -> Result<Report> {
+    session::refuse_retired(ctx)?;
     ctx.compile(false)
 }
 

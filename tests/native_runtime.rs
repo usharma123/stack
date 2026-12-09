@@ -435,6 +435,33 @@ fn every_locked_command_refuses_an_older_lock_with_lock_outdated_on_both_routes(
     }
     assert_eq!(f.server.served(), 0, "nothing was downloaded");
     f.assert_untouched();
+
+    // With a session, `restart` and `logs` too, before anything is stopped or read.
+    let f = Fixture::new(&sleeper("web"));
+    f.ok(&["--json", "compile"]);
+    let current = fs::read_to_string(f.app().join("stack.lock")).unwrap();
+    let listeners = f.up(&["web"]);
+    let served = f.server.served();
+    for (version, text) in [(1, "version = 1\n".to_string()), (2, format!("version = 2\n{tool}")), (3, format!("version = 3\n{tool}\n[provider_lock]\nprovider = \"mise\"\n"))] {
+        fs::write(f.app().join("stack.lock"), &text).unwrap();
+        let calls: [(&[&str], (&str, Value)); 2] = [
+            (&["--json", "restart", "web"], ("stack_restart", json!({ "services": ["web"] }))),
+            (&["--json", "logs", "web"], ("stack_logs", json!({ "service": "web" }))),
+        ];
+        for (cli, mcp) in calls {
+            let cli_error = f.error(cli);
+            let mcp_error = f.mcp(std::slice::from_ref(&mcp)).remove(0)["error"].clone();
+            assert_eq!(cli_error["code"], "lock_outdated", "v{version} {cli:?}: {cli_error}");
+            assert_eq!((&mcp_error["code"], &mcp_error["message"]), (&cli_error["code"], &cli_error["message"]), "v{version} {}: {mcp_error}", mcp.0);
+            assert!(cli_error["message"].as_str().unwrap().contains(&format!("version {version}")), "v{version} {cli:?}: {cli_error}");
+            assert_eq!(fs::read_to_string(f.app().join("stack.lock")).unwrap(), text, "v{version} {cli:?} rewrote the lock");
+        }
+    }
+    assert_eq!(f.server.served(), served, "nothing was downloaded");
+    fs::write(f.app().join("stack.lock"), current).unwrap();
+    drop(listeners);
+    f.ok(&["--json", "down"]);
+    f.assert_untouched();
 }
 
 #[test]
@@ -645,16 +672,23 @@ fn a_session_under_the_retired_supervisor_is_read_and_refused_and_its_record_kep
         v["provider"] = json!({ "pitchfork": "/opt/pf/bin/pitchfork", "state_dir": f.work().join("pf-state") });
         fs::write(record, v.to_string()).unwrap();
     }
-    let calls: [(&[&str], (&str, Value)); 5] = [
+    let calls: [(&[&str], (&str, Value)); 6] = [
+        (&["--json", "snapshot", "save", "s1"], ("stack_snapshot_save", json!({ "name": "s1" }))),
         (&["--json", "down"], ("stack_down", json!({}))),
         (&["--json", "up"], ("stack_up", json!({}))),
         (&["--json", "status"], ("stack_status", json!({}))),
         (&["--json", "logs", "web"], ("stack_logs", json!({ "service": "web" }))),
         (&["--json", "restart", "web"], ("stack_restart", json!({ "services": ["web"] }))),
     ];
-    for (cli, mcp) in calls {
+    // Refused first, before the lock is read: with a version 4 lock and with the version 3
+    // lock the Stack that started it may have left.
+    let current = fs::read_to_string(f.app().join("stack.lock")).unwrap();
+    let v3 = "version = 3\n[[tool]]\nname = \"demo\"\nrequested = \"1.0.0\"\nresolved = \"1.0.0\"\n\n[provider_lock]\nprovider = \"mise\"\n";
+    for ((cli, mcp), lock) in calls.iter().flat_map(|call| [(call, current.as_str()), (call, v3)]) {
+        let (cli, mcp) = (*cli, mcp.clone());
+        fs::write(f.app().join("stack.lock"), lock).unwrap();
         let error = f.error(cli);
-        assert_eq!(error["code"], "session_stale", "{cli:?}: {error}");
+        assert_eq!(error["code"], "session_stale", "{cli:?} {lock:?}: {error}");
         assert!(error["message"].as_str().unwrap().contains("retired supervisor, which this Stack does not control"), "{cli:?}: {error}");
         let hint = error["hint"].as_str().unwrap();
         assert!(hint.contains("rm -f") && records.iter().all(|r| hint.contains(r.to_str().unwrap())), "{cli:?}: {hint}");
@@ -665,6 +699,7 @@ fn a_session_under_the_retired_supervisor_is_read_and_refused_and_its_record_kep
             assert!(record.exists(), "{cli:?} dropped {}", record.display());
         }
     }
+    fs::write(f.app().join("stack.lock"), &current).unwrap();
     // Once the checkout is gone, gc keeps the record it cannot confirm stopped.
     let moved = f.work().join("app-moved");
     fs::rename(f.app(), &moved).unwrap();

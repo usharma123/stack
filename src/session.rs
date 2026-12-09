@@ -187,6 +187,17 @@ pub(crate) fn retired_supervisor(ctx: &Ctx, session: &Session) -> StackError {
     retired_supervisor_at(&[ctx.index_file(), ctx.session_file()], session)
 }
 
+/// [`retired_supervisor`] when this checkout's session (one that can be read) is one an older
+/// Stack started under its retired supervisor: for a command that reads the lock before it
+/// takes the session (`snapshot save` and `restore`), so that refusal still comes first.
+pub(crate) fn refuse_retired(ctx: &Ctx) -> Result<()> {
+    let _guard = project_lock(&ctx.state, &ctx.root)?;
+    match load(ctx) {
+        Ok(Some(session)) if legacy_provider(Some(&session)).is_some() => Err(retired_supervisor(ctx, &session)),
+        _ => Ok(()),
+    }
+}
+
 /// [`retired_supervisor`] for the records at `records`.
 pub(crate) fn retired_supervisor_at(records: &[PathBuf], session: &Session) -> StackError {
     let processes: Vec<Value> = session
@@ -2716,14 +2727,16 @@ fn restart_within(ctx: &Ctx, services: &[String], changed_only: bool) -> Result<
     if has_active_executions(&session) {
         return Err(busy(&session, "restart"));
     }
+    // A session an older Stack started under its retired supervisor is refused first, before
+    // the lock is read, as `up` and `status` refuse it.
+    if legacy_provider(Some(&session)).is_some() {
+        return Err(retired_supervisor(ctx, &session));
+    }
     // Data a snapshot restore left to finish or undo is never started on or rebound here: that
     // is for `up` or the snapshot command, which confirm every service it touched stopped.
     crate::snapshot::refuse_pending(&ctx.state, &ctx.root, "restart")?;
     let report = ctx.compile(true)?;
     refuse_root(&report)?;
-    if legacy_provider(Some(&session)).is_some() {
-        return Err(retired_supervisor(ctx, &session));
-    }
     if session.launching {
         return Err(StackError::new("session_stale", "the last start or restart of this session did not finish verifying")
             .hint("run `stack up`; it starts and verifies every service"));
@@ -2880,6 +2893,9 @@ pub fn with_stopped(
             return Err(busy(s, "snapshot"));
         }
     }
+    if let Some(session) = session.as_ref().filter(|s| legacy_provider(Some(s)).is_some()) {
+        return Err(retired_supervisor(ctx, session));
+    }
     let report = ctx.compile(true)?;
     for name in names {
         if !report.stack.services.contains_key(name) {
@@ -2887,9 +2903,6 @@ pub fn with_stopped(
         }
     }
     refuse_root(&report)?;
-    if let Some(session) = session.as_ref().filter(|s| legacy_provider(Some(s)).is_some()) {
-        return Err(retired_supervisor(ctx, session));
-    }
     // Read under the project lock, which every restore holds while it writes its journal.
     let mut confirm: Vec<String> = names.to_vec();
     for service in crate::snapshot::journaled(&ctx.state, &ctx.root)?.unwrap_or_default() {
@@ -3300,21 +3313,22 @@ pub fn service_names(ctx: &Ctx) -> Result<Vec<String>> {
 
 /// [`logs`], also keeping only output written at or after `since` (Unix seconds) when given.
 pub fn logs_since(ctx: &Ctx, service: &str, tail: usize, since_start: bool, since: Option<u64>) -> Result<LogsReport> {
-    let report = ctx.compile(false)?;
-    if !report.stack.services.contains_key(service) {
-        return Err(unknown_service(&report, service));
-    }
     let (session, started_ms) = {
         let _guard = project_lock(&ctx.state, &ctx.root)?;
         let session = load(ctx)?;
         let started_ms = session.as_ref().and_then(|s| s.services.get(service)).and_then(|r| r.started_at_ms);
         (session, started_ms)
     };
-    let started_at = started_ms.map(|ms| ms / 1000);
-    let dir = supervisor_dir(ctx);
+    // A session under the retired supervisor is refused first, before the lock is read.
     if let Some(session) = session.as_ref().filter(|s| legacy_provider(Some(s)).is_some()) {
         return Err(retired_supervisor(ctx, session));
     }
+    let report = ctx.compile(false)?;
+    if !report.stack.services.contains_key(service) {
+        return Err(unknown_service(&report, service));
+    }
+    let started_at = started_ms.map(|ms| ms / 1000);
+    let dir = supervisor_dir(ctx);
     if session.is_none() && !supervisor::log_path(&dir, service).exists() {
         return Err(StackError::new("logs_failed", format!("no launch record for {service} in this checkout"))
             .hint("run `stack up` first"));
