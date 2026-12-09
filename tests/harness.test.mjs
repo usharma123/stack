@@ -429,13 +429,9 @@ test('the clean-machine smoke, interrupted while Stack runs, stops Stack\'s grou
   }
 });
 
-// A fake Stack that passes every step of the smoke, with a TCP listener standing in for Postgres,
-// except that its first down behaves as FAULT says. Every call is appended to DIR/calls.
+// A fake Stack that passes every step of the smoke, with TCP listeners standing in for Postgres
+// and Redis, except that its first down behaves as FAULT says. Every call is appended to DIR/calls.
 function passingStack(dir, fault) {
-  // TEMPORARY: removed when the clean-machine smoke is rewritten for 0.2.0 in the deletion batch
-  // (B8), before 0.3.0. The mise release Stack 0.1.x pinned: src/setup.rs no longer names one,
-  // and tests/e2e/clean-machine.sh holds the same literal.
-  const pinned = '2026.9.18';
   writeFileSync(path.join(dir, 'listener.js'), `const fs = require('fs');
 const server = require('net').createServer(socket => socket.end()).listen(0, '127.0.0.1', () => {
   fs.writeFileSync(process.argv[2] + '.new', String(server.address().port));
@@ -443,43 +439,50 @@ const server = require('net').createServer(socket => socket.end()).listen(0, '12
 });
 `);
   const ok = (data) => `echo '{"ok":true,"data":${data}}'`;
+  const versions = '[{"kind":"service","name":"postgres","tool":"postgres","resolved":"17.12"},{"kind":"service","name":"redis","tool":"valkey","resolved":"8.1.12"}]';
   return `#!/usr/bin/env bash
 d=${dir}
 echo "$*" >>"$d/calls"
-mise="$HOME/.local/share/stack/bin/mise"
-stop_listener() {
-  local pid tries=0
-  pid=$(cat "$d/listener.pid")
-  kill -KILL "$pid" 2>/dev/null || true
-  while kill -0 "$pid" 2>/dev/null && [ "$tries" -lt 100 ]; do sleep 0.05; tries=$((tries + 1)); done
+store="$HOME/.local/share/stack/store"
+start_listener() {
+  '${process.execPath}' "$d/listener.js" "$d/$1.port" </dev/null >/dev/null 2>&1 &
+  echo $! >"$d/$1.pid"
+  until [ -s "$d/$1.port" ]; do sleep 0.05; done
+}
+stop_listeners() {
+  local s pid tries
+  for s in postgres redis; do
+    pid=$(cat "$d/$s.pid"); tries=0
+    kill -KILL "$pid" 2>/dev/null || true
+    while kill -0 "$pid" 2>/dev/null && [ "$tries" -lt 100 ]; do sleep 0.05; tries=$((tries + 1)); done
+  done
 }
 first_down() { [ "$(grep -cx -- '--json down' "$d/calls")" -eq 1 ]; }
 case "$*" in
   --version) echo 'stack fixture' ;;
-  '--json setup')
-    if [ -x "$mise" ]; then installed=false; else
-      installed=true; mkdir -p "\${mise%/*}"; printf '#!/bin/sh\\n' >"$mise"; chmod +x "$mise"
-    fi
-    printf '{"ok":true,"data":{"installed":%s,"first_on_path":true,"mise":"%s","version":"%s"}}\\n' "$installed" "$mise" '${pinned}' ;;
+  '--json setup') ${ok('{"installed":false}')} ;;
   '--json doctor'|'--json compile --locked') ${ok('{}')} ;;
-  '--json compile') : >stack.lock; ${ok('{}')} ;;
+  '--json compile') : >stack.lock; ${ok(`{"versions":${versions}}`)} ;;
+  '--json install')
+    mkdir -p "$store/postgres" "$store/valkey"
+    ${ok(`{"steps":[{"step":"install","detail":{"installed":["valkey@8.1.12","postgres@17.12"]}}],"versions":${versions}}`)} ;;
   '--json up --timeout 10m')
-    '${process.execPath}' "$d/listener.js" "$d/port" </dev/null >/dev/null 2>&1 &
-    echo $! >"$d/listener.pid"
-    until [ -s "$d/port" ]; do sleep 0.05; done
-    printf '{"ok":true,"data":{"checks":[{"service":"postgres","ready":true,"identity":"instance","pid":%s,"port":%s}]}}\\n' "$(cat "$d/listener.pid")" "$(cat "$d/port")" ;;
-  '--json exec --require postgres -- sh -c '*)
-    printf '{"ok":true,"data":{"exit_code":0,"stdout":"42\\\\npostgres://smoke@127.0.0.1:%s/smoke\\\\n"}}\\n' "$(cat "$d/port")" ;;
-  '--json exec -- sh -c command -v mise') printf '{"ok":true,"data":{"exit_code":0,"stdout":"%s\\\\n"}}\\n' "$mise" ;;
-  'run smoke') echo 42 ;;
+    start_listener postgres; start_listener redis
+    printf '{"ok":true,"data":{"checks":[{"service":"postgres","ready":true,"identity":"instance","pid":%s,"port":%s},{"service":"redis","ready":true,"identity":"instance","pid":%s,"port":%s}]}}\\n' \
+      "$(cat "$d/postgres.pid")" "$(cat "$d/postgres.port")" "$(cat "$d/redis.pid")" "$(cat "$d/redis.port")" ;;
+  '--json exec --require-all -- sh -c '*)
+    printf '{"ok":true,"data":{"exit_code":0,"stdout":"42\\\\nPONG\\\\npostgresql://postgres@127.0.0.1:%s/postgres\\\\nredis://127.0.0.1:%s\\\\n"}}\\n' "$(cat "$d/postgres.port")" "$(cat "$d/redis.port")" ;;
+  '--json exec -- sh -c command -v psql; command -v redis-cli')
+    printf '{"ok":true,"data":{"exit_code":0,"stdout":"%s\\\\n%s\\\\n"}}\\n' "$store/postgres/bin/psql" "$store/valkey/bin/redis-cli" ;;
+  'run smoke') printf '42\\nPONG\\n' ;;
   '--json down')
     fault=${fault}
     first_down || fault=none
     case "$fault" in
-      fails) echo '{"ok":false,"error":{"code":"provider"}}'; exit 1 ;;
-      unconfirmed) stop_listener; ${ok('{"confirmed":false}')} ;;
+      fails) echo '{"ok":false,"error":{"code":"start_failed"}}'; exit 1 ;;
+      unconfirmed) stop_listeners; ${ok('{"confirmed":false}')} ;;
       leaves-listener) ${ok('{"confirmed":true}')} ;;
-      *) stop_listener; ${ok('{"confirmed":true}')} ;;
+      *) stop_listeners; ${ok('{"confirmed":true}')} ;;
     esac ;;
   '--json status')
     if [ "${fault}" = healthy-status ]; then ${ok('{"session":{},"healthy":true}')}; else ${ok('{"session":null,"healthy":false}')}; fi ;;
@@ -488,7 +491,32 @@ esac
 `;
 }
 
-const faults = { none: '', fails: 'fails', unconfirmed: 'is not confirmed', 'leaves-listener': 'leaves the service process and port',
+// The smoke fails, after its own down, when Stack ran a retired tool or left one of its files.
+// The fake finds the retired tools' names as the stand-ins first on its PATH (all but `standin`).
+for (const [misdeed, says, script] of [
+  ['runs a retired tool', /Stack ran a retired tool/, 'for f in "${PATH%%:*}"/*; do [ "${f##*/}" = standin ] || "$f" --version || true; done'],
+  ['leaves a retired tool\'s directory', /files of a retired tool were left: .*\/home\/\.config\//, 'for f in "${PATH%%:*}"/*; do [ "${f##*/}" = standin ] || mkdir -p "$HOME/.config/${f##*/}"; done'],
+]) {
+  test(`the clean-machine smoke fails when Stack ${misdeed}`, () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'stack-smoke-retired-'));
+    let work;
+    try {
+      // The misdeed happens during doctor; everything else passes.
+      const stack = passingStack(dir, 'none').replace(`'--json doctor'|'--json compile --locked')`, `'--json doctor') ${script} 2>/dev/null; echo '{"ok":true,"data":{}}' ;;\n  '--json compile --locked')`);
+      writeFileSync(path.join(dir, 'stack'), stack, { mode: 0o755 });
+      const result = spawnSync('bash', ['tests/e2e/clean-machine.sh', path.join(dir, 'stack')],
+        { encoding: 'utf8', env: { ...process.env, STACK_SMOKE_SECONDS: '20' }, timeout: 60000 });
+      work = result.stderr.match(/work dir kept: (\S+)/)?.[1];
+      assert.equal(result.status, 1, result.stderr);
+      assert.match(result.stderr, says);
+    } finally {
+      if (work) { spawnSync('chmod', ['-R', 'u+w', work]); rmSync(work, { recursive: true, force: true }); }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
+const faults = { none: '', fails: 'fails', unconfirmed: 'is not confirmed', 'leaves-listener': 'leaves the service processes and ports',
   'healthy-status': 'leaves status healthy' };
 for (const [fault, says] of Object.entries(faults)) {
   test(`the clean-machine smoke ${fault === 'none' ? 'passes, with one down' : `runs its own down after a first down that ${says}`}`, () => {
@@ -511,7 +539,9 @@ for (const [fault, says] of Object.entries(faults)) {
         assert.equal(downs.length, 2, 'the smoke did not run its own down after the failed check');
         assert.ok(existsSync(path.join(work, 'out', 'cleanup-down.out')));
       }
-      assert.ok(!exists(Number(readFileSync(path.join(dir, 'listener.pid'), 'utf8'))), 'the listener survived');
+      for (const service of ['postgres', 'redis']) {
+        assert.ok(!exists(Number(readFileSync(path.join(dir, `${service}.pid`), 'utf8'))), `the ${service} listener survived`);
+      }
     } finally {
       if (work) rmSync(work, { recursive: true, force: true });
       rmSync(dir, { recursive: true, force: true });

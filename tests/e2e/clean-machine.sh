@@ -1,12 +1,18 @@
 #!/usr/bin/env bash
-# Clean-machine smoke of a packaged Stack binary (macOS or Linux): a new HOME, no Stack, mise or
-# XDG state from the caller, and no mise anywhere on PATH. `stack setup` must install the pinned
-# mise itself (the managed path), then
-#   setup -> doctor -> compile -> compile --locked -> up -> exec and run against the real
-#   Postgres endpoint -> down
+# Clean-machine smoke of a packaged Stack binary (macOS or Linux): a new HOME, no Stack or XDG
+# state from the caller, and none of the tools Stack 0.1.x ran services through anywhere on
+# PATH. Stack installs PostgreSQL and Valkey (the redis preset) into its own store itself:
+#   setup (nothing to do) -> doctor -> compile -> compile --locked -> install -> up -> exec and
+#   run against the real Postgres and Redis endpoints -> down
 # with every service process gone and its port closed afterwards.
 #
 #   tests/e2e/clean-machine.sh <path-to-stack-binary>
+#
+# The retired tools are the program names the tripwire's provider-files.txt lists (its plain
+# `name` entries). Each is a failing stand-in first on Stack's PATH, generated from the
+# tripwire's sentinel.sh, and the smoke refuses to run if any is installed in a directory of
+# that PATH. It fails if a stand-in ran, or if a file or directory provider-files.txt names is
+# left anywhere in the work directory (HOME, the project, TMPDIR and Stack's data) afterwards.
 #
 # Needs bash, git, tar, jq and curl on the caller's PATH; Stack runs with only git and tar (and
 # the system directories) on its PATH. STACK_SMOKE_SECONDS (default 900) bounds each Stack command:
@@ -22,26 +28,50 @@ binary="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
 for tool in git tar jq; do
   command -v "$tool" >/dev/null || { echo "$tool is not on PATH" >&2; exit 2; }
 done
+tripwire="$(cd "$(dirname "$0")" && pwd)/no-mise-tripwire"
 seconds=${STACK_SMOKE_SECONDS:-900}
 # A short path: Postgres and Stack keep sockets and locks under HOME.
 work=$(mktemp -d /tmp/ssmoke.XXXXXX)
 work=$(cd "$work" && pwd -P)
-home="$work/home" app="$work/app" out="$work/out" sysbin="$work/sysbin"
-mkdir -p "$home" "$app" "$out" "$sysbin"
+home="$work/home" app="$work/app" out="$work/out" sysbin="$work/sysbin" standins="$work/standins"
+mkdir -p "$home" "$app" "$out" "$sysbin" "$standins"
 for tool in git tar; do ln -s "$(command -v "$tool")" "$sysbin/$tool"; done
-clean_path="$sysbin:/usr/bin:/bin:/usr/sbin:/sbin"
-managed="$home/.local/share/stack/bin/mise"
+clean_path="$standins:$sysbin:/usr/bin:/bin:/usr/sbin:/sbin"
+standin_log="$work/standins.log"
+: >"$standin_log"
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 step() { echo "--- $*"; }
 
-# Fail before anything runs if this machine has a mise Stack could find without setup.
-IFS=: read -r -a dirs <<<"$clean_path"
+# The retired tools: provider-files.txt's plain names (no glob, no dot). The walk after the run
+# looks for every name and path it lists.
+retired=() walk=()
+while read -r kind glob rest; do
+  case "$kind" in name|path) ;; *) continue ;; esac
+  [ -n "$glob" ] && [ -z "$rest" ] || fail "provider-files.txt: bad line: $kind $glob $rest"
+  case "$kind:$glob" in name:*[.*]*) ;; name:*) retired+=("$glob") ;; esac
+  [ ${#walk[@]} -eq 0 ] || walk+=(-o)
+  walk+=("-$kind" "$glob")
+done <"$tripwire/provider-files.txt"
+[ ${#retired[@]} -gt 0 ] || fail "provider-files.txt names no program"
+
+# Fail before anything runs if this machine has one Stack could find, then put a failing
+# stand-in for each first on Stack's PATH.
+IFS=: read -r -a dirs <<<"${clean_path#"$standins":}"
 for dir in "${dirs[@]}"; do
-  if [ -e "$dir/mise" ]; then
-    fail "$dir/mise exists: this runner is not a clean machine for the managed setup path"
-  fi
+  for name in "${retired[@]}"; do
+    if [ -e "$dir/$name" ] || [ -L "$dir/$name" ]; then
+      fail "$dir/$name exists: this runner is not a clean machine"
+    fi
+  done
 done
+{
+  printf '#!%s\n' "$(command -v bash)"
+  printf "log='%s'\n" "$standin_log"
+  sed '1d; /^log=/d' "$tripwire/sentinel.sh"
+} >"$standins/standin"
+chmod +x "$standins/standin"
+for name in "${retired[@]}"; do ln -s standin "$standins/$name"; done
 
 # The clean environment: nothing inherited but what is named here.
 clean_env=(HOME="$home" PATH="$clean_path" USER="${USER:-runner}" LOGNAME="${LOGNAME:-runner}"
@@ -167,35 +197,30 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 step "binary: $("$binary" --version) on $(uname -sm)"
-step 'no mise is found before setup'
-if clean sh -c 'command -v mise' >/dev/null 2>&1; then fail "a mise is on the clean PATH"; fi
+step "none of ${retired[*]} is installed: each is a failing stand-in on Stack's PATH"
+for name in "${retired[@]}"; do
+  found=$(clean sh -c "command -v $name") || fail "the stand-in for $name is not on the clean PATH"
+  [ "$found" = "$standins/$name" ] || fail "the clean PATH finds $name at $found"
+done
 
-step 'stack setup installs the pinned mise into the isolated data directory'
+step 'stack setup has nothing to install'
 ok setup setup
-assert_json '.data.installed == true and .data.first_on_path == true' setup
-[ "$(jq -r .data.mise "$out/setup.out")" = "$managed" ] || fail "setup installed $(jq -r .data.mise "$out/setup.out"), not $managed"
-[ -x "$managed" ] || fail "$managed is not an executable file"
-# TEMPORARY: removed when this smoke is rewritten for 0.2.0 in the deletion batch (B8), before
-# 0.3.0. The mise release Stack 0.1.x pinned; 0.2.0's `stack setup` installs nothing
-# (tests/harness.test.mjs holds the same literal).
-pinned=2026.9.18
-case "$(jq -r .data.version "$out/setup.out")" in
-  "$pinned "*|"$pinned") ;;
-  *) fail "setup installed mise $(jq -r .data.version "$out/setup.out"), not the pinned $pinned" ;;
-esac
-ok setup-again setup
-assert_json '.data.installed == false and .data.first_on_path == true' setup-again
-[ "$(jq -r .data.mise "$out/setup-again.out")" = "$managed" ] || fail "a second setup found $(jq -r .data.mise "$out/setup-again.out")"
+assert_json '.data.installed == false' setup
+[ -z "$(ls -A "$home")" ] || fail "setup wrote into HOME: $(ls -A "$home")"
 
-step 'a project, checked by doctor'
+step 'a project with postgres and redis, checked by doctor'
 cat >"$app/stack.toml" <<'TOML'
 [services.postgres]
 preset = "postgres"
 version = "17"
 
+[services.redis]
+preset = "redis"
+version = "8"
+
 [tasks.smoke]
-run = "psql \"$DATABASE_URL\" -X -Atc 'select 40 + 2'"
-services = ["postgres"]
+run = "psql \"$DATABASE_URL\" -X -Atc 'select 40 + 2' && redis-cli -u \"$REDIS_URL\" ping"
+services = ["postgres", "redis"]
 TOML
 (cd "$app" && clean git init -q -b main && clean git config user.email smoke@example.invalid && clean git config user.name smoke)
 ok doctor doctor
@@ -203,43 +228,75 @@ ok doctor doctor
 step 'compile, then compile --locked from the committed lock'
 ok compile compile
 [ -f "$app/stack.lock" ] || fail "compile wrote no stack.lock"
+assert_json '[.data.versions[] | select(.kind == "service") | .tool] | sort == ["postgres", "valkey"]' compile
 (cd "$app" && clean git add -A && clean git commit -qm smoke)
 ok compile-locked compile --locked
 (cd "$app" && clean git diff --exit-code --quiet) || fail "compile --locked changed committed files"
 
-step 'up starts a verified Postgres'
+step 'install puts PostgreSQL and Valkey in Stack'"'"'s own store'
+ok install install
+assert_json '.data as $d | ([$d.steps[] | select(.step == "install") | .detail.installed[]] | sort) == ([$d.versions[] | "\(.tool)@\(.resolved)"] | sort)' install
+store="$home/.local/share/stack/store"
+for tool in postgres valkey; do
+  [ -d "$store/$tool" ] || fail "$tool is not in Stack's store ($store)"
+done
+(cd "$app" && clean git diff --exit-code --quiet) || fail "install changed committed files"
+
+step 'up starts a verified Postgres and Redis'
 up=true
 ok up up --timeout 10m
-assert_json '(.data.checks | length) == 1 and .data.checks[0].service == "postgres" and .data.checks[0].ready and .data.checks[0].identity == "instance"' up
-assert_json '.data.checks[0].pid | type == "number" and . == floor and . > 0' up
-port=$(jq -r '.data.checks[0].port' "$out/up.out")
-pid=$(jq -r '.data.checks[0].pid' "$out/up.out")
-[[ $pid =~ ^[1-9][0-9]*$ ]] || fail "up reported Postgres' PID as $pid, not a positive integer"
-accepting "$port" || fail "nothing accepts on Postgres' port $port"
+assert_json '(.data.checks | map(.service) | sort) == ["postgres", "redis"] and all(.data.checks[]; .ready and .identity == "instance")' up
+assert_json 'all(.data.checks[]; .pid | type == "number" and . == floor and . > 0)' up
+pg_port=$(jq -r '.data.checks[] | select(.service == "postgres") | .port' "$out/up.out")
+redis_port=$(jq -r '.data.checks[] | select(.service == "redis") | .port' "$out/up.out")
+pids=$(jq -r '.data.checks[].pid' "$out/up.out")
+for pid in $pids; do [[ $pid =~ ^[1-9][0-9]*$ ]] || fail "up reported a PID of $pid, not a positive integer"; done
+accepting "$pg_port" || fail "nothing accepts on Postgres' port $pg_port"
+accepting "$redis_port" || fail "nothing accepts on Redis' port $redis_port"
 
-step 'exec reaches the endpoint with the managed mise first on PATH'
-ok exec-query exec --require postgres -- sh -c 'psql "$DATABASE_URL" -X -Atc "select 40 + 2"; printf "%s\n" "$DATABASE_URL"'
+step 'exec reaches both endpoints, with the servers'"'"' clients from the store'
+ok exec-query exec --require-all -- sh -c 'psql "$DATABASE_URL" -X -Atc "select 40 + 2"; redis-cli -u "$REDIS_URL" ping; printf "%s\n%s\n" "$DATABASE_URL" "$REDIS_URL"'
 assert_json '.data.exit_code == 0' exec-query
 query=$(jq -r .data.stdout "$out/exec-query.out")
 [ "$(printf '%s\n' "$query" | sed -n 1p)" = 42 ] || fail "the query returned: $query"
-case "$(printf '%s\n' "$query" | sed -n 2p)" in
-  *":$port/"*) ;;
-  *) fail "DATABASE_URL does not name the verified port $port: $query" ;;
+[ "$(printf '%s\n' "$query" | sed -n 2p)" = PONG ] || fail "PING returned: $query"
+case "$(printf '%s\n' "$query" | sed -n 3p)" in
+  *":$pg_port/"*) ;;
+  *) fail "DATABASE_URL does not name the verified port $pg_port: $query" ;;
 esac
-ok exec-mise exec -- sh -c 'command -v mise'
-[ "$(jq -r '.data.stdout | rtrimstr("\n")' "$out/exec-mise.out")" = "$managed" ] || fail "the command found $(jq -r .data.stdout "$out/exec-mise.out")"
+case "$(printf '%s\n' "$query" | sed -n 4p)" in
+  *":$redis_port") ;;
+  *) fail "REDIS_URL does not name the verified port $redis_port: $query" ;;
+esac
+ok exec-clients exec -- sh -c 'command -v psql; command -v redis-cli'
+for client in $(jq -r .data.stdout "$out/exec-clients.out"); do
+  case "$client" in "$store"/*) ;; *) fail "the command found $client, not a client from the store" ;; esac
+done
 
-step 'run runs the declared task against it'
+step 'run runs the declared task against them'
 stack run run smoke || { cat "$out/run.out" "$out/run.err" >&2; fail "stack run smoke failed"; }
-grep -qx 42 "$out/run.out" || { cat "$out/run.out" "$out/run.err" >&2; fail "stack run smoke did not print 42"; }
+[ "$(cat "$out/run.out")" = "42
+PONG" ] || { cat "$out/run.out" "$out/run.err" >&2; fail "stack run smoke did not print 42 and PONG"; }
 
 step 'down stops everything'
 # Until every check below passes, the cleanup still runs its own down.
 ok down down
 assert_json '.data.confirmed == true' down
-if kill -0 "$pid" 2>/dev/null; then fail "Postgres ($pid) survived down"; fi
-if accepting "$port"; then fail "port $port still accepts after down"; fi
+for pid in $pids; do
+  if kill -0 "$pid" 2>/dev/null; then fail "service process $pid survived down"; fi
+done
+for port in "$pg_port" "$redis_port"; do
+  if accepting "$port"; then fail "port $port still accepts after down"; fi
+done
 # Whether status exits zero with nothing running is not the question; what it reports is.
 stack status --json status || true
 assert_json '.data.session == null and .data.healthy == false' status
 up=false
+
+step "no ${retired[*]} ran, and none of their files is left"
+if [ -s "$standin_log" ]; then
+  sed 's/^/  /' "$standin_log" >&2
+  fail "Stack ran a retired tool"
+fi
+found=$(find "$work" \( -path "$standins" -prune \) -o \( "${walk[@]}" \) -print) || fail "the walk of $work failed"
+[ -z "$found" ] || fail "files of a retired tool were left: $found"
