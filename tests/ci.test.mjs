@@ -84,6 +84,21 @@ test('the services job installs nothing on its runners but through the packaged 
   assert.ok(at(/scripts\/ci\/service-releases\.sh dist-bin\/stack /) < at(/--test worktree_isolation -- --nocapture/), 'the releases are installed before the tests that use them');
 });
 
+// The whole-tree gate and the runtime tripwire run on every pull request: the lint job runs both
+// self-tests and the gate, and every services platform runs every tripwire scenario against its
+// packaged binary.
+test('lint runs the retired-tool gate and both self-tests; services runs every tripwire scenario', () => {
+  const lint = jobs(workflows['validate.yml']).find(j => j.name === 'lint').text;
+  const runs = runScripts(lint).map(r => r.text.trim());
+  for (const script of ['verification/no-mise/self-test.sh', 'tests/e2e/no-mise-tripwire/self-test.sh']) {
+    assert.ok(runs.includes(script), `lint does not run ${script}`);
+  }
+  assert.ok(runs.some(r => /^verification\/no-mise\/gate\.sh( --enforce)?$/.test(r)), 'lint does not run the gate');
+  const services = jobs(workflows['validate.yml']).find(j => j.name === 'services').text;
+  assert.ok(runScripts(services).some(r => r.text.trim() === 'tests/e2e/no-mise-tripwire/run.sh --network dist-bin/stack'),
+    'services does not run every tripwire scenario against the packaged binary');
+});
+
 test('the release keeps one ordered queue and promotes only the tested main artifact', () => {
   const release = workflows['release.yml'];
   assert.match(release, /^concurrency:\n  group: npm-release\n  queue: max\n  cancel-in-progress: false$/m);

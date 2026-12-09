@@ -17,6 +17,15 @@ jobs:
       # Pinned actionlint, zizmor and shellcheck, each checked against its SHA-256.
       - run: scripts/ci/lint.sh
         timeout-minutes: 8
+      # The retired-tool proof's own tests: the whole-tree gate's, in throwaway repositories, and the
+      # runtime tripwire's harness and scenario table (no Stack binary needed).
+      - run: verification/no-mise/self-test.sh
+        timeout-minutes: 5
+      - run: tests/e2e/no-mise-tripwire/self-test.sh
+        timeout-minutes: 5
+      # The whole-tree gate on this commit: every occurrence of a retired tool's name is accounted for.
+      - run: verification/no-mise/gate.sh
+        timeout-minutes: 2
   dependencies:
     name: Dependency policy
     permissions:
@@ -181,7 +190,7 @@ jobs:
           - { runner: ubuntu-24.04-arm, platform: linux-arm64, registry: true, clone: copy }
           - { runner: macos-15, platform: darwin-arm64, registry: false, clone: clonefile }
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 75
+    timeout-minutes: 110
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         timeout-minutes: 5
@@ -219,6 +228,14 @@ jobs:
         env:
           STACK_SMOKE_EVIDENCE: ${{ runner.temp }}/evidence/smoke
           STACK_SMOKE_SECONDS: '660'
+      # Every scenario of the tripwire's scenarios.tsv, each from an empty store with failing
+      # stand-ins for the retired tools first on PATH and their directories unreadable; it fails
+      # if one ran or left a file. Each downloads the releases its lock pins.
+      - name: Retired-tool tripwire (every scenario, from an empty store)
+        timeout-minutes: 40
+        run: tests/e2e/no-mise-tripwire/run.sh --network dist-bin/stack
+        env:
+          TRIPWIRE_RESULTS: ${{ runner.temp }}/evidence/tripwire-results.jsonl
       - name: Start a local OCI registry
         timeout-minutes: 5
         if: matrix.registry
