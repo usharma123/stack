@@ -595,3 +595,19 @@ fn migration_still_fails_for_an_explicit_postgres_release_stack_binaries_does_no
     assert!(e.message.contains("postgres 17.6"), "{}", e.message);
     assert_eq!(c.lock(), before);
 }
+
+// ---- review fixes: stack-binaries ----
+
+#[test]
+fn a_postgres_release_without_any_asset_is_an_error_not_a_row_without_targets() {
+    let c = Checkout::new("[services.db]\npreset = \"postgres\"\nversion = \"17\"\n");
+    let mut fetch = Recorded::load();
+    for platform in ["linux-arm64", "linux-x64", "macos-arm64"] {
+        let asset = format!("https://github.com/usharma123/stack-binaries/releases/download/postgres-17.12/postgresql-17.12-{platform}.tar.gz");
+        fetch = fetch.missing(&format!("{asset}.sha256")).missing(&asset);
+    }
+    let e = c.run(Mode::UseLock, true, &fetch, &linux()).unwrap_err();
+    assert_eq!(e.code, "resolve_failed", "{e:?}");
+    assert!(e.message.contains("postgres 17.12 has no build"), "{}", e.message);
+    assert!(!c.root.join(LOCK_FILE).exists());
+}

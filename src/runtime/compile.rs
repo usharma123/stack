@@ -158,6 +158,7 @@ pub(crate) fn compile_checked(opts: &Options, native: &Native, preflight: Prefli
             warnings.push(format!("{} has no build for {}: {}", u.name, u.platform, u.reason));
         }
         let mut lock = refreshed.lock;
+        check_built(&lock, &refreshed.unsupported)?;
         lock.bundles = locked.clone();
         if policy.required() {
             check_required(&lock, &policy)?;
@@ -473,6 +474,23 @@ fn migrate(s: &mut Session, old: &Lockfile, wanted: &[Wanted], platforms: &[Stri
         out.services.extend(migrated.lock.services);
     }
     Ok(out)
+}
+
+/// A PostgreSQL or Valkey row with no build on any platform it was resolved for is an error,
+/// never a row without a target: Stack publishes these itself, so a release without assets is
+/// not one it provides.
+fn check_built(lock: &Lock, unsupported: &[resolve::Unsupported]) -> Result<()> {
+    let Some(pin) = lock.services.iter().chain(&lock.tools).find(|p| {
+        let tool = p.tool.as_deref().unwrap_or(&p.name);
+        p.kind != Some(Kind::Artifact) && !p.is_local() && relocks_on_migration(tool) && p.targets.is_empty() && !p.platforms.is_empty()
+    }) else {
+        return Ok(());
+    };
+    let reasons: Vec<String> = unsupported.iter().filter(|u| u.name == pin.name).map(|u| format!("{}: {}", u.platform, u.reason)).collect();
+    let tool = pin.tool.as_deref().unwrap_or(&pin.name);
+    Err(StackError::new("resolve_failed", format!("{tool} {} has no build for any of {}; stack.lock was not changed", pin.resolved, pin.platforms.join(", ")))
+        .hint("check network access to github.com/usharma123/stack-binaries, or request a release it publishes for your platforms")
+        .with_detail(json!({ "name": pin.name, "tool": tool, "resolved": pin.resolved, "platforms": pin.platforms, "reasons": reasons })))
 }
 
 /// Whether a version 1 to 3 pin of a service running `tool` is resolved afresh on migration

@@ -493,3 +493,24 @@ fn generic_declarations_are_checked_before_any_request() {
     assert!(generic::validate("t", &ArtifactSpec { url: Some("https://x/t".into()), github: Some("o/r".into()), ..Default::default() }).is_err());
     assert!(generic::validate("t", &ArtifactSpec { url: Some("https://x/t".into()), bin: vec!["../x".into()], ..Default::default() }).is_err());
 }
+
+#[test]
+fn only_tags_of_a_release_shape_count_and_other_requests_are_refused_unasked() {
+    let url = format!("{BINARIES}.git/info/refs?service=git-upload-pack");
+    let mut refs = std::fs::read_to_string(crate::runtime::resolve::tests::fixtures().join("stack-binaries/info-refs.txt")).unwrap();
+    for decoy in ["postgres-17.12.1", "postgres-17.99.0", "postgres-17", "valkey-8.1.12.1", "valkey-8.1.99-rc1", "valkey-8.1"] {
+        refs.push_str(&format!("0040{} refs/tags/{decoy}\n", "a".repeat(40)));
+    }
+    for (tool, requested, resolved) in [("postgres", "17", "17.12"), ("postgres", "latest", "17.12"), ("valkey", "latest", "8.1.12"), ("valkey", "7", "8.1.12"), ("valkey", "8", "8.1.12")] {
+        let fetch = Recorded::load().body(&url, &refs);
+        let r = binaries(Wanted::service("s", tool, requested), &["linux-x64"], &fetch).unwrap();
+        assert_eq!(r.pin.resolved, resolved, "{tool} {requested}");
+    }
+    // Requests of another shape are refused before anything is asked.
+    for (tool, requested) in [("postgres", "18beta1"), ("postgres", "17.12.1"), ("postgres", "17.12.0"), ("valkey", "8.1.12.1"), ("valkey", "8.1"), ("valkey", "9.0.1"), ("valkey", "8.0.6"), ("valkey", "8.1.12-rc1")] {
+        let offline = Recorded::offline();
+        let e = binaries(Wanted::service("s", tool, requested), &["linux-x64"], &offline).unwrap_err();
+        assert!(matches!(&e, crate::runtime::resolve::Error::Version { .. }), "{tool} {requested}: {e:?}");
+        assert!(offline.log.borrow().is_empty(), "{tool} {requested}: {:?}", offline.log.borrow());
+    }
+}

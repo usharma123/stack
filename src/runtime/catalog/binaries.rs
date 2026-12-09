@@ -11,11 +11,12 @@
 //! `lib/`, `share/` (licences under `share/licenses/`) and a build record; everything is kept,
 //! Valkey's `redis-*` compatibility symlinks among it.
 //!
+//! Only tags of a release's shape count: `postgres-<major>.<minor>` and `valkey-8.1.<patch>`.
 //! The `redis` preset runs Valkey 8.1: a request of `latest`, `7` or `8` means the newest 8.1
 //! release. Which requests the preset accepts is `compile`'s rule; this recipe only answers.
 
 use super::github::{tags, tags_url};
-use super::version::Spec;
+use super::version::{numeric, Spec};
 use super::{Digest, Download, Plan, Planned, Platform, Recipe, Release};
 use crate::runtime::lock::Format;
 use crate::runtime::resolve::{Error, Session};
@@ -36,37 +37,70 @@ pub(crate) fn naming(recipe: Recipe, version: &str, platform: &str) -> (String, 
     }
 }
 
-/// The versions `recipe` is published at: its tags, without the tag prefix.
-fn published(recipe: Recipe, s: &mut Session) -> Result<Vec<String>, Error> {
-    let (tag, _) = naming(recipe, "", "");
+/// The components of a published version of `recipe`, when `version` has that shape: two
+/// numeric components for PostgreSQL (`17.12`), three in the 8.1 line for Valkey (`8.1.12`).
+/// Tags of any other shape (`postgres-18beta1`, `valkey-8.1.12.1`) are not releases Stack uses.
+fn release_parts(recipe: Recipe, version: &str) -> Option<Vec<u64>> {
+    let parts = numeric(version)?;
+    let ok = match recipe {
+        Recipe::Postgres => parts.len() == 2,
+        Recipe::Valkey => parts.len() == 3 && parts.starts_with(&valkey_line()),
+        _ => false,
+    };
+    ok.then_some(parts)
+}
+
+fn valkey_line() -> Vec<u64> {
+    numeric(VALKEY_LINE).expect("a numeric line")
+}
+
+/// What a request of `recipe` asks for, checked before any request is made.
+enum Wants {
+    /// The newest published release whose components start with these (none: any).
+    Newest(Vec<u64>),
+    /// Exactly this release.
+    Exactly(String),
+}
+
+/// The requests `recipe` answers: for PostgreSQL `latest`, a major (`17`) or an exact release
+/// (`17.12`); for Valkey `latest`, `7` or `8` (each the newest 8.1 release) or an exact 8.1
+/// release (a pin). Anything else is refused, saying why.
+fn wants(recipe: Recipe, spec: &Spec) -> Result<Wants, String> {
+    let exact = |v: &str| release_parts(recipe, v).map(|_| Wants::Exactly(v.to_string()));
+    let found = match (recipe, spec) {
+        (_, Spec::Latest) if recipe == Recipe::Postgres => Some(Wants::Newest(Vec::new())),
+        (_, Spec::Latest) => Some(Wants::Newest(valkey_line())),
+        (Recipe::Postgres, Spec::Numeric { parts, .. }) if parts.len() == 1 => Some(Wants::Newest(parts.clone())),
+        (Recipe::Valkey, Spec::Numeric { parts, .. }) if parts[..] == [7] || parts[..] == [8] => Some(Wants::Newest(valkey_line())),
+        (_, Spec::Numeric { text, .. } | Spec::Exact(text)) => exact(text),
+    };
+    found.ok_or_else(|| match recipe {
+        Recipe::Postgres => "Stack's PostgreSQL builds answer latest, a major (17) or an exact major.minor release (17.12)".to_string(),
+        _ => format!("Stack provides Valkey {VALKEY_LINE}.x; request latest, 7, 8 or an exact {VALKEY_LINE}.x release"),
+    })
+}
+
+/// The release `spec` means: refused before any request unless [`wants`] accepts it, then
+/// chosen from the published tags of the right shape only.
+fn release(recipe: Recipe, spec: &Spec, s: &mut Session) -> Result<Release, Error> {
+    let wanted = wants(recipe, spec).map_err(|why| Error::version(recipe.name(), spec, why))?;
+    let (prefix, _) = naming(recipe, "", "");
     let text = s.text(&tags_url(REPO))?;
-    Ok(tags(&text).into_iter().filter_map(|t| t.strip_prefix(&tag).filter(|v| !v.is_empty()).map(String::from)).collect())
+    let published: Vec<(Vec<u64>, String)> =
+        tags(&text).into_iter().filter_map(|t| t.strip_prefix(&prefix).map(String::from)).filter_map(|v| Some((release_parts(recipe, &v)?, v))).collect();
+    let chosen = match &wanted {
+        Wants::Exactly(v) => published.iter().find(|(_, p)| p == v),
+        Wants::Newest(start) => published.iter().filter(|(parts, _)| parts.starts_with(start)).max_by(|a, b| a.0.cmp(&b.0)),
+    };
+    chosen.map(|(_, v)| Release::plain(v.clone())).ok_or_else(|| Error::version(recipe.name(), spec, format!("{REPO} publishes no matching {} release", recipe.name())))
 }
 
-/// PostgreSQL versions have two components (`17.12`): two name one release exactly, one
-/// (`17`) or `latest` the newest published release it admits.
 pub(super) fn postgres_release(spec: &Spec, s: &mut Session) -> Result<Release, Error> {
-    let versions = published(Recipe::Postgres, s)?;
-    let chosen = match spec.exact(2) {
-        Some(exact) => versions.iter().find(|v| *v == exact).map(String::as_str),
-        None => spec.pick(versions.iter().map(String::as_str)),
-    };
-    chosen.map(Release::plain).ok_or_else(|| Error::version("postgres", spec, format!("{REPO} publishes no matching postgres release")))
+    release(Recipe::Postgres, spec, s)
 }
 
-/// `latest`, `7` and `8` mean the newest Valkey 8.1 release; an exact three-component version
-/// (a pin) means itself. Anything else is not a Valkey request Stack answers.
 pub(super) fn valkey_release(spec: &Spec, s: &mut Session) -> Result<Release, Error> {
-    let line = match spec {
-        Spec::Latest => Spec::parse(VALKEY_LINE).expect("a version prefix"),
-        Spec::Numeric { parts, .. } if parts[..] == [7] || parts[..] == [8] => Spec::parse(VALKEY_LINE).expect("a version prefix"),
-        _ if spec.exact(3).is_some() => spec.clone(),
-        _ => return Err(Error::version("valkey", spec, format!("Stack provides Valkey {VALKEY_LINE}.x; request latest, 7, 8 or an exact release"))),
-    };
-    let versions = published(Recipe::Valkey, s)?;
-    line.pick(versions.iter().map(String::as_str))
-        .map(Release::plain)
-        .ok_or_else(|| Error::version("valkey", spec, format!("{REPO} publishes no matching valkey release")))
+    release(Recipe::Valkey, spec, s)
 }
 
 pub(super) fn plan(recipe: Recipe, release: &Release, p: Platform, platform: &str) -> Result<Planned, Error> {
