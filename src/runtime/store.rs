@@ -163,7 +163,9 @@ const RANDOM_LEN: usize = 8;
 /// and verify checks it, on both.
 #[cfg(target_os = "macos")]
 const LINK_MODE: u32 = 0o755;
+// Nothing sets it here (see `seal_link`); it is what the tests expect a sealed link to have.
 #[cfg(not(target_os = "macos"))]
+#[cfg_attr(not(test), allow(dead_code))]
 const LINK_MODE: u32 = 0o777;
 
 /// What an artifact is to its tool: one type for the store and the lock.
