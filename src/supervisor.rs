@@ -131,11 +131,38 @@ fn exempt_for(dir: &Path) -> crate::commands::Exempt {
     crate::commands::Exempt::load(state, project.as_deref())
 }
 
-/// The layout of `spec.json` and `state.json` this Stack writes, as their `schema_version`.
-/// Records without one (Stack 0.1.24 and earlier) have this layout too; a record of a higher
-/// version is refused (see [`check_schema`]). Raise it only for a change older readers would
-/// misread: an added field with a default is not one (every reader ignores unknown fields).
-pub const SCHEMA_VERSION: u64 = 1;
+/// The highest layout of `spec.json` and `state.json` this Stack reads, as their
+/// `schema_version`; a record of a higher version is refused (see [`check_schema`]). Records
+/// without one (Stack 0.1.24 and earlier) have the layout of version 1. Raise it only for a
+/// change older readers would misread: an added field with a default is not one (every reader
+/// ignores unknown fields), unless ignoring it would do harm, as with [`LEASES_SCHEMA_VERSION`].
+/// Each record is written with the lowest version that reads it right ([`Versioned`]).
+pub const SCHEMA_VERSION: u64 = LEASES_SCHEMA_VERSION;
+
+/// The version of a spec whose services carry store leases ([`ServiceSpec::store_leases`]): a
+/// supervisor of version 1 would ignore them and run the services unleased, so it must refuse
+/// the spec (and never acknowledge it) instead. Every other record stays at version 1, written
+/// byte for byte as before.
+const LEASES_SCHEMA_VERSION: u64 = 2;
+
+/// The `schema_version` a record is written with.
+trait Versioned {
+    fn schema_version(&self) -> u64 {
+        1
+    }
+}
+
+impl Versioned for State {}
+
+impl Versioned for Spec {
+    fn schema_version(&self) -> u64 {
+        if self.services.values().any(|s| !s.store_leases.is_empty()) {
+            LEASES_SCHEMA_VERSION
+        } else {
+            1
+        }
+    }
+}
 
 fn spec_path(dir: &Path) -> PathBuf {
     dir.join("spec.json")
@@ -393,10 +420,16 @@ fn unsupported(path: &Path, version: u64) -> StackError {
 /// Whether this Stack reads a record of `value`'s `schema_version`: none (written before it
 /// existed) or one up to [`SCHEMA_VERSION`].
 fn check_schema(path: &Path, value: &serde_json::Value) -> Result<()> {
+    check_schema_upto(path, value, SCHEMA_VERSION)
+}
+
+/// [`check_schema`] for a reader of versions up to `highest`: this Stack's is
+/// [`SCHEMA_VERSION`], an older release's lower.
+fn check_schema_upto(path: &Path, value: &serde_json::Value, highest: u64) -> Result<()> {
     let Some(version) = value.get("schema_version") else { return Ok(()) };
     match version.as_u64() {
-        Some(1..=SCHEMA_VERSION) => Ok(()),
-        Some(n) if n > SCHEMA_VERSION => Err(unsupported(path, n)),
+        Some(n) if (1..=highest).contains(&n) => Ok(()),
+        Some(n) if n > highest => Err(unsupported(path, n)),
         _ => Err(invalid(path, format!("schema_version must be a positive integer, not {version}"))),
     }
 }
@@ -411,10 +444,10 @@ fn parse_record<T: serde::de::DeserializeOwned>(path: &Path, bytes: &[u8]) -> Re
     serde_json::from_value(value).map_err(|e| invalid(path, e))
 }
 
-/// `record` as written: its fields after `schema_version` ([`SCHEMA_VERSION`]).
-fn record_bytes<T: Serialize>(record: &T) -> Vec<u8> {
+/// `record` as written: its fields after its `schema_version` ([`Versioned`]).
+fn record_bytes<T: Serialize + Versioned>(record: &T) -> Vec<u8> {
     let mut map = serde_json::Map::new();
-    map.insert("schema_version".into(), SCHEMA_VERSION.into());
+    map.insert("schema_version".into(), record.schema_version().into());
     if let serde_json::Value::Object(fields) = serde_json::to_value(record).expect("record serializes") {
         map.extend(fields.into_iter().filter(|(k, _)| k != "schema_version"));
     }
@@ -3494,7 +3527,7 @@ mod tests {
         write_state(dir.path(), &state).unwrap();
         let written: serde_json::Value = serde_json::from_slice(&fs::read(state_path(dir.path())).unwrap()).unwrap();
         assert_eq!(written.as_object().unwrap().keys().next().map(String::as_str), Some("schema_version"));
-        assert_eq!(written["schema_version"], SCHEMA_VERSION);
+        assert_eq!(written["schema_version"], 1);
         assert_eq!(read_state(dir.path()).unwrap(), Some(state.clone()));
         let bytes = record_bytes(&spec);
         assert_eq!(parse_record::<Spec>(&spec_path(dir.path()), &bytes).unwrap(), spec);
@@ -3503,6 +3536,36 @@ mod tests {
         let mut extra: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         extra["added_later"] = serde_json::json!({ "x": 1 });
         assert_eq!(parse_record::<Spec>(&spec_path(dir.path()), extra.to_string().as_bytes()).unwrap(), spec);
+    }
+
+    #[test]
+    fn a_spec_with_store_leases_is_never_read_by_a_supervisor_that_would_ignore_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut spec, state) = record("/checkouts/mine", "mine-token", None, None, 3);
+        // Without leases (every default-path spec): written exactly as before.
+        let plain: serde_json::Value = serde_json::from_slice(&record_bytes(&spec)).unwrap();
+        assert_eq!(plain["schema_version"], 1);
+        assert!(plain["services"]["web"].get("store_leases").is_none());
+        let state_written: serde_json::Value = serde_json::from_slice(&record_bytes(&state)).unwrap();
+        assert_eq!(state_written["schema_version"], 1, "a state never needs more");
+        // With leases: a version a reader of version 1 (Stack 0.1.25 to 0.1.28, and this one before
+        // leases) refuses, so its supervisor never applies, or acknowledges, the change.
+        spec.services["web"].store_leases = vec![crate::runtime::store::LeaseTarget {
+            store: PathBuf::from("/store"),
+            tool: "tool".into(),
+            version: "1.0.0".into(),
+            name: format!("macos-arm64-{}", "a".repeat(16)),
+            key: "a".repeat(64),
+        }];
+        let bytes = record_bytes(&spec);
+        let leased: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(leased["schema_version"], 2);
+        let path = spec_path(dir.path());
+        let e = check_schema_upto(&path, &leased, 1).unwrap_err();
+        assert!(e.code == "state_invalid" && e.message.contains("written by a newer Stack"), "{e:?}");
+        check_schema_upto(&path, &plain, 1).unwrap();
+        // This Stack reads both.
+        assert_eq!(parse_record::<Spec>(&path, &bytes).unwrap(), spec);
     }
 
     #[test]
