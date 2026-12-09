@@ -4263,7 +4263,7 @@ mod tests {
             include: Vec::new(),
             name: None,
         };
-        let req = Request { tool: "tool".into(), version: "1.0.0".into(), platform: "macos-arm64".into(), bin: vec!["bin".into()], artifacts: vec![artifact] };
+        let req = Request { tool: "tool".into(), version: "1.0.0".into(), platform: "macos-arm64".into(), bin: vec!["bin".into()], skills_dir: None, artifacts: vec![artifact] };
         let store = Store::open(root.to_path_buf()).with_download_config(crate::runtime::testutil::plain_http());
         let entry = store.install(&req, Check::Lookup).unwrap();
         store.lease_target(&entry)

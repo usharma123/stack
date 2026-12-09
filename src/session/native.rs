@@ -43,14 +43,15 @@ pub(super) fn store(ctx: &Ctx) -> Store {
     let store = Store::open(ctx.data.join("store"));
     match test_origin() {
         // Plain HTTP to loopback, and no redirect followed: nothing leaves this machine.
-        Some(_) => store.with_download_config(crate::runtime::fetch::config(store::DOWNLOAD_TIMEOUT).https_only(false).proxy(None).max_redirects(0).build()),
+        Some(origin) => store.with_download_origin(origin),
         None => store,
     }
 }
 
 /// Debug builds only: `STACK_TEST_ARTIFACT_ORIGIN` (an `http://` loopback origin) serves every
 /// artifact in place of the origin its lock names, over plain HTTP, so integration tests
-/// download from a local fixture. Release builds never read it.
+/// download from a local fixture. Only downloads go there: store keys keep the lock's URLs.
+/// Release builds never read it.
 #[cfg(debug_assertions)]
 fn test_origin() -> Option<url::Url> {
     let url = url::Url::parse(&std::env::var("STACK_TEST_ARTIFACT_ORIGIN").ok()?).ok()?;
@@ -65,29 +66,7 @@ fn test_origin() -> Option<url::Url> {
 
 /// The store request for `pin` (a tool, or a service's tool) built for `target`.
 fn request(pin: &Pin, target: &Target) -> store::Request {
-    let origin = test_origin();
-    store::Request {
-        tool: pin.tool.clone().unwrap_or_else(|| pin.name.clone()),
-        version: pin.resolved.clone(),
-        platform: target.platform.clone(),
-        bin: target.bin.clone(),
-        artifacts: target
-            .artifacts
-            .iter()
-            .map(|a| {
-                let mut artifact = a.store();
-                if let Some(origin) = &origin {
-                    if let Ok(mut url) = url::Url::parse(&artifact.url) {
-                        let _ = url.set_scheme(origin.scheme());
-                        let _ = url.set_host(origin.host_str());
-                        let _ = url.set_port(origin.port());
-                        artifact.url = url.to_string();
-                    }
-                }
-                artifact
-            })
-            .collect(),
-    }
+    store::request_for(pin, target)
 }
 
 /// One store entry a command in this checkout uses on this machine.

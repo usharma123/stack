@@ -89,7 +89,7 @@ fn artifact(url: String, body: &[u8]) -> Artifact {
 /// A request as a stack.lock row would make it. (Not `request`: the error registry's source scan
 /// reads a call of that name as one given an error code.)
 fn lock_row(artifacts: Vec<Artifact>) -> Request {
-    Request { tool: "demo".into(), version: "1.0.0".into(), platform: "macos-arm64".into(), bin: vec!["bin".into()], artifacts }
+    Request { tool: "demo".into(), version: "1.0.0".into(), platform: "macos-arm64".into(), bin: vec!["bin".into()], skills_dir: None, artifacts }
 }
 
 fn store(root: &Path) -> Store {
@@ -2177,4 +2177,95 @@ fn pathdiff_relative(path: &Path, base: &Path) -> PathBuf {
         out.push(c);
     }
     out
+}
+
+#[test]
+fn a_skills_dir_is_in_the_key_only_when_given() {
+    let main = artifact("https://example.invalid/demo.tar.gz".into(), b"demo");
+    let base = lock_row(vec![main]);
+    // None leaves the identity, its key and a receipt's bytes as they were before the field.
+    let identity = serde_json::to_value(Identity::of(&base)).unwrap();
+    assert!(identity.get("skills_dir").is_none(), "{identity}");
+    let mut old = identity.clone();
+    old.as_object_mut().unwrap().remove("skills_dir");
+    assert_eq!(serde_json::from_value::<Identity>(old).unwrap(), Identity::of(&base), "a receipt written before skills_dir reads the same");
+    let mut with = base.clone();
+    with.skills_dir = Some("skills".into());
+    assert_ne!(key(&with), key(&base));
+    assert_eq!(serde_json::to_value(Identity::of(&with)).unwrap()["skills_dir"], "skills");
+    let mut other = base.clone();
+    other.skills_dir = Some("share/skills".into());
+    assert_ne!(key(&other), key(&with));
+    // Not a relative path to a directory below the entry: refused before anything is fetched.
+    let store = Store::open(PathBuf::from("/store"));
+    for bad in [".", "./.", "", "../skills", "/skills", "skills/../.."] {
+        let mut req = base.clone();
+        req.skills_dir = Some(bad.into());
+        let err = store.entry_dir(&req).unwrap_err();
+        assert_eq!(err.code, "store_refused", "{bad:?}: {err:?}");
+        assert!(err.message.contains("skills_dir"), "{bad:?}: {}", err.message);
+    }
+}
+
+#[test]
+fn a_skills_dir_must_be_a_directory_in_what_the_artifacts_unpack() {
+    let root = tempfile::tempdir().unwrap();
+    let body = tool_archive("skills");
+    let fixture = serve(ok(&body));
+    let mut req = lock_row(vec![artifact(format!("http://{}/demo.tar.gz", fixture.addr), &body)]);
+    // Missing, a file, and a link to a file.
+    for bad in ["skills", "README", "bin/alias", "lib/data.txt/x"] {
+        req.skills_dir = Some(bad.into());
+        let err = store(root.path()).install(&req, Check::Lookup).unwrap_err();
+        assert_eq!(err.code, "store_refused", "{bad}: {err:?}");
+        assert!(err.message.contains(&format!("skills_dir {bad:?} is not a directory")), "{bad}: {}", err.message);
+        assert!(scratch(root.path()).is_empty() && listing_unlocked(&root.path().join("demo/1.0.0")).is_empty(), "{bad}");
+    }
+    req.skills_dir = Some("lib".into());
+    let entry = store(root.path()).install(&req, Check::Lookup).unwrap();
+    assert_eq!(entry.receipt.identity.skills_dir.as_deref(), Some("lib"));
+    assert_eq!(store(root.path()).verify(&req).unwrap().unwrap().dir, entry.dir);
+    cleanup(root);
+}
+
+#[test]
+fn a_download_origin_moves_the_download_and_nothing_else() {
+    let root = tempfile::tempdir().unwrap();
+    let body = tool_archive("origin");
+    let fixture = RedirectFixture::spawn({
+        let body = body.clone();
+        move |_, mut stream, _| {
+            use std::io::Write;
+            let _ = stream.write_all(&ok(&body));
+        }
+    });
+    let req = lock_row(vec![artifact("https://example.invalid/releases/demo.tar.gz".into(), &body)]);
+    let origin = url::Url::parse(&format!("http://{}", fixture.addr)).unwrap();
+    let entry = Store::open(root.path().to_path_buf()).with_download_origin(origin).install(&req, Check::Lookup).unwrap();
+    assert_eq!(fixture.served(), 1);
+    // The receipt and key name the lock's URL, so a store without the origin finds the entry.
+    assert_eq!(entry.receipt.identity.artifacts[0].url, "https://example.invalid/releases/demo.tar.gz");
+    assert_eq!(entry.receipt.key, key(&req));
+    assert_eq!(Store::open(root.path().to_path_buf()).lookup(&req).unwrap().unwrap().dir, entry.dir);
+    cleanup(root);
+}
+
+#[test]
+fn a_download_origin_follows_no_redirect() {
+    let root = tempfile::tempdir().unwrap();
+    let body = tool_archive("redirect");
+    let fixture = RedirectFixture::spawn({
+        let body = body.clone();
+        move |n, mut stream, _| {
+            use std::io::Write;
+            let _ = if n == 0 { stream.write_all(b"HTTP/1.1 302 Found\r\nLocation: /elsewhere.tar.gz\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") } else { stream.write_all(&ok(&body)) };
+        }
+    });
+    let req = lock_row(vec![artifact("https://example.invalid/demo.tar.gz".into(), &body)]);
+    let origin = url::Url::parse(&format!("http://{}", fixture.addr)).unwrap();
+    let err = Store::open(root.path().to_path_buf()).with_download_origin(origin).install(&req, Check::Lookup).unwrap_err();
+    assert_eq!(err.code, "store_failed", "{err:?}");
+    assert_eq!(fixture.served(), 1, "the redirect was followed");
+    assert!(listing_unlocked(&root.path().join("demo/1.0.0")).is_empty());
+    cleanup(root);
 }

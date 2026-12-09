@@ -178,13 +178,7 @@ impl Report {
                 found.skills.push(listed(Status::Unavailable, Some("stack.lock has no build of this release for this machine".into())));
                 continue;
             };
-            let request = crate::runtime::store::Request {
-                tool: tool.clone(),
-                version: pin.resolved.clone(),
-                platform: target.platform.clone(),
-                bin: target.bin.clone(),
-                artifacts: target.artifacts.iter().map(|a| a.store()).collect(),
-            };
+            let request = crate::runtime::store::request_for(pin, target);
             found.skills.push(match store.lookup(&request) {
                 Ok(Some(_)) => listed(Status::NoSkill, Some("skills of Stack's own store entries are not listed yet".into())),
                 Ok(None) => listed(Status::NotInstalled, Some("the pinned release is not installed; run `stack install`".into())),

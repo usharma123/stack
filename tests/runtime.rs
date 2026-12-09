@@ -7617,7 +7617,8 @@ fn refused_downloads_and_signers_are_artifact_mismatch_and_other_failures_instal
         let out = fixture.command(&["install", "--json"]).output().unwrap();
         let e = &json_result(&out)["error"];
         assert_eq!(e["code"], "artifact_mismatch", "{e}");
-        let url = format!("{}{}", fixture.server.get().unwrap().origin(), locked.path());
+        // The URL stack.lock records: the store's identity keeps it, whatever origin served it.
+        let url = locked.url();
         assert_eq!(e["details"][0], json!({ "url": url, "tool": "jq", "version": "1.7.1", "sha256": locked.payload.sha256(), "size": locked.payload.size() }), "{e}");
         let message = e["message"].as_str().unwrap();
         assert!(message.contains("differs from stack.lock") && message.contains(&format!("expected {}", locked.payload.sha256())), "{e}");
