@@ -3,9 +3,17 @@
 //! backend on a musl Linux. The machines here are SIMULATED (`Host` values and a locker that
 //! reports one); no Alpine or non-AVX2 machine runs these tests. The lock under test holds the
 //! tables real mise 2026.10.3 wrote for bun 1.3.0 and node 24.13.0.
+//!
+//! Coverage under mise's keys is the provider's and stays on the default path until the cutover
+//! deletes it. With `STACK_TEST_RUNTIME=native` only what is Stack's own runs: the keys a
+//! machine is named by and the `[lock]` policy that lists it (`artifacts::Policy`, which the
+//! native compile uses too). The native compile takes this machine as it is, so locked
+//! operations on a simulated one are covered by `runtime::compile`'s unit tests.
 
 #[path = "support/mise_variants.rs"]
 mod support;
+#[path = "support/native.rs"]
+mod native;
 
 use stack::artifacts::{self, Host, Libc, PinKey};
 use stack::error::StackError;
@@ -28,6 +36,28 @@ fn alpine(avx2: bool) -> Host {
     host("linux", "x64", Some(Libc::Musl), avx2)
 }
 
+/// Why a test does not run on the native runtime.
+#[derive(Clone, Copy)]
+enum NotNative {
+    /// It tests coverage under the keys mise looks pins up by, in the lock mise wrote: deleted
+    /// with the provider at the cutover.
+    ExternalTool,
+    /// Stack's behaviour, checked natively by the named unit test.
+    Covered(&'static str),
+}
+
+/// True, after saying why, when this run is native and the test cannot run on it.
+fn skip_native(why: NotNative) -> bool {
+    let native = native::Runtime::from_test_env().is_native();
+    if native {
+        match why {
+            NotNative::ExternalTool => eprintln!("skipped on the native runtime: tests only the external tool (to be deleted)"),
+            NotNative::Covered(test) => eprintln!("skipped on the native runtime: covered by {test}"),
+        }
+    }
+    native
+}
+
 fn pin(tool: &str, version: &str) -> PinKey {
     PinKey { tool: tool.into(), version: version.into() }
 }
@@ -48,6 +78,9 @@ fn without(mut lock: Table, tool: &str, key: &str) -> Table {
 
 #[test]
 fn each_simulated_machine_resolves_bun_to_its_build_variant_and_other_backends_to_mises_name() {
+    if skip_native(NotNative::ExternalTool) {
+        return;
+    }
     let lock = real_lock();
     let bun = pin("bun", "1.3.0");
     let node = pin("node", "24.13.0");
@@ -75,8 +108,28 @@ fn each_simulated_machine_resolves_bun_to_its_build_variant_and_other_backends_t
     assert_eq!(at.coverage.checksum.unwrap(), real(REAL_NODE, "node", "linux-x64-musl"));
 }
 
+/// The keys Stack's own catalog locks a machine's builds under (`catalog::host_key`): Bun's
+/// build variant, and the machine's platform for every other tool.
+#[test]
+fn native_each_simulated_machine_names_bun_by_its_build_variant_and_other_tools_by_its_platform() {
+    for (machine, bun_key, key) in [
+        (glibc(true), "linux-x64", "linux-x64"),
+        (glibc(false), "linux-x64-baseline", "linux-x64"),
+        (alpine(true), "linux-x64-musl", "linux-x64-musl"),
+        (alpine(false), "linux-x64-musl-baseline", "linux-x64-musl"),
+        (host("macos", "x64", None, false), "macos-x64-baseline", "macos-x64"),
+        (host("macos", "arm64", None, false), "macos-arm64", "macos-arm64"),
+        (host("linux", "arm64", Some(Libc::Musl), false), "linux-arm64-musl", "linux-arm64-musl"),
+    ] {
+        assert_eq!((machine.bun_key(), machine.name()), (bun_key.to_string(), key.to_string()), "{machine:?}");
+    }
+}
+
 #[test]
 fn a_linux_x64_entry_is_never_called_verified_on_a_machine_that_needs_another_key() {
+    if skip_native(NotNative::ExternalTool) {
+        return;
+    }
     let bun = pin("bun", "1.3.0");
     let node = pin("node", "24.13.0");
     let pins = [bun.clone(), node.clone()];
@@ -106,6 +159,9 @@ fn a_linux_x64_entry_is_never_called_verified_on_a_machine_that_needs_another_ke
 
 #[test]
 fn the_summary_names_the_keys_that_differ_from_the_machines_name() {
+    if skip_native(NotNative::ExternalTool) {
+        return;
+    }
     let pins = [pin("bun", "1.3.0"), pin("node", "24.13.0")];
     let summary = artifacts::summary(Some(&real_lock()), &pins, &glibc(false));
     assert_eq!(summary.platform, "linux-x64");
@@ -117,6 +173,9 @@ fn the_summary_names_the_keys_that_differ_from_the_machines_name() {
 
 #[test]
 fn a_linux_whose_c_library_cannot_be_told_has_nothing_verified_and_says_why() {
+    if skip_native(NotNative::Covered("runtime::compile::tests::a_linux_machine_whose_c_library_cannot_be_told_is_lock_outdated_naming_both_keys")) {
+        return;
+    }
     let pins = [pin("bun", "1.3.0"), pin("node", "24.13.0"), pin("rust", "1.90.0")];
     let mut lock = real_lock();
     let rust: Table = toml::from_str("[[tools.rust]]\nversion = \"1.90.0\"\nbackend = \"core:rust\"\n").unwrap();
@@ -155,6 +214,9 @@ fn sandbox(tools: &str, platforms: &str, required: bool, machine: Host) -> Sandb
 
 #[test]
 fn required_locked_operations_on_a_simulated_alpine_need_the_entries_mise_needs_there() {
+    if skip_native(NotNative::Covered("runtime::compile::tests::an_unlisted_machine_is_refused_before_any_bundle_is_fetched and a_platform_never_resolved_is_lock_outdated_and_a_recorded_miss_is_not")) {
+        return;
+    }
     // Listing the qualified platform lists the machine; locked operations run.
     let sb = sandbox("bun = \"1.3.0\"\nnode = \"24.13.0\"", "\"linux-x64-musl\"", true, alpine(true));
     sb.compile(Mode::UseLock).unwrap();
@@ -188,6 +250,9 @@ fn required_locked_operations_on_a_simulated_alpine_need_the_entries_mise_needs_
 
 #[test]
 fn a_bun_variant_mise_did_not_lock_is_refused_on_the_machine_that_needs_it() {
+    if skip_native(NotNative::ExternalTool) {
+        return;
+    }
     let fake = FakeMise::new();
     fake.unpublished.lock().unwrap().push("linux-x64-musl-baseline".into());
     let sb = Sandbox::new("[tools]\nbun = \"1.3.0\"\n[lock]\nplatforms = [\"linux-x64\"]\nartifacts = \"required\"\n", Arc::new(On(fake, alpine(false))));
@@ -204,6 +269,15 @@ fn a_bun_variant_mise_did_not_lock_is_refused_on_the_machine_that_needs_it() {
 
 #[test]
 fn current_names_the_simulated_machine_as_mise_does() {
+    if native::Runtime::from_test_env().is_native() {
+        // The policy native compile reads names the machine the same way; that compile takes
+        // this machine as it is, so the simulated one is given to the policy alone.
+        let settings = stack::manifest::LockSettings { platforms: Some(vec!["current".into()]), artifacts: Some("required".into()) };
+        let policy = artifacts::Policy::from_settings_on(&settings, &alpine(true)).unwrap();
+        assert_eq!(policy.platforms, ["linux-x64-musl"]);
+        policy.check_host(&alpine(true)).unwrap();
+        return;
+    }
     let sb = sandbox("node = \"24.13.0\"", "\"current\"", true, alpine(true));
     let report = sb.compile(Mode::UseLock).unwrap();
     assert_eq!(report.artifact_policy.platforms, ["linux-x64-musl"]);
