@@ -170,7 +170,7 @@ disk references, unused for 14 days, whose lease and lock it can take without wa
   only, labelled `liveness` rather than `instance`. Probes are trusted bundle code, not a sandbox.
 - **Withholding.** Endpoints of unverified services are poisoned (`unverified.stack.invalid`)
   rather than unset, because apps commonly fall back to `localhost:<default>`. This covers the
-  service's variables whether the provider set them or the command would inherit them from the
+  service's variables whether the stack set them or the command would inherit them from the
   caller, including caller values that are not valid Unicode; every other inherited variable
   reaches the command byte for byte. Whatever host a URL names (IPv4, IPv6, DNS alias) is
   replaced by parsing, keeping credentials, port, path and query. PostgreSQL URIs and keyword
