@@ -69,8 +69,54 @@ const LOG_ROTATE_BYTES: u64 = 16 * 1024 * 1024;
 /// Bytes of log `stack logs` reads at most.
 pub const LOGS_LIMIT: u64 = 1024 * 1024;
 /// The file the data directory's preset and major version are recorded in. mise's presets
-/// wrote the same file, so data they initialised is recognised, and theirs ours.
+/// wrote the same file, so data they initialised is recognised, and theirs ours. The default
+/// path still writes it, until the cutover; the native runtime only reads it (see
+/// [`MarkerFile`] and [`read_version_marker`]).
 pub const VERSION_FILE: &str = ".mise-daemon-version";
+/// The file a data directory the native runtime initialises records its preset and major
+/// version in, in place of [`VERSION_FILE`].
+pub const STACK_VERSION_FILE: &str = ".stack-daemon-version";
+
+/// Which file a preset records a fresh data directory's version in. Existing data is read by
+/// [`read_version_marker`] whichever wrote it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MarkerFile {
+    /// [`VERSION_FILE`]: the default path, until the cutover.
+    #[default]
+    Legacy,
+    /// [`STACK_VERSION_FILE`]: the native runtime (`STACK_RUNTIME=native`), told by
+    /// [`MARKER_ARG`].
+    Stack,
+}
+
+impl MarkerFile {
+    /// The file's name in the data directory.
+    pub fn name(self) -> &'static str {
+        match self {
+            MarkerFile::Legacy => VERSION_FILE,
+            MarkerFile::Stack => STACK_VERSION_FILE,
+        }
+    }
+}
+
+/// The version recorded in the data directory `dir`, read from [`STACK_VERSION_FILE`] and
+/// [`VERSION_FILE`] (never written here): `None` when neither is there. Both there must agree,
+/// or the data is refused: which one a server would trust cannot be told.
+pub fn read_version_marker(dir: &Path) -> std::result::Result<Option<String>, String> {
+    let read = |name: &str| match fs::read_to_string(dir.join(name)) {
+        Ok(text) => Ok(Some(text.trim().to_string())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("cannot read {}: {e}", dir.join(name).display())),
+    };
+    match (read(STACK_VERSION_FILE)?, read(VERSION_FILE)?) {
+        (Some(stack), Some(legacy)) if stack != legacy => Err(format!(
+            "conflicting version markers in {} ({STACK_VERSION_FILE} says {stack}, {VERSION_FILE} says {legacy}); inspect the data, then remove the one that is wrong",
+            dir.display()
+        )),
+        (Some(stack), _) => Ok(Some(stack)),
+        (None, legacy) => Ok(legacy),
+    }
+}
 
 /// The supervisor directory of the checkout at `root` in the Stack state `state`.
 pub fn dir(state: &Path, root: &Path) -> PathBuf {
@@ -198,6 +244,11 @@ pub struct ServiceSpec {
     /// is started again only when this rose since it was started (or on a retry).
     #[serde(default)]
     pub start_seq: u64,
+    /// The store entries the service runs from: the supervisor leases each before starting it
+    /// and holds the leases until it has exited, so `stack gc` never removes one while it runs
+    /// (see [`crate::runtime::store::Store::lease_entry`]). Empty on the default path.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) store_leases: Vec<crate::runtime::store::LeaseTarget>,
 }
 
 /// When a started service counts as running.
@@ -1699,6 +1750,30 @@ const READY_INTERVAL: Duration = Duration::from_millis(10);
 const READY_INTERVAL_MAX: Duration = Duration::from_secs(1);
 const READY_PATIENCE: Duration = Duration::from_secs(2);
 
+/// Leases on every store entry `targets` names, for a service about to start; why not, naming
+/// the entry, when one cannot be taken (the leases already taken are dropped).
+fn take_leases(targets: &[crate::runtime::store::LeaseTarget]) -> std::result::Result<Vec<crate::runtime::store::Lease>, String> {
+    targets
+        .iter()
+        .map(|t| {
+            let entry = format!("{}/{}/{} in {}", t.tool, t.version, t.name, t.store.display());
+            match crate::runtime::store::Store::open(t.store.clone()).lease_entry(t) {
+                Ok(Some(lease)) => Ok(lease),
+                Ok(None) => Err(format!("its store entry {entry} is not installed; run `stack install`, then `stack up`")),
+                Err(e) => Err(format!("its store entry {entry} cannot be leased: {}; run `stack install`, then `stack up`", e.message)),
+            }
+        })
+        .collect()
+}
+
+/// Leases `s`'s store entries ([`take_leases`]), then spawns it: a lease that cannot be taken
+/// starts nothing, and a spawn that fails drops the leases.
+fn launch(name: &str, s: &ServiceSpec, log: LogSender) -> std::result::Result<(Proc, Vec<crate::runtime::store::Lease>), String> {
+    let leases = take_leases(&s.store_leases)?;
+    let process = spawn_service(name, s, log).map_err(|e| e.to_string())?;
+    Ok((process, leases))
+}
+
 /// One service process the supervisor runs.
 struct Live {
     process: Proc,
@@ -1719,6 +1794,10 @@ struct Live {
     /// When readiness is next checked, and how long after that the one after.
     next_check: Instant,
     interval: Duration,
+    /// Its leases on the store entries it runs from ([`ServiceSpec::store_leases`]), released
+    /// when it is reaped and this is dropped.
+    #[allow(dead_code, reason = "held, never read: dropping them releases the leases")]
+    leases: Vec<crate::runtime::store::Lease>,
 }
 
 impl Live {
@@ -1919,8 +1998,8 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
                 };
                 started_seq.insert(name.clone(), s.start_seq);
                 let started_at_ms = now_ms();
-                match spawn_service(name, s, writers.sender(dir, name)) {
-                    Ok(process) => {
+                match launch(name, s, writers.sender(dir, name)) {
+                    Ok((process, leases)) => {
                         stopped.shift_remove(name);
                         live.insert(
                             name.clone(),
@@ -1940,6 +2019,7 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
                                 probe: None,
                                 next_check: now,
                                 interval: READY_INTERVAL,
+                                leases,
                             },
                         );
                     }
@@ -2888,9 +2968,10 @@ fn server_args(preset: &str, data_dir: &str, port: u16, secondary: &Secondary) -
 }
 
 /// The version of the preset's server first on PATH, from its version output
-/// (`postgres (PostgreSQL) 17.12`, `Redis server v=8.10.3`, `Build Tag: v25.4.20`,
-/// `nats-server: v2.15.3`, `spicedb v1.57.1`).
-fn server_version(p: &Preset) -> std::result::Result<String, String> {
+/// (`postgres (PostgreSQL) 17.12`, `Redis server v=8.10.3`, `Valkey server v=8.1.12`,
+/// `Build Tag: v25.4.20`, `nats-server: v2.15.3`, `spicedb v1.57.1`), and whether that output
+/// names Valkey (the redis preset's server in the native runtime).
+fn server_version(p: &Preset) -> std::result::Result<(String, bool), String> {
     let args: &[&str] = match p.name {
         "cockroachdb" | "spicedb" => &["version"],
         _ => &["--version"],
@@ -2899,7 +2980,13 @@ fn server_version(p: &Preset) -> std::result::Result<String, String> {
     let out = crate::process::output(std::process::Command::new(p.server).args(args))
         .map_err(|e| format!("cannot run {}: {e}", p.server))?;
     let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
-    parse_version(&text).ok_or_else(|| format!("cannot read a version from `{} {}`: {:?}", p.server, args.join(" "), text.trim()))
+    let version = parse_version(&text).ok_or_else(|| format!("cannot read a version from `{} {}`: {:?}", p.server, args.join(" "), text.trim()))?;
+    Ok((version, is_valkey(&text)))
+}
+
+/// Whether a server's version output is Valkey's (`Valkey server v=8.1.12 sha=...`).
+fn is_valkey(text: &str) -> bool {
+    text.contains("Valkey server")
 }
 
 /// The first dotted version number in `text` (`17.12`, `8.10.3`), without a leading `v`.
@@ -2919,20 +3006,51 @@ pub fn parse_major(text: &str) -> Option<String> {
 }
 
 /// What a fresh data directory of `p` records, `<preset>:<major>`, by the version of the server
-/// on PATH. A server whose version is not exactly the pinned one is an error (see [`init_data`]).
-fn preset_marker(p: &Preset, pinned: Option<&str>) -> std::result::Result<String, String> {
-    let version = server_version(p)?;
+/// on PATH; for the redis preset run by Valkey, `redis:valkey-<major>`, so data Redis wrote is
+/// never taken for Valkey's. A server whose version is not exactly the pinned one is an error
+/// (see [`init_data`]). `file`: [`MarkerFile::Stack`] is the native runtime, whose hint names
+/// no provider command.
+fn preset_marker(p: &Preset, pinned: Option<&str>, file: MarkerFile) -> std::result::Result<String, String> {
+    let (version, valkey) = server_version(p)?;
     if let Some(pinned) = pinned.filter(|v| parse_version(v).as_deref() == Some(*v)) {
         if version != pinned {
-            let tool = crate::provider::mise::preset_tool(p.name).unwrap_or(p.server);
-            return Err(format!(
-                "the {} this service found is version {version}, but stack.lock pins {pinned}: no install of {tool} {pinned} is on the stack's PATH, so another release was found. Run `stack install` if it is not installed (`mise where {tool}@{pinned}` says), then `stack up`",
-                p.server
-            ));
+            return Err(match file {
+                MarkerFile::Legacy => {
+                    let tool = crate::provider::mise::preset_tool(p.name).unwrap_or(p.server);
+                    format!(
+                        "the {} this service found is version {version}, but stack.lock pins {pinned}: no install of {tool} {pinned} is on the stack's PATH, so another release was found. Run `stack install` if it is not installed (`mise where {tool}@{pinned}` says), then `stack up`",
+                        p.server
+                    )
+                }
+                MarkerFile::Stack => format!(
+                    "the {} this service found is version {version}, but stack.lock pins {pinned}: the pinned release is not first on the service's PATH, so another release was found. Run `stack install`, then `stack up`",
+                    p.server
+                ),
+            });
         }
     }
+    Ok(marker_for(p.name, &version, valkey))
+}
+
+/// The marker of preset `name`'s data for a server of `version` (Valkey's when `valkey`).
+fn marker_for(name: &str, version: &str, valkey: bool) -> String {
     let major = version.split('.').next().unwrap_or_default();
-    Ok(format!("{}:{major}", p.name))
+    if name == "redis" && valkey {
+        format!("redis:valkey-{major}")
+    } else {
+        format!("{name}:{major}")
+    }
+}
+
+/// Why `stored`, the marker of existing data, is data Redis wrote that the Valkey whose marker is
+/// `marker` must not open, with what to do about it; `None` for anything else.
+fn written_by_redis(data_dir: &Path, stored: &str, marker: &str) -> Option<String> {
+    let redis_major = stored.strip_prefix("redis:").filter(|m| !m.is_empty() && m.bytes().all(|b| b.is_ascii_digit()))?;
+    let valkey_major = marker.strip_prefix("redis:valkey-")?;
+    Some(format!(
+        "the redis data in {dir} was written by Redis {redis_major} (stored {stored}). The redis preset now runs Valkey {valkey_major}, which cannot read data files written by Redis 7.4 and later, so it was not started. Your data has not been changed. If it is disposable (a cache, test data), reset it: run `stack down --purge`, then `stack up`. To keep it, convert it by hand: start the Redis release that wrote it on this directory, run `CONFIG SET aof-use-rdb-preamble no` and then `BGREWRITEAOF` so its append-only file holds plain commands, stop it, and replace {stored} with {marker} in the version marker in {dir} (hash-field expiry and vector sets cannot be converted)",
+        dir = data_dir.display()
+    ))
 }
 
 /// Make `data_dir` hold `p`'s data for the server on PATH, as mise's presets did: a fresh
@@ -2942,23 +3060,22 @@ fn preset_marker(p: &Preset, pinned: Option<&str>) -> std::result::Result<String
 /// the preset and major version; existing data must record the same, or it is refused, kept as
 /// it is. A server whose version is not exactly the pinned one (the pinned release's install
 /// was not found on the service's PATH, so another release was) initialises and opens nothing.
-pub fn init_data(p: &Preset, data_dir: &Path, pinned: Option<&str>, templates: Option<&Path>) -> std::result::Result<(), String> {
-    let marker = preset_marker(p, pinned)?;
+/// The version is read from either marker file ([`read_version_marker`]) and a fresh one written
+/// to `file`'s. Redis data refused by Valkey (see [`written_by_redis`]) is left as it is.
+pub fn init_data(p: &Preset, data_dir: &Path, pinned: Option<&str>, templates: Option<&Path>, file: MarkerFile) -> std::result::Result<(), String> {
+    let marker = preset_marker(p, pinned, file)?;
     let fresh = match fs::read_dir(data_dir) {
         Ok(mut entries) => entries.next().is_none(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
         Err(e) => return Err(format!("cannot read {}: {e}", data_dir.display())),
     };
     if !fresh {
-        return match fs::read_to_string(data_dir.join(VERSION_FILE)) {
-            Ok(stored) if stored.trim() == marker => Ok(()),
-            Ok(stored) => Err(format!(
-                "incompatible {} data in {} (stored {}, current {marker}); migrate or reset it explicitly",
-                p.name,
-                data_dir.display(),
-                stored.trim()
-            )),
-            Err(_) => Err(format!("data in {} was not initialized completely; inspect it and migrate or reset it explicitly", data_dir.display())),
+        return match read_version_marker(data_dir)? {
+            Some(stored) if stored == marker => Ok(()),
+            Some(stored) => Err(written_by_redis(data_dir, &stored, &marker).unwrap_or_else(|| {
+                format!("incompatible {} data in {} (stored {stored}, current {marker}); migrate or reset it explicitly", p.name, data_dir.display())
+            })),
+            None => Err(format!("data in {} was not initialized completely; inspect it and migrate or reset it explicitly", data_dir.display())),
         };
     }
     let parent = data_dir.parent().ok_or_else(|| format!("{} has no parent directory", data_dir.display()))?;
@@ -2966,12 +3083,12 @@ pub fn init_data(p: &Preset, data_dir: &Path, pinned: Option<&str>, templates: O
     if p.name != "postgres" {
         use std::os::unix::fs::DirBuilderExt;
         fs::DirBuilder::new().recursive(true).mode(0o700).create(data_dir).map_err(|e| format!("cannot create {}: {e}", data_dir.display()))?;
-        return fs::write(data_dir.join(VERSION_FILE), &marker).map_err(|e| format!("cannot write {}: {e}", data_dir.display()));
+        return fs::write(data_dir.join(file.name()), &marker).map_err(|e| format!("cannot write {}: {e}", data_dir.display()));
     }
     let staging = tempfile::Builder::new().prefix(".stack-init-").tempdir_in(parent).map_err(|e| format!("cannot create a directory in {}: {e}", parent.display()))?;
     let target = staging.path().join("data");
     let env = crate::pgtemplate::process_env();
-    for note in crate::pgtemplate::make(templates, &marker, &target, &env)? {
+    for note in crate::pgtemplate::make(templates, &marker, file, &target, &env)? {
         eprintln!("stack: {note}");
     }
     if data_dir.exists() {
@@ -2987,7 +3104,7 @@ pub fn init_data(p: &Preset, data_dir: &Path, pinned: Option<&str>, templates: O
 pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
     use std::os::unix::process::CommandExt;
     let usage = || {
-        eprintln!("usage: stack {PRESET} <preset> <data dir> <port> [<pinned version>|-] [<role>=<port>...] [{TEMPLATES_ARG}<dir>] [{WARM_ARG}<ms>,<parent pid>]");
+        eprintln!("usage: stack {PRESET} <preset> <data dir> <port> [<pinned version>|-] [<role>=<port>...] [{TEMPLATES_ARG}<dir>] [{MARKER_ARG}] [{WARM_ARG}<ms>,<parent pid>]");
         2
     };
     let [preset_name, data_dir, port, rest @ ..] = args else { return usage() };
@@ -3000,7 +3117,12 @@ pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
     let mut secondary = Secondary::new();
     let mut templates = None;
     let mut warm = None;
+    let mut file = MarkerFile::Legacy;
     for arg in rest.iter().skip(1) {
+        if arg == MARKER_ARG {
+            file = MarkerFile::Stack;
+            continue;
+        }
         if let Some(dir) = arg.to_str().and_then(|a| a.strip_prefix(TEMPLATES_ARG)) {
             templates = Some(PathBuf::from(dir));
             continue;
@@ -3032,10 +3154,10 @@ pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
         return 2;
     };
     if let Some((budget, parent)) = warm {
-        return warm_template(&p, pinned, templates.as_deref(), budget, parent);
+        return warm_template(&p, pinned, templates.as_deref(), file, budget, parent);
     }
     let dir = PathBuf::from(data_dir);
-    if let Err(e) = init_data(&p, &dir, pinned, templates.as_deref()) {
+    if let Err(e) = init_data(&p, &dir, pinned, templates.as_deref(), file) {
         eprintln!("stack: {e}");
         return 1;
     }
@@ -3046,6 +3168,11 @@ pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
 
 /// How `stack __preset` is told where Postgres templates are kept (see [`crate::pgtemplate`]).
 pub const TEMPLATES_ARG: &str = "templates=";
+/// Appended to a preset's argv by the native runtime ([`preset_argv_marked`] with
+/// [`MarkerFile::Stack`]): a fresh data directory records its version in
+/// [`STACK_VERSION_FILE`], and a Postgres template is keyed and built for that file. Removed at
+/// the cutover, when that file is the only one written.
+pub const MARKER_ARG: &str = "marker=stack";
 /// Appended to a Postgres service's [`preset_argv`] (`stack install`) as `warm=<ms>,<pid>`: a
 /// budget in milliseconds and the pid of the install that runs it. Build the template the
 /// service's first start would clone, in the environment and working directory it starts with,
@@ -3080,7 +3207,7 @@ fn parse_warm(value: &str) -> std::result::Result<(Duration, libc::pid_t), Strin
 }
 
 /// `stack __preset postgres ... warm=<ms>,<pid>`: see [`WARM_ARG`].
-fn warm_template(p: &Preset, pinned: Option<&str>, templates: Option<&Path>, budget: Duration, parent: libc::pid_t) -> i32 {
+fn warm_template(p: &Preset, pinned: Option<&str>, templates: Option<&Path>, file: MarkerFile, budget: Duration, parent: libc::pid_t) -> i32 {
     let Some(templates) = templates.filter(|_| p.name == "postgres") else {
         eprintln!("stack: {WARM_ARG} builds a Postgres template and needs {TEMPLATES_ARG}<dir>");
         return 2;
@@ -3105,9 +3232,9 @@ fn warm_template(p: &Preset, pinned: Option<&str>, templates: Option<&Path>, bud
     let env = crate::pgtemplate::process_env();
     // A version probe its deadline or its parent's exit killed is said as stopped, whatever it
     // wrote first: a version it printed before it hung is no reason to go on past the budget.
-    let marker = preset_marker(p, pinned);
+    let marker = preset_marker(p, pinned, file);
     let marker = crate::pgtemplate::stopped().map_or(marker, Err);
-    match marker.and_then(|marker| crate::pgtemplate::warm(templates, &marker, &env)) {
+    match marker.and_then(|marker| crate::pgtemplate::warm(templates, &marker, file, &env)) {
         Ok(warmed) => {
             println!("{}", serde_json::to_string(&warmed).expect("the outcome serializes"));
             0
@@ -3122,12 +3249,21 @@ fn warm_template(p: &Preset, pinned: Option<&str>, templates: Option<&Path>, bud
 /// The argv the supervisor runs for a preset service. `templates`: where Stack keeps Postgres
 /// templates, passed to a Postgres service.
 pub fn preset_argv(preset: &str, data_dir: &Path, port: u16, pinned: Option<&str>, secondary: &Secondary, templates: Option<&Path>) -> Result<Vec<String>> {
+    preset_argv_marked(preset, data_dir, port, pinned, secondary, templates, MarkerFile::Legacy)
+}
+
+/// [`preset_argv`], recording a fresh data directory's version in `file`'s marker
+/// ([`MARKER_ARG`] for [`MarkerFile::Stack`]).
+pub fn preset_argv_marked(preset: &str, data_dir: &Path, port: u16, pinned: Option<&str>, secondary: &Secondary, templates: Option<&Path>, file: MarkerFile) -> Result<Vec<String>> {
     let exe = std::env::current_exe().map_err(|e| StackError::new("start_failed", format!("cannot find the stack executable: {e}")))?;
     let mut argv = vec![exe.to_string_lossy().into_owned(), PRESET.into(), preset.into(), data_dir.to_string_lossy().into_owned(), port.to_string()];
     argv.push(pinned.unwrap_or("-").to_string());
     argv.extend(secondary.iter().map(|(role, port)| format!("{role}={port}")));
     if let Some(dir) = templates.filter(|_| preset == "postgres") {
         argv.push(format!("{TEMPLATES_ARG}{}", dir.display()));
+    }
+    if file == MarkerFile::Stack {
+        argv.push(MARKER_ARG.into());
     }
     Ok(argv)
 }
@@ -3244,6 +3380,7 @@ mod tests {
             retries: 0,
             want: true,
             start_seq: 1,
+            store_leases: Vec::new(),
         };
         let spec = Spec { revision: applied.max(1), shutdown: false, project: Some(project.into()), project_at: Default::default(), token: Some(token.into()), services: IndexMap::from([("web".to_string(), service)]) };
         let instance = Instance {
@@ -3802,21 +3939,242 @@ mod tests {
         let p = Preset { name: "nats", server: "placeholder", stop_signal: libc::SIGTERM, keeps_data: true };
         let p = Preset { server: Box::leak(script.to_string_lossy().into_owned().into_boxed_str()), ..p };
         let data = root.path().join("data/nats");
-        let e = init_data(&p, &data, Some("3.0.1"), None).unwrap_err();
+        let e = init_data(&p, &data, Some("3.0.1"), None, MarkerFile::Legacy).unwrap_err();
         assert!(e.contains("is version 2.15.3, but stack.lock pins 3.0.1") && e.contains("mise where nats-server@3.0.1"), "{e}");
         // The same major, another release: refused too.
-        let e = init_data(&p, &data, Some("2.15.4"), None).unwrap_err();
+        let e = init_data(&p, &data, Some("2.15.4"), None, MarkerFile::Legacy).unwrap_err();
         assert!(e.contains("is version 2.15.3, but stack.lock pins 2.15.4"), "{e}");
         assert!(!data.exists(), "nothing initialised by the wrong server");
-        init_data(&p, &data, Some("2.15.3"), None).unwrap();
+        init_data(&p, &data, Some("2.15.3"), None, MarkerFile::Legacy).unwrap();
         assert_eq!(fs::read_to_string(data.join(VERSION_FILE)).unwrap(), "nats:2");
-        init_data(&p, &data, None, None).unwrap();
+        init_data(&p, &data, None, None, MarkerFile::Legacy).unwrap();
         fs::write(data.join(VERSION_FILE), "nats:1").unwrap();
-        let e = init_data(&p, &data, None, None).unwrap_err();
+        let e = init_data(&p, &data, None, None, MarkerFile::Legacy).unwrap_err();
         assert!(e.contains("incompatible nats data") && e.contains("stored nats:1, current nats:2"), "{e}");
         fs::remove_file(data.join(VERSION_FILE)).unwrap();
         fs::write(data.join("x"), "").unwrap();
-        assert!(init_data(&p, &data, None, None).unwrap_err().contains("not initialized completely"));
+        assert!(init_data(&p, &data, None, None, MarkerFile::Legacy).unwrap_err().contains("not initialized completely"));
+    }
+
+    /// The preset `name` with a "server" that prints `version_output`, in `dir`.
+    fn fake_server(dir: &Path, name: &'static str, server: &str, version_output: &str) -> Preset {
+        use std::os::unix::fs::PermissionsExt;
+        fs::create_dir_all(dir).unwrap();
+        let script = dir.join(server);
+        fs::write(&script, format!("#!/bin/sh\necho '{version_output}'\n")).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let p = preset(name).unwrap();
+        Preset { server: Box::leak(script.to_string_lossy().into_owned().into_boxed_str()), ..p }
+    }
+
+    /// What is in `dir` with each file's contents (a directory's are empty), to show nothing
+    /// there changed.
+    fn contents(dir: &Path) -> Vec<(String, Vec<u8>)> {
+        let read = |p: &Path| if p.is_dir() { Vec::new() } else { fs::read(p).unwrap() };
+        let mut out: Vec<_> = fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), read(&p))).collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn valkey_marks_redis_data_as_its_own_and_the_native_runtime_writes_only_the_stack_marker() {
+        assert_eq!(marker_for("redis", "8.1.12", true), "redis:valkey-8");
+        assert_eq!(marker_for("redis", "8.2.1", false), "redis:8");
+        assert_eq!(marker_for("postgres", "17.12", false), "postgres:17");
+        assert!(is_valkey("Valkey server v=8.1.12 sha=00000000:0 malloc=libc bits=64 build=0") && !is_valkey("Redis server v=8.2.1 sha=00000000:0"));
+
+        let root = tempfile::tempdir().unwrap();
+        let p = fake_server(&root.path().join("bin"), "redis", "redis-server", "Valkey server v=8.1.12 sha=00000000:0 malloc=libc bits=64 build=0");
+        let data = root.path().join("data/cache");
+        init_data(&p, &data, Some("8.1.12"), None, MarkerFile::Stack).unwrap();
+        assert_eq!(contents(&data), vec![(STACK_VERSION_FILE.to_string(), b"redis:valkey-8".to_vec())], "the stack marker alone");
+        // Opened again by either runtime: the same data.
+        init_data(&p, &data, None, None, MarkerFile::Stack).unwrap();
+        init_data(&p, &data, None, None, MarkerFile::Legacy).unwrap();
+        assert_eq!(read_version_marker(&data), Ok(Some("redis:valkey-8".into())));
+
+        // A pin the server is not: the native hint names no provider command.
+        let e = init_data(&p, &root.path().join("data/other"), Some("8.1.13"), None, MarkerFile::Stack).unwrap_err();
+        assert!(e.contains("is version 8.1.12, but stack.lock pins 8.1.13") && e.contains("Run `stack install`, then `stack up`") && !e.contains(" where "), "{e}");
+        assert!(!root.path().join("data/other").exists());
+
+        let argv = |file| preset_argv_marked("redis", &data, 6379, Some("8.1.12"), &Secondary::new(), None, file).unwrap();
+        assert_eq!(argv(MarkerFile::Stack).last().map(String::as_str), Some(MARKER_ARG));
+        assert!(!argv(MarkerFile::Legacy).iter().any(|a| a.starts_with("marker=")), "the default path's argv is unchanged");
+        assert_eq!(argv(MarkerFile::Legacy), preset_argv("redis", &data, 6379, Some("8.1.12"), &Secondary::new(), None).unwrap());
+        // Any other marker argument is a usage error, before a data directory is touched.
+        let args: Vec<std::ffi::OsString> = ["redis", "/nonexistent/data", "6379", "-", "marker=other"].iter().map(Into::into).collect();
+        assert_eq!(main_preset(&args), 2);
+        assert!(!Path::new("/nonexistent/data").exists());
+    }
+
+    #[test]
+    fn data_redis_wrote_is_refused_by_valkey_and_left_exactly_as_it_was() {
+        let root = tempfile::tempdir().unwrap();
+        let valkey = fake_server(&root.path().join("bin"), "redis", "redis-server", "Valkey server v=8.1.12 sha=00000000:0");
+        for stored in ["redis:7", "redis:8"] {
+            let data = root.path().join(format!("data/{stored}"));
+            fs::create_dir_all(data.join("appendonlydir")).unwrap();
+            fs::write(data.join(VERSION_FILE), stored).unwrap();
+            fs::write(data.join("dump.rdb"), b"REDIS0012").unwrap();
+            let before = contents(&data);
+            for file in [MarkerFile::Stack, MarkerFile::Legacy] {
+                let e = init_data(&valkey, &data, Some("8.1.12"), None, file).unwrap_err();
+                assert!(e.contains(&format!("written by Redis {}", &stored[6..])) && e.contains(&format!("stored {stored}")), "{e}");
+                assert!(e.contains("Your data has not been changed") && e.contains("`stack down --purge`, then `stack up`"), "{e}");
+                assert!(e.contains("BGREWRITEAOF") && e.contains("redis:valkey-8"), "the manual conversion, in a sentence: {e}");
+                assert!(!e.contains("migrate-redis"), "{e}");
+                assert_eq!(contents(&data), before, "nothing converted, moved, written or deleted");
+            }
+        }
+        // Real Redis on the default path opens its own data as before, and refuses Valkey's.
+        let redis = fake_server(&root.path().join("redis-bin"), "redis", "redis-server", "Redis server v=8.2.1 sha=00000000:0");
+        init_data(&redis, &root.path().join("data/redis:8"), None, None, MarkerFile::Legacy).unwrap();
+        let theirs = root.path().join("data/valkey");
+        init_data(&valkey, &theirs, None, None, MarkerFile::Stack).unwrap();
+        let e = init_data(&redis, &theirs, None, None, MarkerFile::Legacy).unwrap_err();
+        assert!(e.contains("incompatible redis data") && e.contains("stored redis:valkey-8, current redis:8"), "{e}");
+    }
+
+    #[test]
+    fn either_marker_is_read_and_two_that_disagree_are_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let p = fake_server(&root.path().join("bin"), "nats", "nats-server", "nats-server: v2.15.3");
+        let data = root.path().join("data/bus");
+        assert_eq!(read_version_marker(&data), Ok(None));
+        // Data the default path initialised: reused by the native runtime as it is.
+        fs::create_dir_all(&data).unwrap();
+        fs::write(data.join(VERSION_FILE), "nats:2\n").unwrap();
+        init_data(&p, &data, None, None, MarkerFile::Stack).unwrap();
+        assert_eq!(contents(&data), vec![(VERSION_FILE.to_string(), b"nats:2\n".to_vec())], "no marker added, the old one untouched");
+        // Both, agreeing: read as one.
+        fs::write(data.join(STACK_VERSION_FILE), "nats:2").unwrap();
+        init_data(&p, &data, None, None, MarkerFile::Stack).unwrap();
+        init_data(&p, &data, None, None, MarkerFile::Legacy).unwrap();
+        // Disagreeing: refused by either runtime, both kept.
+        fs::write(data.join(STACK_VERSION_FILE), "nats:3").unwrap();
+        let before = contents(&data);
+        for file in [MarkerFile::Stack, MarkerFile::Legacy] {
+            let e = init_data(&p, &data, None, None, file).unwrap_err();
+            assert!(e.contains("conflicting version markers") && e.contains("says nats:3") && e.contains("says nats:2"), "{e}");
+        }
+        assert_eq!(contents(&data), before);
+        // The stack marker alone, from an older major: refused as before.
+        fs::remove_file(data.join(VERSION_FILE)).unwrap();
+        let e = init_data(&p, &data, None, None, MarkerFile::Stack).unwrap_err();
+        assert!(e.contains("stored nats:3, current nats:2"), "{e}");
+        // No marker in data that is there: not initialized completely, left alone.
+        fs::remove_file(data.join(STACK_VERSION_FILE)).unwrap();
+        fs::write(data.join("x"), "").unwrap();
+        assert!(init_data(&p, &data, None, None, MarkerFile::Stack).unwrap_err().contains("not initialized completely"));
+        assert_eq!(contents(&data), vec![("x".to_string(), Vec::new())]);
+    }
+
+    /// A store at `root` holding one installed entry of a tool, and where it is.
+    fn store_entry(root: &Path) -> crate::runtime::store::LeaseTarget {
+        use crate::runtime::store::{Artifact, Check, Request, Role, Store};
+        let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()));
+        let mut header = tar::Header::new_gnu();
+        header.set_size(10);
+        header.set_mode(0o755);
+        header.set_cksum();
+        builder.append_data(&mut header, "pkg/bin/tool", &b"#!/bin/sh\n"[..]).unwrap();
+        let body = builder.into_inner().unwrap().finish().unwrap();
+        let fixture = crate::runtime::testutil::serve(crate::runtime::testutil::ok(&body));
+        let artifact = Artifact {
+            url: format!("http://{}/tool.tar.gz", fixture.addr),
+            sha256: crate::hash::sha256_hex(&body),
+            size: body.len() as u64,
+            format: crate::runtime::archive::Format::TarGz,
+            role: Role::Main,
+            strip: 1,
+            include: Vec::new(),
+            name: None,
+        };
+        let req = Request { tool: "tool".into(), version: "1.0.0".into(), platform: "macos-arm64".into(), bin: vec!["bin".into()], artifacts: vec![artifact] };
+        let store = Store::open(root.to_path_buf()).with_download_config(crate::runtime::testutil::plain_http());
+        let entry = store.install(&req, Check::Lookup).unwrap();
+        store.lease_target(&entry)
+    }
+
+    /// Whether anyone holds `target`'s lease: a collection could not take it exclusively.
+    fn leased(target: &crate::runtime::store::LeaseTarget) -> bool {
+        use fs2::FileExt;
+        let file = fs::OpenOptions::new().read(true).write(true).open(target.store.join(&target.tool).join(&target.version).join(format!(".lease-{}", target.name))).unwrap();
+        file.try_lock_exclusive().is_err()
+    }
+
+    /// Makes everything under `root` writable again, so it can be removed.
+    fn unseal(root: &Path) {
+        assert!(std::process::Command::new("chmod").args(["-R", "u+w"]).arg(root).status().unwrap().success());
+    }
+
+    #[test]
+    fn a_service_holds_its_store_leases_until_it_is_reaped_and_starts_without_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("store");
+        let target = store_entry(&store);
+        let started = tmp.path().join("started");
+        let spec = |leases: Vec<crate::runtime::store::LeaseTarget>| ServiceSpec {
+            argv: vec!["sh".into(), "-c".into(), format!("touch '{}'; exec sleep 30", started.display())],
+            env: IndexMap::from([("PATH".to_string(), "/bin:/usr/bin".to_string())]),
+            cwd: tmp.path().to_path_buf(),
+            port: 0,
+            ready: Ready::Spawned,
+            stop_signal: libc::SIGTERM,
+            data_dir: None,
+            retries: 0,
+            want: true,
+            start_seq: 1,
+            store_leases: leases,
+        };
+        let logs = tmp.path().join("sup");
+        let mut writers = LogWriters::default();
+
+        // An entry that is not installed: nothing is started, and why names it.
+        let mut missing = target.clone();
+        missing.version = "9.9.9".into();
+        let e = launch("web", &spec(vec![target.clone(), missing]), writers.sender(&logs, "web")).map(|_| ()).unwrap_err();
+        assert!(e.contains("tool/9.9.9/") && e.contains("is not installed") && e.contains("run `stack install`"), "{e}");
+        assert!(!leased(&target), "the lease taken before the refusal is dropped");
+        // A target that is not a store entry's name: refused, nothing started.
+        let mut traversal = target.clone();
+        traversal.name = "../../etc".into();
+        let e = launch("web", &spec(vec![traversal]), writers.sender(&logs, "web")).map(|_| ()).unwrap_err();
+        assert!(e.contains("cannot be leased"), "{e}");
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!started.exists(), "no process was spawned");
+
+        // Leased before it runs, held while it runs, released once it is reaped and dropped.
+        let (process, leases) = launch("web", &spec(vec![target.clone()]), writers.sender(&logs, "web")).unwrap();
+        assert_eq!(leases.len(), 1);
+        assert!(leased(&target), "a collection cannot take the lease while the service runs");
+        signal_group(process.pid, libc::SIGKILL);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !has_exited(process.pid) {
+            assert!(Instant::now() < deadline, "the service did not exit");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        finish(process.pid);
+        assert!(leased(&target), "held until the supervisor lets go, not when the process ends");
+        drop(leases);
+        assert!(!leased(&target));
+
+        // A spec without leases (the default path) starts as before, and one from an older Stack
+        // reads with none.
+        let (process, leases) = launch("web", &spec(Vec::new()), writers.sender(&logs, "web")).unwrap();
+        assert!(leases.is_empty());
+        signal_group(process.pid, libc::SIGKILL);
+        while !has_exited(process.pid) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        finish(process.pid);
+        let json = serde_json::to_value(spec(Vec::new())).unwrap();
+        assert!(json.get("store_leases").is_none());
+        let with = serde_json::to_value(spec(vec![target.clone()])).unwrap();
+        assert_eq!(serde_json::from_value::<ServiceSpec>(with).unwrap().store_leases, vec![target]);
+        writers.drain(Duration::from_secs(1));
+        unseal(&store);
     }
 
     #[test]
