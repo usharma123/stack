@@ -149,3 +149,78 @@ test('a parallel run that is stopped stops every TLC it started', () => {
     for (const pid of pids) assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' }, `TLC ${pid} still running`);
   } finally { rmSync(fake.dir, { recursive: true, force: true }); }
 });
+
+// verification/check.sh with VERIFY_SKIP_MODELS=1, the Rust regressions alone, against a stand-in
+// cargo: it reports every test it is asked for as passing, but for one named FAKE_FAIL, and
+// records the target directory of each build. Each skill's real list is read.
+const FAKE_CARGO = `#!/usr/bin/env bash
+dir=
+while [ $# -gt 0 ] && [ "$1" != --exact ]; do
+  [ "$1" = --target-dir ] && dir=$2
+  shift
+done
+echo "$dir" >>"$FAKE_DIR/target-dirs"
+shift
+for name in "$@"; do
+  [ "$name" = "$FAKE_FAIL" ] && { echo "test $name ... FAILED"; exit 101; }
+  echo "test $name ... ok"
+done
+`;
+const SKILLS = readFileSync('verification/check.sh', 'utf8').match(/\|\| skills=\(([^)]+)\)$/m)[1].split(/\s+/).filter(Boolean);
+const listed = skill => readFileSync(`.cursor/skills/verify-stack-${skill}/rust-tests.txt`, 'utf8')
+  .split('\n').filter(line => line !== '' && !line.startsWith('#'));
+const rustOnly = (env, args = []) => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'stack-verify-rust-'));
+  writeFileSync(path.join(dir, 'cargo'), FAKE_CARGO, { mode: 0o755 });
+  const result = spawnSync('verification/check.sh', args, {
+    env: { ...process.env, CARGO: path.join(dir, 'cargo'), FAKE_DIR: dir, FAKE_FAIL: '', VERIFY_SKIP_MODELS: '1', VERIFY_SKIP_RUST: '', ...env },
+    encoding: 'utf8', timeout: 120000, killSignal: 'SIGKILL' });
+  for (const [, evidence] of result.stdout.matchAll(/^Evidence: (.*)$/gm)) rmSync(evidence, { recursive: true, force: true });
+  const dirs = existsSync(path.join(dir, 'target-dirs')) ? readFileSync(path.join(dir, 'target-dirs'), 'utf8').trim().split('\n') : [];
+  rmSync(dir, { recursive: true, force: true });
+  return { ...result, dirs };
+};
+
+test('VERIFY_SKIP_MODELS=1 runs every skill\'s Rust list, checks no model, and reports each skill\'s count', () => {
+  const result = rustOnly({ VERIFY_TARGET_DIR: '/elsewhere/target' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal((result.stdout.match(/^Models skipped \(VERIFY_SKIP_MODELS=1\)$/gm) ?? []).length, SKILLS.length);
+  const summary = result.stdout.split('Rust regressions passed, by skill:\n')[1].split('\n').slice(0, SKILLS.length);
+  assert.deepEqual(summary, SKILLS.map(skill => `  ${skill}: ${listed(skill).length}`));
+  for (const skill of SKILLS) assert.ok(listed(skill).length > 0, `${skill} lists no Rust test`);
+  assert.ok(result.dirs.length > 0 && result.dirs.every(d => d === '/elsewhere/target'), `built in ${result.dirs}`);
+  assert.match(result.stdout, new RegExp(`^All verification passed: ${SKILLS.join(' ')}$`, 'm'));
+});
+
+test('without VERIFY_TARGET_DIR the Rust tests build in target/verification/build, as always', () => {
+  const result = rustOnly({}, ['pgtemplate']);
+  assert.equal(result.status, 0, result.stderr);
+  const root = spawnSync('git', ['rev-parse', '--show-toplevel'], { encoding: 'utf8' }).stdout.trim();
+  assert.deepEqual(result.dirs, [path.join(root, 'target/verification/build')]);
+});
+
+test('in the Rust-only run, a listed test that does not pass fails the run', () => {
+  const [failing] = listed('session');
+  const result = rustOnly({ FAKE_FAIL: failing.replace(/^(tests\/\S+|src\/main\.rs) /, '') });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /^Rust regressions failed: session$/m);
+  // The skills after the failing one still run, so one run reports every failure.
+  for (const skill of ['pgtemplate', 'session', 'snapshot', 'endpoints', 'bundles', 'ports-mcp']) {
+    assert.match(result.stdout, new RegExp(`^== ${skill}$`, 'm'));
+  }
+  assert.doesNotMatch(result.stdout, /All verification passed|Rust regressions passed/);
+});
+
+test('VERIFY_SKIP_MODELS=1 with VERIFY_SKIP_RUST=1 refuses to check nothing', () => {
+  const result = rustOnly({ VERIFY_SKIP_RUST: '1' });
+  assert.equal(result.status, 2);
+  assert.match(result.stderr, /would check nothing/);
+});
+
+test('every skill\'s check.sh checks its model and then its own Rust list', () => {
+  for (const skill of SKILLS) {
+    const lines = readFileSync(`.cursor/skills/verify-stack-${skill}/check.sh`, 'utf8').split('\n');
+    assert.ok(lines.some(line => /^verify_model "\$skill" \w+\.tla$/.test(line)), `${skill}: verify_model`);
+    assert.ok(lines.includes('verify_rust_list "$skill/rust-tests.txt"'), `${skill}: verify_rust_list`);
+  }
+});
