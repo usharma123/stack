@@ -7035,6 +7035,9 @@ mod tests {
                 lock: None,
                 artifact_policy: Default::default(),
                 default_ttl_secs: None,
+                native_lock: None,
+                store: None,
+                host: None,
             }
         };
         // What 0.1.22 serialized for `services = []` is what an omitted list serializes as now.
