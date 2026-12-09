@@ -1081,13 +1081,14 @@ test('checks run the tests under nextest\'s ci profile: every failure reported, 
     '[[profile.ci.overrides]]',
   ]);
   const blocks = ['[[profile.ci.overrides]]', ...overrides].join('\n').split('[[profile.ci.overrides]]\n').slice(1);
-  assert.equal(blocks.length, 4, 'four overrides');
-  const names = blocks.flatMap(block => {
+  assert.equal(blocks.length, 5, 'four grouped overrides and one test that runs alone');
+  const grouped = ["test-group = 'tight-deadline'", 'threads-required = 2'];
+  const alone = ["threads-required = 'num-test-threads'"];
+  const names = blocks.flatMap((block, index) => {
     const lines = block.trimEnd().split('\n');
-    assert.equal(lines.length, 3, block);
     const filter = /^filter = 'test\(\/\(\^\|::\)\(([a-z0-9_|]+)\)\$\/\)'$/.exec(lines[0]);
     assert.ok(filter, `a filter matching whole test names with any module prefix: ${lines[0]}`);
-    assert.deepEqual(lines.slice(1), ["test-group = 'tight-deadline'", 'threads-required = 2']);
+    assert.deepEqual(lines.slice(1), index < 4 ? grouped : alone, block);
     return filter[1].split('|');
   });
   assert.equal(new Set(names).size, names.length, 'each test in one override');

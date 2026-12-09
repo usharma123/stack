@@ -26,7 +26,7 @@ tight-deadline = { max-threads = 4 }
 # Unit tests bounding a run, a lock wait or a connect budget (src/oci, src/pgtemplate, src/process,
 # src/session, src/git, src/secrets).
 [[profile.ci.overrides]]
-filter = 'test(/(^|::)(bounded_tcp_connector_preserves_address_fallback_shares_within_budget|lookups_end_in_time_and_never_outnumber_their_limit|registry_requests_end_at_the_deadline_whatever_they_wait_for|warm_does_not_wait_for_a_build_another_holds_the_lock_for|a_bad_template_whose_lock_is_held_is_left_in_place_and_the_log_says_so|a_process_found_only_by_the_last_rescan_is_still_stopped|waiting_for_a_busy_mirror_or_bundle_ends_at_the_deadline_and_touches_nothing|a_hanging_fnox_is_killed_with_its_process_group_and_reported_without_its_output|summarizing_a_long_start_takes_linear_time)$/)'
+filter = 'test(/(^|::)(bounded_tcp_connector_preserves_address_fallback_shares_within_budget|lookups_end_in_time_and_never_outnumber_their_limit|registry_requests_end_at_the_deadline_whatever_they_wait_for|warm_does_not_wait_for_a_build_another_holds_the_lock_for|a_bad_template_whose_lock_is_held_is_left_in_place_and_the_log_says_so|a_process_found_only_by_the_last_rescan_is_still_stopped|waiting_for_a_busy_mirror_or_bundle_ends_at_the_deadline_and_touches_nothing|a_hanging_fnox_is_killed_with_its_process_group_and_reported_without_its_output)$/)'
 test-group = 'tight-deadline'
 threads-required = 2
 
@@ -48,3 +48,9 @@ threads-required = 2
 filter = 'test(/(^|::)(a_completion_left_by_a_command_that_has_exited_still_renews_the_lease|a_renewal_made_while_a_finished_command_waits_for_the_lock_is_kept|active_exec_protects_ttl_until_completion_then_the_session_can_expire|watch_mode_reclaims_an_expired_lease_without_another_up_but_not_a_renewed_one|startup_time_does_not_consume_the_idle_ttl)$/)'
 test-group = 'tight-deadline'
 threads-required = 2
+
+# A test that compares two of its own CPU timings takes every slot, so nothing runs beside it.
+# In the group above it still failed on macOS at 12 wide.
+[[profile.ci.overrides]]
+filter = 'test(/(^|::)(summarizing_a_long_start_takes_linear_time)$/)'
+threads-required = 'num-test-threads'
