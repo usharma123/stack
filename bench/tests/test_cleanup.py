@@ -25,14 +25,12 @@ REUSED = {'started': 'Mon Oct 19 10:00:07 2026', 'command': 'unrelated --daemon'
 class SignalTest(unittest.TestCase):
     """PID reuse is simulated; no real process is signalled here."""
 
-    def test_empty_root_scan_cannot_erase_down_or_supervisor_uncertainty(self):
+    def test_empty_root_scan_cannot_erase_down_uncertainty(self):
         empty = {'pids': [], 'ports': [], 'owned_processes': []}
-        for role in ['down', 'supervisor-stop']:
+        for role in ['down']:
             with self.subTest(role=role), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 (root / 'context.json').write_text('{"task":"slug-unicode"}')
-                (root / 'pf/state').mkdir(parents=True)
-                (root / 'pf/state/fixture').write_text('')
 
                 def command(argv, cwd, env, timeout, path):
                     record = {'exit_code': 0, 'receipt': path.name}

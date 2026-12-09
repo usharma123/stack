@@ -1,7 +1,7 @@
 """Offline checks for the runtime comparison harness (`runtime_compare.py`).
 
-A shell script stands in for Stack. One opt-in test runs the real binary named by
-`STACK_BENCH_BIN` (a debug build) on the offline scenarios.
+A shell script stands in for Stack, and another for the existing arm's program. One opt-in
+test runs the real binary named by `STACK_BENCH_BIN` (a debug build) on the offline scenarios.
 """
 import contextlib
 import hashlib
@@ -24,6 +24,7 @@ import urllib.request
 HERE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(HERE))
 import runtime_compare as rc  # noqa: E402
+from existing import arm as existing_arm  # noqa: E402
 
 OK = '{"ok":true,"duration_ms":1,"data":{}}'
 INSTALLED = ('{"ok":true,"duration_ms":2,"data":{"steps":[{"step":"compile","status":"ok"},{"step":"install","status":"ok",'
@@ -31,7 +32,7 @@ INSTALLED = ('{"ok":true,"duration_ms":2,"data":{"steps":[{"step":"compile","sta
 
 # Stands in for Stack, steered by FAKE_* variables (the harness's isolated environment keeps
 # them):
-# - FAKE_LOG: one line per call: runtime, the Git top level of -C, HTTPS_PROXY, arguments.
+# - FAKE_LOG: one line per call: `stack`, -C, the Git top level of -C, HTTPS_PROXY, arguments.
 # - install, up, run and exec --install fetch from STACK_TEST_ARTIFACT_ORIGIN once per store
 #   (FAKE_ALWAYS_FETCH: every time; FAKE_NO_FETCH: never, as a release build).
 # - FAKE_FAIL_ARGS: calls whose arguments contain it fail (only the FAKE_FAIL_NTH-th if set,
@@ -43,7 +44,7 @@ FAKE_STACK = f"""#!/bin/sh
 dir=$3; shift 3; cmd=$1
 if [ -n "$FAKE_LOG" ]; then
   top=$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null || echo none)
-  printf '%s\\t%s\\t%s\\t%s\\t%s\\n' "${{STACK_RUNTIME:-default}}" "$dir" "$top" "${{HTTPS_PROXY:-}}" "$*" >> "$FAKE_LOG"
+  printf 'stack\\t%s\\t%s\\t%s\\t%s\\n' "$dir" "$top" "${{HTTPS_PROXY:-}}" "$*" >> "$FAKE_LOG"
 fi
 fail() {{ sleep "${{FAKE_FAIL_SLEEP:-0}}"; echo '{{"ok":false,"error":{{"code":"boom"}}}}'; exit 1; }}
 if [ -n "$FAKE_FAIL_ARGS" ]; then
@@ -69,6 +70,18 @@ case "$cmd" in
 esac
 """
 
+# Stands in for the existing arm's program, on PATH under its name: logs like the fake Stack
+# (`existing`, its working directory, ...), runs `x -- ARGV` as ARGV and succeeds otherwise.
+FAKE_TOOL = """#!/bin/sh
+if [ -n "$FAKE_LOG" ] && [ "$1" != --version ]; then
+  top=$(git rev-parse --show-toplevel 2>/dev/null || echo none)
+  printf 'existing\\t%s\\t%s\\t%s\\t%s\\n' "$PWD" "$top" "${HTTPS_PROXY:-}" "$*" >> "$FAKE_LOG"
+fi
+[ "$1" = --version ] && { echo 'fake-tool 0.0.0'; exit 0; }
+if [ "$1" = x ]; then shift; [ "$1" = -- ] && shift; exec "$@"; fi
+exit 0
+"""
+
 
 def quiet_main(argv):
     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
@@ -85,16 +98,21 @@ class FakeRun(unittest.TestCase):
         self.fake.write_text(FAKE_STACK)
         self.fake.chmod(0o755)
         self.log = self.tmp / 'fake.log'
+        tools = self.tmp / 'tools'
+        tools.mkdir()
+        (tools / existing_arm.TOOL).write_text(FAKE_TOOL)
+        (tools / existing_arm.TOOL).chmod(0o755)
+        self.tool_path = f'{tools}{os.pathsep}{os.environ.get("PATH", "")}'
 
-    def main(self, *args, env=None, out='out'):
-        extra = {'FAKE_LOG': str(self.log), **(env or {})}
+    def main(self, *args, env=None, out='out', with_tool=False):
+        extra = {'FAKE_LOG': str(self.log), **({'PATH': self.tool_path} if with_tool else {}), **(env or {})}
         with mock.patch.dict(os.environ, extra):
-            code = quiet_main(['--stack', str(self.fake), '--out', str(self.tmp / out), '--settle', '0', *args])
+            code = quiet_main(['--stack', str(self.fake), '--out', str(self.tmp / out), *args])
         results = self.tmp / out / 'results.json'
         return code, json.loads(results.read_text()) if results.exists() else None
 
     def calls(self):
-        return [dict(zip(('runtime', 'dir', 'top', 'proxy', 'args'), line.split('\t'))) for line in self.log.read_text().splitlines()]
+        return [dict(zip(('arm', 'dir', 'top', 'proxy', 'args'), line.split('\t'))) for line in self.log.read_text().splitlines()]
 
     @staticmethod
     def rows(report, scenario, arm):
@@ -105,29 +123,32 @@ class SkipRules(unittest.TestCase):
     def by_name(self):
         return {s.name: s for s in rc.scenarios(large_files=2, large_mb=1)}
 
-    def test_native_skips_presets_with_a_reason_and_runs_skills(self):
+    def test_stack_runs_the_presets_with_the_network_and_skills_offline(self):
         s = self.by_name()
-        self.assertIn('postgres and redis preset', s['bench-ledger'].skip_reason('native', network=True))
-        self.assertIsNone(s['skills-dir'].skip_reason('native', network=False))
-        self.assertIsNone(s['skills-dir'].skip_reason('default', network=False))
-        self.assertIsNone(s['bench-ledger'].skip_reason('default', network=True))
-
-    def test_default_skips_verified_artifacts(self):
-        s = self.by_name()
+        self.assertEqual(s['bench-ledger'].presets, ['postgres', 'redis'])
+        self.assertIsNone(s['bench-ledger'].skip_reason('stack', network=True))
+        self.assertIn('--network', s['bench-ledger'].skip_reason('stack', network=False))
+        self.assertIsNone(s['skills-dir'].skip_reason('stack', network=False))
         for name in ('artifact-small', 'artifact-large'):
-            self.assertIn('verified-artifact', s[name].skip_reason('default', network=False))
-            self.assertIsNone(s[name].skip_reason('native', network=False))
+            self.assertIsNone(s[name].skip_reason('stack', network=False))
+
+    def test_existing_runs_only_the_agentdx_projects(self):
+        s = self.by_name()
+        for name in ('services-only', 'skills-dir', 'artifact-small', 'artifact-large'):
+            self.assertIn('AgentDX', s[name].skip_reason('existing', network=True), name)
+        for name in ('bench-slug', 'bench-catalog', 'bench-ledger'):
+            self.assertIsNone(s[name].skip_reason('existing', network=True), name)
 
     def test_network_scenarios_are_skipped_without_the_flag(self):
         s = self.by_name()
         for name in ('bench-slug', 'bench-catalog', 'bench-ledger'):
             for arm in rc.ARMS:
                 self.assertIn('--network', s[name].skip_reason(arm, network=False), (name, arm))
-        self.assertIsNone(s['bench-catalog'].skip_reason('native', network=True))
+        self.assertIsNone(s['bench-catalog'].skip_reason('stack', network=True))
 
-    def test_services_only_runs_in_both_arms_offline(self):
+    def test_services_only_runs_in_the_stack_arm_offline(self):
         s = self.by_name()['services-only']
-        self.assertEqual([s.skip_reason(arm, network=False) for arm in rc.ARMS], [None, None])
+        self.assertIsNone(s.skip_reason('stack', network=False))
 
 
 class Artifacts(unittest.TestCase):
@@ -204,8 +225,6 @@ class Shims(unittest.TestCase):
             self.assertEqual(len(log.read_text().splitlines()), 2)
             seen = rc.read_process_log(log.read_text())
             self.assertEqual((seen['count'], seen['names']), (1, {'outer': 1}))
-            self.assertTrue(rc.read_process_log(f'7\t{rc.EXTERNAL_TOOL}\tlock\n')['external_lock'])
-            self.assertFalse(rc.read_process_log(f'7\t{rc.EXTERNAL_TOOL}\tenv\n')['external_lock'])
 
 
 class Cleanup(unittest.TestCase):
@@ -241,78 +260,89 @@ class EndToEndWithAFake(FakeRun):
                 if result['status'] == 'skipped':
                     self.assertTrue(result['reason'], (name, arm))
         ran = {(n, a) for n in names for a in rc.ARMS if report['results'][n][a]['status'] == 'ran'}
-        self.assertEqual(ran, {('services-only', 'default'), ('services-only', 'native'), ('skills-dir', 'default'), ('skills-dir', 'native'),
-                               ('artifact-small', 'native'), ('artifact-large', 'native')})
-        rows = report['summary']['services-only']['native']
+        self.assertEqual(ran, {('services-only', 'stack'), ('skills-dir', 'stack'), ('artifact-small', 'stack'), ('artifact-large', 'stack')})
+        rows = report['summary']['services-only']['stack']
         self.assertEqual([(r['step'], r['temp']) for r in rows], [
             ('compile', 'cold'), ('compile', 'warm'), ('compile --locked', 'warm'), ('install', 'cold'),
             ('install', 'warm'), ('env', 'warm'), ('exec', 'warm'), ('run', 'warm'), ('exec', 'cold'),
             ('run', 'cold'), ('up', 'cold'), ('down', 'cold'), ('up', 'warm'), ('down', 'warm')])
         self.assertTrue(all('processes' in r for r in rows))
-        self.assertIn('install', report['suspects']['warm_verify']['artifact-large native warm ms'])
-        self.assertEqual(set(report['external_tool']), {'name', 'path', 'version'})
-        self.assertEqual(report['external_tool']['name'], rc.EXTERNAL_TOOL)
+        self.assertIn('install', report['suspects']['warm_verify']['artifact-large warm ms'])
+        self.assertEqual(set(report['existing_tool']), {'name', 'path', 'version'})
+        self.assertEqual(report['existing_tool']['name'], existing_arm.TOOL)
         table = (self.tmp / 'out' / 'table.txt').read_text()
-        self.assertIn('bench-ledger\n  default: skipped:', table)
+        self.assertIn('bench-ledger\n  stack: skipped:', table)
         self.assertIn('by distinct PID', table)
         self.assertFalse((self.tmp / 'out' / 'work').exists(), 'every root is removed')
 
     def test_a_failing_command_fails_the_run(self):
-        code, report = self.main('--scenario', 'services-only', '--arm', 'native', env={'FAKE_FAIL_ARGS': 'compile'})
+        code, report = self.main('--scenario', 'services-only', '--arm', 'stack', env={'FAKE_FAIL_ARGS': 'compile'})
         self.assertEqual(code, 1)
-        first = report['summary']['services-only']['native'][0]
+        first = report['summary']['services-only']['stack'][0]
         self.assertEqual((first['failures'], first['wall_ms']), (1, None))
         self.assertIn('boom', first['invalid'][-1])
-        self.assertEqual(report['results']['services-only']['default'], {'status': 'skipped', 'reason': 'not selected (--arm)'})
+        self.assertEqual(report['results']['services-only']['existing'], {'status': 'skipped', 'reason': 'not selected (--arm)'})
 
     def test_each_phase_is_its_own_git_repository_and_arm_order_alternates(self):
         """Review finding 1: a compile must never reach an outer checkout, and no arm always goes first."""
-        code, report = self.main('--scenario', 'services-only', '--repeat', '2')
+        code, report = self.main('--network', '--scenario', 'bench-slug', '--repeat', '2', with_tool=True)
         self.assertEqual(code, 0)
         calls = self.calls()
         self.assertTrue(calls)
         for call in calls:
             self.assertEqual(os.path.realpath(call['top']), os.path.realpath(call['dir']), call)
-        self.assertEqual(report['order']['services-only'], [['default', 'native'], ['native', 'default']])
-        # Iteration 1 runs default then native, iteration 2 native then default: one native run
-        # of two iterations sits between two default runs of one each.
+        self.assertEqual(report['order']['bench-slug'], [['stack', 'existing'], ['existing', 'stack']])
+        # Iteration 1 runs stack then existing, iteration 2 existing then stack: the existing
+        # arm's two passes sit between two Stack passes of the same length.
         blocks = []
         for call in calls:
-            if blocks and blocks[-1][0] == call['runtime']:
+            if blocks and blocks[-1][0] == call['arm']:
                 blocks[-1][1] += 1
             else:
-                blocks.append([call['runtime'], 1])
-        self.assertEqual([b[0] for b in blocks], ['default', 'native', 'default'])
-        self.assertEqual(blocks[1][1], 2 * blocks[0][1])
+                blocks.append([call['arm'], 1])
+        self.assertEqual([b[0] for b in blocks], ['stack', 'existing', 'stack'])
         self.assertEqual(blocks[0][1], blocks[2][1])
 
-    def test_warm_steps_follow_a_settle_interval_and_a_priming_run(self):
-        """Review finding 2: warm is established, not asserted."""
-        self.assertGreater(rc.DEFAULT_SETTLE, 2)
-        code, report = self.main('--scenario', 'services-only', '--arm', 'native', '--settle', '0.4')
+    def test_the_existing_arm_is_timed_on_the_steps_it_has(self):
+        code, report = self.main('--network', '--scenario', 'bench-slug', '--count-processes', with_tool=True)
         self.assertEqual(code, 0)
-        iteration = report['results']['services-only']['native']['iterations'][0]
+        self.assertEqual([(r['step'], r['temp']) for r in report['summary']['bench-slug']['existing']],
+                         [('install', 'cold'), ('install', 'warm'), ('exec', 'warm')])
+        self.assertTrue(all(r['ok'] and r['processes'] for r in report['summary']['bench-slug']['existing']))
+        args = [c['args'] for c in self.calls() if c['arm'] == 'existing']
+        self.assertIn('install', args)
+        self.assertIn('x -- true', args)
+        self.assertEqual(report['existing_tool']['version'], 'fake-tool 0.0.0')
+
+    def test_the_existing_arm_without_its_program_is_skipped_with_a_reason(self):
+        with mock.patch.object(existing_arm, 'tool_info', return_value={'name': existing_arm.TOOL, 'path': None, 'version': None}):
+            code, report = self.main('--network', '--scenario', 'bench-slug')
+        self.assertEqual(code, 0)
+        existing = report['results']['bench-slug']['existing']
+        self.assertEqual(existing['status'], 'skipped')
+        self.assertIn('not on PATH', existing['reason'])
+        self.assertEqual(report['results']['bench-slug']['stack']['status'], 'ran')
+
+    def test_warm_steps_follow_a_priming_run(self):
+        """Review finding 2: warm is established, not asserted."""
+        code, report = self.main('--scenario', 'services-only', '--arm', 'stack')
+        self.assertEqual(code, 0)
+        iteration = report['results']['services-only']['stack']['iterations'][0]
         calls = {c['seq']: c for c in iteration['invocations']}
         warm = [s for s in iteration['steps'] if s['temp'] == 'warm' and s['step'] != 'down']
         self.assertEqual(len(warm), 7)
-        settled = 0
         for step in warm:
             back = 2 if step['args'][0] == 'up' else 1
             prime = calls[step['seq'] - back]
             self.assertEqual((prime['kind'], prime['args']), ('prime', step['args']), step['step'])
-            before = calls[prime['seq'] - 1]
-            if before['args'][0] in rc.DIRTYING:
-                self.assertGreaterEqual(prime['start_unix'] - before['end_unix'], 0.39, step['step'])
-                settled += 1
-        self.assertGreaterEqual(settled, 4)
 
     def test_a_warm_sample_that_downloads_is_invalid(self):
         """Review finding 2: every timed sample records the loopback requests it caused."""
         code, report = self.main('--scenario', 'artifact-small', '--large-files', '1', env={'FAKE_ALWAYS_FETCH': '1'})
         self.assertEqual(code, 1)
-        steps = report['results']['artifact-small']['native']['iterations'][0]['steps']
+        steps = report['results']['artifact-small']['stack']['iterations'][0]['steps']
         self.assertTrue(all('downloads' in s for s in steps))
-        rows = self.rows(report, 'artifact-small', 'native')
+        rows = self.rows(report, 'artifact-small', 'stack')
         self.assertEqual(rows[('install', 'warm')]['failures'], 1)
         self.assertIn('warm sample downloaded', rows[('install', 'warm')]['invalid'][0])
         self.assertEqual(rows[('install', 'cold')]['failures'], 0, 'a cold sample may download')
@@ -320,7 +350,7 @@ class EndToEndWithAFake(FakeRun):
     def test_counting_runs_after_all_timing_and_a_relative_out_still_logs(self):
         """Review finding 3: a relative --out made the shims relative, so a child in `/` logged nothing."""
         with contextlib.chdir(self.tmp), mock.patch.dict(os.environ, {'FAKE_LOG': str(self.log)}):
-            code = quiet_main(['--stack', str(self.fake), '--out', 'relative-out', '--settle', '0', '--scenario', 'services-only',
+            code = quiet_main(['--stack', str(self.fake), '--out', 'relative-out', '--scenario', 'services-only',
                                '--scenario', 'artifact-small', '--count-processes'])
         self.assertEqual(code, 0)
         report = json.loads((self.tmp / 'relative-out' / 'results.json').read_text())
@@ -332,31 +362,31 @@ class EndToEndWithAFake(FakeRun):
                     counted += [c['seq'] for c in result['counted']['invocations']]
         self.assertLess(max(timed), min(counted))
         for scenario in ('services-only', 'artifact-small'):
-            self.assertGreaterEqual(self.rows(report, scenario, 'native')[('exec', 'warm')]['processes'], 1, scenario)
+            self.assertGreaterEqual(self.rows(report, scenario, 'stack')[('exec', 'warm')]['processes'], 1, scenario)
 
     def test_failed_samples_feed_no_aggregate(self):
         """Review finding 4: the second `env` call (iteration 1's timed sample) fails after 1 s."""
-        code, report = self.main('--scenario', 'services-only', '--arm', 'native', '--repeat', '2',
+        code, report = self.main('--scenario', 'services-only', '--arm', 'stack', '--repeat', '2',
                                  env={'FAKE_FAIL_ARGS': 'env', 'FAKE_FAIL_NTH': '2', 'FAKE_FAIL_SLEEP': '1',
                                       'FAKE_FAIL_COUNT': str(self.tmp / 'count')})
         self.assertEqual(code, 1)
-        row = self.rows(report, 'services-only', 'native')[('env', 'warm')]
+        row = self.rows(report, 'services-only', 'stack')[('env', 'warm')]
         self.assertEqual((row['samples'], row['failures']), (2, 1))
         self.assertLess(row['wall_ms'], 500)
 
     def test_a_failed_setup_command_fails_the_run(self):
         """Review finding 4: the sixth compile is phase B's untimed setup compile."""
-        code, report = self.main('--scenario', 'services-only', '--arm', 'native',
+        code, report = self.main('--scenario', 'services-only', '--arm', 'stack',
                                  env={'FAKE_FAIL_ARGS': 'compile', 'FAKE_FAIL_NTH': '6', 'FAKE_FAIL_COUNT': str(self.tmp / 'count')})
         self.assertEqual(code, 1)
-        row = self.rows(report, 'services-only', 'native')[('exec', 'cold')]
+        row = self.rows(report, 'services-only', 'stack')[('exec', 'cold')]
         self.assertEqual(row['failures'], 1)
         self.assertIn('setup `stack compile` failed', row['invalid'][0])
 
     def test_a_failed_counting_command_fails_the_run(self):
-        code, report = self.main('--scenario', 'services-only', '--arm', 'native', '--count-processes', env={'FAKE_FAIL_COUNTING': '1'})
+        code, report = self.main('--scenario', 'services-only', '--arm', 'stack', '--count-processes', env={'FAKE_FAIL_COUNTING': '1'})
         self.assertEqual(code, 1)
-        rows = self.rows(report, 'services-only', 'native')
+        rows = self.rows(report, 'services-only', 'stack')
         self.assertTrue(all(r['failures'] == 0 for r in rows.values()), 'the timed samples were fine')
         self.assertIsNone(rows[('exec', 'warm')]['processes'])
 
@@ -365,19 +395,19 @@ class EndToEndWithAFake(FakeRun):
         code, report = self.main('--scenario', 'services-only', '--scenario', 'artifact-small', env={'FAKE_NO_FETCH': '1'})
         self.assertEqual(code, 0)
         self.assertFalse(report['redirect_probe']['honoured'])
-        native = report['results']['artifact-small']['native']
-        self.assertEqual(native['status'], 'skipped')
-        self.assertIn('redirect probe', native['reason'])
-        self.assertEqual(report['results']['services-only']['native']['status'], 'ran')
+        artifact = report['results']['artifact-small']['stack']
+        self.assertEqual(artifact['status'], 'skipped')
+        self.assertIn('redirect probe', artifact['reason'])
+        self.assertEqual(report['results']['services-only']['stack']['status'], 'ran')
         proxies = {c['proxy'] for c in self.calls()}
         self.assertEqual(len(proxies), 1)
         self.assertTrue(proxies.pop().startswith('http://127.0.0.1:'), 'offline runs route every proxy variable to loopback')
 
     def test_postgres_template_is_read_from_the_install_detail(self):
         """Review finding 7: Stack reports it at install.detail.postgres_template."""
-        code, report = self.main('--scenario', 'services-only', '--arm', 'native')
+        code, report = self.main('--scenario', 'services-only', '--arm', 'stack')
         self.assertEqual(code, 0)
-        seen = report['suspects']['postgres_template']['by scenario/arm']['services-only/native']
+        seen = report['suspects']['postgres_template']['by scenario']['services-only']
         self.assertEqual(seen, {'reported': True, 'detail': {'db': {'status': 'warmed'}}})
 
 
@@ -388,7 +418,7 @@ class Signals(FakeRun):
         pidfile = self.tmp / 'service.pid'
         env = {**os.environ, 'FAKE_UP_BLOCK': str(pidfile)}
         harness = subprocess.Popen([sys.executable, str(HERE / 'runtime_compare.py'), '--stack', str(self.fake), '--out', str(self.tmp / 'out'),
-                                    '--settle', '0', '--scenario', 'services-only', '--arm', 'native'],
+                                    '--scenario', 'services-only', '--arm', 'stack'],
                                    env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         pid = None
         try:
@@ -421,7 +451,7 @@ class Signals(FakeRun):
 
 @unittest.skipUnless(os.environ.get('STACK_BENCH_BIN'), 'set STACK_BENCH_BIN to a debug Stack binary')
 class RealBinary(unittest.TestCase):
-    def test_offline_scenarios_pass_in_every_arm_that_runs_them(self):
+    def test_offline_scenarios_pass(self):
         with tempfile.TemporaryDirectory() as tmp:
             code = quiet_main(['--stack', os.environ['STACK_BENCH_BIN'], '--out', str(Path(tmp) / 'out'),
                                '--scenario', 'services-only', '--scenario', 'artifact-small'])

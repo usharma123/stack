@@ -13,8 +13,8 @@ Every check gets a verdict:
   invalid     the control failed, the check errored, or owned processes outlived cleanup:
               the harness or environment is at fault, and the product result is unknown
 The exit status is 0 when every check is fixed, 1 when the run is valid and at least one
-defect reproduced, and 2 when any check is invalid or the user's global Stack, mise or
-Pitchfork state changed during the run.
+defect reproduced, and 2 when any check is invalid or the user's global Stack state (or the
+existing arm's, see `arms.GLOBAL_ROOTS`) changed during the run.
 
   python3 bench/regressions.py --stack target/debug/stack --out <new dir> [--only ID ...]
 """
@@ -73,17 +73,12 @@ class Runtime:
         return record
 
     def close(self):
-        """`down` every checkout that still exists, stop this root's supervisor, verify nothing is left."""
+        """`down` every checkout that still exists, then verify nothing is left."""
         result = {'down': {}, 'runtime': str(self.root)}
         for checkout in self.checkouts:
             if checkout.exists():
                 record = self.stack(f'cleanup-down-{checkout.name}', checkout, 'down', timeout=120)
                 result['down'][checkout.name] = ((record['json'] or {}).get('data') or {}).get('confirmed')
-        alive_checkout = next((c for c in self.checkouts if c.exists()), None)
-        if alive_checkout is not None and arms.pitchfork_state(self.root):
-            record = invoke([str(self.binary), 'exec', '--', 'pitchfork', 'supervisor', 'stop'], alive_checkout, self.env, 60,
-                            self.out / 'cleanup-supervisor-stop')
-            result['supervisor_stop'] = record['exit_code']
         deadline = time.monotonic() + 15
         left = arms.owned_processes(self.root)
         while left and time.monotonic() < deadline:
@@ -122,7 +117,7 @@ def postgres_locale_independent(rt):
     observed = {}
     for label, locale in [('C', {'LC_ALL': 'C'}), ('utf8', {'LANG': 'en_US.UTF-8'})]:
         sub = rt.spawn(locale)
-        app = sub.project(f'pg-{label}', {'stack.toml': '[services.postgres]\npreset = "postgres"\nversion = "17.11"\n'})
+        app = sub.project(f'pg-{label}', {'stack.toml': '[services.postgres]\npreset = "postgres"\nversion = "17.12"\n'})
         for step in ['compile', 'up']:
             if sub.stack(f'{label}-{step}', app, step, *(['--ttl', '20m'] if step == 'up' else []))['exit_code']:
                 return {'error': f'{label} {step} failed', 'observed': observed}
@@ -189,15 +184,12 @@ def stop_exact(processes):
 
 @check('P2-4: `down` then deleting the checkout keeps its port reservations; `gc` does not reclaim them')
 def removed_checkout_reclaim(rt):
-    app = rt.project('reclaim', {'stack.toml': '[services.redis]\npreset = "redis"\nversion = "7.4.7"\n'})
+    app = rt.project('reclaim', {'stack.toml': '[services.redis]\npreset = "redis"\nversion = "8.1.12"\n'})
     for step in ['compile', 'up', 'down']:
         record = rt.stack(step, app, step, *(['--ttl', '20m'] if step == 'up' else []))
         if record['exit_code']:
             return {'error': f'{step} failed'}
     confirmed = data(record).get('confirmed') is True
-    # Stop Stack 0.1.x's supervisor while a checkout still exists to run it from; gc does not need it.
-    if arms.pitchfork_state(rt.root):
-        invoke([str(rt.binary), 'exec', '--', 'pitchfork', 'supervisor', 'stop'], app, rt.env, 60, rt.out / 'supervisor-stop')
     shutil.rmtree(app)  # The check's own scratch checkout, after a confirmed `down`.
     gc = rt.stack('gc', rt.root, 'gc')
     registry = json.loads((rt.root / 'stack/state/ports.json').read_text())
@@ -214,8 +206,6 @@ def down_before_up(rt):
     app = rt.project('fresh', files)
     if rt.stack('compile', app, 'compile')['exit_code']:
         return {'error': 'compile failed'}
-    # A new clone has stack.toml and the committed stack.lock, not the generated provider config.
-    arms.drop_generated_config(app)
     down = rt.stack('down', app, 'down', timeout=120)
     # Control: the same project in a sibling checkout, after `up`, stops with a confirmed `down`.
     # It shows the fixture and `down` work, so a failure above is about never having run `up`.
@@ -223,16 +213,10 @@ def down_before_up(rt):
     steps = {step: rt.stack(f'control-{step}', control, step, *(['--ttl', '20m'] if step == 'up' else []), timeout=300)
              for step in ['compile', 'up', 'down']}
     control_ok = all(record['exit_code'] == 0 for record in steps.values()) and data(steps['down']).get('confirmed') is True
-    # Not a gate: `down` before `up` in a checkout that still has its generated config.
-    compiled = rt.project('compiled', files)
-    rt.stack('compiled-compile', compiled, 'compile')
-    compiled_down = rt.stack('compiled-down', compiled, 'down', timeout=120)
     return {'passed': down['exit_code'] == 0 and data(down).get('confirmed') is True,
             'control': {'passed': control_ok, 'what': 'a sibling checkout of the same project: compile, up, then a confirmed down'},
             'observed': {'exit_code': down['exit_code'], 'result': (down.get('json') or {}).get('error') or data(down),
-                         'control_exit_codes': {step: record['exit_code'] for step, record in steps.items()},
-                         'with_generated_config': {'exit_code': compiled_down['exit_code'],
-                                                   'result': (compiled_down.get('json') or {}).get('error') or data(compiled_down)}}}
+                         'control_exit_codes': {step: record['exit_code'] for step, record in steps.items()}}}
 
 
 @check('P2-3: `stack run` resolves task secrets before installing the pinned fnox')
@@ -258,7 +242,7 @@ def secrets_before_install(rt):
 
 
 def fnox_installs(env):
-    """Any fnox already installed: in Stack's own store or, for Stack 0.1.x, its provider's.
+    """Any fnox already installed in Stack's store.
 
     The store creates `fnox/<version>/` before downloading and stages under hidden names; only a
     published entry, `fnox/<version>/<entry>/.stack-receipt.json`, is an install.
@@ -267,8 +251,6 @@ def fnox_installs(env):
     found = [receipt.parent for receipt in store.glob('*/*/.stack-receipt.json')
              if not any(part.startswith('.') for part in receipt.parent.relative_to(store).parts)
              and receipt.is_file()]
-    if env.get('MISE_DATA_DIR'):
-        found += (Path(env['MISE_DATA_DIR']) / 'installs').glob('*fnox*')
     return sorted(found)
 
 

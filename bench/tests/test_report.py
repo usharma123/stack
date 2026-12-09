@@ -227,11 +227,13 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(row['status'], 'passed')
         self.assertFalse(row['autonomous'])
 
-    def test_supervisor_left_after_down_is_not_a_service(self):
-        supervisor = {'pid': 9, 'command': '/x/pitchfork supervisor run', 'reason': 'open_file'}
+    def test_a_supervisor_left_at_agent_exit_is_left_running(self):
+        # Stack's supervisor exits with the checkout's `down`; one still running is a leftover.
+        supervisor = {'pid': 9, 'command': '/x/stack __supervise /x/state', 'reason': 'open_file'}
         self.review(self.sealed(left={'pids': [], 'ports': [], 'owned_processes': [supervisor]}))
-        self.assertTrue(self.row()['autonomous'])
-        self.assertTrue(self.row()['supervisor_left'])
+        self.assertTrue(self.row()['left_running'])
+        self.assertFalse(self.row()['autonomous'])
+        self.assertNotIn('supervisor_left', self.row())
 
     # ---- finding 3: cleanup and global state come from their own records ----
 
@@ -240,7 +242,7 @@ class ReportTest(unittest.TestCase):
         records = self.sealed()
         self.review(records)
         records.edit_summary(agent_cleanup={'ok': False, 'left': {'pids': [888]}}, grade={'cleanup': {'ok': False}},
-                             globals_changed=['.config/mise/config.toml'])
+                             globals_changed=['.config/stack/config.toml'])
         row = self.row()
         self.assertEqual(row['status'], 'invalid')
         self.assertFalse(row['autonomous'])
@@ -250,7 +252,7 @@ class ReportTest(unittest.TestCase):
 
     def test_changed_global_state_is_invalid_even_when_the_summary_hides_it(self):
         records = self.sealed(globals_after={**{key: 'absent' for key in arms.GLOBAL_ROOTS},
-                                            '.config/mise': 'present', '.config/mise/config.toml': 'abc'})
+                                            '.config/stack': 'present', '.config/stack/config.toml': 'abc'})
         self.review(records)
         self.assertEqual(records.summary['valid'], False)
         records.edit_summary(valid=True, globals_changed=[], problems=[])
@@ -337,7 +339,7 @@ class ReportTest(unittest.TestCase):
 
     def test_cancellation_in_every_invoked_role_invalidates_a_completed_trial(self):
         self.catalog_plan()
-        roles = ['agent', 'agent-cleanup-down', 'agent-cleanup-supervisor-stop', 'final-cleanup-down',
+        roles = ['agent', 'agent-cleanup-down', 'final-cleanup-down',
                  'grade-setup', 'grade-up', 'grade-smoke_exec', 'grade-smoke_task_loop', 'grade-verify',
                  'grade-cleanup-down', 'grade-control-setup', 'grade-control-up', 'grade-control-smoke_exec',
                  'grade-control-smoke_task_loop', 'grade-control-verify', 'grade-control-cleanup-down']
@@ -347,7 +349,6 @@ class ReportTest(unittest.TestCase):
                 with self.subTest(stem=stem, stop=stop):
                     shutil.rmtree(self.root / 'results', ignore_errors=True)
                     cleanup = teardown_record()
-                    cleanup['steps']['supervisor_stop'] = 0
                     control = stem.startswith('grade-control-')
                     records = self.sealed(outcome='startup_failed' if control else 'graded', control=True,
                                           agent_cleanup=cleanup, final_cleanup=teardown_record())
@@ -433,9 +434,9 @@ class ReportTest(unittest.TestCase):
                 self.assertFalse(self.row()['verified_task'])
 
     def test_uncertainty_in_every_command_role_survives_later_empty_cleanup(self):
-        roles = ['agent', 'agent-cleanup-down', 'agent-cleanup-supervisor-stop', 'final-cleanup-down',
+        roles = ['agent', 'agent-cleanup-down', 'final-cleanup-down',
                  'grade-smoke_task_loop', 'grade-cleanup-down', 'grade-control-smoke_task_loop',
-                 'grade-control-cleanup-supervisor-stop', 'grade-setup-attempt-2']
+                 'grade-control-cleanup-down', 'grade-setup-attempt-2']
         for stem in roles:
             for key, value in [('survivors', [42]), ('unresolved', [{'pid': 42}])]:
                 with self.subTest(stem=stem, key=key):
