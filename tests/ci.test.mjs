@@ -543,6 +543,18 @@ const STEPS = {
     { run: 'cargo +1.93.1 clippy --locked --all-targets -- -D warnings', 'timeout-minutes': 15 },
     CLIPPY_MUSL,
     { run: 'cargo +1.93.1 test --locked --all-targets', 'timeout-minutes': 15 },
+    { 'timeout-minutes': 5, run: script(
+      "case \"$PLATFORM\" in",
+      "  linux-x64) asset=x86_64-unknown-linux-musl sha=521c5f790ed07ee69d0a88403d9d86a8c8ab27977f12fc73f22aa4e7e14a0f71 ;;",
+      "  linux-arm64) asset=aarch64-unknown-linux-musl sha=f168dbfe9c9c3a4b247cf10d9c260f3dac90a1373f5c4b1bfd3b0b8ac8d77095 ;;",
+      "  darwin-*) asset=universal-apple-darwin sha=2fadf57df4243e691f088ee3bff4f4ab9af16da0c95a1db84b5cb1685e098a76 ;;",
+      "esac",
+      "scripts/ci/fetch-verified.sh \"https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-$asset.tar.gz\" \"$sha\" \"$RUNNER_TEMP/nextest.tgz\"",
+      "mkdir -p \"$RUNNER_TEMP/nextest\"",
+      "tar -xzf \"$RUNNER_TEMP/nextest.tgz\" -C \"$RUNNER_TEMP/nextest\"",
+      "echo \"$RUNNER_TEMP/nextest\" >> \"$GITHUB_PATH\"",
+    ) }, // Install nextest (evaluation only)
+    { run: 'cargo +1.93.1 nextest run --locked --all-targets --no-fail-fast', 'timeout-minutes': 15 },
   ],
   build: [
     CHECKOUT,
