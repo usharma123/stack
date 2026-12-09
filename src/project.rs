@@ -119,11 +119,24 @@ pub struct Report {
     /// `[session] default_ttl` of the project, in seconds.
     #[serde(skip)]
     pub default_ttl_secs: Option<u64>,
+    /// The version 4 lock this report was compiled against, on the native runtime (where
+    /// `lock` is `None`).
+    #[serde(skip)]
+    pub(crate) native_lock: Option<crate::runtime::lock::Lock>,
+    /// The native runtime's store, where skill discovery looks; `None` on the default path.
+    #[serde(skip)]
+    pub(crate) store: Option<PathBuf>,
+    /// The machine the native runtime compiled for.
+    #[serde(skip)]
+    pub(crate) host: Option<crate::runtime::platform::Host>,
 }
 
 impl Report {
     /// Discover skills from the committed or newly written pins. A fresh checkout has none.
     pub fn discover_skills(&self, cache: &Path) -> crate::skills::Discovery {
+        if let Some(store) = &self.store {
+            return self.discover_native_skills(store);
+        }
         let empty = Lockfile::new(Vec::new(), Vec::new(), Vec::new());
         crate::skills::discover(cache, self.lock.as_ref().unwrap_or(&empty), &self.versions)
     }
@@ -136,6 +149,49 @@ impl Report {
         if all {
             self.provider_skills = Some(found.provider_skills);
         }
+    }
+
+    /// [`Report::discover_skills`] on the native runtime, with no subprocess: each pinned
+    /// release is looked up in the store and reported not installed, or installed without a
+    /// skill (store entries' skills are not listed yet). Every non-local pin stays unsettled,
+    /// so no link is removed on the strength of this answer.
+    fn discover_native_skills(&self, store: &Path) -> crate::skills::Discovery {
+        use crate::skills::{Skill, Status};
+        let store = crate::runtime::store::Store::open(store.to_path_buf());
+        let mut found = crate::skills::Discovery::default();
+        for v in &self.versions {
+            let tool = v.tool.clone().unwrap_or_else(|| v.name.clone());
+            let pin = self.native_lock.as_ref().and_then(|l| if v.kind == "service" { &l.services } else { &l.tools }.iter().find(|p| p.name == v.name));
+            let listed = |status: Status, reason: Option<String>| Skill::listed(tool.clone(), pin.map(|p| p.resolved.clone()).filter(|r| !r.is_empty()), v.origin.clone(), (v.kind == "service").then(|| v.name.clone()), status, reason);
+            let Some(pin) = pin else {
+                found.unsettled.push(tool.clone());
+                found.skills.push(listed(Status::Unavailable, Some("stack.lock does not pin a release yet; run `stack compile`".into())));
+                continue;
+            };
+            if pin.is_local() {
+                found.skills.push(listed(Status::NoSkill, Some(format!("`{}` names no release, so no skill can be matched to one", v.requested))));
+                continue;
+            }
+            found.unsettled.push(format!("{tool}@{}", pin.resolved));
+            let key = self.host.as_ref().map(|h| crate::runtime::catalog::host_key(&tool, h));
+            let Some(target) = key.as_deref().and_then(|k| pin.target(k)) else {
+                found.skills.push(listed(Status::Unavailable, Some("stack.lock has no build of this release for this machine".into())));
+                continue;
+            };
+            let request = crate::runtime::store::Request {
+                tool: tool.clone(),
+                version: pin.resolved.clone(),
+                platform: target.platform.clone(),
+                bin: target.bin.clone(),
+                artifacts: target.artifacts.iter().map(|a| a.store()).collect(),
+            };
+            found.skills.push(match store.lookup(&request) {
+                Ok(Some(_)) => listed(Status::NoSkill, Some("skills of Stack's own store entries are not listed yet".into())),
+                Ok(None) => listed(Status::NotInstalled, Some("the pinned release is not installed; run `stack install`".into())),
+                Err(e) => listed(Status::Unavailable, Some(e.message)),
+            });
+        }
+        found
     }
 
     /// Every release the lock pins, as the provider names it.
@@ -165,7 +221,7 @@ pub fn inspect_mode(root: &Path) -> Mode {
 
 /// Presets Stack's supervisor runs (`stack __preset`, see [`crate::supervisor::main_preset`]).
 /// Another name only warns here; `stack up` fails on it.
-const KNOWN_PRESETS: &[&str] = &["cockroachdb", "nats", "postgres", "redis", "spicedb"];
+pub(crate) const KNOWN_PRESETS: &[&str] = &["cockroachdb", "nats", "postgres", "redis", "spicedb"];
 
 fn warnings(stack: &Composed) -> Vec<String> {
     let mut out = unpinnable_tools(stack);
@@ -256,6 +312,18 @@ pub fn default_cache_dir() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
     home.join(".cache").join("stack")
+}
+
+/// [`compile`] on the runtime `mode` names; `data` is Stack's data directory (the native
+/// store's parent).
+pub fn compile_in(opts: &Options, mode: crate::runtime::Mode, data: &Path) -> Result<Report> {
+    match mode {
+        crate::runtime::Mode::Default => compile(opts),
+        crate::runtime::Mode::Native => {
+            let live = crate::runtime::resolve::Live::default();
+            crate::runtime::compile::compile(opts, &crate::runtime::compile::Native { fetch: &live, host: artifacts::Host::current(), data: data.to_path_buf() })
+        }
+    }
 }
 
 pub fn compile(opts: &Options) -> Result<Report> {
@@ -473,6 +541,9 @@ pub(crate) fn compile_checked(opts: &Options, preflight: Preflight) -> Result<Re
         provider_skills: None,
         default_ttl_secs: project.default_ttl_secs()?,
         skills_dir: project.skills.map(|s| s.dir),
+        native_lock: None,
+        store: None,
+        host: None,
     })
 }
 
@@ -480,7 +551,7 @@ pub(crate) fn compile_checked(opts: &Options, preflight: Preflight) -> Result<Re
 /// there is none, so a declared value would be overridden or left dangling.
 /// `STACK_COMMAND_MARK` likewise: every command Stack starts gets the checkout's mark, and
 /// services must never carry one (see `checkout::COMMAND_VAR`).
-fn reserved_env(stack: &Composed) -> Result<()> {
+pub(crate) fn reserved_env(stack: &Composed) -> Result<()> {
     if let Some(e) = stack.env.get(crate::checkout::COMMAND_VAR) {
         return Err(StackError::new(
             "invalid_env",
@@ -500,7 +571,7 @@ fn reserved_env(stack: &Composed) -> Result<()> {
 
 /// Services with identity probes. Their token variables must not collide with each other or
 /// with variables the stack defines, or a service could be handed another's token.
-fn probed_services(stack: &Composed) -> Result<Vec<String>> {
+pub(crate) fn probed_services(stack: &Composed) -> Result<Vec<String>> {
     let mut seen: IndexMap<String, &String> = IndexMap::new();
     for (name, _) in stack.services.iter().filter(|(_, e)| e.value.identity.is_some()) {
         let var = crate::manifest::identity_var(name);
@@ -535,7 +606,7 @@ pub(crate) fn without_provider_pitchfork(mut lock: Lockfile, stack: &Composed) -
 
 /// Secondary ports are reserved under `<service>.<role>` (see [`secondary_keys`]); reject any
 /// service whose name collides with one so port reservations and lookups stay unambiguous.
-fn check_secondary_collisions(stack: &Composed) -> Result<()> {
+pub(crate) fn check_secondary_collisions(stack: &Composed) -> Result<()> {
     for (name, e) in &stack.services {
         let Some(preset) = e.value.preset.as_deref() else { continue };
         for role in crate::supervisor::secondary_roles(preset) {
@@ -563,7 +634,7 @@ const SINGLE_INSTANCE_PRESETS: [(&str, &str); 2] = [("postgres", "DATABASE_URL a
 /// At most one service per [`SINGLE_INSTANCE_PRESETS`] preset in the composed stack, whichever
 /// layers define them: refused at compile, before any port is reserved or service started,
 /// instead of `up` failing for one of them.
-fn check_single_instance_presets(stack: &Composed) -> Result<()> {
+pub(crate) fn check_single_instance_presets(stack: &Composed) -> Result<()> {
     for (preset, vars) in SINGLE_INSTANCE_PRESETS {
         let services: Vec<(&String, &Entry<Service>)> =
             stack.services.iter().filter(|(_, e)| e.value.preset.as_deref() == Some(preset)).collect();
@@ -595,7 +666,7 @@ fn check_single_instance_presets(stack: &Composed) -> Result<()> {
 
 /// `<service>.<role>` for each further port the stack's presets need (see
 /// [`crate::supervisor::secondary_roles`]).
-fn secondary_keys(stack: &Composed) -> Vec<String> {
+pub(crate) fn secondary_keys(stack: &Composed) -> Vec<String> {
     stack
         .services
         .iter()
@@ -777,7 +848,7 @@ fn check_packslip_backends(stack: &Composed, resolver: &dyn mise::Resolver) -> R
     Ok(())
 }
 
-fn write_if_changed(path: &Path, contents: &str) -> Result<()> {
+pub(crate) fn write_if_changed(path: &Path, contents: &str) -> Result<()> {
     if fs::read_to_string(path).ok().as_deref() == Some(contents) {
         return Ok(());
     }

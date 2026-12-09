@@ -23,6 +23,7 @@
 
 use crate::compose::Composed;
 use crate::error::{Result, StackError};
+use crate::provider::mise::{implicit_env, service_urls};
 use crate::runtime::lock::{Kind, Lock, Pin, Target};
 use crate::runtime::store;
 use indexmap::IndexMap;
@@ -123,12 +124,12 @@ pub(crate) fn compose_env(input: &Input) -> Result<IndexMap<String, String>> {
 
     let mut env = tool_env;
     let python = input.lock.tools.iter().find(|p| p.name == "python").map(|p| p.resolved.as_str()).filter(|v| !v.is_empty());
-    env.extend(crate::provider::mise::implicit_env(stack, python));
+    env.extend(implicit_env(stack, python));
     let mut ports = input.ports.clone();
     ports.extend(input.secondary_ports.iter().map(|(k, v)| (k.clone(), *v)));
     for (name, e) in &stack.services {
         let Some(port) = input.ports.get(name) else { continue };
-        env.extend(crate::provider::mise::service_urls(name, e.value.preset.as_deref(), *port, &ports));
+        env.extend(service_urls(name, e.value.preset.as_deref(), *port, &ports));
     }
     for (service, token) in input.identities {
         env.insert(crate::manifest::identity_var(service), token.clone());

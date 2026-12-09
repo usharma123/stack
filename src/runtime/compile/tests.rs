@@ -1,0 +1,324 @@
+use super::*;
+use crate::runtime::platform::Libc;
+use crate::runtime::resolve::tests::Recorded;
+use std::fs;
+
+const JQ: &str = "https://github.com/jqlang/jq/releases/download/jq-1.8.2";
+
+struct Checkout {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    base: PathBuf,
+}
+
+impl Checkout {
+    fn new(manifest: &str) -> Checkout {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().to_path_buf();
+        let root = base.join("app");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("stack.toml"), manifest).unwrap();
+        Checkout { _dir: dir, root, base }
+    }
+
+    fn opts(&self, mode: Mode, write: bool) -> Options {
+        Options {
+            root: self.root.clone(),
+            mode,
+            write,
+            cache: self.base.join("cache"),
+            state: self.base.join("state"),
+            reassign_ports: false,
+            resolver: None,
+            locker: None,
+        }
+    }
+
+    fn run(&self, mode: Mode, write: bool, fetch: &dyn Fetch, host: &Host) -> Result<Report> {
+        compile(&self.opts(mode, write), &Native { fetch, host: host.clone(), data: self.base.join("data") })
+    }
+
+    fn lock(&self) -> String {
+        fs::read_to_string(self.root.join(LOCK_FILE)).unwrap()
+    }
+
+    fn write_lock(&self, text: &str) {
+        fs::write(self.root.join(LOCK_FILE), text).unwrap();
+    }
+}
+
+fn host(os: &str, arch: &str) -> Host {
+    Host { os: os.into(), arch: arch.into(), libc: (os == "linux").then_some(Libc::Gnu), avx2: true }
+}
+
+fn linux() -> Host {
+    host("linux", "x64")
+}
+
+const JQ_ONLY: &str = "[tools]\njq = \"1.8.2\"\n";
+
+#[test]
+fn the_switch_is_unset_empty_or_exactly_native() {
+    use std::ffi::OsStr;
+    assert_eq!(crate::runtime::Mode::parse(None).unwrap(), crate::runtime::Mode::Default);
+    assert_eq!(crate::runtime::Mode::parse(Some(OsStr::new(""))).unwrap(), crate::runtime::Mode::Default);
+    assert_eq!(crate::runtime::Mode::parse(Some(OsStr::new("native"))).unwrap(), crate::runtime::Mode::Native);
+    for typo in ["Native", "1", "native ", "default"] {
+        assert_eq!(crate::runtime::Mode::parse(Some(OsStr::new(typo))).unwrap_err().code, "usage", "{typo}");
+    }
+}
+
+#[test]
+fn a_fresh_compile_writes_a_version_4_lock_and_nothing_for_a_provider() {
+    let c = Checkout::new(JQ_ONLY);
+    let fetch = Recorded::load();
+    let r = c.run(Mode::UseLock, true, &fetch, &linux()).unwrap();
+    assert_eq!((r.provider, r.lock_changed, r.written), ("native", true, true));
+    assert_eq!(r.output, c.root.join("stack.lock"));
+    assert!(r.lock.is_none());
+    let text = c.lock();
+    assert!(text.starts_with(v4::HEADER) && text.contains("version = 4\n"), "{text}");
+    let lock = v4::parse(&text).unwrap();
+    assert_eq!(lock.written_by.as_deref(), Some(crate::lock::writer().as_str()));
+    let jq = &lock.tools[0];
+    assert_eq!((jq.name.as_str(), jq.resolved.as_str(), jq.kind), ("jq", "1.8.2", Some(Kind::Catalog)));
+    assert_eq!(jq.platforms, ["linux-arm64", "linux-x64", "macos-arm64"]);
+    assert_eq!(r.versions[0].resolved.as_deref(), Some("1.8.2"));
+    assert!(!c.root.join(".config").exists(), "no provider configuration");
+    assert!(fetch.asked(JQ));
+}
+
+#[test]
+fn an_unchanged_recompile_makes_no_request_and_keeps_the_file() {
+    let c = Checkout::new(JQ_ONLY);
+    c.run(Mode::UseLock, true, &Recorded::load(), &linux()).unwrap();
+    let before = c.lock();
+    let offline = Recorded::offline();
+    let r = c.run(Mode::UseLock, true, &offline, &linux()).unwrap();
+    assert!(!r.lock_changed);
+    assert!(offline.log.borrow().is_empty(), "{:?}", offline.log.borrow());
+    assert_eq!(c.lock(), before);
+    // A locked compile and inspect agree, offline.
+    c.run(Mode::Frozen, true, &offline, &linux()).unwrap();
+    let inspected = c.run(project::inspect_mode(&c.root), false, &offline, &linux()).unwrap();
+    assert_eq!(inspected.versions[0].resolved.as_deref(), Some("1.8.2"));
+    assert!(offline.log.borrow().is_empty());
+    assert_eq!(c.lock(), before);
+}
+
+#[test]
+fn inspect_without_a_lock_resolves_nothing_and_writes_nothing() {
+    let c = Checkout::new(JQ_ONLY);
+    let offline = Recorded::offline();
+    let r = c.run(project::inspect_mode(&c.root), false, &offline, &linux()).unwrap();
+    assert_eq!(r.versions[0].resolved, None);
+    assert!(!r.written && !c.root.join(LOCK_FILE).exists());
+    assert!(offline.log.borrow().is_empty());
+}
+
+#[test]
+fn locked_operations_refuse_a_missing_older_or_unreadable_lock() {
+    let c = Checkout::new(JQ_ONLY);
+    let offline = Recorded::offline();
+    let e = c.run(Mode::Frozen, true, &offline, &linux()).unwrap_err();
+    assert_eq!((e.code, e.message.as_str()), ("lock_outdated", "stack.lock does not exist"));
+    for version in 1..=3 {
+        let tools = if version == 1 { "" } else { "[[tool]]\nname = \"jq\"\nrequested = \"1.8.2\"\nresolved = \"1.8.2\"\n" };
+        c.write_lock(&format!("version = {version}\n{tools}"));
+        for (mode, write) in [(Mode::Frozen, true), (project::inspect_mode(&c.root), false)] {
+            let e = c.run(mode, write, &offline, &linux()).unwrap_err();
+            assert_eq!(e.code, "lock_outdated", "v{version}");
+            assert_eq!(e.details[0], json!({ "lock_version": version, "required_version": 4 }));
+            assert!(e.hint.as_deref().unwrap().contains("migrate stack.lock to version 4"), "{e:?}");
+        }
+    }
+    assert!(offline.log.borrow().is_empty());
+    for (text, why) in [("version = 5\n", "unsupported stack.lock version 5"), ("version = 4\n[[tool]]\nname = 1\n", "stack.lock"), ("not toml", "stack.lock:1"), ("[x]\n", "no supported")] {
+        c.write_lock(text);
+        let e = c.run(Mode::Frozen, true, &offline, &linux()).unwrap_err();
+        assert_eq!(e.code, "lock_invalid", "{text}");
+        assert!(e.message.contains(why), "{text}: {}", e.message);
+        assert_eq!(c.lock(), text, "never rewritten");
+    }
+}
+
+#[test]
+fn update_replaces_an_unreadable_lock() {
+    let c = Checkout::new(JQ_ONLY);
+    c.write_lock("version = 4\n[[tool]]\nname = 1\n");
+    c.run(Mode::Update, true, &Recorded::load(), &linux()).unwrap();
+    assert_eq!(v4::parse(&c.lock()).unwrap().tools[0].resolved, "1.8.2");
+}
+
+/// A version 3 lock with a local bundle and jq requested as `1.8`, pinned at 1.8.2.
+fn v3_checkout(resolved: &str) -> Checkout {
+    let c = Checkout::new("[[use]]\nbundle = \"path:../b\"\n\n[tools]\njq = \"1.8\"\n");
+    let bundle = c.base.join("b");
+    fs::create_dir_all(&bundle).unwrap();
+    fs::write(bundle.join("bundle.toml"), "[bundle]\nname = \"b\"\n\n[env]\nFROM_B = \"{{bundle_dir}}\"\n").unwrap();
+    c
+        .write_lock(&format!("version = 3\n\n[[bundle]]\nsource = \"path:../b\"\nname = \"b\"\ncontent_hash = \"{}\"\n\n[[tool]]\nname = \"jq\"\nrequested = \"1.8\"\nresolved = \"{resolved}\"\n\n[[tool]]\nname = \"pitchfork\"\nrequested = \"1\"\nresolved = \"1.0.0\"\n\n[provider_lock]\nprovider = \"x\"\n", bundle_hash(&c)));
+    c
+}
+
+fn bundle_hash(c: &Checkout) -> String {
+    let source = Source::parse("path:../b", &c.root).unwrap();
+    source.fetch("path:../b", None, Mode::UseLock, &c.base.join("cache")).unwrap().content_hash
+}
+
+#[test]
+fn a_version_3_lock_migrates_once_keeping_bundle_pins_and_exact_versions() {
+    let c = v3_checkout("1.8.2");
+    // Resolving `1.8` afresh would ask for jq's tag list, which is not recorded.
+    let fetch = Recorded::load();
+    let r = c.run(Mode::UseLock, true, &fetch, &linux()).unwrap();
+    assert!(r.lock_changed);
+    assert!(!fetch.asked("info/refs"), "{:?}", fetch.log.borrow());
+    let lock = v4::parse(&c.lock()).unwrap();
+    assert_eq!(lock.bundles.len(), 1);
+    assert_eq!((lock.bundles[0].source.as_str(), lock.bundles[0].name.as_str()), ("path:../b", "b"));
+    assert_eq!(lock.tools.len(), 1, "the pin Stack added for its provider is dropped");
+    assert_eq!((lock.tools[0].requested.as_str(), lock.tools[0].resolved.as_str()), ("1.8", "1.8.2"));
+    assert_eq!(lock.tools[0].targets.len(), 3);
+    assert!(!c.lock().contains("provider"), "the embedded provider lock is discarded");
+    assert_eq!(r.versions[0].moved_from, None);
+    // Migrated once: the next compile keeps it without a request.
+    let offline = Recorded::offline();
+    assert!(!c.run(Mode::UseLock, true, &offline, &linux()).unwrap().lock_changed);
+    assert!(offline.log.borrow().is_empty());
+}
+
+#[test]
+fn a_release_the_catalog_cannot_provide_fails_the_migration_and_keeps_the_file() {
+    let c = v3_checkout("1.8.0");
+    let before = c.lock();
+    let e = c.run(Mode::UseLock, true, &Recorded::load(), &linux()).unwrap_err();
+    assert_eq!(e.code, "resolve_failed");
+    assert!(e.message.contains("pins jq 1.8.0"), "{}", e.message);
+    assert!(e.hint.as_deref().unwrap().contains("stack compile --update"), "{e:?}");
+    assert_eq!(c.lock(), before);
+}
+
+#[test]
+fn a_platform_never_resolved_is_lock_outdated_and_a_recorded_miss_is_not() {
+    let gone = "https://github.com/pnpm/pnpm/releases/download/v12.26.0/pnpm-linux-arm64.tar.gz";
+    let c = Checkout::new("[tools]\npnpm = \"12.26.0\"\n");
+    c.run(Mode::UseLock, true, &Recorded::load().missing(gone), &linux()).unwrap();
+    let offline = Recorded::offline();
+    // linux-arm64 is a recorded miss: fine for a locked compile under best-effort.
+    c.run(Mode::Frozen, true, &offline, &host("linux", "arm64")).unwrap();
+    // macos-x64 was never resolved: this machine cannot run from the lock.
+    let e = c.run(Mode::Frozen, true, &offline, &host("macos", "x64")).unwrap_err();
+    assert_eq!(e.code, "lock_outdated");
+    assert_eq!(e.details[0], json!({ "name": "pnpm", "platforms": ["macos-x64"] }));
+    assert!(e.hint.as_deref().unwrap().contains("add macos-x64 to `[lock] platforms`"), "{e:?}");
+
+    // Under `required`, the miss is artifact_unlocked at compile and in locked operations.
+    let strict = "[tools]\npnpm = \"12.26.0\"\n\n[lock]\nartifacts = \"required\"\n";
+    fs::write(c.root.join("stack.toml"), strict).unwrap();
+    let before = c.lock();
+    let e = c.run(Mode::Update, true, &Recorded::load().missing(gone), &linux()).unwrap_err();
+    assert_eq!(e.code, "artifact_unlocked");
+    assert_eq!(e.details[0]["platform"], "linux-arm64");
+    assert_eq!(c.lock(), before);
+    let e = c.run(Mode::Frozen, true, &offline, &linux()).unwrap_err();
+    assert_eq!(e.code, "artifact_unlocked");
+    assert!(offline.log.borrow().is_empty());
+}
+
+#[test]
+fn an_unlisted_machine_is_refused_before_any_bundle_is_fetched() {
+    let c = Checkout::new("[[use]]\nbundle = \"git+https://example.invalid/never.git#main\"\n\n[lock]\nartifacts = \"required\"\nplatforms = [\"linux-x64\"]\n");
+    c.write_lock("version = 4\n");
+    let e = c.run(Mode::Frozen, true, &Recorded::offline(), &host("macos", "arm64")).unwrap_err();
+    assert_eq!(e.code, "artifact_unlocked", "{e:?}");
+    assert_eq!(e.details[0]["state"], "unlisted");
+}
+
+#[test]
+fn drift_between_the_manifest_and_the_lock_is_lock_outdated() {
+    let c = Checkout::new(JQ_ONLY);
+    c.run(Mode::UseLock, true, &Recorded::load(), &linux()).unwrap();
+    let offline = Recorded::offline();
+    fs::write(c.root.join("stack.toml"), "[tools]\njq = \"1.8\"\n").unwrap();
+    let e = c.run(Mode::Frozen, true, &offline, &linux()).unwrap_err();
+    assert_eq!(e.code, "lock_outdated");
+    assert_eq!(e.details[0]["locked"], "1.8.2");
+    fs::write(c.root.join("stack.toml"), "").unwrap();
+    let e = c.run(Mode::Frozen, true, &offline, &linux()).unwrap_err();
+    assert_eq!((e.code, &e.details[0]["name"]), ("lock_outdated", &json!("jq")));
+    fs::write(c.root.join("stack.toml"), "[tools]\njq = \"1.8.2\"\ngit = \"system\"\n").unwrap();
+    assert_eq!(c.run(Mode::Frozen, true, &offline, &linux()).unwrap_err().code, "lock_outdated");
+}
+
+#[test]
+fn local_tools_are_pinned_without_a_request() {
+    let c = Checkout::new("[tools]\ngit = \"system\"\njava = \"path:../jdk\"\n");
+    let offline = Recorded::offline();
+    let r = c.run(Mode::UseLock, true, &offline, &linux()).unwrap();
+    assert!(offline.log.borrow().is_empty());
+    let lock = v4::parse(&c.lock()).unwrap();
+    assert!(lock.tools.iter().all(Pin::is_local));
+    assert_eq!(r.versions.iter().map(|v| v.resolved.as_deref()).collect::<Vec<_>>(), [Some("system"), Some("path:../jdk")]);
+    c.run(Mode::Frozen, true, &offline, &host("macos", "x64")).unwrap();
+}
+
+#[test]
+fn what_the_native_runtime_cannot_honour_is_refused_before_resolving() {
+    let offline = Recorded::offline();
+    for (manifest, code) in [
+        ("[tools]\n\"npm:prettier\" = \"3\"\n", "tool_unsupported"),
+        ("[tools]\nruby = \"3.4\"\n", "tool_unsupported"),
+        ("[tools]\npython = \"ref:main\"\n", "invalid_tool"),
+        ("[services.db]\npreset = \"postgres\"\n", "tool_unsupported"),
+        ("[env]\nX = \"{{ config_root }}\"\n", "manifest_invalid"),
+        ("[tools]\nt = { version = \"1\", github = \"a/b\" }\n", "invalid_tool"),
+    ] {
+        let c = Checkout::new(manifest);
+        let e = c.run(Mode::UseLock, true, &offline, &linux()).unwrap_err();
+        assert_eq!(e.code, code, "{manifest}: {e:?}");
+        assert!(!c.root.join(LOCK_FILE).exists());
+    }
+    assert!(offline.log.borrow().is_empty());
+}
+
+#[test]
+fn env_values_get_the_project_root_and_stay_literal() {
+    let c = Checkout::new("[env]\nDATA = \"{{project_root}}/data\"\nRAW = \"$HOME\"\n");
+    let r = c.run(Mode::UseLock, true, &Recorded::offline(), &linux()).unwrap();
+    assert_eq!(r.stack.env["DATA"].value, format!("{}/data", c.root.display()));
+    assert_eq!(r.stack.env["RAW"].value, "$HOME");
+}
+
+#[test]
+fn verified_artifacts_compose_like_the_rest_of_the_request() {
+    let spec = |repo: &str| Some(ArtifactSpec { github: Some(repo.into()), asset: Some("t.tar.gz".into()), bin: vec![".".into()], ..Default::default() });
+    let mut stack = Composed::default();
+    stack.tools.insert("t".into(), crate::compose::Entry { value: crate::tool::ToolSpec::new("1"), origin: "project".into() });
+    let layer = |origin: &str, s: Option<ArtifactSpec>| (origin.to_string(), IndexMap::from([("t".to_string(), s)]));
+    let none = IndexMap::new();
+    // One layer, or layers that agree.
+    assert_eq!(artifact_specs(&stack, &[layer("bundle:a", spec("a/t")), layer("project", spec("a/t"))], &none).unwrap()["t"], spec("a/t").unwrap());
+    // Disagreeing layers, declaring none being a value too, conflict.
+    for layers in [vec![layer("bundle:a", spec("a/t")), layer("project", spec("b/t"))], vec![layer("bundle:a", spec("a/t")), layer("project", None)]] {
+        let e = artifact_specs(&stack, &layers, &none).unwrap_err();
+        assert_eq!(e.code, "conflict");
+        assert!(e.hint.unwrap().contains("[override.tools]"));
+    }
+    // An override stands, declaring one or none.
+    let layers = [layer("bundle:a", spec("a/t")), layer("project", spec("b/t"))];
+    assert_eq!(artifact_specs(&stack, &layers, &IndexMap::from([("t".to_string(), spec("c/t"))])).unwrap()["t"], spec("c/t").unwrap());
+    assert!(artifact_specs(&stack, &layers, &IndexMap::from([("t".to_string(), None)])).unwrap().is_empty());
+}
+
+#[test]
+fn skill_discovery_starts_no_subprocess_and_reads_the_store() {
+    let c = Checkout::new("[tools]\njq = \"1.8.2\"\ngit = \"system\"\n");
+    let r = c.run(Mode::UseLock, true, &Recorded::load(), &linux()).unwrap();
+    let found = r.discover_skills(&c.base.join("cache"));
+    let statuses: Vec<(&str, crate::skills::Status)> = found.skills.iter().map(|s| (s.tool.as_str(), s.status)).collect();
+    assert_eq!(statuses, [("jq", crate::skills::Status::NotInstalled), ("git", crate::skills::Status::NoSkill)]);
+    assert_eq!(found.skills[0].version.as_deref(), Some("1.8.2"));
+    assert_eq!(found.unsettled, ["jq@1.8.2"]);
+    assert!(found.warnings.is_empty());
+}
