@@ -13,6 +13,9 @@ use tempfile::TempDir;
 mod python;
 #[path = "support/servers.rs"]
 mod servers;
+/// The shared native sandbox, for its pinned tools, version 4 lock rows and loopback server.
+#[path = "support/native.rs"]
+mod sandbox;
 
 /// mise as stack drives it: answers from files a test writes under `$REVIEW_FIXTURE`.
 const FAKE_MISE: &str = include_str!("fakes/mise.sh");
@@ -29,8 +32,12 @@ fn native() -> bool {
     }
 }
 
-/// The native path's stand-in for a provider: any run is logged and fails.
-const SENTINEL: &str = "#!/bin/sh\nprintf '%s %s\\n' \"${0##*/}\" \"$*\" >> \"$NATIVE_SENTINEL_LOG\"\necho \"sentinel: ${0##*/} was run\" >&2\nexit 87\n";
+/// The native path's stand-in for a provider: any run is logged to `log` and fails. The log's
+/// path is written into the script, so a command whose environment was replaced still logs.
+fn sentinel(log: &Path) -> String {
+    let log = log.display().to_string().replace('\'', "'\\''");
+    format!("#!/bin/sh\nprintf '%s %s\\n' \"${{0##*/}}\" \"$*\" >> '{log}'\necho \"sentinel: ${{0##*/}} was run\" >&2\nexit 87\n")
+}
 
 /// Why a test does not run on the native runtime yet: one of a fixed few.
 #[derive(Clone, Copy)]
@@ -109,99 +116,59 @@ fn compiled_env(fixture: &Fixture) -> serde_json::Map<String, Value> {
     serde_json::to_value(&config["env"]).unwrap().as_object().unwrap().clone()
 }
 
-/// The platform this machine's builds are locked under, and the names the generic artifact
-/// template gives its OS and architecture.
-fn host() -> (String, &'static str, &'static str) {
-    let (os, go_os) = if cfg!(target_os = "macos") { ("macos", "darwin") } else { ("linux", "linux") };
-    let (arch, go_arch) = if cfg!(target_arch = "aarch64") { ("arm64", "arm64") } else { ("x64", "amd64") };
-    (format!("{os}-{arch}"), go_os, go_arch)
-}
-
-/// A loopback HTTP server for the native runtime's downloads: `bin/<name>` running each
-/// script, packed as `<name>-<version>-<os>-<arch>.tar.gz`. It runs until the test process
-/// ends.
-struct Artifacts;
-
-impl Artifacts {
-    /// Serve `tools` (name, version, script) and return the origin to download them from.
-    fn serve(tools: &[(&str, &str, &str)]) -> String {
-        use std::io::{BufRead, Write};
-        let (_, go_os, go_arch) = host();
-        let files: std::collections::BTreeMap<String, Vec<u8>> =
-            tools.iter().map(|(name, version, script)| (format!("/{name}-{version}-{go_os}-{go_arch}.tar.gz"), Artifacts::archive(name, script))).collect();
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        thread::spawn(move || {
-            for mut stream in listener.incoming().flatten() {
-                let Ok(clone) = stream.try_clone() else { continue };
-                let mut reader = std::io::BufReader::new(clone);
-                let mut request = String::new();
-                let _ = reader.read_line(&mut request);
-                let mut line = String::new();
-                while reader.read_line(&mut line).is_ok_and(|n| n > 0) && line != "\r\n" {
-                    line.clear();
-                }
-                let _ = match files.get(request.split_whitespace().nth(1).unwrap_or_default()) {
-                    Some(body) => write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).and_then(|()| stream.write_all(body)),
-                    None => stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
-                };
-            }
-        });
-        format!("http://127.0.0.1:{port}")
-    }
-
-    fn archive(name: &str, script: &str) -> Vec<u8> {
-        let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default()));
-        let mut dir = tar::Header::new_gnu();
-        dir.set_entry_type(tar::EntryType::Directory);
-        dir.set_mode(0o755);
-        dir.set_size(0);
-        tar.append_data(&mut dir, "bin/", std::io::empty()).unwrap();
-        let mut file = tar::Header::new_gnu();
-        file.set_mode(0o755);
-        file.set_size(script.len() as u64);
-        tar.append_data(&mut file, format!("bin/{name}"), script.as_bytes()).unwrap();
-        tar.into_inner().unwrap().finish().unwrap()
-    }
-
-    /// The version 4 lock entry of [`Artifacts::declared`] for `name` running `script`.
-    fn locked(name: &str, version: &str, script: &str) -> String {
-        use sha2::Digest;
-        let (platform, go_os, go_arch) = host();
-        let archive = Artifacts::archive(name, script);
-        let sha: String = sha2::Sha256::digest(&archive).iter().map(|b| format!("{b:02x}")).collect();
-        format!(
-            "\n[[tool]]\nname = \"{name}\"\nkind = \"artifact\"\nurl = \"https://fixture.invalid/{name}-{{version}}-{{os}}-{{arch}}.tar.gz\"\nstrip = 0\nbin = [\"bin\"]\nrequested = \"{version}\"\nresolved = \"{version}\"\nplatforms = [\"{platform}\"]\n\n[[tool.target]]\nplatform = \"{platform}\"\nbin = [\"bin\"]\n\n  [[tool.target.artifact]]\n  role = \"main\"\n  url = \"https://fixture.invalid/{name}-{version}-{go_os}-{go_arch}.tar.gz\"\n  sha256 = \"{sha}\"\n  size = {}\n  format = \"tar.gz\"\n  strip = 0\n  checksum = \"computed\"\n",
-            archive.len()
-        )
-    }
-
-    /// The `[tools]` entry pinning `name` at `version` from the server: a verified artifact.
-    fn declared(name: &str, version: &str) -> String {
-        format!("{name} = {{ version = \"{version}\", url = \"https://fixture.invalid/{name}-{{version}}-{{os}}-{{arch}}.tar.gz\", bin = [\"bin\"] }}")
-    }
+/// A version 4 lock pinning `tools`, as the shared sandbox writes it: each built for this
+/// machine and served by [`Fixture::serve`].
+fn lock_of(tools: &[sandbox::Tool]) -> String {
+    sandbox::Sandbox::serving(tools.to_vec()).lock()
 }
 
 struct Fixture {
     dir: TempDir,
     /// On the native runtime, where downloads come from (`STACK_TEST_ARTIFACT_ORIGIN`): a
-    /// loopback [`Artifacts`] server, for a test that installs a tool.
-    origin: std::sync::OnceLock<String>,
+    /// loopback server of pinned tools, for a test that installs one ([`Fixture::serve`]).
+    server: std::sync::OnceLock<sandbox::ArtifactServer>,
+    /// On the native runtime, the proxy every command is given: a loopback server that answers
+    /// nothing it is asked. Any connection to it is a command reaching for the network.
+    trap: Option<sandbox::ArtifactServer>,
+    /// On the native runtime, the data directory commands get (the store is its `store/`).
+    data: std::sync::Mutex<std::path::PathBuf>,
 }
 
 impl Drop for Fixture {
-    /// On the native runtime, no provider ran.
+    /// On the native runtime, no provider ran and nothing reached for the network.
     fn drop(&mut self) {
-        if native() && !thread::panicking() {
-            let log = fs::read_to_string(self.dir.path().join("sentinel.log")).unwrap_or_default();
-            assert!(log.is_empty(), "a provider ran on the native runtime: {log}");
+        if !native() || thread::panicking() {
+            return;
         }
+        let log = match fs::read(self.dir.path().join("sentinel.log")) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => panic!("the sentinel log cannot be read: {e}"),
+        };
+        assert!(log.is_empty(), "a provider ran on the native runtime: {}", String::from_utf8_lossy(&log));
+        let reached = self.trap.as_ref().map_or(0, sandbox::ArtifactServer::served);
+        assert_eq!(reached, 0, "a command reached for the network through the proxy");
     }
 }
 
 impl Fixture {
     fn new() -> Self {
         Self::with_bundle("[bundle]\nname='test'\n")
+    }
+
+    /// [`Fixture::with_bundle`]; on the native runtime with `pins` served from loopback and
+    /// pinned in a version 4 lock before the bundle is first compiled, so compile reaches no
+    /// network.
+    fn with_pins(bundle: &str, pins: &[sandbox::Tool]) -> Self {
+        if !native() {
+            return Self::with_bundle(bundle);
+        }
+        let fixture = Self::new();
+        fs::write(fixture.dir.path().join("bundle/bundle.toml"), bundle).unwrap();
+        fs::write(fixture.dir.path().join("app/stack.toml"), format!("[[use]]\nbundle='path:../bundle'\n{}", sandbox::lock_table())).unwrap();
+        lock_tools(&fixture, pins);
+        fixture.ok(&["compile"]);
+        fixture
     }
 
     fn with_bundle(bundle: &str) -> Self {
@@ -227,12 +194,15 @@ impl Fixture {
         )
         .unwrap();
         if native() {
+            let log = dir.path().canonicalize().unwrap().join("sentinel.log");
             for name in ["mise", "pitchfork"] {
-                let sentinel = dir.path().join("bin").join(name);
-                fs::write(&sentinel, SENTINEL).unwrap();
-                fs::set_permissions(sentinel, fs::Permissions::from_mode(0o755)).unwrap();
+                let path = dir.path().join("bin").join(name);
+                fs::write(&path, sentinel(&log)).unwrap();
+                fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
             }
-            let fixture = Self { dir, origin: Default::default() };
+            let data = std::sync::Mutex::new(dir.path().join("data"));
+            let trap = Some(sandbox::ArtifactServer::start(Default::default()));
+            let fixture = Self { dir, server: Default::default(), trap, data };
             fixture.ok(&["compile"]);
             return fixture;
         }
@@ -291,7 +261,7 @@ esac
         )
         .unwrap();
         fs::set_permissions(pitchfork, fs::Permissions::from_mode(0o755)).unwrap();
-        let fixture = Self { dir, origin: Default::default() };
+        let fixture = Self { dir, server: Default::default(), trap: None, data: Default::default() };
         fixture.ok(&["compile"]);
         fixture
     }
@@ -324,15 +294,35 @@ esac
             // writes its supervisor lock there, never in the caller's Pitchfork state.
             .env("PITCHFORK_STATE_DIR", self.dir.path().join("pfs"));
         if native() {
-            command
-                .env("STACK_RUNTIME", "native")
-                .env("STACK_DATA_DIR", self.dir.path().join("data"))
-                .env("NATIVE_SENTINEL_LOG", self.dir.path().join("sentinel.log"));
-            if let Some(origin) = self.origin.get() {
-                command.env("STACK_TEST_ARTIFACT_ORIGIN", origin);
+            command.env("STACK_RUNTIME", "native").env("STACK_DATA_DIR", &*self.data.lock().unwrap());
+            if let Some(trap) = &self.trap {
+                for proxy in ["ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
+                    command.env(proxy, trap.origin());
+                }
+                // Only the fixture's own loopback servers are reached directly.
+                command.env("NO_PROXY", "127.0.0.1").env("no_proxy", "127.0.0.1");
+            }
+            if let Some(server) = self.server.get() {
+                command.env("STACK_TEST_ARTIFACT_ORIGIN", server.origin());
             }
         }
         command
+    }
+
+    /// On the native runtime, serve `tools` from loopback for the rest of the test.
+    fn serve(&self, tools: &[sandbox::Tool]) {
+        let files = tools.iter().map(|t| (t.path(), t.payload.bytes.clone())).collect();
+        assert!(self.server.set(sandbox::ArtifactServer::start(files)).is_ok(), "already serving");
+    }
+
+    /// Downloads the fixture's server has answered.
+    fn served(&self) -> usize {
+        self.server.get().map_or(0, sandbox::ArtifactServer::served)
+    }
+
+    /// The data directory commands get from now on (a fresh one starts with an empty store).
+    fn set_data(&self, data: std::path::PathBuf) {
+        *self.data.lock().unwrap() = data;
     }
 
     fn ok(&self, args: &[&str]) -> Output {
@@ -410,9 +400,10 @@ fn exec_refuses_a_pin_that_is_not_installed_instead_of_running_another_release_o
         // jq 1.8.2 a loopback artifact the lock pins, not yet in the store.
         let fixture = Fixture::new();
         let root = fixture.dir.path();
-        fs::write(root.join("bundle/bundle.toml"), format!("[bundle]\nname='test'\n[tools]\n{}\n[tasks.q]\nrun='echo task-ran'\n", Artifacts::declared("jq", "1.8.2"))).unwrap();
-        fs::write(root.join("app/stack.toml"), format!("[[use]]\nbundle='path:../bundle'\n[lock]\nplatforms = [\"{}\"]\n", host().0)).unwrap();
-        lock_tools(&fixture, &[("jq", "1.8.2", "#!/bin/sh\necho jq-1.8.2\n")]);
+        let jq = sandbox::Tool::artifact("jq", "1.8.2", sandbox::Payload::tar_gz("jq", "#!/bin/sh\necho jq-1.8.2\n"));
+        fs::write(root.join("bundle/bundle.toml"), format!("[bundle]\nname='test'\n[tools]\n{}[tasks.q]\nrun='echo task-ran'\n", jq.declaration())).unwrap();
+        fs::write(root.join("app/stack.toml"), format!("[[use]]\nbundle='path:../bundle'\n{}", sandbox::lock_table())).unwrap();
+        lock_tools(&fixture, &[jq]);
         fixture.ok(&["compile"]);
         fixture
     } else {
@@ -5209,9 +5200,10 @@ fn a_service_depending_on_a_preset_with_its_own_readiness_check_starts_once_it_i
 fn up_again_holds_back_a_dependent_while_a_running_presets_ready_port_is_closed() {
     let gate = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let gate_port = gate.local_addr().unwrap().port();
-    let fixture = Fixture::with_bundle(&format!(
-        "[bundle]\nname='test'\n[services.queue]\npreset='nats'\nversion='2.10.1'\nready_port={gate_port}\n[services.api]\nrun='''{LISTEN}'''\ndepends_on=['queue']\nsetup='test -f setup-ok'\n"
-    ));
+    let fixture = Fixture::with_pins(
+        &format!("[bundle]\nname='test'\n[services.queue]\npreset='nats'\nversion='2.10.1'\nready_port={gate_port}\n[services.api]\nrun='''{LISTEN}'''\ndepends_on=['queue']\nsetup='test -f setup-ok'\n"),
+        &[nats_pin("queue", "2.10.1")],
+    );
     servers::install_nats(&fixture.dir.path().join("bin"));
     fixture.ok(&["compile"]);
     // queue starts and passes its ready_port; api's setup fails, so api is not started.
@@ -6531,7 +6523,7 @@ fn write_exe(path: &Path, script: &str) {
 /// [`secrets_fixture`], on the platform its lock lists.
 fn fnox_tools() -> String {
     if native() {
-        return format!("[lock]\nplatforms = [\"{}\"]\n[tools]\n{}\n", host().0, Artifacts::declared("fnox", "1.39.0"));
+        return format!("{}[tools]\n{}", sandbox::lock_table(), fnox_tool().declaration());
     }
     "[tools]\nfnox = \"1.39.0\"\n".to_string()
 }
@@ -6540,18 +6532,28 @@ fn fnox_tools() -> String {
 /// pinning it. Compile resolves an artifact at its real address, so the lock is written as
 /// compile would; compile then keeps its pin.
 fn lock_fnox(fixture: &Fixture) {
-    lock_tools(fixture, &[("fnox", "1.39.0", FAKE_FNOX)]);
+    lock_tools(fixture, &[fnox_tool()]);
 }
 
-/// On the native runtime, serve `tools` (name, version, script) and write the version 4 lock
-/// pinning them (see [`lock_fnox`]).
-fn lock_tools(fixture: &Fixture, tools: &[(&str, &str, &str)]) {
-    fixture.origin.set(Artifacts::serve(tools)).unwrap();
-    let mut lock = "# Generated by `stack compile`. Commit this file.\nversion = 4\n".to_string();
-    for (name, version, script) in tools {
-        lock.push_str(&Artifacts::locked(name, version, script));
-    }
-    fs::write(fixture.dir.path().join("app/stack.lock"), lock).unwrap();
+/// On the native runtime, serve `tools` and write the version 4 lock pinning them (see
+/// [`lock_fnox`]).
+fn lock_tools(fixture: &Fixture, tools: &[sandbox::Tool]) {
+    fixture.serve(tools);
+    fs::write(fixture.dir.path().join("app/stack.lock"), lock_of(tools)).unwrap();
+}
+
+/// The tool of NATS preset service `service` at `version`: the stand-in of
+/// `servers::install_nats`, for [`Fixture::with_pins`].
+fn nats_pin(service: &str, version: &str) -> sandbox::Tool {
+    let dir = tempfile::tempdir().unwrap();
+    servers::install_nats(dir.path());
+    let script = fs::read_to_string(dir.path().join("nats-server")).unwrap();
+    sandbox::Tool::service(service, "nats-server", version, sandbox::Payload::tar_gz("nats-server", &script)).requested(version)
+}
+
+/// fnox 1.39.0 (the fake) as a verified artifact.
+fn fnox_tool() -> sandbox::Tool {
+    sandbox::Tool::artifact("fnox", "1.39.0", sandbox::Payload::tar_gz("fnox", FAKE_FNOX))
 }
 
 /// A project with fnox 1.39.0 in its tools, installed (as mise reports it) under
@@ -6888,8 +6890,9 @@ fn a_task_edited_while_its_run_waits_for_the_lock_runs_with_its_new_definition_a
 fn a_task_installs_its_missing_pinned_fnox_before_resolving_its_secrets() {
     let fixture = Fixture::new();
     let root = fixture.dir.path();
-    // On the native runtime: pinned in stack.lock, not yet in the store.
-    let in_store = root.join("data/store/fnox/1.39.0");
+    // On the native runtime: pinned in stack.lock, not yet in the store. Each route gets a
+    // data directory of its own, so each starts cold.
+    let in_store = |route: &str| root.join(format!("data-{route}/store/fnox/1.39.0"));
     if native() {
         lock_fnox(&fixture);
     } else {
@@ -6912,9 +6915,11 @@ fn a_task_installs_its_missing_pinned_fnox_before_resolving_its_secrets() {
     )
     .unwrap();
     fixture.ok(&["compile"]);
-    assert!(!in_store.exists(), "installed by compile");
     for route in ["cli", "mcp"] {
         let _ = fs::remove_file(root.join("installed"));
+        fixture.set_data(root.join(format!("data-{route}")));
+        assert!(!in_store(route).exists(), "{route}: already installed");
+        let served = fixture.served();
         let envelope = match route {
             "cli" => json_run(&fixture, &["run", "sign"]).0,
             _ => fixture.mcp(&[("stack_run", json!({ "task": "sign" }))], &[])[0]["structuredContent"].clone(),
@@ -6923,7 +6928,8 @@ fn a_task_installs_its_missing_pinned_fnox_before_resolving_its_secrets() {
         assert_eq!(envelope["data"]["exit_code"], 0, "{route}: {envelope}");
         assert_eq!(envelope["data"]["secrets"], json!(["DEPLOY_KEY"]), "{route}: {envelope}");
         if native() {
-            assert!(in_store.is_dir(), "{route}: fnox was installed first");
+            assert!(in_store(route).is_dir(), "{route}: fnox was installed first");
+            assert_eq!(fixture.served(), served + 1, "{route}: fnox was downloaded");
         } else {
             assert!(fs::read_to_string(root.join("installed")).unwrap().contains("fnox@1.39.0"), "{route}: fnox was installed first");
         }
@@ -7352,7 +7358,9 @@ fn secret_declarations_are_checked_when_the_stack_compiles() {
         fs::write(app.join("stack.toml"), format!("[[use]]\nbundle='path:../bundle'\n{stack}")).unwrap();
         json_run(&fixture, &["compile"]).0
     };
-    let fnox = "[tools]\nfnox = \"1.39.0\"\n";
+    // The fixture's pin (on the native runtime its loopback artifact, which its lock keeps).
+    let fnox = fnox_tools();
+    let fnox = fnox.as_str();
     // A bundle may declare names; the project provides fnox.
     let ok = compile(fnox, "[tasks.deploy]\nrun = 'x'\nsecrets = ['DEPLOY_KEY']\n");
     assert_eq!(ok["ok"], true, "{ok}");
@@ -9354,7 +9362,8 @@ fn an_unreadable_record_names_its_checkout_where_another_record_does() {
 
 #[test]
 fn a_tools_only_checkouts_unreadable_record_is_cleared_by_down_and_listed_by_ps() {
-    let fixture = Fixture::with_bundle("[bundle]\nname='test'\n[tools]\njq='1.7.1'\n");
+    // On the native runtime a `system` pin: a fresh release pin would be resolved upstream.
+    let fixture = Fixture::with_bundle(if native() { "[bundle]\nname='test'\n[tools]\njq='system'\n" } else { "[bundle]\nname='test'\n[tools]\njq='1.7.1'\n" });
     fixture.ok(&["up"]);
     let index = index_record(&fixture);
     fs::write(&index, "").unwrap();
@@ -9375,7 +9384,8 @@ fn a_tools_only_checkouts_unreadable_record_is_cleared_by_down_and_listed_by_ps(
 #[cfg(target_os = "macos")]
 #[test]
 fn clearing_a_tools_only_record_says_what_was_checked_and_never_signals_an_unseen_token_carrier() {
-    let fixture = Fixture::with_bundle("[bundle]\nname='test'\n[tools]\njq='1.7.1'\n");
+    // On the native runtime a `system` pin: a fresh release pin would be resolved upstream.
+    let fixture = Fixture::with_bundle(if native() { "[bundle]\nname='test'\n[tools]\njq='system'\n" } else { "[bundle]\nname='test'\n[tools]\njq='1.7.1'\n" });
     fixture.ok(&["up"]);
     let app = fixture.dir.path().join("app").canonicalize().unwrap();
     let token = stack::checkout::token(&app).unwrap();
