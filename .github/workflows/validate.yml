@@ -113,14 +113,6 @@ jobs:
         if: runner.os == 'Linux'
         run: cargo +1.93.1 clippy --locked --all-targets --target "$TARGET" -- -D warnings
         timeout-minutes: 15
-      # darwin-x64's lint, cross-checked on Apple Silicon: the Intel runner is the slowest, and
-      # checking needs no x64 host. Build scripts still compile and run for the x64 target.
-      - name: Clippy for darwin-x64
-        if: matrix.platform == 'darwin-arm64'
-        timeout-minutes: 15
-        run: |
-          rustup target add --toolchain 1.93.1 x86_64-apple-darwin
-          cargo +1.93.1 clippy --locked --all-targets --target x86_64-apple-darwin -- -D warnings
       # cargo-nextest 0.9.152, checksum-pinned. It runs what `cargo test --all-targets` ran (the
       # crate has no doctests, and --all-targets runs none), with the settings in
       # .config/nextest.toml. --no-tests=fail (the default since 0.9.85) fails a run that ran none.
@@ -139,6 +131,16 @@ jobs:
       - run: cargo +1.93.1 nextest run --locked --all-targets --profile ci --no-tests=fail
         timeout-minutes: 15
         env: *test-debug
+      # darwin-x64's lint, cross-checked on Apple Silicon: the Intel runner is the slowest, and
+      # checking needs no x64 host. Build scripts still compile and run for the x64 target.
+      # Last, and whatever the earlier steps did: when it ran on the Intel leg it neither stopped
+      # this leg's tests nor was stopped by this leg's own lint.
+      - name: Clippy for darwin-x64
+        if: ${{ !cancelled() && matrix.platform == 'darwin-arm64' }}
+        timeout-minutes: 15
+        run: |
+          rustup target add --toolchain 1.93.1 x86_64-apple-darwin
+          cargo +1.93.1 clippy --locked --all-targets --target x86_64-apple-darwin -- -D warnings
   # The release binaries, one job per platform so that each consumer waits only for the binary it
   # takes: Services for its own platform's, package for all four. Each job is a one-row matrix and
   # runs the same steps (a YAML alias of build-linux-x64's).

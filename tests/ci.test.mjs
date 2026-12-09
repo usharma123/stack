@@ -534,7 +534,7 @@ const NAMESPACES = { if: "runner.os == 'Linux'", 'timeout-minutes': 10, env: { S
 const LINUX_ONLY = [MUSL, CLIPPY_MUSL, REGISTRY, XFS, NAMESPACES];
 // darwin-x64's clippy runs on the darwin-arm64 leg, cross-checking, instead of on the Intel runner.
 const CLIPPY = { if: "matrix.platform != 'darwin-x64'", run: 'cargo +1.93.1 clippy --locked --all-targets -- -D warnings', 'timeout-minutes': 15 };
-const CLIPPY_DARWIN_X64 = { if: "matrix.platform == 'darwin-arm64'", 'timeout-minutes': 15, run: script(
+const CLIPPY_DARWIN_X64 = { if: "${{ !cancelled() && matrix.platform == 'darwin-arm64' }}", 'timeout-minutes': 15, run: script(
   'rustup target add --toolchain 1.93.1 x86_64-apple-darwin',
   'cargo +1.93.1 clippy --locked --all-targets --target x86_64-apple-darwin -- -D warnings',
 ) };
@@ -555,7 +555,6 @@ const STEPS = {
     { run: 'node --test tests/*.test.mjs', 'timeout-minutes': 5 },
     CLIPPY,
     CLIPPY_MUSL,
-    CLIPPY_DARWIN_X64,
     { 'timeout-minutes': 5, run: script(
       'case "$PLATFORM" in',
       '  linux-x64) asset=x86_64-unknown-linux-musl sha=521c5f790ed07ee69d0a88403d9d86a8c8ab27977f12fc73f22aa4e7e14a0f71 ;;',
@@ -568,6 +567,7 @@ const STEPS = {
       'echo "$RUNNER_TEMP/nextest" >> "$GITHUB_PATH"',
     ) }, // Install nextest
     { run: 'cargo +1.93.1 nextest run --locked --all-targets --profile ci --no-tests=fail', 'timeout-minutes': 15, env: TEST_DEBUG },
+    CLIPPY_DARWIN_X64,
   ],
   build: [
     CHECKOUT,
