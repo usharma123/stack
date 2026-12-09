@@ -2,8 +2,7 @@
 //! compared and reported like any other entry. Uses only the public API that predates host
 //! resolution, so the same file shows the old behaviour (variants dropped) when run against it.
 
-#[path = "support/mise_variants.rs"]
-mod support;
+use crate::mise_variants as support;
 
 use stack::source::Mode;
 use support::{checksum, keys, real, FakeMise, Sandbox, REAL_BUN, REAL_NODE};
