@@ -473,6 +473,8 @@ codes! {
         "Run `stack gc --watch` under your own supervisor instead.";
     "usage", false, [], "The arguments are invalid.",
         "Fix the arguments as the message says; `stack --help` (MCP: the tool's inputSchema) lists them.";
+    "version_unavailable", false, [], "Stack does not provide the version a preset service asks for.",
+        "Use a version the message lists for that preset, or omit `version`.";
 }
 
 /// The registry entry for `code`.
