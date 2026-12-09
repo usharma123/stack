@@ -1,7 +1,8 @@
 //! `stack __preset postgres` with a template directory, against real Postgres (the newest release
-//! of each major found, see `support/releases.rs`; skipped when there is none, unless
-//! `STACK_REQUIRE_PGTEMPLATE` is set): a new data directory is cloned from a template, and one whose template directory cannot
-//! be used is initialised by `initdb`, the reason in the service's log either way.
+//! of each major under `STACK_TEST_RELEASES`, see `support/releases.rs`; skipped when there is
+//! none, unless `STACK_REQUIRE_PGTEMPLATE` is set): a new data directory is cloned from a
+//! template, and one whose template directory cannot be used is initialised by `initdb`, the
+//! reason in the service's log either way.
 //!
 //! With `STACK_REQUIRE_PGTEMPLATE` set,
 //! every selected Postgres must have its own `psql` beside it (an executable reporting that
@@ -33,10 +34,10 @@ use std::time::{Duration, Instant};
 #[path = "support/releases.rs"]
 mod releases;
 
-/// The newest release's `bin` of each major of Postgres under `root` (a store when `store`).
-fn pg_bins(root: &Path, store: bool) -> Vec<(String, PathBuf)> {
+/// The newest release's `bin` of each major of Postgres under `root`.
+fn pg_bins(root: &Path) -> Vec<(String, PathBuf)> {
     let mut by_major: std::collections::BTreeMap<u64, (String, PathBuf)> = Default::default();
-    for (parts, version, dir) in releases::releases(root, store, "postgres", &["initdb", "postgres"]) {
+    for (parts, version, dir) in releases::releases(root, "postgres", &["initdb", "postgres"]) {
         if parts.len() >= 2 {
             by_major.insert(parts[0], (version, dir.join("bin")));
         }
@@ -270,10 +271,10 @@ fn the_preset_clones_a_template_and_falls_back_to_initdb_when_it_cannot() {
     }
     let required = std::env::var_os("STACK_REQUIRE_PGTEMPLATE").is_some();
     let root = releases::root_here();
-    let bins = root.as_ref().map(|(dir, store)| pg_bins(dir, *store)).unwrap_or_default();
+    let bins = root.as_deref().map(pg_bins).unwrap_or_default();
     if bins.is_empty() {
-        assert!(!required, "STACK_REQUIRE_PGTEMPLATE is set, but no Postgres release is under {root:?}");
-        eprintln!("skipping: no Postgres release under {root:?}");
+        assert!(!required, "STACK_REQUIRE_PGTEMPLATE is set, but no Postgres release is under STACK_TEST_RELEASES ({root:?})");
+        eprintln!("skipping: no Postgres release under STACK_TEST_RELEASES ({root:?})");
         return;
     }
     // Every selected release's psql, checked before any cluster starts.
