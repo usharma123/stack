@@ -1282,6 +1282,11 @@ fn plan_data_moves(
     let mut settled = Vec::new();
     for entry in own {
         let shown = entry.dir.display().to_string();
+        // Data in the old provider's state directory is never moved (or written): refused as
+        // every other writer refuses it, naming where Stack keeps it at the new path.
+        if fs::symlink_metadata(&entry.dir).is_ok() {
+            session::writable_natively_at(state, new, "mv_data_unmovable", &entry.service, &entry.dir, "it was not moved")?;
+        }
         match datadirs::hold(&entry) {
             Found::Gone => {
                 notes.push(format!("{}'s data directory {shown} no longer exists; its record is dropped", entry.service));

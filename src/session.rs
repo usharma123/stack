@@ -1002,7 +1002,7 @@ fn canonical(path: &Path) -> PathBuf {
 }
 
 /// The one rule every writer of a preset's data directory goes through (`up`, `restart`,
-/// claiming, snapshot restores, `up --from-snapshot`): a directory inside the old provider's state directory ([`in_legacy_state`]) is never written,
+/// claiming, snapshot restores and their recovery, `up --from-snapshot`, `stack mv`): a directory inside the old provider's state directory ([`in_legacy_state`]) is never written,
 /// moved or removed, and the command refuses with `code`, saying where the data is and how to
 /// move it where Stack keeps it. `down --purge` and `gc --reclaim-data` keep such a directory
 /// through [`legacy_kept`]. Reads are not refused.
@@ -1011,6 +1011,15 @@ pub(crate) fn writable_natively(ctx: &Ctx, code: &'static str, service: &str, di
         return Ok(());
     }
     Err(legacy_refusal(code, service, dir, &supervisor::new_data_dir(&ctx.state, &ctx.root, service), outcome))
+}
+
+/// [`writable_natively`] for the checkout at `root` in the Stack state `state`, where no [`Ctx`]
+/// is at hand (`stack mv`, restore recovery).
+pub(crate) fn writable_natively_at(state: &Path, root: &Path, code: &'static str, service: &str, dir: &Path, outcome: &str) -> Result<()> {
+    if !in_legacy_state(dir) {
+        return Ok(());
+    }
+    Err(legacy_refusal(code, service, dir, &supervisor::new_data_dir(state, root, service), outcome))
 }
 
 /// Why `down --purge` or `gc --reclaim-data` keeps `dir`, when it is inside the old provider's

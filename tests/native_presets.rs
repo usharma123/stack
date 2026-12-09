@@ -749,6 +749,35 @@ fn up_from_snapshot_leaves_the_old_state_directory_alone() {
     f.sandbox.assert_untouched();
 }
 
+/// `stack mv` moves nothing out of the old provider's state directory: a checkout whose recorded
+/// data is there is refused, on the CLI and over MCP, as `up` and the other writers refuse it,
+/// and every record stays at the old path.
+#[test]
+fn mv_leaves_data_in_the_old_state_directory_alone() {
+    let (f, data, old) = recorded_in_old_state();
+    f.ok(&["--json", "down"]);
+    let before = tree(&data);
+    let moved = f.sandbox.work().join("moved");
+    fs::rename(&f.repo, &moved).unwrap();
+    let mv = |args: &[&str]| json_of(&f.sandbox.command_at(f.sandbox.work(), args).env("MISE_STATE_DIR", &old).output().unwrap());
+    let cli = mv(&["--json", "mv", f.repo.to_str().unwrap(), moved.to_str().unwrap()]);
+    let mut command = f.sandbox.command_at(f.sandbox.work(), &["mcp"]);
+    command.env("MISE_STATE_DIR", &old);
+    let [mcp]: [Value; 1] = mcp_session(command, f.sandbox.work(), &[("stack_mv", json!({ "from": f.repo, "to": moved }))]).try_into().unwrap();
+    for (route, report) in [("cli", &cli), ("mcp", &mcp)] {
+        refused_old_state(report, "mv_data_unmovable", &data);
+        let expected = stack::supervisor::new_data_dir(&f.sandbox.state(), &moved.canonicalize().unwrap(), "cache");
+        assert_eq!(report["error"]["details"][0], json!({ "service": "cache", "data": data, "expected": expected }), "{route}: {report}");
+        assert_eq!(report["error"]["hint"], cli["error"]["hint"], "{route}");
+        assert_eq!(tree(&data), before, "{route}: the data was moved");
+        assert!(!expected.exists(), "{route}: {report}");
+    }
+    // Nothing was carried over: the old path still has its records.
+    let ps = json_of(&f.sandbox.command_at(f.sandbox.work(), &["--json", "ps"]).output().unwrap());
+    assert!(ps.to_string().contains(f.repo.to_str().unwrap()), "{ps}");
+    f.sandbox.assert_untouched();
+}
+
 /// `down --purge` stops the services and keeps a data directory inside the old provider's state
 /// directory, saying why.
 #[test]
