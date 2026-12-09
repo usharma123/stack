@@ -434,3 +434,62 @@ fn a_secret_grant_never_replaces_a_withheld_endpoint_of_an_unrequired_service() 
         }
     }
 }
+
+const PRINT_ALL: &str = r#"env | grep -E '^(NATS_|API_|DB_|OTHER_|STACK_UNVERIFIED=)' | sort"#;
+
+/// Every variable the renderer gives an unverified service is withheld: a preset's further
+/// port (NATS monitoring), and a name the renderer spells with `_` for `.` (`api.v2` gets
+/// `API_V2_URL`) even when the project points that variable at another port.
+#[test]
+fn an_unverified_service_keeps_no_endpoint_named_after_it_or_on_any_port_it_owns() {
+    let fixture = Fixture::new(
+        &format!("[bundle]\nname='test'\n[services.bus]\npreset='nats'\n[services.'api.v2']\nrun='''{}'''\n[tasks.t]\nrun='''{PRINT_ALL}'''\nservices=[]\n", sleeper("api")),
+        "",
+    );
+    let inspect = json_result(&fixture.ok(&["inspect", "--json"]));
+    let bus = inspect["data"]["ports"]["bus"].as_u64().unwrap();
+    let monitor = inspect["data"]["secondary_ports"]["bus.monitor"].as_u64().unwrap_or_else(|| panic!("{inspect}"));
+    fixture.set_env(&[
+        ("NATS_URL", format!("nats://127.0.0.1:{bus}")),
+        ("NATS_MONITOR_PORT", monitor.to_string()),
+        ("NATS_MONITORING_URL", format!("http://127.0.0.1:{monitor}")),
+        // A project override to a port that is not the service's.
+        ("API_V2_URL", "http://127.0.0.1:29999/".to_string()),
+    ]);
+    let cli = json_result(&fixture.command(&["--json", "run", "t"]).output().unwrap());
+    let mcp = fixture.mcp(&[("stack_run", json!({ "task": "t" }))], &[]).remove(0);
+    for (route, result) in [("cli", &cli), ("mcp", &mcp)] {
+        assert_eq!(result["data"]["exit_code"], 0, "{route}: {result}");
+        let seen = printed(result["data"]["stdout"].as_str().unwrap());
+        assert_eq!(seen["NATS_URL"], format!("nats://{UNVERIFIED}:{bus}"), "{route}: {seen:?}");
+        assert_eq!(seen["NATS_MONITORING_URL"], format!("http://{UNVERIFIED}:{monitor}/"), "{route}: {seen:?}");
+        assert!(!seen.contains_key("NATS_MONITOR_PORT"), "{route}: a port is removed: {seen:?}");
+        assert_eq!(seen["API_V2_URL"], format!("http://{UNVERIFIED}:29999/"), "{route}: {seen:?}");
+    }
+}
+
+/// A value names a port only as a whole number: `db` on 2412 down does not withhold `api` on
+/// 24123, and a keyword DSN's `port=2412` is withheld with `db`.
+#[test]
+fn a_port_is_matched_only_as_a_whole_number() {
+    let fixture = Fixture::new(
+        "[bundle]\nname='test'\n",
+        &format!(
+            "[services.db]\nrun='''{}'''\nport=2412\n[services.api]\nrun='''{}'''\nport=24123\n[tasks.t]\nrun='''{PRINT_ALL}'''\nservices=['api']\n",
+            sleeper("db"),
+            sleeper("api"),
+        ),
+    );
+    fixture.set_env(&[
+        ("API_URL", "http://127.0.0.1:24123/".to_string()),
+        ("DB_URL", "http://127.0.0.1:2412/".to_string()),
+        ("OTHER_DSN", "host=127.0.0.1 port=2412 dbname=app".to_string()),
+    ]);
+    let mut listeners = fixture.up(&["db", "api"]);
+    drop(listeners.remove("db"));
+    let (seen, _) = fixture.run_everywhere("t", &[]);
+    assert_eq!(seen["API_URL"], "http://127.0.0.1:24123/", "{seen:?}");
+    assert_eq!(seen["DB_URL"], format!("http://{UNVERIFIED}:2412/"), "{seen:?}");
+    assert!(seen.get("OTHER_DSN").is_none_or(|v| !v.contains("127.0.0.1")), "{seen:?}");
+    assert_eq!(seen["STACK_UNVERIFIED"], "db");
+}

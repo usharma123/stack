@@ -405,7 +405,7 @@ fn verify_some(
             Err((code, reason)) => {
                 check.reason = Some(reason);
                 check.reason_code = Some(code);
-                check.withheld = binding_vars(name, service, port, env, &inherited);
+                check.withheld = binding_vars(name, service, port, &secondary_ports(report, name, service), env, &inherited);
             }
         }
         check
@@ -639,12 +639,36 @@ pub fn which_in(path: Option<&str>, bin: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// Variables that point a command at this service: its preset's and name's variables, whether
-/// set by the provider or inherited from the caller, and provider values naming its port.
+/// A preset service's further ports, by role, as the compile reserved them (`<service>.<role>`).
+fn secondary_ports(report: &Report, name: &str, service: &Service) -> supervisor::Secondary {
+    let roles = service.preset.as_deref().map(supervisor::secondary_roles).unwrap_or_default();
+    roles
+        .iter()
+        .filter_map(|role| Some((role.to_string(), *report.secondary_ports.get(&format!("{name}.{role}"))?)))
+        .collect()
+}
+
+/// Whether `value` names `port`: its digits appear in it as a whole number, with no digit
+/// directly before or after them (`:2412/`, `port=2412`, `2412`, never `:24123`).
+fn mentions_port(value: &str, port: u16) -> bool {
+    let digits = port.to_string();
+    let bytes = value.as_bytes();
+    value.match_indices(&digits).any(|(at, _)| {
+        let before = at.checked_sub(1).map(|i| bytes[i]);
+        let after = bytes.get(at + digits.len()).copied();
+        !before.is_some_and(|b| b.is_ascii_digit()) && !after.is_some_and(|b| b.is_ascii_digit())
+    })
+}
+
+/// Variables that point a command at this service, whether set by the provider or inherited
+/// from the caller: its preset's, the names Stack renders for it (spelled as
+/// the renderer (`service_urls`) spells them, its further ports' included), `<NAME>_HOST`, and
+/// provider values naming any port it owns (`port` and `secondary`).
 fn binding_vars(
     name: &str,
     service: &Service,
     port: Option<u16>,
+    secondary: &supervisor::Secondary,
     env: &IndexMap<String, String>,
     inherited: &IndexMap<String, String>,
 ) -> Vec<String> {
@@ -664,18 +688,20 @@ fn binding_vars(
         Some("redis") => vec!["REDIS_URL".into()],
         _ => Vec::new(),
     };
-    let folded = name.to_uppercase().replace('-', "_");
-    vars.push(format!("{folded}_HOST"));
-    vars.push(format!("{folded}_PORT"));
-    vars.push(format!("{folded}_URL"));
-    if let Some(port) = port {
-        let (bare, colon) = (port.to_string(), format!(":{port}"));
-        vars.extend(
-            env.iter()
-                .filter(|(_, v)| **v == bare || v.contains(&colon))
-                .map(|(k, _)| k.clone()),
-        );
+    // The names the renderer gives this service; they do not depend on the port's value.
+    let reserved: IndexMap<String, u16> = secondary.iter().map(|(role, p)| (format!("{name}.{role}"), *p)).collect();
+    let rendered = mise::service_urls(name, service.preset.as_deref(), port.unwrap_or(0), &reserved);
+    vars.extend(rendered.into_iter().map(|(k, _)| k));
+    // `<NAME>_URL`, `<NAME>_PORT` as a service without a preset gets them, preset or not, and
+    // `<NAME>_HOST` with the same spelling.
+    for (key, _) in mise::service_urls(name, None, 0, &IndexMap::new()) {
+        if let Some(base) = key.strip_suffix("_URL") {
+            vars.push(format!("{base}_HOST"));
+        }
+        vars.push(key);
     }
+    let owned: Vec<u16> = port.into_iter().chain(secondary.values().copied()).collect();
+    vars.extend(env.iter().filter(|(_, v)| owned.iter().any(|p| mentions_port(v, *p))).map(|(k, _)| k.clone()));
     let mut out: Vec<String> = Vec::new();
     for v in vars {
         // libpq falls back to its default host when PGHOST is unset, so it is always poisoned.
@@ -6712,10 +6738,12 @@ fn verify_session(
             check.endpoints.clear();
             check.reason = Some(reason);
             check.reason_code = Some(code);
+            let service = &report.stack.services[&check.service].value;
             check.withheld = binding_vars(
                 &check.service,
-                &report.stack.services[&check.service].value,
+                service,
                 check.port,
+                &secondary_ports(report, &check.service, service),
                 env,
                 &inherited_env(),
             );
@@ -6954,6 +6982,16 @@ fn lock_digest(root: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_port_is_mentioned_only_as_a_whole_number() {
+        for value in ["2412", ":2412", "http://h:2412/", "host=h port=2412", "a,2412,b", "x2412"] {
+            assert!(mentions_port(value, 2412), "{value}");
+        }
+        for value in ["24123", "http://h:24123/", "12412", "port=24120", ""] {
+            assert!(!mentions_port(value, 2412), "{value}");
+        }
+    }
 
     fn helper_ran(exit_code: Option<i32>, stdout: &str, stderr: &str, timed_out: bool, stdout_truncated: bool) -> crate::process::Captured {
         crate::process::Captured {
@@ -7837,7 +7875,7 @@ mod tests {
             setup: None,
             init: None,
         };
-        let vars = binding_vars("postgres", &service, Some(41234), &env, &inherited);
+        let vars = binding_vars("postgres", &service, Some(41234), &Default::default(), &env, &inherited);
         for v in [
             "DATABASE_URL",
             "PGPORT",
@@ -7854,7 +7892,7 @@ mod tests {
         }
 
         service.preset = Some("redis".into());
-        let vars = binding_vars("cache", &service, None, &env, &map(&[("CACHE_URL", "x")]));
+        let vars = binding_vars("cache", &service, None, &Default::default(), &env, &map(&[("CACHE_URL", "x")]));
         assert_eq!(vars, ["REDIS_URL", "CACHE_URL"]);
     }
 
