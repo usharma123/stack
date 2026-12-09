@@ -105,6 +105,26 @@ impl Runtime {
     pub fn is_native(self) -> bool {
         self == Runtime::Native
     }
+
+    // TEMPORARY: the switch goes at the 0.2.0 cutover, with the default path.
+    /// The runtime a whole file runs on, read as `tests/runtime.rs` reads it:
+    /// `STACK_TEST_RUNTIME=native` is [`Runtime::Native`], unset or empty the default path.
+    pub fn from_test_env() -> Runtime {
+        match std::env::var("STACK_TEST_RUNTIME").as_deref() {
+            Err(_) | Ok("") => Runtime::Default,
+            Ok("native") => Runtime::Native,
+            Ok(other) => panic!("STACK_TEST_RUNTIME={other} is not a runtime; use `native` or leave it unset"),
+        }
+    }
+
+    /// The library's value for it, for a test that compiles in process
+    /// (`stack::project::compile_in`).
+    pub fn mode(self) -> stack::runtime::Mode {
+        match self {
+            Runtime::Default => stack::runtime::Mode::Default,
+            Runtime::Native => stack::runtime::Mode::Native,
+        }
+    }
 }
 
 /// `both_runtimes! { a, b }` runs each scenario `fn a(runtime: Runtime)` as two tests:
@@ -608,6 +628,40 @@ impl Sandbox {
         fs::write(dir.join("stack.lock"), self.lock()).unwrap();
     }
 
+    /// [`Sandbox::lock`] with every row listing `platforms` and built for each of them but the
+    /// `misses` (`(row, platform)`), recorded as misses: for a `[lock]` policy over several
+    /// platforms. Each target is a copy of this machine's under the other platform's name, as
+    /// is its URL where that names the platform (Stack's PostgreSQL and Valkey assets).
+    pub fn lock_covering(&self, platforms: &[&str], misses: &[(&str, &str)]) -> String {
+        let host = platform();
+        let mut lock: toml::Table = self.lock().parse().unwrap();
+        let mut listed = platforms.to_vec();
+        listed.sort();
+        for key in ["tool", "service"] {
+            for row in lock.get_mut(key).and_then(toml::Value::as_array_mut).into_iter().flatten() {
+                let row = row.as_table_mut().unwrap();
+                let name = row["name"].as_str().unwrap().to_string();
+                let built = row["target"][0].clone();
+                let targets = listed
+                    .iter()
+                    .filter(|p| !misses.contains(&(name.as_str(), **p)))
+                    .map(|p| {
+                        let mut target = built.clone();
+                        target["platform"] = toml::Value::from(*p);
+                        for artifact in target["artifact"].as_array_mut().unwrap() {
+                            let url = artifact["url"].as_str().unwrap().replace(&host, p);
+                            artifact["url"] = toml::Value::from(url);
+                        }
+                        target
+                    })
+                    .collect();
+                row.insert("platforms".into(), toml::Value::Array(listed.iter().map(|p| toml::Value::from(*p)).collect()));
+                row.insert("target".into(), toml::Value::Array(targets));
+            }
+        }
+        toml::to_string(&lock).unwrap()
+    }
+
     /// The CLI at `dir` on the native runtime, with a cleared environment: `PATH` is the
     /// sandbox's `bin`, `/usr/bin` and `/bin`; `HOME`, `STACK_STATE_DIR`, `STACK_CACHE_DIR` and
     /// `STACK_DATA_DIR` are the sandbox's; `NATIVE_WORK` and `REVIEW_FIXTURE` name the sandbox.
@@ -690,6 +744,17 @@ impl Sandbox {
             }
         });
         assert!(found.is_empty(), "the default path's files: {found:?}");
+    }
+
+    /// `program` with `args` as given (no `-C` added) in [`Sandbox::command_at`]'s environment:
+    /// for a CLI run from a directory, another build of Stack, or a shell that runs one.
+    pub fn command_of(&self, program: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> Command {
+        let mut command = Command::new(program);
+        command.env_clear().args(args);
+        for (key, value) in self.command_at(&self.work, &[]).get_envs() {
+            command.env(key, value.expect("command_at only sets variables"));
+        }
+        command
     }
 }
 

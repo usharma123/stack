@@ -201,3 +201,96 @@ server.serve_forever()
 "#,
     );
 }
+
+/// `usharma123/stack-binaries`' PostgreSQL release `version` for `platform`, as it lays a
+/// release out (one top-level directory, stripped; `bin/`, the `lib/` and `share/` files a
+/// template is keyed by, licences), its programs the stand-ins of [`install`] reporting
+/// `version` and run by `python`. For a native test that serves it as the `postgres` preset's
+/// tool (`Tool::service(..).published(<release URL>, 1)` in `support/native.rs`).
+pub fn postgres_archive(version: &str, platform: &str, python: &Path) -> Vec<u8> {
+    postgres_archive_without(version, platform, python, &[])
+}
+
+/// [`postgres_archive`] without the files at `missing` (paths under the top directory).
+pub fn postgres_archive_without(version: &str, platform: &str, python: &Path, missing: &[&str]) -> Vec<u8> {
+    let bin = stand_ins(python);
+    let read = |name: &str| fs::read_to_string(bin.path().join(name)).unwrap().replace("${FAKE_PG_VERSION:-17.11}", &format!("${{FAKE_PG_VERSION:-{version}}}"));
+    let files = vec![
+        ("bin/postgres", read("postgres"), 0o755),
+        ("bin/initdb", read("initdb"), 0o755),
+        ("bin/psql", read("psql"), 0o755),
+        ("bin/listener.py", LISTENER.to_string(), 0o644),
+        ("lib/plpgsql.so", "not a library\n".to_string(), 0o644),
+        ("share/postgres.bki", "# bki\n".to_string(), 0o644),
+        ("share/extension/plpgsql.control", "# plpgsql\n".to_string(), 0o644),
+        ("share/licenses/postgresql/COPYRIGHT", "PostgreSQL licence\n".to_string(), 0o644),
+        ("BUILD-INFO.txt", format!("postgresql {version}\n"), 0o644),
+    ];
+    let files: Vec<_> = files.into_iter().filter(|f| !missing.contains(&f.0)).collect();
+    release(&format!("postgresql-{version}-{platform}"), &files, &[])
+}
+
+/// `usharma123/stack-binaries`' Valkey release `version` for `platform` (see
+/// [`postgres_archive`]), with its `redis-*` links: `valkey-server` is the `redis-server`
+/// stand-in of [`install`], reporting itself as Valkey `version`.
+pub fn valkey_archive(version: &str, platform: &str, python: &Path) -> Vec<u8> {
+    let bin = stand_ins(python);
+    let read = |name: &str| fs::read_to_string(bin.path().join(name)).unwrap();
+    let server = read("redis-server").replace("Redis server v=${FAKE_REDIS_VERSION:-8.2.1}", &format!("Valkey server v=${{FAKE_REDIS_VERSION:-{version}}}"));
+    let files = vec![
+        ("bin/valkey-server", server, 0o755),
+        ("bin/valkey-cli", read("redis-cli"), 0o755),
+        ("bin/listener.py", LISTENER.to_string(), 0o644),
+        ("share/licenses/valkey/COPYING", "Valkey licence\n".to_string(), 0o644),
+        ("BUILD-INFO.txt", format!("valkey {version}\n"), 0o644),
+    ];
+    release(&format!("valkey-{version}-{platform}"), &files, &[("bin/redis-server", "valkey-server"), ("bin/redis-cli", "valkey-cli")])
+}
+
+/// The stand-ins of [`install`] in a directory of their own, run by `python`.
+fn stand_ins(python: &Path) -> tempfile::TempDir {
+    let bin = tempfile::tempdir().unwrap();
+    install(bin.path());
+    for name in ["postgres", "redis-server"] {
+        let path = bin.path().join(name);
+        let script = fs::read_to_string(&path).unwrap().replace("\"${REVIEW_PYTHON:-python3}\"", &format!("'{}'", python.display()));
+        fs::write(&path, script).unwrap();
+    }
+    bin
+}
+
+/// A `.tar.gz` of `files` (each `(path, contents, mode)`) and `links` (each `(path, target)`),
+/// every path under `top/`, with its directories.
+fn release(top: &str, files: &[(&str, String, u32)], links: &[(&str, &str)]) -> Vec<u8> {
+    let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default()));
+    let mut dirs = std::collections::BTreeSet::new();
+    dirs.insert(format!("{top}/"));
+    for path in files.iter().map(|f| f.0).chain(links.iter().map(|l| l.0)) {
+        let mut at = Path::new(path).parent();
+        while let Some(dir) = at.filter(|d| !d.as_os_str().is_empty()) {
+            dirs.insert(format!("{top}/{}/", dir.display()));
+            at = dir.parent();
+        }
+    }
+    for dir in dirs {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Directory);
+        header.set_mode(0o755);
+        header.set_size(0);
+        tar.append_data(&mut header, dir, std::io::empty()).unwrap();
+    }
+    for (path, contents, mode) in files {
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(*mode);
+        header.set_size(contents.len() as u64);
+        tar.append_data(&mut header, format!("{top}/{path}"), contents.as_bytes()).unwrap();
+    }
+    for (path, target) in links {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Symlink);
+        header.set_mode(0o777);
+        header.set_size(0);
+        tar.append_link(&mut header, format!("{top}/{path}"), target).unwrap();
+    }
+    tar.into_inner().unwrap().finish().unwrap()
+}
