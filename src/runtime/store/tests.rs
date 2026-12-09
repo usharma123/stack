@@ -1491,8 +1491,11 @@ fn every_bin_must_lead_to_a_directory() {
     cleanup(root);
 }
 
+/// One entry of [`archive_of`]: a path, a file's body, a hard link's target.
+type ArchiveEntry<'a> = (&'a str, Option<&'a [u8]>, Option<&'a str>);
+
 /// A tar.gz of `(path, body)` files and `(path, target)` hard links (body `None`).
-fn archive_of(entries: &[(&str, Option<&[u8]>, Option<&str>)]) -> Vec<u8> {
+fn archive_of(entries: &[ArchiveEntry]) -> Vec<u8> {
     let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()));
     for (path, body, link) in entries {
         let mut header = tar::Header::new_gnu();

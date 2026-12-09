@@ -338,7 +338,7 @@ impl Extractor {
         // Nothing before the first entry, measured in the file itself: `header_start` is where a
         // local header physically is, whether the archive's own offsets count a preamble (a
         // shifted archive, `offset()` above zero) or include it (`offset()` zero).
-        let mut first = if zip.len() == 0 { zip.offset() } else { u64::MAX };
+        let mut first = if zip.is_empty() { zip.offset() } else { u64::MAX };
         for index in 0..zip.len() {
             first = first.min(zip.by_index_data(index).map_err(zip_error)?.header_start());
         }
