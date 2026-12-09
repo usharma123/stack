@@ -156,6 +156,13 @@ pub const MR_BOXINGTON: &str = "mr_boxington";
 /// mise about the tool (resolution, discovery), not only where the project's config is used.
 const TEMPLATE: &str = "must not contain template syntax (`{{`, `{%` or `{#`)";
 
+/// Requests that name something other than a release (`system`, `path:`, `ref:`), so no
+/// version can be locked.
+pub fn unversioned(request: &str) -> bool {
+    let r = request.trim();
+    r == "system" || ["path:", "ref:"].iter().any(|p| r.starts_with(p))
+}
+
 /// Text mise would render as a template.
 pub fn templated(value: &str) -> bool {
     ["{{", "{%", "{#"].iter().any(|t| value.contains(t))
@@ -360,6 +367,16 @@ pub(crate) fn check_native(name: &str, spec: &ToolSpec, origin: &str, artifact: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unversioned_requests_are_recognised() {
+        for r in ["system", "path:/opt/x", "ref:main"] {
+            assert!(unversioned(r), "{r}");
+        }
+        for r in ["3.13", "latest", "lts", "17", "prefix:3", "sub-1:latest"] {
+            assert!(!unversioned(r), "{r}");
+        }
+    }
 
     const KEY: &str = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3";
 

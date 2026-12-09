@@ -241,7 +241,7 @@ fn service_path_puts_its_release_first_and_drops_the_others() {
 #[test]
 fn a_store_entry_and_its_target_locate_a_tool() {
     let dir = PathBuf::from("/store/uv/0.9.1/linux-x64-0123456789abcdef");
-    let identity = store::Identity { tool: "uv".into(), version: "0.9.1".into(), platform: "linux-x64".into(), bin: vec![".".into()], artifacts: Vec::new() };
+    let identity = store::Identity { tool: "uv".into(), version: "0.9.1".into(), platform: "linux-x64".into(), bin: vec![".".into()], skills_dir: None, artifacts: Vec::new() };
     let receipt = store::Receipt {
         format: store::FORMAT.into(),
         key: "0123456789abcdef".into(),

@@ -29,6 +29,7 @@ pub use crate::commands::RunningCommand;
 pub use prepare::{needs_up, plan_prepared, up_with, Prepare, ReassignedPort, UpOptions};
 pub(crate) use gc_pass::readable_session;
 pub use native::StoreGc;
+pub(crate) use native::store as native_store;
 pub use gc_pass::{gc_plan, gc_with, DeletedPlan, GcDryRun, GcOptions, GcPass, GcPlanned, GcSkipped, PlannedData, PlannedPort, PlannedService};
 use crate::tool::ToolSpec;
 use indexmap::IndexMap;
@@ -1269,8 +1270,8 @@ impl Steps {
     /// worst; the returned messages are the result's `warnings`.
     fn skills(&mut self, ctx: &Ctx, report: &Report) -> Vec<String> {
         let Some(dir) = report.skills_dir.as_deref() else { return Vec::new() };
-        let empty = crate::lock::Lockfile::new(Vec::new(), Vec::new(), Vec::new());
-        let sync = crate::skills::sync_step(&ctx.cache, &ctx.root, dir, report.lock.as_ref().unwrap_or(&empty), &report.versions);
+        // On either runtime: the discovery `inspect` runs, then the same sync.
+        let sync = crate::skills::sync_discovered(&ctx.root, dir, || report.discover_skills(&ctx.cache));
         let mut warnings: Vec<String> = sync
             .warnings
             .iter()
@@ -1574,8 +1575,7 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
         }
     }
     timings.mark("install");
-    // Skills of Stack's own store entries are linked by a later change.
-    let mut warnings = if ctx.native() { Vec::new() } else { steps.skills(ctx, &report) };
+    let mut warnings = steps.skills(ctx, &report);
     // Recorded before anything starts, so a deleted project's services can still be found.
     let provider = (!report.stack.services.is_empty()).then(|| ProviderRecord::native(supervisor_dir(ctx)));
     let project_dir_id = dir_id(&ctx.root);
@@ -3128,6 +3128,8 @@ pub fn install(ctx: &Ctx) -> Result<InstallReport> {
         }
         steps.ok("install", detail);
         warm_interrupted(steps.clone(), crate::process::passed_on(), &warnings)?;
+        let mut warnings = warnings;
+        warnings.extend(steps.skills(ctx, &report));
         return Ok(InstallReport { steps: steps.0, ports: report.ports, versions: report.versions, warnings });
     }
     let plan = match prepare_install(ctx, &report) {
@@ -5762,7 +5764,9 @@ fn resolve_secrets(
     // path, found without asking anything and without the command's PATH.
     let resolved = spec.version.clone();
     let exe = if ctx.native() {
-        let in_entry = store_bins.get(secrets::FNOX).map(|bins| bins.iter().map(|b| b.join(secrets::FNOX)).find(|p| p.is_file()));
+        // Absolute: the data directory is (see `runtime::data_dir`), and fnox runs in the
+        // project root.
+        let in_entry = store_bins.get(secrets::FNOX).map(|bins| secrets::in_entry(bins));
         Some(match in_entry {
             Some(Some(exe)) => exe,
             Some(None) => {

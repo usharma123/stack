@@ -902,7 +902,7 @@ fn dispatch(name: &str, args: &Value, ctx: &Ctx, here: Option<PathBuf>) -> Resul
             };
             crate::fleet::mv(&ctx.state, &ctx.root, path("from")?, path("to")?).map(to_value)
         }
-        "stack_doctor" => crate::doctor::run(&ctx.root, &ctx.cache, &ctx.state).map(to_value),
+        "stack_doctor" => crate::doctor::run_in(&ctx.root, &ctx.cache, &ctx.state, &ctx.data, ctx.runtime).map(to_value),
         "stack_errors" => Ok(crate::error::registry_json()),
         "stack_exec" => exec(args, ctx, here),
         "stack_run" => run(args, ctx),
@@ -933,7 +933,7 @@ fn skill(args: &Value, ctx: &Ctx) -> Result<crate::skills::SkillText> {
         Value::Null => None,
         v => Some(v.as_str().filter(|s| !s.is_empty()).ok_or_else(|| StackError::new("usage", "name must not be empty"))?),
     };
-    crate::skills::pinned(&ctx.root, &ctx.cache, &ctx.state, tool, name)
+    crate::skills::pinned_in(&ctx.root, &ctx.cache, &ctx.state, &ctx.data, ctx.runtime, tool, name)
 }
 
 /// `timeout_secs` (whole seconds, at least 1) or `timeout` (a duration string, at least 1s) of
