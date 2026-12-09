@@ -735,6 +735,55 @@ fn snapshot_restore_leaves_data_in_the_old_state_directory_alone() {
     f.sandbox.assert_untouched();
 }
 
+/// A committed restore journal whose data is inside the old provider's state directory is not
+/// recovered: neither a new restore (CLI or MCP) nor `up` finishes it, which would remove the
+/// prior data it set aside there. Each refuses as the other writers do, before anything changes.
+#[test]
+fn restore_recovery_leaves_data_in_the_old_state_directory_alone() {
+    use std::os::unix::fs::MetadataExt;
+    let (f, data, old) = recorded_in_old_state();
+    f.ok(&["--json", "snapshot", "save", "seeded"]);
+    f.ok(&["--json", "down"]);
+    // As a restore that committed and then crashed leaves it: the restored copy at the data
+    // directory, the prior data beside it, and the journal.
+    let id = |p: &Path| {
+        let m = fs::symlink_metadata(p).unwrap();
+        [m.dev(), m.ino()]
+    };
+    let aside = data.with_file_name(".cache.stack-old-1-1");
+    fs::create_dir(&aside).unwrap();
+    fs::write(aside.join("dump.rdb"), b"prior").unwrap();
+    let state = f.sandbox.state();
+    let root = f.repo.canonicalize().unwrap();
+    let journal = state.join("init").join(format!("{}.restore.json", stack::state::project_key(&root)));
+    let location = data.canonicalize().unwrap();
+    let swap = json!({
+        "service": "cache", "dir": data, "target": location, "fresh": data.with_file_name(".cache.stack-restore-1-1"),
+        "aside": aside, "old": id(&aside), "new": id(&data),
+    });
+    let token = stack::checkout::token(&root).unwrap();
+    fs::create_dir_all(journal.parent().unwrap()).unwrap();
+    fs::write(&journal, json!({ "snapshot": "seeded", "phase": "committed", "token": token, "swaps": [swap], "markers": {} }).to_string()).unwrap();
+    let (before, prior) = (tree(&data), tree(&aside));
+
+    let cli = f.with_old_state(&old, &["--json", "snapshot", "restore", "seeded"]);
+    let mut command = f.sandbox.command_at(&f.repo, &["mcp"]);
+    command.env("MISE_STATE_DIR", &old);
+    let [mcp]: [Value; 1] = mcp_session(command, &f.repo, &[("stack_snapshot_restore", json!({ "name": "seeded" }))]).try_into().unwrap();
+    for (route, report) in [("cli", &cli), ("mcp", &mcp)] {
+        refused_old_state(report, "snapshot_failed", &data);
+        assert_eq!(report["error"]["details"][0]["data"], json!(data), "{route}: {report}");
+        assert_eq!(report["error"]["hint"], cli["error"]["hint"], "{route}");
+    }
+    assert!(aside.exists(), "the prior data was removed: {cli} {mcp}");
+    let up = f.with_old_state(&old, &["--json", "up"]);
+    assert!(aside.exists(), "the prior data was removed: {up}");
+    assert!(up.to_string().contains(&format!("its existing data is in {}, the old provider's state directory", data.display())), "{up}");
+    assert_eq!((tree(&data), tree(&aside)), (before, prior), "the prior data was removed");
+    assert!(journal.exists(), "the journal was removed");
+    f.sandbox.assert_untouched();
+}
+
 /// `up --from-snapshot` restores nothing into a missing data directory (its marker kept) inside
 /// the old provider's state directory.
 #[test]

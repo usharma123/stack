@@ -1446,6 +1446,14 @@ pub fn recover_restore(state: &Path, root: &Path, stopped: &[String]) -> Result<
         )
         .hint("run `stack down`, then `stack up`"));
     }
+    // Finishing or undoing it writes and removes beside each data directory: never inside the
+    // old provider's state directory, refused as every other writer refuses it.
+    let outcome = format!("the interrupted restore of snapshot '{}' was neither finished nor undone, and nothing was restored", journal.snapshot);
+    for swap in &journal.swaps {
+        for at in [&swap.dir, &swap.target, &swap.fresh, &swap.aside] {
+            session::writable_natively_at(state, root, "snapshot_failed", &swap.service, at, &outcome)?;
+        }
+    }
     if journal.phase == "committed" {
         let kept = commit(state, root, &journal, &[])?;
         return Ok(Some(json!({ "snapshot": journal.snapshot, "interrupted_restore": "completed", "kept": kept })));
