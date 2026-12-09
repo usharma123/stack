@@ -2312,3 +2312,25 @@ fn a_download_origin_follows_no_redirect() {
     assert!(listing_unlocked(&root.path().join("demo/1.0.0")).is_empty());
     cleanup(root);
 }
+
+/// A receipt and key written by Stack at `fe504421`, before `skills_dir` joined the identity:
+/// an entry without one must keep its key and read its old receipt byte for byte, or every
+/// existing store entry would be orphaned.
+#[test]
+fn an_entry_without_skills_dir_keeps_the_key_it_had_before_the_field() {
+    const RECEIPT_AT_FE504421: &str = r#"{"format":"stack-store-1","key":"eff59d61d2413c3266f80d3eedff7c82c507e7c0784d5ffdb738976c3e6b580c","identity":{"tool":"demo","version":"1.0.0","platform":"macos-arm64","bin":["bin"],"artifacts":[{"url":"https://example.invalid/demo-1.0.0.tar.gz","sha256":"abababababababababababababababababababababababababababababababab","size":1234,"format":"tar.gz","role":"main","strip":1,"include":[]}]},"manifest":{"sha256":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd","size":42,"entries":3}}"#;
+    let req = Request {
+        tool: "demo".into(),
+        version: "1.0.0".into(),
+        platform: "macos-arm64".into(),
+        bin: vec!["bin".into()],
+        skills_dir: None,
+        artifacts: vec![Artifact { url: "https://example.invalid/demo-1.0.0.tar.gz".into(), sha256: "ab".repeat(32), size: 1234, format: Format::TarGz, role: Role::Main, strip: 1, include: Vec::new(), name: None }],
+    };
+    assert_eq!(key(&req), "eff59d61d2413c3266f80d3eedff7c82c507e7c0784d5ffdb738976c3e6b580c");
+    let old: Receipt = serde_json::from_str(RECEIPT_AT_FE504421).unwrap();
+    assert_eq!(old.identity, Identity::of(&req));
+    assert_eq!(old.key, key(&req));
+    let rewritten = Receipt { format: FORMAT.into(), key: key(&req), identity: Identity::of(&req), manifest: old.manifest.clone() };
+    assert_eq!(serde_json::to_string(&rewritten).unwrap(), RECEIPT_AT_FE504421);
+}
