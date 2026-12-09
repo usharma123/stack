@@ -15,6 +15,10 @@ const overrides = ['STACK_STATE_DIR', 'STACK_CACHE_DIR', 'PITCHFORK_STATE_DIR', 
 // time at the end of the file.
 const tests = [];
 const test = (...args) => tests.push(args);
+// A test that asserts a bound of 10 seconds or less on its own elapsed time runs after the
+// others, one at a time, so a busy runner cannot spend its bound for it.
+const alone = [];
+test.alone = (...args) => alone.push(args);
 
 test('pilot discards inherited provider state and configuration selectors', () => {
   execFileSync('python3', ['-c', `
@@ -101,7 +105,7 @@ async function appeared(file, ms = 10000) {
   throw new Error(`${file} never appeared`);
 }
 
-test('within and eventually stop a stalled client, show the diagnosis and fail within their bound', async () => {
+test.alone('within and eventually stop a stalled client, show the diagnosis and fail within their bound', async () => {
   const { dir, env } = e2eFixture('exit 0');
   try {
     const pids = path.join(dir, 'stalled.pids');
@@ -173,7 +177,7 @@ esac`);
   }
 });
 
-test('within forgets a client once it ends, and stop_child ends one that ignores TERM', async () => {
+test.alone('within forgets a client once it ends, and stop_child ends one that ignores TERM', async () => {
   const { dir, env } = e2eFixture('exit 0');
   try {
     // A client that ended, successfully or not, is no longer tracked.
@@ -246,7 +250,7 @@ async function cancel(call, group) {
   }
 }
 
-test('a scenario cancelled while within waits stops the client', async () => {
+test.alone('a scenario cancelled while within waits stops the client', async () => {
   // bash runs the EXIT trap, then ends by the signal.
   const cancelled = ({ code, signal }) => signal === 'SIGTERM' || code === 143;
   for (const call of ['within 30 STALLED', 'out=$(within 30 STALLED)', 'echo | within 30 STALLED >/dev/null']) {
@@ -525,4 +529,8 @@ for (const [fault, says] of Object.entries(faults)) {
 
 describe('harness', { concurrency: 4 }, () => {
   for (const args of tests) nodeTest(...args);
+});
+
+describe('harness, one at a time', () => {
+  for (const args of alone) nodeTest(...args);
 });

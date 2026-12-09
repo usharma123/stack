@@ -11,6 +11,10 @@ import { setTimeout as sleep } from 'node:timers/promises';
 // and run four at a time at the end of the file.
 const tests = [];
 const test = (...args) => tests.push(args);
+// A test that asserts a bound of 10 seconds or less on its own elapsed time runs after the
+// others, one at a time, so a busy runner cannot spend its bound for it.
+const alone = [];
+test.alone = (...args) => alone.push(args);
 
 // The first fenced block of `lang` under a `## heading` in a docs/user page.
 function block(page, heading, lang) {
@@ -261,7 +265,7 @@ test('isolated-stack.sh refuses to start when a global provider file cannot be r
   });
 });
 
-test('isolated-stack.sh cancels the command and cleans up on a signal to the script alone', async () => {
+test.alone('isolated-stack.sh cancels the command and cleans up on a signal to the script alone', async () => {
   for (const [signal, code] of [['SIGTERM', 143], ['SIGINT', 130], ['SIGHUP', 129]]) {
     await isolatedRun({ command: () => TASK, interrupt: signalAfter('started', signal) }, async ({ dir, root, calls, status, stderr, elapsed }) => {
       assert.equal(status, code, `${signal}\n${stderr}`);
@@ -277,7 +281,7 @@ test('isolated-stack.sh cancels the command and cleans up on a signal to the scr
   }
 });
 
-test('isolated-stack.sh cancels the command and cleans up on Ctrl-C to its process group', async () => {
+test.alone('isolated-stack.sh cancels the command and cleans up on Ctrl-C to its process group', async () => {
   await isolatedRun({ command: () => TASK, interrupt: signalAfter('started', 'SIGINT', { group: true }) }, async ({ dir, root, calls, status, elapsed }) => {
     assert.equal(status, 130);
     assert.ok(elapsed < 5_000, `${elapsed}ms`);
@@ -288,7 +292,7 @@ test('isolated-stack.sh cancels the command and cleans up on Ctrl-C to its proce
   });
 });
 
-test('isolated-stack.sh kills what the command left in its group after a signal', async () => {
+test.alone('isolated-stack.sh kills what the command left in its group after a signal', async () => {
   // The command exits on SIGTERM; a grandchild that ignores it, writing into a pipe, does not.
   const command = ['bash', '-c', `bash -c 'trap "" INT TERM HUP; echo $$ >"$DOCS_STUB_DIR/grandchild.pid"; exec sleep 20' | cat &
     touch "$DOCS_STUB_DIR/started"; wait`];
@@ -301,7 +305,7 @@ test('isolated-stack.sh kills what the command left in its group after a signal'
   });
 });
 
-test('isolated-stack.sh kills a command that ignores the signal after the grace period', async () => {
+test.alone('isolated-stack.sh kills a command that ignores the signal after the grace period', async () => {
   await isolatedRun({ grace: 1, command: () => STUBBORN, interrupt: signalAfter('started', 'SIGTERM') }, async ({ dir, root, calls, status, elapsed }) => {
     assert.equal(status, 143);
     assert.ok(elapsed >= 1_000 && elapsed < 6_000, `${elapsed}ms`);
@@ -312,7 +316,7 @@ test('isolated-stack.sh kills a command that ignores the signal after the grace 
   });
 });
 
-test('isolated-stack.sh kills a command that ignores the signal at a second signal', async () => {
+test.alone('isolated-stack.sh kills a command that ignores the signal at a second signal', async () => {
   await isolatedRun({ command: () => STUBBORN, interrupt: signalAfter('started', 'SIGTERM', { again: 300 }) }, async ({ dir, root, calls, status, elapsed }) => {
     assert.equal(status, 143);
     assert.ok(elapsed < 5_000, `${elapsed}ms`);
@@ -322,7 +326,7 @@ test('isolated-stack.sh kills a command that ignores the signal at a second sign
   });
 });
 
-test('isolated-stack.sh starts nothing more after a signal during setup', async () => {
+test.alone('isolated-stack.sh starts nothing more after a signal during setup', async () => {
   // npm is cancelled; and npm that ignores the signal and succeeds still stops the run.
   for (const npm of ['hang', 'resist']) {
     await isolatedRun({ npm, command: dir => ['touch', `${dir}/ran`], interrupt: signalAfter('busy', 'SIGTERM') }, ({ dir, root, calls, status, stderr, elapsed }) => {
@@ -344,7 +348,7 @@ test('isolated-stack.sh skips the command after a signal during stack up and sti
   });
 });
 
-test('isolated-stack.sh stops cleaning up and keeps its root after a signal during cleanup', async () => {
+test.alone('isolated-stack.sh stops cleaning up and keeps its root after a signal during cleanup', async () => {
   // stack down is cancelled; and a stack down that ignores the signal and succeeds still ends cleanup.
   for (const options of [{ hang: ['down'] }, { resist: ['down'] }]) {
     await isolatedRun({ ...options, interrupt: signalAfter('busy', 'SIGTERM') }, ({ root, calls, status, stderr, elapsed }) => {
@@ -359,4 +363,8 @@ test('isolated-stack.sh stops cleaning up and keeps its root after a signal duri
 
 describe('docs', { concurrency: 4 }, () => {
   for (const args of tests) nodeTest(...args);
+});
+
+describe('docs, one at a time', () => {
+  for (const args of alone) nodeTest(...args);
 });
