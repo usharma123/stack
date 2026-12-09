@@ -369,7 +369,7 @@ pub(crate) fn compile_checked(opts: &Options, preflight: Preflight) -> Result<Re
     check_secondary_collisions(&stack)?;
     check_single_instance_presets(&stack)?;
     let (tools, services, mut versions) = lock_versions(&stack, previous.as_ref(), opts)?;
-    let mut new_lock = Lockfile::new(locked, tools.clone(), services.clone());
+    let mut new_lock = Lockfile::new(locked, tools, services);
     let pins = artifacts::pin_keys(&new_lock);
     let mut outcome = ArtifactOutcome::default();
     if opts.mode == Mode::Frozen {
@@ -432,10 +432,7 @@ pub(crate) fn compile_checked(opts: &Options, preflight: Preflight) -> Result<Re
         if opts.mode != Mode::Frozen {
             artifacts::write_rendered(&opts.root, Some(&new_lock))?;
         }
-        let exact = mise::Versions {
-            tools: tools.iter().map(|t| (t.name.clone(), t.resolved.clone())).collect(),
-            services: services.iter().map(|t| (t.name.clone(), t.resolved.clone())).collect(),
-        };
+        let exact = mise::Versions::of(&new_lock);
         let identities = crate::identity::assign(&opts.state, &opts.root, &probed)?;
         write_if_changed(&output, &mise::render(&stack, &ports, &exact, &identities, crate::checkout::token(&opts.root).as_deref()))?;
         ignore_warning = crate::ignore::update(&opts.root, project.skills.as_ref().map(|s| s.dir.as_str()));

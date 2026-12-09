@@ -1,6 +1,5 @@
-//! Init tasks and snapshots, against the fake mise (tests/fakes/mise.sh) with a thin wrapper
-//! that runs task bodies and initialises preset data directories the way mise does, and a
-//! fake `psql` that reports the data directory the supervisor started the server with (as
+//! Init tasks and snapshots, against the fake mise (tests/fakes/mise.sh), Stack running the
+//! init tasks' bodies itself, and a fake `psql` that reports the data directory the supervisor started the server with (as
 //! Postgres reports `-D`).
 #![cfg(unix)]
 
@@ -18,21 +17,6 @@ mod servers;
 
 const FAKE_MISE: &str = include_str!("fakes/mise.sh");
 
-/// Runs task bodies (`mise run --skip-deps --no-timings <task>`) from the configuration mise
-/// would load. Everything else goes to the shared fake.
-const WRAPPER: &str = r#"#!/bin/sh
-self=$(cd "$(dirname "$0")" && pwd)
-py=${REVIEW_PYTHON:-python3}
-case "$1 $2" in
-  'run --skip-deps')
-    task=$4
-    config=$MISE_OVERRIDE_CONFIG_FILENAMES
-    test -f "$config" || config=$MISE_GLOBAL_CONFIG_FILE
-    body=$("$py" -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["tasks"][sys.argv[2]]["run"])' "$config" "$task") || exit 97
-    exec sh -c "$body" ;;
-esac
-exec "$self/mise-base" "$@"
-"#;
 
 
 const STACK: &str = r#"[services.db]
@@ -89,8 +73,7 @@ impl Fixture {
         };
         let root = dir.path();
         fs::create_dir(root.join("bin")).unwrap();
-        write_exe(&root.join("bin/mise-base"), FAKE_MISE);
-        write_exe(&root.join("bin/mise"), WRAPPER);
+        write_exe(&root.join("bin/mise"), FAKE_MISE);
         servers::install(&root.join("bin"));
         // Knows no daemon by id, as once the fake supervisor stopped it.
         write_exe(&root.join("bin/pitchfork"), "#!/bin/sh\ncase \"$1 $2\" in 'status --json') echo 'daemon not found' >&2; exit 1 ;; esac\nexit 0\n");

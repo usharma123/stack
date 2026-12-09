@@ -21,6 +21,16 @@ pub struct Versions {
     pub services: IndexMap<String, String>,
 }
 
+impl Versions {
+    /// What `lock` resolved, for each tool and each service by name.
+    pub fn of(lock: &crate::lock::Lockfile) -> Self {
+        Self {
+            tools: lock.tools.iter().map(|t| (t.name.clone(), t.resolved.clone())).collect(),
+            services: lock.services.iter().map(|t| (t.name.clone(), t.resolved.clone())).collect(),
+        }
+    }
+}
+
 /// The provider tool a service preset installs, for presets whose mapping stack has verified
 /// against mise (a `postgres` preset with `version = "17"` installs `postgres@17`).
 pub fn preset_tool(preset: &str) -> Option<&'static str> {
@@ -391,6 +401,36 @@ pub fn implicit_env(stack: &Composed, python: Option<&str>) -> IndexMap<String, 
     env
 }
 
+/// The provider configuration's `[tools]`, as [`render`] writes them: each tool the stack
+/// names, at the version `versions` pins, then each preset service's server at its pinned
+/// version, unless the stack names that tool itself. Services of one preset at different
+/// versions list each (mise installs every one; the first is first on PATH).
+pub fn provider_tools(stack: &Composed, versions: &Versions) -> IndexMap<String, Vec<ToolSpec>> {
+    let mut tools: IndexMap<String, Vec<ToolSpec>> = stack
+        .tools
+        .iter()
+        .map(|(k, e)| {
+            let version = versions.tools.get(k).unwrap_or(&e.value.version);
+            (k.clone(), vec![e.value.at(version.as_str())])
+        })
+        .collect();
+    let mut presets: IndexMap<String, Vec<ToolSpec>> = IndexMap::new();
+    for (name, e) in &stack.services {
+        let Some(tool) = e.value.preset.as_deref().and_then(preset_tool) else { continue };
+        if stack.tools.contains_key(tool) {
+            continue;
+        }
+        let version = versions.services.get(name).or(e.value.version.as_ref()).cloned().unwrap_or_else(|| "latest".into());
+        let spec = ToolSpec { version, options: Default::default() };
+        let listed = presets.entry(tool.to_string()).or_default();
+        if !listed.contains(&spec) {
+            listed.push(spec);
+        }
+    }
+    tools.extend(presets);
+    tools
+}
+
 /// The generated provider configuration. `checkout` is the checkout's token (see
 /// [`crate::checkout`]), given to every service in its own environment.
 pub fn render(
@@ -401,33 +441,13 @@ pub fn render(
     _checkout: Option<&str>,
 ) -> String {
     let mut doc = Table::new();
-    let mut tools: Table = stack
-        .tools
-        .iter()
-        .map(|(k, e)| {
-            let version = versions.tools.get(k).unwrap_or(&e.value.version);
-            (k.clone(), e.value.at(version.as_str()).to_toml())
+    let tools: Table = provider_tools(stack, versions)
+        .into_iter()
+        .map(|(tool, mut listed)| {
+            let value = if listed.len() == 1 { listed.remove(0).to_toml() } else { Value::Array(listed.iter().map(ToolSpec::to_toml).collect()) };
+            (tool, value)
         })
         .collect();
-    // Each preset service's server, at the version stack.lock pins, unless the stack names that
-    // tool itself. Services of one preset at different versions list each (mise installs every
-    // one; the first is first on PATH).
-    let mut presets: IndexMap<&str, Vec<String>> = IndexMap::new();
-    for (name, e) in &stack.services {
-        let Some(tool) = e.value.preset.as_deref().and_then(preset_tool) else { continue };
-        if stack.tools.contains_key(tool) {
-            continue;
-        }
-        let version = versions.services.get(name).or(e.value.version.as_ref()).cloned().unwrap_or_else(|| "latest".into());
-        let listed = presets.entry(tool).or_default();
-        if !listed.contains(&version) {
-            listed.push(version);
-        }
-    }
-    for (tool, mut listed) in presets {
-        let value = if listed.len() == 1 { Value::String(listed.remove(0)) } else { Value::Array(listed.into_iter().map(Value::String).collect()) };
-        tools.insert(tool.into(), value);
-    }
     if !tools.is_empty() {
         doc.insert("tools".into(), Value::Table(tools));
     }
@@ -460,21 +480,6 @@ pub fn render(
     }
     if !env.is_empty() {
         doc.insert("env".into(), Value::Table(env));
-    }
-
-    if !stack.tasks.is_empty() {
-        let tasks = stack
-            .tasks
-            .iter()
-            .map(|(name, e)| {
-                let mut t = Table::new();
-                let task = &e.value;
-                t.insert("run".into(), Value::String(task.run.clone()));
-                put(&mut t, "description", task.description.clone().map(Value::String));
-                (name.clone(), Value::Table(t))
-            })
-            .collect();
-        doc.insert("tasks".into(), Value::Table(tasks));
     }
 
     let body = toml::to_string_pretty(&doc).expect("mise config serializes");
@@ -544,12 +549,6 @@ pub fn service_urls(name: &str, preset: Option<&str>, port: u16, ports: &IndexMa
     }
 }
 
-fn put(t: &mut Table, key: &str, value: Option<Value>) {
-    if let Some(v) = value {
-        t.insert(key.into(), v);
-    }
-}
-
 // ---- runtime -------------------------------------------------------------------------------
 
 use crate::error::{Result, StackError};
@@ -605,12 +604,10 @@ pub fn configure_command(command: &mut Command, root: &Path) {
 /// command inherits.
 pub const BINDING_VAR: &str = "STACK_SUPERVISOR_BINDING";
 
-/// A mise command, bounded by the caller's deadline (see `process::output`), with `overrides` set after the provider selection (to point mise at another
-/// configuration, such as a task's copy).
-fn mise_with(root: &Path, args: &[&str], overrides: &[(String, String)]) -> Result<Output> {
+/// A mise command, bounded by the caller's deadline (see `process::output`).
+fn mise_with(root: &Path, args: &[&str]) -> Result<Output> {
     let mut command = Command::new("mise");
     configure_command(&mut command, root);
-    command.envs(overrides.iter().map(|(k, v)| (k, v)));
     command.args(args)
         .current_dir(root)
         .env("MISE_YES", "1")
@@ -623,11 +620,7 @@ fn mise_with(root: &Path, args: &[&str], overrides: &[(String, String)]) -> Resu
 }
 
 fn checked(root: &Path, args: &[&str], code: &'static str) -> Result<Output> {
-    checked_with(root, args, code, &[])
-}
-
-fn checked_with(root: &Path, args: &[&str], code: &'static str, overrides: &[(String, String)]) -> Result<Output> {
-    let out = mise_with(root, args, overrides)?;
+    let out = mise_with(root, args)?;
     if out.status.success() {
         return Ok(out);
     }
@@ -832,18 +825,13 @@ pub fn trust(root: &Path) -> Result<()> {
 /// A download mise refuses because it does not match the rendered lock is `artifact_mismatch`
 /// with what mise said parsed into details; any other failure is `install_failed`.
 pub fn install_tools(root: &Path, tools: &[String], locked: bool) -> Result<()> {
-    install_tools_with(root, &[], tools, locked)
-}
-
-/// [`install_tools`] with `overrides` naming the configuration (see [`mise_with`]).
-pub fn install_tools_with(root: &Path, overrides: &[(String, String)], tools: &[String], locked: bool) -> Result<()> {
     let mut args = vec!["install"];
     if locked {
         args.push("--locked");
     }
     args.extend(["--yes", "--quiet"]);
     args.extend(tools.iter().map(String::as_str));
-    let out = mise_with(root, &args, overrides)?;
+    let out = mise_with(root, &args)?;
     if out.status.success() {
         return Ok(());
     }
@@ -1037,20 +1025,6 @@ fn provide_some(state: &Path, cache: &Path, root: &Path, pins: &[Pin], want_env:
         }
     }
     (raw.map(|r| r.map(|env| finish_env(root, env))), installed.map(|r| r.map(|found| found.missing)))
-}
-
-/// Whether mise expands `$VAR` in `[env]` values after rendering their templates (its
-/// `env_shell_expand` setting), as it reads its settings for `root`.
-pub fn shell_expands(root: &Path) -> Result<bool> {
-    let out = checked(root, &["settings", "get", "env_shell_expand"], "provider_failed")?;
-    match String::from_utf8_lossy(&out.stdout).trim() {
-        "true" => Ok(true),
-        "false" => Ok(false),
-        other => Err(StackError::new(
-            "provider_failed",
-            format!("unexpected `mise settings get env_shell_expand` output: {other:?}"),
-        )),
-    }
 }
 
 /// What Pitchfork reports about one qualified daemon id.

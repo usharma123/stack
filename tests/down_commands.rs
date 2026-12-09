@@ -626,8 +626,7 @@ fn only_the_down_process_itself_is_left_out() {
 #[test]
 fn run_tasks_and_mcp_calls_are_reported_per_command_and_per_checkout() {
     let reaper = Reaper::default();
-    // The fake mise runs the task `hang` as a 30-second `sleep` of its own.
-    let fixture = Fixture::with_bundle("[bundle]\nname='test'\n[tasks.hang]\nrun = 'true'\n");
+    let fixture = Fixture::with_bundle("[bundle]\nname='test'\n[tasks.hang]\nrun = 'sleep 30'\n");
     let other = fixture.add_project("other");
     fixture.ok(&["up"]);
     let run = reaper.child(fixture.command(&["run", "hang"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());

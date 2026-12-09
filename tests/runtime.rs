@@ -206,7 +206,7 @@ fn cli_exec_runs_in_the_selected_project_directory() {
 
 #[test]
 fn exec_refuses_a_pin_that_is_not_installed_instead_of_running_another_release_on_path() {
-    let fixture = Fixture::with_bundle("[bundle]\nname='test'\n[tools]\njq='1.8.2'\n[tasks.q]\nrun='jq --version'\n");
+    let fixture = Fixture::with_bundle("[bundle]\nname='test'\n[tools]\njq='1.8.2'\n[tasks.q]\nrun='echo task-ran'\n");
     // Another jq on the stack's PATH, as a system one would be when the pin is missing.
     write_exe(&fixture.dir.path().join("bin/jq"), "#!/bin/sh\ntouch \"$REVIEW_FIXTURE/fallback-ran\"\necho jq-1.7.1\n");
     let ran = fixture.dir.path().join("fallback-ran");
@@ -223,8 +223,9 @@ fn exec_refuses_a_pin_that_is_not_installed_instead_of_running_another_release_o
     let results = fixture.mcp(&[("stack_exec", json!({ "command": ["sh", "-c", "jq --version"] }))], &[]);
     assert_eq!(results[0]["structuredContent"]["error"]["code"], "tools_not_installed", "{}", results[0]);
     assert!(!ran.exists(), "MCP: the unpinned jq ran");
-    // A task is still handed to `mise run`, which installs what its configuration names.
-    assert_eq!(String::from_utf8_lossy(&fixture.ok(&["run", "q"]).stdout), "q|");
+    // A task is not refused: its missing pin is installed before it runs.
+    assert_eq!(String::from_utf8_lossy(&fixture.ok(&["run", "q"]).stdout), "task-ran\n");
+    assert!(fs::read_to_string(fixture.dir.path().join("installed")).unwrap().contains("jq@1.8.2"));
 
     fixture.ok(&["install"]);
     let out = fixture.ok(&["--json", "exec", "--", "sh", "-c", "jq --version"]);
@@ -850,7 +851,7 @@ fn cannot_start_cannot_record_holder() {
     let command = [var("CANNOT_RECORD_COMMAND").into_string().unwrap()];
     let mut plan = stack::session::plan_exec(&ctx, &command, &stack::session::Require::Nothing).unwrap();
     let lock = stack::state::project_lock(&ctx.state, &ctx.root).unwrap();
-    let error = stack::mcp::run_and_finish(&ctx, &mut plan, Duration::from_secs(30)).unwrap_err();
+    let error = stack::mcp::run_and_finish(&ctx, &mut plan, Duration::from_secs(30), "raise timeout_secs").unwrap_err();
     drop(lock);
     let stack = std::env::var("STACK_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_stack").to_string());
     // Bounded well inside the wait the test gives this process, which so never leaves it behind.
@@ -5603,16 +5604,16 @@ fn unknown_required_services_name_the_ones_that_exist() {
 }
 
 #[test]
-fn run_hands_a_declared_task_to_mise_without_its_daemon_startup() {
-    let fixture = Fixture::with_bundle("[bundle]\nname='test'\n[tasks.greet]\nrun='echo hi'\n[tasks.fail]\nrun='false'\n");
-    let out = fixture.ok(&["run", "greet", "--", "a b", "it's", "--flag"]);
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "greet|a b|it's|--flag|", "arguments arrive intact");
-    let log = fs::read_to_string(fixture.dir.path().join("mise.log")).unwrap();
-    assert!(log.contains("run --skip-deps --no-timings greet -- a b it's --flag"), "{log}");
+fn run_runs_a_declared_task_itself_never_through_mise() {
+    let fixture = Fixture::with_bundle("[bundle]\nname='test'\n[tasks.greet]\nrun=\"printf '[%s]'\"\n[tasks.fail]\nrun='exit 3'\n");
+    let out = fixture.ok(&["run", "greet", "--", "a b", "it's", "--flag", "", "$HOME"]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "[a b][it's][--flag][][$HOME]", "arguments arrive intact");
     // After the task's name every argument is the task's, even one stack would know; before it,
     // stack's own options still apply.
     let out = fixture.ok(&["run", "--timeout", "1m", "greet", "--timeout", "3", "--json", "--", "x"]);
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "greet|--timeout|3|--json|--|x|", "forwarded");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "[--timeout][3][--json][--][x]", "forwarded");
+    let log = fs::read_to_string(fixture.dir.path().join("mise.log")).unwrap();
+    assert!(!log.lines().any(|l| l.starts_with("run")), "a task never goes through `mise run`:\n{log}");
 
     let out = fixture.command(&["--json", "run", "fail"]).output().unwrap();
     assert_eq!(out.status.code(), Some(3), "the task's exit code");
@@ -5665,8 +5666,7 @@ fn tasks_get_the_real_session_or_none_and_a_declared_stack_session_is_refused_fi
 
 #[test]
 fn run_refuses_while_any_service_is_unverified() {
-    // Even a task that names no services: `mise run` would hand it every service's endpoint
-    // again, including the ones stack withholds.
+    // Even a task that names no services: `stack run` requires every service to verify.
     let fixture = Fixture::with_bundle(
         "[bundle]\nname='test'\n[services.web]\nrun='true'\n[tasks.lint]\nrun='touch ran'\n",
     );
@@ -5674,21 +5674,20 @@ fn run_refuses_while_any_service_is_unverified() {
     let error = &json_result(&out)["error"];
     assert_eq!(error["code"], "service_unavailable", "{error}");
     assert_eq!(error["details"][0]["service"], "web");
-    let log = fs::read_to_string(fixture.dir.path().join("mise.log")).unwrap();
-    assert!(!log.contains("run --skip-deps"), "the task must not start:\n{log}");
+    assert!(!fixture.dir.path().join("app/ran").exists(), "the task must not start");
 }
 
 #[test]
 fn mcp_runs_tasks_and_can_reassign_ports() {
-    let tasks = Fixture::with_bundle("[bundle]\nname='test'\n[tasks.hello]\nrun='echo hi'\n");
+    let tasks = Fixture::with_bundle("[bundle]\nname='test'\n[tasks.hello]\nrun=\"printf '[%s]'\"\n");
     let results = tasks.mcp(
         &[
-            ("stack_run", json!({ "task": "hello", "args": ["there"] })),
+            ("stack_run", json!({ "task": "hello", "args": ["there", "a b", "", "$HOME"] })),
             ("stack_run", json!({ "task": "nope" })),
         ],
         &[],
     );
-    assert_eq!(results[0]["structuredContent"]["data"]["stdout"], "hello|there|", "{}", results[0]);
+    assert_eq!(results[0]["structuredContent"]["data"]["stdout"], "[there][a b][][$HOME]", "{}", results[0]);
     assert_eq!(results[1]["structuredContent"]["error"]["code"], "unknown_task");
 
     let fixture = Fixture::with_bundle(WEB);
@@ -6060,7 +6059,7 @@ fn stacks_without_mr_boxington_never_ask_for_the_provider_release() {
 }
 
 #[test]
-fn exec_finds_cargo_through_the_wrapper_mise_puts_first_and_run_passes_through() {
+fn exec_and_run_find_cargo_through_the_wrapper_mise_puts_first() {
     let fixture = Fixture::with_bundle(RUST_MBX);
     let wrappers = fixture.dir.path().join("command-wrappers/bin");
     fixture.ok(&["install"]);
@@ -6074,11 +6073,51 @@ fn exec_finds_cargo_through_the_wrapper_mise_puts_first_and_run_passes_through()
     assert_eq!(result["data"]["stdout"], "wrapped cargo build\n", "{result}");
     let out = fixture.ok(&["--json", "run", "build"]);
     let result: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(result["data"]["stdout"], "build|", "the task goes to `mise run` unchanged: {result}");
+    assert_eq!(result["data"]["stdout"], "wrapped cargo build\n", "the task's `cargo build` finds the same cargo: {result}");
     let rendered = fs::read_to_string(fixture.dir.path().join("app/.config/mise/conf.d/stack.toml")).unwrap();
     let doc: toml::Table = toml::from_str(&rendered).unwrap();
     assert_eq!(doc["tools"]["rust"]["version"].as_str(), Some("1.93.1"), "{rendered}");
     assert_eq!(doc["tools"]["rust"]["mr_boxington"].as_bool(), Some(true), "{rendered}");
+}
+
+#[test]
+fn a_tasks_shell_is_the_first_executable_sh_on_its_path_found_from_the_project_root() {
+    let fixture = Fixture::with_bundle("[bundle]\nname = 'shells'\n[tasks.which]\nrun = 'echo task-ran'\n");
+    let dir = fixture.dir.path();
+    let set_path = |path: String| fs::write(dir.join("env.json"), json!({ "PATH": path }).to_string()).unwrap();
+    let rest = format!("{}:{}", dir.join("bin").display(), std::env::var("PATH").unwrap());
+    let script = |path: &Path, body: &str, mode: u32| {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    // An `sh` this user may not run (0644), ahead of one the fixture owns that it may: that
+    // one runs the task, whatever shells the developer's PATH holds after it.
+    let plain = dir.join("plain");
+    script(&plain.join("sh"), "#!/bin/sh\necho wrong-sh\n", 0o644);
+    let runnable = dir.join("runnable");
+    script(&runnable.join("sh"), "#!/bin/sh\necho via-runnable\nexec /bin/sh \"$@\"\n", 0o755);
+    set_path(format!("{}:{}:{rest}", plain.display(), runnable.display()));
+    for route in ["cli", "mcp"] {
+        let data = match route {
+            "cli" => json_result(&fixture.ok(&["--json", "run", "which"]))["data"].clone(),
+            _ => fixture.mcp(&[("stack_run", json!({ "task": "which" }))], &[])[0]["structuredContent"]["data"].clone(),
+        };
+        assert_eq!((data["exit_code"].clone(), data["stdout"].clone()), (json!(0), json!("via-runnable\ntask-ran\n")), "{route}: {data}");
+    }
+    // A relative entry is found from the project root, where the task runs, not from the
+    // directory Stack was started in, which has a `tools/sh` of its own.
+    script(&dir.join("app/tools/sh"), "#!/bin/sh\necho via-project-tools\nexec /bin/sh \"$@\"\n", 0o755);
+    let started_in = dir.join("started-in");
+    script(&started_in.join("tools/sh"), "#!/bin/sh\necho via-start-directory\nexec /bin/sh \"$@\"\n", 0o755);
+    set_path(format!("{}:tools:{rest}", plain.display()));
+    let out = fixture.command(&["--json", "run", "which"]).current_dir(&started_in).output().unwrap();
+    let data = json_result(&out)["data"].clone();
+    assert_eq!(data["stdout"], "via-project-tools\ntask-ran\n", "{data}");
+    // No `sh` at all: not found, before anything runs.
+    set_path(plain.display().to_string());
+    let (envelope, text, _) = json_run(&fixture, &["run", "which"]);
+    assert_eq!(envelope["error"]["code"], "command_not_found", "{text}");
 }
 
 // ---- secret grants -----------------------------------------------------------------------
@@ -6282,7 +6321,7 @@ fn a_grant_reaches_only_its_command_and_is_redacted_from_captured_output() {
 
 #[test]
 fn tasks_get_exactly_their_declared_secrets() {
-    let fixture = secrets_fixture("[tasks.showenv]\nrun = 'env'\nsecrets = ['DEPLOY_KEY']\n[tasks.plain]\nrun = 'true'\n");
+    let fixture = secrets_fixture("[tasks.showenv]\nrun = 'echo; env | sort; env | sort >&2'\nsecrets = ['DEPLOY_KEY']\n[tasks.plain]\nrun = 'true'\n");
     let (envelope, text, out) = json_run(&fixture, &["run", "showenv"]);
     assert!(out.status.success(), "{text}");
     assert_no_leak(&text, "run --json");
@@ -6393,7 +6432,7 @@ fn run_queued_behind_an_edit(fixture: &Fixture, task: &str, edited: &str, mcp: b
 #[test]
 fn a_task_edited_while_its_run_waits_for_the_lock_runs_with_its_new_definition_and_grant() {
     let manifest = |body: &str, secret: &str| {
-        format!("[[use]]\nbundle='path:../bundle'\n[tools]\nfnox = \"1.39.0\"\n[tasks.showenv]\nrun = '{body}'\nsecrets = ['{secret}']\n")
+        format!("[[use]]\nbundle='path:../bundle'\n[tools]\nfnox = \"1.39.0\"\n[tasks.showenv]\nrun = 'echo ran={body}; env | sort'\nsecrets = ['{secret}']\n")
     };
     let (old, new) = (manifest("old-definition", "DEPLOY_KEY"), manifest("new-definition", "SENTRY_DSN"));
     let fixture = secrets_fixture("");
@@ -6412,8 +6451,7 @@ fn a_task_edited_while_its_run_waits_for_the_lock_runs_with_its_new_definition_a
         let stdout = data["stdout"].as_str().unwrap();
         assert!(stdout.contains("\nSENTRY_DSN=[redacted:SENTRY_DSN]\n"), "{context}: {stdout}");
         assert!(!stdout.contains("DEPLOY_KEY="), "{context}: the old grant reached the task: {stdout}");
-        let ran = fs::read_to_string(fixture.dir.path().join("run-config")).unwrap();
-        assert!(ran.contains("new-definition") && !ran.contains("old-definition"), "{context}: {ran}");
+        assert!(stdout.starts_with("ran=new-definition\n"), "{context}: {stdout}");
         let log = fnox_log(&fixture);
         assert_eq!(log.len(), before + 2, "{context}: {log:?}");
         assert!(log[before + 1].contains("--keys SENTRY_DSN|"), "{context}: {log:?}");
@@ -6439,7 +6477,7 @@ fn a_task_installs_its_missing_pinned_fnox_before_resolving_its_secrets() {
     fs::write(root.join("env.json"), json!({ "PATH": format!("{}:{}", root.join("bin").display(), std::env::var("PATH").unwrap()) }).to_string()).unwrap();
     fs::write(
         root.join("app/stack.toml"),
-        "[[use]]\nbundle='path:../bundle'\n[tools]\nfnox = \"1.39.0\"\n[tasks.sign]\nrun = 'x'\nsecrets = ['DEPLOY_KEY']\n",
+        "[[use]]\nbundle='path:../bundle'\n[tools]\nfnox = \"1.39.0\"\n[tasks.sign]\nrun = 'true'\nsecrets = ['DEPLOY_KEY']\n",
     )
     .unwrap();
     fixture.ok(&["compile"]);
@@ -6461,7 +6499,7 @@ fn a_task_installs_its_missing_pinned_fnox_before_resolving_its_secrets() {
 #[test]
 fn a_task_deleted_or_ungranted_while_its_run_waits_is_refused_or_runs_without_secrets() {
     let head = "[[use]]\nbundle='path:../bundle'\n[tools]\nfnox = \"1.39.0\"\n";
-    let granted = format!("{head}[tasks.showenv]\nrun = 'old-definition'\nsecrets = ['DEPLOY_KEY']\n[tasks.plain]\nrun = 'true'\n");
+    let granted = format!("{head}[tasks.showenv]\nrun = 'echo ran=old-definition; env | sort'\nsecrets = ['DEPLOY_KEY']\n[tasks.plain]\nrun = 'true'\n");
     let fixture = secrets_fixture("");
     let app = fixture.dir.path().join("app");
     let generated = app.join(".config/mise/conf.d/stack.toml");
@@ -6480,35 +6518,43 @@ fn a_task_deleted_or_ungranted_while_its_run_waits_is_refused_or_runs_without_se
         assert_eq!(fs::read_to_string(&generated).unwrap(), config, "{context}: the refused run wrote the generated config");
         assert_eq!(fnox_log(&fixture).len(), fnox_before, "{context}");
         let mise_log = fs::read_to_string(fixture.dir.path().join("mise.log")).unwrap();
-        assert!(!mise_log[mise_before.len()..].contains("run --skip-deps"), "{context}: {mise_log}");
+        assert!(!mise_log[mise_before.len()..].lines().any(|l| l.starts_with("run")), "{context}: {mise_log}");
 
         // Ungranted: runs its new definition with no secrets and no fnox call.
         fs::write(app.join("stack.toml"), &granted).unwrap();
         fixture.ok(&["compile"]);
         let fnox_before = fnox_log(&fixture).len();
-        let ungranted = format!("{head}[tasks.showenv]\nrun = 'new-definition'\n");
+        let ungranted = format!("{head}[tasks.showenv]\nrun = 'echo ran=new-definition; env | sort'\n");
         let envelope = run_queued_behind_an_edit(&fixture, "showenv", &ungranted, mcp);
         assert_eq!(envelope["ok"], true, "{context}: {envelope}");
         assert!(envelope["data"].get("secrets").is_none(), "{context}: {envelope}");
         assert!(!envelope["data"]["stdout"].as_str().unwrap().contains("DEPLOY_KEY="), "{context}: {envelope}");
-        assert!(fs::read_to_string(fixture.dir.path().join("run-config")).unwrap().contains("new-definition"), "{context}");
+        assert!(envelope["data"]["stdout"].as_str().unwrap().starts_with("ran=new-definition\n"), "{context}: {envelope}");
         assert_eq!(fnox_log(&fixture).len(), fnox_before, "{context}: fnox ran for a task that declares no secrets");
     }
     assert_no_leak_on_disk(&fixture);
 }
 
-/// The copies of the provider configuration task runs hold (`<cache>/task-config/*`).
-fn task_configs(fixture: &Fixture) -> Vec<std::path::PathBuf> {
-    fs::read_dir(fixture.dir.path().join("cache/task-config"))
+/// The private directories holding the shebang scripts of planned tasks (`<cache>/tasks/*`).
+fn task_scripts(fixture: &Fixture) -> Vec<std::path::PathBuf> {
+    fs::read_dir(fixture.dir.path().join("cache/tasks"))
         .map(|entries| entries.map(|e| e.unwrap().path()).collect())
         .unwrap_or_default()
 }
 
-/// Start `stack run <task>` (CLI) or `stack_run` (MCP) with the fake provider's gate held, and
-/// return once `mise run` is waiting at it: stack has planned the task and released the project
-/// lock, mise has not read its configuration. Then write `edited` as stack.toml and compile it
-/// as any other command would, check the copy the run holds, open the gate and return the run's
-/// result envelope.
+/// A shebang task body that waits at the gate `run-gate` (saying so in `run-waiting`) once it
+/// starts, bounded at 30 seconds, then says which definition it is, where it runs and what
+/// environment it got.
+fn gated_body(definition: &str) -> String {
+    format!(
+        "#!/bin/sh\ntouch \"$REVIEW_FIXTURE/run-waiting\"\nn=0; while test -f \"$REVIEW_FIXTURE/run-gate\" && test $n -lt 600; do sleep 0.05; n=$((n + 1)); done\necho ran={definition}\necho dir=$(pwd -P)\nenv | sort"
+    )
+}
+
+/// Start `stack run <task>` (CLI) or `stack_run` (MCP) with the gate held, and return once
+/// the task waits at it: Stack has planned the task and released the project lock. Then write
+/// `edited` as stack.toml and compile it as any other command would, check the script the run
+/// holds, open the gate and return the run's result envelope.
 fn run_gated_across_a_compile(fixture: &Fixture, task: &str, edited: &str, mcp: bool) -> Value {
     let root = fixture.dir.path();
     let app = root.join("app").canonicalize().unwrap();
@@ -6527,21 +6573,21 @@ fn run_gated_across_a_compile(fixture: &Fixture, task: &str, edited: &str, mcp: 
     let queued = Queued(Some(child));
     let deadline = Instant::now() + Duration::from_secs(30);
     while !waiting.exists() {
-        assert!(Instant::now() < deadline, "mise run never reached the gate");
+        assert!(Instant::now() < deadline, "the task never reached the gate");
         thread::sleep(Duration::from_millis(20));
     }
-    // The copy the planned run holds: one private directory, the definition it was planned
+    // The script the planned run holds: one private directory, the definition it was planned
     // from, and nothing granted.
-    let copies = task_configs(fixture);
-    assert_eq!(copies.len(), 1, "{copies:?}");
-    assert_eq!(fs::metadata(&copies[0]).unwrap().permissions().mode() & 0o777, 0o700);
-    let held = fs::read_to_string(copies[0].join(".config/mise/conf.d/stack.toml")).unwrap();
-    assert_eq!(held, fs::read_to_string(app.join(".config/mise/conf.d/stack.toml")).unwrap());
-    assert_no_leak(&held, "the task's configuration copy");
+    let scripts = task_scripts(fixture);
+    assert_eq!(scripts.len(), 1, "{scripts:?}");
+    assert_eq!(fs::metadata(&scripts[0]).unwrap().permissions().mode() & 0o777, 0o700);
+    assert_eq!(fs::metadata(scripts[0].join("script")).unwrap().permissions().mode() & 0o777, 0o700);
+    let held = fs::read_to_string(scripts[0].join("script")).unwrap();
+    assert!(held.contains("ran=old-definition"), "{held}");
+    assert_no_leak(&held, "the task's script");
     // The lock is free: an ordinary compile publishes the edit while the run waits.
     fs::write(app.join("stack.toml"), edited).unwrap();
     fixture.ok(&["compile"]);
-    assert_ne!(fs::read_to_string(app.join(".config/mise/conf.d/stack.toml")).unwrap(), held, "the compile must change the generated config");
     fs::remove_file(&gate).unwrap();
     let out = queued.finish();
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -6554,11 +6600,11 @@ fn run_gated_across_a_compile(fixture: &Fixture, task: &str, edited: &str, mcp: 
 }
 
 #[test]
-fn a_planned_task_runs_the_definition_and_grant_it_was_planned_with_whatever_is_compiled_before_mise_starts() {
+fn a_planned_task_runs_the_definition_and_grant_it_was_planned_with_whatever_is_compiled_before_it_starts() {
     let head = "[[use]]\nbundle='path:../bundle'\n[tools]\nfnox = \"1.39.0\"\n";
-    let manifest = |body: &str, secret: &str| format!("{head}[tasks.showenv]\nrun = '{body}'\nsecrets = ['{secret}']\n[tasks.other]\nrun = 'other'\n");
-    let (old, new) = (manifest("old-definition", "DEPLOY_KEY"), manifest("new-definition", "SENTRY_DSN"));
-    let deleted = format!("{head}[tasks.other]\nrun = 'other'\n");
+    let manifest = |body: &str, secret: &str| format!("{head}[tasks.showenv]\nrun = '''\n{body}\n'''\nsecrets = ['{secret}']\n[tasks.other]\nrun = 'true'\n");
+    let (old, new) = (manifest(&gated_body("old-definition"), "DEPLOY_KEY"), manifest("echo ran=new-definition; env | sort", "SENTRY_DSN"));
+    let deleted = format!("{head}[tasks.other]\nrun = 'true'\n");
     let fixture = secrets_fixture("");
     let app = fixture.dir.path().join("app").canonicalize().unwrap();
     for mcp in [false, true] {
@@ -6570,21 +6616,14 @@ fn a_planned_task_runs_the_definition_and_grant_it_was_planned_with_whatever_is_
             assert_no_leak(&envelope.to_string(), &context);
             assert_eq!(envelope["ok"], true, "{context}: {envelope}");
             let data = &envelope["data"];
-            // The body and the grant both come from the plan, not from the later compile.
-            let ran = fs::read_to_string(fixture.dir.path().join("run-config")).unwrap();
-            assert!(ran.contains("old-definition") && !ran.contains("new-definition"), "{context}: {ran}");
-            assert_eq!(data["secrets"], json!(["DEPLOY_KEY"]), "{context}: {envelope}");
+            // The body and the grant both come from the plan, not from the later compile, and
+            // it ran in the project root.
             let stdout = data["stdout"].as_str().unwrap();
+            assert!(stdout.starts_with(&format!("ran=old-definition\ndir={}\n", app.display())), "{context}: {stdout}");
+            assert_eq!(data["secrets"], json!(["DEPLOY_KEY"]), "{context}: {envelope}");
             assert!(stdout.contains("\nDEPLOY_KEY=[redacted:DEPLOY_KEY]\n"), "{context}: {stdout}");
             assert!(!stdout.contains("SENTRY_DSN="), "{context}: {stdout}");
-            // mise loaded the copy as its only configuration, rooted at the project, from it.
-            let run_log = fs::read_to_string(fixture.dir.path().join("run.log")).unwrap();
-            let last = run_log.lines().last().unwrap();
-            let copies = std::fs::canonicalize(fixture.dir.path().join("cache/task-config")).unwrap();
-            assert!(last.starts_with(&format!("config={}/", copies.display())), "{context}: {last}");
-            assert!(last.ends_with(&format!("/.config/mise/conf.d/stack.toml root={} dir={}", app.display(), app.display())), "{context}: {last}");
-            assert!(stdout.contains(&format!("\nMISE_GLOBAL_CONFIG_ROOT={}\n", app.display())), "{context}: {stdout}");
-            assert!(task_configs(&fixture).is_empty(), "{context}: the copy outlived its run");
+            assert!(task_scripts(&fixture).is_empty(), "{context}: the script outlived its run");
 
             // Planned after the compile: what it published.
             let (envelope, text, _) = json_run(&fixture, &["run", "showenv"]);
@@ -6593,58 +6632,62 @@ fn a_planned_task_runs_the_definition_and_grant_it_was_planned_with_whatever_is_
                 assert_eq!(envelope["data"]["secrets"], json!(["SENTRY_DSN"]), "{context}: {envelope}");
                 let stdout = envelope["data"]["stdout"].as_str().unwrap();
                 assert!(stdout.contains("\nSENTRY_DSN=[redacted:SENTRY_DSN]\n") && !stdout.contains("DEPLOY_KEY="), "{context}: {stdout}");
-                assert!(fs::read_to_string(fixture.dir.path().join("run-config")).unwrap().contains("new-definition"), "{context}");
+                assert!(stdout.starts_with("ran=new-definition\n"), "{context}: {stdout}");
             } else {
                 assert_eq!(envelope["error"]["code"], "unknown_task", "{context}: {envelope}");
             }
         }
     }
-    assert!(task_configs(&fixture).is_empty());
+    let calls = mise_log(&fixture);
+    assert!(!calls.lines().any(|l| l.starts_with("run")), "no task goes through `mise run`: {calls}");
+    assert!(task_scripts(&fixture).is_empty());
     assert_no_leak_on_disk(&fixture);
 }
 
 #[test]
-fn a_task_configuration_copy_is_removed_after_a_timeout_a_failed_plan_and_a_terminal_run() {
-    let fixture = secrets_fixture("[tasks.hang]\nrun = 'sleep'\n[tasks.showenv]\nrun = 'x'\nsecrets = ['DEPLOY_KEY']\n");
-    // Timed out: the run's process group is killed, then the copy removed.
+fn a_tasks_script_is_removed_after_a_timeout_a_failed_plan_and_a_terminal_run() {
+    let fixture = secrets_fixture("[tasks.hang]\nrun = '''\n#!/bin/sh\nsleep 30\n'''\n[tasks.showenv]\nrun = '''\n#!/bin/sh\ntouch \"$REVIEW_FIXTURE/showenv-ran\"\nenv\n'''\nsecrets = ['DEPLOY_KEY']\n");
+    let ran = fixture.dir.path().join("showenv-ran");
+    // Timed out: the run's process group is killed, then the script removed.
     let (envelope, text, out) = json_run(&fixture, &["run", "--timeout", "1s", "hang"]);
     assert_eq!(out.status.code(), Some(124), "{text}");
     assert_eq!(envelope["error"]["code"], "timed_out", "{text}");
-    assert!(task_configs(&fixture).is_empty(), "CLI timeout");
+    assert!(task_scripts(&fixture).is_empty(), "CLI timeout");
     let results = fixture.mcp(&[("stack_run", json!({ "task": "hang", "timeout_secs": 1 }))], &[]);
     assert_eq!(results[0]["structuredContent"]["error"]["code"], "timed_out", "{}", results[0]);
-    assert!(task_configs(&fixture).is_empty(), "MCP timeout");
-    // A timeout bounds planning too, so on a slow machine a run may end before reaching mise.
-    let reached = |fixture: &Fixture| fs::read_to_string(fixture.dir.path().join("run.log")).map_or(0, |log| log.lines().count());
-    let timed_out = reached(&fixture);
-    // Planning fails after the copy was made: fnox cannot answer for the grant.
+    assert!(task_scripts(&fixture).is_empty(), "MCP timeout");
+    // Planning fails after the script was written: fnox cannot answer for the grant.
     fs::write(fixture.dir.path().join("fnox-keys-mode"), "exit").unwrap();
     let (envelope, text, _) = json_run(&fixture, &["run", "showenv"]);
     assert_eq!(envelope["ok"], false, "{text}");
     assert_no_leak(&text, "failed plan");
     let results = fixture.mcp(&[("stack_run", json!({ "task": "showenv" }))], &[]);
     assert_eq!(results[0]["structuredContent"]["ok"], false, "{}", results[0]);
-    // The failed plans never reached mise.
-    assert_eq!(reached(&fixture), timed_out);
-    assert!(task_configs(&fixture).is_empty(), "failed plan");
+    assert!(!ran.exists(), "a failed plan runs nothing");
+    assert!(task_scripts(&fixture).is_empty(), "failed plan");
     fs::remove_file(fixture.dir.path().join("fnox-keys-mode")).unwrap();
-    // On the terminal: the copy is removed once the task exits, with the link mise made to it
-    // and the one left by a run killed before it could clean up. Others are kept.
-    let state = fixture.dir.path().join("mise-state");
-    let tracked = state.join("tracked-configs");
-    fs::create_dir_all(&tracked).unwrap();
-    fs::write(fixture.dir.path().join("track-configs"), "").unwrap();
-    let copies = fixture.dir.path().join("cache/task-config").canonicalize().unwrap();
-    std::os::unix::fs::symlink(copies.join("999999999-killed/.config/mise/conf.d/stack.toml"), tracked.join("killed")).unwrap();
-    let project_config = fixture.dir.path().join("app/.config/mise/conf.d/stack.toml");
-    std::os::unix::fs::symlink(&project_config, tracked.join("project")).unwrap();
-    let out = fixture.command(&["run", "showenv"]).env("MISE_STATE_DIR", &state).output().unwrap();
+    // On the terminal: the script is removed once the task exits, with one left by a run
+    // killed before it could clean up (its lock free). One whose lock is held is kept, by
+    // whatever process holds it, and so is anything not named as Stack names an entry.
+    let scripts = fixture.dir.path().join("cache/tasks");
+    let entry = |name: &str| {
+        let dir = scripts.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("lock"), "").unwrap();
+        fs::write(dir.join("script"), "#!/bin/sh\n").unwrap();
+        dir
+    };
+    let (killed, live, foreign) = (entry("stack-task-killed0000000000"), entry("stack-task-live00000000000a"), entry("999999999-killed"));
+    let held = fs::File::open(live.join("lock")).unwrap();
+    fs2::FileExt::try_lock_exclusive(&held).unwrap();
+    let out = fixture.command(&["run", "showenv"]).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert!(task_configs(&fixture).is_empty(), "terminal run");
-    let run_log = fs::read_to_string(fixture.dir.path().join("run.log")).unwrap();
-    assert!(run_log.lines().last().unwrap().starts_with(&format!("config={}/", copies.display())), "{run_log}");
-    let left: Vec<_> = fs::read_dir(&tracked).unwrap().map(|e| e.unwrap().file_name()).collect();
-    assert_eq!(left, ["project"], "mise's links to removed copies must go with them");
+    assert!(ran.exists(), "terminal run");
+    let mut left = task_scripts(&fixture);
+    left.sort();
+    assert!(!killed.exists(), "terminal run");
+    assert_eq!(left, [foreign, live], "terminal run");
+    drop(held);
     assert_no_leak_on_disk(&fixture);
 }
 
@@ -7094,37 +7137,169 @@ fn refused_downloads_and_signers_are_artifact_mismatch_and_other_failures_instal
 }
 
 #[test]
-fn a_task_runs_against_the_lock_rendered_from_stack_lock_never_a_missing_or_stale_project_file() {
+fn a_tasks_cold_install_uses_the_lock_rendered_from_stack_lock_never_a_missing_or_stale_project_file() {
     let (fixture, _) = artifact_fixture("[tasks.q]\nrun='jq --version'\n");
-    let app = fixture.dir.path().join("app");
+    let dir = fixture.dir.path();
+    let app = dir.join("app");
     let expected = stack::artifacts::rendered(stack::lock::read(&app).unwrap().as_ref()).unwrap();
     assert!(expected.contains("sha256:0bbe619e"), "{expected}");
     let project_lock = app.join(".config/mise/mise.lock");
-    let run_lock = fixture.dir.path().join("run-lock");
+    let at_install = dir.join("rendered-at-install");
     // A fresh checkout (nothing rendered), then a lock rendered from an earlier stack.lock.
     for project in [None, Some("# stale\n[[tools.jq]]\nversion = \"1.7.1\"\n")] {
-        match project {
-            None => {
-                let _ = fs::remove_file(&project_lock);
-            }
-            Some(text) => fs::write(&project_lock, text).unwrap(),
-        }
         for route in ["cli", "mcp"] {
-            let _ = fs::remove_file(&run_lock);
+            match project {
+                None => {
+                    let _ = fs::remove_file(&project_lock);
+                }
+                Some(text) => fs::write(&project_lock, text).unwrap(),
+            }
+            // Cold: nothing installed yet.
+            let _ = fs::remove_file(dir.join("installed"));
+            let _ = fs::remove_file(&at_install);
             let data = match route {
                 "cli" => json_result(&fixture.command(&["--json", "run", "q"]).output().unwrap())["data"].clone(),
                 _ => fixture.mcp(&[("stack_run", json!({ "task": "q" }))], &[])[0]["structuredContent"]["data"].clone(),
             };
             assert_eq!(data["exit_code"], 0, "{route}: {data}");
-            assert_eq!(fs::read_to_string(&run_lock).unwrap(), expected, "{route}, project lock {project:?}");
+            assert_eq!(fs::read_to_string(&at_install).unwrap(), expected, "{route}, project lock {project:?}");
+            // Rendered where `stack install` renders it, under the task's project lock.
+            assert_eq!(fs::read_to_string(&project_lock).unwrap(), expected, "{route}, project lock {project:?}");
         }
-        // The project's own file is left as it was.
-        assert_eq!(fs::read_to_string(&project_lock).ok().as_deref(), project);
     }
 }
 
+/// A `ref:` request names no release, so stack.lock pins none; `mise run` installed a missing
+/// one before the task started (0.1.28), and Stack does, as `stack install` installs it.
+/// `path:` and `system` requests name what is on disk already, and are never installed.
 #[test]
-fn a_tasks_missing_pins_install_from_its_copy_before_it_runs_and_a_warm_run_installs_nothing() {
+fn a_tasks_cold_ref_tool_installs_before_it_runs_and_path_and_system_requests_are_left_alone() {
+    // The task runs the tool: it starts only once the installed release is on its PATH.
+    let fixture = Fixture::with_bundle("[bundle]\nname = 'refs'\n[tasks.t]\nrun = 'reftool'\n");
+    let dir = fixture.dir.path();
+    fs::write(dir.join("install-bins"), "").unwrap();
+    let local = dir.join("local-tool");
+    fs::create_dir(&local).unwrap();
+    let manifest = format!("[[use]]\nbundle = 'path:../bundle'\n[tools]\nreftool = 'ref:main'\nlocal = 'path:{}'\nsys = 'system'\n", local.display());
+    fs::write(dir.join("app/stack.toml"), manifest).unwrap();
+    fixture.ok(&["compile"]);
+    let installs = |before: usize| -> Vec<String> { mise_log(&fixture)[before..].lines().filter(|l| l.starts_with("install")).map(|l| l.trim().to_string()).collect() };
+    let run = |route: &str| -> Value {
+        match route {
+            "cli" => json_result(&fixture.command(&["--json", "run", "t"]).output().unwrap())["data"].clone(),
+            _ => fixture.mcp(&[("stack_run", json!({ "task": "t" }))], &[])[0]["structuredContent"]["data"].clone(),
+        }
+    };
+    for route in ["cli", "mcp"] {
+        // Cold: nothing installed.
+        let _ = fs::remove_file(dir.join("installed"));
+        let before = mise_log(&fixture).len();
+        let data = run(route);
+        assert_eq!(data["exit_code"], 0, "{route}: {data}");
+        assert_eq!(data["stdout"], "reftool@ref:main ran\n", "{route}: the installed release ran");
+        // Only the ref request, from the project's own configuration, before the task ran.
+        assert_eq!(installs(before), ["install --yes --quiet reftool"], "{route}: {data}");
+        assert_eq!(fs::read_to_string(dir.join("installed")).unwrap(), "reftool@ref:main\n", "{route}");
+        // Warm: installed, so nothing is installed again.
+        let before = mise_log(&fixture).len();
+        let data = run(route);
+        assert_eq!(data["exit_code"], 0, "{route}: {data}");
+        assert_eq!(data["stdout"], "reftool@ref:main ran\n", "{route}: {data}");
+        assert_eq!(installs(before), Vec::<String>::new(), "{route}: {data}");
+    }
+    assert!(!mise_log(&fixture).lines().any(|l| l.starts_with("run")), "no task goes through `mise run`");
+}
+
+/// A task refused because a service is down installs nothing first, as 0.1.28 did: its cold
+/// `ref:` tool is not looked up, and the installer never runs.
+#[test]
+fn a_task_refused_for_a_service_that_is_down_installs_no_cold_ref_tool() {
+    let fixture = Fixture::with_bundle("[bundle]\nname = 'refs'\n[services.web]\nrun = 'true'\n[tasks.t]\nrun = 'touch ran'\n");
+    let dir = fixture.dir.path();
+    fs::write(dir.join("app/stack.toml"), "[[use]]\nbundle = 'path:../bundle'\n[tools]\nreftool = 'ref:main'\n").unwrap();
+    fixture.ok(&["compile"]);
+    let before = mise_log(&fixture).len();
+    let out = fixture.command(&["--json", "run", "t"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(70), "{}", String::from_utf8_lossy(&out.stdout));
+    let cli = json_result(&out)["error"].clone();
+    let mcp = fixture.mcp(&[("stack_run", json!({ "task": "t" }))], &[])[0]["structuredContent"]["error"].clone();
+    for (route, error) in [("cli", cli), ("mcp", mcp)] {
+        assert_eq!(error["code"], "service_unavailable", "{route}: {error}");
+        assert_eq!(error["details"][0]["service"], "web", "{route}: {error}");
+    }
+    let calls = &mise_log(&fixture)[before..];
+    assert!(!calls.lines().any(|l| l.starts_with("install")), "no installer call: {calls}");
+    let asked = fs::read_to_string(dir.join("ls.log")).unwrap_or_default();
+    assert!(!asked.contains("reftool"), "the ref is not looked up: {asked}");
+    assert!(!dir.join("installed").exists() && !dir.join("app/ran").exists());
+}
+
+/// A preset service at a `ref:` version, with no `[tools]` entry of its own: the provider
+/// configuration lists its server, and `mise run` installed it before a task (0.1.28). Stack
+/// does too, and the task runs that executable, not another `nats-server` on PATH.
+#[test]
+fn a_tasks_cold_preset_ref_server_installs_before_it_runs() {
+    let fixture = Fixture::with_bundle(&format!(
+        "[bundle]\nname='test'\n[services.queue]\npreset='nats'\nversion='ref:main'\n[services.api]\nrun='''{LISTEN}'''\ndepends_on=['queue']\n[tasks.t]\nrun='nats-server --version'\n"
+    ));
+    let dir = fixture.dir.path();
+    servers::install_nats(&dir.join("bin"));
+    let ports = nats_ports(&json_result(&fixture.ok(&["compile", "--json"])));
+    let spawned = Instant::now();
+    let out = fixture.command(&["up", "--json"]).output().unwrap();
+    assert!(out.status.success(), "{}{}", json_result(&out), nats_diagnostics(&fixture, ports, spawned, &[]));
+    // Running on the fake server on PATH; its release is cold from here, and an install makes
+    // an executable of its own.
+    let _ = fs::remove_file(dir.join("installed"));
+    fs::write(dir.join("install-bins"), "").unwrap();
+    let installs = |before: usize| -> Vec<String> { mise_log(&fixture)[before..].lines().filter(|l| l.starts_with("install")).map(|l| l.trim().to_string()).collect() };
+    for route in ["cli", "mcp"] {
+        let _ = fs::remove_file(dir.join("installed"));
+        let before = mise_log(&fixture).len();
+        let data = match route {
+            "cli" => json_result(&fixture.command(&["--json", "run", "t"]).output().unwrap())["data"].clone(),
+            _ => fixture.mcp(&[("stack_run", json!({ "task": "t" }))], &[])[0]["structuredContent"]["data"].clone(),
+        };
+        assert_eq!(data["exit_code"], 0, "{route}: {data}");
+        assert_eq!(data["stdout"], "nats-server@ref:main ran\n", "{route}: the installed release ran");
+        assert_eq!(installs(before), ["install --yes --quiet nats-server"], "{route}: {data}");
+    }
+    fixture.ok(&["down"]);
+}
+
+/// A task whose cold `ref:` server cannot be installed fails with `install_failed` before its body
+/// starts, and says to run the task again: `stack install` does not install a preset's server.
+#[test]
+fn a_tasks_failed_ref_install_says_to_run_the_task_again() {
+    let fixture = Fixture::with_bundle(&format!(
+        "[bundle]\nname='test'\n[services.queue]\npreset='nats'\nversion='ref:main'\n[services.api]\nrun='''{LISTEN}'''\ndepends_on=['queue']\n[tasks.t]\nrun='touch ran'\n"
+    ));
+    let dir = fixture.dir.path();
+    servers::install_nats(&dir.join("bin"));
+    let ports = nats_ports(&json_result(&fixture.ok(&["compile", "--json"])));
+    let spawned = Instant::now();
+    let out = fixture.command(&["up", "--json"]).output().unwrap();
+    assert!(out.status.success(), "{}{}", json_result(&out), nats_diagnostics(&fixture, ports, spawned, &[]));
+    let _ = fs::remove_file(dir.join("installed"));
+    fs::write(dir.join("install-fail"), "mise ERROR failed to clone nats-server@ref:main\n").unwrap();
+    let out = fixture.command(&["--json", "run", "t"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(70), "{}", String::from_utf8_lossy(&out.stdout));
+    let cli = json_result(&out)["error"].clone();
+    let mcp = &fixture.mcp(&[("stack_run", json!({ "task": "t" }))], &[])[0];
+    assert_eq!(mcp["isError"], true, "{mcp}");
+    for (route, error) in [("cli", &cli), ("mcp", &mcp["structuredContent"]["error"])] {
+        assert_eq!(error["code"], "install_failed", "{route}: {error}");
+        assert!(error["details"].to_string().contains("failed to clone"), "{route}: mise's output: {error}");
+        let hint = error["hint"].as_str().unwrap();
+        assert_eq!(hint, "Read mise's output in details; fix the problem it shows, then run the same task command again.", "{route}");
+    }
+    assert_eq!(cli["hint"], mcp["structuredContent"]["error"]["hint"]);
+    assert!(!dir.join("app/ran").exists(), "the body never starts");
+    fixture.ok(&["down"]);
+}
+
+#[test]
+fn a_tasks_missing_pins_install_before_it_runs_and_a_warm_run_installs_nothing() {
     let (fixture, _) = artifact_fixture("[tasks.q]\nrun='jq --version'\n");
     let dir = fixture.dir.path();
     let _ = fs::remove_file(dir.join("app/.config/mise/mise.lock"));
@@ -7132,14 +7307,15 @@ fn a_tasks_missing_pins_install_from_its_copy_before_it_runs_and_a_warm_run_inst
     let data = json_result(&fixture.command(&["--json", "run", "q"]).output().unwrap())["data"].clone();
     assert_eq!(data["exit_code"], 0, "{data}");
     let calls: Vec<String> = mise_log(&fixture)[before..].lines().filter(|l| l.starts_with("install") || l.starts_with("run")).map(|l| l.trim().to_string()).collect();
-    // stack install's split, before the task starts: checked pins locked, the rest plain.
-    assert_eq!(calls, ["install --locked --yes --quiet jq rust", "install --yes --quiet npm:prettier uv", "run --skip-deps --no-timings q --"], "{data}");
-    // From the task's copy, with the lock rendered from stack.lock beside it.
+    // stack install's split, before the task starts: checked pins locked, the rest plain; the
+    // task itself never goes through mise.
+    assert_eq!(calls, ["install --locked --yes --quiet jq rust", "install --yes --quiet npm:prettier uv"], "{data}");
+    // From the project's own configuration, with the lock rendered from stack.lock beside it.
     let install_log = fs::read_to_string(dir.join("install.log")).unwrap();
-    assert!(install_log.lines().all(|l| l.contains("/task-config/")), "{install_log}");
+    assert!(install_log.lines().all(|l| l.starts_with("config=.config/mise/conf.d/stack.toml ")), "{install_log}");
     let expected = stack::artifacts::rendered(stack::lock::read(&dir.join("app")).unwrap().as_ref()).unwrap();
     assert_eq!(fs::read_to_string(dir.join("rendered-at-install")).unwrap(), expected);
-    assert!(!dir.join("app/.config/mise/mise.lock").exists(), "the project's files are not written");
+    assert_eq!(fs::read_to_string(dir.join("app/.config/mise/mise.lock")).unwrap(), expected);
     // Everything installed: only the installed query, beside the environment.
     for route in ["cli", "mcp"] {
         let before = mise_log(&fixture).len();
@@ -7148,36 +7324,32 @@ fn a_tasks_missing_pins_install_from_its_copy_before_it_runs_and_a_warm_run_inst
             _ => fixture.mcp(&[("stack_run", json!({ "task": "q" }))], &[])[0]["structuredContent"]["data"].clone(),
         };
         assert_eq!(data["exit_code"], 0, "{route}: {data}");
-        assert!(!mise_log(&fixture)[before..].lines().any(|l| l.starts_with("install") || l.starts_with("version")), "{route}");
+        assert!(!mise_log(&fixture)[before..].lines().any(|l| l.starts_with("install") || l.starts_with("version") || l.starts_with("run")), "{route}");
     }
 }
 
 #[test]
-fn a_cold_tasks_install_is_given_the_planned_env_its_copy_declares_and_nothing_else() {
-    // mise renders the copy's `{{ env["KEY"] }}` declarations while installing, as when running.
-    // A template is declared; a literal would be kept as written (and need no value).
-    let (fixture, _) = artifact_fixture("[env]\nTASK_ENV='{{ \"from-project\" }}'\n[tasks.q]\nrun='echo $TASK_ENV'\n");
+fn a_cold_tasks_install_loads_the_projects_configuration_and_the_task_gets_the_planned_env() {
+    let (fixture, _) = artifact_fixture("[env]\nTASK_ENV='{{ \"from-project\" }}'\n[tasks.q]\nrun='echo \"$TASK_ENV\"'\n");
     let dir = fixture.dir.path();
-    let routes = ["cli", "mcp", "terminal"];
-    for route in routes {
+    for route in ["cli", "mcp", "terminal"] {
         let _ = fs::remove_file(dir.join("installed"));
-        let _ = fs::remove_file(dir.join("install-env.log"));
-        fixture.set_env(&[("TASK_ENV", "from-project".into()), ("UNDECLARED", "not-for-install".into())]);
-        let ran = match route {
-            "cli" => json_result(&fixture.command(&["--json", "run", "q"]).output().unwrap())["data"]["exit_code"] == 0,
-            "mcp" => fixture.mcp(&[("stack_run", json!({ "task": "q" }))], &[])[0]["structuredContent"]["data"]["exit_code"] == 0,
-            _ => fixture.command(&["run", "q"]).output().unwrap().status.success(),
+        let _ = fs::remove_file(dir.join("install.log"));
+        fixture.set_env(&[("TASK_ENV", "from-project".into())]);
+        let stdout = match route {
+            "cli" => json_result(&fixture.command(&["--json", "run", "q"]).output().unwrap())["data"]["stdout"].as_str().unwrap().to_string(),
+            "mcp" => fixture.mcp(&[("stack_run", json!({ "task": "q" }))], &[])[0]["structuredContent"]["data"]["stdout"].as_str().unwrap().to_string(),
+            _ => String::from_utf8(fixture.command(&["run", "q"]).output().unwrap().stdout).unwrap(),
         };
-        assert!(ran, "{route}: {}", fs::read_to_string(dir.join("mise.log")).unwrap_or_default());
-        // Exactly the declared names, with the values planning read; nothing it did not declare.
-        let given = fs::read_to_string(dir.join("install-env.log")).unwrap();
-        assert!(given.lines().all(|l| l == "TASK_ENV=from-project") && !given.is_empty(), "{route}: {given}");
+        assert_eq!(stdout, "from-project\n", "{route}: {}", mise_log(&fixture));
+        let installs = fs::read_to_string(dir.join("install.log")).unwrap();
+        assert!(!installs.is_empty() && installs.lines().all(|l| l.starts_with("config=.config/mise/conf.d/stack.toml ")), "{route}: {installs}");
     }
 }
 
 #[test]
 fn a_task_whose_pins_mise_refuses_fails_with_stacks_remedy_before_it_runs() {
-    let (fixture, platform) = artifact_fixture("[tasks.q]\nrun='jq --version'\n");
+    let (fixture, platform) = artifact_fixture("[tasks.q]\nrun='touch \"$REVIEW_FIXTURE/q-ran\"; jq --version'\n");
     let dir = fixture.dir.path();
     let refusal = format!("mise ERROR Failed to install aqua:jqlang/jq@1.7.1: lockfile entry for jq@1.7.1 on {platform} locks https://example.invalid/jq: Checksum mismatch for file /tmp/x/jq:\nExpected: sha256:0bbe619e663e0de2c550be2fe0d240d076799d6f8a652b70fa04aea8a8362e8a\nActual:   sha256:11\nhint: GitHub's current digest for jq matches this download (asset updated t1, release published t2), so the expected checksum is out of date: the maintainer likely re-uploaded the asset. If you trust the new upload, update the checksum in mise.lock.\n");
     fs::write(dir.join("install-locked-fail"), &refusal).unwrap();
@@ -7196,33 +7368,13 @@ fn a_task_whose_pins_mise_refuses_fails_with_stacks_remedy_before_it_runs() {
     let text = format!("{}{}", String::from_utf8_lossy(&terminal.stdout), String::from_utf8_lossy(&terminal.stderr));
     assert!(text.contains("artifact_mismatch") || text.contains("does not match stack.lock"), "{text}");
     assert!(text.contains("stack compile --update") && !text.contains("mise.lock"), "{text}");
-    assert!(!mise_log(&fixture)[before..].contains("run --skip-deps"), "the task never started");
-}
-
-#[test]
-fn a_refused_cold_install_leaves_no_tracking_link_to_the_removed_task_copy() {
-    let (fixture, platform) = artifact_fixture("[tasks.q]\nrun='jq --version'\n");
-    let dir = fixture.dir.path();
-    fs::write(dir.join("install-locked-fail"), format!("mise ERROR Failed to install aqua:jqlang/jq@1.7.1: lockfile entry for jq@1.7.1 on {platform} locks https://example.invalid/jq: Checksum mismatch for file /tmp/x/jq:\nExpected: sha256:00\nActual:   sha256:11\n")).unwrap();
-    let state = dir.join("mise-state");
-    let tracked = state.join("tracked-configs");
-    fs::create_dir_all(&tracked).unwrap();
-    fs::write(dir.join("track-configs"), "").unwrap();
-    let project_config = dir.join("app/.config/mise/conf.d/stack.toml");
-    std::os::unix::fs::symlink(&project_config, tracked.join("project")).unwrap();
-    for route in ["cli", "terminal"] {
-        let mut command = fixture.command(&if route == "cli" { vec!["--json", "run", "q"] } else { vec!["run", "q"] });
-        let out = command.env("MISE_STATE_DIR", &state).output().unwrap();
-        assert!(!out.status.success(), "{route}");
-        assert!(fs::read_to_string(dir.join("install.log")).unwrap().contains("/task-config/"), "{route}: the install loaded the copy");
-        let left: Vec<_> = fs::read_dir(&tracked).unwrap().map(|e| e.unwrap().file_name()).collect();
-        assert_eq!(left, ["project"], "{route}: the refused install's link to its copy must go with it");
-    }
+    assert!(!dir.join("q-ran").exists(), "the task never started");
+    assert!(!mise_log(&fixture)[before..].lines().any(|l| l.starts_with("run")), "nothing goes through `mise run`");
 }
 
 #[test]
 fn a_stalled_cold_install_is_cut_short_by_the_runs_timeout_and_the_next_call_runs() {
-    let (fixture, _) = artifact_fixture("[tasks.q]\nrun='jq --version'\n");
+    let (fixture, _) = artifact_fixture("[tasks.q]\nrun='touch \"$REVIEW_FIXTURE/q-ran\"; jq --version'\n");
     let dir = fixture.dir.path();
     let stalled_ended = || {
         let pid: i32 = fs::read_to_string(dir.join("install-stalled-pid")).unwrap().trim().parse().unwrap();
@@ -7233,13 +7385,12 @@ fn a_stalled_cold_install_is_cut_short_by_the_runs_timeout_and_the_next_call_run
         }
         unsafe { libc::kill(pid, 0) != 0 }
     };
-    let ran = || fs::read_to_string(dir.join("mise.log")).unwrap().lines().filter(|l| l.starts_with("run --skip-deps")).count();
-    let task_configs = || fs::read_dir(dir.join("cache/task-config")).map(|d| d.count()).unwrap_or(0);
+    let ran = || dir.join("q-ran").exists();
     for route in ["cli", "terminal", "mcp"] {
         let _ = fs::remove_file(dir.join("installed"));
         let _ = fs::remove_file(dir.join("install-stalled-pid"));
         fs::write(dir.join("install-stall"), "30").unwrap();
-        let before = ran();
+        let _ = fs::remove_file(dir.join("q-ran"));
         let start = Instant::now();
         let error = match route {
             "cli" => {
@@ -7264,18 +7415,18 @@ fn a_stalled_cold_install_is_cut_short_by_the_runs_timeout_and_the_next_call_run
         assert_eq!(error["code"], "timed_out", "{route}: {error}");
         assert!(error["details"][0].get("cause").is_some(), "{route}: what was cut short: {error}");
         assert!(stalled_ended(), "{route}: the installer's group is killed");
-        assert_eq!(ran(), before, "{route}: the task never started");
-        assert_eq!(task_configs(), 0, "{route}: the task's copy is removed");
+        assert!(!ran(), "{route}: the task never started");
         // The project lock was released: a call without the stall installs and runs.
         fs::remove_file(dir.join("install-stall")).unwrap();
         let data = json_result(&fixture.command(&["--json", "run", "--timeout", "30s", "q"]).output().unwrap())["data"].clone();
         assert_eq!(data["exit_code"], 0, "{route}: {data}");
+        assert!(ran(), "{route}");
     }
 }
 
 #[test]
 fn a_tasks_own_output_is_returned_as_it_wrote_it_and_never_read_for_refusals() {
-    let fixture = Fixture::with_bundle("[bundle]\nname='test'\n[tasks.refused]\nrun='jq .'\n");
+    let fixture = Fixture::with_bundle("[bundle]\nname='test'\n[tasks.refused]\nrun='cat \"$REVIEW_FIXTURE/run-refusal\" >&2; exit 1'\n");
     let refusal = "mise ERROR Failed to install aqua:jqlang/jq@1.7.1: lockfile entry for jq@1.7.1 on macos-arm64 locks https://example.invalid/jq: Checksum mismatch for file /tmp/x/jq:\nExpected: sha256:00\nActual:   sha256:11\nhint: update the checksum in mise.lock.\n";
     fs::write(fixture.dir.path().join("run-refusal"), refusal).unwrap();
     for data in [

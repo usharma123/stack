@@ -121,8 +121,8 @@ the lease is kept and `owner_unknown` says
   wrapper exits promptly on the first signal), or the grace after a forwarded signal ends, Stack
   kills the command's primary process group while the direct child stays waitable and then sweeps
   visible live processes and thread groups still in that session, whatever secondary process
-  group they moved to, before returning; when a `mise run` task moves to a secondary group, Stack
-  sweeps that group as part of the session and reports whether cleanup was confirmed. Stack never
+  group they moved to, before returning; when a task, or anything it starts, moves to a secondary
+  group, Stack sweeps that group as part of the session and reports whether cleanup was confirmed. Stack never
   sends a numeric group signal to an unpinned secondary process group: on Linux each secondary
   process is signalled individually through a `pidfd` opened before its identity and session
   are rechecked, after verifying `/proc` matches this exact PID namespace (`/proc/self/stat`

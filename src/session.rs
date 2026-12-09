@@ -15,7 +15,6 @@ use crate::project::{self, Options, Report};
 use crate::provider::mise;
 use crate::supervisor::{self, DaemonStatus};
 use crate::provider::scratch;
-pub use crate::provider::task_config::TaskConfig;
 use crate::secrets::{self, Grant};
 use crate::source::Mode;
 use crate::state::{now, pid_alive, project_key, project_lock, read_json, write_json, SharedLock};
@@ -4570,9 +4569,10 @@ pub struct ExecPlan {
     pub secret_warnings: Vec<String>,
     /// Replaces granted values in captured output; empty without grants.
     pub redactor: crate::process::Redactor,
-    /// A task's copy of the provider configuration it was planned from, which `env` points
-    /// `mise run` at. Removed when the plan is dropped, after the command finishes.
-    pub task_config: Option<TaskConfig>,
+    /// A task's shebang body, written to a private file the plan runs (see
+    /// [`crate::runtime::task::Script`]). Removed when the plan is dropped, after the command
+    /// finishes.
+    pub task_script: Option<crate::runtime::task::Script>,
     /// Where the command runs; the project root when `None`.
     pub dir: Option<PathBuf>,
     /// The command's entry in the checkout's command registry (see `crate::commands`), removed
@@ -4913,21 +4913,22 @@ pub fn plan_env(ctx: &Ctx) -> Result<ExecPlan> {
     plan(ctx, Target::Command { cmd: &["sh".to_string()], require: &Require::Nothing, grant: &Grant::default(), register: false })
 }
 
-/// A declared task, planned with every service required. `mise run` keeps the provider's task
-/// semantics (templates, shebangs, argument passing); `--skip-deps` stops it from starting the
-/// task's daemons itself, since stack verifies them instead.
+/// A declared task, planned with every service required, whatever its `services` list. Its
+/// body runs as Stack's task runner builds it (see [`crate::runtime::task`]): in `sh` or as a
+/// shebang script, never through the provider.
 ///
 /// The task is granted exactly the secrets it declares, read from the same compile, under the
 /// same project lock, as the command and environment: a task edited while this invocation
 /// waits for the lock runs with its new definition's grant, never its old one.
 ///
-/// The lock is released before the task runs, and an ordinary compile may then rewrite the
-/// generated configuration. `mise run` therefore reads a copy taken under the lock (see
-/// [`TaskConfig`]): the plan runs the body, env and tool pins it was planned and granted for,
-/// whatever is compiled while it waits or runs. Pins that are not installed are installed from
-/// that copy before the task starts (see [`install_task_tools`]). Its `[env]` values are the ones planning read
-/// from the project's own file, not evaluated again against the copy, and they still take
-/// precedence over the environment a tool sets.
+/// The lock is released before the task runs, and an ordinary compile may then publish a new
+/// definition. Nothing the task runs is read after that: its body is in the plan's command (or
+/// its script file), its environment in the plan, and pins that were not installed are
+/// installed under the lock, against the stack.lock that compile validated (see
+/// [`install_task_tools`]), before any grant resolves. The plan runs the body, env, tool pins
+/// and grant it was planned with, whatever is compiled while it waits or runs. What the task
+/// itself reads is its own: its environment names the project's mise configuration, so a task
+/// that runs `mise exec` or `mise env` reads that configuration as it is then.
 pub fn plan_task(ctx: &Ctx, name: &str, args: &[String], captured: bool) -> Result<ExecPlan> {
     plan(ctx, Target::Task { name, args, captured })
 }
@@ -4989,7 +4990,7 @@ fn plan(ctx: &Ctx, target: Target<'_>) -> Result<ExecPlan> {
     // Planning a command writes only what it writes holding the project's write lock (the
     // compiled configuration and its trust, then the session's record of this execution), so
     // commands in one checkout plan side by side while nothing that changes the project runs.
-    // A task also writes its configuration copy and may install its tools: it plans alone.
+    // A task may install its missing pins, writing the provider's rendered lock: it plans alone.
     let shared = matches!(target, Target::Command { .. });
     let (_alone, _sharing) = if shared {
         (None, Some(crate::state::project_lock_shared(&ctx.state, &ctx.root, true)?))
@@ -5012,20 +5013,22 @@ fn plan(ctx: &Ctx, target: Target<'_>) -> Result<ExecPlan> {
     timings.mark("compile");
     let all = Require::All;
     let task_grant;
-    let task_cmd: Vec<String>;
+    let task_args: Vec<String>;
+    let mut task_program = None;
+    let mut task_script = None;
     let (cmd, require, grant, origin) = match target {
         Target::Command { cmd, require, grant, .. } => (cmd, require, grant, secrets::Origin::Command),
         Target::Task { name, args, captured } => {
             let task = declared_task(&report.stack, name)?;
-            task_cmd = ["mise", "run", "--skip-deps", "--no-timings", name, "--"]
-                .into_iter()
-                .map(String::from)
-                .chain(args.iter().cloned())
-                .collect();
+            // Built from this compile's definition, under the lock: a shebang body is written
+            // to its private file now, and removed with the plan.
+            let command = crate::runtime::task::command(&task.value.run, args, &ctx.cache)?;
+            task_program = Some(command.program);
+            task_args = command.args;
+            task_script = command.script;
             task_grant = Grant { keys: task.value.secrets.clone(), captured };
-            // `mise run` evaluates the provider config again and would restore the endpoints
-            // that are withheld from unverified services. Only a fully verified stack has none.
-            (task_cmd.as_slice(), &all, &task_grant, secrets::Origin::Task(name))
+            // Every service, whatever the task's `services` lists, as `stack run` promises.
+            (task_args.as_slice(), &all, &task_grant, secrets::Origin::Task(name))
         }
     };
     secrets::validate(&grant.keys, &report.stack, origin)?;
@@ -5043,8 +5046,7 @@ fn plan(ctx: &Ctx, target: Target<'_>) -> Result<ExecPlan> {
     // command (or anything it starts) would find whatever release is next on PATH. Asked while
     // the provider prepares the environment (or answered with it from Stack's cache), and
     // answered before anything runs on that PATH (identity probes included). A command is
-    // refused; a task's missing pins are installed from its configuration copy below, before
-    // it starts.
+    // refused; a task's missing pins are installed below, before it starts.
     let pins = provider_pins(&report);
     let trusted = mise::trust_once(&ctx.state, &ctx.root);
     // Written and trusted: from here the provider only reads the configuration, as other
@@ -5089,41 +5091,30 @@ fn plan(ctx: &Ctx, target: Target<'_>) -> Result<ExecPlan> {
             checks
         }
     };
-    // Under the lock, from what this compile wrote, with the provider lock rendered from the
-    // stack.lock it validated (never the project's rendered file, which may be missing or
-    // stale); removed if planning fails after this. The `[env]` values just read from the
-    // project's file stay authoritative: the copy declares each one the plan holds (not the
-    // provider selection stack sets itself) as the value the command inherits, so `mise run`
-    // neither evaluates it again against the copy nor lets a tool's environment replace it.
-    let selection = mise::config_env(&ctx.root);
-    let mut task_config = match target {
-        Target::Task { .. } => Some(TaskConfig::capture(
-            &ctx.root,
-            &ctx.cache,
-            artifacts::rendered(report.lock.as_ref()).as_deref(),
-            |key| env.get(key).filter(|_| !selection.contains_key(key)).cloned(),
-            || mise::shell_expands(&ctx.root),
-        )?),
-        Target::Command { .. } => None,
-    };
-    if let Some(config) = task_config.as_mut() {
-        install_task_tools(ctx, &report, config, &env, &selection, &missing)?;
-        // A pin's directory joins the provider's PATH only once it is installed, and a granted
-        // secret is resolved through the pinned fnox on that PATH: read the environment again
-        // after installing. The project's `[env]` values, which the copy declares, are the same.
-        if !missing.is_empty() {
-            env = provider_env(ctx, &report)?;
-            timings.mark("env");
-        }
-        // Set before secrets resolve, so no grant can replace them.
-        env.extend(config.env());
-    }
-
     let unavailable: Vec<Value> = checks
         .iter()
         .filter(|c| !c.ready && required.contains(&&c.service))
         .map(|c| json!({ "service": c.service, "reason": c.reason }))
         .collect();
+    // Under the lock, against what this compile wrote and the stack.lock it validated.
+    if let Target::Task { .. } = target {
+        // A `ref:` request is no pin, so nothing above asked about it; `mise run` installed
+        // one that was missing before a task started, and so does Stack, but not for a task
+        // refused below for a service that is down.
+        let mut missing = missing;
+        if unavailable.is_empty() {
+            missing.extend(scratch::not_installed(&ctx.cache, &ref_requests(&report))?);
+        }
+        if !missing.is_empty() {
+            install_task_tools(ctx, &report, &missing)?;
+            // A pin's directory joins the provider's PATH only once it is installed, and a
+            // granted secret is resolved through the pinned fnox on that PATH: read the
+            // environment again after installing.
+            env = provider_env(ctx, &report)?;
+            timings.mark("env");
+        }
+    }
+
     if !unavailable.is_empty() {
         return Err(StackError::new(
             "service_unavailable",
@@ -5191,22 +5182,22 @@ fn plan(ctx: &Ctx, target: Target<'_>) -> Result<ExecPlan> {
             env.insert(key.clone(), value.clone());
         }
     }
-    if let Some(config) = task_config.as_mut() {
-        config.track_with(|key| match env.get(key) {
-            Some(value) => Some(value.clone()),
-            None if removed.iter().any(|r| r == key) => None,
-            None => std::env::var(key).ok(),
-        });
-    }
-    let (head, args) = cmd
-        .split_first()
-        .ok_or_else(|| StackError::new("usage", "no command given"))?;
-    let program = which_in(env.get("PATH").map(String::as_str), head).ok_or_else(|| {
-        StackError::new(
-            "command_not_found",
-            format!("'{head}' is not on the stack's PATH"),
-        )
-    })?;
+    let (program, args) = match &task_program {
+        // A task runs in the project root: its shell is found from there.
+        Some(task) => (task.resolve(env.get("PATH").map(String::as_str), &ctx.root)?, cmd),
+        None => {
+            let (head, args) = cmd
+                .split_first()
+                .ok_or_else(|| StackError::new("usage", "no command given"))?;
+            let program = which_in(env.get("PATH").map(String::as_str), head).ok_or_else(|| {
+                StackError::new(
+                    "command_not_found",
+                    format!("'{head}' is not on the stack's PATH"),
+                )
+            })?;
+            (program, args)
+        }
+    };
 
     // Reserve execution before releasing the same lock used by GC. This closes the
     // verify/start race without holding an exclusive lock throughout a long command.
@@ -5289,7 +5280,7 @@ fn plan(ctx: &Ctx, target: Target<'_>) -> Result<ExecPlan> {
         secrets,
         secret_warnings,
         redactor,
-        task_config,
+        task_script,
         dir: None,
         command,
     })
@@ -5320,34 +5311,18 @@ fn refused_as_root(euid: u32, services: &IndexMap<String, Entry<Service>>) -> Re
         .with_detail(json!({ "services": refusing, "euid": 0 })))
 }
 
-/// Install a task's `missing` pins before it starts, so `mise run` has nothing to install.
-/// Run against the task's configuration copy and the lock beside it (rendered from the
-/// validated stack.lock), with `stack install`'s checks and split: the provider release, the
-/// artifact policy on this platform, then `mise install --locked` for pins checked or exempt
-/// here and plain `mise install` for the rest. A refused download is `artifact_mismatch` with
-/// stack's remedy, before the task runs, whether its output is captured or not; nothing here
-/// reads the task's own output. With every pin installed this asks nothing more of mise.
-///
-/// The copy declares its `[env]` variables as inherited, so the install is given the values
-/// `planned` (the environment planning read, before any grant resolves) holds for exactly
-/// those names; the variables that select the copy are set last and cannot be replaced.
-///
-/// The install's provider state directory is tracked before it runs, so a refused, failed or
-/// cut-short install leaves no link to the copy behind it (`selection` is the provider
-/// selection every mise command is given).
-fn install_task_tools(
-    ctx: &Ctx,
-    report: &Report,
-    config: &mut TaskConfig,
-    planned: &IndexMap<String, String>,
-    selection: &IndexMap<String, String>,
-    missing: &[scratch::Pin],
-) -> Result<()> {
-    if missing.is_empty() {
-        return Ok(());
-    }
+/// Install a task's `missing` pins before it starts, holding the project lock its plan holds.
+/// As `stack install` installs (see [`prepare_install`]): against the configuration this
+/// compile wrote and `.config/mise/mise.lock` rendered from the stack.lock it validated (never
+/// a rendered file left by an earlier compile), with the same checks and split: the provider
+/// release, the artifact policy on this platform, then `mise install --locked` for pins
+/// checked or exempt here and plain `mise install` for the rest. A refused download is
+/// `artifact_mismatch` with stack's remedy, before the task runs, whether its output is
+/// captured or not. Called only with missing pins, and before any grant is resolved: nothing
+/// granted reaches the install.
+fn install_task_tools(ctx: &Ctx, report: &Report, missing: &[scratch::Pin]) -> Result<()> {
     mise::require_in(&ctx.state, &ctx.root, &project::install_requirements(report))?;
-    let plan = install_plan(report)?;
+    let plan = prepare_install(ctx, report)?;
     let wanted = |tools: &[String]| -> Vec<String> { tools.iter().filter(|t| missing.iter().any(|p| &p.tool == *t)).cloned().collect() };
     let locked = wanted(&plan.partition.locked);
     let mut plain = wanted(&plan.partition.plain);
@@ -5356,24 +5331,37 @@ fn install_task_tools(
             plain.push(pin.tool.clone());
         }
     }
-    let mut overrides: Vec<(String, String)> =
-        config.declared().iter().filter_map(|key| Some((key.clone(), planned.get(key)?.clone()))).collect();
-    overrides.extend(config.env());
-    // What the install sees: the overrides, then the selection, then stack's own environment
-    // without the provider settings it does not pass on.
-    config.track_with(|key| match overrides.iter().rev().find(|(k, _)| k == key) {
-        Some((_, value)) => Some(value.clone()),
-        None if selection.contains_key(key) => selection.get(key).cloned(),
-        None if mise::inherited_config_keys().iter().any(|k| k == key) => None,
-        None => std::env::var(key).ok(),
-    });
+    // Whatever it installs changes what mise answers, as for `stack install`.
+    crate::provider::env_cache::forget(&ctx.state, &ctx.root);
     if !locked.is_empty() {
-        mise::install_tools_with(&ctx.root, &overrides, &locked, true)?;
+        mise::install_tools(&ctx.root, &locked, true)?;
     }
     if !plain.is_empty() {
-        mise::install_tools_with(&ctx.root, &overrides, &plain, false)?;
+        // A `ref:` request is installed here, before its task, and not by `stack install` (a
+        // preset's server is not among what it installs): running the task again is the retry.
+        let refs = plain.iter().any(|t| missing.iter().any(|p| &p.tool == t && p.spec.version.trim().starts_with("ref:")));
+        mise::install_tools(&ctx.root, &plain, false).map_err(|e| match e.code {
+            "install_failed" if refs => {
+                e.hint("Read mise's output in details; fix the problem it shows, then run the same task command again.")
+            }
+            _ => e,
+        })?;
     }
     Ok(())
+}
+
+/// The provider configuration's tools (see [`mise::provider_tools`]: the stack's `[tools]` and
+/// its presets' servers) whose version names a git ref (`ref:…`). They name no release, so
+/// stack.lock pins none, but mise installs them, and `mise run`, which tasks ran through until
+/// 0.1.28, did before a task started. `path:` and `system` name what is already on disk, and
+/// nothing installs them.
+fn ref_requests(report: &Report) -> Vec<scratch::Pin> {
+    let versions = report.lock.as_ref().map(mise::Versions::of).unwrap_or_default();
+    mise::provider_tools(&report.stack, &versions)
+        .into_iter()
+        .flat_map(|(tool, specs)| specs.into_iter().map(move |spec| scratch::Pin { tool: tool.clone(), spec }))
+        .filter(|pin| pin.spec.version.trim().starts_with("ref:"))
+        .collect()
 }
 
 /// `tools_not_installed` naming the pins mise does not report installed, if any. Nothing is
@@ -6896,6 +6884,42 @@ impl ExecPlan {
     pub fn record_spawn(&self) -> Option<crate::process::SpawnHook> {
         self.command.as_ref().map(commands::Registration::record_next_spawn)
     }
+
+    /// Start the planned command (run in `root` unless the plan names its own directory) with
+    /// `run`, given a command built from the plan and what is left of `timeout` (counted from
+    /// the call, as this thread's deadline counts it). A task's script the kernel calls busy is
+    /// started again, with a command built anew (see [`crate::runtime::task::retry_busy`]):
+    /// when the time runs out, or the call is cancelled, before it could be, that is
+    /// `timed_out` (`cancelled` without a timeout) and nothing ran (`raise` says how to give it
+    /// more time). Otherwise the outcome is `run`'s.
+    pub fn start<T>(
+        &self,
+        root: &Path,
+        timeout: Option<Duration>,
+        raise: &str,
+        mut run: impl FnMut(&mut Command, Option<Duration>) -> std::io::Result<T>,
+    ) -> Result<std::io::Result<T>> {
+        let budget = timeout.map(crate::process::bounded);
+        if self.task_script.is_none() {
+            return Ok(run(&mut self.command_in(root), budget));
+        }
+        crate::runtime::task::retry_busy(budget, |left| run(&mut self.command_in(root), left)).ok_or_else(|| match timeout {
+            Some(timeout) => not_started(timeout, raise),
+            None => StackError::new("cancelled", "stack was cancelled before the task's script could start; nothing ran"),
+        })
+    }
+
+    /// The planned command, not yet started. Stack's own environment is inherited as raw
+    /// bytes (`std::env::vars` panics on values that are not Unicode), less what the plan
+    /// removes, with the plan's on top.
+    fn command_in(&self, root: &Path) -> Command {
+        let mut command = Command::new(&self.program);
+        for var in &self.removed {
+            command.env_remove(var);
+        }
+        command.args(&self.args).envs(&self.env).current_dir(self.dir.as_deref().unwrap_or(root));
+        command
+    }
 }
 
 fn now_ms() -> u64 {
@@ -8142,6 +8166,77 @@ mod tests {
         assert_eq!(supervisor_lock(&dir.path().join("alias/state")), lock);
         assert_eq!(resolved(&dir.path().join("alias/state/sock")), fs::canonicalize(&real).unwrap().join("state/sock"));
         assert_ne!(supervisor_lock(&dir.path().join("other/state")), lock);
+    }
+
+    /// A plan that runs `/bin/true`, holding a task's script (written in `cache`) when `script`.
+    #[cfg(unix)]
+    fn plan_running(cache: &Path, script: bool) -> ExecPlan {
+        let task = crate::runtime::task::command(if script { "#!/bin/sh\ntrue" } else { "true" }, &[], cache).unwrap();
+        ExecPlan {
+            prepared: Vec::new(),
+            program: PathBuf::from("/bin/true"),
+            args: Vec::new(),
+            env: IndexMap::new(),
+            removed: Vec::new(),
+            checks: Vec::new(),
+            execution: None,
+            secrets: Vec::new(),
+            secret_warnings: Vec::new(),
+            redactor: Default::default(),
+            task_script: task.script,
+            dir: None,
+            command: None,
+        }
+    }
+
+    /// `start` with every spawn busy: the thread's deadline passes while the second one runs.
+    #[cfg(unix)]
+    #[test]
+    fn a_task_script_busy_until_its_deadline_is_timed_out_and_nothing_ran() {
+        let cache = tempfile::tempdir().unwrap();
+        let plan = plan_running(cache.path(), true);
+        let busy = || std::io::Error::from_raw_os_error(libc::ETXTBSY);
+        let _deadline = crate::process::deadline_scope(Some(Instant::now() + Duration::from_millis(200)));
+        let mut attempts = 0;
+        let e = plan
+            .start(cache.path(), Some(Duration::from_secs(1)), "raise --timeout", |_, _| {
+                attempts += 1;
+                if attempts == 2 {
+                    sleep(Duration::from_millis(300));
+                }
+                Err::<(), _>(busy())
+            })
+            .unwrap_err();
+        assert_eq!((e.code, attempts), ("timed_out", 2), "{e:?}");
+        assert!(e.message.contains("did not start within 1s; nothing ran"), "{e:?}");
+        assert!(e.hint.as_deref().unwrap().starts_with("raise --timeout"), "{e:?}");
+        drop(_deadline);
+        // The same run's own timeout, with no thread deadline.
+        let mut attempts = 0;
+        let e = plan
+            .start(cache.path(), Some(Duration::from_millis(100)), "raise timeout_secs", |_, _| {
+                attempts += 1;
+                sleep(Duration::from_millis(150));
+                Err::<(), _>(busy())
+            })
+            .unwrap_err();
+        assert_eq!((e.code, attempts), ("timed_out", 1), "{e:?}");
+        assert!(e.hint.as_deref().unwrap().starts_with("raise timeout_secs"), "{e:?}");
+        // Busy with time left on every attempt: the error itself, for the caller to report.
+        let mut attempts = 0;
+        let outcome = plan.start(cache.path(), Some(Duration::from_secs(60)), "raise --timeout", |_, _| {
+            attempts += 1;
+            Err::<(), _>(busy())
+        });
+        assert_eq!((outcome.unwrap().unwrap_err().raw_os_error(), attempts), (Some(libc::ETXTBSY), crate::runtime::task::BUSY_ATTEMPTS));
+        // A plan holding no script is never started again.
+        let plain = plan_running(cache.path(), false);
+        let mut attempts = 0;
+        let outcome = plain.start(cache.path(), Some(Duration::from_secs(60)), "raise --timeout", |_, _| {
+            attempts += 1;
+            Err::<(), _>(busy())
+        });
+        assert_eq!((outcome.unwrap().unwrap_err().raw_os_error(), attempts), (Some(libc::ETXTBSY), 1));
     }
 
     #[test]
