@@ -985,9 +985,81 @@ fn recorded_data_dir(ctx: &Ctx, service: &str) -> Option<PathBuf> {
     read_json::<Session>(&ctx.index_file()).ok().and_then(|s| s.services.get(service).and_then(|r| r.data_dir.clone())).map(PathBuf::from)
 }
 
-/// Whether `dir` is inside the old provider's state directory.
+/// Whether `dir`, wherever its links lead, is inside the old provider's state directory: both
+/// are compared as their canonical paths (see [`canonical`]), never as spelled.
 fn in_legacy_state(dir: &Path) -> bool {
-    supervisor::mise_state_dir().is_some_and(|state| dir.starts_with(&state))
+    supervisor::mise_state_dir().is_some_and(|state| canonical(dir).starts_with(canonical(&state)))
+}
+
+/// `path` with every link resolved, as far as it exists: the canonical path of its longest
+/// existing ancestor, followed by the components that do not exist yet.
+fn canonical(path: &Path) -> PathBuf {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut rest = Vec::new();
+    let mut at = path.as_path();
+    loop {
+        if let Ok(found) = fs::canonicalize(at) {
+            return rest.iter().rev().fold(found, |p, c| p.join(c));
+        }
+        match (at.parent(), at.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_os_string());
+                at = parent;
+            }
+            _ => return path,
+        }
+    }
+}
+
+/// The one rule every native writer of a preset's data directory goes through (`up`,
+/// `restart`, claiming, snapshot restores, `up --from-snapshot`): on the native runtime a
+/// directory inside the old provider's state directory ([`in_legacy_state`]) is never written,
+/// moved or removed, and the command refuses with `code`, saying where the data is and how to
+/// move it where Stack keeps it. `down --purge` and `gc --reclaim-data` keep such a directory
+/// through [`legacy_kept`]. Reads are not refused.
+pub(crate) fn writable_natively(ctx: &Ctx, code: &'static str, service: &str, dir: &Path, outcome: &str) -> Result<()> {
+    if !ctx.native() || !in_legacy_state(dir) {
+        return Ok(());
+    }
+    Err(legacy_refusal(code, service, dir, &supervisor::new_data_dir(&ctx.state, &ctx.root, service), outcome))
+}
+
+/// Why `down --purge` or `gc --reclaim-data` keeps `dir` on the native runtime, when it is
+/// inside the old provider's state directory (see [`writable_natively`]).
+fn legacy_kept(native: bool, dir: &Path) -> Option<String> {
+    (native && in_legacy_state(dir)).then(|| {
+        format!("data kept in {}: it is in the old provider's state directory, which Stack does not write to; remove it by hand if it is no longer needed", dir.display())
+    })
+}
+
+/// The refusal for data in the old provider's state directory at `old`, where Stack would keep
+/// it at `expected`. The hint's shell words are quoted, and moves the data to `expected` itself
+/// (into an empty directory there, never under it); when `expected` resolves into the old
+/// state directory too, it says so instead.
+fn legacy_refusal(code: &'static str, service: &str, old: &Path, expected: &Path, outcome: &str) -> StackError {
+    let quote = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', "'\\''"));
+    let error = StackError::new(
+        code,
+        format!("{service}: its existing data is in {}, the old provider's state directory, which Stack does not write to, so {outcome}", old.display()),
+    )
+    .with_detail(json!({ "service": service, "data": old, "expected": expected }));
+    if in_legacy_state(expected) {
+        return error.hint(format!(
+            "{} resolves into the old provider's state directory; set STACK_STATE_DIR to a directory outside it, or replace the link that leads there, then retry",
+            quote(expected)
+        ));
+    }
+    let make_room = if expected.is_dir() && !holds_data(expected) {
+        format!("rmdir {}", quote(expected))
+    } else {
+        format!("mkdir -p {}", quote(expected.parent().unwrap_or(expected)))
+    };
+    error.hint(format!(
+        "to keep the data, move it to where Stack keeps it: `{make_room} && mv {} {}`, then retry; to start with empty data, move or remove {}",
+        quote(old),
+        quote(expected),
+        quote(old)
+    ))
 }
 
 /// Whether `dir` holds anything (an unreadable directory counts as holding something).
@@ -1007,18 +1079,7 @@ fn legacy_data(ctx: &Ctx, report: &Report) -> Result<()> {
         let Some(dir) = dir.filter(|d| !holds_data(d)) else { continue };
         let old = recorded_data_dir(ctx, &name).filter(|d| in_legacy_state(d)).into_iter().chain(supervisor::legacy_data_dir(&ctx.root, &name)).find(|d| holds_data(d));
         if let Some(old) = old {
-            return Err(StackError::new(
-                "start_failed",
-                format!("{name}: its existing data is in {}, the old provider's state directory, which Stack does not write to, so {name} was not started", old.display()),
-            )
-            .hint(format!(
-                "to keep the data, move it to where Stack keeps it: `mkdir -p {} && mv {} {}`, then `stack up`; to start with empty data, move or remove {}",
-                dir.parent().unwrap_or(&dir).display(),
-                old.display(),
-                dir.display(),
-                old.display()
-            ))
-            .with_detail(json!({ "service": name, "data": old, "expected": dir })));
+            return Err(legacy_refusal("start_failed", &name, &old, &dir, &format!("{name} was not started")));
         }
     }
     Ok(())
@@ -1120,6 +1181,7 @@ fn service_specs(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, nat
                         .hint("use one of postgres, redis, cockroachdb, nats, spicedb, or give the service a `run` command")
                 })?;
                 let dir = data_dir_for(ctx, name);
+                writable_natively(ctx, "start_failed", name, &dir, &format!("{name} was not started"))?;
                 let pinned = report.versions.iter().find(|v| v.kind == "service" && v.name == *name).and_then(|v| v.resolved.as_deref());
                 // Its own pin's server first on its PATH, whatever other releases of the preset
                 // the stack installs.
@@ -1905,10 +1967,15 @@ fn claim_each(
     let project_at = crate::checkout::Recorded::of(&ctx.root);
     for daemon in statuses {
         let Some(dir) = daemon.data_dir.as_deref().map(PathBuf::from) else { continue };
-        let running = matches!(daemon.status.as_str(), "running" | "starting") || daemon.pid.is_some_and(pid_alive);
         if !report.stack.services.contains_key(&daemon.name) {
             continue;
         }
+        // A record naming the old provider's state directory is not this checkout's data
+        // directory on the native runtime: the one its service runs with is (see
+        // [`data_dir_for`]).
+        let dir = if ctx.native() && in_legacy_state(&dir) { data_dir_for(ctx, &daemon.name) } else { dir };
+        writable_natively(ctx, "start_failed", &daemon.name, &dir, &format!("{} was not started", daemon.name))?;
+        let running = matches!(daemon.status.as_str(), "running" | "starting") || daemon.pid.is_some_and(pid_alive);
         let marker = data_marker(&dir);
         let owner = data_owner(&dir);
         // Where this checkout's data is, so `gc` can find it once the checkout is deleted.
@@ -5917,7 +5984,11 @@ fn reclaim_deleted(state: &Path, remove_data: bool) -> Result<Vec<GcEntry>> {
         if !entry.checkout_gone() {
             continue;
         }
-        let (outcome, done) = reclaim_data(&entry, remove_data);
+        let native = matches!(crate::runtime::Mode::from_env(), Ok(crate::runtime::Mode::Native));
+        let (outcome, done) = match legacy_kept(native, &entry.dir) {
+            Some(kept) => (kept, false),
+            None => reclaim_data(&entry, remove_data),
+        };
         if done {
             settled.push(entry.clone());
         }
@@ -5980,7 +6051,10 @@ fn purge_locked(ctx: &Ctx) -> Result<PurgeReport> {
         if entry.project != ctx.root || token.as_deref() != Some(entry.checkout.as_str()) {
             continue;
         }
-        let (outcome, done) = reclaim_data(&entry, true);
+        let (outcome, done) = match legacy_kept(ctx.native(), &entry.dir) {
+            Some(kept) => (kept, false),
+            None => reclaim_data(&entry, true),
+        };
         data.push(PurgedData { service: entry.service.clone(), dir: entry.dir.clone(), outcome, kept: !done });
         if done {
             settled.push(entry);

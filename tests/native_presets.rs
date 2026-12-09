@@ -449,7 +449,8 @@ fn data_only_in_the_old_state_directory_is_refused_and_left_alone() {
         assert_eq!(e["code"], "start_failed", "{route}: {report}");
         let data = old.join("data/bus");
         assert_eq!(e["details"][0], json!({ "service": "bus", "data": data, "expected": new }), "{route}: {report}");
-        assert!(e["hint"].as_str().unwrap().contains(&format!("mv {} {}", data.display(), new.display())), "{route}: {report}");
+        let hint = format!("`mkdir -p '{}' && mv '{}' '{}'`", new.parent().unwrap().display(), data.display(), new.display());
+        assert!(e["hint"].as_str().unwrap().contains(&hint), "{route}: {report}");
         assert_eq!(tree(&old_state), before, "{route}: nothing in the old state directory changed");
         assert!(!new.exists() && !new.with_file_name("bus.stack-checkout").exists(), "{route}: nothing was claimed");
     }
@@ -458,8 +459,16 @@ fn data_only_in_the_old_state_directory_is_refused_and_left_alone() {
     }
     assert_eq!(cli["error"]["details"][0], mcp["error"]["details"][0]);
 
+    // With an empty directory where Stack keeps it, the move replaces it rather than nesting
+    // the data inside it.
+    fs::create_dir_all(&new).unwrap();
+    let report = json_of(&up(&mut f.sandbox.command_at(&f.repo, &["--json", "up"])));
+    let hint = format!("`rmdir '{}' && mv '{}' '{}'`", new.display(), old.join("data/bus").display(), new.display());
+    assert!(report["error"]["hint"].as_str().unwrap().contains(&hint), "{report}");
+    assert_eq!(tree(&old_state), before);
+
     // Moved where Stack keeps it, as the hint says, the data is Stack's.
-    fs::create_dir_all(new.parent().unwrap()).unwrap();
+    fs::remove_dir(&new).unwrap();
     fs::rename(old.join("data/bus"), &new).unwrap();
     let after = json_of(&up(&mut f.sandbox.command_at(&f.repo, &["--json", "up"])));
     // Past the guard: the stand-in has no server, so the preset's own version probe of the
@@ -637,4 +646,137 @@ fn a_presets_identity_client_comes_from_its_own_store_entry() {
     let said = cli["error"].to_string();
     assert!(said.contains(&format!("the store entry {} that cache runs has no bin/redis-cli", entry.display())), "{cli}");
     f.ok(&["--json", "down"]);
+}
+
+impl Fixture {
+    /// `args` run with `old` as the old provider's state directory.
+    fn with_old_state(&self, old: &Path, args: &[&str]) -> Value {
+        json_of(&self.sandbox.command_at(&self.repo, args).env("MISE_STATE_DIR", old).output().unwrap())
+    }
+}
+
+/// The old-state-directory cases below: a checkout whose `up` recorded its data directory, with
+/// a file in it, and the directory to give as the old provider's state directory so that the
+/// data is inside it.
+fn recorded_in_old_state() -> (Fixture, PathBuf, PathBuf) {
+    let f = Fixture::new(vec![valkey("cache", "8.1.12", "8")], CACHE);
+    f.ok(&["--json", "up"]);
+    let data = f.data_dir(&f.repo, "cache");
+    fs::write(data.join("dump.rdb"), b"seeded").unwrap();
+    let old = f.sandbox.state().join("data");
+    (f, data, old)
+}
+
+/// The refusal for data in the old provider's state directory at `data`.
+fn refused_old_state(report: &Value, code: &str, data: &Path) {
+    assert_eq!(report["error"]["code"], code, "{report}");
+    assert!(report["error"]["message"].as_str().unwrap().contains(&format!("its existing data is in {}, the old provider's state directory", data.display())), "{report}");
+}
+
+const KEPT_OLD_STATE: &str = "it is in the old provider's state directory, which Stack does not write to";
+
+/// `restart` stops the service, then refuses to start it on a data directory inside the old
+/// provider's state directory, which it leaves as it is.
+#[test]
+fn restart_leaves_data_in_the_old_state_directory_alone() {
+    let (f, data, old) = recorded_in_old_state();
+    let before = tree(&data);
+    refused_old_state(&f.with_old_state(&old, &["--json", "restart"]), "start_failed", &data);
+    assert_eq!(tree(&data), before);
+    f.sandbox.assert_untouched();
+}
+
+/// `snapshot restore` replaces nothing inside the old provider's state directory.
+#[test]
+fn snapshot_restore_leaves_data_in_the_old_state_directory_alone() {
+    let (f, data, old) = recorded_in_old_state();
+    f.ok(&["--json", "snapshot", "save", "seeded"]);
+    fs::write(data.join("dump.rdb"), b"changed").unwrap();
+    refused_old_state(&f.with_old_state(&old, &["--json", "snapshot", "restore", "seeded"]), "snapshot_failed", &data);
+    assert_eq!(fs::read(data.join("dump.rdb")).unwrap(), b"changed");
+    f.sandbox.assert_untouched();
+}
+
+/// `up --from-snapshot` restores nothing into a missing data directory (its marker kept) inside
+/// the old provider's state directory.
+#[test]
+fn up_from_snapshot_leaves_the_old_state_directory_alone() {
+    let (f, data, old) = recorded_in_old_state();
+    f.ok(&["--json", "snapshot", "save", "seeded"]);
+    f.ok(&["--json", "down"]);
+    fs::remove_dir_all(&data).unwrap();
+    let report = f.with_old_state(&old, &["--json", "up", "--from-snapshot", "seeded"]);
+    refused_old_state(&report, "start_failed", &data);
+    assert!(!data.exists(), "{report}");
+    f.sandbox.assert_untouched();
+}
+
+/// `down --purge` stops the services and keeps a data directory inside the old provider's state
+/// directory, saying why.
+#[test]
+fn down_purge_keeps_data_in_the_old_state_directory() {
+    let (f, data, old) = recorded_in_old_state();
+    let before = tree(&data);
+    let report = f.with_old_state(&old, &["--json", "down", "--purge"]);
+    assert!(report.to_string().contains(KEPT_OLD_STATE), "{report}");
+    assert_eq!(tree(&data), before);
+    f.sandbox.assert_untouched();
+}
+
+/// `gc --reclaim-data` keeps a deleted checkout's data directory inside the old provider's
+/// state directory, saying why.
+#[test]
+fn gc_reclaim_data_keeps_data_in_the_old_state_directory() {
+    let (f, data, old) = recorded_in_old_state();
+    f.ok(&["--json", "down"]);
+    let before = tree(&data);
+    fs::remove_dir_all(&f.repo).unwrap();
+    let report = json_of(&f.sandbox.command_at(f.sandbox.work(), &["--json", "gc", "--reclaim-data"]).env("MISE_STATE_DIR", &old).output().unwrap());
+    assert!(report.to_string().contains(KEPT_OLD_STATE), "{report}");
+    assert_eq!(tree(&data), before);
+    f.sandbox.assert_untouched();
+}
+
+/// A supervisor record naming a directory in the old provider's state directory, once the data
+/// is where Stack keeps it, is not claimed: `up` runs on Stack's directory and writes nothing
+/// beside the old one.
+#[test]
+fn a_record_naming_the_old_state_directory_is_not_claimed() {
+    let f = Fixture::new(vec![valkey("cache", "8.1.12", "8")], CACHE);
+    f.ok(&["--json", "up"]);
+    f.ok(&["--json", "down"]);
+    let data = f.data_dir(&f.repo, "cache");
+    let old_state = f.sandbox.work().join("old-state");
+    let old = old_state.join("daemons/0123abcd/data/cache");
+    fs::create_dir_all(&old).unwrap();
+    fs::write(old.join("dump.rdb"), b"old").unwrap();
+    let state_file = stack::supervisor::dir(&f.sandbox.state(), &f.repo).join("state.json");
+    let mut state: Value = serde_json::from_slice(&fs::read(&state_file).unwrap()).unwrap();
+    state["services"]["cache"]["data_dir"] = json!(old);
+    fs::write(&state_file, state.to_string()).unwrap();
+    let before = tree(&old_state);
+
+    let up = f.with_old_state(&old_state, &["--json", "up"]);
+    assert_eq!(up["ok"], true, "{up}");
+    assert_eq!(tree(&old_state), before, "nothing in the old state directory changed");
+    assert_eq!(fs::read_to_string(data.join(".stack-daemon-version")).unwrap(), "redis:valkey-8");
+    f.ok(&["--json", "down"]);
+}
+
+/// The old state directory is compared by where paths lead, not how they are spelled: with
+/// Stack's data directory a link into it, `up` refuses, names the link, and writes nothing there.
+#[test]
+fn a_data_directory_linked_into_the_old_state_directory_is_refused() {
+    let f = Fixture::new(vec![valkey("cache", "8.1.12", "8")], CACHE);
+    let old_state = f.sandbox.work().join("old-state");
+    fs::create_dir_all(old_state.join("elsewhere")).unwrap();
+    let _ = fs::remove_dir_all(f.sandbox.state().join("data"));
+    std::os::unix::fs::symlink(old_state.join("elsewhere"), f.sandbox.state().join("data")).unwrap();
+    let before = tree(&old_state);
+    let up = f.with_old_state(&old_state, &["--json", "up"]);
+    assert_eq!(up["error"]["code"], "start_failed", "{up}");
+    let expected = f.data_dir(&f.repo, "cache");
+    assert!(up["error"]["hint"].as_str().unwrap().contains(&format!("'{}' resolves into the old provider's state directory", expected.display())), "{up}");
+    assert_eq!(tree(&old_state), before, "nothing in the old state directory changed");
+    f.sandbox.assert_untouched();
 }
