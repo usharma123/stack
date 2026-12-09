@@ -752,6 +752,8 @@ thread_local! {
     /// Tests only: stop a sync right after its first relink's rename, before the registry is
     /// updated, as a sync killed there would.
     static STOP_AFTER_RELINK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Tests only: stop a sync right after it records its plan, before it links anything.
+    static STOP_AFTER_RECORD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 const REGISTRY_VERSION: u32 = 1;
@@ -808,6 +810,13 @@ pub fn sync(root: &Path, dir: &Path, discovery: &Discovery) -> SyncReport {
     // unowned. A record whose link does not appear is dropped on the next sync. Each relink's
     // new target is recorded as pending for the same reason.
     let mut planned = registry.links.clone();
+    // A link an interrupted relink left at its pending target is recorded as owned there
+    // before that pending record is replaced, so this sync can be interrupted too.
+    for (name, target) in &registry.pending {
+        if std::fs::read_link(path.join(name)).ok().as_ref() == Some(target) {
+            planned.insert(name.clone(), target.clone());
+        }
+    }
     let mut pending = BTreeMap::new();
     for (name, (_, target)) in &targets {
         let link = path.join(name);
@@ -829,6 +838,10 @@ pub fn sync(root: &Path, dir: &Path, discovery: &Discovery) -> SyncReport {
             report.warn("skills_failed", message);
             return report;
         }
+    }
+    #[cfg(test)]
+    if STOP_AFTER_RECORD.with(std::cell::Cell::get) {
+        return report;
     }
     let mut owned: BTreeMap<String, PathBuf> = BTreeMap::new();
     for (name, (skill, target)) in &targets {
@@ -1446,6 +1459,29 @@ mod tests {
         assert_eq!(names(&r.pruned), ["a"], "{r:?}");
         assert!(std::fs::symlink_metadata(&link).is_err());
         assert!(!p.root.join(dir).join(REGISTRY).exists());
+    }
+
+    #[test]
+    fn recovering_an_interrupted_relink_can_itself_be_interrupted() {
+        let p = project();
+        let dir = Path::new("skills");
+        let link = p.root.join("skills/a");
+        let one = |target: &str| discovery(vec![available("t", "a", &p.store.join(target), "project")]);
+        sync(&p.root, dir, &one("a"));
+        STOP_AFTER_RELINK.with(|s| s.set(true));
+        sync(&p.root, dir, &one("b"));
+        STOP_AFTER_RELINK.with(|s| s.set(false));
+        // The recovering sync stops right after it records its plan.
+        STOP_AFTER_RECORD.with(|s| s.set(true));
+        sync(&p.root, dir, &one("b"));
+        STOP_AFTER_RECORD.with(|s| s.set(false));
+        assert_eq!(std::fs::read_link(&link).unwrap(), p.store.join("b"));
+        let left = read_registry(&p.root.join(dir)).unwrap();
+        assert_eq!(left.links.get("a"), Some(&p.store.join("b")), "the link's own target stays recorded: {:?}", left.pending);
+        // Still stack's: it is pruned when the skill goes away.
+        let r = sync(&p.root, dir, &discovery(vec![]));
+        assert_eq!(names(&r.pruned), ["a"], "{r:?}");
+        assert!(std::fs::symlink_metadata(&link).is_err());
     }
 
     #[test]
