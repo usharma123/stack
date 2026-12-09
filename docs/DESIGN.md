@@ -2,20 +2,21 @@
 
 Evidence for these decisions is in [eval/REPORT.md](../eval/REPORT.md).
 
-## What stack owns, and what it borrows
+## What stack owns
 
 | Layer | Owner |
 |---|---|
-| Installing tools | mise (provider) |
+| Resolving, downloading, verifying and installing tools | **stack** (its catalog and a machine-wide store) |
 | Supervising service processes | **stack** (one supervisor process per checkout) |
 | Bundle format, composition, conflict rules, files, distribution, locking | **stack** |
 | Sessions: one record of a running instance, verified endpoints, ownership | **stack** |
 | Agent interface: JSON, structured errors, refusing on stale state | **stack** |
 
-Providers sit behind `src/provider/`. A bundle never names a provider, so replacing one must not
-change what a bundle means. Stack 0.1.23 and earlier ran services under Pitchfork through
-`mise daemons`; Stack now runs them itself (`src/supervisor.rs`), and keeps only what stopping
-services such a release started under Pitchfork needs.
+Stack 0.1 installed tools through an external tool manager and, through 0.1.23, ran services
+under an external supervisor. Since 0.2.0 Stack does both itself (`src/runtime/` and
+`src/supervisor.rs`) and depends on no other tool at run time. A bundle never named either, so
+the change did not change what a bundle means. What Stack still reads of 0.1 machine state is
+listed under [compatibility with 0.1](#compatibility-with-01).
 
 ## Objects
 
@@ -43,48 +44,69 @@ resolve a conflict or replace a value, and every override is reported with what 
 
 ## Versions
 
-`stack.lock` version 3 records `[[tool]]` and `[[service]]` entries (as version 2 did) and
-embeds mise's artifact lock under `[provider_lock]` (see below). The entries are: `name`, `requested` (as
-composed), `resolved` (an exact release), `resolved_on` (the platform that resolved it) and, for
-services, the provider `tool` the preset installs. Resolution is `mise latest <tool>@<request>`,
-run outside any project so project configuration cannot change what a request means; empty
-output (mise's answer when no release matches) is an error, not a version.
+`stack.lock` version 4 (`src/runtime/lock.rs`) pins each bundle as before, and every tool and
+preset service to an exact release and, for each locked platform, to the exact bytes Stack
+downloads for it. A `[[tool]]` or `[[service]]` row has `name`, `kind` (`catalog`, `artifact`,
+`system` or `path`), `requested` (as composed), `resolved`, the `platforms` it was resolved for,
+and per platform a `[[...target]]` with the `bin` directories that go on `PATH`, optional
+`skills_dir` and `env` templates, and its artifacts (`url`, `sha256`, `size`, `format`, `strip`,
+`checksum = "upstream" | "computed"`). A service row names the catalog `tool` its preset runs; an
+artifact row carries its declaration (`github` or `url`, `asset`, `strip`, `bin`) and, for
+`github`, the release `tag`. A listed platform without a target is a recorded miss: the
+upstream publishes no build. The text is canonical (rows sorted by name, fields in a fixed
+order), carries no machine's name, and is the same whichever machine wrote it; `written_by`
+records the release that last wrote it and is not part of what it pins.
 
-- Ordinary `compile` keeps a pin while its request is unchanged and resolves only new or changed
-  requests; removed requests drop out. `--update` resolves every request and reports `moved_from`.
-- Locked mode (`compile --locked`, `inspect` once a lock exists, `up`, `exec`, `status`) never
-  resolves: a missing, stale or extra pin is `lock_outdated`. `inspect` and `doctor` without a
-  lock report `resolved: null` rather than contacting a release source.
-- Resolution failures (`resolve_failed`) leave stack.lock and the provider config untouched.
-- One exact version applies to every platform. If a platform lacks that release, installing
-  fails there (`install_failed`); stack does not resolve differently per machine.
-- Stack adds no provider tool. A lock Stack 0.1.23 or earlier wrote pins Pitchfork for a stack
-  with services: locked operations read it without that pin (and its `[provider_lock]`
-  entries), and the next `compile` writes the lock without them; a project that names
-  `tools.pitchfork` itself keeps it. The session's configuration digest leaves that pin out
-  too, so a session started before the lock was rewritten stays current after it. Stack 0.1.23
-  rejects a lock rewritten this way (`lock_outdated`): going back to it means `compile` with it
-  first, which pins Pitchfork again.
-- Preset mappings (mise 2026.9.18) are postgres → postgres, redis → redis,
-  cockroachdb → cockroach, nats → nats-server and spicedb → spicedb. An omitted service
-  version becomes a `latest` request, resolved and pinned once. Unknown presets fail in
-  locked mode. Nonrelease requests remain explicitly warned exceptions.
-- Reused release pins are validated offline with provider-specific version shapes. Floating,
-  empty and nonrelease values cannot replace an exact pin. `--update` can repair invalid pins.
-- Stack isolates mise config selection for resolution, installation, daemons and nested exec.
-  Only its generated file is loaded; parent/global/project aliases are excluded.
-- Version 1 locks are read for migration only. `compile` rewrites them keeping every
-  bundle pin; locked operations refuse them. Moving a running session from a range to its exact
-  release is a configuration change, so the next `up` restarts it. Within a major version
-  (`17` → `17.11`, `8` → `8.10.2`) the presets reuse existing data; this was checked on macOS
-  with mise 2026.9.18.
-- An exact version is not an artifact checksum. `[provider_lock]` is mise's `mise.lock`
-  embedded verbatim, matched to pins by tool name and version. `compile` locks only the pins
-  that need entries, in a scratch root, and merges the result: committed values change only
-  under `--update`, every difference is reported, and shared conda records are merged per
-  package. Locked operations render `.config/mise/mise.lock` from stack.lock and install with
-  `mise install --locked` where coverage allows. Version 2 locks stay valid under
-  `best-effort`. See [Artifact checksums](user/commands.md#artifact-checksums).
+Resolution (`src/runtime/resolve.rs`, `src/runtime/catalog/`) maps a request and a set of
+platforms to rows. Recipes never call the GitHub API: releases are listed from upstream indexes
+(nodejs.org, go.dev, static.rust-lang.org, CockroachDB's release data), from a repository's tags
+as Git serves them over HTTPS, or from the redirect of `releases/latest`. Checksums come from the
+files and indexes upstreams publish; only where none exists (pnpm, verified artifacts) does Stack
+download the file and hash it itself. PostgreSQL and Valkey are Stack's own builds, released from
+`usharma123/stack-binaries`, whose versions come only from its tags (`postgres-<major>.<minor>`,
+`valkey-8.1.<patch>`), each asset with a `.sha256` beside it.
+
+- Ordinary `compile` keeps a pin byte for byte while its request is unchanged and resolves only
+  new or changed requests; removed requests drop out. `--update` resolves every request and
+  reports `moved_from`.
+- Locked mode (`compile --locked`, `inspect` once a lock exists, `install`, `up`, `exec`, `run`,
+  `status`) never resolves, writes the lock or uses the network: a missing, stale or extra pin,
+  or a platform the lock was never resolved for (a `[lock] platforms` entry or this machine's
+  key), is `lock_outdated`; a lock above version 4 or one failing its checks is `lock_invalid`.
+- Resolution failures (`resolve_failed`) leave stack.lock untouched.
+- One exact version applies to every platform. A machine whose platform is a recorded miss
+  cannot install that pin (`artifact_unlocked`); stack does not resolve differently per machine
+  and installs only verified builds.
+- Preset mappings are postgres → postgres, redis → valkey, cockroachdb → cockroach, nats →
+  nats-server and spicedb → spicedb. The `redis` preset accepts only `latest`, `7`, `8` or no
+  version, all meaning the newest Valkey 8.1 release; postgres accepts `latest`, a major or an
+  exact `major.minor`. An omitted service version becomes a `latest` request, resolved and
+  pinned once. Unknown presets fail.
+- Requests the runtime cannot honour fail at compile, before anything is resolved: a
+  backend-qualified tool name or an uncatalogued tool without `github` or `url` is
+  `tool_unsupported`; a `ref:`, `prefix:` or `sub-<n>:` selector, or any option key, is
+  `invalid_tool`. `system` and `path:` are accepted for any name and verify nothing.
+- Versions 1 to 3 are read for migration only. An ordinary `compile` rewrites them as version 4
+  in one write, keeping every bundle pin and each unchanged request's exact release; a release
+  the catalog cannot provide fails `resolve_failed` and leaves the file as it is, so a
+  migration never moves a version. Locked operations refuse them with `lock_outdated`. Within a
+  major version the presets reuse existing data.
+- Every artifact is checked against its recorded size and SHA-256 while it downloads, before
+  anything is unpacked. See [Artifact checksums](user/commands.md#artifact-checksums).
+
+## Store
+
+`$STACK_DATA_DIR/store/<tool>/<version>/<platform>-<key16>/` holds one installed entry
+(`src/runtime/store.rs`). `key16` starts a SHA-256 over the store format and everything that
+shapes the entry (tool, version, platform, the `bin` paths, and every artifact field that
+changes what is unpacked), so an entry built for one lock row is never found for another. An
+install takes the entry's lock, builds in a hidden sibling, makes everything read-only
+(`0o555`/`0o444`), writes a manifest of every path (type, mode, size, SHA-256, link) and a
+receipt, then renames it into place and seals the top directory. A reader sees no entry or a
+whole sealed one; an unsealed entry is refused. A lookup checks the receipt and the top
+directory; `verify` compares the whole tree with the manifest. A command running from an entry
+holds a shared lease beside it; `gc` removes only entries that no lock of a checkout still on
+disk references, unused for 14 days, whose lease and lock it can take without waiting.
 
 ## Runtime contract
 
@@ -116,7 +138,7 @@ output (mise's answer when no release matches) is an error, not a version.
   bundle lock and the assigned ports. Tasks change what `run` runs, never a service, so editing
   one keeps the session; a fingerprint recorded before tasks were left out, which still matches
   the configuration with its tasks, is accepted too. `status` reports a change as stale; `exec` withholds service endpoints until
-  `up` stops the previous owned instance and verifies the new configuration. Provider data-version checks
+  `up` stops the previous owned instance and verifies the new configuration. Preset data-version checks
   remain in force: incompatible version changes fail explicitly and preserve the data, rather
   than silently reusing the old process or resetting the database.
 - **Verification** happens on every `exec` and `status`, not from the record: supervisor state,
@@ -160,45 +182,18 @@ output (mise's answer when no release matches) is an error, not a version.
   databases, passwords) are removed. `STACK_UNVERIFIED` lists affected services, and is
   removed when every service verifies, so a list the caller carried (from an earlier `stack
   env`) never reaches a command. `--require` turns this into a refusal to run.
-- **Provider environment.** `exec`, `run`, `env`, `status` and `up` need `mise env --json` and
-  whether every pin is installed (`mise ls --json` in a scratch root). Stack keeps the two
-  answers together in `$STACK_STATE_DIR/projects/<checkout key>.provider-env.json` (mode 0600,
-  replaced atomically, the last 8 written, by key; a hit does not move an answer up) and uses
-  them instead of starting mise while nothing they depend on changed
-  (`src/provider/env_cache.rs`). The key is the mise binary (the first `mise` on PATH, links
-  resolved, by path, device, inode, size and modification and change times; a script that runs
-  another file, or an empty or relative PATH entry at or before it, which mise started in the
-  checkout would resolve there, means no key), mise's whole environment as Stack starts it, the
-  checkout's path, the generated configuration and rendered lock by content, whether
-  `.stack/provider-config` is absent or a real empty directory (anything in it, or a link,
-  means no key: settings there can make mise read files nothing covers), and the pins. Each
-  pin's install directory as mise reported it, and the tool directory above it, must be real
-  directories (a link's target could change unseen) and are recorded with every entry directly
-  inside them (name, kind, device, inode, size, times), which must be unchanged. mise's
-  `incomplete` marker (`$MISE_CACHE_DIR/<tool>/<version>/incomplete`) is not recorded: mise
-  replaces the install directory whenever it sets one, which the record sees. An answer is
-  kept only when every pin was installed; when the configuration has no template syntax and no
-  `$` in an `[env]` value; when every configured tool is a pin whose locked backend is not a
-  plugin (asdf, vfox, or one Stack does not know); when every variable mise returned is the
-  configuration's own value or lies under an install directory and every `PATH` entry is the
-  caller's, an install's or a declared `_.path`; when the key was the same after asking; and
-  when every recorded entry last changed at least 2 seconds before mise was asked. The
-  configuration checks run before mise is asked, so a question whose answer would never be
-  kept asks only what the caller needs. The file is used as read: like the session and port
-  records, `$STACK_STATE_DIR` is trusted, and whatever can write it can set the PATH of later
-  commands. Under
-  Stack's isolation mise reads no other configuration file (`mise.toml`, `.mise.toml`,
-  `.tool-versions`, other `conf.d` files and the isolated directory's `config.toml` or
-  `conf.d` were checked against mise 2026.10.3). Anything else asks mise, as before. An install
-  that runs, `down --purge` and `gc` of a deleted checkout drop the file. Any change to mise's
-  environment is another key, so a caller that changes a variable on every call (hyperfine's
-  `HYPERFINE_RANDOMIZED_ENVIRONMENT_OFFSET`) always asks mise. The release `mise version`
-  printed is recorded the same way for the binary it came from (`mise-version.json`), and `up`,
-  `install` and `restart` trust the generated configuration once per content, as `exec`
-  already did (trusting it again before an install that does run).
-- **Secret grants.** Stack resolves grants itself rather than using mise's native task
-  secrets, because `exec` computes the environment with `mise env --json` and runs the program
-  itself, so a mise-side grant would not reach it. Names are checked at compile and plan time
+- **Environment.** A command's environment is composed in process (`src/runtime/env.rs`)
+  from the composed manifest, the lock and the store entries of this machine's targets, with no
+  subprocess and no cache. `PATH` comes from the manifest, never the lock: bundle `paths.bin`
+  in `[[use]]` order, then `[tools]` in composed order (a store entry's `bin` directories, a
+  `path:` tool's `<dir>/bin` or `<dir>`, nothing for `system`), then preset services' tools,
+  then the caller's `PATH`, each directory once. Variables, lowest precedence first: each tool's
+  own (its target's `env`, `{entry}` and `{state}` expanded), the implicit Python variables,
+  service connection variables, identity tokens, then the stack's explicit `[env]`. Session
+  markers, withholding and secrets are applied on top. `exec` requires every pinned entry to be
+  in the store (`tools_not_installed` otherwise) rather than run what `PATH` holds.
+- **Secret grants.** Stack resolves grants itself, because it composes every command's
+  environment and runs the program itself. Names are checked at compile and plan time
   against service endpoints, `[env]` and reserved variables. After verification, stack runs the
   pinned `fnox` twice (`--describe`, then `--keys`), bounded in time and output, validates the
   whole answer before applying it, and never forwards what fnox printed. Captured output passes
@@ -257,9 +252,8 @@ output (mise's answer when no release matches) is an error, not a version.
     `down` or a supervisor's recovery); one that cannot be written refuses the command.
     `status` lists the live entries and reads no environment.
   - *Mark*: `STACK_COMMAND_MARK`, a hash of the identity, set on every registered command,
-    inherited by what it starts, rejected in `[env]`, and stripped from the provider's
-    environment wherever Stack reads it (`provider_env`, so services, `exec`, `env`, `status`),
-    and from every service environment. `down` searches environments for it until two passes
+    inherited by what it starts, rejected in `[env]`, and removed from every service
+    environment. `down` searches environments for it until two passes
     agree (at most 5).
   - *Token*: a process carrying the checkout's service token that is exempt (below) is always
     reported: another checkout's with `another_checkout`, a coordinator without its PID in the
@@ -279,7 +273,7 @@ output (mise's answer when no release matches) is an error, not a version.
   whose command is not recorded yet. Not found or not promised: listed under "commands still
   running" in docs/user/commands.md, among them a command a live service starts in its own
   process group, which the supervisor stops with that group.
-- **Data.** Stack (as mise did) keeps a preset's data under a directory keyed by the project's path alone,
+- **Data.** Stack keeps a preset's data under a directory keyed by the project's path alone,
   so a checkout recreated at a path would find its predecessor's databases. Before starting,
   `up` writes the checkout token (see *Checkout token*) to `<data dir>.stack-checkout`. Data
   marked for another checkout is moved, with its marker, to `<data dir>.replaced-<unix time>`
@@ -324,13 +318,12 @@ output (mise's answer when no release matches) is an error, not a version.
   process start time, process group, port, data directory and how it last ended. Each service is
   spawned directly (a `run` command through `/bin/sh -c`) in a session and process group of its
   own, with signal dispositions reset, its environment exactly the spec's: what the command that
-  started it inherited (without `STACK_*` and mise's own selection variables), the preset's
-  locale, `STACK_CHECKOUT_TOKEN`, `$PORT`, then the provider's environment (`mise env --json`),
-  which wins. Its output goes through a pipe the supervisor drains into `logs/<service>.log`,
+  started it inherited (without `STACK_*`), the preset's locale, `STACK_CHECKOUT_TOKEN`,
+  `$PORT`, then the stack's composed environment (see *Environment*), which wins. Its output goes through a pipe the supervisor drains into `logs/<service>.log`,
   each line stamped with the millisecond it was read; logs rotate at 16 MiB. A service is
   `starting` until its readiness passes (its `ready_cmd`, run through `sh` from its PATH and
   bounded at 5 seconds per try, else its `ready_port`, else for Postgres and Redis the assigned
-  port, for other presets the check mise's preset ran; a service without any is running once
+  port, for other presets their own readiness check; a service without any is running once
   spawned), then `running`. `depends_on` orders starts in waves: each wave is one spec change
   that starts its services together, and the next wave is written only once Stack verified the
   wave and its declared readiness passed. A service that exits on its own is `failed` and stays
@@ -340,34 +333,37 @@ output (mise's answer when no release matches) is an error, not a version.
   `start_failed`, its exit and last lines in the details. Listing what runs (`status`, `exec`,
   `ps` through records, every check of `up`) is a read of `state.json` and a start-time check
   of each pid: no process is started for it.
-- **Presets.** Stack runs the presets mise 2026.10.3 defined, as it ran them, so data they
-  initialised keeps working: `stack __preset <preset> <data dir> <port> <pinned version>
+- **Presets.** Stack runs five presets, with the data layout Stack 0.1's presets used, so data
+  they initialised keeps working: `stack __preset <preset> <data dir> <port> <pinned version>
   [<role>=<port>...] [templates=<dir>]` initialises the data directory when it is empty or missing and then
   becomes the server. Each preset service runs its own pinned release: its PATH starts with
-  mise's install directory for that tool and version (`installs/<tool>/<version>/bin`), so two
+  the `bin` directory of that release's store entry, so two
   services pinned to different releases of one tool each get theirs, and the server's full
   version, not only its major, must be the pinned one before anything is initialised.
   Postgres: a clone of the template for its server and environment (see *Postgres
   templates*), or else `initdb -D <tmp> -U postgres --auth=trust`, into a sibling
   `.stack-init-*` directory renamed into place, then `postgres -D <dir> -p <port> -h 127.0.0.1
-  -k ""`, stopped with `SIGINT`. Redis: `redis-server --bind 127.0.0.1 --port <port> --dir <dir> --appendonly yes`.
-  CockroachDB, NATS and SpiceDB: mise's arguments, except that their secondary ports (mise's
-  fixed 8080, 8222, 8443 and 9090) are reserved per checkout in the port registry, as
+  -k ""`, stopped with `SIGINT`. Redis: Valkey 8.1, through the `redis-server` name its build
+  keeps, `redis-server --bind 127.0.0.1 --port <port> --dir <dir> --appendonly yes`.
+  CockroachDB, NATS and SpiceDB: their usual single-node arguments, except that their secondary
+  ports (otherwise fixed at 8080, 8222, 8443 and 9090) are reserved per checkout in the port registry, as
   `<service>.http` (CockroachDB, SpiceDB), `<service>.monitor` (NATS) and `<service>.metrics`
   (SpiceDB), exported in their variables (`NATS_MONITOR_PORT`, ...) and used by their readiness
   checks, so two checkouts run them at once and each check reaches its own server. Each
-  directory records `<preset>:<major>` in `.mise-daemon-version`;
-  existing data whose record differs is refused (`incompatible ... data`), one without a record
-  is refused as not initialised completely, and a server on PATH whose major version is not the
-  pinned one initialises nothing. The connection variables mise exported for a preset
-  (`DATABASE_URL`, `PG*`, `REDIS_URL`, `COCKROACH_*`, `NATS_*`, `SPICEDB_*`) and a custom service's
-  `<NAME>_URL` and `<NAME>_PORT` are rendered into the generated `[env]`; a project's own value
-  wins. Each preset's server is a `[tools]` entry at its pinned release.
+  directory records `<preset>:<major>` (for Valkey, `redis:valkey-<major>`) in
+  `.stack-daemon-version`, and reads the record an older Stack wrote under its earlier name
+  (both, if present, must agree); existing data whose record differs is refused
+  (`incompatible ... data`), Redis-written data is never opened by Valkey (the refusal says how to
+  reset or convert it), one without a record is refused as not initialised completely, and a
+  server on PATH whose major version is not the pinned one initialises nothing. A preset's
+  connection variables (`DATABASE_URL`, `PG*`, `REDIS_URL`, `COCKROACH_*`, `NATS_*`, `SPICEDB_*`)
+  and a custom service's `<NAME>_URL` and `<NAME>_PORT` are part of the composed environment; a
+  project's own value wins. Each preset's server is a `[[service]]` pin at its exact release.
 - **Postgres templates.** `initdb` costs about half a second of CPU and disk per new data
   directory, and checkouts started together contend for both. Stack runs it once per recipe
   and clones the result (`src/pgtemplate.rs`). A template is
   `$STACK_STATE_DIR/templates/postgres/<key>/` (`data/`, the cluster with its
-  `.mise-daemon-version`, and `template.json`), about 40 MB.
+  `.stack-daemon-version`, and `template.json`), about 40 MB.
   - *Key.* A digest of: the `initdb` found on the service's PATH and the `postgres` beside it
     (resolved path, device, inode, size, times; the `postgres` first on PATH must be that same
     file); the install's inputs by metadata, one level each: the install directory, `bin`,
@@ -595,29 +591,20 @@ output (mise's answer when no release matches) is an error, not a version.
   docs/user/guarantees.md describes. A supervisor whose directory is removed stops its services
   and exits; one still running for a deleted checkout with no session left is shut down by `gc`
   under the checkout's lock, then its directory is removed.
-- **Sessions started under Pitchfork.** A session Stack 0.1.23 or earlier recorded names
-  Pitchfork's binary and state directory (`provider.pitchfork`); Stack's own sessions record
-  `provider.supervisor = "stack"` and its directory (with `pitchfork` empty, which older releases
-  require). For such a session `status` and `exec` ask `pitchfork status --json <id>` per
-  recorded service, `logs` asks `pitchfork logs`, `restart` and snapshots refuse with
-  `session_stale`, and `down`, lease expiry and `up` (which then starts the services under Stack's
-  own supervisor with the same data) stop them with `pitchfork stop -- <id>` through the recorded
-  binary, holding that supervisor's `stack-supervisor.lock` shared. Once they are confirmed gone,
-  `down` (and `up`, reported in its `stop_previous` step) stops the Pitchfork supervisor when it
-  carries the owner mark Stack 0.1.23 wrote to `<state>/supervisor-owner`, no other session
-  records it or records services without a supervisor, every session record is readable, no
-  daemon it tracks is anything but stopped, failed or errored, has a live process or has a
-  schedule, and its lock can be taken alone within 5 seconds (`--keep-supervisor` opts out).
-  Stopped means `supervisor status` no longer answers and no process of its group or child of it
-  carries the mark. Every other outcome keeps it and gives the reason; when the migrating `up`
-  keeps it, the reason is a warning and the supervisor is recorded in
-  `<state>/pitchfork-kept/<checkout>.json`, so the next `down` tries again under the same rules.
+- **Sessions of Stack 0.1.23 and earlier.** Such a session's `provider` record names the
+  retired supervisor's binary and state directory; Stack's own sessions record
+  `provider.supervisor = "stack"` and its directory, and still write the old binary field,
+  empty, because Stack 0.1.24 to 0.1.28 require it. Control of the old sessions' processes ended at 0.2.0:
+  `up`, `restart`, `status`, `logs`, `down` and snapshot restores refuse the session with
+  `session_stale`, naming each recorded process and whether it is alive, and the hint gives the
+  `rm` of the session records once they are stopped. Nothing is asked of that supervisor and no
+  program is run. `gc` keeps such a record and reports `gc_incomplete` with recovery commands.
 - **Checkout token.** Every service gets `STACK_CHECKOUT_TOKEN` in its own daemon environment
-  (never in `[env]`, so no task, `exec` command or `mise x` has it): a hash of the checkout's
+  (never in `[env]`, so no task or `exec` command has it): a hash of the checkout's
   path, device, inode and creation time, so stable for one directory and different for one
   recreated at its path. A listener on a reserved port whose environment carries it was
   launched by a supervisor for this checkout even when no record accounts for it (a service's
-  child left behind, or a process Pitchfork 2.29.0 lost track of for an older Stack). `up` stops
+  child left behind). `up` stops
   it, its token-carrying ancestors and the token carriers of its process group; `down`, once
   every recorded process is gone, stops every process still carrying the token, listening or
   not, including ones started while it stops, and does not confirm while one lives. On macOS
@@ -666,28 +653,18 @@ output (mise's answer when no release matches) is an error, not a version.
   The pipes end with the supervisor: a service that writes after its supervisor died gets
   `SIGPIPE` (or `EPIPE`) and may exit. `logs <service> --tail N` reads the supervisor's
   `logs/<service>.log` (and the one older rotated file), at most its last 1 MiB, never following. `--since-start` keeps lines
-  stamped at or after the start Stack recorded, to the millisecond. For a session started under
-  Pitchfork, `pitchfork logs <id>` through the recorded binary, bounded by a deadline and a 1 MiB
-  cap.
-- **Deleted projects.** At `up` the machine index records the supervisor (Stack's directory, or
-  for an older session Pitchfork's binary, state directory and each daemon's qualified id) and
+  stamped at or after the start Stack recorded, to the millisecond.
+- **Deleted projects.** At `up` the machine index records the supervisor (Stack's directory) and
   the project directory's device and inode, plus its creation time when the filesystem exposes
   it. Creation time detects inode reuse after deletion; older records and filesystems without
   creation times retain device/inode checks. When the directory is gone, or a different
   directory now has its path, GC has Stack's supervisor stop what it recorded for the checkout
   (each process only while its pid and process start time match, so a reused pid is never
   signalled) and drops the record once nothing recorded runs; its supervisor directory goes once
-  no session of it is left. For a session started under Pitchfork, GC asks Pitchfork
-  (`pitchfork status --json <id>`, which reads its state without starting a supervisor).
-  Pitchfork does not provide atomic compare-and-stop, so by default GC never issues a separate
-  stop by daemon name for such a gone project, even when PID and port match. `gc --stop-orphans`
-  is the explicit opt-in: where PID and port match it also requires the live process's start
-  time to fall within [recorded start − 2 s, recorded start + 10 min] (unreadable or unrecorded
-  is a refusal), queries the supervisor again, then stops the id and waits for the PID to exit
-  and the port to close. The window between that last query and the stop remains. Live,
-  unknown, transitional, retrying and incomplete-launch states retain the record and return
-  `gc_incomplete`. A confirmed stopped daemon with no live recorded PID, or a missing daemon
-  after a completed launch and dead recorded PID, permits release. Unrelated listeners remain
+  no session of it is left. Live, unknown, transitional and incomplete-launch states retain the
+  record and return `gc_incomplete`, as does every service of a session Stack 0.1.23 or earlier
+  started (its supervisor is not asked; the result carries recovery commands). A confirmed
+  stopped service with no live recorded PID permits release. Unrelated listeners remain
   untouched. Nothing is recreated, and data is kept. While ownership remains unresolved, a new
   directory at the old path gets `session_conflict`.
 - **Machine-wide view.** `ps` reads the session index, `ports.json`, `identities.json` and the
@@ -802,10 +779,10 @@ output (mise's answer when no release matches) is an error, not a version.
 - **Projects without services** never start a supervisor: `down`, `status` and `exec` have
   nothing to reconcile.
 - **Service data.** A preset's data directory is the one the supervisor last ran it with, else
-  the one `data.json` records for the path, else the one an older session recorded, else the one
-  mise's preset made for the path (`$MISE_STATE_DIR/daemons/<hash>/data/<service>`, found by the
-  `root` its `state.json` names), else a new `$STACK_STATE_DIR/data/<checkout key>/<service>`,
-  created on first start (see *Presets*). Stack knows it before the first start. Init tasks run
+  the one `data.json` records for the path, else the one an older session recorded, else a new
+  `$STACK_STATE_DIR/data/<checkout key>/<service>`, created on first start (see *Presets*). A
+  directory inside the state directory of the tool Stack 0.1 ran services with is never written,
+  moved or removed (see [compatibility with 0.1](#compatibility-with-01)). Stack knows it before the first start. Init tasks run
   after verification, through the same planning as `stack run`, once per data directory; a
   service's `setup` is the hook that runs before every start. A marker in Stack's state records
   the directory as the data record does (resolved location, device and inode) and a digest of
@@ -895,34 +872,66 @@ may follow the single gzip member. Directories are created with default permissi
 than their archived modes, and cleanup grants the owner access first, so no mode can leave a
 staging directory behind.
 
+## Compatibility with 0.1
+
+Stack 0.2 still reads what a 0.1 release left on the machine, and changes none of it it cannot
+show is its own. Items marked temporary are removed in 0.3.0.
+
+- **Locks.** Versions 1 to 3 are parsed (`src/lock.rs`) only to migrate them on `compile` and to
+  refuse them with `lock_outdated` elsewhere.
+- **Generated files.** A writing compile removes the three files Stack 0.1 generated under
+  `.config/` for the tool it installed with, only as regular files reached through no link whose
+  first line is the header Stack wrote, then the directories that leaves empty.
+- **Sessions.** Sessions of 0.1.24 to 0.1.28 ran under this supervisor and are stopped as
+  Stack's own; `status` on an older lock with such a session says `down` still stops it.
+  Sessions of 0.1.23 and earlier are refused (temporary, see *Sessions of Stack 0.1.23 and
+  earlier*), and their supervisor specs' `MARKER_ARG` is accepted and ignored (temporary).
+- **Data.** A preset data directory under the state directory of the tool 0.1 ran services with
+  is found (through `data.json`, the session, or that tool's state for the path) and read, never
+  written, moved or removed: `up` refuses with `start_failed` and the `mv` that moves it under
+  `$STACK_STATE_DIR/data`, restores refuse the same way, and `down --purge` and
+  `gc --reclaim-data` keep it. The version record's older file name is read as a fallback and
+  never written.
+- **Accepted no-ops (temporary).** `down --keep-supervisor` and `--stop-supervisor` (MCP
+  `stop_supervisor`), `inspect --all-skills` (MCP `all_skills`), `gc --stop-orphans` (MCP
+  `stop_orphans`) and `setup --force`. The blanket template check on `[tasks]` bodies is
+  temporary too.
+- **`stack init --detect`** still reads the old tool's project file for plain pins, as an
+  onboarding hint.
+
 ## Decisions
 
 Choices that are easy to revisit by accident, and why they were made.
 
-- **One MCP surface.** Stack does not proxy the mise, Pitchfork or fnox MCP servers. Each has
-  its own error contract and failure modes; agents get one contract from Stack.
-- **`stack.lock` embeds mise's lock verbatim** under `[provider_lock]`. A Stack-shaped schema
-  would lose tables mise owns (several entries per version, conda packages, sidecars).
-  Committing `.config/mise/mise.lock` beside `stack.lock` was rejected: one committed lock is
-  the contract, and a generated directory that is half committed is a trap.
+- **One MCP surface.** Stack does not proxy the fnox MCP server or any other. Each has its own
+  error contract and failure modes; agents get one contract from Stack.
+- **Stack installs tools itself.** Stack 0.1 delegated installation to an external tool manager
+  and embedded that tool's lock in `stack.lock`, so what a pin meant, and how it was checked,
+  depended on another program's release and configuration. Stack now owns a small catalog, one
+  lock schema (version 4) and a store, and checks every byte itself; a tool outside the catalog
+  is a verified artifact, `system` or `path:`.
+- **Generic artifacts hash the download at lock time.** Upstreams publish checksums in no common
+  form, so a declared artifact is downloaded once per platform when it is locked and its digest
+  recorded (`checksum = "computed"`); every later install is checked against that.
+- **Stack builds PostgreSQL and Valkey itself**, in `usharma123/stack-binaries`, for macOS
+  arm64 and for Linux against glibc 2.28, each archive published with its SHA-256. The `redis`
+  preset runs Valkey 8.1 (BSD-3-Clause), which speaks the Redis 7.2 protocol; Redis itself is no
+  longer provided. Data Redis wrote is refused, never converted, so nothing is changed without
+  the user's say.
 - **Default lock platforms are the release matrix**, not the compiling machine. A lock that
-  covers only a laptop gives a fresh Linux CI runner nothing. `macos-x64` is excluded: it was
-  excluded while Pitchfork published no build for it, and adding it would change every
-  existing lock's coverage. A project may list it.
-- **`unsupported` is its own coverage state.** A backend that records no download URL is not
-  automatically safe for `mise install --locked`: a cold locked npm install failed on the
-  stripped dependency graph. Such pins install through the plain call, and `required` rejects
-  them.
-- **Discovery runs in a scratch root per call**, with only `[tools]` rendered. Rendering the full
-  config ran project `[env]` templates, and a shared root raced with `compile`.
-- **Stack resolves secret grants itself.** `exec` does not run through `mise x`, and `mise x`
-  does not redact. fnox asking to remove a protected variable is a warning rather than an
+  covers only a laptop gives a fresh Linux CI runner nothing. `macos-x64` is excluded: Stack's
+  PostgreSQL and Valkey builds do not cover it, and adding it would change every existing
+  lock's coverage. A project may list it.
+- **Skill discovery reads the store.** Each pinned release's skills are found in its store entry
+  from the lock alone, with no process started, so the answer is the same in every worktree.
+- **Stack resolves secret grants itself.** Stack composes the environment and runs the program,
+  and redacts what it granted. fnox asking to remove a protected variable is a warning rather than an
   error, because fnox lists every `env = false` key whether requested or not.
 - **Secret values under 8 bytes are refused in captured output.** Replacing every occurrence
   of a short string mangles output. This is a usability limit, not a security property;
   revisit it if real projects hit it.
-- **Skills are linked by Stack, not `mise skills sync`**, which would also link Pitchfork's
-  skill and teach agents to manage daemons around Stack.
+- **Skills are linked by Stack** into the project's `[skills] dir`, recording each link, so a
+  link it did not make is never replaced or removed.
 - **`status` of a checkout with nothing started exits 0.** Agents run `status` as their first
   look at a worktree; exiting 1 there read as a failed command and cost a round trip. "Not
   started" is proven with the evidence `down` confirms a stop with, never inferred from a missing
@@ -952,9 +961,13 @@ Choices that are easy to revisit by accident, and why they were made.
   x64 macOS is not exercised by the service scenarios.
 - Identity probes are opt-in; services without one, and presets other than Postgres and Redis,
   are liveness-only.
-- Artifact checksums cover what mise can lock and downloads; releases already installed are not
-  re-checked, and npm/Python dependency graphs, URL-less backends and tools mise cannot lock
-  are reported but not covered.
+- Artifact checksums cover what Stack downloads. `system` and `path:` tools, and what a tool
+  downloads once it runs (npm or Python packages), are not covered. An entry already in the
+  store is checked by its receipt on use; its whole tree is compared with its manifest only on
+  install over it and, for fnox, by `stack doctor`.
+- Stack's PostgreSQL and Valkey builds cover macOS arm64 and glibc Linux on x64 and arm64; Intel
+  macOS and musl Linux have none.
+- No catalog tool declares a skills directory yet, so skill discovery finds none.
 - OCI auth is env credentials or anonymous tokens; no Docker credential helpers.
 - Unattended expiry needs `stack gc --watch` running under a supervisor of your choice.
 - Deleted-project cleanup depends on what was recorded at launch; it refuses rather than guesses.
