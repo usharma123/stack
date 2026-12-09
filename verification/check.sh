@@ -18,6 +18,7 @@ if [ "${VERIFY_SKIP_MODELS:-0}" = 1 ]; then
   rust_only=true
 fi
 counts=()
+failed=()
 for skill in "${skills[@]}"; do
   script="$root/.cursor/skills/verify-stack-$skill/check.sh"
   [ -x "$script" ] || { echo "no verify skill named $skill ($script)" >&2; exit 2; }
@@ -29,13 +30,23 @@ for skill in "${skills[@]}"; do
     "$script" | tee "$out" || status=$?
     count=$(sed -n 's/^Rust: \([0-9][0-9]*\) tests passed .*/\1/p' "$out" | tail -1)
     rm -f "$out"
-    [ "$status" -eq 0 ] || exit "$status"
-    [ -n "$count" ] || { echo "$skill ran no Rust regression list" >&2; exit 1; }
-    counts+=("$skill: $count")
+    # Go on to the other skills, so one run reports every skill that fails.
+    if [ "$status" -ne 0 ]; then
+      failed+=("$skill")
+    elif [ -z "$count" ]; then
+      echo "$skill ran no Rust regression list" >&2
+      failed+=("$skill")
+    else
+      counts+=("$skill: $count")
+    fi
   else
     "$script"
   fi
 done
+if [ "${#failed[@]}" -gt 0 ]; then
+  echo "Rust regressions failed: ${failed[*]}" >&2
+  exit 1
+fi
 if [ "$rust_only" = true ]; then
   echo "Rust regressions passed, by skill:"
   printf '  %s\n' "${counts[@]}"

@@ -202,9 +202,13 @@ test('without VERIFY_TARGET_DIR the Rust tests build in target/verification/buil
 test('in the Rust-only run, a listed test that does not pass fails the run', () => {
   const [failing] = listed('session');
   const result = rustOnly({ FAKE_FAIL: failing.replace(/^(tests\/\S+|src\/main\.rs) /, '') });
-  assert.notEqual(result.status, 0);
-  assert.match(result.stdout, /^== session$/m);
-  assert.doesNotMatch(result.stdout, /All verification passed/);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /^Rust regressions failed: session$/m);
+  // The skills after the failing one still run, so one run reports every failure.
+  for (const skill of ['pgtemplate', 'session', 'snapshot', 'endpoints', 'bundles', 'ports-mcp']) {
+    assert.match(result.stdout, new RegExp(`^== ${skill}$`, 'm'));
+  }
+  assert.doesNotMatch(result.stdout, /All verification passed|Rust regressions passed/);
 });
 
 test('VERIFY_SKIP_MODELS=1 with VERIFY_SKIP_RUST=1 refuses to check nothing', () => {
