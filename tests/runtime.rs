@@ -3928,7 +3928,7 @@ fn stale_or_reused_pids_are_never_signalled_and_ownership_is_kept() {
     // A deleted checkout's service recorded as `pid`, alive, and Stack's supervisor's record of
     // it in each case: whatever the case, nothing is signalled; the record goes only where the
     // supervisor's record shows the live pid is another process.
-    for case in ["another start time", "another boot", "unreadable"] {
+    for case in ["another start time", "another boot", "not tracked", "no state", "stopped", "unreadable"] {
         let fixture = Fixture::with_bundle(WEB);
         let running = fixture.start_web(&[]);
         let pid = running.service.0;
@@ -3941,6 +3941,9 @@ fn stale_or_reused_pids_are_never_signalled_and_ownership_is_kept() {
         match case {
             "another start time" => with(json!({ "pid": pid, "started": started + 7, "boot": stack::procinfo::boot_id() }), "running"),
             "another boot" => with(json!({ "pid": pid, "started": started, "boot": "an-earlier-boot" }), "running"),
+            "not tracked" => fs::write(&state, json!({ "supervisor": null, "applied": 1, "services": {} }).to_string()).unwrap(),
+            "no state" => fs::remove_file(&state).unwrap(),
+            "stopped" => with(Value::Null, "stopped"),
             _ => fs::write(&state, "not json").unwrap(),
         }
         fs::remove_dir_all(fixture.dir.path().join("app")).unwrap();
@@ -3955,6 +3958,12 @@ fn stale_or_reused_pids_are_never_signalled_and_ownership_is_kept() {
         let entry = &result["error"]["details"][0];
         assert_eq!(entry["stopped"], false, "{case}: {result}");
         assert_eq!(fixture.index_files(), 1, "{case}: ownership record dropped");
+        if case != "unreadable" {
+            let service = &entry["services"][0];
+            assert!(service["error"].as_str().unwrap().contains("not signalled"), "{case}: {result}");
+            assert_eq!(service["recovery"]["recorded_pid"], pid, "{case}: {result}");
+            assert!(service["recovery"]["inspect"].is_string() && service["recovery"].get("stop").is_none(), "{case}: {result}");
+        }
     }
 }
 

@@ -5538,15 +5538,18 @@ fn reclaim_gone(state: &Path, index: &Path, session: Session, reason: &str) -> G
     let mut services = Vec::new();
     let mut problems = Vec::new();
     // Stack's own supervisor stops exactly the processes it recorded (pid and start time), so
-    // a gone checkout's services are stopped through it, not left running.
+    // a gone checkout's services are stopped through it, not left running. What it recorded
+    // before stopping them is what shows a recorded pid to be another process now.
+    let mut before = None;
     if let Some(provider) = session.provider.as_ref().filter(|p| p.legacy().is_none()) {
+        before = Some(supervisor::state_lossy(&provider.state_dir));
         if let Err(e) = supervisor::shutdown(&provider.state_dir) {
             problems.push(e.to_string());
         }
     }
     for (name, record) in &session.services {
         let service = name.clone();
-        match reconcile_gone(session.provider.as_ref(), record, session.launching) {
+        match reconcile_gone(session.provider.as_ref(), before.as_ref(), record, session.launching) {
             Ok(outcome) => services.push(GcService { service, outcome: Some(outcome), error: None, recovery: None }),
             Err(Unconfirmed { why, recovery }) => {
                 problems.push(format!("{name}: {why}"));
@@ -5570,7 +5573,8 @@ fn reclaim_gone(state: &Path, index: &Path, session: Session, reason: &str) -> G
     }
 }
 
-fn reconcile_gone(provider: Option<&ProviderRecord>, record: &ServiceRecord, launching: bool) -> std::result::Result<String, Unconfirmed> {
+/// `before` is what Stack's supervisor recorded before [`reclaim_gone`] stopped what it runs.
+fn reconcile_gone(provider: Option<&ProviderRecord>, before: Option<&supervisor::State>, record: &ServiceRecord, launching: bool) -> std::result::Result<String, Unconfirmed> {
     let alive = record.pid.is_some_and(pid_alive);
     let listening = record.port != 0 && accepting(record.port);
     // Stack's own supervisor records each process by pid and start time: what it says is
@@ -5585,10 +5589,18 @@ fn reconcile_gone(provider: Option<&ProviderRecord>, record: &ServiceRecord, lau
         if !unresolved.is_empty() {
             return Err(format!("processes of this checkout's services may still run and could not be confirmed stopped ({}); record retained", Value::Array(unresolved)).into());
         }
+        // A recorded pid still alive is this service until the supervisor's record shows it is
+        // another process (the pid recorded with another start time, or in an earlier boot):
+        // without that, the record is kept, as `down` keeps it, and nothing is signalled.
+        let shown_other = |pid: u32| {
+            before.into_iter().chain([&state]).flat_map(|s| s.services.values()).filter_map(|i| i.process.as_ref()).any(|p| p.pid == pid && !p.alive())
+        };
         return match record.pid {
-            Some(pid) if alive && !live.contains(&pid) && state.services.values().any(|i| i.process.as_ref().is_some_and(|p| p.pid == pid)) => {
-                Ok(format!("not running (pid {pid} is now another process)"))
-            }
+            Some(pid) if alive && shown_other(pid) => Ok(format!("not running (pid {pid} is now another process)")),
+            Some(pid) if alive => Err(Unconfirmed {
+                why: format!("pid {pid} is alive, and Stack's supervisor has no record showing it is another process; not signalled"),
+                recovery: Some(process_recovery(pid, record)),
+            }),
             _ if listening => Ok(format!("port {} is held by a process Stack's supervisor does not run; left alone", record.port)),
             _ => Ok("not running".into()),
         };
@@ -6091,7 +6103,7 @@ fn owned_elsewhere(ctx: &Ctx, session: &Session) -> bool {
 /// leave a service nobody can stop.
 fn confirmed_gone(session: &Session) -> bool {
     !session.launching
-        && session.services.values().all(|r| reconcile_gone(session.provider.as_ref(), r, false).is_ok())
+        && session.services.values().all(|r| reconcile_gone(session.provider.as_ref(), None, r, false).is_ok())
 }
 
 /// Record `session` for the checkout at `root`, in the machine index and the checkout's own
