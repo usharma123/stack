@@ -70,13 +70,37 @@ impl Mode {
 
 /// Stack's data directory: `$STACK_DATA_DIR`, else `$XDG_DATA_HOME/stack`, else
 /// `~/.local/share/stack`. `stack setup`'s binaries go in its `bin`, the store in its `store`.
+///
+/// Always absolute: a relative setting is taken against the directory Stack was launched in,
+/// once, here, so the store, its leases and every path built from them (an executable run with
+/// another working directory, a supervisor's spec) name the same files wherever they are used.
 pub fn data_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("STACK_DATA_DIR") {
-        return PathBuf::from(dir);
+    let dir = if let Some(dir) = std::env::var_os("STACK_DATA_DIR") {
+        PathBuf::from(dir)
+    } else if let Some(dir) = std::env::var_os("XDG_DATA_HOME") {
+        PathBuf::from(dir).join("stack")
+    } else {
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+        home.join(".local/share/stack")
+    };
+    absolute(dir)
+}
+
+/// `dir` against the current directory when it is relative (unchanged when that cannot be read).
+fn absolute(dir: PathBuf) -> PathBuf {
+    std::path::absolute(&dir).unwrap_or(dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn a_relative_data_directory_is_taken_against_the_launch_directory() {
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(super::absolute(PathBuf::from("data")), here.join("data"));
+        assert_eq!(super::absolute(PathBuf::from("./data/x")), here.join("data/x"));
+        assert_eq!(super::absolute(PathBuf::from("/abs/data")), Path::new("/abs/data"));
+        assert!(super::data_dir().is_absolute());
     }
-    if let Some(dir) = std::env::var_os("XDG_DATA_HOME") {
-        return PathBuf::from(dir).join("stack");
-    }
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-    home.join(".local/share/stack")
 }

@@ -482,16 +482,32 @@ pub(crate) fn doctor_native(
             return report(false, e.message, Some("remove the entry (it is read-only: make it writable first) and run `stack install`; if it changes again, find what writes to it"));
         }
     };
-    let Some(exe) = in_entry(&installed.bin) else {
+    let Some(found) = in_entry(&installed.bin) else {
         return report(false, format!("fnox {version} in Stack's store has no fnox executable in its bin directories"), Some("check the fnox pin's `bin` in stack.toml"));
+    };
+    // What runs is the verified file itself: an absolute path, inside the entry once links are
+    // resolved, so neither the child's working directory nor a link can make it another.
+    let Some(exe) = contained_exe(&installed.dir, &found) else {
+        return report(false, format!("fnox {version}: {} is not a file inside its verified store entry {}; it was not run", found.display(), installed.dir.display()), Some("check the fnox pin's `bin` in stack.toml"));
     };
     Some(describe(root, cache, entry.value.at(version), &exe, &[], &declared))
 }
 
 /// The fnox executable in a store entry's `bin` directories (the first that has one), as a
 /// command's secrets run it.
-fn in_entry(bins: &[PathBuf]) -> Option<PathBuf> {
+pub(crate) fn in_entry(bins: &[PathBuf]) -> Option<PathBuf> {
     bins.iter().map(|b| b.join(FNOX)).find(|p| p.is_file())
+}
+
+/// `exe` resolved, if it is an absolute path to a regular file that lies strictly inside the
+/// entry at `dir` once links are resolved; `None` otherwise.
+fn contained_exe(dir: &Path, exe: &Path) -> Option<PathBuf> {
+    if !exe.is_absolute() || !dir.is_absolute() {
+        return None;
+    }
+    let dir = dir.canonicalize().ok()?;
+    let resolved = exe.canonicalize().ok()?;
+    (resolved != dir && resolved.starts_with(&dir) && std::fs::metadata(&resolved).is_ok_and(|m| m.is_file())).then_some(resolved)
 }
 
 /// fnox at `exe` asked for its value-free description, with `removed` taken out of its
@@ -874,6 +890,29 @@ mod tests {
         let mut big = captured("{}", Some(0));
         big.stdout_truncated = true;
         assert_eq!(protocol(big, "keys", &keys, RESOLVE_TIMEOUT).unwrap_err().details[0]["kind"], "oversized");
+    }
+
+    #[test]
+    fn only_a_file_inside_the_verified_entry_is_run() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let entry = base.join("entry");
+        std::fs::create_dir_all(entry.join("bin")).unwrap();
+        std::fs::create_dir_all(entry.join("libexec")).unwrap();
+        std::fs::write(entry.join("libexec/fnox"), "inside").unwrap();
+        std::fs::write(base.join("outside"), "outside").unwrap();
+        std::fs::write(entry.join("bin/fnox"), "fnox").unwrap();
+        symlink(entry.join("libexec/fnox"), entry.join("bin/linked")).unwrap();
+        symlink(base.join("outside"), entry.join("bin/escape")).unwrap();
+        assert_eq!(contained_exe(&entry, &entry.join("bin/fnox")), Some(entry.join("bin/fnox")));
+        assert_eq!(contained_exe(&entry, &entry.join("bin/linked")), Some(entry.join("libexec/fnox")), "a link inside the entry runs its target");
+        assert_eq!(contained_exe(&entry, &entry.join("bin/escape")), None, "a link out of the entry");
+        assert_eq!(contained_exe(&entry, &entry.join("bin")), None, "a directory");
+        assert_eq!(contained_exe(&entry, &entry), None, "the entry itself");
+        assert_eq!(contained_exe(&entry, &entry.join("bin/missing")), None);
+        assert_eq!(contained_exe(&entry, Path::new("data/store/fnox")), None, "a relative path");
+        assert_eq!(contained_exe(Path::new("entry"), &entry.join("bin/fnox")), None, "a relative entry");
     }
 
     fn object(text: &str) -> serde_json::Map<String, Value> {

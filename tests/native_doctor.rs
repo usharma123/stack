@@ -83,6 +83,8 @@ fn answer(mut stream: TcpStream, files: &BTreeMap<String, Vec<u8>>) -> std::io::
 struct Fixture {
     dir: TempDir,
     port: u16,
+    /// Commands start in the fixture's top directory with `STACK_DATA_DIR=data`.
+    relative: std::cell::Cell<bool>,
 }
 
 impl Fixture {
@@ -115,7 +117,7 @@ impl Fixture {
             archive.len()
         );
         fs::write(work.join("app/stack.lock"), lock).unwrap();
-        Fixture { dir, port }
+        Fixture { dir, port, relative: std::cell::Cell::new(false) }
     }
 
     fn work(&self) -> PathBuf {
@@ -137,11 +139,14 @@ impl Fixture {
             .env("HOME", work.join("home"))
             .env("STACK_STATE_DIR", work.join("state"))
             .env("STACK_CACHE_DIR", work.join("cache"))
-            .env("STACK_DATA_DIR", work.join("data"))
+            .env("STACK_DATA_DIR", if self.relative.get() { PathBuf::from("data") } else { work.join("data") })
             .env("STACK_RUNTIME", "native")
             .env("STACK_TEST_ARTIFACT_ORIGIN", format!("http://127.0.0.1:{}", self.port))
             .env("NATIVE_SENTINEL_LOG", work.join("sentinel.log"))
             .env("REVIEW_FIXTURE", &work);
+        if self.relative.get() {
+            command.current_dir(&work);
+        }
         command
     }
 
@@ -365,5 +370,31 @@ fn a_changed_file_in_the_store_entry_fails_the_check_and_nothing_from_it_runs() 
     assert!(fnox["hint"].as_str().unwrap().contains("stack install"), "{fnox}");
     assert!(!f.work().join("changed-ran").exists(), "the changed fnox ran");
     assert!(f.fnox_runs().is_empty());
+    f.assert_untouched();
+}
+
+#[test]
+fn a_relative_data_directory_never_runs_another_fnox_at_that_path_in_the_project() {
+    let f = Fixture::new(&["DEPLOY_KEY"]);
+    f.relative.set(true);
+    f.ok(&["--json", "install"]);
+    let entry = f.entry();
+    // The same relative path, read from the project root fnox runs in, holds another fnox.
+    let impostor = f.app().join(entry.strip_prefix(f.work()).unwrap()).join("bin/fnox");
+    fs::create_dir_all(impostor.parent().unwrap()).unwrap();
+    write_exe(
+        &impostor,
+        "#!/bin/sh\necho ran >> \"$REVIEW_FIXTURE/impostor-ran\"\necho '{\"schema\":1,\"keys\":[{\"key\":\"DEPLOY_KEY\",\"kind\":\"secret\",\"as_file\":false,\"injectable\":{\"exec\":true}}],\"dynamic_leases\":[]}'\n",
+    );
+    let (payload, text) = f.doctor();
+    assert!(payload["data"].is_array(), "{text}");
+    let fnox = check(&payload, "fnox");
+    assert!(fnox["detail"].as_str().unwrap().starts_with(&format!("fnox 1.0.0 at {}; ", entry.join("bin/fnox").display())), "{fnox}");
+    assert_eq!(f.fnox_runs().len(), 2, "the store's fnox described on each route");
+    // A command's secrets come from the store's fnox too.
+    let exec = f.ok(&["--json", "exec", "--secret", "DEPLOY_KEY", "--", "sh", "-c", "test -n \"$DEPLOY_KEY\" && echo granted"]);
+    assert!(exec["data"]["stdout"].as_str().unwrap().contains("granted"), "{exec}");
+    assert_eq!(f.fnox_runs().len(), 4, "described and resolved by the store's fnox");
+    assert!(!f.work().join("impostor-ran").exists(), "the project's fnox ran");
     f.assert_untouched();
 }

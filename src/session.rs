@@ -5764,7 +5764,9 @@ fn resolve_secrets(
     // path, found without asking anything and without the command's PATH.
     let resolved = spec.version.clone();
     let exe = if ctx.native() {
-        let in_entry = store_bins.get(secrets::FNOX).map(|bins| bins.iter().map(|b| b.join(secrets::FNOX)).find(|p| p.is_file()));
+        // Absolute: the data directory is (see `runtime::data_dir`), and fnox runs in the
+        // project root.
+        let in_entry = store_bins.get(secrets::FNOX).map(|bins| secrets::in_entry(bins));
         Some(match in_entry {
             Some(Some(exe)) => exe,
             Some(None) => {
