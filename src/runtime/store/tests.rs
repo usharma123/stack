@@ -62,7 +62,7 @@ fn artifact(url: String, body: &[u8]) -> Artifact {
         sha256: crate::hash::sha256_hex(body),
         size: body.len() as u64,
         format: Format::TarGz,
-        role: "main".into(),
+        role: Role::Main,
         strip: 1,
         include: Vec::new(),
         name: None,
@@ -308,7 +308,7 @@ fn a_refused_archive_or_a_missing_bin_publishes_nothing() {
     let hostile = builder.into_inner().unwrap().finish().unwrap();
     let fixture = serve(ok(&hostile));
     let err = store(root.path()).install(&lock_row(vec![artifact(format!("http://{}/a.tar.gz", fixture.addr), &hostile)]), Check::Lookup).unwrap_err();
-    assert_eq!(err.code, "install_failed", "{err:?}");
+    assert_eq!(err.code, "store_refused", "{err:?}");
     assert!(err.message.contains("absolute target"), "{}", err.message);
 
     let body = tool_archive("nobin");
@@ -575,7 +575,7 @@ fn installed() -> (tempfile::TempDir, Request, Entry) {
     let mut raw_artifact = artifact(format!("http://{}/demo-raw", raw_fixture.addr), &raw);
     raw_artifact.format = Format::Bin;
     raw_artifact.strip = 0;
-    raw_artifact.role = "helper".into();
+    raw_artifact.role = Role::Component;
     raw_artifact.name = Some("demo-raw".into());
     let mut req = lock_row(vec![artifact(format!("http://{}/demo.tar.gz", fixture.addr), &body), raw_artifact]);
     req.bin = vec!["bin".into(), ".".into()];
@@ -764,7 +764,7 @@ fn a_receipt_that_would_be_over_the_limit_is_not_written() {
     let mut a = artifact(format!("http://{}/demo.tar.gz", fixture.addr), &body);
     a.include = std::iter::once("bin".to_string()).chain((0..2000).map(|i| format!("{i}/{}", "x".repeat(600)))).collect();
     let err = store(root.path()).install(&lock_row(vec![a]), Check::Lookup).unwrap_err();
-    assert_eq!(err.code, "install_failed", "{err:?}");
+    assert_eq!(err.code, "store_refused", "{err:?}");
     assert!(err.message.contains("its receipt would be") && err.message.contains("more than the 1048576"), "{}", err.message);
     assert!(listing_unlocked(&root.path().join("demo/1.0.0")).is_empty());
     cleanup(root);
@@ -777,13 +777,13 @@ fn every_output_shaping_field_is_in_the_key() {
         sha256: "b".repeat(64),
         size: 20,
         format: Format::Bin,
-        role: "helper".into(),
+        role: Role::Component,
         strip: 0,
         include: Vec::new(),
         name: Some("b".into()),
     };
     let base = lock_row(vec![
-        Artifact { url: "https://example.invalid/a.tar.gz".into(), sha256: "a".repeat(64), size: 10, format: Format::TarGz, role: "main".into(), strip: 1, include: Vec::new(), name: None },
+        Artifact { url: "https://example.invalid/a.tar.gz".into(), sha256: "a".repeat(64), size: 10, format: Format::TarGz, role: Role::Main, strip: 1, include: Vec::new(), name: None },
         raw.clone(),
     ]);
     let store = Store::open(PathBuf::from("/store"));
@@ -798,7 +798,7 @@ fn every_output_shaping_field_is_in_the_key() {
             r.artifacts[1].format = Format::TarGz;
             r.artifacts[1].name = None;
         })),
-        ("role", Box::new(|r| r.artifacts[0].role = "rust-std".into())),
+        ("role", Box::new(|r| r.artifacts[0].role = Role::Component)),
         ("strip", Box::new(|r| r.artifacts[0].strip = 2)),
         ("include", Box::new(|r| r.artifacts[0].include = vec!["bin".into()])),
         ("output name", Box::new(|r| r.artifacts[1].name = Some("c".into()))),
@@ -838,7 +838,7 @@ fn a_different_artifact_digest_installs_a_different_entry() {
         a.strip = 0;
         a.name = Some("tool".into());
         let mut req = lock_row(vec![a]);
-        req.bin = vec!["tool".into()];
+        req.bin = vec![".".into()];
         req
     };
     let (first_row, second_row) = (row(&one), row(&two));
@@ -916,7 +916,6 @@ fn requests_with_unsafe_names_are_refused() {
         ("raw executable without a name", Box::new(|r| r.artifacts[0].name = None)),
         ("raw executable named into a directory", Box::new(|r| r.artifacts[0].name = Some("bin/a".into()))),
         ("archive with an output name", Box::new(|r| r.artifacts[0].format = Format::TarGz)),
-        ("no role", Box::new(|r| r.artifacts[0].role = String::new())),
         ("absolute include", Box::new(|r| {
             r.artifacts[0].format = Format::TarGz;
             r.artifacts[0].name = None;
@@ -928,7 +927,7 @@ fn requests_with_unsafe_names_are_refused() {
         let mut req = base.clone();
         change(&mut req);
         let err = store.entry_dir(&req).unwrap_err();
-        assert_eq!(err.code, "install_failed", "{label}: {err:?}");
+        assert_eq!(err.code, "store_refused", "{label}: {err:?}");
     }
 }
 
@@ -1040,7 +1039,7 @@ fn the_manifest_limit_holds_for_writer_and_reader_alike() {
     let mut raw_artifact = artifact(format!("http://{}/demo-raw", f2.addr), &raw);
     raw_artifact.format = Format::Bin;
     raw_artifact.strip = 0;
-    raw_artifact.role = "helper".into();
+    raw_artifact.role = Role::Component;
     raw_artifact.name = Some("demo-raw".into());
     let mut fresh = lock_row(vec![artifact(format!("http://{}/demo.tar.gz", f1.addr), &body), raw_artifact]);
     fresh.bin = vec!["bin".into(), ".".into()];
@@ -1092,7 +1091,7 @@ fn the_longest_accepted_platform_installs_lists_and_removes() {
     a.strip = 0;
     a.name = Some("tool".into());
     let mut req = lock_row(vec![a]);
-    req.bin = vec!["tool".into()];
+    req.bin = vec![".".into()];
     req.platform = format!("linux-x64-{}", "q".repeat(128 - "linux-x64-".len()));
     assert_eq!(req.platform.len(), 128);
     let s = store(root.path());
@@ -1400,5 +1399,190 @@ fn an_entry_its_owner_cannot_read_is_listed_and_removed() {
     assert!(fs::symlink_metadata(&entry.dir).is_err());
     assert!(s.entries().unwrap().is_empty());
     assert!(scratch(root.path()).is_empty(), "{:?}", scratch(root.path()));
+    cleanup(root);
+}
+
+#[test]
+fn store_keys_are_pinned() {
+    // Keys computed independently (SHA-256 of the compact JSON of the format and identity), and
+    // the same as when roles were strings: typing `Role` moved no key. A change here moves every
+    // entry: bump FORMAT with it.
+    let main = Artifact {
+        url: "https://example.invalid/demo.tar.gz".into(),
+        sha256: "a".repeat(64),
+        size: 10,
+        format: Format::TarGz,
+        role: Role::Main,
+        strip: 1,
+        include: Vec::new(),
+        name: None,
+    };
+    let jq = Artifact {
+        url: "https://example.invalid/jq".into(),
+        sha256: "b".repeat(64),
+        size: 3,
+        format: Format::Bin,
+        role: Role::Component,
+        strip: 0,
+        include: Vec::new(),
+        name: Some("jq".into()),
+    };
+    assert_eq!(key(&lock_row(vec![main.clone()])), "2e0600b183d6e65a0cbe1b7d98b0fe66fe428f7cc773d13b9139234395f820b4");
+    assert_eq!(key(&lock_row(vec![jq.clone(), main.clone()])), "d07eeede9ac7e030b68849b576278c67353e84ac13c9dfd5158021efeff309bd");
+    assert_eq!(key(&lock_row(vec![main, jq])), "d07eeede9ac7e030b68849b576278c67353e84ac13c9dfd5158021efeff309bd");
+}
+
+#[test]
+fn roles_and_formats_are_written_by_name_and_unknown_ones_refused() {
+    let a = artifact("https://example.invalid/a.tar.gz".into(), b"a");
+    let value = serde_json::to_value(&a).unwrap();
+    assert_eq!((value["role"].as_str(), value["format"].as_str()), (Some("main"), Some("tar.gz")));
+    for (role, text) in [(Role::Component, "component"), (Role::Main, "main"), (Role::Skills, "skills")] {
+        assert_eq!(serde_json::to_value(role).unwrap(), text);
+        assert_eq!(role.as_str(), text);
+    }
+    for field in ["role", "format"] {
+        let mut odd = value.clone();
+        odd[field] = "helper".into();
+        let err = serde_json::from_value::<Artifact>(odd).unwrap_err();
+        assert!(err.to_string().contains("unknown variant"), "{field}: {err}");
+    }
+}
+
+#[test]
+fn an_http_status_fails_the_install_as_store_failed_with_the_status() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = serve(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec());
+    let url = format!("http://{}/demo.tar.gz", fixture.addr);
+    let err = store(root.path()).install(&lock_row(vec![artifact(url.clone(), b"never sent")]), Check::Lookup).unwrap_err();
+    assert_eq!(err.code, "store_failed", "{err:?}");
+    assert!(err.message.contains("http status: 404"), "{}", err.message);
+    assert_eq!(err.details, [json!({ "url": url, "status": 404, "tool": "demo", "version": "1.0.0" })]);
+    assert!(listing_unlocked(&root.path().join("demo/1.0.0")).is_empty());
+    cleanup(root);
+}
+
+#[test]
+fn every_bin_must_lead_to_a_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let body = tool_archive("bins");
+    let fixture = serve(ok(&body));
+    let mut req = lock_row(vec![artifact(format!("http://{}/demo.tar.gz", fixture.addr), &body)]);
+    // A file, and a link to one: neither goes on PATH.
+    for (bad, parent) in [("bin/tool", "bin"), ("bin/alias", "bin")] {
+        req.bin = vec![bad.into()];
+        let err = store(root.path()).install(&req, Check::Lookup).unwrap_err();
+        assert_eq!(err.code, "store_refused", "{bad}: {err:?}");
+        assert!(err.message.contains(&format!("bin {bad:?} is a file")), "{bad}: {}", err.message);
+        assert_eq!(err.hint.as_deref(), Some(format!("name the directory that holds it in bin, such as {parent:?}").as_str()));
+        assert!(scratch(root.path()).is_empty() && listing_unlocked(&root.path().join("demo/1.0.0")).is_empty(), "{bad}");
+    }
+    // A raw executable at the top is named by its directory, the entry itself.
+    let raw = b"\x7fELF raw".to_vec();
+    let raw_fixture = serve(ok(&raw));
+    let mut jq = artifact(format!("http://{}/jq", raw_fixture.addr), &raw);
+    (jq.format, jq.strip, jq.name) = (Format::Bin, 0, Some("jq".into()));
+    let mut raw_req = lock_row(vec![jq]);
+    raw_req.bin = vec!["jq".into()];
+    let err = store(root.path()).install(&raw_req, Check::Lookup).unwrap_err();
+    assert_eq!(err.hint.as_deref(), Some("name the directory that holds it in bin, such as \".\""));
+    raw_req.bin = vec![".".into()];
+    assert!(store(root.path()).install(&raw_req, Check::Lookup).unwrap().dir.join("jq").is_file());
+    cleanup(root);
+}
+
+/// One entry of [`archive_of`]: a path, a file's body, a hard link's target.
+type ArchiveEntry<'a> = (&'a str, Option<&'a [u8]>, Option<&'a str>);
+
+/// A tar.gz of `(path, body)` files and `(path, target)` hard links (body `None`).
+fn archive_of(entries: &[ArchiveEntry]) -> Vec<u8> {
+    let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()));
+    for (path, body, link) in entries {
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o755);
+        match (body, link) {
+            (Some(body), _) => {
+                header.set_size(body.len() as u64);
+                header.set_cksum();
+                builder.append_data(&mut header, path, *body).unwrap();
+            }
+            (None, Some(target)) => {
+                header.set_entry_type(tar::EntryType::Link);
+                header.set_size(0);
+                builder.append_link(&mut header, path, target).unwrap();
+            }
+            (None, None) => unreachable!(),
+        }
+    }
+    builder.into_inner().unwrap().finish().unwrap()
+}
+
+#[test]
+fn artifacts_of_one_entry_share_directories_only_whatever_their_order() {
+    let root = tempfile::tempdir().unwrap();
+    let rustc = archive_of(&[("bin/rustc", Some(b"rustc"), None), ("lib/librustc.so", Some(b"so"), None)]);
+    let cargo = archive_of(&[("bin/cargo", Some(b"cargo"), None), ("lib/libcargo.so", Some(b"so"), None)]);
+    let (f1, f2) = (serve(ok(&rustc)), serve(ok(&cargo)));
+    let component = |url: String, body: &[u8]| Artifact { role: Role::Component, strip: 0, ..artifact(url, body) };
+    let a = component(format!("http://{}/rustc.tar.gz", f1.addr), &rustc);
+    let b = component(format!("http://{}/cargo.tar.gz", f2.addr), &cargo);
+    // Merged into one tree: `bin` and `lib` are shared. Listed in either order, one entry.
+    let entry = store(root.path()).install(&lock_row(vec![a.clone(), b.clone()]), Check::Verify).unwrap();
+    assert!(entry.dir.join("bin/rustc").is_file() && entry.dir.join("bin/cargo").is_file());
+    assert_eq!(store(root.path()).lookup(&lock_row(vec![b.clone(), a.clone()])).unwrap(), Some(entry));
+    cleanup(root);
+
+    // The same file from two artifacts: refused, nothing published, in either order.
+    let clash = archive_of(&[("bin/rustc", Some(b"other"), None)]);
+    let f3 = serve(ok(&clash));
+    let c = component(format!("http://{}/clash.tar.gz", f3.addr), &clash);
+    for artifacts in [vec![a.clone(), c.clone()], vec![c.clone(), a.clone()]] {
+        let root = tempfile::tempdir().unwrap();
+        let err = store(root.path()).install(&lock_row(artifacts), Check::Lookup).unwrap_err();
+        assert_eq!(err.code, "store_refused", "{err:?}");
+        assert!(err.message.contains("replaces an entry already extracted"), "{}", err.message);
+        assert!(scratch(root.path()).is_empty() && listing_unlocked(&root.path().join("demo/1.0.0")).is_empty());
+        cleanup(root);
+    }
+
+    // A hard link into another artifact's files: refused, in either order.
+    let linker = archive_of(&[("bin/rustc-again", None, Some("bin/rustc"))]);
+    let f4 = serve(ok(&linker));
+    let d = component(format!("http://{}/linker.tar.gz", f4.addr), &linker);
+    for artifacts in [vec![a.clone(), d.clone()], vec![d.clone(), a.clone()]] {
+        let root = tempfile::tempdir().unwrap();
+        let err = store(root.path()).install(&lock_row(artifacts), Check::Lookup).unwrap_err();
+        assert_eq!(err.code, "store_refused", "{err:?}");
+        assert!(err.message.contains("from the same archive"), "{}", err.message);
+        cleanup(root);
+    }
+}
+
+#[test]
+fn deterministic_store_refusals_are_not_retryable() {
+    let root = tempfile::tempdir().unwrap();
+    // A refused archive (a link out of the tree) and a bin that is a file.
+    let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()));
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(tar::EntryType::Symlink);
+    header.set_size(0);
+    header.set_mode(0o777);
+    builder.append_link(&mut header, "pkg/bin/sh", "/bin/sh").unwrap();
+    let hostile = builder.into_inner().unwrap().finish().unwrap();
+    let body = tool_archive("retry");
+    let (f1, f2) = (serve(ok(&hostile)), serve(ok(&body)));
+    let refused_archive = lock_row(vec![artifact(format!("http://{}/a.tar.gz", f1.addr), &hostile)]);
+    let mut file_bin = lock_row(vec![artifact(format!("http://{}/demo.tar.gz", f2.addr), &body)]);
+    file_bin.bin = vec!["bin/tool".into()];
+    for (label, req) in [("refused archive", refused_archive), ("bin is a file", file_bin)] {
+        let err = store(root.path()).install(&req, Check::Lookup).unwrap_err();
+        let value = serde_json::to_value(&err).unwrap();
+        assert_eq!((value["code"].as_str(), value["retryable"].as_bool()), (Some("store_refused"), Some(false)), "{label}: {value}");
+    }
+    // A transport failure stays retryable.
+    let gone = serve(b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec());
+    let err = store(root.path()).install(&lock_row(vec![artifact(format!("http://{}/a.tar.gz", gone.addr), b"x")]), Check::Lookup).unwrap_err();
+    let value = serde_json::to_value(&err).unwrap();
+    assert_eq!((value["code"].as_str(), value["retryable"].as_bool()), (Some("store_failed"), Some(true)), "{value}");
     cleanup(root);
 }
