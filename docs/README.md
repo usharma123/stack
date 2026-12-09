@@ -14,6 +14,7 @@
 - [Service identity probes](user/identity-probes.md)
 - [Publishing bundles to OCI registries](user/registries.md)
 - [What Stack guarantees](user/guarantees.md)
+- [Release notes for 0.2.0](releases/v0.2.0.md): upgrading from 0.1
 
 ---
 
