@@ -1,46 +1,26 @@
 #![cfg(unix)]
-//! Project discovery and the other CLI ergonomics, on both runtimes: against the fake mise in
-//! tests/fakes, and on Stack's own runtime in a native sandbox.
+//! Project discovery and the other CLI ergonomics, in a native sandbox.
 
 use serde_json::{json, Value};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use tempfile::TempDir;
 
 #[path = "support/native.rs"]
 mod native;
-#[path = "support/python.rs"]
-mod python;
 
 use native::{Runtime, Sandbox};
 
-const FAKE_MISE: &str = include_str!("fakes/mise.sh");
-
-/// `bundle/` and `app/` (its own Git worktree) under one directory: on the default path a
-/// temporary directory holding the fake provider and the files it answers from, natively a
-/// [`Sandbox`].
+/// `bundle/` and `app/` (its own Git worktree) in a [`Sandbox`].
 struct Fixture {
-    _dir: Option<TempDir>,
-    sandbox: Option<Sandbox>,
+    sandbox: Sandbox,
     root: PathBuf,
 }
 
 impl Fixture {
-    fn new(runtime: Runtime, bundle: &str) -> Self {
-        let (dir, sandbox, root) = match runtime {
-            Runtime::Default => {
-                let dir = tempfile::tempdir().unwrap();
-                let root = dir.path().to_path_buf();
-                (Some(dir), None, root)
-            }
-            Runtime::Native => {
-                let sandbox = Sandbox::new();
-                let root = sandbox.work().to_path_buf();
-                (None, Some(sandbox), root)
-            }
-        };
+    fn new(_: Runtime, bundle: &str) -> Self {
+        let sandbox = Sandbox::new();
+        let root = sandbox.work().to_path_buf();
         for name in ["bin", "bundle", "app/src/deep"] {
             fs::create_dir_all(root.join(name)).unwrap();
         }
@@ -48,21 +28,9 @@ impl Fixture {
         fs::create_dir(root.join("app/.git")).unwrap();
         fs::write(root.join("bundle/bundle.toml"), bundle).unwrap();
         fs::write(root.join("app/stack.toml"), "[[use]]\nbundle='path:../bundle'\n").unwrap();
-        if sandbox.is_none() {
-            fs::write(root.join("daemons.json"), "[]").unwrap();
-            let path = format!("{}:{}", root.join("bin").display(), std::env::var("PATH").unwrap());
-            fs::write(root.join("env.json"), json!({ "PATH": path }).to_string()).unwrap();
-            let mise = root.join("bin/mise");
-            fs::write(&mise, FAKE_MISE).unwrap();
-            fs::set_permissions(mise, fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let fixture = Self { _dir: dir, sandbox, root };
+        let fixture = Self { sandbox, root };
         fixture.ok(&["-C", fixture.app().to_str().unwrap(), "compile"]);
         fixture
-    }
-
-    fn native(&self) -> bool {
-        self.sandbox.is_some()
     }
 
     /// The fixture's directory: `bin/`, `bundle/`, `app/`, `state/`, `cache/`.
@@ -76,10 +44,7 @@ impl Fixture {
 
     /// The PATH `stack` gets, before any directory a test puts first.
     fn path_var(&self) -> String {
-        match &self.sandbox {
-            Some(sandbox) => format!("{}:/usr/bin:/bin", sandbox.bin().display()),
-            None => std::env::var("PATH").unwrap(),
-        }
+        format!("{}:/usr/bin:/bin", self.sandbox.bin().display())
     }
 
     /// Append `text`'s lines to what Stack's supervisor kept of `service`'s output, stamped now.
@@ -94,22 +59,8 @@ impl Fixture {
 
     /// `stack <args>` run from `cwd`, without `-C` unless `args` gives one.
     fn command_in(&self, cwd: &Path, args: &[&str]) -> Command {
-        if let Some(sandbox) = &self.sandbox {
-            let mut command = sandbox.command_of(env!("CARGO_BIN_EXE_stack"), args);
-            command.current_dir(cwd).stdin(Stdio::null());
-            return command;
-        }
-        let mut command = Command::new(env!("CARGO_BIN_EXE_stack"));
-        command
-            .current_dir(cwd)
-            .args(args)
-            .env("PATH", format!("{}:{}", self.root.join("bin").display(), std::env::var("PATH").unwrap()))
-            .env("REVIEW_FIXTURE", &self.root)
-            .env("REVIEW_PYTHON", python::python())
-            .env("STACK_STATE_DIR", self.root.join("state"))
-            .env("STACK_CACHE_DIR", self.root.join("cache"))
-            .env("PITCHFORK_STATE_DIR", self.root.join("pfs"))
-            .stdin(Stdio::null());
+        let mut command = self.sandbox.command_of(env!("CARGO_BIN_EXE_stack"), args);
+        command.current_dir(cwd).stdin(Stdio::null());
         command
     }
 
@@ -143,21 +94,17 @@ impl Fixture {
         answered.iter().map(|m| m["result"]["structuredContent"].clone()).collect()
     }
 
-    /// What a provider was asked: the fake's log on the default path; natively what the failing
-    /// sentinels logged (nothing, unless a provider ran).
+    /// What the failing provider sentinels logged: nothing, unless a provider ran.
     fn provider_calls(&self) -> String {
-        match &self.sandbox {
-            Some(sandbox) => sandbox.sentinel_log(),
-            None => fs::read_to_string(self.root.join("mise.log")).unwrap_or_default(),
-        }
+        self.sandbox.sentinel_log()
     }
 }
 
 impl Drop for Fixture {
-    /// Natively, no provider ran and nothing of the default path's was written.
+    /// No provider ran and nothing of Stack 0.1's provider files was written.
     fn drop(&mut self) {
-        if let Some(sandbox) = self.sandbox.as_ref().filter(|_| !std::thread::panicking()) {
-            sandbox.assert_untouched();
+        if !std::thread::panicking() {
+            self.sandbox.assert_untouched();
         }
     }
 }
@@ -470,20 +417,9 @@ fn follow_prints_new_lines_until_interrupted(runtime: Runtime) {
 
 fn env_withholds_exactly_what_exec_withholds(runtime: Runtime) {
     let fixture = Fixture::new(runtime, TWO);
-    let inspect = json_result(&fixture.ok(&["inspect", "--json"]));
-    let port = inspect["data"]["ports"]["web"].as_u64().unwrap();
-    if fixture.native() {
-        // Stack renders WEB_URL and WEB_PORT itself; the provider's other variable is `[env]`.
-        fs::write(fixture.app().join("stack.toml"), "[[use]]\nbundle='path:../bundle'\n[env]\nPLAIN = \"it's\"\n").unwrap();
-        fixture.ok(&["compile"]);
-    } else {
-        let path = format!("{}:{}", fixture.root().join("bin").display(), std::env::var("PATH").unwrap());
-        fs::write(
-            fixture.root().join("env.json"),
-            json!({ "PATH": path, "WEB_URL": format!("http://127.0.0.1:{port}/"), "WEB_PORT": port.to_string(), "PLAIN": "it's" }).to_string(),
-        )
-        .unwrap();
-    }
+    // Stack renders WEB_URL and WEB_PORT itself.
+    fs::write(fixture.app().join("stack.toml"), "[[use]]\nbundle='path:../bundle'\n[env]\nPLAIN = \"it's\"\n").unwrap();
+    fixture.ok(&["compile"]);
     fixture.ok(&["install"]);
     let exec = stdout(&fixture.ok(&["exec", "--", "sh", "-c", "echo \"$WEB_URL|${WEB_PORT-ABSENT}|$STACK_UNVERIFIED\""]));
     let env = json_result(&fixture.ok(&["env", "--json"]));

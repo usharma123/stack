@@ -1,46 +1,22 @@
 #![cfg(unix)]
-//! Template syntax in a service version never reaches a mise configuration.
+//! Template syntax in a service version is never evaluated.
 //!
-//! mise renders `[tools]` versions as templates (`exec()` included) whenever it loads a
-//! config, and stack's scratch configurations are trusted. A preset service's version becomes
-//! such a `[tools]` version, so one with template syntax would run its command as soon as stack
-//! resolved, locked or discovered the release. These tests drive the stack binary against a
-//! fake mise that logs every call and records any configuration it could load that carries
-//! template syntax. The payload would touch `SENTINEL-RAN` under a real mise.
-//!
-//! The same commands run on the native runtime, where no mise exists to load anything: there the
-//! failing sentinels show no provider ran, and the refusals and untouched files are the same.
+//! mise rendered `[tools]` versions as templates (`exec()` included) whenever it loaded a
+//! config, so a preset service's version with template syntax would have run its command as
+//! soon as Stack 0.1 resolved, locked or discovered the release. These tests drive the stack
+//! binary in a native sandbox, where the failing sentinels show no provider ran: a templated
+//! version is refused before anything is written, and a templated pin in an edited lock is
+//! refused by every command. The payload would touch `SENTINEL-RAN` if anything evaluated it.
 
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use tempfile::TempDir;
 
 #[path = "support/native.rs"]
 mod native;
 
 use native::{Payload, Runtime, Sandbox, Tool};
-
-const FAKE_MISE: &str = r#"#!/bin/sh
-echo "$*" >>"$FIXTURE/mise.log"
-for config in .config/mise/conf.d/stack.toml "$MISE_GLOBAL_CONFIG_FILE"; do
-  if test -f "$config" && grep -qE '\{\{|\{%|\{#' "$config"; then
-    { echo "$(pwd -P)/$config ($*):"; cat "$config"; } >>"$FIXTURE/TEMPLATE-SEEN"
-  fi
-done
-case "$1 $2" in
-  'latest '*)
-    case "$2" in postgres@17) echo 17.11 ;; jq@1.7) echo 1.7.1 ;; *) echo "${2#*@}" ;; esac ;;
-  'version ') echo '2026.10.3 macos-arm64 (2026-10-05)' ;;
-  'env --json') printf '{"PATH":"%s"}\n' "$PATH" ;;
-  'daemons --json') echo '[]' ;;
-  'ls --json') echo '{}' ;;
-  'skills ls') echo '[]' ;;
-esac
-"#;
 
 /// Every place a service can be declared, as `(stack.toml, bundle.toml)`; `@V@` is the version.
 const DECLARATIONS: [(&str, &str, Option<&str>); 3] = [
@@ -68,40 +44,22 @@ fn jq_1_7() -> Tool {
     Tool::catalog("jq", "1.7.1", Payload::tar_gz("jq", "#!/bin/sh\n")).requested("1.7")
 }
 
-/// `bin/`, `app/`, `home/` and `pg/` (a bundle) under one directory: on the default path with
-/// the fake mise above, natively a [`Sandbox`] whose lock pins the release each tool and service
-/// resolves to, so compile reaches no network.
+/// `bin/`, `app/`, `home/` and `pg/` (a bundle) in a [`Sandbox`] whose lock pins the release
+/// each tool and service resolves to, so compile reaches no network.
 struct Fixture {
-    _dir: Option<TempDir>,
-    sandbox: Option<Sandbox>,
+    sandbox: Sandbox,
     root: PathBuf,
 }
 
 impl Fixture {
-    fn new(runtime: Runtime, project: &str, bundle: Option<&str>, pins: Vec<Tool>) -> Self {
-        let (dir, sandbox, root) = match runtime {
-            Runtime::Default => {
-                let dir = tempfile::tempdir().unwrap();
-                let root = dir.path().to_path_buf();
-                (Some(dir), None, root)
-            }
-            Runtime::Native => {
-                let sandbox = Sandbox::serving(pins);
-                let root = sandbox.work().to_path_buf();
-                (None, Some(sandbox), root)
-            }
-        };
-        let f = Self { _dir: dir, sandbox, root };
+    fn new(_: Runtime, project: &str, bundle: Option<&str>, pins: Vec<Tool>) -> Self {
+        let sandbox = Sandbox::serving(pins);
+        let root = sandbox.work().to_path_buf();
+        let f = Self { sandbox, root };
         for sub in ["bin", "app", "home", "pg"] {
             fs::create_dir_all(f.path(sub)).unwrap();
         }
-        if let Some(sandbox) = &f.sandbox {
-            sandbox.write_lock(&f.path("app"));
-        } else {
-            let mise = f.path("bin/mise");
-            fs::write(&mise, FAKE_MISE).unwrap();
-            fs::set_permissions(&mise, fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        f.sandbox.write_lock(&f.path("app"));
         f.write_project(project);
         if let Some(bundle) = bundle {
             fs::write(f.path("pg/bundle.toml"), bundle).unwrap();
@@ -113,26 +71,14 @@ impl Fixture {
         self.root.join(rel)
     }
 
-    /// `app/stack.toml`; natively with `[lock] platforms` naming this machine when the defaults
-    /// do not.
+    /// `app/stack.toml`, with `[lock] platforms` naming this machine when the defaults do not.
     fn write_project(&self, project: &str) {
-        let lock = if self.sandbox.is_some() { native::lock_table() } else { String::new() };
-        fs::write(self.path("app/stack.toml"), format!("{lock}{project}")).unwrap();
+        fs::write(self.path("app/stack.toml"), format!("{}{project}", native::lock_table())).unwrap();
     }
 
-    /// What mise was asked: the fake's log; natively what the failing sentinels logged.
+    /// What the failing provider sentinels logged.
     fn provider_calls(&self) -> String {
-        match &self.sandbox {
-            Some(sandbox) => sandbox.sentinel_log(),
-            None => self.read("mise.log"),
-        }
-    }
-
-    /// The provider's log starts empty from here.
-    fn clear_provider_calls(&self) {
-        if self.sandbox.is_none() {
-            fs::remove_file(self.path("mise.log")).unwrap();
-        }
+        self.sandbox.sentinel_log()
     }
 
     /// A payload that would leave `SENTINEL-RAN` behind if anything evaluated it.
@@ -146,20 +92,7 @@ impl Fixture {
     }
 
     fn json(&self, args: &[&str]) -> Value {
-        let out = match &self.sandbox {
-            Some(sandbox) => sandbox.command_at(&self.path("app"), &[&["--json"][..], args].concat()).output().unwrap(),
-            None => Command::new(env!("CARGO_BIN_EXE_stack"))
-                .args(["--json", "-C", self.path("app").to_str().unwrap()])
-                .args(args)
-                .env("PATH", format!("{}:/usr/bin:/bin", self.path("bin").display()))
-                .env("HOME", self.path("home"))
-                .env("FIXTURE", &self.root)
-                .env("STACK_DATA_DIR", self.path("data"))
-                .env("STACK_STATE_DIR", self.path("state"))
-                .env("STACK_CACHE_DIR", self.path("cache"))
-                .output()
-                .unwrap(),
-        };
+        let out = self.sandbox.command_at(&self.path("app"), &[&["--json"][..], args].concat()).output().unwrap();
         let v: Value = serde_json::from_slice(&out.stdout)
             .unwrap_or_else(|e| panic!("{args:?}: {e}: {} {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)));
         assert_eq!(out.status.success(), v["ok"] == true, "{args:?}: {v}");
@@ -170,13 +103,10 @@ impl Fixture {
         fs::read_to_string(self.path(rel)).unwrap_or_default()
     }
 
-    /// No evaluation could have happened: no configuration mise could load carried template
-    /// syntax, and the payload never ran.
+    /// No evaluation could have happened: no provider ran, nothing of its configuration was
+    /// written, and the payload never ran.
     fn assert_never_evaluated(&self, context: &str) {
-        if let Some(sandbox) = &self.sandbox {
-            sandbox.assert_untouched();
-        }
-        assert_eq!(self.read("TEMPLATE-SEEN"), "", "{context}: mise could load a templated config");
+        self.sandbox.assert_untouched();
         assert!(!self.path("SENTINEL-RAN").exists(), "{context}: the payload ran");
         let scratch = files(&self.path("cache")).into_iter().filter(|(p, _)| p.ends_with("stack.toml"));
         for (path, text) in scratch {
@@ -226,7 +156,6 @@ fn templated_service_versions_are_refused_before_mise_runs_or_anything_is_writte
                 fs::write(f.path("pg/bundle.toml"), bundle.replace("@V@", &payload)).unwrap();
             }
             fs::remove_dir_all(f.path("cache")).ok();
-            f.clear_provider_calls();
             let before = f.outputs();
             for command in [&["compile"][..], &["compile", "--update"], &["inspect"], &["install"], &["up"], &["exec", "--", "true"], &["status"]] {
                 let context = format!("{origin} {open} {command:?}");
@@ -253,9 +182,8 @@ fn templated_service_versions_are_refused_before_mise_runs_or_anything_is_writte
 /// manifest is literal and the pin is not. No command passes it to mise.
 fn templated_pins_in_an_edited_lock_never_reach_mise(runtime: Runtime) {
     let project = "[tools]\njq = \"1.7\"\n\n[services.db]\npreset = \"postgres\"\nversion = \"17\"\n";
-    // The fake mise resolves postgres 17 to 17.11; the native lock pins Stack's 17.12 build.
-    let postgres = if runtime.is_native() { ("17.12", "\"17.12\"") } else { ("17.11", "\"17.11\"") };
-    for (pinned, quoted) in [postgres, ("1.7.1", "\"1.7.1\"")] {
+    // The lock pins Stack's 17.12 build.
+    for (pinned, quoted) in [("17.12", "\"17.12\""), ("1.7.1", "\"1.7.1\"")] {
         for open in DELIMITERS {
             let f = Fixture::new(runtime, project, None, vec![jq_1_7(), postgres_17()]);
             let v = f.json(&["compile"]);
@@ -279,36 +207,3 @@ fn templated_pins_in_an_edited_lock_never_reach_mise(runtime: Runtime) {
     }
 }
 
-/// The resolver writes its own scratch configuration, so the guard holds for a caller that
-/// skips manifest validation altogether. Run against the fake mise on this process's PATH: a
-/// literal request reaches it, a templated one does not. Default path only: it tests the
-/// external tool's resolver, deleted with it (the native resolver has no configuration to load).
-#[test]
-fn the_resolver_never_asks_mise_about_a_templated_request() {
-    use stack::provider::mise::{MiseResolver, Resolver};
-    use stack::tool::{OptionValue, ToolSpec};
-    let f = Fixture::new(Runtime::Default, "", None, Vec::new());
-    std::env::set_var("PATH", format!("{}:/usr/bin:/bin", f.path("bin").display()));
-    std::env::set_var("FIXTURE", &f.root);
-    let resolver = MiseResolver { cache: f.path("cache") };
-    assert_eq!(resolver.resolve_spec("postgres", &ToolSpec::new("17")).unwrap(), "17.11");
-    assert_eq!(f.read("mise.log"), "latest postgres@17\n", "the fake mise is the one on PATH");
-    fs::remove_file(f.path("mise.log")).unwrap();
-    for open in DELIMITERS {
-        let payload = f.payload(open);
-        let mut option = ToolSpec::new("1.39.0");
-        option.options.insert("identity".into(), OptionValue::String(payload.clone()));
-        for (tool, spec) in [("postgres", ToolSpec::new(payload.clone())), ("fnox", option)] {
-            let e = resolver.resolve_spec(tool, &spec).unwrap_err();
-            assert_eq!(e.code, "invalid_tool", "{spec:?}");
-            assert!(e.message.contains("must not contain template syntax"), "{}", e.message);
-        }
-        let e = resolver.resolve("redis", &payload).unwrap_err();
-        assert_eq!(e.code, "invalid_tool");
-    }
-    assert_eq!(f.read("mise.log"), "", "mise ran for a templated request");
-    f.assert_never_evaluated("direct resolver");
-    // Each query's root is gone, refused or not.
-    let leftovers: Vec<_> = fs::read_dir(f.path("cache/resolve")).unwrap().collect();
-    assert!(leftovers.is_empty(), "{leftovers:?}");
-}

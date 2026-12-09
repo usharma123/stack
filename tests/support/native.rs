@@ -1,5 +1,5 @@
 //! A sandbox for running the `stack` binary on Stack's own runtime (the only one since 0.2.0),
-//! shared by the integration tests that are moving off the fake provider (`tests/fakes/mise.sh`).
+//! shared by the integration tests.
 //!
 //! Include it with `#[path = "support/native.rs"] mod native;` (the name `native` is what
 //! [`both_runtimes!`] expects).
@@ -26,45 +26,23 @@
 //!   rejects `.mise-daemon-version`: the native supervisor writes `.stack-daemon-version` for
 //!   presets instead, so a native test that trips on it has found a preset writing the default
 //!   path's file.
-//! - [`Runtime`] and [`both_runtimes!`]: run one scenario function as two tests, one per
-//!   runtime. Since 0.2.0 there is one runtime, and both arms run it: `Runtime::Default` stays so
-//!   the tests written against two runtimes compile until they are rewritten (TEMPORARY: removed
-//!   in 0.3.0 with the default arms).
+//! - [`Runtime`] and [`both_runtimes!`]: a scenario written as `fn scenario(runtime: Runtime)`
+//!   and listed in `both_runtimes! { scenario }` runs as the test `native_runtime::scenario`.
 //!
-//! # Porting a test
+//! # Writing a test
 //!
-//! 1. Turn `#[test] fn scenario()` into `fn scenario(runtime: Runtime)`, and list it in
-//!    `both_runtimes! { scenario }`: that makes `default_runtime::scenario` and
-//!    `native_runtime::scenario`.
-//! 2. Give the test's fixture a native arm built on a [`Sandbox`], keeping its default arm as it
-//!    is. Its commands go through [`Sandbox::command_at`].
-//! 3. Replace each part of the fake with its native counterpart:
+//! - Commands go through [`Sandbox::command_at`] (or [`Sandbox::mcp`]), tools a test needs are
+//!   [`Tool`]s pinned by [`Sandbox::write_lock`], and every scenario ends with
+//!   [`Sandbox::assert_untouched`].
+//! - Artifact tests need a debug build: only a debug build reads `STACK_TEST_ARTIFACT_ORIGIN`,
+//!   and a release build fetches the lock's own `https://fixture.invalid/...` URLs.
+//! - A host outside `stack::artifacts::DEFAULT_PLATFORMS` (macOS x64, musl Linux) needs
+//!   `[lock] platforms` listing it: prepend [`lock_table`] to the native `stack.toml`.
 //!
-//!    | Fake provider                                   | Native                                      |
-//!    |-------------------------------------------------|---------------------------------------------|
-//!    | `bin/mise` (the fake), `REVIEW_PYTHON`          | the failing sentinel, nothing to set        |
-//!    | `env.json` (the provider's environment)         | `[env]` in `stack.toml` (literal), and what Stack renders per service: `<NAME>_URL` (`http://127.0.0.1:<port>`), `<NAME>_PORT`, a preset's variables |
-//!    | `ls.json` / `installs/<tool>/<version>` rows    | a [`Tool`] pinned in the lock and served by the sandbox |
-//!    | `mise.log` install lines                        | [`Sandbox::served`] (downloads) and [`Sandbox::entries`] (the store) |
-//!    | `mise.lock` / version 3 `stack.lock`            | [`Sandbox::write_lock`], then `stack compile` |
-//!    | "mise was not asked" (`mise.log` empty)         | [`Sandbox::assert_untouched`]                |
-//!    | `daemons.json`, a fake `pitchfork`              | nothing: the native supervisor runs services itself |
-//!
-//! 4. Assert the same behaviour on both runtimes. Where only a value's spelling differs (a
-//!    rendered URL has no trailing `/`), derive the expectation from the runtime rather than
-//!    loosening the assertion. A withheld URL is written back parsed on both runtimes
-//!    (`http://127.0.0.1:5432` is withheld as `http://unverified.stack.invalid:5432/`). A real
-//!    difference in behaviour is not ported: keep the test on the default path and record the
-//!    difference in a comment.
-//! 5. Artifact tests need a debug build: only a debug build reads `STACK_TEST_ARTIFACT_ORIGIN`,
-//!    and a release build fetches the lock's own `https://fixture.invalid/...` URLs.
-//! 6. A host outside `stack::artifacts::DEFAULT_PLATFORMS` (macOS x64, musl Linux) needs
-//!    `[lock] platforms` listing it: prepend [`lock_table`] to the native `stack.toml`.
-//!
-//! Ported examples: `tests/task_services.rs` (rendered endpoints, tools pinned for a refused
-//! task, a preset's tool pinned with [`Tool::service`]) and `tests/data_lifecycle.rs` (a Git
-//! checkout). `tests/native_presets.rs` runs the `postgres` and `redis` presets from stand-in
-//! servers it packs as their releases are published ([`Tool::published`]).
+//! Examples: `tests/task_services.rs` (rendered endpoints, tools pinned for a refused task, a
+//! preset's tool pinned with [`Tool::service`]) and `tests/data_lifecycle.rs` (a Git checkout).
+//! `tests/native_presets.rs` runs the `postgres` and `redis` presets from stand-in servers it
+//! packs as their releases are published ([`Tool::published`]).
 //!
 //! # Not available natively yet
 //!
@@ -95,50 +73,17 @@ use std::sync::Arc;
 use std::thread;
 use tempfile::TempDir;
 
-/// Which runtime a scenario runs on. `Native` is a [`Sandbox`]; `Default` was the provider path
-/// before 0.2.0, and [`both_runtimes!`] no longer passes it (TEMPORARY: removed in 0.3.0).
+/// The runtime a scenario runs on: Stack's own, the only one since 0.2.0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Runtime {
-    Default,
     Native,
 }
 
-impl Runtime {
-    pub fn is_native(self) -> bool {
-        self == Runtime::Native
-    }
-
-    // TEMPORARY: the switch goes at the 0.2.0 cutover, with the default path.
-    /// The runtime a whole file runs on, read as `tests/runtime.rs` reads it:
-    /// `STACK_TEST_RUNTIME=native` is [`Runtime::Native`], unset or empty the default path.
-    pub fn from_test_env() -> Runtime {
-        match std::env::var("STACK_TEST_RUNTIME").as_deref() {
-            Err(_) | Ok("") => Runtime::Default,
-            Ok("native") => Runtime::Native,
-            Ok(other) => panic!("STACK_TEST_RUNTIME={other} is not a runtime; use `native` or leave it unset"),
-        }
-    }
-
-    /// The library's value for it, for a test that compiles in process
-    /// (`stack::project::compile_in`).
-    pub fn mode(self) -> stack::runtime::Mode {
-        match self {
-            Runtime::Default => stack::runtime::Mode::Default,
-            Runtime::Native => stack::runtime::Mode::Native,
-        }
-    }
-}
-
-/// `both_runtimes! { a, b }` runs each scenario `fn a(runtime: Runtime)` as two tests,
-/// `default_runtime::a` and `native_runtime::a`, both on Stack's own runtime: the only one since
-/// 0.2.0 (TEMPORARY: the `default_runtime` arm is removed in 0.3.0). The including file names
-/// this module `native`.
+/// `both_runtimes! { a, b }` runs each scenario `fn a(runtime: Runtime)` as the test
+/// `native_runtime::a`. The including file names this module `native`.
 #[macro_export]
 macro_rules! both_runtimes {
     ($($name:ident),* $(,)?) => {
-        mod default_runtime {
-            $(#[test] fn $name() { super::$name(super::native::Runtime::Native) })*
-        }
         mod native_runtime {
             $(#[test] fn $name() { super::$name(super::native::Runtime::Native) })*
         }
@@ -559,7 +504,16 @@ impl Sandbox {
 
     /// A sandbox serving `tools`.
     pub fn serving(tools: Vec<Tool>) -> Sandbox {
-        let dir = tempfile::tempdir().unwrap();
+        Sandbox::serving_in(tools, None)
+    }
+
+    /// [`Sandbox::serving`], its directory under `parent` when given (a filesystem a test must
+    /// run on).
+    pub fn serving_in(tools: Vec<Tool>, parent: Option<&Path>) -> Sandbox {
+        let dir = match parent {
+            Some(parent) => tempfile::tempdir_in(parent).unwrap(),
+            None => tempfile::tempdir().unwrap(),
+        };
         let work = dir.path().canonicalize().unwrap();
         for sub in ["bin", "home", "state", "cache", "data"] {
             fs::create_dir_all(work.join(sub)).unwrap();
