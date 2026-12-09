@@ -2,9 +2,9 @@
 # .github/workflows/validate.yml); the default profile is nextest's own.
 
 [profile.ci]
-# The suite waits more than it computes (a few tests sit on a 10-20 s shutdown deadline), so run
-# twice as many tests at once as the largest CI runner has CPUs.
-test-threads = 8
+# The suite waits more than it computes (many tests sit on a multi-second deadline or shutdown),
+# so run four times as many tests at once as the largest CI runner has CPUs.
+test-threads = 16
 # Report every failure in one run.
 fail-fast = false
 # No retries: a test that passes only on a second try is a flake to fix, not to hide.
@@ -12,3 +12,37 @@ retries = 0
 # Flag a test as slow after 60 s and terminate it after 4 minutes (SIGTERM, then SIGKILL after the
 # grace period), well inside the step's 15-minute timeout, so a hung test fails by name.
 slow-timeout = { period = "60s", terminate-after = 4 }
+
+# Tests that assert an upper bound on elapsed time, or must act inside a lease window of a few
+# seconds, fail when starved of CPU. At most four run at once, and each takes two of the 16
+# slots, so fewer other tests run beside them.
+[test-groups]
+tight-deadline = { max-threads = 4 }
+
+# Matched by test name alone, with any module prefix, so a test keeps its group if its binary
+# is merged into another. tests/ci.test.mjs checks that every name still names a test.
+
+# Unit tests bounding a run, a lock wait or a connect budget (src/oci, src/pgtemplate, src/process,
+# src/session, src/git, src/secrets).
+[[profile.ci.overrides]]
+filter = 'test(/(^|::)(bounded_tcp_connector_preserves_address_fallback_shares_within_budget|lookups_end_in_time_and_never_outnumber_their_limit|registry_requests_end_at_the_deadline_whatever_they_wait_for|warm_does_not_wait_for_a_build_another_holds_the_lock_for|a_bad_template_whose_lock_is_held_is_left_in_place_and_the_log_says_so|a_process_found_only_by_the_last_rescan_is_still_stopped|waiting_for_a_busy_mirror_or_bundle_ends_at_the_deadline_and_touches_nothing|a_hanging_fnox_is_killed_with_its_process_group_and_reported_without_its_output)$/)'
+test-group = 'tight-deadline'
+threads-required = 2
+
+# Process unit tests bounding how long a cut-short or cancelled command takes to end.
+[[profile.ci.overrides]]
+filter = 'test(/(^|::)(end_session_with_distinguishes_confirmed_unverifiable_still_running_and_fork_races|timeout_terminates_descendants_without_waiting_for_their_pipes|successful_parent_cannot_leave_output_capture_waiting_on_background_children|timeout_still_applies_after_a_command_closes_its_pipes|a_deadline_run_spends_its_timeout_from_the_call_not_from_a_slow_spawn|output_under_a_deadline_kills_the_whole_group_and_keeps_what_was_written|another_thread_can_end_output_with_its_group_and_nothing_starts_after|capture_is_cut_short_by_the_deadline|a_users_command_cut_short_ends_what_moved_to_another_group_but_not_what_left_its_session)$/)'
+test-group = 'tight-deadline'
+threads-required = 2
+
+# Integration tests bounding a command's elapsed time.
+[[profile.ci.overrides]]
+filter = 'test(/(^|::)(a_contended_old_exclude_migration_ends_with_the_calls_deadline_and_changes_nothing|a_timed_out_command_whose_release_outwaits_its_grace_still_frees_the_session|a_command_without_a_timeout_does_not_wait_unbounded_to_finish_its_record|a_command_ignoring_sigterm_is_killed_with_its_group_at_a_second_signal|identity_probes_accept_only_this_checkouts_instance|a_cold_mise_update_check_cannot_hold_up_the_provider_release_probe|a_stalled_cold_install_is_cut_short_by_the_runs_timeout_and_the_next_call_runs|services_start_together_and_the_state_names_each_process_by_pid_and_start_time|a_detached_descendant_holding_stdout_open_does_not_hang_shutdown|a_registry_host_the_resolver_never_answers_cannot_hold_up_past_its_timeout|mcp_up_against_a_registry_host_the_resolver_never_answers_ends_at_its_timeout|up_skips_another_checkouts_busy_expired_session_instead_of_waiting_for_it)$/)'
+test-group = 'tight-deadline'
+threads-required = 2
+
+# Integration tests that must act inside a lease TTL or idle window of a few seconds.
+[[profile.ci.overrides]]
+filter = 'test(/(^|::)(a_completion_left_by_a_command_that_has_exited_still_renews_the_lease|a_renewal_made_while_a_finished_command_waits_for_the_lock_is_kept|active_exec_protects_ttl_until_completion_then_the_session_can_expire|watch_mode_reclaims_an_expired_lease_without_another_up_but_not_a_renewed_one|startup_time_does_not_consume_the_idle_ttl)$/)'
+test-group = 'tight-deadline'
+threads-required = 2

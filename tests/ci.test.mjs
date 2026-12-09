@@ -1065,15 +1065,38 @@ test('every platform runs every check, and builds its release binary once for pa
 
 // The checks job's test run: nextest's ci profile, pinned line by line (comments aside). No
 // retries, so a flaky test fails the run; a hung test is terminated well inside the step timeout.
+// Tests with a tight deadline run in a limited group, each matched by its name with any module
+// prefix, and every name must still be exactly one test, so a rename cannot drop it silently.
 test('checks run the tests under nextest\'s ci profile: every failure reported, none retried, a hung test terminated', () => {
   const settings = readFileSync('.config/nextest.toml', 'utf8').split('\n').map(l => l.trim()).filter(l => l && !l.startsWith('#'));
-  assert.deepEqual(settings, [
+  const overrides = settings.slice(8);
+  assert.deepEqual(settings.slice(0, 8), [
     '[profile.ci]',
-    'test-threads = 8',
+    'test-threads = 16',
     'fail-fast = false',
     'retries = 0',
     'slow-timeout = { period = "60s", terminate-after = 4 }',
+    '[test-groups]',
+    'tight-deadline = { max-threads = 4 }',
+    '[[profile.ci.overrides]]',
   ]);
+  const blocks = ['[[profile.ci.overrides]]', ...overrides].join('\n').split('[[profile.ci.overrides]]\n').slice(1);
+  assert.equal(blocks.length, 4, 'four overrides');
+  const names = blocks.flatMap(block => {
+    const lines = block.trimEnd().split('\n');
+    assert.equal(lines.length, 3, block);
+    const filter = /^filter = 'test\(\/\(\^\|::\)\(([a-z0-9_|]+)\)\$\/\)'$/.exec(lines[0]);
+    assert.ok(filter, `a filter matching whole test names with any module prefix: ${lines[0]}`);
+    assert.deepEqual(lines.slice(1), ["test-group = 'tight-deadline'", 'threads-required = 2']);
+    return filter[1].split('|');
+  });
+  assert.equal(new Set(names).size, names.length, 'each test in one override');
+  const sources = (dir) => readdirSync(dir, { recursive: true }).filter(f => f.endsWith('.rs')).map(f => readFileSync(path.join(dir, f), 'utf8'));
+  const code = [...sources('src'), ...sources('tests')].join('\n');
+  for (const name of names) {
+    const defined = code.match(new RegExp(`#\\[test\\]\\s*(?:#\\[[^\\]]*\\]\\s*)*fn ${name}\\(`, 'g')) ?? [];
+    assert.equal(defined.length, 1, `${name}: one #[test] of that name`);
+  }
   const run = validate.jobs.checks.steps.filter(step => /^cargo \S+ (test|nextest)\b/m.test(step.run ?? ''));
   assert.deepEqual(run.map(step => step.run), ['cargo +1.93.1 nextest run --locked --all-targets --profile ci --no-tests=fail'], 'one test run, under the ci profile, failing when it runs no test');
   assert.equal(run[0]['timeout-minutes'], 15);
