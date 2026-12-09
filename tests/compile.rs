@@ -535,6 +535,39 @@ fn tasks_must_reference_defined_services() {
 }
 
 #[test]
+fn an_unknown_task_service_names_the_services_the_stack_defines() {
+    let sb = Sandbox::new();
+    let root = sb.project("[services.api]\nrun = 'x'\n[tasks.t]\nrun = 'x'\nservices = ['api', 'nope']\n");
+    let e = sb.compile(&root, Mode::UseLock).unwrap_err();
+    assert_eq!(e.code, "unknown_service", "{e:?}");
+    assert_eq!(e.hint.as_deref(), Some("services: api"));
+    fs::write(root.join("stack.toml"), "[tasks.t]\nrun = 'x'\nservices = ['nope']\n").unwrap();
+    let e = sb.compile(&root, Mode::UseLock).unwrap_err();
+    assert_eq!(e.code, "unknown_service", "{e:?}");
+    assert!(e.hint.unwrap().contains("services = []"));
+    // A name listed twice is the same requirement.
+    fs::write(root.join("stack.toml"), "[services.api]\nrun = 'x'\n[tasks.t]\nrun = 'x'\nservices = ['api', 'api']\n").unwrap();
+    sb.compile(&root, Mode::UseLock).unwrap();
+}
+
+#[test]
+fn omitted_task_services_and_none_conflict_until_overridden() {
+    let sb = Sandbox::new();
+    let uses = sb.path_bundle("b", "[bundle]\nname = \"b\"\n[services.s]\nrun = \"x\"\n[tasks.t]\nrun = \"true\"\n");
+    // The same definition in both layers agrees.
+    let root = sb.project(&format!("{uses}[tasks.t]\nrun = \"true\"\n"));
+    sb.compile(&root, Mode::UseLock).unwrap();
+    // Omitted (every service) and `[]` (none) disagree.
+    fs::write(root.join("stack.toml"), format!("{uses}[tasks.t]\nrun = \"true\"\nservices = []\n")).unwrap();
+    let e = sb.compile(&root, Mode::UseLock).unwrap_err();
+    assert_eq!(e.code, "conflict", "{e:?}");
+    assert_eq!(e.details[0]["key"], "t");
+    fs::write(root.join("stack.toml"), format!("{uses}[override.tasks.t]\nrun = \"true\"\nservices = []\n")).unwrap();
+    let report = sb.compile(&root, Mode::UseLock).unwrap();
+    assert_eq!(report.stack.tasks["t"].value.services, Some(vec![]));
+}
+
+#[test]
 fn git_sources_must_be_pinned() {
     let sb = Sandbox::new();
     let base = sb.bundle("pybase", PYBASE);
