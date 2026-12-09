@@ -1,13 +1,20 @@
-import { test } from 'node:test';
+import { describe, test as nodeTest } from 'node:test';
 import assert from 'node:assert/strict';
 import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { run } from './support/run.mjs';
 
 const overrides = ['STACK_STATE_DIR', 'STACK_CACHE_DIR', 'PITCHFORK_STATE_DIR', 'PITCHFORK_CONFIG_DIR',
   'PITCHFORK_LOGS_DIR', 'MISE_CONFIG_FILE', 'MISE_DATA_DIR', 'MISE_STATE_DIR', 'MISE_CACHE_DIR', 'MISE_CONFIG_DIR',
   'MISE_GLOBAL_CONFIG_FILE', 'MISE_SYSTEM_CONFIG_FILE', 'MISE_ENV', 'MISE_OVERRIDE_CONFIG_FILENAMES', '__MISE_DIFF'];
+
+// Most of these tests wait on grace periods and stalled children rather than compute, and each
+// keeps its own scratch directories and processes, so they are declared here and run four at a
+// time at the end of the file.
+const tests = [];
+const test = (...args) => tests.push(args);
 
 test('pilot discards inherited provider state and configuration selectors', () => {
   execFileSync('python3', ['-c', `
@@ -26,7 +33,7 @@ for key in ['STACK_STATE_DIR','STACK_CACHE_DIR','MISE_DATA_DIR','MISE_CACHE_DIR'
 `]);
 });
 
-test('native runner isolates every override before any Stack or mise invocation', () => {
+test('native runner isolates every override before any Stack or mise invocation', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'stack-harness-'));
   let work;
   try {
@@ -35,7 +42,7 @@ test('native runner isolates every override before any Stack or mise invocation'
     writeFileSync(path.join(dir, 'stack'), `#!/usr/bin/env python3\nimport os,json\njson.dump({k:os.environ.get(k) for k in ${JSON.stringify([...overrides, 'STACK_E2E_WORK'])}},open(${JSON.stringify(capture)},'w'))\nprint('stack fixture')\n`, { mode: 0o755 });
     writeFileSync(path.join(dir, 'mise'), '#!/bin/sh\nprintf "mise fixture\\n"\n', { mode: 0o755 });
     writeFileSync(path.join(dir, 'jq'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
-    const result = spawnSync('bash', ['tests/e2e/native.sh', path.join(dir, 'stack'), '__isolation_probe_missing'], {
+    const result = await run('bash', ['tests/e2e/native.sh', path.join(dir, 'stack'), '__isolation_probe_missing'], {
       encoding: 'utf8', env: { ...process.env, ...Object.fromEntries(overrides.map(k => [k, '/sentinel'])), PATH: `${dir}:${process.env.PATH}` }
     });
     // No service scenario runs; the intentionally missing name ends after the version probes.
@@ -82,7 +89,7 @@ const stalledClient = (file) => `bash -c 'trap "" TERM; echo $$ $(ps -o lstart= 
 
 // Run BODY in bash after sourcing assert.sh, with a `diagnose` that prints DIAGNOSIS.
 function probeIn(env, body) {
-  return spawnSync('bash', ['-c', `source "$STACK_E2E_ASSERT"; diagnose() { echo DIAGNOSIS; }; ${body}`],
+  return run('bash', ['-c', `source "$STACK_E2E_ASSERT"; diagnose() { echo DIAGNOSIS; }; ${body}`],
     { encoding: 'utf8', env, timeout: 30000 });
 }
 
@@ -94,37 +101,37 @@ async function appeared(file, ms = 10000) {
   throw new Error(`${file} never appeared`);
 }
 
-test('within and eventually stop a stalled client, show the diagnosis and fail within their bound', () => {
+test('within and eventually stop a stalled client, show the diagnosis and fail within their bound', async () => {
   const { dir, env } = e2eFixture('exit 0');
   try {
     const pids = path.join(dir, 'stalled.pids');
     const stalled = stalledClient(pids);
     const probe = (body) => probeIn(env, body);
     const started = Date.now();
-    let result = probe(`within 1 ${stalled} </dev/null; echo unreachable`);
+    let result = await probe(`within 1 ${stalled} </dev/null; echo unreachable`);
     assert.equal(result.status, 1, result.stderr);
     assert.match(result.stderr, /DIAGNOSIS[\s\S]*FAIL: still running after 1s, stopped: bash -c/);
     assert.doesNotMatch(result.stdout, /unreachable/);
     assert.ok(Date.now() - started < 10000, 'within outlived its bound');
     assert.ok(allGone(pids), 'the stalled client survived');
 
-    result = probe(`eventually 1 'the file appeared' test -e ${path.join(dir, 'never')}`);
+    result = await probe(`eventually 1 'the file appeared' test -e ${path.join(dir, 'never')}`);
     assert.equal(result.status, 1);
     assert.match(result.stderr, /DIAGNOSIS[\s\S]*FAIL: the file appeared \(not within 1s\)/);
 
     // Within its bound a command keeps its input, output and status.
-    result = probe(`out=$(echo in | within 5 cat); [[ $out == in ]] || exit 9; within 5 sh -c 'exit 3' || echo "status $?"`);
+    result = await probe(`out=$(echo in | within 5 cat); [[ $out == in ]] || exit 9; within 5 sh -c 'exit 3' || echo "status $?"`);
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stdout, 'status 3\n');
 
     // A refusal run under `within` is checked quietly: no ERR-trap report from its failing return.
-    result = probe(`expect_error usage within 5 sh -c 'echo "{\\"ok\\":false,\\"error\\":{\\"code\\":\\"usage\\"}}"; exit 2'`);
+    result = await probe(`expect_error usage within 5 sh -c 'echo "{\\"ok\\":false,\\"error\\":{\\"code\\":\\"usage\\"}}"; exit 2'`);
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stderr, '');
 
     // Whatever way a scenario ends, what it tracked is stopped, and its exit status kept.
     const tracked = path.join(dir, 'tracked.pids');
-    result = probe(`${stalledClient(tracked)} & track $!; track_pids ${tracked}; sleep 0.5; exit 7`);
+    result = await probe(`${stalledClient(tracked)} & track $!; track_pids ${tracked}; sleep 0.5; exit 7`);
     assert.equal(result.status, 7);
     assert.ok(allGone(tracked), 'a tracked process outlived the scenario');
   } finally {
@@ -132,12 +139,12 @@ test('within and eventually stop a stalled client, show the diagnosis and fail w
   }
 });
 
-test('scenario 15 stops an MCP server that never finishes after its input ends, and reports it', () => {
+test('scenario 15 stops an MCP server that never finishes after its input ends, and reports it', async () => {
   // compile and install succeed; mcp ignores its input's end and TERM.
   const { dir, env } = e2eFixture(`case "$1" in mcp) trap '' TERM; echo $$ >>"$STACK_E2E_TMP/fake.pids"; while :; do sleep 0.2; done ;; esac`);
   try {
     const started = Date.now();
-    const result = spawnSync('bash', ['tests/e2e/15-mcp-eof.sh'], { encoding: 'utf8', env: { ...env, STACK_E2E_MCP_SECONDS: '2' }, timeout: 60000 });
+    const result = await run('bash', ['tests/e2e/15-mcp-eof.sh'], { encoding: 'utf8', env: { ...env, STACK_E2E_MCP_SECONDS: '2' }, timeout: 60000 });
     assert.equal(result.status, 1, result.stderr);
     assert.match(result.stderr, /--- .*mcp-order[\s\S]*FAIL: still running after 2s, stopped: stack mcp/);
     assert.ok(Date.now() - started < 30000, 'the scenario outlived its bound');
@@ -147,7 +154,7 @@ test('scenario 15 stops an MCP server that never finishes after its input ends, 
   }
 });
 
-test('scenario 14 stops a stalled run call and reports it', () => {
+test('scenario 14 stops a stalled run call and reports it', async () => {
   // compile and up succeed with one ready service; run ignores TERM and never ends.
   const { dir, env } = e2eFixture(`case "$1" in
   up) mkdir -p .stack; printf '{"provider":{"state_dir":"%s"}}' "$PWD/.stack" >.stack/session.json
@@ -156,7 +163,7 @@ test('scenario 14 stops a stalled run call and reports it', () => {
 esac`);
   try {
     const started = Date.now();
-    const result = spawnSync('bash', ['tests/e2e/14-run-logs-cursor.sh'], { encoding: 'utf8', env: { ...env, STACK_E2E_CALL_SECONDS: '2' }, timeout: 60000 });
+    const result = await run('bash', ['tests/e2e/14-run-logs-cursor.sh'], { encoding: 'utf8', env: { ...env, STACK_E2E_CALL_SECONDS: '2' }, timeout: 60000 });
     assert.equal(result.status, 1, result.stderr);
     assert.match(result.stderr, /FAIL: still running after 2s, stopped: stack run args --timeout 3 --json -q x/);
     assert.ok(Date.now() - started < 30000, 'the scenario outlived its bound');
@@ -166,18 +173,18 @@ esac`);
   }
 });
 
-test('within forgets a client once it ends, and stop_child ends one that ignores TERM', () => {
+test('within forgets a client once it ends, and stop_child ends one that ignores TERM', async () => {
   const { dir, env } = e2eFixture('exit 0');
   try {
     // A client that ended, successfully or not, is no longer tracked.
-    let result = probeIn(env, `within 5 true; within 5 sh -c 'exit 3' || true; out=$(within 5 true); ls -A "$E2E_TRACKED"; echo end`);
+    let result = await probeIn(env, `within 5 true; within 5 sh -c 'exit 3' || true; out=$(within 5 true); ls -A "$E2E_TRACKED"; echo end`);
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stdout, 'end\n');
 
     // stop_child sends TERM, then KILL, collects the child and forgets it, within its grace.
     const pids = path.join(dir, 'child.pids');
     const started = Date.now();
-    result = probeIn(env, `${stalledClient(pids)} & child=$!; track $child
+    result = await probeIn(env, `${stalledClient(pids)} & child=$!; track $child
       until [[ -s ${pids} ]]; do sleep 0.1; done
       stop_child $child
       if alive $child "$(started $child)"; then echo survived; fi
@@ -191,7 +198,7 @@ test('within forgets a client once it ends, and stop_child ends one that ignores
   }
 });
 
-test('cleanup signals a recorded PID only while the same process holds it', () => {
+test('cleanup signals a recorded PID only while the same process holds it', async () => {
   const { dir, env } = e2eFixture('exit 0');
   // A scratch process standing in for one that took a PID after a tracked process ended.
   const bystander = spawn('sleep', ['60'], { stdio: 'ignore' });
@@ -199,7 +206,7 @@ test('cleanup signals a recorded PID only while the same process holds it', () =
     const recorded = path.join(dir, 'recorded.pids');
     const stale = 'Thu Jan 1 00:00:00 1970';
     writeFileSync(recorded, `${bystander.pid} ${stale}\n`);
-    const result = probeIn(env, `${stalledClient(recorded)} & track_pids ${recorded}
+    const result = await probeIn(env, `${stalledClient(recorded)} & track_pids ${recorded}
       track ${bystander.pid}; echo '${stale}' >"$E2E_TRACKED/${bystander.pid}"
       until [[ $(wc -l <${recorded}) -ge 2 ]]; do sleep 0.1; done; exit 5`);
     assert.equal(result.status, 5, result.stderr);
@@ -257,12 +264,12 @@ test('a scenario cancelled while within waits stops the client', async () => {
   assert.ok(cancelled(result) && result.seconds < 20 && result.gone, JSON.stringify(result));
 });
 
-test('scenarios 14 and 15 stop a setup command that stalls, and report it', () => {
+test('scenarios 14 and 15 stop a setup command that stalls, and report it', async () => {
   for (const [scenario, stalls] of [['14-run-logs-cursor', 'compile'], ['15-mcp-eof', 'install']]) {
     const { dir, env } = e2eFixture(`case "$1" in ${stalls}) trap '' TERM; echo $$ >>"$STACK_E2E_TMP/fake.pids"; while :; do sleep 0.2; done ;; esac`);
     try {
       const started = Date.now();
-      const result = spawnSync('bash', [`tests/e2e/${scenario}.sh`], { encoding: 'utf8', env: { ...env, STACK_E2E_SETUP_SECONDS: '1' }, timeout: 60000 });
+      const result = await run('bash', [`tests/e2e/${scenario}.sh`], { encoding: 'utf8', env: { ...env, STACK_E2E_SETUP_SECONDS: '1' }, timeout: 60000 });
       assert.equal(result.status, 1, result.stderr);
       assert.match(result.stderr, new RegExp(`FAIL: still running after 1s, stopped: stack ${stalls}`));
       assert.ok(Date.now() - started < 30000, `${scenario} outlived its bound`);
@@ -273,7 +280,7 @@ test('scenarios 14 and 15 stop a setup command that stalls, and report it', () =
   }
 });
 
-for (const stalled of ['down', 'lookup']) test(`native runner stops a stalled ${stalled} during cleanup, keeps its output and fails the run`, () => {
+for (const stalled of ['down', 'lookup']) test(`native runner stops a stalled ${stalled} during cleanup, keeps its output and fails the run`, async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'stack-harness-'));
   let work;
   try {
@@ -298,7 +305,7 @@ esac
     delete env.STACK_E2E_KEEP;
     const started = Date.now();
     // Scenario 5 is skipped without a registry, so the run itself passes.
-    const result = spawnSync('bash', ['tests/e2e/native.sh', path.join(dir, 'stack'), '5-oci'], { encoding: 'utf8', env, timeout: 60000 });
+    const result = await run('bash', ['tests/e2e/native.sh', path.join(dir, 'stack'), '5-oci'], { encoding: 'utf8', env, timeout: 60000 });
     work = result.stderr.match(/work dir kept: (\S+)/)?.[1];
     assert.match(result.stdout, /5-oci: SKIPPED/);
     assert.equal(result.status, 1, result.stderr);
@@ -315,7 +322,7 @@ esac
   }
 });
 
-test('the clean-machine smoke stops a stalled Stack that ignores TERM, itself and not a wrapper, and fails', () => {
+test('the clean-machine smoke stops a stalled Stack that ignores TERM, itself and not a wrapper, and fails', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'stack-smoke-bound-'));
   let work;
   try {
@@ -328,7 +335,7 @@ case "$*" in
 esac
 `, { mode: 0o755 });
     const started = Date.now();
-    const result = spawnSync('bash', ['tests/e2e/clean-machine.sh', path.join(dir, 'stack')],
+    const result = await run('bash', ['tests/e2e/clean-machine.sh', path.join(dir, 'stack')],
       { encoding: 'utf8', env: { ...process.env, STACK_SMOKE_SECONDS: '1' }, timeout: 60000 });
     work = result.stderr.match(/work dir kept: (\S+)/)?.[1];
     assert.equal(result.status, 1, result.stderr);
@@ -380,13 +387,13 @@ function assertGroupStopped(dir) {
   assert.deepEqual(survivors, [], 'processes outlived the smoke');
 }
 
-test('the clean-machine smoke stops what a stalled Stack started in its group, though Stack ends on TERM and that ignores it', () => {
+test('the clean-machine smoke stops what a stalled Stack started in its group, though Stack ends on TERM and that ignores it', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'stack-smoke-group-'));
   let work;
   try {
     writeFileSync(path.join(dir, 'stack'), leaderWithChild(dir), { mode: 0o755 });
     const started = Date.now();
-    const result = spawnSync('bash', ['tests/e2e/clean-machine.sh', path.join(dir, 'stack')],
+    const result = await run('bash', ['tests/e2e/clean-machine.sh', path.join(dir, 'stack')],
       { encoding: 'utf8', env: { ...process.env, STACK_SMOKE_SECONDS: '1' }, timeout: 60000 });
     work = result.stderr.match(/work dir kept: (\S+)/)?.[1];
     assert.equal(result.status, 1, result.stderr);
@@ -488,12 +495,12 @@ esac
 const faults = { none: '', fails: 'fails', unconfirmed: 'is not confirmed', 'leaves-listener': 'leaves the service process and port',
   'healthy-status': 'leaves status healthy' };
 for (const [fault, says] of Object.entries(faults)) {
-  test(`the clean-machine smoke ${fault === 'none' ? 'passes, with one down' : `runs its own down after a first down that ${says}`}`, () => {
+  test(`the clean-machine smoke ${fault === 'none' ? 'passes, with one down' : `runs its own down after a first down that ${says}`}`, async () => {
     const dir = mkdtempSync(path.join(tmpdir(), 'stack-smoke-down-'));
     let work;
     try {
       writeFileSync(path.join(dir, 'stack'), passingStack(dir, fault), { mode: 0o755 });
-      const result = spawnSync('bash', ['tests/e2e/clean-machine.sh', path.join(dir, 'stack')],
+      const result = await run('bash', ['tests/e2e/clean-machine.sh', path.join(dir, 'stack')],
         { encoding: 'utf8', env: { ...process.env, STACK_SMOKE_SECONDS: '20' }, timeout: 60000 });
       work = result.stderr.match(/work dir kept: (\S+)/)?.[1];
       const downs = readFileSync(path.join(dir, 'calls'), 'utf8').split('\n').filter(line => line === '--json down');
@@ -515,3 +522,7 @@ for (const [fault, says] of Object.entries(faults)) {
     }
   });
 }
+
+describe('harness', { concurrency: 4 }, () => {
+  for (const args of tests) nodeTest(...args);
+});

@@ -1,10 +1,16 @@
-import { test } from 'node:test';
+import { describe, test as nodeTest } from 'node:test';
 import assert from 'node:assert/strict';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
+
+// Most of these tests wait on a stand-in's sleeps and the script's signal handling rather than
+// compute, and each runs in its own scratch directory and process group, so they are declared here
+// and run four at a time at the end of the file.
+const tests = [];
+const test = (...args) => tests.push(args);
 
 // The first fenced block of `lang` under a `## heading` in a docs/user page.
 function block(page, heading, lang) {
@@ -349,4 +355,8 @@ test('isolated-stack.sh stops cleaning up and keeps its root after a signal duri
       assert.ok(existsSync(path.join(root, 'global-before')));
     });
   }
+});
+
+describe('docs', { concurrency: 4 }, () => {
+  for (const args of tests) nodeTest(...args);
 });

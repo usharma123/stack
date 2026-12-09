@@ -38,11 +38,11 @@
 //   argument. Results are varied only for the scenarios asked for, not their prerequisites.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
 import { accessSync, constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { pool, run } from './support/run.mjs';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const at = file => path.join(repo, file);
@@ -141,7 +141,7 @@ const jq = (process.env.PATH ?? '').split(path.delimiter).filter(Boolean).map(di
 // Run a copy of drive.sh with ARG (none when undefined) in a scratch directory, from there. `odd`
 // is a scenario whose result the stub native.sh writes as `result` (`missing`: no line at all);
 // every other one passed. The stub then exits with `exit`.
-function dispatch(arg, { odd = '', result = 'passed', exit = 0 } = {}) {
+async function dispatch(arg, { odd = '', result = 'passed', exit = 0 } = {}) {
   // The space is there so that an unquoted path in drive.sh splits, whatever TMPDIR is.
   const dir = mkdtempSync(path.join(tmpdir(), 'stack drive-'));
   try {
@@ -180,18 +180,20 @@ for name in "$@"; do
 done
 : >"$DRIVE_LOG/finished"
 exit "$DRIVE_EXIT"`);
-    const run = spawnSync('bash', [path.join(root, skill, 'drive.sh'), ...(arg === undefined ? [] : [arg])], { cwd: root, encoding: 'utf8', timeout: 30000,
+    const ran = await run('bash', [path.join(root, skill, 'drive.sh'), ...(arg === undefined ? [] : [arg])], { cwd: root, encoding: 'utf8', timeout: 30000,
       env: { PATH: `${bin}:/usr/bin:/bin`, HOME: dir, GIT_CEILING_DIRECTORIES: dir, CARGO: 'cargo', DRIVE_ROOT: root, DRIVE_DIR: path.join(root, skill), DRIVE_LOG: log,
         DRIVE_ODD: odd, DRIVE_ODD_RESULT: result, DRIVE_EXIT: String(exit) } });
     const lines = name => existsSync(path.join(log, name)) ? readFileSync(path.join(log, name), 'utf8').split('\n').filter(Boolean) : null;
-    return { status: run.status, signal: run.signal, output: `${run.stdout ?? ''}${run.stderr ?? ''}${run.error ?? ''}`, built: lines('built'), scenarios: lines('scenarios'), finished: existsSync(path.join(log, 'finished')) };
+    return { status: ran.status, signal: ran.signal, output: `${ran.stdout ?? ''}${ran.stderr ?? ''}${ran.error ?? ''}`, built: lines('built'), scenarios: lines('scenarios'), finished: existsSync(path.join(log, 'finished')) };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 }
 const probes = [...new Set([...scenarios, ...labels.filter(l => l !== '*'), ...Object.values(arrays).flat(), 'pass2', '', 'no-such-scenario'])];
-const dispatched = Object.fromEntries(probes.map(arg => [arg, dispatch(arg)]));
-const omitted = dispatch(undefined);
+// Each run waits on its own scratch directory's stubs, so four run at a time.
+const DISPATCHES = 4;
+const [omitted, ...probed] = await pool([undefined, ...probes], DISPATCHES, arg => dispatch(arg));
+const dispatched = Object.fromEntries(probes.map((arg, i) => [arg, probed[i]]));
 const driven = scenarios.filter(name => dispatched[name].scenarios !== null);
 
 // Link destinations in Markdown text: inline links with an optional title or `<destination>`, and
@@ -239,22 +241,22 @@ test('drive.sh runs each driven scenario after its documented prerequisites, and
   }
 });
 
-test('drive.sh fails unless each scenario it was asked for is recorded as passed', { skip: !jq && 'jq is not on PATH' }, () => {
-  for (const arg of [...driven, 'pass2']) {
-    for (const required of requiredFor(arg)) {
-      for (const result of ['skipped', 'failed', 'missing']) {
-        const run = dispatch(arg, { odd: required, result });
-        assert.deepEqual(run.scenarios, runFor(arg), `drive.sh ${arg}: scenarios run`);
-        assert.ok(run.finished, `drive.sh ${arg}: native.sh (stub) did not finish: ${run.output}`);
-        assert.ok(Number.isInteger(run.status) && run.status !== 0, `drive.sh ${arg} did not exit non-zero with ${required} ${result} (status ${run.status}, signal ${run.signal})`);
-      }
-    }
+test('drive.sh fails unless each scenario it was asked for is recorded as passed', { skip: !jq && 'jq is not on PATH' }, async () => {
+  const cases = [...driven, 'pass2'].flatMap(arg => requiredFor(arg).flatMap(required => ['skipped', 'failed', 'missing'].map(result => ({ arg, required, result }))));
+  const runs = await pool(cases, DISPATCHES, ({ arg, required, result }) => dispatch(arg, { odd: required, result }));
+  for (const [i, { arg, required, result }] of cases.entries()) {
+    const run = runs[i];
+    assert.deepEqual(run.scenarios, runFor(arg), `drive.sh ${arg}: scenarios run`);
+    assert.ok(run.finished, `drive.sh ${arg}: native.sh (stub) did not finish: ${run.output}`);
+    assert.ok(Number.isInteger(run.status) && run.status !== 0, `drive.sh ${arg} did not exit non-zero with ${required} ${result} (status ${run.status}, signal ${run.signal})`);
   }
 });
 
-test('drive.sh fails when native.sh fails, even with every result passed', () => {
-  for (const arg of [...driven, 'pass2']) {
-    const run = dispatch(arg, { exit: 23 });
+test('drive.sh fails when native.sh fails, even with every result passed', async () => {
+  const args = [...driven, 'pass2'];
+  const runs = await pool(args, DISPATCHES, arg => dispatch(arg, { exit: 23 }));
+  for (const [i, arg] of args.entries()) {
+    const run = runs[i];
     assert.ok(run.finished, `drive.sh ${arg}: native.sh (stub) did not finish: ${run.output}`);
     assert.ok(Number.isInteger(run.status) && run.status !== 0, `drive.sh ${arg} did not exit non-zero after native.sh exited 23 (status ${run.status}, signal ${run.signal})`);
   }
