@@ -268,7 +268,7 @@ separate from the agent trials and changes nothing they do.
 | Scenario | Default arm | Native arm |
 |---|---|---|
 | `services-only`: no tools, a custom `run` service, a trivial task | runs | runs |
-| `skills-dir`: the same with `[skills] dir` | runs | skipped: native neither lists nor links skills yet |
+| `skills-dir`: the same with `[skills] dir` | runs | runs |
 | `artifact-small`: one small verified artifact from loopback | skipped: the default runtime does not read verified-artifact keys | runs |
 | `artifact-large`: one verified artifact of 6,000 files and 180 MB, about Node 22's size (`--large-files`, `--large-mb`) | skipped, as above | runs |
 | `bench-slug`, `bench-catalog`: the AgentDX projects, `node` from the catalog | `--network` only | `--network` only |

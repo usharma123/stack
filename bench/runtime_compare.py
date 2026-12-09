@@ -146,8 +146,6 @@ class Scenario:
             refused = [p for p in self.presets if p in {'postgres', 'redis'}]
             if refused:
                 return f"native compile refuses the {' and '.join(refused)} preset(s) until a later layer"
-            if self.skills:
-                return 'the native runtime neither lists nor links agent skills yet, so the results would not compare'
         if arm == 'default' and self.artifacts:
             return 'the default runtime does not read verified-artifact tool keys (url, github, asset, bin)'
         return None

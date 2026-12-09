@@ -105,10 +105,10 @@ class SkipRules(unittest.TestCase):
     def by_name(self):
         return {s.name: s for s in rc.scenarios(large_files=2, large_mb=1)}
 
-    def test_native_skips_presets_and_skills_with_reasons(self):
+    def test_native_skips_presets_with_a_reason_and_runs_skills(self):
         s = self.by_name()
         self.assertIn('postgres and redis preset', s['bench-ledger'].skip_reason('native', network=True))
-        self.assertIn('skills', s['skills-dir'].skip_reason('native', network=False))
+        self.assertIsNone(s['skills-dir'].skip_reason('native', network=False))
         self.assertIsNone(s['skills-dir'].skip_reason('default', network=False))
         self.assertIsNone(s['bench-ledger'].skip_reason('default', network=True))
 
@@ -241,7 +241,7 @@ class EndToEndWithAFake(FakeRun):
                 if result['status'] == 'skipped':
                     self.assertTrue(result['reason'], (name, arm))
         ran = {(n, a) for n in names for a in rc.ARMS if report['results'][n][a]['status'] == 'ran'}
-        self.assertEqual(ran, {('services-only', 'default'), ('services-only', 'native'), ('skills-dir', 'default'),
+        self.assertEqual(ran, {('services-only', 'default'), ('services-only', 'native'), ('skills-dir', 'default'), ('skills-dir', 'native'),
                                ('artifact-small', 'native'), ('artifact-large', 'native')})
         rows = report['summary']['services-only']['native']
         self.assertEqual([(r['step'], r['temp']) for r in rows], [
@@ -401,8 +401,9 @@ class Signals(FakeRun):
             harness.send_signal(sig)
             harness.wait(timeout=60)
             time.sleep(0.2)
-            with self.assertRaises(ProcessLookupError, msg='the service still runs'):
-                os.kill(pid, 0)
+            # A stopped service nothing has reaped yet is still in the process table, as `Z`.
+            state = subprocess.run(['ps', '-p', str(pid), '-o', 'stat='], capture_output=True, text=True).stdout.strip()
+            self.assertTrue(not state or state.startswith('Z'), f'the service still runs (state {state})')
             self.assertFalse((self.tmp / 'out' / 'work').exists(), 'the roots are removed')
         finally:
             if harness.poll() is None:
