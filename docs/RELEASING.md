@@ -4,8 +4,9 @@ Stack ships as `@ushawarma/stack`, with the `stack` command. The npm tarball
 contains four native binaries: macOS x64/arm64 and Linux x64/arm64. Installation
 needs Node.js 22.14 or later, and macOS 13 or later or any Linux distribution (the Linux
 binaries are statically linked with musl). Windows is unsupported. Rust is not needed to install the package.
-Commands that install tools or run services still need mise (`stack setup` downloads it); Stack
-runs services under its own supervisor, so nothing else is needed for that.
+Nothing else is needed at run time: Stack downloads, verifies and installs tools and service
+binaries into its own store, and runs services under its own supervisor. The PostgreSQL and
+Valkey builds the presets use are released separately from `usharma123/stack-binaries`.
 
 A single package keeps publication atomic. Its larger download includes all four
 binaries, so installation works without postinstall scripts or GitHub downloads,
@@ -32,9 +33,8 @@ builds the artifact that releases promote and does the following:
 - Tests OCI publication, digest replay, moved-tag updates, and rejected uploads
   against a real Docker registry, with assertions and nonzero failure exits.
 - Runs the packaged binary of Linux x64, Linux arm64 and macOS arm64 (checked against its
-  build-info first) on a clean machine (`tests/e2e/clean-machine.sh`: `stack setup` must
-  install the pinned mise, then doctor, compile --locked, up, exec and run against Postgres,
-  and down), through every native service scenario, the multi-worktree isolation test and
+  build-info first) on a clean machine (`tests/e2e/clean-machine.sh`: a new HOME and an empty
+  store, then doctor, compile --locked, up, exec and run against Postgres, and down), through every native service scenario, the multi-worktree isolation test and
   the Postgres template clone with the path it must take (copy on ext4, clonefile on APFS,
   reflink on a loop-mounted XFS image). Linux also runs the bind mount and PID namespace
   regressions in namespaces of their own. macOS x64 is built, tested and install-smoked only.
@@ -42,8 +42,8 @@ builds the artifact that releases promote and does the following:
 - Installs the packed tarball on all four runners with scripts disabled and tests
   version/help, argument errors, compilation in a path with spaces, and locked replay.
 
-Actions are pinned to commit SHAs. CI checks the SHA-256 of the downloaded linters, cargo-deny,
-mise archives and TLC jar. Dependabot proposes action and Cargo updates a week after their
+Actions are pinned to commit SHAs. CI checks the SHA-256 of the downloaded linters, cargo-deny
+and TLC jar. Dependabot proposes action and Cargo updates a week after their
 release. Builds use Cargo.lock and no
 shared caches. Packaging starts as soon as native builds pass; independent checks still
 block the final `CI passed` result. The four-runner install matrix tests the uploaded
