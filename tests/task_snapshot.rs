@@ -77,7 +77,7 @@ fn a_saved_task_plan_runs_its_planned_definition_and_grant_after_a_later_compile
     std::env::set_var("REVIEW_PYTHON", python::python());
 
     let root = fixture.join("app");
-    let ctx = Ctx { root: root.clone(), cache: fixture.join("cache"), state: fixture.join("state") };
+    let ctx = Ctx { root: root.clone(), cache: fixture.join("cache"), state: fixture.join("state"), runtime: stack::runtime::Mode::Default, data: fixture.join("data") };
     let opts = Options { root: root.clone(), mode: Mode::UseLock, write: true, cache: ctx.cache.clone(), state: ctx.state.clone(), reassign_ports: false, resolver: None, locker: None };
     fs::write(root.join("stack.toml"), manifest(OLD, "DEPLOY_KEY", "v1")).unwrap();
     project::compile(&opts).unwrap();

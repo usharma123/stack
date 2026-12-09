@@ -206,6 +206,9 @@ pub struct Request<'a> {
     pub pin: ToolSpec,
     pub env: &'a IndexMap<String, String>,
     pub removed: &'a [String],
+    /// Where the pinned fnox is installed, when the caller already knows (Stack's own runtime:
+    /// its store entry). `None` asks the provider.
+    pub install_dir: Option<PathBuf>,
 }
 
 fn unavailable(message: impl Into<String>, detail: Value) -> StackError {
@@ -229,6 +232,9 @@ pub fn resolve(request: &Request<'_>, grant: &Grant, protected: impl Fn(&str) ->
 /// The install directory mise reports for fnox at the pinned release, asked in a scratch root
 /// whose only configuration is that one tool (no project template is evaluated).
 fn install_dir(request: &Request<'_>) -> Result<PathBuf> {
+    if let Some(dir) = &request.install_dir {
+        return Ok(dir.clone());
+    }
     pinned_install_dir(request.cache, &request.pin)
 }
 
@@ -429,7 +435,7 @@ pub fn doctor(root: &Path, cache: &Path, stack: &Composed, resolved: Option<&str
     };
     let env = IndexMap::new();
     let removed = mise::inherited_config_keys();
-    let request = Request { root, cache, pin, env: &env, removed: &removed };
+    let request = Request { root, cache, pin, env: &env, removed: &removed, install_dir: None };
     let described = match run(&request, &exe, &["env", "--json", "--describe"], "describe", &declared) {
         Ok(described) => described,
         Err(e) => return report(false, format!("fnox {version}: {}", e.message)),
@@ -867,7 +873,7 @@ mod tests {
         std::fs::write(&exe, format!("#!/bin/sh\necho SENTINEL-partial\necho SENTINEL-err >&2\nsleep 30 &\necho $! >{}\nwait\n", pid_file.display())).unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
         let env = IndexMap::new();
-        let request = Request { root: dir.path(), cache: dir.path(), pin: ToolSpec::new("1.39.0"), env: &env, removed: &[] };
+        let request = Request { root: dir.path(), cache: dir.path(), pin: ToolSpec::new("1.39.0"), env: &env, removed: &[], install_dir: None };
         let start = std::time::Instant::now();
         let e = run_within(&request, &exe, &["env", "--json", "--describe"], "describe", &["K".into()], Duration::from_millis(1500)).unwrap_err();
         assert!(start.elapsed() < Duration::from_secs(5));

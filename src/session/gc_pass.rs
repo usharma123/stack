@@ -283,6 +283,9 @@ pub struct GcDryRun {
     pub templates: Vec<crate::pgtemplate::Unused>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// Stack's own store (see [`super::gc_plan_in`]): the entries a pass would remove.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub store: Option<super::StoreGc>,
 }
 
 /// `gc --dry-run`: what a pass would try to reclaim, and what deleted checkouts would have
@@ -382,7 +385,7 @@ pub fn gc_plan(state: &Path, reclaim_data: bool) -> Result<GcDryRun> {
         deleted[i].ports.extend(port);
         deleted[i].data.extend(data);
     }
-    Ok(GcDryRun { dry_run: true, would_reclaim: planned, unreadable, unavailable: unavailable_checkouts, deleted_checkouts: deleted, templates: crate::pgtemplate::collect(state, true), warnings })
+    Ok(GcDryRun { dry_run: true, would_reclaim: planned, unreadable, unavailable: unavailable_checkouts, deleted_checkouts: deleted, templates: crate::pgtemplate::collect(state, true), warnings, store: None })
 }
 
 /// How long before the recorded start a process may appear to have started: the recorded

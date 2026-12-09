@@ -742,7 +742,7 @@ pub fn select(state: &Path, filter: &FleetFilter, manifest: bool) -> Result<Vec<
 }
 
 fn ctx_for(state: &Path, cache: &Path, target: &Target) -> Ctx {
-    Ctx { root: target.path.clone(), cache: cache.to_path_buf(), state: state.to_path_buf() }
+    Ctx { root: target.path.clone(), cache: cache.to_path_buf(), state: state.to_path_buf(), runtime: crate::runtime::Mode::Default, data: crate::runtime::data_dir() }
 }
 
 /// One checkout's `status` in a fleet status.
