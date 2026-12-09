@@ -3270,6 +3270,15 @@ fn from_entry(p: Preset, bin: &Path, path: Option<&std::ffi::OsStr>) -> std::res
                 p.name
             ));
         }
+        // A file without an execute bit is not found by a lookup on `path`, which would go on
+        // to the next directory: refuse it here, so another install's program is never run.
+        if !crate::hash::is_executable(&file) {
+            return Err(format!(
+                "bin/{program} in the store entry {} is not executable, so the {} preset cannot run it and the service was not started; run `stack install` (an entry that still has it so is not a build Stack can run)",
+                bin.parent().unwrap_or(bin).display(),
+                p.name
+            ));
+        }
     }
     let first = path.and_then(|path| std::env::split_paths(path).next());
     if first.as_deref() != Some(bin) {
@@ -4046,6 +4055,23 @@ mod tests {
         assert_eq!(pinned_path(path, "postgres", "17.6"), "/m/installs/postgres/17.6/bin:/m/installs/redis/8.2.1/bin:/usr/bin");
         // A pin with no install on PATH leaves it as it is (the server's version check refuses).
         assert_eq!(pinned_path(path, "postgres", "16.4"), path);
+    }
+
+    #[test]
+    fn a_preset_helper_without_an_execute_bit_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().canonicalize().unwrap().join("entry/bin");
+        fs::create_dir_all(&bin).unwrap();
+        for (program, mode) in [("postgres", 0o755), ("initdb", 0o644)] {
+            fs::write(bin.join(program), "#!/bin/sh\n").unwrap();
+            fs::set_permissions(bin.join(program), fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let path = std::env::join_paths([bin.clone(), PathBuf::from("/usr/bin")]).unwrap();
+        let refused = from_entry(preset("postgres").unwrap(), &bin, Some(&path)).map(|p| p.server).unwrap_err();
+        assert!(refused.contains("bin/initdb") && refused.contains("is not executable"), "{refused}");
+        fs::set_permissions(bin.join("initdb"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(from_entry(preset("postgres").unwrap(), &bin, Some(&path)).map(|p| p.server).unwrap(), bin.join("postgres").to_str().unwrap());
     }
 
     #[test]
