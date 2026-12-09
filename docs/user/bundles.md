@@ -89,9 +89,12 @@ stack exec --require postgres -- psql  # any other command
 stack down                             # succeeds only once the processes are confirmed gone
 ```
 
-A task's `services` names the services it uses; each must be one the stack defines
-(`unknown_service` otherwise). It does not narrow what `stack run` waits for: every service
-must verify first.
+A task's `services` names the services that must verify before `stack run` starts it; each must
+be one the stack defines (`unknown_service` otherwise). Omitted, every service must verify;
+`services = []`, none; a list, exactly those, without their `depends_on`. Any other service that
+is not verified has its endpoints withheld from the task, as `stack exec --require` withholds
+them. A layer that omits `services` and one that sets `services = []` define different tasks, so
+they conflict until `[override.tasks.<name>]` decides.
 
 A task can also list `secrets = ["DEPLOY_KEY"]`: names of fnox secrets `stack run` grants it.
 Bundles may declare names (never values); the stack must list `fnox` in `[tools]`, and a name
