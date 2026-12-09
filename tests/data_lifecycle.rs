@@ -533,13 +533,17 @@ fn a_service_without_a_data_directory_runs_init_once_per_checkout(runtime: Runti
 fn mcp_exposes_snapshots_and_init_options(runtime: Runtime) {
     let f = Fixture::on(runtime, STACK);
     let repo = f.repo();
+    // A second checkout with no presets and no tools, compiled through the same session.
+    let plain = f.root.join("plain");
+    fs::create_dir(&plain).unwrap();
+    fs::write(plain.join("stack.toml"), "[tasks.t]\nrun = 'true'\nservices = []\n").unwrap();
     let calls = [
         json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}),
         json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
         json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"stack_snapshot_list","arguments":{"dir":repo}}}),
         json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"stack_up","arguments":{"dir":repo,"no_init":true,"reinit":["db"]}}}),
         json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"stack_snapshot_restore","arguments":{"dir":repo,"name":"none"}}}),
-        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"stack_compile","arguments":{"dir":repo}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"stack_compile","arguments":{"dir":plain}}}),
     ];
     let input: String = calls.iter().map(|c| format!("{c}\n")).collect();
     let mut child = f.command(&repo, &["mcp"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
@@ -556,15 +560,18 @@ fn mcp_exposes_snapshots_and_init_options(runtime: Runtime) {
     assert_eq!(by_id(2)["structuredContent"]["data"]["project"]["kind"], "git");
     assert_eq!(by_id(3)["structuredContent"]["error"]["code"], "usage");
     assert_eq!(by_id(4)["structuredContent"]["error"]["code"], "snapshot_not_found");
-    // The session runs on the runtime the variant names: only native compile refuses the
-    // `postgres` preset, so a lost `STACK_RUNTIME` fails here.
+    // The session runs on the runtime the variant names: only the native path reports the
+    // `native` provider and writes a version 4 lock, so a lost `STACK_RUNTIME` fails here.
     let compiled = by_id(5)["structuredContent"].clone();
+    assert_eq!(compiled["ok"], true, "{compiled}");
+    let lock = fs::read_to_string(plain.join("stack.lock")).unwrap();
+    let version_4 = lock.lines().any(|l| l.trim() == "version = 4");
     if runtime.is_native() {
-        assert_eq!(compiled["error"]["code"], "tool_unsupported", "{compiled}");
-        assert_eq!(compiled["error"]["details"][0]["preset"], "postgres", "{compiled}");
+        assert_eq!(compiled["data"]["provider"], "native", "{compiled}");
+        assert!(version_4, "{lock}");
     } else {
-        assert_eq!(compiled["ok"], true, "{compiled}");
         assert_ne!(compiled["data"]["provider"], "native", "{compiled}");
+        assert!(!version_4, "{lock}");
     }
     f.assert_untouched();
 }
