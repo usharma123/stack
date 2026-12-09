@@ -552,7 +552,7 @@ fn postgres_locks_the_release_stack_binaries_publishes() {
 
 /// A version 3 lock with a local bundle, jq, and postgres and redis pinned at releases from
 /// before Stack built its own.
-fn v3_services(manifest_postgres: &str) -> Checkout {
+fn v3_services(manifest_postgres: &str, pinned_postgres: &str) -> Checkout {
     let c = Checkout::new(&format!(
         "[[use]]\nbundle = \"path:../b\"\n\n[tools]\njq = \"1.8\"\n\n[services.db]\npreset = \"postgres\"\nversion = \"{manifest_postgres}\"\n\n[services.cache]\npreset = \"redis\"\nversion = \"7\"\n"
     ));
@@ -560,7 +560,7 @@ fn v3_services(manifest_postgres: &str) -> Checkout {
     fs::create_dir_all(&bundle).unwrap();
     fs::write(bundle.join("bundle.toml"), "[bundle]\nname = \"b\"\n").unwrap();
     c.write_lock(&format!(
-        "version = 3\n\n[[bundle]]\nsource = \"path:../b\"\nname = \"b\"\ncontent_hash = \"{}\"\n\n[[tool]]\nname = \"jq\"\nrequested = \"1.8\"\nresolved = \"1.8.2\"\n\n[[service]]\nname = \"cache\"\ntool = \"redis\"\nrequested = \"7\"\nresolved = \"7.4.7\"\n\n[[service]]\nname = \"db\"\ntool = \"postgres\"\nrequested = \"{manifest_postgres}\"\nresolved = \"17.6\"\n",
+        "version = 3\n\n[[bundle]]\nsource = \"path:../b\"\nname = \"b\"\ncontent_hash = \"{}\"\n\n[[tool]]\nname = \"jq\"\nrequested = \"1.8\"\nresolved = \"1.8.2\"\n\n[[service]]\nname = \"cache\"\ntool = \"redis\"\nrequested = \"7\"\nresolved = \"7.4.7\"\n\n[[service]]\nname = \"db\"\ntool = \"postgres\"\nrequested = \"{manifest_postgres}\"\nresolved = \"{pinned_postgres}\"\n",
         bundle_hash(&c)
     ));
     c
@@ -568,7 +568,7 @@ fn v3_services(manifest_postgres: &str) -> Checkout {
 
 #[test]
 fn migration_relocks_postgres_and_redis_to_stack_binaries_and_reports_the_move() {
-    let c = v3_services("17");
+    let c = v3_services("17", "17.6");
     let r = c.run(Mode::UseLock, true, &Recorded::load(), &linux()).unwrap();
     let lock = v4::parse(&c.lock()).unwrap();
     assert_eq!(lock.bundles.len(), 1, "bundle pins are kept");
@@ -577,18 +577,18 @@ fn migration_relocks_postgres_and_redis_to_stack_binaries_and_reports_the_move()
     assert_eq!(pins, [("cache", Some("valkey"), "7", "8.1.12"), ("db", Some("postgres"), "17", "17.12")]);
     let moved = |name: &str| r.versions.iter().find(|v| v.name == name).and_then(|v| v.moved_from.clone());
     assert_eq!((moved("cache").as_deref(), moved("db").as_deref(), moved("jq")), (Some("7.4.7"), Some("17.6"), None));
-    let warned: Vec<&String> = r.warnings.iter().filter(|w| w.contains("Stack's own builds do not provide")).collect();
+    let warned: Vec<&String> = r.warnings.iter().filter(|w| w.contains("from another source")).collect();
     assert_eq!(warned.len(), 2, "{:?}", r.warnings);
-    assert!(warned.iter().any(|w| w.starts_with("services.db: stack.lock version 3 pinned postgres 17.6") && w.ends_with("locked postgres 17.12 instead")), "{warned:?}");
-    assert!(warned.iter().any(|w| w.starts_with("services.cache: stack.lock version 3 pinned redis 7.4.7") && w.ends_with("locked valkey 8.1.12 instead")), "{warned:?}");
+    assert!(warned.contains(&&"services.db: stack.lock version 3 pinned postgres 17.6 from another source; locked Stack's own build of postgres 17.12 instead".to_string()), "{warned:?}");
+    assert!(warned.contains(&&"services.cache: stack.lock version 3 pinned redis 7.4.7 from another source; locked Stack's own build of valkey 8.1.12 instead".to_string()), "{warned:?}");
     // Migrated once: nothing moves again.
     let again = c.run(Mode::UseLock, true, &Recorded::offline(), &linux()).unwrap();
-    assert!(!again.lock_changed && again.warnings.iter().all(|w| !w.contains("do not provide")));
+    assert!(!again.lock_changed && again.warnings.iter().all(|w| !w.contains("from another source")));
 }
 
 #[test]
 fn migration_still_fails_for_an_explicit_postgres_release_stack_binaries_does_not_publish() {
-    let c = v3_services("17.6");
+    let c = v3_services("17.6", "17.6");
     let before = c.lock();
     let e = c.run(Mode::UseLock, true, &Recorded::load(), &linux()).unwrap_err();
     assert_eq!(e.code, "resolve_failed", "{e:?}");
@@ -597,6 +597,19 @@ fn migration_still_fails_for_an_explicit_postgres_release_stack_binaries_does_no
 }
 
 // ---- review fixes: stack-binaries ----
+
+#[test]
+fn migration_reports_a_postgres_pin_rebuilt_from_stack_binaries_at_the_same_version() {
+    let c = v3_services("17", "17.12");
+    let r = c.run(Mode::UseLock, true, &Recorded::load(), &linux()).unwrap();
+    let db = r.versions.iter().find(|v| v.name == "db").unwrap();
+    assert_eq!((db.resolved.as_deref(), db.moved_from.as_deref()), (Some("17.12"), None));
+    assert!(
+        r.warnings.iter().any(|w| w == "services.db: stack.lock version 3 pinned postgres 17.12 from another source; locked Stack's own build of postgres 17.12 instead"),
+        "{:?}",
+        r.warnings
+    );
+}
 
 #[test]
 fn a_postgres_release_without_any_asset_is_an_error_not_a_row_without_targets() {

@@ -517,7 +517,8 @@ fn relocks_on_migration(tool: &str) -> bool {
     matches!(tool, "postgres" | "valkey")
 }
 
-/// A warning for each service an older lock pinned that migration locked at another release.
+/// A warning for each PostgreSQL or Redis service an older lock pinned: migration locks Stack's
+/// own build in its place, whether or not the version changed.
 fn relocked_warnings(versions: &[VersionReport], previous: &Previous) -> Vec<String> {
     let Previous::Older(old) = previous else { return Vec::new() };
     versions
@@ -527,10 +528,8 @@ fn relocked_warnings(versions: &[VersionReport], previous: &Previous) -> Vec<Str
             let before = old.service(&v.name)?;
             let now = v.resolved.as_deref()?;
             let tool = v.tool.as_deref()?;
-            (before.resolved != now || before.tool.as_deref() != Some(tool)).then(|| {
-                let was = before.tool.as_deref().unwrap_or(&v.name);
-                format!("services.{}: stack.lock version {} pinned {was} {}, which Stack's own builds do not provide; locked {tool} {now} instead", v.name, old.version, before.resolved)
-            })
+            let was = before.tool.as_deref().unwrap_or(&v.name);
+            Some(format!("services.{}: stack.lock version {} pinned {was} {} from another source; locked Stack's own build of {tool} {now} instead", v.name, old.version, before.resolved))
         })
         .collect()
 }
