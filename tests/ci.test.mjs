@@ -431,11 +431,11 @@ function osOf(runnerName) {
 const label = step => step.name ?? step.id ?? step.uses ?? String(step.run).split('\n')[0];
 
 // The steps a leg of a job runs, their `if:` evaluated against its runner OS and matrix, by
-// content (as STEPS holds them).
-function ran(name, job, leg) {
+// content (as STEPS holds them). `event` is the run's trigger: a pull request's unless given.
+function ran(name, job, leg, event = 'pull_request') {
   const os = osOf(runner(name, job, leg));
   assert.ok(Array.isArray(job.steps), `${name}: steps`);
-  return job.steps.filter(step => condition(step.if, { runner: { os }, matrix: leg })).map(step => content(step));
+  return job.steps.filter(step => condition(step.if, { runner: { os }, matrix: leg, github: { event_name: event } })).map(step => content(step));
 }
 
 const platforms = ['linux-x64', 'linux-arm64', 'darwin-x64', 'darwin-arm64'];
@@ -542,7 +542,10 @@ const CLIPPY_DARWIN_X64 = { if: "${{ !cancelled() && matrix.platform == 'darwin-
   'cargo +1.93.1 clippy --locked --all-targets --target x86_64-apple-darwin -- -D warnings',
 ) };
 // The steps only some platforms' legs run, and those platforms (beside the Linux-only ones).
+// A pull request's run of the macOS x64 release build restores its compiled dependencies.
+const BUILD_CACHE = { ...RUST_CACHE, if: "${{ matrix.platform == 'darwin-x64' && github.event_name == 'pull_request' }}" };
 const PLATFORM_ONLY = new Map([
+  [BUILD_CACHE, ['darwin-x64']],
   [CLIPPY, platforms.filter(p => p !== 'darwin-x64')],
   [CLIPPY_DARWIN_X64, ['darwin-arm64']],
 ]);
@@ -575,6 +578,7 @@ const STEPS = {
     SETUP_NODE,
     RUST_FOR_TARGET,
     MUSL,
+    BUILD_CACHE,
     { 'timeout-minutes': 15, env: { MACOSX_DEPLOYMENT_TARGET: '13.0' }, run: 'cargo +1.93.1 build --locked --release --target "$TARGET"' },
     { 'timeout-minutes': 5, run: 'node scripts/artifact.mjs "$PLATFORM" "target/$TARGET/release/stack"' },
     { uses: UPLOAD_ACTION, 'timeout-minutes': 5, with: { name: 'native-${{ matrix.platform }}', path: 'artifacts/${{ matrix.platform }}/', 'if-no-files-found': 'error', 'retention-days': 7 } },
@@ -1039,7 +1043,8 @@ test('each Services leg compiles exactly the test targets its later steps run', 
 // did not. Clippy emits no debug info, so it is not one of them.
 test('every job that restores rust-cache builds its tests and debug binaries with line tables only', () => {
   const builds = /cargo \+1\.93\.1 (?:test|build|nextest) |^verification\/check\.sh/m;
-  const cached = Object.entries(validate.jobs).filter(([, job]) => job.steps?.some(step => step.uses?.startsWith('Swatinem/rust-cache@')));
+  // The release builds are not among them: one restores a cache of release objects (see the build test).
+  const cached = Object.entries(validate.jobs).filter(([name, job]) => !name.startsWith('build-') && job.steps?.some(step => step.uses?.startsWith('Swatinem/rust-cache@')));
   assert.deepEqual(cached.map(([name]) => name).toSorted(),
     ['checks', 'formal-rust', 'oci', 'services-darwin-arm64', 'services-linux-arm64', 'services-linux-x64']);
   for (const [name, job] of cached) {
@@ -1097,7 +1102,16 @@ test('every platform runs every check, and builds its release binary once for pa
     assert.equal(interpolate(upload.with.name, { matrix: leg }), `native-${platform}`);
     assert.equal(interpolate(upload.with.path, { matrix: leg }), `artifacts/${platform}/`);
     assert.equal(upload.with['if-no-files-found'], 'error');
-    assert.doesNotMatch(JSON.stringify(job.steps.map(content)), /actions\/cache|rust-cache|nextest|CARGO_PROFILE/, `${name}: built as the release always was`);
+    // Only a pull request's run of the macOS x64 leg restores a cache. Every other leg, and every
+    // run a release can promote (a push to main, a dispatch), builds as the release always was.
+    for (const event of ['pull_request', 'push', 'workflow_dispatch']) {
+      const cached = platform === 'darwin-x64' && event === 'pull_request';
+      const steps = ran(name, job, leg, event);
+      assert.equal(steps.filter(step => step.uses?.startsWith('Swatinem/rust-cache@')).length, cached ? 1 : 0, `${name} on ${event}: restores a cache`);
+      assert.doesNotMatch(JSON.stringify(steps.filter(step => !step.uses?.startsWith('Swatinem/rust-cache@'))), /actions\/cache|rust-cache|nextest|CARGO_PROFILE/, `${name} on ${event}: built as the release always was`);
+      assert.deepEqual(steps.filter(step => !step.uses?.startsWith('Swatinem/rust-cache@')), ran(name, job, leg, 'push'), `${name} on ${event}: the same build`);
+    }
+    assert.deepEqual(job.steps.map(content).filter(step => /rust-cache/.test(JSON.stringify(step))), [BUILD_CACHE], `${name}: one cache step, conditional`);
   }
   assert.deepEqual(needsOf(validate.jobs.package).toSorted(), builds.toSorted(), 'package waits for every build and nothing else');
 });
@@ -1327,7 +1341,8 @@ test('"CI passed" requires every validation job to succeed, none skipped', () =>
   assert.equal(validate.on.workflow_call.outputs.verdict.value, '${{ jobs.verdict.outputs.verdict }}');
 
   // Jobs may be conditional only on the results of those they need, never on the event; steps
-  // only on the runner and the matrix (the real differences between platforms) or on status.
+  // only on the runner and the matrix (the real differences between platforms) or on status,
+  // with the one exception below.
   const conditional = Object.fromEntries(Object.entries(validate.jobs).filter(([, job]) => 'if' in job).map(([name, job]) => [name, job.if]));
   assert.deepEqual(conditional, {
     'install-darwin-arm64': "${{ !cancelled() && needs.package.result == 'success' }}",
@@ -1348,7 +1363,13 @@ test('"CI passed" requires every validation job to succeed, none skipped', () =>
   };
   for (const [name, job] of Object.entries(validate.jobs)) {
     if ('if' in job) allowed(job.if, ['needs'], name);
-    for (const step of job.steps) if ('if' in step) allowed(step.if, ['matrix'], `${name}: ${label(step)}`, ['runner.os']);
+    // One step reads the event: the release builds' cache step, which only a pull request's run
+    // of the macOS x64 leg takes (ran() models the event). It adds a restore; it gates no check.
+    for (const step of job.steps) {
+      if (!('if' in step)) continue;
+      const cache = name.startsWith('build-') && step.if === BUILD_CACHE.if && step.uses === BUILD_CACHE.uses;
+      allowed(step.if, ['matrix'], `${name}: ${label(step)}`, cache ? ['runner.os', 'github.event_name'] : ['runner.os']);
+    }
   }
 
   const ci = workflows['ci.yml'];

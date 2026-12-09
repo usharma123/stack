@@ -73,7 +73,7 @@ jobs:
         run: rustup toolchain install 1.93.1 --profile minimal --component clippy --target "$TARGET"
       # The compiled dependencies (never this crate's own output), keyed by runner, toolchain and
       # Cargo.lock. Checks, oci, formal-rust and Services restore one each; the build jobs compile
-      # the release from nothing.
+      # the release from nothing, except macOS x64 in a pull request's run (see build-linux-x64).
       # Test builds keep line tables (file:line backtraces) but no other debug info: smaller
       # objects, faster links. Set per step because this job's env is the build jobs' too; the
       # cache keys on CARGO* variables, so it sees the setting the test run builds with. The test
@@ -171,6 +171,12 @@ jobs:
         timeout-minutes: 5
         run: rustup toolchain install 1.93.1 --profile minimal --component clippy --target "$TARGET"
       - *install-musl
+      # The macOS x64 build is the slowest job of a run. In a pull request's run, and only there,
+      # it restores its compiled dependencies. A push to main or a dispatch still compiles the
+      # release from nothing: a release promotes that artifact, never a pull request's.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: ${{ matrix.platform == 'darwin-x64' && github.event_name == 'pull_request' }}
+        timeout-minutes: 5
       - run: cargo +1.93.1 build --locked --release --target "$TARGET"
         timeout-minutes: 15
         env:
