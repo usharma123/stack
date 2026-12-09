@@ -531,7 +531,8 @@ const NAMESPACES = { if: "runner.os == 'Linux'", 'timeout-minutes': 10, env: { S
   'cargo +1.93.1 test --locked --lib -- process::tests::linux_pid1_deferred_shutdown_exits_128_plus_signal_with_single_warning --exact --nocapture',
 ) }; // Real bind mounts and PID namespace visibility (Linux namespaces)
 // The steps only Linux legs run; every leg runs every other step of its job.
-const LINUX_ONLY = [MUSL, CLIPPY_MUSL, REGISTRY, XFS, NAMESPACES];
+const COMPILE_NAMESPACES = { if: "runner.os == 'Linux'", 'timeout-minutes': 10, run: 'cargo +1.93.1 test --locked --no-run --lib --test linux_namespaces' };
+const LINUX_ONLY = [MUSL, CLIPPY_MUSL, REGISTRY, XFS, NAMESPACES, COMPILE_NAMESPACES];
 // darwin-x64's clippy runs on the darwin-arm64 leg, cross-checking, instead of on the Intel runner.
 const CLIPPY = { if: "matrix.platform != 'darwin-x64'", run: 'cargo +1.93.1 clippy --locked --all-targets -- -D warnings', 'timeout-minutes': 15 };
 const CLIPPY_DARWIN_X64 = { if: "${{ !cancelled() && matrix.platform == 'darwin-arm64' }}", 'timeout-minutes': 15, run: script(
@@ -611,11 +612,13 @@ const STEPS = {
     REGISTRY,
     { 'timeout-minutes': 25, env: { STACK_E2E_RESULTS: '${{ runner.temp }}/evidence/e2e-results.jsonl', STACK_E2E_EVIDENCE: '${{ runner.temp }}/evidence/scenarios' }, run: 'bash tests/e2e/native.sh dist-bin/stack' },
     { if: 'always()', 'timeout-minutes': 1, run: 'cat "$RUNNER_TEMP/evidence/e2e-results.jsonl" || true' },
+    RUST, // Install Rust for the packaged-binary tests
+    RUST_CACHE,
     { 'timeout-minutes': 15, env: { MISE_YES: '1' }, run: script(
-      'rustup toolchain install 1.93.1 --profile minimal',
       'mise install postgres@17 redis@8',
-      'cargo +1.93.1 test --locked --no-run --lib --test worktree_isolation --test pg_template_preset --test data_lifecycle --test linux_namespaces',
-    ) }, // Install Rust, Postgres 17 and Redis 8 for the packaged-binary tests
+      'cargo +1.93.1 test --locked --no-run --test worktree_isolation --test pg_template_preset --test data_lifecycle',
+    ) }, // Install Postgres 17 and Redis 8 and compile the packaged-binary tests
+    COMPILE_NAMESPACES,
     { 'timeout-minutes': 15, env: { STACK_TEST_BINARY: '${{ github.workspace }}/dist-bin/stack', STACK_REQUIRE_WORKTREE_ISOLATION: '1' }, run: 'cargo +1.93.1 test --locked --test worktree_isolation -- --nocapture' }, // Real multi-worktree isolation against the packaged binary
     { 'timeout-minutes': 10, env: { STACK_TEST_BINARY: '${{ github.workspace }}/dist-bin/stack', STACK_REQUIRE_PGTEMPLATE: '1', STACK_PGTEMPLATE_CLONE: '${{ matrix.clone }}' }, run: 'cargo +1.93.1 test --locked --test pg_template_preset -- --nocapture' }, // Postgres template clone on the runner's filesystem (${{ matrix.clone }})
     { 'timeout-minutes': 10, env: { STACK_TEST_BINARY: '${{ github.workspace }}/dist-bin/stack', STACK_SNAPSHOT_CLONE: '${{ matrix.clone }}' }, run: script(
@@ -789,14 +792,19 @@ const PINNED = {
         permissions: READ, needs: ['build-linux-x64', 'build-linux-arm64', 'build-darwin-x64', 'build-darwin-arm64'],
         'runs-on': 'ubuntu-24.04', 'timeout-minutes': 10, steps: STEPS.package,
       },
-      install: {
-        permissions: READ, needs: ['package', 'services-darwin-arm64'], if: "${{ !cancelled() && needs.package.result == 'success' }}",
-        strategy: { 'fail-fast': false, matrix: { runner: ['ubuntu-24.04', 'ubuntu-24.04-arm', 'macos-15-intel', 'macos-15'] } },
+      'install-linux': {
+        permissions: READ, needs: 'package',
+        strategy: { 'fail-fast': false, matrix: { runner: ['ubuntu-24.04', 'ubuntu-24.04-arm'] } },
         'runs-on': '${{ matrix.runner }}', 'timeout-minutes': 10, steps: STEPS.install,
+      },
+      'install-darwin-x64': { permissions: READ, needs: 'package', 'runs-on': 'macos-15-intel', 'timeout-minutes': 10, steps: STEPS.install },
+      'install-darwin-arm64': {
+        permissions: READ, needs: ['package', 'install-darwin-x64'], if: "${{ !cancelled() && needs.package.result == 'success' }}",
+        'runs-on': 'macos-15', 'timeout-minutes': 10, steps: STEPS.install,
       },
       verdict: {
         name: 'Every validation job passed', permissions: {}, if: '${{ !cancelled() }}',
-        needs: ['lint', 'dependencies', 'checks', 'build-linux-x64', 'build-linux-arm64', 'build-darwin-x64', 'build-darwin-arm64', 'oci', 'formal', 'services-linux-x64', 'services-linux-arm64', 'services-darwin-arm64', 'package', 'install'],
+        needs: ['lint', 'dependencies', 'checks', 'build-linux-x64', 'build-linux-arm64', 'build-darwin-x64', 'build-darwin-arm64', 'oci', 'formal', 'services-linux-x64', 'services-linux-arm64', 'services-darwin-arm64', 'package', 'install-linux', 'install-darwin-x64', 'install-darwin-arm64'],
         'runs-on': 'ubuntu-24.04', 'timeout-minutes': 5, outputs: { verdict: '${{ steps.verdict.outputs.verdict }}' }, steps: STEPS.verdict,
       },
     },
@@ -980,6 +988,27 @@ test('a matrix with several legs runs them all to the end', () => {
   for (const { file, name, job } of allJobs) {
     if (job.strategy === undefined) continue;
     if (legs(name, job).length > 1) assert.equal(job.strategy['fail-fast'], false, `${file}: ${name}: fail-fast: false`);
+  }
+});
+
+// What a Services leg compiles before its tests is what they run on its OS: a target compiled
+// and never run wastes the leg's time, and one run but not compiled first compiles inside its
+// test step's timeout.
+test('each Services leg compiles exactly the test targets its later steps run', () => {
+  const targets = command => [...command.matchAll(/(?:^| )--(lib|test (\S+))(?= |$)/g)].map(([, kind, test]) => test ?? kind);
+  const cargoTests = run => String(run).split('\n').filter(line => /cargo \+1\.93\.1 test /.test(line));
+  for (const [name, job] of Object.entries(validate.jobs).filter(([name]) => name.startsWith('services-'))) {
+    for (const leg of legs(name, job)) {
+      const commands = ran(name, job, leg).flatMap(step => cargoTests(step.run ?? ''));
+      const compiled = commands.filter(c => c.includes(' --no-run ')).flatMap(targets);
+      const tested = commands.filter(c => !c.includes(' --no-run ')).flatMap(targets);
+      assert.ok(tested.length > 0, `${name}: runs no cargo test`);
+      assert.equal(new Set(compiled).size, compiled.length, `${name}: a target compiled twice: ${compiled}`);
+      assert.deepEqual(compiled.toSorted(), [...new Set(tested)].sort(), `${name} (${osOf(runner(name, job, leg))}): compiled ${compiled}, ran ${tested}`);
+      const cache = job.steps.findIndex(step => step.uses?.startsWith('Swatinem/rust-cache@'));
+      assert.ok(cache > job.steps.findIndex(step => step.run === RUST.run), `${name}: the cache is restored after the toolchain is installed`);
+      assert.ok(cache < job.steps.findIndex(step => String(step.run).includes(' --no-run ')), `${name}: and before anything compiles`);
+    }
   }
 });
 
@@ -1170,18 +1199,28 @@ test('every matrix leg runs exactly its job\'s steps: on macOS, all but the Linu
   }
 });
 
-test('install waits for macOS Services but runs whatever its result, once package succeeds', () => {
-  const install = validate.jobs.install;
-  assert.deepEqual(needsOf(install), ['package', 'services-darwin-arm64']);
-  const runs = (pkg, services, cancelled = false) => condition(install.if,
-    { needs: { package: { result: pkg }, 'services-darwin-arm64': { result: services } }, $status: { cancelled, failed: pkg !== 'success' || services !== 'success' } });
+// No install waits for Services. The macOS installs run one after the other, so that they keep
+// the macOS bound below without it: darwin-arm64's runs whatever darwin-x64's result.
+test('every install waits only for package (darwin-arm64 also for darwin-x64), on every platform', () => {
+  const installs = Object.keys(validate.jobs).filter(name => name.startsWith('install'));
+  assert.deepEqual(installs.toSorted(), ['install-darwin-arm64', 'install-darwin-x64', 'install-linux']);
+  const job = name => validate.jobs[name];
+  assert.deepEqual(needsOf(job('install-linux')), ['package']);
+  assert.deepEqual(needsOf(job('install-darwin-x64')), ['package']);
+  assert.deepEqual(needsOf(job('install-darwin-arm64')), ['package', 'install-darwin-x64']);
+  for (const name of ['install-linux', 'install-darwin-x64']) assert.ok(!('if' in job(name)), `${name} runs once package succeeds`);
+  const arm = job('install-darwin-arm64');
+  const runs = (pkg, x64, cancelled = false) => condition(arm.if,
+    { needs: { package: { result: pkg }, 'install-darwin-x64': { result: x64 } }, $status: { cancelled, failed: pkg !== 'success' || x64 !== 'success' } });
   assert.equal(runs('success', 'success'), true);
-  assert.equal(runs('success', 'failure'), true, 'install runs when Services fails');
-  assert.equal(runs('success', 'skipped'), true);
-  assert.equal(runs('failure', 'success'), false);
-  assert.equal(runs('skipped', 'success'), false);
+  assert.equal(runs('success', 'failure'), true, 'darwin-arm64 installs when darwin-x64 fails');
+  assert.equal(runs('failure', 'skipped'), false);
+  assert.equal(runs('skipped', 'skipped'), false);
   assert.equal(runs('success', 'success', true), false, 'a cancelled run stops');
-  assert.deepEqual(legs('install', install).map(leg => runner('install', install, leg)), platforms.map(p => native[p].runner), 'install on every platform');
+  const runners = installs.flatMap(name => legs(name, job(name)).map(leg => runner(name, job(name), leg)));
+  assert.deepEqual(runners.toSorted(), platforms.map(p => native[p].runner).toSorted(), 'install once on every platform');
+  // Each runs the same steps: package's tarball, installed and smoked.
+  for (const name of installs) assert.deepEqual(job(name).steps.map(content), STEPS.install, `${name}: steps`);
 });
 
 // Weighted by its macOS matrix legs, the largest set of validate jobs none of which waits on
@@ -1199,7 +1238,7 @@ test('no run has more than four macOS jobs in progress at once', () => {
   };
   const mac = Object.keys(jobs).filter(name => weight(name) > 0);
   assert.deepEqual(Object.fromEntries(mac.map(name => [name, weight(name)])),
-    { checks: 2, 'build-darwin-x64': 1, 'build-darwin-arm64': 1, 'services-darwin-arm64': 1, install: 2 });
+    { checks: 2, 'build-darwin-x64': 1, 'build-darwin-arm64': 1, 'services-darwin-arm64': 1, 'install-darwin-x64': 1, 'install-darwin-arm64': 1 });
   let most = 0;
   for (let set = 1; set < 1 << mac.length; set++) {
     const chosen = mac.filter((_, i) => set & (1 << i));
@@ -1228,7 +1267,7 @@ test('"CI passed" requires every validation job to succeed, none skipped', () =>
   // only on the runner and the matrix (the real differences between platforms) or on status.
   const conditional = Object.fromEntries(Object.entries(validate.jobs).filter(([, job]) => 'if' in job).map(([name, job]) => [name, job.if]));
   assert.deepEqual(conditional, {
-    install: "${{ !cancelled() && needs.package.result == 'success' }}",
+    'install-darwin-arm64': "${{ !cancelled() && needs.package.result == 'success' }}",
     verdict: '${{ !cancelled() }}',
   });
   const status = ['always', 'cancelled', 'failure', 'success'];
@@ -1294,10 +1333,10 @@ test('the verdict step passes only when every job succeeded', t => {
   const [step] = validate.jobs.verdict.steps;
   const results = names => JSON.stringify(Object.fromEntries(Object.entries(names).map(([job, result]) => [job, { result, outputs: {} }])));
   const cases = [
-    ['all succeeded', results({ lint: 'success', checks: 'success', install: 'success' }), true],
-    ['one skipped', results({ lint: 'success', checks: 'skipped', install: 'success' }), false],
-    ['one failed', results({ lint: 'success', checks: 'failure', install: 'success' }), false],
-    ['one cancelled', results({ lint: 'success', checks: 'cancelled', install: 'success' }), false],
+    ['all succeeded', results({ lint: 'success', checks: 'success', 'install-linux': 'success' }), true],
+    ['one skipped', results({ lint: 'success', checks: 'skipped', 'install-linux': 'success' }), false],
+    ['one failed', results({ lint: 'success', checks: 'failure', 'install-linux': 'success' }), false],
+    ['one cancelled', results({ lint: 'success', checks: 'cancelled', 'install-linux': 'success' }), false],
     ['malformed JSON', '{"lint": {"result": "success"', false],
     ['an empty object', '{}', false],
     ['empty input', '', false],
