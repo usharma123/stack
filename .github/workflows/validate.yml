@@ -72,7 +72,8 @@ jobs:
         timeout-minutes: 5
         run: rustup toolchain install 1.93.1 --profile minimal --component clippy --target "$TARGET"
       # The compiled dependencies (never this crate's own output), keyed by runner, toolchain and
-      # Cargo.lock. Checks and Services restore one each; the build jobs compile the release from nothing.
+      # Cargo.lock. Checks, oci, formal-rust and Services restore one each; the build jobs compile
+      # the release from nothing.
       # Test builds keep line tables (file:line backtraces) but no other debug info: smaller
       # objects, faster links. Set per step because this job's env is the build jobs' too; the
       # cache keys on CARGO* variables, so it sees the setting the test run builds with. The test
@@ -232,8 +233,14 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install 1.93.1 --profile minimal
         timeout-minutes: 5
+      # A debug build only ci-oci.sh runs: its dependencies from rust-cache, line tables only, as
+      # in `checks`.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        timeout-minutes: 5
+        env: *test-debug
       - run: cargo +1.93.1 build --locked
         timeout-minutes: 15
+        env: *test-debug
       - run: bash tests/e2e/ci-oci.sh target/debug/stack
         timeout-minutes: 10
   # The TLA+ models (each skill's baseline, historical mutants, witnesses and limits, with the
@@ -433,26 +440,31 @@ jobs:
         run: rustup toolchain install 1.93.1 --profile minimal
       # The test harnesses' compiled dependencies, as in `checks` (rust-cache keys them by job, so
       # each Services job has its own). The binary under test is never from it: it is the build
-      # job's, checked by SHA-256 above.
+      # job's, checked by SHA-256 above. Every step below that compiles or runs a test builds with
+      # line tables only, as `checks` does, so none rebuilds what another built.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         timeout-minutes: 5
+        env: *test-debug
       # The tests that every platform runs below; the Linux-only ones are compiled after.
       - name: Install Postgres 17 and Redis 8 and compile the packaged-binary tests
         timeout-minutes: 15
         env:
           MISE_YES: '1'
+          CARGO_PROFILE_DEV_DEBUG: line-tables-only
         run: |
           mise install postgres@17 redis@8
           cargo +1.93.1 test --locked --no-run --test worktree_isolation --test pg_template_preset --test data_lifecycle
       - name: Compile the Linux namespace tests
         if: runner.os == 'Linux'
         timeout-minutes: 10
+        env: *test-debug
         run: cargo +1.93.1 test --locked --no-run --lib --test linux_namespaces
       - name: Real multi-worktree isolation against the packaged binary
         timeout-minutes: 15
         env:
           STACK_TEST_BINARY: ${{ github.workspace }}/dist-bin/stack
           STACK_REQUIRE_WORKTREE_ISOLATION: '1'
+          CARGO_PROFILE_DEV_DEBUG: line-tables-only
         run: cargo +1.93.1 test --locked --test worktree_isolation -- --nocapture
       # Linux runners' filesystems refuse FICLONE (ext4), so the default path is a copy; macOS
       # (APFS) clones with clonefile. The test fails if any other path ran.
@@ -462,6 +474,7 @@ jobs:
           STACK_TEST_BINARY: ${{ github.workspace }}/dist-bin/stack
           STACK_REQUIRE_PGTEMPLATE: '1'
           STACK_PGTEMPLATE_CLONE: ${{ matrix.clone }}
+          CARGO_PROFILE_DEV_DEBUG: line-tables-only
         run: cargo +1.93.1 test --locked --test pg_template_preset -- --nocapture
       # Snapshot save and restore copy data directories the same way: clonefile on APFS, a full
       # copy (with its warning) on the Linux runners' ext4, which the step requires the fixture's
@@ -472,6 +485,7 @@ jobs:
         env:
           STACK_TEST_BINARY: ${{ github.workspace }}/dist-bin/stack
           STACK_SNAPSHOT_CLONE: ${{ matrix.clone }}
+          CARGO_PROFILE_DEV_DEBUG: line-tables-only
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
             fs=$(findmnt -no FSTYPE -T "${TMPDIR:-/tmp}")
@@ -491,6 +505,7 @@ jobs:
           STACK_TEST_BINARY: ${{ github.workspace }}/dist-bin/stack
           STACK_REQUIRE_PGTEMPLATE: '1'
           STACK_PGTEMPLATE_CLONE: reflink
+          CARGO_PROFILE_DEV_DEBUG: line-tables-only
         run: |
           if ! command -v mkfs.xfs >/dev/null; then
             sudo apt-get update -qq && sudo apt-get install -yqq xfsprogs
@@ -526,6 +541,7 @@ jobs:
         timeout-minutes: 10
         env:
           STACK_REQUIRE_LINUX_NAMESPACES: '1'
+          CARGO_PROFILE_DEV_DEBUG: line-tables-only
         run: |
           restricted=$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo absent)
           echo "kernel $(uname -r); apparmor_restrict_unprivileged_userns=$restricted"
