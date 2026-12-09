@@ -298,17 +298,17 @@ fn verified_artifacts_compose_like_the_rest_of_the_request() {
     let layer = |origin: &str, s: Option<ArtifactSpec>| (origin.to_string(), IndexMap::from([("t".to_string(), s)]));
     let none = IndexMap::new();
     // One layer, or layers that agree.
-    assert_eq!(artifact_specs(&stack, &[layer("bundle:a", spec("a/t")), layer("project", spec("a/t"))], &none).unwrap()["t"], spec("a/t").unwrap());
+    assert_eq!(artifact_specs(&mut stack, &[layer("bundle:a", spec("a/t")), layer("project", spec("a/t"))], &none).unwrap()["t"], spec("a/t").unwrap());
     // Disagreeing layers, declaring none being a value too, conflict.
     for layers in [vec![layer("bundle:a", spec("a/t")), layer("project", spec("b/t"))], vec![layer("bundle:a", spec("a/t")), layer("project", None)]] {
-        let e = artifact_specs(&stack, &layers, &none).unwrap_err();
+        let e = artifact_specs(&mut stack, &layers, &none).unwrap_err();
         assert_eq!(e.code, "conflict");
         assert!(e.hint.unwrap().contains("[override.tools]"));
     }
     // An override stands, declaring one or none.
     let layers = [layer("bundle:a", spec("a/t")), layer("project", spec("b/t"))];
-    assert_eq!(artifact_specs(&stack, &layers, &IndexMap::from([("t".to_string(), spec("c/t"))])).unwrap()["t"], spec("c/t").unwrap());
-    assert!(artifact_specs(&stack, &layers, &IndexMap::from([("t".to_string(), None)])).unwrap().is_empty());
+    assert_eq!(artifact_specs(&mut stack, &layers, &IndexMap::from([("t".to_string(), spec("c/t"))])).unwrap()["t"], spec("c/t").unwrap());
+    assert!(artifact_specs(&mut stack, &layers, &IndexMap::from([("t".to_string(), None)])).unwrap().is_empty());
 }
 
 #[test]
@@ -321,4 +321,112 @@ fn skill_discovery_starts_no_subprocess_and_reads_the_store() {
     assert_eq!(found.skills[0].version.as_deref(), Some("1.8.2"));
     assert_eq!(found.unsettled, ["jq@1.8.2"]);
     assert!(found.warnings.is_empty());
+}
+
+// ---- review fixes ----
+
+#[test]
+fn a_migrated_release_without_a_build_on_any_listed_platform_fails() {
+    let c = Checkout::new("[tools]\npnpm = \"9\"\n");
+    let v3 = "version = 3\n\n[[tool]]\nname = \"pnpm\"\nrequested = \"9\"\nresolved = \"9.15.4\"\n";
+    c.write_lock(v3);
+    let e = c.run(Mode::UseLock, true, &Recorded::load(), &linux()).unwrap_err();
+    assert_eq!(e.code, "resolve_failed", "{e:?}");
+    assert!(e.message.contains("pins pnpm 9.15.4"), "{}", e.message);
+    assert!(e.hint.as_deref().unwrap().contains("stack compile --update"));
+    assert_eq!(c.lock(), v3);
+}
+
+#[test]
+fn a_compile_that_fails_after_resolving_leaves_the_lock_as_it_was() {
+    let c = Checkout::new("");
+    let v3 = "version = 3\n";
+    c.write_lock(v3);
+    fs::create_dir_all(c.base.join("state")).unwrap();
+    fs::write(c.base.join("state/identities.json"), "{").unwrap();
+    let e = c.run(Mode::UseLock, true, &Recorded::offline(), &linux()).unwrap_err();
+    assert_eq!(e.code, "state_invalid", "{e:?}");
+    assert_eq!(c.lock(), v3);
+}
+
+#[test]
+fn a_machine_removed_from_lock_platforms_is_lock_outdated() {
+    let c = Checkout::new(JQ_ONLY);
+    c.run(Mode::UseLock, true, &Recorded::load(), &linux()).unwrap();
+    let mac = host("macos", "arm64");
+    c.run(project::inspect_mode(&c.root), false, &Recorded::offline(), &mac).unwrap();
+    fs::write(c.root.join("stack.toml"), format!("{JQ_ONLY}\n[lock]\nplatforms = [\"linux-x64\"]\n")).unwrap();
+    let e = c.run(project::inspect_mode(&c.root), false, &Recorded::offline(), &mac).unwrap_err();
+    assert_eq!(e.code, "lock_outdated", "{e:?}");
+    assert_eq!(e.details[0], json!({ "name": "jq", "platforms": ["macos-arm64"] }));
+}
+
+#[test]
+fn a_lock_that_is_not_utf8_is_invalid_and_update_replaces_it() {
+    let c = Checkout::new(JQ_ONLY);
+    fs::write(c.root.join(LOCK_FILE), [0xff]).unwrap();
+    let e = c.run(project::inspect_mode(&c.root), false, &Recorded::offline(), &linux()).unwrap_err();
+    assert_eq!(e.code, "lock_invalid", "{e:?}");
+    c.run(Mode::Update, true, &Recorded::load(), &linux()).unwrap();
+    assert_eq!(v4::parse(&c.lock()).unwrap().tools[0].resolved, "1.8.2");
+}
+
+#[test]
+fn a_verified_artifact_needs_an_exact_version_in_inspect_and_compile() {
+    let c = Checkout::new("[tools]\nt = { version = \"latest\", github = \"a/t\", asset = \"t.tar.gz\", bin = [\".\"] }\n");
+    let offline = Recorded::offline();
+    for (mode, write) in [(project::inspect_mode(&c.root), false), (Mode::UseLock, true)] {
+        let e = c.run(mode, write, &offline, &linux()).unwrap_err();
+        assert_eq!(e.code, "invalid_tool", "{e:?}");
+        assert!(e.message.contains("exact version"), "{}", e.message);
+    }
+    assert!(offline.log.borrow().is_empty());
+}
+
+#[test]
+fn a_verified_artifact_named_like_a_catalog_tool_uses_the_machine_platform() {
+    let manifest = "[tools]\nbun = { version = \"1.0.0\", url = \"https://example.com/bun-{version}-{os}-{arch}\", bin = [\"bun\"] }\n\n[lock]\nplatforms = [\"linux-x64\"]\n";
+    let c = Checkout::new(manifest);
+    let spec = ArtifactSpec { url: Some("https://example.com/bun-{version}-{os}-{arch}".into()), bin: vec!["bun".into()], ..Default::default() };
+    let artifact = v4::Artifact {
+        role: v4::Role::Main,
+        url: "https://example.com/bun-1.0.0-linux-amd64".into(),
+        sha256: "a".repeat(64),
+        size: 10,
+        format: v4::Format::Bin,
+        strip: 0,
+        include: Vec::new(),
+        name: Some("bun".into()),
+        checksum: v4::Checksum::Computed,
+    };
+    let pin = Pin {
+        name: "bun".into(),
+        kind: Some(Kind::Artifact),
+        tool: None,
+        spec: Some(spec),
+        tag: None,
+        path: None,
+        requested: "1.0.0".into(),
+        resolved: "1.0.0".into(),
+        platforms: vec!["linux-x64".into()],
+        targets: vec![v4::Target { platform: "linux-x64".into(), bin: vec![".".into()], skills_dir: None, env: Default::default(), artifacts: vec![artifact] }],
+    };
+    c.write_lock(&v4::render(&Lock { written_by: Some(crate::lock::writer()), tools: vec![pin], ..Lock::default() }).unwrap());
+    // An x64 machine without AVX2: Bun's catalog builds would be `linux-x64-baseline`.
+    let old_cpu = Host { avx2: false, ..linux() };
+    let r = c.run(project::inspect_mode(&c.root), false, &Recorded::offline(), &old_cpu).unwrap();
+    let found = r.discover_skills(&c.base.join("cache"));
+    assert_eq!(found.skills[0].status, crate::skills::Status::NotInstalled, "{:?}", found.skills[0]);
+}
+
+#[test]
+fn an_override_of_disagreeing_artifacts_records_every_layer_it_replaced() {
+    let artifact = |repo: &str| format!("{{ version = \"1.0.0\", github = \"{repo}\", asset = \"t.tar.gz\", bin = [\".\"] }}");
+    let c = Checkout::new(&format!("[[use]]\nbundle = \"path:../b\"\n\n[tools]\nt = {}\n\n[override.tools]\nt = {}\n", artifact("p/t"), artifact("o/t")));
+    let bundle = c.base.join("b");
+    fs::create_dir_all(&bundle).unwrap();
+    fs::write(bundle.join("bundle.toml"), format!("[bundle]\nname = \"b\"\n\n[tools]\nt = {}\n", artifact("b/t"))).unwrap();
+    let r = c.run(project::inspect_mode(&c.root), false, &Recorded::offline(), &linux()).unwrap();
+    let record = r.stack.overrides.iter().find(|o| o.kind == "tools" && o.key == "t").unwrap();
+    assert_eq!(record.replaced, ["bundle:b", "project"]);
 }

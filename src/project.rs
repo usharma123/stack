@@ -173,7 +173,7 @@ impl Report {
                 continue;
             }
             found.unsettled.push(format!("{tool}@{}", pin.resolved));
-            let key = self.host.as_ref().map(|h| crate::runtime::catalog::host_key(&tool, h));
+            let key = self.host.as_ref().map(|h| crate::runtime::compile::host_key(pin, h));
             let Some(target) = key.as_deref().and_then(|k| pin.target(k)) else {
                 found.skills.push(listed(Status::Unavailable, Some("stack.lock has no build of this release for this machine".into())));
                 continue;

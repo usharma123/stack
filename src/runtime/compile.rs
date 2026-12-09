@@ -129,7 +129,7 @@ pub(crate) fn compile_checked(opts: &Options, native: &Native, preflight: Prefli
     let probed = project::probed_services(&stack)?;
     project::check_secondary_collisions(&stack)?;
     project::check_single_instance_presets(&stack)?;
-    let artifacts = artifact_specs(&stack, &layers, &override_artifacts)?;
+    let artifacts = artifact_specs(&mut stack, &layers, &override_artifacts)?;
     let requests = requests(&stack, &artifacts, opts.mode)?;
     let wanted: Vec<Wanted> = requests.iter().map(|r| r.wanted.clone()).collect();
 
@@ -183,12 +183,17 @@ pub(crate) fn compile_checked(opts: &Options, native: &Native, preflight: Prefli
     let (ports, identities) = if opts.write {
         let mut requests: Vec<Request> = stack.services.iter().map(|(name, e)| Request { service: name.clone(), fixed: e.value.fixed_port() }).collect();
         requests.extend(project::secondary_keys(&stack).into_iter().map(|service| Request { service, fixed: None }));
+        // Every step that can fail comes before the lock is written, so a failed compile leaves
+        // stack.lock as it was.
+        let text = match (lock_changed, &new_lock) {
+            (true, Some(lock)) => Some(v4::render(lock).map_err(|e| StackError::new("lock_invalid", format!("{LOCK_FILE}: {e}")))?),
+            _ => None,
+        };
         let ports = ports::assign(&opts.state, &opts.root, &requests, opts.reassign_ports)?;
-        if let (true, Some(lock)) = (lock_changed, &new_lock) {
-            let text = v4::render(lock).map_err(|e| StackError::new("lock_invalid", format!("{LOCK_FILE}: {e}")))?;
+        let identities = crate::identity::assign(&opts.state, &opts.root, &probed)?;
+        if let Some(text) = text {
             project::write_if_changed(&output, &text)?;
         }
-        let identities = crate::identity::assign(&opts.state, &opts.root, &probed)?;
         ignore_warning = crate::ignore::update(&opts.root, project.skills.as_ref().map(|s| s.dir.as_str()));
         (ports, identities)
     } else {
@@ -238,8 +243,9 @@ fn read(root: &Path, mode: Mode) -> Result<Previous> {
     if !path.exists() {
         return Ok(Previous::None);
     }
-    let text = std::fs::read_to_string(&path).map_err(|e| io_error(path.display(), e))?;
-    match parse(root, &text) {
+    let bytes = std::fs::read(&path).map_err(|e| io_error(path.display(), e))?;
+    let parsed = String::from_utf8(bytes).map_err(|e| StackError::new("lock_invalid", format!("{LOCK_FILE} is not UTF-8 text: {}", e.utf8_error()))).and_then(|text| parse(root, &text));
+    match parsed {
         Err(e) if mode == Mode::Update && e.code == "lock_invalid" => Ok(Previous::None),
         other => other,
     }
@@ -283,14 +289,30 @@ fn take_artifacts(tools: &mut IndexMap<String, toml::Value>, origin: &str) -> Re
 
 /// Each composed tool's verified artifact declaration, composed by the rule `compose` applies
 /// to the rest of the request: the layers that define a tool agree on it (declaring none is a
-/// value too), unless `[override.tools]` defines the tool, whose declaration then stands.
-fn artifact_specs(stack: &Composed, layers: &[(String, IndexMap<String, Option<ArtifactSpec>>)], overrides: &IndexMap<String, Option<ArtifactSpec>>) -> Result<BTreeMap<String, ArtifactSpec>> {
+/// value too), unless `[override.tools]` defines the tool, whose declaration then stands, and
+/// whose record then lists every layer it replaced, as for a conflict `compose` saw.
+fn artifact_specs(stack: &mut Composed, layers: &[(String, IndexMap<String, Option<ArtifactSpec>>)], overrides: &IndexMap<String, Option<ArtifactSpec>>) -> Result<BTreeMap<String, ArtifactSpec>> {
     let mut out = BTreeMap::new();
-    for name in stack.tools.keys() {
+    let names: Vec<String> = stack.tools.keys().cloned().collect();
+    for name in &names {
+        let defined: Vec<(&String, &Option<ArtifactSpec>)> = layers.iter().filter_map(|(origin, tools)| Some((origin, tools.get(name)?))).collect();
         let spec = match overrides.get(name) {
-            Some(spec) => spec.clone(),
+            Some(spec) => {
+                // `compose` compared the requests without their artifacts: a layer that differs
+                // from the first only in its artifact was replaced too.
+                let differing: Vec<&String> = defined.iter().filter(|(_, s)| Some(*s) != defined.first().map(|(_, f)| *f)).map(|(o, _)| *o).collect();
+                if let Some(record) = stack.overrides.iter_mut().find(|r| r.kind == "tools" && r.key == *name).filter(|_| !differing.is_empty()) {
+                    let mut replaced: Vec<String> = Vec::new();
+                    for (origin, _) in &defined {
+                        if record.replaced.contains(origin) || differing.contains(origin) || defined.first().is_some_and(|(f, _)| f == origin) {
+                            replaced.push((*origin).clone());
+                        }
+                    }
+                    record.replaced = replaced;
+                }
+                spec.clone()
+            }
             None => {
-                let defined: Vec<(&String, &Option<ArtifactSpec>)> = layers.iter().filter_map(|(origin, tools)| Some((origin, tools.get(name)?))).collect();
                 if defined.windows(2).any(|w| w[0].1 != w[1].1) {
                     let origins: Vec<&String> = defined.iter().map(|(o, _)| *o).collect();
                     return Err(StackError::new("conflict", format!("tools.{name} declares a different verified artifact in {}", origins.iter().map(|o| o.as_str()).collect::<Vec<_>>().join(" and ")))
@@ -402,15 +424,31 @@ fn migrate(s: &mut Session, old: &Lockfile, wanted: &[Wanted], platforms: &[Stri
             targets: Vec::new(),
         };
         let seeded = if w.service.is_some() { Lock { services: vec![seed], ..Lock::default() } } else { Lock { tools: vec![seed], ..Lock::default() } };
-        let migrated = resolve::refresh(s, Some(&seeded), std::slice::from_ref(w), platforms, &Update::None).map_err(|e| {
-            StackError::new("resolve_failed", format!("stack.lock version {} pins {} {}, and Stack's catalog cannot provide that exact release: {e}; stack.lock was not changed", old.version, w.name, prior.resolved))
+        let failed = |why: String| {
+            StackError::new("resolve_failed", format!("stack.lock version {} pins {} {}, and Stack's catalog cannot provide that exact release: {why}; stack.lock was not changed", old.version, w.name, prior.resolved))
                 .hint(format!("run `stack compile --update` to resolve {} again (its version may change), then commit stack.lock", w.name))
-                .with_detail(json!({ "name": w.name, "requested": w.requested, "resolved": prior.resolved, "lock_version": old.version, "error": e.to_string() }))
-        })?;
+                .with_detail(json!({ "name": w.name, "requested": w.requested, "resolved": prior.resolved, "lock_version": old.version, "error": why }))
+        };
+        let migrated = resolve::refresh(s, Some(&seeded), std::slice::from_ref(w), platforms, &Update::None).map_err(|e| failed(e.to_string()))?;
+        // A release with no build on any listed platform is not one the catalog supplies.
+        if let Some(pin) = migrated.lock.tools.iter().chain(&migrated.lock.services).find(|p| p.targets.is_empty()) {
+            let reasons: Vec<String> = migrated.unsupported.iter().map(|u| format!("{}: {}", u.platform, u.reason)).collect();
+            let why = if reasons.is_empty() { format!("no build for {}", pin.platforms.join(", ")) } else { reasons.join("; ") };
+            return Err(failed(why));
+        }
         out.tools.extend(migrated.lock.tools);
         out.services.extend(migrated.lock.services);
     }
     Ok(out)
+}
+
+/// The key `pin` holds this machine's build under: a catalog pin's may be a build variant
+/// (Bun's baseline), every other pin's is the machine's platform.
+pub(crate) fn host_key(pin: &Pin, host: &Host) -> String {
+    match pin.kind {
+        Some(Kind::Artifact) => host.name(),
+        _ => catalog::host_key(pin.tool.as_deref().unwrap_or(&pin.name), host),
+    }
 }
 
 /// The platform keys a pin answering `w` must have been resolved for.
@@ -470,14 +508,15 @@ fn check_locked(lock: &Lock, bundles: &[v4::Bundle], requests: &[Requested], pol
                 not_locked.push(json!({ "name": w.name, "platforms": missing }));
                 continue;
             }
-            Step::Keep(_) => rows.iter().find(|p| p.name == w.name).expect("a kept pin is in the lock"),
+            // Trimmed to the platforms the current policy locks.
+            Step::Keep(kept) => kept,
         };
         if pin.is_local() {
             continue;
         }
-        let mut platforms = if policy.required() { needed(pin, &policy.platforms) } else { Vec::new() };
+        let mut platforms = if policy.required() { needed(&pin, &policy.platforms) } else { Vec::new() };
         if !undetermined {
-            platforms.push(catalog::host_key(pin.tool.as_deref().unwrap_or(&pin.name), host));
+            platforms.push(host_key(&pin, host));
         }
         for p in platforms {
             match pin.coverage(&p) {

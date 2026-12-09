@@ -306,6 +306,10 @@ pub(crate) fn take_artifact(name: &str, value: &mut toml::Value, origin: &str) -
     };
     let spec = crate::runtime::lock::ArtifactSpec { github, url, asset, strip, bin };
     crate::runtime::catalog::generic::validate(name, &spec).map_err(|e| invalid(e.to_string()))?;
+    // An exact version, refused here rather than when resolving, so inspect and compile agree.
+    if let Some(toml::Value::String(version)) = table.get("version") {
+        crate::runtime::catalog::generic::version(name, version).map_err(|e| invalid(e.to_string()))?;
+    }
     Ok(Some(spec))
 }
 
