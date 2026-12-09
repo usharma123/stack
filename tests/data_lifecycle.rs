@@ -181,6 +181,14 @@ impl Fixture {
         }
     }
 
+    /// Rewrite `dir`'s stack.toml as `text` without changing what it pins: natively it keeps
+    /// the `[lock] platforms` table [`Fixture::write_stack`] gave it on a machine outside the
+    /// default platforms, so the pinned lock still covers it and nothing is resolved again.
+    fn rewrite_stack(&self, dir: &Path, text: &str) {
+        let table = if self.sandbox.is_some() { native::lock_table() } else { String::new() };
+        fs::write(dir.join("stack.toml"), format!("{table}{text}")).unwrap();
+    }
+
     /// Natively, nothing of the default path's ran or was written.
     fn assert_untouched(&self) {
         if let Some(sandbox) = &self.sandbox {
@@ -293,7 +301,7 @@ fn init_runs_once_per_data_directory_and_resumes_after_a_failure(runtime: Runtim
     assert_eq!(f.ok(&a, &["status"])["init"]["db"], "done");
 
     // A changed task makes init stale: reported, not re-run, until --reinit.
-    fs::write(a.join("stack.toml"), STACK.replace("echo seed >>", "echo seed2 >>")).unwrap();
+    f.rewrite_stack(&a, &STACK.replace("echo seed >>", "echo seed2 >>"));
     f.ok(&a, &["compile"]);
     assert_eq!(f.ok(&a, &["status"])["init"]["db"], "stale");
     let up = f.ok(&a, &["up"]);
@@ -448,7 +456,7 @@ fn snapshots_seed_a_worktree_without_running_init(runtime: Runtime) {
     assert_eq!(f.applied("B"), "migrate\nseed\n");
     assert_eq!(f.ok(&b, &["status"])["init"]["db"], "done");
     // Its init digest is the one the snapshot satisfied: an edited task makes it stale.
-    fs::write(b.join("stack.toml"), STACK.replace("echo seed >>", "echo seed2 >>")).unwrap();
+    f.rewrite_stack(&b, &STACK.replace("echo seed >>", "echo seed2 >>"));
     f.ok(&b, &["compile"]);
     assert_eq!(f.ok(&b, &["status"])["init"]["db"], "stale");
     // The record names the restored directory, so a purge removes it, and with it its init.
@@ -880,7 +888,7 @@ fn an_interrupted_restore_is_finished_only_with_every_service_it_covers_stopped(
     // A journaled service stack.toml no longer defines is checked all the same. Still running,
     // it cannot be stopped from here: the save is refused before anything stops or any data is
     // touched (SnapshotAtomicity's StopRefused).
-    fs::write(a.join("stack.toml"), STACK).unwrap();
+    f.rewrite_stack(&a, STACK);
     git(&a, &["commit", "-qam", "drop cache"]);
     f.ok(&a, &["compile"]);
     fs::create_dir(&fresh).unwrap();
