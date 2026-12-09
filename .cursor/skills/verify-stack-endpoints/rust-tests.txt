@@ -1,6 +1,7 @@
 # Rust tests that exercise the real functions behind EndpointWithholding's transitions (see SKILL.md).
 # Library tests by path; integration tests as `tests/<crate>.rs <name>`.
 session::tests::binding_vars_cover_preset_and_port_references
+session::tests::a_port_is_mentioned_only_as_a_whole_number
 session::tests::poison_replaces_every_url_host_and_keeps_the_rest
 session::tests::poison_fails_closed_for_hosts_and_malformed_endpoints
 session::tests::poison_removes_bindings_that_name_no_host
@@ -23,5 +24,7 @@ tests/runtime.rs run_refuses_while_any_service_is_unverified
 tests/task_services.rs a_task_runs_once_the_services_it_requires_verify_and_withholds_the_rest
 tests/task_services.rs a_task_refused_for_a_required_service_installs_no_pin_and_no_ref_tool
 tests/task_services.rs a_task_that_requires_nothing_withholds_another_checkouts_endpoints
+tests/task_services.rs an_unverified_service_keeps_no_endpoint_named_after_it_or_on_any_port_it_owns
+tests/task_services.rs a_port_is_matched_only_as_a_whole_number
 tests/runtime.rs project_overrides_change_the_session_generation_even_when_bundle_pins_do_not
 tests/cli_dx.rs env_withholds_exactly_what_exec_withholds

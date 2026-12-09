@@ -136,9 +136,10 @@ Confirmed(s, c) == Launched(s) /\ Server(RealTarget(s, c)) = s
 ---------------------------------------------------------------------------------------------
 \* Withholding (binding_vars, then poison in plan).
 
-\* binding_vars: the preset's variables set by the provider or inherited from the caller (PGHOST
-\* always, since libpq defaults it), plus variables naming the service's port. Before b623433
-\* only the provider's were considered.
+\* binding_vars: the preset's variables and the names the renderer gives the service, set by the
+\* provider or inherited from the caller (PGHOST always, since libpq defaults it), plus variables
+\* naming any port the service owns, its own or a preset's further ports, as a whole number (no
+\* digit directly next to it). Before b623433 only the provider's were considered.
 Withheld(s, c) ==
     IF ~Postgres(s) THEN {"REDIS_URL"}
     ELSE {"DATABASE_URL", "PGHOST", "PGPORT"}
