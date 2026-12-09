@@ -19,7 +19,13 @@
 //!   format and the request's identity ([`Identity`]): tool, version, platform, the bin paths in
 //!   order, and the artifacts in canonical order with every field that changes what is unpacked
 //!   (url, sha256, size, format, role, strip, include, output name). An entry built for one lock
-//!   row is never found for another.
+//!   row is never found for another. [`Format`] and [`Role`] are the lock's own types, declared
+//!   in the order of their names, so the canonical order here is the order the lock writes.
+//! - **Unpacked in that order, without overlap.** A request's artifacts are downloaded and
+//!   unpacked in canonical order into one tree. They may share directories (Rust's `rustc`,
+//!   `cargo` and `rust-std`); a file, link or hard link two of them both write fails the
+//!   install, and a hard link may point only into its own archive (see `archive`). Every `bin`
+//!   path must lead to a directory: it goes on `PATH`.
 //! - **Installed once, sealed before anyone uses it.** An install takes the entry's lock, looks
 //!   again, then builds in a hidden sibling of the entry (`.stage-…`, in the same directory):
 //!   downloads every artifact (size and digest checked before a byte is unpacked), unpacks them,
@@ -128,6 +134,34 @@ const LINK_MODE: u32 = 0o755;
 #[cfg(not(target_os = "macos"))]
 const LINK_MODE: u32 = 0o777;
 
+/// What an artifact is to its tool: one type for the store and the lock.
+///
+/// Declared in the order of the names it is written as ([`Role::as_str`]), so the derived `Ord`
+/// sorts roles as their names sort, as [`Format`]'s does: [`Identity::of`] and the lock's
+/// artifact order agree by construction. An unknown role is refused when a lock or a receipt
+/// is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Role {
+    /// One of several parts merged into one tree (Rust's `rustc`, `cargo`, `rust-std`).
+    Component,
+    /// The tool itself.
+    Main,
+    /// The tool's skills, from its source tree.
+    Skills,
+}
+
+impl Role {
+    /// The name the store and the lock write it as.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Role::Component => "component",
+            Role::Main => "main",
+            Role::Skills => "skills",
+        }
+    }
+}
+
 /// One artifact of a lock row: what to download and how to unpack it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -137,8 +171,7 @@ pub(crate) struct Artifact {
     pub sha256: String,
     pub size: u64,
     pub format: Format,
-    /// What the artifact is to the tool: `main`, or a component (`rust-std`, `cargo`).
-    pub role: String,
+    pub role: Role,
     #[serde(default)]
     pub strip: u32,
     #[serde(default)]
@@ -155,7 +188,7 @@ pub(crate) struct Request {
     pub tool: String,
     pub version: String,
     pub platform: String,
-    /// Directories (or executables) inside the entry that go on `PATH`, relative, in order.
+    /// Directories inside the entry that go on `PATH`, relative, in order (`.` is the entry).
     pub bin: Vec<String>,
     pub artifacts: Vec<Artifact>,
 }
@@ -295,7 +328,7 @@ impl Store {
     }
 
     fn plan<'a>(&self, req: &'a Request) -> Result<Plan<'a>> {
-        let invalid = |why: String| StackError::new("install_failed", format!("cannot install {} {}: {why}", req.tool, req.version));
+        let invalid = |why: String| StackError::new("store_failed", format!("cannot install {} {}: {why}", req.tool, req.version));
         for (what, value) in [("tool name", &req.tool), ("version", &req.version), ("platform", &req.platform)] {
             if !component(value) {
                 return Err(invalid(format!("{what} {value:?} is not a plain name (letters, digits, `.`, `_`, `+`, `-`, not starting with `.`)")));
@@ -310,9 +343,6 @@ impl Store {
         for a in &req.artifacts {
             if a.sha256.len() != 64 || !a.sha256.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
                 return Err(invalid(format!("{} has no lowercase SHA-256", a.url)));
-            }
-            if !component(&a.role) {
-                return Err(invalid(format!("{} has no plain role name", a.url)));
             }
             if let Some(i) = a.include.iter().find(|i| !relative_path(i)) {
                 return Err(invalid(format!("{} includes {i:?}, which is not a relative path", a.url)));
@@ -440,7 +470,7 @@ impl Store {
     /// and receipt, and renames it to the entry's name.
     fn build(&self, plan: &Plan, stage: &Path) -> Result<Receipt> {
         let req = plan.req;
-        let failed = |why: String| StackError::new("install_failed", format!("cannot install {} {}: {why}", req.tool, req.version));
+        let failed = |why: String| StackError::new("store_failed", format!("cannot install {} {}: {why}", req.tool, req.version));
         let tmp = self.root.join(TMP);
         let mut extractor = Extractor::new(stage, self.limits);
         for a in &plan.identity.artifacts {
@@ -456,8 +486,14 @@ impl Store {
             }
         }
         for b in &req.bin {
-            if archive::resolve(stage, Path::new(b)).is_err() {
+            let Ok(found) = archive::resolve(stage, Path::new(b)) else {
                 return Err(failed(format!("bin {b:?} is not in what its artifacts unpack")));
+            };
+            // `resolve` checked every step: what it reached is no link.
+            if !fs::symlink_metadata(stage.join(&found)).is_ok_and(|m| m.is_dir()) {
+                let parent = Path::new(b).parent().filter(|p| !p.as_os_str().is_empty()).map_or_else(|| ".".to_string(), |p| p.display().to_string());
+                return Err(failed(format!("bin {b:?} is a file, and a PATH entry must be a directory"))
+                    .hint(format!("name the directory that holds it in bin, such as {parent:?}")));
             }
         }
         seal(stage).map_err(|e| io_error(stage.display(), e))?;
@@ -754,8 +790,8 @@ fn download_error(req: &Request, a: &Artifact, e: fetch::Error) -> StackError {
             StackError::new("artifact_mismatch", format!("{} for {} {} differs from stack.lock: {e}", a.url, req.tool, req.version))
                 .with_detail(json!({ "url": a.url, "tool": req.tool, "version": req.version, "sha256": a.sha256, "size": a.size }))
         }
-        fetch::Error::Download(why) => StackError::new("install_failed", format!("cannot download {} for {} {}: {why}", a.url, req.tool, req.version)),
-        fetch::Error::Status(code) => StackError::new("install_failed", format!("cannot download {} for {} {}: {e}", a.url, req.tool, req.version))
+        fetch::Error::Download(why) => StackError::new("store_failed", format!("cannot download {} for {} {}: {why}", a.url, req.tool, req.version)),
+        fetch::Error::Status(code) => StackError::new("store_failed", format!("cannot download {} for {} {}: {e}", a.url, req.tool, req.version))
             .with_detail(json!({ "url": a.url, "status": code, "tool": req.tool, "version": req.version })),
         fetch::Error::Io(e) => io_error(format!("downloading {}", a.url), e),
     }
@@ -765,7 +801,7 @@ fn download_error(req: &Request, a: &Artifact, e: fetch::Error) -> StackError {
 fn unpack_error(req: &Request, a: Option<&Artifact>, e: archive::Error) -> StackError {
     let what = a.map_or_else(|| format!("{} {}", req.tool, req.version), |a| format!("{} for {} {}", a.url, req.tool, req.version));
     match e {
-        archive::Error::Refused(why) => StackError::new("install_failed", format!("refused to unpack {what}: {why}")),
+        archive::Error::Refused(why) => StackError::new("store_failed", format!("refused to unpack {what}: {why}")),
         archive::Error::Io(e) => io_error(format!("unpacking {what}"), e),
     }
 }

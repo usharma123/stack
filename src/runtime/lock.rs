@@ -29,7 +29,8 @@
 //! # Layout and environment
 //!
 //! Each target names, relative to the root of its unpacked store entry:
-//! - `bin`: directories (or executables) that go on `PATH`, in order (`.` is the root itself);
+//! - `bin`: directories that go on `PATH`, in order (`.` is the root itself; the store refuses
+//!   one that leads to a file);
 //! - `skills_dir`: optionally, the directory holding the tool's skills (`<skill>/SKILL.md`);
 //! - `env`: variables the tool needs, as templates. A template is literal text with at most
 //!   these placeholders: `{entry}`, the absolute path of the store entry (read-only), and
@@ -179,27 +180,8 @@ pub(crate) struct Target {
 /// How an artifact is packed: the store's own type, so the two cannot drift.
 pub(crate) use crate::runtime::archive::Format;
 
-/// What an artifact is to its tool.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum Role {
-    /// The tool itself.
-    Main,
-    /// One of several parts merged into one tree (Rust's `rustc`, `cargo`, `rust-std`).
-    Component,
-    /// The tool's skills, from its source tree.
-    Skills,
-}
-
-impl Role {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Role::Main => "main",
-            Role::Component => "component",
-            Role::Skills => "skills",
-        }
-    }
-}
+/// What an artifact is to its tool: the store's own type, so the two cannot drift.
+pub(crate) use crate::runtime::store::Role;
 
 /// Where an artifact's digest came from when it was locked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
@@ -588,10 +570,27 @@ fn claims(artifacts: &[Artifact]) -> Result<(), Error> {
 }
 
 /// The order the store keeps a target's artifacts in (its `Identity`): by URL, then every other
-/// field in the store's field order.
+/// field in the store's field order. `Format` and `Role` are the store's types, so they compare
+/// alike here and there.
 fn store_order(a: &Artifact, b: &Artifact) -> std::cmp::Ordering {
-    (&a.url, &a.sha256, a.size, a.format.as_str(), a.role.as_str(), a.strip, &a.include, &a.name)
-        .cmp(&(&b.url, &b.sha256, b.size, b.format.as_str(), b.role.as_str(), b.strip, &b.include, &b.name))
+    a.store().cmp(&b.store())
+}
+
+impl Artifact {
+    /// What the store downloads and unpacks for this artifact (everything but `checksum`, which
+    /// says only where the digest came from).
+    pub(crate) fn store(&self) -> crate::runtime::store::Artifact {
+        crate::runtime::store::Artifact {
+            url: self.url.clone(),
+            sha256: self.sha256.clone(),
+            size: self.size,
+            format: self.format,
+            role: self.role,
+            strip: self.strip,
+            include: self.include.clone(),
+            name: self.name.clone(),
+        }
+    }
 }
 
 /// A relative path inside an entry: `/`-separated, no empty, `.` or `..` component (`.` alone

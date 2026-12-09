@@ -447,6 +447,8 @@ codes! {
         "Retry `stack down`; details carry the supervisor's output.";
     "stop_unconfirmed", true, [], "Services did not stop in time, or a command Stack started for the checkout is still running.",
         "Retry `stack down` (or `stack restart`); details list the processes still alive. A detail with kind \"command\" is a command Stack started and never stops: wait for it or end it first.";
+    "store_failed", true, [], "Stack could not download, unpack or publish a tool in its store.",
+        "Check the error message and network access, then run `stack install` again.";
     "tag_exists", false, [], "The OCI tag already points to different content.",
         "Publish a new tag, or pass --force to move this one.";
     "tar_unavailable", false, [DOCTOR], "tar is not installed or cannot run.",
