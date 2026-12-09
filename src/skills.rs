@@ -276,9 +276,16 @@ pub(crate) fn discover_native(
 ) -> Discovery {
     let host = host.cloned().unwrap_or_else(crate::runtime::platform::Host::current);
     let mut found = Discovery::default();
-    // One row per pinned release: a tool and a service of its preset naming one release are
-    // one, credited to the project when any entry is.
-    let mut seen: Vec<(String, String, usize)> = Vec::new();
+    // One row per store entry: a tool and a service of its preset naming one entry (the same
+    // request) are one, credited to the project when any of them is. Distinct entries of one
+    // release (other artifacts, say) are listed apart. A release whose entry cannot be named
+    // here is one row per release.
+    #[derive(PartialEq)]
+    enum Key {
+        Entry(crate::runtime::store::Request),
+        Release(String, String),
+    }
+    let mut seen: Vec<(Key, std::ops::Range<usize>)> = Vec::new();
     let mut unpinned = 0;
     for v in versions {
         let tool = v.tool.clone().unwrap_or_else(|| v.name.clone());
@@ -306,8 +313,13 @@ pub(crate) fn discover_native(
             found.skills.push(Skill { status: Status::NoSkill, reason: Some(format!("`{}` names no release, so no skill can be matched to one", v.requested)), ..base(None) });
             continue;
         }
-        if let Some((_, _, first)) = seen.iter().find(|(t, r, _)| *t == tool && *r == pin.resolved) {
-            for row in found.skills.iter_mut().skip(*first).take_while(|s| s.tool == tool && s.version.as_deref() == Some(pin.resolved.as_str())) {
+        let target = if host.undetermined().is_some() { None } else { pin.target(&crate::runtime::compile::host_key(pin, &host)) };
+        let key = match target {
+            Some(target) => Key::Entry(crate::runtime::store::request_for(pin, target)),
+            None => Key::Release(tool.clone(), pin.resolved.clone()),
+        };
+        if let Some((_, rows)) = seen.iter().find(|(k, _)| *k == key) {
+            for row in &mut found.skills[rows.clone()] {
                 row.services.extend(service.clone());
                 if row.origin == "provider" && v.origin != "provider" {
                     row.origin = v.origin.clone();
@@ -315,60 +327,63 @@ pub(crate) fn discover_native(
             }
             continue;
         }
-        seen.push((tool.clone(), pin.resolved.clone(), found.skills.len()));
-        let base = base(Some(pin.resolved.clone()));
-        let label = format!("{tool}@{}", pin.resolved);
-        let unsettled = |found: &mut Discovery, status: Status, why: String, warn: bool| {
-            found.unsettled.push(label.clone());
-            if warn {
-                found.warnings.push(format!("skills_unavailable: {label}: {why}"));
+        let start = found.skills.len();
+        'entry: {
+            let base = base(Some(pin.resolved.clone()));
+            let label = format!("{tool}@{}", pin.resolved);
+            let unsettled = |found: &mut Discovery, status: Status, why: String, warn: bool| {
+                found.unsettled.push(label.clone());
+                if warn {
+                    found.warnings.push(format!("skills_unavailable: {label}: {why}"));
+                }
+                found.skills.push(Skill { status, reason: Some(why), ..base.clone() });
+            };
+            if host.undetermined().is_some() {
+                unsettled(&mut found, Status::Unavailable, "Stack cannot tell which build stack.lock names for this machine (its C library is unknown)".into(), true);
+                break 'entry;
             }
-            found.skills.push(Skill { status, reason: Some(why), ..base.clone() });
-        };
-        if host.undetermined().is_some() {
-            unsettled(&mut found, Status::Unavailable, "Stack cannot tell which build stack.lock names for this machine (its C library is unknown)".into(), true);
-            continue;
+            let Some(target) = target else {
+                unsettled(&mut found, Status::Unavailable, "stack.lock has no build of this release for this machine".into(), true);
+                break 'entry;
+            };
+            let entry = match store.lookup(&crate::runtime::store::request_for(pin, target)) {
+                Ok(Some(entry)) => entry,
+                Ok(None) => {
+                    unsettled(&mut found, Status::NotInstalled, "the pinned release is not installed; run `stack install`".into(), false);
+                    break 'entry;
+                }
+                Err(e) => {
+                    unsettled(&mut found, Status::Unavailable, e.message, true);
+                    break 'entry;
+                }
+            };
+            // Canonical, so link targets are the same however the data directory is spelled.
+            let entry_dir = match entry.dir.canonicalize() {
+                Ok(dir) => dir,
+                Err(e) => {
+                    unsettled(&mut found, Status::Unavailable, format!("the store entry {} cannot be read: {e}", entry.dir.display()), true);
+                    break 'entry;
+                }
+            };
+            let installed = Skill { install_path: Some(entry_dir.clone()), ..base.clone() };
+            let Some(rel) = &target.skills_dir else {
+                found.skills.push(Skill { status: Status::NoSkill, ..installed });
+                break 'entry;
+            };
+            match entry_skills(&entry_dir, rel) {
+                Ok(rows) if rows.is_empty() => found.skills.push(Skill { status: Status::NoSkill, ..installed }),
+                Ok(rows) => found.skills.extend(rows.into_iter().map(|(name, directory, contained)| Skill {
+                    status: if contained.is_ok() { Status::Available } else { Status::NoSkill },
+                    name: Some(name),
+                    entrypoint: Some(directory.join(ENTRYPOINT)),
+                    directory: Some(directory),
+                    reason: contained.err(),
+                    ..installed.clone()
+                })),
+                Err(why) => unsettled(&mut found, Status::Unavailable, why, true),
+            }
         }
-        let Some(target) = pin.target(&crate::runtime::compile::host_key(pin, &host)) else {
-            unsettled(&mut found, Status::Unavailable, "stack.lock has no build of this release for this machine".into(), true);
-            continue;
-        };
-        let entry = match store.lookup(&crate::runtime::store::request_for(pin, target)) {
-            Ok(Some(entry)) => entry,
-            Ok(None) => {
-                unsettled(&mut found, Status::NotInstalled, "the pinned release is not installed; run `stack install`".into(), false);
-                continue;
-            }
-            Err(e) => {
-                unsettled(&mut found, Status::Unavailable, e.message, true);
-                continue;
-            }
-        };
-        // Canonical, so link targets are the same however the data directory is spelled.
-        let entry_dir = match entry.dir.canonicalize() {
-            Ok(dir) => dir,
-            Err(e) => {
-                unsettled(&mut found, Status::Unavailable, format!("the store entry {} cannot be read: {e}", entry.dir.display()), true);
-                continue;
-            }
-        };
-        let installed = Skill { install_path: Some(entry_dir.clone()), ..base.clone() };
-        let Some(rel) = &target.skills_dir else {
-            found.skills.push(Skill { status: Status::NoSkill, ..installed });
-            continue;
-        };
-        match entry_skills(&entry_dir, rel) {
-            Ok(rows) if rows.is_empty() => found.skills.push(Skill { status: Status::NoSkill, ..installed }),
-            Ok(rows) => found.skills.extend(rows.into_iter().map(|(name, directory, contained)| Skill {
-                status: if contained.is_ok() { Status::Available } else { Status::NoSkill },
-                name: Some(name),
-                entrypoint: Some(directory.join(ENTRYPOINT)),
-                directory: Some(directory),
-                reason: contained.err(),
-                ..installed.clone()
-            })),
-            Err(why) => unsettled(&mut found, Status::Unavailable, why, true),
-        }
+        seen.push((key, start..found.skills.len()));
     }
     if unpinned > 0 {
         found.warnings.insert(
@@ -1627,6 +1642,30 @@ skills_dir = "skills"
         let d = discover_native(&store, Some(&lock), Some(&unknown), &versions[1..2]);
         assert_eq!((d.skills[0].status, d.unsettled.clone()), (Status::Unavailable, vec!["jq@1.8.1".to_string()]));
         assert_eq!(d.warnings.len(), 1, "{:?}", d.warnings);
+    }
+
+    #[test]
+    fn distinct_store_entries_of_one_release_are_listed_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::runtime::store::Store::open(dir.path().join("store"));
+        // The cache service runs jq 1.8.1 from another artifact than the jq tool's: two entries.
+        let service_at = NATIVE_LOCK.rfind("sha256 = ").unwrap();
+        let text = format!("{}sha256 = \"{}\"{}", &NATIVE_LOCK[..service_at], "1".repeat(64), &NATIVE_LOCK[service_at + "sha256 = ".len() + 66..]);
+        assert_ne!(text, NATIVE_LOCK);
+        let lock = crate::runtime::lock::parse(&text).unwrap();
+        let mac = crate::runtime::platform::Host { os: "macos".into(), arch: "arm64".into(), libc: None, avx2: false };
+        let versions = [version("tool", "jq", None, Some("1.8.1"), "provider"), version("service", "cache", Some("jq"), Some("1.8.1"), "bundle:base")];
+        let d = discover_native(&store, Some(&lock), Some(&mac), &versions);
+        let rows: Vec<(&str, Vec<String>, &str, Status)> = d.skills.iter().map(|s| (s.tool.as_str(), s.services.clone(), s.origin.as_str(), s.status)).collect();
+        assert_eq!(
+            rows,
+            [("jq", vec![], "provider", Status::NotInstalled), ("jq", vec!["cache".to_string()], "bundle:base", Status::NotInstalled)],
+            "{d:?}"
+        );
+        assert_eq!(d.unsettled, ["jq@1.8.1", "jq@1.8.1"], "each entry's own status is kept");
+        // The same entry named by both is still one row.
+        let lock = crate::runtime::lock::parse(NATIVE_LOCK).unwrap();
+        assert_eq!(discover_native(&store, Some(&lock), Some(&mac), &versions).skills.len(), 1);
     }
 
     #[test]
