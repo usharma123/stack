@@ -42,9 +42,6 @@ fn sentinel(log: &Path) -> String {
 /// Why a test does not run on the native runtime yet: one of a fixed few.
 #[derive(Clone, Copy)]
 enum NotNative {
-    /// It starts a service preset (`postgres`, `redis`, `nats`), which the native runtime
-    /// cannot install yet.
-    Preset,
     /// It installs tools in ways the loopback download fixture here does not stand in for yet
     /// (a stalled or refused install, a required-artifact policy over other platforms).
     Download,
@@ -62,7 +59,6 @@ enum NotNative {
 impl NotNative {
     fn reason(self) -> &'static str {
         match self {
-            NotNative::Preset => "needs a service preset",
             NotNative::Download => "needs a download fixture this file lacks",
             NotNative::ExternalTool => "tests only the external tool (to be deleted)",
             NotNative::Rewrite => "checks Stack through the fakes' files (to be rewritten)",
@@ -1378,11 +1374,9 @@ fn printed(stdout: &str) -> std::collections::BTreeMap<String, String> {
 
 #[test]
 fn unverified_endpoints_keep_an_unresolvable_host_for_every_host_form() {
-    if skip_native(NotNative::Preset) {
-        return;
-    }
-    let fixture = Fixture::with_bundle(
+    let fixture = Fixture::with_pins(
         "[bundle]\nname='test'\n[services.postgres]\npreset='postgres'\n[services.redis]\npreset='redis'\n",
+        &[postgres_pin("postgres"), valkey_pin("redis")],
     );
     fixture.ok(&["install"]);
     // The caller's own values must not leak through either, whether poisoned or removed.
@@ -1782,24 +1776,25 @@ fn non_unicode_caller_variables_are_inherited_raw_or_withheld_without_crashing()
     );
     assert_eq!(results[0]["structuredContent"]["data"]["exit_code"], 0);
     assert_eq!(dumped(&fixture)["UNRELATED_RAW"], unrelated, "MCP exec");
-    if skip_native(NotNative::Preset) {
-        return;
-    }
 
     // An unverified service: relevant values are poisoned or removed even when not Unicode,
     // and unrelated ones still pass through untouched.
-    let fixture =
-        Fixture::with_bundle("[bundle]\nname='test'\n[services.postgres]\npreset='postgres'\n");
+    let fixture = Fixture::with_pins("[bundle]\nname='test'\n[services.postgres]\npreset='postgres'\n", &[postgres_pin("postgres")]);
     fixture.ok(&["install"]);
+    // The URL withheld is the one commands would get: on the default path the caller's (this
+    // fake provider renders none), on the native runtime the one Stack renders for the preset,
+    // which wins over the caller's as a provider's would.
+    let withheld_url = if native() {
+        format!("postgresql://postgres@{UNVERIFIED}:{}/", assigned_port(&fixture, "postgres"))
+    } else {
+        format!("postgresql://u@{UNVERIFIED}:5432/")
+    };
     let check_withheld = |context: &str| {
         let seen = dumped(&fixture);
         assert_eq!(seen["UNRELATED_RAW"], unrelated, "{context}");
         let url = String::from_utf8(seen["DATABASE_URL"].clone())
             .unwrap_or_else(|_| panic!("{context}: raw DATABASE_URL passed through"));
-        assert!(
-            url.starts_with("postgresql://u@unverified.stack.invalid:5432/"),
-            "{context}: {url}"
-        );
+        assert!(url.starts_with(&withheld_url), "{context}: {url}");
         assert_eq!(seen["PGHOST"], UNVERIFIED.as_bytes(), "{context}");
         assert_eq!(seen["PGHOSTADDR"], UNVERIFIED.as_bytes(), "{context}");
         assert!(!seen.contains_key("PGPASSWORD"), "{context}");
@@ -1903,9 +1898,6 @@ const UNVERIFIED: &str = "unverified.stack.invalid";
 
 #[test]
 fn libpq_never_reaches_a_listener_through_a_withheld_postgres_endpoint() {
-    if skip_native(NotNative::Preset) {
-        return;
-    }
     let Some(psql) = std::env::split_paths(&std::env::var_os("PATH").unwrap())
         .map(|d| d.join("psql"))
         .find(|p| p.is_file())
@@ -1915,8 +1907,10 @@ fn libpq_never_reaches_a_listener_through_a_withheld_postgres_endpoint() {
         eprintln!("skipping: psql is not on PATH");
         return;
     };
-    let fixture =
-        Fixture::with_bundle("[bundle]\nname='test'\n[services.postgres]\npreset='postgres'\n");
+    // On the native runtime the release's own `psql` comes first on a command's PATH. The
+    // stand-in's is not libpq, so the release is served without it and the machine's `psql`
+    // (libpq, as the published release's is) is the one asked.
+    let fixture = Fixture::with_pins("[bundle]\nname='test'\n[services.postgres]\npreset='postgres'\n", &[postgres_release_pin("postgres", "17.12", "latest", &["bin/psql"])]);
     let listeners = Listeners::start();
     fixture.ok(&["install"]);
     let (port, dir) = (
@@ -4258,13 +4252,23 @@ impl Fixture {
 
     /// Make the bundle's `web` a Postgres preset served by the stand-ins of
     /// `support/servers.rs` (installed in `bin/`), and compile again; its port is kept.
+    /// On the native runtime the server is PostgreSQL 17.12's release, packed from the same
+    /// stand-ins, served and pinned (see [`postgres_release_pin`]); Stack renders its
+    /// `DATABASE_URL` itself.
     fn postgres_web(&self) -> u16 {
-        servers::install(&self.dir.path().join("bin"));
+        if native() {
+            lock_tools(self, &[postgres_release_pin("web", "17.12", "17", &[])]);
+        } else {
+            servers::install(&self.dir.path().join("bin"));
+        }
         let path = self.dir.path().join("bundle/bundle.toml");
         let bundle = fs::read_to_string(&path).unwrap();
         fs::write(&path, bundle.replace("[services.web]\nrun='true'", "[services.web]\npreset='postgres'\nversion='17'")).unwrap();
         self.ok(&["compile"]);
         let port = assigned_port(self, "web");
+        if native() {
+            return port;
+        }
         // What mise renders from the generated configuration's `[env]` (the fake answers from
         // `env.json`).
         self.set_env(&[("DATABASE_URL", format!("postgresql://postgres@127.0.0.1:{port}/postgres"))]);
@@ -4281,6 +4285,21 @@ impl Fixture {
         fs::write(data.join(".mise-daemon-version"), "postgres:17").unwrap();
         let app = self.dir.path().join("app").canonicalize().unwrap();
         fs::write(state.join("state.json"), json!({ "root": app }).to_string()).unwrap();
+        data
+    }
+
+    /// `web`'s data directory as an earlier Stack left it for this checkout before markers
+    /// existed, initialised for Postgres 17: on the default path where mise's preset kept it
+    /// ([`Fixture::legacy_data`]); on the native runtime, which never writes the old provider's
+    /// state directory (and refuses data there, see `tests/native_presets.rs`), where Stack
+    /// keeps it, its version marker Stack's own (`.stack-daemon-version`).
+    fn earlier_data(&self) -> std::path::PathBuf {
+        if !native() {
+            return self.legacy_data("0123");
+        }
+        let data = stack::supervisor::new_data_dir(&self.dir.path().join("state"), &self.dir.path().join("app").canonicalize().unwrap(), "web");
+        fs::create_dir_all(&data).unwrap();
+        fs::write(data.join(".stack-daemon-version"), "postgres:17").unwrap();
         data
     }
 
@@ -4862,7 +4881,7 @@ fn gc_releases_a_removed_checkouts_ports_and_removes_its_data_only_when_asked_an
     let fixture = Fixture::with_bundle(WEB);
     let dir = fixture.dir.path();
     let app = dir.join("app");
-    let (port, data) = if native() { plain_web_with_data(&fixture) } else { (fixture.postgres_web(), fixture.legacy_data("0123")) };
+    let (port, data) = (fixture.postgres_web(), fixture.earlier_data());
     fs::write(data.join("rows"), "seeded").unwrap();
     let token = stack::checkout::token(&app).unwrap();
     fixture.ok(&["up"]);
@@ -5532,13 +5551,11 @@ fn a_signal_to_the_mcp_server_during_setup_cancels_the_start_and_ends_the_server
 
 #[test]
 fn data_a_previous_checkout_at_this_path_left_is_moved_aside_and_this_checkouts_is_kept() {
-    if skip_native(NotNative::Preset) {
-        return;
-    }
     let fixture = Fixture::with_bundle(WEB);
     fixture.postgres_web();
-    // Data mise's preset kept for this path before markers existed is found and adopted.
-    let data = fixture.legacy_data("0123");
+    // Data kept for this path before markers existed is found and adopted.
+    let data = fixture.earlier_data();
+    let marker_file = if native() { ".stack-daemon-version" } else { ".mise-daemon-version" };
     let marker = data.with_file_name("web.stack-checkout");
     let token = stack::checkout::token(&fixture.dir.path().join("app")).unwrap();
     let aside = || fs::read_dir(data.parent().unwrap()).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with("web.replaced-")).collect::<Vec<_>>();
@@ -5567,7 +5584,7 @@ fn data_a_previous_checkout_at_this_path_left_is_moved_aside_and_this_checkouts_
     assert!(moved_dir.join("legacy").exists(), "kept, not deleted");
     assert!(!data.join("legacy").exists(), "this checkout starts empty");
     assert!(fs::read_to_string(fixture.dir.path().join("initdb.log")).unwrap().contains("-U postgres --auth=trust"), "a new cluster");
-    assert_eq!(fs::read_to_string(data.join(".mise-daemon-version")).unwrap(), "postgres:17");
+    assert_eq!(fs::read_to_string(data.join(marker_file)).unwrap(), "postgres:17");
     let owner: Value = serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
     assert_eq!(owner["checkout"], token.as_str());
     fixture.ok(&["down"]);
@@ -6541,6 +6558,34 @@ fn nats_pin(service: &str, version: &str) -> sandbox::Tool {
     servers::install_nats(dir.path());
     let script = fs::read_to_string(dir.path().join("nats-server")).unwrap();
     sandbox::Tool::service(service, "nats-server", version, sandbox::Payload::tar_gz("nats-server", &script)).requested(version)
+}
+
+/// Where `usharma123/stack-binaries` publishes the preset servers' releases.
+const STACK_BINARIES: &str = "https://github.com/usharma123/stack-binaries/releases/download";
+
+/// PostgreSQL 17.12, the release `postgres` preset service `service` runs on the native runtime
+/// when it names no version: the stand-ins of `support/servers.rs` packed as `stack-binaries`
+/// publishes it, for [`Fixture::with_pins`].
+fn postgres_pin(service: &str) -> sandbox::Tool {
+    postgres_release_pin(service, "17.12", "latest", &[])
+}
+
+/// PostgreSQL `version` as `postgres` preset service `service` requests it (`requested`), its
+/// release without the files at `missing` (see [`postgres_pin`]).
+fn postgres_release_pin(service: &str, version: &str, requested: &str, missing: &[&str]) -> sandbox::Tool {
+    let platform = sandbox::platform();
+    let payload = sandbox::Payload { format: sandbox::Format::TarGz, bytes: servers::postgres_archive_without(version, &platform, &python::python(), missing), bin: vec!["bin".into()], name: None };
+    let url = format!("{STACK_BINARIES}/postgres-{version}/postgresql-{version}-{platform}.tar.gz");
+    sandbox::Tool::service(service, "postgres", version, payload).requested(requested).published(&url, 1)
+}
+
+/// Valkey 8.1.12, the release `redis` preset service `service` runs on the native runtime (see
+/// [`postgres_pin`]).
+fn valkey_pin(service: &str) -> sandbox::Tool {
+    let platform = sandbox::platform();
+    let payload = sandbox::Payload { format: sandbox::Format::TarGz, bytes: servers::valkey_archive("8.1.12", &platform, &python::python()), bin: vec!["bin".into()], name: None };
+    let url = format!("{STACK_BINARIES}/valkey-8.1.12/valkey-8.1.12-{platform}.tar.gz");
+    sandbox::Tool::service(service, "valkey", "8.1.12", payload).published(&url, 1)
 }
 
 /// fnox 1.39.0 (the fake) as a verified artifact.
@@ -8245,31 +8290,11 @@ fn a_mise_too_old_for_the_lock_stops_install_before_rendering_and_doctor_says_so
 
 // ---- machine-wide commands -------------------------------------------------------------------
 
-/// `web`, a Postgres preset, started by Stack's supervisor with the data directory mise's preset
-/// kept for this checkout (see `legacy_data`), holding `bytes` bytes; `up` records it (marker,
-/// machine data record).
-/// On the native runtime, which has no preset whose `up` records a data directory yet: make
-/// the bundle's `web` a listening plain service, and record a data directory for it as `up`
-/// records a preset's (Stack's own location, its marker naming the checkout, the ledger entry
-/// naming Stack's supervisor). Its port and the empty directory.
-fn plain_web_with_data(fixture: &Fixture) -> (u16, std::path::PathBuf) {
-    let port = assigned_port(fixture, "web");
-    supervise_listener(fixture, port);
-    let state = fixture.dir.path().join("state");
-    let app = fixture.dir.path().join("app").canonicalize().unwrap();
-    let token = stack::checkout::token(&app).unwrap();
-    let dir = stack::supervisor::new_data_dir(&state, &app, "web");
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.with_file_name("web.stack-checkout"), json!({ "checkout": token }).to_string()).unwrap();
-    let (location, identity) = stack::datadirs::locate(&dir);
-    let supervisor = stack::datadirs::Supervisor { pitchfork: None, state_dir: state.join("supervisors").join(stack::state::project_key(&app)), id: "web".into() };
-    let entry = stack::datadirs::Entry { project: app.clone(), service: "web".into(), dir: dir.clone(), checkout: token, supervisor: Some(supervisor), location, identity, project_at: stack::checkout::Recorded::of(&app) };
-    stack::datadirs::record(&state, entry).unwrap();
-    (port, dir)
-}
-
+/// `web`, a Postgres preset, started by Stack's supervisor with the data directory an earlier
+/// Stack kept for this checkout (see [`Fixture::earlier_data`]), holding `bytes` bytes; `up`
+/// records it (marker, machine data record).
 fn up_with_data(fixture: &Fixture, up_args: &[&str], bytes: usize) -> (u16, std::path::PathBuf) {
-    let (port, data) = if native() { plain_web_with_data(fixture) } else { (fixture.postgres_web(), fixture.legacy_data("0123")) };
+    let (port, data) = (fixture.postgres_web(), fixture.earlier_data());
     fs::write(data.join("rows"), vec![b'x'; bytes]).unwrap();
     fixture.ok(&[&["up"], up_args].concat());
     (port, data)
@@ -8933,9 +8958,6 @@ impl Fixture {
 /// with no launch record left to say so.
 #[test]
 fn a_snapshot_is_never_restored_under_a_server_a_dead_supervisor_left_running() {
-    if skip_native(NotNative::Preset) {
-        return;
-    }
     let fixture = Fixture::with_bundle(WEB);
     let (_port, data) = up_with_data(&fixture, &[], 64);
     fs::write(data.join("rows"), "before").unwrap();
@@ -8968,11 +8990,11 @@ fn a_snapshot_is_never_restored_under_a_server_a_dead_supervisor_left_running() 
 /// PATH offers first. (A stack has one Postgres service: a second is `invalid_service`.)
 #[test]
 fn each_preset_service_runs_its_own_pinned_release() {
-    if skip_native(NotNative::Preset) {
-        return;
-    }
     for (pinned, other) in [("18.1", "17.6"), ("17.6", "17.11")] {
-        let fixture = Fixture::with_bundle(&format!("[bundle]\nname='test'\n[services.pg]\npreset='postgres'\nversion='{pinned}'\n"));
+        let bundle = format!("[bundle]\nname='test'\n[services.pg]\npreset='postgres'\nversion='{pinned}'\n");
+        // On the native runtime the pinned release is served and locked; the other is only on
+        // the caller's PATH, first.
+        let fixture = Fixture::with_pins(&bundle, &[postgres_release_pin("pg", pinned, pinned, &[])]);
         let bin = fixture.dir.path().join("bin");
         servers::install(&bin);
         let (dp, dother) = (servers::postgres_release(fixture.dir.path(), &bin, pinned), servers::postgres_release(fixture.dir.path(), &bin, other));
@@ -8980,7 +9002,11 @@ fn each_preset_service_runs_its_own_pinned_release() {
         fs::write(fixture.dir.path().join("env.json"), json!({ "PATH": path }).to_string()).unwrap();
         // Which release started is the question, not whether this fixture's environment
         // lets it verify.
-        let _ = fixture.command(&["up", "--timeout", "10s"]).output().unwrap();
+        let mut up = fixture.command(&["up", "--timeout", "10s"]);
+        if native() {
+            up.env("PATH", &path);
+        }
+        let _ = up.output().unwrap();
         let port = assigned_port(&fixture, "pg");
         let ran = fs::read_to_string(fixture.dir.path().join(format!("postgres-{port}.version"))).unwrap_or_default();
         assert_eq!(ran.trim(), pinned, "ran {other}, which PATH lists first");
