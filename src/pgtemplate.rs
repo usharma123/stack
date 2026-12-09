@@ -74,7 +74,8 @@ const ENV: &[&str] = &["LC_ALL", "LC_COLLATE", "LC_CTYPE", "LC_MESSAGES", "LC_MO
 /// running `initdb` itself.
 pub const BUILD_WAIT: Duration = Duration::from_secs(60);
 /// See the module documentation: an install or template entry must be at least this old.
-pub const SETTLE: Duration = crate::provider::env_cache::SETTLE;
+/// Covers coarse kernel clocks and filesystems with 1 or 2 second timestamps.
+pub const SETTLE: Duration = Duration::from_secs(2);
 /// How long a start whose copy of a template failed waits for the template's lock to remove it.
 pub const RETIRE_WAIT: Duration = Duration::from_secs(5);
 /// `stack gc` removes a template no data directory was made from in this long.
