@@ -35,16 +35,17 @@ VARIABLES
     gcHoldingEntry,         \* the collection holds the entry's lock exclusively
     removedWhileLeased,     \* the collection renamed the entry away while a command held its lease
     removedWhileFresh,      \* the collection began removing (unsealed) a sealed entry used within UNUSED
-    reclaimed               \* the collection removed the entry at least once
+    gcSawIdle,              \* the collection's recheck found the entry sealed and aged out
+    reclaimed               \* the collection removed a sealed, aged-out entry at least once
 
 vars == <<pc, holder, stage, dl, entry, sealed, changed, extracted, tampered,
           returnedUnsealed, verifiedChanged, lookupReturnedChanged, killedSealing, refusedHealthy,
           userPc, fresh, gcPc, gcHoldingLease, gcHoldingEntry, removedWhileLeased, removedWhileFresh,
-          reclaimed>>
+          gcSawIdle, reclaimed>>
 verdicts == <<returnedUnsealed, verifiedChanged, lookupReturnedChanged, refusedHealthy>>
 \* What the installs' and readers' steps leave alone.
 gcVars == <<userPc, fresh, gcPc, gcHoldingLease, gcHoldingEntry, removedWhileLeased,
-            removedWhileFresh, reclaimed>>
+            removedWhileFresh, gcSawIdle, reclaimed>>
 
 Live == {"check", "wantlock", "recheck", "download", "seal", "publish", "sealing"}
 Building == {"seal", "publish"}
@@ -71,6 +72,7 @@ Init ==
     /\ gcHoldingEntry = FALSE
     /\ removedWhileLeased = FALSE
     /\ removedWhileFresh = FALSE
+    /\ gcSawIdle = FALSE
     /\ reclaimed = FALSE
 
 \* The commands holding the entry's lease file shared.
@@ -186,7 +188,8 @@ Publish(i) ==
             /\ UNCHANGED <<entry, sealed, fresh>>
     /\ stage' = [stage EXCEPT ![i] = "none"]
     /\ UNCHANGED <<dl, changed, extracted, tampered, verdicts, killedSealing>>
-    /\ UNCHANGED <<userPc, gcPc, gcHoldingLease, gcHoldingEntry, removedWhileLeased, removedWhileFresh, reclaimed>>
+    /\ UNCHANGED <<userPc, gcPc, gcHoldingLease, gcHoldingEntry, removedWhileLeased, removedWhileFresh,
+                   gcSawIdle, reclaimed>>
 
 \* The entry's top directory chmod-ed `0o555` and flushed, under the lock.
 SealTop(i) ==
@@ -239,7 +242,7 @@ UserLease(u) ==
     /\ userPc' = [userPc EXCEPT ![u] = "leased"]
     /\ fresh' = TRUE
     /\ UNCHANGED <<storeVars, entry, sealed, killedSealing, gcPc, gcHoldingLease, gcHoldingEntry,
-                   removedWhileLeased, removedWhileFresh, reclaimed>>
+                   removedWhileLeased, removedWhileFresh, gcSawIdle, reclaimed>>
 
 \* Its second half: `Store::lookup` under the lease. Found, the command runs from the entry and
 \* keeps the lease until it exits; not there (or refused), the lease is dropped.
@@ -249,21 +252,21 @@ UserLookup(u) ==
     /\ Looked(FALSE)
     /\ UNCHANGED <<pc, holder, stage, dl, changed, extracted, tampered, entry, sealed, killedSealing,
                    fresh, gcPc, gcHoldingLease, gcHoldingEntry, removedWhileLeased, removedWhileFresh,
-                   reclaimed>>
+                   gcSawIdle, reclaimed>>
 
 \* The command exits (or is killed): the kernel drops its lease.
 UserRelease(u) ==
     /\ userPc[u] = "using"
     /\ userPc' = [userPc EXCEPT ![u] = "idle"]
     /\ UNCHANGED <<storeVars, entry, sealed, killedSealing, fresh, gcPc, gcHoldingLease,
-                   gcHoldingEntry, removedWhileLeased, removedWhileFresh, reclaimed>>
+                   gcHoldingEntry, removedWhileLeased, removedWhileFresh, gcSawIdle, reclaimed>>
 
 \* `UNUSED` (14 days) passes with no publication and no touch.
 AgeOut ==
     /\ fresh
     /\ fresh' = FALSE
     /\ UNCHANGED <<storeVars, entry, sealed, killedSealing, userPc, gcPc, gcHoldingLease,
-                   gcHoldingEntry, removedWhileLeased, removedWhileFresh, reclaimed>>
+                   gcHoldingEntry, removedWhileLeased, removedWhileFresh, gcSawIdle, reclaimed>>
 
 \* What the collection's first look and its recheck under both locks accept: the entry is idle
 \* (unused for UNUSED), or unsealed, which no look hands out, so no command can be running from
@@ -278,7 +281,7 @@ GcScan ==
     /\ Idle
     /\ gcPc' = "lockLease"
     /\ UNCHANGED <<storeVars, entry, sealed, killedSealing, userPc, fresh, gcHoldingLease,
-                   gcHoldingEntry, removedWhileLeased, removedWhileFresh, reclaimed>>
+                   gcHoldingEntry, removedWhileLeased, removedWhileFresh, gcSawIdle, reclaimed>>
 
 \* `try_lock_exclusive` on the lease file: fails while any command holds it shared, and the
 \* collection moves on. "GcIgnoresLease" goes on without it.
@@ -290,7 +293,7 @@ GcTryLease ==
             THEN gcPc' = "lockEntry" /\ gcHoldingLease' = TRUE
             ELSE gcPc' = "idle" /\ UNCHANGED gcHoldingLease
     /\ UNCHANGED <<storeVars, entry, sealed, killedSealing, userPc, fresh, gcHoldingEntry,
-                   removedWhileLeased, removedWhileFresh, reclaimed>>
+                   removedWhileLeased, removedWhileFresh, gcSawIdle, reclaimed>>
 
 \* `try_lock_exclusive` on the entry's lock: fails while an install holds it. "GcIgnoresEntryLock"
 \* goes on without it.
@@ -302,7 +305,7 @@ GcTryEntryLock ==
             THEN gcPc' = "recheck" /\ gcHoldingEntry' = TRUE /\ UNCHANGED gcHoldingLease
             ELSE gcPc' = "idle" /\ gcHoldingLease' = FALSE /\ UNCHANGED gcHoldingEntry
     /\ UNCHANGED <<storeVars, entry, sealed, killedSealing, userPc, fresh, removedWhileLeased,
-                   removedWhileFresh, reclaimed>>
+                   removedWhileFresh, gcSawIdle, reclaimed>>
 
 \* The look again under both locks: an entry used since the first look (a command that leased,
 \* touched and exited in between) is kept. Otherwise `remove_locked` makes the top directory
@@ -314,15 +317,17 @@ GcRecheck ==
        THEN /\ gcPc' = "unsealed"
             /\ sealed' = FALSE
             /\ removedWhileFresh' = (removedWhileFresh \/ (fresh /\ sealed))
+            /\ gcSawIdle' = (sealed /\ ~fresh)
             /\ UNCHANGED <<gcHoldingLease, gcHoldingEntry>>
        ELSE /\ gcPc' = "idle"
             /\ gcHoldingLease' = FALSE
             /\ gcHoldingEntry' = FALSE
-            /\ UNCHANGED <<sealed, removedWhileFresh>>
+            /\ UNCHANGED <<sealed, removedWhileFresh, gcSawIdle>>
     /\ UNCHANGED <<storeVars, entry, killedSealing, userPc, fresh, removedWhileLeased, reclaimed>>
 
 \* The rename to `.trash-…`, then the deletion and both locks dropped. A new entry may be
-\* installed after it: its extraction is the first of a new entry.
+\* installed after it: its extraction is the first of a new entry. `reclaimed` records the
+\* removal of an entry the recheck found sealed and aged out, not one left unsealed by a kill.
 GcRename ==
     /\ gcPc = "unsealed"
     /\ entry' = "absent"
@@ -331,7 +336,8 @@ GcRename ==
     /\ killedSealing' = FALSE
     /\ extracted' = {}
     /\ removedWhileLeased' = (removedWhileLeased \/ LeaseHolders # {})
-    /\ reclaimed' = TRUE
+    /\ reclaimed' = (reclaimed \/ gcSawIdle)
+    /\ gcSawIdle' = FALSE
     /\ gcPc' = "idle"
     /\ gcHoldingLease' = FALSE
     /\ gcHoldingEntry' = FALSE
@@ -345,6 +351,7 @@ GcCrash ==
     /\ gcHoldingLease' = FALSE
     /\ gcHoldingEntry' = FALSE
     /\ killedSealing' = (killedSealing \/ gcPc = "unsealed")
+    /\ gcSawIdle' = FALSE
     /\ UNCHANGED <<storeVars, entry, sealed, userPc, fresh, removedWhileLeased, removedWhileFresh,
                    reclaimed>>
 
@@ -378,6 +385,7 @@ TypeOK ==
     /\ fresh \in BOOLEAN
     /\ gcPc \in {"idle", "lockLease", "lockEntry", "recheck", "unsealed"}
     /\ gcHoldingLease \in BOOLEAN /\ gcHoldingEntry \in BOOLEAN
+    /\ gcSawIdle \in BOOLEAN /\ reclaimed \in BOOLEAN
 
 \* Installs that did not die unpack at most once between them for each entry (a collection
 \* removing it starts over): the others wait on the lock and find the entry.
@@ -425,6 +433,7 @@ NeverRemovedWhileFresh == ~removedWhileFresh
 NotAllShareTheEntry == ~(\A i \in Installers : pc[i] = "done")
 NoRecoveryAfterKill == ~(\E i, j \in Installers : pc[i] = "dead" /\ i \in extracted /\ pc[j] = "done" /\ j \in extracted)
 LookupMissesResealedEdit == ~lookupReturnedChanged
-\* A collection does remove an entry no one has used for UNUSED.
+\* A collection does remove a sealed entry no one has used for UNUSED (not only one a kill left
+\* unsealed).
 GcNeverReclaims == ~reclaimed
 ====

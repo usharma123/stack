@@ -30,6 +30,14 @@ pub(super) enum Point {
     Leased,
     /// A collection found an entry idle without locks; taking its lease and lock comes next.
     Scanned,
+    /// A collection opened an entry's lease file; locking it comes next.
+    Opened,
+    /// A look found the entry sealed, without its lock; reading its receipt comes next.
+    Looked,
+    /// A verify passed the look; comparing the tree with the manifest comes next.
+    Verifying,
+    /// A removal renamed the entry to trash; deleting the trash comes next.
+    Trashed,
 }
 
 pub(super) type Hook = Arc<dyn Fn(Point) + Send + Sync>;
@@ -360,7 +368,7 @@ fn eight_concurrent_installs_extract_once_and_share_the_entry() {
                 to_watcher.lock().unwrap().send((point, ack)).unwrap();
                 acked.recv().unwrap();
             }
-            Point::Removing | Point::Leased | Point::Scanned => {}
+            Point::Removing | Point::Leased | Point::Scanned | Point::Opened | Point::Looked | Point::Verifying | Point::Trashed => {}
         })
     };
     let watcher = {
@@ -466,7 +474,7 @@ fn installs_in_two_processes_extract_once_and_share_the_entry() {
             }
             Point::Locked => *published_when_locked.lock().unwrap() = Some(sync.join("child-published").exists()),
             Point::Sealed | Point::Renamed | Point::Published => panic!("this process built the entry too"),
-            Point::Removing | Point::Leased | Point::Scanned => {}
+            Point::Removing | Point::Leased | Point::Scanned | Point::Opened | Point::Looked | Point::Verifying | Point::Trashed => {}
         })
     };
     let here = hooked(root.path(), hook).install(&lock_row(vec![artifact(url, &body)]), Check::Lookup).unwrap();
@@ -1632,7 +1640,7 @@ fn a_lease_holds_the_entry_and_touches_its_file_at_most_hourly() {
     let file = lease_file(&entry);
     let meta = fs::symlink_metadata(&file).unwrap();
     assert!(meta.is_file() && meta.nlink() == 1, "a regular file beside the entry, never in it");
-    assert_eq!(mode(&file), 0o644);
+    assert_eq!(mode(&file) & 0o600, 0o600, "its owner reads and writes it, whatever the umask");
     assert!(!listing(&entry.dir).iter().any(|p| p.contains(ENTRY_LEASE)));
     assert_eq!(store(root.path()).verify(&req).unwrap().as_ref(), Some(&entry), "the sealed entry is untouched");
     drop(lease);
@@ -1822,5 +1830,130 @@ fn a_collection_killed_after_unsealing_leaves_an_entry_the_next_one_removes() {
     assert!(fs::symlink_metadata(&entry.dir).is_err());
     assert!(scratch(root.path()).iter().all(|n| n.starts_with(ENTRY_LEASE)), "{:?}", scratch(root.path()));
     assert_eq!(store(root.path()).lookup(&req).unwrap(), None);
+    cleanup(root);
+}
+
+/// The store at `root` on the real clock, with every entry's directory times read as `days` old
+/// (the one time no test can set back); lease file times stay real.
+fn entries_aged(root: &Path, days: u64) -> Store {
+    let mut s = store(root);
+    s.entry_times = Some(SystemTime::now() - Duration::from_secs(days * DAY));
+    s
+}
+
+#[test]
+fn the_touch_throttle_does_not_shorten_the_idle_window() {
+    // Leased at T (touched), leased again at T + 59 minutes (not touched: within the hour), and
+    // collected at T + 14 days: the last use was 13 days 23 hours ago, and the entry stays.
+    let (root, req, entry) = installed();
+    let nothing = std::collections::BTreeSet::new();
+    drop(store(root.path()).lease(&req, Check::Lookup).unwrap().unwrap());
+    set_mtime(&lease_file(&entry), SystemTime::now() - UNUSED - Duration::from_secs(30 * 60));
+    assert_eq!(kept(&collect(&entries_aged(root.path(), 30), &nothing, false)), [Keep::Recent]);
+    // Touched longer ago than both together: removed.
+    set_mtime(&lease_file(&entry), SystemTime::now() - UNUSED - TOUCH_EVERY - Duration::from_secs(60));
+    assert_eq!(collect(&entries_aged(root.path(), 30), &nothing, false).removed.len(), 1);
+    assert!(fs::symlink_metadata(&entry.dir).is_err());
+    cleanup(root);
+}
+
+#[test]
+fn a_lease_file_the_collection_makes_is_no_sign_of_use() {
+    // Thirty days old, never leased: the collection makes the lease file to lock it, and the look
+    // under the locks must not read that file's birth as a use.
+    let (root, _req, entry) = installed();
+    assert!(fs::symlink_metadata(lease_file(&entry)).is_err());
+    let c = collect(&entries_aged(root.path(), 30), &std::collections::BTreeSet::new(), false);
+    assert_eq!((c.removed.len(), kept(&c)), (1, vec![]));
+    assert!(fs::symlink_metadata(&entry.dir).is_err());
+    cleanup(root);
+}
+
+#[test]
+fn a_lease_taken_once_the_collection_made_the_lease_file_keeps_the_entry() {
+    // A command leases the entry, touching the lease file the collection just made, and exits
+    // before the collection locks it: the look under the locks sees the touch.
+    let (root, req, entry) = installed();
+    let (root_path, req_copy) = (root.path().to_path_buf(), req.clone());
+    let hook: Hook = Arc::new(move |point| {
+        if point == Point::Opened {
+            drop(store(&root_path).lease(&req_copy, Check::Lookup).unwrap().unwrap());
+        }
+    });
+    let mut s = hooked(root.path(), hook);
+    s.entry_times = Some(SystemTime::now() - Duration::from_secs(30 * DAY));
+    assert_eq!(kept(&collect(&s, &std::collections::BTreeSet::new(), false)), [Keep::Recent]);
+    assert_eq!(store(root.path()).verify(&req).unwrap().as_ref(), Some(&entry));
+    cleanup(root);
+}
+
+/// A store whose looks, at `at`, first let a collection fifteen days ahead remove every entry.
+fn raced_by_a_collection(root: &Path, at: Point) -> Store {
+    let (root_path, done) = (root.to_path_buf(), Arc::new(AtomicBool::new(false)));
+    let hook: Hook = Arc::new(move |point| {
+        if point == at && !done.swap(true, Ordering::SeqCst) {
+            assert_eq!(collect(&aged(&root_path, 15), &std::collections::BTreeSet::new(), false).removed.len(), 1);
+        }
+    });
+    hooked(root, hook)
+}
+
+#[test]
+fn a_look_racing_a_collection_finds_nothing_rather_than_corruption() {
+    // The entry is collected after the look found it sealed and before it read the receipt.
+    let (root, req, entry) = installed();
+    assert_eq!(raced_by_a_collection(root.path(), Point::Looked).lookup(&req).unwrap(), None);
+    assert!(fs::symlink_metadata(&entry.dir).is_err());
+    cleanup(root);
+    // After the receipt, before the tree is compared with the manifest.
+    let (root, req, _entry) = installed();
+    assert_eq!(raced_by_a_collection(root.path(), Point::Verifying).verify(&req).unwrap(), None);
+    cleanup(root);
+    // The directory there without its receipt is still corruption.
+    let (root, req, entry) = installed();
+    unsealed(&entry.dir, || fs::remove_file(entry.dir.join(RECEIPT)).unwrap());
+    let err = store(root.path()).lookup(&req).unwrap_err();
+    assert!(err.code == "artifact_mismatch" && err.message.contains("its receipt"), "{err:?}");
+    cleanup(root);
+}
+
+#[test]
+fn an_entry_renamed_to_trash_is_removed_even_if_deleting_the_trash_fails() {
+    let (root, _req, entry) = installed();
+    let parent = entry.dir.parent().unwrap().to_path_buf();
+    let parent_in_hook = parent.clone();
+    // The version directory made read-only once the entry is in trash: the trash cannot go.
+    let hook: Hook = Arc::new(move |point| {
+        if point == Point::Trashed {
+            chmod(&parent_in_hook, 0o555);
+        }
+    });
+    let mut s = hooked(root.path(), hook);
+    s.skew = Duration::from_secs(15 * DAY);
+    let c = collect(&s, &std::collections::BTreeSet::new(), false);
+    chmod(&parent, 0o755);
+    assert_eq!((c.removed.len(), kept(&c)), (1, vec![]), "removed once renamed");
+    assert!(fs::symlink_metadata(&entry.dir).is_err());
+    assert!(scratch(root.path()).iter().any(|n| n.starts_with(TRASH)), "{:?}", scratch(root.path()));
+    // A later sweep takes the trash.
+    assert_eq!(store(root.path()).sweep_staging().unwrap(), 1);
+    assert!(scratch(root.path()).iter().all(|n| n.starts_with(ENTRY_LEASE)), "{:?}", scratch(root.path()));
+    cleanup(root);
+}
+
+#[test]
+fn a_sweep_that_fails_in_one_directory_does_not_stop_the_pass() {
+    let (root, _req, entry) = installed();
+    // Another tool's version directory holds a dead stage it cannot remove.
+    let other = root.path().join("other/1.0");
+    fs::create_dir_all(other.join(".stage-1-abcdefgh")).unwrap();
+    fs::write(other.join(".stage-1-abcdefgh/file"), b"").unwrap();
+    chmod(&other, 0o555);
+    let c = collect(&aged(root.path(), 15), &std::collections::BTreeSet::new(), false);
+    chmod(&other, 0o755);
+    assert_eq!(c.removed.len(), 1, "{c:?}");
+    assert!(fs::symlink_metadata(&entry.dir).is_err());
+    assert_eq!(c.sweep_failed.len(), 1, "{:?}", c.sweep_failed);
+    assert!(c.sweep_failed[0].contains("other/1.0"), "{:?}", c.sweep_failed);
     cleanup(root);
 }

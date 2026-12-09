@@ -19,3 +19,9 @@ runtime::store::tests::a_dry_run_lists_candidates_and_changes_nothing
 runtime::store::tests::a_collection_killed_after_unsealing_leaves_an_entry_the_next_one_removes
 runtime::store::tests::removing_a_sealed_entry_unseals_only_its_top_directory_under_the_lock
 runtime::store::tests::a_removal_killed_before_its_rename_leaves_an_entry_another_removal_takes
+runtime::store::tests::the_touch_throttle_does_not_shorten_the_idle_window
+runtime::store::tests::a_lease_file_the_collection_makes_is_no_sign_of_use
+runtime::store::tests::a_lease_taken_once_the_collection_made_the_lease_file_keeps_the_entry
+runtime::store::tests::a_look_racing_a_collection_finds_nothing_rather_than_corruption
+runtime::store::tests::an_entry_renamed_to_trash_is_removed_even_if_deleting_the_trash_fails
+runtime::store::tests::a_sweep_that_fails_in_one_directory_does_not_stop_the_pass

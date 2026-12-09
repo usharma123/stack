@@ -143,6 +143,11 @@ pub(crate) const UNUSED: Duration = Duration::from_secs(14 * 24 * 3600);
 /// again and again writes no metadata: far below [`UNUSED`], so a touch skipped is never the one
 /// that would have kept an entry.
 pub(crate) const TOUCH_EVERY: Duration = Duration::from_secs(3600);
+/// How old an entry's lease file must be for [`Store::collect`]: [`UNUSED`] and the
+/// [`TOUCH_EVERY`] a lease may have skipped touching it. A command leasing the entry within the
+/// hour after the last touch leaves the file as it was, so the file's time can be up to that
+/// much older than the last use.
+pub(crate) const LEASE_UNUSED: Duration = UNUSED.saturating_add(TOUCH_EVERY);
 /// Random characters in a stage or trash name.
 const RANDOM_LEN: usize = 8;
 /// A link's own mode once sealed. Linux fixes every link at `0o777`; macOS gives a link the
@@ -341,6 +346,8 @@ pub(crate) struct Collect<'a> {
 pub(crate) struct Collection {
     /// Dead stages and trash swept (none in a dry run).
     pub swept: usize,
+    /// The version directories whose sweep failed, and why; the pass went on without them.
+    pub sweep_failed: Vec<String>,
     /// The entries removed; in a dry run, those that would be if no one held them.
     pub removed: Vec<Listed>,
     /// Every other entry, with why it was kept.
@@ -389,6 +396,10 @@ pub(crate) struct Store {
     /// Added to the clock leases and collections read, so tests need not wait days.
     #[cfg(test)]
     skew: Duration,
+    /// Read by collections in place of an entry directory's modification and change times,
+    /// which no test can set back, so a test can age an entry with every other time real.
+    #[cfg(test)]
+    entry_times: Option<SystemTime>,
 }
 
 impl Store {
@@ -405,6 +416,8 @@ impl Store {
             hook: None,
             #[cfg(test)]
             skew: Duration::ZERO,
+            #[cfg(test)]
+            entry_times: None,
         }
     }
 
@@ -496,7 +509,7 @@ impl Store {
         }
         let file = open_lock(&plan.lease)?;
         FileExt::lock_shared(&file).map_err(|e| io_error(plan.lease.display(), e))?;
-        touch(&file, self.now()).map_err(|e| io_error(plan.lease.display(), e))?;
+        touch(&file, || self.now()).map_err(|e| io_error(plan.lease.display(), e))?;
         #[cfg(test)]
         self.at(tests::Point::Leased);
         Ok(self.check(&plan, check, false)?.map(|entry| (entry, Lease { _file: file })))
@@ -540,7 +553,11 @@ impl Store {
     fn check(&self, plan: &Plan, check: Check, held: bool) -> Result<Option<Entry>> {
         let Some(entry) = self.look(plan, held)? else { return Ok(None) };
         if check == Check::Verify {
-            verify_tree(plan, &entry.receipt, self.manifest_limit)?;
+            #[cfg(test)]
+            self.at(tests::Point::Verifying);
+            if let Err(e) = verify_tree(plan, &entry.receipt, self.manifest_limit) {
+                return if gone(plan) { Ok(None) } else { Err(e) };
+            }
         }
         Ok(Some(entry))
     }
@@ -566,7 +583,14 @@ impl Store {
         if meta.mode() & 0o7777 != 0o555 {
             return Err(corrupted(plan, &format!("it is not sealed read-only (mode {:o})", meta.mode() & 0o7777)));
         }
-        let receipt = read_receipt(&plan.dir.join(RECEIPT)).map_err(|why| corrupted(plan, &format!("its receipt {why}")))?;
+        #[cfg(test)]
+        self.at(tests::Point::Looked);
+        let receipt = match read_receipt(&plan.dir.join(RECEIPT)) {
+            Ok(receipt) => receipt,
+            // Renamed away since it was found (a collection removing it): not there, not broken.
+            Err(_) if gone(plan) => return Ok(None),
+            Err(why) => return Err(corrupted(plan, &format!("its receipt {why}"))),
+        };
         if receipt.format != FORMAT || receipt.key != plan.key || receipt.identity != plan.identity {
             return Err(corrupted(plan, "its receipt is for another lock entry"));
         }
@@ -797,8 +821,9 @@ impl Store {
 
     /// Removes `entry` (from [`Store::entries`]) under its lock: renamed to a hidden trash name
     /// in the same directory first, so readers see the whole entry or none and nothing at its
-    /// path is chmod-ed or followed, then deleted without following any link. The caller must
-    /// hold exclusion over every user of the entry (see the module documentation).
+    /// path is chmod-ed or followed, then deleted without following any link. Once renamed it is
+    /// removed: trash that cannot be deleted is left for a later sweep, not an error. The caller
+    /// must hold exclusion over every user of the entry (see the module documentation).
     pub(crate) fn remove(&self, entry: &Listed) -> Result<()> {
         let parent = self.listed_parent(entry)?;
         if !self.real_dirs(&[&entry.tool, &entry.version])? {
@@ -862,19 +887,26 @@ impl Store {
                 _ => Err(io_error(entry.dir.display(), e)),
             };
         }
-        remove_forcibly(&trash.dir).map_err(|e| io_error(trash.dir.display(), e))?;
+        #[cfg(test)]
+        self.at(tests::Point::Trashed);
+        // Removed for everyone once renamed. Deleting the trash is best effort: what is left (the
+        // trash, without a lock file once `trash` is dropped, or with one no one holds) is swept
+        // by a later install or collection.
+        let _ = remove_forcibly(&trash.dir);
         drop(trash);
         Ok(())
     }
 
-    /// One pass of collection: sweeps dead stages and trash ([`Store::sweep_staging`]), then
-    /// removes every entry for which all of these hold, in this order:
+    /// One pass of collection: sweeps dead stages and trash in every version directory (one that
+    /// fails is named in [`Collection::sweep_failed`] and the pass goes on), then removes every
+    /// entry for which all of these hold, in this order:
     ///
     /// 1. no name in [`Collect::referenced`] is its own (compared ignoring ASCII case, so an
     ///    entry without a readable receipt is matched as well);
-    /// 2. it is idle: the newest of its directory's modification and change times and its lease
-    ///    file's modification time is at least [`UNUSED`] old (one unreadable or in the future
-    ///    keeps it), or its top directory is not sealed, which every look refuses, so no command
+    /// 2. it is idle: its directory's modification and change times are at least [`UNUSED`] old
+    ///    and its lease file's modification time at least [`LEASE_UNUSED`] (one unreadable or in
+    ///    the future keeps it; a lease file this pass made reads as never used), or its top
+    ///    directory is not sealed, which every look refuses, so no command
     ///    runs from it without holding its lease (an install or a removal killed half-way leaves
     ///    one: refused until a collection removes it);
     /// 3. its lease file and then its lock are both locked exclusively without waiting: no
@@ -882,7 +914,8 @@ impl Store {
     /// 4. under both, it is still idle by (2): a command that leased it, touched its lease file
     ///    and let go between the first look and the locks keeps it.
     ///
-    /// It is then removed as [`Store::remove`] removes one, both locks held until it is gone.
+    /// It is then removed as [`Store::remove`] removes one, both locks held until it is gone, and
+    /// reported removed once renamed to trash.
     /// With any [`Collect::unavailable`] reason, no entry is removed or proposed and
     /// [`Collection::held_back`] says why. A dry run takes no lock, makes no lease file and
     /// sweeps nothing: what it lists passed (1) and (2), and a real pass would still skip those
@@ -890,7 +923,15 @@ impl Store {
     pub(crate) fn collect(&self, gc: &Collect) -> Result<Collection> {
         let mut out = Collection::default();
         if !gc.dry_run {
-            out.swept = self.sweep_staging()?;
+            for tool in self.tools()? {
+                for version in subdirs(&self.root.join(&tool), component)? {
+                    let parent = self.root.join(&tool).join(&version);
+                    match self.sweep(&parent) {
+                        Ok(n) => out.swept += n,
+                        Err(e) => out.sweep_failed.push(format!("{}: {}", parent.display(), e.message)),
+                    }
+                }
+            }
         }
         let listed = self.entries()?;
         if !gc.unavailable.is_empty() {
@@ -929,7 +970,9 @@ impl Store {
         #[cfg(test)]
         self.at(tests::Point::Scanned);
         let lease_path = parent.join(entry_lease(&entry.name));
-        let lease = open_lock(&lease_path)?;
+        let lease = open_lease_for_collection(&lease_path)?;
+        #[cfg(test)]
+        self.at(tests::Point::Opened);
         if !try_exclusive(&lease, &lease_path)? {
             return Ok(Some(Keep::Leased));
         }
@@ -963,32 +1006,71 @@ impl Store {
         }
         let mut times = vec![meta.modified().map_err(|e| undated("its modification time", e))?];
         times.push(changed_at(&meta).ok_or_else(|| Keep::Undated("its change time is before 1970".into()))?);
+        #[cfg(test)]
+        if let Some(at) = self.entry_times {
+            times = vec![at];
+        }
         let lease_path = entry.dir.with_file_name(entry_lease(&entry.name));
-        match fs::symlink_metadata(&lease_path) {
-            Ok(lease) => times.push(lease.modified().map_err(|e| undated("its lease file's modification time", e))?),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        let leased = match fs::symlink_metadata(&lease_path) {
+            Ok(lease) => Some(lease.modified().map_err(|e| undated("its lease file's modification time", e))?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(undated("its lease file", e)),
-        }
-        let newest = times.into_iter().max().unwrap_or(SystemTime::UNIX_EPOCH);
-        match self.now().duration_since(newest) {
+        };
+        let now = self.now();
+        let old_enough = |at: SystemTime, unused: Duration| match now.duration_since(at) {
             Err(_) => Err(Keep::Undated("it was used at a time still to come".into())),
-            Ok(age) if age < UNUSED => Err(Keep::Recent),
+            Ok(age) if age < unused => Err(Keep::Recent),
             Ok(_) => Ok(()),
+        };
+        for at in times {
+            old_enough(at, UNUSED)?;
         }
+        if let Some(at) = leased {
+            old_enough(at, LEASE_UNUSED)?;
+        }
+        Ok(())
     }
 }
 
-/// Touches the lease file `file` at `now` if it was last touched more than [`TOUCH_EVERY`]
-/// before (or at a time that cannot be read); one touched later, or in the future, is left.
-fn touch(file: &fs::File, now: SystemTime) -> std::io::Result<()> {
+/// Touches the lease file `file` if it was last touched more than [`TOUCH_EVERY`] before
+/// `now()` (or at a time that cannot be read); one touched later, or in the future, is left. The
+/// time written is read from `now` again just before the write, so a writer delayed after its
+/// check writes the time it writes, not an older one.
+fn touch(file: &fs::File, now: impl Fn() -> SystemTime) -> std::io::Result<()> {
     let stale = match file.metadata()?.modified() {
-        Ok(at) => now.duration_since(at).is_ok_and(|age| age > TOUCH_EVERY),
+        Ok(at) => now().duration_since(at).is_ok_and(|age| age > TOUCH_EVERY),
         Err(_) => true,
     };
     if stale {
-        file.set_modified(now)?;
+        file.set_modified(now())?;
     }
     Ok(())
+}
+
+/// Opens the lease file at `path` for [`Store::collect`], as [`open_lock`] would. One the
+/// collection makes itself is dated [`SystemTime::UNIX_EPOCH`] at once, before it is locked:
+/// its birth is no use of the entry, so the look under the locks must not read it as one, and a
+/// command leasing the entry from then on finds it stale and touches it, which that look does
+/// see.
+fn open_lease_for_collection(path: &Path) -> Result<fs::File> {
+    let made = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path);
+    match made {
+        Ok(file) => {
+            file.set_modified(SystemTime::UNIX_EPOCH).map_err(|e| io_error(path.display(), e))?;
+            // Checked as `open_lock` checks a file it opens.
+            drop(file);
+            open_lock(path)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => open_lock(path),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => Err(not_a_store_file(path)),
+        Err(e) => Err(io_error(path.display(), e)),
+    }
 }
 
 /// Locks `file` (the lock at `path`) exclusively if no one holds it; `false` if someone does.
@@ -1166,6 +1248,12 @@ fn entry_metadata(plan: &Plan) -> Result<Option<fs::Metadata>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(io_error(plan.dir.display(), e)),
     }
+}
+
+/// Whether nothing is at the entry's path any more: a look that found it and then failed to
+/// read it raced its removal, and the entry is absent rather than corrupted.
+fn gone(plan: &Plan) -> bool {
+    matches!(fs::symlink_metadata(&plan.dir), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// What a reader that found an entry unsealed learns from its lock.
