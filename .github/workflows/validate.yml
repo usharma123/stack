@@ -392,14 +392,26 @@ jobs:
       - if: always()
         timeout-minutes: 1
         run: cat "$RUNNER_TEMP/evidence/e2e-results.jsonl" || true
-      - name: Install Rust, Postgres 17 and Redis 8 for the packaged-binary tests
+      - name: Install Rust for the packaged-binary tests
+        timeout-minutes: 5
+        run: rustup toolchain install 1.93.1 --profile minimal
+      # The test harnesses' compiled dependencies, as in `checks` (rust-cache keys them by job, so
+      # each Services job has its own). The binary under test is never from it: it is the build
+      # job's, checked by SHA-256 above.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        timeout-minutes: 5
+      # The tests that every platform runs below; the Linux-only ones are compiled after.
+      - name: Install Postgres 17 and Redis 8 and compile the packaged-binary tests
         timeout-minutes: 15
         env:
           MISE_YES: '1'
         run: |
-          rustup toolchain install 1.93.1 --profile minimal
           mise install postgres@17 redis@8
-          cargo +1.93.1 test --locked --no-run --lib --test worktree_isolation --test pg_template_preset --test data_lifecycle --test linux_namespaces
+          cargo +1.93.1 test --locked --no-run --test worktree_isolation --test pg_template_preset --test data_lifecycle
+      - name: Compile the Linux namespace tests
+        if: runner.os == 'Linux'
+        timeout-minutes: 10
+        run: cargo +1.93.1 test --locked --no-run --lib --test linux_namespaces
       - name: Real multi-worktree isolation against the packaged binary
         timeout-minutes: 15
         env:

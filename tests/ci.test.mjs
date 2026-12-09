@@ -531,7 +531,8 @@ const NAMESPACES = { if: "runner.os == 'Linux'", 'timeout-minutes': 10, env: { S
   'cargo +1.93.1 test --locked --lib -- process::tests::linux_pid1_deferred_shutdown_exits_128_plus_signal_with_single_warning --exact --nocapture',
 ) }; // Real bind mounts and PID namespace visibility (Linux namespaces)
 // The steps only Linux legs run; every leg runs every other step of its job.
-const LINUX_ONLY = [MUSL, CLIPPY_MUSL, REGISTRY, XFS, NAMESPACES];
+const COMPILE_NAMESPACES = { if: "runner.os == 'Linux'", 'timeout-minutes': 10, run: 'cargo +1.93.1 test --locked --no-run --lib --test linux_namespaces' };
+const LINUX_ONLY = [MUSL, CLIPPY_MUSL, REGISTRY, XFS, NAMESPACES, COMPILE_NAMESPACES];
 // darwin-x64's clippy runs on the darwin-arm64 leg, cross-checking, instead of on the Intel runner.
 const CLIPPY = { if: "matrix.platform != 'darwin-x64'", run: 'cargo +1.93.1 clippy --locked --all-targets -- -D warnings', 'timeout-minutes': 15 };
 const CLIPPY_DARWIN_X64 = { if: "${{ !cancelled() && matrix.platform == 'darwin-arm64' }}", 'timeout-minutes': 15, run: script(
@@ -611,11 +612,13 @@ const STEPS = {
     REGISTRY,
     { 'timeout-minutes': 25, env: { STACK_E2E_RESULTS: '${{ runner.temp }}/evidence/e2e-results.jsonl', STACK_E2E_EVIDENCE: '${{ runner.temp }}/evidence/scenarios' }, run: 'bash tests/e2e/native.sh dist-bin/stack' },
     { if: 'always()', 'timeout-minutes': 1, run: 'cat "$RUNNER_TEMP/evidence/e2e-results.jsonl" || true' },
+    RUST, // Install Rust for the packaged-binary tests
+    RUST_CACHE,
     { 'timeout-minutes': 15, env: { MISE_YES: '1' }, run: script(
-      'rustup toolchain install 1.93.1 --profile minimal',
       'mise install postgres@17 redis@8',
-      'cargo +1.93.1 test --locked --no-run --lib --test worktree_isolation --test pg_template_preset --test data_lifecycle --test linux_namespaces',
-    ) }, // Install Rust, Postgres 17 and Redis 8 for the packaged-binary tests
+      'cargo +1.93.1 test --locked --no-run --test worktree_isolation --test pg_template_preset --test data_lifecycle',
+    ) }, // Install Postgres 17 and Redis 8 and compile the packaged-binary tests
+    COMPILE_NAMESPACES,
     { 'timeout-minutes': 15, env: { STACK_TEST_BINARY: '${{ github.workspace }}/dist-bin/stack', STACK_REQUIRE_WORKTREE_ISOLATION: '1' }, run: 'cargo +1.93.1 test --locked --test worktree_isolation -- --nocapture' }, // Real multi-worktree isolation against the packaged binary
     { 'timeout-minutes': 10, env: { STACK_TEST_BINARY: '${{ github.workspace }}/dist-bin/stack', STACK_REQUIRE_PGTEMPLATE: '1', STACK_PGTEMPLATE_CLONE: '${{ matrix.clone }}' }, run: 'cargo +1.93.1 test --locked --test pg_template_preset -- --nocapture' }, // Postgres template clone on the runner's filesystem (${{ matrix.clone }})
     { 'timeout-minutes': 10, env: { STACK_TEST_BINARY: '${{ github.workspace }}/dist-bin/stack', STACK_SNAPSHOT_CLONE: '${{ matrix.clone }}' }, run: script(
@@ -985,6 +988,27 @@ test('a matrix with several legs runs them all to the end', () => {
   for (const { file, name, job } of allJobs) {
     if (job.strategy === undefined) continue;
     if (legs(name, job).length > 1) assert.equal(job.strategy['fail-fast'], false, `${file}: ${name}: fail-fast: false`);
+  }
+});
+
+// What a Services leg compiles before its tests is what they run on its OS: a target compiled
+// and never run wastes the leg's time, and one run but not compiled first compiles inside its
+// test step's timeout.
+test('each Services leg compiles exactly the test targets its later steps run', () => {
+  const targets = command => [...command.matchAll(/(?:^| )--(lib|test (\S+))(?= |$)/g)].map(([, kind, test]) => test ?? kind);
+  const cargoTests = run => String(run).split('\n').filter(line => /cargo \+1\.93\.1 test /.test(line));
+  for (const [name, job] of Object.entries(validate.jobs).filter(([name]) => name.startsWith('services-'))) {
+    for (const leg of legs(name, job)) {
+      const commands = ran(name, job, leg).flatMap(step => cargoTests(step.run ?? ''));
+      const compiled = commands.filter(c => c.includes(' --no-run ')).flatMap(targets);
+      const tested = commands.filter(c => !c.includes(' --no-run ')).flatMap(targets);
+      assert.ok(tested.length > 0, `${name}: runs no cargo test`);
+      assert.equal(new Set(compiled).size, compiled.length, `${name}: a target compiled twice: ${compiled}`);
+      assert.deepEqual(compiled.toSorted(), [...new Set(tested)].sort(), `${name} (${osOf(runner(name, job, leg))}): compiled ${compiled}, ran ${tested}`);
+      const cache = job.steps.findIndex(step => step.uses?.startsWith('Swatinem/rust-cache@'));
+      assert.ok(cache > job.steps.findIndex(step => step.run === RUST.run), `${name}: the cache is restored after the toolchain is installed`);
+      assert.ok(cache < job.steps.findIndex(step => String(step.run).includes(' --no-run ')), `${name}: and before anything compiles`);
+    }
   }
 });
 
