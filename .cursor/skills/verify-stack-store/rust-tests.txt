@@ -30,3 +30,5 @@ runtime::store::tests::a_lease_by_target_keeps_the_entry_past_fourteen_days_and_
 runtime::store::tests::a_command_and_a_supervisor_hand_an_entry_over_without_a_gap
 runtime::store::tests::a_lease_target_is_checked_as_a_request_is
 supervisor::tests::a_service_holds_its_store_leases_until_it_is_reaped_and_starts_without_none
+runtime::store::tests::a_lease_taken_and_dropped_while_the_collection_makes_the_lease_file_keeps_the_entry
+runtime::store::tests::a_lease_target_whose_receipt_lists_artifacts_out_of_order_leases_nothing

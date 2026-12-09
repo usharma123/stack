@@ -30,6 +30,9 @@ pub(super) enum Point {
     Leased,
     /// A collection found an entry idle without locks; taking its lease and lock comes next.
     Scanned,
+    /// A collection made an entry's lease file, which was not there; dating it the epoch,
+    /// checking it and locking it come next.
+    LeaseMade,
     /// A collection opened an entry's lease file; locking it comes next.
     Opened,
     /// A look found the entry sealed, without its lock; reading its receipt comes next.
@@ -370,7 +373,7 @@ fn eight_concurrent_installs_extract_once_and_share_the_entry() {
                 to_watcher.lock().unwrap().send((point, ack)).unwrap();
                 acked.recv().unwrap();
             }
-            Point::Removing | Point::Leased | Point::Scanned | Point::Opened | Point::Looked | Point::Verifying | Point::Trashed => {}
+            Point::Removing | Point::Leased | Point::Scanned | Point::LeaseMade | Point::Opened | Point::Looked | Point::Verifying | Point::Trashed => {}
         })
     };
     let watcher = {
@@ -476,7 +479,7 @@ fn installs_in_two_processes_extract_once_and_share_the_entry() {
             }
             Point::Locked => *published_when_locked.lock().unwrap() = Some(sync.join("child-published").exists()),
             Point::Sealed | Point::Renamed | Point::Published => panic!("this process built the entry too"),
-            Point::Removing | Point::Leased | Point::Scanned | Point::Opened | Point::Looked | Point::Verifying | Point::Trashed => {}
+            Point::Removing | Point::Leased | Point::Scanned | Point::LeaseMade | Point::Opened | Point::Looked | Point::Verifying | Point::Trashed => {}
         })
     };
     let here = hooked(root.path(), hook).install(&lock_row(vec![artifact(url, &body)]), Check::Lookup).unwrap();
@@ -2115,5 +2118,28 @@ fn a_lease_target_whose_receipt_lists_artifacts_out_of_order_leases_nothing() {
     assert!(err.message.contains("its receipt is for another entry"), "{}", err.message);
     assert!(!lease_file(&entry).exists(), "the installed entry is not leased");
     assert!(!dir.with_file_name(entry_lease(&name)).exists());
+    cleanup(root);
+}
+
+#[test]
+fn a_lease_taken_and_dropped_while_the_collection_makes_the_lease_file_keeps_the_entry() {
+    // An aged, unreferenced entry no one ever leased: the collection makes its lease file. A
+    // command that leases the entry and lets go the moment that file appears must count as a use
+    // of it, so the look under the locks keeps the entry.
+    let (root, req, entry) = installed();
+    assert!(!lease_file(&entry).exists());
+    let (root_path, req_copy, leases) = (root.path().to_path_buf(), req.clone(), Arc::new(AtomicUsize::new(0)));
+    let leases_in_hook = leases.clone();
+    let hook: Hook = Arc::new(move |point| {
+        if point == Point::LeaseMade {
+            drop(store(&root_path).lease(&req_copy, Check::Lookup).unwrap().unwrap());
+            leases_in_hook.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let mut s = hooked(root.path(), hook);
+    s.entry_times = Some(SystemTime::now() - Duration::from_secs(30 * DAY));
+    assert_eq!(kept(&collect(&s, &std::collections::BTreeSet::new(), false)), [Keep::Recent]);
+    assert_eq!(leases.load(Ordering::SeqCst), 1, "the collection made the lease file");
+    assert_eq!(store(root.path()).verify(&req).unwrap().as_ref(), Some(&entry));
     cleanup(root);
 }

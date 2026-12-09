@@ -138,6 +138,10 @@ const ENTRY_LOCK: &str = ".lock-";
 /// The prefix of an entry's lease file, beside it: `.lease-<platform>-<key16>`, at most
 /// 7 + 128 + 17 = 152 bytes.
 const ENTRY_LEASE: &str = ".lease-";
+/// The prefix of the temporary name a collection makes a missing lease file under before renaming
+/// it into place (see [`Store::open_lease_for_collection`]). One a killed collection leaves is an
+/// empty file, never read; nothing removes it.
+const LEASING: &str = ".leasing-";
 /// How long an entry no one has used (published, or its lease taken) stays before
 /// [`Store::collect`] may remove it: 14 days, as long as `stack gc` keeps an unused Postgres
 /// template (`pgtemplate::UNUSED`).
@@ -1054,7 +1058,7 @@ impl Store {
         #[cfg(test)]
         self.at(tests::Point::Scanned);
         let lease_path = parent.join(entry_lease(&entry.name));
-        let lease = open_lease_for_collection(&lease_path)?;
+        let lease = self.open_lease_for_collection(&lease_path)?;
         #[cfg(test)]
         self.at(tests::Point::Opened);
         if !try_exclusive(&lease, &lease_path)? {
@@ -1114,6 +1118,75 @@ impl Store {
         }
         Ok(())
     }
+
+    /// Opens the lease file at `path` for [`Store::collect`], as [`open_lock`] would. One the
+    /// collection makes itself appears already dated [`SystemTime::UNIX_EPOCH`]: it is made under
+    /// a hidden temporary name beside it (`.leasing-<pid>-<random>`), dated, then renamed to
+    /// `path` without replacing a file another process made meanwhile. Its birth is no use of the
+    /// entry, so the look under the locks must not read it as one; and a command leasing the
+    /// entry from the moment the file is there finds it stale and touches it, which that look
+    /// does see. (Dated after it appeared, a command could lease the entry and let go in
+    /// between, find the file fresh, skip its touch, and have its use erased by the dating.)
+    fn open_lease_for_collection(&self, path: &Path) -> Result<fs::File> {
+        match fs::symlink_metadata(path) {
+            Ok(_) => return open_lock(path),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io_error(path.display(), e)),
+        }
+        let parent = path.parent().unwrap_or(Path::new("."));
+        let failed = |e: std::io::Error| io_error(path.display(), e);
+        let (file, temp) = tempfile::Builder::new()
+            .prefix(&format!("{LEASING}{}-", std::process::id()))
+            .rand_bytes(RANDOM_LEN)
+            .tempfile_in(parent)
+            .and_then(|t| t.keep().map_err(|e| e.error))
+            .map_err(failed)?;
+        let made = (|| {
+            file.set_permissions(fs::Permissions::from_mode(0o644))?;
+            file.set_modified(SystemTime::UNIX_EPOCH)?;
+            drop(file);
+            rename_no_replace(&temp, path)
+        })();
+        match made {
+            Ok(()) => {}
+            // Made by another process (a command leasing the entry) since it was looked for.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = fs::remove_file(&temp);
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&temp);
+                return Err(failed(e));
+            }
+        }
+        #[cfg(test)]
+        self.at(tests::Point::LeaseMade);
+        open_lock(path)
+    }
+}
+
+/// Renames `from` to `to` unless something is at `to` (`AlreadyExists` then), in one step:
+/// `renamex_np(RENAME_EXCL)` on macOS, `renameat2(RENAME_NOREPLACE)` on Linux. A Linux
+/// filesystem without that flag gets a hard link and the removal of `from`, which also never
+/// replaces `to`; for that instant the file has two names, and a command opening it then is
+/// refused once (see [`open_lock`]) rather than ever losing a use.
+fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput));
+    let (cfrom, cto) = (c(from)?, c(to)?);
+    #[cfg(target_os = "macos")]
+    // SAFETY: two valid NUL-terminated paths.
+    let done = unsafe { libc::renamex_np(cfrom.as_ptr(), cto.as_ptr(), libc::RENAME_EXCL) } == 0;
+    #[cfg(target_os = "linux")]
+    // SAFETY: two valid NUL-terminated paths, relative to the working directory.
+    let done = unsafe { libc::syscall(libc::SYS_renameat2, libc::AT_FDCWD, cfrom.as_ptr(), libc::AT_FDCWD, cto.as_ptr(), libc::RENAME_NOREPLACE) } == 0;
+    if done {
+        return Ok(());
+    }
+    let e = std::io::Error::last_os_error();
+    if !matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP)) {
+        return Err(e);
+    }
+    fs::hard_link(from, to)?;
+    fs::remove_file(from)
 }
 
 /// Touches the lease file `file` if it was last touched more than [`TOUCH_EVERY`] before
@@ -1129,32 +1202,6 @@ fn touch(file: &fs::File, now: impl Fn() -> SystemTime) -> std::io::Result<()> {
         file.set_modified(now())?;
     }
     Ok(())
-}
-
-/// Opens the lease file at `path` for [`Store::collect`], as [`open_lock`] would. One the
-/// collection makes itself is dated [`SystemTime::UNIX_EPOCH`] at once, before it is locked:
-/// its birth is no use of the entry, so the look under the locks must not read it as one, and a
-/// command leasing the entry from then on finds it stale and touches it, which that look does
-/// see.
-fn open_lease_for_collection(path: &Path) -> Result<fs::File> {
-    let made = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .mode(0o644)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path);
-    match made {
-        Ok(file) => {
-            file.set_modified(SystemTime::UNIX_EPOCH).map_err(|e| io_error(path.display(), e))?;
-            // Checked as `open_lock` checks a file it opens.
-            drop(file);
-            open_lock(path)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => open_lock(path),
-        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => Err(not_a_store_file(path)),
-        Err(e) => Err(io_error(path.display(), e)),
-    }
 }
 
 /// Locks `file` (the lock at `path`) exclusively if no one holds it; `false` if someone does.
