@@ -2,25 +2,37 @@
 
 ```sh
 npm install -g @ushawarma/stack
-stack setup
 stack doctor
 ```
 
 The package carries prebuilt binaries for macOS 13+ and Linux (static, any distribution) on
-x64 and arm64, and needs Node.js 22.14+. You also need `git` and `tar` on `PATH`.
+x64 and arm64, and needs Node.js 22.14+. You also need `git` and `tar` on `PATH` for Git
+bundles. Nothing else: Stack downloads, checks and unpacks every tool and service binary
+itself.
 
 Postgres and Redis are the generally available service presets; CockroachDB, NATS and SpiceDB
 are experimental, and services listen on loopback without authentication. See
 [scope and security model](guarantees.md#scope) before running Stack on a shared host.
 
-Stack installs everything through [mise](https://mise.jdx.dev). `stack setup` uses the mise on
-your `PATH`; if there is none, or it does not run, it downloads the release Stack is tested
-against (checked by SHA-256) into `~/.local/share/stack/bin`, where Stack finds it without a
-`PATH` change. A mise found there is used only after one on your `PATH`, but once `stack setup`
-installed it (`stack setup --force` always does) it comes first, for Stack and every command
-Stack runs, so a broken or outdated mise elsewhere on `PATH` no longer wins; delete
-`mise.first` beside it to go back to your own. `stack doctor` checks the machine and, inside a
-project, that it compiles.
+Tools go into Stack's store, `$STACK_DATA_DIR/store` (by default
+`~/.local/share/stack/store`), shared by every checkout on the machine. `stack install` (and
+`stack up`, which installs what is missing) downloads each pinned release over HTTPS, checks its
+size and SHA-256 against `stack.lock` before unpacking anything, and seals the unpacked entry
+read-only before any command can use it. An entry is keyed by everything that shapes it (tool,
+version, platform and the exact artifacts), so two checkouts pinning the same release share one
+entry and different pins never collide. There is no setup step: `stack setup` without
+`--gc-agent` only says so. `stack doctor` checks the machine and, inside a project, that it
+compiles and that a pinned fnox is installed intact.
+
+### Platforms for services
+
+The Postgres and Redis presets run Stack's own builds of PostgreSQL and
+[Valkey](https://valkey.io), published as releases of
+[`usharma123/stack-binaries`](https://github.com/usharma123/stack-binaries) with a SHA-256 beside
+each archive. They are built for `macos-arm64`, `linux-x64` and `linux-arm64`; the Linux builds
+need glibc 2.28 or newer (RHEL 8, Debian 10, Ubuntu 20.04 and later). There is no musl build, so
+on Alpine and other musl distributions a stack with either preset cannot be installed. CockroachDB,
+NATS and SpiceDB come from their projects' own releases.
 
 ### Hosted runners that start as root
 
@@ -30,16 +42,17 @@ the checkout and run Stack (and its stores) as that user:
 
 ```sh
 useradd -m dev && chown -R dev /work/app
-su dev -c 'cd /work/app && stack setup && stack compile --locked && stack up'
+su dev -c 'cd /work/app && stack compile --locked && stack up'
 ```
 
 `stack install` and tools-only commands work as root.
 
 ### Intel Macs
 
-Services run under Stack's own supervisor, so a stack with services needs only its servers'
-releases for the platform. The default lock platforms still leave out `macos-x64` (list it in
-`[lock] platforms` to lock it).
+The default lock platforms leave out `macos-x64`; list it in `[lock] platforms` to lock it.
+Stack's PostgreSQL and Valkey builds do not cover it yet, so `stack.lock` records them as having
+no build there and `install` fails with `artifact_unlocked` on an Intel Mac. A tools-only stack
+works wherever its tools publish an Intel build.
 
 ## First run
 
@@ -66,7 +79,9 @@ stack down
 ```
 
 - `compile` writes the exact versions to `stack.lock` and gives this checkout its own ports.
-- `up` installs Python and Redis, starts Redis and checks that it is this checkout's server.
+- `up` installs Python and Redis into the store, starts Redis and checks that it is this
+  checkout's server. The `redis` preset runs Valkey 8, a Redis-compatible server; `7`, `8` and
+  `latest` all select it (see [services](bundles.md#services)).
 - `exec` runs a command with the stack's tools and environment. `--require redis` makes it
   refuse to run if Redis does not check out.
 - `down` stops Redis and returns once the process is gone.
@@ -76,10 +91,20 @@ stops the services for you.
 
 ## What to commit
 
-Commit `stack.toml` and `stack.lock`. Everything else Stack writes is specific to the
-machine: `.stack/`, and the `.config/mise/` files it generates. In a Git checkout Stack adds a
-small `.gitignore` next to each of them, so they never show up in `git status`. Stack never
-edits a `.gitignore` of yours, and leaves your other files in `.config/` alone.
+Commit `stack.toml` and `stack.lock`. Everything else Stack writes in the checkout is specific to
+the machine: `.stack/`, which holds a `.gitignore` of its own, so it never shows up in
+`git status`. Stack never edits a `.gitignore` of yours. Files an older Stack generated under
+`.config/` are removed by the next `stack compile` (see [upgrading from 0.1](#upgrading-from-01)).
+
+## Upgrading from 0.1
+
+Stack 0.2 installs and runs everything itself. In each project, run `stack compile` once: it
+migrates `stack.lock` to version 4 and removes the configuration files an older Stack generated
+under `.config/` (only files whose first line is Stack's own header; anything you wrote stays).
+Review the diff and commit `stack.lock`. Until then `install`, `up`, `exec`, `run`, `status`
+and `inspect` refuse the old lock with `lock_outdated`; `stack down` still stops services an
+older Stack started. The [0.2.0 release notes](../releases/v0.2.0.md) list every step and every
+change.
 
 Next, [reuse a bundle](bundles.md), or set Stack up for [coding agents](agents.md).
 
