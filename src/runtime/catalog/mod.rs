@@ -366,7 +366,9 @@ impl Recipe {
 ///   the URL rebuilt from the repository, that tag and the asset expanded for the platform;
 /// - a Python pin's `tag` is its standalone build, and every target is that build's
 ///   `install_only` archive for the platform;
-/// - nothing else carries a tag.
+/// - nothing else carries a tag;
+/// - a PostgreSQL or Valkey pin resolves to a release of the published shape that its own
+///   request selects, and every target is that release's `stack-binaries` asset.
 pub(crate) fn check_pin(pin: &crate::runtime::lock::Pin) -> Result<(), String> {
     use crate::runtime::lock::Kind;
     match (pin.kind, &pin.spec, &pin.tag) {
@@ -376,6 +378,10 @@ pub(crate) fn check_pin(pin: &crate::runtime::lock::Pin) -> Result<(), String> {
             upstream::check_python_pin(pin, tag)
         }
         (_, _, Some(_)) => Err("only a github artifact or a python pin takes a tag".into()),
+        (_, None, None) => match find(pin.tool.as_deref().unwrap_or(&pin.name)) {
+            Some(recipe @ (Recipe::Postgres | Recipe::Valkey)) if !pin.is_local() => binaries::check_pin(recipe, pin),
+            _ => Ok(()),
+        },
         _ => Ok(()),
     }
 }

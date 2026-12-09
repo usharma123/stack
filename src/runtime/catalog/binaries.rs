@@ -80,6 +80,11 @@ fn wants(recipe: Recipe, spec: &Spec) -> Result<Wants, String> {
     })
 }
 
+/// Checks a request of `recipe` without the network (see [`wants`]).
+pub(crate) fn check_request(recipe: Recipe, spec: &Spec) -> Result<(), String> {
+    wants(recipe, spec).map(drop)
+}
+
 /// The release `spec` means: refused before any request unless [`wants`] accepts it, then
 /// chosen from the published tags of the right shape only.
 fn release(recipe: Recipe, spec: &Spec, s: &mut Session) -> Result<Release, Error> {
@@ -101,6 +106,27 @@ pub(super) fn postgres_release(spec: &Spec, s: &mut Session) -> Result<Release, 
 
 pub(super) fn valkey_release(spec: &Spec, s: &mut Session) -> Result<Release, Error> {
     release(Recipe::Valkey, spec, s)
+}
+
+/// See `catalog::check_pin`: a row of `recipe` resolves to a release of the published shape
+/// that its own request admits, and every target is that release's asset for its platform.
+pub(crate) fn check_pin(recipe: Recipe, pin: &crate::runtime::lock::Pin) -> Result<(), String> {
+    let requested = Spec::parse(&pin.requested)?;
+    let admitted = match wants(recipe, &requested)? {
+        Wants::Exactly(v) => v == pin.resolved,
+        Wants::Newest(start) => release_parts(recipe, &pin.resolved).is_some_and(|parts| parts.starts_with(&start)),
+    };
+    if !admitted || release_parts(recipe, &pin.resolved).is_none() {
+        return Err(format!("{} {} is not a release that {:?} selects", recipe.name(), pin.resolved, pin.requested));
+    }
+    for t in &pin.targets {
+        let (tag, asset) = naming(recipe, &pin.resolved, &t.platform);
+        let want = format!("https://github.com/{REPO}/releases/download/{tag}/{asset}");
+        if t.artifacts.iter().map(|a| a.url.as_str()).ne([want.as_str()]) {
+            return Err(format!("target {} is not {want}", t.platform));
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn plan(recipe: Recipe, release: &Release, p: Platform, platform: &str) -> Result<Planned, Error> {

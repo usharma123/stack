@@ -611,3 +611,45 @@ fn a_postgres_release_without_any_asset_is_an_error_not_a_row_without_targets() 
     assert!(e.message.contains("postgres 17.12 has no build"), "{}", e.message);
     assert!(!c.root.join(LOCK_FILE).exists());
 }
+
+#[test]
+fn a_lock_row_outside_what_its_request_selects_is_invalid() {
+    for (manifest, from, to) in [(redis(Some("8")), "8.1.12", "9.0.1"), (redis(None), "8.1.12", "8.1.12.1"), ("[services.db]\npreset = \"postgres\"\nversion = \"17\"\n".to_string(), "17.12", "17.12.1")] {
+        let c = Checkout::new(&manifest);
+        c.run(Mode::UseLock, true, &Recorded::load(), &linux()).unwrap();
+        // Consistent URLs throughout: only the release itself is wrong.
+        c.write_lock(&c.lock().replace(from, to));
+        let offline = Recorded::offline();
+        for (mode, write) in [(Mode::Frozen, true), (project::inspect_mode(&c.root), false), (Mode::UseLock, true)] {
+            let e = c.run(mode, write, &offline, &linux()).unwrap_err();
+            assert_eq!(e.code, "lock_invalid", "{to} {mode:?}: {e:?}");
+            assert!(e.message.contains(to), "{}", e.message);
+        }
+        assert!(offline.log.borrow().is_empty());
+        // `--update` replaces it.
+        c.run(Mode::Update, true, &Recorded::load(), &linux()).unwrap();
+        assert_eq!(v4::parse(&c.lock()).unwrap().services[0].resolved, from);
+    }
+}
+
+#[test]
+fn a_preset_version_is_checked_alike_by_every_mode() {
+    let offline = Recorded::offline();
+    for (preset, bad, good) in [("postgres", "prefix:17", "17"), ("postgres", "18beta1", "17"), ("postgres", "17.12.1", "17"), ("nats", "ref:main", "2.15"), ("redis", "8.1.12", "8")] {
+        let manifest = |v: &str| format!("[services.s]\npreset = \"{preset}\"\nversion = \"{v}\"\n");
+        let c = Checkout::new(&manifest(bad));
+        for (mode, write) in [(project::inspect_mode(&c.root), false), (Mode::UseLock, true), (Mode::Update, true)] {
+            let e = c.run(mode, write, &offline, &linux()).unwrap_err();
+            assert_eq!(e.code, "version_unavailable", "{preset} {bad:?} {mode:?}: {e:?}");
+            assert!(e.message.contains(&format!("version = {bad:?} is not available")), "{}", e.message);
+        }
+        // A locked compile, and inspect, of a project whose lock was made for a good version.
+        fs::write(c.root.join("stack.toml"), manifest(good)).unwrap();
+        c.run(Mode::UseLock, true, &Recorded::load(), &linux()).unwrap();
+        fs::write(c.root.join("stack.toml"), manifest(bad)).unwrap();
+        for (mode, write) in [(Mode::Frozen, true), (project::inspect_mode(&c.root), false)] {
+            assert_eq!(c.run(mode, write, &offline, &linux()).unwrap_err().code, "version_unavailable", "{preset} {bad:?} {mode:?}");
+        }
+    }
+    assert!(offline.log.borrow().is_empty());
+}

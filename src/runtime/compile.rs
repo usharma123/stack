@@ -375,6 +375,25 @@ fn check_redis_version(name: &str, version: &str, origin: &str) -> Result<()> {
         .with_detail(json!({ "service": name, "origin": origin, "preset": "redis", "requested": version, "accepted": REDIS_VERSIONS })))
 }
 
+/// A preset service's version, checked the same way by every mode (compile, `--update`,
+/// `--locked`, `inspect`) before anything is resolved: a version request at all, and for the
+/// presets Stack builds itself, one of the forms those builds answer.
+fn check_preset_version(name: &str, preset: &str, tool: &str, version: &str, origin: &str) -> Result<()> {
+    if preset == "redis" {
+        return check_redis_version(name, version, origin);
+    }
+    let refused = |why: String| {
+        StackError::new("version_unavailable", format!("services.{name} ({origin}): version = {version:?} is not available: {why}"))
+            .hint(format!("use a version the {preset} preset accepts, as the message says, or omit version"))
+            .with_detail(json!({ "service": name, "origin": origin, "preset": preset, "requested": version }))
+    };
+    let spec = catalog::version::Spec::parse(version).map_err(refused)?;
+    match catalog::find(tool) {
+        Some(recipe @ catalog::Recipe::Postgres) => catalog::binaries::check_request(recipe, &spec).map_err(refused),
+        _ => Ok(()),
+    }
+}
+
 /// Every tool, then every preset service, as resolution requests, refusing what the native
 /// runtime cannot honour (see [`crate::tool::check_native`]).
 fn requests(stack: &Composed, artifacts: &BTreeMap<String, ArtifactSpec>, mode: Mode) -> Result<Vec<Requested>> {
@@ -393,9 +412,7 @@ fn requests(stack: &Composed, artifacts: &BTreeMap<String, ArtifactSpec>, mode: 
         match preset_tool(preset) {
             Some(tool) => {
                 let version = e.value.version.clone().unwrap_or_else(|| "latest".into());
-                if preset == "redis" {
-                    check_redis_version(name, &version, &e.origin)?;
-                }
+                check_preset_version(name, preset, tool, &version, &e.origin)?;
                 out.push(Requested { wanted: Wanted::service(name, tool, &version), origin: e.origin.clone() });
             }
             None if mode == Mode::Frozen => {
