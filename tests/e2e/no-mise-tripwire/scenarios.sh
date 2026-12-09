@@ -120,7 +120,8 @@ scenario_compile_install() {
   git commit -qm init
   ok compile-locked compile --locked
   git diff --exit-code --quiet || fail "compile --locked changed committed files"
-  [ ! -e "$STACK_DATA_DIR/store" ] || [ -z "$(ls -A "$STACK_DATA_DIR/store" | grep -v -e '^locks$' -e '^tmp$' || true)" ] \
+  # The store holds at most its own lock and staging directories before install.
+  [ -z "$(find "$STACK_DATA_DIR/store" -mindepth 1 -maxdepth 1 ! -name locks ! -name tmp 2>/dev/null)" ] \
     || fail "compile installed something: $(ls "$STACK_DATA_DIR/store")"
   ok install install
   git diff --exit-code --quiet || fail "install changed committed files"
@@ -359,7 +360,9 @@ $REDIS"
   stack --json status >"$out/status.json" 2>/dev/null || status=$?
   expect '.data.session == null and .data.healthy == false' status
   # Nothing run from the store outlives down.
-  if ps -A -o command= | grep -F "$STACK_DATA_DIR/store/" | grep -v grep; then fail "a process from the store survived down"; fi
+  # pgrep -f matches its pattern as a regular expression; the store's path holds no metacharacter
+  # a mktemp name or these directory names could add but `.`, which matches itself too.
+  if pgrep -f "$STACK_DATA_DIR/store/" >/dev/null; then fail "a process from the store survived down: $(pgrep -fl "$STACK_DATA_DIR/store/")"; fi
   started=()
 }
 
