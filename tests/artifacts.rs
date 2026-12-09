@@ -76,7 +76,7 @@ fn locked_operations_refuse_a_version_2_lock_as_outdated_under_any_policy_and_le
 fn compile_reports_inspect_artifacts_without_a_lock_as_unresolved() {
     let sb = Sandbox::new("[tools]\njq = \"1.7.1\"\n");
     let report = sb.run(stack::project::inspect_mode(&sb.root()), false).unwrap();
-    assert!(report.versions[0].artifacts.is_none(), "nothing is resolved by inspect without a lock");
+    assert!(report.versions[0].resolved.is_none(), "nothing is resolved by inspect without a lock");
     assert!(!sb.root().join("stack.lock").exists());
 }
 

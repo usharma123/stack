@@ -7086,7 +7086,7 @@ fn snapshot(fixture: &Fixture) -> std::collections::BTreeMap<String, Option<Vec<
 
 #[test]
 fn every_locked_operation_refuses_an_unlisted_platform_under_required_and_ordinary_compile_does_not() {
-    let other = if stack::artifacts::current_platform() == "linux-x64" { "linux-arm64" } else { "linux-x64" };
+    let other = if stack::runtime::platform::current_platform() == "linux-x64" { "linux-arm64" } else { "linux-x64" };
     // Native compile resolves a new release over the network, which no test reaches: the
     // lock is made as on another machine, jq a loopback artifact built for `other` alone.
     let jq = served_jq();
@@ -7103,7 +7103,7 @@ fn every_locked_operation_refuses_an_unlisted_platform_under_required_and_ordina
     let refused = |e: &Value, context: &str| {
         assert_eq!(e["code"], "artifact_unlocked", "{context}: {e}");
         let detail = e["details"].as_array().unwrap().iter().find(|d| d["state"] == "unlisted").unwrap_or_else(|| panic!("{context}: {e}"));
-        assert_eq!(detail["platform"], stack::artifacts::current_platform().as_str(), "{context}");
+        assert_eq!(detail["platform"], stack::runtime::platform::current_platform().as_str(), "{context}");
         assert_eq!(detail["platforms"], json!([other]), "{context}");
     };
     for args in [
@@ -7145,7 +7145,7 @@ fn every_locked_operation_refuses_an_unlisted_platform_under_required_and_ordina
 /// and leaves stack.lock as it was.
 #[test]
 fn every_locked_operation_runs_under_required_on_a_listed_platform_with_every_pin_checked() {
-    let platform = stack::artifacts::current_platform();
+    let platform = stack::runtime::platform::current_platform();
     // jq a loopback artifact pinned for this machine.
     let jq = served_jq();
     let fixture = Fixture::with_pins(&format!("[bundle]\nname='test'\n[tools]\n{}[tasks.lint]\nrun='true'\n", jq.declaration()), &[jq]);

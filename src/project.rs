@@ -1,10 +1,9 @@
 //! `stack compile`'s shared parts: options, the report, and the checks every compile runs on
 //! the composed stack. The compile itself is [`crate::runtime::compile`].
 
-use crate::artifacts::{self, PinKey};
 use crate::compose::{Composed, Entry};
 use crate::error::{io_error, Result, StackError};
-use crate::lock::{self, Lockfile};
+use crate::lock;
 use crate::manifest::Service;
 use crate::source::Mode;
 use crate::tool::ToolOptions;
@@ -58,14 +57,6 @@ pub struct VersionReport {
     pub origin: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub moved_from: Option<String>,
-    /// The backend the provider installs the release through, as its lock records it (or as
-    /// the name says, before anything is locked).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub backend: Option<String>,
-    /// Artifact coverage per `[lock] platforms` entry; absent for requests that name no
-    /// release and before anything is resolved.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub artifacts: Option<IndexMap<String, artifacts::PlatformReport>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -103,17 +94,14 @@ pub struct Report {
     /// `[skills] dir`: where `up` and `install` link the stack's skills.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skills_dir: Option<String>,
-    /// The lock this report was compiled against (as written, when the command writes).
-    #[serde(skip)]
-    pub lock: Option<Lockfile>,
     /// `[lock]` of the project.
     #[serde(skip)]
-    pub artifact_policy: artifacts::Policy,
+    pub artifact_policy: crate::runtime::policy::Policy,
     /// `[session] default_ttl` of the project, in seconds.
     #[serde(skip)]
     pub default_ttl_secs: Option<u64>,
-    /// The version 4 lock this report was compiled against, on the native runtime (where
-    /// `lock` is `None`).
+    /// The version 4 lock this report was compiled against (as written, when the command
+    /// writes).
     #[serde(skip)]
     pub(crate) native_lock: Option<crate::runtime::lock::Lock>,
     /// The native runtime's store, where skill discovery looks; `None` on the default path.
@@ -152,21 +140,6 @@ impl Report {
         let store = crate::runtime::store::Store::open(store.to_path_buf());
         crate::skills::discover_native(&store, self.native_lock.as_ref(), self.host.as_ref(), &self.versions)
     }
-
-    /// Every release the lock pins, as the provider names it.
-    pub fn pins(&self) -> Vec<PinKey> {
-        self.lock.as_ref().map(artifacts::pin_keys).unwrap_or_default()
-    }
-
-    /// The embedded provider lock, if the lock is version 3 and has one.
-    pub fn provider_lock(&self) -> Option<&toml::Table> {
-        self.lock.as_ref().and_then(|l| l.provider_lock.as_ref())
-    }
-
-    /// Coverage on the platform this process runs on.
-    pub fn current_artifacts(&self) -> artifacts::PlatformSummary {
-        artifacts::summary(self.provider_lock(), &self.pins(), &artifacts::current_platform())
-    }
 }
 
 /// `stack inspect` previews a project that has no lock yet; once locked it reports drift.
@@ -204,7 +177,7 @@ pub fn compile(opts: &Options) -> Result<Report> {
 /// [`compile`]; `data` is Stack's data directory (the store's parent).
 pub fn compile_in(opts: &Options, data: &Path) -> Result<Report> {
     let live = crate::runtime::resolve::Live::default();
-    crate::runtime::compile::compile(opts, &crate::runtime::compile::Native { fetch: &live, host: artifacts::Host::current(), data: data.to_path_buf() })
+    crate::runtime::compile::compile(opts, &crate::runtime::compile::Native { fetch: &live, host: crate::runtime::platform::Host::current(), data: data.to_path_buf() })
 }
 
 /// `STACK_SESSION` is stack's: `run` and `exec` set it to the session's id and remove it when

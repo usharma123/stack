@@ -1217,13 +1217,6 @@ fn report(as_json: bool, r: &Report) -> ExitCode {
             let resolved = v.resolved.as_deref().unwrap_or("(not locked yet)");
             let moved = v.moved_from.as_deref().map(|m| format!("  (moved from {m})")).unwrap_or_default();
             println!("{} {} {} -> {resolved}{moved}", v.kind, v.name, v.requested);
-            if let Some(artifacts) = &v.artifacts {
-                let states: Vec<String> = artifacts
-                    .iter()
-                    .map(|(platform, a)| format!("{platform} {}{}", a.state.name(), a.change.map(|c| format!(" ({c})")).unwrap_or_default()))
-                    .collect();
-                println!("  artifacts: {}", states.join(", "));
-            }
         }
         // Custom services have no release to resolve; list them too.
         for (name, entry) in &s.services {

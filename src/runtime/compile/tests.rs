@@ -62,7 +62,6 @@ fn a_fresh_compile_writes_a_version_4_lock_and_nothing_for_a_provider() {
     let r = c.run(Mode::UseLock, true, &fetch, &linux()).unwrap();
     assert_eq!((r.provider, r.lock_changed, r.written), ("native", true, true));
     assert_eq!(r.output, c.root.join("stack.lock"));
-    assert!(r.lock.is_none());
     let text = c.lock();
     assert!(text.starts_with(v4::HEADER) && text.contains("version = 4\n"), "{text}");
     let lock = v4::parse(&text).unwrap();

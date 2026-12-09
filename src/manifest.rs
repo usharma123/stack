@@ -214,7 +214,7 @@ pub struct SkillsConfig {
     pub dir: String,
 }
 
-/// `[lock]` as written; see `artifacts::Policy` for defaults and validation.
+/// `[lock]` as written; see `runtime::policy::Policy` for defaults and validation.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LockSettings {
@@ -455,16 +455,6 @@ fn error_offset(e: &toml::de::Error) -> Option<usize> {
 /// "duplicate key"): the location says which.
 pub(crate) fn error_line_column(text: &str, e: &toml::de::Error) -> Option<(usize, usize)> {
     error_offset(e).map(|offset| line_column(text, offset))
-}
-
-/// A TOML error's message, after its line and column when it has them, for a sentence about
-/// a file: `line 3, column 1: duplicate key`.
-pub(crate) fn located_message(text: &str, e: &toml::de::Error) -> String {
-    let message = e.message().trim();
-    match error_line_column(text, e) {
-        Some((line, column)) => format!("line {line}, column {column}: {message}"),
-        None => message.to_string(),
-    }
 }
 
 impl ParseFailure {

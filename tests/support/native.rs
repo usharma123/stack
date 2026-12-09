@@ -36,7 +36,7 @@
 //!   [`Sandbox::assert_untouched`].
 //! - Artifact tests need a debug build: only a debug build reads `STACK_TEST_ARTIFACT_ORIGIN`,
 //!   and a release build fetches the lock's own `https://fixture.invalid/...` URLs.
-//! - A host outside `stack::artifacts::DEFAULT_PLATFORMS` (macOS x64, musl Linux) needs
+//! - A host outside `stack::runtime::policy::DEFAULT_PLATFORMS` (macOS x64, musl Linux) needs
 //!   `[lock] platforms` listing it: prepend [`lock_table`] to the native `stack.toml`.
 //!
 //! Examples: `tests/task_services.rs` (rendered endpoints, tools pinned for a refused task, a
@@ -96,9 +96,9 @@ const SENTINEL: &str = "#!/bin/sh\nprintf '%s %s\\n' \"${0##*/}\" \"$*\" >> \"$N
 /// Files only the default path writes.
 const DEFAULT_PATH_FILES: [&str; 5] = ["mise-version.json", "mise.first", ".mise-daemon-version", "mise.lock", "mise.toml"];
 
-/// The platforms a stack locks when it lists none (`stack::artifacts::DEFAULT_PLATFORMS`).
+/// The platforms a stack locks when it lists none (`stack::runtime::policy::DEFAULT_PLATFORMS`).
 pub fn default_platforms() -> &'static [&'static str] {
-    stack::artifacts::DEFAULT_PLATFORMS
+    stack::runtime::policy::DEFAULT_PLATFORMS
 }
 
 /// This machine's platform key, as the lock names its builds (`macos-arm64`, `linux-x64-musl`).

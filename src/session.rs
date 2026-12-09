@@ -9,7 +9,6 @@ use crate::error::{io_error, Result, StackError};
 use crate::hash::sha256_hex;
 use crate::compose::{Composed, Entry};
 use crate::manifest::{Service, Task};
-use crate::artifacts;
 use crate::ports;
 use crate::project::{self, Options, Report};
 use crate::supervisor::{self, DaemonStatus};
@@ -4124,10 +4123,6 @@ pub struct StatusReport {
     /// checkout's services, and `stack down` here stops it too.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub other_checkout: Vec<String>,
-    /// Artifact coverage of the locked releases on this machine's platform. Read from
-    /// stack.lock; nothing is fetched.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub artifacts: Option<artifacts::PlatformSummary>,
     /// Init state of each service, when any declares init tasks (see `init_tasks`).
     #[serde(skip_serializing_if = "IndexMap::is_empty")]
     pub init: IndexMap<String, crate::init_tasks::InitState>,
@@ -4191,7 +4186,6 @@ fn status_with(ctx: &Ctx, renew: bool) -> Result<StatusReport> {
     let stale = session
         .as_ref()
         .is_some_and(|s| !same_config(s, ctx, &report));
-    let artifacts = (!report.pins().is_empty()).then(|| report.current_artifacts());
     // Services of an expired lease still answer, but the next `gc` or `up` stops them: not
     // something to rely on, so not healthy.
     let lease_expired = session
@@ -4241,7 +4235,6 @@ fn status_with(ctx: &Ctx, renew: bool) -> Result<StatusReport> {
         commands,
         commands_error,
         init,
-        artifacts,
         healthy: !stale && lease_expired.is_none() && checks.iter().all(|c| c.ready),
         stale,
         lease: LeaseSummary::of(session.as_ref().and_then(|s| s.lease.as_ref())),
@@ -6843,7 +6836,6 @@ mod tests {
                 skills: None,
                 provider_skills: None,
                 skills_dir: None,
-                lock: None,
                 artifact_policy: Default::default(),
                 default_ttl_secs: None,
                 native_lock: None,

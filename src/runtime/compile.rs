@@ -21,7 +21,7 @@
 //! `.config/mise/` ([`remove_generated_provider_files`]): only a regular file with the content
 //! Stack generated, never anything else there, and never the skills directory's ignore file.
 
-use crate::artifacts::Policy;
+use crate::runtime::policy::Policy;
 use crate::compose::{compose, Composed, LoadedBundle};
 use crate::error::{io_error, Result, StackError};
 use crate::lock::{LockedBundle, Lockfile, LOCK_FILE};
@@ -227,7 +227,6 @@ pub(crate) fn compile_checked(opts: &Options, native: &Native, preflight: Prefli
     }
     let native_lock = if opts.write || opts.mode == Mode::Frozen { new_lock } else { current.cloned() };
     Ok(Report {
-        lock: None,
         native_lock,
         store: Some(native.data.join("store")),
         host: Some(host.clone()),
@@ -850,8 +849,6 @@ fn versions(requests: &[Requested], lock: Option<&Lock>, previous: &Previous) ->
                 moved_from: before.filter(|b| !b.is_empty() && pinned.as_ref().is_some_and(|p| p != b)),
                 resolved: pinned,
                 origin: r.origin.clone(),
-                backend: None,
-                artifacts: None,
             }
         })
         .collect()

@@ -2,6 +2,7 @@
 //! machine-wide store, with no provider in between.
 //!
 //! - [`platform`]: the machine's platform name, C library and CPU baseline.
+//! - [`policy`]: `[lock]`, the platforms a stack locks and whether each must be covered.
 //! - [`fetch`]: HTTPS-only streaming downloads, hashed and counted as they are written.
 //! - [`archive`]: the tool-profile extractor (`.tar.gz`, `.zip` and raw executables).
 //! - [`store`]: `$STACK_DATA_DIR/store/`, entries installed once under a lock and sealed
@@ -18,6 +19,7 @@ pub(crate) mod env;
 pub mod fetch;
 pub(crate) mod lock;
 pub mod platform;
+pub mod policy;
 pub mod preset;
 pub(crate) mod resolve;
 pub(crate) mod store;
