@@ -82,7 +82,7 @@ local path bundle edited afterwards, or a cache changed by another process runni
 seen as it is then, until the next compile hashes it again.
 
 ```sh
-stack compile                          # resolve, lock, assign ports, write .config/mise/conf.d/stack.toml
+stack compile                          # resolve, lock exact releases in stack.lock, assign ports
 stack up --ttl 30m                     # start services, verify each is *this* instance, record a session
 stack run test                         # the [tasks.test] command, once the services verify
 stack exec --require postgres -- psql  # any other command
@@ -105,7 +105,30 @@ may not be a service endpoint, an `[env]` key or a variable stack reserves. See
 
 A service is a preset (`postgres`, `redis`, `cockroachdb`, `nats`, `spicedb`) or a command of
 your own. Stack's own supervisor runs both, one per checkout (see
-[worktrees](worktrees.md#services-and-the-supervisor)); mise installs their tools.
+[worktrees](worktrees.md#services-and-the-supervisor)), from releases Stack installs in its
+store.
+
+| Preset | Server | Where its builds come from |
+|---|---|---|
+| `postgres` | PostgreSQL | Stack's own builds, from [`usharma123/stack-binaries`](https://github.com/usharma123/stack-binaries) |
+| `redis` | Valkey 8.1 | Stack's own builds, from `usharma123/stack-binaries` |
+| `cockroachdb` | CockroachDB | CockroachDB's releases |
+| `nats` | NATS server | NATS's GitHub releases |
+| `spicedb` | SpiceDB | SpiceDB's GitHub releases |
+
+Stack's PostgreSQL and Valkey builds cover `macos-arm64`, `linux-x64` and `linux-arm64`; the
+Linux ones need glibc 2.28 or newer, and there is no musl build. Postgres takes `latest`, a major
+(`17`) or an exact release (`17.12`).
+
+The `redis` preset runs [Valkey](https://valkey.io) 8.1, a Redis-compatible server under the
+BSD-3-Clause licence: it speaks the Redis 7.2 protocol and commands, so `REDIS_URL`, `redis-cli`
+and Redis clients work as before, but features only Redis 7.4 and later have (hash-field
+expiry, vector sets) are absent. It accepts `version = "7"`, `"8"`, `"latest"` or no version,
+all meaning the newest Valkey 8.1 release; any other version is `version_unavailable`. The first
+`stack compile` of a project with a `redis` service says so once. Data an older Stack's Redis
+wrote is never opened by Valkey: `up` refuses to start that service and leaves the data as it
+was, with a hint to reset it (`stack down --purge`, then `stack up`) or to convert it by hand
+with the Redis release that wrote it.
 
 Use each preset at most once per stack. Every service of a preset exports the same variable
 names (`DATABASE_URL` and `PG*` for every Postgres service, `REDIS_URL` for every Redis one),
@@ -127,7 +150,7 @@ watch = ["index.html"]
 
 | Field | Default | Meaning |
 |---|---|---|
-| `preset` | none | Run that server the way mise's preset did (same data layout, `initdb -U postgres --auth=trust` for Postgres); `version` picks its release (default `latest`, pinned in stack.lock) |
+| `preset` | none | Run that server with Stack's preset settings (`initdb -U postgres --auth=trust` for Postgres); `version` picks its release (default `latest`, pinned in stack.lock) |
 | `version` | `latest` | Preset services only |
 | `run` | the preset's | Shell command (`/bin/sh -c`) the supervisor starts, in a process group of its own. It gets `$PORT`, the port stack assigned; the app gets it as `$<NAME>_PORT`, and a service without a preset also as `$<NAME>_URL` (`http://127.0.0.1:<port>`) |
 | `ready_cmd` | none | Command the supervisor runs (`sh -c`, `sh` from the stack's PATH) until it succeeds before it reports the service running. Stack runs it the same way where it checks readiness itself; one it cannot run does not pass, and the error says why |
@@ -147,58 +170,56 @@ reports it not running and `stack up` starts it again. Postgres is stopped with 
 fast shutdown), everything else with `SIGTERM`, each sent to the service's whole process group,
 which is killed 10 seconds later if it is still there.
 
-## Tool options
+## Tools
 
-A tool is a version request, or a table with `version` and options from a short allowlist:
+A tool is a version request, or a table with `version` and the fields of a verified artifact:
 
 ```toml
 [tools]
+python = "3.13"                                # a catalog tool; stack.lock pins the exact release
 jq = "1.7.1"                                   # same as jq = { version = "1.7.1" }
-rust = { version = "1.93", mr_boxington = true }
-mbx = "1.22.0"
-"packslip:git.example.com/acme/tool" = { version = "2", identity = "https://ci.example.com/acme/tool" }
+rg = { version = "14.1.1", github = "BurntSushi/ripgrep", asset = "ripgrep-{version}-{triple}.tar.gz", strip = 1, bin = ["."] }
+git = "system"                                 # whatever the machine has, unverified
+mytool = "path:tools/mytool"                   # a local directory, unverified
 ```
 
-| Option | Type | Tools |
+**Catalog tools.** Stack knows how to find, download and check these: `bun`, `fnox`, `go`, `jq`,
+`node`, `pnpm`, `python`, `rust` and `uv` (and, for services, `cockroach`, `nats-server`,
+`postgres`, `spicedb` and `valkey`). A request is `latest`, a prefix such as `3.13` or `22`, or
+an exact release. Checksums come from what each upstream publishes; only where it publishes none
+(pnpm) does Stack hash the download itself when it locks.
+
+**Verified artifacts.** Any other tool released as a download can be declared by where it
+lives: `github = "owner/repo"` with an `asset` file name, or a `url` (HTTPS). `version` must be
+an exact release, never `latest`. The `asset` and `url` may use `{version}`, `{os}` (`darwin`,
+`linux`), `{arch}` (`amd64`, `arm64`) and `{triple}` (`aarch64-apple-darwin`,
+`x86_64-unknown-linux-gnu`). A `github` release's tag is `v<version>` if it exists, else
+`<version>`. The format comes from the file name: `.tar.gz` or `.tgz`, `.zip`, or anything else
+taken as the executable itself. `strip` drops leading path components when unpacking, and `bin`
+lists the directories of the unpacked tree that go on `PATH` (`.` is its top). `stack compile`
+downloads each platform's file once and records its SHA-256 and size; a platform whose file does
+not exist is recorded as having no build, with a warning.
+
+**`system` and `path:`.** `system` uses whatever the machine has on `PATH`. `path:<dir>` puts
+a directory of your own on `PATH` (its `bin` when it has one; relative to the checkout unless
+absolute; `missing_path` when it is not a directory). Neither names a release, so nothing is
+downloaded or verified and the result differs from machine to machine.
+
+Anything else fails `stack compile`:
+
+| Written | Error | Instead |
 |---|---|---|
-| `mr_boxington` | boolean | `rust` (`core:rust`); needs `mbx` (or `mr-boxington`) in the tools and mise 2026.9.2 or newer |
-| `pubkey` | string: the literal minisign public key line (`RW…`, 56 characters), never a path | packslip-backed tools |
-| `identity`, `identity_prefix`, `issuer` | string | packslip-backed tools |
+| A backend prefix (`npm:prettier`, `aqua:...`, `cargo:...`, `pipx:...`, `core:...`) | `tool_unsupported` | A catalog tool, a verified artifact, `system`, or `path:` |
+| A tool outside the catalog with no `github` or `url` | `tool_unsupported` | The same |
+| A `ref:`, `prefix:` or `sub-<n>:` version | `invalid_tool` | An exact release, a prefix such as `1.2`, or `latest` |
+| Any other key in the table (an option an older Stack accepted, such as `pubkey` or `identity`) | `invalid_tool` | Remove it |
 
-A packslip-backed tool is one named `packslip:<host>/<owner>/<repo>`, or a registry name such
-as `fnox` that mise installs through packslip. Anything else is `invalid_tool`, with a hint
-naming what the tool accepts: an unknown option, a wrong type, a table without `version`, a
-nested value, `mr_boxington` without Mr Boxington, or template syntax in a version or option.
+The hint lists the catalog and shows the shape of an artifact declaration. A template in a
+version (`{{ ... }}`) is `invalid_tool` too.
 
-`"1.93"` and `{ version = "1.93" }` are the same value. Layers that differ in any option
+`"1.93"` and `{ version = "1.93" }` are the same value. Layers that differ in any field
 conflict, and only `[override.tools]` resolves it by replacing the whole value. `stack.lock`
-records the options with the pin. `install`, `up` and `doctor` fail with `provider_outdated`
-when mise is too old for an option, instead of letting mise ignore it.
-
-## Rust build caching with Mr Boxington
-
-The [`rust-mbx`](../../examples/bundles/rust-mbx/bundle.toml) bundle pins Rust with
-`mr_boxington = true` and Mr Boxington (`mbx`). mise then puts a Cargo wrapper first on the
-stack's `PATH`, so `stack exec -- cargo build` and tasks run through `stack run` build through
-mbx: each checkout's `target/` becomes a link into mbx's store, and worktrees of one crate share
-compiled work. Stack adds no runtime code for it, and services, ports and sessions are
-unaffected.
-
-```toml
-[[use]]
-bundle = "path:../bundles/rust-mbx"   # or publish it to OCI like any bundle
-
-[tasks.build]
-run = "cargo build"
-```
-
-- mbx keeps its cache and settings per user (`mbx settings ls`), shared across projects; a
-  bundle cannot point it elsewhere. Set `MBX_CACHE_DIR` in your own environment to move it.
-- `mbx doctor` warns that its Cargo shim is not installed; it does not detect mise's option.
-  There is no need to run `mbx setup`.
-- Editors run Cargo themselves. As mise's documentation says, run them (or rust-analyzer's
-  Cargo) through `stack exec` or mise's wrapper; the editor override `mbx setup` writes is not
-  part of the mise option.
+records an artifact's declaration with its pin, so changing any field is a new request.
 
 ## Artifact lock settings
 
