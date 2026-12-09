@@ -207,7 +207,8 @@ enum Cmd {
         #[arg(trailing_var_arg = true, required = true)]
         cmd: Vec<String>,
     },
-    /// Run a task from stack.toml once every service verifies, granted the secrets it declares
+    /// Run a task from stack.toml once the services it declares verify, granted the secrets it
+    /// declares
     ///
     /// Stack's options go before the task name; every argument after it is the task's
     #[command(override_usage = "stack run [OPTIONS] <TASK> [--] [ARGS]...")]

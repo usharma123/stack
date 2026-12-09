@@ -137,11 +137,12 @@ pub struct Task {
     pub run: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    /// Services the task uses, checked to name services the stack defines (`unknown_service`
-    /// otherwise). Not a narrower requirement: `stack run` waits for every service to verify,
-    /// whatever this lists.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub services: Vec<String>,
+    /// Services that must verify before `stack run` starts the task, each checked to name a
+    /// service the stack defines (`unknown_service` otherwise). Omitted, every service must
+    /// verify; `[]`, none need to. A listed service's `depends_on` is not added. A service the
+    /// task does not require runs it either way, its endpoints withheld while it is unverified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub services: Option<Vec<String>>,
     /// Names of fnox secrets the task is granted (never values). Resolved by stack when the
     /// task runs; see `secrets.rs`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1009,5 +1010,19 @@ mod tests {
         assert_eq!(e.details[0]["line"], 1);
         assert_eq!(e.details[0]["column"], 3);
         assert_eq!(e.details[0]["source"], "path:../b");
+    }
+
+    #[test]
+    fn a_task_tells_omitted_services_from_none() {
+        let tasks = |text: &str| parse::<ProjectManifest>(text).unwrap().tasks;
+        let t = tasks("[tasks.a]\nrun = 'x'\n[tasks.b]\nrun = 'x'\nservices = []\n[tasks.c]\nrun = 'x'\nservices = ['pg']\n");
+        assert_eq!(t["a"].services, None);
+        assert_eq!(t["b"].services, Some(vec![]));
+        assert_eq!(t["c"].services, Some(vec!["pg".to_string()]));
+        // Omitted stays omitted in `inspect` and `compile` output; `[]` is shown as written.
+        assert!(serde_json::to_value(&t["a"]).unwrap().get("services").is_none());
+        assert_eq!(serde_json::to_value(&t["b"]).unwrap()["services"], serde_json::json!([]));
+        assert_eq!(serde_json::to_value(&t["c"]).unwrap()["services"], serde_json::json!(["pg"]));
+        assert_ne!(t["a"], t["b"], "omitted and [] are different definitions");
     }
 }

@@ -104,8 +104,8 @@ appears in `up`'s steps as `{"step": "init", "detail": {"service", "task", "exit
 
 `compile` (and every command that compiles) fails with `init_invalid` when an init list names a
 task no layer defines, lists a task twice, or names a task whose `services` list leaves the
-service out (a task with no `services` list is allowed), or when an init-only table names a
-service no layer defines.
+service out (`services = []` included; a task with no `services` list requires every service and
+is allowed), or when an init-only table names a service no layer defines.
 
 `init` is composed as its own key, apart from the rest of the service definition, so it never
 restarts a running service:

@@ -64,7 +64,9 @@ differs.
   `REDIS_URL`, to be this checkout's server. Other services can add an [identity
   probe](identity-probes.md); without one they are checked for liveness only, and labelled
   that way. The address of a service that fails is replaced with `unverified.stack.invalid`, so
-  an app that falls back to `localhost` fails loudly. `--require` refuses to run instead.
+  an app that falls back to `localhost` fails loudly. `--require` refuses to run instead, as
+  `run` does for the services a task's `services` list requires (every service when it is
+  omitted).
   `stack env` applies the same rules, but only when it runs: a shell or direnv that loaded it
   keeps those values afterwards. mise's own activation does no verification at all.
 - **Configuration changes need a fresh start.** A session records a fingerprint of the

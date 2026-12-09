@@ -13,5 +13,6 @@ TRUE-ProbeIgnoresCaller.cfg	12	RequireRefusesUnverified	3248
 TRUE-ProcessChangeIgnored.cfg	12	NoUncheckedReach	9738
 TRUE-RecordListedPid.cfg	12	UpVerifiedMeansChecked	4449
 TRUE-RemoveInsteadOfPoison.cfg	12	NoUncheckedReach	9
-TRUE-RunRequiresNothing.cfg	12	NoUncheckedReach	9
+TRUE-RunRequiresNothing.cfg	12	RequireRefusesUnverified	9
+TRUE-RunWithholdsNothing.cfg	12	NoUncheckedReach	9
 TRUE-StaleGenerationTrusted.cfg	12	NoUncheckedReach	9761
