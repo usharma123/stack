@@ -265,16 +265,15 @@ jobs:
         timeout-minutes: 1
         run: cat "$RUNNER_TEMP/evidence/e2e-results.jsonl" || true
       # The real PostgreSQL 17 and Valkey 8 the Rust tests below run, installed by the packaged
-      # binary from Stack's own releases into a store of the step's own and copied out.
-      # TEMPORARY: tests/worktree_isolation.rs and tests/pg_template_preset.rs still look for them
-      # where Stack 0.1.x's provider kept its installs, so MISE_DATA_DIR names the copies' root.
-      # Nothing of that provider is installed or run.
+      # binary from Stack's own releases into a store of the step's own and copied out:
+      # tests/worktree_isolation.rs and tests/pg_template_preset.rs find them through
+      # STACK_TEST_RELEASES (<tool>/<version>/ for postgres and valkey).
       - name: Install Rust, and PostgreSQL 17 and Valkey 8 from Stack's releases
         timeout-minutes: 15
         run: |
           rustup toolchain install 1.93.1 --profile minimal
           scripts/ci/service-releases.sh dist-bin/stack "$RUNNER_TEMP/service-releases"
-          echo "MISE_DATA_DIR=$RUNNER_TEMP/service-releases" >> "$GITHUB_ENV"
+          echo "STACK_TEST_RELEASES=$RUNNER_TEMP/service-releases/releases" >> "$GITHUB_ENV"
           cargo +1.93.1 test --locked --no-run --lib --test worktree_isolation --test pg_template_preset --test data_lifecycle --test linux_namespaces
       # This build's binary, not the packaged one: the releases are served from a loopback origin
       # (STACK_TEST_ARTIFACT_ORIGIN), which only a debug build reads.

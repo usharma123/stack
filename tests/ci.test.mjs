@@ -82,6 +82,7 @@ test('the services job installs nothing on its runners but through the packaged 
   const at = (pattern) => { const i = services.search(pattern); assert.ok(i >= 0, `no ${pattern}`); return i; };
   assert.ok(at(/bash tests\/e2e\/clean-machine\.sh dist-bin\/stack/) < at(/rustup toolchain install/), 'the smoke runs before the toolchain is installed');
   assert.ok(at(/scripts\/ci\/service-releases\.sh dist-bin\/stack /) < at(/--test worktree_isolation -- --nocapture/), 'the releases are installed before the tests that use them');
+  assert.match(services, /echo "STACK_TEST_RELEASES=\$RUNNER_TEMP\/service-releases\/releases" >> "\$GITHUB_ENV"/, 'the tests are told where the releases are');
 });
 
 // The whole-tree gate and the runtime tripwire run on every pull request: the lint job runs both
