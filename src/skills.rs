@@ -84,6 +84,11 @@ pub struct Skill {
 }
 
 impl Skill {
+    /// An entry with no skill directory: what the native runtime reports from a store lookup.
+    pub(crate) fn listed(tool: String, version: Option<String>, origin: String, service: Option<String>, status: Status, reason: Option<String>) -> Skill {
+        Skill { tool, version, origin, services: service.into_iter().collect(), status, name: None, directory: None, entrypoint: None, reason, install_path: None }
+    }
+
     fn provider(&self) -> bool {
         self.origin == "provider"
     }

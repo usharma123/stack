@@ -260,6 +260,103 @@ pub fn accepted(name: &str) -> String {
     }
 }
 
+// ---- the native runtime ----
+
+/// The keys of a generic verified artifact, `tools.<name> = { version, github | url, asset,
+/// strip, bin }`. Only the native runtime reads them ([`take_artifact`]); on the default path
+/// they stay unsupported options.
+pub(crate) const ARTIFACT_KEYS: [&str; 5] = ["github", "url", "asset", "strip", "bin"];
+
+/// Removes the generic artifact keys from `tools.<name>` as written in `origin` and returns
+/// the declaration they make, if any, checked as the resolver checks it. What is left is an
+/// ordinary request for [`ToolSpec::parse`].
+pub(crate) fn take_artifact(name: &str, value: &mut toml::Value, origin: &str) -> Result<Option<crate::runtime::lock::ArtifactSpec>> {
+    let invalid = |why: String| {
+        StackError::new("invalid_tool", format!("tools.{name} in {origin}: {why}"))
+            .hint(format!("a verified artifact is tools.{name} = {{ version = \"<exact>\", github = \"owner/repo\", asset = \"<file name>\", bin = [\"<dir>\"] }}, or uses `url` in place of `github` and `asset`"))
+            .with_detail(serde_json::json!({ "tool": name, "origin": origin }))
+    };
+    let toml::Value::Table(table) = value else { return Ok(None) };
+    if !ARTIFACT_KEYS.iter().any(|k| table.contains_key(*k)) {
+        return Ok(None);
+    }
+    let text = |key: &str, table: &mut toml::Table| match table.remove(key) {
+        None => Ok(None),
+        Some(toml::Value::String(s)) => Ok(Some(s)),
+        Some(other) => Err(invalid(format!("`{key}` must be a string, found {}", other.type_str()))),
+    };
+    let github = text("github", table)?;
+    let url = text("url", table)?;
+    let asset = text("asset", table)?;
+    let strip = match table.remove("strip") {
+        None => 0,
+        Some(toml::Value::Integer(n)) => u32::try_from(n).map_err(|_| invalid(format!("`strip` = {n} is not a count of path components")))?,
+        Some(other) => return Err(invalid(format!("`strip` must be an integer, found {}", other.type_str()))),
+    };
+    let bin = match table.remove("bin") {
+        None => Vec::new(),
+        Some(toml::Value::Array(items)) => items
+            .into_iter()
+            .map(|v| match v {
+                toml::Value::String(s) => Ok(s),
+                other => Err(invalid(format!("`bin` must list strings, found {}", other.type_str()))),
+            })
+            .collect::<Result<Vec<String>>>()?,
+        Some(other) => return Err(invalid(format!("`bin` must be an array of strings, found {}", other.type_str()))),
+    };
+    let spec = crate::runtime::lock::ArtifactSpec { github, url, asset, strip, bin };
+    crate::runtime::catalog::generic::validate(name, &spec).map_err(|e| invalid(e.to_string()))?;
+    // An exact version, refused here rather than when resolving, so inspect and compile agree.
+    if let Some(toml::Value::String(version)) = table.get("version") {
+        crate::runtime::catalog::generic::version(name, version).map_err(|e| invalid(e.to_string()))?;
+    }
+    Ok(Some(spec))
+}
+
+/// Version selectors the default path understood and Stack's own runtime does not.
+const RETIRED_SELECTORS: [&str; 2] = ["ref:", "prefix:"];
+
+/// Whether the native runtime can honour the composed request `tools.<name>` (defined by
+/// `origin`), `artifact` saying whether it declares a verified artifact:
+/// - a backend-qualified name (`npm:`, `aqua:`, `core:`, ...) is `tool_unsupported`;
+/// - a retired selector (`ref:`, `prefix:`, `sub-<n>:`) or any option the default path's
+///   allowlist accepts is `invalid_tool`;
+/// - `system` and `path:<dir>` are accepted for any name;
+/// - otherwise the tool is a catalog recipe or a verified artifact, else `tool_unsupported`.
+pub(crate) fn check_native(name: &str, spec: &ToolSpec, origin: &str, artifact: bool) -> Result<()> {
+    let detail = serde_json::json!({ "tool": name, "origin": origin });
+    let catalog_hint = || {
+        format!(
+            "use a tool in Stack's catalog ({}), declare a verified artifact (tools.{name} = {{ version = \"...\", github = \"owner/repo\", asset = \"...\", bin = [\"...\"] }}), or use `system` or `path:<dir>`",
+            crate::runtime::catalog::NAMES.join(", ")
+        )
+    };
+    if let Some((backend, _)) = name.split_once(':') {
+        return Err(StackError::new("tool_unsupported", format!("tools.{name} ({origin}) names the `{backend}:` backend, which Stack's own runtime does not install"))
+            .hint(catalog_hint())
+            .with_detail(detail));
+    }
+    let version = spec.version.trim();
+    let retired = RETIRED_SELECTORS.iter().find(|p| version.starts_with(**p)).map(|p| p.to_string()).or_else(|| {
+        let (head, _) = version.split_once(':')?;
+        head.strip_prefix("sub-").filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).map(|_| format!("{head}:"))
+    });
+    if let Some(selector) = retired {
+        return Err(StackError::new("invalid_tool", format!("tools.{name} ({origin}) = {version:?} uses the `{selector}` selector, which Stack's own runtime does not support"))
+            .hint("pin a release (`1.2`, `1.2.3` or `latest`) and run `stack compile`")
+            .with_detail(detail));
+    }
+    if let Some(key) = spec.options.keys().next() {
+        return Err(StackError::new("invalid_tool", format!("tools.{name} ({origin}) sets option `{key}`, which Stack's own runtime does not support"))
+            .hint(format!("remove `{key}` from tools.{name}"))
+            .with_detail(detail));
+    }
+    if version == "system" || version.starts_with("path:") || artifact || crate::runtime::catalog::find(name).is_some() {
+        return Ok(());
+    }
+    Err(StackError::new("tool_unsupported", format!("tools.{name} ({origin}) is not in Stack's catalog and declares no verified artifact")).hint(catalog_hint()).with_detail(detail))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -371,5 +468,59 @@ mod tests {
         for name in ["rust", "mbx-extra", "cargo:mbxd"] {
             assert!(!is_mr_boxington(name), "{name}");
         }
+    }
+
+    fn value(text: &str) -> toml::Value {
+        let doc: toml::Table = toml::from_str(&format!("v = {text}")).unwrap();
+        doc["v"].clone()
+    }
+
+    #[test]
+    fn the_native_runtime_takes_a_verified_artifact_out_of_the_request() {
+        let mut v = value("{ version = \"1.22.3\", github = \"axllent/mailpit\", asset = \"mailpit-{os}-{arch}.tar.gz\", strip = 1, bin = [\".\"] }");
+        let spec = take_artifact("mailpit", &mut v, "project").unwrap().unwrap();
+        assert_eq!(spec.github.as_deref(), Some("axllent/mailpit"));
+        assert_eq!((spec.strip, spec.bin.as_slice()), (1, [".".to_string()].as_slice()));
+        assert_eq!(ToolSpec::parse("mailpit", &v, "project").unwrap(), ToolSpec::new("1.22.3"));
+        // Nothing to take from a plain request.
+        assert_eq!(take_artifact("jq", &mut value("\"1.8\""), "project").unwrap(), None);
+        assert_eq!(take_artifact("jq", &mut value("{ version = \"1.8\" }"), "project").unwrap(), None);
+        // On the default path the same keys are unsupported options, as before.
+        let e = ToolSpec::parse("mailpit", &value("{ version = \"1\", github = \"a/b\" }"), "project").unwrap_err();
+        assert!(e.message.contains("option `github` is not supported"), "{}", e.message);
+        for (text, why) in [
+            ("{ version = \"1\", github = \"a/b\", asset = \"x\", strip = -1, bin = [\".\"] }", "`strip` = -1"),
+            ("{ version = \"1\", github = \"a/b\", asset = \"x\", bin = \".\" }", "`bin` must be an array"),
+            ("{ version = \"1\", github = 3 }", "`github` must be a string"),
+            ("{ version = \"1\", github = \"a/b\", bin = [\".\"] }", "github needs an asset"),
+            ("{ version = \"1\", github = \"a/b\", url = \"https://x\", asset = \"x\", bin = [\".\"] }", "tools.t"),
+        ] {
+            let e = take_artifact("t", &mut value(text), "bundle:b").unwrap_err();
+            assert_eq!(e.code, "invalid_tool", "{text}");
+            assert!(e.message.starts_with("tools.t in bundle:b: ") && e.message.contains(why), "{text}: {}", e.message);
+        }
+    }
+
+    #[test]
+    fn the_native_runtime_refuses_backends_selectors_options_and_unknown_tools() {
+        let ok = |name: &str, version: &str, artifact: bool| check_native(name, &ToolSpec::new(version), "project", artifact);
+        for (name, version, artifact) in [("jq", "1.8", false), ("nats-server", "2", false), ("ruby", "system", false), ("java", "path:../jdk", false), ("mailpit", "1.22.3", true)] {
+            ok(name, version, artifact).unwrap_or_else(|e| panic!("{name} {version}: {e:?}"));
+        }
+        for name in ["npm:prettier", "aqua:jqlang/jq", "cargo:ripgrep", "pipx:black", "core:node", "ubi:x/y", "github:a/b"] {
+            let e = ok(name, "1", false).unwrap_err();
+            assert_eq!(e.code, "tool_unsupported", "{name}");
+            assert!(!e.retryable());
+        }
+        let e = ok("ruby", "3.4", false).unwrap_err();
+        assert_eq!(e.code, "tool_unsupported");
+        assert!(e.hint.unwrap().contains("verified artifact"));
+        for version in ["ref:main", "prefix:3.13", "sub-1:latest"] {
+            assert_eq!(ok("python", version, false).unwrap_err().code, "invalid_tool", "{version}");
+        }
+        let fnox = parse("fnox", "{ version = \"1.39.0\", identity = \"https://ci/x\" }").unwrap();
+        let e = check_native("fnox", &fnox, "project", false).unwrap_err();
+        assert_eq!(e.code, "invalid_tool");
+        assert!(e.message.contains("sets option `identity`"), "{}", e.message);
     }
 }

@@ -1,0 +1,591 @@
+//! `stack compile` and `stack inspect` on the native runtime: `stack.lock` version 4, resolved
+//! through Stack's own catalog ([`crate::runtime::resolve`]). No provider configuration and no
+//! rendered provider lock are written.
+//!
+//! What each mode does with the lock it finds:
+//! - ordinary compile: none is resolved afresh; version 4 is brought up to date
+//!   ([`resolve::refresh`]: unchanged pins kept byte for byte, with no request); versions 1 to 3
+//!   are migrated in the same single write, keeping bundle pins and each unchanged tool's and
+//!   service's exact release. A release the catalog cannot provide fails with `resolve_failed`
+//!   and leaves the file as it is: a migration never moves a version.
+//! - `--update`: every request resolved afresh (a malformed lock is replaced).
+//! - locked operations (`compile --locked`, `inspect` with a lock): never migrate, never write
+//!   the lock, never use the network. A missing lock, a version 1 to 3 lock, drift between
+//!   `stack.toml` and the lock, and a platform the lock was never resolved for (a `[lock]
+//!   platforms` entry or this machine's key) are `lock_outdated`; a version above 4, bad TOML
+//!   or a lock that fails the version 4 checks is `lock_invalid`; under `[lock] artifacts =
+//!   "required"` an unlisted machine (checked before any bundle is fetched) or a recorded miss
+//!   on a listed platform or this machine is `artifact_unlocked`.
+
+use crate::artifacts::Policy;
+use crate::compose::{compose, Composed, LoadedBundle};
+use crate::error::{io_error, Result, StackError};
+use crate::lock::{LockedBundle, Lockfile, LOCK_FILE};
+use crate::manifest::read_project;
+use crate::ports::{self, Request};
+use crate::project::{self, BundleReport, Options, Report, VersionReport};
+use crate::runtime::catalog;
+use crate::runtime::lock::{self as v4, ArtifactSpec, Coverage, Kind, Lock, Pin};
+use crate::runtime::platform::Host;
+use crate::runtime::resolve::{self, Fetch, Session, Step, Update, Wanted};
+use crate::source::{Mode, Source};
+use crate::tool::ToolOptions;
+use indexmap::IndexMap;
+use serde_json::json;
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+
+/// What the native runtime needs beside [`Options`].
+pub(crate) struct Native<'a> {
+    /// The network, as resolution uses it ([`resolve::Live`] outside tests).
+    pub fetch: &'a dyn Fetch,
+    /// The machine locked operations check coverage for.
+    pub host: Host,
+    /// Stack's data directory; the store is its `store`.
+    pub data: PathBuf,
+}
+
+/// Checked by a writing compile once everything is validated and before the first write.
+pub(crate) type Preflight<'a> = &'a dyn Fn(&Composed, &Lock) -> Result<()>;
+
+/// `stack compile` or `stack inspect` (`opts.write` false, read-only) on the native runtime.
+pub(crate) fn compile(opts: &Options, native: &Native) -> Result<Report> {
+    if !opts.write {
+        return compile_checked(opts, native, &|_, _| Ok(()));
+    }
+    let _guard = crate::state::project_lock(&opts.state, &opts.root)?;
+    compile_checked(opts, native, &|_, _| Ok(()))
+}
+
+/// What `stack.lock` held before this compile.
+enum Previous {
+    None,
+    Current(Lock),
+    Older(Lockfile),
+}
+
+/// The caller holds the project lock when the compile writes.
+pub(crate) fn compile_checked(opts: &Options, native: &Native, preflight: Preflight) -> Result<Report> {
+    let mut project = read_project(&opts.root)?;
+    if let Some(skills) = &project.skills {
+        crate::skills::validate_dir(&skills.dir)?;
+    }
+    let host = &native.host;
+    let policy = Policy::from_settings_on(&project.lock, host)?;
+    let previous = read(&opts.root, opts.mode)?;
+    if opts.mode == Mode::Frozen {
+        match &previous {
+            Previous::None => return Err(StackError::new("lock_outdated", "stack.lock does not exist").hint("run `stack compile` and commit stack.lock")),
+            Previous::Older(old) => return Err(older_lock(old.version)),
+            Previous::Current(_) => {}
+        }
+        // Before any bundle is fetched or the store is touched.
+        policy.check_host(host)?;
+    }
+
+    // Generic artifact declarations are the native runtime's own keys: taken out of every
+    // layer before composing, and composed beside it (see `artifact_specs`).
+    let mut layers: Vec<(String, IndexMap<String, Option<ArtifactSpec>>)> = Vec::new();
+    let project_artifacts = take_artifacts(&mut project.tools, "project")?;
+    let override_artifacts = take_artifacts(&mut project.overrides.tools, "[override.tools]")?;
+    let prior: Vec<LockedBundle> = match &previous {
+        Previous::Current(l) => l.bundles.iter().map(|b| LockedBundle { source: b.source.clone(), name: b.name.clone(), commit: b.commit.clone(), digest: b.digest.clone(), content_hash: b.content_hash.clone() }).collect(),
+        Previous::Older(l) => l.bundles.clone(),
+        Previous::None => Vec::new(),
+    };
+    let mut loaded = Vec::new();
+    let mut reports = Vec::new();
+    let mut locked = Vec::new();
+    let mut names = HashSet::new();
+    for entry in &project.uses {
+        let spec = entry.bundle.as_str();
+        let source = Source::parse(spec, &opts.root)?;
+        let fetched = source.fetch(spec, prior.iter().find(|b| b.source == spec), opts.mode, &opts.cache)?;
+        let mut manifest = crate::manifest::parse_bundle(fetched.manifest.as_deref(), &fetched.dir, spec)?;
+        let name = manifest.bundle.name.clone();
+        if !names.insert(name.clone()) {
+            return Err(StackError::new("duplicate_bundle", format!("two [[use]] entries resolve to a bundle named '{name}'")));
+        }
+        let origin = format!("bundle:{name}");
+        layers.push((origin.clone(), take_artifacts(&mut manifest.tools, &origin)?));
+        locked.push(v4::Bundle { source: spec.to_string(), name: name.clone(), commit: fetched.commit.clone(), digest: fetched.digest.clone(), content_hash: fetched.content_hash.clone() });
+        reports.push(BundleReport {
+            name,
+            version: manifest.bundle.version.clone(),
+            source: spec.to_string(),
+            commit: fetched.commit.clone(),
+            digest: fetched.digest.clone(),
+            content_hash: fetched.content_hash.clone(),
+            dir: fetched.dir.clone(),
+            moved_from: fetched.moved_from.clone(),
+        });
+        loaded.push(LoadedBundle::new(manifest, fetched.dir)?);
+    }
+    layers.push(("project".into(), project_artifacts));
+
+    let mut stack = compose(&loaded, &project)?;
+    crate::compose::literal_env(&mut stack, &opts.root)?;
+    project::reserved_env(&stack)?;
+    let probed = project::probed_services(&stack)?;
+    project::check_secondary_collisions(&stack)?;
+    project::check_single_instance_presets(&stack)?;
+    let artifacts = artifact_specs(&mut stack, &layers, &override_artifacts)?;
+    let requests = requests(&stack, &artifacts, opts.mode)?;
+    let wanted: Vec<Wanted> = requests.iter().map(|r| r.wanted.clone()).collect();
+
+    let current = match &previous {
+        Previous::Current(l) => Some(l),
+        _ => None,
+    };
+    let mut warnings = preset_warnings(&stack);
+    let new_lock = if opts.mode == Mode::Frozen {
+        let lock = current.expect("a locked operation has a version 4 lock").clone();
+        check_locked(&lock, &locked, &requests, &policy, host)?;
+        Some(lock)
+    } else if !opts.write {
+        // `inspect` of a project without a lock: nothing is resolved.
+        None
+    } else {
+        let mut s = Session::new(native.fetch);
+        let update = opts.mode == Mode::Update;
+        let existing = match &previous {
+            Previous::Current(l) => Some(l.clone()),
+            Previous::Older(old) if !update => Some(migrate(&mut s, old, &wanted, &policy.platforms)?),
+            _ => None,
+        };
+        let refreshed = resolve::refresh(&mut s, existing.as_ref(), &wanted, &policy.platforms, if update { &Update::All } else { &Update::None }).map_err(resolve_failed)?;
+        for u in &refreshed.unsupported {
+            warnings.push(format!("{} has no build for {}: {}", u.name, u.platform, u.reason));
+        }
+        let mut lock = refreshed.lock;
+        lock.bundles = locked.clone();
+        if policy.required() {
+            check_required(&lock, &policy)?;
+        }
+        Some(lock)
+    };
+    let lock_changed = match (&new_lock, current) {
+        (Some(new), Some(old)) => canonical(new)? != canonical(old)?,
+        (Some(_), None) => true,
+        (None, _) => false,
+    };
+    let new_lock = new_lock.map(|mut l| {
+        l.written_by = if lock_changed { Some(crate::lock::writer()) } else { current.and_then(|c| c.written_by.clone()) };
+        l
+    });
+    let versions = versions(&requests, new_lock.as_ref(), &previous);
+    if let Some(lock) = &new_lock {
+        preflight(&stack, lock)?;
+    }
+
+    let output = opts.root.join(LOCK_FILE);
+    let mut ignore_warning = None;
+    let (ports, identities) = if opts.write {
+        let mut requests: Vec<Request> = stack.services.iter().map(|(name, e)| Request { service: name.clone(), fixed: e.value.fixed_port() }).collect();
+        requests.extend(project::secondary_keys(&stack).into_iter().map(|service| Request { service, fixed: None }));
+        // Every step that can fail comes before the lock is written, so a failed compile leaves
+        // stack.lock as it was.
+        let text = match (lock_changed, &new_lock) {
+            (true, Some(lock)) => Some(v4::render(lock).map_err(|e| StackError::new("lock_invalid", format!("{LOCK_FILE}: {e}")))?),
+            _ => None,
+        };
+        let ports = ports::assign(&opts.state, &opts.root, &requests, opts.reassign_ports)?;
+        let identities = crate::identity::assign(&opts.state, &opts.root, &probed)?;
+        if let Some(text) = text {
+            project::write_if_changed(&output, &text)?;
+        }
+        ignore_warning = crate::ignore::update(&opts.root, project.skills.as_ref().map(|s| s.dir.as_str()));
+        (ports, identities)
+    } else {
+        let mut identities = crate::identity::lookup(&opts.state, &opts.root)?;
+        identities.retain(|service, _| probed.contains(service));
+        (ports::lookup(&opts.state, &opts.root)?, identities)
+    };
+    let wanted_secondary = project::secondary_keys(&stack);
+    let (secondary_ports, ports): (IndexMap<String, u16>, IndexMap<String, u16>) =
+        ports.into_iter().filter(|(k, _)| stack.services.contains_key(k) || wanted_secondary.contains(k)).partition(|(k, _)| wanted_secondary.contains(k));
+
+    if let Some(other) = current.and_then(|p| p.written_by.clone()).filter(|w| *w != crate::lock::writer() && !lock_changed) {
+        warnings.push(format!("stack.lock was last written by {other}, and this is {}; check which `stack` your PATH runs (`stack doctor`)", crate::lock::writer()));
+    }
+    warnings.extend(ignore_warning);
+    let native_lock = if opts.write || opts.mode == Mode::Frozen { new_lock } else { current.cloned() };
+    Ok(Report {
+        lock: None,
+        native_lock,
+        store: Some(native.data.join("store")),
+        host: Some(host.clone()),
+        artifact_policy: policy,
+        bundles: reports,
+        warnings,
+        init: stack.init.iter().filter(|(_, e)| !e.value.is_empty()).map(|(k, e)| (k.clone(), e.clone())).collect(),
+        stack,
+        ports,
+        secondary_ports,
+        versions,
+        identities,
+        lock_changed,
+        provider: "native",
+        output,
+        written: opts.write,
+        skills: None,
+        provider_skills: None,
+        default_ttl_secs: project.default_ttl_secs()?,
+        skills_dir: project.skills.map(|s| s.dir),
+    })
+}
+
+// ---- reading ----
+
+/// `stack.lock` by its version. Under `--update` a lock that cannot be read is replaced.
+fn read(root: &Path, mode: Mode) -> Result<Previous> {
+    let path = root.join(LOCK_FILE);
+    if !path.exists() {
+        return Ok(Previous::None);
+    }
+    let bytes = std::fs::read(&path).map_err(|e| io_error(path.display(), e))?;
+    let parsed = String::from_utf8(bytes).map_err(|e| StackError::new("lock_invalid", format!("{LOCK_FILE} is not UTF-8 text: {}", e.utf8_error()))).and_then(|text| parse(root, &text));
+    match parsed {
+        Err(e) if mode == Mode::Update && e.code == "lock_invalid" => Ok(Previous::None),
+        other => other,
+    }
+}
+
+fn parse(root: &Path, text: &str) -> Result<Previous> {
+    let table: toml::Table = toml::from_str(text).map_err(|e| {
+        let at = crate::manifest::error_line_column(text, &e).map(|(line, column)| format!(":{line}:{column}")).unwrap_or_default();
+        StackError::new("lock_invalid", format!("{LOCK_FILE}{at}: {}", e.message()))
+    })?;
+    match table.get("version").and_then(toml::Value::as_integer) {
+        Some(4) => {
+            let lock = v4::parse(text).map_err(|e| StackError::new("lock_invalid", format!("{LOCK_FILE}: {e}")))?;
+            for pin in lock.tools.iter().chain(&lock.services) {
+                catalog::check_pin(pin).map_err(|why| StackError::new("lock_invalid", format!("{LOCK_FILE}: {}: {why}", pin.name)))?;
+            }
+            Ok(Previous::Current(lock))
+        }
+        Some(n) if n > 4 => Err(StackError::new("lock_invalid", format!("unsupported {LOCK_FILE} version {n}")).hint("this stack.lock was written by a newer stack; upgrade stack")),
+        Some(1..=3) => Ok(crate::lock::read(root)?.map_or(Previous::None, Previous::Older)),
+        _ => Err(StackError::new("lock_invalid", format!("{LOCK_FILE} has no supported `version`"))),
+    }
+}
+
+fn older_lock(version: u32) -> StackError {
+    StackError::new("lock_outdated", format!("stack.lock is version {version}, and Stack's own runtime requires version 4"))
+        .hint("run `stack compile` once to migrate stack.lock to version 4 (bundle and pinned versions are preserved where supported), then commit stack.lock")
+        .with_detail(json!({ "lock_version": version, "required_version": v4::VERSION }))
+}
+
+/// The text a lock renders to, whichever Stack wrote it.
+fn canonical(lock: &Lock) -> Result<String> {
+    v4::render(&Lock { written_by: None, ..lock.clone() }).map_err(|e| StackError::new("lock_invalid", format!("{LOCK_FILE}: {e}")))
+}
+
+// ---- requests ----
+
+fn take_artifacts(tools: &mut IndexMap<String, toml::Value>, origin: &str) -> Result<IndexMap<String, Option<ArtifactSpec>>> {
+    tools.iter_mut().map(|(name, value)| Ok((name.clone(), crate::tool::take_artifact(name, value, origin)?))).collect()
+}
+
+/// Each composed tool's verified artifact declaration, composed by the rule `compose` applies
+/// to the rest of the request: the layers that define a tool agree on it (declaring none is a
+/// value too), unless `[override.tools]` defines the tool, whose declaration then stands, and
+/// whose record then lists every layer it replaced, as for a conflict `compose` saw.
+fn artifact_specs(stack: &mut Composed, layers: &[(String, IndexMap<String, Option<ArtifactSpec>>)], overrides: &IndexMap<String, Option<ArtifactSpec>>) -> Result<BTreeMap<String, ArtifactSpec>> {
+    let mut out = BTreeMap::new();
+    let names: Vec<String> = stack.tools.keys().cloned().collect();
+    for name in &names {
+        let defined: Vec<(&String, &Option<ArtifactSpec>)> = layers.iter().filter_map(|(origin, tools)| Some((origin, tools.get(name)?))).collect();
+        let spec = match overrides.get(name) {
+            Some(spec) => {
+                // `compose` compared the requests without their artifacts: a layer that differs
+                // from the first only in its artifact was replaced too.
+                let differing: Vec<&String> = defined.iter().filter(|(_, s)| Some(*s) != defined.first().map(|(_, f)| *f)).map(|(o, _)| *o).collect();
+                if let Some(record) = stack.overrides.iter_mut().find(|r| r.kind == "tools" && r.key == *name).filter(|_| !differing.is_empty()) {
+                    let mut replaced: Vec<String> = Vec::new();
+                    for (origin, _) in &defined {
+                        if record.replaced.contains(origin) || differing.contains(origin) || defined.first().is_some_and(|(f, _)| f == origin) {
+                            replaced.push((*origin).clone());
+                        }
+                    }
+                    record.replaced = replaced;
+                }
+                spec.clone()
+            }
+            None => {
+                if defined.windows(2).any(|w| w[0].1 != w[1].1) {
+                    let origins: Vec<&String> = defined.iter().map(|(o, _)| *o).collect();
+                    return Err(StackError::new("conflict", format!("tools.{name} declares a different verified artifact in {}", origins.iter().map(|o| o.as_str()).collect::<Vec<_>>().join(" and ")))
+                        .hint(format!("resolve explicitly in stack.toml, e.g. [override.tools] {name} = ..."))
+                        .with_detail(json!({ "kind": "tools", "key": name, "defined_by": origins })));
+                }
+                defined.first().and_then(|(_, s)| (*s).clone())
+            }
+        };
+        if let Some(spec) = spec {
+            out.insert(name.clone(), spec);
+        }
+    }
+    Ok(out)
+}
+
+/// One tool or preset service request and where the stack defines it.
+struct Requested {
+    wanted: Wanted,
+    origin: String,
+}
+
+/// The catalog tool a preset runs on the native runtime. Presets Stack is still to build
+/// itself are refused; an unknown preset has none.
+fn preset_tool(name: &str, preset: &str, origin: &str) -> Result<Option<&'static str>> {
+    match preset {
+        "cockroachdb" => Ok(Some("cockroach")),
+        "nats" => Ok(Some("nats-server")),
+        "spicedb" => Ok(Some("spicedb")),
+        "postgres" | "redis" => Err(StackError::new("tool_unsupported", format!("services.{name} ({origin}) uses preset '{preset}', which Stack's own runtime cannot install yet"))
+            .hint(format!("give services.{name} your own `run` command, or remove it"))
+            .with_detail(json!({ "service": name, "origin": origin, "preset": preset }))),
+        _ => Ok(None),
+    }
+}
+
+/// Every tool, then every preset service, as resolution requests, refusing what the native
+/// runtime cannot honour (see [`crate::tool::check_native`]).
+fn requests(stack: &Composed, artifacts: &BTreeMap<String, ArtifactSpec>, mode: Mode) -> Result<Vec<Requested>> {
+    let mut out = Vec::new();
+    for (name, e) in &stack.tools {
+        let artifact = artifacts.get(name);
+        crate::tool::check_native(name, &e.value, &e.origin, artifact.is_some())?;
+        let wanted = match artifact {
+            Some(spec) => Wanted::artifact(name, &e.value.version, spec.clone()),
+            None => Wanted::tool(name, &e.value.version),
+        };
+        out.push(Requested { wanted, origin: e.origin.clone() });
+    }
+    for (name, e) in &stack.services {
+        let Some(preset) = e.value.preset.as_deref() else { continue };
+        match preset_tool(name, preset, &e.origin)? {
+            Some(tool) => {
+                let version = e.value.version.clone().unwrap_or_else(|| "latest".into());
+                out.push(Requested { wanted: Wanted::service(name, tool, &version), origin: e.origin.clone() });
+            }
+            None if mode == Mode::Frozen => {
+                return Err(StackError::new("unlocked_service", format!("services.{name} uses unsupported preset {preset:?}; locked mode cannot establish its tool or version")));
+            }
+            None => {}
+        }
+    }
+    Ok(out)
+}
+
+fn preset_warnings(stack: &Composed) -> Vec<String> {
+    stack
+        .services
+        .iter()
+        .filter_map(|(name, e)| Some((name, e, e.value.preset.as_deref()?)))
+        .filter(|(_, _, preset)| !project::KNOWN_PRESETS.contains(preset))
+        .map(|(name, e, preset)| {
+            format!("services.{name} ({}) uses preset '{preset}', which Stack does not know (known: {}); `stack up` will fail to start it", e.origin, project::KNOWN_PRESETS.join(", "))
+        })
+        .collect()
+}
+
+// ---- resolving ----
+
+fn resolve_failed(e: resolve::Error) -> StackError {
+    StackError::new("resolve_failed", format!("{e}; stack.lock was not changed"))
+        .hint("fix the tool name or version, or check network access to the tool's release source")
+        .with_detail(json!({ "error": e.to_string() }))
+}
+
+/// The pins of `old` (version 1 to 3) as version 4 pins: each tool and service whose request is
+/// unchanged, at its exact release, every platform resolved again from the catalog at that
+/// release. Requests that changed are left to be resolved afresh. A release the catalog cannot
+/// provide is `resolve_failed`, never another release.
+fn migrate(s: &mut Session, old: &Lockfile, wanted: &[Wanted], platforms: &[String]) -> Result<Lock> {
+    let mut out = Lock::default();
+    for w in wanted {
+        let local = w.requested == "system" || w.requested.starts_with("path:");
+        if w.artifact.is_some() || local {
+            continue;
+        }
+        let prior = if w.service.is_some() { old.service(&w.name) } else { old.tool(&w.name) };
+        let Some(prior) = prior.filter(|p| p.requested == w.requested && p.tool == w.service && p.options.is_empty()) else { continue };
+        let seed = Pin {
+            name: w.name.clone(),
+            kind: w.service.is_none().then_some(Kind::Catalog),
+            tool: w.service.clone(),
+            spec: None,
+            tag: None,
+            path: None,
+            requested: w.requested.clone(),
+            resolved: prior.resolved.clone(),
+            platforms: Vec::new(),
+            targets: Vec::new(),
+        };
+        let seeded = if w.service.is_some() { Lock { services: vec![seed], ..Lock::default() } } else { Lock { tools: vec![seed], ..Lock::default() } };
+        let failed = |why: String| {
+            StackError::new("resolve_failed", format!("stack.lock version {} pins {} {}, and Stack's catalog cannot provide that exact release: {why}; stack.lock was not changed", old.version, w.name, prior.resolved))
+                .hint(format!("run `stack compile --update` to resolve {} again (its version may change), then commit stack.lock", w.name))
+                .with_detail(json!({ "name": w.name, "requested": w.requested, "resolved": prior.resolved, "lock_version": old.version, "error": why }))
+        };
+        let migrated = resolve::refresh(s, Some(&seeded), std::slice::from_ref(w), platforms, &Update::None).map_err(|e| failed(e.to_string()))?;
+        // A release with no build on any listed platform is not one the catalog supplies.
+        if let Some(pin) = migrated.lock.tools.iter().chain(&migrated.lock.services).find(|p| p.targets.is_empty()) {
+            let reasons: Vec<String> = migrated.unsupported.iter().map(|u| format!("{}: {}", u.platform, u.reason)).collect();
+            let why = if reasons.is_empty() { format!("no build for {}", pin.platforms.join(", ")) } else { reasons.join("; ") };
+            return Err(failed(why));
+        }
+        out.tools.extend(migrated.lock.tools);
+        out.services.extend(migrated.lock.services);
+    }
+    Ok(out)
+}
+
+/// The key `pin` holds this machine's build under: a catalog pin's may be a build variant
+/// (Bun's baseline), every other pin's is the machine's platform.
+pub(crate) fn host_key(pin: &Pin, host: &Host) -> String {
+    match pin.kind {
+        Some(Kind::Artifact) => host.name(),
+        _ => catalog::host_key(pin.tool.as_deref().unwrap_or(&pin.name), host),
+    }
+}
+
+/// The platform keys a pin answering `w` must have been resolved for.
+fn needed(pin: &Pin, platforms: &[String]) -> Vec<String> {
+    if pin.is_local() {
+        return Vec::new();
+    }
+    match catalog::find(pin.tool.as_deref().unwrap_or(&pin.name)).filter(|_| pin.kind != Some(Kind::Artifact)) {
+        Some(recipe) => recipe.lock_platforms(platforms),
+        None => platforms.to_vec(),
+    }
+}
+
+/// `[lock] artifacts = "required"` after resolving: no listed platform may be a recorded miss.
+fn check_required(lock: &Lock, policy: &Policy) -> Result<()> {
+    let missing: Vec<serde_json::Value> = lock
+        .tools
+        .iter()
+        .chain(&lock.services)
+        .flat_map(|pin| needed(pin, &policy.platforms).into_iter().filter(|p| pin.coverage(p) == Coverage::Missing).map(move |p| json!({ "name": pin.name, "version": pin.resolved, "platform": p, "state": "missing" })))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(StackError::new("artifact_unlocked", format!("[lock] artifacts = \"required\", but {} pinned release(s) have no build for a listed platform; stack.lock was not changed", missing.len()))
+        .hint("pin releases that build for every `[lock] platforms` entry, list fewer platforms, or relax `[lock] artifacts`")
+        .details(missing))
+}
+
+// ---- locked ----
+
+/// A locked operation's checks of `lock` against the composed requests and the bundles this
+/// compile fetched at their pins, from the lock alone.
+fn check_locked(lock: &Lock, bundles: &[v4::Bundle], requests: &[Requested], policy: &Policy, host: &Host) -> Result<()> {
+    let mut theirs: Vec<&v4::Bundle> = lock.bundles.iter().collect();
+    let mut ours: Vec<&v4::Bundle> = bundles.iter().collect();
+    theirs.sort_by(|a, b| a.source.cmp(&b.source));
+    ours.sort_by(|a, b| a.source.cmp(&b.source));
+    if theirs != ours {
+        return Err(StackError::new("lock_outdated", "stack.toml and stack.lock disagree about bundles").hint("run `stack compile` and commit stack.lock"));
+    }
+    let wanted: Vec<Wanted> = requests.iter().map(|r| r.wanted.clone()).collect();
+    let steps = resolve::steps(Some(lock), &wanted, &policy.platforms, &Update::None).map_err(|e| StackError::new("lock_invalid", e.to_string()))?;
+    let mut stale = Vec::new();
+    let mut not_locked = Vec::new();
+    let mut unlocked = Vec::new();
+    let undetermined = host.undetermined().is_some();
+    for (r, step) in requests.iter().zip(steps) {
+        let w = &r.wanted;
+        let rows = if w.service.is_some() { &lock.services } else { &lock.tools };
+        let pin = match step {
+            Step::Resolve => {
+                stale.push(json!({ "name": w.name, "requested": w.requested, "origin": r.origin, "locked": rows.iter().find(|p| p.name == w.name).map(|p| &p.requested) }));
+                continue;
+            }
+            Step::Extend(_, missing) => {
+                not_locked.push(json!({ "name": w.name, "platforms": missing }));
+                continue;
+            }
+            // Trimmed to the platforms the current policy locks.
+            Step::Keep(kept) => kept,
+        };
+        if pin.is_local() {
+            continue;
+        }
+        let mut platforms = if policy.required() { needed(&pin, &policy.platforms) } else { Vec::new() };
+        if !undetermined {
+            platforms.push(host_key(&pin, host));
+        }
+        for p in platforms {
+            match pin.coverage(&p) {
+                Coverage::Locked(_) => {}
+                Coverage::NotLocked => not_locked.push(json!({ "name": pin.name, "platforms": [p] })),
+                Coverage::Missing if policy.required() => unlocked.push(json!({ "name": pin.name, "version": pin.resolved, "platform": p, "state": "missing" })),
+                Coverage::Missing => {}
+            }
+        }
+    }
+    for (rows, service) in [(&lock.tools, false), (&lock.services, true)] {
+        for pin in rows.iter().filter(|p| !wanted.iter().any(|w| w.name == p.name && w.service.is_some() == service)) {
+            stale.push(json!({ "name": pin.name, "requested": null, "locked": pin.requested }));
+        }
+    }
+    if !stale.is_empty() {
+        return Err(StackError::new("lock_outdated", format!("stack.toml and stack.lock disagree about {} tool or service pin(s)", stale.len())).hint("run `stack compile` and commit stack.lock").details(stale));
+    }
+    if !not_locked.is_empty() {
+        let listed: HashSet<String> = lock.tools.iter().chain(&lock.services).flat_map(|p| needed(p, &policy.platforms)).collect();
+        let unlisted = not_locked.iter().flat_map(|d| d["platforms"].as_array().cloned().unwrap_or_default()).filter_map(|p| p.as_str().map(String::from)).find(|p| !listed.contains(p));
+        let hint = match unlisted {
+            Some(p) => format!("add {p} to `[lock] platforms` in stack.toml, run `stack compile` and commit stack.lock"),
+            None => "run `stack compile` and commit stack.lock".to_string(),
+        };
+        return Err(StackError::new("lock_outdated", format!("stack.lock was not resolved for every platform {} pin(s) need", not_locked.len())).hint(hint).details(not_locked));
+    }
+    if !unlocked.is_empty() {
+        return Err(StackError::new("artifact_unlocked", format!("[lock] artifacts = \"required\", but {} pinned release(s) have no build for a platform they must run on", unlocked.len()))
+            .hint("pin releases that build for every `[lock] platforms` entry and this machine, or relax `[lock] artifacts`")
+            .details(unlocked));
+    }
+    Ok(())
+}
+
+// ---- reporting ----
+
+/// Each request with the exact release the lock pins (its request, for `system` and `path:`),
+/// and the release it moved from when that changed.
+fn versions(requests: &[Requested], lock: Option<&Lock>, previous: &Previous) -> Vec<VersionReport> {
+    requests
+        .iter()
+        .map(|r| {
+            let w = &r.wanted;
+            let find = |pins: &[Pin]| pins.iter().find(|p| p.name == w.name).map(|p| p.resolved.clone());
+            let pinned = lock.and_then(|l| {
+                let rows = if w.service.is_some() { &l.services } else { &l.tools };
+                rows.iter().find(|p| p.name == w.name).map(|p| if p.is_local() { w.requested.clone() } else { p.resolved.clone() })
+            });
+            let before = match previous {
+                Previous::Current(l) => find(if w.service.is_some() { &l.services } else { &l.tools }),
+                Previous::Older(l) => (if w.service.is_some() { l.service(&w.name) } else { l.tool(&w.name) }).map(|p| p.resolved.clone()),
+                Previous::None => None,
+            };
+            VersionReport {
+                kind: if w.service.is_some() { "service" } else { "tool" },
+                name: w.name.clone(),
+                tool: w.service.clone(),
+                requested: w.requested.clone(),
+                options: ToolOptions::new(),
+                moved_from: before.filter(|b| !b.is_empty() && pinned.as_ref().is_some_and(|p| p != b)),
+                resolved: pinned,
+                origin: r.origin.clone(),
+                backend: None,
+                artifacts: None,
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests;

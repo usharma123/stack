@@ -13,6 +13,8 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 pub const BUNDLE_DIR_VAR: &str = "{{bundle_dir}}";
+/// The checkout's root in a native `[env]` value.
+pub const PROJECT_ROOT_VAR: &str = "{{project_root}}";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Entry<T> {
@@ -370,6 +372,28 @@ fn validate_service_dependencies(out: &Composed) -> Result<()> {
     Ok(())
 }
 
+/// `[env]` as the native runtime uses it: literal text. `{{project_root}}` becomes `root`
+/// (`{{bundle_dir}}` was expanded when each bundle was loaded), and any other `{{`, `{%` or
+/// `{#` is refused, as in task bodies: nothing evaluates templates any more, and a value that
+/// was one must not reach a command with a different meaning. `$` is passed through as is.
+pub(crate) fn literal_env(out: &mut Composed, root: &Path) -> Result<()> {
+    let root = root.to_string_lossy();
+    for (name, e) in out.env.iter_mut() {
+        // Checked before expanding, so that a root spelled with braces is not refused.
+        let rest = e.value.replace(PROJECT_ROOT_VAR, "");
+        if let Some(syntax) = ["{{", "{%", "{#"].into_iter().find(|s| rest.contains(s)) {
+            return Err(StackError::new(
+                "manifest_invalid",
+                format!("env.{name} ({}) contains template syntax `{syntax}`; [env] values are literal text, and only {BUNDLE_DIR_VAR} and {PROJECT_ROOT_VAR} are expanded", e.origin),
+            )
+            .hint(format!("write the value out in full; for a literal pair such as `{{{{`, there is no escape: move the value into a task, which may split it across shell quotes ({})", crate::runtime::task::LITERAL_ALTERNATIVE))
+            .with_detail(json!({ "env": name, "origin": e.origin, "syntax": syntax })));
+        }
+        e.value = e.value.replace(PROJECT_ROOT_VAR, &root);
+    }
+    Ok(())
+}
+
 /// Each task names services that exist, and its body holds no template syntax (see
 /// [`crate::runtime::task::check_body`]): checked on the composed stack, so a bundle's
 /// `{{bundle_dir}}`, expanded when the bundle was loaded, is not refused.
@@ -523,5 +547,25 @@ mod tests {
         symlink(&outside, bundle.join("bin")).unwrap();
         let err = compose(&[loaded], &ProjectManifest::default()).unwrap_err();
         assert_eq!(err.code, "bundle_invalid", "{}", err.message);
+    }
+
+    #[test]
+    fn native_env_values_are_literal_with_the_project_root_expanded() {
+        let env = |pairs: &[(&str, &str)]| {
+            let mut out = Composed::default();
+            for (k, v) in pairs {
+                out.env.insert(k.to_string(), Entry { value: v.to_string(), origin: "project".into() });
+            }
+            out
+        };
+        let mut ok = env(&[("DATA", "{{project_root}}/data"), ("SHELLISH", "$HOME/${X}/{single}")]);
+        literal_env(&mut ok, Path::new("/w/{{odd}}")).unwrap();
+        assert_eq!(ok.env["DATA"].value, "/w/{{odd}}/data");
+        assert_eq!(ok.env["SHELLISH"].value, "$HOME/${X}/{single}");
+        for (value, syntax) in [("{{ config_root }}/x", "{{"), ("{% if a %}b{% endif %}", "{%"), ("a{#b#}", "{#"), ("{{project_root}}{{x}}", "{{")] {
+            let e = literal_env(&mut env(&[("V", value)]), Path::new("/w")).unwrap_err();
+            assert_eq!(e.code, "manifest_invalid", "{value}");
+            assert!(e.message.starts_with("env.V (project) contains template syntax") && e.message.contains(syntax), "{}", e.message);
+        }
     }
 }

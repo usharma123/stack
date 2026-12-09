@@ -8,14 +8,19 @@
 //!   read-only before they appear, found by their receipt and verified against their content
 //!   manifest on request.
 //! - [`task`]: a task's `run` body as the command Stack starts for it, as `mise run` did.
+//! - [`compile`]: `stack compile` and `stack inspect` on `stack.lock` version 4.
+//! - [`env`]: a command's environment, composed in process.
 //!
-//! mise is still the provider: only `stack setup`'s download of mise itself goes through
-//! [`fetch`] and [`archive`] so far, and nothing reads the store yet.
+//! The default path is still the provider: the native one is selected per process
+//! ([`Mode`]), and nothing installs from the store yet.
 
 #[cfg_attr(not(test), allow(dead_code, reason = "the store is its other caller, and nothing calls the store until the native install path lands"))]
 pub(crate) mod archive;
 #[cfg_attr(not(test), allow(dead_code, reason = "nothing outside the runtime resolves tools until native compile lands"))]
 pub(crate) mod catalog;
+pub(crate) mod compile;
+#[cfg_attr(not(test), allow(dead_code, reason = "the session wiring that runs commands natively calls it in a later change"))]
+pub(crate) mod env;
 pub mod fetch;
 #[cfg_attr(not(test), allow(dead_code, reason = "nothing outside the runtime reads or writes a version 4 lock until native compile lands"))]
 pub(crate) mod lock;
@@ -30,6 +35,37 @@ pub mod task;
 pub(crate) mod testutil;
 
 use std::path::PathBuf;
+
+// TEMPORARY: deleted at the 0.2.0 cutover, when the native runtime is the only one.
+/// Which runtime resolves, locks and installs tools: chosen once by the CLI and MCP entry
+/// points ([`Mode::from_env`]) and passed to library code as a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Mode {
+    /// The default path, unchanged.
+    #[default]
+    Default,
+    /// Stack's own catalog, `stack.lock` version 4 and the store.
+    Native,
+}
+
+impl Mode {
+    /// The process's choice: `STACK_RUNTIME` unset or empty is [`Mode::Default`], exactly
+    /// `native` is [`Mode::Native`], and anything else is a `usage` error rather than a silent
+    /// fallback.
+    pub fn from_env() -> crate::error::Result<Mode> {
+        Mode::parse(std::env::var_os("STACK_RUNTIME").as_deref())
+    }
+
+    /// [`Mode::from_env`] for a given value.
+    pub fn parse(value: Option<&std::ffi::OsStr>) -> crate::error::Result<Mode> {
+        match value {
+            None => Ok(Mode::Default),
+            Some(v) if v.is_empty() => Ok(Mode::Default),
+            Some(v) if v == "native" => Ok(Mode::Native),
+            Some(v) => Err(crate::error::StackError::new("usage", format!("STACK_RUNTIME={} is not a runtime Stack has; leave it unset", v.to_string_lossy()))),
+        }
+    }
+}
 
 /// Stack's data directory: `$STACK_DATA_DIR`, else `$XDG_DATA_HOME/stack`, else
 /// `~/.local/share/stack`. `stack setup`'s binaries go in its `bin`, the store in its `store`.
