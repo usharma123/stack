@@ -22,7 +22,10 @@
 //!   hand-written lock: `stack compile` writes one offline.
 //! - [`Sandbox::assert_untouched`]: no `mise` or `pitchfork` ran, and none of the default
 //!   path's files (`mise.toml`, `mise.lock`, `.stack/provider-config`, `*.provider-env.json`,
-//!   ...) exist anywhere in the sandbox. Call it at the end of every native scenario.
+//!   ...) exist anywhere in the sandbox. Call it at the end of every native scenario. It also
+//!   rejects `.mise-daemon-version`: the native supervisor is to write `.stack-daemon-version`
+//!   for presets instead (a change in progress), so a native test that trips on it has found a
+//!   preset still writing the default path's file.
 //! - [`Runtime`] and [`both_runtimes!`]: run one scenario function as two tests, one per
 //!   runtime, while the default path is still the default.
 //!
@@ -51,7 +54,9 @@
 //!    (`http://127.0.0.1:5432` is withheld as `http://unverified.stack.invalid:5432/`). A real
 //!    difference in behaviour is not ported: keep the test on the default path and record the
 //!    difference in a comment.
-//! 5. A host outside `stack::artifacts::DEFAULT_PLATFORMS` (macOS x64, musl Linux) needs
+//! 5. Artifact tests need a debug build: only a debug build reads `STACK_TEST_ARTIFACT_ORIGIN`,
+//!    and a release build fetches the lock's own `https://fixture.invalid/...` URLs.
+//! 6. A host outside `stack::artifacts::DEFAULT_PLATFORMS` (macOS x64, musl Linux) needs
 //!    `[lock] platforms` listing it: prepend [`lock_table`] to the native `stack.toml`.
 //!
 //! Ported examples: `tests/task_services.rs` (rendered endpoints, tools pinned for a refused
@@ -83,7 +88,7 @@ use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use tempfile::TempDir;
@@ -426,6 +431,8 @@ pub fn sha256(bytes: &[u8]) -> String {
 pub struct ArtifactServer {
     pub port: u16,
     served: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
 }
 
 impl ArtifactServer {
@@ -435,13 +442,19 @@ impl ArtifactServer {
         let port = listener.local_addr().unwrap().port();
         let served = Arc::new(AtomicUsize::new(0));
         let count = served.clone();
-        thread::spawn(move || {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = stop.clone();
+        // The listener lives in the thread: it closes when the thread ends.
+        let thread = thread::spawn(move || {
             for stream in listener.incoming().flatten() {
+                if stopping.load(Ordering::SeqCst) {
+                    return;
+                }
                 count.fetch_add(1, Ordering::SeqCst);
                 let _ = answer(stream, &files);
             }
         });
-        ArtifactServer { port, served }
+        ArtifactServer { port, served, stop, thread: Some(thread) }
     }
 
     /// `http://127.0.0.1:<port>`, as `STACK_TEST_ARTIFACT_ORIGIN` takes it.
@@ -452,6 +465,18 @@ impl ArtifactServer {
     /// Requests answered so far.
     pub fn served(&self) -> usize {
         self.served.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for ArtifactServer {
+    /// Stops the thread and closes the listener: the port refuses connections afterwards.
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        // Wake the blocked `accept`; the thread sees `stop` and returns.
+        let _ = TcpStream::connect(("127.0.0.1", self.port));
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -614,15 +639,25 @@ impl Sandbox {
         listed.flatten().map(|e| e.path()).filter(|p| !p.file_name().unwrap().to_string_lossy().starts_with('.')).collect()
     }
 
-    /// What the sentinels logged: one line per `mise` or `pitchfork` run.
+    /// What the sentinels logged, as bytes: one line per `mise` or `pitchfork` run. Empty when
+    /// nothing ran; any read error but "not found" panics.
+    pub fn sentinel_bytes(&self) -> Vec<u8> {
+        match fs::read(self.work.join("sentinel.log")) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => panic!("the sentinel log cannot be read: {e}"),
+        }
+    }
+
+    /// [`Sandbox::sentinel_bytes`] as text, any byte that is not UTF-8 replaced.
     pub fn sentinel_log(&self) -> String {
-        fs::read_to_string(self.work.join("sentinel.log")).unwrap_or_default()
+        String::from_utf8_lossy(&self.sentinel_bytes()).into_owned()
     }
 
     /// No provider ran, and nothing of the default path's was written anywhere in the sandbox.
     pub fn assert_untouched(&self) {
-        let log = self.sentinel_log();
-        assert!(log.is_empty(), "a provider ran: {log}");
+        let log = self.sentinel_bytes();
+        assert!(log.is_empty(), "a provider ran: {}", String::from_utf8_lossy(&log));
         let mut found = Vec::new();
         walk(&self.work, &mut |path| {
             let name = path.file_name().unwrap_or_default().to_string_lossy();

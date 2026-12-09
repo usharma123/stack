@@ -59,10 +59,14 @@ fn write_exe(path: &Path, text: &str) {
 }
 
 fn git(dir: &Path, args: &[&str]) {
+    // No global or system configuration and no hooks: nothing of the developer's runs or
+    // writes outside the fixture.
     let out = Command::new("git")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .arg("-C")
         .arg(dir)
-        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "init.defaultBranch=main"])
+        .args(["-c", "core.hooksPath=/dev/null", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "init.defaultBranch=main"])
         .args(args)
         .output()
         .unwrap();
@@ -535,6 +539,7 @@ fn mcp_exposes_snapshots_and_init_options(runtime: Runtime) {
         json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"stack_snapshot_list","arguments":{"dir":repo}}}),
         json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"stack_up","arguments":{"dir":repo,"no_init":true,"reinit":["db"]}}}),
         json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"stack_snapshot_restore","arguments":{"dir":repo,"name":"none"}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"stack_compile","arguments":{"dir":repo}}}),
     ];
     let input: String = calls.iter().map(|c| format!("{c}\n")).collect();
     let mut child = f.command(&repo, &["mcp"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
@@ -551,6 +556,16 @@ fn mcp_exposes_snapshots_and_init_options(runtime: Runtime) {
     assert_eq!(by_id(2)["structuredContent"]["data"]["project"]["kind"], "git");
     assert_eq!(by_id(3)["structuredContent"]["error"]["code"], "usage");
     assert_eq!(by_id(4)["structuredContent"]["error"]["code"], "snapshot_not_found");
+    // The session runs on the runtime the variant names: only native compile refuses the
+    // `postgres` preset, so a lost `STACK_RUNTIME` fails here.
+    let compiled = by_id(5)["structuredContent"].clone();
+    if runtime.is_native() {
+        assert_eq!(compiled["error"]["code"], "tool_unsupported", "{compiled}");
+        assert_eq!(compiled["error"]["details"][0]["preset"], "postgres", "{compiled}");
+    } else {
+        assert_eq!(compiled["ok"], true, "{compiled}");
+        assert_ne!(compiled["data"]["provider"], "native", "{compiled}");
+    }
     f.assert_untouched();
 }
 

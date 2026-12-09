@@ -71,3 +71,27 @@ fn a_stack_without_pinned_tools_compiles_offline_and_the_tripwire_notices_a_prov
     let tripped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sandbox.assert_untouched()));
     assert!(tripped.is_err(), "assert_untouched missed a provider run");
 }
+
+/// A provider run whose arguments are not UTF-8 still trips the tripwire.
+#[test]
+fn the_tripwire_notices_a_provider_run_whose_arguments_are_not_utf8() {
+    let sandbox = Sandbox::new();
+    let app = sandbox.work().join("app");
+    fs::create_dir(&app).unwrap();
+    fs::write(app.join("stack.toml"), "").unwrap();
+    sandbox.ok_at(&app, &["--json", "compile"]);
+    let out = sandbox.command_at(&app, &["exec", "--", "sh", "-c", "mise \"$(printf '\\377')\""]).output().unwrap();
+    assert!(!out.status.success());
+    let tripped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sandbox.assert_untouched()));
+    assert!(tripped.is_err(), "assert_untouched missed a provider run with a non-UTF-8 argument");
+}
+
+/// Dropping the sandbox stops its artifact server: the port refuses connections.
+#[test]
+fn a_dropped_sandbox_stops_serving() {
+    let sandbox = Sandbox::serving(vec![Tool::artifact("demo", "1.0.0", Payload::tar_gz("demo", &say("demo")))]);
+    let port = sandbox.server().port;
+    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok(), "the server answers while the sandbox lives");
+    drop(sandbox);
+    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err(), "port {port} still accepts connections");
+}

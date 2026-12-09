@@ -192,10 +192,15 @@ impl Fixture {
     /// service unverified.
     fn up(&self, services: &[&str]) -> BTreeMap<String, TcpListener> {
         let ports: Vec<(String, u16)> = services.iter().map(|s| (s.to_string(), self.port(s))).collect();
-        let up = self.command(&["up", "--json"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let mut up = self.command(&["up", "--json"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         let mut listeners = BTreeMap::new();
         let deadline = Instant::now() + Duration::from_secs(60);
         while listeners.len() < ports.len() {
+            // `up` failing (a port conflict, say) fails the test at once, with its error.
+            if up.try_wait().unwrap().is_some_and(|status| !status.success()) {
+                let out = up.wait_with_output().unwrap();
+                panic!("stack up failed: {} {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            }
             assert!(Instant::now() < deadline, "services never started: {listeners:?}");
             for (service, port) in &ports {
                 if !listeners.contains_key(service) && self.root.join(format!("started-{service}")).exists() {
@@ -585,19 +590,20 @@ fn an_unverified_service_keeps_no_endpoint_named_after_it_or_on_any_port_it_owns
 
 /// A value names a port only as a whole number: `db` on 2412 down does not withhold `api` on
 /// 24123, and a keyword DSN's `port=2412` is withheld with `db`. Natively the two URLs are the
-/// ones Stack renders.
+/// ones Stack renders, and the ports are 2416 and 24167: the two variants run at once.
 fn a_port_is_matched_only_as_a_whole_number(runtime: Runtime) {
+    let (db_port, api_port) = if runtime.is_native() { (2416, 24167) } else { (2412, 24123) };
     let fixture = Fixture::new(
         runtime,
         "[bundle]\nname='test'\n",
         &format!(
-            "[services.db]\nrun='''{}'''\nport=2412\n[services.api]\nrun='''{}'''\nport=24123\n[tasks.t]\nrun='''{PRINT_ALL}'''\nservices=['api']\n",
+            "[services.db]\nrun='''{}'''\nport={db_port}\n[services.api]\nrun='''{}'''\nport={api_port}\n[tasks.t]\nrun='''{PRINT_ALL}'''\nservices=['api']\n",
             sleeper("db"),
             sleeper("api"),
         ),
     );
-    let (api, db) = (fixture.url(24123), fixture.url(2412));
-    let mut env = vec![("OTHER_DSN", "host=127.0.0.1 port=2412 dbname=app".to_string())];
+    let (api, db) = (fixture.url(api_port), fixture.url(db_port));
+    let mut env = vec![("OTHER_DSN", format!("host=127.0.0.1 port={db_port} dbname=app"))];
     if !fixture.native() {
         env.extend([("API_URL", api.clone()), ("DB_URL", db.clone())]);
     }
