@@ -34,12 +34,14 @@
 //! A ZIP archive is read from its central directory, after the reader has checked that every
 //! local header agrees with its central entry, that no entries overlap or hide between listed
 //! ones and that no name is listed twice (a reader that saw only one of two would unpack a
-//! different tree); data before the first entry is refused. Entries are `Stored` or `Deflated`
+//! different tree); data before the first local header is refused. Entries are `Stored` or `Deflated`
 //! and never encrypted. Names are checked as raw bytes: a NUL or a backslash is refused. An
 //! entry's type comes from the Unix mode in its external attributes: a directory, a regular file
 //! (executable when any `0o111` bit is set) or a symbolic link (its target is its body, at most
-//! [`MAX_METADATA`] bytes); any other type is refused. An entry with no Unix type (a DOS-made
-//! archive) is a directory if its name ends in `/` and a regular file otherwise. Each body must
+//! [`MAX_METADATA`] bytes); any other type is refused. An entry whose name ends in `/` is a
+//! directory whatever its mode (DOS-made archives mark directories by name, and the reader gives
+//! their entries a regular-file mode unless the DOS directory attribute is set); one with no
+//! mode at all is a regular file. Each body must
 //! be exactly as long as its central entry says, and counts against [`Limits`] as a tar body
 //! does.
 //!
@@ -329,13 +331,20 @@ impl Extractor {
     fn add_zip(&mut self, src: impl Read + Seek, unpack: &Unpack) -> Result<(), Error> {
         let include = includes(unpack)?;
         let mut zip = zip::ZipArchive::new(src).map_err(zip_error)?;
-        if zip.offset() != 0 {
-            return refused(format!("archive has {} bytes before its first entry", zip.offset()));
-        }
         // Names listed twice (the reader keeps one of them), local headers that disagree with
         // the central directory, overlapping entries and entries hidden between listed ones:
         // each lets another reader see a different archive in the same bytes.
         zip.validate_header_consistency().map_err(zip_error)?;
+        // Nothing before the first entry, measured in the file itself: `header_start` is where a
+        // local header physically is, whether the archive's own offsets count a preamble (a
+        // shifted archive, `offset()` above zero) or include it (`offset()` zero).
+        let mut first = if zip.len() == 0 { zip.offset() } else { u64::MAX };
+        for index in 0..zip.len() {
+            first = first.min(zip.by_index_data(index).map_err(zip_error)?.header_start());
+        }
+        if first != 0 {
+            return refused(format!("archive has {first} bytes before its first entry"));
+        }
         for index in 0..zip.len() {
             self.count_entry()?;
             let (raw, method, encrypted, size, mode) = {
@@ -358,19 +367,19 @@ impl Extractor {
             let Some(rel) = relative(name) else {
                 return refused(format!("entry {} is absolute or climbs out with ..", shown(name)));
             };
-            let slash = raw.ends_with(b"/");
+            // The reader turns DOS attributes into a Unix mode before this sees them (the
+            // directory attribute into a directory type, anything else into a regular file), so
+            // the mode is a Unix mode or none at all. A directory is an entry whose mode says so
+            // or whose name ends in `/`; anything else is what its mode says, a regular file if
+            // it has none.
             let mode = mode.unwrap_or(0);
             let kind = match mode & 0o170000 {
+                _ if raw.ends_with(b"/") => ZipKind::Dir,
                 0o040000 => ZipKind::Dir,
-                0o100000 => ZipKind::File,
+                0o100000 | 0 => ZipKind::File,
                 0o120000 => ZipKind::Symlink,
-                0 if slash => ZipKind::Dir,
-                0 => ZipKind::File,
                 other => return refused(format!("entry {} has file type {other:o}, which a tool archive may not hold", shown(name))),
             };
-            if slash && kind != ZipKind::Dir {
-                return refused(format!("entry {} ends in / but is not a directory", shown(name)));
-            }
             if kind == ZipKind::Dir && size != 0 {
                 return refused(format!("directory {} has {size} bytes of content", shown(name)));
             }

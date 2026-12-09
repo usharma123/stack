@@ -535,20 +535,26 @@ struct Z<'a> {
     encrypted: bool,
     /// An uncompressed size other than the body's.
     size: Option<u32>,
+    /// MS-DOS attributes (0x10 directory, 0x20 archive) for an entry made on DOS, in place of
+    /// `mode`.
+    dos: Option<u8>,
 }
 
 impl<'a> Z<'a> {
     fn file(name: &'a str, mode: u32, body: &'a [u8]) -> Self {
-        Z { name: name.as_bytes(), mode: Some(0o100000 | mode), body, deflate: true, method: None, encrypted: false, size: None }
+        Z { name: name.as_bytes(), mode: Some(0o100000 | mode), body, deflate: true, method: None, encrypted: false, size: None, dos: None }
     }
     fn dir(name: &'a str) -> Self {
-        Z { name: name.as_bytes(), mode: Some(0o040755), body: b"", deflate: false, method: None, encrypted: false, size: None }
+        Z { name: name.as_bytes(), mode: Some(0o040755), body: b"", deflate: false, method: None, encrypted: false, size: None, dos: None }
     }
     fn link(name: &'a str, target: &'a str) -> Self {
-        Z { name: name.as_bytes(), mode: Some(0o120777), body: target.as_bytes(), deflate: false, method: None, encrypted: false, size: None }
+        Z { name: name.as_bytes(), mode: Some(0o120777), body: target.as_bytes(), deflate: false, method: None, encrypted: false, size: None, dos: None }
+    }
+    fn dos(name: &'a str, attributes: u8) -> Self {
+        Z { dos: Some(attributes), ..Z::raw(name.as_bytes(), None, b"") }
     }
     fn raw(name: &'a [u8], mode: Option<u32>, body: &'a [u8]) -> Self {
-        Z { name, mode, body, deflate: false, method: None, encrypted: false, size: None }
+        Z { name, mode, body, deflate: false, method: None, encrypted: false, size: None, dos: None }
     }
 }
 
@@ -566,7 +572,13 @@ fn crc32(bytes: &[u8]) -> u32 {
 /// A ZIP archive of `entries`: local headers and bodies, then the central directory, local and
 /// central headers agreeing.
 fn zip_bytes(entries: &[Z]) -> Vec<u8> {
-    let mut out = Vec::new();
+    zip_bytes_after(b"", entries)
+}
+
+/// [`zip_bytes`] after `preamble`, every offset counted from the start of the file (the
+/// preamble included), as a self-extracting archive writes them.
+fn zip_bytes_after(preamble: &[u8], entries: &[Z]) -> Vec<u8> {
+    let mut out = preamble.to_vec();
     let mut central = Vec::new();
     for e in entries {
         let data = if e.deflate {
@@ -604,7 +616,11 @@ fn zip_bytes(entries: &[Z]) -> Vec<u8> {
         central.extend_from_slice(&0u16.to_le_bytes()); // comment
         central.extend_from_slice(&0u16.to_le_bytes()); // disk
         central.extend_from_slice(&0u16.to_le_bytes()); // internal attributes
-        central.extend_from_slice(&(e.mode.unwrap_or(0) << 16).to_le_bytes());
+        let external = match e.dos {
+            Some(attributes) => u32::from(attributes),
+            None => e.mode.unwrap_or(0) << 16,
+        };
+        central.extend_from_slice(&external.to_le_bytes());
         central.extend_from_slice(&offset.to_le_bytes());
         central.extend_from_slice(e.name);
     }
@@ -712,7 +728,10 @@ fn zip_entry_types_other_than_files_directories_and_links_are_refused() {
         assert!(fs::symlink_metadata(dir.path().join(name)).is_err());
     }
     zip_refused(&[Z::raw(b"d/", Some(0o040755), b"payload")], "bytes of content");
-    zip_refused(&[Z::raw(b"f/", Some(0o100644), b"")], "is not a directory");
+    // A name ending in `/` is a directory whatever its mode says.
+    let (dir, result) = extract_zip(&[Z::raw(b"f/", Some(0o100644), b"")]);
+    result.unwrap();
+    assert!(dir.path().join("f").is_dir());
 }
 
 #[test]
@@ -777,12 +796,36 @@ fn a_zip_another_reader_could_read_differently_is_refused() {
     // A name listed twice: the reader keeps only one of them.
     let (_dir, result) = extract_zip(&[Z::file("twice", 0o644, b"a"), Z::file("twice", 0o644, b"b")]);
     assert!(matches!(result, Err(Error::Refused(ref why)) if why.contains("duplicate file names")), "{result:?}");
-    // Bytes before the first entry.
+    // Bytes before the first entry: offsets that leave the preamble out (the reader finds the
+    // shift), and offsets that count it (no shift: only where the first header is shows it).
     let mut prefixed = b"#!/bin/sh\nexit 0\n".to_vec();
     prefixed.extend(zip_bytes(&[Z::file("f", 0o644, b"x")]));
     let (_dir, result) = extract_zip_bytes(prefixed, &zip_unpack(0, &[]), Limits::default());
-    assert!(matches!(result, Err(Error::Refused(ref why)) if why.contains("before its first entry")), "{result:?}");
+    assert!(matches!(result, Err(Error::Refused(ref why)) if why.contains("17 bytes before its first entry")), "{result:?}");
+    let counted = zip_bytes_after(b"#!/bin/sh\nexit 0\n", &[Z::file("f", 0o644, b"x")]);
+    assert_eq!(zip::ZipArchive::new(Cursor::new(counted.clone())).unwrap().offset(), 0, "the shape the offset alone misses");
+    let (_dir, result) = extract_zip_bytes(counted, &zip_unpack(0, &[]), Limits::default());
+    assert!(matches!(result, Err(Error::Refused(ref why)) if why.contains("17 bytes before its first entry")), "{result:?}");
     // Not a ZIP archive at all.
     let (_dir, result) = extract_zip_bytes(b"not a zip".to_vec(), &zip_unpack(0, &[]), Limits::default());
     assert!(matches!(result, Err(Error::Refused(ref why)) if why.contains("not a ZIP archive")), "{result:?}");
+}
+
+#[test]
+fn dos_made_zip_entries_are_directories_by_attribute_or_by_name() {
+    let (dir, result) = extract_zip(&[
+        // The DOS directory attribute, with and without the trailing slash.
+        Z::dos("docs/", 0x10),
+        Z::dos("more", 0x10),
+        // Only the archive attribute: the reader calls it a regular file, its name a directory.
+        Z::dos("plain/", 0x20),
+        // A file: the archive attribute and no slash, written without executable bits.
+        Z { body: b"text", ..Z::dos("plain/readme", 0x20) },
+    ]);
+    result.unwrap();
+    for name in ["docs", "more", "plain"] {
+        assert!(fs::symlink_metadata(dir.path().join(name)).unwrap().is_dir(), "{name}");
+    }
+    assert_eq!(fs::read(dir.path().join("plain/readme")).unwrap(), b"text");
+    assert_eq!(mode(&dir.path().join("plain/readme")), 0o644);
 }

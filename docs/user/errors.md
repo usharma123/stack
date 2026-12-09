@@ -101,6 +101,7 @@ filled in. `stack errors --json` (MCP: `stack_errors`) returns this table.
 | `stop_failed` | The supervisor could not stop a service. | Retry `stack down`; details carry the supervisor's output. | yes | - |
 | `stop_unconfirmed` | Services did not stop in time, or a command Stack started for the checkout is still running. | Retry `stack down` (or `stack restart`); details list the processes still alive. A detail with kind "command" is a command Stack started and never stops: wait for it or end it first. | yes | - |
 | `store_failed` | Stack could not download, unpack or publish a tool in its store. | Check the error message and network access, then run `stack install` again. | yes | - |
+| `store_refused` | A tool's archive or its lock entry breaks a store rule, so Stack did not install it. | Read the message; fix the entry it names, or pin another release with `stack compile --update`. | no | - |
 | `tag_exists` | The OCI tag already points to different content. | Publish a new tag, or pass --force to move this one. | no | - |
 | `tar_unavailable` | tar is not installed or cannot run. | Install tar (git bundle sources need it), then retry; `stack doctor` checks it. | no | `stack doctor` |
 | `timed_out` | The call did not finish within its deadline. | Raise the timeout if the work needs longer; for `up`/`restart` check `stack status` first, since services may still be starting; for captured `exec`/`run` timeouts after command start, check `details[0].cleanup` if cleanup was not confirmed. | yes | `stack status` |

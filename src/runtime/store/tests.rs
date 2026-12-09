@@ -308,7 +308,7 @@ fn a_refused_archive_or_a_missing_bin_publishes_nothing() {
     let hostile = builder.into_inner().unwrap().finish().unwrap();
     let fixture = serve(ok(&hostile));
     let err = store(root.path()).install(&lock_row(vec![artifact(format!("http://{}/a.tar.gz", fixture.addr), &hostile)]), Check::Lookup).unwrap_err();
-    assert_eq!(err.code, "store_failed", "{err:?}");
+    assert_eq!(err.code, "store_refused", "{err:?}");
     assert!(err.message.contains("absolute target"), "{}", err.message);
 
     let body = tool_archive("nobin");
@@ -764,7 +764,7 @@ fn a_receipt_that_would_be_over_the_limit_is_not_written() {
     let mut a = artifact(format!("http://{}/demo.tar.gz", fixture.addr), &body);
     a.include = std::iter::once("bin".to_string()).chain((0..2000).map(|i| format!("{i}/{}", "x".repeat(600)))).collect();
     let err = store(root.path()).install(&lock_row(vec![a]), Check::Lookup).unwrap_err();
-    assert_eq!(err.code, "store_failed", "{err:?}");
+    assert_eq!(err.code, "store_refused", "{err:?}");
     assert!(err.message.contains("its receipt would be") && err.message.contains("more than the 1048576"), "{}", err.message);
     assert!(listing_unlocked(&root.path().join("demo/1.0.0")).is_empty());
     cleanup(root);
@@ -927,7 +927,7 @@ fn requests_with_unsafe_names_are_refused() {
         let mut req = base.clone();
         change(&mut req);
         let err = store.entry_dir(&req).unwrap_err();
-        assert_eq!(err.code, "store_failed", "{label}: {err:?}");
+        assert_eq!(err.code, "store_refused", "{label}: {err:?}");
     }
 }
 
@@ -1472,7 +1472,7 @@ fn every_bin_must_lead_to_a_directory() {
     for (bad, parent) in [("bin/tool", "bin"), ("bin/alias", "bin")] {
         req.bin = vec![bad.into()];
         let err = store(root.path()).install(&req, Check::Lookup).unwrap_err();
-        assert_eq!(err.code, "store_failed", "{bad}: {err:?}");
+        assert_eq!(err.code, "store_refused", "{bad}: {err:?}");
         assert!(err.message.contains(&format!("bin {bad:?} is a file")), "{bad}: {}", err.message);
         assert_eq!(err.hint.as_deref(), Some(format!("name the directory that holds it in bin, such as {parent:?}").as_str()));
         assert!(scratch(root.path()).is_empty() && listing_unlocked(&root.path().join("demo/1.0.0")).is_empty(), "{bad}");
@@ -1536,7 +1536,7 @@ fn artifacts_of_one_entry_share_directories_only_whatever_their_order() {
     for artifacts in [vec![a.clone(), c.clone()], vec![c.clone(), a.clone()]] {
         let root = tempfile::tempdir().unwrap();
         let err = store(root.path()).install(&lock_row(artifacts), Check::Lookup).unwrap_err();
-        assert_eq!(err.code, "store_failed", "{err:?}");
+        assert_eq!(err.code, "store_refused", "{err:?}");
         assert!(err.message.contains("replaces an entry already extracted"), "{}", err.message);
         assert!(scratch(root.path()).is_empty() && listing_unlocked(&root.path().join("demo/1.0.0")).is_empty());
         cleanup(root);
@@ -1549,8 +1549,37 @@ fn artifacts_of_one_entry_share_directories_only_whatever_their_order() {
     for artifacts in [vec![a.clone(), d.clone()], vec![d.clone(), a.clone()]] {
         let root = tempfile::tempdir().unwrap();
         let err = store(root.path()).install(&lock_row(artifacts), Check::Lookup).unwrap_err();
-        assert_eq!(err.code, "store_failed", "{err:?}");
+        assert_eq!(err.code, "store_refused", "{err:?}");
         assert!(err.message.contains("from the same archive"), "{}", err.message);
         cleanup(root);
     }
+}
+
+#[test]
+fn deterministic_store_refusals_are_not_retryable() {
+    let root = tempfile::tempdir().unwrap();
+    // A refused archive (a link out of the tree) and a bin that is a file.
+    let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()));
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(tar::EntryType::Symlink);
+    header.set_size(0);
+    header.set_mode(0o777);
+    builder.append_link(&mut header, "pkg/bin/sh", "/bin/sh").unwrap();
+    let hostile = builder.into_inner().unwrap().finish().unwrap();
+    let body = tool_archive("retry");
+    let (f1, f2) = (serve(ok(&hostile)), serve(ok(&body)));
+    let refused_archive = lock_row(vec![artifact(format!("http://{}/a.tar.gz", f1.addr), &hostile)]);
+    let mut file_bin = lock_row(vec![artifact(format!("http://{}/demo.tar.gz", f2.addr), &body)]);
+    file_bin.bin = vec!["bin/tool".into()];
+    for (label, req) in [("refused archive", refused_archive), ("bin is a file", file_bin)] {
+        let err = store(root.path()).install(&req, Check::Lookup).unwrap_err();
+        let value = serde_json::to_value(&err).unwrap();
+        assert_eq!((value["code"].as_str(), value["retryable"].as_bool()), (Some("store_refused"), Some(false)), "{label}: {value}");
+    }
+    // A transport failure stays retryable.
+    let gone = serve(b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec());
+    let err = store(root.path()).install(&lock_row(vec![artifact(format!("http://{}/a.tar.gz", gone.addr), b"x")]), Check::Lookup).unwrap_err();
+    let value = serde_json::to_value(&err).unwrap();
+    assert_eq!((value["code"].as_str(), value["retryable"].as_bool()), (Some("store_failed"), Some(true)), "{value}");
+    cleanup(root);
 }

@@ -328,7 +328,7 @@ impl Store {
     }
 
     fn plan<'a>(&self, req: &'a Request) -> Result<Plan<'a>> {
-        let invalid = |why: String| StackError::new("store_failed", format!("cannot install {} {}: {why}", req.tool, req.version));
+        let invalid = |why: String| StackError::new("store_refused", format!("cannot install {} {}: {why}", req.tool, req.version));
         for (what, value) in [("tool name", &req.tool), ("version", &req.version), ("platform", &req.platform)] {
             if !component(value) {
                 return Err(invalid(format!("{what} {value:?} is not a plain name (letters, digits, `.`, `_`, `+`, `-`, not starting with `.`)")));
@@ -470,7 +470,9 @@ impl Store {
     /// and receipt, and renames it to the entry's name.
     fn build(&self, plan: &Plan, stage: &Path) -> Result<Receipt> {
         let req = plan.req;
-        let failed = |why: String| StackError::new("store_failed", format!("cannot install {} {}: {why}", req.tool, req.version));
+        // What the artifacts unpack to breaks a store rule: the same lock entry fails the same
+        // way every time.
+        let refused = |why: String| StackError::new("store_refused", format!("cannot install {} {}: {why}", req.tool, req.version));
         let tmp = self.root.join(TMP);
         let mut extractor = Extractor::new(stage, self.limits);
         for a in &plan.identity.artifacts {
@@ -482,17 +484,17 @@ impl Store {
         extractor.finish().map_err(|e| unpack_error(req, None, e))?;
         for name in [RECEIPT, MANIFEST] {
             if fs::symlink_metadata(stage.join(name)).is_ok() {
-                return Err(failed(format!("an artifact holds {name}, which the store writes")));
+                return Err(refused(format!("an artifact holds {name}, which the store writes")));
             }
         }
         for b in &req.bin {
             let Ok(found) = archive::resolve(stage, Path::new(b)) else {
-                return Err(failed(format!("bin {b:?} is not in what its artifacts unpack")));
+                return Err(refused(format!("bin {b:?} is not in what its artifacts unpack")));
             };
             // `resolve` checked every step: what it reached is no link.
             if !fs::symlink_metadata(stage.join(&found)).is_ok_and(|m| m.is_dir()) {
                 let parent = Path::new(b).parent().filter(|p| !p.as_os_str().is_empty()).map_or_else(|| ".".to_string(), |p| p.display().to_string());
-                return Err(failed(format!("bin {b:?} is a file, and a PATH entry must be a directory"))
+                return Err(refused(format!("bin {b:?} is a file, and a PATH entry must be a directory"))
                     .hint(format!("name the directory that holds it in bin, such as {parent:?}")));
             }
         }
@@ -500,7 +502,7 @@ impl Store {
         let limit = self.manifest_limit;
         let manifest = match manifest(stage, limit) {
             Ok(manifest) => manifest,
-            Err(ManifestError::TooLarge) => return Err(failed(format!("its manifest would be more than the {limit} bytes a store entry may have"))),
+            Err(ManifestError::TooLarge) => return Err(refused(format!("its manifest would be more than the {limit} bytes a store entry may have"))),
             Err(ManifestError::Io(e)) => return Err(io_error(stage.display(), e)),
         };
         let sha256 = write_manifest(&stage.join(MANIFEST), &manifest).map_err(|e| io_error(stage.join(MANIFEST).display(), e))?;
@@ -510,10 +512,10 @@ impl Store {
             identity: plan.identity.clone(),
             manifest: ManifestRef { sha256, size: manifest.bytes, entries: manifest.lines.len() as u64 },
         };
-        let mut text = serde_json::to_vec_pretty(&receipt).map_err(|e| failed(format!("cannot write its receipt: {e}")))?;
+        let mut text = serde_json::to_vec_pretty(&receipt).map_err(|e| StackError::new("store_failed", format!("cannot install {} {}: cannot write its receipt: {e}", req.tool, req.version)))?;
         text.push(b'\n');
         if text.len() as u64 > MAX_RECEIPT {
-            return Err(failed(format!("its receipt would be {} bytes, more than the {MAX_RECEIPT} a store entry may have", text.len())));
+            return Err(refused(format!("its receipt would be {} bytes, more than the {MAX_RECEIPT} a store entry may have", text.len())));
         }
         // Flushed to stable storage, and with it everything written before.
         write_sealed(&stage.join(RECEIPT), &text).map_err(|e| io_error(stage.join(RECEIPT).display(), e))?;
@@ -801,7 +803,7 @@ fn download_error(req: &Request, a: &Artifact, e: fetch::Error) -> StackError {
 fn unpack_error(req: &Request, a: Option<&Artifact>, e: archive::Error) -> StackError {
     let what = a.map_or_else(|| format!("{} {}", req.tool, req.version), |a| format!("{} for {} {}", a.url, req.tool, req.version));
     match e {
-        archive::Error::Refused(why) => StackError::new("store_failed", format!("refused to unpack {what}: {why}")),
+        archive::Error::Refused(why) => StackError::new("store_refused", format!("refused to unpack {what}: {why}")),
         archive::Error::Io(e) => io_error(format!("unpacking {what}"), e),
     }
 }
