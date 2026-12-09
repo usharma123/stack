@@ -1,0 +1,29 @@
+# The names harness.sh treats as mise, Pitchfork or provider files, one per line:
+#   name <glob>   `find -name`: the last component of a file or directory
+#   path <glob>   `find -path`: the whole path, for names that only mean a provider somewhere
+# matched against everything under the work directory after the run. A
+# directory named `mise` or `pitchfork` covers .config/mise, .local/share/mise,
+# .local/state/mise, .cache/mise, Library/Caches/mise and the like. Exact names only: an
+# ordinary file such as promises.js must not match. A scenario that plants one of these on
+# purpose declares it with `tripwire-fixture <path>`.
+name mise
+name pitchfork
+name mise.toml
+name mise.local.toml
+name mise.*.toml
+name .mise.toml
+name .mise.*.toml
+name mise.lock
+name mise.*.lock
+name .mise.lock
+name .mise-daemon-version
+name pitchfork.toml
+name pitchfork.local.toml
+name pitchfork.*.toml
+name .pitchfork.toml
+name .pitchfork.*.toml
+# Stack's own provider caches and switches (src/provider/env_cache.rs, src/setup.rs).
+name mise-version.json
+name *.provider-env.json
+name mise.first
+path */.stack/provider-config
