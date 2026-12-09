@@ -2,28 +2,50 @@
 import { spawn } from 'node:child_process';
 
 // spawnSync's result, without blocking the event loop, so independent tests in one file can wait
-// on their children at once: { pid, status, signal, stdout, stderr, error }. `timeout` and
-// `killSignal` behave as spawnSync's (SIGTERM by default); stdin is a pipe given `input` (or
-// nothing), as spawnSync's is.
-export function run(command, args, { input, timeout, killSignal = 'SIGTERM', ...options } = {}) {
+// on their children at once: { pid, status, signal, stdout, stderr, error }. `timeout`,
+// `killSignal` (SIGTERM by default) and `maxBuffer` (1 MiB by default) behave as spawnSync's: a
+// child past either is killed and the result carries ETIMEDOUT or ENOBUFS. Like spawnSync, a
+// killed child is reported when it exits, not when the last descendant holding its output
+// closes it. stdin is a pipe given `input` (or nothing), as spawnSync's is.
+export function run(command, args, { input, timeout, killSignal = 'SIGTERM', maxBuffer = 1024 * 1024, ...options } = {}) {
   return new Promise(resolve => {
     const child = spawn(command, args, { ...options, stdio: 'pipe' });
     let stdout = '';
     let stderr = '';
     let error;
-    child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk; });
-    child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
-    const timer = timeout ? setTimeout(() => { error = Object.assign(new Error(`spawn ${command} ETIMEDOUT`), { code: 'ETIMEDOUT' }); child.kill(killSignal); }, timeout) : undefined;
+    let bytes = 0;
+    let done = false;
+    let timer;
+    const finish = (status, signal) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      child.stdout.destroy();
+      child.stderr.destroy();
+      resolve({ pid: child.pid, status, signal, stdout, stderr, error });
+    };
+    const stop = code => {
+      if (error) return;
+      error = Object.assign(new Error(`spawn ${command} ${code}`), { code });
+      child.kill(killSignal);
+    };
+    const collect = add => chunk => {
+      bytes += Buffer.byteLength(chunk);
+      if (bytes > maxBuffer) return stop('ENOBUFS');
+      add(chunk);
+    };
+    child.stdout.setEncoding('utf8').on('data', collect(chunk => { stdout += chunk; }));
+    child.stderr.setEncoding('utf8').on('data', collect(chunk => { stderr += chunk; }));
+    if (timeout) timer = setTimeout(() => stop('ETIMEDOUT'), timeout);
     child.on('error', e => {
       error = e;
-      if (child.pid === undefined) { clearTimeout(timer); resolve({ pid: undefined, status: null, signal: null, stdout, stderr, error }); }
+      if (child.pid === undefined) finish(null, null);
     });
     child.stdin.on('error', () => {});
     child.stdin.end(input ?? '');
-    child.on('close', (status, signal) => {
-      clearTimeout(timer);
-      resolve({ pid: child.pid, status, signal, stdout, stderr, error });
-    });
+    // A child this helper killed is done when it exits; any other when its output has closed.
+    child.on('exit', (status, signal) => { if (error) finish(status, signal); });
+    child.on('close', finish);
   });
 }
 
