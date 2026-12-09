@@ -71,17 +71,17 @@ test('no run script interpolates an expression; values reach scripts through env
   }
 });
 
-// TEMPORARY: removed with the services job's mise (which installs Postgres and Redis for the
-// packaged-binary tests) in the deletion batch that follows 0.2.0's cutover (B8), before 0.3.0.
-// `stack setup` no longer installs mise, so there is no table in src/setup.rs to compare against;
-// each build is still pinned by its checksum.
-test('the services job pins each mise build it installs by checksum', () => {
+// The services job proves the packaged binary needs nothing else: the clean-machine smoke runs
+// before anything is installed on the runner, nothing is downloaded but through Stack (and the
+// Rust toolchain), and the real servers the Rust tests use are Stack's own releases.
+test('the services job installs nothing on its runners but through the packaged binary', () => {
   const services = jobs(workflows['validate.yml']).find(j => j.name === 'services').text;
-  const rows = [...services.matchAll(/platform: ([\w-]+), mise: ([\w-]+), mise_sha256: ([0-9a-f]{64})/g)];
+  const rows = [...services.matchAll(/^ +- \{ runner: [\w.-]+, platform: ([\w-]+), registry: (true|false), clone: (\w+) \}$/gm)];
   assert.deepEqual(rows.map(r => r[1]).sort(), ['darwin-arm64', 'linux-arm64', 'linux-x64'], 'services platforms');
-  for (const [, platform, mise] of rows) {
-    if (platform.startsWith('linux-')) assert.match(mise, /-musl$/, `${platform}: the static build`);
-  }
+  assert.doesNotMatch(services, /fetch-verified\.sh|curl [^\n]*-o|apt-get install(?! -yqq xfsprogs)|brew install/, 'a download or install outside Stack');
+  const at = (pattern) => { const i = services.search(pattern); assert.ok(i >= 0, `no ${pattern}`); return i; };
+  assert.ok(at(/bash tests\/e2e\/clean-machine\.sh dist-bin\/stack/) < at(/rustup toolchain install/), 'the smoke runs before the toolchain is installed');
+  assert.ok(at(/scripts\/ci\/service-releases\.sh dist-bin\/stack /) < at(/--test worktree_isolation -- --nocapture/), 'the releases are installed before the tests that use them');
 });
 
 test('the release keeps one ordered queue and promotes only the tested main artifact', () => {
