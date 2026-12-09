@@ -1,6 +1,6 @@
 {
   "name": "@ushawarma/stack",
-  "version": "0.1.28",
+  "version": "0.2.0",
   "description": "Reusable, agent-safe development stacks",
   "repository": { "type": "git", "url": "git+https://github.com/usharma123/stack.git" },
   "homepage": "https://github.com/usharma123/stack#readme",
