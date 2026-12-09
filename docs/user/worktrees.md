@@ -93,7 +93,7 @@ stack = "stack down"
 ```
 
 - If `pre-start` fails before anything starts (`lock_outdated`, `port_conflict`,
-  `install_failed`), the worktree exists with nothing running. If it fails while starting
+  `store_failed`), the worktree exists with nothing running. If it fails while starting
   (`start_failed`, `not_ready`), services may be running: check `stack status`, and run
   `stack down` before abandoning the worktree.
 - A failing `stack down` aborts `wt remove`, so services are never orphaned. `--no-hooks`

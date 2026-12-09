@@ -290,12 +290,12 @@ and `cleanup` status (`confirmed`, `unverifiable`, or `still_running`) in
 diagnostic to stderr best effort, and a closed stderr does not change exit 124); when cleanup
 cannot be confirmed, the error says so instead of confirming session cleanup.
 
-Outgoing HTTP connections (OCI registry requests and `stack setup` downloads) are bounded
+Outgoing HTTP connections (OCI registry requests, and downloads of tools into Stack's store) are bounded
 separately from the command timeout above: they share the remaining deadline of the operation
 that makes them across resolved addresses, except that each started TCP connect attempt uses at
 least a 10 ms socket timeout, so a tight budget may stop after fewer addresses or overrun a
 sub-10 ms remainder by up to 10 ms (plus scheduling latency). A network timeout fails that
-operation with its own error (such as `oci_unreachable` or `setup_failed`); exit 124 and
+operation with its own error (such as `oci_unreachable`, or `store_failed` for a tool download); exit 124 and
 `timed_out` are reserved for the enclosing call's deadline.
 
 A runner that cancels Stack with SIGTERM (or SIGINT, SIGHUP, unless inherited as ignored)
