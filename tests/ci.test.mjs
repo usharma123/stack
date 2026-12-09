@@ -71,12 +71,12 @@ test('no run script interpolates an expression; values reach scripts through env
   }
 });
 
-// TEMPORARY: removed with the services job and the provider tests in the deletion batch that
-// follows 0.2.0's cutover (B8), before 0.3.0. `stack setup` no longer installs mise, so there is no table in src/setup.rs
-// to compare against; each build is still pinned by its checksum.
+// TEMPORARY: removed with the services job's mise (which installs Postgres and Redis for the
+// packaged-binary tests) in the deletion batch that follows 0.2.0's cutover (B8), before 0.3.0.
+// `stack setup` no longer installs mise, so there is no table in src/setup.rs to compare against;
+// each build is still pinned by its checksum.
 test('the services job pins each mise build it installs by checksum', () => {
   const services = jobs(workflows['validate.yml']).find(j => j.name === 'services').text;
-  assert.match(services, /uses: actions\/setup-node@[0-9a-f]{40}[\s\S]*?node-version: '24\.16\.0'[\s\S]*?node --test tests\/provider-boundary\.test\.mjs/);
   const rows = [...services.matchAll(/platform: ([\w-]+), mise: ([\w-]+), mise_sha256: ([0-9a-f]{64})/g)];
   assert.deepEqual(rows.map(r => r[1]).sort(), ['darwin-arm64', 'linux-arm64', 'linux-x64'], 'services platforms');
   for (const [, platform, mise] of rows) {
