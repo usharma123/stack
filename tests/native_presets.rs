@@ -513,3 +513,36 @@ fn snapshots_of_a_native_checkout_save_and_restore() {
     assert_eq!(fs::read_to_string(data.join(".stack-daemon-version")).unwrap(), "redis:valkey-8");
     f.sandbox.assert_untouched();
 }
+
+/// A relative `STACK_DATA_DIR` names the store from the directory the command runs in, through
+/// the CLI and MCP alike: the supervisor is told that store as an absolute path, the spec names
+/// its entries there, and the running supervisor holds their leases.
+#[test]
+fn a_relative_data_directory_still_runs_and_leases_the_store() {
+    use fs2::FileExt;
+    let f = Fixture::new(vec![valkey("cache", "8.1.12", "8")], CACHE);
+    let work = f.sandbox.work().to_path_buf();
+    let store = work.join("data-rel/store");
+    let relative = |args: &[&str]| {
+        let mut command = f.sandbox.command_at(&f.repo, args);
+        command.current_dir(&work).env("STACK_DATA_DIR", "data-rel");
+        command
+    };
+    let up = json_of(&relative(&["--json", "up"]).output().unwrap());
+    assert_eq!(up["ok"], true, "{up}");
+    let entries: Vec<PathBuf> = fs::read_dir(store.join("valkey/8.1.12")).unwrap().map(|e| e.unwrap().path()).filter(|p| !p.file_name().unwrap().to_string_lossy().starts_with('.')).collect();
+    assert_eq!(entries.len(), 1, "installed under the relative directory: {entries:?}");
+    let leases = f.spec(&f.repo)["services"]["cache"]["store_leases"].clone();
+    assert_eq!(leases[0]["store"], json!(store), "{leases}");
+    let name = entries[0].file_name().unwrap().to_string_lossy().into_owned();
+    let file = fs::File::open(entries[0].with_file_name(format!(".lease-{name}"))).unwrap();
+    assert!(file.try_lock_exclusive().is_err(), "the supervisor holds the lease");
+    assert!(f.ran_as("redis", port(&up, "cache")).starts_with(&entries[0].display().to_string()));
+
+    let [restarted]: [Value; 1] = mcp_session(relative(&["mcp"]), &f.repo, &[("stack_restart", json!({ "services": ["cache"] }))]).try_into().unwrap();
+    assert_eq!(restarted["data"]["restarted"], json!(["cache"]), "{restarted}");
+    assert!(file.try_lock_exclusive().is_err(), "held after a restart through MCP");
+    assert!(relative(&["--json", "down"]).output().unwrap().status.success());
+    eventually("the lease is released once the service stopped", || file.try_lock_exclusive().is_ok());
+    f.sandbox.assert_untouched();
+}
