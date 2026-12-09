@@ -220,6 +220,7 @@ jobs:
       CARGO: cargo +1.93.1
       CARGO_BUILD_JOBS: '4'
       STACK_REQUIRE_PSQL: '1'
+      VERIFY_TLC_JOBS: '4'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         timeout-minutes: 5

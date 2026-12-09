@@ -62,10 +62,16 @@ verify_evidence() {
 # with one worker so counts are reproducible, and compare the exit code, the violated invariant
 # (or `-` for a pass) and the distinct states with the table. Every config file in the directory
 # must be listed, and a table that lists none fails. The last row counts without a trailing
-# newline, and TLC reads its standard input from /dev/null, never from the table. Writes
-# `<config>.log` and a `summary.tsv` to $EVIDENCE.
+# newline, and TLC reads its standard input from /dev/null, never from the table. Every config
+# runs even when an earlier one fails. Writes `<config>.log` and a `summary.tsv` to $EVIDENCE.
+# VERIFY_TLC_JOBS (default 1) runs up to that many configs at once, the largest expected state
+# count first, each still with one worker; results are reported and `summary.tsv` written in
+# table order either way. With more than one job each JVM gets the serial collector and a heap
+# of half the machine's memory divided by the job count (verify_tlc_heap_mb).
 verify_model() {
   local dir=$1 spec=$2 failed=0 checked=0 cfg exit invariant states
+  local jobs=${VERIFY_TLC_JOBS:-1}
+  case "$jobs" in ''|*[!0-9]*|0) echo "VERIFY_TLC_JOBS must be a positive integer, not '$jobs'" >&2; return 2 ;; esac
   tla_jar
   for cfg in "$dir"/*.cfg; do
     if ! cut -f1 "$dir/expected.tsv" | grep -qx "$(basename "$cfg")"; then
@@ -73,36 +79,130 @@ verify_model() {
       failed=1
     fi
   done
-  printf 'config\texit\tviolated\tdistinct_states\tverdict\n' >"$EVIDENCE/summary.tsv"
+  # The table's rows, in order.
+  local cfgs=() exits=() invariants=() counts=() n=0
   while IFS=$'\t' read -r cfg exit invariant states || [ -n "$cfg" ]; do
     case "$cfg" in ''|'#'*|config) continue ;; esac
-    local name=${cfg%.cfg} log status=0 got_inv got_states verdict=ok
-    log="$EVIDENCE/$name.log"
-    checked=$((checked + 1))
-    (cd "$dir" && java -XX:+UseParallelGC -cp "$TLA_JAR" tlc2.TLC -workers 1 -metadir "$EVIDENCE/$name.states" \
-      -config "$cfg" "$spec" </dev/null >"$log" 2>&1) || status=$?
-    got_inv=$(sed -n 's/^Error: Invariant \([A-Za-z0-9_]*\) is violated\.$/\1/p' "$log" | head -1)
-    got_states=$(sed -n 's/^[0-9]* states generated, \([0-9]*\) distinct states found.*/\1/p' "$log" | tail -1)
-    [ -n "$got_inv" ] || got_inv=-
-    if [ "$status" != "$exit" ] || [ "$got_inv" != "$invariant" ] || [ "$got_states" != "$states" ]; then
-      verdict=MISMATCH
-      failed=1
-    fi
-    if [ "$invariant" = - ] && ! grep -q '^Model checking completed. No error has been found.$' "$log"; then
-      verdict=MISMATCH
-      failed=1
-    fi
-    printf '%s\t%s\t%s\t%s\t%s\n' "$cfg" "$status" "$got_inv" "$got_states" "$verdict" >>"$EVIDENCE/summary.tsv"
-    printf '%-44s exit %-3s %-34s %10s distinct states  %s\n' "$cfg" "$status" "$got_inv" "$got_states" "$verdict"
-    if [ "$verdict" != ok ]; then
-      echo "  expected exit $exit, $invariant, $states distinct states; see $log" >&2
-    fi
+    cfgs[n]=$cfg exits[n]=$exit invariants[n]=$invariant counts[n]=$states
+    n=$((n + 1))
   done <"$dir/expected.tsv"
+  printf 'config\texit\tviolated\tdistinct_states\tverdict\n' >"$EVIDENCE/summary.tsv"
+  local i statuses=() order=() next=0 reported=0 running=0 pid java=(java -XX:+UseParallelGC)
+  if [ "$jobs" -eq 1 ]; then
+    for ((i = 0; i < n; i++)); do order+=("$i"); done
+  else
+    java=(java -XX:+UseSerialGC "-Xmx$(verify_tlc_heap_mb "$jobs")m")
+    # Largest expected state count first, so the longest configs do not start last.
+    while IFS=$'\t' read -r _ i; do order+=("$i"); done < <(
+      for ((i = 0; i < n; i++)); do printf '%s\t%s\n' "${counts[i]}" "$i"; done | sort -t$'\t' -k1,1nr -k2,2n)
+    # Stop every TLC still running if this run fails or is interrupted.
+    VERIFY_TLC_PIDS=()
+    trap 'verify_tlc_stop' EXIT
+    trap 'verify_tlc_stop; trap - EXIT; exit 130' INT
+    trap 'verify_tlc_stop; trap - EXIT; exit 143' TERM
+  fi
+  while [ "$reported" -lt "$n" ]; do
+    # Start configs while there is room: one at a time in the foreground, as always, with one job.
+    while [ "$next" -lt "$n" ] && [ "$running" -lt "$jobs" ]; do
+      i=${order[next]}
+      next=$((next + 1))
+      if [ "$jobs" -eq 1 ]; then
+        statuses[i]=0
+        (verify_tlc_run "$dir" "$spec" "${cfgs[i]}" "${java[@]}") || statuses[i]=$?
+        break
+      else
+        verify_tlc_run "$dir" "$spec" "${cfgs[i]}" "${java[@]}" &
+        VERIFY_TLC_PIDS[i]=$!
+        running=$((running + 1))
+      fi
+    done
+    # Collect the configs that have finished (no `wait -n` in bash 3.2).
+    for ((i = 0; i < n; i++)); do
+      pid=${VERIFY_TLC_PIDS[i]-}
+      if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+        statuses[i]=0
+        wait "$pid" || statuses[i]=$?
+        VERIFY_TLC_PIDS[i]=
+        running=$((running - 1))
+      fi
+    done
+    # Report, in table order, every finished config up to the first still running.
+    while [ "$reported" -lt "$n" ] && [ -n "${statuses[reported]-}" ]; do
+      i=$reported
+      reported=$((reported + 1))
+      checked=$((checked + 1))
+      verify_tlc_report "${cfgs[i]}" "${exits[i]}" "${invariants[i]}" "${counts[i]}" "${statuses[i]}" || failed=1
+    done
+    if [ "$running" -gt 0 ] && { [ "$running" -ge "$jobs" ] || [ "$next" -ge "$n" ]; }; then
+      sleep 1
+    fi
+  done
+  if [ "$jobs" -gt 1 ]; then
+    trap - EXIT INT TERM
+  fi
   if [ "$checked" -eq 0 ]; then
     echo "$dir/expected.tsv lists no config" >&2
     failed=1
   fi
   return "$failed"
+}
+
+# Compare one finished config's log, and the TLC exit status $5, with its row of the table
+# ($1 config, $2 exit, $3 invariant, $4 distinct states); append its row to summary.tsv and
+# print it. Fails on a mismatch.
+verify_tlc_report() {
+  local cfg=$1 exit=$2 invariant=$3 states=$4 status=$5 log got_inv got_states verdict=ok
+  log="$EVIDENCE/${cfg%.cfg}.log"
+  got_inv=$(sed -n 's/^Error: Invariant \([A-Za-z0-9_]*\) is violated\.$/\1/p' "$log" | head -1)
+  got_states=$(sed -n 's/^[0-9]* states generated, \([0-9]*\) distinct states found.*/\1/p' "$log" | tail -1)
+  [ -n "$got_inv" ] || got_inv=-
+  if [ "$status" != "$exit" ] || [ "$got_inv" != "$invariant" ] || [ "$got_states" != "$states" ]; then
+    verdict=MISMATCH
+  fi
+  if [ "$invariant" = - ] && ! grep -q '^Model checking completed. No error has been found.$' "$log"; then
+    verdict=MISMATCH
+  fi
+  printf '%s\t%s\t%s\t%s\t%s\n' "$cfg" "$status" "$got_inv" "$got_states" "$verdict" >>"$EVIDENCE/summary.tsv"
+  printf '%-44s exit %-3s %-34s %10s distinct states  %s\n' "$cfg" "$status" "$got_inv" "$got_states" "$verdict"
+  if [ "$verdict" != ok ]; then
+    echo "  expected exit $exit, $invariant, $states distinct states; see $log" >&2
+    return 1
+  fi
+}
+
+# The heap, in MiB, for each of $1 concurrent TLC JVMs: half the machine's memory shared
+# between them, leaving the other half for each JVM's off-heap fingerprint set, metaspace and
+# the OS (16 GB and 4 jobs: about 2 GiB each). At least 512; 1024 when the memory is unknown.
+verify_tlc_heap_mb() {
+  local total_kb=
+  if [ -r /proc/meminfo ]; then
+    total_kb=$(sed -n 's/^MemTotal: *\([0-9]*\) kB$/\1/p' /proc/meminfo)
+  elif command -v sysctl >/dev/null 2>&1; then
+    total_kb=$(sysctl -n hw.memsize 2>/dev/null) && total_kb=$((total_kb / 1024)) || total_kb=
+  fi
+  case "$total_kb" in ''|*[!0-9]*) echo 1024; return ;; esac
+  local mb=$((total_kb / 1024 / 2 / $1))
+  [ "$mb" -ge 512 ] || mb=512
+  echo "$mb"
+}
+
+# Become TLC with one worker on the spec $2 in the directory $1 under the config $3, run by the
+# java command $4..., writing `<config>.log` and `<config>.states` in $EVIDENCE. Call it in a
+# subshell, `( … )` or `&`: it changes directory and replaces the shell, so a background
+# config's PID is its JVM's.
+verify_tlc_run() {
+  local dir=$1 spec=$2 cfg=$3
+  shift 3
+  cd "$dir" && exec "$@" -cp "$TLA_JAR" tlc2.TLC -workers 1 -metadir "$EVIDENCE/${cfg%.cfg}.states" \
+    -config "$cfg" "$spec" </dev/null >"$EVIDENCE/${cfg%.cfg}.log" 2>&1
+}
+
+# Stop the TLC processes verify_model started in the background, and wait for them.
+verify_tlc_stop() {
+  local pid
+  for pid in "${VERIFY_TLC_PIDS[@]-}"; do [ -z "$pid" ] || kill "$pid" 2>/dev/null || true; done
+  for pid in "${VERIFY_TLC_PIDS[@]-}"; do [ -z "$pid" ] || wait "$pid" 2>/dev/null || true; done
+  VERIFY_TLC_PIDS=()
 }
 
 # Run the named Rust tests, each exactly, and require each to pass. A name is a library test
