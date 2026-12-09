@@ -538,7 +538,7 @@ fn main() -> ExitCode {
     // Steps as they start and end, for people at a terminal only.
     let _progress = (!cli.json && !cli.quiet).then(stack::progress::Terminal::if_tty).flatten().map(stack::progress::observe);
     update_call(|c| c.dir = Some(root.clone()));
-    let ctx = Ctx { root: root.clone(), cache: default_cache_dir(), state: default_state_dir(), runtime, data: stack::runtime::data_dir() };
+    let ctx = Ctx { root: root.clone(), cache: default_cache_dir(), state: default_state_dir(), runtime, data: std::path::absolute(stack::runtime::data_dir()).unwrap_or_else(|_| stack::runtime::data_dir()) };
     let opts = |mode, write, reassign_ports| Options {
         root: root.clone(),
         mode,
@@ -676,7 +676,7 @@ fn main() -> ExitCode {
                 })
             }),
         Cmd::Status { project, all, labels } if project.is_some() || *all || !labels.is_empty() => fleet_filter(&root, project.as_ref(), labels, *all)
-            .and_then(|fleet| stack::fleet::status(&ctx.state, &ctx.cache, &fleet))
+            .and_then(|fleet| stack::fleet::status(&ctx, &fleet))
             .map(|r| {
                 let code = emit(cli.json, &r, || stack::fleet::print_fleet_status(&r));
                 if r.passed { code } else { ExitCode::from(contract::exit::UNHEALTHY) }
@@ -764,7 +764,7 @@ fn main() -> ExitCode {
             })
         }),
         Cmd::Down { keep_supervisor, purge, project, labels, .. } if project.is_some() || !labels.is_empty() => fleet_filter(&root, project.as_ref(), labels, false)
-            .and_then(|fleet| stack::fleet::down(&ctx.state, &ctx.cache, &fleet, !*keep_supervisor, *purge))
+            .and_then(|fleet| stack::fleet::down(&ctx, &fleet, !*keep_supervisor, *purge))
             .map(|r| {
                 let code = emit(cli.json, &r, || stack::fleet::print_fleet_down(&r));
                 if r.failed == 0 { code } else { ExitCode::from(contract::exit::UNHEALTHY) }
@@ -957,7 +957,7 @@ fn owner_arg(value: &str) -> std::result::Result<stack::lease::Owner, String> {
 fn logs(ctx: &Ctx, as_json: bool, mut q: stack::logs::Query, since: Option<&str>, follow: bool, fleet: &stack::fleet::FleetFilter) -> Result<ExitCode> {
     q.since_secs = since.map(parse_duration).transpose()?;
     if fleet.active() {
-        let r = stack::fleet::logs(&ctx.state, &ctx.cache, fleet, &q)?;
+        let r = stack::fleet::logs(ctx, fleet, &q)?;
         return Ok(emit(as_json, &r, || {
             let _ = stack::fleet::print_fleet_logs(&r);
         }));

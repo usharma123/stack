@@ -24,10 +24,9 @@ use crate::error::{io_error, Result, StackError};
 use crate::hash::sha256_hex;
 use crate::datadirs::{self, Found};
 use crate::init_tasks::{self, DirIdentity, InitState, Marker};
-use crate::project::{self, Options, Report};
+use crate::project::Report;
 use crate::provider::mise::DaemonStatus;
 use crate::session::{self, Ctx, UpOptions};
-use crate::source::Mode;
 use crate::state::{now, write_json, FileLock};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
@@ -700,6 +699,15 @@ struct DataDir {
 /// The data directory of this checkout's `service`: the one the supervisor names, recorded by
 /// `up` for this very checkout, and, when it exists, still that directory with this checkout's
 /// marker beside it. Anything else is refused, never copied from or replaced.
+/// [`data_dir`] for a restore to replace: refused on the native runtime while it is in the old
+/// provider's state directory (see [`session::writable_natively`]), before anything is held.
+fn restore_target(ctx: &Ctx, statuses: &[DaemonStatus], service: &str) -> Result<DataDir> {
+    if let Some(dir) = statuses.iter().find(|d| d.name == service).and_then(|d| d.data_dir.as_deref()) {
+        session::writable_natively(ctx, "snapshot_failed", service, Path::new(dir), "nothing was restored")?;
+    }
+    data_dir(ctx, statuses, service)
+}
+
 fn data_dir(ctx: &Ctx, statuses: &[DaemonStatus], service: &str) -> Result<DataDir> {
     let failed = |message: String| StackError::new("snapshot_failed", message);
     let rerun = "run `stack up` once so Stack records this checkout's data directory, then retry";
@@ -1584,17 +1592,9 @@ fn roll_back(journal: &Journal, path: &Path, cause: StackError, failed: &str) ->
 
 // ---- operations ---------------------------------------------------------------------------
 
+/// The checkout's locked compile, writing nothing, on the runtime `ctx` selects.
 fn compile_readonly(ctx: &Ctx) -> Result<Report> {
-    project::compile_locked(&Options {
-        root: ctx.root.clone(),
-        mode: Mode::Frozen,
-        write: false,
-        cache: ctx.cache.clone(),
-        state: ctx.state.clone(),
-        reassign_ports: false,
-        resolver: None,
-        locker: None,
-    })
+    ctx.compile(false)
 }
 
 #[derive(Debug, Serialize)]
@@ -1746,7 +1746,7 @@ pub fn restore(ctx: &Ctx, name: &str) -> Result<SnapshotReport> {
         compatible(&now.meta, report)?;
         // Every directory is checked, and held, before any is replaced.
         let plan: Vec<(String, SnapService, DataDir)> =
-            now.meta.services.iter().map(|(service, snap)| Ok((service.clone(), snap.clone(), data_dir(ctx, statuses, service)?))).collect::<Result<_>>()?;
+            now.meta.services.iter().map(|(service, snap)| Ok((service.clone(), snap.clone(), restore_target(ctx, statuses, service)?))).collect::<Result<_>>()?;
         let restored = restore_services(ctx, name, &now.dir, &plan, &mut warnings)?;
         let mut out = json!({ "restored": restored });
         if let Some(interrupted) = interrupted {
@@ -1803,7 +1803,7 @@ pub fn restore_before_start(ctx: &Ctx, report: &Report, statuses: &[DaemonStatus
     let mut skipped = Vec::new();
     let mut plan = Vec::new();
     for (service, snap) in &meta.services {
-        let data = data_dir(ctx, statuses, service)?;
+        let data = restore_target(ctx, statuses, service)?;
         if data.exists {
             skipped.push(json!({ "service": service, "data_dir": data.dir, "reason": "data directory exists" }));
             continue;

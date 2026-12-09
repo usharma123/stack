@@ -3,9 +3,10 @@
 //! Postgres reports `-D`).
 //!
 //! The scenarios listed in `both_runtimes!` also run on Stack's own runtime (see
-//! `tests/support/native.rs`). The rest stay on the default path: they compose a `postgres` or
-//! `redis` preset, which native compile refuses (`tool_unsupported`), and snapshots copy those
-//! presets' data directories.
+//! `tests/support/native.rs`). The rest stay on the default path for now: they compose a
+//! `postgres` or `redis` preset run by this file's stand-in servers on the fake provider's
+//! `PATH`. Natively those presets run from Stack's store (`tests/native_presets.rs` covers
+//! them, snapshots included); these scenarios are not ported yet.
 #![cfg(unix)]
 
 use serde_json::{json, Value};
@@ -453,9 +454,9 @@ fn snapshots_refuse_another_major_version_and_unsupported_services() {
     assert_eq!(up["error"]["code"], "snapshot_incompatible", "{up}");
 }
 
-/// Default path only: its refusals (`init_invalid`, `conflict`) come before native compile
-/// looks at the `postgres` preset, but each `inspect` that succeeds composes that preset, which
-/// native compile refuses (`tool_unsupported`).
+/// Default path only for now: each `inspect` that succeeds composes the `postgres` and `redis`
+/// presets, which natively need a lock pinning their `stack-binaries` releases, and this file's
+/// native fixture has none (not ported yet).
 #[test]
 fn init_lists_are_validated_composed_and_shown_with_their_origin() {
     let f = Fixture::new("[services.db]\npreset = 'postgres'\ninit = ['nope']\n");

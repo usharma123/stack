@@ -78,7 +78,7 @@ impl Ctx {
         }
     }
 
-    fn compile(&self, write: bool) -> Result<Report> {
+    pub(crate) fn compile(&self, write: bool) -> Result<Report> {
         match self.runtime {
             crate::runtime::Mode::Default => project::compile_locked(&self.options(write)),
             crate::runtime::Mode::Native => native::compile(self, write, &|_, _| Ok(())),
@@ -373,19 +373,28 @@ fn native_report(report: &Report) -> bool {
     report.provider == "native"
 }
 
+/// `supervisor`: on the native runtime, the checkout's supervisor directory, whose spec says
+/// which store entry each preset service runs (see [`own_program`]).
 fn verify_all(
     root: &Path,
+    supervisor: Option<&Path>,
     report: &Report,
     env: &IndexMap<String, String>,
     statuses: &[DaemonStatus],
     timings: &Timings,
 ) -> Vec<Check> {
-    verify_some(root, report, env, statuses, timings, None)
+    verify_some(root, supervisor, report, env, statuses, timings, None)
+}
+
+/// The supervisor directory [`verify_all`] is given: the checkout's, on the native runtime.
+fn native_supervisor(ctx: &Ctx) -> Option<PathBuf> {
+    ctx.native().then(|| supervisor_dir(ctx))
 }
 
 /// [`verify_all`] for `only` those services (all when `None`), in manifest order.
 fn verify_some(
     root: &Path,
+    supervisor: Option<&Path>,
     report: &Report,
     env: &IndexMap<String, String>,
     statuses: &[DaemonStatus],
@@ -414,7 +423,7 @@ fn verify_some(
         };
         let token = report.identities.get(name).map(String::as_str);
         let started = Instant::now();
-        let verified = verify_one_in(native_report(report), root, service, port, status, env, token);
+        let verified = verify_one_in(native_report(report), root, supervisor.map(|dir| (dir, name.as_str())), service, port, status, env, token);
         if timings.enabled() {
             timings.record(&format!("verify.{name}"), started.elapsed());
         }
@@ -486,14 +495,18 @@ fn verify_one(
     env: &IndexMap<String, String>,
     token: Option<&str>,
 ) -> std::result::Result<Identity, (ReasonCode, String)> {
-    verify_one_in(false, root, service, port, status, env, token)
+    verify_one_in(false, root, None, service, port, status, env, token)
 }
 
 /// `native`: the report was compiled on Stack's own runtime, whose probes get no provider
-/// configuration.
+/// configuration. `own`: on that runtime, the checkout's supervisor directory and the service's
+/// name: a preset's client, asked when the wire cannot ask, is run from the store entry the
+/// service runs ([`own_program`]).
+#[allow(clippy::too_many_arguments)]
 fn verify_one_in(
     native: bool,
     root: &Path,
+    own: Option<(&Path, &str)>,
     service: &Service,
     port: Option<u16>,
     status: Option<&DaemonStatus>,
@@ -555,7 +568,13 @@ fn verify_one_in(
     };
     let out = match asked {
         crate::wire::Asked::Answer(out) => out,
-        crate::wire::Asked::Fallback(_) => run_probe(env, bin, &args).map_err(|why| (R::ProbeFailed, why))?,
+        crate::wire::Asked::Fallback(_) => {
+            let program = match own {
+                Some((dir, name)) => own_program(dir, name, bin).map_err(|why| (R::ProbeFailed, why))?.to_string_lossy().into_owned(),
+                None => bin.to_string(),
+            };
+            run_probe(env, &program, &args).map_err(|why| (R::ProbeFailed, why))?
+        }
         crate::wire::Asked::Failed(why) => return Err((R::ProbeFailed, why)),
     };
     let reported = out
@@ -631,6 +650,21 @@ fn truncate(s: &str, max: usize) -> String {
 fn same_path(a: &str, b: &str) -> bool {
     let canon = |p: &str| fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
     !a.is_empty() && canon(a) == canon(b)
+}
+
+/// `program` of the store entry preset service `service` runs, by absolute path: the first
+/// directory of its `PATH` in the spec of the supervisor in `dir`, where the native runtime puts
+/// that entry's `bin`. Missing there is an error naming the entry and the file; it is never
+/// looked up elsewhere.
+fn own_program(dir: &Path, service: &str, program: &str) -> std::result::Result<PathBuf, String> {
+    let spec = supervisor::read_spec(dir).map_err(|e| e.message)?.ok_or_else(|| format!("no supervisor spec in {} says what {service} runs", dir.display()))?;
+    let path = spec.services.get(service).and_then(|s| s.env.get("PATH")).ok_or_else(|| format!("the supervisor spec in {} has no PATH for {service}", dir.display()))?;
+    let bin = std::env::split_paths(path).next().filter(|b| b.is_absolute()).ok_or_else(|| format!("{service}'s PATH does not start with its store entry"))?;
+    let file = bin.join(program);
+    if !file.is_file() {
+        return Err(format!("the store entry {} that {service} runs has no bin/{program}, which checks it is this checkout's server", bin.parent().unwrap_or(&bin).display()));
+    }
+    Ok(file)
 }
 
 /// Bytes of client output kept. The probes print one short line; more is not an answer.
@@ -921,23 +955,134 @@ fn configured(ctx: &Ctx, report: &Report) -> Vec<(String, u16, Option<PathBuf>)>
 /// recorded for this path (`data.json`), else the one a session of an older Stack recorded,
 /// else what mise's preset kept for this path, else a new one (see
 /// [`supervisor::new_data_dir`]). Existing data is never left behind for an empty directory.
+///
+/// On the native runtime the old provider's state directory is never written to, so a
+/// directory there (recorded, or the preset's own) is not used: a new one is, and `up` refuses
+/// to start the service while data is only there ([`legacy_data`]).
 fn data_dir_for(ctx: &Ctx, service: &str) -> PathBuf {
+    if ctx.native() {
+        return recorded_data_dir(ctx, service).filter(|d| !in_legacy_state(d)).unwrap_or_else(|| supervisor::new_data_dir(&ctx.state, &ctx.root, service));
+    }
+    recorded_data_dir(ctx, service)
+        .or_else(|| supervisor::legacy_data_dir(&ctx.root, service))
+        .unwrap_or_else(|| supervisor::new_data_dir(&ctx.state, &ctx.root, service))
+}
+
+/// The data directory a record of this checkout names for `service` (see [`data_dir_for`]).
+fn recorded_data_dir(ctx: &Ctx, service: &str) -> Option<PathBuf> {
     let dir = supervisor_dir(ctx);
     if let Some(d) = supervisor::state_lossy(&dir).services.get(service).and_then(|i| i.data_dir.clone()) {
-        return d;
+        return Some(d);
     }
     if let Some(d) = supervisor::read_spec(&dir).ok().flatten().and_then(|s| s.services.get(service).and_then(|i| i.data_dir.clone())) {
-        return d;
+        return Some(d);
     }
     if let Ok(entries) = crate::datadirs::entries(&ctx.state) {
         if let Some(e) = entries.iter().find(|e| e.project == ctx.root && e.service == service) {
-            return e.dir.clone();
+            return Some(e.dir.clone());
         }
     }
-    if let Some(d) = read_json::<Session>(&ctx.index_file()).ok().and_then(|s| s.services.get(service).and_then(|r| r.data_dir.clone())) {
-        return PathBuf::from(d);
+    read_json::<Session>(&ctx.index_file()).ok().and_then(|s| s.services.get(service).and_then(|r| r.data_dir.clone())).map(PathBuf::from)
+}
+
+/// Whether `dir`, wherever its links lead, is inside the old provider's state directory: both
+/// are compared as their canonical paths (see [`canonical`]), never as spelled.
+fn in_legacy_state(dir: &Path) -> bool {
+    supervisor::mise_state_dir().is_some_and(|state| canonical(dir).starts_with(canonical(&state)))
+}
+
+/// `path` with every link resolved, as far as it exists: the canonical path of its longest
+/// existing ancestor, followed by the components that do not exist yet.
+fn canonical(path: &Path) -> PathBuf {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut rest = Vec::new();
+    let mut at = path.as_path();
+    loop {
+        if let Ok(found) = fs::canonicalize(at) {
+            return rest.iter().rev().fold(found, |p, c| p.join(c));
+        }
+        match (at.parent(), at.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_os_string());
+                at = parent;
+            }
+            _ => return path,
+        }
     }
-    supervisor::legacy_data_dir(&ctx.root, service).unwrap_or_else(|| supervisor::new_data_dir(&ctx.state, &ctx.root, service))
+}
+
+/// The one rule every native writer of a preset's data directory goes through (`up`,
+/// `restart`, claiming, snapshot restores, `up --from-snapshot`): on the native runtime a
+/// directory inside the old provider's state directory ([`in_legacy_state`]) is never written,
+/// moved or removed, and the command refuses with `code`, saying where the data is and how to
+/// move it where Stack keeps it. `down --purge` and `gc --reclaim-data` keep such a directory
+/// through [`legacy_kept`]. Reads are not refused.
+pub(crate) fn writable_natively(ctx: &Ctx, code: &'static str, service: &str, dir: &Path, outcome: &str) -> Result<()> {
+    if !ctx.native() || !in_legacy_state(dir) {
+        return Ok(());
+    }
+    Err(legacy_refusal(code, service, dir, &supervisor::new_data_dir(&ctx.state, &ctx.root, service), outcome))
+}
+
+/// Why `down --purge` or `gc --reclaim-data` keeps `dir` on the native runtime, when it is
+/// inside the old provider's state directory (see [`writable_natively`]).
+fn legacy_kept(native: bool, dir: &Path) -> Option<String> {
+    (native && in_legacy_state(dir)).then(|| {
+        format!("data kept in {}: it is in the old provider's state directory, which Stack does not write to; remove it by hand if it is no longer needed", dir.display())
+    })
+}
+
+/// The refusal for data in the old provider's state directory at `old`, where Stack would keep
+/// it at `expected`. The hint's shell words are quoted, and moves the data to `expected` itself
+/// (into an empty directory there, never under it); when `expected` resolves into the old
+/// state directory too, it says so instead.
+fn legacy_refusal(code: &'static str, service: &str, old: &Path, expected: &Path, outcome: &str) -> StackError {
+    let quote = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', "'\\''"));
+    let error = StackError::new(
+        code,
+        format!("{service}: its existing data is in {}, the old provider's state directory, which Stack does not write to, so {outcome}", old.display()),
+    )
+    .with_detail(json!({ "service": service, "data": old, "expected": expected }));
+    if in_legacy_state(expected) {
+        return error.hint(format!(
+            "{} resolves into the old provider's state directory; set STACK_STATE_DIR to a directory outside it, or replace the link that leads there, then retry",
+            quote(expected)
+        ));
+    }
+    let make_room = if expected.is_dir() && !holds_data(expected) {
+        format!("rmdir {}", quote(expected))
+    } else {
+        format!("mkdir -p {}", quote(expected.parent().unwrap_or(expected)))
+    };
+    error.hint(format!(
+        "to keep the data, move it to where Stack keeps it: `{make_room} && mv {} {}`, then retry; to start with empty data, move or remove {}",
+        quote(old),
+        quote(expected),
+        quote(old)
+    ))
+}
+
+/// Whether `dir` holds anything (an unreadable directory counts as holding something).
+fn holds_data(dir: &Path) -> bool {
+    match fs::read_dir(dir) {
+        Ok(mut entries) => entries.next().is_some(),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+/// Native `up`, before anything is claimed or started: `start_failed` for the first preset
+/// service whose data is only in the old provider's state directory (recorded there, or the
+/// preset's own), naming where it is and where Stack looks. Nothing is read there but whether
+/// the directory holds anything, and nothing is written anywhere.
+fn legacy_data(ctx: &Ctx, report: &Report) -> Result<()> {
+    for (name, _, dir) in configured(ctx, report) {
+        let Some(dir) = dir.filter(|d| !holds_data(d)) else { continue };
+        let old = recorded_data_dir(ctx, &name).filter(|d| in_legacy_state(d)).into_iter().chain(supervisor::legacy_data_dir(&ctx.root, &name)).find(|d| holds_data(d));
+        if let Some(old) = old {
+            return Err(legacy_refusal("start_failed", &name, &old, &dir, &format!("{name} was not started")));
+        }
+    }
+    Ok(())
 }
 
 /// What Stack's supervisor runs for this checkout, and every other configured service as
@@ -955,11 +1100,12 @@ fn observed(ctx: &Ctx, report: &Report, session: Option<&Session>) -> Vec<Daemon
 }
 
 /// `start_failed` once one of `names` exited on its own since it was started: no wait for it
-/// to verify can end otherwise. Carries the last lines it wrote.
+/// to verify can end otherwise. Carries the last lines it wrote, and how it ended once its
+/// supervisor recorded that ([`recorded_exits`]).
 fn exited_on_start(ctx: &Ctx, statuses: &[DaemonStatus], names: &[String]) -> Result<()> {
-    let state = supervisor::state_lossy(&supervisor_dir(ctx));
     let failed: Vec<&DaemonStatus> = statuses.iter().filter(|d| d.status == "failed" && names.contains(&d.name)).collect();
     let Some(first) = failed.first() else { return Ok(()) };
+    let state = recorded_exits(&supervisor_dir(ctx), &failed.iter().map(|d| d.name.as_str()).collect::<Vec<_>>());
     let details: Vec<Value> = failed
         .iter()
         .map(|d| {
@@ -974,10 +1120,33 @@ fn exited_on_start(ctx: &Ctx, statuses: &[DaemonStatus], names: &[String]) -> Re
         .details(details))
 }
 
+/// How long a report of services that exited waits for their supervisor to record how they
+/// ended.
+const EXIT_RECORD_WAIT: Duration = Duration::from_secs(2);
+
+/// The supervisor's state in `dir` once it records how each of `services` ended. A service
+/// reported failed because its process is gone may still be recorded `starting` or `running`,
+/// with no exit: its supervisor reaps it and then writes the state. Waited for at most
+/// [`EXIT_RECORD_WAIT`] (within the call's deadline); the state then is returned as it is.
+fn recorded_exits(dir: &Path, services: &[&str]) -> supervisor::State {
+    let deadline = Instant::now() + crate::process::bounded(EXIT_RECORD_WAIT);
+    loop {
+        let state = supervisor::state_lossy(dir);
+        let unrecorded = services.iter().any(|name| state.services.get(*name).is_some_and(|i| i.exit.is_none() && matches!(i.status.as_str(), "starting" | "running")));
+        if !unrecorded || Instant::now() >= deadline {
+            return state;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// How the supervisor runs each service of `report`, with `env` (the provider's environment for
 /// this checkout) over what this command inherited, the preset's own variables and the
 /// checkout's token and the service's `$PORT` (a project's `[env]` value wins, as under mise).
-fn service_specs(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>) -> Result<IndexMap<String, supervisor::ServiceSpec>> {
+/// On the native runtime `native` is the environment's entries: a preset service's own release
+/// goes first on its `PATH`, and each service names the entries on its `PATH` for the
+/// supervisor to lease while it runs.
+fn service_specs(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, native: Option<&native::ServiceEnv>) -> Result<IndexMap<String, supervisor::ServiceSpec>> {
     let token = crate::checkout::token(&ctx.root);
     let dropped = if ctx.native() { Vec::new() } else { mise::inherited_config_keys() };
     let base: IndexMap<String, String> = inherited_env()
@@ -1012,10 +1181,14 @@ fn service_specs(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>) -> 
                         .hint("use one of postgres, redis, cockroachdb, nats, spicedb, or give the service a `run` command")
                 })?;
                 let dir = data_dir_for(ctx, name);
+                writable_natively(ctx, "start_failed", name, &dir, &format!("{name} was not started"))?;
                 let pinned = report.versions.iter().find(|v| v.kind == "service" && v.name == *name).and_then(|v| v.resolved.as_deref());
                 // Its own pin's server first on its PATH, whatever other releases of the preset
                 // the stack installs.
-                if let (Some(tool), Some(pinned), Some(path)) = (mise::preset_tool(preset.name), pinned, service_env.get("PATH").cloned()) {
+                if let Some(native) = native {
+                    let path = native.preset_path(name, service_env.get("PATH").map_or("", String::as_str))?;
+                    service_env.insert("PATH".into(), path);
+                } else if let (Some(tool), Some(pinned), Some(path)) = (mise::preset_tool(preset.name), pinned, service_env.get("PATH").cloned()) {
                     service_env.insert("PATH".into(), supervisor::pinned_path(&path, tool, pinned));
                 }
                 let secondary: supervisor::Secondary = supervisor::secondary_roles(preset.name)
@@ -1026,16 +1199,19 @@ fn service_specs(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>) -> 
                     Some(ready) => ready,
                     None => supervisor::preset_ready(preset.name, port, &secondary)?,
                 };
-                (supervisor::preset_argv(preset.name, &dir, port, pinned, &secondary, Some(&crate::pgtemplate::root(&ctx.state)))?, ready, preset.stop_signal, Some(dir))
+                let marker = if ctx.native() { supervisor::MarkerFile::Stack } else { supervisor::MarkerFile::Legacy };
+                let bin = native.and_then(|n| n.own_bin(name));
+                (supervisor::preset_argv_marked(preset.name, &dir, port, pinned, &secondary, Some(&crate::pgtemplate::root(&ctx.state)), marker, bin.as_deref())?, ready, preset.stop_signal, Some(dir))
             }
             None => {
                 let run = service.run.clone().ok_or_else(|| StackError::new("start_failed", format!("services.{name} has neither a preset nor a run command")))?;
                 (vec!["/bin/sh".into(), "-c".into(), run], declared.unwrap_or(supervisor::Ready::Spawned), libc::SIGTERM, None)
             }
         };
+        let store_leases = native.map(|n| n.leases_on(service_env.get("PATH").map_or("", String::as_str))).unwrap_or_default();
         specs.insert(
             name.clone(),
-            supervisor::ServiceSpec { argv, env: service_env, cwd: ctx.root.clone(), port, ready, stop_signal, data_dir, retries: 0, want: false, start_seq: 0, store_leases: Vec::new() },
+            supervisor::ServiceSpec { argv, env: service_env, cwd: ctx.root.clone(), port, ready, stop_signal, data_dir, retries: 0, want: false, start_seq: 0, store_leases },
         );
     }
     Ok(specs)
@@ -1370,11 +1546,16 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
         return Err(steps.fail("compile", e, false));
     }
 
+    let mut install_leases = Vec::new();
     if ctx.native() {
         steps.begin("install");
         // Warm entries are used as sealed; `stack install` checks them in full.
         match native::install(ctx, &report, native::Trust::Lookup) {
-            Ok(detail) => steps.ok("install", detail),
+            Ok((detail, leases)) => {
+                steps.ok("install", detail);
+                // Held until the services are started, and the supervisor holds its own.
+                install_leases = leases;
+            }
             Err(e) => return Err(steps.fail("install", e, false)),
         }
     } else {
@@ -1475,6 +1656,11 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
         }
         steps.ok("ports", if mine.is_empty() { json!(null) } else { json!({ "stopped": mine.iter().map(Stray::json).collect::<Vec<_>>() }) });
         timings.mark("ports");
+        if ctx.native() {
+            if let Err(e) = legacy_data(ctx, &report) {
+                return Err(steps.fail("data", e, false));
+            }
+        }
         // A snapshot restore interrupted here is finished before anything claims or starts on
         // its data.
         match crate::snapshot::recover_before_start(ctx, &statuses) {
@@ -1603,6 +1789,7 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
         }
         steps.ok("start", json!(null));
         timings.mark("start");
+        drop(std::mem::take(&mut install_leases));
 
         steps.begin("verify");
         let env;
@@ -1780,10 +1967,15 @@ fn claim_each(
     let project_at = crate::checkout::Recorded::of(&ctx.root);
     for daemon in statuses {
         let Some(dir) = daemon.data_dir.as_deref().map(PathBuf::from) else { continue };
-        let running = matches!(daemon.status.as_str(), "running" | "starting") || daemon.pid.is_some_and(pid_alive);
         if !report.stack.services.contains_key(&daemon.name) {
             continue;
         }
+        // A record naming the old provider's state directory is not this checkout's data
+        // directory on the native runtime: the one its service runs with is (see
+        // [`data_dir_for`]).
+        let dir = if ctx.native() && in_legacy_state(&dir) { data_dir_for(ctx, &daemon.name) } else { dir };
+        writable_natively(ctx, "start_failed", &daemon.name, &dir, &format!("{} was not started", daemon.name))?;
+        let running = matches!(daemon.status.as_str(), "running" | "starting") || daemon.pid.is_some_and(pid_alive);
         let marker = data_marker(&dir);
         let owner = data_owner(&dir);
         // Where this checkout's data is, so `gc` can find it once the checkout is deleted.
@@ -1884,13 +2076,26 @@ fn start_in_order(ctx: &Ctx, report: &Report, names: &[String]) -> Result<()> {
 
 /// Have the supervisor run `names`, with every service's definition as `report` and the
 /// provider's environment make it now. Returns once they are spawned.
+/// On the native runtime the entries the services run from stay leased here until `start`
+/// returns, by when the supervisor holds its own leases on them.
 fn start_wave(ctx: &Ctx, report: &Report, names: &[String]) -> Result<()> {
-    let env = provider_env(ctx, report)?;
-    let specs = service_specs(ctx, report, &env)?;
+    let (env, native) = service_env(ctx, report)?;
+    let specs = service_specs(ctx, report, &env, native.as_ref())?;
     let mut timings = Timings::new("start");
     supervisor::start(&supervisor_dir(ctx), &ctx.root, &specs, names)?;
     timings.mark("spawn");
+    drop(native);
     Ok(())
+}
+
+/// The environment [`service_specs`] runs services with: the provider's ([`provider_env`]), and
+/// on the native runtime the leased entries it was composed from ([`native::service_environment`]).
+fn service_env(ctx: &Ctx, report: &Report) -> Result<(IndexMap<String, String>, Option<native::ServiceEnv>)> {
+    if ctx.native() {
+        let native = native::service_environment(ctx, report)?;
+        return Ok((native.env.clone(), Some(native)));
+    }
+    Ok((provider_env(ctx, report)?, None))
 }
 
 /// `cancelled` once stack passed an interrupt, terminate or hangup signal on to a command it ran
@@ -2100,7 +2305,8 @@ fn prerequisites_ready(ctx: &Ctx, report: &Report, starting: &[String], names: &
         let Some(entry) = report.stack.services.get(name) else { continue };
         let status = statuses.iter().find(|d| d.name == *name);
         let token = report.identities.get(name).map(String::as_str);
-        let reason = match (verify_one_in(ctx.native(), &ctx.root, &entry.value, report.ports.get(name).copied(), status, &env, token), &entry.value.ready_cmd) {
+        let own = native_supervisor(ctx);
+        let reason = match (verify_one_in(ctx.native(), &ctx.root, own.as_deref().map(|dir| (dir, name.as_str())), &entry.value, report.ports.get(name).copied(), status, &env, token), &entry.value.ready_cmd) {
             (Err((_, reason)), _) => Some((reason, None)),
             // A declared ready_cmd runs once, kept with what it answered when it fails. One that
             // cannot be run says nothing of readiness, so it does not pass either.
@@ -2191,7 +2397,7 @@ fn await_readiness(ctx: &Ctx, report: &Report, names: &[String]) -> Result<()> {
         let pending: Vec<String> = if starting && !out_of_time {
             names.to_vec()
         } else {
-            let checks = verify_some(&ctx.root, report, &env, &statuses, &timings, Some(names));
+            let checks = verify_some(&ctx.root, native_supervisor(ctx).as_deref(), report, &env, &statuses, &timings, Some(names));
             names
                 .iter()
                 .filter(|n| {
@@ -2428,7 +2634,7 @@ fn verify_until_ready(
         let starting: Vec<String> = statuses.iter().filter(|d| d.status == "starting").map(|d| d.name.clone()).collect();
         let due: Vec<String> = names.iter().filter(|n| !starting.contains(n) && !last.get(*n).is_some_and(|c| c.ready)).cloned().collect();
         if !due.is_empty() && !crate::process::expired() {
-            for check in verify_some(&ctx.root, report, &env, &statuses, &timings, Some(&due)) {
+            for check in verify_some(&ctx.root, native_supervisor(ctx).as_deref(), report, &env, &statuses, &timings, Some(&due)) {
                 last.insert(check.service.clone(), check);
             }
         }
@@ -2625,6 +2831,17 @@ fn restart_within(ctx: &Ctx, services: &[String], changed_only: bool) -> Result<
         return Err(steps.fail("dependencies", e, false));
     }
 
+    // On the native runtime the entries the services run from are leased before the old
+    // processes (whose supervisor holds them) stop, and stay leased through the setups until
+    // the supervisor holds them again for the new ones, as `up` holds its install's.
+    let held = if ctx.native() {
+        match native::service_environment(ctx, &report) {
+            Ok(held) => Some(held),
+            Err(e) => return Err(steps.fail("stop", e, false)),
+        }
+    } else {
+        None
+    };
     // Confirm the old processes are gone before starting new ones on the same ports.
     steps.begin("stop");
     if let Err(e) = stop_and_wait(ctx, &names, Some(&session)) {
@@ -2655,6 +2872,7 @@ fn restart_within(ctx: &Ctx, services: &[String], changed_only: bool) -> Result<
         }
         return Err(steps.fail("start", with_readiness_unless_cancelled(ctx, &report, &names, start_error), true));
     }
+    drop(held);
     steps.ok("start", json!(names));
     steps.begin("verify");
     let (checks, _) = verify_launch(ctx, &report, "restart_verify").map_err(|(step, e)| steps.clone().fail(step, with_readiness(ctx, &report, &names, e), true))?;
@@ -2899,13 +3117,18 @@ pub fn install(ctx: &Ctx) -> Result<InstallReport> {
     steps.ok("compile", json!({ "ports": report.ports }));
     if ctx.native() {
         steps.begin("install");
-        return match native::install(ctx, &report, native::Trust::Verify) {
-            Ok(detail) => {
-                steps.ok("install", detail);
-                Ok(InstallReport { steps: steps.0, ports: report.ports, versions: report.versions, warnings: Vec::new() })
-            }
-            Err(e) => Err(steps.fail("install", e, false)),
+        // Held until every template is built from the entries.
+        let (mut detail, _leases) = match native::install(ctx, &report, native::Trust::Verify) {
+            Ok(installed) => installed,
+            Err(e) => return Err(steps.fail("install", e, false)),
         };
+        let (templates, warnings) = warm_templates(ctx, &report);
+        if !templates.is_empty() {
+            detail["postgres_template"] = json!(templates);
+        }
+        steps.ok("install", detail);
+        warm_interrupted(steps.clone(), crate::process::passed_on(), &warnings)?;
+        return Ok(InstallReport { steps: steps.0, ports: report.ports, versions: report.versions, warnings });
     }
     let plan = match prepare_install(ctx, &report) {
         Ok(plan) => plan,
@@ -2991,14 +3214,19 @@ fn warm_templates(ctx: &Ctx, report: &Report) -> (IndexMap<String, Value>, Vec<S
         }
         return (out, warnings);
     }
-    let specs = provider_env(ctx, report).and_then(|env| service_specs(ctx, report, &env));
+    // The entries stay leased (on the native runtime) until every template is built.
+    let environment = service_env(ctx, report);
+    let specs = match &environment {
+        Ok((env, native)) => service_specs(ctx, report, env, native.as_ref()).map_err(|e| e.message),
+        Err(e) => Err(e.message.clone()),
+    };
     for name in wanted {
         // Stack was signalled while an earlier one ran: nothing more is started.
         if crate::process::passed_on().is_some() {
             break;
         }
         let (warmed, cleanup) = match &specs {
-            Err(e) => (Err(Unwarmed::Failed(e.message.clone())), None),
+            Err(why) => (Err(Unwarmed::Failed(why.clone())), None),
             Ok(specs) => match specs.get(name) {
                 None => (Err(Unwarmed::Failed("it has no port".to_string())), None),
                 Some(spec) => warm_template(spec),
@@ -5756,7 +5984,11 @@ fn reclaim_deleted(state: &Path, remove_data: bool) -> Result<Vec<GcEntry>> {
         if !entry.checkout_gone() {
             continue;
         }
-        let (outcome, done) = reclaim_data(&entry, remove_data);
+        let native = matches!(crate::runtime::Mode::from_env(), Ok(crate::runtime::Mode::Native));
+        let (outcome, done) = match legacy_kept(native, &entry.dir) {
+            Some(kept) => (kept, false),
+            None => reclaim_data(&entry, remove_data),
+        };
         if done {
             settled.push(entry.clone());
         }
@@ -5819,7 +6051,10 @@ fn purge_locked(ctx: &Ctx) -> Result<PurgeReport> {
         if entry.project != ctx.root || token.as_deref() != Some(entry.checkout.as_str()) {
             continue;
         }
-        let (outcome, done) = reclaim_data(&entry, true);
+        let (outcome, done) = match legacy_kept(ctx.native(), &entry.dir) {
+            Some(kept) => (kept, false),
+            None => reclaim_data(&entry, true),
+        };
         data.push(PurgedData { service: entry.service.clone(), dir: entry.dir.clone(), outcome, kept: !done });
         if done {
             settled.push(entry);
@@ -6874,7 +7109,7 @@ fn verify_session(
     session: Option<&Session>,
     timings: &Timings,
 ) -> Vec<Check> {
-    let mut checks = verify_all(&ctx.root, report, env, statuses, timings);
+    let mut checks = verify_all(&ctx.root, native_supervisor(ctx).as_deref(), report, env, statuses, timings);
     let reason = match session {
         None => Some((ReasonCode::NotLaunched, NO_LAUNCH_RECORD)),
         Some(s) if s.launching => Some((
@@ -8902,6 +9137,63 @@ mod native_records {
         fs::write(empty.path().join("state.json"), serde_json::to_vec(&supervisor::State::default()).unwrap()).unwrap();
         let gone = crate::datadirs::Supervisor { state_dir: empty.path().into(), ..record };
         assert!(service_stopped(&gone).is_ok());
+    }
+
+    /// A service whose process is gone is reported failed before its supervisor, which reaps it
+    /// and then writes its state, records how it ended: the start failure waits for that record
+    /// (bounded), and says how it ended. A record that never comes is waited for no longer than
+    /// the bound.
+    #[test]
+    fn a_start_failure_says_how_the_service_ended_once_its_supervisor_records_it() {
+        let root = tempfile::tempdir().unwrap();
+        let ctx = Ctx { root: root.path().join("checkout"), cache: root.path().join("cache"), state: root.path().join("state"), runtime: crate::runtime::Mode::Default, data: root.path().join("data") };
+        let dir = supervisor_dir(&ctx);
+        fs::create_dir_all(&dir).unwrap();
+        let me = crate::procinfo::process(std::process::id()).unwrap();
+        let write = move |dir: &Path, status: &str, exit: Option<&str>| {
+            let instance = supervisor::Instance {
+                status: status.into(),
+                process: None,
+                group: None,
+                port: 1,
+                data_dir: None,
+                stop_signal: libc::SIGTERM,
+                started_at_ms: 0,
+                exit: exit.map(String::from),
+                restarts: 0,
+            };
+            let state = supervisor::State {
+                // A live supervisor (this test), so a service without a process is a failure.
+                supervisor: Some(supervisor::Proc { pid: me.pid, started: me.started, boot: crate::procinfo::boot_id() }),
+                applied: 1,
+                services: [("web".to_string(), instance)].into_iter().collect(),
+                project: None,
+                token: None,
+            };
+            fs::write(dir.join("state.json"), serde_json::to_vec(&state).unwrap()).unwrap();
+        };
+        // Reaped, not recorded yet: still `starting`, with no exit.
+        write(&dir, "starting", None);
+        let statuses = supervisor::daemons(&dir, &[]);
+        assert_eq!(statuses[0].status, "failed", "{statuses:?}");
+        let names = vec!["web".to_string()];
+        let recorder = {
+            let dir = dir.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                write(&dir, "failed", Some("exit code 3"));
+            })
+        };
+        let e = exited_on_start(&ctx, &statuses, &names).unwrap_err();
+        recorder.join().unwrap();
+        assert_eq!(e.message, "web exited while starting (exit code 3)");
+        assert_eq!(e.details[0]["exit"], "exit code 3", "{:?}", e.details);
+
+        write(&dir, "starting", None);
+        let started = Instant::now();
+        let e = exited_on_start(&ctx, &statuses, &names).unwrap_err();
+        assert_eq!(e.message, "web exited while starting (it ended)");
+        assert!(started.elapsed() >= EXIT_RECORD_WAIT && started.elapsed() < EXIT_RECORD_WAIT * 3, "{:?}", started.elapsed());
     }
 
     /// Supervisor records Stack cannot read: one a newer Stack wrote, and one damaged in place.
