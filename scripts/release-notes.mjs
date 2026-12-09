@@ -30,7 +30,7 @@ export function installSection(version) {
     './node_modules/.bin/stack --version',
     '```',
     '',
-    'The package contains native binaries for macOS x64/arm64 and Linux x64/arm64 (static musl). Run `stack setup` if mise is not yet installed.',
+    'The package contains native binaries for macOS x64/arm64 and Linux x64/arm64 (static musl). Stack installs the tools and services a project locks into its own store: nothing else needs to be installed first.',
   ].join('\n');
 }
 
