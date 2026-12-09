@@ -71,6 +71,10 @@ jobs:
       - name: Install Rust
         timeout-minutes: 5
         run: rustup toolchain install 1.93.1 --profile minimal --component clippy --target "$TARGET"
+      # The compiled dependencies (never this crate's own output), keyed by runner, toolchain and
+      # Cargo.lock. Only these jobs restore it: the build jobs compile the release from nothing.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        timeout-minutes: 5
       # This step has reached its timeout twice. Every apt command is bounded; only the network
       # phases (update, download) retry, under the image's own apt acquire settings (on x64 they
       # fail over between mirrors within seconds). Installing what was downloaded runs once.
