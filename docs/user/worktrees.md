@@ -20,10 +20,7 @@ seeded`. See [service data](data.md).
 
 Stopping first is still the clean way. A checkout removed while its services run leaves them
 running until `stack gc` stops them: it stops what Stack's supervisor recorded for the checkout,
-each process only while its pid and start time still match. Services an older Stack started
-under Pitchfork are never stopped by name; for those `stack gc --stop-orphans` confirms each one
-is still the recorded process and stops it (see [`gc`](commands.md#gc) and
-[stopping orphans](commands.md#stopping-orphans)).
+each process only while its pid and start time still match (see [`gc`](commands.md#gc)).
 
 Checkouts do not wait on each other: the cleanup pass at the start of `stack up` skips any
 other checkout's session that another command holds, and never fails because of one. A new
@@ -57,14 +54,11 @@ stops them the same way. A process Stack cannot show is the checkout's is not si
 `down` reports `stop_unconfirmed`, and `up` starts nothing, until it is gone (see
 [what Stack guarantees](guarantees.md)).
 
-Services started by Stack 0.1.23 or earlier run under Pitchfork. `status` and `exec` ask
-Pitchfork about them, `restart` refuses (`session_stale`), and the next `stack up` stops them
-through Pitchfork (and Pitchfork's supervisor, when Stack started it and nothing else uses it)
-and starts them under Stack's own supervisor with the same data. When Pitchfork's supervisor
-cannot be stopped then (another daemon still uses it, say), `up` warns and the next
-`stack down` tries again. `stack down` and `stack gc` stop them through Pitchfork as before.
-The first `stack compile` afterwards drops Pitchfork from `stack.lock`; Stack 0.1.23 then
-rejects that lock (`lock_outdated`) until it compiles it again.
+Services started by Stack 0.1.24 to 0.1.28 run under this same supervisor, and this Stack
+stops them as its own. Services started by Stack 0.1.23 or earlier ran under a supervisor this
+Stack no longer runs: `up`, `restart`, `status`, `logs` and `down` refuse that session
+(`session_stale`), naming its processes. Stop them with the Stack release that started them
+(or end the processes), then remove the session record with the `rm` the hint gives.
 
 `stack down` keeps the checkout's service data, in case the checkout comes back. To remove it
 in the same step, use `stack down --purge` in the remove hook (see [`down`](commands.md#down)).
@@ -167,7 +161,7 @@ wt-rm() { stack -C "$1" down && git worktree remove "$1"; }
 ```
 
 A worktree removed with services running keeps them running until you stop them, or until
-`stack gc --stop-orphans` does (see [stopping orphans](commands.md#stopping-orphans)).
+`stack gc` does (see [`gc`](commands.md#gc)).
 
 ## Other tools
 
@@ -200,11 +194,6 @@ values it loaded: if a service stops later, or another checkout takes its port, 
 still points at that address. Re-run `stack env` (or `direnv reload`) after `up`, `restart`
 or `down`, and use `stack exec` when you need the check every time.
 
-mise's own shell activation (`mise activate`, or running `mise` in the checkout) also reads
-the configuration Stack generates, so it sets the same `DATABASE_URL` and `<NAME>_PORT`
-values. It does no verification: you get those addresses whether or not the service runs, or
-is this checkout's.
-
 ## Isolated runs
 
 To run Stack without touching your own installation (an evaluation, a sandboxed agent, a
@@ -219,17 +208,15 @@ Pick the release to evaluate; npm's `latest` is the newest published one. Releas
 `exec` and `stack run` tasks a custom service's proxy URL instead of its loopback URL, and
 0.1.22 fixed `exec` only, so evaluate the task loop with a newer release. It installs the given Stack
 version from npm into a fresh `/tmp/stack-iso.*` root, moves the
-Stack, mise, XDG, uv and npm stores there, runs `stack up` and your command, then
+Stack, XDG, uv and npm stores there, runs `stack up` and your command, then
 stops everything. It keeps `HOME`, so your Git and SSH configuration still work. It needs
 `node`, `npm` and `python3`.
 
 - The root is deleted only when every service is confirmed stopped, the supervisor is down,
-  your global mise files are unchanged, and the command exited 0. Otherwise it is kept, and its
+  and the command exited 0. Otherwise it is kept, and its
   path is printed on the first line.
 - To clean up a kept root, run `stack down` from the checkout with that root's environment: the
-  checkout's supervisor exits with its services. (A release older than 0.1.24 ran services under
-  Pitchfork: `stack down --stop-supervisor` there, or `stack down` and then
-  `stack exec -- pitchfork supervisor stop`.) Delete only that exact path. Never delete by
+  checkout's supervisor exits with its services. Delete only that exact path. Never delete by
   pattern: another run's root looks the same.
 - Ctrl-C, SIGTERM or SIGHUP cancels the running step and still runs cleanup. The script exits
   128 plus the signal number.
