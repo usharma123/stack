@@ -6677,6 +6677,15 @@ fn digest_of(ctx: &Ctx, report: &Report, with_tasks: bool, normalized: bool) -> 
                 overrides.retain(|o| o["kind"] != "tasks");
             }
         }
+    } else if let Some(Value::Object(tasks)) = stack.get_mut("tasks") {
+        // As Stack 0.1.22 wrote them: an empty `services` was left out.
+        for task in tasks.values_mut() {
+            if let Some(value) = task.get_mut("value").and_then(Value::as_object_mut) {
+                if value.get("services").is_some_and(|s| s.as_array().is_some_and(Vec::is_empty)) {
+                    value.remove("services");
+                }
+            }
+        }
     }
     let mut config =
         json!({ "lock": if normalized { normalized_lock_digest(&ctx.root, &report.stack) } else { lock_digest(&ctx.root) }, "stack": stack, "ports": report.ports });
@@ -6990,6 +6999,45 @@ mod tests {
         }
         for value in ["24123", "http://h:24123/", "12412", "port=24120", ""] {
             assert!(!mentions_port(value, 2412), "{value}");
+        }
+    }
+
+    /// A session Stack 0.1.22 recorded took its digest over the tasks too, and left an empty
+    /// `services` out of a task: a task declaring `services = []` still matches it.
+    #[test]
+    fn a_legacy_digest_with_tasks_spells_an_empty_services_list_as_omitted() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Ctx { root: dir.path().to_path_buf(), cache: dir.path().join("cache"), state: dir.path().join("state") };
+        let report = |services: Option<Vec<String>>| {
+            let mut stack = Composed::default();
+            let task = Task { run: "true".into(), description: None, services, secrets: Vec::new() };
+            stack.tasks.insert("unit".into(), Entry { value: task, origin: "project".into() });
+            Report {
+                bundles: Vec::new(),
+                stack,
+                init: IndexMap::new(),
+                ports: IndexMap::new(),
+                secondary_ports: IndexMap::new(),
+                versions: Vec::new(),
+                identities: IndexMap::new(),
+                lock_changed: false,
+                provider: "test",
+                output: PathBuf::new(),
+                written: false,
+                warnings: Vec::new(),
+                skills: None,
+                provider_skills: None,
+                skills_dir: None,
+                lock: None,
+                artifact_policy: Default::default(),
+                default_ttl_secs: None,
+            }
+        };
+        // What 0.1.22 serialized for `services = []` is what an omitted list serializes as now.
+        let (none, omitted, listed) = (report(Some(Vec::new())), report(None), report(Some(vec!["db".into()])));
+        for normalized in [true, false] {
+            assert_eq!(digest_of(&ctx, &none, true, normalized), digest_of(&ctx, &omitted, true, normalized));
+            assert_ne!(digest_of(&ctx, &listed, true, normalized), digest_of(&ctx, &omitted, true, normalized));
         }
     }
 
