@@ -2090,3 +2090,30 @@ fn a_lease_target_is_checked_as_a_request_is() {
     assert!(s.lease_entry(&target).unwrap().is_some());
     cleanup(root);
 }
+
+#[test]
+fn a_lease_target_whose_receipt_lists_artifacts_out_of_order_leases_nothing() {
+    // An entry beside the installed one whose receipt names the same artifacts in another order,
+    // under the key of that order: the request it gives is the installed entry's, but the target
+    // names this one. Nothing is leased, and no lease file is made for either.
+    let (root, _req, entry) = installed();
+    let s = store(root.path());
+    let mut identity = entry.receipt.identity.clone();
+    identity.artifacts.reverse();
+    assert_ne!(identity, entry.receipt.identity, "two artifacts, so another order");
+    let key = key_of(&identity);
+    let name = format!("{}-{}", identity.platform, &key[..16]);
+    let dir = entry.dir.with_file_name(&name);
+    fs::create_dir(&dir).unwrap();
+    let receipt = Receipt { format: FORMAT.into(), key: key.clone(), identity, manifest: entry.receipt.manifest.clone() };
+    fs::write(dir.join(RECEIPT), serde_json::to_vec(&receipt).unwrap()).unwrap();
+    chmod(&dir.join(RECEIPT), 0o444);
+    chmod(&dir, 0o555);
+    let target = LeaseTarget { store: root.path().to_path_buf(), tool: "demo".into(), version: "1.0.0".into(), name: name.clone(), key };
+    let err = s.lease_entry(&target).map(|l| l.is_some()).unwrap_err();
+    assert_eq!((err.code, err.details[0]["reason"].as_str()), ("artifact_mismatch", Some("store_corrupted")), "{err:?}");
+    assert!(err.message.contains("its receipt is for another entry"), "{}", err.message);
+    assert!(!lease_file(&entry).exists(), "the installed entry is not leased");
+    assert!(!dir.with_file_name(entry_lease(&name)).exists());
+    cleanup(root);
+}

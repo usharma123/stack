@@ -551,8 +551,9 @@ impl Store {
     /// made). `target` comes from a file another process wrote (a service's spec), so it is
     /// checked as a request is: its names must be plain store components naming an entry of
     /// this store, and its key the one the entry's name starts with. The entry's receipt, read
-    /// first, gives the request; it must be for `target`'s key, tool and version, and its
-    /// identity must hash to that key. The lease then looks the entry up again under the lease
+    /// first, gives the request; it must be for `target`'s key, tool and version, and the entry
+    /// that request is planned to (artifacts in canonical order) must be `target`'s, by full key
+    /// and name, before any lease file is opened. The lease then looks the entry up again under the lease
     /// as [`Store::lease`] does: every store directory real, the entry sealed, its receipt for
     /// that request. Anything else is `artifact_mismatch` (`store_corrupted`) or `store_refused`.
     pub(crate) fn lease_entry(&self, target: &LeaseTarget) -> Result<Option<Lease>> {
@@ -586,11 +587,15 @@ impl Store {
             Err(why) => return Err(corrupted(&format!("its receipt {why}"))),
         };
         let identity = receipt.identity;
-        let named = format!("{}-{}", identity.platform, &key[..16]);
-        if receipt.format != FORMAT || receipt.key != *key || key_of(&identity) != *key || identity.tool != *tool || identity.version != *version || named != *name {
-            return Err(corrupted("its receipt is for another entry"));
-        }
         let req = Request { tool: identity.tool, version: identity.version, platform: identity.platform, bin: identity.bin, artifacts: identity.artifacts };
+        // The entry the receipt's request leads to, as `Store::lease` will plan it (artifacts in
+        // canonical order): it must be the one `target` names, by full key and name, before any
+        // lease file is opened. A receipt hashed in another order names another entry.
+        let foreign = || corrupted("its receipt is for another entry");
+        let plan = self.plan(&req).map_err(|_| foreign())?;
+        if receipt.format != FORMAT || receipt.key != *key || plan.key != *key || req.tool != *tool || req.version != *version || plan.dir != dir {
+            return Err(foreign());
+        }
         Ok(self.lease(&req, Check::Lookup)?.map(|(_, lease)| lease))
     }
 
