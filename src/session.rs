@@ -373,19 +373,28 @@ fn native_report(report: &Report) -> bool {
     report.provider == "native"
 }
 
+/// `supervisor`: on the native runtime, the checkout's supervisor directory, whose spec says
+/// which store entry each preset service runs (see [`own_program`]).
 fn verify_all(
     root: &Path,
+    supervisor: Option<&Path>,
     report: &Report,
     env: &IndexMap<String, String>,
     statuses: &[DaemonStatus],
     timings: &Timings,
 ) -> Vec<Check> {
-    verify_some(root, report, env, statuses, timings, None)
+    verify_some(root, supervisor, report, env, statuses, timings, None)
+}
+
+/// The supervisor directory [`verify_all`] is given: the checkout's, on the native runtime.
+fn native_supervisor(ctx: &Ctx) -> Option<PathBuf> {
+    ctx.native().then(|| supervisor_dir(ctx))
 }
 
 /// [`verify_all`] for `only` those services (all when `None`), in manifest order.
 fn verify_some(
     root: &Path,
+    supervisor: Option<&Path>,
     report: &Report,
     env: &IndexMap<String, String>,
     statuses: &[DaemonStatus],
@@ -414,7 +423,7 @@ fn verify_some(
         };
         let token = report.identities.get(name).map(String::as_str);
         let started = Instant::now();
-        let verified = verify_one_in(native_report(report), root, service, port, status, env, token);
+        let verified = verify_one_in(native_report(report), root, supervisor.map(|dir| (dir, name.as_str())), service, port, status, env, token);
         if timings.enabled() {
             timings.record(&format!("verify.{name}"), started.elapsed());
         }
@@ -486,14 +495,18 @@ fn verify_one(
     env: &IndexMap<String, String>,
     token: Option<&str>,
 ) -> std::result::Result<Identity, (ReasonCode, String)> {
-    verify_one_in(false, root, service, port, status, env, token)
+    verify_one_in(false, root, None, service, port, status, env, token)
 }
 
 /// `native`: the report was compiled on Stack's own runtime, whose probes get no provider
-/// configuration.
+/// configuration. `own`: on that runtime, the checkout's supervisor directory and the service's
+/// name: a preset's client, asked when the wire cannot ask, is run from the store entry the
+/// service runs ([`own_program`]).
+#[allow(clippy::too_many_arguments)]
 fn verify_one_in(
     native: bool,
     root: &Path,
+    own: Option<(&Path, &str)>,
     service: &Service,
     port: Option<u16>,
     status: Option<&DaemonStatus>,
@@ -555,7 +568,13 @@ fn verify_one_in(
     };
     let out = match asked {
         crate::wire::Asked::Answer(out) => out,
-        crate::wire::Asked::Fallback(_) => run_probe(env, bin, &args).map_err(|why| (R::ProbeFailed, why))?,
+        crate::wire::Asked::Fallback(_) => {
+            let program = match own {
+                Some((dir, name)) => own_program(dir, name, bin).map_err(|why| (R::ProbeFailed, why))?.to_string_lossy().into_owned(),
+                None => bin.to_string(),
+            };
+            run_probe(env, &program, &args).map_err(|why| (R::ProbeFailed, why))?
+        }
         crate::wire::Asked::Failed(why) => return Err((R::ProbeFailed, why)),
     };
     let reported = out
@@ -631,6 +650,21 @@ fn truncate(s: &str, max: usize) -> String {
 fn same_path(a: &str, b: &str) -> bool {
     let canon = |p: &str| fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
     !a.is_empty() && canon(a) == canon(b)
+}
+
+/// `program` of the store entry preset service `service` runs, by absolute path: the first
+/// directory of its `PATH` in the spec of the supervisor in `dir`, where the native runtime puts
+/// that entry's `bin`. Missing there is an error naming the entry and the file; it is never
+/// looked up elsewhere.
+fn own_program(dir: &Path, service: &str, program: &str) -> std::result::Result<PathBuf, String> {
+    let spec = supervisor::read_spec(dir).map_err(|e| e.message)?.ok_or_else(|| format!("no supervisor spec in {} says what {service} runs", dir.display()))?;
+    let path = spec.services.get(service).and_then(|s| s.env.get("PATH")).ok_or_else(|| format!("the supervisor spec in {} has no PATH for {service}", dir.display()))?;
+    let bin = std::env::split_paths(path).next().filter(|b| b.is_absolute()).ok_or_else(|| format!("{service}'s PATH does not start with its store entry"))?;
+    let file = bin.join(program);
+    if !file.is_file() {
+        return Err(format!("the store entry {} that {service} runs has no bin/{program}, which checks it is this checkout's server", bin.parent().unwrap_or(&bin).display()));
+    }
+    Ok(file)
 }
 
 /// Bytes of client output kept. The probes print one short line; more is not an answer.
@@ -1104,7 +1138,8 @@ fn service_specs(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, nat
                     None => supervisor::preset_ready(preset.name, port, &secondary)?,
                 };
                 let marker = if ctx.native() { supervisor::MarkerFile::Stack } else { supervisor::MarkerFile::Legacy };
-                (supervisor::preset_argv_marked(preset.name, &dir, port, pinned, &secondary, Some(&crate::pgtemplate::root(&ctx.state)), marker)?, ready, preset.stop_signal, Some(dir))
+                let bin = native.and_then(|n| n.own_bin(name));
+                (supervisor::preset_argv_marked(preset.name, &dir, port, pinned, &secondary, Some(&crate::pgtemplate::root(&ctx.state)), marker, bin.as_deref())?, ready, preset.stop_signal, Some(dir))
             }
             None => {
                 let run = service.run.clone().ok_or_else(|| StackError::new("start_failed", format!("services.{name} has neither a preset nor a run command")))?;
@@ -2203,7 +2238,8 @@ fn prerequisites_ready(ctx: &Ctx, report: &Report, starting: &[String], names: &
         let Some(entry) = report.stack.services.get(name) else { continue };
         let status = statuses.iter().find(|d| d.name == *name);
         let token = report.identities.get(name).map(String::as_str);
-        let reason = match (verify_one_in(ctx.native(), &ctx.root, &entry.value, report.ports.get(name).copied(), status, &env, token), &entry.value.ready_cmd) {
+        let own = native_supervisor(ctx);
+        let reason = match (verify_one_in(ctx.native(), &ctx.root, own.as_deref().map(|dir| (dir, name.as_str())), &entry.value, report.ports.get(name).copied(), status, &env, token), &entry.value.ready_cmd) {
             (Err((_, reason)), _) => Some((reason, None)),
             // A declared ready_cmd runs once, kept with what it answered when it fails. One that
             // cannot be run says nothing of readiness, so it does not pass either.
@@ -2294,7 +2330,7 @@ fn await_readiness(ctx: &Ctx, report: &Report, names: &[String]) -> Result<()> {
         let pending: Vec<String> = if starting && !out_of_time {
             names.to_vec()
         } else {
-            let checks = verify_some(&ctx.root, report, &env, &statuses, &timings, Some(names));
+            let checks = verify_some(&ctx.root, native_supervisor(ctx).as_deref(), report, &env, &statuses, &timings, Some(names));
             names
                 .iter()
                 .filter(|n| {
@@ -2531,7 +2567,7 @@ fn verify_until_ready(
         let starting: Vec<String> = statuses.iter().filter(|d| d.status == "starting").map(|d| d.name.clone()).collect();
         let due: Vec<String> = names.iter().filter(|n| !starting.contains(n) && !last.get(*n).is_some_and(|c| c.ready)).cloned().collect();
         if !due.is_empty() && !crate::process::expired() {
-            for check in verify_some(&ctx.root, report, &env, &statuses, &timings, Some(&due)) {
+            for check in verify_some(&ctx.root, native_supervisor(ctx).as_deref(), report, &env, &statuses, &timings, Some(&due)) {
                 last.insert(check.service.clone(), check);
             }
         }
@@ -6999,7 +7035,7 @@ fn verify_session(
     session: Option<&Session>,
     timings: &Timings,
 ) -> Vec<Check> {
-    let mut checks = verify_all(&ctx.root, report, env, statuses, timings);
+    let mut checks = verify_all(&ctx.root, native_supervisor(ctx).as_deref(), report, env, statuses, timings);
     let reason = match session {
         None => Some((ReasonCode::NotLaunched, NO_LAUNCH_RECORD)),
         Some(s) if s.launching => Some((

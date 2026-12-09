@@ -321,6 +321,12 @@ impl ServiceEnv {
         env::service_path(std::ffi::OsStr::new(path), &own.located, &others)
     }
 
+    /// The first `bin` directory of the store entry preset service `service` runs, which its
+    /// programs are run from ([`crate::supervisor::BIN_ARG`]).
+    pub(super) fn own_bin(&self, service: &str) -> Option<PathBuf> {
+        self.slots.iter().find(|s| s.service && s.name == service)?.located.bin.first().map(|b| b.components().collect())
+    }
+
     /// The store entries with a `bin` directory on `path` (a service's final `PATH`), each once:
     /// what the supervisor leases while that service runs.
     pub(super) fn leases_on(&self, path: &str) -> Vec<store::LeaseTarget> {

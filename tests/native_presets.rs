@@ -82,6 +82,11 @@ fn server(kind: &str, version: &str) -> String {
 /// `postgresql-<version>-<platform>.tar.gz` as `stack-binaries` lays it out, its servers stand-ins
 /// reporting `version`.
 fn postgres_payload(version: &str) -> Payload {
+    postgres_payload_without(version, &[])
+}
+
+/// [`postgres_payload`] without the files at `missing` (paths under the top directory).
+fn postgres_payload_without(version: &str, missing: &[&str]) -> Payload {
     let top = format!("postgresql-{version}-{}", native::platform());
     let initdb = "#!/bin/sh\n# initdb -D <dir> ...\nwhile test $# -gt 0; do case \"$1\" in -D) dir=$2; shift 2 ;; *) shift ;; esac; done\nmkdir -p \"$dir\" && chmod 700 \"$dir\" && echo 17 >\"$dir/PG_VERSION\"\n";
     let files = vec![
@@ -94,12 +99,18 @@ fn postgres_payload(version: &str) -> Payload {
         ("share/licenses/postgresql/COPYRIGHT", "PostgreSQL licence\n".to_string(), 0o644),
         ("BUILD-INFO.txt", format!("postgresql {version}\n"), 0o644),
     ];
+    let files: Vec<_> = files.into_iter().filter(|f| !missing.contains(&f.0)).collect();
     Payload { format: native::Format::TarGz, bytes: archive(&top, &files, &[]), bin: vec!["bin".into()], name: None }
 }
 
 /// `valkey-<version>-<platform>.tar.gz` as `stack-binaries` lays it out, with the `redis-*`
 /// links.
 fn valkey_payload(version: &str) -> Payload {
+    valkey_payload_without(version, &[])
+}
+
+/// [`valkey_payload`] without the files and links at `missing`.
+fn valkey_payload_without(version: &str, missing: &[&str]) -> Payload {
     let top = format!("valkey-{version}-{}", native::platform());
     let files = vec![
         ("bin/valkey-server", server("redis", &format!("Valkey server v={version} sha=00000000:0 malloc=libc bits=64 build=0")), 0o755),
@@ -107,7 +118,8 @@ fn valkey_payload(version: &str) -> Payload {
         ("share/licenses/valkey/COPYING", "Valkey licence\n".to_string(), 0o644),
         ("BUILD-INFO.txt", format!("valkey {version}\n"), 0o644),
     ];
-    let links = [("bin/redis-server", "valkey-server"), ("bin/redis-cli", "valkey-cli")];
+    let files: Vec<_> = files.into_iter().filter(|f| !missing.contains(&f.0)).collect();
+    let links: Vec<_> = [("bin/redis-server", "valkey-server"), ("bin/redis-cli", "valkey-cli")].into_iter().filter(|l| !missing.contains(&l.0)).collect();
     Payload { format: native::Format::TarGz, bytes: archive(&top, &files, &links), bin: vec!["bin".into()], name: None }
 }
 
@@ -450,9 +462,11 @@ fn data_only_in_the_old_state_directory_is_refused_and_left_alone() {
     fs::create_dir_all(new.parent().unwrap()).unwrap();
     fs::rename(old.join("data/bus"), &new).unwrap();
     let after = json_of(&up(&mut f.sandbox.command_at(&f.repo, &["--json", "up"])));
-    // Past the guard: the stand-in has no server, so the preset's own version probe fails.
+    // Past the guard: the stand-in has no server, so the preset's own version probe of the
+    // entry's server, by absolute path, fails.
     assert_eq!(after["error"]["message"], "bus exited while starting (exit code 1)", "{after}");
-    assert!(after["error"]["details"][0]["output"].as_str().unwrap().contains("cannot read a version from `nats-server --version`"), "{after}");
+    let server = f.sandbox.entries("nats-server", "2.11.0")[0].join("bin/nats-server");
+    assert!(after["error"]["details"][0]["output"].as_str().unwrap().contains(&format!("cannot read a version from `{} --version`", server.display())), "{after}");
     assert!(new.join("jetstream/meta.inf").is_file());
     f.sandbox.assert_untouched();
 }
@@ -565,4 +579,62 @@ fn a_restart_keeps_the_entries_leased_while_the_old_service_is_down() {
     let log = fs::read_to_string(f.sandbox.work().join("setup.log")).unwrap();
     assert_eq!(log, "held\nheld\nheld\n", "up, then a restart through the CLI and through MCP");
     f.sandbox.assert_untouched();
+}
+
+/// A preset runs its server and helpers from its own store entry by absolute path, never by name
+/// from the caller's PATH: an entry lacking one is refused, naming the entry and the file, even
+/// with a program of that name and the pinned version first on the caller's PATH (which a test
+/// sees run by the record it leaves).
+#[test]
+fn a_preset_runs_only_programs_from_its_own_store_entry() {
+    let url = |version: &str| format!("{STACK_BINARIES}/valkey-{version}/valkey-{version}-{}.tar.gz", native::platform());
+    let pg_url = format!("{STACK_BINARIES}/postgres-17.12/postgresql-17.12-{}.tar.gz", native::platform());
+    let cases: [(Tool, &str, &str); 2] = [
+        (Tool::service("cache", "valkey", "8.1.12", valkey_payload_without("8.1.12", &["bin/redis-server"])).requested("8").published(&url("8.1.12"), 1), CACHE, "bin/redis-server"),
+        (
+            Tool::service("db", "postgres", "17.12", postgres_payload_without("17.12", &["bin/initdb"])).requested("17").published(&pg_url, 1),
+            "[services.db]\npreset = \"postgres\"\nversion = \"17\"\n",
+            "bin/initdb",
+        ),
+    ];
+    for (tool, stack_toml, missing) in cases {
+        let service = if missing == "bin/initdb" { "db" } else { "cache" };
+        let f = Fixture::new(vec![tool], stack_toml);
+        // The same programs, reporting the pinned versions, first on the caller's PATH.
+        let caller = f.sandbox.bin();
+        native::write_exe(&caller.join("redis-server"), &server("redis", "Valkey server v=8.1.12 sha=00000000:0 malloc=libc bits=64 build=0"));
+        native::write_exe(&caller.join("initdb"), "#!/bin/sh\necho ran >\"$NATIVE_WORK/caller-initdb\"\nexit 1\n");
+        let cli = json_of(&f.run(&["--json", "up"]));
+        let [mcp]: [Value; 1] = f.mcp(&[("stack_up", json!({}))]).try_into().unwrap();
+        let entry = f.sandbox.entries(if service == "db" { "postgres" } else { "valkey" }, if service == "db" { "17.12" } else { "8.1.12" })[0].clone();
+        for (route, report) in [("cli", &cli), ("mcp", &mcp)] {
+            assert_eq!(report["error"]["code"], "start_failed", "{route}: {report}");
+            let output = report["error"]["details"][0]["output"].as_str().unwrap_or_else(|| panic!("{route}: {report}"));
+            assert!(output.contains(&format!("the store entry {} has no {missing}", entry.display())), "{route}: {report}");
+        }
+        assert!(fs::read_dir(f.sandbox.work()).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".exe")), "no server ran");
+        assert!(!f.sandbox.work().join("caller-initdb").exists(), "the caller's initdb never ran");
+        assert!(!f.data_dir(&f.repo, service).join(".stack-daemon-version").exists(), "no data was initialised");
+    }
+}
+
+/// When the identity question must go to the preset's client (a variable the wire cannot honour
+/// is set), the client is the service's own entry's: one missing there leaves the service
+/// unverified, naming the entry and the file, however a client of that name on the caller's PATH
+/// would answer.
+#[test]
+fn a_presets_identity_client_comes_from_its_own_store_entry() {
+    let url = format!("{STACK_BINARIES}/valkey-8.1.12/valkey-8.1.12-{}.tar.gz", native::platform());
+    let tool = Tool::service("cache", "valkey", "8.1.12", valkey_payload_without("8.1.12", &["bin/redis-cli", "bin/valkey-cli"])).requested("8").published(&url, 1);
+    let f = Fixture::new(vec![tool], &format!("{CACHE}\n[env]\nREDISCLI_AUTH = \"secret\"\n"));
+    // A redis-cli that would answer with the service's data directory, first on the caller's PATH.
+    servers::install(&f.sandbox.bin());
+    for program in ["postgres", "initdb", "psql", "redis-server"] {
+        fs::remove_file(f.sandbox.bin().join(program)).unwrap();
+    }
+    let cli = json_of(&f.run(&["--json", "up", "--timeout", "3s"]));
+    let entry = f.sandbox.entries("valkey", "8.1.12")[0].clone();
+    let said = cli["error"].to_string();
+    assert!(said.contains(&format!("the store entry {} that cache runs has no bin/redis-cli", entry.display())), "{cli}");
+    f.ok(&["--json", "down"]);
 }
