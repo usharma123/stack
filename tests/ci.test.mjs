@@ -610,7 +610,7 @@ const STEPS = {
     SETUP_NODE,
     { 'timeout-minutes': 5, run: 'STACK_TEST_MISE="$(command -v mise)" STACK_TEST_BINARY="$PWD/dist-bin/stack" node --test tests/provider-boundary.test.mjs' }, // Verify real mise configuration isolation
     REGISTRY,
-    { 'timeout-minutes': 25, env: { STACK_E2E_RESULTS: '${{ runner.temp }}/evidence/e2e-results.jsonl', STACK_E2E_EVIDENCE: '${{ runner.temp }}/evidence/scenarios' }, run: 'bash tests/e2e/native.sh dist-bin/stack' },
+    { 'timeout-minutes': 25, env: { STACK_E2E_RESULTS: '${{ runner.temp }}/evidence/e2e-results.jsonl', STACK_E2E_EVIDENCE: '${{ runner.temp }}/evidence/scenarios' }, run: 'bash tests/e2e/native-shards.sh dist-bin/stack' },
     { if: 'always()', 'timeout-minutes': 1, run: 'cat "$RUNNER_TEMP/evidence/e2e-results.jsonl" || true' },
     RUST, // Install Rust for the packaged-binary tests
     { ...RUST_CACHE, env: TEST_DEBUG },
