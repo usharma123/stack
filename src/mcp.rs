@@ -447,7 +447,7 @@ fn tool_definitions() -> Value {
     json!([
         tool("stack_inspect", annotations("Inspect stack", true, None, true, false),
             "Show tools, env, services, tasks, ports and `skills`. Use it to inspect a checkout.",
-            schema(json!({ "all_skills": { "type": "boolean", "description": "Include supervisor skills" } }), &[])),
+            schema(json!({ "all_skills": { "type": "boolean", "description": "Accepted and ignored since 0.2.0; removed in 0.3.0" } }), &[])),
         tool("stack_skill", annotations("Read tool skill", true, None, true, false),
             "Return SKILL.md of a tool in `skills`. Use it to learn a tool; read, never run.",
             schema(json!({ "tool": { "type": "string", "description": "Tool name" }, "name": { "type": "string", "description": "Skill name" } }), &["tool"])),
@@ -459,10 +459,10 @@ fn tool_definitions() -> Value {
                 "detect": { "type": "boolean", "description": "Detect from project files" }
             }), &[], INIT_DIR)),
         tool("stack_compile", annotations("Compile stack.lock", false, Some(false), true, true),
-            "Resolve versions and write stack.lock. Use it after editing stack.toml or on lock_outdated.",
+            "Resolve versions and write stack.lock. Writing, locked too, also removes Stack 0.1.x's provider files. Use it after editing stack.toml or on lock_outdated.",
             schema(json!({
                 "update": { "type": "boolean", "description": "Update pins" },
-                "locked": { "type": "boolean", "description": "Check only" },
+                "locked": { "type": "boolean", "description": "Fail instead of changing stack.lock" },
                 "reassign_ports": { "type": "boolean", "description": "New ports" }
             }), &[])),
         tool("stack_up", annotations("Start services", false, Some(false), true, true),
@@ -535,7 +535,7 @@ fn tool_definitions() -> Value {
         tool("stack_down", annotations("Stop services", false, Some(true), true, false),
             "Stop services; stop_unconfirmed while a started command runs. Use it when finished; keeps data unless purge.",
             schema(fleet_props(json!({
-                "stop_supervisor": { "type": "boolean", "description": "Stop idle supervisor (true)" },
+                "stop_supervisor": { "type": "boolean", "description": "Accepted and ignored since 0.2.0; removed in 0.3.0" },
                 "purge": { "type": "boolean", "description": "Delete service data (with labels: server must allow)" },
                 "forget_unrecorded": { "type": "boolean", "description": "Forget dead unrecorded cmds" }
             }), "Stop", false), &[])),
@@ -543,7 +543,7 @@ fn tool_definitions() -> Value {
             "Reclaim expired sessions and deleted checkouts machine-wide. Use it for cleanup only.",
             dir_schema(json!({
                 "reclaim_data": { "type": "boolean", "description": "Delete their data" },
-                "stop_orphans": { "type": "boolean", "description": "Stop verified orphans" },
+                "stop_orphans": { "type": "boolean", "description": "Accepted and ignored since 0.2.0; removed in 0.3.0" },
                 "dry_run": { "type": "boolean" }
             }), &[], REPORTED_DIR)),
         tool("stack_ps", annotations("List checkouts", true, None, true, false),
@@ -1623,7 +1623,7 @@ mod tests {
     fn tools_list_stays_small_and_keeps_every_tool() {
         let size = |profile| json!({ "tools": tools_for(profile) }).to_string().len();
         let (full, core) = (size(Profile::Full), size(Profile::Core));
-        assert!(full < 26_500, "full tools/list is {full} bytes");
+        assert!(full < 26_800, "full tools/list is {full} bytes");
         assert!(core < 10_000, "core tools/list is {core} bytes");
         let mut all = names(Profile::Full);
         all.sort();
@@ -1726,6 +1726,24 @@ mod tests {
         assert!(description("stack_up").contains("kept, not restarted"));
         assert!(description("stack_status").contains("nothing reloads them, so call stack_restart"));
         assert!(description("stack_restart").contains("it never reloads"));
+    }
+
+    /// Each argument says what it does now: `locked` keeps stack.lock as it is while the other
+    /// writes of a compile still happen, and the arguments kept for compatibility do nothing.
+    #[test]
+    fn arguments_describe_what_they_do_now() {
+        let tools = tools();
+        let property = |tool: &str, key: &str| {
+            tools.as_array().unwrap().iter().find(|t| t["name"] == tool).unwrap()["inputSchema"]["properties"][key]["description"].as_str().unwrap().to_string()
+        };
+        assert_eq!(property("stack_compile", "locked"), "Fail instead of changing stack.lock");
+        assert!(tools.as_array().unwrap().iter().find(|t| t["name"] == "stack_compile").unwrap()["description"]
+            .as_str()
+            .unwrap()
+            .contains("Writing, locked too, also removes Stack 0.1.x's provider files."));
+        for (tool, key) in [("stack_inspect", "all_skills"), ("stack_down", "stop_supervisor"), ("stack_gc", "stop_orphans")] {
+            assert_eq!(property(tool, key), "Accepted and ignored since 0.2.0; removed in 0.3.0", "{tool}.{key}");
+        }
     }
 
     #[test]
