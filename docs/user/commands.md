@@ -907,6 +907,12 @@ one in place, if it cannot be renamed): `dir`, `reason` and `bytes`;
 one a build holds is left out, as a pass would skip it.
 `gc` removes them without listing them in its result.
 
+Each pass also collects Stack's [store](install.md): an entry that no lock of a checkout still
+on disk references, that no command has used for 14 days, and that no running command holds is
+removed. While some checkout's directory cannot be checked or its `stack.lock` read, nothing is
+removed. The result's `store` gives what was `removed` (`tool/version/entry`), how many entries
+were `kept`, and any `warnings`; with `--dry-run` the same report says what would go.
+
 A checkout counts as deleted only when that can be shown: its path is not found and the
 deepest directory above it that is there is on the very mount the checkout was on. With its
 session, port reservations, identity tokens, data records and supervisor, Stack records the
