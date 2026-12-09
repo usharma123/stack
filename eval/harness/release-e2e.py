@@ -24,9 +24,9 @@ records=[]
 def run(args,**kwargs): return subprocess.run(args,check=True,**kwargs)
 try:
     run(['docker','run','-d','--init','--name',name,'-v',str(root)+'/examples:/examples:ro',
-        '-v',str(root)+'/tests/e2e:/scripts:ro','-v',str(base)+':/bench:ro','ev-mise'],stdout=subprocess.DEVNULL)
+        '-v',str(root)+'/tests/e2e:/scripts:ro','-v',str(base)+':/bench:ro','ev-base'],stdout=subprocess.DEVNULL)
     run(['docker','run','-d','--name',registry,'--network','container:'+name,'registry:2'],stdout=subprocess.DEVNULL)
-    run(['docker','exec',name,'bash','-c','mkdir -p /srv /opt/stack; chown agent /srv; cp /scripts/assert.sh /tmp/stack-e2e-assert.sh; cp /bench/package/package/binaries/linux-arm64/stack /opt/stack/; cp /bench/bin/linux/mise /usr/local/bin/mise'])
+    run(['docker','exec',name,'bash','-c','mkdir -p /srv /opt/stack; chown agent /srv; cp /scripts/assert.sh /tmp/stack-e2e-assert.sh; cp /bench/package/package/binaries/linux-arm64/stack /opt/stack/'])
     for script in sorted((root/'tests/e2e').glob('[0-9]-*.sh')):
         start=time.monotonic()
         with (out/(script.stem+'.log')).open('w') as log:
