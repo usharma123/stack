@@ -237,8 +237,8 @@ jobs:
       - run: bash tests/e2e/ci-oci.sh target/debug/stack
         timeout-minutes: 10
   # The TLA+ models (each skill's baseline, historical mutants, witnesses and limits, with the
-  # TLC jar pinned by SHA-256 and checked on every use) and the Rust regressions linked to them,
-  # one job per skill. psql is required so the libpq check never passes by skipping.
+  # TLC jar pinned by SHA-256 and checked on every use), one job per skill. The Rust regressions
+  # linked to them run in formal-rust, all skills' in one build.
   formal:
     permissions:
       contents: read
@@ -251,27 +251,19 @@ jobs:
     timeout-minutes: 50
     env:
       SKILL: ${{ matrix.skill }}
-      CARGO: cargo +1.93.1
-      CARGO_BUILD_JOBS: '4'
-      STACK_REQUIRE_PSQL: '1'
+      VERIFY_SKIP_RUST: '1'
       VERIFY_TLC_JOBS: '4'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         timeout-minutes: 5
         with:
           persist-credentials: false
-      - run: rustup toolchain install 1.93.1 --profile minimal
-        timeout-minutes: 5
-      - name: Require Java 17 and psql
+      - name: Require Java 17
         timeout-minutes: 5
         run: |
           test -x "$JAVA_HOME_17_X64/bin/java" || { echo "no Java 17 at JAVA_HOME_17_X64=$JAVA_HOME_17_X64" >&2; exit 1; }
           echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"
           "$JAVA_HOME_17_X64/bin/java" -version
-          if ! command -v psql >/dev/null; then
-            sudo apt-get update -qq && sudo apt-get install -yqq postgresql-client
-          fi
-          psql --version
       - run: verification/check.sh "$SKILL"
         timeout-minutes: 40
       - if: always()
@@ -283,6 +275,50 @@ jobs:
             target/verification/${{ matrix.skill }}.*/
             !target/verification/**/*.states
             !target/verification/**/*.states/**
+          if-no-files-found: warn
+          retention-days: 14
+  # Every skill's Rust regressions (the lists formal's models link to), in one job so the crate
+  # compiles once, from the dependencies rust-cache restores as in `checks`. VERIFY_TARGET_DIR
+  # puts the build in target/, the directory rust-cache saves and restores (the verifier's own
+  # default, target/verification/build, is one it would prune). check.sh with no skill runs them
+  # all and fails unless each runs its list. psql is required so the libpq check never passes by
+  # skipping.
+  formal-rust:
+    permissions:
+      contents: read
+    name: Formal verification (Rust regressions)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      CARGO: cargo +1.93.1
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      STACK_REQUIRE_PSQL: '1'
+      VERIFY_SKIP_MODELS: '1'
+      VERIFY_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 5
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.93.1 --profile minimal
+        timeout-minutes: 5
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        timeout-minutes: 5
+      - name: Require psql
+        timeout-minutes: 5
+        run: |
+          if ! command -v psql >/dev/null; then
+            sudo apt-get update -qq && sudo apt-get install -yqq postgresql-client
+          fi
+          psql --version
+      - run: verification/check.sh
+        timeout-minutes: 30
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        timeout-minutes: 5
+        with:
+          name: verification-rust
+          path: target/verification/*.*/
           if-no-files-found: warn
           retention-days: 14
   # The packaged binary from its platform's build job (static musl on Linux) on a clean machine and against real
@@ -624,7 +660,7 @@ jobs:
     name: Every validation job passed
     permissions: {}
     if: ${{ !cancelled() }}
-    needs: [lint, dependencies, checks, build-linux-x64, build-linux-arm64, build-darwin-x64, build-darwin-arm64, oci, formal, services-linux-x64, services-linux-arm64, services-darwin-arm64, package, install-linux, install-darwin-x64, install-darwin-arm64]
+    needs: [lint, dependencies, checks, build-linux-x64, build-linux-arm64, build-darwin-x64, build-darwin-arm64, oci, formal, formal-rust, services-linux-x64, services-linux-arm64, services-darwin-arm64, package, install-linux, install-darwin-x64, install-darwin-arm64]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:

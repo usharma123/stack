@@ -651,22 +651,30 @@ const STEPS = {
   ],
   formal: [
     CHECKOUT,
-    RUST,
     { 'timeout-minutes': 5, run: script(
       'test -x "$JAVA_HOME_17_X64/bin/java" || { echo "no Java 17 at JAVA_HOME_17_X64=$JAVA_HOME_17_X64" >&2; exit 1; }',
       'echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"',
       '"$JAVA_HOME_17_X64/bin/java" -version',
-      'if ! command -v psql >/dev/null; then',
-      '  sudo apt-get update -qq && sudo apt-get install -yqq postgresql-client',
-      'fi',
-      'psql --version',
-    ) }, // Require Java 17 and psql
+    ) }, // Require Java 17
     { run: 'verification/check.sh "$SKILL"', 'timeout-minutes': 40 },
     { if: 'always()', uses: UPLOAD_ACTION, 'timeout-minutes': 5, with: { name: 'verification-${{ matrix.skill }}', path: script(
       'target/verification/${{ matrix.skill }}.*/',
       '!target/verification/**/*.states',
       '!target/verification/**/*.states/**',
     ), 'if-no-files-found': 'warn', 'retention-days': 14 } },
+  ],
+  'formal-rust': [
+    CHECKOUT,
+    RUST,
+    RUST_CACHE,
+    { 'timeout-minutes': 5, run: script(
+      'if ! command -v psql >/dev/null; then',
+      '  sudo apt-get update -qq && sudo apt-get install -yqq postgresql-client',
+      'fi',
+      'psql --version',
+    ) }, // Require psql
+    { run: 'verification/check.sh', 'timeout-minutes': 30 },
+    { if: 'always()', uses: UPLOAD_ACTION, 'timeout-minutes': 5, with: { name: 'verification-rust', path: 'target/verification/*.*/', 'if-no-files-found': 'warn', 'retention-days': 14 } },
   ],
   package: [
     CHECKOUT,
@@ -713,6 +721,11 @@ const content = step => {
 };
 
 const READ = { contents: 'read' };
+// The Rust regressions' job's environment.
+const FORMAL_RUST_ENV = {
+  CARGO: 'cargo +1.93.1', CARGO_PROFILE_DEV_DEBUG: 'line-tables-only', STACK_REQUIRE_PSQL: '1', VERIFY_SKIP_MODELS: '1',
+  VERIFY_TARGET_DIR: '${{ github.workspace }}/target',
+};
 const NATIVE_ENV = { TARGET: '${{ matrix.target }}', PLATFORM: '${{ matrix.platform }}' };
 const nativeRow = platform => ({ runner: native[platform].runner, platform, target: native[platform].target });
 // Each Services leg's matrix row beyond its runner and platform. The mise builds and checksums
@@ -782,8 +795,12 @@ const PINNED = {
         permissions: READ, name: 'Formal verification (${{ matrix.skill }})',
         strategy: { 'fail-fast': false, matrix: { skill: ['pgtemplate', 'session', 'snapshot', 'endpoints', 'bundles', 'ports-mcp'] } },
         'runs-on': 'ubuntu-24.04', 'timeout-minutes': 50,
-        env: { SKILL: '${{ matrix.skill }}', CARGO: 'cargo +1.93.1', CARGO_BUILD_JOBS: '4', STACK_REQUIRE_PSQL: '1', VERIFY_TLC_JOBS: '4' },
+        env: { SKILL: '${{ matrix.skill }}', VERIFY_SKIP_RUST: '1', VERIFY_TLC_JOBS: '4' },
         steps: STEPS.formal,
+      },
+      'formal-rust': {
+        permissions: READ, name: 'Formal verification (Rust regressions)', 'runs-on': 'ubuntu-24.04', 'timeout-minutes': 40,
+        env: FORMAL_RUST_ENV, steps: STEPS['formal-rust'],
       },
       'services-linux-x64': servicesJob('linux-x64'),
       'services-linux-arm64': servicesJob('linux-arm64'),
@@ -804,7 +821,7 @@ const PINNED = {
       },
       verdict: {
         name: 'Every validation job passed', permissions: {}, if: '${{ !cancelled() }}',
-        needs: ['lint', 'dependencies', 'checks', 'build-linux-x64', 'build-linux-arm64', 'build-darwin-x64', 'build-darwin-arm64', 'oci', 'formal', 'services-linux-x64', 'services-linux-arm64', 'services-darwin-arm64', 'package', 'install-linux', 'install-darwin-x64', 'install-darwin-arm64'],
+        needs: ['lint', 'dependencies', 'checks', 'build-linux-x64', 'build-linux-arm64', 'build-darwin-x64', 'build-darwin-arm64', 'oci', 'formal', 'formal-rust', 'services-linux-x64', 'services-linux-arm64', 'services-darwin-arm64', 'package', 'install-linux', 'install-darwin-x64', 'install-darwin-arm64'],
         'runs-on': 'ubuntu-24.04', 'timeout-minutes': 5, outputs: { verdict: '${{ steps.verdict.outputs.verdict }}' }, steps: STEPS.verdict,
       },
     },
@@ -831,10 +848,13 @@ function pin(actual, expected, where) {
 
 // Each validation job's environment for a matrix leg, evaluated: an additional check on the raw
 // text pinned above.
+// The checkout's path, github.workspace, where an environment reads it.
+const WORKSPACE = '/home/runner/work/stack/stack';
 const JOB_ENV = {
   checks: leg => ({ TARGET: native[leg.platform].target, PLATFORM: leg.platform }),
   build: leg => ({ TARGET: native[leg.platform].target, PLATFORM: leg.platform }),
-  formal: leg => ({ SKILL: leg.skill, CARGO: 'cargo +1.93.1', CARGO_BUILD_JOBS: '4', STACK_REQUIRE_PSQL: '1', VERIFY_TLC_JOBS: '4' }),
+  formal: leg => ({ SKILL: leg.skill, VERIFY_SKIP_RUST: '1', VERIFY_TLC_JOBS: '4' }),
+  'formal-rust': () => ({ ...FORMAL_RUST_ENV, VERIFY_TARGET_DIR: `${WORKSPACE}/target` }),
 };
 
 // Every job of every workflow, with its steps, for the policies that hold everywhere.
@@ -1201,7 +1221,7 @@ test('every validation job\'s environment, evaluated per matrix leg (beside its 
     for (const leg of legs(name, job)) {
       if (!expected) { assert.equal(job.env, undefined, `${name}: an environment`); continue; }
       assert.ok(job.env && typeof job.env === 'object', `${name}: env`);
-      const env = Object.fromEntries(Object.entries(job.env).map(([k, v]) => [k, interpolate(v, { matrix: leg })]));
+      const env = Object.fromEntries(Object.entries(job.env).map(([k, v]) => [k, interpolate(v, { matrix: leg, github: { workspace: WORKSPACE } })]));
       assert.deepEqual(env, expected(leg), `${name} (${JSON.stringify(leg)}): environment`);
     }
   }
@@ -1474,7 +1494,23 @@ test('the formal verification jobs run every skill the verifier knows', () => {
     .filter(name => name.startsWith('verify-stack-') && existsSync(`${skillRoot}/${name}/check.sh`))
     .map(name => name.slice('verify-stack-'.length));
   assert.deepEqual(known.sort(), onDisk.sort());
-  const { formal } = validate.jobs;
+  const { formal, 'formal-rust': rust } = validate.jobs;
+  // The models: one leg per skill, checking no Rust test.
   assert.deepEqual(legs('formal', formal).map(leg => leg.skill).sort(), onDisk);
-  assert.equal(formal.env.STACK_REQUIRE_PSQL, '1');
+  assert.equal(formal.env.VERIFY_SKIP_RUST, '1');
+  assert.ok(!('VERIFY_SKIP_MODELS' in formal.env), 'the model legs check their models');
+  assert.deepEqual(formal.steps.filter(step => /verification\/check\.sh/.test(step.run ?? '')).map(step => step.run), ['verification/check.sh "$SKILL"']);
+  // The Rust regressions: every skill the verifier knows (check.sh with no skill runs its list,
+  // `known`, and fails unless each runs its own), with psql required, in one job.
+  assert.equal(rust.strategy, undefined, 'one job, one build');
+  assert.deepEqual(rust.steps.filter(step => /verification\/check\.sh/.test(step.run ?? '')).map(step => step.run), ['verification/check.sh']);
+  assert.equal(rust.env.VERIFY_SKIP_MODELS, '1');
+  assert.ok(!('VERIFY_SKIP_RUST' in rust.env), 'the Rust job runs the Rust tests');
+  assert.equal(rust.env.STACK_REQUIRE_PSQL, '1');
+  for (const skill of onDisk) {
+    const list = readFileSync(`${skillRoot}/verify-stack-${skill}/rust-tests.txt`, 'utf8').split('\n').filter(l => l && !l.startsWith('#'));
+    assert.ok(list.length > 0, `${skill}: its Rust list names no test`);
+  }
+  // The build lands where rust-cache restores to (target/, the workspace default).
+  assert.equal(interpolate(rust.env.VERIFY_TARGET_DIR, { github: { workspace: '/w' } }), '/w/target');
 });

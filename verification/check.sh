@@ -3,17 +3,41 @@
 #   verification/check.sh                    every skill
 #   verification/check.sh session snapshot   only those (pgtemplate, session, snapshot, endpoints, bundles,
 #                                            ports-mcp)
-# VERIFY_SKIP_RUST=1 checks only the models; CARGO="cargo +1.93.1" picks the toolchain and
-# CARGO_BUILD_JOBS bounds the build. VERIFY_TLC_JOBS=4 checks up to four of a skill's configs at
-# once (default 1; see verify_model in lib.sh).
+# VERIFY_SKIP_RUST=1 checks only the models; VERIFY_SKIP_MODELS=1 only the Rust regressions (no
+# Java needed), and then every skill named must run its list, and the run ends with each skill's
+# count. CARGO="cargo +1.93.1" picks the toolchain, CARGO_BUILD_JOBS bounds the build and
+# VERIFY_TARGET_DIR moves the build (see verify_rust in lib.sh). VERIFY_TLC_JOBS=4 checks up to
+# four of a skill's configs at once (default 1; see verify_model in lib.sh).
 set -euo pipefail
 root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 skills=("$@")
 [ ${#skills[@]} -gt 0 ] || skills=(pgtemplate session snapshot endpoints bundles ports-mcp)
+rust_only=false
+if [ "${VERIFY_SKIP_MODELS:-0}" = 1 ]; then
+  [ "${VERIFY_SKIP_RUST:-0}" != 1 ] || { echo "VERIFY_SKIP_MODELS=1 and VERIFY_SKIP_RUST=1 would check nothing" >&2; exit 2; }
+  rust_only=true
+fi
+counts=()
 for skill in "${skills[@]}"; do
   script="$root/.cursor/skills/verify-stack-$skill/check.sh"
   [ -x "$script" ] || { echo "no verify skill named $skill ($script)" >&2; exit 2; }
   echo "== $skill"
-  "$script"
+  if [ "$rust_only" = true ]; then
+    # The skill's own script, so its list is the one it names; it must report its tests passing.
+    out=$(mktemp)
+    status=0
+    "$script" | tee "$out" || status=$?
+    count=$(sed -n 's/^Rust: \([0-9][0-9]*\) tests passed .*/\1/p' "$out" | tail -1)
+    rm -f "$out"
+    [ "$status" -eq 0 ] || exit "$status"
+    [ -n "$count" ] || { echo "$skill ran no Rust regression list" >&2; exit 1; }
+    counts+=("$skill: $count")
+  else
+    "$script"
+  fi
 done
+if [ "$rust_only" = true ]; then
+  echo "Rust regressions passed, by skill:"
+  printf '  %s\n' "${counts[@]}"
+fi
 echo "All verification passed: ${skills[*]}"
