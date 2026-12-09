@@ -57,6 +57,8 @@ enum NotNative {
     Rewrite,
     /// It runs `doctor`, which still asks the external tool on the native runtime.
     Doctor,
+    /// What it checks of the default path is checked natively by `tests/native_runtime.rs`.
+    Covered,
     /// The two paths behave differently here; the text says how.
     Differs(&'static str),
 }
@@ -69,6 +71,7 @@ impl NotNative {
             NotNative::ExternalTool => "tests only the external tool (to be deleted)",
             NotNative::Rewrite => "checks Stack through the fakes' files (to be rewritten)",
             NotNative::Doctor => "needs the doctor rewrite",
+            NotNative::Covered => "covered by tests/native_runtime.rs",
             NotNative::Differs(how) => how,
         }
     }
@@ -91,7 +94,8 @@ fn reclaimed(result: &Value) -> Value {
         return result["data"].clone();
     }
     let data = result["data"].as_object().unwrap_or_else(|| panic!("gc data is not an object: {result}"));
-    assert!(data.len() == 2 && data.contains_key("reclaimed") && data.contains_key("store"), "{result}");
+    assert!(data.len() == 2 && data.get("store").is_some_and(Value::is_object), "{result}");
+    assert!(data["reclaimed"].is_array(), "{result}");
     data["reclaimed"].clone()
 }
 
@@ -363,9 +367,6 @@ fn a_comma_list_given_to_require_is_answered_with_one_flag_per_service() {
 
 #[test]
 fn init_writes_a_project_that_compiles_and_never_replaces_one() {
-    if skip_native(NotNative::Preset) {
-        return;
-    }
     let fixture = Fixture::new();
     let fresh = fixture.dir.path().join("fresh");
     fs::create_dir(&fresh).unwrap();
@@ -373,6 +374,17 @@ fn init_writes_a_project_that_compiles_and_never_replaces_one() {
     let result = json_result(&out);
     assert!(out.status.success(), "{result}");
     assert_eq!((result["data"]["tools"].clone(), result["data"]["services"].clone()), (json!(["jq"]), json!(["db"])), "{result}");
+    // On the native runtime what it asked for is pinned first: compile then reaches no network.
+    if native() {
+        let pins = [
+            sandbox::Tool::catalog("jq", "1.7.1", sandbox::Payload::tar_gz("jq", "#!/bin/sh\n")),
+            sandbox::Tool::service("db", "postgres", "17.11", sandbox::Payload::tar_gz("postgres", "#!/bin/sh\n")).requested("17"),
+        ];
+        fixture.serve(&pins);
+        // A preset's build is locked at its stack-binaries release, wherever it is served from.
+        let release = format!("https://github.com/usharma123/stack-binaries/releases/download/postgres-17.11/postgresql-17.11-{}.tar.gz", sandbox::platform());
+        fs::write(fresh.join("stack.lock"), lock_of(&pins).replace(&pins[1].url(), &release)).unwrap();
+    }
     let compiled = fixture.command_at(&fresh, &["--json", "compile"]).output().unwrap();
     assert!(compiled.status.success(), "{}", String::from_utf8_lossy(&compiled.stdout));
     let again = fixture.command_at(&fresh, &["--json", "init"]).output().unwrap();
@@ -627,7 +639,16 @@ fn a_contended_old_exclude_migration_ends_with_the_calls_deadline_and_changes_no
 
 #[test]
 fn install_prints_only_the_kinds_of_install_that_ran() {
-    if skip_native(NotNative::ExternalTool) {
+    if native() {
+        // The store's kinds: a download into the store, and nothing for a stack with no tools.
+        let jq = sandbox::Tool::artifact("jq", "1.7.1", sandbox::Payload::tar_gz("jq", "#!/bin/sh\n"));
+        let fixture = Fixture::with_pins(&format!("[bundle]\nname='test'\n[tools]\n{}", jq.declaration()), std::slice::from_ref(&jq));
+        let text = String::from_utf8(fixture.ok(&["install"]).stdout).unwrap();
+        assert!(text.contains("installed (store): jq@1.7.1\n") && !text.contains("cached") && !text.contains("mise install"), "{text}");
+        let text = String::from_utf8(fixture.ok(&["install"]).stdout).unwrap();
+        assert!(!text.contains("installed (store)"), "nothing was installed again: {text}");
+        let text = String::from_utf8(Fixture::new().ok(&["install"]).stdout).unwrap();
+        assert!(!text.contains("installed (store)") && !text.contains("cached"), "nothing was installed: {text}");
         return;
     }
     let fixture = Fixture::with_bundle("[bundle]\nname='test'\n[tools]\njq='1.7.1'\n");
@@ -1731,9 +1752,6 @@ fn dumped(fixture: &Fixture) -> std::collections::BTreeMap<String, Vec<u8>> {
 
 #[test]
 fn non_unicode_caller_variables_are_inherited_raw_or_withheld_without_crashing() {
-    if skip_native(NotNative::Preset) {
-        return;
-    }
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
     let unrelated: &[u8] = b"raw\xff\xfebytes";
@@ -1770,6 +1788,9 @@ fn non_unicode_caller_variables_are_inherited_raw_or_withheld_without_crashing()
     );
     assert_eq!(results[0]["structuredContent"]["data"]["exit_code"], 0);
     assert_eq!(dumped(&fixture)["UNRELATED_RAW"], unrelated, "MCP exec");
+    if skip_native(NotNative::Preset) {
+        return;
+    }
 
     // An unverified service: relevant values are poisoned or removed even when not Unicode,
     // and unrelated ones still pass through untouched.
@@ -4412,18 +4433,31 @@ fn a_deleted_checkouts_recovery_commands_reach_the_recorded_supervisor_verbatim(
 
 #[test]
 fn every_gc_mode_shows_the_recovery_commands() {
-    if skip_native(NotNative::ExternalTool) {
-        return;
-    }
     let fixture = Fixture::with_bundle(WEB);
     let running = fixture.start_web(&[]);
+    if native() {
+        // The record names no supervisor (the sentinel stands where Pitchfork was): a live pid
+        // nothing can confirm is the service.
+        for path in fixture.session_paths().into_iter().filter(|p| p.is_file()) {
+            let mut record = read_value(&path);
+            record["provider"] = Value::Null;
+            record["services"]["web"].as_object_mut().unwrap().remove("provider_id");
+            fs::write(path, record.to_string()).unwrap();
+        }
+    }
     fixture.supervisor_tracks(running.service.0, running.port);
     fs::remove_dir_all(fixture.dir.path().join("app")).unwrap();
 
     let (ok, result) = fixture.gc(&[]);
     assert!(!ok, "{result}");
     let recovery = &result["error"]["details"][0]["services"][0]["recovery"];
-    let commands = [recovery["inspect"].as_str().unwrap(), recovery["stop"].as_str().unwrap()];
+    let commands = if native() {
+        // Only `inspect`: with no supervisor identity there is no stop command to offer.
+        assert!(recovery["stop"].is_null(), "{result}");
+        vec![recovery["inspect"].as_str().unwrap()]
+    } else {
+        vec![recovery["inspect"].as_str().unwrap(), recovery["stop"].as_str().unwrap()]
+    };
     for args in [&["gc"][..], &["gc", "--watch", "--max-passes", "1"], &["gc", "--watch", "--max-passes", "1", "--json"]] {
         let out = fixture.command_at(fixture.dir.path(), args).output().unwrap();
         assert_eq!(out.status.code(), Some(70), "{args:?}: a Stack error exits 70");
@@ -4432,7 +4466,7 @@ fn every_gc_mode_shows_the_recovery_commands() {
             true => serde_json::from_slice::<Value>(&out.stdout).unwrap()["error"]["hint"].as_str().unwrap().to_string(),
             false => String::from_utf8_lossy(&out.stderr).into_owned(),
         };
-        for command in commands {
+        for command in &commands {
             assert!(shown.contains(command), "{args:?} omits {command}:\n{shown}");
         }
     }
@@ -4854,14 +4888,10 @@ fn a_declared_readiness_check_holds_the_start_until_it_passes() {
 
 #[test]
 fn gc_releases_a_removed_checkouts_ports_and_removes_its_data_only_when_asked_and_safe() {
-    if skip_native(NotNative::Preset) {
-        return;
-    }
     let fixture = Fixture::with_bundle(WEB);
     let dir = fixture.dir.path();
     let app = dir.join("app");
-    let port = fixture.postgres_web();
-    let data = fixture.legacy_data("0123");
+    let (port, data) = if native() { plain_web_with_data(&fixture) } else { (fixture.postgres_web(), fixture.legacy_data("0123")) };
     fs::write(data.join("rows"), "seeded").unwrap();
     let token = stack::checkout::token(&app).unwrap();
     fixture.ok(&["up"]);
@@ -4884,7 +4914,7 @@ fn gc_releases_a_removed_checkouts_ports_and_removes_its_data_only_when_asked_an
         let out = fixture.command_at(dir, args).output().unwrap();
         let result = json_result(&out);
         assert!(out.status.success(), "{result}");
-        result["data"].as_array().unwrap().iter().filter(|e| e["project"].as_str().is_some_and(|p| p.ends_with("/app"))).flat_map(|e| e["services"].as_array().unwrap().clone()).map(|s| s["outcome"].as_str().unwrap().to_string()).collect()
+        reclaimed(&result).as_array().unwrap().iter().filter(|e| e["project"].as_str().is_some_and(|p| p.ends_with("/app"))).flat_map(|e| e["services"].as_array().unwrap().clone()).map(|s| s["outcome"].as_str().unwrap().to_string()).collect()
     };
     let ports = || fs::read_to_string(dir.join("state/ports.json")).unwrap();
     assert!(ports().contains(app.to_str().unwrap()));
@@ -4930,6 +4960,11 @@ fn gc_releases_a_removed_checkouts_ports_and_removes_its_data_only_when_asked_an
     fs::write(&marker, mine).unwrap();
     let mut entry = recorded.clone();
     entry["supervisor"] = json!({ "pitchfork": dir.join("bin/pitchfork"), "state_dir": dir.join("pf"), "id": "app-test/web" });
+    if native() {
+        // Stack's own supervisor, in a directory with no record of it (the sentinel stands
+        // where the fake Pitchfork was).
+        entry["supervisor"] = json!({ "pitchfork": "", "state_dir": dir.join("no-supervisor"), "id": "web" });
+    }
     let record = || fs::write(dir.join("state/data.json"), json!({ "entries": [entry.clone()] }).to_string()).unwrap();
     let parent = data.parent().unwrap().to_path_buf();
     let (original, backup) = (dir.join("original-moved"), dir.join("independent-backup"));
@@ -5150,12 +5185,10 @@ fn nats_diagnostics(fixture: &Fixture, (client, monitor): (u16, u16), since: Ins
 /// without waiting out the deadline.
 #[test]
 fn a_service_depending_on_a_preset_with_its_own_readiness_check_starts_once_it_is_ready() {
-    if skip_native(NotNative::Preset) {
-        return;
-    }
-    let fixture = Fixture::with_bundle(&format!(
-        "[bundle]\nname='test'\n[services.queue]\npreset='nats'\nversion='2.10.1'\n[services.api]\nrun='''{LISTEN}'''\ndepends_on=['queue']\n"
-    ));
+    let fixture = Fixture::with_pins(
+        &format!("[bundle]\nname='test'\n[services.queue]\npreset='nats'\nversion='2.10.1'\n[services.api]\nrun='''{LISTEN}'''\ndepends_on=['queue']\n"),
+        &[nats_pin("queue", "2.10.1")],
+    );
     servers::install_nats(&fixture.dir.path().join("bin"));
     let ports = nats_ports(&json_result(&fixture.ok(&["compile", "--json"])));
     let sick = fixture.dir.path().join("nats-unhealthy");
@@ -5249,12 +5282,10 @@ fn up_again_holds_back_a_dependent_while_a_running_presets_ready_port_is_closed(
 /// that same process to running, and `up` again starts the dependent.
 #[test]
 fn up_again_starts_a_dependent_after_its_presets_readiness_recovers() {
-    if skip_native(NotNative::Preset) {
-        return;
-    }
-    let fixture = Fixture::with_bundle(&format!(
-        "[bundle]\nname='test'\n[services.queue]\npreset='nats'\nversion='2.10.1'\n[services.api]\nrun='''{LISTEN}'''\ndepends_on=['queue']\n"
-    ));
+    let fixture = Fixture::with_pins(
+        &format!("[bundle]\nname='test'\n[services.queue]\npreset='nats'\nversion='2.10.1'\n[services.api]\nrun='''{LISTEN}'''\ndepends_on=['queue']\n"),
+        &[nats_pin("queue", "2.10.1")],
+    );
     servers::install_nats(&fixture.dir.path().join("bin"));
     let ports = nats_ports(&json_result(&fixture.ok(&["compile", "--json"])));
     let sick = fixture.dir.path().join("nats-unhealthy");
@@ -5311,18 +5342,14 @@ fn up_again_starts_a_dependent_after_its_presets_readiness_recovers() {
 /// `up` returns `timed_out` if anything after that fails.
 #[test]
 fn a_wave_ready_only_after_ups_deadline_is_handled_alike_for_a_preset_and_a_ready_port() {
-    if skip_native(NotNative::Preset) {
-        return;
-    }
     for kind in ["ready_port", "preset"] {
         let gate_port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let queue = match kind {
             "preset" => "preset='nats'\nversion='2.10.1'\n".to_string(),
             _ => format!("run='''{LISTEN}'''\nready_port={gate_port}\n"),
         };
-        let fixture = Fixture::with_bundle(&format!(
-            "[bundle]\nname='test'\n[services.queue]\n{queue}[services.api]\nrun='''{LISTEN}'''\ndepends_on=['queue']\n"
-        ));
+        let pins = if kind == "preset" { vec![nats_pin("queue", "2.10.1")] } else { Vec::new() };
+        let fixture = Fixture::with_pins(&format!("[bundle]\nname='test'\n[services.queue]\n{queue}[services.api]\nrun='''{LISTEN}'''\ndepends_on=['queue']\n"), &pins);
         servers::install_nats(&fixture.dir.path().join("bin"));
         let compiled = json_result(&fixture.ok(&["compile", "--json"]));
         let sick = fixture.dir.path().join("nats-unhealthy");
@@ -6654,10 +6681,9 @@ fn fnox_log(fixture: &Fixture) -> Vec<String> {
 
 #[test]
 fn a_grant_reaches_only_its_command_and_is_redacted_from_captured_output() {
-    if skip_native(NotNative::Preset) {
-        return;
-    }
-    let fixture = secrets_fixture("[services.db]\npreset = 'postgres'\nversion = '17'\n");
+    // On the native runtime without the Postgres service: composing it needs its release
+    // pinned, which the fixture cannot do offline. What only it decides is checked by default.
+    let fixture = secrets_fixture(if native() { "" } else { "[services.db]\npreset = 'postgres'\nversion = '17'\n" });
     let script = r#"printf '%s\n' "$DEPLOY_KEY"; printf 'x%sy\n' "$DEPLOY_KEY" >&2; env | sort"#;
     let mut command = fixture.command(&["--json", "exec", "--secret", "DEPLOY_KEY", "--", "sh", "-c", script]);
     let out = command.env("HIDDEN", "inherited-hidden").env("DATABASE_URL", "postgresql://u@127.0.0.1:5432/db").output().unwrap();
@@ -6675,11 +6701,19 @@ fn a_grant_reaches_only_its_command_and_is_redacted_from_captured_output() {
         assert!(!stdout.contains(&format!("\n{absent}")), "{absent} in {stdout}");
     }
     // Protected variables keep what stack decided (withheld, poisoned, set) and are reported.
-    assert!(stdout.contains(&format!("\nPGHOST={UNVERIFIED}\n")), "{stdout}");
-    assert!(stdout.contains(&format!("\nDATABASE_URL=postgresql://u@{UNVERIFIED}:5432/")), "{stdout}");
+    if !native() {
+        // Poisoned for the unverified Postgres service.
+        assert!(stdout.contains(&format!("\nPGHOST={UNVERIFIED}\n")), "{stdout}");
+        assert!(stdout.contains(&format!("\nDATABASE_URL=postgresql://u@{UNVERIFIED}:5432/")), "{stdout}");
+    }
     assert!(stdout.contains("\nPATH=") && stdout.contains("\nSTACK_PROJECT="), "{stdout}");
     let warnings: Vec<&str> = data["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap()).collect();
     for name in ["PGHOST", "DATABASE_URL", "PATH", "MISE_SHELL", "__MISE_DIFF", "STACK_PROJECT"] {
+        if native() && name == "DATABASE_URL" {
+            // Protected only for the Postgres service: without it fnox's removal applies.
+            assert!(!stdout.contains("\nDATABASE_URL=") && !warnings.iter().any(|w| w.contains("DATABASE_URL")), "{stdout} {warnings:?}");
+            continue;
+        }
         assert!(warnings.contains(&format!("fnox asked to remove {name}; kept").as_str()), "{name}: {warnings:?}");
     }
     // Describe first, then only the granted keys; never interactive; in the project.
@@ -6689,11 +6723,14 @@ fn a_grant_reaches_only_its_command_and_is_redacted_from_captured_output() {
     assert_eq!(log[0], format!("--non-interactive --no-daemon env --json --describe|1|{}", app.display()));
     assert_eq!(log[1], format!("--non-interactive --no-daemon env --json --keys DEPLOY_KEY|1|{}", app.display()));
     // The release was located in a scratch root that names fnox and nothing else, now gone.
-    let ls = fs::read_to_string(fixture.dir.path().join("fnox-ls.log")).unwrap();
-    assert!(ls.contains(&format!("dir={}", fixture.dir.path().join("cache/secrets").canonicalize().unwrap().display())), "{ls}");
-    let config: String = ls.lines().filter(|l| !l.starts_with("dir=") && !l.starts_with('#')).collect::<Vec<_>>().join("\n");
-    assert_eq!(config.trim(), "[tools]\nfnox = \"1.39.0\"", "{ls}");
-    assert_eq!(fs::read_dir(fixture.dir.path().join("cache/secrets")).unwrap().count(), 0);
+    // (The native runtime leases fnox from the store: there is nothing to locate.)
+    if !native() {
+        let ls = fs::read_to_string(fixture.dir.path().join("fnox-ls.log")).unwrap();
+        assert!(ls.contains(&format!("dir={}", fixture.dir.path().join("cache/secrets").canonicalize().unwrap().display())), "{ls}");
+        let config: String = ls.lines().filter(|l| !l.starts_with("dir=") && !l.starts_with('#')).collect::<Vec<_>>().join("\n");
+        assert_eq!(config.trim(), "[tools]\nfnox = \"1.39.0\"", "{ls}");
+        assert_eq!(fs::read_dir(fixture.dir.path().join("cache/secrets")).unwrap().count(), 0);
+    }
 
     // A timed-out capture is redacted too, on the CLI and over MCP.
     let (envelope, text, out) = json_run(&fixture, &["exec", "--timeout", "1s", "--secret", "DEPLOY_KEY", "--", "sh", "-c", r#"echo "$DEPLOY_KEY"; sleep 5"#]);
@@ -7294,12 +7331,29 @@ fn fnox_failures_map_to_codes_and_nothing_fnox_printed_is_forwarded() {
 
 #[test]
 fn only_the_fnox_release_stack_lock_pins_is_run() {
-    if skip_native(NotNative::ExternalTool) {
-        return;
-    }
     let fixture = secrets_fixture("");
     let root = fixture.dir.path().to_path_buf();
     let impostor = format!("#!/bin/sh\ntouch \"$REVIEW_FIXTURE/impostor-ran\"\n{}", FAKE_FNOX.trim_start_matches("#!/bin/sh\n"));
+    if native() {
+        // Another fnox first on the stack's PATH: the store's pinned release answers instead.
+        write_exe(&root.join("bin/fnox"), &impostor);
+        let (envelope, text, out) = json_run(&fixture, &["exec", "--secret", "DEPLOY_KEY", "--", "true"]);
+        assert!(out.status.success(), "{text}");
+        assert_eq!(envelope["data"]["secrets"], json!(["DEPLOY_KEY"]), "{text}");
+        assert!(!root.join("impostor-ran").exists(), "the impostor ran");
+        assert!(!fnox_log(&fixture).is_empty(), "the pinned fnox resolved the grant");
+        // The pinned release is not in the store: exec refuses before any secret is looked up.
+        let calls = fnox_log(&fixture).len();
+        fixture.set_data(root.join("empty-data"));
+        let (envelope, text, _) = json_run(&fixture, &["exec", "--secret", "DEPLOY_KEY", "--", "true"]);
+        assert_eq!(envelope["error"]["code"], "tools_not_installed", "{text}");
+        assert_eq!(envelope["error"]["details"], json!([{ "tool": "fnox", "version": "1.39.0" }]), "{text}");
+        assert!(!root.join("impostor-ran").exists(), "the impostor ran");
+        assert_eq!(fnox_log(&fixture).len(), calls, "fnox ran without its pin");
+        assert_no_leak(&text, "not installed");
+        assert_no_leak_on_disk(&fixture);
+        return;
+    }
     let refused = |context: &str, kind: &str| {
         let (envelope, text, _) = json_run(&fixture, &["exec", "--secret", "DEPLOY_KEY", "--", "true"]);
         assert_eq!(envelope["error"]["code"], "secret_unavailable", "{context}: {text}");
@@ -7501,6 +7555,20 @@ specifiers = ["3.6.2"]
 }
 
 /// The project locked for this platform only, with `extra` appended to stack.toml.
+/// On the native runtime, a project pinning jq 1.7.1 (a verified artifact) whose download is
+/// served with other bytes than stack.lock records, plus `extra` in stack.toml. The tool as
+/// locked.
+fn mismatched_jq(extra: &str) -> (Fixture, sandbox::Tool) {
+    let locked = sandbox::Tool::artifact("jq", "1.7.1", sandbox::Payload::tar_gz("jq", "#!/bin/sh\necho jq-1.7.1\n"));
+    let served = sandbox::Tool::artifact("jq", "1.7.1", sandbox::Payload::tar_gz("jq", "#!/bin/sh\necho tampered\n"));
+    let fixture = Fixture::new();
+    fs::write(fixture.dir.path().join("app/stack.toml"), format!("[[use]]\nbundle='path:../bundle'\n{}{extra}[tools]\n{}", sandbox::lock_table(), locked.declaration())).unwrap();
+    fs::write(fixture.dir.path().join("app/stack.lock"), lock_of(std::slice::from_ref(&locked))).unwrap();
+    fixture.serve(&[served]);
+    fixture.ok(&["compile"]);
+    (fixture, locked)
+}
+
 fn artifact_fixture(extra: &str) -> (Fixture, String) {
     let fixture = Fixture::with_bundle(TOOLS_BUNDLE);
     let platform = stack::artifacts::current_platform();
@@ -7565,7 +7633,28 @@ fn compile_locks_in_a_tools_only_scratch_root_and_install_partitions_by_coverage
 
 #[test]
 fn refused_downloads_and_signers_are_artifact_mismatch_and_other_failures_install_failed() {
-    if skip_native(NotNative::ExternalTool) {
+    if native() {
+        // The store's own refusal of a download that differs from stack.lock, and of one that
+        // cannot be had. (A verified artifact names no signer: there is no signer case.)
+        let (fixture, locked) = mismatched_jq("");
+        let out = fixture.command(&["install", "--json"]).output().unwrap();
+        let e = &json_result(&out)["error"];
+        assert_eq!(e["code"], "artifact_mismatch", "{e}");
+        let url = format!("{}{}", fixture.server.get().unwrap().origin(), locked.path());
+        assert_eq!(e["details"][0], json!({ "url": url, "tool": "jq", "version": "1.7.1", "sha256": locked.payload.sha256(), "size": locked.payload.size() }), "{e}");
+        let message = e["message"].as_str().unwrap();
+        assert!(message.contains("differs from stack.lock") && message.contains(&format!("expected {}", locked.payload.sha256())), "{e}");
+        assert!(e["hint"].as_str().unwrap().contains("compile --update") && !e.to_string().contains("mise.lock"), "{e}");
+        let entries = fs::read_dir(fixture.dir.path().join("data/store/jq/1.7.1")).map(|d| d.flatten().filter(|e| !e.file_name().to_string_lossy().starts_with('.')).count()).unwrap_or(0);
+        assert_eq!(entries, 0, "nothing is installed after a refusal");
+
+        let fixture = Fixture::new();
+        fs::write(fixture.dir.path().join("app/stack.toml"), format!("[[use]]\nbundle='path:../bundle'\n{}[tools]\n{}", sandbox::lock_table(), locked.declaration())).unwrap();
+        lock_tools(&fixture, &[]);
+        fs::write(fixture.dir.path().join("app/stack.lock"), lock_of(std::slice::from_ref(&locked))).unwrap();
+        fixture.ok(&["compile"]);
+        let e = json_result(&fixture.command(&["install", "--json"]).output().unwrap())["error"].clone();
+        assert_eq!((e["code"].as_str(), e["retryable"].as_bool()), (Some("store_failed"), Some(true)), "a download that cannot be had: {e}");
         return;
     }
     let (fixture, platform) = artifact_fixture("");
@@ -7677,7 +7766,7 @@ fn a_tasks_cold_ref_tool_installs_before_it_runs_and_path_and_system_requests_ar
 /// `ref:` tool is not looked up, and the installer never runs.
 #[test]
 fn a_task_refused_for_a_service_that_is_down_installs_no_cold_ref_tool() {
-    if skip_native(NotNative::ExternalTool) {
+    if skip_native(NotNative::Covered) {
         return;
     }
     let fixture = Fixture::with_bundle("[bundle]\nname = 'refs'\n[services.web]\nrun = 'true'\n[tasks.t]\nrun = 'touch ran'\n");
@@ -7827,7 +7916,23 @@ fn a_cold_tasks_install_loads_the_projects_configuration_and_the_task_gets_the_p
 
 #[test]
 fn a_task_whose_pins_mise_refuses_fails_with_stacks_remedy_before_it_runs() {
-    if skip_native(NotNative::ExternalTool) {
+    if native() {
+        // The store refuses the task's download that differs from stack.lock.
+        let (fixture, _) = mismatched_jq("[tasks.q]\nrun='touch \"$REVIEW_FIXTURE/q-ran\"; jq --version'\n");
+        let cli = fixture.command(&["--json", "run", "q"]).output().unwrap();
+        let mcp = fixture.mcp(&[("stack_run", json!({ "task": "q" }))], &[])[0]["structuredContent"].clone();
+        for e in [json_result(&cli)["error"].clone(), mcp["error"].clone()] {
+            assert_eq!(e["code"], "artifact_mismatch", "{e}");
+            assert_eq!((e["details"][0]["tool"].as_str(), e["details"][0]["version"].as_str()), (Some("jq"), Some("1.7.1")), "{e}");
+            assert!(e["hint"].as_str().unwrap().contains("stack compile --update"), "{e}");
+            assert!(!e.to_string().contains("mise.lock"), "{e}");
+        }
+        let terminal = fixture.command(&["run", "q"]).output().unwrap();
+        assert!(!terminal.status.success());
+        let text = format!("{}{}", String::from_utf8_lossy(&terminal.stdout), String::from_utf8_lossy(&terminal.stderr));
+        assert!(text.contains("artifact_mismatch") && text.contains("differs from stack.lock"), "{text}");
+        assert!(text.contains("stack compile --update") && !text.contains("mise.lock"), "{text}");
+        assert!(!fixture.dir.path().join("q-ran").exists(), "the task never started");
         return;
     }
     let (fixture, platform) = artifact_fixture("[tasks.q]\nrun='touch \"$REVIEW_FIXTURE/q-ran\"; jq --version'\n");
@@ -8175,9 +8280,28 @@ fn a_mise_too_old_for_the_lock_stops_install_before_rendering_and_doctor_says_so
 /// `web`, a Postgres preset, started by Stack's supervisor with the data directory mise's preset
 /// kept for this checkout (see `legacy_data`), holding `bytes` bytes; `up` records it (marker,
 /// machine data record).
+/// On the native runtime, which has no preset whose `up` records a data directory yet: make
+/// the bundle's `web` a listening plain service, and record a data directory for it as `up`
+/// records a preset's (Stack's own location, its marker naming the checkout, the ledger entry
+/// naming Stack's supervisor). Its port and the empty directory.
+fn plain_web_with_data(fixture: &Fixture) -> (u16, std::path::PathBuf) {
+    let port = assigned_port(fixture, "web");
+    supervise_listener(fixture, port);
+    let state = fixture.dir.path().join("state");
+    let app = fixture.dir.path().join("app").canonicalize().unwrap();
+    let token = stack::checkout::token(&app).unwrap();
+    let dir = stack::supervisor::new_data_dir(&state, &app, "web");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.with_file_name("web.stack-checkout"), json!({ "checkout": token }).to_string()).unwrap();
+    let (location, identity) = stack::datadirs::locate(&dir);
+    let supervisor = stack::datadirs::Supervisor { pitchfork: None, state_dir: state.join("supervisors").join(stack::state::project_key(&app)), id: "web".into() };
+    let entry = stack::datadirs::Entry { project: app.clone(), service: "web".into(), dir: dir.clone(), checkout: token, supervisor: Some(supervisor), location, identity, project_at: stack::checkout::Recorded::of(&app) };
+    stack::datadirs::record(&state, entry).unwrap();
+    (port, dir)
+}
+
 fn up_with_data(fixture: &Fixture, up_args: &[&str], bytes: usize) -> (u16, std::path::PathBuf) {
-    let port = fixture.postgres_web();
-    let data = fixture.legacy_data("0123");
+    let (port, data) = if native() { plain_web_with_data(fixture) } else { (fixture.postgres_web(), fixture.legacy_data("0123")) };
     fs::write(data.join("rows"), vec![b'x'; bytes]).unwrap();
     fixture.ok(&[&["up"], up_args].concat());
     (port, data)
@@ -8185,9 +8309,6 @@ fn up_with_data(fixture: &Fixture, up_args: &[&str], bytes: usize) -> (u16, std:
 
 #[test]
 fn ps_lists_every_checkout_without_a_lock_or_a_stack_toml() {
-    if skip_native(NotNative::Preset) {
-        return;
-    }
     let fixture = Fixture::with_bundle(WEB);
     let dir = fixture.dir.path();
     let app = dir.join("app").canonicalize().unwrap();
@@ -8253,9 +8374,6 @@ fn ps_lists_every_checkout_without_a_lock_or_a_stack_toml() {
 
 #[test]
 fn mv_carries_a_moved_checkouts_ports_tokens_and_data_to_its_new_path() {
-    if skip_native(NotNative::Preset) {
-        return;
-    }
     let fixture = Fixture::with_bundle(WEB);
     let dir = fixture.dir.path();
     let (port, data) = up_with_data(&fixture, &[], 8192);
@@ -8300,7 +8418,7 @@ fn mv_carries_a_moved_checkouts_ports_tokens_and_data_to_its_new_path() {
     let inspect = json_result(&fixture.command_at(&moved, &["inspect", "--json"]).output().unwrap());
     assert_eq!(inspect["data"]["ports"]["web"].as_u64(), Some(u64::from(port)), "{inspect}");
     let gc = json_result(&fixture.command_at(dir, &["gc", "--reclaim-data", "--json"]).output().unwrap());
-    assert_eq!(gc["data"], json!([]), "{gc}");
+    assert_eq!(reclaimed(&gc), json!([]), "{gc}");
     assert!(new_data.join("rows").exists());
 }
 
@@ -8375,9 +8493,6 @@ fn mv_refuses_what_it_cannot_do_safely_and_changes_nothing() {
 
 #[test]
 fn down_purge_removes_the_data_up_recorded_only_where_gc_would_and_releases_ports() {
-    if skip_native(NotNative::Preset) {
-        return;
-    }
     let fixture = Fixture::with_bundle(WEB);
     let dir = fixture.dir.path();
     let (_port, data) = up_with_data(&fixture, &[], 8192);
@@ -8931,17 +9046,23 @@ fn compiling_away_the_old_pitchfork_pin_keeps_the_running_session_current() {
 /// own readiness check.
 #[test]
 fn two_checkouts_run_a_preset_with_further_ports_at_once() {
-    if skip_native(NotNative::Preset) {
-        return;
-    }
-    let fixture = Fixture::with_bundle("[bundle]\nname='test'\n[services.queue]\npreset='nats'\nversion='2.10.1'\n");
+    let fixture = Fixture::with_pins("[bundle]\nname='test'\n[services.queue]\npreset='nats'\nversion='2.10.1'\n", &[nats_pin("queue", "2.10.1")]);
     servers::install_nats(&fixture.dir.path().join("bin"));
     let other = fixture.dir.path().join("app2");
     fs::create_dir(&other).unwrap();
     fs::copy(fixture.dir.path().join("app/stack.toml"), other.join("stack.toml")).unwrap();
+    if native() {
+        // The other checkout of the same commit: its stack.lock pins the same server.
+        fs::copy(fixture.dir.path().join("app/stack.lock"), other.join("stack.lock")).unwrap();
+    }
     fixture.ok(&["compile"]);
     assert!(fixture.command_at(&other, &["compile"]).output().unwrap().status.success());
     let monitor = |dir: &Path| -> String {
+        if native() {
+            // No provider config: the monitor port as compile reserved it.
+            let compiled = json_result(&fixture.command_at(dir, &["compile", "--json"]).output().unwrap());
+            return format!("NATS_MONITOR_PORT = {}", nats_ports(&compiled).1);
+        }
         let config = fs::read_to_string(dir.join(".config/mise/conf.d/stack.toml")).unwrap();
         config.lines().find(|l| l.starts_with("NATS_MONITOR_PORT")).unwrap().to_string()
     };
