@@ -10,8 +10,7 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
-#[path = "support/python.rs"]
-mod python;
+use crate::python;
 
 struct Supervisor {
     dir: tempfile::TempDir,

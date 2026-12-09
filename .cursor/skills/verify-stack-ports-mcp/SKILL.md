@@ -88,7 +88,7 @@ What a cursor read guarantees, and its limits:
 - A read that ends at the end of the rotated file returns the start of the newer one (the same place), so a later rotation loses nothing and reports nothing; the state machine found the spurious `rotated` an end-of-file position got before.
 - A cursor naming a service with no log yet reads that log's tail (at most `--tail` lines) once there is one; output before that tail is not returned.
 
-CLI: `src/main.rs tests::run_gives_the_task_every_argument_after_its_name` (every argument after the task name is the task's, `--` right after it only a separator), `a_project_path_after_a_space_is_refused_with_the_spelling_that_works` and `a_directory_named_like_a_subcommand_is_never_taken_for_one` (`--project PATH` refused with its fix, never for a `-C` directory called like a subcommand); `tests/fleet.rs ps_status_logs_and_down_act_on_a_projects_worktrees_or_a_label` for `logs --project[=PATH]` across worktrees.
+CLI: `src/main.rs tests::run_gives_the_task_every_argument_after_its_name` (every argument after the task name is the task's, `--` right after it only a separator), `a_project_path_after_a_space_is_refused_with_the_spelling_that_works` and `a_directory_named_like_a_subcommand_is_never_taken_for_one` (`--project PATH` refused with its fix, never for a `-C` directory called like a subcommand); `tests/integration.rs fleet::ps_status_logs_and_down_act_on_a_projects_worktrees_or_a_label` for `logs --project[=PATH]` across worktrees.
 
 ## Faults (historical bugs) and expected results
 
@@ -98,7 +98,7 @@ CLI: `src/main.rs tests::run_gives_the_task_every_argument_after_its_name` (ever
 |---|---|---|
 | `TRUE-PruneUnknown` | 93b56b0: a checkout whose presence cannot be shown (lookup refused, volume unmounted) is pruned as deleted | `GivenIsReserved` |
 | `TRUE-KeepEphemeral` | 2d97f39: a reservation inside the ephemeral range (made before the range moved) is reused | `AssignedOutsideEphemeral` |
-| `TRUE-PinUnchecked` | design guard (tests/compile.rs `pinned_ports_cannot_collide_across_projects`): a pin is not checked against other checkouts' reservations | `NoSharedReservation` |
+| `TRUE-PinUnchecked` | design guard (tests/integration/compile.rs `pinned_ports_cannot_collide_across_projects`): a pin is not checked against other checkouts' reservations | `NoSharedReservation` |
 | `TRUE-NoRegistryLock` | design guard (`FileLock` on ports.lock since 65c8c13): compiles read and write the registry unlocked; one's write loses the other's | `GivenIsReserved` |
 | `TRUE-ReassignForgetsOld` | eb73033 (found by this model): `compile --reassign-ports` chose again from the ports it gave up | `ReassignMoves` |
 | `TRUE-AllocateOverOwnPin` | b664207 (found by the seeded registry state machine): an unpinned service before a pinned one could be given the pinned port | `OwnPinNeverConflicts` |

@@ -4,8 +4,7 @@
 //! reports one); no Alpine or non-AVX2 machine runs these tests. The lock under test holds the
 //! tables real mise 2026.10.3 wrote for bun 1.3.0 and node 24.13.0.
 
-#[path = "support/mise_variants.rs"]
-mod support;
+use crate::mise_variants as support;
 
 use stack::artifacts::{self, Host, Libc, PinKey};
 use stack::error::StackError;

@@ -12,10 +12,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
-#[path = "support/python.rs"]
-mod python;
+use crate::python;
 
-const FAKE_MISE: &str = include_str!("fakes/mise.sh");
+const FAKE_MISE: &str = include_str!("../fakes/mise.sh");
 
 /// The supervisor as stack reaches it without a project, as in tests/runtime.rs: answers from
 /// files the test controls, and "stops" a daemon by killing the PID it was told it tracks.
