@@ -573,8 +573,11 @@ fn watched_after_a_signal(how: Watched) {
     let mut sentinel = Sentinel::start();
     let started = dir.join("started");
     let file = started.clone();
+    let signalled = std::sync::Arc::new(std::sync::Mutex::new(None::<Instant>));
+    let at = signalled.clone();
     at_stage(Stage::Registered, move || {
         wait_for("the command to start", || file.exists());
+        *at.lock().unwrap() = Some(Instant::now());
         terminate_self(1);
         wait_for("the signal to be passed on", || HANDLED.load(SeqCst) >= 1);
     });
@@ -593,8 +596,10 @@ fn watched_after_a_signal(how: Watched) {
         Watched::Attached => (run_attached(&mut command).unwrap().signal(), false),
     };
     let took = start.elapsed();
+    // From the signal, not from the start: a slow start must not stand in for the grace.
+    let waited = signalled.lock().unwrap().expect("the signal was sent").elapsed();
     assert!(!timed_out && took < Duration::from_secs(30), "the grace never started: ended after {took:?}, timed out {timed_out}");
-    assert!(took >= grace, "killed after {took:?}, before the grace passed");
+    assert!(waited >= grace, "killed {waited:?} after the signal, before the grace passed");
     assert_eq!(signal, Some(libc::SIGKILL), "the command was killed with its group");
     assert_eq!((ARRIVALS.load(SeqCst), passed_on()), (1, Some(libc::SIGTERM)), "one signal, owed");
     let child = pid_in(&started).unwrap();
