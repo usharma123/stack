@@ -18,60 +18,17 @@ mod python;
 
 use native::{Payload, Runtime, Sandbox, Tool};
 
-/// The supervisor as stack reaches it without a project, as in tests/runtime.rs: answers from
-/// files the test controls, and "stops" a daemon by killing the PID it was told it tracks.
-const PITCHFORK: &str = r#"#!/bin/sh
-echo "$PITCHFORK_STATE_DIR $*" >>"$REVIEW_FIXTURE/pitchfork.log"
-# `pf-supervisor`, when it exists, is a running supervisor: the PID it holds, if any, is its
-# process, which `supervisor stop` ends.
-case "$1" in
-  status)
-    if test "$3" = global/pitchfork; then
-      pid=$(cat "$REVIEW_FIXTURE/pf-supervisor" 2>/dev/null)
-      if test -n "$pid"; then echo "{\"id\":\"global/pitchfork\",\"status\":\"running\",\"pid\":$pid}"; exit 0; fi
-      echo "Error: Daemon $3 not found" >&2; exit 1
-    fi
-    # `pf-status/<id>.json`, when a test gives one, is what Pitchfork says about that daemon.
-    if test -f "$REVIEW_FIXTURE/pf-status/$3.json"; then cat "$REVIEW_FIXTURE/pf-status/$3.json"; exit 0; fi
-    if test -f "$REVIEW_FIXTURE/pf-status.json"; then cat "$REVIEW_FIXTURE/pf-status.json"; exit 0; fi
-    echo "Error: Daemon $3 not found" >&2; exit 1 ;;
-  list)
-    # With `pf-list-gate`, the next list is answered only once `release-list` exists (at most
-    # 30 seconds), after `list-ready` says it was asked: a caller held right after it looked.
-    if mv "$REVIEW_FIXTURE/pf-list-gate" "$REVIEW_FIXTURE/pf-list-gated" 2>/dev/null; then
-      touch "$REVIEW_FIXTURE/list-ready"; n=0
-      while ! test -f "$REVIEW_FIXTURE/release-list" && test $n -lt 600; do sleep 0.05; n=$((n + 1)); done
-    fi
-    if test -f "$REVIEW_FIXTURE/pf-list.json"; then cat "$REVIEW_FIXTURE/pf-list.json"; else echo '[]'; fi ;;
-  supervisor)
-    case "$2" in
-      status) test -f "$REVIEW_FIXTURE/pf-supervisor" ;;
-      stop)
-        if test -f "$REVIEW_FIXTURE/pf-fail-supervisor-stop"; then echo 'cannot stop the supervisor' >&2; exit 1; fi
-        pid=$(cat "$REVIEW_FIXTURE/pf-supervisor" 2>/dev/null); test -n "$pid" && kill "$pid"
-        rm -f "$REVIEW_FIXTURE/pf-supervisor"
-        # With `supervisor-owns-services`, a supervisor takes the services it runs with it: those
-        # a request that reached this state directory started (see the fake mise).
-        if test -f "$REVIEW_FIXTURE/supervisor-owns-services" && test -f "$REVIEW_FIXTURE/supervised-by.log"; then
-          while read -r state service; do
-            if test "$state" = "$PITCHFORK_STATE_DIR"; then kill "$service" 2>/dev/null; fi
-          done <"$REVIEW_FIXTURE/supervised-by.log"
-        fi
-        true ;;
-    esac ;;
-  stop)
-    if test -f "$REVIEW_FIXTURE/pf-fail-stop"; then echo 'cannot stop' >&2; exit 1; fi
-    kill "$(cat "$REVIEW_FIXTURE/pf-tracked-pid")" ;;
-esac
-"#;
+/// The binary a session of Stack 0.1.23 or earlier names as its supervisor: Stack never runs it
+/// (such a session is refused), so it only logs that it ran.
+const RETIRED_SUPERVISOR: &str = "#!/bin/sh\necho \"$*\" >>\"$REVIEW_FIXTURE/retired-supervisor.log\"\n";
 
 /// jq 1.8.2: served from loopback and pinned in the lock.
 fn jq() -> Tool {
     Tool::catalog("jq", "1.8.2", Payload::tar_gz("jq", "#!/bin/sh\n"))
 }
 
-/// `bundle/` and `app/` in a [`Sandbox`], with the fake Pitchfork only where a legacy session
-/// names it (see [`Fixture::pitchfork`]).
+/// `bundle/` and `app/` in a [`Sandbox`], with the retired supervisor only where a legacy
+/// session names it (see [`Fixture::retired_supervisor`]).
 struct Fixture {
     sandbox: Sandbox,
     root: PathBuf,
@@ -99,7 +56,7 @@ impl Fixture {
         if !sandbox.tools().is_empty() {
             sandbox.write_lock(&root.join("app"));
         }
-        write_exe(&root.join("fake-pitchfork/pitchfork"), PITCHFORK);
+        write_exe(&root.join("retired/supervisor"), RETIRED_SUPERVISOR);
         let fixture = Self { sandbox, root };
         fixture.ok(&["compile"]);
         fixture
@@ -109,10 +66,10 @@ impl Fixture {
         self.root.join(rel)
     }
 
-    /// The fake Pitchfork a legacy session names: outside `bin`, where the failing sentinel
-    /// stands for any Pitchfork Stack would look up.
-    fn pitchfork(&self) -> PathBuf {
-        self.path("fake-pitchfork/pitchfork")
+    /// The retired supervisor a legacy session names: outside `bin`, where a failing sentinel
+    /// stands for any one Stack would look up.
+    fn retired_supervisor(&self) -> PathBuf {
+        self.path("retired/supervisor")
     }
 
     /// What the failing provider sentinels logged: nothing, unless a provider ran.
@@ -330,7 +287,7 @@ fn gc_dry_run_reports_what_would_be_reclaimed_and_changes_nothing(runtime: Runti
     ports["reservations"].as_array_mut().unwrap().push(with_at(json!({ "port": 41999, "project": gone, "service": "db" })));
     ports["reservations"].as_array_mut().unwrap().push(json!({ "port": 41998, "project": legacy, "service": "db" }));
     fs::write(fixture.path("state/ports.json"), ports.to_string()).unwrap();
-    let data_dir = fixture.path("mise-state/daemons/x/data/db");
+    let data_dir = fixture.path("old-state/daemons/x/data/db");
     fs::write(fixture.path("state/data.json"), json!({ "entries": [with_at(json!({ "project": gone, "service": "db", "dir": data_dir, "checkout": "token" }))] }).to_string()).unwrap();
     fs::remove_dir_all(&gone).unwrap();
     fs::remove_dir_all(&legacy).unwrap();
@@ -367,7 +324,7 @@ fn gc_dry_run_reports_what_would_be_reclaimed_and_changes_nothing(runtime: Runti
     assert_eq!(before, state_files(), "a dry run changed a record");
     let log = fixture.provider_calls();
     assert!(!log.contains("daemons stop"), "{log}");
-    assert!(!fixture.path("pitchfork.log").exists(), "a dry run asked the supervisor");
+    assert!(!fixture.path("retired-supervisor.log").exists(), "a dry run asked the supervisor");
 
     let out = fixture.command_at(&fixture.root, &["gc", "--dry-run"]).output().unwrap();
     let human = String::from_utf8_lossy(&out.stdout);
@@ -418,11 +375,11 @@ struct Running {
 }
 
 impl Fixture {
-    /// A session of one service as Stack 0.1.23 left it under Pitchfork (the fake `pitchfork`
-    /// in `bin/`): a native `up` of a listening service gives the record its digests and
-    /// directory identity and is stopped, then the record is rewritten to name a detached
-    /// process as the service, Pitchfork as its supervisor and `WEB_ID` as its id, and the
-    /// service's port is held by a listener of the test's.
+    /// A session of one service as Stack 0.1.23 left it under its retired supervisor (see
+    /// [`RETIRED_SUPERVISOR`]): a native `up` of a listening service gives the record its digests
+    /// and directory identity and is stopped, then the record is rewritten to name a detached
+    /// process as the service, the retired supervisor as its supervisor and `WEB_ID` as its id,
+    /// and the service's port is held by a listener of the test's.
     fn start_web(&self) -> Running {
         let inspect = json_result(&self.ok(&["inspect", "--json"]));
         let port = inspect["data"]["ports"]["web"].as_u64().unwrap() as u16;
@@ -433,7 +390,7 @@ impl Fixture {
         let mut session: Value = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
         self.ok(&["down"]);
         let service = Detached::spawn();
-        session["provider"] = json!({ "pitchfork": self.pitchfork(), "state_dir": self.path("pfs") });
+        session["provider"] = json!({ "pitchfork": self.retired_supervisor(), "state_dir": self.path("pfs") });
         session["services"]["web"]["pid"] = json!(service.0);
         session["services"]["web"]["provider_id"] = json!(WEB_ID);
         for path in [index, self.path("app/.stack/session.json")] {
@@ -449,8 +406,9 @@ impl Fixture {
         fs::write(self.path("pf-tracked-pid"), pid.to_string()).unwrap();
     }
 
-    fn pitchfork_log(&self) -> String {
-        fs::read_to_string(self.path("pitchfork.log")).unwrap_or_default()
+    /// What the retired supervisor logged: nothing, unless Stack ran it.
+    fn retired_log(&self) -> String {
+        fs::read_to_string(self.path("retired-supervisor.log")).unwrap_or_default()
     }
 
     /// Rewrite the index record of a checkout whose directory is gone.
@@ -464,7 +422,7 @@ impl Fixture {
 }
 
 /// A deleted checkout's session from Stack 0.1.23, its service alive and every recorded fact
-/// matching it (start time, the pid its Pitchfork tracks, the port): `gc`, with or without
+/// matching it (start time, the pid its supervisor tracks, the port): `gc`, with or without
 /// `--stop-orphans` (a no-op since 0.2.0), never asks the retired supervisor, never signals the
 /// service and keeps the record, offering the command to inspect it.
 fn stop_orphans_never_signals_a_retired_supervisors_service_even_when_every_recorded_fact_matches(runtime: Runtime) {
@@ -484,7 +442,7 @@ fn stop_orphans_never_signals_a_retired_supervisors_service_even_when_every_reco
         assert_eq!(service["recovery"]["recorded_pid"], pid, "{args:?}: {result}");
         assert!(service["recovery"]["inspect"].is_string(), "{args:?}: {result}");
         assert!(running.service.alive(), "{args:?}: signalled");
-        assert!(fixture.pitchfork_log().is_empty(), "{args:?}: the retired supervisor was asked: {}", fixture.pitchfork_log());
+        assert!(fixture.retired_log().is_empty(), "{args:?}: the retired supervisor was asked: {}", fixture.retired_log());
         assert!(!fixture.index_files().is_empty(), "{args:?}: the record was dropped");
     }
 }
@@ -498,7 +456,7 @@ fn stop_orphans_never_stops_a_service_whose_supervisor_reports_another_pid(runti
     let (ok, result) = fixture.gc(&["--stop-orphans"]);
     assert!(!ok && result["error"]["code"] == "gc_incomplete", "{result}");
     assert!(running.service.alive() && other.alive());
-    assert!(!fixture.pitchfork_log().contains(" stop "));
+    assert!(!fixture.retired_log().contains(" stop "));
     let (ok, result) = fixture.gc(&["--dry-run", "--stop-orphans"]);
     assert!(!ok && result["error"]["code"] == "usage", "{result}");
     let results = fixture.mcp(&[("stack_gc", json!({ "dry_run": true, "stop_orphans": true, "dir": null }))]);

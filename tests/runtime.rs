@@ -111,7 +111,7 @@ impl Fixture {
         )
         .unwrap();
         let log = dir.path().canonicalize().unwrap().join("sentinel.log");
-        for name in ["mise", "pitchfork"] {
+        for name in sandbox::retired::PROGRAMS {
             let path = dir.path().join("bin").join(name);
             fs::write(&path, sentinel(&log)).unwrap();
             fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
@@ -145,11 +145,8 @@ impl Fixture {
             .env("REVIEW_PYTHON", python::python())
             .env("STACK_STATE_DIR", self.dir.path().join("state"))
             .env("STACK_CACHE_DIR", self.dir.path().join("cache"))
-            // Where mise's presets kept data for an older Stack (see `legacy_data`).
-            .env("MISE_STATE_DIR", self.dir.path().join("mise-state"))
-            // The supervisor's state directory is the test's own unless a test names one: Stack
-            // writes its supervisor lock there, never in the caller's Pitchfork state.
-            .env("PITCHFORK_STATE_DIR", self.dir.path().join("pfs"));
+            // Where Stack 0.1.x's presets kept data, which Stack still reads (see `legacy_data`).
+            .env("MISE_STATE_DIR", self.dir.path().join("mise-state"));
         command.env("STACK_DATA_DIR", &*self.data.lock().unwrap());
         if let Some(trap) = &self.trap {
             for proxy in ["ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
@@ -322,10 +319,9 @@ fn untracked(dir: &Path, under: &str) -> Vec<String> {
 
 #[test]
 fn generated_files_are_ignored_by_each_checkouts_own_gitignore_and_user_files_are_not() {
-    // On the native runtime Stack generates nothing under `.config/mise` (no provider config,
-    // no rendered lock), so what it ignores there is the default path's alone: natively a mise
-    // config there stays the user's, and `.stack/` is what is ignored. (jq is left out natively:
-    // no tool is needed to generate these files, and a catalog tool would need a pin.)
+    // Stack generates nothing under `.config/`, so another tool's config there stays the user's,
+    // and `.stack/` is what is ignored. (No tool is needed to generate these files, and a
+    // catalog tool would need a pin.)
     let fixture = Fixture::new();
     let top = fixture.dir.path();
     git(top, &["init", "-q"]);
@@ -334,24 +330,25 @@ fn generated_files_are_ignored_by_each_checkouts_own_gitignore_and_user_files_ar
     // The user's lines, and a block an earlier release kept for another checkout, which hid a
     // file of the user's in this one.
     let mine = "# mine\n*.log\n";
-    fs::write(&exclude, format!("{mine}\n# stack: generated files of /elsewhere/app\n/app/.claude/skills/mine/\n/app/.config/mise/config.toml\n# stack: end of /elsewhere/app\n")).unwrap();
-    // Files of the user's own beside stack's: a mise config and a hand-written skill.
-    fs::create_dir_all(top.join("app/.config/mise")).unwrap();
-    fs::write(top.join("app/.config/mise/config.toml"), "[tools]\n").unwrap();
+    fs::write(&exclude, format!("{mine}\n# stack: generated files of /elsewhere/app\n/app/.claude/skills/mine/\n/app/.config/tool/config.toml\n# stack: end of /elsewhere/app\n")).unwrap();
+    // Files of the user's own beside stack's: another tool's config and a hand-written skill.
+    fs::create_dir_all(top.join("app/.config/tool")).unwrap();
+    fs::write(top.join("app/.config/tool/config.toml"), "[tools]\n").unwrap();
     fs::create_dir_all(top.join("app/.claude/skills/mine")).unwrap();
     fs::write(top.join("app/.claude/skills/mine/SKILL.md"), "mine\n").unwrap();
     fs::write(top.join("app/stack.toml"), "[[use]]\nbundle='path:../bundle'\n[skills]\ndir='.claude/skills'\n").unwrap();
     fixture.ok(&["up"]);
-    assert!(top.join("app/.stack/.gitignore").is_file() && !top.join("app/.config/mise/conf.d").exists());
+    assert!(top.join("app/.stack/.gitignore").is_file());
 
     assert_eq!(
         untracked(top, "app/"),
-        ["app/.claude/skills/mine/SKILL.md", "app/.config/mise/config.toml", "app/stack.lock", "app/stack.toml"],
+        ["app/.claude/skills/mine/SKILL.md", "app/.config/tool/config.toml", "app/stack.lock", "app/stack.toml"],
     );
     // The shared exclude holds the user's lines only: the old block, and what it hid, are gone.
     assert_eq!(fs::read_to_string(&exclude).unwrap(), mine);
     assert!(!top.join(".git/info/exclude.lock").exists());
-    assert!(!top.join("app/.config/mise/.gitignore").exists(), "nothing of Stack's is there to ignore");
+    let config: Vec<_> = fs::read_dir(top.join("app/.config/tool")).unwrap().flatten().map(|e| e.file_name()).collect();
+    assert_eq!(config, ["config.toml"], "nothing of Stack's is there to ignore");
 
 
     // A worktree of the same repository: its own ignore files; the shared exclude is untouched.
@@ -479,7 +476,7 @@ fn install_prints_only_the_kinds_of_install_that_ran() {
     let jq = sandbox::Tool::artifact("jq", "1.7.1", sandbox::Payload::tar_gz("jq", "#!/bin/sh\n"));
     let fixture = Fixture::with_pins(&format!("[bundle]\nname='test'\n[tools]\n{}", jq.declaration()), std::slice::from_ref(&jq));
     let text = String::from_utf8(fixture.ok(&["install"]).stdout).unwrap();
-    assert!(text.contains("installed (store): jq@1.7.1\n") && !text.contains("cached") && !text.contains("mise install"), "{text}");
+    assert!(text.contains("installed (store): jq@1.7.1\n") && !text.contains("cached"), "{text}");
     let text = String::from_utf8(fixture.ok(&["install"]).stdout).unwrap();
     assert!(!text.contains("installed (store)"), "nothing was installed again: {text}");
     let text = String::from_utf8(Fixture::new().ok(&["install"]).stdout).unwrap();
@@ -1118,9 +1115,8 @@ fn container_mcp_scenario_rejects_a_server_that_only_returns_an_error() {
 }
 
 impl Fixture {
-    /// What commands get from the project's `[env]` besides `PATH`: on the default path what
-    /// the fake provider exports (`env.json`, as mise renders compile's `[env]`); on the native
-    /// runtime the project's own `[env]`, compiled again.
+    /// What commands get from the project's `[env]` besides `PATH`: the project's own `[env]`,
+    /// compiled again.
     fn set_env(&self, vars: &[(&str, String)]) {
         const MARK: &str = "\n# set_env\n";
         let path = self.dir.path().join("app/stack.toml");
@@ -1857,7 +1853,7 @@ fn libpq_never_reaches_a_listener_through_a_withheld_postgres_endpoint() {
 fn mcp_rejects_malformed_arguments_before_any_work() {
     let fixture = Fixture::with_bundle("[bundle]\nname='test'\n[tasks.t]\nrun='true'\n");
     let root = fixture.dir.path();
-    let _ = fs::remove_file(root.join("mise.log"));
+    let _ = fs::remove_file(root.join("sentinel.log"));
     let ran = ["sh", "-c", "touch \"$REVIEW_FIXTURE/ran\""];
     // (tool, arguments, what the message names, what the hint says)
     let cases: Vec<(&str, Value, &str, &str)> = vec![
@@ -1911,10 +1907,10 @@ fn mcp_rejects_malformed_arguments_before_any_work() {
     assert_eq!(error["details"][0]["key"], "deploy_key", "{error}");
     let cli = json_result(&fixture.command(&["--json", "exec", "--secret", "deploy_key", "--", "true"]).output().unwrap());
     assert_eq!((cli["error"]["code"].clone(), cli["error"]["hint"].clone()), (error["code"].clone(), error["hint"].clone()), "{cli}");
-    let _ = fs::remove_file(root.join("mise.log"));
+    let _ = fs::remove_file(root.join("sentinel.log"));
     let _ = fixture.mcp(&[("stack_exec", json!({ "command": ran, "secrets": ["deploy_key"] }))], &[]);
     assert!(!root.join("ran").exists(), "a command ran");
-    assert!(!root.join("mise.log").exists(), "provider work ran: {}", fs::read_to_string(root.join("mise.log")).unwrap_or_default());
+    assert!(!root.join("sentinel.log").exists(), "provider work ran: {}", fs::read_to_string(root.join("sentinel.log")).unwrap_or_default());
     assert!(!root.join("app/.stack/session.json").exists() && !root.join("state/sessions").exists());
 
     // `null` still means omitted, and well-formed calls run.
@@ -1935,7 +1931,7 @@ fn mcp_rejects_malformed_arguments_before_any_work() {
 #[test]
 fn mcp_rejects_owner_pids_outside_the_supported_range_before_lifecycle_work() {
     let fixture = Fixture::new();
-    let log = fixture.dir.path().join("mise.log");
+    let log = fixture.dir.path().join("sentinel.log");
     let _ = fs::remove_file(&log);
     let invalid = [
         json!(4_294_967_296u64),
@@ -1997,7 +1993,6 @@ fn mcp_rejects_owner_pids_outside_the_supported_range_before_lifecycle_work() {
 #[test]
 fn tools_only_projects_never_need_the_service_supervisor() {
     let fixture = Fixture::new();
-    // `mise daemons` is experimental and unconfigured without services; any query would fail.
     fs::write(fixture.dir.path().join("fail-query"), "").unwrap();
     fixture.ok(&["up"]);
     fixture.ok(&["status"]);
@@ -2554,7 +2549,7 @@ fn restart_replaces_only_the_named_service_and_keeps_the_session() {
     fs::write(fixture.dir.path().join("app/main.py"), "v1").unwrap();
     let port = assigned_port(&fixture, "web");
     supervise_listener(&fixture, port);
-    // What mise exports from the `[env]` compile rendered (the fake mise exports env.json).
+    // What the project's `[env]` exports.
     fixture.set_env(&[("WEB_URL", format!("http://127.0.0.1:{port}")), ("WEB_PORT", port.to_string()), ("WEB_TOKEN", "t0ps3cr3t-value".into())]);
     let up = json_result(&fixture.ok(&["up", "--json"]));
     let before = up["data"]["checks"][0]["pid"].as_u64().unwrap();
@@ -2753,7 +2748,7 @@ fn mcp_restart_rejects_a_malformed_service_list_before_stopping_anything() {
     let fixture = Fixture::with_bundle(WEB);
     supervise_listener(&fixture, assigned_port(&fixture, "web"));
     fixture.ok(&["up"]);
-    let _ = fs::remove_file(fixture.dir.path().join("mise.log"));
+    let _ = fs::remove_file(fixture.dir.path().join("sentinel.log"));
     let results = fixture.mcp(
         &[("stack_restart", json!({ "services": "web" })), ("stack_restart", json!({ "services": [123] }))],
         &[],
@@ -2761,7 +2756,7 @@ fn mcp_restart_rejects_a_malformed_service_list_before_stopping_anything() {
     for result in &results {
         assert_eq!(result["structuredContent"]["error"]["code"], "usage", "{result}");
     }
-    let log = fs::read_to_string(fixture.dir.path().join("mise.log")).unwrap_or_default();
+    let log = fs::read_to_string(fixture.dir.path().join("sentinel.log")).unwrap_or_default();
     assert!(!log.contains("daemons stop"), "{log}");
     fixture.ok(&["down"]);
 }
@@ -3822,10 +3817,9 @@ impl Fixture {
     }
 
     /// `web`'s data directory as an earlier Stack left it for this checkout before markers
-    /// existed, initialised for Postgres 17: on the default path where mise's preset kept it
-    /// ([`Fixture::legacy_data`]); on the native runtime, which never writes the old provider's
-    /// state directory (and refuses data there, see `tests/native_presets.rs`), where Stack
-    /// keeps it, its version marker Stack's own (`.stack-daemon-version`).
+    /// existed, initialised for Postgres 17, where Stack keeps it, its version marker Stack's
+    /// own (`.stack-daemon-version`). (Data where Stack 0.1.x's presets kept it is
+    /// [`Fixture::legacy_data`], refused, see `tests/native_presets.rs`.)
     fn earlier_data(&self) -> std::path::PathBuf {
         let data = stack::supervisor::new_data_dir(&self.dir.path().join("state"), &self.dir.path().join("app").canonicalize().unwrap(), "web");
         fs::create_dir_all(&data).unwrap();
@@ -3890,7 +3884,7 @@ fn deleted_projects_are_retained_until_the_supervisor_confirms_terminal_cleanup(
 fn every_gc_mode_shows_the_recovery_commands() {
     let fixture = Fixture::with_bundle(WEB);
     let running = fixture.start_web(&[]);
-    // The record names no supervisor (the sentinel stands where Pitchfork was): a live pid
+    // The record names no supervisor: a live pid
     // nothing can confirm is the service.
     for path in fixture.session_paths().into_iter().filter(|p| p.is_file()) {
         let mut record = read_value(&path);
@@ -4495,10 +4489,8 @@ fn gc_releases_a_removed_checkouts_ports_and_removes_its_data_only_when_asked_an
     // directory is and which one it is decide.
     fs::write(&marker, mine).unwrap();
     let mut entry = recorded.clone();
-    entry["supervisor"] = json!({ "pitchfork": dir.join("bin/pitchfork"), "state_dir": dir.join("pf"), "id": "app-test/web" });
-    // Stack's own supervisor, in a directory with no record of it (the sentinel stands
-    // where the fake Pitchfork was).
-    entry["supervisor"] = json!({ "pitchfork": "", "state_dir": dir.join("no-supervisor"), "id": "web" });
+    // Stack's own supervisor, in a directory with no record of it.
+    entry["supervisor"] = json!({ "state_dir": dir.join("no-supervisor"), "id": "web" });
 
     let record = || fs::write(dir.join("state/data.json"), json!({ "entries": [entry.clone()] }).to_string()).unwrap();
     let parent = data.parent().unwrap().to_path_buf();
@@ -5200,9 +5192,9 @@ fn down_stops_a_service_child_that_keeps_the_port_after_the_supervisor_stops_its
     assert!(!pid_alive(lost.wrapper) && !pid_alive(lost.listener), "{down}");
 }
 
-/// A service process the supervisor launched and then lost track of, as Pitchfork 2.29.0 did
-/// with a start it was still recording when it was told to stop: a wrapper leading its own
-/// session (as Pitchfork starts each service) with a child listening on `port`, both with
+/// A service process the supervisor launched and then lost track of, as the supervisor Stack
+/// 0.1.x ran did with a start it was still recording when it was told to stop: a wrapper leading
+/// its own session (as a supervisor starts each service) with a child listening on `port`, both with
 /// `token` in their environment, orphaned to init. Killed with its session when dropped.
 struct Lost {
     wrapper: u32,
@@ -5319,10 +5311,8 @@ fn a_service_process_the_supervisor_lost_is_stopped_by_up_and_down_never_called_
     assert!(pid_alive(lost.wrapper) && pid_alive(lost.listener), "a foreign process was signalled");
 }
 
-/// After `compile --reassign-ports` while `web` still runs on `old`: the provider reports the
-/// daemon running with its *new* configured port `new`, Pitchfork reports the actual `old`.
-/// Stack's supervisor reports where a service really listens, so a generation change needs no
-/// stand-in for Pitchfork's active port.
+/// After `compile --reassign-ports` while `web` still runs on `old`. Stack's supervisor reports
+/// where a service really listens, so a generation change needs no stand-in for an active port.
 fn report_generation_change(_fixture: &Fixture, _old: u16, _new: u16) {}
 
 #[test]
@@ -5487,7 +5477,7 @@ fn unknown_required_services_name_the_ones_that_exist() {
 }
 
 #[test]
-fn run_runs_a_declared_task_itself_never_through_mise() {
+fn run_runs_a_declared_task_itself_never_through_another_runner() {
     let fixture = Fixture::with_bundle("[bundle]\nname='test'\n[tasks.greet]\nrun=\"printf '[%s]'\"\n[tasks.fail]\nrun='exit 3'\n");
     let out = fixture.ok(&["run", "greet", "--", "a b", "it's", "--flag", "", "$HOME"]);
     assert_eq!(String::from_utf8_lossy(&out.stdout), "[a b][it's][--flag][][$HOME]", "arguments arrive intact");
@@ -5527,7 +5517,7 @@ fn tasks_get_the_real_session_or_none_and_a_declared_stack_session_is_refused_fi
     assert_eq!(session_of(&fixture.ok(&["run", "showenv"])).as_deref(), Some(id.as_str()));
     fixture.ok(&["down"]);
 
-    // Declaring it is refused before mise is asked for anything.
+    // Declaring it is refused before anything runs.
     fs::write(
         fixture.dir.path().join("app/stack.toml"),
         "[[use]]\nbundle='path:../bundle'\n[env]\nSTACK_SESSION='fixture'\n",
@@ -5629,20 +5619,12 @@ fn launch_records(fixture: &Fixture) -> Vec<Value> {
 }
 
 /// The `timed_out` error of a startup whose deadline passed while verifying `service`, which
-/// started but never became ready. Each look at it first asks the supervisor and mise, so the
-/// deadline may end verification at any of these: readiness failed (`not_ready`, naming the
-/// service), or a lookup was not started (`timed_out`) or was cut short (`provider_failed`).
-/// The same lookups also run before the start, so the failed step must be `verify`, after it.
+/// started but never became ready: readiness failed (`not_ready`, naming the service), in the
+/// `verify` step, after the start.
 fn assert_cut_short_verifying(error: &Value, service: &str) {
     let cause = &error["details"][0]["cause"];
-    let message = cause["message"].as_str().unwrap_or_default();
-    let lookup = ["mise env --json", "mise daemons --json"].into_iter().any(|call| match cause["code"].as_str() {
-        Some("timed_out") => message == format!("{call}: the deadline passed before it could start"),
-        Some("provider_failed") => message == format!("{call} was cut short by the deadline"),
-        _ => false,
-    });
     let unready = cause["code"] == "not_ready" && cause["details"][0]["service"] == service;
-    assert!(lookup || unready, "{error}");
+    assert!(unready, "{error}");
     let progress = &error["details"][1];
     assert_eq!(progress["changed"], true, "{error}");
     let steps = progress["steps"].as_array().unwrap();
@@ -5887,8 +5869,7 @@ const SENTINELS: &[&str] = &[
     "short77",
 ];
 
-/// fnox as mise installs it: the executable in the release directory and a link to it in
-/// `.mise-bins`, which is what the stack's PATH names. Steps answer from files the test writes
+/// A stand-in for fnox. Steps answer from files the test writes
 /// (`fnox-<step>-mode`, `fnox-<step>.json`); every run logs its arguments and prints a
 /// diagnostic quoting a secret on stderr, as fnox does for a malformed configuration.
 const FAKE_FNOX: &str = include_str!("fakes/fnox.sh");
@@ -5962,9 +5943,7 @@ fn fnox_tool() -> sandbox::Tool {
     sandbox::Tool::artifact("fnox", "1.39.0", sandbox::Payload::tar_gz("fnox", FAKE_FNOX))
 }
 
-/// A project with fnox 1.39.0 in its tools, installed (as mise reports it) under
-/// `installs/fnox/1.39.0`, plus `extra` in stack.toml. The stack's PATH starts with the
-/// `.mise-bins` directory of `path_install` (the pinned release unless a test says otherwise).
+/// A project with fnox 1.39.0 in its tools, plus `extra` in stack.toml.
 fn secrets_fixture(extra: &str) -> Fixture {
     let fixture = Fixture::new();
     // fnox in the store, downloaded from loopback and pinned in a version 4 lock.
@@ -6049,12 +6028,7 @@ fn a_grant_reaches_only_its_command_and_is_redacted_from_captured_output() {
     // Protected variables keep what stack decided (withheld, poisoned, set) and are reported.
     assert!(stdout.contains("\nPATH=") && stdout.contains("\nSTACK_PROJECT="), "{stdout}");
     let warnings: Vec<&str> = data["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap()).collect();
-    for name in ["PGHOST", "DATABASE_URL", "PATH", "MISE_SHELL", "__MISE_DIFF", "STACK_PROJECT"] {
-        if name.contains("MISE_") {
-            // Not reserved since 0.2.0: fnox's removal applies.
-            assert!(!stdout.contains(&format!("\n{name}=")) && !warnings.iter().any(|w| w.contains(name)), "{name}: {stdout} {warnings:?}");
-            continue;
-        }
+    for name in ["PGHOST", "DATABASE_URL", "PATH", "STACK_PROJECT"] {
         if name == "DATABASE_URL" {
             // Protected only for the Postgres service: without it fnox's removal applies.
             assert!(!stdout.contains("\nDATABASE_URL=") && !warnings.iter().any(|w| w.contains("DATABASE_URL")), "{stdout} {warnings:?}");
@@ -6154,8 +6128,7 @@ fn tasks_get_exactly_their_declared_secrets() {
     let (inspect, text, _) = json_run(&fixture, &["inspect"]);
     assert_eq!(inspect["data"]["stack"]["tasks"]["showenv"]["value"]["secrets"], json!(["DEPLOY_KEY"]));
     assert_no_leak(&text, "inspect");
-    // The provider config never carries the grant: mise's own task `secrets` field is not used.
-    // (The native runtime writes no provider config.)
+    // Nothing written to disk carries the grant.
     assert_no_leak_on_disk(&fixture);
 }
 
@@ -6683,9 +6656,6 @@ fn secret_declarations_are_checked_when_the_stack_compiles() {
     let ok = compile(fnox, "[tasks.deploy]\nrun = 'x'\nsecrets = ['DEPLOY_KEY']\n");
     assert_eq!(ok["ok"], true, "{ok}");
     assert_eq!(ok["data"]["stack"]["tasks"]["deploy"]["value"]["secrets"], json!(["DEPLOY_KEY"]));
-    // Names of the old provider's are not reserved since 0.2.0.
-    let ok = compile(&format!("{fnox}[tasks.t]\nrun='x'\nsecrets=['MISE_ENV']\n"), "");
-    assert_eq!(ok["ok"], true, "{ok}");
     for (stack, bundle, key) in [
         (format!("{fnox}[services.db]\npreset='postgres'\nversion='17'\n[tasks.t]\nrun='x'\nsecrets=['DATABASE_URL']\n"), "", "DATABASE_URL"),
         (format!("{fnox}[services.api]\nrun='x'\n[tasks.t]\nrun='x'\nsecrets=['API_PORT']\n"), "", "API_PORT"),
@@ -6917,7 +6887,7 @@ fn refused_downloads_and_signers_are_artifact_mismatch_and_other_failures_instal
     assert_eq!(e["details"][0], json!({ "url": url, "tool": "jq", "version": "1.7.1", "sha256": locked.payload.sha256(), "size": locked.payload.size() }), "{e}");
     let message = e["message"].as_str().unwrap();
     assert!(message.contains("differs from stack.lock") && message.contains(&format!("expected {}", locked.payload.sha256())), "{e}");
-    assert!(e["hint"].as_str().unwrap().contains("compile --update") && !e.to_string().contains("mise.lock"), "{e}");
+    assert!(e["hint"].as_str().unwrap().contains("compile --update"), "{e}");
     let entries = fs::read_dir(fixture.dir.path().join("data/store/jq/1.7.1")).map(|d| d.flatten().filter(|e| !e.file_name().to_string_lossy().starts_with('.')).count()).unwrap_or(0);
     assert_eq!(entries, 0, "nothing is installed after a refusal");
 
@@ -6933,7 +6903,7 @@ fn refused_downloads_and_signers_are_artifact_mismatch_and_other_failures_instal
 #[test]
 fn a_tasks_missing_pins_install_before_it_runs_and_a_warm_run_installs_nothing() {
     // The pin is downloaded into the store from stack.lock before the task starts; a warm
-    // run downloads nothing. (How mise was asked, split by coverage, is the default path's.)
+    // run downloads nothing.
     let fixture = served_jq_fixture("[tasks.q]\nrun='jq --version'\n");
     assert_eq!(fixture.served(), 0, "compile keeps the pin");
     let data = json_result(&fixture.command(&["--json", "run", "q"]).output().unwrap())["data"].clone();
@@ -6953,8 +6923,7 @@ fn a_tasks_missing_pins_install_before_it_runs_and_a_warm_run_installs_nothing()
 #[test]
 fn a_cold_tasks_install_loads_the_projects_configuration_and_the_task_gets_the_planned_env() {
     // Cold on each route (an empty store): the pin is installed from the project's own
-    // stack.lock, and the task gets the project's `[env]` (literal text natively; mise's
-    // templates are the default path's).
+    // stack.lock, and the task gets the project's `[env]` (literal text).
     let fixture = served_jq_fixture("[tasks.q]\nrun='echo \"$TASK_ENV\"'\n");
     let dir = fixture.dir.path();
     for route in ["cli", "mcp", "terminal"] {
@@ -6974,7 +6943,7 @@ fn a_cold_tasks_install_loads_the_projects_configuration_and_the_task_gets_the_p
 }
 
 #[test]
-fn a_task_whose_pins_mise_refuses_fails_with_stacks_remedy_before_it_runs() {
+fn a_task_whose_pins_the_store_refuses_fails_with_stacks_remedy_before_it_runs() {
     // The store refuses the task's download that differs from stack.lock.
     let (fixture, _) = mismatched_jq("[tasks.q]\nrun='touch \"$REVIEW_FIXTURE/q-ran\"; jq --version'\n");
     let cli = fixture.command(&["--json", "run", "q"]).output().unwrap();
@@ -6983,13 +6952,12 @@ fn a_task_whose_pins_mise_refuses_fails_with_stacks_remedy_before_it_runs() {
         assert_eq!(e["code"], "artifact_mismatch", "{e}");
         assert_eq!((e["details"][0]["tool"].as_str(), e["details"][0]["version"].as_str()), (Some("jq"), Some("1.7.1")), "{e}");
         assert!(e["hint"].as_str().unwrap().contains("stack compile --update"), "{e}");
-        assert!(!e.to_string().contains("mise.lock"), "{e}");
     }
     let terminal = fixture.command(&["run", "q"]).output().unwrap();
     assert!(!terminal.status.success());
     let text = format!("{}{}", String::from_utf8_lossy(&terminal.stdout), String::from_utf8_lossy(&terminal.stderr));
     assert!(text.contains("artifact_mismatch") && text.contains("differs from stack.lock"), "{text}");
-    assert!(text.contains("stack compile --update") && !text.contains("mise.lock"), "{text}");
+    assert!(text.contains("stack compile --update"), "{text}");
     assert!(!fixture.dir.path().join("q-ran").exists(), "the task never started");
 }
 
@@ -7056,7 +7024,7 @@ fn a_stalled_cold_install_is_cut_short_by_the_runs_timeout_and_the_next_call_run
 #[test]
 fn a_tasks_own_output_is_returned_as_it_wrote_it_and_never_read_for_refusals() {
     let fixture = Fixture::with_bundle("[bundle]\nname='test'\n[tasks.refused]\nrun='cat \"$REVIEW_FIXTURE/run-refusal\" >&2; exit 1'\n");
-    let refusal = "mise ERROR Failed to install aqua:jqlang/jq@1.7.1: lockfile entry for jq@1.7.1 on macos-arm64 locks https://example.invalid/jq: Checksum mismatch for file /tmp/x/jq:\nExpected: sha256:00\nActual:   sha256:11\nhint: update the checksum in mise.lock.\n";
+    let refusal = "ERROR Failed to install aqua:jqlang/jq@1.7.1: lockfile entry for jq@1.7.1 on macos-arm64 locks https://example.invalid/jq: Checksum mismatch for file /tmp/x/jq:\nExpected: sha256:00\nActual:   sha256:11\nhint: update the checksum in the lock.\n";
     fs::write(fixture.dir.path().join("run-refusal"), refusal).unwrap();
     for data in [
         json_result(&fixture.command(&["--json", "run", "refused"]).output().unwrap())["data"].clone(),
@@ -7068,10 +7036,10 @@ fn a_tasks_own_output_is_returned_as_it_wrote_it_and_never_read_for_refusals() {
     }
 }
 
-/// stack.lock, the generated config, the rendered lock and the machine state, byte for byte.
+/// stack.lock, the session record and the machine state, byte for byte.
 fn snapshot(fixture: &Fixture) -> std::collections::BTreeMap<String, Option<Vec<u8>>> {
     let root = fixture.dir.path();
-    let mut files: std::collections::BTreeMap<String, Option<Vec<u8>>> = ["app/stack.lock", "app/.config/mise/conf.d/stack.toml", "app/.config/mise/mise.lock", "app/.stack/session.json"]
+    let mut files: std::collections::BTreeMap<String, Option<Vec<u8>>> = ["app/stack.lock", "app/.stack/session.json"]
         .iter()
         .map(|f| (f.to_string(), fs::read(root.join(f)).ok()))
         .collect();
@@ -7141,8 +7109,8 @@ fn every_locked_operation_refuses_an_unlisted_platform_under_required_and_ordina
 }
 
 /// The success side of `required` (BundleIntegrity's witness): on a machine `[lock] platforms`
-/// lists, with every pin checked, every locked operation goes ahead, reaches mise with the lock,
-/// and leaves stack.lock as it was.
+/// lists, with every pin checked, every locked operation goes ahead and leaves stack.lock as it
+/// was.
 #[test]
 fn every_locked_operation_runs_under_required_on_a_listed_platform_with_every_pin_checked() {
     let platform = stack::runtime::platform::current_platform();
@@ -7965,7 +7933,7 @@ fn the_supervisors_own_log_is_bounded() {
     fixture.ok(&["down"]);
 }
 
-/// Restored from the Pitchfork era: an interrupted `up` leaves nothing `down` cannot stop, and
+/// Restored from the 0.1.x supervisor's tests: an interrupted `up` leaves nothing `down` cannot stop, and
 /// nothing starts after it.
 #[test]
 fn interrupting_up_leaves_nothing_down_cannot_stop() {
@@ -7989,7 +7957,7 @@ fn interrupting_up_leaves_nothing_down_cannot_stop() {
     assert!(std::net::TcpStream::connect(("127.0.0.1", assigned_port(&fixture, "db"))).is_err());
 }
 
-/// Restored from the Pitchfork era: without a launch record, what the supervisor runs on the
+/// Restored from the 0.1.x supervisor's tests: without a launch record, what the supervisor runs on the
 /// checkout's port is still the checkout's to stop, and `down` waits for it.
 #[test]
 fn without_a_record_down_stops_what_the_supervisor_runs_and_waits_for_its_port() {
@@ -8006,7 +7974,7 @@ fn without_a_record_down_stops_what_the_supervisor_runs_and_waits_for_its_port()
     assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
 }
 
-/// Restored from the Pitchfork era: a service process of this checkout listening on its port
+/// Restored from the 0.1.x supervisor's tests: a service process of this checkout listening on its port
 /// with nothing recording it (its record never written) is stopped by `up`, never called
 /// foreign. See also `a_service_process_the_supervisor_lost_is_stopped_by_up_and_down_never_called_foreign`.
 #[test]

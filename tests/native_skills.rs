@@ -7,6 +7,9 @@
 //! from a loopback HTTP fixture (`STACK_TEST_ARTIFACT_ORIGIN`) that counts what it serves; the
 //! lock names `https://` URLs.
 
+#[path = "support/retired.rs"]
+mod retired;
+
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
@@ -174,7 +177,7 @@ impl Fixture {
         for sub in ["bin", "app", "home", "state", "cache", "data"] {
             fs::create_dir_all(work.join(sub)).unwrap();
         }
-        for name in ["mise", "pitchfork"] {
+        for name in retired::PROGRAMS {
             let path = work.join("bin").join(name);
             fs::write(&path, SENTINEL).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();

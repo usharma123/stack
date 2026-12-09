@@ -1,9 +1,12 @@
 #![cfg(unix)]
 //! Stack's own runtime behind the session commands: `compile`,
 //! `inspect`, `install`, `env`, `exec`, `run`, `up` and `gc`, on the CLI and over MCP, from a
-//! version 4 lock and the store. Every command runs with a failing `mise` (and `pitchfork`)
-//! first on PATH, which logs any run; no test may leave a log or any of the default path's
-//! files. Artifacts come from a loopback HTTP fixture that counts what it serves.
+//! version 4 lock and the store. Every command runs with a failing sentinel for each program of
+//! the provider Stack 0.1.x ran first on PATH, which logs any run; no test may leave a log or
+//! any of that provider's files (see `support/retired.rs`). Artifacts come from a loopback HTTP fixture that counts what it serves.
+
+#[path = "support/retired.rs"]
+mod retired;
 
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -24,9 +27,6 @@ const SENTINEL: &str = "#!/bin/sh\nprintf '%s %s\\n' \"${0##*/}\" \"$*\" >> \"$N
 
 /// The one tool the fixture serves: `bin/demo`, which says it ran and with what.
 const DEMO: &str = "#!/bin/sh\necho \"demo-ran $*\"\n";
-
-/// Files only the default path writes.
-const DEFAULT_PATH_FILES: [&str; 5] = ["mise-version.json", "mise.first", ".mise-daemon-version", "mise.lock", "mise.toml"];
 
 /// The platform this machine's builds are locked under, and the names the generic artifact
 /// template gives it.
@@ -126,7 +126,7 @@ impl Fixture {
         for sub in ["bin", "app", "home", "state", "cache", "data"] {
             fs::create_dir_all(work.join(sub)).unwrap();
         }
-        for name in ["mise", "pitchfork"] {
+        for name in retired::PROGRAMS {
             write_exe(&work.join("bin").join(name), SENTINEL);
         }
         let (platform, go_os, go_arch) = host();
@@ -271,24 +271,18 @@ impl Fixture {
         entries[0].with_file_name(format!(".lease-{name}"))
     }
 
-    /// No provider ran, and nothing of the default path's was written anywhere in the fixture.
+    /// No retired program ran, and none of the retired provider's files was written anywhere in
+    /// the fixture.
     fn assert_untouched(&self) {
         let log = fs::read_to_string(self.work().join("sentinel.log")).unwrap_or_default();
         assert!(log.is_empty(), "a provider ran: {log}");
         let mut found = Vec::new();
         walk(&self.work(), &mut |path| {
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
-            let s = path.to_string_lossy();
-            if DEFAULT_PATH_FILES.contains(&name.as_ref())
-                || name.ends_with(".provider-env.json")
-                || (name == "mise" && !path.starts_with(self.work().join("bin")))
-                || s.contains(".stack/provider-config")
-                || s.contains(".config/mise")
-            {
+            if retired::is_retired_file(path, &self.work().join("bin")) {
                 found.push(path.to_path_buf());
             }
         });
-        assert!(found.is_empty(), "the default path's files: {found:?}");
+        assert!(found.is_empty(), "the retired provider's files: {found:?}");
     }
 }
 

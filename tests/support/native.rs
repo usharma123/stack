@@ -6,8 +6,8 @@
 //!
 //! # What it gives a test
 //!
-//! - [`Sandbox`]: a temporary directory with `bin/` (first on `PATH`, holding a failing `mise`
-//!   and `pitchfork` that log any run), `home/`, `state/`, `cache/` and `data/`, and a loopback
+//! - [`Sandbox`]: a temporary directory with `bin/` (first on `PATH`, holding a failing sentinel
+//!   for each of `retired::PROGRAMS` that logs any run), `home/`, `state/`, `cache/` and `data/`, and a loopback
 //!   HTTP server serving the [`Tool`]s it was made with. [`Sandbox::command_at`] runs the CLI with
 //!   a cleared environment and `STACK_TEST_ARTIFACT_ORIGIN` pointing at
 //!   that server; [`Sandbox::mcp`] runs one `stack mcp` session the same way.
@@ -20,12 +20,11 @@
 //!   `stack compile` on it to add what the lock also records (bundles): that compile keeps the
 //!   pins, so it reaches no network. A stack with no catalog, artifact or preset tool needs no
 //!   hand-written lock: `stack compile` writes one offline.
-//! - [`Sandbox::assert_untouched`]: no `mise` or `pitchfork` ran, and none of the default
-//!   path's files (`mise.toml`, `mise.lock`, `.stack/provider-config`, `*.provider-env.json`,
-//!   ...) exist anywhere in the sandbox. Call it at the end of every native scenario. It also
-//!   rejects `.mise-daemon-version`: the native supervisor writes `.stack-daemon-version` for
-//!   presets instead, so a native test that trips on it has found a preset writing the default
-//!   path's file.
+//! - [`Sandbox::assert_untouched`]: none of `retired::PROGRAMS` ran, and none of the files only
+//!   the provider Stack 0.1.x ran wrote (see `retired::is_retired_file`) exist anywhere in the
+//!   sandbox. Call it at the end of every native scenario. That includes 0.1.x's data version
+//!   marker: the supervisor writes `.stack-daemon-version` for presets instead, so a test that
+//!   trips on it has found a preset writing the old file.
 //! - [`Runtime`] and [`both_runtimes!`]: a scenario written as `fn scenario(runtime: Runtime)`
 //!   and listed in `both_runtimes! { scenario }` runs as the test `native_runtime::scenario`.
 //!
@@ -51,13 +50,16 @@
 //!   asset, see [`Tool::published`]), but nothing here serves a server that runs. A test that
 //!   needs one packs it itself, as `tests/native_presets.rs` does for PostgreSQL and Valkey.
 //! - Skills (`stack skills`, `[skills]`).
-//! - Provider-only tool requests: a `<backend>:` tool name (`npm:x`), a `ref:` or `prefix:`
+//! - Tool requests only 0.1.x took: a `<backend>:` tool name (`npm:x`), a `ref:` or `prefix:`
 //!   version, tool options. A native stack pins catalog tools (the name must be in Stack's
 //!   catalog), artifact tools, `system` or `path:<dir>`.
-//! - `mise` templates in `[env]` (`{{ config_source }}`): native `[env]` is literal text.
+//! - Templates in `[env]` (`{{ config_source }}`): native `[env]` is literal text.
 //! - Resolution: native compile resolves a new catalog release over the network, and no test may
 //!   reach it, so every catalog tool a test uses must be pinned by [`Sandbox::write_lock`].
 #![allow(dead_code)]
+
+#[path = "retired.rs"]
+pub mod retired;
 
 use serde_json::{json, Value};
 use std::cell::RefCell;
@@ -90,11 +92,10 @@ macro_rules! both_runtimes {
     };
 }
 
-/// The stand-in for a provider: any run is logged and fails.
+/// The stand-in for a retired program: any run is logged and fails.
 const SENTINEL: &str = "#!/bin/sh\nprintf '%s %s\\n' \"${0##*/}\" \"$*\" >> \"$NATIVE_SENTINEL_LOG\"\necho \"sentinel: ${0##*/} was run\" >&2\nexit 87\n";
 
-/// Files only the default path writes.
-const DEFAULT_PATH_FILES: [&str; 5] = ["mise-version.json", "mise.first", ".mise-daemon-version", "mise.lock", "mise.toml"];
+
 
 /// The platforms a stack locks when it lists none (`stack::runtime::policy::DEFAULT_PLATFORMS`).
 pub fn default_platforms() -> &'static [&'static str] {
@@ -518,7 +519,7 @@ impl Sandbox {
         for sub in ["bin", "home", "state", "cache", "data"] {
             fs::create_dir_all(work.join(sub)).unwrap();
         }
-        for name in ["mise", "pitchfork"] {
+        for name in retired::PROGRAMS {
             write_exe(&work.join("bin").join(name), SENTINEL);
         }
         let server = ArtifactServer::start(tools.iter().map(|t| (t.path(), t.payload.bytes.clone())).collect());
@@ -668,7 +669,7 @@ impl Sandbox {
         listed.flatten().map(|e| e.path()).filter(|p| !p.file_name().unwrap().to_string_lossy().starts_with('.')).collect()
     }
 
-    /// What the sentinels logged, as bytes: one line per `mise` or `pitchfork` run. Empty when
+    /// What the sentinels logged, as bytes: one line per run of one of `retired::PROGRAMS`. Empty when
     /// nothing ran; any read error but "not found" panics.
     pub fn sentinel_bytes(&self) -> Vec<u8> {
         match fs::read(self.work.join("sentinel.log")) {
@@ -683,24 +684,18 @@ impl Sandbox {
         String::from_utf8_lossy(&self.sentinel_bytes()).into_owned()
     }
 
-    /// No provider ran, and nothing of the default path's was written anywhere in the sandbox.
+    /// No retired program ran, and none of the retired provider's files was written anywhere in
+    /// the sandbox.
     pub fn assert_untouched(&self) {
         let log = self.sentinel_bytes();
         assert!(log.is_empty(), "a provider ran: {}", String::from_utf8_lossy(&log));
         let mut found = Vec::new();
         walk(&self.work, &mut |path| {
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
-            let s = path.to_string_lossy();
-            if DEFAULT_PATH_FILES.contains(&name.as_ref())
-                || name.ends_with(".provider-env.json")
-                || (name == "mise" && !path.starts_with(self.bin()))
-                || s.contains(".stack/provider-config")
-                || s.contains(".config/mise")
-            {
+            if retired::is_retired_file(path, &self.bin()) {
                 found.push(path.to_path_buf());
             }
         });
-        assert!(found.is_empty(), "the default path's files: {found:?}");
+        assert!(found.is_empty(), "the retired provider's files: {found:?}");
     }
 
     /// `program` with `args` as given (no `-C` added) in [`Sandbox::command_at`]'s environment:
