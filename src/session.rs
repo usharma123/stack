@@ -5569,6 +5569,13 @@ fn reclaim_gone(state: &Path, index: &Path, session: Session, reason: &str) -> G
         if let Err(e) = supervisor::shutdown(&provider.state_dir) {
             problems.push(e.to_string());
         }
+        // What the supervisor stopped is what it recorded; a process a service started that
+        // left its group (a session of its own) outlives that record. As `down` does, anything
+        // still carrying the checkout's token, a command aside, is taken to be the services':
+        // never signalled here, and every record stays while it runs.
+        if let Some(why) = token_carriers(state, &session.project, &provider.state_dir) {
+            problems.push(why);
+        }
     }
     for (name, record) in &session.services {
         let service = name.clone();
@@ -5593,6 +5600,24 @@ fn reclaim_gone(state: &Path, index: &Path, session: Session, reason: &str) -> G
         error: (!problems.is_empty()).then(|| problems.join("; ")),
         services,
         left_alone: false,
+    }
+}
+
+/// Why a gone checkout's records stay: the live processes, not a command's, that carry the
+/// token its supervisor in `dir` recorded (see [`reclaim_gone`]). `None` when there are none,
+/// or no token was recorded.
+fn token_carriers(state: &Path, project: &Path, dir: &Path) -> Option<String> {
+    let token = match supervisor::read_spec(dir) {
+        Ok(spec) => spec.and_then(|s| s.token)?,
+        Err(e) => return Some(format!("Stack's supervisor record cannot be read to find this checkout's processes ({}); records retained", e.message)),
+    };
+    let exempt = commands::Exempt::load(state, Some(project));
+    let pids: Vec<String> =
+        crate::procinfo::carrying(crate::checkout::TOKEN_VAR, &token).iter().filter(|p| !exempt.covers(p)).map(|p| p.pid.to_string()).collect();
+    match pids.as_slice() {
+        [] => None,
+        [pid] => Some(format!("pid {pid} carries this checkout's token and is still running (a process its services started); not signalled; records retained")),
+        _ => Some(format!("pids {} carry this checkout's token and are still running (processes its services started); not signalled; records retained", pids.join(", "))),
     }
 }
 

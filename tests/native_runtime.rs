@@ -210,14 +210,19 @@ impl Fixture {
 
     /// One `stack mcp` session; each call's tool envelope, in order.
     fn mcp(&self, calls: &[(&str, Value)]) -> Vec<Value> {
+        self.mcp_at(&self.app(), calls)
+    }
+
+    /// [`Fixture::mcp`] with each call made at `dir`.
+    fn mcp_at(&self, dir: &Path, calls: &[(&str, Value)]) -> Vec<Value> {
         let mut input = json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}).to_string();
         input.push('\n');
         for (i, (name, args)) in calls.iter().enumerate() {
             let mut args = args.clone();
-            args["dir"] = json!(self.app());
+            args["dir"] = json!(dir);
             input.push_str(&format!("{}\n", json!({"jsonrpc":"2.0","id":i + 1,"method":"tools/call","params":{"name":name,"arguments":args}})));
         }
-        let mut child = self.command(&["mcp"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let mut child = self.command_at(dir, &["mcp"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
         let out = child.wait_with_output().unwrap();
         assert!(out.status.success(), "MCP server failed: {}", String::from_utf8_lossy(&out.stderr));
@@ -786,6 +791,83 @@ fn a_warm_up_uses_entries_as_sealed_and_install_checks_them_in_full() {
     assert_eq!((error["code"].as_str(), error["details"][0]["reason"].as_str()), (Some("artifact_mismatch"), Some("store_corrupted")), "{error}");
     assert_eq!(f.server.served(), 1);
     f.assert_untouched();
+}
+
+/// Not a test: the long-running child a fixture's service starts (see below).
+#[test]
+#[ignore = "a long-running child for the other tests"]
+fn a_long_sleep() {
+    std::thread::sleep(Duration::from_secs(600));
+}
+
+/// `gc` keeps a gone checkout's records while a process carrying its token is alive, as `down`
+/// does: here a service's child in a session of its own, which outlives the service when Stack's
+/// supervisor stops it. On the CLI and over MCP, the session index, the supervisor's directory
+/// and the port stay, and the entry says why; once the child is gone, `gc` reclaims them.
+#[test]
+fn gc_keeps_a_gone_checkouts_records_while_a_process_carrying_its_token_runs() {
+    // The child leaves the service's session, then becomes this test binary (a long sleep):
+    // macOS shows no environment for its own platform binaries, perl among them.
+    let exe = std::env::current_exe().unwrap();
+    let child_run = format!(
+        r#"perl -MPOSIX -e 'setsid(); open my $f, ">", "$ENV{{NATIVE_WORK}}/child.tmp" or die; print $f $$; close $f; rename "$ENV{{NATIVE_WORK}}/child.tmp", "$ENV{{NATIVE_WORK}}/child.pid"; exec @ARGV' '{}' --exact a_long_sleep --ignored </dev/null >/dev/null 2>&1 &"#,
+        exe.display()
+    );
+    let f = Fixture::new(&format!("[services.web]\nrun = '''{child_run}\ntouch \"$NATIVE_WORK/started-web\"; exec sleep 600'''\n"));
+    f.ok(&["--json", "compile"]);
+    let port = f.port("web");
+    let state = f.work().join("state");
+    let root = f.app();
+    let index = state.join(format!("sessions/{}.json", stack::state::project_key(&root)));
+    let supervisor = stack::supervisor::dir(&state, &root);
+    drop(f.up(&["web"]));
+    let pidfile = f.work().join("child.pid");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !pidfile.exists() {
+        assert!(Instant::now() < deadline, "the child never started");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let child: i32 = fs::read_to_string(&pidfile).unwrap().trim().parse().unwrap();
+    struct Reap(i32);
+    impl Drop for Reap {
+        fn drop(&mut self) {
+            // SAFETY: a plain signal to the fixture's own child.
+            unsafe { libc::kill(self.0, libc::SIGKILL) };
+        }
+    }
+    // SAFETY: signal 0 only checks that the process exists.
+    let alive = |pid: i32| unsafe { libc::kill(pid, 0) } == 0;
+    let reap = Reap(child);
+    // Its environment is readable once it has become the test binary.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while stack::procinfo::environ_value(child as u32, "STACK_CHECKOUT_TOKEN").flatten().is_none() {
+        assert!(Instant::now() < deadline, "the child's environment never showed the token");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    fs::rename(&root, f.work().join("moved")).unwrap();
+    let reserved = || fs::read_to_string(state.join("ports.json")).unwrap_or_default().contains(&format!("{port}"));
+    assert!(reserved());
+
+    let cli = json_of(&f.command_at(&f.work(), &["--json", "gc"]).output().unwrap());
+    let [mcp]: [Value; 1] = f.mcp_at(&f.work(), &[("stack_gc", json!({}))]).try_into().unwrap();
+    for (route, report) in [("cli", &cli), ("mcp", &mcp)] {
+        // Refused (`gc_incomplete`), the entry in its details; reclaimed, in the data.
+        let entries: Vec<Value> = [&report["error"]["details"], &report["data"]["reclaimed"]].iter().filter_map(|v| v.as_array()).flatten().cloned().collect();
+        let entry = entries.iter().find(|e| e["project"] == json!(root)).unwrap_or_else(|| panic!("{route}: {report}"));
+        assert_eq!((report["error"]["code"].as_str(), &entry["stopped"]), (Some("gc_incomplete"), &json!(false)), "{route}: {report}");
+        assert!(entry["error"].as_str().unwrap_or_default().contains(&format!("pid {child}")), "{route}: {report}");
+        assert!(index.exists() && supervisor.exists() && reserved(), "{route}: the records went while pid {child} runs: {report}");
+        assert!(alive(child), "{route}: the child was signalled");
+    }
+
+    drop(reap);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while alive(child) {
+        assert!(Instant::now() < deadline, "the child did not exit");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let reclaimed = json_of(&f.command_at(&f.work(), &["--json", "gc"]).output().unwrap());
+    assert!(!index.exists() && !reserved(), "{reclaimed}");
 }
 
 #[test]
