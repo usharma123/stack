@@ -8,6 +8,11 @@
 #[path = "support/retired.rs"]
 mod retired;
 
+/// A variable of the caller's, named with the retired provider's prefix.
+fn caller_mark() -> String {
+    format!("{}CALLER_MARK", retired::VARIABLE_PREFIXES[0])
+}
+
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
@@ -186,8 +191,9 @@ impl Fixture {
             .env("NATIVE_SENTINEL_LOG", work.join("sentinel.log"))
             .env("NATIVE_WORK", &work)
             .env("REVIEW_FIXTURE", &work)
-            // A provider variable of the caller's: Stack's own runtime neither strips nor reads it.
-            .env("MISE_CALLER_MARK", "kept");
+            // A variable of the caller's named like the retired provider's: Stack's own runtime
+            // neither strips nor reads it.
+            .env(caller_mark(), "kept");
         command
     }
 
@@ -490,7 +496,8 @@ fn env_and_exec_need_the_tools_installed_unless_asked_to_install() {
     assert_eq!(env_error["code"], "tools_not_installed", "{env_error}");
     assert_eq!(f.server.served(), 0);
 
-    let ran = f.ok(&["--json", "exec", "--install", "--", "sh", "-c", "demo x; echo \"MARK=$MISE_CALLER_MARK\""]);
+    let script = format!("demo x; echo \"MARK=${}\"", caller_mark());
+    let ran = f.ok(&["--json", "exec", "--install", "--", "sh", "-c", &script]);
     let stdout = ran["data"]["stdout"].as_str().unwrap();
     assert!(stdout.contains("demo-ran x") && stdout.contains("MARK=kept"), "{ran}");
     assert_eq!(f.server.served(), 1);
@@ -622,7 +629,7 @@ fn a_session_of_stack_0_1_24_to_0_1_28_on_a_version_3_lock_is_stopped_by_down() 
     f.ok(&["--json", "compile"]);
     let listeners = f.up(&["web"]);
     // The record is what 0.1.24 to 0.1.28 wrote and read: Stack's supervisor, with the
-    // `pitchfork` field they require present and empty.
+    // retired supervisor's field they require present and empty.
     for record in session_records(&f) {
         let v: Value = serde_json::from_str(&fs::read_to_string(&record).unwrap()).unwrap();
         assert_eq!((v["provider"]["pitchfork"].clone(), v["provider"]["supervisor"].clone()), (json!(""), json!("stack")), "{}: {v}", record.display());
@@ -650,9 +657,9 @@ fn a_session_of_stack_0_1_24_to_0_1_28_on_a_version_3_lock_is_stopped_by_down() 
     f.assert_untouched();
 }
 
-/// A session Stack 0.1.23 or earlier started under Pitchfork is still read, and every command
-/// that would control it refuses with the same clear message on the CLI and over MCP: nothing
-/// is asked of Pitchfork and no program is run. `gc` keeps the record, even once the checkout is
+/// A session Stack 0.1.23 or earlier started under the retired supervisor is still read, and
+/// every command that would control it refuses with the same clear message on the CLI and over
+/// MCP: nothing is asked of that supervisor and no program is run. `gc` keeps the record, even once the checkout is
 /// gone.
 #[test]
 fn a_session_under_the_retired_supervisor_is_read_and_refused_and_its_record_kept() {

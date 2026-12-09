@@ -146,7 +146,7 @@ impl Fixture {
             .env("STACK_STATE_DIR", self.dir.path().join("state"))
             .env("STACK_CACHE_DIR", self.dir.path().join("cache"))
             // Where Stack 0.1.x's presets kept data, which Stack still reads (see `legacy_data`).
-            .env("MISE_STATE_DIR", self.dir.path().join("mise-state"));
+            .env(sandbox::retired::STATE_DIR_VAR, self.dir.path().join("old-state"));
         command.env("STACK_DATA_DIR", &*self.data.lock().unwrap());
         if let Some(trap) = &self.trap {
             for proxy in ["ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
@@ -7339,7 +7339,7 @@ fn mv_refuses_what_it_cannot_do_safely_and_changes_nothing() {
     assert_eq!(mv(&["app", "other"])["error"]["code"], "mv_target_has_state");
 
     // Data recorded for the checkout that cannot be confirmed to be its own refuses the move.
-    let data = dir.join("mise-state/daemons/0123/data/web");
+    let data = dir.join("old-state/daemons/0123/data/web");
     fs::create_dir_all(&data).unwrap();
     let token = stack::checkout::token_as(&app, &moved).unwrap();
     let entry = json!({ "project": app, "service": "web", "dir": data, "checkout": token });

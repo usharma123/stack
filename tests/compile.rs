@@ -206,7 +206,7 @@ fn release(tool: &str, request: &str) -> String {
 
 /// Nothing of the provider's configuration Stack 0.1 generated.
 fn no_provider_config(root: &Path) -> bool {
-    !root.join(".config/mise").exists()
+    !root.join(native::retired::CONFIG_DIR).exists()
 }
 
 /// Where a native pin of `tool` at `version` must point for this machine, when the catalog
@@ -715,7 +715,7 @@ fn exact_tool_and_service_versions_survive_upstream_releases_and_a_fresh_cache()
     let pg = locked["service"].as_array().unwrap().iter().find(|s| s["name"].as_str() == Some("postgres")).unwrap();
     assert_eq!((pg["tool"].as_str(), pg["requested"].as_str(), pg["resolved"].as_str()), (Some("postgres"), Some("17"), Some("17.2")));
     let pinned = lock_text(&root);
-    assert!(!pinned.contains("pitchfork"), "Stack adds no provider tool");
+    assert!(!native::retired::PROGRAMS.iter().any(|p| pinned.contains(p)), "Stack adds no provider tool");
 
     // A fresh machine: empty bundle cache. Unchanged requests are never resolved again (a request
     // would reach the network and fail).
@@ -1071,7 +1071,7 @@ fn options_outside_the_allowlist_are_invalid_tool_naming_the_layer() {
     let e = sb.compile(&sb.project(&uses), Mode::UseLock).unwrap_err();
     assert!(e.code == "invalid_tool" && e.message.starts_with("tools.rust in bundle:bad: "), "{e:?}");
 
-    // A packslip-named tool is refused whatever its options: Stack installs no `<backend>:` tool.
+    // A tool named with the signer backend's prefix is refused whatever its options: Stack installs no `<backend>:` tool.
     let root = sb.project(&format!(
         "[tools]\n\"packslip:example.com/acme/tool\" = {{ version = \"2\", pubkey = \"{key}\", identity = \"https://ci.example.com/acme\", issuer = \"https://token.example.com\" }}\n"
     ));
