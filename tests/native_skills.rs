@@ -291,6 +291,9 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
+        if self.app().join(".stack/session.json").exists() {
+            let _ = self.command(&["down"]).output();
+        }
         // Store entries are sealed read-only.
         walk(self.dir.path());
     }
@@ -319,6 +322,28 @@ fn sha256(bytes: &[u8]) -> String {
 fn skills(envelope: &Value) -> Vec<Value> {
     envelope["data"]["skills"].as_array().unwrap_or_else(|| panic!("no skills: {envelope}")).clone()
 }
+
+/// The detail of step `name` of an `install` or `up` envelope.
+fn step(envelope: &Value, name: &str) -> Value {
+    let steps = envelope["data"]["steps"].as_array().unwrap_or_else(|| panic!("no steps: {envelope}"));
+    let found = steps.iter().find(|s| s["step"] == name).unwrap_or_else(|| panic!("no {name} step: {envelope}"));
+    assert_eq!(found["status"], "ok", "{envelope}");
+    found["detail"].clone()
+}
+
+/// The names of the entries of a sync report list (`linked`, `pruned`: objects; `unchanged`:
+/// names).
+fn names(list: &Value) -> Vec<String> {
+    list.as_array().unwrap().iter().map(|v| v["name"].as_str().or(v.as_str()).unwrap().to_string()).collect()
+}
+
+/// `git init` in `dir`, so the skills directory's `.gitignore` is kept.
+fn git_init(dir: &Path) {
+    let out = Command::new("git").arg("-C").arg(dir).args(["-c", "init.defaultBranch=main", "init", "-q"]).env("HOME", dir).output().unwrap();
+    assert!(out.status.success(), "git init: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+const SKILLS_DIR: &str = "[skills]\ndir = \".claude/skills\"\n";
 
 #[test]
 fn inspect_finds_the_entry_install_made_under_a_test_origin() {
@@ -349,5 +374,111 @@ fn a_lock_whose_resolved_release_is_not_a_store_name_is_lock_invalid_on_both_rou
     let install = f.error(&["--json", "install"]);
     assert_eq!(install["code"], "lock_invalid", "{install}");
     assert_eq!(f.server.served(), 0);
+    f.assert_untouched();
+}
+
+#[test]
+fn install_links_the_skills_of_the_store_entry_and_skill_reads_them_on_both_routes() {
+    let f = Fixture::new("1.39.0", SKILLS_DIR);
+    git_init(&f.app());
+    let installed = f.ok(&["--json", "install"]);
+    let entry = f.entry("1.39.0").canonicalize().unwrap();
+    let sync = step(&installed, "skills");
+    assert_eq!(names(&sync["linked"]), ["fnox", "fnox-extra"], "{sync}");
+    assert!(installed["data"]["warnings"].as_array().is_none_or(Vec::is_empty), "{installed}");
+    let links = f.app().join(".claude/skills");
+    for name in ["fnox", "fnox-extra"] {
+        assert_eq!(fs::read_link(links.join(name)).unwrap(), entry.join("skills").join(name), "{name}");
+        assert_eq!(fs::read_to_string(links.join(name).join("SKILL.md")).unwrap(), skill_text(name, "1.39.0"));
+    }
+    // A stray file and a directory without SKILL.md are not skills.
+    assert!(fs::symlink_metadata(links.join("README.md")).is_err() && fs::symlink_metadata(links.join("notes")).is_err());
+    let ignore = fs::read_to_string(links.join(".gitignore")).unwrap();
+    assert!(ignore.contains("\n/fnox\n") && ignore.contains("\n/fnox-extra\n") && ignore.contains("\n/.stack-skills.json\n"), "{ignore}");
+
+    // Inspect lists them from the entry, as available, on both routes.
+    let cli = f.ok(&["--json", "inspect"]);
+    let [mcp]: [Value; 1] = f.mcp(&[("stack_inspect", json!({}))]).try_into().unwrap();
+    assert_eq!(cli["data"]["skills"], mcp["data"]["skills"], "CLI and MCP disagree");
+    let rows = skills(&cli);
+    let listed: Vec<(&str, &str)> = rows.iter().map(|s| (s["name"].as_str().unwrap(), s["status"].as_str().unwrap())).collect();
+    assert_eq!(listed, [("fnox", "available"), ("fnox-extra", "available")], "{rows:?}");
+    assert_eq!(rows[0]["directory"], json!(entry.join("skills/fnox")), "{rows:?}");
+    assert_eq!(rows[0]["entrypoint"], json!(entry.join("skills/fnox/SKILL.md")), "{rows:?}");
+
+    // `stack skill` and `stack_skill` return the same payload.
+    let cli = f.ok(&["--json", "skill", "fnox", "--name", "fnox"]);
+    let [mcp, several, missing]: [Value; 3] = f
+        .mcp(&[
+            ("stack_skill", json!({ "tool": "fnox", "name": "fnox" })),
+            ("stack_skill", json!({ "tool": "fnox" })),
+            ("stack_skill", json!({ "tool": "fnox", "name": "notes" })),
+        ])
+        .try_into()
+        .unwrap();
+    assert_eq!(cli["data"], mcp["data"], "CLI and MCP disagree");
+    assert_eq!(cli["data"]["text"], skill_text("fnox", "1.39.0"), "{cli}");
+    assert_eq!((cli["data"]["version"].as_str(), cli["data"]["entrypoint"].clone()), (Some("1.39.0"), json!(entry.join("skills/fnox/SKILL.md"))));
+    // Two skills and no name: the caller must choose; a name that is not a skill is not found.
+    assert_eq!(f.error(&["--json", "skill", "fnox"]), several["error"], "CLI and MCP disagree");
+    assert_eq!(several["error"]["code"], "usage", "{several}");
+    assert_eq!(f.error(&["--json", "skill", "fnox", "--name", "notes"]), missing["error"], "CLI and MCP disagree");
+    assert_eq!(missing["error"]["code"], "skill_not_found", "{missing}");
+    assert_eq!(f.server.served(), 2, "listing and reading download nothing");
+    f.assert_untouched();
+}
+
+#[test]
+fn a_repeated_install_changes_nothing_and_a_new_pin_relinks_and_prunes() {
+    let f = Fixture::new("1.39.0", SKILLS_DIR);
+    git_init(&f.app());
+    f.ok(&["--json", "install"]);
+    let links = f.app().join(".claude/skills");
+    let record = fs::read(links.join(".stack-skills.json")).unwrap();
+    let ignore = fs::read(links.join(".gitignore")).unwrap();
+
+    // Again: every link is in place, and nothing is rewritten or downloaded.
+    let [again]: [Value; 1] = f.mcp(&[("stack_install", json!({}))]).try_into().unwrap();
+    let sync = step(&again, "skills");
+    assert_eq!(names(&sync["unchanged"]), ["fnox", "fnox-extra"], "{sync}");
+    assert!(sync["linked"].as_array().unwrap().is_empty() && sync["pruned"].as_array().unwrap().is_empty(), "{sync}");
+    assert_eq!(fs::read(links.join(".stack-skills.json")).unwrap(), record);
+    assert_eq!(fs::read(links.join(".gitignore")).unwrap(), ignore);
+    assert_eq!(f.server.served(), 2);
+
+    // A new pin whose release drops a skill: the kept one follows the new entry, the other goes.
+    f.pin("1.40.0", SKILLS_DIR);
+    let before = skills(&f.ok(&["--json", "inspect"]));
+    assert_eq!(before[0]["status"], "not_installed", "{before:?}");
+    let moved = f.ok(&["--json", "install"]);
+    let sync = step(&moved, "skills");
+    assert_eq!(names(&sync["linked"]), ["fnox"], "{sync}");
+    assert_eq!(names(&sync["pruned"]), ["fnox-extra"], "{sync}");
+    let entry = f.entry("1.40.0").canonicalize().unwrap();
+    assert_eq!(fs::read_link(links.join("fnox")).unwrap(), entry.join("skills/fnox"));
+    assert_eq!(fs::read_to_string(links.join("fnox/SKILL.md")).unwrap(), skill_text("fnox", "1.40.0"));
+    assert!(fs::symlink_metadata(links.join("fnox-extra")).is_err());
+    let record: Value = serde_json::from_slice(&fs::read(links.join(".stack-skills.json")).unwrap()).unwrap();
+    assert_eq!(record["links"], json!({ "fnox": entry.join("skills/fnox") }), "{record}");
+    let ignore = fs::read_to_string(links.join(".gitignore")).unwrap();
+    assert!(ignore.contains("\n/fnox\n") && !ignore.contains("fnox-extra"), "{ignore}");
+    assert_eq!(f.server.served(), 4);
+
+    // Without [skills], nothing is synced and nothing is removed.
+    f.pin("1.40.0", "");
+    let plain = f.ok(&["--json", "install"]);
+    assert!(plain["data"]["steps"].as_array().unwrap().iter().all(|s| s["step"] != "skills"), "{plain}");
+    assert!(fs::read_link(links.join("fnox")).is_ok());
+    f.assert_untouched();
+}
+
+#[test]
+fn up_links_the_skills_of_the_store_entry() {
+    let f = Fixture::new("1.39.0", SKILLS_DIR);
+    let up = f.ok(&["--json", "up"]);
+    let sync = step(&up, "skills");
+    assert_eq!(names(&sync["linked"]), ["fnox", "fnox-extra"], "{sync}");
+    let entry = f.entry("1.39.0").canonicalize().unwrap();
+    assert_eq!(fs::read_link(f.app().join(".claude/skills/fnox")).unwrap(), entry.join("skills/fnox"));
     f.assert_untouched();
 }

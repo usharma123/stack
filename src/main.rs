@@ -580,7 +580,7 @@ fn main() -> ExitCode {
             r.attach_skills(&ctx.cache, *all_skills);
             report(cli.json, &r)
         }),
-        Cmd::Skill { tool, name } => stack::skills::pinned(&root, &ctx.cache, &ctx.state, tool, name.as_deref()).map(|skill| {
+        Cmd::Skill { tool, name } => stack::skills::pinned_in(&root, &ctx.cache, &ctx.state, &ctx.data, runtime, tool, name.as_deref()).map(|skill| {
             emit(cli.json, &skill, || {
                 eprintln!("# {} {} skill {} ({})", skill.tool, skill.version, skill.name, skill.entrypoint.display());
                 print!("{}", skill.text);

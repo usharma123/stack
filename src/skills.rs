@@ -8,6 +8,10 @@
 //! every entry is `unavailable` and a `skills_unavailable` warning says why: discovery never
 //! fails the command that asked.
 //!
+//! On Stack's own runtime ([`discover_native`]) nothing runs: each pinned release's entry is
+//! looked up in the store from the lock alone, and its skills are the directories holding a
+//! `SKILL.md` under the `skills_dir` its lock target names.
+//!
 //! Skills of a provider tool (Pitchfork, which Stack 0.1.23 and earlier pinned to run services,
 //! as a lock such a release wrote may still) are never listed by default, never returned and
 //! never linked: Pitchfork's skill teaches an agent to drive daemons directly, around stack's
@@ -70,7 +74,8 @@ pub struct Skill {
     pub status: Status,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// The skill directory, as mise reports it.
+    /// The skill directory: as the provider reports it, or under the store entry's skills
+    /// directory.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub directory: Option<PathBuf>,
     /// `<directory>/SKILL.md`.
@@ -78,17 +83,13 @@ pub struct Skill {
     pub entrypoint: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// The release directory mise reports for the pin, which the skill must lie inside.
+    /// The release directory the provider reports for the pin, or the store entry, which the
+    /// skill must lie inside.
     #[serde(skip)]
     install_path: Option<PathBuf>,
 }
 
 impl Skill {
-    /// An entry with no skill directory: what the native runtime reports from a store lookup.
-    pub(crate) fn listed(tool: String, version: Option<String>, origin: String, service: Option<String>, status: Status, reason: Option<String>) -> Skill {
-        Skill { tool, version, origin, services: service.into_iter().collect(), status, name: None, directory: None, entrypoint: None, reason, install_path: None }
-    }
-
     fn provider(&self) -> bool {
         self.origin == "provider"
     }
@@ -260,6 +261,158 @@ fn discover_with(
     Discovery { skills, provider_skills, warnings, unsettled }
 }
 
+/// [`discover`] on Stack's own runtime, with no subprocess: each release `lock` pins for
+/// `versions` is looked up in `store` for `host` (this machine when `None`), and an installed
+/// entry's skills are the directories under its target's `skills_dir` that hold a `SKILL.md`,
+/// in name order. A release whose skills cannot be established (no pin yet, no build or no
+/// known build for this machine, a store error, not installed) is unsettled, so sync removes
+/// no link on the strength of this answer; a local pin and an installed entry are settled.
+/// Stack adds no provider tool here, so `provider_skills` is empty.
+pub(crate) fn discover_native(
+    store: &crate::runtime::store::Store,
+    lock: Option<&crate::runtime::lock::Lock>,
+    host: Option<&crate::runtime::platform::Host>,
+    versions: &[VersionReport],
+) -> Discovery {
+    let host = host.cloned().unwrap_or_else(crate::runtime::platform::Host::current);
+    let mut found = Discovery::default();
+    // One row per pinned release: a tool and a service of its preset naming one release are
+    // one, credited to the project when any entry is.
+    let mut seen: Vec<(String, String, usize)> = Vec::new();
+    let mut unpinned = 0;
+    for v in versions {
+        let tool = v.tool.clone().unwrap_or_else(|| v.name.clone());
+        let service = (v.kind == "service").then(|| v.name.clone());
+        let pin = lock.and_then(|l| if v.kind == "service" { &l.services } else { &l.tools }.iter().find(|p| p.name == v.name));
+        let base = |version: Option<String>| Skill {
+            tool: tool.clone(),
+            version,
+            origin: v.origin.clone(),
+            services: service.clone().into_iter().collect(),
+            status: Status::Unavailable,
+            name: None,
+            directory: None,
+            entrypoint: None,
+            reason: None,
+            install_path: None,
+        };
+        let Some(pin) = pin else {
+            unpinned += 1;
+            found.unsettled.push(tool.clone());
+            found.skills.push(Skill { reason: Some("stack.lock does not pin a release yet; run `stack compile`".into()), ..base(None) });
+            continue;
+        };
+        if pin.is_local() {
+            found.skills.push(Skill { status: Status::NoSkill, reason: Some(format!("`{}` names no release, so no skill can be matched to one", v.requested)), ..base(None) });
+            continue;
+        }
+        if let Some((_, _, first)) = seen.iter().find(|(t, r, _)| *t == tool && *r == pin.resolved) {
+            for row in found.skills.iter_mut().skip(*first).take_while(|s| s.tool == tool && s.version.as_deref() == Some(pin.resolved.as_str())) {
+                row.services.extend(service.clone());
+                if row.origin == "provider" && v.origin != "provider" {
+                    row.origin = v.origin.clone();
+                }
+            }
+            continue;
+        }
+        seen.push((tool.clone(), pin.resolved.clone(), found.skills.len()));
+        let base = base(Some(pin.resolved.clone()));
+        let label = format!("{tool}@{}", pin.resolved);
+        let unsettled = |found: &mut Discovery, status: Status, why: String, warn: bool| {
+            found.unsettled.push(label.clone());
+            if warn {
+                found.warnings.push(format!("skills_unavailable: {label}: {why}"));
+            }
+            found.skills.push(Skill { status, reason: Some(why), ..base.clone() });
+        };
+        if host.undetermined().is_some() {
+            unsettled(&mut found, Status::Unavailable, "Stack cannot tell which build stack.lock names for this machine (its C library is unknown)".into(), true);
+            continue;
+        }
+        let Some(target) = pin.target(&crate::runtime::compile::host_key(pin, &host)) else {
+            unsettled(&mut found, Status::Unavailable, "stack.lock has no build of this release for this machine".into(), true);
+            continue;
+        };
+        let entry = match store.lookup(&crate::runtime::store::request_for(pin, target)) {
+            Ok(Some(entry)) => entry,
+            Ok(None) => {
+                unsettled(&mut found, Status::NotInstalled, "the pinned release is not installed; run `stack install`".into(), false);
+                continue;
+            }
+            Err(e) => {
+                unsettled(&mut found, Status::Unavailable, e.message, true);
+                continue;
+            }
+        };
+        // Canonical, so link targets are the same however the data directory is spelled.
+        let entry_dir = match entry.dir.canonicalize() {
+            Ok(dir) => dir,
+            Err(e) => {
+                unsettled(&mut found, Status::Unavailable, format!("the store entry {} cannot be read: {e}", entry.dir.display()), true);
+                continue;
+            }
+        };
+        let installed = Skill { install_path: Some(entry_dir.clone()), ..base.clone() };
+        let Some(rel) = &target.skills_dir else {
+            found.skills.push(Skill { status: Status::NoSkill, ..installed });
+            continue;
+        };
+        match entry_skills(&entry_dir, rel) {
+            Ok(rows) if rows.is_empty() => found.skills.push(Skill { status: Status::NoSkill, ..installed }),
+            Ok(rows) => found.skills.extend(rows.into_iter().map(|(name, directory, contained)| Skill {
+                status: if contained.is_ok() { Status::Available } else { Status::NoSkill },
+                name: Some(name),
+                entrypoint: Some(directory.join(ENTRYPOINT)),
+                directory: Some(directory),
+                reason: contained.err(),
+                ..installed.clone()
+            })),
+            Err(why) => unsettled(&mut found, Status::Unavailable, why, true),
+        }
+    }
+    if unpinned > 0 {
+        found.warnings.insert(
+            0,
+            format!("skills_unavailable: stack.lock pins no release for {unpinned} tool(s) yet, so their skills cannot be matched; run `stack compile`"),
+        );
+    }
+    found
+}
+
+/// What one child of a skills directory is.
+type EntrySkill = (String, PathBuf, std::result::Result<PathBuf, String>);
+
+/// The skills under `<entry_dir>/<rel>` (`entry_dir` canonical), in name order: each child that
+/// is a directory holding a `SKILL.md`, or a link, or a directory whose name is not a valid skill
+/// name but holds a `SKILL.md`, with whether [`contained`] accepts it. Plain files, and
+/// directories with a valid name and no `SKILL.md`, are not skills. `Err` when the directory
+/// cannot be read or is not inside the entry.
+fn entry_skills(entry_dir: &Path, rel: &str) -> std::result::Result<Vec<EntrySkill>, String> {
+    let root = entry_dir.join(rel).canonicalize().map_err(|e| format!("the skills directory {rel:?} of the store entry cannot be read: {e}"))?;
+    if !root.starts_with(entry_dir) || !root.is_dir() {
+        return Err(format!("the skills directory {rel:?} is not a directory inside the store entry"));
+    }
+    let mut children: Vec<std::fs::DirEntry> = std::fs::read_dir(&root)
+        .and_then(|listed| listed.collect::<std::io::Result<Vec<_>>>())
+        .map_err(|e| format!("the skills directory {rel:?} of the store entry cannot be read: {e}"))?;
+    children.sort_by_key(std::fs::DirEntry::file_name);
+    let mut out = Vec::new();
+    for child in children {
+        let Ok(kind) = child.file_type() else { continue };
+        if !kind.is_dir() && !kind.is_symlink() {
+            continue;
+        }
+        let name = child.file_name().to_string_lossy().into_owned();
+        let directory = root.join(child.file_name());
+        if kind.is_dir() && valid_name(&name) && std::fs::symlink_metadata(directory.join(ENTRYPOINT)).is_err() {
+            continue;
+        }
+        let contained = contained(entry_dir, &name, &directory);
+        out.push((name, directory, contained));
+    }
+    Ok(out)
+}
+
 /// A skill name stack accepts: it becomes a path component when linked.
 pub fn valid_name(name: &str) -> bool {
     let mut bytes = name.bytes();
@@ -269,14 +422,14 @@ pub fn valid_name(name: &str) -> bool {
 }
 
 /// The skill's entrypoint, resolved, if the skill directory and its `SKILL.md` lie inside the
-/// release directory mise reports for the pin (after resolving links, so a link cannot lead
-/// elsewhere) and the entrypoint is a regular file.
+/// pin's release directory (the provider's install directory, or the store entry), after
+/// resolving links so a link cannot lead elsewhere, and the entrypoint is a regular file.
 fn contained(install: &Path, name: &str, directory: &Path) -> std::result::Result<PathBuf, String> {
     if !valid_name(name) {
-        return Err(format!("mise listed a skill named {name:?}; stack accepts only names matching [a-z0-9][a-z0-9_-]*"));
+        return Err(format!("a skill named {name:?} is not valid; stack accepts only names matching [a-z0-9][a-z0-9_-]*"));
     }
     if !directory.is_absolute() {
-        return Err("mise reported a relative skill directory".into());
+        return Err("the skill directory is not an absolute path".into());
     }
     let release = install.canonicalize().map_err(|e| format!("the release directory cannot be read: {e}"))?;
     let dir = directory.canonicalize().map_err(|e| format!("the skill directory cannot be read: {e}"))?;
@@ -384,10 +537,11 @@ pub struct SkillText {
 }
 
 /// The `SKILL.md` of one available skill of the project at `root`, at the release stack.lock
-/// pins, from the same discovery `inspect` runs (never a provider's skill): what `stack skill`
-/// and MCP `stack_skill` return. `name` may be omitted when the tool has exactly one.
-pub fn pinned(root: &Path, cache: &Path, state: &Path, tool: &str, name: Option<&str>) -> Result<SkillText> {
-    let report = crate::project::compile(&crate::project::Options {
+/// pins, from the same discovery `inspect` runs on `runtime` (never a provider's skill): what
+/// `stack skill` and MCP `stack_skill` return. `name` may be omitted when the tool has exactly
+/// one. `data` is Stack's data directory, whose store the native runtime reads.
+pub fn pinned_in(root: &Path, cache: &Path, state: &Path, data: &Path, runtime: crate::runtime::Mode, tool: &str, name: Option<&str>) -> Result<SkillText> {
+    let options = crate::project::Options {
         root: root.to_path_buf(),
         mode: crate::project::inspect_mode(root),
         write: false,
@@ -396,7 +550,8 @@ pub fn pinned(root: &Path, cache: &Path, state: &Path, tool: &str, name: Option<
         reassign_ports: false,
         resolver: None,
         locker: None,
-    })?;
+    };
+    let report = crate::project::compile_in(&options, runtime, data)?;
     read(&report.discover_skills(cache), tool, name)
 }
 
@@ -888,8 +1043,9 @@ fn replace_link(dir: &Path, link: &Path, recorded: &Path, target: &Path) -> std:
     result
 }
 
-/// The `skills` step of `up` and `install`: discovery, then sync. Its outcome is never an error.
-pub fn sync_step(cache: &Path, root: &Path, dir: &str, lock: &Lockfile, versions: &[VersionReport]) -> SyncReport {
+/// The `skills` step of `up` and `install` on either runtime: `dir` checked, then `discover`
+/// run (only when `dir` is valid), then sync. Its outcome is never an error.
+pub fn sync_discovered(root: &Path, dir: &str, discover: impl FnOnce() -> Discovery) -> SyncReport {
     let dir = match validate_dir(dir) {
         Ok(d) => d,
         Err(e) => {
@@ -898,8 +1054,13 @@ pub fn sync_step(cache: &Path, root: &Path, dir: &str, lock: &Lockfile, versions
             return report;
         }
     };
-    let discovery = discover(cache, lock, versions);
-    sync(root, &dir, &discovery)
+    sync(root, &dir, &discover())
+}
+
+/// [`sync_discovered`] with the default path's discovery of `lock`'s pins.
+#[cfg(test)]
+fn sync_step(cache: &Path, root: &Path, dir: &str, lock: &Lockfile, versions: &[VersionReport]) -> SyncReport {
+    sync_discovered(root, dir, || discover(cache, lock, versions))
 }
 
 #[cfg(test)]
@@ -1354,5 +1515,171 @@ mod tests {
         let lock = Lockfile::new(vec![], vec![], vec![]);
         let r = sync_step(&p.root, &p.root, "../out", &lock, &[]);
         assert_eq!(r.warnings[0]["code"], "invalid_path");
+    }
+
+    /// A lock pinning `jq` (built for macOS on arm64 only), `go` (built for Linux only) and
+    /// `sh` (the system's), with a service of `jq`'s release.
+    const NATIVE_LOCK: &str = r#"version = 4
+
+[[tool]]
+name = "go"
+kind = "catalog"
+requested = "1.25.1"
+resolved = "1.25.1"
+platforms = ["linux-x64"]
+
+[[tool.target]]
+platform = "linux-x64"
+bin = ["bin"]
+
+  [[tool.target.artifact]]
+  role = "main"
+  url = "https://example.invalid/go.tar.gz"
+  sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+  size = 1
+  format = "tar.gz"
+  checksum = "upstream"
+
+[[tool]]
+name = "jq"
+kind = "catalog"
+requested = "1.8.1"
+resolved = "1.8.1"
+platforms = ["macos-arm64"]
+
+[[tool.target]]
+platform = "macos-arm64"
+bin = ["bin"]
+skills_dir = "skills"
+
+  [[tool.target.artifact]]
+  role = "main"
+  url = "https://example.invalid/jq.tar.gz"
+  sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+  size = 1
+  format = "tar.gz"
+  checksum = "upstream"
+
+[[tool]]
+name = "sh"
+kind = "system"
+
+[[service]]
+name = "cache"
+tool = "jq"
+requested = "1.8.1"
+resolved = "1.8.1"
+platforms = ["macos-arm64"]
+
+[[service.target]]
+platform = "macos-arm64"
+bin = ["bin"]
+skills_dir = "skills"
+
+  [[service.target.artifact]]
+  role = "main"
+  url = "https://example.invalid/jq.tar.gz"
+  sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+  size = 1
+  format = "tar.gz"
+  checksum = "upstream"
+"#;
+
+    #[test]
+    fn native_discovery_settles_only_what_it_can_establish() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::runtime::store::Store::open(dir.path().join("store"));
+        let lock = crate::runtime::lock::parse(NATIVE_LOCK).unwrap();
+        let mac = crate::runtime::platform::Host { os: "macos".into(), arch: "arm64".into(), libc: None, avx2: false };
+        let versions = [
+            version("tool", "go", None, Some("1.25.1"), "project"),
+            version("tool", "jq", None, Some("1.8.1"), "provider"),
+            version("service", "cache", Some("jq"), Some("1.8.1"), "bundle:base"),
+            VersionReport { requested: "system".into(), ..version("tool", "sh", None, Some("system"), "project") },
+            version("tool", "uv", None, None, "project"),
+        ];
+        let d = discover_native(&store, Some(&lock), Some(&mac), &versions);
+        let rows: Vec<(&str, Option<&str>, Status)> = d.skills.iter().map(|s| (s.tool.as_str(), s.version.as_deref(), s.status)).collect();
+        assert_eq!(
+            rows,
+            [("go", Some("1.25.1"), Status::Unavailable), ("jq", Some("1.8.1"), Status::NotInstalled), ("sh", None, Status::NoSkill), ("uv", None, Status::Unavailable)],
+            "{d:?}"
+        );
+        // One release named by a tool and a service is one row, the project's (or a bundle's)
+        // when any entry is.
+        assert_eq!((d.skills[1].services.clone(), d.skills[1].origin.as_str()), (vec!["cache".to_string()], "bundle:base"));
+        assert_eq!(d.skills[0].reason.as_deref(), Some("stack.lock has no build of this release for this machine"));
+        assert_eq!(d.skills[2].reason.as_deref(), Some("`system` names no release, so no skill can be matched to one"));
+        // A local pin is settled; everything else is not, so sync prunes nothing.
+        assert_eq!(d.unsettled, ["go@1.25.1", "jq@1.8.1", "uv"]);
+        assert_eq!(d.warnings.len(), 2, "{:?}", d.warnings);
+        assert!(d.warnings[0].starts_with("skills_unavailable: stack.lock pins no release for 1 tool(s) yet"), "{:?}", d.warnings);
+        assert!(d.warnings[1].starts_with("skills_unavailable: go@1.25.1: "), "{:?}", d.warnings);
+        assert!(d.provider_skills.is_empty());
+        assert!(!dir.path().join("store").exists(), "discovery writes nothing");
+
+        // No lock: nothing is pinned yet.
+        let d = discover_native(&store, None, Some(&mac), &versions[1..2]);
+        assert_eq!((d.skills[0].status, d.unsettled.clone()), (Status::Unavailable, vec!["jq".to_string()]));
+
+        // A Linux machine whose C library cannot be told names no build.
+        let unknown = crate::runtime::platform::Host { os: "linux".into(), arch: "x64".into(), libc: Some(crate::runtime::platform::Libc::Undetected), avx2: true };
+        let d = discover_native(&store, Some(&lock), Some(&unknown), &versions[1..2]);
+        assert_eq!((d.skills[0].status, d.unsettled.clone()), (Status::Unavailable, vec!["jq@1.8.1".to_string()]));
+        assert_eq!(d.warnings.len(), 1, "{:?}", d.warnings);
+    }
+
+    #[test]
+    fn native_entry_skills_follow_the_classification_rules() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let entry = base.join("entry");
+        let skills = entry.join("skills");
+        let outside = base.join("outside");
+        for d in [&skills, &outside] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(outside.join(ENTRYPOINT), "elsewhere").unwrap();
+        let skill = |name: &str| {
+            std::fs::create_dir_all(skills.join(name)).unwrap();
+            std::fs::write(skills.join(name).join(ENTRYPOINT), name).unwrap();
+        };
+        skill("b");
+        skill("a");
+        skill("Bad");
+        // Not skills: a plain file, and a directory with a valid name and no SKILL.md.
+        std::fs::write(skills.join("README.md"), "readme").unwrap();
+        std::fs::create_dir(skills.join("notes")).unwrap();
+        // Looked at, and refused: an invalid name with no SKILL.md, a link leading out of the
+        // entry, and a SKILL.md that links out of its directory.
+        std::fs::create_dir(skills.join("__cache")).unwrap();
+        symlink(&outside, skills.join("escape")).unwrap();
+        std::fs::create_dir(skills.join("leaky")).unwrap();
+        symlink(outside.join(ENTRYPOINT), skills.join("leaky").join(ENTRYPOINT)).unwrap();
+        // A link to a skill inside the entry is a skill.
+        symlink(skills.join("a"), skills.join("alias")).unwrap();
+
+        let rows = entry_skills(&entry, "skills").unwrap();
+        let names: Vec<&str> = rows.iter().map(|(n, _, _)| n.as_str()).collect();
+        assert_eq!(names, ["Bad", "__cache", "a", "alias", "b", "escape", "leaky"], "sorted by name");
+        let ok: Vec<&str> = rows.iter().filter(|(_, _, c)| c.is_ok()).map(|(n, _, _)| n.as_str()).collect();
+        assert_eq!(ok, ["a", "alias", "b"]);
+        assert!(rows.iter().all(|(n, d, _)| *d == skills.join(n)));
+        let why = |name: &str| rows.iter().find(|(n, _, _)| n == name).unwrap().2.clone().unwrap_err();
+        assert_eq!(why("Bad"), "a skill named \"Bad\" is not valid; stack accepts only names matching [a-z0-9][a-z0-9_-]*");
+        assert!(why("__cache").contains("is not valid"), "{}", why("__cache"));
+        assert!(why("escape").contains("not inside"), "{}", why("escape"));
+        assert!(why("leaky").contains("links outside"), "{}", why("leaky"));
+
+        // A skills directory that is missing, a file, or leads out of the entry is unreadable.
+        std::fs::write(entry.join("file"), "x").unwrap();
+        symlink(&outside, entry.join("out")).unwrap();
+        for rel in ["missing", "file", "out"] {
+            assert!(entry_skills(&entry, rel).is_err(), "{rel}");
+        }
+        // An empty one has no skill.
+        std::fs::create_dir(entry.join("empty")).unwrap();
+        assert!(entry_skills(&entry, "empty").unwrap().is_empty());
     }
 }

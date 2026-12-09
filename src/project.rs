@@ -151,41 +151,11 @@ impl Report {
         }
     }
 
-    /// [`Report::discover_skills`] on the native runtime, with no subprocess: each pinned
-    /// release is looked up in the store and reported not installed, or installed without a
-    /// skill (store entries' skills are not listed yet). Every non-local pin stays unsettled,
-    /// so no link is removed on the strength of this answer.
+    /// [`Report::discover_skills`] on the native runtime, with no subprocess: see
+    /// [`crate::skills::discover_native`].
     fn discover_native_skills(&self, store: &Path) -> crate::skills::Discovery {
-        use crate::skills::{Skill, Status};
         let store = crate::runtime::store::Store::open(store.to_path_buf());
-        let mut found = crate::skills::Discovery::default();
-        for v in &self.versions {
-            let tool = v.tool.clone().unwrap_or_else(|| v.name.clone());
-            let pin = self.native_lock.as_ref().and_then(|l| if v.kind == "service" { &l.services } else { &l.tools }.iter().find(|p| p.name == v.name));
-            let listed = |status: Status, reason: Option<String>| Skill::listed(tool.clone(), pin.map(|p| p.resolved.clone()).filter(|r| !r.is_empty()), v.origin.clone(), (v.kind == "service").then(|| v.name.clone()), status, reason);
-            let Some(pin) = pin else {
-                found.unsettled.push(tool.clone());
-                found.skills.push(listed(Status::Unavailable, Some("stack.lock does not pin a release yet; run `stack compile`".into())));
-                continue;
-            };
-            if pin.is_local() {
-                found.skills.push(listed(Status::NoSkill, Some(format!("`{}` names no release, so no skill can be matched to one", v.requested))));
-                continue;
-            }
-            found.unsettled.push(format!("{tool}@{}", pin.resolved));
-            let key = self.host.as_ref().map(|h| crate::runtime::compile::host_key(pin, h));
-            let Some(target) = key.as_deref().and_then(|k| pin.target(k)) else {
-                found.skills.push(listed(Status::Unavailable, Some("stack.lock has no build of this release for this machine".into())));
-                continue;
-            };
-            let request = crate::runtime::store::request_for(pin, target);
-            found.skills.push(match store.lookup(&request) {
-                Ok(Some(_)) => listed(Status::NoSkill, Some("skills of Stack's own store entries are not listed yet".into())),
-                Ok(None) => listed(Status::NotInstalled, Some("the pinned release is not installed; run `stack install`".into())),
-                Err(e) => listed(Status::Unavailable, Some(e.message)),
-            });
-        }
-        found
+        crate::skills::discover_native(&store, self.native_lock.as_ref(), self.host.as_ref(), &self.versions)
     }
 
     /// Every release the lock pins, as the provider names it.
