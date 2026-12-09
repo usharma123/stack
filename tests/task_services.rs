@@ -322,6 +322,7 @@ both_runtimes! {
     a_services_list_edited_while_the_run_waits_for_the_lock_decides,
     an_unverified_service_keeps_no_endpoint_named_after_it_or_on_any_port_it_owns,
     a_port_is_matched_only_as_a_whole_number,
+    a_secret_grant_never_replaces_a_withheld_endpoint_of_an_unrequired_service,
 }
 
 fn a_task_runs_once_the_services_it_requires_verify_and_withholds_the_rest(runtime: Runtime) {
@@ -510,26 +511,41 @@ fn a_services_list_edited_while_the_run_waits_for_the_lock_decides(runtime: Runt
 
 /// A task's secret grant cannot replace the withheld endpoint of a service it does not
 /// require: fnox's removal of the Postgres variables is refused and reported, and the grant
-/// still reaches the task.
-///
-/// Default path only: native compile refuses the `postgres` preset (`tool_unsupported`), and
-/// fnox's removal of the Postgres variables is what this scenario is about.
-#[test]
-fn a_secret_grant_never_replaces_a_withheld_endpoint_of_an_unrequired_service() {
+/// still reaches the task. Natively fnox and the `db` service's PostgreSQL are pinned and
+/// served (the server never starts: the task requires no service).
+fn a_secret_grant_never_replaces_a_withheld_endpoint_of_an_unrequired_service(runtime: Runtime) {
     let root_project = "[tools]\nfnox = \"1.39.0\"\n[services.db]\npreset = 'postgres'\nversion = '17'\n\
                         [tasks.t]\nrun = 'env | sort'\nservices = []\nsecrets = ['DEPLOY_KEY']\n";
-    let fixture = Fixture::new(Runtime::Default, "[bundle]\nname='test'\n", root_project);
-    let root = fixture.root.as_path();
-    let install = root.join("installs/fnox/1.39.0");
-    write_exe(&install.join("bin/fnox"), FAKE_FNOX);
-    let rows = json!([{ "version": "1.39.0", "install_path": install, "installed": true, "active": true }]);
-    fs::write(root.join("ls.json"), rows.to_string()).unwrap();
-    let path = format!("{}:{}:{}", install.join("bin").display(), root.join("bin").display(), std::env::var("PATH").unwrap());
-    fs::write(root.join("env.json"), json!({ "PATH": path }).to_string()).unwrap();
-    fixture.ok(&["compile"]);
+    let top = format!("postgresql-17.11-{}", native::platform());
+    let postgres = Payload { bytes: native::tar_gz(&[(&format!("{top}/bin/postgres"), "#!/bin/sh\nexit 1\n")]), ..Payload::tar_gz("postgres", "") };
+    let tools = vec![
+        Tool::catalog("fnox", "1.39.0", Payload::tar_gz("fnox", FAKE_FNOX)),
+        Tool::service("db", "postgres", "17.11", postgres)
+            .requested("17")
+            .published(&format!("https://github.com/usharma123/stack-binaries/releases/download/postgres-17.11/{top}.tar.gz"), 1),
+    ];
+    let fixture = Fixture::with_tools(runtime, "[bundle]\nname='test'\n", root_project, tools);
+    if !fixture.native() {
+        let root = fixture.root.as_path();
+        let install = root.join("installs/fnox/1.39.0");
+        write_exe(&install.join("bin/fnox"), FAKE_FNOX);
+        let rows = json!([{ "version": "1.39.0", "install_path": install, "installed": true, "active": true }]);
+        fs::write(root.join("ls.json"), rows.to_string()).unwrap();
+        let path = format!("{}:{}:{}", install.join("bin").display(), root.join("bin").display(), std::env::var("PATH").unwrap());
+        fs::write(root.join("env.json"), json!({ "PATH": path }).to_string()).unwrap();
+        fixture.ok(&["compile"]);
+    }
     fixture.ok(&["install"]);
 
     let caller = [("DATABASE_URL", "postgresql://u@127.0.0.1:5432/db")];
+    // The default path poisons the caller's URL; natively the variable is the one Stack renders
+    // for the service, poisoned on the service's port.
+    let database_url = if fixture.native() {
+        let port = json_result(&fixture.ok(&["inspect", "--json"]))["data"]["ports"]["db"].as_u64().unwrap();
+        format!("postgresql://postgres@{UNVERIFIED}:{port}/")
+    } else {
+        format!("postgresql://u@{UNVERIFIED}:5432/")
+    };
     let cli = json_result(&fixture.command(&["--json", "run", "t"]).envs(caller).output().unwrap());
     let mcp = fixture.mcp(&[("stack_run", json!({ "task": "t" }))], &caller).remove(0);
     for (route, result) in [("cli", &cli), ("mcp", &mcp)] {
@@ -539,7 +555,8 @@ fn a_secret_grant_never_replaces_a_withheld_endpoint_of_an_unrequired_service() 
         let stdout = data["stdout"].as_str().unwrap();
         assert!(stdout.contains("\nDEPLOY_KEY=[redacted:DEPLOY_KEY]\n"), "{route}: {stdout}");
         assert!(stdout.contains(&format!("\nPGHOST={UNVERIFIED}\n")), "{route}: {stdout}");
-        assert!(stdout.contains(&format!("\nDATABASE_URL=postgresql://u@{UNVERIFIED}:5432/")), "{route}: {stdout}");
+        // `env | sort` may print it first.
+        assert!(format!("\n{stdout}").contains(&format!("\nDATABASE_URL={database_url}")), "{route}: {stdout}");
         assert!(stdout.contains("\nSTACK_UNVERIFIED=db\n"), "{route}: {stdout}");
         let warnings: Vec<&str> = data["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap()).collect();
         for name in ["PGHOST", "DATABASE_URL"] {
