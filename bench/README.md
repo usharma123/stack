@@ -20,6 +20,7 @@ competitor benchmark is retired to [eval/archive/competitor-20261006](../eval/ar
 | Pre-registered plan, external agent trial, cleanup, grading | `run.py plan`, `run.py trial` | Exercised end to end with the scripted self-test agent only |
 | Human transcript review and report | `run.py review-template`, `run.py report` | Implemented; no real review exists yet |
 | Stack regression checks for the hands-on findings | `regressions.py` | Implemented, run on 0.1.22 |
+| Runtime comparison: default against `STACK_RUNTIME=native`, per command, cold and warm | `runtime_compare.py` | Implemented; offline scenarios exercised with a debug build ([below](#runtime-comparison)) |
 | Offline unit tests | `tests/` | Counterexamples for grading, required observations, timing, cleanup and submission capture; run counts in the synthesis |
 
 **One bounded real-agent pilot has run**, on the remediation branch
@@ -240,6 +241,97 @@ that runs `up` and then a confirmed `down`. The exit status is:
 - 0 when every check is fixed,
 - 1 when the run is valid and at least one defect reproduced,
 - 2 when any check is invalid or the user's global Stack, mise or Pitchfork state changed.
+
+## Runtime comparison
+
+`runtime_compare.py` times Stack's own runtime against the default one on the same
+scenarios, so the change can be shown when the native runtime becomes the only one. It is
+separate from the agent trials and changes nothing they do.
+
+- **Arms.** `default` is the binary as shipped, whose runtime drives the external provider; it
+  stays the baseline. `native` is the same binary with `STACK_RUNTIME=native`.
+- **Isolation.** Every phase starts in a fresh root (`arms.isolated_env`: Stack, provider, XDG,
+  uv and npm stores) with a fresh copy of the project, and is removed afterwards.
+- **No network by default.** Verified artifacts are served from a loopback HTTP server through
+  `STACK_TEST_ARTIFACT_ORIGIN`, as in `tests/native_runtime.rs`. Only debug builds read that
+  variable, so use a debug binary. `--network` adds the scenarios that download real releases.
+- **Skips are recorded.** A scenario an arm cannot run is listed as skipped with its reason.
+
+| Scenario | Default arm | Native arm |
+|---|---|---|
+| `services-only`: no tools, a custom `run` service, a trivial task | runs | runs |
+| `skills-dir`: the same with `[skills] dir` | runs | skipped: native neither lists nor links skills yet |
+| `artifact-small`: one small verified artifact from loopback | skipped: the default runtime does not read verified-artifact keys | runs |
+| `artifact-large`: one verified artifact of 6,000 files and 180 MB, about Node 22's size (`--large-files`, `--large-mb`) | skipped, as above | runs |
+| `bench-slug`, `bench-catalog`: the AgentDX projects, `node` from the catalog | `--network` only | `--network` only |
+| `bench-ledger`: python, uv, the `postgres` and `redis` presets | `--network` only | skipped: native compile refuses those presets |
+
+Each arm runs these steps. A cold step has an empty store (for `compile`, also no lock when
+compile can write one offline; the artifact scenarios ship a version 4 lock, because resolving
+them needs the real origin). A warm step repeats with everything in place.
+
+| Phase (fresh root) | Steps |
+|---|---|
+| A | `compile` cold and warm, `compile --locked`, `install` cold and warm, `env`, `exec -- true` and `run hello` warm |
+| B | `exec --install -- true` cold |
+| C | `run hello` cold |
+| D | `up` cold, `down`, `up` warm, `down` (skipped for a project without services) |
+
+```sh
+cargo build
+python3 bench/runtime_compare.py --stack target/debug/stack --out <new dir>
+python3 bench/runtime_compare.py ... --scenario artifact-large --arm native --repeat 5
+python3 bench/runtime_compare.py ... --count-processes     # adds one untimed counting pass
+python3 -m unittest bench/tests/test_runtime_compare.py     # offline; STACK_BENCH_BIN=<debug stack> adds a real run
+```
+
+### Reading the output
+
+`table.txt` (also printed) has one row per step. For each arm it shows the median wall-clock
+ms over `--repeat` iterations, the number of processes (`procs`) and the number of artifact
+downloads from the loopback origin (`dl`). `FAIL:<code>` is a step that failed, and the run
+then exits 1. `results.json` holds the same summary, every raw sample with Stack's own
+`duration_ms`, the step list `install` reports, the binary's SHA-256 and the host.
+
+- **`procs`** comes from the counting pass. Every executable name on PATH is shimmed to log
+  itself, and `STACK_TIMINGS=1` phase timings go into `results.json`. Only programs started
+  through a PATH lookup are counted, including the command run itself (`true`, the task's
+  `sh`). A program started by absolute path is missed, such as a service's command, so each
+  count is a lower bound. Timings from the counting pass are not used.
+- **`suspects.warm_verify`** compares the native arm's warm `install` and `up` with warm
+  `exec`, `env` and `run` on `artifact-large`. `install` and `up` verify every store entry by
+  hashing every file even when warm; the others only look entries up. The gap is that cost.
+- **`suspects.postgres_template`** records whether a cold `install` reports a
+  `postgres_template` step. The default runtime prewarms the template and native `install`
+  does not. Native compile refuses the postgres preset today, so only the default arm's
+  `bench-ledger` (with `--network`) can show the step until that changes.
+
+Times from a shared or busy machine, or from a debug build, are illustrative only. For a claim,
+use an idle host, `--repeat` of 5 or more, and a release build where possible. A release build
+ignores `STACK_TEST_ARTIFACT_ORIGIN`, so the artifact scenarios run only on a debug build for
+now, where unoptimized hashing inflates `warm_verify`. The services-only scenarios run on
+either build.
+
+An illustrative run on a shared macOS arm64 host with a debug build, `--count-processes`, one
+iteration:
+
+```text
+services-only
+  step                        default ms  procs  dl     native ms  procs  dl
+  compile           cold              34      1                17      1
+  install           warm              28      2                15      1
+  env               warm              51      2                16      1
+  exec              warm              22      3                20      2
+  run               warm              20      3                24      2
+  up                cold             154      4               119      1
+  up                warm             154      4               120      1
+
+artifact-large (native only)
+  install           cold            3680 ms, 1 download
+  install           warm            1562 ms (warm verify)
+  exec / env / run  warm              19 / 16 / 64 ms
+  up                warm            1674 ms (warm verify)
+```
 
 ## Validation results on Stack 0.1.22
 
