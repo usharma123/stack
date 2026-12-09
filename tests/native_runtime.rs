@@ -59,6 +59,11 @@ struct Server {
 
 impl Server {
     fn start(files: BTreeMap<String, Vec<u8>>) -> Server {
+        Server::start_with(files, BTreeMap::new())
+    }
+
+    /// [`Server::start`], answering each path of `redirects` with a `302` to its location.
+    fn start_with(files: BTreeMap<String, Vec<u8>>, redirects: BTreeMap<String, String>) -> Server {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let served = Arc::new(AtomicUsize::new(0));
@@ -66,7 +71,7 @@ impl Server {
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 count.fetch_add(1, Ordering::SeqCst);
-                let _ = answer(stream, &files);
+                let _ = answer(stream, &files, &redirects);
             }
         });
         Server { port, served }
@@ -77,7 +82,7 @@ impl Server {
     }
 }
 
-fn answer(mut stream: TcpStream, files: &BTreeMap<String, Vec<u8>>) -> std::io::Result<()> {
+fn answer(mut stream: TcpStream, files: &BTreeMap<String, Vec<u8>>, redirects: &BTreeMap<String, String>) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut request = String::new();
     reader.read_line(&mut request)?;
@@ -88,7 +93,9 @@ fn answer(mut stream: TcpStream, files: &BTreeMap<String, Vec<u8>>) -> std::io::
         }
     }
     let wanted = request.split_whitespace().nth(1).unwrap_or_default();
-    if let Some(body) = files.get(wanted) {
+    if let Some(location) = redirects.get(wanted) {
+        write!(stream, "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    } else if let Some(body) = files.get(wanted) {
         write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len())?;
         stream.write_all(body)
     } else {
@@ -578,6 +585,119 @@ fn gc_reads_every_known_checkouts_lock_and_holds_back_when_one_cannot_be_read() 
 }
 
 #[test]
+fn a_warm_up_uses_entries_as_sealed_and_install_checks_them_in_full() {
+    let f = Fixture::new(&sleeper("web"));
+    f.ok(&["--json", "install"]);
+    // The entry's file changed after it was sealed, by the user who owns the store.
+    let demo = f.entries()[0].join("bin/demo");
+    let mode = fs::metadata(&demo).unwrap().permissions().mode();
+    fs::set_permissions(&demo, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(&demo, "#!/bin/sh\necho changed\n").unwrap();
+    fs::set_permissions(&demo, fs::Permissions::from_mode(mode)).unwrap();
+    let listeners = f.up(&["web"]);
+    drop(listeners);
+    f.ok(&["--json", "down"]);
+    let error = same_error(&f, &["--json", "install"], ("stack_install", json!({})));
+    assert_eq!((error["code"].as_str(), error["details"][0]["reason"].as_str()), (Some("artifact_mismatch"), Some("store_corrupted")), "{error}");
+    assert_eq!(f.server.served(), 1);
+    f.assert_untouched();
+}
+
+#[test]
+fn gc_holds_back_for_any_lock_or_record_it_cannot_read() {
+    let f = Fixture::new("");
+    f.ok(&["--json", "install"]);
+    let other = f.work().join("other");
+    fs::create_dir_all(&other).unwrap();
+    fs::write(other.join("stack.toml"), "[services.api]\nrun = 'sleep 1'\n").unwrap();
+    let compiled = f.command_at(&other, &["--json", "compile"]).output().unwrap();
+    assert!(compiled.status.success(), "{}", String::from_utf8_lossy(&compiled.stdout));
+    let held_back = || f.ok(&["--json", "gc", "--dry-run"])["data"]["store"]["held_back"].as_str().map(String::from);
+    // What a valid lock of version 1 to 3 references is known: nothing in the store.
+    fs::write(other.join("stack.lock"), "version = 2\n").unwrap();
+    assert_eq!(held_back(), None);
+    // So is what no lock references.
+    fs::remove_file(other.join("stack.lock")).unwrap();
+    assert_eq!(held_back(), None);
+    // A lock that is not a valid version 1 to 4 lock: not known.
+    for text in ["version = \"4\"\n", "version = 5\n", "[tools]\n", "version = 1\n\n[[tool]]\nname = \"x\"\nrequested = \"1\"\nresolved = \"1.0.0\"\n", "version = 2\n\n[[tool]]\nname = 1\n"] {
+        fs::write(other.join("stack.lock"), text).unwrap();
+        let held = held_back().unwrap_or_else(|| panic!("{text:?} was read as no references"));
+        assert!(held.contains("other"), "{text:?}: {held}");
+    }
+    fs::remove_file(other.join("stack.lock")).unwrap();
+    // A record of which checkouts there are that cannot be read.
+    let state = f.work().join("state");
+    fs::create_dir_all(state.join("sessions")).unwrap();
+    for record in ["sessions", "ports.json", "data.json"] {
+        let path = state.join(record);
+        if !path.exists() {
+            fs::write(&path, "{}").unwrap();
+        }
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        let held = held_back();
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        assert!(held.is_some(), "an unreadable {record} was read as empty");
+    }
+    f.assert_untouched();
+}
+
+#[test]
+fn a_test_origin_follows_no_redirect() {
+    let f = Fixture::new("");
+    let (_, go_os, go_arch) = host();
+    let file = format!("/demo-1.0.0-{go_os}-{go_arch}.tar.gz");
+    let elsewhere = Server::start([(file.clone(), f.tools[0].1.clone())].into());
+    let redirector = Server::start_with(BTreeMap::new(), [(file, format!("http://127.0.0.1:{}/elsewhere", elsewhere.port))].into());
+    let out = f.command(&["--json", "install"]).env("STACK_TEST_ARTIFACT_ORIGIN", format!("http://127.0.0.1:{}", redirector.port)).output().unwrap();
+    assert!(!out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+    assert_eq!(redirector.served(), 1);
+    assert_eq!(elsewhere.served(), 0, "the redirect was followed");
+    assert!(f.entries().is_empty());
+    f.assert_untouched();
+}
+
+#[test]
+fn secrets_run_the_leased_fnox_whatever_the_commands_path() {
+    let rest = "[env]\nPATH = \"/usr/bin:/bin\"\n";
+    let f = Fixture::with_tools(rest, &[("demo", DEMO), ("fnox", include_str!("fakes/fnox.sh"))]);
+    f.ok(&["--json", "install"]);
+    let exec = f.ok(&["--json", "exec", "--secret", "DEPLOY_KEY", "--", "sh", "-c", "test -n \"$DEPLOY_KEY\" && echo granted"]);
+    assert!(exec["data"]["stdout"].as_str().unwrap().contains("granted"), "{exec}");
+    f.assert_untouched();
+}
+
+#[test]
+fn a_caller_path_with_nothing_kept_adds_no_component() {
+    use std::os::unix::ffi::OsStringExt;
+    let f = Fixture::new("");
+    f.ok(&["--json", "install"]);
+    let out = f.command(&["--json", "exec", "--", "/bin/sh", "-c", "printf '%s' \"$PATH\""]).env("PATH", std::ffi::OsString::from_vec(b"/tmp/not-\xff-utf8::".to_vec())).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+    let path = json_of(&out)["data"]["stdout"].as_str().unwrap().to_string();
+    assert_eq!(path, f.entries()[0].join("bin").to_str().unwrap(), "no caller component, and no empty one");
+    f.assert_untouched();
+}
+
+#[test]
+fn gc_dry_run_says_nothing_to_reclaim_only_when_the_store_has_nothing_either() {
+    // A service: compiling reserves its port, so Stack knows this checkout.
+    let f = Fixture::new(&sleeper("web"));
+    f.ok(&["--json", "install"]);
+    let quiet = f.output(&["gc", "--dry-run"]);
+    assert_eq!(String::from_utf8_lossy(&quiet.stdout), "nothing to reclaim\n");
+    // The store's plan is something to say: here, that nothing would be removed and why.
+    fs::write(f.app().join("stack.lock"), "version = \"4\"\n").unwrap();
+    for args in [&["gc", "--dry-run"][..], &["gc"][..]] {
+        let out = f.output(args);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("store: nothing removed") && !stdout.contains("nothing to reclaim"), "{args:?}: {stdout}");
+    }
+    f.assert_untouched();
+}
+
+#[test]
 fn an_invalid_runtime_is_a_usage_error() {
     let f = Fixture::new("");
     let out = f.command(&["--json", "inspect"]).env("STACK_RUNTIME", "Native").output().unwrap();
@@ -649,8 +769,12 @@ fn differential_env_matches_the_default_path() {
             assert_eq!(Some(v), n.get(k), "{k}");
         }
     }
-    let first = |path: &str| path.split(':').take(2).map(String::from).collect::<Vec<_>>();
-    assert_eq!(first(&d["PATH"]), first(&n["PATH"]), "PATH order");
+    // The one known difference: the default path puts no `path:` tool's directory on PATH (the
+    // tool is not found), and Stack's own runtime puts it right after the bundle's.
+    let native_path: Vec<&str> = n["PATH"].split(':').collect();
+    assert_eq!(native_path.get(1), Some(&"<work>/app/tools/local/bin"), "{}", n["PATH"]);
+    let without_local: Vec<&str> = native_path.into_iter().filter(|p| *p != "<work>/app/tools/local/bin").collect();
+    assert_eq!(d["PATH"].split(':').collect::<Vec<_>>(), without_local, "PATH, apart from the path: tool");
     assert_eq!(default["unset"], native["unset"]);
     assert_eq!(default["withheld"], native["withheld"]);
 }
