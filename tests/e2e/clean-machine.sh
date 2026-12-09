@@ -175,8 +175,9 @@ ok setup setup
 assert_json '.data.installed == true and .data.first_on_path == true' setup
 [ "$(jq -r .data.mise "$out/setup.out")" = "$managed" ] || fail "setup installed $(jq -r .data.mise "$out/setup.out"), not $managed"
 [ -x "$managed" ] || fail "$managed is not an executable file"
-# TEMPORARY: the mise release Stack 0.1.x pinned, until this smoke is rewritten for 0.2.0, whose
-# `stack setup` installs nothing (tests/harness.test.mjs holds the same literal).
+# TEMPORARY: removed when this smoke is rewritten for 0.2.0 in the deletion batch (B8), before
+# 0.3.0. The mise release Stack 0.1.x pinned; 0.2.0's `stack setup` installs nothing
+# (tests/harness.test.mjs holds the same literal).
 pinned=2026.9.18
 case "$(jq -r .data.version "$out/setup.out")" in
   "$pinned "*|"$pinned") ;;

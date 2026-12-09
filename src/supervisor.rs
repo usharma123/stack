@@ -68,7 +68,8 @@ const READY_CMD_TIMEOUT: Duration = Duration::from_secs(5);
 const LOG_ROTATE_BYTES: u64 = 16 * 1024 * 1024;
 /// Bytes of log `stack logs` reads at most.
 pub const LOGS_LIMIT: u64 = 1024 * 1024;
-// TEMPORARY: read-only, kept until Stack no longer opens data directories 0.1.x initialised.
+// Not temporary: read-only data compatibility, kept as long as data directories Stack 0.1.x
+// initialised can be opened (a reader of old on-disk data, as the no-mise gate allows).
 /// The file data directories of Stack 0.1.x (and the presets it took over) record their preset
 /// and major version in: read (see [`read_version_marker`]), never written.
 pub const VERSION_FILE: &str = ".mise-daemon-version";

@@ -71,8 +71,8 @@ test('no run script interpolates an expression; values reach scripts through env
   }
 });
 
-// TEMPORARY: until the services job goes with the provider tests (the deletion batch after
-// 0.2.0's cutover). `stack setup` no longer installs mise, so there is no table in src/setup.rs
+// TEMPORARY: removed with the services job and the provider tests in the deletion batch that
+// follows 0.2.0's cutover (B8), before 0.3.0. `stack setup` no longer installs mise, so there is no table in src/setup.rs
 // to compare against; each build is still pinned by its checksum.
 test('the services job pins each mise build it installs by checksum', () => {
   const services = jobs(workflows['validate.yml']).find(j => j.name === 'services').text;
