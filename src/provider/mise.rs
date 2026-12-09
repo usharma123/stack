@@ -44,11 +44,8 @@ pub fn preset_tool(preset: &str) -> Option<&'static str> {
     }
 }
 
-/// Requests that name something other than a release, so no version can be locked.
-pub fn unversioned(request: &str) -> bool {
-    let r = request.trim();
-    r == "system" || ["path:", "ref:"].iter().any(|p| r.starts_with(p))
-}
+/// Moved to [`crate::tool::unversioned`]; kept here for this provider's callers.
+pub use crate::tool::unversioned;
 
 /// Finds the exact release a version request currently means.
 pub trait Resolver: Send + Sync {
@@ -1438,15 +1435,5 @@ mise ERROR Version: 2026.10.3 macos-arm64 (2026-10-05)";
         assert_eq!((r[0].actual.as_deref(), r[0].expected.as_deref()), (Some("GitHub repository ID 999"), Some("GitHub repository ID 1078762196")));
         assert!(refusals("mise ERROR Failed to install jq@1.7.1: network unreachable").is_empty());
         assert!(refusals("Checksum mismatch for file /x:").is_empty(), "no tool can be named");
-    }
-
-    #[test]
-    fn unversioned_requests_are_recognised() {
-        for r in ["system", "path:/opt/x", "ref:main"] {
-            assert!(unversioned(r), "{r}");
-        }
-        for r in ["3.13", "latest", "lts", "17", "prefix:3", "sub-1:latest"] {
-            assert!(!unversioned(r), "{r}");
-        }
     }
 }
