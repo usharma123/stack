@@ -39,7 +39,10 @@ if 'compile' in args:
     pathlib.Path('stack.lock').write_text('fake lock\\n'); sys.exit(0)
 if 'up' in args:
     if os.environ.get('FAKE_SETUP_FAIL'): sys.exit(9)
-    print(json.dumps({'data':{'session':{'services':{name:{'data_dir':str(pathlib.Path.cwd()/name)} for name in ['postgres','redis']}}}})); sys.exit(0)
+    session={'services':{name:{'data_dir':str(pathlib.Path.cwd()/name)} for name in ['postgres','redis']}}
+    # Like Stack since 27fd957f: the record is in .stack/session.json; `up` prints a compact result.
+    pathlib.Path('.stack').mkdir(exist_ok=True); pathlib.Path('.stack/session.json').write_text(json.dumps(session))
+    print(json.dumps({'data':{'session':{'id':'fake'}}})); sys.exit(0)
 if 'down' in args:
     print(json.dumps({'data':{'confirmed':not bool(os.environ.get('FAKE_CLEANUP_FAIL'))}})); sys.exit(0)
 if 'exec' in args:
