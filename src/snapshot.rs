@@ -1926,7 +1926,7 @@ mod tests {
         fn new(names: &[&str], existing: bool) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let base = dir.path().canonicalize().unwrap();
-            let ctx = Ctx { root: base.join("checkout"), cache: base.join("cache"), state: base.join("state") };
+            let ctx = Ctx { root: base.join("checkout"), cache: base.join("cache"), state: base.join("state"), runtime: crate::runtime::Mode::Default, data: base.join("data") };
             fs::create_dir_all(&ctx.root).unwrap();
             let snapshot = base.join("snap");
             for name in names {

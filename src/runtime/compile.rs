@@ -451,6 +451,29 @@ pub(crate) fn host_key(pin: &Pin, host: &Host) -> String {
     }
 }
 
+/// `lock_outdated` for a machine whose C library cannot be told, naming the keys it could be.
+pub(crate) fn undetermined_host(host: &Host, pins: &[&Pin]) -> Option<StackError> {
+    if pins.is_empty() || host.undetermined().is_none() {
+        return None;
+    }
+    let candidates: std::collections::BTreeSet<String> = [crate::runtime::platform::Libc::Gnu, crate::runtime::platform::Libc::Musl]
+        .into_iter()
+        .flat_map(|libc| {
+            let candidate = Host { libc: Some(libc), ..host.clone() };
+            pins.iter().map(move |pin| host_key(pin, &candidate)).collect::<Vec<_>>()
+        })
+        .collect();
+    let candidates: Vec<String> = candidates.into_iter().collect();
+    Some(
+        StackError::new(
+            "lock_outdated",
+            format!("Stack cannot tell whether this {} machine uses glibc or musl (no /etc/os-release ID and no ld-linux-* or ld-musl-* loader in /lib or /lib64), and does not guess which build stack.lock names for it", host.base()),
+        )
+            .hint(format!("make the C library detectable (an /etc/os-release ID, or its loader in /lib or /lib64); this machine is one of {}", candidates.join(" or ")))
+            .with_detail(json!({ "candidates": candidates })),
+    )
+}
+
 /// The platform keys a pin answering `w` must have been resolved for.
 fn needed(pin: &Pin, platforms: &[String]) -> Vec<String> {
     if pin.is_local() {
@@ -495,6 +518,8 @@ fn check_locked(lock: &Lock, bundles: &[v4::Bundle], requests: &[Requested], pol
     let mut stale = Vec::new();
     let mut not_locked = Vec::new();
     let mut unlocked = Vec::new();
+    // Pins this machine installs from; with no key to name for it, none can be checked.
+    let mut on_host: Vec<Pin> = Vec::new();
     let undetermined = host.undetermined().is_some();
     for (r, step) in requests.iter().zip(steps) {
         let w = &r.wanted;
@@ -515,7 +540,9 @@ fn check_locked(lock: &Lock, bundles: &[v4::Bundle], requests: &[Requested], pol
             continue;
         }
         let mut platforms = if policy.required() { needed(&pin, &policy.platforms) } else { Vec::new() };
-        if !undetermined {
+        if undetermined {
+            on_host.push(pin.clone());
+        } else {
             platforms.push(host_key(&pin, host));
         }
         for p in platforms {
@@ -534,6 +561,9 @@ fn check_locked(lock: &Lock, bundles: &[v4::Bundle], requests: &[Requested], pol
     }
     if !stale.is_empty() {
         return Err(StackError::new("lock_outdated", format!("stack.toml and stack.lock disagree about {} tool or service pin(s)", stale.len())).hint("run `stack compile` and commit stack.lock").details(stale));
+    }
+    if let Some(e) = undetermined_host(host, &on_host.iter().collect::<Vec<_>>()) {
+        return Err(e);
     }
     if !not_locked.is_empty() {
         let listed: HashSet<String> = lock.tools.iter().chain(&lock.services).flat_map(|p| needed(p, &policy.platforms)).collect();

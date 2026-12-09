@@ -720,6 +720,9 @@ fn ctx(project: Option<&Path>) -> Ctx {
         root: project.map(Path::to_path_buf).unwrap_or_default(),
         cache: default_cache_dir(),
         state: default_state_dir(),
+        // `stack mcp` refused a value it does not know before serving (see `main`).
+        runtime: crate::runtime::Mode::from_env().unwrap_or_default(),
+        data: crate::runtime::data_dir(),
     }
 }
 
@@ -731,16 +734,20 @@ fn to_value<T: Serialize>(v: T) -> Value {
 /// command, as the CLI's `exec` runs where it was called from.
 fn dispatch(name: &str, args: &Value, ctx: &Ctx, here: Option<PathBuf>) -> Result<Value> {
     let compile = |mode, write, reassign_ports| {
-        project::compile(&Options {
-            root: ctx.root.clone(),
-            mode,
-            write,
-            cache: ctx.cache.clone(),
-            state: ctx.state.clone(),
-            reassign_ports,
-            resolver: None,
-            locker: None,
-        })
+        project::compile_in(
+            &Options {
+                root: ctx.root.clone(),
+                mode,
+                write,
+                cache: ctx.cache.clone(),
+                state: ctx.state.clone(),
+                reassign_ports,
+                resolver: None,
+                locker: None,
+            },
+            ctx.runtime,
+            &ctx.data,
+        )
     };
     match name {
         "stack_inspect" => compile(project::inspect_mode(&ctx.root), false, false).map(|mut r| {
@@ -866,8 +873,8 @@ fn dispatch(name: &str, args: &Value, ctx: &Ctx, here: Option<PathBuf>) -> Resul
             fleet if fleet.active() => crate::fleet::down(&ctx.state, &ctx.cache, &fleet, args["stop_supervisor"] != false, args["purge"] == true).map(to_value),
             _ => session::down_forgetting(ctx, args["stop_supervisor"] != false, args["purge"] == true, args["forget_unrecorded"] == true).map(to_value),
         },
-        "stack_gc" if args["dry_run"] == true => session::gc_plan(&ctx.state, args["reclaim_data"] == true).map(to_value),
-        "stack_gc" => session::gc_checked(&ctx.state, args["reclaim_data"] == true, args["stop_orphans"] == true).map(to_value),
+        "stack_gc" if args["dry_run"] == true => session::gc_plan_in(&ctx.state, &ctx.data, ctx.runtime, args["reclaim_data"] == true).map(to_value),
+        "stack_gc" => session::gc_checked_in(&ctx.state, &ctx.data, ctx.runtime, args["reclaim_data"] == true, args["stop_orphans"] == true).map(to_value),
         "stack_ps" => {
             let given = (!ctx.root.as_os_str().is_empty()).then(|| ctx.root.clone());
             let project = match (args["project"] == true, &given) {

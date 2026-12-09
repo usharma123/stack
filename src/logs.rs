@@ -515,7 +515,7 @@ mod tests {
 
     /// A context whose Stack state is `state`, for a checkout at `root` (nothing compiled).
     fn ctx(state: &std::path::Path, root: &std::path::Path) -> Ctx {
-        Ctx { root: root.to_path_buf(), cache: state.join("cache"), state: state.to_path_buf() }
+        Ctx { root: root.to_path_buf(), cache: state.join("cache"), state: state.to_path_buf(), runtime: crate::runtime::Mode::Default, data: state.join("data") }
     }
 
     #[test]

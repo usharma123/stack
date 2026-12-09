@@ -40,8 +40,8 @@ The Stack Fleet is the multi-agent setup used for larger changes to this reposit
 - **Fable** (the coordinating Claude model) owns ordering, scope, and the engineering and
   review decision for the Fleet's work. Fable may challenge a finding from any reviewer,
   defend a sensible change, and close an objection under the rules above.
-- **Astra** (the GPT reviewer) reviews each implementation head independently. Its review is
-  input to Fable's decision.
+- An independent reviewer, a model from a different vendor than the implementer, reviews
+  each implementation head. Its review is input to Fable's decision.
 - Designers and implementers follow the same rules: they may answer a finding with evidence
   instead of a change, and Fable decides.
 - Pull requests in one workstream are stacked as a single chain. A pull request says in its
