@@ -5593,6 +5593,22 @@ fn reclaim_gone(state: &Path, index: &Path, session: Session, reason: &str) -> G
             Err(e) => problems.push(e.to_string()),
         }
     }
+    // The evidence just used (a recorded pid shown to be another process, say) goes with the
+    // supervisor's record, so the copy of this very session a replacing directory kept could
+    // not be shown stale later and would refuse every command there: it goes now, on the
+    // same evidence. Nothing of the directory is adopted, and nothing is signalled.
+    if problems.is_empty() && reason == "project directory replaced" {
+        match remove_reclaimed_copy(&session) {
+            Ok(Some(copy)) => services.push(GcService {
+                service: "session".into(),
+                outcome: Some(format!("{} (this session's copy, kept by the directory now at the path) removed", copy.display())),
+                error: None,
+                recovery: None,
+            }),
+            Ok(None) => {}
+            Err(e) => problems.push(e.to_string()),
+        }
+    }
     GcEntry {
         project: session.project,
         reason: reason.into(),
@@ -5601,6 +5617,24 @@ fn reclaim_gone(state: &Path, index: &Path, session: Session, reason: &str) -> G
         services,
         left_alone: false,
     }
+}
+
+/// Remove the copy of `session` that the directory now at its path kept (`.stack/session.json`,
+/// reached through no link), once GC reclaimed the session: only a copy of the same session
+/// recording the same services, never anything else. The path removed, if one was.
+fn remove_reclaimed_copy(session: &Session) -> Result<Option<PathBuf>> {
+    let dir = session.project.join(".stack");
+    let copy = dir.join("session.json");
+    if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) || !fs::symlink_metadata(&copy).is_ok_and(|m| m.is_file()) {
+        return Ok(None);
+    }
+    let Ok(kept) = read_json::<Session>(&copy) else { return Ok(None) };
+    let same = |s: &Session| serde_json::to_value(&s.services).ok();
+    if kept.id != session.id || kept.project != session.project || same(&kept) != same(session) {
+        return Ok(None);
+    }
+    remove_if_exists(&copy)?;
+    Ok(Some(copy))
 }
 
 /// Why a gone checkout's records stay: the live processes, not a command's, that carry the

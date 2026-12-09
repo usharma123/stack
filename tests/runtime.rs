@@ -4013,13 +4013,52 @@ fn a_reused_directory_inode_does_not_inherit_the_old_sessions_authority() {
     assert!(!running.service.alive(), "the recorded service was not stopped");
     assert_eq!(fixture.index_files(), 0);
     // GC and the directory's own commands then give one account: nothing of the old session
-    // owns anything, though its copy is still in `.stack/`.
-    assert!(fixture.dir.path().join("app/.stack/session.json").exists());
+    // owns anything, and its copy in `.stack/` went with it, as GC says.
+    assert!(!fixture.dir.path().join("app/.stack/session.json").exists());
+    assert!(reclaimed(&result)[0]["services"].to_string().contains("this session's copy"), "{result}");
     for args in [&["status", "--json"][..], &["down", "--json"]] {
         let out = fixture.command(args).output().unwrap();
         let result: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_ne!(result["error"]["code"], "session_conflict", "{args:?}: {result}");
     }
+}
+
+/// The directory at the path replaced (an older birth time recorded), and the recorded pid alive
+/// but shown by Stack's supervisor to be another process (another start time): GC reclaims the
+/// session on that evidence, signalling nothing, and the copy the new directory kept no longer
+/// refuses `status` on the CLI or over MCP, nor `down`.
+#[test]
+fn a_replaced_directorys_copy_stops_refusing_once_gc_reclaims_a_reused_pid() {
+    let fixture = Fixture::with_bundle(WEB);
+    let running = fixture.start_web(&[]);
+    let pid = running.service.0;
+    for path in fixture.session_paths() {
+        let mut session: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let created = session["project_dir_created"]["secs_since_epoch"].as_u64().unwrap();
+        session["project_dir_created"]["secs_since_epoch"] = json!(created - 1);
+        fs::write(path, serde_json::to_vec(&session).unwrap()).unwrap();
+    }
+    let state = fixture.supervisor_dir().join("state.json");
+    let started = stack::procinfo::process(pid).unwrap().started;
+    let web = json!({ "status": "running", "process": { "pid": pid, "started": started + 7, "boot": stack::procinfo::boot_id() }, "port": running.port, "stop_signal": 15 });
+    fs::write(&state, json!({ "supervisor": null, "applied": 1, "services": { "web": web } }).to_string()).unwrap();
+    let status = json_result(&fixture.command(&["status", "--json"]).output().unwrap());
+    assert_eq!(status["error"]["code"], "session_conflict", "{status}");
+
+    let (ok, result) = fixture.gc(&[]);
+    assert!(ok, "{result}");
+    assert_eq!(reclaimed(&result)[0]["reason"], "project directory replaced", "{result}");
+    assert!(running.service.alive(), "the live pid was signalled");
+    assert_eq!(fixture.index_files(), 0);
+    let cli = json_result(&fixture.command(&["status", "--json"]).output().unwrap());
+    let [mcp]: [Value; 1] = fixture.mcp(&[("stack_status", json!({}))], &[]).try_into().unwrap();
+    for (route, status) in [("cli", &cli), ("mcp", &mcp)] {
+        assert_ne!(status["error"]["code"], "session_conflict", "{route}: {status}");
+        assert_eq!(status["data"]["session"], Value::Null, "{route}: {status}");
+    }
+    let down = json_result(&fixture.command(&["down", "--json"]).output().unwrap());
+    assert_ne!(down["error"]["code"], "session_conflict", "{down}");
+    assert!(running.service.alive(), "the live pid was signalled");
 }
 
 #[test]
