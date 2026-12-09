@@ -97,7 +97,8 @@ impl Fixture {
             fs::create_dir(dir.path().join(name)).unwrap();
         }
         fs::write(dir.path().join("bundle/bundle.toml"), bundle).unwrap();
-        fs::write(dir.path().join("app/stack.toml"), "[[use]]\nbundle='path:../bundle'\n").unwrap();
+        // Naming this machine when the default platforms do not, for a bundle that pins.
+        fs::write(dir.path().join("app/stack.toml"), format!("{}[[use]]\nbundle='path:../bundle'\n", sandbox::lock_table())).unwrap();
         fs::write(dir.path().join("daemons.json"), "[]").unwrap();
         let path = format!(
             "{}:{}",
@@ -234,6 +235,9 @@ fn init_writes_a_project_that_compiles_and_never_replaces_one() {
     // A preset's build is locked at its stack-binaries release, wherever it is served from.
     let release = format!("https://github.com/usharma123/stack-binaries/releases/download/postgres-17.11/postgresql-17.11-{}.tar.gz", sandbox::platform());
     fs::write(fresh.join("stack.lock"), lock_of(&pins).replace(&pins[1].url(), &release)).unwrap();
+    // The pins are served for this machine only: named, when the default platforms do not.
+    let written = fs::read_to_string(fresh.join("stack.toml")).unwrap();
+    fs::write(fresh.join("stack.toml"), format!("{}{written}", sandbox::lock_table())).unwrap();
 
     let compiled = fixture.command_at(&fresh, &["--json", "compile"]).output().unwrap();
     assert!(compiled.status.success(), "{}", String::from_utf8_lossy(&compiled.stdout));

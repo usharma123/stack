@@ -165,16 +165,26 @@ impl Sandbox {
         repo
     }
 
-    fn project(&self, stack_toml: &str) -> PathBuf {
+    fn project(&self, text: &str) -> PathBuf {
         let root = self.path("app");
         fs::create_dir_all(&root).unwrap();
-        fs::write(root.join("stack.toml"), stack_toml).unwrap();
+        fs::write(root.join("stack.toml"), stack_toml(text)).unwrap();
         root
     }
 
     fn compile(&self, root: &Path, mode: Mode) -> Result<Report, StackError> {
         self.run(&self.options(root, mode, true))
     }
+}
+
+/// `text` as a project's stack.toml: with `[lock] platforms` naming this machine when the default
+/// platforms do not (see `native::lock_table`), unless it sets `[lock]` itself.
+fn stack_toml(text: impl AsRef<str>) -> String {
+    let text = text.as_ref();
+    if text.contains("[lock]") {
+        return text.to_string();
+    }
+    format!("{text}\n{}", native::lock_table())
 }
 
 /// The python-build-standalone build a native python pin names.
@@ -309,7 +319,7 @@ fn the_lock_names_the_stack_that_wrote_it_without_ever_going_stale_for_it() {
     // A lock written by the test names no writer: Stack writes this one before jq is pinned into
     // it.
     sb.compile(&root, Mode::UseLock).unwrap();
-    fs::write(root.join("stack.toml"), "[tools]\njq = \"1.7\"\n").unwrap();
+    fs::write(root.join("stack.toml"), stack_toml("[tools]\njq = \"1.7\"\n")).unwrap();
     sb.pin(&root, &[tool("jq", "1.7")]);
     sb.compile(&root, Mode::UseLock).unwrap();
     let path = root.join("stack.lock");
@@ -353,7 +363,7 @@ fn independent_checkouts_get_distinct_stable_ports() {
     let b = sb.path("b");
     for dir in [&a, &b] {
         fs::create_dir_all(dir).unwrap();
-        fs::write(dir.join("stack.toml"), use_git(&repo, "v1")).unwrap();
+        fs::write(dir.join("stack.toml"), stack_toml(use_git(&repo, "v1"))).unwrap();
         sb.pin_pybase(dir);
     }
     let pa = sb.compile(&a, Mode::UseLock).unwrap().ports;
@@ -373,7 +383,7 @@ fn pinned_ports_cannot_collide_across_projects() {
     let b = sb.path("b");
     for dir in [&a, &b] {
         fs::create_dir_all(dir).unwrap();
-        fs::write(dir.join("stack.toml"), format!("{}{pin}", use_git(&repo, "v1"))).unwrap();
+        fs::write(dir.join("stack.toml"), stack_toml(format!("{}{pin}", use_git(&repo, "v1")))).unwrap();
         sb.pin_pybase(dir);
     }
     assert_eq!(sb.compile(&a, Mode::UseLock).unwrap().ports["redis"], 46379);
@@ -390,11 +400,11 @@ fn a_pin_added_on_a_port_its_own_project_was_given_moves_the_other_service() {
     for (pinned, other, version) in [("redis", "postgres", "8"), ("postgres", "redis", "17")] {
         let dir = sb.path(&format!("pin-{pinned}"));
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("stack.toml"), use_git(&repo, "v1")).unwrap();
+        fs::write(dir.join("stack.toml"), stack_toml(use_git(&repo, "v1"))).unwrap();
         sb.pin_pybase(&dir);
         let port = sb.compile(&dir, Mode::UseLock).unwrap().ports[other];
         let pin = format!("[override.services.{pinned}]\npreset = \"{pinned}\"\nversion = \"{version}\"\nport = {port}\n");
-        fs::write(dir.join("stack.toml"), format!("{}{pin}", use_git(&repo, "v1"))).unwrap();
+        fs::write(dir.join("stack.toml"), stack_toml(format!("{}{pin}", use_git(&repo, "v1")))).unwrap();
         let after = sb.compile(&dir, Mode::UseLock).unwrap_or_else(|e| panic!("{pinned}: {}: {}", e.code, e.message)).ports;
         assert_eq!(after[pinned], port, "{pinned}");
         assert_ne!(after[other], port, "{pinned}");
@@ -408,7 +418,7 @@ fn deleted_projects_release_their_ports() {
     let repo = sb.bundle("pybase", PYBASE);
     let a = sb.path("a");
     fs::create_dir_all(&a).unwrap();
-    fs::write(a.join("stack.toml"), use_git(&repo, "v1")).unwrap();
+    fs::write(a.join("stack.toml"), stack_toml(use_git(&repo, "v1"))).unwrap();
     sb.pin_pybase(&a);
     sb.compile(&a, Mode::UseLock).unwrap();
     assert_eq!(stack::ports::lookup(&sb.path("state"), &a).unwrap().len(), 2);
@@ -456,7 +466,7 @@ fn locked_mode_refuses_to_change_the_lock() {
     sb.compile(&root, Mode::UseLock).unwrap();
     fs::write(
         root.join("stack.toml"),
-        format!("{}{}[override.env]\nLOG_LEVEL = \"warn\"\n", use_git(&base, "v1"), use_git(&obs, "v1")),
+        stack_toml(format!("{}{}[override.env]\nLOG_LEVEL = \"warn\"\n", use_git(&base, "v1"), use_git(&obs, "v1"))),
     )
     .unwrap();
     let err = sb.compile(&root, Mode::Frozen).unwrap_err();
@@ -477,7 +487,7 @@ fn conflicting_bundles_require_an_explicit_override() {
     assert_eq!(err.details[0]["key"], "LOG_LEVEL");
     assert!(no_provider_config(&root), "nothing written on conflict");
 
-    fs::write(root.join("stack.toml"), format!("{uses}[override.env]\nLOG_LEVEL = \"warn\"\n")).unwrap();
+    fs::write(root.join("stack.toml"), stack_toml(format!("{uses}[override.env]\nLOG_LEVEL = \"warn\"\n"))).unwrap();
     sb.pin_pybase(&root);
     sb.pin(&root, &[tool("jq", "latest")]);
     let report = sb.compile(&root, Mode::UseLock).unwrap();
@@ -535,12 +545,12 @@ fn an_unknown_task_service_names_the_services_the_stack_defines() {
     let e = sb.compile(&root, Mode::UseLock).unwrap_err();
     assert_eq!(e.code, "unknown_service", "{e:?}");
     assert_eq!(e.hint.as_deref(), Some("services: api"));
-    fs::write(root.join("stack.toml"), "[tasks.t]\nrun = 'x'\nservices = ['nope']\n").unwrap();
+    fs::write(root.join("stack.toml"), stack_toml("[tasks.t]\nrun = 'x'\nservices = ['nope']\n")).unwrap();
     let e = sb.compile(&root, Mode::UseLock).unwrap_err();
     assert_eq!(e.code, "unknown_service", "{e:?}");
     assert!(e.hint.unwrap().contains("services = []"));
     // A name listed twice is the same requirement.
-    fs::write(root.join("stack.toml"), "[services.api]\nrun = 'x'\n[tasks.t]\nrun = 'x'\nservices = ['api', 'api']\n").unwrap();
+    fs::write(root.join("stack.toml"), stack_toml("[services.api]\nrun = 'x'\n[tasks.t]\nrun = 'x'\nservices = ['api', 'api']\n")).unwrap();
     sb.compile(&root, Mode::UseLock).unwrap();
 }
 
@@ -552,11 +562,11 @@ fn omitted_task_services_and_none_conflict_until_overridden() {
     let root = sb.project(&format!("{uses}[tasks.t]\nrun = \"true\"\n"));
     sb.compile(&root, Mode::UseLock).unwrap();
     // Omitted (every service) and `[]` (none) disagree.
-    fs::write(root.join("stack.toml"), format!("{uses}[tasks.t]\nrun = \"true\"\nservices = []\n")).unwrap();
+    fs::write(root.join("stack.toml"), stack_toml(format!("{uses}[tasks.t]\nrun = \"true\"\nservices = []\n"))).unwrap();
     let e = sb.compile(&root, Mode::UseLock).unwrap_err();
     assert_eq!(e.code, "conflict", "{e:?}");
     assert_eq!(e.details[0]["key"], "t");
-    fs::write(root.join("stack.toml"), format!("{uses}[override.tasks.t]\nrun = \"true\"\nservices = []\n")).unwrap();
+    fs::write(root.join("stack.toml"), stack_toml(format!("{uses}[override.tasks.t]\nrun = \"true\"\nservices = []\n"))).unwrap();
     let report = sb.compile(&root, Mode::UseLock).unwrap();
     assert_eq!(report.stack.tasks["t"].value.services, Some(vec![]));
 }
@@ -604,11 +614,11 @@ fn git_bundles_can_live_in_a_repository_subdirectory() {
     // Same content through a path source hashes identically.
     let path_root = sb.path("by-path");
     fs::create_dir_all(&path_root).unwrap();
-    fs::write(path_root.join("stack.toml"), format!("[[use]]\nbundle = \"path:{}\"\n", repo.join("bundles/obs").display())).unwrap();
+    fs::write(path_root.join("stack.toml"), stack_toml(format!("[[use]]\nbundle = \"path:{}\"\n", repo.join("bundles/obs").display()))).unwrap();
     sb.pin(&path_root, &obs);
     assert_eq!(sb.compile(&path_root, Mode::UseLock).unwrap().bundles[0].content_hash, report.bundles[0].content_hash);
 
-    fs::write(root.join("stack.toml"), format!("[[use]]\nbundle = \"{spec}x\"\n")).unwrap();
+    fs::write(root.join("stack.toml"), stack_toml(format!("[[use]]\nbundle = \"{spec}x\"\n"))).unwrap();
     assert_eq!(sb.compile(&root, Mode::UseLock).unwrap_err().code, "bundle_not_found");
 
     // A symlinked directory cannot point the bundle outside the checkout.
@@ -618,7 +628,7 @@ fn git_bundles_can_live_in_a_repository_subdirectory() {
     std::os::unix::fs::symlink(&outside, repo.join("escape")).unwrap();
     commit_all(&repo, "symlink");
     let escape = format!("git+file://{}?ref=main&dir=escape", repo.display());
-    fs::write(root.join("stack.toml"), format!("[[use]]\nbundle = \"{escape}\"\n")).unwrap();
+    fs::write(root.join("stack.toml"), stack_toml(format!("[[use]]\nbundle = \"{escape}\"\n"))).unwrap();
     assert_eq!(sb.compile(&root, Mode::Update).unwrap_err().code, "bundle_not_found");
 }
 
@@ -659,7 +669,7 @@ fn requests_that_name_no_release_are_reported() {
     // The first writing compile also says, once, that the redis preset runs Valkey.
     assert_eq!(report.warnings.len(), 1, "`latest` is pinned by the lock now: {:?}", report.warnings);
     assert!(report.warnings[0].starts_with("services.redis: the redis preset runs Valkey"), "{:?}", report.warnings);
-    fs::write(root.join("stack.toml"), "[tools]\nnode = \"system\"\n[services.db]\npreset = \"postgres\"\n").unwrap();
+    fs::write(root.join("stack.toml"), stack_toml("[tools]\nnode = \"system\"\n[services.db]\npreset = \"postgres\"\n")).unwrap();
     sb.pin(&root, &[service("db", "postgres", "latest")]);
     let report = sb.compile(&root, Mode::UseLock).unwrap();
     // The version 4 lock pins a `system` tool as such, so there is nothing to warn about.
@@ -726,7 +736,7 @@ fn changed_requests_resolve_on_compile_and_are_stale_in_locked_mode() {
     let root = sb.project("[tools]\npython = \"3.13\"\njq = \"1.7\"\n");
     sb.pin(&root, &[tool("python", "3.13"), tool("jq", "1.7")]);
     sb.compile(&root, Mode::UseLock).unwrap();
-    fs::write(root.join("stack.toml"), "[tools]\npython = \"3.12\"\njq = \"1.7\"\n").unwrap();
+    fs::write(root.join("stack.toml"), stack_toml("[tools]\npython = \"3.12\"\njq = \"1.7\"\n")).unwrap();
     let pinned = lock_text(&root);
 
     let err = sb.compile(&root, Mode::Frozen).unwrap_err();
@@ -745,7 +755,7 @@ fn changed_requests_resolve_on_compile_and_are_stale_in_locked_mode() {
     // A removed tool is a stale pin in locked mode.
     sb.compile(&root, Mode::UseLock).unwrap();
     let with_jq = lock_text(&root);
-    fs::write(root.join("stack.toml"), "[tools]\npython = \"3.12\"\n").unwrap();
+    fs::write(root.join("stack.toml"), stack_toml("[tools]\npython = \"3.12\"\n")).unwrap();
     assert_eq!(sb.compile(&root, Mode::Frozen).unwrap_err().code, "lock_outdated");
     assert_eq!(lock_text(&root), with_jq);
     assert!(sb.compile(&root, Mode::UseLock).unwrap().lock_changed);
@@ -759,7 +769,7 @@ fn failed_resolution_changes_nothing_and_reports_every_request() {
     sb.pin(&root, &[tool("python", "3.13")]);
     sb.compile(&root, Mode::UseLock).unwrap();
     let pinned = lock_text(&root);
-    fs::write(root.join("stack.toml"), "[tools]\npython = \"3.99\"\nnosuchtool = \"1\"\n").unwrap();
+    fs::write(root.join("stack.toml"), stack_toml("[tools]\npython = \"3.99\"\nnosuchtool = \"1\"\n")).unwrap();
     let err = sb.compile(&root, Mode::UseLock).unwrap_err();
     // A tool outside Stack's catalog is refused before anything resolves; a release the catalog
     // lacks failing resolution is covered by
@@ -829,10 +839,10 @@ fn identity_probes_are_validated() {
         ("[services.a-b]\nrun='x'\n[services.a-b.identity]\ncommand='p'\n[services.a_b]\nrun='x'\n[services.a_b.identity]\ncommand='p'\n", "invalid_service"),
         ("[env]\nSTACK_IDENTITY_W='forged'\n[services.w]\nrun='x'\n[services.w.identity]\ncommand='p'\n", "invalid_env"),
     ] {
-        fs::write(root.join("stack.toml"), toml).unwrap();
+        fs::write(root.join("stack.toml"), stack_toml(toml)).unwrap();
         assert_eq!(sb.compile(&root, Mode::UseLock).unwrap_err().code, code, "{toml}");
     }
-    fs::write(root.join("stack.toml"), "[services.w]\nrun='x'\n[services.w.identity]\ncommand='p'\ntimeout='30s'\n").unwrap();
+    fs::write(root.join("stack.toml"), stack_toml("[services.w]\nrun='x'\n[services.w.identity]\ncommand='p'\ntimeout='30s'\n")).unwrap();
     let report = sb.compile(&root, Mode::UseLock).unwrap();
     assert_eq!(report.identities.len(), 1);
     // Tokens are per checkout and stable across compiles.
@@ -855,7 +865,7 @@ fn stack_session_is_reserved_in_every_env_layer_before_anything_is_written() {
         (format!("{clean}[override.env]\nSTACK_SESSION = \"mine\"\n"), "override"),
     ];
     let refused = |root: &Path, toml: &str, origin: &str, modes: &[(Mode, bool)]| {
-        fs::write(root.join("stack.toml"), toml).unwrap();
+        fs::write(root.join("stack.toml"), stack_toml(toml)).unwrap();
         for (mode, write) in modes {
             let err = sb.run(&sb.options(root, *mode, *write)).unwrap_err();
             assert_eq!(err.code, "invalid_env", "{toml}");
@@ -875,7 +885,7 @@ fn stack_session_is_reserved_in_every_env_layer_before_anything_is_written() {
     // A compiled project: locked operations (exec, run, up) and inspect refuse a declaration
     // added to its layers, and nothing already generated changes. (A bundle new to stack.lock
     // is refused as `lock_outdated` before composition.)
-    fs::write(root.join("stack.toml"), format!("{clean}[tasks.t]\nrun = \"printf ok\"\n")).unwrap();
+    fs::write(root.join("stack.toml"), stack_toml(format!("{clean}[tasks.t]\nrun = \"printf ok\"\n"))).unwrap();
     sb.compile(&root, Mode::UseLock).unwrap();
     let lock_before = lock_text(&root);
     for (toml, origin) in [
@@ -888,7 +898,7 @@ fn stack_session_is_reserved_in_every_env_layer_before_anything_is_written() {
     }
 
     // Only the exact name is reserved; the session itself is still handed to tasks at run time.
-    fs::write(root.join("stack.toml"), "[env]\nSTACK_SESSION_LABEL = \"x\"\nSTACK_SESSIONS = \"y\"\n[tasks.t]\nrun = \"printf ok\"\n").unwrap();
+    fs::write(root.join("stack.toml"), stack_toml("[env]\nSTACK_SESSION_LABEL = \"x\"\nSTACK_SESSIONS = \"y\"\n[tasks.t]\nrun = \"printf ok\"\n")).unwrap();
     let report = sb.compile(&root, Mode::UseLock).unwrap();
     assert!(report.stack.env.contains_key("STACK_SESSION_LABEL"));
     sb.compile(&root, Mode::Frozen).unwrap();
@@ -943,7 +953,7 @@ fn malformed_manifests_are_located_by_file_line_and_column() {
     assert_eq!((err.details[0]["line"].as_u64(), err.details[0]["column"].as_u64()), (Some(3), Some(14)));
 
     let repo = sb.bundle("broken", "[bundle]\nname = 'b'\n[services.w]\nrun = 'x'\nreddy_port = 3\n");
-    fs::write(root.join("stack.toml"), use_git(&repo, "v1")).unwrap();
+    fs::write(root.join("stack.toml"), stack_toml(use_git(&repo, "v1"))).unwrap();
     let err = sb.compile(&root, Mode::UseLock).unwrap_err();
     assert_eq!(err.code, "bundle_invalid");
     let source = format!("git+file://{}?ref=v1", repo.display());
@@ -990,7 +1000,7 @@ fn string_and_optionless_table_requests_compose_lock_and_render_alike() {
     assert_eq!(json["stack"]["tools"]["jq"]["value"], "1.7", "optionless requests read as strings");
     assert!(json["versions"][0].get("options").is_none(), "{json}");
 
-    fs::write(root.join("stack.toml"), format!("{uses}[tools]\njq = \"1.7\"\n")).unwrap();
+    fs::write(root.join("stack.toml"), stack_toml(format!("{uses}[tools]\njq = \"1.7\"\n"))).unwrap();
     sb.compile(&root, Mode::Frozen).unwrap();
     assert_eq!(lock_text(&root), table_lock);
 }
@@ -1022,7 +1032,7 @@ fn layers_that_disagree_on_an_option_conflict_until_overridden() {
     // The override replaces the whole value, the bundle's option with it, and records both
     // layers it replaced. (An override that sets an option is refused, as
     // rust_mbx_bundle_locks_renders_and_reports_its_options asserts of a bundle's.)
-    fs::write(root.join("stack.toml"), format!("{uses}[tools]\nrust = \"1.93\"\n[override.tools]\nrust = \"1.92\"\n")).unwrap();
+    fs::write(root.join("stack.toml"), stack_toml(format!("{uses}[tools]\nrust = \"1.93\"\n[override.tools]\nrust = \"1.92\"\n"))).unwrap();
     sb.pin(&root, &[tool("rust", "1.92")]);
     let report = sb.compile(&root, Mode::UseLock).unwrap();
     let rust = &report.stack.tools["rust"];
@@ -1115,7 +1125,7 @@ fn links_in_git_and_local_bundles_are_refused_not_left_unhashed() {
     assert!(err.message.contains("fixtures/secret is a symbolic link"), "{}", err.message);
 
     // Local: the same directory as a path source.
-    fs::write(root.join("stack.toml"), format!("[[use]]\nbundle = \"path:{}\"\n", repo.display())).unwrap();
+    fs::write(root.join("stack.toml"), stack_toml(format!("[[use]]\nbundle = \"path:{}\"\n", repo.display()))).unwrap();
     let err = sb.compile(&root, Mode::UseLock).unwrap_err();
     assert_eq!(err.code, "bundle_invalid", "{}", err.message);
 
@@ -1124,16 +1134,16 @@ fn links_in_git_and_local_bundles_are_refused_not_left_unhashed() {
     fs::create_dir_all(&other).unwrap();
     fs::write(sb.path("outside/bundle.toml"), "[bundle]\nname = 'elsewhere'\n").unwrap();
     std::os::unix::fs::symlink(sb.path("outside/bundle.toml"), other.join("bundle.toml")).unwrap();
-    fs::write(root.join("stack.toml"), format!("[[use]]\nbundle = \"path:{}\"\n", other.display())).unwrap();
+    fs::write(root.join("stack.toml"), stack_toml(format!("[[use]]\nbundle = \"path:{}\"\n", other.display()))).unwrap();
     assert_eq!(sb.compile(&root, Mode::UseLock).unwrap_err().code, "bundle_invalid");
 
     // Without the link the same bundle compiles, and both transports agree on its hash.
     fs::remove_file(repo.join("fixtures/secret")).unwrap();
     commit_all(&repo, "unlink");
     git(&repo, &["tag", "v3"]);
-    fs::write(root.join("stack.toml"), use_git(&repo, "v3")).unwrap();
+    fs::write(root.join("stack.toml"), stack_toml(use_git(&repo, "v3"))).unwrap();
     let by_git = sb.compile(&root, Mode::UseLock).unwrap().bundles[0].content_hash.clone();
-    fs::write(root.join("stack.toml"), format!("[[use]]\nbundle = \"path:{}\"\n", repo.display())).unwrap();
+    fs::write(root.join("stack.toml"), stack_toml(format!("[[use]]\nbundle = \"path:{}\"\n", repo.display()))).unwrap();
     assert_eq!(sb.compile(&root, Mode::UseLock).unwrap().bundles[0].content_hash, by_git);
 }
 
@@ -1150,7 +1160,7 @@ fn paths_bin_must_stay_inside_the_hashed_bundle() {
         let dir = sb.path(&format!("bundles/b-{}", bin.replace(['/', '.'], "_")));
         fs::create_dir_all(dir.join("bin")).unwrap();
         fs::write(dir.join("bundle.toml"), format!("[bundle]\nname = 'b'\n[paths]\nbin = [{bin:?}]\n")).unwrap();
-        fs::write(root.join("stack.toml"), format!("[[use]]\nbundle = \"path:{}\"\n", dir.display())).unwrap();
+        fs::write(root.join("stack.toml"), stack_toml(format!("[[use]]\nbundle = \"path:{}\"\n", dir.display()))).unwrap();
         let err = sb.compile(&root, Mode::UseLock).unwrap_err();
         assert_eq!(err.code, code, "{bin}: {}", err.message);
     }
@@ -1161,7 +1171,7 @@ fn paths_bin_must_stay_inside_the_hashed_bundle() {
     std::os::unix::fs::symlink(&outside, repo.join("tools")).unwrap();
     commit_all(&repo, "link");
     git(&repo, &["tag", "v2"]);
-    fs::write(root.join("stack.toml"), use_git(&repo, "v2")).unwrap();
+    fs::write(root.join("stack.toml"), stack_toml(use_git(&repo, "v2"))).unwrap();
     let err = sb.compile(&root, Mode::UseLock).unwrap_err();
     assert_eq!(err.code, "bundle_invalid", "{}", err.message);
     assert!(err.message.contains("symbolic link"), "{}", err.message);
@@ -1197,7 +1207,7 @@ fn a_second_postgres_or_redis_service_fails_compile_before_anything_starts() {
             "'redis' (bundle:pybase), 'cache' (override)",
         ),
     ] {
-        fs::write(root.join("stack.toml"), &toml).unwrap();
+        fs::write(root.join("stack.toml"), stack_toml(&toml)).unwrap();
         let err = sb.compile(&root, Mode::UseLock).unwrap_err();
         assert_eq!(err.code, "invalid_service", "{toml}: {}", err.message);
         assert!(err.message.contains(&format!("2 services use preset '{preset}': {named}")), "{}", err.message);
@@ -1209,11 +1219,11 @@ fn a_second_postgres_or_redis_service_fails_compile_before_anything_starts() {
     }
 
     // Locked operations (`up`, `exec`, `run`) refuse it too, ahead of any lock check.
-    fs::write(root.join("stack.toml"), use_git(&base, "v1")).unwrap();
+    fs::write(root.join("stack.toml"), stack_toml(use_git(&base, "v1"))).unwrap();
     sb.pin_pybase(&root);
     sb.compile(&root, Mode::UseLock).unwrap();
     let lock = fs::read_to_string(root.join("stack.lock")).unwrap();
-    fs::write(root.join("stack.toml"), format!("{}[services.reports]\npreset = 'postgres'\n", use_git(&base, "v1"))).unwrap();
+    fs::write(root.join("stack.toml"), stack_toml(format!("{}[services.reports]\npreset = 'postgres'\n", use_git(&base, "v1")))).unwrap();
     let err = sb.compile(&root, Mode::Frozen).unwrap_err();
     assert_eq!(err.code, "invalid_service", "{}", err.message);
     assert_eq!(fs::read_to_string(root.join("stack.lock")).unwrap(), lock);
@@ -1230,14 +1240,14 @@ fn distinct_or_agreeing_postgres_and_redis_services_still_compile() {
     // The project repeating the bundle's definition is one service, not two.
     fs::write(
         root.join("stack.toml"),
-        format!("{}[services.postgres]\npreset = 'postgres'\nversion = '17'\n", use_git(&base, "v1")),
+        stack_toml(format!("{}[services.postgres]\npreset = 'postgres'\nversion = '17'\n", use_git(&base, "v1"))),
     )
     .unwrap();
     assert_eq!(sb.compile(&root, Mode::UseLock).unwrap().stack.services.len(), 2);
     // A second database as a service of the project's own, as the hint suggests.
     fs::write(
         root.join("stack.toml"),
-        format!("{}[services.reports]\nrun = 'exec ./reports-db'\n", use_git(&base, "v1")),
+        stack_toml(format!("{}[services.reports]\nrun = 'exec ./reports-db'\n", use_git(&base, "v1"))),
     )
     .unwrap();
     let report = sb.compile(&root, Mode::UseLock).unwrap();
@@ -1245,7 +1255,7 @@ fn distinct_or_agreeing_postgres_and_redis_services_still_compile() {
     // And an override replacing a preset service resolves a duplicate.
     fs::write(
         root.join("stack.toml"),
-        format!("{}[services.reports]\npreset = 'postgres'\n[override.services.postgres]\nrun = 'exec ./legacy-db'\n", use_git(&base, "v1")),
+        stack_toml(format!("{}[services.reports]\npreset = 'postgres'\n[override.services.postgres]\nrun = 'exec ./legacy-db'\n", use_git(&base, "v1"))),
     )
     .unwrap();
     sb.pin(&root, &[service("reports", "postgres", "latest")]);
