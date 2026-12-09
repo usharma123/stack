@@ -30,6 +30,9 @@ pub(super) enum Point {
     Leased,
     /// A collection found an entry idle without locks; taking its lease and lock comes next.
     Scanned,
+    /// A collection made an entry's lease file, which was not there; dating it the epoch,
+    /// checking it and locking it come next.
+    LeaseMade,
     /// A collection opened an entry's lease file; locking it comes next.
     Opened,
     /// A look found the entry sealed, without its lock; reading its receipt comes next.
@@ -44,6 +47,8 @@ pub(super) type Hook = Arc<dyn Fn(Point) + Send + Sync>;
 
 /// A change to a request, named for the assertion that fails.
 type Change = (&'static str, Box<dyn Fn(&mut Request)>);
+/// A change to a lease target, named for the assertion that fails.
+type TargetChange = (&'static str, Box<dyn Fn(&mut LeaseTarget)>);
 /// A change to an installed entry, given its directory and receipt.
 type EntryChange = Box<dyn Fn(&Path, &Receipt)>;
 
@@ -368,7 +373,7 @@ fn eight_concurrent_installs_extract_once_and_share_the_entry() {
                 to_watcher.lock().unwrap().send((point, ack)).unwrap();
                 acked.recv().unwrap();
             }
-            Point::Removing | Point::Leased | Point::Scanned | Point::Opened | Point::Looked | Point::Verifying | Point::Trashed => {}
+            Point::Removing | Point::Leased | Point::Scanned | Point::LeaseMade | Point::Opened | Point::Looked | Point::Verifying | Point::Trashed => {}
         })
     };
     let watcher = {
@@ -474,7 +479,7 @@ fn installs_in_two_processes_extract_once_and_share_the_entry() {
             }
             Point::Locked => *published_when_locked.lock().unwrap() = Some(sync.join("child-published").exists()),
             Point::Sealed | Point::Renamed | Point::Published => panic!("this process built the entry too"),
-            Point::Removing | Point::Leased | Point::Scanned | Point::Opened | Point::Looked | Point::Verifying | Point::Trashed => {}
+            Point::Removing | Point::Leased | Point::Scanned | Point::LeaseMade | Point::Opened | Point::Looked | Point::Verifying | Point::Trashed => {}
         })
     };
     let here = hooked(root.path(), hook).install(&lock_row(vec![artifact(url, &body)]), Check::Lookup).unwrap();
@@ -1956,4 +1961,220 @@ fn a_sweep_that_fails_in_one_directory_does_not_stop_the_pass() {
     assert_eq!(c.sweep_failed.len(), 1, "{:?}", c.sweep_failed);
     assert!(c.sweep_failed[0].contains("other/1.0"), "{:?}", c.sweep_failed);
     cleanup(root);
+}
+
+/// Whether `file` is closed when its process executes another program.
+fn close_on_exec(file: &fs::File) -> bool {
+    use std::os::fd::AsRawFd;
+    // SAFETY: an open descriptor; `F_GETFD` reads its flags and changes nothing.
+    let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFD) };
+    assert!(flags >= 0);
+    flags & libc::FD_CLOEXEC != 0
+}
+
+#[test]
+fn a_lease_by_target_keeps_the_entry_past_fourteen_days_and_is_not_inherited() {
+    // A supervisor told about an entry in a service's spec leases it for as long as the service
+    // runs: a collection two months on keeps it, and drops it only once the lease is let go.
+    let (root, req, entry) = installed();
+    let nothing = std::collections::BTreeSet::new();
+    let s = store(root.path());
+    let target = s.lease_target(&entry);
+    assert_eq!(
+        (target.store.as_path(), target.tool.as_str(), target.version.as_str(), target.name.as_str(), target.key.as_str()),
+        (root.path(), "demo", "1.0.0", entry.dir.file_name().unwrap().to_str().unwrap(), entry.receipt.key.as_str())
+    );
+    let json = serde_json::to_string(&target).unwrap();
+    assert_eq!(serde_json::from_str::<LeaseTarget>(&json).unwrap(), target, "it travels in a spec file");
+
+    let lease = Store::open(target.store.clone()).lease_entry(&target).unwrap().expect("the entry is there");
+    assert!(close_on_exec(&lease._file), "a service the supervisor starts does not inherit the lease");
+    set_mtime(&lease_file(&entry), SystemTime::now() - Duration::from_secs(60 * DAY));
+    assert_eq!(kept(&collect(&aged(root.path(), 60), &nothing, false)), [Keep::Leased]);
+    assert_eq!(store(root.path()).verify(&req).unwrap().as_ref(), Some(&entry));
+    drop(lease);
+
+    let c = collect(&entries_aged(root.path(), 60), &nothing, false);
+    assert_eq!(c.removed.len(), 1, "collected once the lease is let go: {:?}", kept(&c));
+    // Gone, or never there: no lease, and nothing made.
+    assert!(s.lease_entry(&target).unwrap().is_none());
+    assert!(fs::symlink_metadata(&entry.dir).is_err());
+    let mut elsewhere = target.clone();
+    elsewhere.version = "2.0.0".into();
+    assert!(s.lease_entry(&elsewhere).unwrap().is_none());
+    assert!(fs::symlink_metadata(root.path().join("demo/2.0.0")).is_err(), "nothing is made for an absent entry");
+    cleanup(root);
+}
+
+#[test]
+fn a_command_and_a_supervisor_hand_an_entry_over_without_a_gap() {
+    // The command that starts a service holds its own lease until the supervisor holds one too;
+    // at every point in between at least one is held, and a collection keeps the entry.
+    let (root, req, entry) = installed();
+    let nothing = std::collections::BTreeSet::new();
+    let s = store(root.path());
+    let (_, command) = s.lease(&req, Check::Lookup).unwrap().unwrap();
+    set_mtime(&lease_file(&entry), SystemTime::now() - Duration::from_secs(60 * DAY));
+    assert_eq!(kept(&collect(&entries_aged(root.path(), 60), &nothing, false)), [Keep::Leased]);
+    let supervisor = s.lease_entry(&s.lease_target(&entry)).unwrap().unwrap();
+    // (Its touch is a use; set back, so only the locks keep the entry.)
+    set_mtime(&lease_file(&entry), SystemTime::now() - Duration::from_secs(60 * DAY));
+    assert_eq!(kept(&collect(&entries_aged(root.path(), 60), &nothing, false)), [Keep::Leased], "both hold it");
+    drop(command);
+    set_mtime(&lease_file(&entry), SystemTime::now() - Duration::from_secs(60 * DAY));
+    assert_eq!(kept(&collect(&entries_aged(root.path(), 60), &nothing, false)), [Keep::Leased], "the supervisor alone holds it");
+    drop(supervisor);
+    assert_eq!(collect(&entries_aged(root.path(), 60), &nothing, false).removed.len(), 1);
+    cleanup(root);
+}
+
+#[test]
+fn a_lease_target_is_checked_as_a_request_is() {
+    let (root, _req, entry) = installed();
+    let s = store(root.path());
+    let target = s.lease_target(&entry);
+    let before = snapshot(root.path());
+
+    // Names that are not plain store components, or not this entry's name for its key: refused
+    // before anything is opened.
+    let refusals: Vec<TargetChange> = vec![
+        ("a parent tool", Box::new(|t| t.tool = "..".into())),
+        ("a nested version", Box::new(|t| t.version = "1.0.0/../1.0.0".into())),
+        ("a hidden version", Box::new(|t| t.version = ".lease".into())),
+        ("a reserved tool", Box::new(|t| t.tool = "locks".into())),
+        ("a name with a separator", Box::new(|t| t.name = format!("../{}", t.name))),
+        ("a lock file's name", Box::new(|t| t.name = format!("{ENTRY_LOCK}{}", t.name))),
+        ("a short key", Box::new(|t| t.key.truncate(16))),
+        ("an uppercase key", Box::new(|t| t.key = t.key.to_ascii_uppercase())),
+        ("a key the name does not start with", Box::new(|t| t.key = "f".repeat(64))),
+        ("another store", Box::new(|t| t.store = t.store.join("elsewhere"))),
+    ];
+    for (label, change) in refusals {
+        let mut bad = target.clone();
+        change(&mut bad);
+        let err = s.lease_entry(&bad).unwrap_err();
+        assert_eq!(err.code, "store_refused", "{label}: {err:?}");
+    }
+
+    // The right name with another key: the receipt is for another entry.
+    let mut other = target.clone();
+    other.key = format!("{}{}", &target.key[..16], "0".repeat(48));
+    assert_ne!(other.key, target.key);
+    let err = s.lease_entry(&other).unwrap_err();
+    assert_eq!((err.code, err.details[0]["reason"].as_str()), ("artifact_mismatch", Some("store_corrupted")), "{err:?}");
+    assert!(err.message.contains("its receipt is for another entry"), "{}", err.message);
+    assert_eq!(snapshot(root.path()), before, "refusals open and make nothing");
+
+    // An entry made writable: refused under the lease, as a lookup refuses it.
+    unsealed(&entry.dir, || {
+        let err = s.lease_entry(&target).unwrap_err();
+        assert_eq!(err.code, "artifact_mismatch", "{err:?}");
+        assert!(err.message.contains("not sealed read-only"), "{}", err.message);
+    });
+    assert!(s.lease_entry(&target).unwrap().is_some(), "sealed again, it leases");
+
+    // A link in place of the version directory or of the entry: refused, never followed.
+    let outside = tempfile::tempdir().unwrap();
+    let version = root.path().join("demo/1.0.0");
+    let moved = replace_with_link(&version, outside.path());
+    let err = s.lease_entry(&target).unwrap_err();
+    assert_eq!(err.details[0]["reason"].as_str(), Some("store_corrupted"), "{err:?}");
+    fs::remove_file(&version).unwrap();
+    fs::rename(&moved, &version).unwrap();
+    // (A link at another entry's name, to the real one: a sealed entry cannot be moved aside
+    // on macOS before 26.)
+    let mut linked = target.clone();
+    linked.key = "e".repeat(64);
+    linked.name = format!("macos-arm64-{}", &linked.key[..16]);
+    std::os::unix::fs::symlink(&entry.dir, version.join(&linked.name)).unwrap();
+    let err = s.lease_entry(&linked).unwrap_err();
+    assert!(err.message.contains("it is not a directory"), "{}", err.message);
+    assert!(!version.join(entry_lease(&linked.name)).exists(), "no lease file is made beside the link");
+    assert!(s.lease_entry(&target).unwrap().is_some());
+    cleanup(root);
+}
+
+#[test]
+fn a_lease_target_whose_receipt_lists_artifacts_out_of_order_leases_nothing() {
+    // An entry beside the installed one whose receipt names the same artifacts in another order,
+    // under the key of that order: the request it gives is the installed entry's, but the target
+    // names this one. Nothing is leased, and no lease file is made for either.
+    let (root, _req, entry) = installed();
+    let s = store(root.path());
+    let mut identity = entry.receipt.identity.clone();
+    identity.artifacts.reverse();
+    assert_ne!(identity, entry.receipt.identity, "two artifacts, so another order");
+    let key = key_of(&identity);
+    let name = format!("{}-{}", identity.platform, &key[..16]);
+    let dir = entry.dir.with_file_name(&name);
+    fs::create_dir(&dir).unwrap();
+    let receipt = Receipt { format: FORMAT.into(), key: key.clone(), identity, manifest: entry.receipt.manifest.clone() };
+    fs::write(dir.join(RECEIPT), serde_json::to_vec(&receipt).unwrap()).unwrap();
+    chmod(&dir.join(RECEIPT), 0o444);
+    chmod(&dir, 0o555);
+    let target = LeaseTarget { store: root.path().to_path_buf(), tool: "demo".into(), version: "1.0.0".into(), name: name.clone(), key };
+    let err = s.lease_entry(&target).map(|l| l.is_some()).unwrap_err();
+    assert_eq!((err.code, err.details[0]["reason"].as_str()), ("artifact_mismatch", Some("store_corrupted")), "{err:?}");
+    assert!(err.message.contains("its receipt is for another entry"), "{}", err.message);
+    assert!(!lease_file(&entry).exists(), "the installed entry is not leased");
+    assert!(!dir.with_file_name(entry_lease(&name)).exists());
+    cleanup(root);
+}
+
+#[test]
+fn a_lease_taken_and_dropped_while_the_collection_makes_the_lease_file_keeps_the_entry() {
+    // An aged, unreferenced entry no one ever leased: the collection makes its lease file. A
+    // command that leases the entry and lets go the moment that file appears must count as a use
+    // of it, so the look under the locks keeps the entry.
+    let (root, req, entry) = installed();
+    assert!(!lease_file(&entry).exists());
+    let (root_path, req_copy, leases) = (root.path().to_path_buf(), req.clone(), Arc::new(AtomicUsize::new(0)));
+    let leases_in_hook = leases.clone();
+    let hook: Hook = Arc::new(move |point| {
+        if point == Point::LeaseMade {
+            drop(store(&root_path).lease(&req_copy, Check::Lookup).unwrap().unwrap());
+            leases_in_hook.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let mut s = hooked(root.path(), hook);
+    s.entry_times = Some(SystemTime::now() - Duration::from_secs(30 * DAY));
+    assert_eq!(kept(&collect(&s, &std::collections::BTreeSet::new(), false)), [Keep::Recent]);
+    assert_eq!(leases.load(Ordering::SeqCst), 1, "the collection made the lease file");
+    assert_eq!(store(root.path()).verify(&req).unwrap().as_ref(), Some(&entry));
+    cleanup(root);
+}
+
+#[test]
+fn a_lease_target_names_its_store_by_an_absolute_path() {
+    // Made by a command whose store root is relative (a relative STACK_DATA_DIR), the target
+    // must still name the same store for a supervisor running in `/`.
+    let (root, req, entry) = installed();
+    let cwd = std::env::current_dir().unwrap();
+    let relative = pathdiff_relative(root.path(), &cwd);
+    assert!(relative.is_relative());
+    let target = store(&relative).lease_target(&entry);
+    assert!(target.store.is_absolute(), "{}", target.store.display());
+    assert_eq!(target.store, cwd.join(&relative).components().collect::<PathBuf>());
+    assert!(store(&target.store).lease_entry(&target).unwrap().is_some());
+    // A target naming a relative store is refused, whatever it resolves to here.
+    let mut relative_target = target.clone();
+    relative_target.store = relative.clone();
+    let err = store(&relative).lease_entry(&relative_target).map(|l| l.is_some()).unwrap_err();
+    assert_eq!(err.code, "store_refused", "{err:?}");
+    let _ = req;
+    cleanup(root);
+}
+
+/// `path` relative to `base`, through `..` as far as needed.
+fn pathdiff_relative(path: &Path, base: &Path) -> PathBuf {
+    let (path, base): (Vec<_>, Vec<_>) = (path.components().collect(), base.components().collect());
+    let common = path.iter().zip(&base).take_while(|(a, b)| a == b).count();
+    let mut out = PathBuf::new();
+    for _ in common..base.len() {
+        out.push("..");
+    }
+    for c in &path[common..] {
+        out.push(c);
+    }
+    out
 }

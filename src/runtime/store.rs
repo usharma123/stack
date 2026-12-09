@@ -57,7 +57,10 @@
 //!   ([`Store::lease`]): the lease file beside it, locked shared, touched at most once every
 //!   [`TOUCH_EVERY`]. [`Store::collect`] removes only an entry that no checkout's lock
 //!   references, that no one has used for [`UNUSED`], and whose lease and lock it can both take
-//!   exclusively without waiting, looking again at its age under both.
+//!   exclusively without waiting, looking again at its age under both. A process that runs no
+//!   lock row itself (the supervisor of a service) leases an entry it was told about by name and
+//!   key ([`Store::lease_entry`]), with the same checks; its lease files are opened close-on-exec,
+//!   so the services it starts do not inherit them.
 //!
 //! **Threat model.** The store defends against untrusted archive contents and download bytes,
 //! crashes and kills at any point, concurrent cooperating Stack processes, and damage or oddities
@@ -135,6 +138,10 @@ const ENTRY_LOCK: &str = ".lock-";
 /// The prefix of an entry's lease file, beside it: `.lease-<platform>-<key16>`, at most
 /// 7 + 128 + 17 = 152 bytes.
 const ENTRY_LEASE: &str = ".lease-";
+/// The prefix of the temporary name a collection makes a missing lease file under before renaming
+/// it into place (see [`Store::open_lease_for_collection`]). One a killed collection leaves is an
+/// empty file, never read; nothing removes it.
+const LEASING: &str = ".leasing-";
 /// How long an entry no one has used (published, or its lease taken) stays before
 /// [`Store::collect`] may remove it: 14 days, as long as `stack gc` keeps an unused Postgres
 /// template (`pgtemplate::UNUSED`).
@@ -328,6 +335,22 @@ pub(crate) struct Lease {
     _file: fs::File,
 }
 
+/// An entry named by where it is and its full key, for a process told about it rather than given
+/// its lock row: a supervised service's spec carries one for every entry the service runs from,
+/// and the supervisor leases each ([`Store::lease_entry`]) for as long as the service runs. Made
+/// from an entry found by a lookup ([`Store::lease_target`]).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub(crate) struct LeaseTarget {
+    /// The store's root, absolute.
+    pub store: PathBuf,
+    pub tool: String,
+    pub version: String,
+    /// `<platform>-<key16>`.
+    pub name: String,
+    /// The full key, as the entry's receipt records it.
+    pub key: String,
+}
+
 /// What [`Store::collect`] is given and asked to do.
 #[derive(Debug, Clone)]
 pub(crate) struct Collect<'a> {
@@ -513,6 +536,76 @@ impl Store {
         #[cfg(test)]
         self.at(tests::Point::Leased);
         Ok(self.check(&plan, check, false)?.map(|entry| (entry, Lease { _file: file })))
+    }
+
+    /// Where `entry` (found in this store) is, for [`Store::lease_entry`]. The store's root is
+    /// recorded absolute (resolved against the working directory, links kept), so a process
+    /// running elsewhere (a supervisor runs in `/`) reads it as the same store.
+    pub(crate) fn lease_target(&self, entry: &Entry) -> LeaseTarget {
+        let identity = &entry.receipt.identity;
+        LeaseTarget {
+            store: std::path::absolute(&self.root).map_or_else(|_| self.root.clone(), |p| p.components().collect()),
+            tool: identity.tool.clone(),
+            version: identity.version.clone(),
+            name: entry.dir.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+            key: entry.receipt.key.clone(),
+        }
+    }
+
+    /// [`Store::lease`] with [`Check::Lookup`] for the entry `target` names, without its lock
+    /// row: the lease alone, or `None` when the entry is not there (and then nothing is held or
+    /// made). `target` comes from a file another process wrote (a service's spec), so it is
+    /// checked as a request is: its names must be plain store components naming an entry of
+    /// this store, and its key the one the entry's name starts with. The entry's receipt, read
+    /// first, gives the request; it must be for `target`'s key, tool and version, and the entry
+    /// that request is planned to (artifacts in canonical order) must be `target`'s, by full key
+    /// and name, before any lease file is opened. The lease then looks the entry up again under the lease
+    /// as [`Store::lease`] does: every store directory real, the entry sealed, its receipt for
+    /// that request. Anything else is `artifact_mismatch` (`store_corrupted`) or `store_refused`.
+    pub(crate) fn lease_entry(&self, target: &LeaseTarget) -> Result<Option<Lease>> {
+        let LeaseTarget { store, tool, version, name, key } = target;
+        let refused = |why: &str| StackError::new("store_refused", format!("cannot lease the store entry {tool}/{version}/{name}: {why}"));
+        if !store.is_absolute() {
+            return Err(refused(&format!("its store {} is not an absolute path", store.display())));
+        }
+        if store.components().collect::<PathBuf>() != self.root {
+            return Err(refused(&format!("it is in the store at {}, not this one at {}", store.display(), self.root.display())));
+        }
+        if !component(tool) || !component(version) || RESERVED.iter().any(|r| tool.eq_ignore_ascii_case(r)) {
+            return Err(refused("its tool or version is not a plain store name"));
+        }
+        let hex = key.len() == 64 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        if !entry_name(name) || !hex || !name.ends_with(&format!("-{}", &key[..16])) {
+            return Err(refused("its name is not an entry's name for its key"));
+        }
+        if !self.real_dirs(&[tool, version])? {
+            return Ok(None);
+        }
+        let dir = self.root.join(tool).join(version).join(name);
+        let corrupted = |why: &str| corrupted_at(tool, version, &dir, why);
+        let missing = || matches!(fs::symlink_metadata(&dir), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+        match fs::symlink_metadata(&dir) {
+            Ok(meta) if !meta.is_dir() => return Err(corrupted("it is not a directory")),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(io_error(dir.display(), e)),
+        }
+        let receipt = match read_receipt(&dir.join(RECEIPT)) {
+            Ok(receipt) => receipt,
+            Err(_) if missing() => return Ok(None),
+            Err(why) => return Err(corrupted(&format!("its receipt {why}"))),
+        };
+        let identity = receipt.identity;
+        let req = Request { tool: identity.tool, version: identity.version, platform: identity.platform, bin: identity.bin, artifacts: identity.artifacts };
+        // The entry the receipt's request leads to, as `Store::lease` will plan it (artifacts in
+        // canonical order): it must be the one `target` names, by full key and name, before any
+        // lease file is opened. A receipt hashed in another order names another entry.
+        let foreign = || corrupted("its receipt is for another entry");
+        let plan = self.plan(&req).map_err(|_| foreign())?;
+        if receipt.format != FORMAT || receipt.key != *key || plan.key != *key || req.tool != *tool || req.version != *version || plan.dir != dir {
+            return Err(foreign());
+        }
+        Ok(self.lease(&req, Check::Lookup)?.map(|(_, lease)| lease))
     }
 
     #[cfg(not(test))]
@@ -970,7 +1063,7 @@ impl Store {
         #[cfg(test)]
         self.at(tests::Point::Scanned);
         let lease_path = parent.join(entry_lease(&entry.name));
-        let lease = open_lease_for_collection(&lease_path)?;
+        let lease = self.open_lease_for_collection(&lease_path)?;
         #[cfg(test)]
         self.at(tests::Point::Opened);
         if !try_exclusive(&lease, &lease_path)? {
@@ -1030,6 +1123,75 @@ impl Store {
         }
         Ok(())
     }
+
+    /// Opens the lease file at `path` for [`Store::collect`], as [`open_lock`] would. One the
+    /// collection makes itself appears already dated [`SystemTime::UNIX_EPOCH`]: it is made under
+    /// a hidden temporary name beside it (`.leasing-<pid>-<random>`), dated, then renamed to
+    /// `path` without replacing a file another process made meanwhile. Its birth is no use of the
+    /// entry, so the look under the locks must not read it as one; and a command leasing the
+    /// entry from the moment the file is there finds it stale and touches it, which that look
+    /// does see. (Dated after it appeared, a command could lease the entry and let go in
+    /// between, find the file fresh, skip its touch, and have its use erased by the dating.)
+    fn open_lease_for_collection(&self, path: &Path) -> Result<fs::File> {
+        match fs::symlink_metadata(path) {
+            Ok(_) => return open_lock(path),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io_error(path.display(), e)),
+        }
+        let parent = path.parent().unwrap_or(Path::new("."));
+        let failed = |e: std::io::Error| io_error(path.display(), e);
+        let (file, temp) = tempfile::Builder::new()
+            .prefix(&format!("{LEASING}{}-", std::process::id()))
+            .rand_bytes(RANDOM_LEN)
+            .tempfile_in(parent)
+            .and_then(|t| t.keep().map_err(|e| e.error))
+            .map_err(failed)?;
+        let made = (|| {
+            file.set_permissions(fs::Permissions::from_mode(0o644))?;
+            file.set_modified(SystemTime::UNIX_EPOCH)?;
+            drop(file);
+            rename_no_replace(&temp, path)
+        })();
+        match made {
+            Ok(()) => {}
+            // Made by another process (a command leasing the entry) since it was looked for.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = fs::remove_file(&temp);
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&temp);
+                return Err(failed(e));
+            }
+        }
+        #[cfg(test)]
+        self.at(tests::Point::LeaseMade);
+        open_lock(path)
+    }
+}
+
+/// Renames `from` to `to` unless something is at `to` (`AlreadyExists` then), in one step:
+/// `renamex_np(RENAME_EXCL)` on macOS, `renameat2(RENAME_NOREPLACE)` on Linux. A Linux
+/// filesystem without that flag gets a hard link and the removal of `from`, which also never
+/// replaces `to`; for that instant the file has two names, and a command opening it then is
+/// refused once (see [`open_lock`]) rather than ever losing a use.
+fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput));
+    let (cfrom, cto) = (c(from)?, c(to)?);
+    #[cfg(target_os = "macos")]
+    // SAFETY: two valid NUL-terminated paths.
+    let done = unsafe { libc::renamex_np(cfrom.as_ptr(), cto.as_ptr(), libc::RENAME_EXCL) } == 0;
+    #[cfg(target_os = "linux")]
+    // SAFETY: two valid NUL-terminated paths, relative to the working directory.
+    let done = unsafe { libc::syscall(libc::SYS_renameat2, libc::AT_FDCWD, cfrom.as_ptr(), libc::AT_FDCWD, cto.as_ptr(), libc::RENAME_NOREPLACE) } == 0;
+    if done {
+        return Ok(());
+    }
+    let e = std::io::Error::last_os_error();
+    if !matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP)) {
+        return Err(e);
+    }
+    fs::hard_link(from, to)?;
+    fs::remove_file(from)
 }
 
 /// Touches the lease file `file` if it was last touched more than [`TOUCH_EVERY`] before
@@ -1045,32 +1207,6 @@ fn touch(file: &fs::File, now: impl Fn() -> SystemTime) -> std::io::Result<()> {
         file.set_modified(now())?;
     }
     Ok(())
-}
-
-/// Opens the lease file at `path` for [`Store::collect`], as [`open_lock`] would. One the
-/// collection makes itself is dated [`SystemTime::UNIX_EPOCH`] at once, before it is locked:
-/// its birth is no use of the entry, so the look under the locks must not read it as one, and a
-/// command leasing the entry from then on finds it stale and touches it, which that look does
-/// see.
-fn open_lease_for_collection(path: &Path) -> Result<fs::File> {
-    let made = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .mode(0o644)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path);
-    match made {
-        Ok(file) => {
-            file.set_modified(SystemTime::UNIX_EPOCH).map_err(|e| io_error(path.display(), e))?;
-            // Checked as `open_lock` checks a file it opens.
-            drop(file);
-            open_lock(path)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => open_lock(path),
-        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => Err(not_a_store_file(path)),
-        Err(e) => Err(io_error(path.display(), e)),
-    }
 }
 
 /// Locks `file` (the lock at `path`) exclusively if no one holds it; `false` if someone does.
@@ -1150,10 +1286,13 @@ fn entry(plan: &Plan, receipt: Receipt) -> Entry {
 }
 
 fn corrupted(plan: &Plan, why: &str) -> StackError {
-    let req = plan.req;
-    StackError::new("artifact_mismatch", format!("the store entry for {} {} at {} is not what was installed: {why}; nothing from it was used", req.tool, req.version, plan.dir.display()))
+    corrupted_at(&plan.req.tool, &plan.req.version, &plan.dir, why)
+}
+
+fn corrupted_at(tool: &str, version: &str, dir: &Path, why: &str) -> StackError {
+    StackError::new("artifact_mismatch", format!("the store entry for {tool} {version} at {} is not what was installed: {why}; nothing from it was used", dir.display()))
         .hint("remove the entry (it is read-only: make it writable first) and install again; if it changes again, find what writes to it")
-        .with_detail(json!({ "reason": "store_corrupted", "tool": req.tool, "version": req.version, "path": plan.dir }))
+        .with_detail(json!({ "reason": "store_corrupted", "tool": tool, "version": version, "path": dir }))
 }
 
 fn download_error(req: &Request, a: &Artifact, e: fetch::Error) -> StackError {
