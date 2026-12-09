@@ -101,6 +101,12 @@ Bundles may declare names (never values); the stack must list `fnox` in `[tools]
 may not be a service endpoint, an `[env]` key or a variable stack reserves. See
 [secret grants](secrets.md).
 
+`[env]` values are literal text. Only `{{bundle_dir}}` (in a bundle) and `{{project_root}}` (the
+checkout's root) are expanded; any other `{{`, `{%` or `{#` fails `stack compile` with
+`manifest_invalid`, and `$` is passed through as written, not expanded. Set a value that needs
+the shell in a task instead. `STACK_SESSION` and `STACK_COMMAND_MARK` are Stack's own and are
+refused in `[env]` (`invalid_env`).
+
 ## Services
 
 A service is a preset (`postgres`, `redis`, `cockroachdb`, `nats`, `spicedb`) or a command of
