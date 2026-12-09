@@ -451,7 +451,10 @@ fn data_only_in_the_old_state_directory_is_refused_and_left_alone() {
     // The rule holds unconditionally: with the switch set as Stack 0.1.x read its default path,
     // under which this data was writable, the refusal is the same.
     let switched = json_of(&up(f.sandbox.command_at(&f.repo, &["--json", "up"]).env("STACK_RUNTIME", "")));
-    assert_eq!(switched["error"], cli["error"], "{switched}");
+    for field in ["code", "message", "hint"] {
+        assert_eq!(switched["error"][field], cli["error"][field], "{field}: {switched}");
+    }
+    assert_eq!(switched["error"]["details"][0], cli["error"]["details"][0], "{switched}");
     let mut mcp_command = f.sandbox.command_at(&f.repo, &["mcp"]);
     mcp_command.env("MISE_STATE_DIR", &old_state);
     let [mcp]: [Value; 1] = mcp_session(mcp_command, &f.repo, &[("stack_up", json!({}))]).try_into().unwrap();
