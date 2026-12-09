@@ -105,6 +105,26 @@ impl Runtime {
     pub fn is_native(self) -> bool {
         self == Runtime::Native
     }
+
+    // TEMPORARY: the switch goes at the 0.2.0 cutover, with the default path.
+    /// The runtime a whole file runs on, read as `tests/runtime.rs` reads it:
+    /// `STACK_TEST_RUNTIME=native` is [`Runtime::Native`], unset or empty the default path.
+    pub fn from_test_env() -> Runtime {
+        match std::env::var("STACK_TEST_RUNTIME").as_deref() {
+            Err(_) | Ok("") => Runtime::Default,
+            Ok("native") => Runtime::Native,
+            Ok(other) => panic!("STACK_TEST_RUNTIME={other} is not a runtime; use `native` or leave it unset"),
+        }
+    }
+
+    /// The library's value for it, for a test that compiles in process
+    /// (`stack::project::compile_in`).
+    pub fn mode(self) -> stack::runtime::Mode {
+        match self {
+            Runtime::Default => stack::runtime::Mode::Default,
+            Runtime::Native => stack::runtime::Mode::Native,
+        }
+    }
 }
 
 /// `both_runtimes! { a, b }` runs each scenario `fn a(runtime: Runtime)` as two tests:
