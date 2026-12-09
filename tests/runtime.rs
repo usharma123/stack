@@ -6623,7 +6623,7 @@ fn postgres_pin(service: &str) -> sandbox::Tool {
 /// release without the files at `missing` (see [`postgres_pin`]).
 fn postgres_release_pin(service: &str, version: &str, requested: &str, missing: &[&str]) -> sandbox::Tool {
     let platform = sandbox::platform();
-    let payload = sandbox::Payload { format: sandbox::Format::TarGz, bytes: servers::postgres_archive_without(version, &platform, &python::python(), missing), bin: vec!["bin".into()], name: None };
+    let payload = sandbox::Payload { format: sandbox::Format::TarGz, bytes: servers::postgres_archive_without(version, &platform, python::python(), missing), bin: vec!["bin".into()], name: None };
     let url = format!("{STACK_BINARIES}/postgres-{version}/postgresql-{version}-{platform}.tar.gz");
     sandbox::Tool::service(service, "postgres", version, payload).requested(requested).published(&url, 1)
 }
@@ -6632,7 +6632,7 @@ fn postgres_release_pin(service: &str, version: &str, requested: &str, missing: 
 /// [`postgres_pin`]).
 fn valkey_pin(service: &str) -> sandbox::Tool {
     let platform = sandbox::platform();
-    let payload = sandbox::Payload { format: sandbox::Format::TarGz, bytes: servers::valkey_archive("8.1.12", &platform, &python::python()), bin: vec!["bin".into()], name: None };
+    let payload = sandbox::Payload { format: sandbox::Format::TarGz, bytes: servers::valkey_archive("8.1.12", &platform, python::python()), bin: vec!["bin".into()], name: None };
     let url = format!("{STACK_BINARIES}/valkey-8.1.12/valkey-8.1.12-{platform}.tar.gz");
     sandbox::Tool::service(service, "valkey", "8.1.12", payload).published(&url, 1)
 }

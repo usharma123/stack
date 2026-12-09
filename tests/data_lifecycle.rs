@@ -640,11 +640,11 @@ fn preset_releases() -> Vec<native::Tool> {
     let (platform, python) = (native::platform(), python::python());
     let at = "https://github.com/usharma123/stack-binaries/releases/download";
     let tar = |bytes| native::Payload { format: native::Format::TarGz, bytes, bin: vec!["bin".into()], name: None };
-    let postgres = |v: &str| native::Tool::service("db", "postgres", v, tar(servers::postgres_archive(v, &platform, &python))).published(&format!("{at}/postgres-{v}/postgresql-{v}-{platform}.tar.gz"), 1);
+    let postgres = |v: &str| native::Tool::service("db", "postgres", v, tar(servers::postgres_archive(v, &platform, python))).published(&format!("{at}/postgres-{v}/postgresql-{v}-{platform}.tar.gz"), 1);
     vec![
         postgres("17.11"),
         postgres("18.1"),
-        native::Tool::service("cache", "valkey", "8.1.12", tar(servers::valkey_archive("8.1.12", &platform, &python))).published(&format!("{at}/valkey-8.1.12/valkey-8.1.12-{platform}.tar.gz"), 1),
+        native::Tool::service("cache", "valkey", "8.1.12", tar(servers::valkey_archive("8.1.12", &platform, python))).published(&format!("{at}/valkey-8.1.12/valkey-8.1.12-{platform}.tar.gz"), 1),
     ]
 }
 
