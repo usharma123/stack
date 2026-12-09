@@ -270,7 +270,7 @@ fn what_the_native_runtime_cannot_honour_is_refused_before_resolving() {
         ("[tools]\n\"npm:prettier\" = \"3\"\n", "tool_unsupported"),
         ("[tools]\nruby = \"3.4\"\n", "tool_unsupported"),
         ("[tools]\npython = \"ref:main\"\n", "invalid_tool"),
-        ("[services.db]\npreset = \"postgres\"\n", "tool_unsupported"),
+        ("[services.cache]\npreset = \"redis\"\nversion = \"7.4.7\"\n", "version_unavailable"),
         ("[env]\nX = \"{{ config_root }}\"\n", "manifest_invalid"),
         ("[tools]\nt = { version = \"1\", github = \"a/b\" }\n", "invalid_tool"),
     ] {
@@ -445,4 +445,224 @@ fn a_linux_machine_whose_c_library_cannot_be_told_is_lock_outdated_naming_both_k
     let local = Checkout::new("[tools]\nsh = \"system\"\n");
     local.run(Mode::UseLock, true, &Recorded::offline(), &linux()).unwrap();
     local.run(Mode::Frozen, true, &Recorded::offline(), &unknown).unwrap();
+}
+
+// ---- postgres and redis (Valkey) from stack-binaries ----
+
+fn redis(version: Option<&str>) -> String {
+    let version = version.map(|v| format!("version = \"{v}\"\n")).unwrap_or_default();
+    format!("[services.cache]\npreset = \"redis\"\n{version}")
+}
+
+fn notice(r: &Report) -> Vec<&String> {
+    r.warnings.iter().filter(|w| w.contains("the redis preset runs Valkey")).collect()
+}
+
+#[test]
+fn the_redis_preset_runs_valkey_8_1_for_no_version_latest_7_and_8() {
+    for (version, requested) in [(None, "latest"), (Some("latest"), "latest"), (Some("7"), "7"), (Some("8"), "8")] {
+        let c = Checkout::new(&redis(version));
+        let fetch = Recorded::load();
+        let r = c.run(Mode::UseLock, true, &fetch, &linux()).unwrap();
+        let lock = v4::parse(&c.lock()).unwrap();
+        let pin = &lock.services[0];
+        assert_eq!((pin.name.as_str(), pin.tool.as_deref(), pin.requested.as_str(), pin.resolved.as_str()), ("cache", Some("valkey"), requested, "8.1.12"), "{version:?}");
+        assert_eq!(pin.targets.len(), 3);
+        assert_eq!(r.versions[0].tool.as_deref(), Some("valkey"));
+        assert!(!fetch.asked("releases/latest"), "{:?}", fetch.log.borrow());
+        // Locked operations agree, offline.
+        c.run(Mode::Frozen, true, &Recorded::offline(), &linux()).unwrap();
+    }
+}
+
+#[test]
+fn a_redis_version_other_than_7_8_or_latest_is_refused_before_resolving() {
+    let offline = Recorded::offline();
+    for version in ["7.4.7", "8.0.2", "8.1.12", "8.12.1", "7.2", "8.1", "6", "9", "7.0", "", " 7", "v8", "redis-7"] {
+        let c = Checkout::new(&redis(Some(version)));
+        for (mode, write) in [(Mode::UseLock, true), (Mode::Update, true), (project::inspect_mode(&c.root), false)] {
+            let e = c.run(mode, write, &offline, &linux()).unwrap_err();
+            assert_eq!(e.code, "version_unavailable", "{version:?} {mode:?}: {e:?}");
+            assert!(e.message.contains(&format!("version = {version:?} is not available")), "{}", e.message);
+            let hint = e.hint.as_deref().unwrap();
+            assert!(hint.contains("Valkey 8.1.x") && hint.contains("\"7\", \"8\", \"latest\" or no version"), "{hint}");
+            assert!(!hint.contains("migrate"), "names no command that does not exist: {hint}");
+            assert_eq!(e.details[0]["requested"], version);
+        }
+        assert!(!c.root.join(LOCK_FILE).exists());
+    }
+    assert!(offline.log.borrow().is_empty());
+    assert!(!crate::error::lookup("version_unavailable").unwrap().retryable);
+}
+
+#[test]
+fn the_valkey_notice_is_given_once_by_a_writing_compile_and_kept_outside_the_checkout() {
+    let c = Checkout::new(&redis(Some("7")));
+    let marker = c.base.join("state/notices").join(format!("{}.json", crate::state::project_key(&c.root)));
+    // `inspect` never gives it nor records it.
+    let r = c.run(project::inspect_mode(&c.root), false, &Recorded::offline(), &linux()).unwrap();
+    assert!(notice(&r).is_empty() && !marker.exists());
+    let r = c.run(Mode::UseLock, true, &Recorded::load(), &linux()).unwrap();
+    let given = notice(&r);
+    assert_eq!(given.len(), 1, "{:?}", r.warnings);
+    assert!(given[0].starts_with("services.cache: the redis preset runs Valkey 8.1.x (BSD-3-Clause)"), "{}", given[0]);
+    assert!(fs::read_to_string(&marker).unwrap().contains("\"valkey_redis\": true"));
+    let mut files: Vec<String> = fs::read_dir(&c.root).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    files.sort();
+    assert_eq!(files, ["stack.lock", "stack.toml"], "nothing recorded in the checkout");
+    // Never again: not by a later compile, an update, a locked compile or inspect.
+    let offline = Recorded::offline();
+    for (mode, write) in [(Mode::UseLock, true), (Mode::Frozen, true), (project::inspect_mode(&c.root), false)] {
+        assert!(notice(&c.run(mode, write, &offline, &linux()).unwrap()).is_empty(), "{mode:?}");
+    }
+    assert!(notice(&c.run(Mode::Update, true, &Recorded::load(), &linux()).unwrap()).is_empty());
+}
+
+#[test]
+fn a_locked_compile_neither_gives_nor_records_the_valkey_notice() {
+    let c = Checkout::new(&redis(None));
+    c.run(Mode::UseLock, true, &Recorded::load(), &linux()).unwrap();
+    let marker = c.base.join("state/notices").join(format!("{}.json", crate::state::project_key(&c.root)));
+    fs::remove_file(&marker).unwrap();
+    let r = c.run(Mode::Frozen, true, &Recorded::offline(), &linux()).unwrap();
+    assert!(notice(&r).is_empty() && !marker.exists());
+    // A compile that fails records nothing.
+    fs::write(c.root.join("stack.toml"), redis(Some("6"))).unwrap();
+    c.run(Mode::UseLock, true, &Recorded::offline(), &linux()).unwrap_err();
+    assert!(!marker.exists());
+}
+
+#[test]
+fn postgres_locks_the_release_stack_binaries_publishes() {
+    for requested in ["17", "17.12", "latest"] {
+        let c = Checkout::new(&format!("[services.db]\npreset = \"postgres\"\nversion = \"{requested}\"\n"));
+        let r = c.run(Mode::UseLock, true, &Recorded::load(), &linux()).unwrap();
+        let pin = &v4::parse(&c.lock()).unwrap().services[0];
+        assert_eq!((pin.tool.as_deref(), pin.resolved.as_str()), (Some("postgres"), "17.12"), "{requested}");
+        assert!(notice(&r).is_empty());
+    }
+    // A release it does not publish fails, and writes nothing.
+    for requested in ["17.6", "16"] {
+        let c = Checkout::new(&format!("[services.db]\npreset = \"postgres\"\nversion = \"{requested}\"\n"));
+        let e = c.run(Mode::UseLock, true, &Recorded::load(), &linux()).unwrap_err();
+        assert_eq!(e.code, "resolve_failed", "{requested}: {e:?}");
+        assert!(!c.root.join(LOCK_FILE).exists());
+    }
+}
+
+/// A version 3 lock with a local bundle, jq, and postgres and redis pinned at releases from
+/// before Stack built its own.
+fn v3_services(manifest_postgres: &str, pinned_postgres: &str) -> Checkout {
+    let c = Checkout::new(&format!(
+        "[[use]]\nbundle = \"path:../b\"\n\n[tools]\njq = \"1.8\"\n\n[services.db]\npreset = \"postgres\"\nversion = \"{manifest_postgres}\"\n\n[services.cache]\npreset = \"redis\"\nversion = \"7\"\n"
+    ));
+    let bundle = c.base.join("b");
+    fs::create_dir_all(&bundle).unwrap();
+    fs::write(bundle.join("bundle.toml"), "[bundle]\nname = \"b\"\n").unwrap();
+    c.write_lock(&format!(
+        "version = 3\n\n[[bundle]]\nsource = \"path:../b\"\nname = \"b\"\ncontent_hash = \"{}\"\n\n[[tool]]\nname = \"jq\"\nrequested = \"1.8\"\nresolved = \"1.8.2\"\n\n[[service]]\nname = \"cache\"\ntool = \"redis\"\nrequested = \"7\"\nresolved = \"7.4.7\"\n\n[[service]]\nname = \"db\"\ntool = \"postgres\"\nrequested = \"{manifest_postgres}\"\nresolved = \"{pinned_postgres}\"\n",
+        bundle_hash(&c)
+    ));
+    c
+}
+
+#[test]
+fn migration_relocks_postgres_and_redis_to_stack_binaries_and_reports_the_move() {
+    let c = v3_services("17", "17.6");
+    let r = c.run(Mode::UseLock, true, &Recorded::load(), &linux()).unwrap();
+    let lock = v4::parse(&c.lock()).unwrap();
+    assert_eq!(lock.bundles.len(), 1, "bundle pins are kept");
+    assert_eq!((lock.tools[0].name.as_str(), lock.tools[0].resolved.as_str()), ("jq", "1.8.2"), "an unchanged tool keeps its release");
+    let pins: Vec<(&str, Option<&str>, &str, &str)> = lock.services.iter().map(|p| (p.name.as_str(), p.tool.as_deref(), p.requested.as_str(), p.resolved.as_str())).collect();
+    assert_eq!(pins, [("cache", Some("valkey"), "7", "8.1.12"), ("db", Some("postgres"), "17", "17.12")]);
+    let moved = |name: &str| r.versions.iter().find(|v| v.name == name).and_then(|v| v.moved_from.clone());
+    assert_eq!((moved("cache").as_deref(), moved("db").as_deref(), moved("jq")), (Some("7.4.7"), Some("17.6"), None));
+    let warned: Vec<&String> = r.warnings.iter().filter(|w| w.contains("from another source")).collect();
+    assert_eq!(warned.len(), 2, "{:?}", r.warnings);
+    assert!(warned.contains(&&"services.db: stack.lock version 3 pinned postgres 17.6 from another source; locked Stack's own build of postgres 17.12 instead".to_string()), "{warned:?}");
+    assert!(warned.contains(&&"services.cache: stack.lock version 3 pinned redis 7.4.7 from another source; locked Stack's own build of valkey 8.1.12 instead".to_string()), "{warned:?}");
+    // Migrated once: nothing moves again.
+    let again = c.run(Mode::UseLock, true, &Recorded::offline(), &linux()).unwrap();
+    assert!(!again.lock_changed && again.warnings.iter().all(|w| !w.contains("from another source")));
+}
+
+#[test]
+fn migration_still_fails_for_an_explicit_postgres_release_stack_binaries_does_not_publish() {
+    let c = v3_services("17.6", "17.6");
+    let before = c.lock();
+    let e = c.run(Mode::UseLock, true, &Recorded::load(), &linux()).unwrap_err();
+    assert_eq!(e.code, "resolve_failed", "{e:?}");
+    assert!(e.message.contains("postgres 17.6"), "{}", e.message);
+    assert_eq!(c.lock(), before);
+}
+
+// ---- review fixes: stack-binaries ----
+
+#[test]
+fn migration_reports_a_postgres_pin_rebuilt_from_stack_binaries_at_the_same_version() {
+    let c = v3_services("17", "17.12");
+    let r = c.run(Mode::UseLock, true, &Recorded::load(), &linux()).unwrap();
+    let db = r.versions.iter().find(|v| v.name == "db").unwrap();
+    assert_eq!((db.resolved.as_deref(), db.moved_from.as_deref()), (Some("17.12"), None));
+    assert!(
+        r.warnings.iter().any(|w| w == "services.db: stack.lock version 3 pinned postgres 17.12 from another source; locked Stack's own build of postgres 17.12 instead"),
+        "{:?}",
+        r.warnings
+    );
+}
+
+#[test]
+fn a_postgres_release_without_any_asset_is_an_error_not_a_row_without_targets() {
+    let c = Checkout::new("[services.db]\npreset = \"postgres\"\nversion = \"17\"\n");
+    let mut fetch = Recorded::load();
+    for platform in ["linux-arm64", "linux-x64", "macos-arm64"] {
+        let asset = format!("https://github.com/usharma123/stack-binaries/releases/download/postgres-17.12/postgresql-17.12-{platform}.tar.gz");
+        fetch = fetch.missing(&format!("{asset}.sha256")).missing(&asset);
+    }
+    let e = c.run(Mode::UseLock, true, &fetch, &linux()).unwrap_err();
+    assert_eq!(e.code, "resolve_failed", "{e:?}");
+    assert!(e.message.contains("postgres 17.12 has no build"), "{}", e.message);
+    assert!(!c.root.join(LOCK_FILE).exists());
+}
+
+#[test]
+fn a_lock_row_outside_what_its_request_selects_is_invalid() {
+    for (manifest, from, to) in [(redis(Some("8")), "8.1.12", "9.0.1"), (redis(None), "8.1.12", "8.1.12.1"), ("[services.db]\npreset = \"postgres\"\nversion = \"17\"\n".to_string(), "17.12", "17.12.1")] {
+        let c = Checkout::new(&manifest);
+        c.run(Mode::UseLock, true, &Recorded::load(), &linux()).unwrap();
+        // Consistent URLs throughout: only the release itself is wrong.
+        c.write_lock(&c.lock().replace(from, to));
+        let offline = Recorded::offline();
+        for (mode, write) in [(Mode::Frozen, true), (project::inspect_mode(&c.root), false), (Mode::UseLock, true)] {
+            let e = c.run(mode, write, &offline, &linux()).unwrap_err();
+            assert_eq!(e.code, "lock_invalid", "{to} {mode:?}: {e:?}");
+            assert!(e.message.contains(to), "{}", e.message);
+        }
+        assert!(offline.log.borrow().is_empty());
+        // `--update` replaces it.
+        c.run(Mode::Update, true, &Recorded::load(), &linux()).unwrap();
+        assert_eq!(v4::parse(&c.lock()).unwrap().services[0].resolved, from);
+    }
+}
+
+#[test]
+fn a_preset_version_is_checked_alike_by_every_mode() {
+    let offline = Recorded::offline();
+    for (preset, bad, good) in [("postgres", "prefix:17", "17"), ("postgres", "18beta1", "17"), ("postgres", "17.12.1", "17"), ("nats", "ref:main", "2.15"), ("redis", "8.1.12", "8")] {
+        let manifest = |v: &str| format!("[services.s]\npreset = \"{preset}\"\nversion = \"{v}\"\n");
+        let c = Checkout::new(&manifest(bad));
+        for (mode, write) in [(project::inspect_mode(&c.root), false), (Mode::UseLock, true), (Mode::Update, true)] {
+            let e = c.run(mode, write, &offline, &linux()).unwrap_err();
+            assert_eq!(e.code, "version_unavailable", "{preset} {bad:?} {mode:?}: {e:?}");
+            assert!(e.message.contains(&format!("version = {bad:?} is not available")), "{}", e.message);
+        }
+        // A locked compile, and inspect, of a project whose lock was made for a good version.
+        fs::write(c.root.join("stack.toml"), manifest(good)).unwrap();
+        c.run(Mode::UseLock, true, &Recorded::load(), &linux()).unwrap();
+        fs::write(c.root.join("stack.toml"), manifest(bad)).unwrap();
+        for (mode, write) in [(Mode::Frozen, true), (project::inspect_mode(&c.root), false)] {
+            assert_eq!(c.run(mode, write, &offline, &linux()).unwrap_err().code, "version_unavailable", "{preset} {bad:?} {mode:?}");
+        }
+    }
+    assert!(offline.log.borrow().is_empty());
 }

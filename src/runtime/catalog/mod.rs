@@ -10,11 +10,13 @@
 //! Recipes are pure functions of what [`Session`] fetched; every request goes through it, so
 //! tests replay recorded upstream responses (see `resolve`).
 //!
-//! Postgres and Redis are not here: Stack is to build those itself. Nor are fnox's skills: its
-//! release archives hold only the binary, and GitHub's generated source archives can be
-//! recompressed (changing their digest), so the skills are to come from an archive the publisher
-//! uploads to `usharma123/stack-binaries`, wired in a later change.
+//! PostgreSQL and Valkey (which the `redis` preset runs) are Stack's own builds, released from
+//! `usharma123/stack-binaries` (see `binaries`). fnox's skills are not here yet: its release
+//! archives hold only the binary, and GitHub's generated source archives can be recompressed
+//! (changing their digest), so the skills are to come from an archive the publisher uploads to
+//! `usharma123/stack-binaries`, wired in a later change.
 
+pub(crate) mod binaries;
 mod checksum;
 pub(crate) mod generic;
 mod github;
@@ -34,7 +36,7 @@ use version::Spec;
 pub(crate) const DEFAULT_PLATFORMS: [&str; 3] = ["macos-arm64", "linux-x64", "linux-arm64"];
 
 /// Every catalog name, tools then services.
-pub(crate) const NAMES: [&str; 12] = ["bun", "fnox", "go", "jq", "node", "pnpm", "python", "rust", "uv", "cockroach", "nats-server", "spicedb"];
+pub(crate) const NAMES: [&str; 14] = ["bun", "fnox", "go", "jq", "node", "pnpm", "python", "rust", "uv", "cockroach", "nats-server", "postgres", "spicedb", "valkey"];
 
 /// A tool Stack knows how to resolve.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,7 +52,9 @@ pub(crate) enum Recipe {
     Uv,
     Cockroach,
     Nats,
+    Postgres,
     Spicedb,
+    Valkey,
 }
 
 /// The catalog recipe called `name`.
@@ -67,7 +71,9 @@ pub(crate) fn find(name: &str) -> Option<Recipe> {
         "uv" => Recipe::Uv,
         "cockroach" => Recipe::Cockroach,
         "nats-server" => Recipe::Nats,
+        "postgres" => Recipe::Postgres,
         "spicedb" => Recipe::Spicedb,
+        "valkey" => Recipe::Valkey,
         _ => return None,
     })
 }
@@ -280,13 +286,15 @@ impl Recipe {
             Recipe::Uv => "uv",
             Recipe::Cockroach => "cockroach",
             Recipe::Nats => "nats-server",
+            Recipe::Postgres => "postgres",
             Recipe::Spicedb => "spicedb",
+            Recipe::Valkey => "valkey",
         }
     }
 
     /// Whether a `[[service]]` may run it.
     pub(crate) fn is_service(self) -> bool {
-        matches!(self, Recipe::Cockroach | Recipe::Nats | Recipe::Spicedb)
+        matches!(self, Recipe::Cockroach | Recipe::Nats | Recipe::Postgres | Recipe::Spicedb | Recipe::Valkey)
     }
 
     /// The platform keys a lock holds for `requested` platforms: the same, except that Bun
@@ -312,6 +320,8 @@ impl Recipe {
             Recipe::Rust => upstream::rust_release(spec, s),
             Recipe::Cockroach => upstream::cockroach_release(spec, s),
             Recipe::Fnox => github::fnox_release(spec, s),
+            Recipe::Postgres => binaries::postgres_release(spec, s),
+            Recipe::Valkey => binaries::valkey_release(spec, s),
             _ => github::release(self, spec, s),
         }
     }
@@ -345,6 +355,7 @@ impl Recipe {
             Recipe::Rust => upstream::rust_plan(release, p),
             Recipe::Cockroach => upstream::cockroach_plan(release, p),
             Recipe::Fnox => github::fnox_plan(release, p),
+            Recipe::Postgres | Recipe::Valkey => binaries::plan(self, release, p, platform),
             _ => github::plan(self, release, p),
         }
     }
@@ -355,7 +366,9 @@ impl Recipe {
 ///   the URL rebuilt from the repository, that tag and the asset expanded for the platform;
 /// - a Python pin's `tag` is its standalone build, and every target is that build's
 ///   `install_only` archive for the platform;
-/// - nothing else carries a tag.
+/// - nothing else carries a tag;
+/// - a PostgreSQL or Valkey pin resolves to a release of the published shape that its own
+///   request selects, and every target is that release's `stack-binaries` asset.
 pub(crate) fn check_pin(pin: &crate::runtime::lock::Pin) -> Result<(), String> {
     use crate::runtime::lock::Kind;
     match (pin.kind, &pin.spec, &pin.tag) {
@@ -365,6 +378,10 @@ pub(crate) fn check_pin(pin: &crate::runtime::lock::Pin) -> Result<(), String> {
             upstream::check_python_pin(pin, tag)
         }
         (_, _, Some(_)) => Err("only a github artifact or a python pin takes a tag".into()),
+        (_, None, None) => match find(pin.tool.as_deref().unwrap_or(&pin.name)) {
+            Some(recipe @ (Recipe::Postgres | Recipe::Valkey)) if !pin.is_local() => binaries::check_pin(recipe, pin),
+            _ => Ok(()),
+        },
         _ => Ok(()),
     }
 }
