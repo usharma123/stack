@@ -286,7 +286,19 @@ fn both_presets_compile_install_and_start_the_same_through_cli_and_mcp() {
     }
     let install = step(&cli[1], "install");
     assert_eq!(install["detail"]["installed"], json!(["valkey@8.1.12", "postgres@17.12"]), "{}", cli[1]);
-    assert!(install["detail"]["postgres_template"]["db"]["status"].is_string(), "native install warms the template: {}", cli[1]);
+    // Native install runs the template warm as the default path does. These stand-ins make no
+    // cluster, so the build is discarded where it would give copies their own identity (its
+    // `pg_control` missing) and the warm is skipped; a real template build and its reuse are
+    // covered only with real PostgreSQL binaries (later, against the published tarballs).
+    let warm = &install["detail"]["postgres_template"]["db"];
+    assert_eq!(warm["status"], "skipped", "{}", cli[1]);
+    let reason = warm["reason"].as_str().unwrap();
+    let build = reason
+        .strip_prefix("exit status 1: stack: the template build cannot be given its copies\\' own identity, so it was discarded: ")
+        .and_then(|r| r.strip_suffix("/data/global/pg_control: No such file or directory (os error 2)"))
+        .unwrap_or_else(|| panic!("{reason}"));
+    let builds = f.sandbox.state().join("templates/postgres");
+    assert!(Path::new(build).parent() == Some(builds.as_path()) && Path::new(build).file_name().unwrap().to_string_lossy().starts_with(".build-"), "{reason}");
     assert_eq!(outcome(&cli[2])["checks"], json!([["db", true, "instance"], ["cache", true, "instance"]]), "{}", cli[2]);
 
     for (root, data) in [(&f.repo, f.sandbox.work().join("data")), (&other, f.sandbox.work().join("data-mcp"))] {
@@ -307,8 +319,8 @@ fn both_presets_compile_install_and_start_the_same_through_cli_and_mcp() {
 }
 
 /// A running service holds a lease on its store entry, which only its supervisor can (the
-/// command that started it has exited), also after a restart through the CLI or MCP, so `stack
-/// gc` leaves the entry alone; `down` releases it. The spec names the entry by store and key.
+/// command that started it has exited), also after a restart through the CLI or MCP; `down`
+/// releases it. The spec names the entry by store and key.
 #[test]
 fn a_running_service_holds_its_store_entry_until_it_stops() {
     use fs2::FileExt;
@@ -348,10 +360,6 @@ fn a_running_service_holds_its_store_entry_until_it_stops() {
         let file = fs::File::open(f.lease_file(tool, version)).unwrap();
         assert!(file.try_lock_exclusive().is_err(), "{tool}: still held after the restart");
     }
-    let gc = f.ok(&["--json", "gc"]);
-    assert_eq!(gc["data"]["store"]["removed"], json!([]), "{gc}");
-    assert_eq!(f.sandbox.entries("postgres", "17.12").len() + f.sandbox.entries("valkey", "8.1.12").len(), 2);
-
     f.ok(&["--json", "down"]);
     for (tool, version) in [("postgres", "17.12"), ("valkey", "8.1.12")] {
         let file = fs::File::open(f.lease_file(tool, version)).unwrap();
@@ -528,12 +536,35 @@ fn snapshots_of_a_native_checkout_save_and_restore() {
     assert!(restored["ok"] == true, "{restored}");
     assert_eq!(fs::read(data.join("dump.rdb")).unwrap(), b"seeded");
 
+    // Through MCP the same, from data changed again since.
+    fs::write(data.join("dump.rdb"), b"changed again").unwrap();
     let [saved, restored]: [Value; 2] =
         f.mcp(&[("stack_snapshot_save", json!({ "name": "again", "force": true })), ("stack_snapshot_restore", json!({ "name": "seeded" }))]).try_into().unwrap();
     assert_eq!(saved["ok"], true, "{saved}");
     assert_eq!(restored["ok"], true, "{restored}");
     assert_eq!(fs::read(data.join("dump.rdb")).unwrap(), b"seeded");
     assert_eq!(fs::read_to_string(data.join(".stack-daemon-version")).unwrap(), "redis:valkey-8");
+
+    // `up --from-snapshot` restores a data directory that is gone (its marker kept) before the
+    // service starts, through the CLI and MCP, and leaves one that exists alone.
+    for (route, name) in [("cli", "seeded"), ("mcp", "again")] {
+        f.ok(&["--json", "down"]);
+        fs::remove_dir_all(&data).unwrap();
+        let up = if route == "cli" {
+            f.ok(&["--json", "up", "--from-snapshot", name])
+        } else {
+            let [up]: [Value; 1] = f.mcp(&[("stack_up", json!({ "from_snapshot": name }))]).try_into().unwrap();
+            up
+        };
+        assert_eq!(up["ok"], true, "{route}: {up}");
+        let restore = step(&up, "restore_snapshot");
+        assert_eq!(restore["detail"]["restored"].as_array().map(Vec::len), Some(1), "{route}: {up}");
+        let expected: &[u8] = if name == "seeded" { b"seeded" } else { b"changed again" };
+        assert_eq!(fs::read(data.join("dump.rdb")).unwrap(), expected, "{route}");
+    }
+    let up = f.ok(&["--json", "up", "--from-snapshot", "seeded"]);
+    assert_eq!(fs::read(data.join("dump.rdb")).unwrap(), b"changed again", "existing data is kept: {up}");
+    f.ok(&["--json", "down"]);
     f.sandbox.assert_untouched();
 }
 
@@ -778,5 +809,34 @@ fn a_data_directory_linked_into_the_old_state_directory_is_refused() {
     let expected = f.data_dir(&f.repo, "cache");
     assert!(up["error"]["hint"].as_str().unwrap().contains(&format!("'{}' resolves into the old provider's state directory", expected.display())), "{up}");
     assert_eq!(tree(&old_state), before, "nothing in the old state directory changed");
+    f.sandbox.assert_untouched();
+}
+
+/// `stack gc` keeps a store entry while the restarted service running from it holds its lease,
+/// and only for that: the one service using the entry is restarted, then nothing else keeps the
+/// entry (no lock references it, its lease file was last touched long ago, and it is unsealed,
+/// which counts as idle at once). Once the service is down, the same `gc` removes it.
+#[test]
+fn gc_keeps_an_entry_only_its_running_service_leases() {
+    let f = Fixture::new(vec![valkey("cache", "8.1.12", "8")], CACHE);
+    f.ok(&["--json", "up"]);
+    let restarted = f.ok(&["--json", "restart", "cache"]);
+    assert_eq!(restarted["data"]["restarted"], json!(["cache"]), "{restarted}");
+
+    let entry = f.sandbox.entries("valkey", "8.1.12")[0].clone();
+    fs::remove_file(f.repo.join("stack.lock")).unwrap();
+    let lease = f.lease_file("valkey", "8.1.12");
+    let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(400 * 24 * 3600);
+    fs::File::options().write(true).open(&lease).unwrap().set_modified(long_ago).unwrap();
+    fs::set_permissions(&entry, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+
+    let gc = f.ok(&["--json", "gc"]);
+    assert_eq!(gc["data"]["store"]["removed"], json!([]), "{gc}");
+    assert!(entry.is_dir(), "{gc}");
+
+    f.ok(&["--json", "down"]);
+    let name = format!("valkey/8.1.12/{}", entry.file_name().unwrap().to_string_lossy());
+    eventually("gc removes the entry once its service is down", || f.ok(&["--json", "gc"])["data"]["store"]["removed"] == json!([name.clone()]));
+    assert!(!entry.exists());
     f.sandbox.assert_untouched();
 }
