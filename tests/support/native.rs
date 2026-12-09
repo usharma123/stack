@@ -628,6 +628,40 @@ impl Sandbox {
         fs::write(dir.join("stack.lock"), self.lock()).unwrap();
     }
 
+    /// [`Sandbox::lock`] with every row listing `platforms` and built for each of them but the
+    /// `misses` (`(row, platform)`), recorded as misses: for a `[lock]` policy over several
+    /// platforms. Each target is a copy of this machine's under the other platform's name, as
+    /// is its URL where that names the platform (Stack's PostgreSQL and Valkey assets).
+    pub fn lock_covering(&self, platforms: &[&str], misses: &[(&str, &str)]) -> String {
+        let host = platform();
+        let mut lock: toml::Table = self.lock().parse().unwrap();
+        let mut listed = platforms.to_vec();
+        listed.sort();
+        for key in ["tool", "service"] {
+            for row in lock.get_mut(key).and_then(toml::Value::as_array_mut).into_iter().flatten() {
+                let row = row.as_table_mut().unwrap();
+                let name = row["name"].as_str().unwrap().to_string();
+                let built = row["target"][0].clone();
+                let targets = listed
+                    .iter()
+                    .filter(|p| !misses.contains(&(name.as_str(), **p)))
+                    .map(|p| {
+                        let mut target = built.clone();
+                        target["platform"] = toml::Value::from(*p);
+                        for artifact in target["artifact"].as_array_mut().unwrap() {
+                            let url = artifact["url"].as_str().unwrap().replace(&host, p);
+                            artifact["url"] = toml::Value::from(url);
+                        }
+                        target
+                    })
+                    .collect();
+                row.insert("platforms".into(), toml::Value::Array(listed.iter().map(|p| toml::Value::from(*p)).collect()));
+                row.insert("target".into(), toml::Value::Array(targets));
+            }
+        }
+        toml::to_string(&lock).unwrap()
+    }
+
     /// The CLI at `dir` on the native runtime, with a cleared environment: `PATH` is the
     /// sandbox's `bin`, `/usr/bin` and `/bin`; `HOME`, `STACK_STATE_DIR`, `STACK_CACHE_DIR` and
     /// `STACK_DATA_DIR` are the sandbox's; `NATIVE_WORK` and `REVIEW_FIXTURE` name the sandbox.

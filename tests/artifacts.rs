@@ -863,38 +863,9 @@ fn only_the_project_sets_the_artifact_policy() {
 
 // ---- Stack's own runtime ----------------------------------------------------------------------
 
-/// A version 4 lock pinning `tools`, each listing `platforms` and built for every one of them but
-/// those `misses` names (`(row, platform)`), which it records as misses. The sandbox builds this
-/// machine's target alone; each other is a copy of it under the other platform's name (and URL,
-/// where that names the platform, as Stack's PostgreSQL and Valkey assets do).
+/// A version 4 lock pinning `tools` over `platforms` (see `native::Sandbox::lock_covering`).
 fn lock_covering(tools: &[native::Tool], platforms: &[&str], misses: &[(&str, &str)]) -> String {
-    let host = native::platform();
-    let mut lock: Table = native::Sandbox::serving(tools.to_vec()).lock().parse().unwrap();
-    let mut listed: Vec<&str> = platforms.to_vec();
-    listed.sort();
-    for key in ["tool", "service"] {
-        for row in lock.get_mut(key).and_then(Value::as_array_mut).into_iter().flatten() {
-            let row = row.as_table_mut().unwrap();
-            let name = row["name"].as_str().unwrap().to_string();
-            let built = row["target"][0].clone();
-            let targets = listed
-                .iter()
-                .filter(|p| !misses.contains(&(name.as_str(), **p)))
-                .map(|p| {
-                    let mut target = built.clone();
-                    target["platform"] = Value::from(*p);
-                    for artifact in target["artifact"].as_array_mut().unwrap() {
-                        let url = artifact["url"].as_str().unwrap().replace(&host, p);
-                        artifact["url"] = Value::from(url);
-                    }
-                    target
-                })
-                .collect();
-            row.insert("platforms".into(), Value::Array(listed.iter().map(|p| Value::from(*p)).collect()));
-            row.insert("target".into(), Value::Array(targets));
-        }
-    }
-    toml::to_string(&lock).unwrap()
+    native::Sandbox::serving(tools.to_vec()).lock_covering(platforms, misses)
 }
 
 fn jq() -> native::Tool {
