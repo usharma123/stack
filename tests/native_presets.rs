@@ -546,3 +546,23 @@ fn a_relative_data_directory_still_runs_and_leases_the_store() {
     eventually("the lease is released once the service stopped", || file.try_lock_exclusive().is_ok());
     f.sandbox.assert_untouched();
 }
+
+/// `restart` leases the entries its services run from before it stops the old processes, so a
+/// service's setup, run between the stop and the new start, runs while they are leased: the
+/// setup here tries to take the lease exclusively, as `stack gc` would, and records whether it
+/// could.
+#[test]
+fn a_restart_keeps_the_entries_leased_while_the_old_service_is_down() {
+    const PROBE: &str = "import fcntl, glob, os\nw = os.environ['NATIVE_WORK']\nf = open(glob.glob(w + '/data/store/valkey/8.1.12/.lease-*')[0])\ntry:\n    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)\n    r = 'free'\nexcept OSError:\n    r = 'held'\nopen(w + '/setup.log', 'a').write(r + '\\n')\n";
+    let setup = format!("setup = \"'{}' \\\"$NATIVE_WORK/probe.py\\\"\"\n", python::python().display());
+    let f = Fixture::new(vec![valkey("cache", "8.1.12", "8")], &format!("{CACHE}{setup}"));
+    fs::write(f.sandbox.work().join("probe.py"), PROBE).unwrap();
+    f.ok(&["--json", "up"]);
+    let cli = f.ok(&["--json", "restart", "cache"]);
+    assert_eq!(cli["data"]["restarted"], json!(["cache"]), "{cli}");
+    let [mcp]: [Value; 1] = f.mcp(&[("stack_restart", json!({ "services": ["cache"] }))]).try_into().unwrap();
+    assert_eq!(mcp["data"]["restarted"], json!(["cache"]), "{mcp}");
+    let log = fs::read_to_string(f.sandbox.work().join("setup.log")).unwrap();
+    assert_eq!(log, "held\nheld\nheld\n", "up, then a restart through the CLI and through MCP");
+    f.sandbox.assert_untouched();
+}

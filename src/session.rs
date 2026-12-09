@@ -2728,6 +2728,17 @@ fn restart_within(ctx: &Ctx, services: &[String], changed_only: bool) -> Result<
         return Err(steps.fail("dependencies", e, false));
     }
 
+    // On the native runtime the entries the services run from are leased before the old
+    // processes (whose supervisor holds them) stop, and stay leased through the setups until
+    // the supervisor holds them again for the new ones, as `up` holds its install's.
+    let held = if ctx.native() {
+        match native::service_environment(ctx, &report) {
+            Ok(held) => Some(held),
+            Err(e) => return Err(steps.fail("stop", e, false)),
+        }
+    } else {
+        None
+    };
     // Confirm the old processes are gone before starting new ones on the same ports.
     steps.begin("stop");
     if let Err(e) = stop_and_wait(ctx, &names, Some(&session)) {
@@ -2758,6 +2769,7 @@ fn restart_within(ctx: &Ctx, services: &[String], changed_only: bool) -> Result<
         }
         return Err(steps.fail("start", with_readiness_unless_cancelled(ctx, &report, &names, start_error), true));
     }
+    drop(held);
     steps.ok("start", json!(names));
     steps.begin("verify");
     let (checks, _) = verify_launch(ctx, &report, "restart_verify").map_err(|(step, e)| steps.clone().fail(step, with_readiness(ctx, &report, &names, e), true))?;
