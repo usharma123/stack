@@ -735,6 +735,23 @@ struct Registry {
     version: u32,
     /// Link name to the exact target stack created it with.
     links: BTreeMap<String, PathBuf>,
+    /// Link name to the target a relink is about to point it at, recorded before the new link
+    /// is renamed into place: a link pointing at either its recorded or its pending target is
+    /// still stack's, so a relink interrupted after the rename never disowns it.
+    ///
+    /// Two limits: a relink interrupted by a Stack from before this field left no pending record,
+    /// so that link is still disowned; and an older Stack reading a registry that holds this
+    /// field (a relink is in flight) refuses it as malformed, linking and removing nothing, until
+    /// a newer sync completes and clears it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pending: BTreeMap<String, PathBuf>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests only: stop a sync right after its first relink's rename, before the registry is
+    /// updated, as a sync killed there would.
+    static STOP_AFTER_RELINK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 const REGISTRY_VERSION: u32 = 1;
@@ -784,16 +801,31 @@ pub fn sync(root: &Path, dir: &Path, discovery: &Discovery) -> SyncReport {
             return report;
         }
     };
+    // Whether the link at `name`, currently pointing at `current`, is stack's: it points where
+    // stack recorded, or where an interrupted relink was taking it.
+    let ours = |name: &str, current: Option<&PathBuf>| current.is_some() && (current == registry.links.get(name) || current == registry.pending.get(name));
     // Recorded before anything is linked, so an interrupted sync never leaves a link it made
-    // unowned. A record whose link does not appear is dropped on the next sync.
+    // unowned. A record whose link does not appear is dropped on the next sync. Each relink's
+    // new target is recorded as pending for the same reason.
     let mut planned = registry.links.clone();
+    let mut pending = BTreeMap::new();
     for (name, (_, target)) in &targets {
-        if matches!(std::fs::symlink_metadata(path.join(name)), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
-            planned.insert(name.clone(), target.clone());
+        let link = path.join(name);
+        match std::fs::symlink_metadata(&link) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                planned.insert(name.clone(), target.clone());
+            }
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let current = std::fs::read_link(&link).ok();
+                if ours(name, current.as_ref()) && current.as_ref() != Some(target) {
+                    pending.insert(name.clone(), target.clone());
+                }
+            }
+            _ => {}
         }
     }
-    if planned != registry.links {
-        if let Err(message) = write_registry(&path, &planned) {
+    if planned != registry.links || pending != registry.pending {
+        if let Err(message) = write_registry(&path, &planned, &pending) {
             report.warn("skills_failed", message);
             return report;
         }
@@ -817,18 +849,22 @@ pub fn sync(root: &Path, dir: &Path, discovery: &Discovery) -> SyncReport {
             Err(e) => report.warn("skills_failed", format!("cannot inspect {}: {e}", link.display())),
             Ok(meta) if meta.file_type().is_symlink() => {
                 let current = std::fs::read_link(&link).ok();
-                if current.as_ref() == recorded && recorded == Some(target) {
+                if ours(name, current.as_ref()) && current.as_ref() == Some(target) {
                     owned.insert(name.clone(), target.clone());
                     report.unchanged.push(name.clone());
-                } else if current.is_some() && current.as_ref() == recorded {
-                    match replace_link(&path, &link, recorded.expect("recorded"), target) {
+                } else if let Some(current) = current.filter(|c| ours(name, Some(c))) {
+                    match replace_link(&path, &link, &current, target) {
                         Ok(()) => {
                             owned.insert(name.clone(), target.clone());
                             report.linked.push(detail());
+                            #[cfg(test)]
+                            if STOP_AFTER_RELINK.with(std::cell::Cell::get) {
+                                return report;
+                            }
                         }
                         Err(why) => {
-                            if std::fs::read_link(&link).ok().as_ref() == recorded {
-                                owned.insert(name.clone(), recorded.expect("recorded").clone());
+                            if std::fs::read_link(&link).ok().as_ref() == Some(&current) {
+                                owned.insert(name.clone(), current.clone());
                             }
                             report.warn("skills_failed", format!("cannot relink {}: {why}", link.display()));
                         }
@@ -850,11 +886,14 @@ pub fn sync(root: &Path, dir: &Path, discovery: &Discovery) -> SyncReport {
     // Which release a link came from is not recorded, so one unsettled release defers every
     // removal until a sync that settles them all. A name two releases declare is settled.
     let unsettled = discovery.unsettled.join(", ");
-    for (name, recorded) in registry.links.iter().filter(|(n, _)| !targets.contains_key(*n)) {
+    for name in registry.links.keys().filter(|n| !targets.contains_key(*n)) {
         let link = path.join(name);
+        // What the link points at when that is stack's (recorded, or an interrupted relink's).
+        let current = std::fs::read_link(&link).ok().filter(|c| ours(name, Some(c)));
+        let recorded = current.as_ref().unwrap_or(&registry.links[name]);
         match std::fs::symlink_metadata(&link) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Ok(meta) if meta.file_type().is_symlink() && std::fs::read_link(&link).ok().as_ref() == Some(recorded) && !unsettled.is_empty() && !duplicates.contains(name) => {
+            Ok(meta) if meta.file_type().is_symlink() && current.is_some() && !unsettled.is_empty() && !duplicates.contains(name) => {
                 owned.insert(name.clone(), recorded.clone());
                 report.preserved.push(json!({
                     "name": name,
@@ -862,7 +901,7 @@ pub fn sync(root: &Path, dir: &Path, discovery: &Discovery) -> SyncReport {
                     "reason": format!("the skills of {unsettled} could not be established; stack's link stays until a sync establishes them"),
                 }));
             }
-            Ok(meta) if meta.file_type().is_symlink() && std::fs::read_link(&link).ok().as_ref() == Some(recorded) => {
+            Ok(meta) if meta.file_type().is_symlink() && current.is_some() => {
                 match std::fs::remove_file(&link) {
                     Ok(()) => report.pruned.push(json!({ "name": name, "target": recorded })),
                     Err(e) => {
@@ -879,8 +918,8 @@ pub fn sync(root: &Path, dir: &Path, discovery: &Discovery) -> SyncReport {
         }
     }
     registry.links = owned;
-    if registry.links != planned {
-        if let Err(message) = write_registry(&path, &registry.links) {
+    if registry.links != planned || !pending.is_empty() {
+        if let Err(message) = write_registry(&path, &registry.links, &BTreeMap::new()) {
             report.warn("skills_failed", message);
         }
     }
@@ -991,7 +1030,7 @@ fn read_registry(dir: &Path) -> std::result::Result<Registry, String> {
     let path = dir.join(REGISTRY);
     let refuse = |why: String| format!("{} {why}; nothing was linked or removed (move it aside to let stack start afresh)", path.display());
     match std::fs::symlink_metadata(&path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Registry { version: REGISTRY_VERSION, links: BTreeMap::new() }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Registry { version: REGISTRY_VERSION, links: BTreeMap::new(), pending: BTreeMap::new() }),
         Err(e) => return Err(refuse(format!("cannot be inspected: {e}"))),
         Ok(meta) if meta.file_type().is_symlink() => return Err(refuse("is a symbolic link".into())),
         Ok(meta) if !meta.is_file() => return Err(refuse("is not a regular file".into())),
@@ -1007,7 +1046,7 @@ fn read_registry(dir: &Path) -> std::result::Result<Registry, String> {
     if registry.version != REGISTRY_VERSION {
         return Err(refuse(format!("has unsupported version {}", registry.version)));
     }
-    if let Some(bad) = registry.links.keys().find(|n| !valid_name(n)) {
+    if let Some(bad) = registry.links.keys().chain(registry.pending.keys()).find(|n| !valid_name(n)) {
         return Err(refuse(format!("records an invalid link name {bad:?}")));
     }
     Ok(registry)
@@ -1015,16 +1054,16 @@ fn read_registry(dir: &Path) -> std::result::Result<Registry, String> {
 
 /// Replace the record atomically. Renaming over the path replaces whatever is there without
 /// following it, and `read_registry` already refused a link.
-fn write_registry(dir: &Path, links: &BTreeMap<String, PathBuf>) -> std::result::Result<(), String> {
+fn write_registry(dir: &Path, links: &BTreeMap<String, PathBuf>, pending: &BTreeMap<String, PathBuf>) -> std::result::Result<(), String> {
     let path = dir.join(REGISTRY);
     let fail = |e: std::io::Error| format!("cannot record stack's links in {}: {e}", path.display());
-    if links.is_empty() {
+    if links.is_empty() && pending.is_empty() {
         return match std::fs::remove_file(&path) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(fail(e)),
             _ => Ok(()),
         };
     }
-    let registry = Registry { version: REGISTRY_VERSION, links: links.clone() };
+    let registry = Registry { version: REGISTRY_VERSION, links: links.clone(), pending: pending.clone() };
     let mut body = serde_json::to_vec_pretty(&registry).expect("registry serializes");
     body.push(b'\n');
     let mut temp = tempfile::Builder::new().prefix(".stack-skills-").suffix(".tmp").tempfile_in(dir).map_err(fail)?;
@@ -1371,6 +1410,42 @@ mod tests {
         assert_eq!(names(&r.pruned), ["c"]);
         assert!(skills.join("a/mine").exists() && std::fs::read_link(skills.join("b")).is_ok());
         assert!(!skills.join(REGISTRY).exists(), "an empty record is removed");
+    }
+
+    #[test]
+    fn a_relink_interrupted_after_its_rename_keeps_the_link_stacks() {
+        let p = project();
+        let dir = Path::new("skills");
+        let link = p.root.join("skills/a");
+        let one = |target: &str| discovery(vec![available("t", "a", &p.store.join(target), "project")]);
+        sync(&p.root, dir, &one("a"));
+        // A pin change relinks a to b, and the sync stops right after the rename.
+        STOP_AFTER_RELINK.with(|s| s.set(true));
+        let r = sync(&p.root, dir, &one("b"));
+        STOP_AFTER_RELINK.with(|s| s.set(false));
+        assert_eq!(names(&r.linked), ["a"]);
+        assert_eq!(std::fs::read_link(&link).unwrap(), p.store.join("b"));
+        let left = read_registry(&p.root.join(dir)).unwrap();
+        assert_eq!((left.links.get("a"), left.pending.get("a")), (Some(&p.store.join("a")), Some(&p.store.join("b"))), "the new target was recorded first");
+        // The next sync finds the link at its pending target: still stack's, and recorded.
+        let r = sync(&p.root, dir, &one("b"));
+        assert_eq!(r.unchanged, ["a"], "{r:?}");
+        assert!(r.kept.is_empty(), "{r:?}");
+        let now = read_registry(&p.root.join(dir)).unwrap();
+        assert_eq!((now.links.get("a"), now.pending.is_empty()), (Some(&p.store.join("b")), true));
+        // So a later pin change follows it rather than leaving it dangling.
+        let r = sync(&p.root, dir, &one("c"));
+        assert_eq!(names(&r.linked), ["a"], "{r:?}");
+        assert_eq!(std::fs::read_link(&link).unwrap(), p.store.join("c"));
+
+        // Interrupted again, then the skill goes away with everything settled: pruned, not kept.
+        STOP_AFTER_RELINK.with(|s| s.set(true));
+        sync(&p.root, dir, &one("a"));
+        STOP_AFTER_RELINK.with(|s| s.set(false));
+        let r = sync(&p.root, dir, &discovery(vec![]));
+        assert_eq!(names(&r.pruned), ["a"], "{r:?}");
+        assert!(std::fs::symlink_metadata(&link).is_err());
+        assert!(!p.root.join(dir).join(REGISTRY).exists());
     }
 
     #[test]
