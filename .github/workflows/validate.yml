@@ -73,8 +73,14 @@ jobs:
         run: rustup toolchain install 1.93.1 --profile minimal --component clippy --target "$TARGET"
       # The compiled dependencies (never this crate's own output), keyed by runner, toolchain and
       # Cargo.lock. Only these jobs restore it: the build jobs compile the release from nothing.
+      # Test builds keep line tables (file:line backtraces) but no other debug info: smaller
+      # objects, faster links. Set per step because this job's env is the build jobs' too; the
+      # cache keys on CARGO* variables, so it sees the setting the test run builds with. The test
+      # profile inherits dev's; clippy emits no debug info.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         timeout-minutes: 5
+        env: &test-debug
+          CARGO_PROFILE_DEV_DEBUG: line-tables-only
       # This step has reached its timeout twice. Every apt command is bounded; only the network
       # phases (update, download) retry, under the image's own apt acquire settings (on x64 they
       # fail over between mirrors within seconds). Installing what was downloaded runs once.
@@ -122,6 +128,7 @@ jobs:
           echo "$RUNNER_TEMP/nextest" >> "$GITHUB_PATH"
       - run: cargo +1.93.1 nextest run --locked --all-targets --profile ci --no-tests=fail
         timeout-minutes: 15
+        env: *test-debug
   # The release binaries, one job per platform so that each consumer waits only for the binary it
   # takes: Services for its own platform's, package for all four. Each job is a one-row matrix and
   # runs the same steps (a YAML alias of build-linux-x64's).

@@ -532,12 +532,14 @@ const NAMESPACES = { if: "runner.os == 'Linux'", 'timeout-minutes': 10, env: { S
 ) }; // Real bind mounts and PID namespace visibility (Linux namespaces)
 // The steps only Linux legs run; every leg runs every other step of its job.
 const LINUX_ONLY = [MUSL, CLIPPY_MUSL, REGISTRY, XFS, NAMESPACES];
+// The checks job's test builds keep line tables only; never set for the release builds.
+const TEST_DEBUG = { CARGO_PROFILE_DEV_DEBUG: 'line-tables-only' };
 const STEPS = {
   checks: [
     CHECKOUT,
     SETUP_NODE,
     RUST_FOR_TARGET,
-    RUST_CACHE,
+    { ...RUST_CACHE, env: TEST_DEBUG },
     MUSL,
     { run: 'node --test tests/*.test.mjs', 'timeout-minutes': 5 },
     { run: 'cargo +1.93.1 clippy --locked --all-targets -- -D warnings', 'timeout-minutes': 15 },
@@ -553,7 +555,7 @@ const STEPS = {
       'tar -xzf "$RUNNER_TEMP/nextest.tgz" -C "$RUNNER_TEMP/nextest"',
       'echo "$RUNNER_TEMP/nextest" >> "$GITHUB_PATH"',
     ) }, // Install nextest
-    { run: 'cargo +1.93.1 nextest run --locked --all-targets --profile ci --no-tests=fail', 'timeout-minutes': 15 },
+    { run: 'cargo +1.93.1 nextest run --locked --all-targets --profile ci --no-tests=fail', 'timeout-minutes': 15, env: TEST_DEBUG },
   ],
   build: [
     CHECKOUT,
