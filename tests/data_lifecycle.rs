@@ -2,11 +2,12 @@
 //! init tasks' bodies itself, and a fake `psql` that reports the data directory the supervisor started the server with (as
 //! Postgres reports `-D`).
 //!
-//! The scenarios listed in `both_runtimes!` also run on Stack's own runtime (see
-//! `tests/support/native.rs`). The rest stay on the default path for now: they compose a
-//! `postgres` or `redis` preset run by this file's stand-in servers on the fake provider's
-//! `PATH`. Natively those presets run from Stack's store (`tests/native_presets.rs` covers
-//! them, snapshots included); these scenarios are not ported yet.
+//! Every scenario runs on both runtimes (`both_runtimes!`, see `tests/support/native.rs`).
+//! Natively the `postgres` and `redis` presets run from Stack's store: the same stand-in
+//! servers, packed as `usharma123/stack-binaries` publishes PostgreSQL 17.11 and Valkey 8.1.12
+//! (`tests/support/servers.rs`), served from loopback and pinned in the committed version 4
+//! `stack.lock`. With no provider to export it, an init task finds its data directory by asking
+//! the server (`$DB_DATA` is the provider's answer on the default path).
 #![cfg(unix)]
 
 use serde_json::{json, Value};
@@ -35,11 +36,11 @@ version = "17"
 init = ["migrate", "seed"]
 
 [tasks.migrate]
-run = 'echo "$DB_DATA migrate" >> "$REVIEW_FIXTURE/tasks.log"; echo migrate >> "$DB_DATA/applied"'
+run = 'D=${DB_DATA:-$(psql "$DATABASE_URL" -Atc "show data_directory")}; echo "$D migrate" >> "$REVIEW_FIXTURE/tasks.log"; echo migrate >> "$D/applied"'
 services = ["db"]
 
 [tasks.seed]
-run = 'test ! -f "$REVIEW_FIXTURE/fail-seed" || exit 4; echo "$DB_DATA seed" >> "$REVIEW_FIXTURE/tasks.log"; echo seed >> "$DB_DATA/applied"'
+run = 'D=${DB_DATA:-$(psql "$DATABASE_URL" -Atc "show data_directory")}; test ! -f "$REVIEW_FIXTURE/fail-seed" || exit 4; echo "$D seed" >> "$REVIEW_FIXTURE/tasks.log"; echo seed >> "$D/applied"'
 services = ["db"]
 "#;
 
@@ -52,6 +53,8 @@ struct Fixture {
     root: PathBuf,
     /// Each checkout's directory, by the name a test gives it (see `env_for`).
     roots: std::cell::RefCell<std::collections::HashMap<String, PathBuf>>,
+    /// Natively, the pins [`Fixture::write_stack`] last locked in each directory.
+    pins: std::cell::RefCell<std::collections::HashMap<PathBuf, String>>,
 }
 
 fn write_exe(path: &Path, text: &str) {
@@ -97,6 +100,27 @@ impl Fixture {
         }
     }
 
+    /// [`Fixture::on`] whose presets run: natively the sandbox serves PostgreSQL 17.11 and
+    /// Valkey 8.1.12 (the stand-in servers) and the committed stack.lock pins them.
+    fn with_presets(runtime: Runtime, stack: &str) -> Self {
+        Self::with_presets_in(runtime, stack, None)
+    }
+
+    /// [`Fixture::with_presets`], everything under `parent` when given (see [`Fixture::new_in`]).
+    fn with_presets_in(runtime: Runtime, stack: &str, parent: Option<&Path>) -> Self {
+        match runtime {
+            Runtime::Default => Self::new_in(stack, parent),
+            Runtime::Native => {
+                let sandbox = Sandbox::serving(preset_releases());
+                let root = sandbox.work().to_path_buf();
+                if let Some(parent) = parent {
+                    panic!("a native fixture cannot be put under {}: its sandbox is a temporary directory of its own", parent.display());
+                }
+                Self::finish(None, Some(sandbox), root, stack)
+            }
+        }
+    }
+
     /// As [`Fixture::new`], with everything (state, data, snapshots) under `parent` when given.
     fn new_in(stack: &str, parent: Option<&Path>) -> Self {
         let dir = match parent {
@@ -118,14 +142,43 @@ impl Fixture {
         fs::write(root.join("repo/stack.toml"), stack).unwrap();
         git(&root.join("repo"), &["init", "-q"]);
         git(&root.join("repo"), &["add", "stack.toml"]);
+        // Natively, the pins of the releases the sandbox serves, committed: compile, here and in
+        // every worktree, then reaches no network.
+        if sandbox.as_ref().is_some_and(|s| !s.tools().is_empty()) {
+            let mut pins = vec![("db", "17")];
+            if stack.contains("[services.cache]") {
+                pins.push(("cache", "8"));
+            }
+            fs::write(root.join("repo/stack.toml"), format!("{}{stack}", native::lock_table())).unwrap();
+            fs::write(root.join("repo/stack.lock"), lock_of(&pins)).unwrap();
+            git(&root.join("repo"), &["add", "stack.toml", "stack.lock"]);
+        }
         git(&root.join("repo"), &["commit", "-q", "-m", "stack"]);
-        let fixture = Self { _dir: dir, sandbox, root, roots: Default::default() };
+        let fixture = Self { _dir: dir, sandbox, root, roots: Default::default(), pins: Default::default() };
         fixture.env_for(&fixture.repo(), None);
         fixture
     }
 
     fn repo(&self) -> PathBuf {
         self.root.join("repo")
+    }
+
+    /// Write `dir`'s stack.toml. Natively, when `pins` (each preset service `text` composes,
+    /// as it requests it) changed, also its lock, then compile it (offline: everything is
+    /// pinned) to record its bundles; that compile's own result is not the question. Unchanged
+    /// pins keep the lock, so a stack that does not compile still meets its bundles recorded.
+    fn write_stack(&self, dir: &Path, text: &str, pins: &[(&str, &str)]) {
+        if self.sandbox.is_none() {
+            fs::write(dir.join("stack.toml"), text).unwrap();
+            return;
+        }
+        fs::write(dir.join("stack.toml"), format!("{}{text}", native::lock_table())).unwrap();
+        let lock = lock_of(pins);
+        if self.pins.borrow().get(dir) != Some(&lock) {
+            fs::write(dir.join("stack.lock"), &lock).unwrap();
+            let _ = self.command(dir, &["compile"]).output().unwrap();
+            self.pins.borrow_mut().insert(dir.to_path_buf(), lock);
+        }
     }
 
     /// Natively, nothing of the default path's ran or was written.
@@ -206,9 +259,8 @@ impl Fixture {
     }
 }
 
-#[test]
-fn init_runs_once_per_data_directory_and_resumes_after_a_failure() {
-    let f = Fixture::new(STACK);
+fn init_runs_once_per_data_directory_and_resumes_after_a_failure(runtime: Runtime) {
+    let f = Fixture::with_presets(runtime, STACK);
     let a = f.repo();
     f.ok(&a, &["compile"]);
     f.env_for(&a, Some("A"));
@@ -280,14 +332,13 @@ fn init_runs_once_per_data_directory_and_resumes_after_a_failure() {
 /// test; `STACK_SNAPSHOT_CLONE` names the path the copies must take (`clonefile` on APFS,
 /// `reflink` on XFS with reflink=1 or Btrfs, `copy` elsewhere). Without it, any path passes,
 /// provided a `copy` is warned of and a clone is not.
-#[test]
-fn snapshot_copies_say_how_they_were_made_and_warn_of_a_full_copy() {
+fn snapshot_copies_say_how_they_were_made_and_warn_of_a_full_copy(runtime: Runtime) {
     let parent = std::env::var_os("STACK_SNAPSHOT_TEST_DIR").filter(|v| !v.is_empty()).map(PathBuf::from);
     let expected = std::env::var("STACK_SNAPSHOT_CLONE").ok().filter(|v| !v.is_empty());
     if let Some(e) = &expected {
         assert!(["clonefile", "reflink", "copy"].contains(&e.as_str()), "STACK_SNAPSHOT_CLONE={e} names no copy path");
     }
-    let f = Fixture::new_in(STACK, parent.as_deref());
+    let f = Fixture::with_presets_in(runtime, STACK, parent.as_deref());
     let a = f.repo();
     f.ok(&a, &["compile"]);
     f.env_for(&a, Some("A"));
@@ -323,9 +374,8 @@ fn snapshot_copies_say_how_they_were_made_and_warn_of_a_full_copy() {
     f.ok(&a, &["down"]);
 }
 
-#[test]
-fn snapshots_seed_a_worktree_without_running_init() {
-    let f = Fixture::new(STACK);
+fn snapshots_seed_a_worktree_without_running_init(runtime: Runtime) {
+    let f = Fixture::with_presets(runtime, STACK);
     let a = f.repo();
     f.ok(&a, &["compile"]);
     f.env_for(&a, Some("A"));
@@ -423,9 +473,8 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-#[test]
-fn snapshots_refuse_another_major_version_and_unsupported_services() {
-    let f = Fixture::new(STACK);
+fn snapshots_refuse_another_major_version_and_unsupported_services(runtime: Runtime) {
+    let f = Fixture::with_presets(runtime, STACK);
     let a = f.repo();
     f.ok(&a, &["compile"]);
     f.env_for(&a, Some("A"));
@@ -437,7 +486,7 @@ fn snapshots_refuse_another_major_version_and_unsupported_services() {
     // `up` records it; once stopped, the data is copied without starting anything.
     f.ok(&a, &["up", "--no-init"]);
     f.ok(&a, &["down"]);
-    fs::write(a.join("stack.toml"), format!("{STACK}\n[services.web]\nrun = 'true'\n")).unwrap();
+    f.write_stack(&a, &format!("{STACK}\n[services.web]\nrun = 'true'\n"), &[("db", "17")]);
     f.ok(&a, &["compile"]);
     let saved = f.ok(&a, &["snapshot", "save", "v17", "--service", "db"]);
     assert_eq!(saved["restarted"], json!([]), "{saved}");
@@ -445,7 +494,7 @@ fn snapshots_refuse_another_major_version_and_unsupported_services() {
     assert_eq!(f.json(&a, &["snapshot", "save", "w", "--service", "web"])["error"]["code"], "snapshot_unsupported");
     assert_eq!(f.json(&a, &["snapshot", "save", "../x"])["error"]["code"], "usage");
 
-    fs::write(a.join("stack.toml"), STACK.replace("version = \"17\"", "version = \"18.1\"")).unwrap();
+    f.write_stack(&a, &STACK.replace("version = \"17\"", "version = \"18.1\""), &[("db", "18.1")]);
     f.ok(&a, &["compile"]);
     let refused = f.json(&a, &["snapshot", "restore", "v17"]);
     assert_eq!(refused["error"]["code"], "snapshot_incompatible", "{refused}");
@@ -454,18 +503,15 @@ fn snapshots_refuse_another_major_version_and_unsupported_services() {
     assert_eq!(up["error"]["code"], "snapshot_incompatible", "{up}");
 }
 
-/// Default path only for now: each `inspect` that succeeds composes the `postgres` and `redis`
-/// presets, which natively need a lock pinning their `stack-binaries` releases, and this file's
-/// native fixture has none (not ported yet).
-#[test]
-fn init_lists_are_validated_composed_and_shown_with_their_origin() {
-    let f = Fixture::new("[services.db]\npreset = 'postgres'\ninit = ['nope']\n");
+fn init_lists_are_validated_composed_and_shown_with_their_origin(runtime: Runtime) {
+    let f = Fixture::with_presets(runtime, "[services.db]\npreset = 'postgres'\ninit = ['nope']\n");
+    f.write_stack(&f.repo(), "[services.db]\npreset = 'postgres'\ninit = ['nope']\n", &[("db", "latest")]);
     let e = f.json(&f.repo(), &["inspect"]);
     assert_eq!(e["error"]["code"], "init_invalid", "{e}");
     assert!(e["error"]["message"].as_str().unwrap().contains("'nope'"), "{e}");
 
     let excluded = "[services.db]\npreset = 'postgres'\ninit = ['m']\n[services.cache]\npreset = 'redis'\n[tasks.m]\nrun = 'true'\nservices = ['cache']\n";
-    fs::write(f.repo().join("stack.toml"), excluded).unwrap();
+    f.write_stack(&f.repo(), excluded, &[("db", "latest"), ("cache", "latest")]);
     let e = f.json(&f.repo(), &["inspect"]);
     assert_eq!(e["error"]["code"], "init_invalid", "{e}");
     assert!(e["error"]["hint"].as_str().unwrap().contains("add \"db\" to [tasks.m] services"), "{e}");
@@ -473,10 +519,10 @@ fn init_lists_are_validated_composed_and_shown_with_their_origin() {
     // An init task that requires nothing would run without the service it initializes; one
     // that omits `services` requires every service, this one included.
     let none = "[services.db]\npreset = 'postgres'\ninit = ['m']\n[tasks.m]\nrun = 'true'\nservices = []\n";
-    fs::write(f.repo().join("stack.toml"), none).unwrap();
+    f.write_stack(&f.repo(), none, &[("db", "latest")]);
     let e = f.json(&f.repo(), &["inspect"]);
     assert_eq!(e["error"]["code"], "init_invalid", "{e}");
-    fs::write(f.repo().join("stack.toml"), "[services.db]\npreset = 'postgres'\ninit = ['m']\n[tasks.m]\nrun = 'true'\n").unwrap();
+    f.write_stack(&f.repo(), "[services.db]\npreset = 'postgres'\ninit = ['m']\n[tasks.m]\nrun = 'true'\n", &[("db", "latest")]);
     let inspect = f.ok(&f.repo(), &["inspect"]);
     assert!(inspect["stack"]["tasks"]["m"]["value"].get("services").is_none(), "{inspect}");
 
@@ -489,28 +535,39 @@ fn init_lists_are_validated_composed_and_shown_with_their_origin() {
     )
     .unwrap();
     let base = "[[use]]\nbundle = 'path:../bundle'\n[services.cache]\ninit = ['warm']\n";
-    fs::write(f.repo().join("stack.toml"), base).unwrap();
+    let both = [("db", "17"), ("cache", "latest")];
+    f.write_stack(&f.repo(), base, &both);
     let inspect = f.ok(&f.repo(), &["inspect"]);
     assert_eq!(inspect["init"]["db"], json!({ "value": ["migrate"], "origin": "bundle:pg" }), "{inspect}");
     assert_eq!(inspect["init"]["cache"], json!({ "value": ["warm"], "origin": "project" }));
     assert!(inspect["stack"]["services"]["cache"]["value"].get("init").is_none(), "init stays out of the service definition");
 
-    fs::write(f.repo().join("stack.toml"), format!("{base}[services.db]\ninit = ['migrate', 'warm']\n")).unwrap();
+    f.write_stack(&f.repo(), &format!("{base}[services.db]\ninit = ['migrate', 'warm']\n"), &both);
     let e = f.json(&f.repo(), &["inspect"]);
     assert_eq!(e["error"]["code"], "conflict", "{e}");
     assert!(e["error"]["hint"].as_str().unwrap().contains("[override.services.db] init"), "{e}");
-    fs::write(f.repo().join("stack.toml"), format!("{base}[override.services.db]\ninit = ['migrate', 'warm']\n")).unwrap();
+    f.write_stack(&f.repo(), &format!("{base}[override.services.db]\ninit = ['migrate', 'warm']\n"), &both);
     let inspect = f.ok(&f.repo(), &["inspect"]);
     assert_eq!(inspect["init"]["db"], json!({ "value": ["migrate", "warm"], "origin": "override" }), "{inspect}");
     assert_eq!(inspect["stack"]["services"]["db"]["value"]["preset"], "postgres", "an init-only override keeps the definition");
 
-    fs::write(f.repo().join("stack.toml"), "[services.ghost]\ninit = ['x']\n[tasks.x]\nrun = 'true'\n").unwrap();
+    f.write_stack(&f.repo(), "[services.ghost]\ninit = ['x']\n[tasks.x]\nrun = 'true'\n", &[]);
     assert_eq!(f.json(&f.repo(), &["inspect"])["error"]["code"], "init_invalid");
 }
 
 both_runtimes! {
     a_service_without_a_data_directory_runs_init_once_per_checkout,
     mcp_exposes_snapshots_and_init_options,
+    init_runs_once_per_data_directory_and_resumes_after_a_failure,
+    snapshot_copies_say_how_they_were_made_and_warn_of_a_full_copy,
+    snapshots_seed_a_worktree_without_running_init,
+    snapshots_refuse_another_major_version_and_unsupported_services,
+    init_lists_are_validated_composed_and_shown_with_their_origin,
+    restored_data_resumes_init_where_the_snapshot_stopped,
+    a_restore_of_several_services_changes_all_or_none,
+    up_finishes_or_refuses_a_restore_that_was_interrupted,
+    an_interrupted_restore_is_finished_only_with_every_service_it_covers_stopped,
+    a_committed_restore_whose_copy_vanished_is_never_recorded,
 }
 
 fn a_service_without_a_data_directory_runs_init_once_per_checkout(runtime: Runtime) {
@@ -577,6 +634,37 @@ fn mcp_exposes_snapshots_and_init_options(runtime: Runtime) {
     f.assert_untouched();
 }
 
+/// The releases the native presets run: the stand-in servers packed as `stack-binaries`
+/// publishes PostgreSQL 17.11 and 18.1 (`db`) and Valkey 8.1.12 (`cache`).
+fn preset_releases() -> Vec<native::Tool> {
+    let (platform, python) = (native::platform(), python::python());
+    let at = "https://github.com/usharma123/stack-binaries/releases/download";
+    let tar = |bytes| native::Payload { format: native::Format::TarGz, bytes, bin: vec!["bin".into()], name: None };
+    let postgres = |v: &str| native::Tool::service("db", "postgres", v, tar(servers::postgres_archive(v, &platform, &python))).published(&format!("{at}/postgres-{v}/postgresql-{v}-{platform}.tar.gz"), 1);
+    vec![
+        postgres("17.11"),
+        postgres("18.1"),
+        native::Tool::service("cache", "valkey", "8.1.12", tar(servers::valkey_archive("8.1.12", &platform, &python))).published(&format!("{at}/valkey-8.1.12/valkey-8.1.12-{platform}.tar.gz"), 1),
+    ]
+}
+
+/// A version 4 lock pinning, for each `(service, requested)`, the release of
+/// [`preset_releases`] it selects (`db` at 18 requested `18…`, else at 17).
+fn lock_of(pins: &[(&str, &str)]) -> String {
+    let tools: Vec<native::Tool> = pins
+        .iter()
+        .map(|(service, requested)| {
+            let version = match *service {
+                "db" if requested.starts_with("18") => "18.1",
+                "db" => "17.11",
+                _ => "8.1.12",
+            };
+            preset_releases().into_iter().find(|t| t.row() == *service && t.version == version).unwrap().requested(requested)
+        })
+        .collect();
+    Sandbox::serving(tools).lock()
+}
+
 /// `STACK` with a Redis service beside Postgres: two snapshotted services.
 fn two_services() -> String {
     format!("{STACK}\n[services.cache]\npreset = \"redis\"\nversion = \"8\"\n")
@@ -606,9 +694,8 @@ fn ino(path: &Path) -> [u64; 2] {
     [m.dev(), m.ino()]
 }
 
-#[test]
-fn restored_data_resumes_init_where_the_snapshot_stopped() {
-    let f = Fixture::new(STACK);
+fn restored_data_resumes_init_where_the_snapshot_stopped(runtime: Runtime) {
+    let f = Fixture::with_presets(runtime, STACK);
     let a = f.repo();
     f.ok(&a, &["compile"]);
     f.env_for(&a, Some("A"));
@@ -644,9 +731,8 @@ fn restored_data_resumes_init_where_the_snapshot_stopped() {
     f.ok(&b, &["down"]);
 }
 
-#[test]
-fn a_restore_of_several_services_changes_all_or_none() {
-    let f = Fixture::new(&two_services());
+fn a_restore_of_several_services_changes_all_or_none(runtime: Runtime) {
+    let f = Fixture::with_presets(runtime, &two_services());
     let a = f.repo();
     f.ok(&a, &["compile"]);
     f.env_for(&a, Some("A"));
@@ -686,9 +772,8 @@ fn a_restore_of_several_services_changes_all_or_none() {
     f.ok(&a, &["down"]);
 }
 
-#[test]
-fn up_finishes_or_refuses_a_restore_that_was_interrupted() {
-    let f = Fixture::new(&two_services());
+fn up_finishes_or_refuses_a_restore_that_was_interrupted(runtime: Runtime) {
+    let f = Fixture::with_presets(runtime, &two_services());
     let a = f.repo();
     f.ok(&a, &["compile"]);
     f.env_for(&a, Some("A"));
@@ -752,9 +837,8 @@ fn up_finishes_or_refuses_a_restore_that_was_interrupted() {
     f.ok(&a, &["down"]);
 }
 
-#[test]
-fn an_interrupted_restore_is_finished_only_with_every_service_it_covers_stopped() {
-    let f = Fixture::new(&two_services());
+fn an_interrupted_restore_is_finished_only_with_every_service_it_covers_stopped(runtime: Runtime) {
+    let f = Fixture::with_presets(runtime, &two_services());
     let a = f.repo();
     f.ok(&a, &["compile"]);
     f.env_for(&a, Some("A"));
@@ -816,9 +900,8 @@ fn an_interrupted_restore_is_finished_only_with_every_service_it_covers_stopped(
     assert!(!fresh.exists() && !f.journal("A").exists());
 }
 
-#[test]
-fn a_committed_restore_whose_copy_vanished_is_never_recorded() {
-    let f = Fixture::new(STACK);
+fn a_committed_restore_whose_copy_vanished_is_never_recorded(runtime: Runtime) {
+    let f = Fixture::with_presets(runtime, STACK);
     let a = f.repo();
     f.ok(&a, &["compile"]);
     f.env_for(&a, Some("A"));
