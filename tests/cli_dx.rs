@@ -1,5 +1,6 @@
 #![cfg(unix)]
-//! Project discovery and the other CLI ergonomics, against the fake mise in tests/fakes.
+//! Project discovery and the other CLI ergonomics, on both runtimes: against the fake mise in
+//! tests/fakes, and on Stack's own runtime in a native sandbox.
 
 use serde_json::{json, Value};
 use std::fs;
@@ -8,43 +9,82 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use tempfile::TempDir;
 
+#[path = "support/native.rs"]
+mod native;
 #[path = "support/python.rs"]
 mod python;
 
+use native::{Runtime, Sandbox};
+
 const FAKE_MISE: &str = include_str!("fakes/mise.sh");
 
+/// `bundle/` and `app/` (its own Git worktree) under one directory: on the default path a
+/// temporary directory holding the fake provider and the files it answers from, natively a
+/// [`Sandbox`].
 struct Fixture {
-    dir: TempDir,
+    _dir: Option<TempDir>,
+    sandbox: Option<Sandbox>,
+    root: PathBuf,
 }
 
 impl Fixture {
-    fn new(bundle: &str) -> Self {
-        let dir = tempfile::tempdir().unwrap();
+    fn new(runtime: Runtime, bundle: &str) -> Self {
+        let (dir, sandbox, root) = match runtime {
+            Runtime::Default => {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path().to_path_buf();
+                (Some(dir), None, root)
+            }
+            Runtime::Native => {
+                let sandbox = Sandbox::new();
+                let root = sandbox.work().to_path_buf();
+                (None, Some(sandbox), root)
+            }
+        };
         for name in ["bin", "bundle", "app/src/deep"] {
-            fs::create_dir_all(dir.path().join(name)).unwrap();
+            fs::create_dir_all(root.join(name)).unwrap();
         }
         // The checkout is its own Git worktree, so discovery stops at `app`.
-        fs::create_dir(dir.path().join("app/.git")).unwrap();
-        fs::write(dir.path().join("bundle/bundle.toml"), bundle).unwrap();
-        fs::write(dir.path().join("app/stack.toml"), "[[use]]\nbundle='path:../bundle'\n").unwrap();
-        fs::write(dir.path().join("daemons.json"), "[]").unwrap();
-        let path = format!("{}:{}", dir.path().join("bin").display(), std::env::var("PATH").unwrap());
-        fs::write(dir.path().join("env.json"), json!({ "PATH": path }).to_string()).unwrap();
-        let mise = dir.path().join("bin/mise");
-        fs::write(&mise, FAKE_MISE).unwrap();
-        fs::set_permissions(mise, fs::Permissions::from_mode(0o755)).unwrap();
-        let fixture = Self { dir };
+        fs::create_dir(root.join("app/.git")).unwrap();
+        fs::write(root.join("bundle/bundle.toml"), bundle).unwrap();
+        fs::write(root.join("app/stack.toml"), "[[use]]\nbundle='path:../bundle'\n").unwrap();
+        if sandbox.is_none() {
+            fs::write(root.join("daemons.json"), "[]").unwrap();
+            let path = format!("{}:{}", root.join("bin").display(), std::env::var("PATH").unwrap());
+            fs::write(root.join("env.json"), json!({ "PATH": path }).to_string()).unwrap();
+            let mise = root.join("bin/mise");
+            fs::write(&mise, FAKE_MISE).unwrap();
+            fs::set_permissions(mise, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let fixture = Self { _dir: dir, sandbox, root };
         fixture.ok(&["-C", fixture.app().to_str().unwrap(), "compile"]);
         fixture
     }
 
+    fn native(&self) -> bool {
+        self.sandbox.is_some()
+    }
+
+    /// The fixture's directory: `bin/`, `bundle/`, `app/`, `state/`, `cache/`.
+    fn root(&self) -> &Path {
+        &self.root
+    }
+
     fn app(&self) -> PathBuf {
-        self.dir.path().join("app").canonicalize().unwrap()
+        self.root.join("app").canonicalize().unwrap()
+    }
+
+    /// The PATH `stack` gets, before any directory a test puts first.
+    fn path_var(&self) -> String {
+        match &self.sandbox {
+            Some(sandbox) => format!("{}:/usr/bin:/bin", sandbox.bin().display()),
+            None => std::env::var("PATH").unwrap(),
+        }
     }
 
     /// Append `text`'s lines to what Stack's supervisor kept of `service`'s output, stamped now.
     fn logs(&self, service: &str, text: &str) {
-        let dir = self.dir.path().join("state/supervisors").join(stack::state::project_key(&self.app())).join("logs");
+        let dir = self.root.join("state/supervisors").join(stack::state::project_key(&self.app())).join("logs");
         fs::create_dir_all(&dir).unwrap();
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
         let stamped: String = text.lines().map(|l| format!("{now} {l}\n")).collect();
@@ -54,16 +94,21 @@ impl Fixture {
 
     /// `stack <args>` run from `cwd`, without `-C` unless `args` gives one.
     fn command_in(&self, cwd: &Path, args: &[&str]) -> Command {
+        if let Some(sandbox) = &self.sandbox {
+            let mut command = sandbox.command_of(env!("CARGO_BIN_EXE_stack"), args);
+            command.current_dir(cwd).stdin(Stdio::null());
+            return command;
+        }
         let mut command = Command::new(env!("CARGO_BIN_EXE_stack"));
         command
             .current_dir(cwd)
             .args(args)
-            .env("PATH", format!("{}:{}", self.dir.path().join("bin").display(), std::env::var("PATH").unwrap()))
-            .env("REVIEW_FIXTURE", self.dir.path())
+            .env("PATH", format!("{}:{}", self.root.join("bin").display(), std::env::var("PATH").unwrap()))
+            .env("REVIEW_FIXTURE", &self.root)
             .env("REVIEW_PYTHON", python::python())
-            .env("STACK_STATE_DIR", self.dir.path().join("state"))
-            .env("STACK_CACHE_DIR", self.dir.path().join("cache"))
-            .env("PITCHFORK_STATE_DIR", self.dir.path().join("pfs"))
+            .env("STACK_STATE_DIR", self.root.join("state"))
+            .env("STACK_CACHE_DIR", self.root.join("cache"))
+            .env("PITCHFORK_STATE_DIR", self.root.join("pfs"))
             .stdin(Stdio::null());
         command
     }
@@ -97,6 +142,24 @@ impl Fixture {
         answered.sort_by_key(|m| m["id"].as_u64());
         answered.iter().map(|m| m["result"]["structuredContent"].clone()).collect()
     }
+
+    /// What a provider was asked: the fake's log on the default path; natively what the failing
+    /// sentinels logged (nothing, unless a provider ran).
+    fn provider_calls(&self) -> String {
+        match &self.sandbox {
+            Some(sandbox) => sandbox.sentinel_log(),
+            None => fs::read_to_string(self.root.join("mise.log")).unwrap_or_default(),
+        }
+    }
+}
+
+impl Drop for Fixture {
+    /// Natively, no provider ran and nothing of the default path's was written.
+    fn drop(&mut self) {
+        if let Some(sandbox) = self.sandbox.as_ref().filter(|_| !std::thread::panicking()) {
+            sandbox.assert_untouched();
+        }
+    }
 }
 
 fn json_result(out: &Output) -> Value {
@@ -107,9 +170,29 @@ fn stdout(out: &Output) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-#[test]
-fn a_subdirectory_finds_its_project_and_exec_runs_where_it_was_called() {
-    let fixture = Fixture::new("[bundle]\nname='test'\n");
+both_runtimes! {
+    a_subdirectory_finds_its_project_and_exec_runs_where_it_was_called,
+    without_a_manifest_the_error_says_where_it_looked_and_points_at_init,
+    init_from_a_subdirectory_of_a_project_refuses_to_write_a_second_one,
+    mcp_dir_finds_its_project_like_the_cli_and_never_uses_the_servers_own,
+    lifecycle_progress_stays_off_pipes,
+    logs_of_every_service_are_prefixed_filtered_and_split_per_service,
+    mcp_logs_of_every_service_filtered,
+    a_log_cursor_returns_each_line_once_with_its_time_and_says_what_it_missed,
+    a_service_with_no_log_yet_stays_in_a_cursor_of_several,
+    mcp_logs_read_from_a_cursor_across_services,
+    follow_prints_new_lines_until_interrupted,
+    env_withholds_exactly_what_exec_withholds,
+    the_direnv_hook_prints_without_a_project,
+    completions_print_without_a_project,
+    the_gc_agent_is_written_printed_and_removed_under_home_without_loading_anything,
+    a_talkative_agent_loader_never_writes_into_the_json_result,
+    mcp_init_writes_a_project_in_dir_and_never_replaces_one,
+    init_detect_adds_what_the_checkout_suggests_on_the_cli_and_over_mcp,
+}
+
+fn a_subdirectory_finds_its_project_and_exec_runs_where_it_was_called(runtime: Runtime) {
+    let fixture = Fixture::new(runtime, "[bundle]\nname='test'\n");
     let deep = fixture.app().join("src/deep");
     let inspect = json_result(&fixture.ok_in(&deep, &["inspect", "--json"]));
     assert_eq!(inspect["ok"], true, "{inspect}");
@@ -123,9 +206,8 @@ fn a_subdirectory_finds_its_project_and_exec_runs_where_it_was_called() {
     assert_eq!(stdout(&out), format!("{}\n", fixture.app().display()));
 }
 
-#[test]
-fn without_a_manifest_the_error_says_where_it_looked_and_points_at_init() {
-    let fixture = Fixture::new("[bundle]\nname='test'\n");
+fn without_a_manifest_the_error_says_where_it_looked_and_points_at_init(runtime: Runtime) {
+    let fixture = Fixture::new(runtime, "[bundle]\nname='test'\n");
     fs::remove_file(fixture.app().join("stack.toml")).unwrap();
     let deep = fixture.app().join("src/deep");
     let out = fixture.command_in(&deep, &["inspect", "--json"]).output().unwrap();
@@ -135,28 +217,26 @@ fn without_a_manifest_the_error_says_where_it_looked_and_points_at_init() {
     assert!(message.contains(&deep.display().to_string()) && message.contains(&format!("up to {}", fixture.app().display())), "{message}");
     assert!(error["hint"].as_str().unwrap().contains("stack init"), "{error}");
     // A stack.toml above the worktree root is not this checkout's.
-    fs::write(fixture.dir.path().join("stack.toml"), "").unwrap();
+    fs::write(fixture.root().join("stack.toml"), "").unwrap();
     let out = fixture.command_in(&deep, &["inspect", "--json"]).output().unwrap();
     assert_eq!(json_result(&out)["error"]["code"], "manifest_missing");
     // `-C` means exactly that directory: no search, and the plain error.
-    let out = fixture.command_in(fixture.dir.path(), &["-C", deep.to_str().unwrap(), "inspect", "--json"]).output().unwrap();
+    let out = fixture.command_in(fixture.root(), &["-C", deep.to_str().unwrap(), "inspect", "--json"]).output().unwrap();
     let error = &json_result(&out)["error"];
     assert_eq!(error["code"], "manifest_missing", "{error}");
     assert!(!error["message"].as_str().unwrap().contains("up to"), "{error}");
 }
 
-#[test]
-fn init_from_a_subdirectory_of_a_project_refuses_to_write_a_second_one() {
-    let fixture = Fixture::new("[bundle]\nname='test'\n");
+fn init_from_a_subdirectory_of_a_project_refuses_to_write_a_second_one(runtime: Runtime) {
+    let fixture = Fixture::new(runtime, "[bundle]\nname='test'\n");
     let deep = fixture.app().join("src/deep");
     let out = fixture.command_in(&deep, &["init", "--json"]).output().unwrap();
     assert_eq!(json_result(&out)["error"]["code"], "project_exists");
     assert!(!deep.join("stack.toml").exists());
 }
 
-#[test]
-fn mcp_dir_finds_its_project_like_the_cli_and_never_uses_the_servers_own() {
-    let fixture = Fixture::new("[bundle]\nname='test'\n");
+fn mcp_dir_finds_its_project_like_the_cli_and_never_uses_the_servers_own(runtime: Runtime) {
+    let fixture = Fixture::new(runtime, "[bundle]\nname='test'\n");
     let app = fixture.app();
     let deep = app.join("src/deep");
     fixture.ok(&["compile"]);
@@ -194,9 +274,8 @@ fn mcp_dir_finds_its_project_like_the_cli_and_never_uses_the_servers_own() {
     assert!(replies[0]["error"]["message"].as_str().unwrap().contains(&format!("up to {}", app.display())), "{}", replies[0]);
 }
 
-#[test]
-fn lifecycle_progress_stays_off_pipes() {
-    let fixture = Fixture::new("[bundle]\nname='test'\n");
+fn lifecycle_progress_stays_off_pipes(runtime: Runtime) {
+    let fixture = Fixture::new(runtime, "[bundle]\nname='test'\n");
     for args in [&["install"][..], &["compile"], &["--quiet", "install"], &["-q", "compile"]] {
         let out = fixture.ok(args);
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -206,9 +285,8 @@ fn lifecycle_progress_stays_off_pipes() {
 
 const TWO: &str = "[bundle]\nname='test'\n[services.web]\nrun='true'\n[services.worker]\nrun='true'\n";
 
-#[test]
-fn logs_of_every_service_are_prefixed_filtered_and_split_per_service() {
-    let fixture = Fixture::new(TWO);
+fn logs_of_every_service_are_prefixed_filtered_and_split_per_service(runtime: Runtime) {
+    let fixture = Fixture::new(runtime, TWO);
     fixture.logs("web", "web up\nGET / 200\nGET /x 500 Error\n");
     fixture.logs("worker", "worker up\nerror: retrying\n");
     let out = fixture.ok(&["logs"]);
@@ -223,7 +301,7 @@ fn logs_of_every_service_are_prefixed_filtered_and_split_per_service() {
     let result = json_result(&fixture.ok(&["logs", "web", "--since", "10m", "--json"]));
     assert_eq!(result["data"]["lines"].as_array().unwrap().len(), 3, "{result}");
     // Nothing is asked of a provider process.
-    let log = fs::read_to_string(fixture.dir.path().join("mise.log")).unwrap_or_default();
+    let log = fixture.provider_calls();
     assert!(!log.contains("daemons"), "{log}");
 
     let out = fixture.command_in(&fixture.app(), &["logs", "nope", "worker", "--json"]).output().unwrap();
@@ -232,9 +310,8 @@ fn logs_of_every_service_are_prefixed_filtered_and_split_per_service() {
     assert_eq!(out.status.code(), Some(2), "-i needs --grep");
 }
 
-#[test]
-fn mcp_logs_of_every_service_filtered() {
-    let fixture = Fixture::new(TWO);
+fn mcp_logs_of_every_service_filtered(runtime: Runtime) {
+    let fixture = Fixture::new(runtime, TWO);
     fixture.logs("web", "a\nboom\n");
     fixture.logs("worker", "b\n");
     let app = fixture.app();
@@ -246,7 +323,7 @@ fn mcp_logs_of_every_service_filtered() {
 
 impl Fixture {
     fn log_file(&self, service: &str) -> PathBuf {
-        self.dir.path().join("state/supervisors").join(stack::state::project_key(&self.app())).join("logs").join(format!("{service}.log"))
+        self.root.join("state/supervisors").join(stack::state::project_key(&self.app())).join("logs").join(format!("{service}.log"))
     }
 
     fn logs_json(&self, args: &[&str]) -> Value {
@@ -258,9 +335,8 @@ impl Fixture {
     }
 }
 
-#[test]
-fn a_log_cursor_returns_each_line_once_with_its_time_and_says_what_it_missed() {
-    let fixture = Fixture::new(TWO);
+fn a_log_cursor_returns_each_line_once_with_its_time_and_says_what_it_missed(runtime: Runtime) {
+    let fixture = Fixture::new(runtime, TWO);
     let log = fixture.log_file("web");
     fs::create_dir_all(log.parent().unwrap()).unwrap();
     // The current writer starts every new log with its own generation, even on a reused inode.
@@ -327,9 +403,8 @@ fn a_log_cursor_returns_each_line_once_with_its_time_and_says_what_it_missed() {
     assert_eq!(json_result(&out)["error"]["code"], "usage");
 }
 
-#[test]
-fn a_service_with_no_log_yet_stays_in_a_cursor_of_several() {
-    let fixture = Fixture::new(TWO);
+fn a_service_with_no_log_yet_stays_in_a_cursor_of_several(runtime: Runtime) {
+    let fixture = Fixture::new(runtime, TWO);
     fixture.logs("web", "w1\n");
     let begun = fixture.logs_json(&["--cursor", ""]);
     assert_eq!(begun["services"]["web"]["lines"], json!(["w1"]), "{begun}");
@@ -346,9 +421,8 @@ fn a_service_with_no_log_yet_stays_in_a_cursor_of_several() {
     assert_eq!((last["services"]["web"]["lines"].clone(), last["services"]["worker"]["lines"].clone()), (json!([]), json!([])), "{last}");
 }
 
-#[test]
-fn mcp_logs_read_from_a_cursor_across_services() {
-    let fixture = Fixture::new(TWO);
+fn mcp_logs_read_from_a_cursor_across_services(runtime: Runtime) {
+    let fixture = Fixture::new(runtime, TWO);
     fixture.logs("web", "w1\n");
     fixture.logs("worker", "k1\n");
     let app = fixture.app();
@@ -371,9 +445,8 @@ fn mcp_logs_read_from_a_cursor_across_services() {
     assert_eq!(next[3]["error"]["code"], "usage", "{}", next[3]);
 }
 
-#[test]
-fn follow_prints_new_lines_until_interrupted() {
-    let fixture = Fixture::new(TWO);
+fn follow_prints_new_lines_until_interrupted(runtime: Runtime) {
+    let fixture = Fixture::new(runtime, TWO);
     fixture.logs("web", "one\n");
     fixture.logs("worker", "");
     let child = fixture.command_in(&fixture.app(), &["logs", "web", "--follow"]).stdout(Stdio::piped()).spawn().unwrap();
@@ -395,17 +468,22 @@ fn follow_prints_new_lines_until_interrupted() {
     assert_eq!(json_result(&out)["error"]["code"], "usage");
 }
 
-#[test]
-fn env_withholds_exactly_what_exec_withholds() {
-    let fixture = Fixture::new(TWO);
+fn env_withholds_exactly_what_exec_withholds(runtime: Runtime) {
+    let fixture = Fixture::new(runtime, TWO);
     let inspect = json_result(&fixture.ok(&["inspect", "--json"]));
     let port = inspect["data"]["ports"]["web"].as_u64().unwrap();
-    let path = format!("{}:{}", fixture.dir.path().join("bin").display(), std::env::var("PATH").unwrap());
-    fs::write(
-        fixture.dir.path().join("env.json"),
-        json!({ "PATH": path, "WEB_URL": format!("http://127.0.0.1:{port}/"), "WEB_PORT": port.to_string(), "PLAIN": "it's" }).to_string(),
-    )
-    .unwrap();
+    if fixture.native() {
+        // Stack renders WEB_URL and WEB_PORT itself; the provider's other variable is `[env]`.
+        fs::write(fixture.app().join("stack.toml"), "[[use]]\nbundle='path:../bundle'\n[env]\nPLAIN = \"it's\"\n").unwrap();
+        fixture.ok(&["compile"]);
+    } else {
+        let path = format!("{}:{}", fixture.root().join("bin").display(), std::env::var("PATH").unwrap());
+        fs::write(
+            fixture.root().join("env.json"),
+            json!({ "PATH": path, "WEB_URL": format!("http://127.0.0.1:{port}/"), "WEB_PORT": port.to_string(), "PLAIN": "it's" }).to_string(),
+        )
+        .unwrap();
+    }
     fixture.ok(&["install"]);
     let exec = stdout(&fixture.ok(&["exec", "--", "sh", "-c", "echo \"$WEB_URL|${WEB_PORT-ABSENT}|$STACK_UNVERIFIED\""]));
     let env = json_result(&fixture.ok(&["env", "--json"]));
@@ -437,31 +515,28 @@ fn env_withholds_exactly_what_exec_withholds() {
     assert_eq!(replies[0]["data"]["env"]["WEB_URL"], data["env"]["WEB_URL"], "{}", replies[0]);
 }
 
-#[test]
-fn the_direnv_hook_prints_without_a_project() {
-    let fixture = Fixture::new("[bundle]\nname='test'\n");
-    let elsewhere = fixture.dir.path().join("bin");
+fn the_direnv_hook_prints_without_a_project(runtime: Runtime) {
+    let fixture = Fixture::new(runtime, "[bundle]\nname='test'\n");
+    let elsewhere = fixture.root().join("bin");
     let hook = stdout(&fixture.ok_in(&elsewhere, &["hook", "direnv"]));
     assert!(hook.contains("eval \"$(stack env --shell bash)\"") && hook.contains("watch_file stack.toml stack.lock .stack/session.json"), "{hook}");
 }
 
-#[test]
-fn completions_print_without_a_project() {
-    let fixture = Fixture::new("[bundle]\nname='test'\n");
-    let elsewhere = fixture.dir.path().join("bin");
+fn completions_print_without_a_project(runtime: Runtime) {
+    let fixture = Fixture::new(runtime, "[bundle]\nname='test'\n");
+    let elsewhere = fixture.root().join("bin");
     for shell in ["bash", "zsh", "fish"] {
         let script = stdout(&fixture.ok_in(&elsewhere, &["completions", shell]));
         assert!(script.contains("stack") && script.contains("logs") && script.contains("completions"), "{shell}: {script}");
     }
 }
 
-#[test]
-fn the_gc_agent_is_written_printed_and_removed_under_home_without_loading_anything() {
-    let fixture = Fixture::new("[bundle]\nname='test'\n");
+fn the_gc_agent_is_written_printed_and_removed_under_home_without_loading_anything(runtime: Runtime) {
+    let fixture = Fixture::new(runtime, "[bundle]\nname='test'\n");
     // A HOME of the test's own: nothing is written to, or loaded into, this machine's.
     let home = tempfile::tempdir().unwrap();
     let run = |args: &[&str]| {
-        let out = fixture.command_in(fixture.dir.path(), args).env("HOME", home.path()).env_remove("XDG_CONFIG_HOME").output().unwrap();
+        let out = fixture.command_in(fixture.root(), args).env("HOME", home.path()).env_remove("XDG_CONFIG_HOME").output().unwrap();
         json_result(&out)
     };
     let expected = if cfg!(target_os = "macos") {
@@ -480,7 +555,7 @@ fn the_gc_agent_is_written_printed_and_removed_under_home_without_loading_anythi
     let content = fs::read_to_string(&expected).unwrap();
     assert!(content.contains("gc") && content.contains("--watch"), "{content}");
     // The store it collects is the one the caller uses.
-    assert!(content.contains(&fixture.dir.path().join("state").display().to_string()), "{content}");
+    assert!(content.contains(&fixture.root().join("state").display().to_string()), "{content}");
     let command = written["data"]["command"].as_str().unwrap();
     assert!(command.contains(if cfg!(target_os = "macos") { "launchctl bootstrap" } else { "systemctl --user" }), "{command}");
 
@@ -491,10 +566,9 @@ fn the_gc_agent_is_written_printed_and_removed_under_home_without_loading_anythi
     assert_eq!(error["error"]["code"], "usage", "--print needs --gc-agent: {error}");
 }
 
-#[test]
-fn a_talkative_agent_loader_never_writes_into_the_json_result() {
+fn a_talkative_agent_loader_never_writes_into_the_json_result(runtime: Runtime) {
     use std::os::unix::fs::PermissionsExt;
-    let fixture = Fixture::new("[bundle]\nname='test'\n");
+    let fixture = Fixture::new(runtime, "[bundle]\nname='test'\n");
     let home = tempfile::tempdir().unwrap();
     // Stand-ins found first on PATH: they load nothing, and say so on stdout. With `LOADED` they
     // leave that marker instead of warning on stderr (which that case closes).
@@ -505,8 +579,8 @@ fn a_talkative_agent_loader_never_writes_into_the_json_result() {
         fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
     }
     let run = |args: &[&str]| {
-        let path = format!("{}:{}", shims.path().display(), std::env::var("PATH").unwrap());
-        fixture.command_in(fixture.dir.path(), args).env("HOME", home.path()).env("PATH", path).env_remove("XDG_CONFIG_HOME").output().unwrap()
+        let path = format!("{}:{}", shims.path().display(), fixture.path_var());
+        fixture.command_in(fixture.root(), args).env("HOME", home.path()).env("PATH", path).env_remove("XDG_CONFIG_HOME").output().unwrap()
     };
     for args in [&["setup", "--gc-agent", "--enable", "--json"][..], &["setup", "--gc-agent", "--remove", "--enable", "--json"]] {
         let out = run(args);
@@ -526,9 +600,9 @@ fn a_talkative_agent_loader_never_writes_into_the_json_result() {
         let _ = fs::remove_file(&marker);
         let (reader, writer) = std::io::pipe().unwrap();
         drop(reader);
-        let path = format!("{}:{}", shims.path().display(), std::env::var("PATH").unwrap());
+        let path = format!("{}:{}", shims.path().display(), fixture.path_var());
         let out = fixture
-            .command_in(fixture.dir.path(), args)
+            .command_in(fixture.root(), args)
             .env("HOME", home.path())
             .env("PATH", path)
             .env("LOADED", &marker)
@@ -547,11 +621,10 @@ fn a_talkative_agent_loader_never_writes_into_the_json_result() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("loader says:"), "{}", String::from_utf8_lossy(&out.stdout));
 }
 
-#[test]
-fn mcp_init_writes_a_project_in_dir_and_never_replaces_one() {
-    let fixture = Fixture::new("[bundle]\nname='test'\n");
-    fs::create_dir(fixture.dir.path().join("fresh")).unwrap();
-    let fresh = fixture.dir.path().join("fresh").canonicalize().unwrap();
+fn mcp_init_writes_a_project_in_dir_and_never_replaces_one(runtime: Runtime) {
+    let fixture = Fixture::new(runtime, "[bundle]\nname='test'\n");
+    fs::create_dir(fixture.root().join("fresh")).unwrap();
+    let fresh = fixture.root().join("fresh").canonicalize().unwrap();
     let calls = [
         ("stack_init", json!({ "dir": fresh, "tools": ["python=3.13"], "services": ["redis@8"] })),
         ("stack_init", json!({ "dir": fresh })),
@@ -566,11 +639,10 @@ fn mcp_init_writes_a_project_in_dir_and_never_replaces_one() {
     assert_eq!(replies[2]["error"]["code"], "usage", "{}", replies[2]);
 }
 
-#[test]
-fn init_detect_adds_what_the_checkout_suggests_on_the_cli_and_over_mcp() {
-    let fixture = Fixture::new("[bundle]\nname='test'\n");
+fn init_detect_adds_what_the_checkout_suggests_on_the_cli_and_over_mcp(runtime: Runtime) {
+    let fixture = Fixture::new(runtime, "[bundle]\nname='test'\n");
     let make = |name: &str| {
-        let dir = fixture.dir.path().join(name);
+        let dir = fixture.root().join(name);
         fs::create_dir(&dir).unwrap();
         fs::write(dir.join(".python-version"), "3.12\n").unwrap();
         fs::write(dir.join("uv.lock"), "").unwrap();
