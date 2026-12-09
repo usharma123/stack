@@ -532,6 +532,17 @@ const NAMESPACES = { if: "runner.os == 'Linux'", 'timeout-minutes': 10, env: { S
 ) }; // Real bind mounts and PID namespace visibility (Linux namespaces)
 // The steps only Linux legs run; every leg runs every other step of its job.
 const LINUX_ONLY = [MUSL, CLIPPY_MUSL, REGISTRY, XFS, NAMESPACES];
+// darwin-x64's clippy runs on the darwin-arm64 leg, cross-checking, instead of on the Intel runner.
+const CLIPPY = { if: "matrix.platform != 'darwin-x64'", run: 'cargo +1.93.1 clippy --locked --all-targets -- -D warnings', 'timeout-minutes': 15 };
+const CLIPPY_DARWIN_X64 = { if: "matrix.platform == 'darwin-arm64'", 'timeout-minutes': 15, run: script(
+  'rustup target add --toolchain 1.93.1 x86_64-apple-darwin',
+  'cargo +1.93.1 clippy --locked --all-targets --target x86_64-apple-darwin -- -D warnings',
+) };
+// The steps only some platforms' legs run, and those platforms (beside the Linux-only ones).
+const PLATFORM_ONLY = new Map([
+  [CLIPPY, platforms.filter(p => p !== 'darwin-x64')],
+  [CLIPPY_DARWIN_X64, ['darwin-arm64']],
+]);
 // The checks job's test builds keep line tables only; never set for the release builds.
 const TEST_DEBUG = { CARGO_PROFILE_DEV_DEBUG: 'line-tables-only' };
 const STEPS = {
@@ -542,8 +553,9 @@ const STEPS = {
     { ...RUST_CACHE, env: TEST_DEBUG },
     MUSL,
     { run: 'node --test tests/*.test.mjs', 'timeout-minutes': 5 },
-    { run: 'cargo +1.93.1 clippy --locked --all-targets -- -D warnings', 'timeout-minutes': 15 },
+    CLIPPY,
     CLIPPY_MUSL,
+    CLIPPY_DARWIN_X64,
     { 'timeout-minutes': 5, run: script(
       'case "$PLATFORM" in',
       '  linux-x64) asset=x86_64-unknown-linux-musl sha=521c5f790ed07ee69d0a88403d9d86a8c8ab27977f12fc73f22aa4e7e14a0f71 ;;',
@@ -1038,6 +1050,23 @@ test('checks run the tests under nextest\'s ci profile: every failure reported, 
   assert.equal(run[0]['timeout-minutes'], 15);
 });
 
+// Evaluated per leg, so moving a lint between legs cannot drop a target.
+test('clippy lints six targets once each: each Linux host and its musl release target, and both macOS targets', () => {
+  const host = { 'linux-x64': 'x86_64-unknown-linux-gnu', 'linux-arm64': 'aarch64-unknown-linux-gnu', 'darwin-x64': 'x86_64-apple-darwin', 'darwin-arm64': 'aarch64-apple-darwin' };
+  const checks = validate.jobs.checks;
+  const lints = legs('checks', checks).flatMap(leg => ran('checks', checks, leg)
+    .flatMap(step => String(step.run ?? '').split('\n').filter(line => line.startsWith('cargo +1.93.1 clippy ')))
+    .map(line => ({ leg, line, target: line.match(/ --target (\S+)/)?.[1] })));
+  for (const { leg, line, target } of lints) {
+    assert.equal(line.replace(` --target ${target}`, ''), 'cargo +1.93.1 clippy --locked --all-targets -- -D warnings', `checks (${leg.platform}): ${line}`);
+  }
+  const linted = lints.map(({ leg, target }) => target === undefined ? host[leg.platform] : target === '"$TARGET"' ? native[leg.platform].target : target);
+  assert.deepEqual(linted.toSorted(), [
+    'aarch64-apple-darwin', 'aarch64-unknown-linux-gnu', 'aarch64-unknown-linux-musl',
+    'x86_64-apple-darwin', 'x86_64-unknown-linux-gnu', 'x86_64-unknown-linux-musl',
+  ]);
+});
+
 test('ci.yml and validate.yml are printable ASCII: no look-alike or invisible character in a pinned value', () => {
   for (const file of Object.keys(PINNED)) {
     texts[file].split('\n').forEach((line, n) => {
@@ -1126,7 +1155,7 @@ test('every validation job\'s environment, evaluated per matrix leg (beside its 
 });
 
 // Compared by content, so renaming a step fails nothing here either.
-test('every matrix leg runs exactly its job\'s steps: on macOS, all but the Linux-only ones', () => {
+test('every matrix leg runs exactly its job\'s steps: on macOS, all but the Linux-only ones; platform-only ones on their platforms', () => {
   for (const file of Object.keys(PINNED)) {
     for (const [name, job] of Object.entries(workflows[file].jobs)) {
       if (job.uses !== undefined) continue;
@@ -1134,7 +1163,7 @@ test('every matrix leg runs exactly its job\'s steps: on macOS, all but the Linu
       assert.ok(steps, `${file}: job ${name} is not pinned`);
       for (const leg of legs(name, job)) {
         const os = osOf(runner(name, job, leg));
-        assert.deepEqual(ran(name, job, leg), steps.filter(step => os === 'Linux' || !LINUX_ONLY.includes(step)),
+        assert.deepEqual(ran(name, job, leg), steps.filter(step => (os === 'Linux' || !LINUX_ONLY.includes(step)) && (PLATFORM_ONLY.get(step)?.includes(leg.platform) ?? true)),
           `${file}: job ${name} (${JSON.stringify(leg)}, ${os}): the steps that run`);
       }
     }

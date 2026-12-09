@@ -104,13 +104,23 @@ jobs:
           command -v musl-gcc
       - run: node --test tests/*.test.mjs
         timeout-minutes: 5
+      # darwin-x64 is linted on darwin-arm64 instead (below).
       - run: cargo +1.93.1 clippy --locked --all-targets -- -D warnings
+        if: matrix.platform != 'darwin-x64'
         timeout-minutes: 15
       # On Linux the host is glibc, the shipped binary musl: lint what ships too, with its libc.
       - name: Clippy for the musl release target
         if: runner.os == 'Linux'
         run: cargo +1.93.1 clippy --locked --all-targets --target "$TARGET" -- -D warnings
         timeout-minutes: 15
+      # darwin-x64's lint, cross-checked on Apple Silicon: the Intel runner is the slowest, and
+      # checking needs no x64 host. Build scripts still compile and run for the x64 target.
+      - name: Clippy for darwin-x64
+        if: matrix.platform == 'darwin-arm64'
+        timeout-minutes: 15
+        run: |
+          rustup target add --toolchain 1.93.1 x86_64-apple-darwin
+          cargo +1.93.1 clippy --locked --all-targets --target x86_64-apple-darwin -- -D warnings
       # cargo-nextest 0.9.152, checksum-pinned. It runs what `cargo test --all-targets` ran (the
       # crate has no doctests, and --all-targets runs none), with the settings in
       # .config/nextest.toml. --no-tests=fail (the default since 0.9.85) fails a run that ran none.
