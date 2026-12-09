@@ -3,9 +3,9 @@
 
 [profile.ci]
 # The suite waits more than it computes (many tests sit on a multi-second deadline or shutdown),
-# so run three times as many tests at once as the largest CI runner has CPUs. At 16, four tests
-# outside the group below failed for lack of CPU in three of the first runs.
-test-threads = 12
+# so run twice as many tests at once as the largest CI runner has CPUs. At 12 and at 16, tests
+# with no deadline of their own failed for lack of CPU in the first runs.
+test-threads = 8
 # Report every failure in one run.
 fail-fast = false
 # No retries: a test that passes only on a second try is a flake to fix, not to hide.
@@ -15,7 +15,7 @@ retries = 0
 slow-timeout = { period = "60s", terminate-after = 4 }
 
 # Tests that assert an upper bound on elapsed time, or must act inside a lease window of a few
-# seconds, fail when starved of CPU. At most four run at once, and each takes two of the 12
+# seconds, fail when starved of CPU. At most four run at once, and each takes two of the 8
 # slots, so fewer other tests run beside them.
 [test-groups]
 tight-deadline = { max-threads = 4 }
@@ -50,7 +50,7 @@ test-group = 'tight-deadline'
 threads-required = 2
 
 # A test that compares two of its own CPU timings takes every slot, so nothing runs beside it.
-# In the group above it still failed on macOS at 12 wide.
+# In the group above it still failed on macOS.
 [[profile.ci.overrides]]
 filter = 'test(/(^|::)(summarizing_a_long_start_takes_linear_time)$/)'
 threads-required = 'num-test-threads'
