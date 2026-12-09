@@ -57,7 +57,10 @@
 //!   ([`Store::lease`]): the lease file beside it, locked shared, touched at most once every
 //!   [`TOUCH_EVERY`]. [`Store::collect`] removes only an entry that no checkout's lock
 //!   references, that no one has used for [`UNUSED`], and whose lease and lock it can both take
-//!   exclusively without waiting, looking again at its age under both.
+//!   exclusively without waiting, looking again at its age under both. A process that runs no
+//!   lock row itself (the supervisor of a service) leases an entry it was told about by name and
+//!   key ([`Store::lease_entry`]), with the same checks; its lease files are opened close-on-exec,
+//!   so the services it starts do not inherit them.
 //!
 //! **Threat model.** The store defends against untrusted archive contents and download bytes,
 //! crashes and kills at any point, concurrent cooperating Stack processes, and damage or oddities
@@ -328,6 +331,22 @@ pub(crate) struct Lease {
     _file: fs::File,
 }
 
+/// An entry named by where it is and its full key, for a process told about it rather than given
+/// its lock row: a supervised service's spec carries one for every entry the service runs from,
+/// and the supervisor leases each ([`Store::lease_entry`]) for as long as the service runs. Made
+/// from an entry found by a lookup ([`Store::lease_target`]).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub(crate) struct LeaseTarget {
+    /// The store's root.
+    pub store: PathBuf,
+    pub tool: String,
+    pub version: String,
+    /// `<platform>-<key16>`.
+    pub name: String,
+    /// The full key, as the entry's receipt records it.
+    pub key: String,
+}
+
 /// What [`Store::collect`] is given and asked to do.
 #[derive(Debug, Clone)]
 pub(crate) struct Collect<'a> {
@@ -513,6 +532,66 @@ impl Store {
         #[cfg(test)]
         self.at(tests::Point::Leased);
         Ok(self.check(&plan, check, false)?.map(|entry| (entry, Lease { _file: file })))
+    }
+
+    /// Where `entry` (found in this store) is, for [`Store::lease_entry`].
+    pub(crate) fn lease_target(&self, entry: &Entry) -> LeaseTarget {
+        let identity = &entry.receipt.identity;
+        LeaseTarget {
+            store: self.root.clone(),
+            tool: identity.tool.clone(),
+            version: identity.version.clone(),
+            name: entry.dir.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+            key: entry.receipt.key.clone(),
+        }
+    }
+
+    /// [`Store::lease`] with [`Check::Lookup`] for the entry `target` names, without its lock
+    /// row: the lease alone, or `None` when the entry is not there (and then nothing is held or
+    /// made). `target` comes from a file another process wrote (a service's spec), so it is
+    /// checked as a request is: its names must be plain store components naming an entry of
+    /// this store, and its key the one the entry's name starts with. The entry's receipt, read
+    /// first, gives the request; it must be for `target`'s key, tool and version, and its
+    /// identity must hash to that key. The lease then looks the entry up again under the lease
+    /// as [`Store::lease`] does: every store directory real, the entry sealed, its receipt for
+    /// that request. Anything else is `artifact_mismatch` (`store_corrupted`) or `store_refused`.
+    pub(crate) fn lease_entry(&self, target: &LeaseTarget) -> Result<Option<Lease>> {
+        let LeaseTarget { store, tool, version, name, key } = target;
+        let refused = |why: &str| StackError::new("store_refused", format!("cannot lease the store entry {tool}/{version}/{name}: {why}"));
+        if store.components().collect::<PathBuf>() != self.root {
+            return Err(refused(&format!("it is in the store at {}, not this one at {}", store.display(), self.root.display())));
+        }
+        if !component(tool) || !component(version) || RESERVED.iter().any(|r| tool.eq_ignore_ascii_case(r)) {
+            return Err(refused("its tool or version is not a plain store name"));
+        }
+        let hex = key.len() == 64 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        if !entry_name(name) || !hex || !name.ends_with(&format!("-{}", &key[..16])) {
+            return Err(refused("its name is not an entry's name for its key"));
+        }
+        if !self.real_dirs(&[tool, version])? {
+            return Ok(None);
+        }
+        let dir = self.root.join(tool).join(version).join(name);
+        let corrupted = |why: &str| corrupted_at(tool, version, &dir, why);
+        let missing = || matches!(fs::symlink_metadata(&dir), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+        match fs::symlink_metadata(&dir) {
+            Ok(meta) if !meta.is_dir() => return Err(corrupted("it is not a directory")),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(io_error(dir.display(), e)),
+        }
+        let receipt = match read_receipt(&dir.join(RECEIPT)) {
+            Ok(receipt) => receipt,
+            Err(_) if missing() => return Ok(None),
+            Err(why) => return Err(corrupted(&format!("its receipt {why}"))),
+        };
+        let identity = receipt.identity;
+        let named = format!("{}-{}", identity.platform, &key[..16]);
+        if receipt.format != FORMAT || receipt.key != *key || key_of(&identity) != *key || identity.tool != *tool || identity.version != *version || named != *name {
+            return Err(corrupted("its receipt is for another entry"));
+        }
+        let req = Request { tool: identity.tool, version: identity.version, platform: identity.platform, bin: identity.bin, artifacts: identity.artifacts };
+        Ok(self.lease(&req, Check::Lookup)?.map(|(_, lease)| lease))
     }
 
     #[cfg(not(test))]
@@ -1150,10 +1229,13 @@ fn entry(plan: &Plan, receipt: Receipt) -> Entry {
 }
 
 fn corrupted(plan: &Plan, why: &str) -> StackError {
-    let req = plan.req;
-    StackError::new("artifact_mismatch", format!("the store entry for {} {} at {} is not what was installed: {why}; nothing from it was used", req.tool, req.version, plan.dir.display()))
+    corrupted_at(&plan.req.tool, &plan.req.version, &plan.dir, why)
+}
+
+fn corrupted_at(tool: &str, version: &str, dir: &Path, why: &str) -> StackError {
+    StackError::new("artifact_mismatch", format!("the store entry for {tool} {version} at {} is not what was installed: {why}; nothing from it was used", dir.display()))
         .hint("remove the entry (it is read-only: make it writable first) and install again; if it changes again, find what writes to it")
-        .with_detail(json!({ "reason": "store_corrupted", "tool": req.tool, "version": req.version, "path": plan.dir }))
+        .with_detail(json!({ "reason": "store_corrupted", "tool": tool, "version": version, "path": dir }))
 }
 
 fn download_error(req: &Request, a: &Artifact, e: fetch::Error) -> StackError {
