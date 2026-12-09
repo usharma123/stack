@@ -789,14 +789,19 @@ const PINNED = {
         permissions: READ, needs: ['build-linux-x64', 'build-linux-arm64', 'build-darwin-x64', 'build-darwin-arm64'],
         'runs-on': 'ubuntu-24.04', 'timeout-minutes': 10, steps: STEPS.package,
       },
-      install: {
-        permissions: READ, needs: ['package', 'services-darwin-arm64'], if: "${{ !cancelled() && needs.package.result == 'success' }}",
-        strategy: { 'fail-fast': false, matrix: { runner: ['ubuntu-24.04', 'ubuntu-24.04-arm', 'macos-15-intel', 'macos-15'] } },
+      'install-linux': {
+        permissions: READ, needs: 'package',
+        strategy: { 'fail-fast': false, matrix: { runner: ['ubuntu-24.04', 'ubuntu-24.04-arm'] } },
         'runs-on': '${{ matrix.runner }}', 'timeout-minutes': 10, steps: STEPS.install,
+      },
+      'install-darwin-x64': { permissions: READ, needs: 'package', 'runs-on': 'macos-15-intel', 'timeout-minutes': 10, steps: STEPS.install },
+      'install-darwin-arm64': {
+        permissions: READ, needs: ['package', 'install-darwin-x64'], if: "${{ !cancelled() && needs.package.result == 'success' }}",
+        'runs-on': 'macos-15', 'timeout-minutes': 10, steps: STEPS.install,
       },
       verdict: {
         name: 'Every validation job passed', permissions: {}, if: '${{ !cancelled() }}',
-        needs: ['lint', 'dependencies', 'checks', 'build-linux-x64', 'build-linux-arm64', 'build-darwin-x64', 'build-darwin-arm64', 'oci', 'formal', 'services-linux-x64', 'services-linux-arm64', 'services-darwin-arm64', 'package', 'install'],
+        needs: ['lint', 'dependencies', 'checks', 'build-linux-x64', 'build-linux-arm64', 'build-darwin-x64', 'build-darwin-arm64', 'oci', 'formal', 'services-linux-x64', 'services-linux-arm64', 'services-darwin-arm64', 'package', 'install-linux', 'install-darwin-x64', 'install-darwin-arm64'],
         'runs-on': 'ubuntu-24.04', 'timeout-minutes': 5, outputs: { verdict: '${{ steps.verdict.outputs.verdict }}' }, steps: STEPS.verdict,
       },
     },
@@ -1170,18 +1175,28 @@ test('every matrix leg runs exactly its job\'s steps: on macOS, all but the Linu
   }
 });
 
-test('install waits for macOS Services but runs whatever its result, once package succeeds', () => {
-  const install = validate.jobs.install;
-  assert.deepEqual(needsOf(install), ['package', 'services-darwin-arm64']);
-  const runs = (pkg, services, cancelled = false) => condition(install.if,
-    { needs: { package: { result: pkg }, 'services-darwin-arm64': { result: services } }, $status: { cancelled, failed: pkg !== 'success' || services !== 'success' } });
+// No install waits for Services. The macOS installs run one after the other, so that they keep
+// the macOS bound below without it: darwin-arm64's runs whatever darwin-x64's result.
+test('every install waits only for package (darwin-arm64 also for darwin-x64), on every platform', () => {
+  const installs = Object.keys(validate.jobs).filter(name => name.startsWith('install'));
+  assert.deepEqual(installs.toSorted(), ['install-darwin-arm64', 'install-darwin-x64', 'install-linux']);
+  const job = name => validate.jobs[name];
+  assert.deepEqual(needsOf(job('install-linux')), ['package']);
+  assert.deepEqual(needsOf(job('install-darwin-x64')), ['package']);
+  assert.deepEqual(needsOf(job('install-darwin-arm64')), ['package', 'install-darwin-x64']);
+  for (const name of ['install-linux', 'install-darwin-x64']) assert.ok(!('if' in job(name)), `${name} runs once package succeeds`);
+  const arm = job('install-darwin-arm64');
+  const runs = (pkg, x64, cancelled = false) => condition(arm.if,
+    { needs: { package: { result: pkg }, 'install-darwin-x64': { result: x64 } }, $status: { cancelled, failed: pkg !== 'success' || x64 !== 'success' } });
   assert.equal(runs('success', 'success'), true);
-  assert.equal(runs('success', 'failure'), true, 'install runs when Services fails');
-  assert.equal(runs('success', 'skipped'), true);
-  assert.equal(runs('failure', 'success'), false);
-  assert.equal(runs('skipped', 'success'), false);
+  assert.equal(runs('success', 'failure'), true, 'darwin-arm64 installs when darwin-x64 fails');
+  assert.equal(runs('failure', 'skipped'), false);
+  assert.equal(runs('skipped', 'skipped'), false);
   assert.equal(runs('success', 'success', true), false, 'a cancelled run stops');
-  assert.deepEqual(legs('install', install).map(leg => runner('install', install, leg)), platforms.map(p => native[p].runner), 'install on every platform');
+  const runners = installs.flatMap(name => legs(name, job(name)).map(leg => runner(name, job(name), leg)));
+  assert.deepEqual(runners.toSorted(), platforms.map(p => native[p].runner).toSorted(), 'install once on every platform');
+  // Each runs the same steps: package's tarball, installed and smoked.
+  for (const name of installs) assert.deepEqual(job(name).steps.map(content), STEPS.install, `${name}: steps`);
 });
 
 // Weighted by its macOS matrix legs, the largest set of validate jobs none of which waits on
@@ -1199,7 +1214,7 @@ test('no run has more than four macOS jobs in progress at once', () => {
   };
   const mac = Object.keys(jobs).filter(name => weight(name) > 0);
   assert.deepEqual(Object.fromEntries(mac.map(name => [name, weight(name)])),
-    { checks: 2, 'build-darwin-x64': 1, 'build-darwin-arm64': 1, 'services-darwin-arm64': 1, install: 2 });
+    { checks: 2, 'build-darwin-x64': 1, 'build-darwin-arm64': 1, 'services-darwin-arm64': 1, 'install-darwin-x64': 1, 'install-darwin-arm64': 1 });
   let most = 0;
   for (let set = 1; set < 1 << mac.length; set++) {
     const chosen = mac.filter((_, i) => set & (1 << i));
@@ -1228,7 +1243,7 @@ test('"CI passed" requires every validation job to succeed, none skipped', () =>
   // only on the runner and the matrix (the real differences between platforms) or on status.
   const conditional = Object.fromEntries(Object.entries(validate.jobs).filter(([, job]) => 'if' in job).map(([name, job]) => [name, job.if]));
   assert.deepEqual(conditional, {
-    install: "${{ !cancelled() && needs.package.result == 'success' }}",
+    'install-darwin-arm64': "${{ !cancelled() && needs.package.result == 'success' }}",
     verdict: '${{ !cancelled() }}',
   });
   const status = ['always', 'cancelled', 'failure', 'success'];
@@ -1294,10 +1309,10 @@ test('the verdict step passes only when every job succeeded', t => {
   const [step] = validate.jobs.verdict.steps;
   const results = names => JSON.stringify(Object.fromEntries(Object.entries(names).map(([job, result]) => [job, { result, outputs: {} }])));
   const cases = [
-    ['all succeeded', results({ lint: 'success', checks: 'success', install: 'success' }), true],
-    ['one skipped', results({ lint: 'success', checks: 'skipped', install: 'success' }), false],
-    ['one failed', results({ lint: 'success', checks: 'failure', install: 'success' }), false],
-    ['one cancelled', results({ lint: 'success', checks: 'cancelled', install: 'success' }), false],
+    ['all succeeded', results({ lint: 'success', checks: 'success', 'install-linux': 'success' }), true],
+    ['one skipped', results({ lint: 'success', checks: 'skipped', 'install-linux': 'success' }), false],
+    ['one failed', results({ lint: 'success', checks: 'failure', 'install-linux': 'success' }), false],
+    ['one cancelled', results({ lint: 'success', checks: 'cancelled', 'install-linux': 'success' }), false],
     ['malformed JSON', '{"lint": {"result": "success"', false],
     ['an empty object', '{}', false],
     ['empty input', '', false],

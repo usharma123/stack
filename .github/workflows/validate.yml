@@ -288,7 +288,7 @@ jobs:
   # The packaged binary from its platform's build job (static musl on Linux) on a clean machine and against real
   # mise and Postgres, natively on each OS. Linux x64 and arm64 are each a separately built musl
   # binary with its own mise build, and macOS arm64 the release most users run; darwin-x64 is
-  # built, unit-tested and install-smoked in `build-darwin-x64`, `checks` and `install`, not run here: Intel macOS
+  # built, unit-tested and install-smoked in `build-darwin-x64`, `checks` and `install-darwin-x64`, not run here: Intel macOS
   # runners are scarce and slow, and its code paths are the arm64 build's.
   # Scenario 5 (OCI) runs where Docker provides a registry (Linux); elsewhere it is reported as
   # skipped. Each step that runs Stack gives it state of its own (a scenario's, a test's or the
@@ -556,21 +556,23 @@ jobs:
           path: dist/*.tgz
           if-no-files-found: error
           retention-days: 30
-  # Also after macOS Services, whose result it does not use: then however the runners' timing
-  # falls, at most four macOS jobs of a run are in progress at once (the two macOS checks with the
-  # two macOS installs, or with two of the macOS builds and Services), under the account's five.
-  install:
+  # The npm package installed on each platform. The two macOS installs run one after the other
+  # (darwin-arm64's whatever darwin-x64's result, once package succeeds), and none waits for
+  # Services: however the runners' timing falls, at most four macOS jobs of a run are in progress
+  # at once (the two macOS checks with macOS Services and one macOS install, or with two of the
+  # macOS builds and Services), under the account's five. Each runs the same steps (a YAML alias
+  # of install-linux's).
+  install-linux:
     permissions:
       contents: read
-    needs: [package, services-darwin-arm64]
-    if: ${{ !cancelled() && needs.package.result == 'success' }}
+    needs: package
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15-intel, macos-15]
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 10
-    steps:
+    steps: &install-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         timeout-minutes: 5
         with:
@@ -587,6 +589,21 @@ jobs:
           path: dist
       - run: node scripts/smoke-install.mjs dist/*.tgz
         timeout-minutes: 5
+  install-darwin-x64:
+    permissions:
+      contents: read
+    needs: package
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    steps: *install-steps
+  install-darwin-arm64:
+    permissions:
+      contents: read
+    needs: [package, install-darwin-x64]
+    if: ${{ !cancelled() && needs.package.result == 'success' }}
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps: *install-steps
   # Every job above must succeed. A job skipped by a condition still lets the workflow succeed, so
   # the workflow's result alone would not notice a job that stopped running; this verdict, which
   # ci.yml's "CI passed" requires, counts a skipped job as a failure. No job is allowed to skip.
@@ -595,7 +612,7 @@ jobs:
     name: Every validation job passed
     permissions: {}
     if: ${{ !cancelled() }}
-    needs: [lint, dependencies, checks, build-linux-x64, build-linux-arm64, build-darwin-x64, build-darwin-arm64, oci, formal, services-linux-x64, services-linux-arm64, services-darwin-arm64, package, install]
+    needs: [lint, dependencies, checks, build-linux-x64, build-linux-arm64, build-darwin-x64, build-darwin-arm64, oci, formal, services-linux-x64, services-linux-arm64, services-darwin-arm64, package, install-linux, install-darwin-x64, install-darwin-arm64]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
