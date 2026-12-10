@@ -14,8 +14,8 @@ source "${STACK_E2E_ASSERT:-/tmp/stack-e2e-assert.sh}"
 calls=${STACK_E2E_CALL_SECONDS:-30} setup=${STACK_E2E_SETUP_SECONDS:-600}
 # The secondary-group worker is started through Perl.
 command -v perl >/dev/null 2>&1 || fail "scenario 16 needs perl on PATH to start its secondary-group worker"
-mkdir -p "$W/appD"
-cd "$W/appD" || exit 1
+mkdir -p "$W/appU"
+cd "$W/appU" || exit 1
 git init -q
 # The task records its shell and a secondary-group worker (PID, PGID, parent PGID and start time)
 # so secondary-group session sweeping is proven, whichever group the task's shell itself is in.
@@ -115,7 +115,7 @@ echo 'MCP stack_run with a timeout ends the task with the call'
 {
   echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"probe","version":"0"}}}'
   echo '{"jsonrpc":"2.0","method":"notifications/initialized"}'
-  jq -nc --arg dir "$W/appD" '{jsonrpc: "2.0", id: 2, method: "tools/call", params: {name: "stack_run", arguments: {dir: $dir, task: "probe", timeout_secs: 3}}}'
+  jq -nc --arg dir "$W/appU" '{jsonrpc: "2.0", id: 2, method: "tools/call", params: {name: "stack_run", arguments: {dir: $dir, task: "probe", timeout_secs: 3}}}'
 } | PROBE=mcp within "$calls" stack mcp >"$T/deadline-mcp.out"
 jq -se 'map(select(.id == 2)) | length == 1 and .[0].result.structuredContent.error.code == "timed_out" and .[0].result.structuredContent.error.details[0].cleanup.status == "confirmed"' "$T/deadline-mcp.out" >/dev/null \
   || fail "mcp: $(cat "$T/deadline-mcp.out")"
