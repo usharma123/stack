@@ -3798,6 +3798,9 @@ fn down_stopping(ctx: &Ctx, session: Option<Session>, recovery: Option<&RecordRe
     let token = crate::checkout::token(&ctx.root);
     // A command carrying the token (a service ran `stack exec`) is never stopped here: `down`
     // reports it as a running command instead (see `crate::commands`).
+    // A process whose environment cannot be read is not seen: on macOS, a descendant that left
+    // its service's process group and runs one of the system's own binaries is missed (see
+    // `token_carriers`, which shares the limit).
     let carriers = || {
         if exempt.blind.is_some() {
             return Vec::new();
@@ -5654,6 +5657,11 @@ fn remove_reclaimed_copy(session: &Session) -> Result<Option<PathBuf>> {
 /// Why a gone checkout's records stay: the live processes, not a command's, that carry the
 /// token its supervisor in `dir` recorded (see [`reclaim_gone`]). `None` when there are none,
 /// or no token was recorded.
+///
+/// Limit, shared with `down`'s scan: a process whose environment cannot be read is not seen.
+/// macOS shows nobody the environment of its own binaries, so a descendant that left its
+/// service's process group and then runs one (`setsid`, then `exec /bin/sleep`) is missed, and
+/// the records go while it lives.
 fn token_carriers(state: &Path, project: &Path, dir: &Path) -> Option<String> {
     let token = match supervisor::read_spec(dir) {
         Ok(spec) => spec.and_then(|s| s.token)?,
