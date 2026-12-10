@@ -905,6 +905,32 @@ fn gc_keeps_a_gone_checkouts_records_while_a_process_carrying_its_token_runs() {
     assert!(!index.exists() && !reserved(), "{reclaimed}");
 }
 
+/// A checkout `down` confirmed stopped, then deleted: the next `gc` (CLI or MCP, from outside it)
+/// reclaims exactly that checkout, `data` being `{"reclaimed": [...], "store": {...}}`, with the
+/// reason the deletion and nothing left to stop (the e2e port-isolation scenario checks this).
+#[test]
+fn gc_reclaims_a_checkout_deleted_after_a_confirmed_down() {
+    for route in ["cli", "mcp"] {
+        let f = Fixture::new(&sleeper("web"));
+        f.ok(&["--json", "compile"]);
+        drop(f.up(&["web"]));
+        let down = f.ok(&["--json", "down"]);
+        assert_eq!(down["data"]["confirmed"], true, "{route}: {down}");
+        let root = f.app();
+        fs::remove_dir_all(&root).unwrap();
+        let gc = match route {
+            "cli" => json_of(&f.command_at(&f.work(), &["--json", "gc"]).output().unwrap()),
+            _ => f.mcp_at(&f.work(), &[("stack_gc", json!({}))]).remove(0),
+        };
+        assert_eq!(gc["ok"], true, "{route}: {gc}");
+        assert!(gc["data"]["store"].is_object(), "{route}: {gc}");
+        let reclaimed = gc["data"]["reclaimed"].as_array().unwrap_or_else(|| panic!("{route}: {gc}"));
+        assert_eq!(reclaimed.len(), 1, "{route}: {gc}");
+        assert_eq!((&reclaimed[0]["project"], &reclaimed[0]["reason"]), (&json!(root), &json!("project directory deleted")), "{route}: {gc}");
+        assert_eq!(reclaimed[0]["stopped"], true, "{route}: {gc}");
+    }
+}
+
 #[test]
 fn gc_holds_back_for_any_lock_or_record_it_cannot_read() {
     let f = Fixture::new("");
