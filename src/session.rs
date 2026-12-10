@@ -5604,25 +5604,17 @@ fn reclaim_gone(state: &Path, index: &Path, session: Session, reason: &str) -> G
             }
         }
     }
+    // Recorded as reclaimed, durably, before its index goes: a copy of it the checkout's
+    // directory kept is then known to be a leftover (see [`reclaimed_leftover`]), however the
+    // evidence used here is gone later. Nothing inside the checkout's directory is touched.
+    if problems.is_empty() {
+        if let Err(e) = record_reclaimed(state, &session) {
+            problems.push(e.to_string());
+        }
+    }
     if problems.is_empty() {
         match remove_if_exists(index) {
             Ok(()) => forget_project_completions(state, &session.project),
-            Err(e) => problems.push(e.to_string()),
-        }
-    }
-    // The evidence just used (a recorded pid shown to be another process, say) goes with the
-    // supervisor's record, so the copy of this very session a replacing directory kept could
-    // not be shown stale later and would refuse every command there: it goes now, on the
-    // same evidence. Nothing of the directory is adopted, and nothing is signalled.
-    if problems.is_empty() && reason == "project directory replaced" {
-        match remove_reclaimed_copy(&session) {
-            Ok(Some(copy)) => services.push(GcService {
-                service: "session".into(),
-                outcome: Some(format!("{} (this session's copy, kept by the directory now at the path) removed", copy.display())),
-                error: None,
-                recovery: None,
-            }),
-            Ok(None) => {}
             Err(e) => problems.push(e.to_string()),
         }
     }
@@ -5636,22 +5628,65 @@ fn reclaim_gone(state: &Path, index: &Path, session: Session, reason: &str) -> G
     }
 }
 
-/// Remove the copy of `session` that the directory now at its path kept (`.stack/session.json`,
-/// reached through no link), once GC reclaimed the session: only a copy of the same session
-/// recording the same services, never anything else. The path removed, if one was.
-fn remove_reclaimed_copy(session: &Session) -> Result<Option<PathBuf>> {
-    let dir = session.project.join(".stack");
-    let copy = dir.join("session.json");
-    if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) || !fs::symlink_metadata(&copy).is_ok_and(|m| m.is_file()) {
-        return Ok(None);
+/// GC's record that it reclaimed a session, having confirmed every service of it gone: the
+/// session's id and the checkout it recorded. Kept in the Stack state, one file per session.
+#[derive(Debug, Serialize, Deserialize)]
+struct Reclaimed {
+    id: String,
+    project: PathBuf,
+    /// Unix seconds; a record is pruned by GC once [`RECLAIMED_KEPT_SECS`] old.
+    reclaimed_at: u64,
+}
+
+/// How long GC keeps a record of a session it reclaimed whose leftover copy no command has met.
+const RECLAIMED_KEPT_SECS: u64 = 30 * 24 * 60 * 60;
+
+fn reclaimed_dir(state: &Path) -> PathBuf {
+    state.join("reclaimed")
+}
+
+/// Where the record of the session `id` is: `None` for an id that is no plain name (Stack writes
+/// hexadecimal ones), which is then never recorded, so a copy of it keeps being refused.
+fn reclaimed_path(state: &Path, id: &str) -> Option<PathBuf> {
+    (!id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric())).then(|| reclaimed_dir(state).join(format!("{id}.json")))
+}
+
+/// Record `session` as reclaimed (see [`Reclaimed`]), synced before it returns.
+fn record_reclaimed(state: &Path, session: &Session) -> Result<()> {
+    let Some(path) = reclaimed_path(state, &session.id) else { return Ok(()) };
+    write_json(&path, &Reclaimed { id: session.id.clone(), project: session.project.clone(), reclaimed_at: crate::state::now() })
+}
+
+/// The checkout's own copy of `session`, which the index does not hold, is a leftover of a
+/// session GC reclaimed: this Stack state recorded that session (its id and its checkout both)
+/// as reclaimed. The copy is then removed, while it is still that session's, then the record;
+/// the caller holds the checkout's lock and goes on as with no session. Another Stack state has
+/// no such record, and its commands keep refusing the copy.
+fn reclaimed_leftover(ctx: &Ctx, session: &Session) -> Result<bool> {
+    let Some(path) = reclaimed_path(&ctx.state, &session.id) else { return Ok(false) };
+    let Some(record) = fs::read(&path).ok().and_then(|b| serde_json::from_slice::<Reclaimed>(&b).ok()) else { return Ok(false) };
+    if record.id != session.id || record.project != session.project {
+        return Ok(false);
     }
-    let Ok(kept) = read_json::<Session>(&copy) else { return Ok(None) };
-    let same = |s: &Session| serde_json::to_value(&s.services).ok();
-    if kept.id != session.id || kept.project != session.project || same(&kept) != same(session) {
-        return Ok(None);
+    match session_record(&ctx.session_file()) {
+        Ok(Some(now)) if now.id == session.id && now.project == session.project => remove_if_exists(&ctx.session_file())?,
+        _ => return Ok(false),
     }
-    remove_if_exists(&copy)?;
-    Ok(Some(copy))
+    let _ = fs::remove_file(&path);
+    Ok(true)
+}
+
+/// Remove GC's records of reclaimed sessions older than [`RECLAIMED_KEPT_SECS`].
+fn prune_reclaimed(state: &Path) {
+    let Ok(entries) = fs::read_dir(reclaimed_dir(state)) else { return };
+    let oldest = crate::state::now().saturating_sub(RECLAIMED_KEPT_SECS);
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let old = fs::read(&path).ok().and_then(|b| serde_json::from_slice::<Reclaimed>(&b).ok()).is_some_and(|r| r.reclaimed_at < oldest);
+        if old {
+            let _ = fs::remove_file(&path);
+        }
+    }
 }
 
 /// Why a gone checkout's records stay: the live processes, not a command's, that carry the
@@ -5779,6 +5814,7 @@ fn recovery_steps(entries: &[GcEntry]) -> Vec<String> {
 /// With `stop_orphans`, a deleted checkout's service is stopped when every recorded fact still
 /// matches it (see [`gc_pass::stop_orphan`]).
 pub fn gc_checked(state: &Path, remove_data: bool, stop_orphans: bool) -> Result<Vec<GcEntry>> {
+    prune_reclaimed(state);
     let pass = gc_with(state, &GcOptions { stop_orphans, ..GcOptions::default() })?;
     let mut entries = pass.reclaimed;
     entries.extend(pass.unreadable);
@@ -6157,7 +6193,7 @@ fn load(ctx: &Ctx) -> Result<Option<Session>> {
     if !indexed && session.project != ctx.root {
         let same_directory = session.project_dir_id.is_some() && session.project_dir_id == dir_id(&ctx.root);
         let copied = session.project_dir_id.is_some() && !same_directory;
-        if copied || owned_elsewhere(ctx, &session) || confirmed_gone(&session) {
+        if copied || owned_elsewhere(ctx, &session) || confirmed_gone(&session) || reclaimed_leftover(ctx, &session)? {
             return Ok(None);
         }
         return Err(StackError::new(
@@ -6182,7 +6218,7 @@ fn load(ctx: &Ctx) -> Result<Option<Session>> {
     // supervisor confirms nothing it names runs (GC reclaimed the indexed record), it records
     // nothing, as GC then says.
     if project_replaced(&session, &ctx.root) {
-        if !indexed && confirmed_gone(&session) {
+        if !indexed && (confirmed_gone(&session) || reclaimed_leftover(ctx, &session)?) {
             return Ok(None);
         }
         let err = StackError::new(
