@@ -5445,8 +5445,8 @@ fn logs_return_a_bounded_tail_of_what_the_supervisor_kept() {
 #[test]
 fn status_of_a_checkout_never_compiled_here_says_to_start_it_without_asking_the_supervisor() {
     let fixture = Fixture::with_bundle(WEB);
-    // A fresh worktree has the committed stack.lock but no generated provider config (the
-    // native runtime generates none).
+    // A fresh worktree has the committed stack.lock and nothing Stack recorded for it on this
+    // machine.
     let out = fixture.command(&["status", "--json"]).output().unwrap();
     assert_eq!(out.status.code(), Some(0), "nothing started is not a failed check");
     let result = json_result(&out);

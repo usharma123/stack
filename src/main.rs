@@ -50,7 +50,7 @@ enum Cmd {
         #[arg(long)]
         detect: bool,
     },
-    /// Resolve bundles, write stack.lock and the generated provider config
+    /// Resolve bundles and versions, write stack.lock and assign ports
     Compile {
         /// Re-resolve every bundle ref (tags and branches may move)
         #[arg(long)]
@@ -359,7 +359,7 @@ enum Cmd {
         #[arg(value_enum)]
         shell: clap_complete::Shell,
     },
-    /// Check that git and tar are usable, the project compiles and its installed tools are intact
+    /// Check git, tar, the state directory, and that the project compiles and its pinned fnox is intact
     Doctor,
     /// List every error code with its meaning, default hint and whether a retry can succeed
     Errors {
@@ -1251,7 +1251,7 @@ fn report(as_json: bool, r: &Report) -> ExitCode {
             eprintln!("warning: {w}");
         }
         if r.written {
-            println!("wrote {}{}", r.output.display(), if r.lock_changed { " and stack.lock" } else { "" });
+            println!("wrote {}", r.output.display());
         }
     })
 }

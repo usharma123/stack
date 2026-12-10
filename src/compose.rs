@@ -261,9 +261,9 @@ fn validate_tool_options(out: &Composed) -> Result<()> {
         if !has_mbx {
             return Err(StackError::new(
                 "invalid_tool",
-                format!("tools.{name} ({}) sets mr_boxington, but no layer adds Mr Boxington; mise requires mr-boxington in the active tools", e.origin),
+                format!("tools.{name} ({}) sets {}, but no layer adds Mr Boxington, which that option needs", e.origin, tool::CACHE_WRAPPER_OPTION),
             )
-            .hint("add `mbx = \"<version>\"` to [tools], or use the rust-mbx bundle")
+            .hint(format!("remove `{}` from tools.{name}: Stack's own runtime does not support it", tool::CACHE_WRAPPER_OPTION))
             .with_detail(json!({ "tool": name, "origin": e.origin, "option": tool::CACHE_WRAPPER_OPTION })));
         }
     }
