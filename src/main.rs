@@ -64,9 +64,8 @@ enum Cmd {
     },
     /// Show the composed stack without writing anything
     Inspect {
-        /// Also list skills of provider tools (Pitchfork, which a lock written by Stack 0.1.23 or
-        /// earlier may still pin), under `provider_skills`. For people: an agent should not drive
-        /// a supervisor directly
+        /// Accepted and ignored: Stack pins no provider tools whose skills it would list
+        /// (TEMPORARY: removed in 0.3.0)
         #[arg(long)]
         all_skills: bool,
     },
@@ -231,15 +230,13 @@ enum Cmd {
         task: Vec<String>,
     },
     /// Stop services; succeeds only once their processes are gone. Stack's supervisor for the
-    /// checkout exits with them (for services an older Stack started under Pitchfork, its
-    /// supervisor is stopped if Stack started it and nothing else uses it)
+    /// checkout exits with them
     Down {
-        /// Leave a Pitchfork supervisor an older Stack started running (Stack's own supervisor
-        /// always exits with the checkout's services)
+        /// Accepted and ignored: Stack's supervisor always exits with the checkout's services
+        /// (TEMPORARY: removed in 0.3.0)
         #[arg(long, conflicts_with = "stop_supervisor")]
         keep_supervisor: bool,
-        /// Stop the supervisor as above: what `down` does unless told to keep it (accepted for
-        /// scripts written when this was not the default)
+        /// Accepted and ignored: what `down` always does (TEMPORARY: removed in 0.3.0)
         #[arg(long)]
         stop_supervisor: bool,
         /// Then remove the service data `up` recorded for this checkout, where it is safe to,
@@ -283,8 +280,8 @@ enum Cmd {
         /// and change nothing
         #[arg(long, conflicts_with_all = ["watch", "stop_orphans"])]
         dry_run: bool,
-        /// Also stop a deleted checkout's service when its supervisor id, pid, port and process
-        /// start time all still match the record (see `stack gc` in the docs for the remaining race)
+        /// Accepted and ignored: Stack's supervisor exits with a deleted checkout's services, so
+        /// there are no orphans to stop (TEMPORARY: removed in 0.3.0)
         #[arg(long)]
         stop_orphans: bool,
     },
@@ -326,12 +323,12 @@ enum Cmd {
         #[arg(long)]
         force: bool,
     },
-    /// Download mise into stack's data directory unless one is already on PATH
+    /// Stack needs no setup; with --gc-agent, set up the background garbage collector
     Setup {
-        /// Install stack's pinned mise even when another mise is on PATH
+        /// Accepted and ignored (TEMPORARY: removed in 0.3.0)
         #[arg(long, conflicts_with = "gc_agent")]
         force: bool,
-        /// Instead of mise: write a launchd agent (macOS) or systemd user unit (Linux) running
+        /// Write a launchd agent (macOS) or systemd user unit (Linux) running
         /// `stack gc --watch`, and print the command that loads it. Loads nothing unless --enable
         #[arg(long)]
         gc_agent: bool,
@@ -362,7 +359,7 @@ enum Cmd {
         #[arg(value_enum)]
         shell: clap_complete::Shell,
     },
-    /// Check that mise, git and tar are usable and the project compiles
+    /// Check that git and tar are usable, the project compiles and its installed tools are intact
     Doctor,
     /// List every error code with its meaning, default hint and whether a retry can succeed
     Errors {
@@ -472,14 +469,6 @@ fn main() -> ExitCode {
             StackError::new("exec_failed", format!("cannot establish waitable SIGCHLD disposition: {e}")),
         );
     }
-    let runtime = match stack::runtime::Mode::from_env() {
-        Ok(runtime) => runtime,
-        Err(e) => return fail(json_requested(), e),
-    };
-    // Stack's own runtime puts nothing of the default path's on PATH.
-    if runtime == stack::runtime::Mode::Default {
-        stack::setup::use_managed_tools();
-    }
     let words: Vec<String> = args.iter().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     if let Some(e) = project_spelling(&words) {
         return fail(json_requested(), e);
@@ -538,7 +527,7 @@ fn main() -> ExitCode {
     // Steps as they start and end, for people at a terminal only.
     let _progress = (!cli.json && !cli.quiet).then(stack::progress::Terminal::if_tty).flatten().map(stack::progress::observe);
     update_call(|c| c.dir = Some(root.clone()));
-    let ctx = Ctx { root: root.clone(), cache: default_cache_dir(), state: default_state_dir(), runtime, data: std::path::absolute(stack::runtime::data_dir()).unwrap_or_else(|_| stack::runtime::data_dir()) };
+    let ctx = Ctx { root: root.clone(), cache: default_cache_dir(), state: default_state_dir(), data: std::path::absolute(stack::runtime::data_dir()).unwrap_or_else(|_| stack::runtime::data_dir()) };
     let opts = |mode, write, reassign_ports| Options {
         root: root.clone(),
         mode,
@@ -546,8 +535,6 @@ fn main() -> ExitCode {
         cache: ctx.cache.clone(),
         state: ctx.state.clone(),
         reassign_ports,
-        resolver: None,
-        locker: None,
     };
 
     let result: Result<ExitCode> = match &cli.cmd {
@@ -563,7 +550,7 @@ fn main() -> ExitCode {
         Cmd::Compile { update, locked, reassign_ports } => {
             let mode = if *update { Mode::Update } else if *locked { Mode::Frozen } else { Mode::UseLock };
             stack::progress::started("compile");
-            let compiled = project::compile_in(&opts(mode, true, *reassign_ports), runtime, &ctx.data);
+            let compiled = project::compile_in(&opts(mode, true, *reassign_ports), &ctx.data);
             stack::progress::notify(stack::progress::Event {
                 step: "compile",
                 phase: if compiled.is_ok() { stack::progress::Phase::Ok } else { stack::progress::Phase::Failed },
@@ -575,12 +562,12 @@ fn main() -> ExitCode {
                 report(cli.json, &r)
             })
         }
-        Cmd::Inspect { all_skills } => project::compile_in(&opts(project::inspect_mode(&root), false, false), runtime, &ctx.data).map(|mut r| {
+        Cmd::Inspect { all_skills } => project::compile_in(&opts(project::inspect_mode(&root), false, false), &ctx.data).map(|mut r| {
             r.warnings.extend(session::stale_session(&ctx, &r));
             r.attach_skills(&ctx.cache, *all_skills);
             report(cli.json, &r)
         }),
-        Cmd::Skill { tool, name } => stack::skills::pinned_in(&root, &ctx.cache, &ctx.state, &ctx.data, runtime, tool, name.as_deref()).map(|skill| {
+        Cmd::Skill { tool, name } => stack::skills::pinned_in(&root, &ctx.cache, &ctx.state, &ctx.data, tool, name.as_deref()).map(|skill| {
             emit(cli.json, &skill, || {
                 eprintln!("# {} {} skill {} ({})", skill.tool, skill.version, skill.name, skill.entrypoint.display());
                 print!("{}", skill.text);
@@ -625,7 +612,7 @@ fn main() -> ExitCode {
                 if let Some(detail) = r.steps.iter().find(|s| s["step"] == "install").map(|s| &s["detail"]) {
                     let names = |key: &str| detail[key].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(" ")).unwrap_or_default();
                     // A line for each kind of install that ran; an empty one says nothing.
-                    for (label, key) in [("checked (mise install --locked)", "locked"), ("unchecked (mise install)", "plain"), ("installed (store)", "installed"), ("cached (store)", "cached")] {
+                    for (label, key) in [("installed (store)", "installed"), ("cached (store)", "cached")] {
                         let names = names(key);
                         if !names.is_empty() {
                             println!("{label}: {names}");
@@ -823,8 +810,8 @@ fn main() -> ExitCode {
         Cmd::Gc { watch: true, interval, max_passes, reclaim_data, stop_orphans, .. } => {
             gc_watch(&ctx.state, cli.json, interval.as_deref(), *max_passes, *reclaim_data, *stop_orphans)
         }
-        Cmd::Gc { dry_run: true, reclaim_data, .. } => session::gc_plan_in(&ctx.state, &ctx.data, runtime, *reclaim_data).map(|r| emit(cli.json, &r, || print_gc_plan(&r))),
-        Cmd::Gc { reclaim_data, stop_orphans, .. } => session::gc_checked_in(&ctx.state, &ctx.data, runtime, *reclaim_data, *stop_orphans).map(|r| {
+        Cmd::Gc { dry_run: true, reclaim_data, .. } => session::gc_plan_in(&ctx.state, &ctx.data, *reclaim_data).map(|r| emit(cli.json, &r, || print_gc_plan(&r))),
+        Cmd::Gc { reclaim_data, stop_orphans, .. } => session::gc_checked_in(&ctx.state, &ctx.data, *reclaim_data, *stop_orphans).map(|r| {
             emit(cli.json, &r, || {
                 print_gc_entries(&r.entries);
                 let store_said = r.store.as_ref().is_some_and(print_store_gc);
@@ -853,14 +840,7 @@ fn main() -> ExitCode {
             emit(cli.json, &r, || println!("published {}\nuse: bundle = \"{}\"", r["digest"], r["pinned"].as_str().unwrap_or_default()))
         }),
         Cmd::Setup { gc_agent: true, print, remove, enable, .. } => gc_agent(cli.json, *print, *remove, *enable),
-        Cmd::Setup { force, .. } => stack::setup::run_in(runtime, *force).map(|outcome| match outcome {
-            stack::setup::Outcome::Default(r) => emit(cli.json, &r, || {
-                let how = if r.installed { "installed" } else { "already available" };
-                println!("mise {} {how} at {}", r.version, r.mise.display());
-                println!("ready; run `stack doctor` to check the rest");
-            }),
-            stack::setup::Outcome::Native(r) => emit(cli.json, &r, || println!("{}", r.detail)),
-        }),
+        Cmd::Setup { force, .. } => stack::setup::run(*force).map(|r| emit(cli.json, &r, || println!("{}", r.detail))),
         Cmd::Env { shell } if cli.json && shell.is_some() => Err(stack::shell::json_conflict()),
         Cmd::Env { shell } => stack::shell::plan(&ctx).map(|r| {
             emit(cli.json, &r, || {
@@ -872,7 +852,7 @@ fn main() -> ExitCode {
             })
         }),
         Cmd::Hook { .. } | Cmd::Completions { .. } => unreachable!("handled above"),
-        Cmd::Doctor => stack::doctor::run_in(&root, &ctx.cache, &ctx.state, &ctx.data, ctx.runtime).map(|checks| {
+        Cmd::Doctor => stack::doctor::run_in(&root, &ctx.cache, &ctx.state, &ctx.data).map(|checks| {
             emit(cli.json, &checks, || {
                 for c in &checks {
                     println!("ok    {:<13} {}", c.name, c.detail);

@@ -1,4 +1,4 @@
-//! stack: compose reusable development bundles and run them through existing providers.
+//! stack: compose reusable development bundles and run them on Stack's own runtime.
 
 pub mod artifacts;
 pub mod checkout;
@@ -33,7 +33,6 @@ pub mod process;
 pub mod progress;
 pub mod procinfo;
 pub mod project;
-pub mod provider;
 pub mod runtime;
 pub mod secrets;
 pub mod session;

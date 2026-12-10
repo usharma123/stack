@@ -1,12 +1,7 @@
 #![cfg(unix)]
-//! Agent skills through the stack binary, against a fake mise that answers `ls --json` and
-//! `skills ls --json` from files and logs the configuration each query could see.
-//!
-//! The scenarios about what Stack lists, returns, links and ignores also run on the native
-//! runtime ([`both_runtimes!`]): there the sandbox serves releases of fnox, mbx and jq whose
-//! lock targets name a `skills_dir`, installed before the scenario starts, and no provider may
-//! run. The scenarios about the provider's discovery (its queries, scratch roots, generated
-//! configuration and failures) are the default path's alone.
+//! Agent skills through the stack binary, in a native sandbox: the sandbox serves releases of
+//! fnox, mbx and jq whose lock targets name a `skills_dir`, installed before the scenario
+//! starts, and no provider may run.
 
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -15,38 +10,14 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::time::{Duration, Instant};
-use tempfile::TempDir;
 
 use native::{Runtime, Sandbox};
 
 #[path = "support/native.rs"]
 mod native;
 
-const FAKE_MISE: &str = r#"#!/bin/sh
-echo "$*" >>"$SKILLS_FIXTURE/mise.log"
-case "$1 $2" in
-  'latest '*)
-    v=${2#*@}
-    case "$2" in fnox@1.39) v=1.39.0 ;; postgres@17) v=17.11 ;; esac
-    echo "$v" ;;
-  'version ') echo '2026.10.3 macos-arm64 (2026-10-05)' ;;
-  'env --json') printf '{"PATH":"%s","PITCHFORK_STATE_DIR":"/tmp/stack-skills-pf"}\n' "$PATH" ;;
-  'daemons --json') echo '[]' ;;
-  'ls --json'|'skills ls')
-    kind=$1
-    mkdir -p "$SKILLS_FIXTURE/queries"
-    { echo "call=$kind dir=$(pwd -P) trusted=${MISE_TRUSTED_CONFIG_PATHS-unset} filenames=${MISE_OVERRIDE_CONFIG_FILENAMES-unset}"; cat .config/mise/conf.d/stack.toml; echo '--end'; } >"$SKILLS_FIXTURE/queries/$kind-$$"
-    if test -f "$SKILLS_FIXTURE/$kind-sleep"; then sleep "$(cat "$SKILLS_FIXTURE/$kind-sleep")"; fi
-    if test -f "$SKILLS_FIXTURE/$kind-hang"; then echo $$ >"$SKILLS_FIXTURE/$kind-hang-pid"; exec sleep 60; fi
-    if test -f "$SKILLS_FIXTURE/$kind-fail"; then echo "error: unrecognized subcommand '$kind' PROVIDER-NOISE" >&2; echo PROVIDER-NOISE; exit 2; fi
-    if test -f "$SKILLS_FIXTURE/$kind-garbage"; then echo 'PROVIDER-NOISE not json'; exit 0; fi
-    sed "s|@STORE@|$SKILLS_FIXTURE/store|g" "$SKILLS_FIXTURE/$kind.json" ;;
-esac
-"#;
-
-/// A project using fnox, mbx and jq, with a postgres service (so stack adds Pitchfork), and
-/// an `[env]` template that must never be evaluated by discovery.
+/// A project using fnox, mbx and jq, with a postgres service, and an `[env]` template that
+/// [`Fixture::write_project`] leaves out (`[env]` is literal text and refuses one).
 const PROJECT: &str = r#"[tools]
 fnox = "1.39"
 mbx = "1.22.0"
@@ -61,16 +32,13 @@ SENTINEL = "{{ exec(command='touch SENTINEL-RAN') }}"
 "#;
 
 struct Fixture {
-    /// The default path's directory.
-    _dir: Option<TempDir>,
-    /// The native path's sandbox (which holds the directory).
-    sandbox: Option<Sandbox>,
+    /// The sandbox, which holds the directory.
+    sandbox: Sandbox,
     /// Everything the fixture writes is under it.
     root: PathBuf,
 }
 
-/// The releases a native fixture serves: each as the default path's store holds it, a skills
-/// directory beside its executable (fnox 1.39.0: `fnox`; mbx 1.22.0: `mbx`, `mbx-advanced`;
+/// The releases a fixture serves: each with a skills directory beside its executable (fnox 1.39.0: `fnox`; mbx 1.22.0: `mbx`, `mbx-advanced`;
 /// jq 1.7.1: none), and the PostgreSQL the `db` service runs.
 fn native_tools() -> Vec<native::Tool> {
     let release = |exe: &str, version: &str, skills: &[&str]| {
@@ -94,100 +62,38 @@ fn native_tools() -> Vec<native::Tool> {
     ]
 }
 
-/// The text of skill `name` at `version`, on either path.
+/// The text of skill `name` at `version`.
 fn skill_text(name: &str, version: &str) -> String {
     format!("# {name} {version}\nDocumentation only. SENTINEL-DOC\n")
 }
 
 impl Fixture {
-    fn new(project: &str) -> Self {
-        Self::on(Runtime::Default, project)
-    }
-
-    /// The fixture on `runtime`. Natively: the sandbox's lock, with each release that ships
-    /// skills naming its `skills_dir`, compiled and installed (`[skills]` left out, so nothing
-    /// is linked yet), then `project` as it is written; the `db` release is removed again, so
-    /// one pinned release is not installed, as on the default path.
-    fn on(runtime: Runtime, project: &str) -> Self {
-        if runtime.is_native() {
-            let sandbox = Sandbox::serving(native_tools());
-            let root = sandbox.work().to_path_buf();
-            fs::create_dir(root.join("app")).unwrap();
-            let lock: Vec<String> = sandbox
-                .lock()
-                .split("\n[[tool]]\n")
-                .map(|row| match row.starts_with("name = \"fnox\"") || row.starts_with("name = \"mbx\"") {
-                    true => row.replacen("bin = [\"bin\"]\n\n  ", "bin = [\"bin\"]\nskills_dir = \"skills\"\n\n  ", 1),
-                    false => row.to_string(),
-                })
-                .collect();
-            fs::write(root.join("app/stack.lock"), lock.join("\n[[tool]]\n")).unwrap();
-            let f = Self { _dir: None, sandbox: Some(sandbox), root };
-            let unlinked = project.find("[skills]").map_or(project, |at| &project[..at]);
-            f.write_project(&f.path("app"), unlinked);
-            f.ok(&["compile"]);
-            f.ok(&["install"]);
-            let sandbox = f.sandbox.as_ref().unwrap();
-            for entry in sandbox.entries("postgres", "17.11") {
-                native::walk(&entry, &mut |_| {});
-                fs::remove_dir_all(&entry).unwrap();
-            }
-            f.write_project(&f.path("app"), project);
-            f.ok(&["compile"]);
-            return f;
+    /// The sandbox's lock, with each release that ships skills naming its `skills_dir`,
+    /// compiled and installed (`[skills]` left out, so nothing is linked yet), then `project` as
+    /// it is written; the `db` release is removed again, so one pinned release is not installed.
+    fn on(_: Runtime, project: &str) -> Self {
+        let sandbox = Sandbox::serving(native_tools());
+        let root = sandbox.work().to_path_buf();
+        fs::create_dir(root.join("app")).unwrap();
+        let lock: Vec<String> = sandbox
+            .lock()
+            .split("\n[[tool]]\n")
+            .map(|row| match row.starts_with("name = \"fnox\"") || row.starts_with("name = \"mbx\"") {
+                true => row.replacen("bin = [\"bin\"]\n\n  ", "bin = [\"bin\"]\nskills_dir = \"skills\"\n\n  ", 1),
+                false => row.to_string(),
+            })
+            .collect();
+        fs::write(root.join("app/stack.lock"), lock.join("\n[[tool]]\n")).unwrap();
+        let f = Self { sandbox, root };
+        let unlinked = project.find("[skills]").map_or(project, |at| &project[..at]);
+        f.write_project(&f.path("app"), unlinked);
+        f.ok(&["compile"]);
+        f.ok(&["install"]);
+        for entry in f.sandbox.entries("postgres", "17.11") {
+            native::walk(&entry, &mut |_| {});
+            fs::remove_dir_all(&entry).unwrap();
         }
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().to_path_buf();
-        let f = Self { _dir: Some(dir), sandbox: None, root };
-        for sub in ["bin", "app", "home"] {
-            fs::create_dir(f.path(sub)).unwrap();
-        }
-        let mise = f.path("bin/mise");
-        fs::write(&mise, FAKE_MISE).unwrap();
-        fs::set_permissions(&mise, fs::Permissions::from_mode(0o755)).unwrap();
-        fs::write(f.path("app/stack.toml"), project).unwrap();
-        // Installed releases: the pinned ones, plus another fnox and a tool nobody pins.
-        let store = f.path("store");
-        for (tool, version, skills) in [
-            ("fnox", "1.39.0", &["fnox"][..]),
-            ("fnox", "1.38.0", &["fnox-old"][..]),
-            ("mbx", "1.22.0", &["mbx", "mbx-advanced"][..]),
-            ("jq", "1.7.1", &[][..]),
-            ("pitchfork", "2.29.0", &["pitchfork"][..]),
-            ("other", "1.0.0", &["other"][..]),
-        ] {
-            let install = store.join(tool).join(version);
-            fs::create_dir_all(&install).unwrap();
-            for name in skills {
-                let skill = install.join(".mise-packslip/repo/skills").join(name);
-                fs::create_dir_all(&skill).unwrap();
-                fs::write(skill.join("SKILL.md"), skill_text(name, version)).unwrap();
-            }
-        }
-        let release = |tool: &str, version: &str, installed: bool| {
-            json!({ "version": version, "requested_version": version, "install_path": format!("@STORE@/{tool}/{version}"), "installed": installed, "active": installed })
-        };
-        let ls = json!({
-            "fnox": [release("fnox", "1.38.0", true), release("fnox", "1.39.0", true)],
-            "mbx": [release("mbx", "1.22.0", true)],
-            "jq": [release("jq", "1.7.1", true)],
-            "pitchfork": [release("pitchfork", "2.29.0", true)],
-            "postgres": [release("postgres", "17.11", false)],
-            "other": [release("other", "1.0.0", true)],
-        });
-        fs::write(f.path("ls.json"), ls.to_string()).unwrap();
-        let row = |tool: &str, version: &str, name: &str| {
-            json!({ "name": name, "tool": tool, "version": version, "path": format!("@STORE@/{tool}/{version}/.mise-packslip/repo/skills/{name}") })
-        };
-        let skills = json!([
-            row("fnox", "1.38.0", "fnox-old"),
-            row("fnox", "1.39.0", "fnox"),
-            row("mbx", "1.22.0", "mbx"),
-            row("mbx", "1.22.0", "mbx-advanced"),
-            row("pitchfork", "2.29.0", "pitchfork"),
-            row("other", "1.0.0", "other"),
-        ]);
-        fs::write(f.path("skills.json"), skills.to_string()).unwrap();
+        f.write_project(&f.path("app"), project);
         f.ok(&["compile"]);
         f
     }
@@ -196,24 +102,19 @@ impl Fixture {
         self.root.join(rel)
     }
 
-    /// Writes `project` as `dir`'s stack.toml. Natively, after the `[lock]` table, with mbx
-    /// declared where it is requested (it is not in Stack's catalog), and without the `[env]`
-    /// template: native `[env]` is literal text and refuses one, so there is none to evaluate.
+    /// Writes `project` as `dir`'s stack.toml, after the `[lock]` table, with mbx declared where
+    /// it is requested (it is not in Stack's catalog), and without the `[env]` template: `[env]`
+    /// is literal text and refuses one, so there is none to evaluate.
     fn write_project(&self, dir: &Path, project: &str) {
-        let Some(sandbox) = &self.sandbox else {
-            fs::write(dir.join("stack.toml"), project).unwrap();
-            return;
-        };
-        let mbx = sandbox.tools().iter().find(|t| t.name == "mbx").unwrap().declaration();
+        let mbx = self.sandbox.tools().iter().find(|t| t.name == "mbx").unwrap().declaration();
         let project = project.replace("mbx = \"1.22.0\"\n", &mbx).replace("\n[env]\nSENTINEL = \"{{ exec(command='touch SENTINEL-RAN') }}\"\n", "");
         fs::write(dir.join("stack.toml"), format!("{}{project}", native::lock_table())).unwrap();
     }
 
-    /// The directory of `tool`'s skill `name` at `version`: under the default path's store
-    /// entry, or under the native store entry's `skills_dir`.
+    /// The directory of `tool`'s skill `name` at `version`, under its store entry's
+    /// `skills_dir`.
     fn skill(&self, tool: &str, version: &str, name: &str) -> PathBuf {
-        let Some(sandbox) = &self.sandbox else { return self.path(&format!("store/{tool}/{version}/.mise-packslip/repo/skills/{name}")) };
-        let entries = sandbox.entries(tool, version);
+        let entries = self.sandbox.entries(tool, version);
         assert_eq!(entries.len(), 1, "{entries:?}");
         entries[0].canonicalize().unwrap().join("skills").join(name)
     }
@@ -221,10 +122,8 @@ impl Fixture {
     /// Makes the file at `path`, in a store entry, writable and removable: native entries are
     /// sealed read-only. The entry's own directory stays sealed, as a lookup requires.
     fn unseal(&self, path: &Path) {
-        if self.sandbox.is_some() {
-            fs::set_permissions(path.parent().unwrap(), fs::Permissions::from_mode(0o755)).unwrap();
-            fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
-        }
+        fs::set_permissions(path.parent().unwrap(), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
     }
 
     fn command(&self, args: &[&str]) -> Command {
@@ -232,20 +131,7 @@ impl Fixture {
     }
 
     fn command_at(&self, dir: &Path, args: &[&str]) -> Command {
-        if let Some(sandbox) = &self.sandbox {
-            return sandbox.command_at(dir, args);
-        }
-        let mut command = Command::new(env!("CARGO_BIN_EXE_stack"));
-        command
-            .args(["-C", dir.to_str().unwrap()])
-            .args(args)
-            .env("PATH", format!("{}:/usr/bin:/bin", self.path("bin").display()))
-            .env("HOME", self.path("home"))
-            .env("SKILLS_FIXTURE", &self.root)
-            .env("STACK_DATA_DIR", self.path("data"))
-            .env("STACK_STATE_DIR", self.path("state"))
-            .env("STACK_CACHE_DIR", self.path("cache"));
-        command
+        self.sandbox.command_at(dir, args)
     }
 
     fn ok(&self, args: &[&str]) -> Output {
@@ -263,57 +149,17 @@ impl Fixture {
         v
     }
 
-    /// What the provider was asked; natively, what the sentinels logged.
+    /// What the failing provider sentinels logged.
     fn mise_log(&self) -> String {
-        if let Some(sandbox) = &self.sandbox {
-            return sandbox.sentinel_log();
-        }
-        fs::read_to_string(self.path("mise.log")).unwrap_or_default()
+        self.sandbox.sentinel_log()
     }
 
-    /// What each provider query saw, one record per call.
-    fn queries(&self) -> String {
-        let Ok(dir) = fs::read_dir(self.path("queries")) else { return String::new() };
-        dir.map(|e| fs::read_to_string(e.unwrap().path()).unwrap()).collect()
-    }
-
-    fn forget_queries(&self) {
-        fs::remove_dir_all(self.path("queries")).ok();
-    }
-
-    fn touch(&self, name: &str) {
-        fs::write(self.path(name), "").unwrap();
-    }
-
-    /// Every path under the project, with file contents and link targets.
-    fn snapshot(&self) -> BTreeMap<PathBuf, String> {
-        fn walk(dir: &Path, base: &Path, out: &mut BTreeMap<PathBuf, String>) {
-            for entry in fs::read_dir(dir).unwrap() {
-                let path = entry.unwrap().path();
-                let meta = fs::symlink_metadata(&path).unwrap();
-                let rel = path.strip_prefix(base).unwrap().to_path_buf();
-                if meta.file_type().is_symlink() {
-                    out.insert(rel, format!("-> {}", fs::read_link(&path).unwrap().display()));
-                } else if meta.is_dir() {
-                    out.insert(rel, "dir".into());
-                    walk(&path, base, out);
-                } else {
-                    out.insert(rel, format!("{:?} {}", meta.modified().unwrap(), String::from_utf8_lossy(&fs::read(&path).unwrap())));
-                }
-            }
-        }
-        let mut out = BTreeMap::new();
-        walk(&self.path("app"), &self.path("app"), &mut out);
-        out
-    }
 }
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        if let Some(sandbox) = &self.sandbox {
-            if !std::thread::panicking() {
-                sandbox.assert_untouched();
-            }
+        if !std::thread::panicking() {
+            self.sandbox.assert_untouched();
         }
     }
 }
@@ -360,124 +206,10 @@ fn inspect_lists_the_skills_of_exactly_the_locked_releases(runtime: Runtime) {
     assert_eq!(statuses(&f.json(&["compile"])["data"]["skills"]), EXPECTED);
 }
 
-#[test]
-fn discovery_sees_only_the_locks_pins_in_a_scratch_root_and_writes_nothing() {
-    let f = Fixture::new(PROJECT);
-    let before = f.snapshot();
-    let calls = f.mise_log().lines().count();
-    f.forget_queries();
-    let v = f.json(&["inspect"]);
-    assert_eq!(statuses(&v["data"]["skills"]), EXPECTED);
-    assert_eq!(f.snapshot(), before, "inspect changed the project");
-    let new_calls: Vec<String> = f.mise_log().lines().skip(calls).map(String::from).collect();
-    assert_eq!(new_calls.len(), 2, "{new_calls:?}");
-    assert!(new_calls.iter().all(|c| c == "ls --json" || c == "skills ls --json"), "{new_calls:?}");
-    let log = f.queries();
-    let configs: Vec<&str> = log.split("--end\n").filter(|c| !c.trim().is_empty()).collect();
-    assert_eq!(configs.len(), 2, "{log}");
-    for c in configs {
-        let (head, config) = c.split_once('\n').unwrap();
-        let dir = head.split(" dir=").nth(1).unwrap().split(' ').next().unwrap();
-        assert!(dir.starts_with(f.path("cache/skills").canonicalize().unwrap().to_str().unwrap()), "{head}");
-        assert!(head.contains(&format!("trusted={}", Path::new(dir).display())) || head.contains("trusted=/"), "{head}");
-        assert!(head.contains("filenames=.config/mise/conf.d/stack.toml"), "{head}");
-        let doc: toml::Table = toml::from_str(config).unwrap();
-        assert_eq!(doc.keys().collect::<Vec<_>>(), ["tools"], "{config}");
-        let tools = doc["tools"].as_table().unwrap();
-        assert_eq!(tools["fnox"].as_str(), Some("1.39.0"), "exact pin, not the request: {config}");
-        assert_eq!(tools["postgres"].as_str(), Some("17.11"), "service pins under their preset tool: {config}");
-        assert!(tools.get("pitchfork").is_none(), "{config}");
-        assert!(!config.contains("SENTINEL") && !config.contains("exec("), "{config}");
-    }
-    assert!(!f.path("app/SENTINEL-RAN").exists());
-    assert_eq!(fs::read_dir(f.path("cache/skills")).unwrap().count(), 0, "scratch roots left behind");
-}
-
-#[test]
-fn a_fresh_or_stale_generated_config_gives_the_same_answer() {
-    let f = Fixture::new(PROJECT);
-    let generated = f.path("app/.config/mise/conf.d/stack.toml");
-    // Stale: names other releases than stack.lock pins.
-    fs::write(&generated, "[tools]\nfnox = \"1.38.0\"\nother = \"1.0.0\"\n").unwrap();
-    assert_eq!(statuses(&f.json(&["inspect"])["data"]["skills"]), EXPECTED);
-    assert_eq!(fs::read_to_string(&generated).unwrap(), "[tools]\nfnox = \"1.38.0\"\nother = \"1.0.0\"\n", "inspect rewrote it");
-    // Fresh worktree: stack.lock committed, nothing generated.
-    fs::remove_dir_all(f.path("app/.config")).unwrap();
-    assert_eq!(statuses(&f.json(&["inspect"])["data"]["skills"]), EXPECTED);
-    assert!(!f.path("app/.config").exists());
-}
-
-#[test]
-fn concurrent_inspects_use_distinct_scratch_roots() {
-    let f = Fixture::new(PROJECT);
-    fs::write(f.path("ls-sleep"), "1").unwrap();
-    f.forget_queries();
-    let children: Vec<_> = (0..2).map(|_| f.command(&["--json", "inspect"]).stdout(Stdio::piped()).spawn().unwrap()).collect();
-    for child in children {
-        let out = child.wait_with_output().unwrap();
-        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(statuses(&v["data"]["skills"]), EXPECTED);
-    }
-    let log = f.queries();
-    let mut dirs: Vec<&str> = log.lines().filter_map(|l| l.split(" dir=").nth(1)?.split(' ').next()).collect();
-    assert_eq!(dirs.len(), 4, "{log}");
-    dirs.sort();
-    dirs.dedup();
-    assert_eq!(dirs.len(), 2, "each inspect shares one root between its two queries: {log}");
-    assert!(dirs.iter().all(|d| !Path::new(d).exists()));
-}
-
-fn assert_unavailable(f: &Fixture, why: &str) -> Duration {
-    let start = Instant::now();
-    let out = f.command(&["--json", "inspect"]).output().unwrap();
-    let elapsed = start.elapsed();
-    assert!(out.status.success(), "{why}: {}", String::from_utf8_lossy(&out.stdout));
-    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-    let skills = v["data"]["skills"].as_array().unwrap();
-    assert_eq!(skills.len(), 4, "{why}: one entry per pinned release: {v}");
-    assert!(skills.iter().all(|s| s["status"] == "unavailable"), "{why}: {v}");
-    let warnings: Vec<&str> = v["data"]["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).filter(|w| w.starts_with("skills_unavailable: ")).collect();
-    assert_eq!(warnings.len(), 1, "{why}: {v}");
-    assert!(!out.stdout.windows(14).any(|w| w == b"PROVIDER-NOISE"), "{why}: provider output forwarded: {v}");
-    assert_eq!(fs::read_dir(f.path("cache/skills")).unwrap().count(), 0, "{why}: scratch root left behind");
-    elapsed
-}
-
-#[test]
-fn a_provider_that_cannot_answer_makes_skills_unavailable_not_the_command_fail() {
-    let f = Fixture::new(PROJECT);
-    f.touch("skills-fail");
-    assert_unavailable(&f, "mise without skills");
-    fs::remove_file(f.path("skills-fail")).unwrap();
-    f.touch("ls-garbage");
-    assert_unavailable(&f, "garbage from ls");
-    fs::remove_file(f.path("ls-garbage")).unwrap();
-    f.touch("skills-garbage");
-    assert_unavailable(&f, "garbage from skills");
-    fs::remove_file(f.path("skills-garbage")).unwrap();
-    f.touch("skills-hang");
-    let elapsed = assert_unavailable(&f, "hanging skills");
-    assert!(elapsed < Duration::from_secs(20), "{elapsed:?}");
-    let pid = fs::read_to_string(f.path("skills-hang-pid")).unwrap();
-    let alive = Command::new("kill").args(["-0", pid.trim()]).stderr(Stdio::null()).status().unwrap().success();
-    assert!(!alive, "the hanging query outlived its deadline");
-    fs::remove_file(f.path("skills-hang")).unwrap();
-    // No mise at all.
-    let mut command = f.command(&["--json", "inspect"]);
-    command.env("PATH", "/usr/bin:/bin");
-    let out = command.output().unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
-    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert!(v["data"]["skills"].as_array().unwrap().iter().all(|s| s["status"] == "unavailable"));
-    assert!(v["data"]["warnings"].to_string().contains("skills_unavailable: cannot run mise"), "{v}");
-}
-
 fn an_unlocked_checkout_never_asks_about_whatever_release_is_active(runtime: Runtime) {
     let f = Fixture::on(runtime, PROJECT);
     fs::remove_file(f.path("app/stack.lock")).unwrap();
-    f.forget_queries();
     let v = f.json(&["inspect"]);
-    assert!(f.queries().is_empty(), "queried without a lock");
     let skills = v["data"]["skills"].as_array().unwrap();
     assert!(!skills.is_empty() && skills.iter().all(|s| s["status"] == "unavailable" && s["version"].is_null()), "{v}");
     assert!(v["data"]["warnings"].to_string().contains("skills_unavailable: stack.lock pins no release"), "{v}");
@@ -705,101 +437,25 @@ fn a_link_made_in_one_checkout_never_hides_the_same_path_in_another(runtime: Run
 
 #[test]
 fn a_skills_dir_linked_into_another_checkout_leaves_that_checkouts_files_alone() {
-    let f = Fixture::new(SYNC_PROJECT);
+    let f = Fixture::on(Runtime::Native, SYNC_PROJECT);
     let app = f.path("app");
     git_in(&app, &["init", "-q"]);
     f.json(&["install"]);
-    let theirs = app.join(".config/mise/.gitignore");
+    let theirs = app.join(".claude/skills/.gitignore");
     let original = fs::read_to_string(&theirs).unwrap();
     git_in(&app, &["add", "stack.toml", "stack.lock"]);
     git_in(&app, &["commit", "-qm", "stack"]);
-    // Checkout B's skills dir is a link to A's generated provider directory.
+    // Checkout B's skills dir is a link to A's.
     let b = f.path("b");
     git_in(&app, &["worktree", "add", "-q", b.to_str().unwrap()]);
-    std::os::unix::fs::symlink(app.join(".config/mise"), b.join("linked-skills")).unwrap();
-    fs::write(b.join("stack.toml"), SYNC_PROJECT.replace("dir = \".claude/skills\"", "dir = \"linked-skills\"")).unwrap();
+    std::os::unix::fs::symlink(app.join(".claude/skills"), b.join("linked-skills")).unwrap();
+    f.write_project(&b, &SYNC_PROJECT.replace("dir = \".claude/skills\"", "dir = \"linked-skills\""));
     let out = f.command_at(&b, &["--json", "compile"]).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("symbolic link"), "an honest warning: {text}");
-    assert_eq!(fs::read_to_string(&theirs).unwrap(), original, "A's generated .gitignore is untouched");
-    assert_eq!(untracked_in(&app, ".config/"), Vec::<String>::new());
-    // The same for a provider directory that is itself a link into A.
-    let c = f.path("c");
-    git_in(&app, &["worktree", "add", "-q", c.to_str().unwrap()]);
-    fs::create_dir_all(c.join(".config")).unwrap();
-    std::os::unix::fs::symlink(app.join(".config/mise"), c.join(".config/mise")).unwrap();
-    fs::write(c.join("stack.toml"), SYNC_PROJECT.replace("\n[skills]\ndir = \".claude/skills\"\n", "")).unwrap();
-    let _ = f.command_at(&c, &["--json", "compile"]).output().unwrap();
-    assert_eq!(fs::read_to_string(&theirs).unwrap(), original, "A's generated .gitignore is untouched");
-}
-
-#[test]
-fn a_skills_dir_that_is_the_provider_directory_gets_one_ignore_file_naming_both() {
-    use std::os::unix::fs::MetadataExt;
-    let project = |dir: &str| SYNC_PROJECT.replace("dir = \".claude/skills\"", &format!("dir = {dir:?}"));
-    // Installed under each spelling, and a working install changed to the other spelling only.
-    // `.Config/mise` is `.config/mise` where the file system ignores case (macOS's default).
-    for (first, then) in [(".config/mise", None), (".Config/mise", None), (".config/mise", Some(".Config/mise"))] {
-        let case = format!("{first} then {then:?}");
-        let f = Fixture::new(&project(first));
-        let app = f.path("app");
-        git_in(&app, &["init", "-q"]);
-        let v = f.json(&["install"]);
-        assert_eq!(step(&v, "skills")["status"], "ok", "{case}: {v}");
-        let mut dir = first;
-        if let Some(alias) = then {
-            // Where the file system tells case apart the alias is a directory of its own, which
-            // only an install fills, as the second case shows.
-            if !app.join(alias).exists() {
-                continue;
-            }
-            fs::write(app.join("stack.toml"), project(alias)).unwrap();
-            let v = f.json(&["compile"]);
-            assert!(v["data"].get("warnings").is_none(), "{case}: {v}");
-            dir = alias;
-        }
-        let one = fs::metadata(app.join(".config/mise")).unwrap().ino() == fs::metadata(app.join(dir)).unwrap().ino();
-        assert_eq!(one, dir == ".config/mise" || app.join(".CONFIG").exists(), "{case}");
-        // The links and their registry are where the skills dir names, and stack's file in that
-        // physical directory names them along with the provider's files.
-        let skills = app.join(dir);
-        assert!(fs::symlink_metadata(skills.join("fnox")).unwrap().file_type().is_symlink(), "{case}");
-        assert!(skills.join(".stack-skills.json").is_file(), "{case}");
-        let text = fs::read_to_string(skills.join(".gitignore")).unwrap();
-        let entries: &[&str] = if one { &["/conf.d/stack.toml", "/mise.lock", "/locks/", "/.stack-skills.json", "/fnox", "/mbx"] } else { &["/.stack-skills.json", "/fnox", "/mbx"] };
-        for entry in entries {
-            assert!(text.lines().any(|l| l == *entry), "{case}: {entry} missing: {text}");
-        }
-        assert_eq!(untracked_in(&app, ".config/"), Vec::<String>::new(), "{case}: {text}");
-        assert_eq!(untracked_in(&app, ".Config/"), Vec::<String>::new(), "{case}: {text}");
-        for command in ["compile", "install"] {
-            let v = f.json(&[command]);
-            assert_eq!(v["ok"], true, "{case}: {v}");
-            assert!(!v.to_string().contains("invalid_path") && !v.to_string().contains("left"), "{case}: {command} warns: {v}");
-            assert_eq!(fs::read_to_string(skills.join(".gitignore")).unwrap(), text, "{case}: a {command} publishes the same file");
-        }
-    }
-}
-
-#[test]
-fn a_skills_dir_linked_to_the_provider_directory_keeps_the_file_there_as_it_is() {
-    let project = |dir: &str| SYNC_PROJECT.replace("dir = \".claude/skills\"", &format!("dir = {dir:?}"));
-    let f = Fixture::new(&project(".config/mise"));
-    let app = f.path("app");
-    git_in(&app, &["init", "-q"]);
-    f.json(&["install"]);
-    let ignore = app.join(".config/mise/.gitignore");
-    let text = fs::read_to_string(&ignore).unwrap();
-    assert!(text.lines().any(|l| l == "/fnox"), "{text}");
-    // The same directory, now named through a link: refused, so the file there, with the skill
-    // links' entries, is kept as the warning says rather than rewritten with the provider's alone.
-    std::os::unix::fs::symlink(".config/mise", app.join("linked")).unwrap();
-    fs::write(app.join("stack.toml"), project("linked")).unwrap();
-    let v = f.json(&["compile"]);
-    assert!(v.to_string().contains("symbolic link") && v.to_string().contains("left any ignore file there alone"), "{v}");
-    assert_eq!(fs::read_to_string(&ignore).unwrap(), text);
-    assert_eq!(untracked_in(&app, ".config/"), Vec::<String>::new());
+    assert_eq!(fs::read_to_string(&theirs).unwrap(), original, "A's .gitignore is untouched");
+    assert_eq!(untracked_in(&app, ".claude/"), Vec::<String>::new());
 }
 
 fn an_unreadable_skills_registry_keeps_stacks_ignore_file_as_it_is(runtime: Runtime) {
@@ -899,18 +555,6 @@ fn skills_are_never_linked_into_stack_or_git_under_another_spelling(runtime: Run
 fn up_succeeds_with_a_warning_when_skills_cannot_be_linked(runtime: Runtime) {
     let project = "[tools]\nfnox = \"1.39\"\n\n[skills]\ndir = \"agents/skills\"\n";
     let f = Fixture::on(runtime, project);
-    // A provider that fails is the default path's alone; natively the release is installed.
-    if !runtime.is_native() {
-        f.touch("skills-fail");
-        let v = f.json(&["up"]);
-        let skills = step(&v, "skills");
-        assert_eq!(skills["status"], "warning", "{v}");
-        assert_eq!(skills["detail"]["warnings"][0]["code"], "skills_unavailable");
-        assert!(v["data"]["warnings"][0].as_str().unwrap().starts_with("skills: skills_unavailable: "), "{v}");
-        assert!(!f.path("app/agents").exists(), "nothing to link, nothing created");
-        fs::remove_file(f.path("skills-fail")).unwrap();
-    }
-
     // A malformed ownership record: nothing linked, nothing removed, the record untouched.
     fs::create_dir_all(f.path("app/agents/skills")).unwrap();
     fs::write(f.path("app/agents/skills/.stack-skills.json"), "{ not json").unwrap();
@@ -951,60 +595,26 @@ fn names(list: &Value) -> Vec<&str> {
 #[test]
 fn repeated_installs_keep_stacks_links_until_discovery_settles_then_prune() {
     let project = "[tools]\nfnox = \"1.39\"\nmbx = \"1.22.0\"\n\n[skills]\ndir = \".claude/skills\"\n";
-    let f = Fixture::new(project);
+    let f = Fixture::on(Runtime::Native, project);
     let v = f.json(&["install"]);
     assert_eq!(names(&step(&v, "skills")["detail"]["linked"]), ["fnox", "mbx", "mbx-advanced"], "{v}");
     let dir = f.path("app/.claude/skills");
-    let record = fs::read(dir.join(".stack-skills.json")).unwrap();
     let links = || -> BTreeMap<String, PathBuf> {
         fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.is_symlink()).map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), fs::read_link(&p).unwrap())).collect()
     };
+    assert_eq!(links().len(), 3);
+
+    // A repeated install changes nothing.
+    let record = fs::read(dir.join(".stack-skills.json")).unwrap();
     let linked = links();
-    assert_eq!(linked.len(), 3);
-    let unchanged = |v: &Value, why: &str| {
-        let detail = &step(v, "skills")["detail"];
-        assert_eq!(names(&detail["preserved"]), ["fnox", "mbx", "mbx-advanced"], "{why}: {v}");
-        assert!(detail["pruned"].as_array().unwrap().is_empty() && detail["kept"].as_array().unwrap().is_empty(), "{why}: {v}");
-        assert_eq!(links(), linked, "{why}: links changed");
-        assert_eq!(fs::read(dir.join(".stack-skills.json")).unwrap(), record, "{why}: the ownership record changed");
-    };
-
-    // The provider fails, twice: install still succeeds and removes nothing.
-    f.touch("skills-fail");
-    for _ in 0..2 {
-        let v = f.json(&["install"]);
-        assert_eq!(step(&v, "skills")["status"], "warning", "{v}");
-        assert_eq!(step(&v, "skills")["detail"]["warnings"][0]["code"], "skills_unavailable");
-        unchanged(&v, "provider failure");
-    }
-    fs::remove_file(f.path("skills-fail")).unwrap();
-
-    // The provider hangs past its deadline: the same.
-    f.touch("skills-hang");
     let v = f.json(&["install"]);
-    assert!(step(&v, "skills")["detail"]["warnings"][0]["message"].as_str().unwrap().contains("did not answer"), "{v}");
-    unchanged(&v, "provider timeout");
-    let pid = fs::read_to_string(f.path("skills-hang-pid")).unwrap();
-    assert!(!Command::new("kill").args(["-0", pid.trim()]).stderr(Stdio::null()).status().unwrap().success(), "the hanging query outlived its deadline");
-    fs::remove_file(f.path("skills-hang")).unwrap();
+    assert_eq!(step(&v, "skills")["status"], "ok", "{v}");
+    assert_eq!(links(), linked);
+    assert_eq!(fs::read(dir.join(".stack-skills.json")).unwrap(), record, "the ownership record changed");
 
-    // mbx leaves the stack while the pinned fnox is not installed: whether fnox still ships the
-    // skills behind these links is unknown, so none is removed yet.
-    fs::write(f.path("app/stack.toml"), "[tools]\nfnox = \"1.39\"\n\n[skills]\ndir = \".claude/skills\"\n").unwrap();
+    // mbx leaves the stack: stack's links to mbx's skills go, fnox's stays.
+    f.write_project(&f.path("app"), "[tools]\nfnox = \"1.39\"\n\n[skills]\ndir = \".claude/skills\"\n");
     f.ok(&["compile"]);
-    let ls = fs::read_to_string(f.path("ls.json")).unwrap();
-    let mut missing: Value = serde_json::from_str(&ls).unwrap();
-    for release in missing["fnox"].as_array_mut().unwrap() {
-        release["installed"] = json!(false);
-    }
-    fs::write(f.path("ls.json"), missing.to_string()).unwrap();
-    let v = f.json(&["install"]);
-    let detail = &step(&v, "skills")["detail"];
-    assert!(detail["preserved"][0]["reason"].as_str().unwrap().contains("fnox@1.39.0"), "{v}");
-    unchanged(&v, "pinned release not installed");
-
-    // Discovery answers for every pin again: stack's links to mbx's skills go, fnox's stays.
-    fs::write(f.path("ls.json"), ls).unwrap();
     let v = f.json(&["install"]);
     let detail = &step(&v, "skills")["detail"];
     assert_eq!(step(&v, "skills")["status"], "ok", "{v}");

@@ -107,7 +107,9 @@ the lease is kept and `owner_unknown` says
   earlier than its service did. A process Stack cannot show is the checkout's is never
   signalled; if one may still be running, `down` reports `stop_unconfirmed` and no service is
   started and no data restored or reset while it lives. A descendant that left its service's
-  process group and dropped the token from its environment is not found. Each signal is bound
+  process group and dropped the token from its environment is not found. Neither, by `down` or
+  `gc`, is one that left its process group and then runs a macOS system binary (`/bin/sleep`,
+  say), because macOS shows nobody the environment of its own binaries. Each signal is bound
   to the process just checked. On Linux it goes through a pidfd opened before the check, so it
   reaches that process or none; a kernel without pidfds (before 5.3) gets no signal and the
   stop is `stop_unconfirmed`. macOS has no such handle: the check and the signal are separate

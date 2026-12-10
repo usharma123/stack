@@ -17,14 +17,13 @@ mod native;
 use native::Runtime;
 
 /// A project in a directory of its own, run with every state, cache and config location inside
-/// it and no provider on PATH; on the native runtime, with `STACK_RUNTIME=native` as well.
+/// it and no provider on PATH.
 struct Project {
     dir: TempDir,
-    runtime: Runtime,
 }
 
 impl Project {
-    fn new(runtime: Runtime, manifest: &str, lock: Option<&str>) -> Self {
+    fn new(_: Runtime, manifest: &str, lock: Option<&str>) -> Self {
         let dir = tempfile::Builder::new().prefix("stack-deadline-").tempdir().unwrap();
         let app = dir.path().join("app");
         fs::create_dir_all(&app).unwrap();
@@ -35,7 +34,7 @@ impl Project {
         if let Some(lock) = lock {
             fs::write(app.join("stack.lock"), lock).unwrap();
         }
-        Self { dir, runtime }
+        Self { dir }
     }
 
     fn path(&self, rel: &str) -> PathBuf {
@@ -68,9 +67,6 @@ impl Project {
             ("UV_CACHE_DIR", "uv"),
         ] {
             command.env(var, self.path(rel));
-        }
-        if self.runtime.is_native() {
-            command.env("STACK_RUNTIME", "native");
         }
         command
     }
@@ -210,13 +206,11 @@ fn with_stalled_resolver(project: &Project, mut command: Command) -> Command {
 
 fn stalled_registry_project(runtime: Runtime) -> Project {
     let source = format!("oci:{STALLED_HOST}/team:latest");
-    // The native runtime reads only a version 4 lock; its bundle rows are the same.
-    let version = if runtime.is_native() { 4 } else { 2 };
     Project::new(
         runtime,
         &format!("[[use]]\nbundle = \"{source}\"\n"),
         Some(&format!(
-            "version = {version}\n[[bundle]]\nsource = \"{source}\"\nname = \"team\"\ndigest = \"sha256:{}\"\ncontent_hash = \"sha256:{}\"\n",
+            "version = 4\n[[bundle]]\nsource = \"{source}\"\nname = \"team\"\ndigest = \"sha256:{}\"\ncontent_hash = \"sha256:{}\"\n",
             "a".repeat(64),
             "b".repeat(64)
         )),

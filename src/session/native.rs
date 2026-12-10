@@ -1,6 +1,5 @@
 //! The session commands on Stack's own runtime: `stack.lock` version 4, the store and an
-//! environment composed in process (see [`crate::runtime`]). Selected per process
-//! ([`crate::runtime::Mode`]) and carried by [`Ctx::runtime`]; nothing here starts a provider.
+//! environment composed in process (see [`crate::runtime`]); nothing here starts a provider.
 //!
 //! - **Targets.** Every tool and preset service the lock pins, except `system` and `path:`
 //!   ones, is one store entry on this machine: its lock target for this machine's key. A
@@ -531,7 +530,7 @@ fn session_indexes(state: &Path) -> std::result::Result<Vec<PathBuf>, String> {
 /// [`store::UNUSED`] and held by no command, removed; none at all while some known checkout
 /// cannot be reached or its lock read.
 pub(super) fn collect(state: &Path, data: &Path, dry_run: bool) -> Result<StoreGc> {
-    let store = store(&Ctx { root: PathBuf::new(), cache: PathBuf::new(), state: state.to_path_buf(), runtime: crate::runtime::Mode::Native, data: data.to_path_buf() });
+    let store = store(&Ctx { root: PathBuf::new(), cache: PathBuf::new(), state: state.to_path_buf(), data: data.to_path_buf() });
     let (checkouts, mut unavailable) = known_checkouts(state);
     let mut referenced = BTreeSet::new();
     for (root, recorded) in &checkouts {

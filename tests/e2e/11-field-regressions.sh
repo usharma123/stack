@@ -96,9 +96,9 @@ assert_json '.ok and .data.confirmed and (.data.conflicts == null)' "$T/down-str
 assert_dead $(recorded_pids "$T/up-stray.json")
 cd "$W" && rm -rf appR-old
 
-echo "A service waiting for one declared after it still starts, though each start holds mise's lock until ready"
-mkdir -p "$W/appD"
-cd "$W/appD" || exit 1
+echo "A service waiting for one declared after it still starts, though each start holds the start lock until ready"
+mkdir -p "$W/appT"
+cd "$W/appT" || exit 1
 git init -q
 cat >stack.toml <<'TOML'
 [tools]
@@ -113,7 +113,7 @@ run = "touch second-up && exec python3 -m http.server $PORT --bind 127.0.0.1"
 ready_cmd = "curl -fsS http://127.0.0.1:$PORT/ >/dev/null"
 TOML
 stack compile >/dev/null
-stack up --timeout 2m --json >"$T/up-appD.json" || fail "reverse dependency: $(cat "$T/up-appD.json")"
-assert_json '.ok and all(.data.checks[]; .ready)' "$T/up-appD.json"
-stack down --json >"$T/down-appD.json"
-assert_json '.ok and .data.confirmed' "$T/down-appD.json"
+stack up --timeout 2m --json >"$T/up-appT.json" || fail "reverse dependency: $(cat "$T/up-appT.json")"
+assert_json '.ok and all(.data.checks[]; .ready)' "$T/up-appT.json"
+stack down --json >"$T/down-appT.json"
+assert_json '.ok and .data.confirmed' "$T/down-appT.json"

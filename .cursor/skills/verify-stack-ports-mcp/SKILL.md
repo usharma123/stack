@@ -87,7 +87,7 @@ What a cursor read guarantees, and its limits:
 - A read that ends at the end of the rotated file returns the start of the newer one (the same place), so a later rotation loses nothing and reports nothing; the state machine found the spurious `rotated` an end-of-file position got before.
 - A cursor naming a service with no log yet reads that log's tail (at most `--tail` lines) once there is one; output before that tail is not returned.
 
-CLI: `src/main.rs tests::run_gives_the_task_every_argument_after_its_name` (every argument after the task name is the task's, `--` right after it only a separator), `a_project_path_after_a_space_is_refused_with_the_spelling_that_works` and `a_directory_named_like_a_subcommand_is_never_taken_for_one` (`--project PATH` refused with its fix, never for a `-C` directory called like a subcommand); `tests/fleet.rs ps_status_logs_and_down_act_on_a_projects_worktrees_or_a_label` (as `default_runtime::` and `native_runtime::`) for `logs --project[=PATH]` across worktrees.
+CLI: `src/main.rs tests::run_gives_the_task_every_argument_after_its_name` (every argument after the task name is the task's, `--` right after it only a separator), `a_project_path_after_a_space_is_refused_with_the_spelling_that_works` and `a_directory_named_like_a_subcommand_is_never_taken_for_one` (`--project PATH` refused with its fix, never for a `-C` directory called like a subcommand); `tests/fleet.rs native_runtime::ps_status_logs_and_down_act_on_a_projects_worktrees_or_a_label` for `logs --project[=PATH]` across worktrees.
 
 ## Faults (historical bugs) and expected results
 

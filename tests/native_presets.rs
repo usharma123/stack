@@ -1,4 +1,4 @@
-//! The `postgres` and `redis` presets on Stack's own runtime (`STACK_RUNTIME=native`), end to end
+//! The `postgres` and `redis` presets on Stack's own runtime, end to end
 //! through the CLI and MCP, in the shared native sandbox (`tests/support/native.rs`): failing
 //! `mise` and `pitchfork` first on `PATH`, every artifact served from loopback.
 //!
@@ -432,7 +432,7 @@ fn redis_data_is_refused_untouched_until_purged() {
 }
 
 /// Data a preset left only in the old provider's state directory (here NATS's, and the
-/// supervisor never reached) is refused before anything is claimed or started, through the CLI
+/// supervisor never reached) is always refused before anything is claimed or started, through the CLI
 /// and MCP, with where it is and where Stack keeps it; nothing there or in Stack's own data
 /// directory is written.
 #[test]
@@ -448,6 +448,13 @@ fn data_only_in_the_old_state_directory_is_refused_and_left_alone() {
 
     let up = |command: &mut std::process::Command| command.env("MISE_STATE_DIR", &old_state).output().unwrap();
     let cli = json_of(&up(&mut f.sandbox.command_at(&f.repo, &["--json", "up"])));
+    // The rule holds unconditionally: with the switch set as Stack 0.1.x read its default path,
+    // under which this data was writable, the refusal is the same.
+    let switched = json_of(&up(f.sandbox.command_at(&f.repo, &["--json", "up"]).env("STACK_RUNTIME", "")));
+    for field in ["code", "message", "hint"] {
+        assert_eq!(switched["error"][field], cli["error"][field], "{field}: {switched}");
+    }
+    assert_eq!(switched["error"]["details"][0], cli["error"]["details"][0], "{switched}");
     let mut mcp_command = f.sandbox.command_at(&f.repo, &["mcp"]);
     mcp_command.env("MISE_STATE_DIR", &old_state);
     let [mcp]: [Value; 1] = mcp_session(mcp_command, &f.repo, &[("stack_up", json!({}))]).try_into().unwrap();
@@ -728,6 +735,55 @@ fn snapshot_restore_leaves_data_in_the_old_state_directory_alone() {
     f.sandbox.assert_untouched();
 }
 
+/// A committed restore journal whose data is inside the old provider's state directory is not
+/// recovered: neither a new restore (CLI or MCP) nor `up` finishes it, which would remove the
+/// prior data it set aside there. Each refuses as the other writers do, before anything changes.
+#[test]
+fn restore_recovery_leaves_data_in_the_old_state_directory_alone() {
+    use std::os::unix::fs::MetadataExt;
+    let (f, data, old) = recorded_in_old_state();
+    f.ok(&["--json", "snapshot", "save", "seeded"]);
+    f.ok(&["--json", "down"]);
+    // As a restore that committed and then crashed leaves it: the restored copy at the data
+    // directory, the prior data beside it, and the journal.
+    let id = |p: &Path| {
+        let m = fs::symlink_metadata(p).unwrap();
+        [m.dev(), m.ino()]
+    };
+    let aside = data.with_file_name(".cache.stack-old-1-1");
+    fs::create_dir(&aside).unwrap();
+    fs::write(aside.join("dump.rdb"), b"prior").unwrap();
+    let state = f.sandbox.state();
+    let root = f.repo.canonicalize().unwrap();
+    let journal = state.join("init").join(format!("{}.restore.json", stack::state::project_key(&root)));
+    let location = data.canonicalize().unwrap();
+    let swap = json!({
+        "service": "cache", "dir": data, "target": location, "fresh": data.with_file_name(".cache.stack-restore-1-1"),
+        "aside": aside, "old": id(&aside), "new": id(&data),
+    });
+    let token = stack::checkout::token(&root).unwrap();
+    fs::create_dir_all(journal.parent().unwrap()).unwrap();
+    fs::write(&journal, json!({ "snapshot": "seeded", "phase": "committed", "token": token, "swaps": [swap], "markers": {} }).to_string()).unwrap();
+    let (before, prior) = (tree(&data), tree(&aside));
+
+    let cli = f.with_old_state(&old, &["--json", "snapshot", "restore", "seeded"]);
+    let mut command = f.sandbox.command_at(&f.repo, &["mcp"]);
+    command.env("MISE_STATE_DIR", &old);
+    let [mcp]: [Value; 1] = mcp_session(command, &f.repo, &[("stack_snapshot_restore", json!({ "name": "seeded" }))]).try_into().unwrap();
+    for (route, report) in [("cli", &cli), ("mcp", &mcp)] {
+        refused_old_state(report, "snapshot_failed", &data);
+        assert_eq!(report["error"]["details"][0]["data"], json!(data), "{route}: {report}");
+        assert_eq!(report["error"]["hint"], cli["error"]["hint"], "{route}");
+    }
+    assert!(aside.exists(), "the prior data was removed: {cli} {mcp}");
+    let up = f.with_old_state(&old, &["--json", "up"]);
+    assert!(aside.exists(), "the prior data was removed: {up}");
+    assert!(up.to_string().contains(&format!("its existing data is in {}, the old provider's state directory", data.display())), "{up}");
+    assert_eq!((tree(&data), tree(&aside)), (before, prior), "the prior data was removed");
+    assert!(journal.exists(), "the journal was removed");
+    f.sandbox.assert_untouched();
+}
+
 /// `up --from-snapshot` restores nothing into a missing data directory (its marker kept) inside
 /// the old provider's state directory.
 #[test]
@@ -739,6 +795,35 @@ fn up_from_snapshot_leaves_the_old_state_directory_alone() {
     let report = f.with_old_state(&old, &["--json", "up", "--from-snapshot", "seeded"]);
     refused_old_state(&report, "start_failed", &data);
     assert!(!data.exists(), "{report}");
+    f.sandbox.assert_untouched();
+}
+
+/// `stack mv` moves nothing out of the old provider's state directory: a checkout whose recorded
+/// data is there is refused, on the CLI and over MCP, as `up` and the other writers refuse it,
+/// and every record stays at the old path.
+#[test]
+fn mv_leaves_data_in_the_old_state_directory_alone() {
+    let (f, data, old) = recorded_in_old_state();
+    f.ok(&["--json", "down"]);
+    let before = tree(&data);
+    let moved = f.sandbox.work().join("moved");
+    fs::rename(&f.repo, &moved).unwrap();
+    let mv = |args: &[&str]| json_of(&f.sandbox.command_at(f.sandbox.work(), args).env("MISE_STATE_DIR", &old).output().unwrap());
+    let cli = mv(&["--json", "mv", f.repo.to_str().unwrap(), moved.to_str().unwrap()]);
+    let mut command = f.sandbox.command_at(f.sandbox.work(), &["mcp"]);
+    command.env("MISE_STATE_DIR", &old);
+    let [mcp]: [Value; 1] = mcp_session(command, f.sandbox.work(), &[("stack_mv", json!({ "from": f.repo, "to": moved }))]).try_into().unwrap();
+    for (route, report) in [("cli", &cli), ("mcp", &mcp)] {
+        refused_old_state(report, "mv_data_unmovable", &data);
+        let expected = stack::supervisor::new_data_dir(&f.sandbox.state(), &moved.canonicalize().unwrap(), "cache");
+        assert_eq!(report["error"]["details"][0], json!({ "service": "cache", "data": data, "expected": expected }), "{route}: {report}");
+        assert_eq!(report["error"]["hint"], cli["error"]["hint"], "{route}");
+        assert_eq!(tree(&data), before, "{route}: the data was moved");
+        assert!(!expected.exists(), "{route}: {report}");
+    }
+    // Nothing was carried over: the old path still has its records.
+    let ps = json_of(&f.sandbox.command_at(f.sandbox.work(), &["--json", "ps"]).output().unwrap());
+    assert!(ps.to_string().contains(f.repo.to_str().unwrap()), "{ps}");
     f.sandbox.assert_untouched();
 }
 

@@ -1,7 +1,6 @@
 #![cfg(unix)]
 //! `down` and `status` with commands Stack started for the checkout still running (`exec`, `run`,
-//! MCP calls), on both runtimes (the fake mise of tests/fakes, and Stack's own runtime in a
-//! native sandbox): `down` stops the services but is not
+//! MCP calls), in a native sandbox: `down` stops the services but is not
 //! confirmed while one runs, and never signals it; `status` lists the registered ones. The
 //! commands these tests run are this test binary's `holder` (below), whose environment macOS
 //! lets its owner read. Real services (stopped, data kept by `--purge`) are covered in
@@ -14,25 +13,18 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
-use tempfile::TempDir;
 
 #[path = "support/native.rs"]
 mod native;
-#[path = "support/python.rs"]
-mod python;
 
 use native::{Payload, Runtime, Sandbox, Tool};
-
-const FAKE_MISE: &str = include_str!("fakes/mise.sh");
 
 /// An argument every held command gets, standing for a secret: no output may show it.
 const SECRET_ARG: &str = "hunter2-SECRET-ARG";
 
-/// `bundle/` and `app/` under one directory: on the default path a temporary directory holding
-/// the fake provider and the files it answers from, natively a [`Sandbox`].
+/// `bundle/` and `app/` in a [`Sandbox`].
 struct Fixture {
-    _dir: Option<TempDir>,
-    sandbox: Option<Sandbox>,
+    sandbox: Sandbox,
     root: PathBuf,
 }
 
@@ -50,34 +42,16 @@ impl Fixture {
         Self::with_tools(runtime, bundle, Vec::new())
     }
 
-    /// [`Fixture::with_bundle`]; natively serving `tools`, which the test pins itself.
-    fn with_tools(runtime: Runtime, bundle: &str, tools: Vec<Tool>) -> Self {
-        let (dir, sandbox, root) = match runtime {
-            Runtime::Default => {
-                let dir = tempfile::tempdir().unwrap();
-                let root = dir.path().to_path_buf();
-                (Some(dir), None, root)
-            }
-            Runtime::Native => {
-                let sandbox = Sandbox::serving(tools);
-                let root = sandbox.work().to_path_buf();
-                (None, Some(sandbox), root)
-            }
-        };
+    /// [`Fixture::with_bundle`], serving `tools`, which the test pins itself.
+    fn with_tools(_: Runtime, bundle: &str, tools: Vec<Tool>) -> Self {
+        let sandbox = Sandbox::serving(tools);
+        let root = sandbox.work().to_path_buf();
         for name in ["bin", "bundle", "app"] {
             fs::create_dir_all(root.join(name)).unwrap();
         }
         fs::write(root.join("bundle/bundle.toml"), bundle).unwrap();
         fs::write(root.join("app/stack.toml"), "[[use]]\nbundle='path:../bundle'\n").unwrap();
-        if sandbox.is_none() {
-            fs::write(root.join("daemons.json"), "[]").unwrap();
-            let path = format!("{}:{}", root.join("bin").display(), std::env::var("PATH").unwrap());
-            fs::write(root.join("env.json"), json!({ "PATH": path }).to_string()).unwrap();
-            let mise = root.join("bin/mise");
-            fs::write(&mise, FAKE_MISE).unwrap();
-            fs::set_permissions(mise, fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let fixture = Self { _dir: dir, sandbox, root };
+        let fixture = Self { sandbox, root };
         fixture.ok(&["compile"]);
         fixture
     }
@@ -88,19 +62,8 @@ impl Fixture {
 
     /// `/bin/sh -c <script>` with the environment `stack` gets.
     fn shell(&self, script: &str) -> Command {
-        if let Some(sandbox) = &self.sandbox {
-            let mut command = sandbox.command_of("/bin/sh", &["-c", script]);
-            command.env("PATH", format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", sandbox.bin().display()));
-            return command;
-        }
-        let mut command = Command::new("/bin/sh");
-        command
-            .args(["-c", script])
-            .env("STACK_STATE_DIR", self.path("state"))
-            .env("STACK_CACHE_DIR", self.path("cache"))
-            .env("PATH", format!("{}:{}", self.path("bin").display(), std::env::var("PATH").unwrap()))
-            .env("REVIEW_FIXTURE", &self.root)
-            .env("REVIEW_PYTHON", python::python());
+        let mut command = self.sandbox.command_of("/bin/sh", &["-c", script]);
+        command.env("PATH", format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", self.sandbox.bin().display()));
         command
     }
 
@@ -118,25 +81,10 @@ impl Fixture {
     }
 
     fn command_at(&self, dir: &Path, args: &[&str]) -> Command {
-        if let Some(sandbox) = &self.sandbox {
-            let mut command = sandbox.command_of(bin(), &["-C", dir.to_str().unwrap()]);
-            // `down` names a port's listener with `lsof`, which macOS keeps in /usr/sbin: a
-            // caller's PATH has it, as the default path's (this process's) does.
-            command.args(args).env("PATH", format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", sandbox.bin().display())).stdin(Stdio::null());
-            return command;
-        }
-        let mut command = Command::new(bin());
-        command
-            .args(["-C", dir.to_str().unwrap()])
-            .args(args)
-            .env("PATH", format!("{}:{}", self.path("bin").display(), std::env::var("PATH").unwrap()))
-            .env("REVIEW_FIXTURE", &self.root)
-            .env("REVIEW_PYTHON", python::python())
-            .env("STACK_STATE_DIR", self.path("state"))
-            .env("STACK_CACHE_DIR", self.path("cache"))
-            .env("PITCHFORK_STATE_DIR", self.path("pfs"))
-            .env_remove("STACK_COMMAND_MARK")
-            .stdin(Stdio::null());
+        let mut command = self.sandbox.command_of(bin(), &["-C", dir.to_str().unwrap()]);
+        // `down` names a port's listener with `lsof`, which macOS keeps in /usr/sbin: a caller's
+        // PATH has it.
+        command.args(args).env("PATH", format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", self.sandbox.bin().display())).stdin(Stdio::null());
         command
     }
 
@@ -182,10 +130,10 @@ impl Fixture {
 }
 
 impl Drop for Fixture {
-    /// Natively, no provider ran and nothing of the default path's was written.
+    /// No provider ran and nothing of Stack 0.1's provider files was written.
     fn drop(&mut self) {
-        if let Some(sandbox) = self.sandbox.as_ref().filter(|_| !thread::panicking()) {
-            sandbox.assert_untouched();
+        if !thread::panicking() {
+            self.sandbox.assert_untouched();
         }
     }
 }
@@ -1223,26 +1171,21 @@ fn a_down_recognises_itself_before_its_pid_is_recorded(runtime: Runtime) {
 }
 
 /// A provider's environment that sets `STACK_COMMAND_MARK` never reaches `stack env`, and a
-/// command gets the checkout's own mark. Natively the provider's environment is a tool's own:
-/// the variables its lock target declares.
+/// command gets the checkout's own mark. The provider's environment is a tool's own: the
+/// variables its lock target declares.
 fn a_provider_supplied_mark_is_stripped(runtime: Runtime) {
     let marker = Tool::artifact("marker", "1.0.0", Payload::tar_gz("marker", "#!/bin/sh\n"));
     let fixture = Fixture::with_tools(runtime, "[bundle]\nname='test'\n", vec![marker.clone()]);
-    if let Some(sandbox) = &fixture.sandbox {
-        let target = "bin = [\"bin\"]\n\n  [[tool.target.artifact]]";
-        let lock = sandbox.lock();
-        assert_eq!(lock.matches(target).count(), 1, "{lock}");
-        let lock = lock.replace(target, "bin = [\"bin\"]\nenv = { STACK_COMMAND_MARK = \"from-the-provider\" }\n\n  [[tool.target.artifact]]");
-        fs::write(fixture.path("app/stack.lock"), lock).unwrap();
-        fs::write(fixture.path("app/stack.toml"), format!("[[use]]\nbundle='path:../bundle'\n{}[tools]\n{}", native::lock_table(), marker.declaration())).unwrap();
-        fixture.ok(&["compile"]);
-        let lock = fs::read_to_string(fixture.path("app/stack.lock")).unwrap();
-        assert!(lock.contains("from-the-provider"), "compile kept the pin: {lock}");
-        fixture.ok(&["install"]);
-    } else {
-        let path = format!("{}:{}", fixture.path("bin").display(), std::env::var("PATH").unwrap());
-        fs::write(fixture.path("env.json"), json!({ "PATH": path, "STACK_COMMAND_MARK": "from-the-provider" }).to_string()).unwrap();
-    }
+    let target = "bin = [\"bin\"]\n\n  [[tool.target.artifact]]";
+    let lock = fixture.sandbox.lock();
+    assert_eq!(lock.matches(target).count(), 1, "{lock}");
+    let lock = lock.replace(target, "bin = [\"bin\"]\nenv = { STACK_COMMAND_MARK = \"from-the-provider\" }\n\n  [[tool.target.artifact]]");
+    fs::write(fixture.path("app/stack.lock"), lock).unwrap();
+    fs::write(fixture.path("app/stack.toml"), format!("[[use]]\nbundle='path:../bundle'\n{}[tools]\n{}", native::lock_table(), marker.declaration())).unwrap();
+    fixture.ok(&["compile"]);
+    let lock = fs::read_to_string(fixture.path("app/stack.lock")).unwrap();
+    assert!(lock.contains("from-the-provider"), "compile kept the pin: {lock}");
+    fixture.ok(&["install"]);
     let (_, env) = fixture.json(&["env"]);
     assert!(!env.to_string().contains("from-the-provider"), "{env}");
     let (_, exec) = fixture.json(&["exec", "--", "/usr/bin/printenv", "STACK_COMMAND_MARK"]);

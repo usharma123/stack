@@ -12,12 +12,10 @@ use crate::manifest::{Service, Task};
 use crate::artifacts;
 use crate::ports;
 use crate::project::{self, Options, Report};
-use crate::provider::mise;
 use crate::supervisor::{self, DaemonStatus};
-use crate::provider::scratch;
 use crate::secrets::{self, Grant};
 use crate::source::Mode;
-use crate::state::{now, pid_alive, project_key, project_lock, read_json, write_json, SharedLock};
+use crate::state::{now, pid_alive, project_key, project_lock, read_json, write_json};
 use crate::timing::Timings;
 use crate::lease::LeaseSummary;
 
@@ -58,14 +56,13 @@ pub struct Ctx {
     pub root: PathBuf,
     pub cache: PathBuf,
     pub state: PathBuf,
-    /// Which runtime installs and runs this checkout's tools (see [`crate::runtime::Mode`]).
-    pub runtime: crate::runtime::Mode,
     /// Stack's data directory (see [`crate::runtime::data_dir`]); the native store is its
     /// `store`.
     pub data: PathBuf,
 }
 
 impl Ctx {
+    /// The options of a locked compile (`mode` frozen) of this checkout.
     fn options(&self, write: bool) -> Options {
         Options {
             root: self.root.clone(),
@@ -74,37 +71,18 @@ impl Ctx {
             cache: self.cache.clone(),
             state: self.state.clone(),
             reassign_ports: false,
-            resolver: None,
-            locker: None,
         }
     }
 
+    /// The locked compile every lifecycle command starts from: `stack.lock` version 4, refused
+    /// with `lock_outdated` when it is older or does not match.
     pub(crate) fn compile(&self, write: bool) -> Result<Report> {
-        match self.runtime {
-            crate::runtime::Mode::Default => project::compile_locked(&self.options(write)),
-            crate::runtime::Mode::Native => native::compile(self, write, &|_, _| Ok(())),
-        }
+        native::compile(self, write, &|_, _| Ok(()))
     }
 
-    fn native(&self) -> bool {
-        self.runtime == crate::runtime::Mode::Native
-    }
-
-    /// The locked, writing compile of `install` and `up`. mise must be new enough for the
-    /// configuration and the embedded lock before anything is published: port and identity
-    /// reservations, the generated config. A provider failure belongs to the `install` step,
-    /// whose requirement it is; anything else to `compile`.
+    /// The locked, writing compile of `install` and `up`; its failure is the `compile` step's.
     fn compile_to_install(&self) -> std::result::Result<Report, (&'static str, StackError)> {
-        if self.native() {
-            return self.compile(true).map_err(|e| ("compile", e));
-        }
-        let provider_failed = std::cell::Cell::new(false);
-        project::compile_checked(&self.options(true), &|stack, lock| {
-            let checked = mise::require_in(&self.state, &self.root, &project::requirements(stack, Some(lock))).map(drop);
-            provider_failed.set(checked.is_err());
-            checked
-        })
-        .map_err(|e| (if provider_failed.get() { "install" } else { "compile" }, e))
+        self.compile(true).map_err(|e| ("compile", e))
     }
 
     fn session_file(&self) -> PathBuf {
@@ -168,15 +146,16 @@ pub struct Session {
 }
 
 /// The supervisor that runs a session's services: Stack's own (`supervisor: "stack"`, its
-/// directory in `state_dir`), or, for a session Stack 0.1.23 or earlier started, Pitchfork (its
-/// binary and state directory).
+/// directory in `state_dir`). A session Stack 0.1.23 or earlier started names the binary of a
+/// supervisor Stack no longer runs; it is still read, and refused (see [`retired_supervisor`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProviderRecord {
-    /// The Pitchfork binary mise used for this project (sessions of Stack 0.1.23 and earlier);
-    /// empty for Stack's own supervisor (older releases require the field).
+    // TEMPORARY: read-only, removed in 0.3.0 with the refusal of records this old.
+    /// The retired supervisor's binary (sessions of Stack 0.1.23 and earlier); empty for Stack's
+    /// own supervisor, and still written empty because 0.1.24 to 0.1.28 require the field.
     #[serde(default, with = "crate::state::required_path")]
     pub pitchfork: Option<PathBuf>,
-    /// Stack's supervisor directory, or Pitchfork's effective state directory.
+    /// Stack's supervisor directory, or the retired supervisor's state directory.
     pub state_dir: PathBuf,
     /// `stack` for Stack's own supervisor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -188,15 +167,54 @@ impl ProviderRecord {
         Self { pitchfork: None, state_dir: dir, supervisor: Some("stack".into()) }
     }
 
-    /// The Pitchfork binary, for a session an older Stack started under Pitchfork.
+    /// The retired supervisor's binary, for a session Stack 0.1.23 or earlier started.
     pub fn legacy(&self) -> Option<&Path> {
         self.pitchfork.as_deref()
     }
 }
 
-/// The session's services run under Pitchfork, started by Stack 0.1.23 or earlier.
+/// The session's services run under the retired supervisor, started by Stack 0.1.23 or earlier.
 fn legacy_provider(session: Option<&Session>) -> Option<&ProviderRecord> {
     session.and_then(|s| s.provider.as_ref()).filter(|p| p.legacy().is_some())
+}
+
+// TEMPORARY: removed in 0.3.0, when a session record this old is no longer read at all.
+/// The refusal for a session Stack 0.1.23 or earlier started under a supervisor this Stack no
+/// longer runs: control of those processes ended at 0.2.0, so nothing is asked of that
+/// supervisor and no program is run. The details name each recorded process, and the hint the
+/// records to remove once they are stopped.
+pub(crate) fn retired_supervisor(ctx: &Ctx, session: &Session) -> StackError {
+    retired_supervisor_at(&[ctx.index_file(), ctx.session_file()], session)
+}
+
+/// [`retired_supervisor`] when this checkout's session (one that can be read) is one an older
+/// Stack started under its retired supervisor: for a command that reads the lock before it
+/// takes the session (`snapshot save` and `restore`), so that refusal still comes first.
+pub(crate) fn refuse_retired(ctx: &Ctx) -> Result<()> {
+    let _guard = project_lock(&ctx.state, &ctx.root)?;
+    match load(ctx) {
+        Ok(Some(session)) if legacy_provider(Some(&session)).is_some() => Err(retired_supervisor(ctx, &session)),
+        _ => Ok(()),
+    }
+}
+
+/// [`retired_supervisor`] for the records at `records`.
+pub(crate) fn retired_supervisor_at(records: &[PathBuf], session: &Session) -> StackError {
+    let processes: Vec<Value> = session
+        .services
+        .iter()
+        .filter_map(|(name, r)| r.pid.map(|pid| json!({ "service": name, "pid": pid, "alive": pid_alive(pid) })))
+        .collect();
+    let records: Vec<String> = records.iter().map(|p| format!("'{}'", p.to_string_lossy().replace('\'', "'\\''"))).collect();
+    StackError::new(
+        "session_stale",
+        format!("the session of {} was started by an older Stack under a retired supervisor, which this Stack does not control", session.project.display()),
+    )
+    .hint(format!(
+        "stop its processes yourself (`stack down` of the Stack release that started them does, or end the processes in the details), then remove the record: `rm -f {}`",
+        records.join(" ")
+    ))
+    .details(processes)
 }
 
 /// When a session may be reclaimed. With neither field set it lives until `stack down`.
@@ -369,11 +387,6 @@ const VERIFY_CONCURRENCY: usize = 8;
 
 /// Check every service now. Services are independent, so they are checked concurrently; the
 /// result keeps manifest order.
-/// Whether `report` was compiled on Stack's own runtime.
-fn native_report(report: &Report) -> bool {
-    report.provider == "native"
-}
-
 /// `supervisor`: on the native runtime, the checkout's supervisor directory, whose spec says
 /// which store entry each preset service runs (see [`own_program`]).
 fn verify_all(
@@ -389,7 +402,7 @@ fn verify_all(
 
 /// The supervisor directory [`verify_all`] is given: the checkout's, on the native runtime.
 fn native_supervisor(ctx: &Ctx) -> Option<PathBuf> {
-    ctx.native().then(|| supervisor_dir(ctx))
+    Some(supervisor_dir(ctx))
 }
 
 /// [`verify_all`] for `only` those services (all when `None`), in manifest order.
@@ -424,7 +437,7 @@ fn verify_some(
         };
         let token = report.identities.get(name).map(String::as_str);
         let started = Instant::now();
-        let verified = verify_one_in(native_report(report), root, supervisor.map(|dir| (dir, name.as_str())), service, port, status, env, token);
+        let verified = verify_one_in(root, supervisor.map(|dir| (dir, name.as_str())), service, port, status, env, token);
         if timings.enabled() {
             timings.record(&format!("verify.{name}"), started.elapsed());
         }
@@ -496,16 +509,13 @@ fn verify_one(
     env: &IndexMap<String, String>,
     token: Option<&str>,
 ) -> std::result::Result<Identity, (ReasonCode, String)> {
-    verify_one_in(false, root, None, service, port, status, env, token)
+    verify_one_in(root, None, service, port, status, env, token)
 }
 
-/// `native`: the report was compiled on Stack's own runtime, whose probes get no provider
-/// configuration. `own`: on that runtime, the checkout's supervisor directory and the service's
-/// name: a preset's client, asked when the wire cannot ask, is run from the store entry the
+/// `own`: the checkout's supervisor directory and the service's name: a preset's client, asked when the wire cannot ask, is run from the store entry the
 /// service runs ([`own_program`]).
 #[allow(clippy::too_many_arguments)]
 fn verify_one_in(
-    native: bool,
     root: &Path,
     own: Option<(&Path, &str)>,
     service: &Service,
@@ -541,7 +551,7 @@ fn verify_one_in(
             return match &service.identity {
                 Some(probe) => {
                     let token = token.ok_or((R::NoToken, "no instance token assigned; run `stack compile`".to_string()))?;
-                    run_identity_probe(native, root, probe, env, token).map(|()| Identity::Instance).map_err(|why| {
+                    run_identity_probe(root, probe, env, token).map(|()| Identity::Instance).map_err(|why| {
                         // The one answer that is not a failure to probe.
                         let code = if why.starts_with("identity probe reached a different instance") { R::WrongInstance } else { R::ProbeFailed };
                         (code, why)
@@ -600,7 +610,6 @@ const IDENTITY_OUTPUT_LIMIT: usize = 4096;
 /// token from the service. Its process group is killed at the deadline or on completion, and
 /// its output is bounded.
 fn run_identity_probe(
-    native: bool,
     root: &Path,
     probe: &crate::manifest::IdentityProbe,
     env: &IndexMap<String, String>,
@@ -609,9 +618,6 @@ fn run_identity_probe(
     let timeout = Duration::from_secs(probe.timeout_secs());
     let mut command = Command::new("sh");
     command.args(["-c", &probe.command]).current_dir(root);
-    if !native {
-        mise::configure_command(&mut command, root);
-    }
     command.envs(env.iter().filter(|(k, _)| !k.starts_with("STACK_IDENTITY_")));
     for (key, _) in std::env::vars_os() {
         if key.to_str().is_some_and(|k| k.starts_with("STACK_IDENTITY_")) {
@@ -765,11 +771,11 @@ fn binding_vars(
     };
     // The names the renderer gives this service; they do not depend on the port's value.
     let reserved: IndexMap<String, u16> = secondary.iter().map(|(role, p)| (format!("{name}.{role}"), *p)).collect();
-    let rendered = mise::service_urls(name, service.preset.as_deref(), port.unwrap_or(0), &reserved);
+    let rendered = crate::runtime::env::service_urls(name, service.preset.as_deref(), port.unwrap_or(0), &reserved);
     vars.extend(rendered.into_iter().map(|(k, _)| k));
     // `<NAME>_URL`, `<NAME>_PORT` as a service without a preset gets them, preset or not, and
     // `<NAME>_HOST` with the same spelling.
-    for (key, _) in mise::service_urls(name, None, 0, &IndexMap::new()) {
+    for (key, _) in crate::runtime::env::service_urls(name, None, 0, &IndexMap::new()) {
         if let Some(base) = key.strip_suffix("_URL") {
             vars.push(format!("{base}_HOST"));
         }
@@ -797,11 +803,11 @@ fn binding_vars(
 /// The connection variables of a verified service, as `env` (the provider's environment, which
 /// commands get) holds them: its preset's (`DATABASE_URL`, `PGHOST`, `PGPORT`, `PGUSER`,
 /// `PGDATABASE`; `REDIS_URL`; `NATS_URL`, ...) or `<NAME>_URL` and `<NAME>_PORT` of a service
-/// without one, the names Stack renders for it (see [`mise::service_urls`]). Only addresses:
+/// without one, the names Stack renders for it (see [`crate::runtime::env::service_urls`]). Only addresses:
 /// a variable that names a key, token, secret or password is left out (SpiceDB's preshared
 /// key), and a password inside a URL is masked.
 fn endpoints(name: &str, service: &Service, port: u16, env: &IndexMap<String, String>) -> BTreeMap<String, String> {
-    let rendered = mise::service_urls(name, service.preset.as_deref(), port, &IndexMap::new());
+    let rendered = crate::runtime::env::service_urls(name, service.preset.as_deref(), port, &IndexMap::new());
     let port_str = port.to_string();
     let colon_port = format!(":{port}");
     // Confirm that at least one port-bearing variable in `env` actually points at this service's
@@ -954,19 +960,13 @@ fn configured(ctx: &Ctx, report: &Report) -> Vec<(String, u16, Option<PathBuf>)>
 
 /// Where `service`'s data is: the directory its supervisor last ran it with, else the one `up`
 /// recorded for this path (`data.json`), else the one a session of an older Stack recorded,
-/// else what mise's preset kept for this path, else a new one (see
-/// [`supervisor::new_data_dir`]). Existing data is never left behind for an empty directory.
+/// else a new one (see [`supervisor::new_data_dir`]).
 ///
-/// On the native runtime the old provider's state directory is never written to, so a
-/// directory there (recorded, or the preset's own) is not used: a new one is, and `up` refuses
-/// to start the service while data is only there ([`legacy_data`]).
+/// The old provider's state directory is never written to, so a directory there (recorded, or
+/// the preset's own) is not used: a new one is, and `up` refuses to start the service while
+/// data is only there ([`legacy_data`]).
 fn data_dir_for(ctx: &Ctx, service: &str) -> PathBuf {
-    if ctx.native() {
-        return recorded_data_dir(ctx, service).filter(|d| !in_legacy_state(d)).unwrap_or_else(|| supervisor::new_data_dir(&ctx.state, &ctx.root, service));
-    }
-    recorded_data_dir(ctx, service)
-        .or_else(|| supervisor::legacy_data_dir(&ctx.root, service))
-        .unwrap_or_else(|| supervisor::new_data_dir(&ctx.state, &ctx.root, service))
+    recorded_data_dir(ctx, service).filter(|d| !in_legacy_state(d)).unwrap_or_else(|| supervisor::new_data_dir(&ctx.state, &ctx.root, service))
 }
 
 /// The data directory a record of this checkout names for `service` (see [`data_dir_for`]).
@@ -1012,23 +1012,31 @@ fn canonical(path: &Path) -> PathBuf {
     }
 }
 
-/// The one rule every native writer of a preset's data directory goes through (`up`,
-/// `restart`, claiming, snapshot restores, `up --from-snapshot`): on the native runtime a
-/// directory inside the old provider's state directory ([`in_legacy_state`]) is never written,
+/// The one rule every writer of a preset's data directory goes through (`up`, `restart`,
+/// claiming, snapshot restores and their recovery, `up --from-snapshot`, `stack mv`): a directory inside the old provider's state directory ([`in_legacy_state`]) is never written,
 /// moved or removed, and the command refuses with `code`, saying where the data is and how to
 /// move it where Stack keeps it. `down --purge` and `gc --reclaim-data` keep such a directory
 /// through [`legacy_kept`]. Reads are not refused.
 pub(crate) fn writable_natively(ctx: &Ctx, code: &'static str, service: &str, dir: &Path, outcome: &str) -> Result<()> {
-    if !ctx.native() || !in_legacy_state(dir) {
+    if !in_legacy_state(dir) {
         return Ok(());
     }
     Err(legacy_refusal(code, service, dir, &supervisor::new_data_dir(&ctx.state, &ctx.root, service), outcome))
 }
 
-/// Why `down --purge` or `gc --reclaim-data` keeps `dir` on the native runtime, when it is
-/// inside the old provider's state directory (see [`writable_natively`]).
-fn legacy_kept(native: bool, dir: &Path) -> Option<String> {
-    (native && in_legacy_state(dir)).then(|| {
+/// [`writable_natively`] for the checkout at `root` in the Stack state `state`, where no [`Ctx`]
+/// is at hand (`stack mv`, restore recovery).
+pub(crate) fn writable_natively_at(state: &Path, root: &Path, code: &'static str, service: &str, dir: &Path, outcome: &str) -> Result<()> {
+    if !in_legacy_state(dir) {
+        return Ok(());
+    }
+    Err(legacy_refusal(code, service, dir, &supervisor::new_data_dir(state, root, service), outcome))
+}
+
+/// Why `down --purge` or `gc --reclaim-data` keeps `dir`, when it is inside the old provider's
+/// state directory (see [`writable_natively`]).
+fn legacy_kept(dir: &Path) -> Option<String> {
+    in_legacy_state(dir).then(|| {
         format!("data kept in {}: it is in the old provider's state directory, which Stack does not write to; remove it by hand if it is no longer needed", dir.display())
     })
 }
@@ -1092,12 +1100,10 @@ fn listing(ctx: &Ctx, report: &Report) -> Vec<DaemonStatus> {
     supervisor::daemons(&supervisor_dir(ctx), &configured(ctx, report))
 }
 
-/// [`listing`], or what Pitchfork reports for a session an older Stack started under it.
-fn observed(ctx: &Ctx, report: &Report, session: Option<&Session>) -> Vec<DaemonStatus> {
-    match (session, legacy_provider(session)) {
-        (Some(session), Some(provider)) => legacy_statuses(session, provider),
-        _ => listing(ctx, report),
-    }
+/// [`listing`]. A session an older Stack started under its retired supervisor is not asked
+/// about: none of its services is seen running, so none is verified.
+fn observed(ctx: &Ctx, report: &Report, _session: Option<&Session>) -> Vec<DaemonStatus> {
+    listing(ctx, report)
 }
 
 /// `start_failed` once one of `names` exited on its own since it was started: no wait for it
@@ -1149,17 +1155,13 @@ fn recorded_exits(dir: &Path, services: &[&str]) -> supervisor::State {
 /// supervisor to lease while it runs.
 fn service_specs(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, native: Option<&native::ServiceEnv>) -> Result<IndexMap<String, supervisor::ServiceSpec>> {
     let token = crate::checkout::token(&ctx.root);
-    let dropped = if ctx.native() { Vec::new() } else { mise::inherited_config_keys() };
-    let base: IndexMap<String, String> = inherited_env()
-        .into_iter()
-        .filter(|(k, _)| !k.starts_with("STACK_") && !dropped.contains(k))
-        .collect();
+    let base: IndexMap<String, String> = inherited_env().into_iter().filter(|(k, _)| !k.starts_with("STACK_")).collect();
     let mut specs = IndexMap::new();
     for (name, entry) in &report.stack.services {
         let service = &entry.value;
         let Some(port) = report.ports.get(name).copied() else { continue };
         let mut service_env = base.clone();
-        for &(key, value) in mise::preset_env(service.preset.as_deref()) {
+        for &(key, value) in crate::runtime::preset::preset_env(service.preset.as_deref()) {
             service_env.insert(key.into(), value.into());
         }
         if let Some(token) = &token {
@@ -1189,8 +1191,6 @@ fn service_specs(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, nat
                 if let Some(native) = native {
                     let path = native.preset_path(name, service_env.get("PATH").map_or("", String::as_str))?;
                     service_env.insert("PATH".into(), path);
-                } else if let (Some(tool), Some(pinned), Some(path)) = (mise::preset_tool(preset.name), pinned, service_env.get("PATH").cloned()) {
-                    service_env.insert("PATH".into(), supervisor::pinned_path(&path, tool, pinned));
                 }
                 let secondary: supervisor::Secondary = supervisor::secondary_roles(preset.name)
                     .iter()
@@ -1200,9 +1200,8 @@ fn service_specs(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, nat
                     Some(ready) => ready,
                     None => supervisor::preset_ready(preset.name, port, &secondary)?,
                 };
-                let marker = if ctx.native() { supervisor::MarkerFile::Stack } else { supervisor::MarkerFile::Legacy };
                 let bin = native.and_then(|n| n.own_bin(name));
-                (supervisor::preset_argv_marked(preset.name, &dir, port, pinned, &secondary, Some(&crate::pgtemplate::root(&ctx.state)), marker, bin.as_deref())?, ready, preset.stop_signal, Some(dir))
+                (supervisor::preset_argv(preset.name, &dir, port, pinned, &secondary, Some(&crate::pgtemplate::root(&ctx.state)), bin.as_deref())?, ready, preset.stop_signal, Some(dir))
             }
             None => {
                 let run = service.run.clone().ok_or_else(|| StackError::new("start_failed", format!("services.{name} has neither a preset nor a run command")))?;
@@ -1219,7 +1218,8 @@ fn service_specs(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, nat
 }
 
 /// Whether the service a data record names is confirmed not running by the supervisor recorded
-/// with it: Stack's own (its state), or Pitchfork for data an older Stack recorded.
+/// with it: Stack's own (its state). Data an older Stack recorded under its retired supervisor
+/// is never confirmed stopped: that supervisor is not asked, and no program is run.
 pub(crate) fn service_stopped(supervisor: &crate::datadirs::Supervisor) -> std::result::Result<(), String> {
     match &supervisor.pitchfork {
         None => {
@@ -1233,12 +1233,11 @@ pub(crate) fn service_stopped(supervisor: &crate::datadirs::Supervisor) -> std::
             }
             Ok(())
         }
-        Some(bin) => match mise::supervised(bin, &supervisor.state_dir, &supervisor.id) {
-            Ok(mise::Supervised::NotFound) => Ok(()),
-            Ok(mise::Supervised::Found { status, pid, .. }) if status == "stopped" && !pid.is_some_and(pid_alive) => Ok(()),
-            Ok(mise::Supervised::Found { status, .. }) => Err(format!("the supervisor reports {} as {status:?}", supervisor.id)),
-            Err(why) => Err(format!("cannot confirm its service stopped ({why})")),
-        },
+        // TEMPORARY: removed in 0.3.0 with the field of data records this old.
+        Some(_) => Err(format!(
+            "{} was recorded by an older Stack under a retired supervisor, which this Stack does not ask; stop its processes yourself and run `stack up` from that checkout",
+            supervisor.id
+        )),
     }
 }
 
@@ -1530,9 +1529,12 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
     if let Some(session) = previous.as_ref().filter(|s| has_active_executions(s)) {
         return Err(steps.fail("session", busy(session, "up"), false));
     }
-    // A mise too old for what the configuration asks would silently ignore it: checked before
-    // the compile writes anything. The artifact policy is checked, and the provider's lock
-    // rendered from stack.lock, before any install.
+    // A session an older Stack started under its retired supervisor is refused before anything
+    // is compiled, installed, claimed or started.
+    if let Some(session) = previous.as_ref().filter(|s| legacy_provider(Some(s)).is_some()) {
+        return Err(steps.fail("session", retired_supervisor(ctx, session), false));
+    }
+    // The artifact policy is checked against stack.lock before any install.
     steps.begin("compile");
     let report = match ctx.compile_to_install() {
         Ok(r) => r,
@@ -1547,33 +1549,16 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
         return Err(steps.fail("compile", e, false));
     }
 
-    let mut install_leases = Vec::new();
-    if ctx.native() {
-        steps.begin("install");
-        // Warm entries are used as sealed; `stack install` checks them in full.
-        match native::install(ctx, &report, native::Trust::Lookup) {
-            Ok((detail, leases)) => {
-                steps.ok("install", detail);
-                // Held until the services are started, and the supervisor holds its own.
-                install_leases = leases;
-            }
-            Err(e) => return Err(steps.fail("install", e, false)),
+    steps.begin("install");
+    // Warm entries are used as sealed; `stack install` checks them in full.
+    // Held until the services are started, and the supervisor holds its own.
+    let mut install_leases = match native::install(ctx, &report, native::Trust::Lookup) {
+        Ok((detail, leases)) => {
+            steps.ok("install", detail);
+            leases
         }
-    } else {
-        let plan = match prepare_install(ctx, &report) {
-            Ok(plan) => plan,
-            Err(e) => return Err(steps.fail("install", e, false)),
-        };
-        let recorded_trust = match mise::trust_once(&ctx.state, &ctx.root) {
-            Ok(skipped) => skipped,
-            Err(e) => return Err(steps.fail("install", e, false)),
-        };
-        steps.begin("install");
-        match install_partitioned(ctx, &plan, &report, recorded_trust) {
-            Ok(detail) => steps.ok("install", detail),
-            Err(e) => return Err(steps.fail("install", e, false)),
-        }
-    }
+        Err(e) => return Err(steps.fail("install", e, false)),
+    };
     timings.mark("install");
     let mut warnings = steps.skills(ctx, &report);
     // Recorded before anything starts, so a deleted project's services can still be found.
@@ -1592,10 +1577,7 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
     // `start` can reuse an already-running daemon with an old definition. Stop it first
     // when changing generations, or when no launch record establishes its configuration.
     let digest = config_digest(ctx, &report);
-    // Services an older Stack started under Pitchfork are stopped there and started again under
-    // Stack's own supervisor, with the same data.
-    let legacy = legacy_provider(previous.as_ref()).cloned();
-    let restart = legacy.is_some() || previous.as_ref().is_some_and(|s| !same_config(s, ctx, &report));
+    let restart = previous.as_ref().is_some_and(|s| !same_config(s, ctx, &report));
     let unrecorded = previous.is_none() && !report.stack.services.is_empty();
     // What the supervisor's records say decides what is stopped below (the port check takes a
     // service it does not list for a stray): records that cannot be read (damaged, or a newer
@@ -1611,12 +1593,7 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
             // Processes no record accounted for are worth saying; the rest is routine.
             Ok(down) => {
                 let unrecorded: Vec<&Value> = down.stopped.iter().filter(|s| s["unrecorded"] == true).collect();
-                let mut detail = if unrecorded.is_empty() { json!(null) } else { json!({ "stopped": unrecorded }) };
-                if let Some(legacy) = legacy {
-                    let outcome = stop_owned_supervisor(ctx, Some(legacy.clone()));
-                    pitchfork_outcome(ctx, &legacy, &outcome, &mut warnings);
-                    detail = json!({ "stopped": unrecorded, "pitchfork": outcome });
-                }
+                let detail = if unrecorded.is_empty() { json!(null) } else { json!({ "stopped": unrecorded }) };
                 steps.ok("stop_previous", detail);
             }
         }
@@ -1656,10 +1633,8 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
         }
         steps.ok("ports", if mine.is_empty() { json!(null) } else { json!({ "stopped": mine.iter().map(Stray::json).collect::<Vec<_>>() }) });
         timings.mark("ports");
-        if ctx.native() {
-            if let Err(e) = legacy_data(ctx, &report) {
-                return Err(steps.fail("data", e, false));
-            }
+        if let Err(e) = legacy_data(ctx, &report) {
+            return Err(steps.fail("data", e, false));
         }
         // A snapshot restore interrupted here is finished before anything claims or starts on
         // its data.
@@ -1886,7 +1861,7 @@ fn same_instance(previous: &Session, new: &Session) -> bool {
 
 /// A warning for each verified Postgres preset whose cluster is not `UTF8`: one created under
 /// a non-UTF-8 locale before Stack fixed the locale of new clusters (see
-/// [`mise::preset_env`]). Its data is kept as it is, never reinitialized; the warning says
+/// [`crate::runtime::preset::preset_env`]). Its data is kept as it is, never reinitialized; the warning says
 /// how to move to a `UTF8` cluster. Best effort: nothing is asked when no Postgres verified,
 /// and a query that fails warns about nothing.
 ///
@@ -1919,7 +1894,7 @@ fn encoding_warning(env: &IndexMap<String, String>, check: &Check) -> Option<Str
          `stack exec -- sh -c 'pg_dumpall -d \"$DATABASE_URL\" > dump.sql'`, `stack down`, move {dir} aside, `stack up`, \
          then `stack exec -- sh -c 'psql \"$DATABASE_URL\" -f dump.sql'`",
         check.service,
-        mise::POSTGRES_LOCALE
+        crate::runtime::preset::POSTGRES_LOCALE
     ))
 }
 
@@ -1971,9 +1946,8 @@ fn claim_each(
             continue;
         }
         // A record naming the old provider's state directory is not this checkout's data
-        // directory on the native runtime: the one its service runs with is (see
-        // [`data_dir_for`]).
-        let dir = if ctx.native() && in_legacy_state(&dir) { data_dir_for(ctx, &daemon.name) } else { dir };
+        // directory: the one its service runs with is (see [`data_dir_for`]).
+        let dir = if in_legacy_state(&dir) { data_dir_for(ctx, &daemon.name) } else { dir };
         writable_natively(ctx, "start_failed", &daemon.name, &dir, &format!("{} was not started", daemon.name))?;
         let running = matches!(daemon.status.as_str(), "running" | "starting") || daemon.pid.is_some_and(pid_alive);
         let marker = data_marker(&dir);
@@ -2091,11 +2065,8 @@ fn start_wave(ctx: &Ctx, report: &Report, names: &[String]) -> Result<()> {
 /// The environment [`service_specs`] runs services with: the provider's ([`provider_env`]), and
 /// on the native runtime the leased entries it was composed from ([`native::service_environment`]).
 fn service_env(ctx: &Ctx, report: &Report) -> Result<(IndexMap<String, String>, Option<native::ServiceEnv>)> {
-    if ctx.native() {
-        let native = native::service_environment(ctx, report)?;
-        return Ok((native.env.clone(), Some(native)));
-    }
-    Ok((provider_env(ctx, report)?, None))
+    let native = native::service_environment(ctx, report)?;
+    Ok((native.env.clone(), Some(native)))
 }
 
 /// `cancelled` once stack passed an interrupt, terminate or hangup signal on to a command it ran
@@ -2233,9 +2204,6 @@ fn run_setups(ctx: &Ctx, report: &Report, names: &[String]) -> Result<()> {
     for (name, setup) in wanted {
         let mut sh = Command::new("sh");
         sh.args(["-c", setup]).current_dir(&ctx.root);
-        if !ctx.native() {
-            mise::configure_command(&mut sh, &ctx.root);
-        }
         sh.envs(&env);
         if let Some(port) = report.ports.get(name) {
             sh.env("PORT", port.to_string());
@@ -2306,7 +2274,7 @@ fn prerequisites_ready(ctx: &Ctx, report: &Report, starting: &[String], names: &
         let status = statuses.iter().find(|d| d.name == *name);
         let token = report.identities.get(name).map(String::as_str);
         let own = native_supervisor(ctx);
-        let reason = match (verify_one_in(ctx.native(), &ctx.root, own.as_deref().map(|dir| (dir, name.as_str())), &entry.value, report.ports.get(name).copied(), status, &env, token), &entry.value.ready_cmd) {
+        let reason = match (verify_one_in(&ctx.root, own.as_deref().map(|dir| (dir, name.as_str())), &entry.value, report.ports.get(name).copied(), status, &env, token), &entry.value.ready_cmd) {
             (Err((_, reason)), _) => Some((reason, None)),
             // A declared ready_cmd runs once, kept with what it answered when it fails. One that
             // cannot be run says nothing of readiness, so it does not pass either.
@@ -2429,9 +2397,6 @@ fn await_readiness(ctx: &Ctx, report: &Report, names: &[String]) -> Result<()> {
 fn run_ready_cmd(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, name: &str, command: &str) -> std::io::Result<crate::process::Captured> {
     let mut sh = Command::new("sh");
     sh.args(["-c", command]).current_dir(&ctx.root);
-    if !ctx.native() {
-        mise::configure_command(&mut sh, &ctx.root);
-    }
     sh.envs(env);
     if let Some(port) = report.ports.get(name) {
         sh.env("PORT", port.to_string());
@@ -2762,18 +2727,16 @@ fn restart_within(ctx: &Ctx, services: &[String], changed_only: bool) -> Result<
     if has_active_executions(&session) {
         return Err(busy(&session, "restart"));
     }
+    // A session an older Stack started under its retired supervisor is refused first, before
+    // the lock is read, as `up` and `status` refuse it.
+    if legacy_provider(Some(&session)).is_some() {
+        return Err(retired_supervisor(ctx, &session));
+    }
     // Data a snapshot restore left to finish or undo is never started on or rebound here: that
     // is for `up` or the snapshot command, which confirm every service it touched stopped.
     crate::snapshot::refuse_pending(&ctx.state, &ctx.root, "restart")?;
     let report = ctx.compile(true)?;
     refuse_root(&report)?;
-    if !ctx.native() {
-        mise::trust_once(&ctx.state, &ctx.root)?;
-    }
-    if legacy_provider(Some(&session)).is_some() {
-        return Err(StackError::new("session_stale", "these services were started by an older Stack under Pitchfork")
-            .hint("run `stack up`; it stops them there and starts them under Stack's own supervisor, keeping their data"));
-    }
     if session.launching {
         return Err(StackError::new("session_stale", "the last start or restart of this session did not finish verifying")
             .hint("run `stack up`; it starts and verifies every service"));
@@ -2831,16 +2794,12 @@ fn restart_within(ctx: &Ctx, services: &[String], changed_only: bool) -> Result<
         return Err(steps.fail("dependencies", e, false));
     }
 
-    // On the native runtime the entries the services run from are leased before the old
-    // processes (whose supervisor holds them) stop, and stay leased through the setups until
-    // the supervisor holds them again for the new ones, as `up` holds its install's.
-    let held = if ctx.native() {
-        match native::service_environment(ctx, &report) {
-            Ok(held) => Some(held),
-            Err(e) => return Err(steps.fail("stop", e, false)),
-        }
-    } else {
-        None
+    // The entries the services run from are leased before the old processes (whose supervisor
+    // holds them) stop, and stay leased through the setups until the supervisor holds them
+    // again for the new ones, as `up` holds its install's.
+    let held = match native::service_environment(ctx, &report) {
+        Ok(held) => held,
+        Err(e) => return Err(steps.fail("stop", e, false)),
     };
     // Confirm the old processes are gone before starting new ones on the same ports.
     steps.begin("stop");
@@ -2934,6 +2893,9 @@ pub fn with_stopped(
             return Err(busy(s, "snapshot"));
         }
     }
+    if let Some(session) = session.as_ref().filter(|s| legacy_provider(Some(s)).is_some()) {
+        return Err(retired_supervisor(ctx, session));
+    }
     let report = ctx.compile(true)?;
     for name in names {
         if !report.stack.services.contains_key(name) {
@@ -2941,13 +2903,6 @@ pub fn with_stopped(
         }
     }
     refuse_root(&report)?;
-    if !ctx.native() {
-        mise::trust_once(&ctx.state, &ctx.root)?;
-    }
-    if legacy_provider(session.as_ref()).is_some() {
-        return Err(StackError::new("session_stale", "these services were started by an older Stack under Pitchfork")
-            .hint("run `stack up` (or `stack down`) first, then retry"));
-    }
     // Read under the project lock, which every restore holds while it writes its journal.
     let mut confirm: Vec<String> = names.to_vec();
     for service in crate::snapshot::journaled(&ctx.state, &ctx.root)?.unwrap_or_default() {
@@ -3115,44 +3070,18 @@ pub fn install(ctx: &Ctx) -> Result<InstallReport> {
         Err((step, e)) => return Err(steps.fail(step, e, false)),
     };
     steps.ok("compile", json!({ "ports": report.ports }));
-    if ctx.native() {
-        steps.begin("install");
-        // Held until every template is built from the entries.
-        let (mut detail, _leases) = match native::install(ctx, &report, native::Trust::Verify) {
-            Ok(installed) => installed,
-            Err(e) => return Err(steps.fail("install", e, false)),
-        };
-        let (templates, warnings) = warm_templates(ctx, &report);
-        if !templates.is_empty() {
-            detail["postgres_template"] = json!(templates);
-        }
-        steps.ok("install", detail);
-        warm_interrupted(steps.clone(), crate::process::passed_on(), &warnings)?;
-        let mut warnings = warnings;
-        warnings.extend(steps.skills(ctx, &report));
-        return Ok(InstallReport { steps: steps.0, ports: report.ports, versions: report.versions, warnings });
-    }
-    let plan = match prepare_install(ctx, &report) {
-        Ok(plan) => plan,
-        Err(e) => return Err(steps.fail("install", e, false)),
-    };
-    let recorded_trust = match mise::trust_once(&ctx.state, &ctx.root) {
-        Ok(skipped) => skipped,
-        Err(e) => return Err(steps.fail("install", e, false)),
-    };
     steps.begin("install");
-    let mut warnings = match install_partitioned(ctx, &plan, &report, recorded_trust) {
-        Ok(mut detail) => {
-            let (templates, warnings) = warm_templates(ctx, &report);
-            if !templates.is_empty() {
-                detail["postgres_template"] = json!(templates);
-            }
-            steps.ok("install", detail);
-            warm_interrupted(steps.clone(), crate::process::passed_on(), &warnings)?;
-            warnings
-        }
+    // Held until every template is built from the entries.
+    let (mut detail, _leases) = match native::install(ctx, &report, native::Trust::Verify) {
+        Ok(installed) => installed,
         Err(e) => return Err(steps.fail("install", e, false)),
     };
+    let (templates, mut warnings) = warm_templates(ctx, &report);
+    if !templates.is_empty() {
+        detail["postgres_template"] = json!(templates);
+    }
+    steps.ok("install", detail);
+    warm_interrupted(steps.clone(), crate::process::passed_on(), &warnings)?;
     warnings.extend(steps.skills(ctx, &report));
     Ok(InstallReport { steps: steps.0, ports: report.ports, versions: report.versions, warnings })
 }
@@ -3336,113 +3265,6 @@ fn warm_outcome(ran: &crate::process::Captured) -> std::result::Result<crate::pg
     }
 }
 
-/// What the install step will do, decided before anything is installed.
-struct InstallPlan {
-    artifacts: artifacts::PlatformSummary,
-    partition: artifacts::Partition,
-    /// A service preset whose tool stack does not know: plain `mise install` of everything
-    /// left, as before artifact locking.
-    everything: bool,
-}
-
-/// Stated with every install: what `verified` means for releases already on the machine.
-const INSTALL_BOUNDARY: &str = "mise checks the recorded checksum (and packslip signer) of artifacts it downloads; a release already installed on this machine is reported installed without being checked again";
-
-/// Before anything installs: the artifact policy met on this platform, and
-/// `.config/mise/mise.lock` rendered from stack.lock. The provider release was checked before
-/// the compile wrote anything (`Ctx::compile_to_install`).
-fn prepare_install(ctx: &Ctx, report: &Report) -> Result<InstallPlan> {
-    let plan = install_plan(report)?;
-    artifacts::write_rendered(&ctx.root, report.lock.as_ref())?;
-    Ok(plan)
-}
-
-/// The artifact policy met on this platform, and how each tool installs here. Nothing is
-/// written.
-fn install_plan(report: &Report) -> Result<InstallPlan> {
-    let platform = artifacts::current_platform();
-    let policy = &report.artifact_policy;
-    let pins = report.pins();
-    let lock = report.provider_lock();
-    // The locked compile already refused an unlisted platform and unchecked listed ones; this
-    // platform's coverage is checked again here because it is what the install relies on.
-    if policy.required() {
-        policy.check_runtime_platform()?;
-        let unchecked = artifacts::unchecked(lock, &pins, std::slice::from_ref(&platform), &Default::default());
-        if !unchecked.is_empty() {
-            return Err(artifacts::unlocked_error(unchecked, false));
-        }
-    }
-    let mut partition = artifacts::partition(lock, &pins, &platform);
-    // Requests that name no release are not pins; they install as they always did.
-    for (name, e) in &report.stack.tools {
-        if mise::unversioned(&e.value.version) && !partition.plain.contains(name) && !partition.locked.contains(name) {
-            partition.plain.push(name.clone());
-        }
-    }
-    let everything = report.stack.services.values().any(|e| e.value.preset.as_deref().is_some_and(|p| mise::preset_tool(p).is_none()));
-    Ok(InstallPlan { artifacts: artifacts::summary(lock, &pins, &platform), partition, everything })
-}
-
-/// Whether every tool the install would name is an exact pin of stack.lock that mise lists as
-/// installed, asked now with one `mise ls --json` naming exactly those pins and their options.
-/// `mise install` checks nothing more of a release already installed (see
-/// [`INSTALL_BOUNDARY`]), so a repeated `up` skips it and saves a provider start per partition.
-/// Anything else, including a question mise could not answer, installs as before, so nothing a
-/// download goes through (checksum, signer, platform variant) is skipped for a missing release.
-fn already_installed(ctx: &Ctx, plan: &InstallPlan, report: &Report) -> bool {
-    let named = || plan.partition.locked.iter().chain(&plan.partition.plain);
-    // A request that names no release (`system`, `path:`, `ref:`) is not a pin: mise decides.
-    let unpinned = report.stack.tools.values().any(|e| mise::unversioned(&e.value.version));
-    if plan.everything || unpinned || named().next().is_none() {
-        return false;
-    }
-    let pins = provider_pins(report);
-    // Answered from Stack's kept answer when it is current (see `mise::provide`), which holds
-    // only answers where every pin was installed and whose install directories are unchanged.
-    named().all(|tool| pins.iter().any(|pin| &pin.tool == tool))
-        && mise::provide_missing(&ctx.state, &ctx.cache, &ctx.root, &pins).is_ok_and(|missing| missing.is_empty())
-}
-
-/// `mise install --locked` for pins whose coverage here is verified or exempt, then plain
-/// `mise install` for the rest; an empty partition is skipped, and so is the whole install
-/// when every pin is already installed (see [`already_installed`]).
-///
-/// `recorded_trust`: the configuration's trust was taken from Stack's record rather than asked
-/// of mise (see [`mise::trust_once`]); an install then trusts it again first, in case mise's own
-/// record is gone.
-fn install_partitioned(ctx: &Ctx, plan: &InstallPlan, report: &Report, recorded_trust: bool) -> Result<Value> {
-    if already_installed(ctx, plan, report) {
-        return Ok(json!({
-            "artifacts": plan.artifacts,
-            "locked": plan.partition.locked,
-            "plain": plan.partition.plain,
-            "boundary": INSTALL_BOUNDARY,
-            "skipped": "every pinned release is already installed",
-        }));
-    }
-    if recorded_trust {
-        mise::trust(&ctx.root)?;
-    }
-    // Whatever it installs changes what mise answers; the kept answers would not match anyway.
-    crate::provider::env_cache::forget(&ctx.state, &ctx.root);
-    if !plan.partition.locked.is_empty() {
-        mise::install_tools(&ctx.root, &plan.partition.locked, true)?;
-    }
-    if !plan.partition.plain.is_empty() {
-        mise::install_tools(&ctx.root, &plan.partition.plain, false)?;
-    }
-    if plan.everything {
-        mise::install_tools(&ctx.root, &[], false)?;
-    }
-    Ok(json!({
-        "artifacts": plan.artifacts,
-        "locked": plan.partition.locked,
-        "plain": plan.partition.plain,
-        "boundary": INSTALL_BOUNDARY,
-    }))
-}
-
 #[derive(Debug, Serialize)]
 pub struct LogsReport {
     pub service: String,
@@ -3491,19 +3313,22 @@ pub fn service_names(ctx: &Ctx) -> Result<Vec<String>> {
 
 /// [`logs`], also keeping only output written at or after `since` (Unix seconds) when given.
 pub fn logs_since(ctx: &Ctx, service: &str, tail: usize, since_start: bool, since: Option<u64>) -> Result<LogsReport> {
-    let report = ctx.compile(false)?;
-    if !report.stack.services.contains_key(service) {
-        return Err(unknown_service(&report, service));
-    }
     let (session, started_ms) = {
         let _guard = project_lock(&ctx.state, &ctx.root)?;
         let session = load(ctx)?;
         let started_ms = session.as_ref().and_then(|s| s.services.get(service)).and_then(|r| r.started_at_ms);
         (session, started_ms)
     };
+    // A session under the retired supervisor is refused first, before the lock is read.
+    if let Some(session) = session.as_ref().filter(|s| legacy_provider(Some(s)).is_some()) {
+        return Err(retired_supervisor(ctx, session));
+    }
+    let report = ctx.compile(false)?;
+    if !report.stack.services.contains_key(service) {
+        return Err(unknown_service(&report, service));
+    }
     let started_at = started_ms.map(|ms| ms / 1000);
     let dir = supervisor_dir(ctx);
-    let legacy = legacy_provider(session.as_ref()).cloned();
     if session.is_none() && !supervisor::log_path(&dir, service).exists() {
         return Err(StackError::new("logs_failed", format!("no launch record for {service} in this checkout"))
             .hint("run `stack up` first"));
@@ -3512,31 +3337,13 @@ pub fn logs_since(ctx: &Ctx, service: &str, tail: usize, since_start: bool, sinc
         return Err(StackError::new("logs_failed", format!("no recorded start time for {service}"))
             .hint("sessions started before stack 0.1.18 lack one; `stack restart` records it"));
     }
-    let (stamps, lines, truncated, pos) = match legacy {
-        // A session an older Stack started: Pitchfork kept its output, stamped in whole seconds.
-        Some(provider) => {
-            let since = match (since_start, started_at) {
-                (true, Some(at)) => Some(since.map_or(at, |s| s.max(at))),
-                _ => since,
-            };
-            let id = session.as_ref().and_then(|s| s.services.get(service)).and_then(|r| r.provider_id.clone()).ok_or_else(|| {
-                StackError::new("logs_failed", format!("no supervisor id was recorded for {service}")).hint("run `stack up`")
-            })?;
-            let out = mise::legacy_logs(provider.legacy().expect("legacy"), &provider.state_dir, &id, tail, since)?;
-            let lines: Vec<String> = out.stdout.lines().map(str::to_string).collect();
-            (vec![0; lines.len()], lines, out.stdout_truncated, None)
-        }
-        // Stack's supervisor stamps each line in milliseconds: since the start is exact.
-        None => {
-            let since_ms = match (since_start, started_ms) {
-                (true, Some(at)) => Some(since.map_or(at, |s| (s * 1000).max(at))),
-                _ => since.map(|s| s * 1000),
-            };
-            let (records, truncated, pos) = supervisor::tail(&dir, service, tail, since_ms).map_err(|e| StackError::new("logs_failed", format!("cannot read {service}'s output: {e}")))?;
-            let (stamps, lines) = records.into_iter().map(|r| (r.at_ms, r.line)).unzip();
-            (stamps, lines, truncated, pos)
-        }
+    // Stack's supervisor stamps each line in milliseconds: since the start is exact.
+    let since_ms = match (since_start, started_ms) {
+        (true, Some(at)) => Some(since.map_or(at, |s| (s * 1000).max(at))),
+        _ => since.map(|s| s * 1000),
     };
+    let (records, truncated, pos) = supervisor::tail(&dir, service, tail, since_ms).map_err(|e| StackError::new("logs_failed", format!("cannot read {service}'s output: {e}")))?;
+    let (stamps, lines): (Vec<u64>, Vec<String>) = records.into_iter().map(|r| (r.at_ms, r.line)).unzip();
     let skip = lines.len().saturating_sub(tail);
     Ok(LogsReport {
         service: service.to_string(),
@@ -3557,13 +3364,6 @@ pub fn logs_since(ctx: &Ctx, service: &str, tail: usize, since_start: bool, sinc
 pub fn started_ms(ctx: &Ctx, service: &str) -> Result<Option<u64>> {
     let _guard = project_lock(&ctx.state, &ctx.root)?;
     Ok(load(ctx)?.as_ref().and_then(|s| s.services.get(service)).and_then(|r| r.started_at_ms))
-}
-
-/// Whether this checkout's services were started by an older Stack under Pitchfork, which
-/// keeps their output itself (no cursor reads it).
-pub fn legacy_logs(ctx: &Ctx) -> Result<bool> {
-    let _guard = project_lock(&ctx.state, &ctx.root)?;
-    Ok(legacy_provider(load(ctx)?.as_ref()).is_some())
 }
 
 /// `unknown_service`, naming the services the project does define.
@@ -3654,8 +3454,8 @@ pub struct DownReport {
     /// nothing stack started is behind them, and `up` refuses to start over them.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub conflicts: Vec<PortConflict>,
-    /// What happened to the supervisor that ran this checkout's services: `{stopped, reason}`
-    /// or `{stopped, state_dir}` (see [`stop_owned_supervisor`]). Absent for a checkout without
+    /// What happened to the supervisor that ran this checkout's services: `{stopped, state_dir}`
+    /// (Stack's own exits with the last of its services). Absent for a checkout without
     /// services.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supervisor: Option<Value>,
@@ -3715,14 +3515,16 @@ pub struct PortConflict {
     pub holder: Option<ports::Holder>,
 }
 
-/// Stop the project's services. Succeeds only once their processes are gone and ports closed.
-/// Then stops the supervisor that ran them when Stack started it and nothing else uses it
-/// (see [`stop_owned_supervisor`]).
+/// Stop the project's services. Succeeds only once their processes are gone and ports closed;
+/// Stack's supervisor exits with the last of them.
 pub fn down(ctx: &Ctx) -> Result<DownReport> {
     down_with(ctx, true)
 }
 
-/// [`down`]; with `stop_supervisor` false the supervisor is kept whoever started it.
+// TEMPORARY: `stop_supervisor` is accepted and ignored until 0.3.0 (`down --keep-supervisor`,
+// `--stop-supervisor`, MCP `stop_supervisor`), where the parameter goes.
+/// [`down`]. `stop_supervisor` is ignored: Stack's own supervisor always exits with the last of
+/// its services.
 pub fn down_with(ctx: &Ctx, stop_supervisor: bool) -> Result<DownReport> {
     down_purging(ctx, stop_supervisor, false)
 }
@@ -3762,7 +3564,7 @@ pub(crate) fn down_matching(
 
 fn down_inner(
     ctx: &Ctx,
-    stop_supervisor: bool,
+    _stop_supervisor: bool,
     purge: bool,
     forget_unrecorded: bool,
     required_labels: Option<&crate::labels::Labels>,
@@ -3797,7 +3599,7 @@ fn down_inner(
     }
     let result = (|| {
         let forgotten = if forget_unrecorded { commands::forget_unrecorded(&ctx.state, &ctx.root)? } else { 0 };
-        let mut report = down_unforgetting(ctx, stop_supervisor, purge)?;
+        let mut report = down_unforgetting(ctx, purge)?;
         report.forgotten_unrecorded = forgotten;
         Ok(report)
     })();
@@ -3885,7 +3687,7 @@ fn unconfirmed_down(ctx: &Ctx) -> Option<String> {
 }
 
 /// [`down_forgetting`] under the project lock, without forgetting anything.
-fn down_unforgetting(ctx: &Ctx, stop_supervisor: bool, purge: bool) -> Result<DownReport> {
+fn down_unforgetting(ctx: &Ctx, purge: bool) -> Result<DownReport> {
     // Both copies are read once, under the lock: what decides that one is unreadable is also
     // what any removal is compared with.
     let copies = [RecordCopy::capture(&ctx.index_file()), RecordCopy::capture(&ctx.session_file())];
@@ -3907,272 +3709,17 @@ fn down_unforgetting(ctx: &Ctx, stop_supervisor: bool, purge: bool) -> Result<Do
     if purge && matches!(&running, Ok(r) if r.is_empty()) {
         report.purge = Some(purge_locked(ctx)?);
     }
-    // A Pitchfork supervisor an earlier `up` moved this checkout's services off, but could not
-    // stop then, is tried again.
-    let kept = read_json::<Option<ProviderRecord>>(&kept_pitchfork(ctx)).ok().flatten();
-    if owns_services || recorded.is_some() || kept.is_some() {
-        let mut outcome = match recorded.filter(|p| p.legacy().is_some()) {
-            // Pitchfork, for a session an older Stack started under it.
-            Some(legacy) if stop_supervisor => stop_owned_supervisor(ctx, Some(legacy)),
-            Some(_) => json!({ "stopped": false, "reason": "asked to keep it" }),
-            // Stack's own supervisor exits with the last of its services.
-            None => json!({ "stopped": true, "state_dir": supervisor_dir(ctx) }),
-        };
-        if let Some(legacy) = kept.filter(|_| stop_supervisor) {
-            let pitchfork = stop_owned_supervisor(ctx, Some(legacy.clone()));
-            pitchfork_outcome(ctx, &legacy, &pitchfork, &mut Vec::new());
-            outcome["pitchfork"] = pitchfork;
-        }
-        report.supervisor = Some(outcome);
+    // Stack's own supervisor exits with the last of its services.
+    if owns_services || recorded.is_some() {
+        report.supervisor = Some(json!({ "stopped": true, "state_dir": supervisor_dir(ctx) }));
     }
     commands::confirm(report.stopped.len(), running)?;
     Ok(report)
 }
 
-/// Where the Pitchfork supervisor a migrating `up` could not stop is remembered for the
-/// checkout, for the next `down` to try again.
-fn kept_pitchfork(ctx: &Ctx) -> PathBuf {
-    ctx.state.join("pitchfork-kept").join(format!("{}.json", project_key(&ctx.root)))
-}
-
-/// After trying to stop the Pitchfork supervisor of `legacy`: remember it for the next `down`
-/// and add the reason to `warnings` when it was kept, forget it when it stopped.
-fn pitchfork_outcome(ctx: &Ctx, legacy: &ProviderRecord, outcome: &Value, warnings: &mut Vec<String>) {
-    if outcome["stopped"] == true {
-        let _ = fs::remove_file(kept_pitchfork(ctx));
-        return;
-    }
-    let reason = outcome["reason"].as_str().unwrap_or("no reason given");
-    warnings.push(format!(
-        "the Pitchfork supervisor in {} that ran these services before was kept ({reason}); `stack down` tries again, or stop it yourself once nothing uses it",
-        legacy.state_dir.display()
-    ));
-    let _ = write_json(&kept_pitchfork(ctx), &Some(legacy.clone()));
-}
-
-/// How long `down` waits for other Stack commands to finish their requests to the supervisor
-/// before it keeps the supervisor instead.
-const SUPERVISOR_LOCK_WAIT: Duration = Duration::from_secs(5);
-
-/// Pitchfork's id for its supervisor, under which `pitchfork status` reports its PID.
-const SUPERVISOR_ID: &str = "global/pitchfork";
-
-/// Stop the supervisor that ran this checkout's services (the one its session recorded, else
-/// the one its configuration names now), once they are confirmed gone, only when all of these
-/// hold, each checked with the requests to it of every other Stack command, whatever its Stack
-/// state, shut out (see [`using_supervisor`]):
-///
-/// - it runs, and Stack started it: the process Pitchfork names as its supervisor carries this
-///   Stack state's owner mark (see [`supervisor_owner`]). One already running when Stack first
-///   used it, started by anything else or by another Stack state, or whose environment cannot
-///   be read, is not Stack's;
-/// - no other checkout's session in this Stack state records the same supervisor, by its
-///   resolved state directory, or records services without naming their supervisor, and every
-///   session record can be read (another Stack state's sessions are seen through their daemons);
-/// - no daemon it tracks (Stack's or anyone's) is anything but stopped, failed or errored, has
-///   a live process, or has a schedule, which only a running supervisor keeps (see
-///   [`daemons_in_use`]).
-///
-/// What happened, and why not, is the result; nothing here fails `down`. A supervisor that is
-/// not running is not started, and is reported as stopped.
-fn stop_owned_supervisor(ctx: &Ctx, recorded: Option<ProviderRecord>) -> Value {
-    let kept = |reason: String| json!({ "stopped": false, "reason": reason });
-    let Some((provider, bin)) = recorded.and_then(|p| Some((p.clone(), p.legacy()?.to_path_buf()))) else {
-        return kept("no Pitchfork supervisor is recorded for this checkout".into());
-    };
-    let lock = supervisor_lock(&provider.state_dir);
-    let alone = match SharedLock::exclusive_within(&lock, SUPERVISOR_LOCK_WAIT) {
-        Ok(Some(guard)) => guard,
-        Ok(None) => return kept("another Stack command is starting or stopping services through this supervisor".into()),
-        Err(e) => return kept(format!("cannot lock {}: {}", lock.display(), e.message)),
-    };
-    // Asked first: listing daemons would start a supervisor that is not running.
-    match mise::supervisor_running(&bin, &provider.state_dir) {
-        Ok(false) => return json!({ "stopped": true, "reason": "it was not running" }),
-        Ok(true) => {}
-        Err(why) => return kept(why),
-    }
-    let (supervisor, mark) = match owned_supervisor(ctx, &bin, &provider) {
-        Ok(found) => found,
-        Err(why) => return kept(why),
-    };
-    if let Some(why) = supervisor_in_use(ctx, &bin, &provider) {
-        return kept(why);
-    }
-    if supervisor.current().is_none() {
-        return kept(format!("supervisor pid {} changed while Stack checked it", supervisor.pid));
-    }
-    // Replaced, the lock no longer shuts out a command that opened it since.
-    if !alone.intact() {
-        return kept(format!("{} was removed or replaced while Stack checked the supervisor", lock.display()));
-    }
-    match mise::stop_supervisor(&bin, &provider.state_dir) {
-        Ok(true) => {}
-        Ok(false) => return kept("it still answers after `pitchfork supervisor stop`".into()),
-        Err(why) => return kept(why),
-    }
-    let left = supervisor_left(&supervisor, &mark);
-    if !left.is_empty() {
-        let pids: Vec<String> = left.iter().map(u32::to_string).collect();
-        return kept(format!("`pitchfork supervisor stop` returned, but its processes {} still run", pids.join(", ")));
-    }
-    json!({ "stopped": true, "state_dir": provider.state_dir })
-}
-
-/// The running supervisor of `provider` and this Stack state's owner mark, when the process
-/// Pitchfork names as that supervisor carries the mark; otherwise why it is not Stack's to stop.
-fn owned_supervisor(ctx: &Ctx, bin: &Path, provider: &ProviderRecord) -> std::result::Result<(crate::procinfo::Process, String), String> {
-    let mark = supervisor_owner(&ctx.state).map_err(|why| format!("Stack cannot tell whether it started this supervisor: {why}"))?;
-    let pid = match mise::supervised(bin, &provider.state_dir, SUPERVISOR_ID)? {
-        mise::Supervised::Found { status, pid: Some(pid), .. } if status == "running" => pid,
-        other => return Err(format!("cannot identify the running supervisor: Pitchfork reports {other:?} for {SUPERVISOR_ID}")),
-    };
-    let Some(seen) = crate::procinfo::process(pid) else {
-        return Err(format!("supervisor pid {pid} is not running"));
-    };
-    match crate::procinfo::environ_has(pid, mise::OWNER_VAR, &mark) {
-        Some(true) if seen.current().is_some() => Ok((seen, mark)),
-        Some(true) => Err(format!("supervisor pid {pid} changed while Stack checked it")),
-        Some(false) => Err(format!(
-            "this Stack state did not start supervisor pid {pid}: it was running before Stack used it, or something else started it"
-        )),
-        None => Err(format!("cannot read the environment of supervisor pid {pid} to confirm Stack started it")),
-    }
-}
-
-/// Why the supervisor of `provider` may still be needed, if it may (see [`stop_owned_supervisor`]).
-fn supervisor_in_use(ctx: &Ctx, bin: &Path, provider: &ProviderRecord) -> Option<String> {
-    let mine = resolved(&provider.state_dir);
-    let sessions = ctx.state.join("sessions");
-    let entries = match fs::read_dir(&sessions) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return daemons_in_use(bin, provider),
-        Err(e) => return Some(format!("cannot read {}: {e}", sessions.display())),
-    };
-    for entry in entries {
-        let path = match entry {
-            Ok(entry) => entry.path(),
-            Err(e) => return Some(format!("cannot read {}: {e}", sessions.display())),
-        };
-        if path.extension() != Some(std::ffi::OsStr::new("json")) {
-            continue;
-        }
-        let session = match read_json::<Session>(&path) {
-            Ok(session) => session,
-            Err(e) => return Some(format!("cannot read the session record {}: {}", path.display(), e.message)),
-        };
-        if session.project == ctx.root {
-            continue;
-        }
-        match &session.provider {
-            Some(p) if resolved(&p.state_dir) == mine => {
-                return Some(format!("the session of {} uses this supervisor", session.project.display()))
-            }
-            None if !session.services.is_empty() => {
-                return Some(format!("the session of {} does not record which supervisor runs its services", session.project.display()))
-            }
-            _ => {}
-        }
-    }
-    daemons_in_use(bin, provider)
-}
-
-/// A daemon the supervisor tracks that is not over: anything but stopped, failed or errored
-/// (an unreported state included), with a live process, or with a schedule. Between runs, and
-/// after a failed one, a scheduled daemon is stopped or failed, yet only a running supervisor
-/// starts it again, disabled or not (Pitchfork 2.29.0 runs a disabled daemon on its schedule
-/// too). One whose schedule cannot be read may have one.
-fn daemons_in_use(bin: &Path, provider: &ProviderRecord) -> Option<String> {
-    let daemons = match mise::supervisor_daemons(bin, &provider.state_dir) {
-        Ok(daemons) => daemons,
-        Err(why) => return Some(format!("cannot list the supervisor's daemons: {why}")),
-    };
-    let daemons: Vec<&mise::Tracked> = daemons.iter().filter(|d| d.id != SUPERVISOR_ID).collect();
-    let busy = daemons.iter().find_map(|d| {
-        let over = d.status == "stopped" || d.status.starts_with("failed") || d.status.starts_with("errored");
-        if !over {
-            let status = if d.status.is_empty() { "in a state Pitchfork did not report" } else { &d.status };
-            return Some(format!("daemon {} is {status}", d.id));
-        }
-        d.pid.filter(|p| pid_alive(*p)).map(|pid| format!("daemon {} is {}, but its process {pid} is alive", d.id, d.status))
-    });
-    busy.or_else(|| {
-        daemons.iter().find_map(|d| match mise::schedule(bin, &provider.state_dir, &d.id) {
-            Ok(None) => None,
-            Ok(Some(cron)) => Some(format!("daemon {} runs on the schedule `{cron}`, which needs the supervisor between runs", d.id)),
-            Err(why) => Some(format!("cannot tell whether daemon {} runs on a schedule: {why}", d.id)),
-        })
-    })
-}
-
-/// What is left, up to 5 seconds after `pitchfork supervisor stop` returned, of the supervisor
-/// observed as `supervisor`: itself, or a process of its group or a child of it carrying the
-/// same owner mark (its `log-sink` helpers).
-fn supervisor_left(supervisor: &crate::procinfo::Process, mark: &str) -> Vec<u32> {
-    let until = Instant::now() + Duration::from_secs(5);
-    loop {
-        let mut left: Vec<u32> = supervisor.current().map(|p| p.pid).into_iter().collect();
-        left.extend(
-            crate::procinfo::carrying(mise::OWNER_VAR, mark)
-                .iter()
-                .filter(|p| p.group == supervisor.group || p.parent == supervisor.pid)
-                .map(|p| p.pid),
-        );
-        left.sort_unstable();
-        left.dedup();
-        if left.is_empty() || Instant::now() >= until {
-            return left;
-        }
-        sleep(Duration::from_millis(200));
-    }
-}
-
-/// This Stack state's owner mark (see [`mise::OWNER_VAR`]): the value Stack 0.1.23 and earlier
-/// wrote once to `<state>/supervisor-owner` before starting a Pitchfork supervisor. A record that
-/// does not hold such a mark is never trusted: no supervisor is then Stack's.
-fn supervisor_owner(state: &Path) -> std::result::Result<String, String> {
-    let path = state.join("supervisor-owner");
-    match fs::read_to_string(&path) {
-        Ok(text) => {
-            let mark = text.strip_suffix('\n').unwrap_or(&text);
-            let valid = mark.len() == 38
-                && mark.starts_with("stack-")
-                && mark[6..].bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-            if valid { Ok(mark.to_string()) } else { Err(format!("{} does not hold an owner mark Stack wrote", path.display())) }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(format!("{} does not exist", path.display())),
-        Err(e) => Err(format!("cannot read {}: {e}", path.display())),
-    }
-}
-
-/// `path` with its longest existing ancestor resolved, so one supervisor state directory has
-/// one name however it was reached (`/tmp` and `/private/tmp` on macOS, a link).
-fn resolved(path: &Path) -> PathBuf {
-    let mut rest = Vec::new();
-    let mut at = path;
-    loop {
-        if let Ok(real) = fs::canonicalize(at) {
-            return rest.iter().rev().fold(real, |p, c| p.join(c));
-        }
-        match (at.parent(), at.file_name()) {
-            (Some(parent), Some(name)) => {
-                rest.push(name.to_owned());
-                at = parent;
-            }
-            _ => return path.to_path_buf(),
-        }
-    }
-}
-
-/// The lock of the supervisor whose state directory is `state_dir`: a file in that directory,
-/// resolved, so every Stack state and checkout that uses the supervisor, by any name, opens the
-/// same one.
-fn supervisor_lock(state_dir: &Path) -> PathBuf {
-    resolved(state_dir).join("stack-supervisor.lock")
-}
-
 /// Stop this checkout's services: everything Stack's supervisor runs for it (and the
-/// supervisor), or, for a session an older Stack started, its services under Pitchfork.
+/// supervisor). A session an older Stack started under its retired supervisor is refused (see
+/// [`retired_supervisor`]).
 fn down_locked(ctx: &Ctx) -> Result<DownReport> {
     let session = load(ctx)?;
     down_stopping(ctx, session, None, &commands::Exempt::load(&ctx.state, Some(&ctx.root)))
@@ -4200,13 +3747,11 @@ fn down_stopping(ctx: &Ctx, session: Option<Session>, recovery: Option<&RecordRe
     // process stack started. With neither, stack owns nothing and the supervisor has nothing to
     // report.
     let owns_services = !reserved.is_empty() || session.as_ref().is_some_and(|s| !s.services.is_empty());
-    let legacy = legacy_provider(session.as_ref()).cloned();
+    if let Some(session) = session.as_ref().filter(|s| legacy_provider(Some(s)).is_some()) {
+        return Err(retired_supervisor(ctx, session));
+    }
     let dir = supervisor_dir(ctx);
-    let before = match (&session, &legacy) {
-        _ if !owns_services => Vec::new(),
-        (Some(session), Some(provider)) => legacy_statuses(session, provider),
-        _ => supervisor::daemons(&dir, &[]),
-    };
+    let before = if owns_services { supervisor::daemons(&dir, &[]) } else { Vec::new() };
     let mut pids: Vec<(String, u32)> = before
         .iter()
         .filter_map(|d| d.pid.map(|p| (d.name.clone(), p)))
@@ -4222,18 +3767,11 @@ fn down_stopping(ctx: &Ctx, session: Option<Session>, recovery: Option<&RecordRe
     pids.sort_unstable();
     pids.dedup();
 
-    let mut ports = owned_ports(session.as_ref(), &before, legacy.as_ref());
+    let mut ports = owned_ports(session.as_ref(), &before);
     ports.sort_unstable();
     ports.dedup();
     ports.retain(|p| *p != 0);
 
-    if let (Some(session), Some(provider)) = (&session, &legacy) {
-        let needs_stop = pids.iter().any(|(_, pid)| pid_alive(*pid))
-            || before.iter().any(|d| matches!(d.status.as_str(), "running" | "starting"));
-        if needs_stop {
-            legacy_stop(session, provider)?;
-        }
-    }
     // Everything Stack's supervisor runs for this checkout, and the supervisor; nothing when it
     // never ran here.
     match recovery {
@@ -4260,6 +3798,9 @@ fn down_stopping(ctx: &Ctx, session: Option<Session>, recovery: Option<&RecordRe
     let token = crate::checkout::token(&ctx.root);
     // A command carrying the token (a service ran `stack exec`) is never stopped here: `down`
     // reports it as a running command instead (see `crate::commands`).
+    // A process whose environment cannot be read is not seen: on macOS, a descendant that left
+    // its service's process group and runs one of the system's own binaries is missed (see
+    // `token_carriers`, which shares the limit).
     let carriers = || {
         if exempt.blind.is_some() {
             return Vec::new();
@@ -4386,16 +3927,13 @@ fn down_stopping(ctx: &Ctx, session: Option<Session>, recovery: Option<&RecordRe
 }
 
 /// Ports stack owns, and must therefore see closed: where a running or starting supervisor
-/// daemon actually listens, and the recorded port of a process stack started that is still
-/// alive, including an older generation's. `mise daemons` reports a daemon's *configured*
-/// port, which after a generation change is the new allocation and not where the old process
-/// listens, so a daemon whose configured port differs from its recorded one is asked through
-/// Pitchfork's own status for its active port. When that cannot be established, the recorded
-/// port (else the configured one) is kept: waiting on a port stack may own is a refusal to
-/// confirm, never a stop of something foreign. A reserved port nobody stack knows about
-/// listens on is a foreign program's: `mise daemons stop` cannot end it and stack must not
-/// try, so it is reported as a conflict instead of being waited for.
-fn owned_ports(session: Option<&Session>, statuses: &[DaemonStatus], legacy: Option<&ProviderRecord>) -> Vec<u16> {
+/// daemon listens, and the recorded port of a process stack started that is still alive,
+/// including an older generation's. A daemon whose configured port differs from its recorded
+/// one keeps its recorded port (else the configured one): waiting on a port stack may own is a
+/// refusal to confirm, never a stop of something foreign. A reserved port nobody stack knows
+/// about listens on is a foreign program's, and stack must not try to end it, so it is reported
+/// as a conflict instead of being waited for.
+fn owned_ports(session: Option<&Session>, statuses: &[DaemonStatus]) -> Vec<u16> {
     let mut ports = Vec::new();
     for d in statuses {
         let supervised = matches!(d.status.as_str(), "running" | "starting") || d.pid.is_some_and(pid_alive);
@@ -4403,68 +3941,12 @@ fn owned_ports(session: Option<&Session>, statuses: &[DaemonStatus], legacy: Opt
             continue;
         }
         let recorded = session.and_then(|s| s.services.get(&d.name)).map(|r| r.port).filter(|p| *p != 0);
-        if recorded.is_some() && recorded == d.port {
-            ports.extend(d.port);
-            continue;
-        }
-        let active = match (&d.id, legacy.and_then(|p| Some((p, p.legacy()?)))) {
-            (Some(id), Some((p, bin))) => match mise::supervised(bin, &p.state_dir, id) {
-                Ok(mise::Supervised::Found { port: Some(active), .. }) => Some(active),
-                _ => None,
-            },
-            _ => None,
-        };
-        ports.extend(active.or(recorded).or(d.port));
+        ports.extend(recorded.or(d.port));
     }
     if let Some(session) = session {
         ports.extend(session.services.values().filter(|s| s.pid.is_some_and(pid_alive)).map(|s| s.port));
     }
     ports
-}
-
-/// What Pitchfork reports for each service of a session an older Stack started under it: one
-/// `pitchfork status --json <id>` per recorded service, which reads its state and starts no
-/// supervisor. The data directory is the recorded one.
-fn legacy_statuses(session: &Session, provider: &ProviderRecord) -> Vec<DaemonStatus> {
-    let Some(bin) = provider.legacy() else { return Vec::new() };
-    session
-        .services
-        .iter()
-        .map(|(name, record)| {
-            let (status, pid, port) = match record.provider_id.as_deref().map(|id| mise::supervised(bin, &provider.state_dir, id)) {
-                Some(Ok(mise::Supervised::Found { status, pid, port })) => (status, pid, port.or(Some(record.port))),
-                Some(Ok(mise::Supervised::NotFound)) => ("stopped".to_string(), None, Some(record.port)),
-                Some(Err(_)) => ("unknown".to_string(), record.pid.filter(|p| pid_alive(*p)), Some(record.port)),
-                None => (if record.pid.is_some_and(pid_alive) { "unknown" } else { "stopped" }.to_string(), record.pid.filter(|p| pid_alive(*p)), Some(record.port)),
-            };
-            DaemonStatus { id: record.provider_id.clone(), name: name.clone(), status, pid, port, data_dir: record.data_dir.clone() }
-        })
-        .collect()
-}
-
-/// Ask Pitchfork to stop each service of a session an older Stack started under it (by its
-/// qualified id, through the recorded binary and state directory: the project's configuration
-/// is not needed), holding that supervisor's lock shared as Stack 0.1.23 did, so a `down` of
-/// that version deciding whether to stop the supervisor waits. A failure is reported once the
-/// processes are found still running.
-fn legacy_stop(session: &Session, provider: &ProviderRecord) -> Result<()> {
-    let Some(bin) = provider.legacy() else { return Ok(()) };
-    let _lock = SharedLock::shared(&supervisor_lock(&provider.state_dir))?;
-    let mut failed = Vec::new();
-    for (name, record) in &session.services {
-        let Some(id) = record.provider_id.as_deref() else { continue };
-        if let Err(e) = mise::stop_supervised(bin, &provider.state_dir, id) {
-            if record.pid.is_some_and(pid_alive) {
-                failed.push(json!({ "service": name, "output": e }));
-            }
-        }
-    }
-    if failed.is_empty() {
-        return Ok(());
-    }
-    Err(StackError::new("stop_failed", "Pitchfork did not stop services an older Stack started under it")
-        .hint("retry `stack down`; stopping is safe to repeat")
-        .details(failed))
 }
 
 fn conflict(service: &str, port: u16, pinned: bool) -> PortConflict {
@@ -4664,6 +4146,20 @@ pub fn status(ctx: &Ctx) -> Result<StatusReport> {
     status_with(ctx, true)
 }
 
+/// `status` refusing a lock an older Stack wrote (version 1 to 3) while this checkout has a
+/// session: what it started still runs, and `down` stops it without the lock.
+fn older_lock_with_session(e: StackError, session: Option<&Session>) -> StackError {
+    let older = e.code == "lock_outdated" && e.details.iter().any(|d| d.get("lock_version").is_some());
+    if !older || session.is_none() {
+        return e;
+    }
+    e.hint(
+        "this checkout has a session whose services may still run: `stack down` still stops them; \
+         `stack compile` migrates stack.lock to version 4 (bundle and pinned versions are preserved where supported), \
+         then commit stack.lock",
+    )
+}
+
 /// Like [`status`], without renewing TTL leases: used by fleet `status` so polling every
 /// checkout on the machine does not keep idle sessions alive indefinitely.
 pub(crate) fn status_readonly(ctx: &Ctx) -> Result<StatusReport> {
@@ -4673,7 +4169,10 @@ pub(crate) fn status_readonly(ctx: &Ctx) -> Result<StatusReport> {
 fn status_with(ctx: &Ctx, renew: bool) -> Result<StatusReport> {
     let _guard = project_lock(&ctx.state, &ctx.root)?;
     let mut session = load(ctx)?;
-    let report = ctx.compile(false)?;
+    if let Some(session) = session.as_ref().filter(|s| legacy_provider(Some(s)).is_some()) {
+        return Err(retired_supervisor(ctx, session));
+    }
+    let report = ctx.compile(false).map_err(|e| older_lock_with_session(e, session.as_ref()))?;
     let checks = if report.stack.services.is_empty() {
         Vec::new()
     } else if !has_provider_config(ctx, &report, session.is_some())? {
@@ -5205,21 +4704,10 @@ fn percent_encode(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// Every release stack.lock pins, as the provider names them (see [`scratch::pins`]).
-fn provider_pins(report: &Report) -> Vec<mise::Pin> {
-    report.lock.as_ref().map(scratch::pins).unwrap_or_default()
-}
-
-/// The provider's environment for this checkout: Stack's kept answer when it is current, else
-/// mise's (see [`mise::provide`]).
-/// The command mark is Stack's alone: never taken from the provider (see `crate::commands`).
+/// This checkout's environment, composed from its leased store entries (see
+/// [`native::environment`]).
 fn provider_env(ctx: &Ctx, report: &Report) -> Result<IndexMap<String, String>> {
-    if ctx.native() {
-        return native::environment(ctx, report);
-    }
-    let mut env = mise::provide_env(&ctx.state, &ctx.cache, &ctx.root, &provider_pins(report))?;
-    env.shift_remove(crate::checkout::COMMAND_VAR);
-    Ok(env)
+    native::environment(ctx, report)
 }
 
 /// Which services a command needs. Unverified services are always withheld; required ones
@@ -5343,10 +4831,7 @@ fn plan(ctx: &Ctx, target: Target<'_>) -> Result<ExecPlan> {
     let report = match target {
         Target::Command { .. } => ctx.compile(true)?,
         // An unknown task is refused before the compile writes anything.
-        Target::Task { name, .. } if ctx.native() => native::compile(ctx, true, &|stack, _| declared_task(stack, name).map(drop))?,
-        Target::Task { name, .. } => {
-            project::compile_checked(&ctx.options(true), &|stack, _| declared_task(stack, name).map(drop))?
-        }
+        Target::Task { name, .. } => native::compile(ctx, true, &|stack, _| declared_task(stack, name).map(drop))?,
     };
     timings.mark("compile");
     let task_require;
@@ -5384,94 +4869,18 @@ fn plan(ctx: &Ctx, target: Target<'_>) -> Result<ExecPlan> {
             return Err(unknown_service(&report, name));
         }
     }
-    // The store's entries this command uses, leased until it ends (native runtime only).
-    let mut store_leases = Vec::new();
-    let mut store_bins = BTreeMap::new();
-    let (mut env, checks) = if ctx.native() {
-        drop(writing.take());
-        let provided = native::provide(ctx, &report, matches!(target, Target::Task { .. }), &required, session.as_ref(), &mut timings)?;
-        store_leases = provided.leases;
-        store_bins = provided.bins;
-        (provided.env, provided.checks)
-    } else {
-        // A pin that is not installed leaves its directory off the provider's PATH, and the
-        // command (or anything it starts) would find whatever release is next on PATH. Asked while
-        // the provider prepares the environment (or answered with it from Stack's cache), and
-        // answered before anything runs on that PATH (identity probes included). A command is
-        // refused; a task's missing pins are installed below, before it starts.
-        let pins = provider_pins(&report);
-        let trusted = mise::trust_once(&ctx.state, &ctx.root);
-        // Written and trusted: from here the provider only reads the configuration, as other
-        // planners do.
-        drop(writing.take());
-        timings.mark("trust");
-        let provide = || {
-            let (env, missing) = mise::provide(&ctx.state, &ctx.cache, &ctx.root, &pins);
-            let observe = !report.stack.services.is_empty();
-            (env.map(|env| (env, observe.then(|| observed(ctx, &report, session.as_ref())))), missing)
-        };
-        let (provided, missing) = match trusted {
-            Ok(skipped) => match provide() {
-                // mise may have dropped its own record of a configuration Stack remembers trusting
-                // (its state was cleared, or `mise trust --untrust` ran): trusted again, and asked
-                // once more.
-                (Err(_), _) if skipped => {
-                    let retrust = write_lock().and_then(|_writing| {
-                        mise::forget_trust(&ctx.state, &ctx.root);
-                        mise::trust_once(&ctx.state, &ctx.root).map(drop)
-                    });
-                    match retrust {
-                        Ok(()) => provide(),
-                        Err(e) => (Err(e), scratch::not_installed(&ctx.cache, &pins)),
-                    }
-                }
-                other => other,
-            },
-            Err(e) => (Err(e), scratch::not_installed(&ctx.cache, &pins)),
-        };
-        let missing = missing?;
-        if let Target::Command { .. } = target {
-            require_installed(&missing)?;
-        }
-        let (mut env, statuses) = provided?;
-        timings.mark("env");
-        let checks = match statuses {
-            None => Vec::new(),
-            Some(statuses) => {
-                let checks = verify_session(ctx, &report, &env, &statuses, session.as_ref(), &timings);
-                timings.mark("verify");
-                checks
-            }
-        };
-        // Before a task installs anything: a task refused for a required service that is down
-        // installs neither its missing pins nor its `ref:` tools.
-        if let Some(e) = unavailable_error(&checks, &required) {
-            return Err(e);
-        }
-        // Under the lock, against what this compile wrote and the stack.lock it validated.
-        if let Target::Task { .. } = target {
-            // A `ref:` request is no pin, so nothing above asked about it; a missing one is
-            // installed before the task starts.
-            let mut missing = missing;
-            missing.extend(scratch::not_installed(&ctx.cache, &ref_requests(&report))?);
-            if !missing.is_empty() {
-                install_task_tools(ctx, &report, &missing)?;
-                // A pin's directory joins the provider's PATH only once it is installed, and a
-                // granted secret is resolved through the pinned fnox on that PATH: read the
-                // environment again after installing.
-                env = provider_env(ctx, &report)?;
-                timings.mark("env");
-            }
-        }
-        (env, checks)
-    };
+    // The store's entries this command uses, leased until it ends.
+    drop(writing.take());
+    let provided = native::provide(ctx, &report, matches!(target, Target::Task { .. }), &required, session.as_ref(), &mut timings)?;
+    let store_leases = provided.leases;
+    let store_bins = provided.bins;
+    let (mut env, checks) = (provided.env, provided.checks);
 
     // Unsetting is not enough: apps often fall back to a default like localhost:5432, which may
     // be some other server. Poison host-bearing values so connections fail loudly instead.
     // A variable only the caller set is still inherited by the command, so it is withheld too.
     let inherited = inherited_env();
-    // Stack's own runtime neither reads nor withholds the provider's variables.
-    let mut removed = if ctx.native() { Vec::new() } else { mise::inherited_config_keys() };
+    let mut removed = Vec::new();
     let mut seen: Vec<&String> = Vec::new();
     for check in &checks {
         let preset = report
@@ -5670,73 +5079,6 @@ fn refused_as_root(euid: u32, services: &IndexMap<String, Entry<Service>>) -> Re
 }
 
 /// Install a task's `missing` pins before it starts, holding the project lock its plan holds.
-/// As `stack install` installs (see [`prepare_install`]): against the configuration this
-/// compile wrote and `.config/mise/mise.lock` rendered from the stack.lock it validated (never
-/// a rendered file left by an earlier compile), with the same checks and split: the provider
-/// release, the artifact policy on this platform, then `mise install --locked` for pins
-/// checked or exempt here and plain `mise install` for the rest. A refused download is
-/// `artifact_mismatch` with stack's remedy, before the task runs, whether its output is
-/// captured or not. Called only with missing pins, and before any grant is resolved: nothing
-/// granted reaches the install.
-fn install_task_tools(ctx: &Ctx, report: &Report, missing: &[scratch::Pin]) -> Result<()> {
-    mise::require_in(&ctx.state, &ctx.root, &project::install_requirements(report))?;
-    let plan = prepare_install(ctx, report)?;
-    let wanted = |tools: &[String]| -> Vec<String> { tools.iter().filter(|t| missing.iter().any(|p| &p.tool == *t)).cloned().collect() };
-    let locked = wanted(&plan.partition.locked);
-    let mut plain = wanted(&plan.partition.plain);
-    for pin in missing {
-        if !locked.contains(&pin.tool) && !plain.contains(&pin.tool) {
-            plain.push(pin.tool.clone());
-        }
-    }
-    // Whatever it installs changes what mise answers, as for `stack install`.
-    crate::provider::env_cache::forget(&ctx.state, &ctx.root);
-    if !locked.is_empty() {
-        mise::install_tools(&ctx.root, &locked, true)?;
-    }
-    if !plain.is_empty() {
-        // A `ref:` request is installed here, before its task, and not by `stack install` (a
-        // preset's server is not among what it installs): running the task again is the retry.
-        let refs = plain.iter().any(|t| missing.iter().any(|p| &p.tool == t && p.spec.version.trim().starts_with("ref:")));
-        mise::install_tools(&ctx.root, &plain, false).map_err(|e| match e.code {
-            "install_failed" if refs => {
-                e.hint("Read mise's output in details; fix the problem it shows, then run the same task command again.")
-            }
-            _ => e,
-        })?;
-    }
-    Ok(())
-}
-
-/// The provider configuration's tools (see [`mise::provider_tools`]: the stack's `[tools]` and
-/// its presets' servers) whose version names a git ref (`ref:…`). They name no release, so
-/// stack.lock pins none, but mise installs them, and `mise run`, which tasks ran through until
-/// 0.1.28, did before a task started. `path:` and `system` name what is already on disk, and
-/// nothing installs them.
-fn ref_requests(report: &Report) -> Vec<scratch::Pin> {
-    let versions = report.lock.as_ref().map(mise::Versions::of).unwrap_or_default();
-    mise::provider_tools(&report.stack, &versions)
-        .into_iter()
-        .flat_map(|(tool, specs)| specs.into_iter().map(move |spec| scratch::Pin { tool: tool.clone(), spec }))
-        .filter(|pin| pin.spec.version.trim().starts_with("ref:"))
-        .collect()
-}
-
-/// `tools_not_installed` naming the pins mise does not report installed, if any. Nothing is
-/// installed here.
-fn require_installed(missing: &[scratch::Pin]) -> Result<()> {
-    if missing.is_empty() {
-        return Ok(());
-    }
-    let names: Vec<String> = missing.iter().map(|p| format!("{}@{}", p.tool, p.spec.version)).collect();
-    Err(StackError::new(
-        "tools_not_installed",
-        format!("pinned release(s) not installed: {}", names.join(", ")),
-    )
-    .hint("run `stack install`, or repeat with `stack exec --install` (MCP `install: true`); exec does not fall back to another release on PATH")
-    .details(missing.iter().map(|p| json!({ "tool": p.tool, "version": p.spec.version })).collect()))
-}
-
 /// The grant's values from the fnox release stack.lock pins, validated against everything this
 /// command's environment sets or withholds: compile-time protected names, every service's
 /// withheld variables, every variable the provider set, and every variable removed.
@@ -5760,14 +5102,14 @@ fn resolve_secrets(
                 .with_detail(json!({ "step": "locate", "kind": "not_locked", "timed_out": false }))
         })?;
     let spec = report.stack.tools.get(secrets::FNOX).map(|e| e.value.at(resolved.as_str())).unwrap_or_else(|| ToolSpec::new(resolved));
-    // On Stack's own runtime, fnox is the executable in its leased store entry: run by that
-    // path, found without asking anything and without the command's PATH.
+    // fnox is the executable in its leased store entry: run by that path, found without asking
+    // anything and without the command's PATH.
     let resolved = spec.version.clone();
-    let exe = if ctx.native() {
+    let exe = {
         // Absolute: the data directory is (see `runtime::data_dir`), and fnox runs in the
         // project root.
         let in_entry = store_bins.get(secrets::FNOX).map(|bins| secrets::in_entry(bins));
-        Some(match in_entry {
+        match in_entry {
             Some(Some(exe)) => exe,
             Some(None) => {
                 return Err(StackError::new("secret_unavailable", format!("fnox {resolved} in Stack's store has no fnox executable in its bin directories"))
@@ -5779,9 +5121,7 @@ fn resolve_secrets(
                     .hint("run `stack install`")
                     .with_detail(json!({ "step": "locate", "kind": "not_installed", "timed_out": false })))
             }
-        })
-    } else {
-        None
+        }
     };
     let request = secrets::Request { root: &ctx.root, cache: &ctx.cache, pin: spec, env, removed, exe };
     let protected = |key: &str| {
@@ -5902,7 +5242,7 @@ pub fn gc(state: &Path) -> Result<Vec<GcEntry>> {
 
 /// The locked part of GC for one indexed session at `path`: re-read it, settle executions,
 /// and reclaim it if it is still expired or its project gone. The caller holds the lock.
-fn gc_locked(state: &Path, path: &Path, stop_orphans: bool) -> Result<Option<GcEntry>> {
+fn gc_locked(state: &Path, path: &Path) -> Result<Option<GcEntry>> {
     // Re-read after locking: another command may have renewed or replaced this generation.
     if !path.exists() {
         return Ok(None);
@@ -5912,7 +5252,6 @@ fn gc_locked(state: &Path, path: &Path, stop_orphans: bool) -> Result<Option<GcE
         root: session.project.clone(),
         cache: PathBuf::new(),
         state: state.to_path_buf(),
-        runtime: crate::runtime::Mode::Default,
         data: crate::runtime::data_dir(),
     };
     let consumed = reconcile_executions(state, &ctx.root, &mut session);
@@ -5936,7 +5275,7 @@ fn gc_locked(state: &Path, path: &Path, stop_orphans: bool) -> Result<Option<GcE
         if busy {
             return Ok(None);
         }
-        return Ok(Some(reclaim_gone(state, path, session, reason, stop_orphans)));
+        return Ok(Some(reclaim_gone(state, path, session, reason)));
     }
     let Some(reason) = session.lease.as_ref().and_then(|l| l.expired(now())) else {
         return Ok(None);
@@ -5969,8 +5308,6 @@ fn reclaim_deleted(state: &Path, remove_data: bool) -> Result<Vec<GcEntry>> {
         found.entry(project.to_path_buf()).or_default().push(GcService { service: service.into(), outcome: Some(outcome), error: None, recovery: None });
     };
     for reservation in crate::ports::release_gone(state, recorded)? {
-        // What mise answered for it was kept with its reservations (see `env_cache`).
-        crate::provider::env_cache::forget(state, &reservation.project);
         note(&reservation.project, &reservation.service, format!("port {} released", reservation.port));
     }
     // Data records of checkouts still there record where they are now (best effort: a record
@@ -5988,8 +5325,7 @@ fn reclaim_deleted(state: &Path, remove_data: bool) -> Result<Vec<GcEntry>> {
         if !entry.checkout_gone() {
             continue;
         }
-        let native = matches!(crate::runtime::Mode::from_env(), Ok(crate::runtime::Mode::Native));
-        let (outcome, done) = match legacy_kept(native, &entry.dir) {
+        let (outcome, done) = match legacy_kept(&entry.dir) {
             Some(kept) => (kept, false),
             None => reclaim_data(&entry, remove_data),
         };
@@ -6055,7 +5391,7 @@ fn purge_locked(ctx: &Ctx) -> Result<PurgeReport> {
         if entry.project != ctx.root || token.as_deref() != Some(entry.checkout.as_str()) {
             continue;
         }
-        let (outcome, done) = match legacy_kept(ctx.native(), &entry.dir) {
+        let (outcome, done) = match legacy_kept(&entry.dir) {
             Some(kept) => (kept, false),
             None => reclaim_data(&entry, true),
         };
@@ -6070,7 +5406,6 @@ fn purge_locked(ctx: &Ctx) -> Result<PurgeReport> {
     crate::init_tasks::forget(&ctx.state, &ctx.root, &kept)?;
     // The supervisor's own record and the services' logs go with the checkout's data.
     supervisor::forget(&supervisor_dir(ctx));
-    crate::provider::env_cache::forget(&ctx.state, &ctx.root);
     let released_ports = ports::release(&ctx.state, &ctx.root)?
         .into_iter()
         .map(|r| json!({ "service": r.service, "port": r.port }))
@@ -6236,35 +5571,45 @@ pub fn checkout_state(session: &Session) -> CheckoutState {
 }
 
 
-/// Reconcile a gone project without signalling a daemon whose identity can be replaced.
-/// Pitchfork has no atomic compare-and-stop operation, so live or uncertain services retain
-/// their ownership record. Only confirmed terminal state permits releasing the record.
-/// `stop_orphans` (`gc --stop-orphans`) stops a service only where a person would be offered
-/// `recovery.stop`, and only once its start time also matches (see [`gc_pass::stop_orphan`]).
-fn reclaim_gone(state: &Path, index: &Path, session: Session, reason: &str, stop_orphans: bool) -> GcEntry {
+/// Reconcile a gone project without signalling a process whose identity can be replaced: live
+/// or uncertain services retain their ownership record, and only confirmed terminal state
+/// permits releasing it.
+fn reclaim_gone(state: &Path, index: &Path, session: Session, reason: &str) -> GcEntry {
     let mut services = Vec::new();
     let mut problems = Vec::new();
     // Stack's own supervisor stops exactly the processes it recorded (pid and start time), so
-    // a gone checkout's services are stopped through it, not left running.
+    // a gone checkout's services are stopped through it, not left running. What it recorded
+    // before stopping them is what shows a recorded pid to be another process now.
+    let mut before = None;
     if let Some(provider) = session.provider.as_ref().filter(|p| p.legacy().is_none()) {
+        before = Some(supervisor::state_lossy(&provider.state_dir));
         if let Err(e) = supervisor::shutdown(&provider.state_dir) {
             problems.push(e.to_string());
+        }
+        // What the supervisor stopped is what it recorded; a process a service started that
+        // left its group (a session of its own) outlives that record. As `down` does, anything
+        // still carrying the checkout's token, a command aside, is taken to be the services':
+        // never signalled here, and every record stays while it runs.
+        if let Some(why) = token_carriers(state, &session.project, &provider.state_dir) {
+            problems.push(why);
         }
     }
     for (name, record) in &session.services {
         let service = name.clone();
-        let reconciled = match reconcile_gone(session.provider.as_ref(), record, session.launching) {
-            Err(refused) if stop_orphans && refused.recovery.as_ref().is_some_and(|r| r.stop.is_some()) => {
-                gc_pass::stop_orphan(session.provider.as_ref(), record, refused)
-            }
-            other => other,
-        };
-        match reconciled {
+        match reconcile_gone(session.provider.as_ref(), before.as_ref(), record, session.launching) {
             Ok(outcome) => services.push(GcService { service, outcome: Some(outcome), error: None, recovery: None }),
             Err(Unconfirmed { why, recovery }) => {
                 problems.push(format!("{name}: {why}"));
                 services.push(GcService { service, outcome: None, error: Some(why), recovery });
             }
+        }
+    }
+    // Recorded as reclaimed, durably, before its index goes: a copy of it the checkout's
+    // directory kept is then known to be a leftover (see [`reclaimed_leftover`]), however the
+    // evidence used here is gone later. Nothing inside the checkout's directory is touched.
+    if problems.is_empty() {
+        if let Err(e) = record_reclaimed(state, &session) {
+            problems.push(e.to_string());
         }
     }
     if problems.is_empty() {
@@ -6283,7 +5628,92 @@ fn reclaim_gone(state: &Path, index: &Path, session: Session, reason: &str, stop
     }
 }
 
-fn reconcile_gone(provider: Option<&ProviderRecord>, record: &ServiceRecord, launching: bool) -> std::result::Result<String, Unconfirmed> {
+/// GC's record that it reclaimed a session, having confirmed every service of it gone: the
+/// session's id and the checkout it recorded. Kept in the Stack state, one file per session.
+#[derive(Debug, Serialize, Deserialize)]
+struct Reclaimed {
+    id: String,
+    project: PathBuf,
+    /// Unix seconds; a record is pruned by GC once [`RECLAIMED_KEPT_SECS`] old.
+    reclaimed_at: u64,
+}
+
+/// How long GC keeps a record of a session it reclaimed whose leftover copy no command has met.
+const RECLAIMED_KEPT_SECS: u64 = 30 * 24 * 60 * 60;
+
+fn reclaimed_dir(state: &Path) -> PathBuf {
+    state.join("reclaimed")
+}
+
+/// Where the record of the session `id` is: `None` for an id that is no plain name (Stack writes
+/// hexadecimal ones), which is then never recorded, so a copy of it keeps being refused.
+fn reclaimed_path(state: &Path, id: &str) -> Option<PathBuf> {
+    (!id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric())).then(|| reclaimed_dir(state).join(format!("{id}.json")))
+}
+
+/// Record `session` as reclaimed (see [`Reclaimed`]), synced before it returns.
+fn record_reclaimed(state: &Path, session: &Session) -> Result<()> {
+    let Some(path) = reclaimed_path(state, &session.id) else { return Ok(()) };
+    write_json(&path, &Reclaimed { id: session.id.clone(), project: session.project.clone(), reclaimed_at: crate::state::now() })
+}
+
+/// The checkout's own copy of `session`, which the index does not hold, is a leftover of a
+/// session GC reclaimed: this Stack state recorded that session (its id and its checkout both)
+/// as reclaimed. The copy is then removed, while it is still that session's, then the record;
+/// the caller holds the checkout's lock and goes on as with no session. Another Stack state has
+/// no such record, and its commands keep refusing the copy.
+fn reclaimed_leftover(ctx: &Ctx, session: &Session) -> Result<bool> {
+    let Some(path) = reclaimed_path(&ctx.state, &session.id) else { return Ok(false) };
+    let Some(record) = fs::read(&path).ok().and_then(|b| serde_json::from_slice::<Reclaimed>(&b).ok()) else { return Ok(false) };
+    if record.id != session.id || record.project != session.project {
+        return Ok(false);
+    }
+    match session_record(&ctx.session_file()) {
+        Ok(Some(now)) if now.id == session.id && now.project == session.project => remove_if_exists(&ctx.session_file())?,
+        _ => return Ok(false),
+    }
+    let _ = fs::remove_file(&path);
+    Ok(true)
+}
+
+/// Remove GC's records of reclaimed sessions older than [`RECLAIMED_KEPT_SECS`].
+fn prune_reclaimed(state: &Path) {
+    let Ok(entries) = fs::read_dir(reclaimed_dir(state)) else { return };
+    let oldest = crate::state::now().saturating_sub(RECLAIMED_KEPT_SECS);
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let old = fs::read(&path).ok().and_then(|b| serde_json::from_slice::<Reclaimed>(&b).ok()).is_some_and(|r| r.reclaimed_at < oldest);
+        if old {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+/// Why a gone checkout's records stay: the live processes, not a command's, that carry the
+/// token its supervisor in `dir` recorded (see [`reclaim_gone`]). `None` when there are none,
+/// or no token was recorded.
+///
+/// Limit, shared with `down`'s scan: a process whose environment cannot be read is not seen.
+/// macOS shows nobody the environment of its own binaries, so a descendant that left its
+/// service's process group and then runs one (`setsid`, then `exec /bin/sleep`) is missed, and
+/// the records go while it lives.
+fn token_carriers(state: &Path, project: &Path, dir: &Path) -> Option<String> {
+    let token = match supervisor::read_spec(dir) {
+        Ok(spec) => spec.and_then(|s| s.token)?,
+        Err(e) => return Some(format!("Stack's supervisor record cannot be read to find this checkout's processes ({}); records retained", e.message)),
+    };
+    let exempt = commands::Exempt::load(state, Some(project));
+    let pids: Vec<String> =
+        crate::procinfo::carrying(crate::checkout::TOKEN_VAR, &token).iter().filter(|p| !exempt.covers(p)).map(|p| p.pid.to_string()).collect();
+    match pids.as_slice() {
+        [] => None,
+        [pid] => Some(format!("pid {pid} carries this checkout's token and is still running (a process its services started); not signalled; records retained")),
+        _ => Some(format!("pids {} carry this checkout's token and are still running (processes its services started); not signalled; records retained", pids.join(", "))),
+    }
+}
+
+/// `before` is what Stack's supervisor recorded before [`reclaim_gone`] stopped what it runs.
+fn reconcile_gone(provider: Option<&ProviderRecord>, before: Option<&supervisor::State>, record: &ServiceRecord, launching: bool) -> std::result::Result<String, Unconfirmed> {
     let alive = record.pid.is_some_and(pid_alive);
     let listening = record.port != 0 && accepting(record.port);
     // Stack's own supervisor records each process by pid and start time: what it says is
@@ -6298,84 +5728,43 @@ fn reconcile_gone(provider: Option<&ProviderRecord>, record: &ServiceRecord, lau
         if !unresolved.is_empty() {
             return Err(format!("processes of this checkout's services may still run and could not be confirmed stopped ({}); record retained", Value::Array(unresolved)).into());
         }
+        // A recorded pid still alive is this service until the supervisor's record shows it is
+        // another process (the pid recorded with another start time, or in an earlier boot):
+        // without that, the record is kept, as `down` keeps it, and nothing is signalled.
+        let shown_other = |pid: u32| {
+            before.into_iter().chain([&state]).flat_map(|s| s.services.values()).filter_map(|i| i.process.as_ref()).any(|p| p.pid == pid && !p.alive())
+        };
         return match record.pid {
-            Some(pid) if alive && !live.contains(&pid) && state.services.values().any(|i| i.process.as_ref().is_some_and(|p| p.pid == pid)) => {
-                Ok(format!("not running (pid {pid} is now another process)"))
-            }
+            Some(pid) if alive && shown_other(pid) => Ok(format!("not running (pid {pid} is now another process)")),
+            Some(pid) if alive => Err(Unconfirmed {
+                why: format!("pid {pid} is alive, and Stack's supervisor has no record showing it is another process; not signalled"),
+                recovery: Some(process_recovery(pid, record)),
+            }),
             _ if listening => Ok(format!("port {} is held by a process Stack's supervisor does not run; left alone", record.port)),
             _ => Ok("not running".into()),
         };
     }
-    let (Some(provider), Some(id)) = (provider, record.provider_id.as_deref()) else {
+    // TEMPORARY: removed in 0.3.0 with the field of session records this old.
+    // A session Stack 0.1.23 or earlier started under its retired supervisor: that supervisor is
+    // not asked and no program is run, so nothing about these processes is confirmed.
+    if provider.is_some_and(|p| p.legacy().is_some()) {
         return Err(match record.pid {
             Some(pid) if alive => Unconfirmed {
-                why: format!("pid {pid} is alive, but no supervisor id was recorded to confirm it is this service; not signalled"),
+                why: format!("pid {pid} is alive, and this session was started by an older Stack under a retired supervisor, which this Stack does not ask; not signalled"),
                 recovery: Some(process_recovery(pid, record)),
             },
-            _ => String::from("no supervisor identity was recorded; terminal state cannot be confirmed; record retained").into(),
+            _ if listening => format!("port {} is open, and this session was started by an older Stack under a retired supervisor, which this Stack does not ask; record retained", record.port).into(),
+            _ if launching => String::from("startup under an older Stack's retired supervisor was interrupted or failed; record retained").into(),
+            _ => String::from("started by an older Stack under a retired supervisor; terminal state cannot be confirmed; record retained").into(),
         });
-    };
-    let Some(bin) = provider.legacy() else {
-        return Err(String::from("no supervisor identity was recorded; terminal state cannot be confirmed; record retained").into());
-    };
-    let supervisor = |stop: bool| Recovery {
-        inspect: pitchfork_command(bin, provider, "status", id),
-        stop: stop.then(|| pitchfork_command(bin, provider, "stop", id)),
-        recorded_pid: record.pid,
-        recorded_port: (record.port != 0).then_some(record.port),
-    };
-    match mise::supervised(bin, &provider.state_dir, id)? {
-        mise::Supervised::NotFound => match record.pid {
-            _ if launching => Err(String::from("startup was interrupted or failed; absence of a daemon now does not prove that startup cannot still register it; record retained").into()),
-            Some(pid) if alive => Err(Unconfirmed {
-                why: format!("the supervisor no longer tracks {id}, and pid {pid} is alive (possibly reused); not signalled"),
-                recovery: Some(process_recovery(pid, record)),
-            }),
-            _ if listening => Ok(format!("port {} is held by a process the supervisor does not track; left alone", record.port)),
-            _ => Ok("not running".into()),
-        },
-        mise::Supervised::Found { status, pid, port } => {
-            if status == "stopped" && !alive && !pid.is_some_and(pid_alive) && !launching {
-                return Ok("not running (supervisor confirms stopped)".into());
-            }
-            // Whatever runs under the id now may not be this generation: offer only `inspect`.
-            let unconfirmed = |why: String| Err(Unconfirmed { why, recovery: Some(supervisor(false)) });
-            if status != "running" || !pid.is_some_and(pid_alive) {
-                return unconfirmed(format!("supervisor state {status:?} is not confirmed terminal cleanup for {id}; record retained"));
-            }
-            let Some(recorded) = record.pid else {
-                return unconfirmed(format!("{id} is running as pid {}, but no verified pid was recorded for it; not signalled", pid.map_or_else(|| "?".into(), |p| p.to_string())));
-            };
-            if pid != Some(recorded) {
-                return unconfirmed(format!(
-                    "{id} now runs pid {}, not the recorded pid {recorded} (restarted, or the path was reused); not signalled",
-                    pid.map_or_else(|| "?".into(), |p| p.to_string())
-                ));
-            }
-            if port != Some(record.port) {
-                let now = port.map_or_else(|| "no port the supervisor reports".to_string(), |p| format!("port {p}"));
-                return unconfirmed(format!("{id} now uses {now}, not the recorded port {}; not signalled", record.port));
-            }
-            Err(Unconfirmed {
-                why: format!(
-                    "{id} matches pid {recorded}, but Pitchfork cannot atomically validate and stop that generation; not signalled. \
-                     Inspect it, stop it explicitly only if it is still pid {recorded}, and retry GC"
-                ),
-                recovery: Some(supervisor(true)),
-            })
-        }
     }
-}
-
-/// `PITCHFORK_STATE_DIR=<dir> <pitchfork> <action> -- <id>`: the recorded supervisor, reached
-/// the way GC reached it, without the deleted project's configuration.
-fn pitchfork_command(bin: &Path, provider: &ProviderRecord, action: &str, id: &str) -> String {
-    format!(
-        "PITCHFORK_STATE_DIR={} {} {action} -- {}",
-        shell_quote(&provider.state_dir.to_string_lossy()),
-        shell_quote(&bin.to_string_lossy()),
-        shell_quote(id)
-    )
+    Err(match record.pid {
+        Some(pid) if alive => Unconfirmed {
+            why: format!("pid {pid} is alive, but no supervisor was recorded to confirm it is this service; not signalled"),
+            recovery: Some(process_recovery(pid, record)),
+        },
+        _ => String::from("no supervisor identity was recorded; terminal state cannot be confirmed; record retained").into(),
+    })
 }
 
 /// Without a supervisor that vouches for the pid, a person can only look at it.
@@ -6425,6 +5814,7 @@ fn recovery_steps(entries: &[GcEntry]) -> Vec<String> {
 /// With `stop_orphans`, a deleted checkout's service is stopped when every recorded fact still
 /// matches it (see [`gc_pass::stop_orphan`]).
 pub fn gc_checked(state: &Path, remove_data: bool, stop_orphans: bool) -> Result<Vec<GcEntry>> {
+    prune_reclaimed(state);
     let pass = gc_with(state, &GcOptions { stop_orphans, ..GcOptions::default() })?;
     let mut entries = pass.reclaimed;
     entries.extend(pass.unreadable);
@@ -6472,23 +5862,17 @@ impl Serialize for GcReport {
     }
 }
 
-/// [`gc_checked`] on `runtime`: on Stack's own runtime, then a pass over the store in `data`
-/// (see `native::collect`).
-pub fn gc_checked_in(state: &Path, data: &Path, runtime: crate::runtime::Mode, remove_data: bool, stop_orphans: bool) -> Result<GcReport> {
+/// [`gc_checked`], then a pass over the store in `data` (see `native::collect`).
+pub fn gc_checked_in(state: &Path, data: &Path, remove_data: bool, stop_orphans: bool) -> Result<GcReport> {
     let entries = gc_checked(state, remove_data, stop_orphans)?;
-    let store = match runtime {
-        crate::runtime::Mode::Default => None,
-        crate::runtime::Mode::Native => Some(native::collect(state, data, false)?),
-    };
+    let store = Some(native::collect(state, data, false)?);
     Ok(GcReport { entries, store })
 }
 
-/// [`gc_plan`] on `runtime`: on Stack's own runtime, with the store entries a pass would remove.
-pub fn gc_plan_in(state: &Path, data: &Path, runtime: crate::runtime::Mode, reclaim_data: bool) -> Result<GcDryRun> {
+/// [`gc_plan`], with the store entries a pass would remove.
+pub fn gc_plan_in(state: &Path, data: &Path, reclaim_data: bool) -> Result<GcDryRun> {
     let mut plan = gc_plan(state, reclaim_data)?;
-    if runtime == crate::runtime::Mode::Native {
-        plan.store = Some(native::collect(state, data, true)?);
-    }
+    plan.store = Some(native::collect(state, data, true)?);
     Ok(plan)
 }
 
@@ -6500,11 +5884,10 @@ fn gc_hint(entries: &[GcEntry]) -> String {
     if steps.is_empty() {
         return "retry `stack gc`; for a live project, `stack down` in it. Records are kept until cleanup is confirmed".into();
     }
-    let orphans = gc_pass::stop_orphans_hint(entries).map(|h| format!("; {h}")).unwrap_or_default();
     format!(
         "services of a deleted or replaced checkout are never stopped by name. For each service below, run \
          the inspect command; run the stop command, where offered, only if inspect shows the recorded pid. \
-         Then retry `stack gc`{orphans}. Records are kept until cleanup is confirmed\n{}",
+         Then retry `stack gc`. Records are kept until cleanup is confirmed\n{}",
         steps.join("\n")
     )
 }
@@ -6810,7 +6193,7 @@ fn load(ctx: &Ctx) -> Result<Option<Session>> {
     if !indexed && session.project != ctx.root {
         let same_directory = session.project_dir_id.is_some() && session.project_dir_id == dir_id(&ctx.root);
         let copied = session.project_dir_id.is_some() && !same_directory;
-        if copied || owned_elsewhere(ctx, &session) || confirmed_gone(&session) {
+        if copied || owned_elsewhere(ctx, &session) || confirmed_gone(&session) || reclaimed_leftover(ctx, &session)? {
             return Ok(None);
         }
         return Err(StackError::new(
@@ -6831,7 +6214,13 @@ fn load(ctx: &Ctx) -> Result<Option<Session>> {
         )));
     }
     // A different directory now at this path must not adopt (or stop) the old one's services.
+    // A copy the index no longer holds is discarded on the same terms as a moved one: once the
+    // supervisor confirms nothing it names runs (GC reclaimed the indexed record), it records
+    // nothing, as GC then says.
     if project_replaced(&session, &ctx.root) {
+        if !indexed && (confirmed_gone(&session) || reclaimed_leftover(ctx, &session)?) {
+            return Ok(None);
+        }
         let err = StackError::new(
             "session_conflict",
             "a session recorded for a previous directory at this path still owns services",
@@ -6860,13 +6249,13 @@ fn owned_elsewhere(ctx: &Ctx, session: &Session) -> bool {
 /// leave a service nobody can stop.
 fn confirmed_gone(session: &Session) -> bool {
     !session.launching
-        && session.services.values().all(|r| reconcile_gone(session.provider.as_ref(), r, false).is_ok())
+        && session.services.values().all(|r| reconcile_gone(session.provider.as_ref(), None, r, false).is_ok())
 }
 
 /// Record `session` for the checkout at `root`, in the machine index and the checkout's own
 /// copy, as every lifecycle command does: for `stack mv` (see [`crate::fleet`]).
 pub(crate) fn save_at(state: &Path, root: &Path, session: &Session) -> Result<()> {
-    save(&Ctx { root: root.to_path_buf(), cache: PathBuf::new(), state: state.to_path_buf(), runtime: crate::runtime::Mode::Default, data: PathBuf::new() }, session)
+    save(&Ctx { root: root.to_path_buf(), cache: PathBuf::new(), state: state.to_path_buf(), data: PathBuf::new() }, session)
 }
 
 fn save(ctx: &Ctx, session: &Session) -> Result<()> {
@@ -7098,7 +6487,7 @@ fn digest_of(ctx: &Ctx, report: &Report, with_tasks: bool, normalized: bool) -> 
         .iter()
         .find(|v| v.kind == "tool" && v.name == "python")
         .and_then(|v| v.resolved.as_deref());
-    let implicit = mise::implicit_env(&report.stack, python);
+    let implicit = crate::runtime::env::implicit_env(&report.stack, python);
     if !implicit.is_empty() {
         config["implicit_env"] = json!(implicit);
     }
@@ -7259,7 +6648,6 @@ impl ExecutionGuard {
             root: self.root.clone(),
             cache: PathBuf::new(),
             state: self.state.clone(),
-            runtime: crate::runtime::Mode::Default,
             data: PathBuf::new(),
         };
         let completed_at = now();
@@ -7370,20 +6758,10 @@ fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-/// The digest of stack.lock as far as it decides what runs: without the provider-only Pitchfork
-/// pin and without `written_by`.
-fn normalized_lock_digest(root: &Path, stack: &Composed) -> String {
-    if let Some(digest) = normalized_v4_digest(root) {
-        return digest;
-    }
-    match crate::lock::read(root) {
-        Ok(Some(lock)) => {
-            let mut lock = project::without_provider_pitchfork(lock, stack);
-            lock.written_by = None;
-            sha256_hex(&serde_json::to_vec(&lock).expect("lock serializes"))
-        }
-        _ => String::new(),
-    }
+/// The digest of stack.lock as far as it decides what runs: without `written_by`. Empty for a
+/// lock of an older version, which no command plans against (`lock_outdated`).
+fn normalized_lock_digest(root: &Path, _stack: &Composed) -> String {
+    normalized_v4_digest(root).unwrap_or_default()
 }
 
 /// A version 4 lock's digest: its canonical text without who last wrote it. `None` for a lock
@@ -7444,7 +6822,7 @@ mod tests {
     #[test]
     fn a_legacy_digest_with_tasks_spells_an_empty_services_list_as_omitted() {
         let dir = tempfile::tempdir().unwrap();
-        let ctx = Ctx { root: dir.path().to_path_buf(), cache: dir.path().join("cache"), state: dir.path().join("state"), runtime: crate::runtime::Mode::Default, data: dir.path().join("data") };
+        let ctx = Ctx { root: dir.path().to_path_buf(), cache: dir.path().join("cache"), state: dir.path().join("state"), data: dir.path().join("data") };
         let report = |services: Option<Vec<String>>| {
             let mut stack = Composed::default();
             let task = Task { run: "true".into(), description: None, services, secrets: Vec::new() };
@@ -7621,7 +6999,7 @@ mod tests {
             fs::create_dir_all(dir.path().join("app")).unwrap();
             dir.path().join("app").canonicalize().unwrap()
         });
-        let ctx = Ctx { root: root.clone(), cache: dir.path().join("cache"), state: dir.path().join("state"), runtime: crate::runtime::Mode::Default, data: dir.path().join("data") };
+        let ctx = Ctx { root: root.clone(), cache: dir.path().join("cache"), state: dir.path().join("state"), data: dir.path().join("data") };
         let session = Session { id: "s".into(), project: root, ..Default::default() };
         fs::create_dir_all(ctx.index_file().parent().unwrap()).unwrap();
         fs::write(ctx.index_file(), "").unwrap();
@@ -8200,7 +7578,7 @@ mod tests {
             ("api-gw", None, 41005, vec![]),
         ] {
             let ports: IndexMap<String, u16> = ports.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
-            env.extend(mise::service_urls(name, svc, port, &ports));
+            env.extend(crate::runtime::env::service_urls(name, svc, port, &ports));
         }
         env.insert("PATH".into(), "/usr/bin".into());
         env.insert("API_TOKEN".into(), "hunter2-hunter2".into());
@@ -8670,40 +8048,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_owner_mark_an_older_stack_wrote_is_read_and_a_replaced_record_is_never_trusted() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = dir.path().join("state");
-        let path = state.join("supervisor-owner");
-        assert_eq!(supervisor_owner(&state), Err(format!("{} does not exist", path.display())));
-        assert!(!path.exists(), "Stack no longer writes it");
-        fs::create_dir_all(&state).unwrap();
-        let mark = format!("stack-{}", "0123456789abcdef0123456789abcdef");
-        fs::write(&path, format!("{mark}\n")).unwrap();
-        assert_eq!(supervisor_owner(&state).unwrap(), mark);
-        for replaced in ["", "stack-\n", "stack-0123\n", &mark.to_uppercase(), &format!("{mark}x"), &format!("{mark}\n\n")] {
-            fs::write(&path, replaced).unwrap();
-            assert_eq!(supervisor_owner(&state), Err(format!("{} does not hold an owner mark Stack wrote", path.display())), "{replaced:?}");
-            assert_eq!(fs::read_to_string(&path).unwrap(), replaced);
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn one_supervisor_state_directory_has_one_lock_whatever_it_is_called() {
-        let dir = tempfile::tempdir().unwrap();
-        let real = dir.path().join("pf");
-        fs::create_dir(&real).unwrap();
-        std::os::unix::fs::symlink(&real, dir.path().join("alias")).unwrap();
-        // In the supervisor's own state directory, so no Stack state has one of its own.
-        let lock = supervisor_lock(&real.join("state"));
-        assert_eq!(lock, fs::canonicalize(&real).unwrap().join("state/stack-supervisor.lock"));
-        // Through a link, and before the directory exists.
-        assert_eq!(supervisor_lock(&dir.path().join("alias/state")), lock);
-        assert_eq!(resolved(&dir.path().join("alias/state/sock")), fs::canonicalize(&real).unwrap().join("state/sock"));
-        assert_ne!(supervisor_lock(&dir.path().join("other/state")), lock);
-    }
-
     /// A plan that runs `/bin/true`, holding a task's script (written in `cache`) when `script`.
     #[cfg(unix)]
     fn plan_running(cache: &Path, script: bool) -> ExecPlan {
@@ -8776,14 +8120,6 @@ mod tests {
         assert_eq!((outcome.unwrap().unwrap_err().raw_os_error(), attempts), (Some(libc::ETXTBSY), 1));
     }
 
-    #[test]
-    fn pitchfork_commands_name_the_recorded_supervisor_and_id() {
-        let provider = ProviderRecord { pitchfork: Some("/opt/pf/bin/pitchfork".into()), state_dir: "/tmp/pf state".into(), supervisor: None };
-        assert_eq!(
-            pitchfork_command(provider.legacy().unwrap(), &provider, "status", "app-0123/web"),
-            "PITCHFORK_STATE_DIR='/tmp/pf state' /opt/pf/bin/pitchfork status -- app-0123/web"
-        );
-    }
 }
 
 #[cfg(test)]
@@ -9150,7 +8486,7 @@ mod native_records {
     #[test]
     fn a_start_failure_says_how_the_service_ended_once_its_supervisor_records_it() {
         let root = tempfile::tempdir().unwrap();
-        let ctx = Ctx { root: root.path().join("checkout"), cache: root.path().join("cache"), state: root.path().join("state"), runtime: crate::runtime::Mode::Default, data: root.path().join("data") };
+        let ctx = Ctx { root: root.path().join("checkout"), cache: root.path().join("cache"), state: root.path().join("state"), data: root.path().join("data") };
         let dir = supervisor_dir(&ctx);
         fs::create_dir_all(&dir).unwrap();
         let me = crate::procinfo::process(std::process::id()).unwrap();

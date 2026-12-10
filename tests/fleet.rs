@@ -1,15 +1,12 @@
 #![cfg(unix)]
 //! Labels, `ps` selections and the fleet forms of `status`, `logs` and `down`, across two
-//! worktrees of one repository running a listening service under Stack's own supervisor, on
-//! both runtimes (with the fake mise in tests/fakes, and on Stack's own runtime in a native
-//! sandbox).
+//! worktrees of one repository running a listening service under Stack's own supervisor, in a
+//! native sandbox.
 
 use serde_json::{json, Value};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use tempfile::TempDir;
 
 #[path = "support/native.rs"]
 mod native;
@@ -18,17 +15,12 @@ mod python;
 
 use native::{Runtime, Sandbox};
 
-const FAKE_MISE: &str = include_str!("fakes/mise.sh");
-
 /// A service that listens on its port, says so, and waits.
 const LISTEN: &str = r#"exec "$REVIEW_PYTHON" -c 'import os,socket,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", int(os.environ["PORT"]))); s.listen(); print("web listening", flush=True); time.sleep(600)'"#;
 
-/// The repository, its worktrees and the bundle under one directory: on the default path a
-/// temporary directory holding the fake provider and the files it answers from, natively a
-/// [`Sandbox`].
+/// The repository, its worktrees and the bundle in a [`Sandbox`].
 struct Fixture {
-    _dir: Option<TempDir>,
-    sandbox: Option<Sandbox>,
+    sandbox: Sandbox,
     root: PathBuf,
 }
 
@@ -36,32 +28,14 @@ impl Fixture {
     /// `repo` (branch main) and its worktree `wt` (branch feature), each a checkout of the
     /// bundle's one service, compiled; `extra`, a third worktree with a stack.toml that nothing
     /// was ever run in.
-    fn new(runtime: Runtime) -> Self {
-        let (dir, sandbox, root) = match runtime {
-            Runtime::Default => {
-                let dir = tempfile::tempdir().unwrap();
-                let root = dir.path().to_path_buf();
-                (Some(dir), None, root)
-            }
-            Runtime::Native => {
-                let sandbox = Sandbox::new();
-                let root = sandbox.work().to_path_buf();
-                (None, Some(sandbox), root)
-            }
-        };
+    fn new(_: Runtime) -> Self {
+        let sandbox = Sandbox::new();
+        let root = sandbox.work().to_path_buf();
         for name in ["bin", "bundle", "repo"] {
             fs::create_dir_all(root.join(name)).unwrap();
         }
         fs::write(root.join("bundle/bundle.toml"), format!("[bundle]\nname='test'\n[services.web]\nrun='''{LISTEN}'''\n")).unwrap();
-        if sandbox.is_none() {
-            fs::write(root.join("daemons.json"), "[]").unwrap();
-            let path = format!("{}:{}", root.join("bin").display(), std::env::var("PATH").unwrap());
-            fs::write(root.join("env.json"), json!({ "PATH": path }).to_string()).unwrap();
-            let mise = root.join("bin/mise");
-            fs::write(&mise, FAKE_MISE).unwrap();
-            fs::set_permissions(mise, fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let fixture = Self { _dir: dir, sandbox, root };
+        let fixture = Self { sandbox, root };
         let repo = fixture.path("repo");
         git(&repo, &["init", "-q"]);
         fs::write(repo.join("stack.toml"), "[[use]]\nbundle='path:../bundle'\n").unwrap();
@@ -81,27 +55,13 @@ impl Fixture {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        if let Some(sandbox) = &self.sandbox {
-            let mut command = sandbox.command_of(env!("CARGO_BIN_EXE_stack"), args);
-            // Git, and `lsof` (which names a port's listener, in /usr/sbin on macOS), as a
-            // caller's PATH has them.
-            command
-                .current_dir(self.path("repo"))
-                .env("PATH", format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", sandbox.bin().display()))
-                .env("REVIEW_PYTHON", python::python())
-                .stdin(Stdio::null());
-            return command;
-        }
-        let mut command = Command::new(env!("CARGO_BIN_EXE_stack"));
+        let mut command = self.sandbox.command_of(env!("CARGO_BIN_EXE_stack"), args);
+        // Git, and `lsof` (which names a port's listener, in /usr/sbin on macOS), as a caller's
+        // PATH has them.
         command
             .current_dir(self.path("repo"))
-            .args(args)
-            .env("PATH", format!("{}:{}", self.root.join("bin").display(), std::env::var("PATH").unwrap()))
-            .env("REVIEW_FIXTURE", &self.root)
+            .env("PATH", format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", self.sandbox.bin().display()))
             .env("REVIEW_PYTHON", python::python())
-            .env("STACK_STATE_DIR", self.root.join("state"))
-            .env("STACK_CACHE_DIR", self.root.join("cache"))
-            .env("PITCHFORK_STATE_DIR", self.root.join("pfs"))
             .stdin(Stdio::null());
         command
     }
@@ -145,14 +105,14 @@ impl Fixture {
 }
 
 impl Drop for Fixture {
-    /// Nothing a test started outlives it, whatever it asserted; natively, no provider ran and
-    /// nothing of the default path's was written.
+    /// Nothing a test started outlives it, whatever it asserted; no provider ran and nothing of
+    /// Stack 0.1's provider files was written.
     fn drop(&mut self) {
         for checkout in ["repo", "wt"] {
             let _ = self.command(&["-C", self.root.join(checkout).to_str().unwrap(), "down"]).output();
         }
-        if let Some(sandbox) = self.sandbox.as_ref().filter(|_| !std::thread::panicking()) {
-            sandbox.assert_untouched();
+        if !std::thread::panicking() {
+            self.sandbox.assert_untouched();
         }
     }
 }

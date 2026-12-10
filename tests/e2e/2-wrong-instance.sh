@@ -5,7 +5,8 @@ set -Eeuo pipefail
 # shellcheck source=tests/e2e/assert.sh
 source "${STACK_E2E_ASSERT:-/tmp/stack-e2e-assert.sh}"
 cd "$W/appA" || exit 1
-PGBIN=$(dirname "$(mise which postgres)")
+# The locked Postgres release, from Stack's store.
+PGBIN=$(stack exec -- sh -c 'dirname "$(command -v postgres)"')
 "$PGBIN/initdb" -D "$T/f5432" -U postgres --auth=trust >/dev/null
 "$PGBIN/pg_ctl" -D "$T/f5432" -l "$T/f5432.log" -o "-p 5432 -k $T -c listen_addresses=127.0.0.1" -w start >/dev/null
 trap '"$PGBIN/pg_ctl" -D "$T/f5432" -m fast stop >/dev/null' EXIT

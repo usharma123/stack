@@ -17,10 +17,10 @@
 //!   their extents with the template (`reflink`) or not (`copy`), as `FIEMAP` reports them.
 //! - `STACK_PGTEMPLATE_DIR` puts the templates and data directories on the filesystem under test.
 //! - `STACK_TEST_BINARY` runs a packaged binary in place of this build's.
-//! - `STACK_TEST_RUNTIME=native` runs each `stack __preset` as the native runtime's supervisor
-//!   starts it: told to record a fresh data directory's version in `.stack-daemon-version`
-//!   (`marker=stack`) and to run the preset's programs from the release's own `bin` and nowhere
-//!   else (`bin=<dir>`).
+//!
+//! Each `stack __preset` runs as Stack's supervisor starts it: told to run the preset's programs
+//! from the release's own `bin` and nowhere else (`bin=<dir>`); a fresh data directory records its
+//! version in `.stack-daemon-version`.
 //!
 //! Each clone must be its own cluster: a system identifier unlike the template's and the other
 //! clone's, which the running server reports, and data written in one never seen in another.
@@ -94,33 +94,15 @@ fn psql_mismatch(bin: &Path, version: &str) -> Option<String> {
         .then(|| format!("{} --version reported {:?} ({}), not {version}", psql.display(), text.trim(), out.status))
 }
 
-// TEMPORARY: the switch goes at the 0.2.0 cutover, when the native runtime is the only one.
-/// Whether this run is the native runtime's (`STACK_TEST_RUNTIME=native`, see the module
-/// documentation); unset, the default path's.
-fn native() -> bool {
-    match std::env::var("STACK_TEST_RUNTIME").as_deref() {
-        Err(_) | Ok("") => false,
-        Ok("native") => true,
-        Ok(other) => panic!("STACK_TEST_RUNTIME={other} is not a runtime; use `native` or leave it unset"),
-    }
-}
-
-/// What the native runtime's supervisor appends to a preset's arguments for a release whose
-/// programs are in `bin` (`stack::supervisor::preset_argv_marked`); nothing on the default path.
+/// What Stack's supervisor appends to a preset's arguments for a release whose programs are in
+/// `bin` (`stack::supervisor::preset_argv`).
 fn runtime_args(bin: &Path) -> Vec<String> {
-    if !native() {
-        return Vec::new();
-    }
-    vec![stack::supervisor::MARKER_ARG.to_string(), format!("{}{}", stack::supervisor::BIN_ARG, bin.display())]
+    vec![format!("{}{}", stack::supervisor::BIN_ARG, bin.display())]
 }
 
-/// The file a fresh data directory records its version in: Stack's own on the native runtime.
+/// The file a fresh data directory records its version in.
 fn marker_file() -> &'static str {
-    if native() {
-        ".stack-daemon-version"
-    } else {
-        ".mise-daemon-version"
-    }
+    ".stack-daemon-version"
 }
 
 fn stack_bin() -> PathBuf {

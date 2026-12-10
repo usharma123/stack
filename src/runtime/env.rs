@@ -23,7 +23,6 @@
 
 use crate::compose::Composed;
 use crate::error::{Result, StackError};
-use crate::provider::mise::{implicit_env, service_urls};
 use crate::runtime::lock::{Kind, Lock, Pin, Target};
 use crate::runtime::store;
 use indexmap::IndexMap;
@@ -221,6 +220,74 @@ fn dedup(path: Vec<PathBuf>) -> Vec<PathBuf> {
 fn joined(path: Vec<PathBuf>) -> Result<String> {
     let joined: OsString = std::env::join_paths(&path).map_err(|e| StackError::new("invalid_path", format!("cannot put these directories on PATH: {e}")))?;
     joined.into_string().map_err(|p| StackError::new("invalid_path", format!("PATH {} is not UTF-8", Path::new(&p).display())))
+}
+
+/// Environment Stack adds beyond what the stack declares, given the exact Python release
+/// stack.lock pins (if any). Part of the session fingerprint, so a change here
+/// restarts services the way a declared change would.
+pub(crate) fn implicit_env(stack: &Composed, python: Option<&str>) -> IndexMap<String, String> {
+    let mut env = IndexMap::new();
+    if !stack.tools.contains_key("python") {
+        return env;
+    }
+    // uv prefers an active Conda environment, then Python builds it manages itself, over the
+    // locked interpreter on PATH; `uv run` and `uv sync` would quietly use another release.
+    // Name the locked release and allow only installed interpreters, so uv finds this one on
+    // PATH (or a virtualenv built on it). A project's own `[env]` value wins for each variable.
+    let mut add = |key: &str, value: &str| {
+        if !stack.env.contains_key(key) {
+            env.insert(key.to_string(), value.to_string());
+        }
+    };
+    add("UV_PYTHON_PREFERENCE", "only-system");
+    if let Some(version) = python.filter(|v| exact_release("python", v)) {
+        add("UV_PYTHON", version);
+    }
+    env
+}
+
+/// Offline validation of release pins. Known tools have different release shapes: PostgreSQL
+/// and jq use two numeric components, while Python/Node/Redis require three. Others may use
+/// calendar or named releases, but never floating selectors.
+pub(crate) fn exact_release(tool: &str, version: &str) -> bool {
+    if version.is_empty() || version.len() > 128
+        || !version.bytes().all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
+        || !version.bytes().any(|b| b.is_ascii_digit())
+        || version.starts_with("sub-") || version.starts_with("lts-")
+    {
+        return false;
+    }
+    let name = tool.rsplit([':', '/']).next().unwrap_or(tool);
+    let components = match name {
+        "python" | "node" | "nodejs" | "ruby" | "rust" | "uv" | "redis"
+        | "cockroach" | "nats-server" | "spicedb" => 3,
+        "postgres" | "postgresql" | "jq" | "go" => 2,
+        _ => return !version.bytes().all(|b| b.is_ascii_digit()) || version.len() >= 8,
+    };
+    let numeric = version.trim_start_matches(|c: char| !c.is_ascii_digit());
+    numeric.split('.').take(components).filter(|part| part.starts_with(|c: char| c.is_ascii_digit())).count() == components
+}
+
+/// The connection variables of one service on `port`: a preset's exports (see
+/// [`crate::supervisor::preset_exports`]), else `<NAME>_URL` and `<NAME>_PORT` (nothing for a
+/// name whose variable would start with a digit). `ports` holds the preset's further ports, as
+/// `<service>.<role>`.
+pub fn service_urls(name: &str, preset: Option<&str>, port: u16, ports: &IndexMap<String, u16>) -> Vec<(String, String)> {
+    match preset {
+        Some(preset) => {
+            // The preset's further ports, reserved as `<service>.<role>` (see `secondary_roles`).
+            let secondary: crate::supervisor::Secondary = crate::supervisor::secondary_roles(preset)
+                .iter()
+                .filter_map(|role| Some((role.to_string(), *ports.get(&format!("{name}.{role}"))?)))
+                .collect();
+            crate::supervisor::preset_exports(preset, port, &secondary).into_iter().map(|(k, v)| (k.to_string(), v)).collect()
+        }
+        None if !name.starts_with(|c: char| c.is_ascii_digit()) => {
+            let base: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' }).collect();
+            vec![(format!("{base}_URL"), format!("http://127.0.0.1:{port}")), (format!("{base}_PORT"), port.to_string())]
+        }
+        None => Vec::new(),
+    }
 }
 
 #[cfg(test)]

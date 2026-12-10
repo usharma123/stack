@@ -159,11 +159,12 @@ jobs:
             !target/verification/**/*.states/**
           if-no-files-found: warn
           retention-days: 14
-  # The packaged binary from `native` (static musl on Linux) on a clean machine and against real
-  # mise and Postgres, natively on each OS. Linux x64 and arm64 are each a separately built musl
-  # binary with its own mise build, and macOS arm64 the release most users run; darwin-x64 is
-  # built, unit-tested and install-smoked in `native` and `install`, not run here: Intel macOS
-  # runners are scarce and slow, and its code paths are the arm64 build's.
+  # The packaged binary from `native` (static musl on Linux) on a clean machine, installing the
+  # releases it locks (PostgreSQL and Valkey from usharma123/stack-binaries, the rest upstream)
+  # into its own store, natively on each OS. Linux x64 and arm64 are each a separately built musl
+  # binary, and macOS arm64 the release most users run; darwin-x64 is built, unit-tested and
+  # install-smoked in `native` and `install`, not run here: Intel macOS runners are scarce and
+  # slow, its code paths are the arm64 build's, and stack-binaries publishes no darwin-x64 build.
   # Scenario 5 (OCI) runs where Docker provides a registry (Linux); elsewhere it is reported as
   # skipped. Each step that runs Stack gives it state of its own (a scenario's, a test's or the
   # smoke's isolated HOME); none shares a STACK_STATE_DIR with another.
@@ -176,10 +177,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # The mise builds `stack setup` installs (src/setup.rs; tests/ci.test.mjs checks they agree).
-          - { runner: ubuntu-24.04, platform: linux-x64, mise: linux-x64-musl, mise_sha256: f7530faed716ec24457609c0278618770a1b4b8f856b61686ac685c148e3ffd1, registry: true, clone: copy }
-          - { runner: ubuntu-24.04-arm, platform: linux-arm64, mise: linux-arm64-musl, mise_sha256: 581eff012396884044ba97b9e30c446492d2ee40bbf78388eecc0fc17973856d, registry: true, clone: copy }
-          - { runner: macos-15, platform: darwin-arm64, mise: macos-arm64, mise_sha256: b3539de1a9823505269481b71d09a9cf86e141c63ebfc6101b3cf561766a83e8, registry: false, clone: clonefile }
+          - { runner: ubuntu-24.04, platform: linux-x64, registry: true, clone: copy }
+          - { runner: ubuntu-24.04-arm, platform: linux-arm64, registry: true, clone: copy }
+          - { runner: macos-15, platform: darwin-arm64, registry: false, clone: clonefile }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 75
     steps:
@@ -210,35 +210,15 @@ jobs:
           if [ "$RUNNER_OS" = Linux ]; then file -b dist-bin/stack | grep -Eq 'statically linked|static-pie linked'; fi
           dist-bin/stack --version
           mkdir -p "$RUNNER_TEMP/evidence/smoke" "$RUNNER_TEMP/evidence/scenarios"
-      # Before any mise is installed: the smoke's PATH holds none, and its setup must install one.
-      - name: Clean-machine smoke (setup, doctor, compile --locked, up, exec and run, down)
+      # Nothing but the packaged binary: the smoke refuses a runner with a retired tool installed,
+      # and Stack installs PostgreSQL and Valkey itself.
+      - name: Clean-machine smoke (setup, doctor, compile --locked, install, up, exec and run, down)
         # Leave room for the command watchdog and a subsequent bounded down on failure.
         timeout-minutes: 25
         run: bash tests/e2e/clean-machine.sh dist-bin/stack
         env:
           STACK_SMOKE_EVIDENCE: ${{ runner.temp }}/evidence/smoke
           STACK_SMOKE_SECONDS: '660'
-      - name: Install pinned mise
-        timeout-minutes: 5
-        env:
-          MISE_PLATFORM: ${{ matrix.mise }}
-          MISE_SHA256: ${{ matrix.mise_sha256 }}
-        run: |
-          version=$(sed -n 's/^pub const MISE_VERSION: &str = "\(.*\)";$/\1/p' src/setup.rs)
-          test -n "$version"
-          scripts/ci/fetch-verified.sh "https://github.com/jdx/mise/releases/download/v$version/mise-v$version-$MISE_PLATFORM.tar.gz" "$MISE_SHA256" "$RUNNER_TEMP/mise.tgz"
-          tar -xzf "$RUNNER_TEMP/mise.tgz" -C "$RUNNER_TEMP"
-          if [ "$RUNNER_OS" = Linux ]; then file -b "$RUNNER_TEMP/mise/bin/mise" | grep -Eq 'statically linked|static-pie linked'; fi
-          "$RUNNER_TEMP/mise/bin/mise" --version
-          echo "$RUNNER_TEMP/mise/bin" >> "$GITHUB_PATH"
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        timeout-minutes: 5
-        with:
-          node-version: '24.16.0'
-          package-manager-cache: false
-      - name: Verify real mise configuration isolation
-        timeout-minutes: 5
-        run: STACK_TEST_MISE="$(command -v mise)" STACK_TEST_BINARY="$PWD/dist-bin/stack" node --test tests/provider-boundary.test.mjs
       - name: Start a local OCI registry
         timeout-minutes: 5
         if: matrix.registry
@@ -267,18 +247,23 @@ jobs:
       - if: always()
         timeout-minutes: 1
         run: cat "$RUNNER_TEMP/evidence/e2e-results.jsonl" || true
-      - name: Install Rust, Postgres 17 and Redis 8 for the packaged-binary tests
+      # The real PostgreSQL 17 and Valkey 8 the Rust tests below run, installed by the packaged
+      # binary from Stack's own releases into a store of the step's own and copied out.
+      # TEMPORARY: tests/worktree_isolation.rs and tests/pg_template_preset.rs still look for them
+      # where Stack 0.1.x's provider kept its installs, so MISE_DATA_DIR names the copies' root.
+      # Nothing of that provider is installed or run.
+      - name: Install Rust, and PostgreSQL 17 and Valkey 8 from Stack's releases
         timeout-minutes: 15
-        env:
-          MISE_YES: '1'
         run: |
           rustup toolchain install 1.93.1 --profile minimal
-          mise install postgres@17 redis@8
+          scripts/ci/service-releases.sh dist-bin/stack "$RUNNER_TEMP/service-releases"
+          echo "MISE_DATA_DIR=$RUNNER_TEMP/service-releases" >> "$GITHUB_ENV"
           cargo +1.93.1 test --locked --no-run --lib --test worktree_isolation --test pg_template_preset --test data_lifecycle --test linux_namespaces
-      - name: Real multi-worktree isolation against the packaged binary
+      # This build's binary, not the packaged one: the releases are served from a loopback origin
+      # (STACK_TEST_ARTIFACT_ORIGIN), which only a debug build reads.
+      - name: Real multi-worktree isolation
         timeout-minutes: 15
         env:
-          STACK_TEST_BINARY: ${{ github.workspace }}/dist-bin/stack
           STACK_REQUIRE_WORKTREE_ISOLATION: '1'
         run: cargo +1.93.1 test --locked --test worktree_isolation -- --nocapture
       # Linux runners' filesystems refuse FICLONE (ext4), so the default path is a copy; macOS
@@ -294,10 +279,10 @@ jobs:
       # copy (with its warning) on the Linux runners' ext4, which the step requires the fixture's
       # directory to be. The test fails if any other path ran.
       # The output must show the one test ran: a renamed test matches no filter and passes empty.
+      # This build's binary: the preset releases are served from a loopback origin.
       - name: Snapshot copy on the runner's filesystem (${{ matrix.clone }})
         timeout-minutes: 10
         env:
-          STACK_TEST_BINARY: ${{ github.workspace }}/dist-bin/stack
           STACK_SNAPSHOT_CLONE: ${{ matrix.clone }}
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
@@ -305,7 +290,7 @@ jobs:
             echo "fixture filesystem: $fs"
             [ "$fs" = ext4 ]
           fi
-          cargo +1.93.1 test --locked --test data_lifecycle -- default_runtime::snapshot_copies_say_how_they_were_made_and_warn_of_a_full_copy --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/snapshot-copy.log"
+          cargo +1.93.1 test --locked --test data_lifecycle -- native_runtime::snapshot_copies_say_how_they_were_made_and_warn_of_a_full_copy --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/snapshot-copy.log"
           grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/snapshot-copy.log"
       # A loop-mounted XFS image (reflink=1) in the runner's temp directory: the reflink path,
       # its clones checked by FIEMAP to share extents. A filesystem that refuses FICLONE fails
@@ -343,7 +328,7 @@ jobs:
           sudo xfs_info "$mnt" | grep -o 'reflink=1'
           STACK_PGTEMPLATE_DIR="$mnt" cargo +1.93.1 test --locked --test pg_template_preset -- --nocapture
           STACK_SNAPSHOT_TEST_DIR="$mnt" STACK_SNAPSHOT_CLONE=reflink \
-            cargo +1.93.1 test --locked --test data_lifecycle -- default_runtime::snapshot_copies_say_how_they_were_made_and_warn_of_a_full_copy --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/snapshot-reflink.log"
+            cargo +1.93.1 test --locked --test data_lifecycle -- native_runtime::snapshot_copies_say_how_they_were_made_and_warn_of_a_full_copy --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/snapshot-reflink.log"
           grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/snapshot-reflink.log"
       # The test re-runs its checks in a user, mount and PID namespace of their own, mounting
       # nothing on the host. Ubuntu 24.04 restricts unprivileged user namespaces with AppArmor;

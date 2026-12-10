@@ -208,6 +208,14 @@ fn explicit_env_wins_over_tool_implicit_and_service_values() {
     assert_eq!(after["API_URL"], "http://elsewhere");
     assert_eq!(after["LITERAL"], "$HOME/{x}", "no shell expansion");
     assert_eq!(after["PYTHONHOME"], "/store/python");
+
+    // Each variable is overridden on its own: the project choosing uv's preference keeps the
+    // pin of the locked release.
+    f.stack.env.shift_remove("UV_PYTHON");
+    f.stack.env.insert("UV_PYTHON_PREFERENCE".into(), entry("managed".into()));
+    let preference = f.compose().unwrap();
+    assert_eq!(preference["UV_PYTHON_PREFERENCE"], "managed");
+    assert_eq!(preference["UV_PYTHON"], "3.13.7");
 }
 
 #[test]

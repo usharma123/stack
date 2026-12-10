@@ -1,21 +1,16 @@
-//! Init tasks and snapshots, against the fake mise (tests/fakes/mise.sh), Stack running the
-//! init tasks' bodies itself, and a fake `psql` that reports the data directory the supervisor started the server with (as
-//! Postgres reports `-D`).
+//! Init tasks and snapshots, Stack running the init tasks' bodies itself, and a fake `psql` that
+//! reports the data directory the supervisor started the server with (as Postgres reports `-D`).
 //!
-//! Every scenario runs on both runtimes (`both_runtimes!`, see `tests/support/native.rs`).
-//! Natively the `postgres` and `redis` presets run from Stack's store: the same stand-in
-//! servers, packed as `usharma123/stack-binaries` publishes PostgreSQL 17.11 and Valkey 8.1.12
+//! The `postgres` and `redis` presets run from Stack's store: stand-in servers, packed as
+//! `usharma123/stack-binaries` publishes PostgreSQL 17.11 and Valkey 8.1.12
 //! (`tests/support/servers.rs`), served from loopback and pinned in the committed version 4
-//! `stack.lock`. With no provider to export it, an init task finds its data directory by asking
-//! the server (`$DB_DATA` is the provider's answer on the default path).
+//! `stack.lock`. An init task finds its data directory by asking the server.
 #![cfg(unix)]
 
 use serde_json::{json, Value};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use tempfile::TempDir;
 
 use native::{Runtime, Sandbox};
 
@@ -26,40 +21,29 @@ mod python;
 #[path = "support/servers.rs"]
 mod servers;
 
-const FAKE_MISE: &str = include_str!("fakes/mise.sh");
-
-
-
 const STACK: &str = r#"[services.db]
 preset = "postgres"
 version = "17"
 init = ["migrate", "seed"]
 
 [tasks.migrate]
-run = 'D=${DB_DATA:-$(psql "$DATABASE_URL" -Atc "show data_directory")}; echo "$D migrate" >> "$REVIEW_FIXTURE/tasks.log"; echo migrate >> "$D/applied"'
+run = 'D=$(psql "$DATABASE_URL" -Atc "show data_directory"); echo "$D migrate" >> "$REVIEW_FIXTURE/tasks.log"; echo migrate >> "$D/applied"'
 services = ["db"]
 
 [tasks.seed]
-run = 'D=${DB_DATA:-$(psql "$DATABASE_URL" -Atc "show data_directory")}; test ! -f "$REVIEW_FIXTURE/fail-seed" || exit 4; echo "$D seed" >> "$REVIEW_FIXTURE/tasks.log"; echo seed >> "$D/applied"'
+run = 'D=$(psql "$DATABASE_URL" -Atc "show data_directory"); test ! -f "$REVIEW_FIXTURE/fail-seed" || exit 4; echo "$D seed" >> "$REVIEW_FIXTURE/tasks.log"; echo seed >> "$D/applied"'
 services = ["db"]
 "#;
 
 struct Fixture {
-    /// The default path's directory, removed with the fixture.
-    _dir: Option<TempDir>,
-    /// The native path's sandbox (which holds the directory).
-    sandbox: Option<Sandbox>,
+    /// The sandbox, which holds the directory.
+    sandbox: Sandbox,
     /// Everything the fixture writes is under it: `repo/`, `state/`, `tasks.log`.
     root: PathBuf,
     /// Each checkout's directory, by the name a test gives it (see `env_for`).
     roots: std::cell::RefCell<std::collections::HashMap<String, PathBuf>>,
-    /// Natively, the pins [`Fixture::write_stack`] last locked in each directory.
+    /// The pins [`Fixture::write_stack`] last locked in each directory.
     pins: std::cell::RefCell<std::collections::HashMap<PathBuf, String>>,
-}
-
-fn write_exe(path: &Path, text: &str) {
-    fs::write(path, text).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 fn git(dir: &Path, args: &[&str]) {
@@ -82,69 +66,31 @@ fn result(out: &Output) -> Value {
 }
 
 impl Fixture {
-    /// A Git repository at `repo/` whose committed stack.toml is `stack`.
-    fn new(stack: &str) -> Self {
-        Self::new_in(stack, None)
+    /// A Git repository at `repo/` whose committed stack.toml is `stack`, in a [`Sandbox`].
+    fn on(_: Runtime, stack: &str) -> Self {
+        Self::finish(Sandbox::new(), stack)
     }
 
-    /// [`Fixture::new`] on `runtime`: natively, a [`Sandbox`] in place of the fake provider and
-    /// servers.
-    fn on(runtime: Runtime, stack: &str) -> Self {
-        match runtime {
-            Runtime::Default => Self::new(stack),
-            Runtime::Native => {
-                let sandbox = Sandbox::new();
-                let root = sandbox.work().to_path_buf();
-                Self::finish(None, Some(sandbox), root, stack)
-            }
-        }
-    }
-
-    /// [`Fixture::on`] whose presets run: natively the sandbox serves PostgreSQL 17.11 and
-    /// Valkey 8.1.12 (the stand-in servers) and the committed stack.lock pins them.
+    /// [`Fixture::on`] whose presets run: the sandbox serves PostgreSQL 17.11 and Valkey 8.1.12
+    /// (the stand-in servers) and the committed stack.lock pins them.
     fn with_presets(runtime: Runtime, stack: &str) -> Self {
         Self::with_presets_in(runtime, stack, None)
     }
 
-    /// [`Fixture::with_presets`], everything under `parent` when given (see [`Fixture::new_in`]).
-    fn with_presets_in(runtime: Runtime, stack: &str, parent: Option<&Path>) -> Self {
-        match runtime {
-            Runtime::Default => Self::new_in(stack, parent),
-            Runtime::Native => {
-                let sandbox = Sandbox::serving(preset_releases());
-                let root = sandbox.work().to_path_buf();
-                if let Some(parent) = parent {
-                    panic!("a native fixture cannot be put under {}: its sandbox is a temporary directory of its own", parent.display());
-                }
-                Self::finish(None, Some(sandbox), root, stack)
-            }
-        }
+    /// [`Fixture::with_presets`], everything (state, data, snapshots) under `parent` when given.
+    fn with_presets_in(_: Runtime, stack: &str, parent: Option<&Path>) -> Self {
+        Self::finish(Sandbox::serving_in(preset_releases(), parent), stack)
     }
 
-    /// As [`Fixture::new`], with everything (state, data, snapshots) under `parent` when given.
-    fn new_in(stack: &str, parent: Option<&Path>) -> Self {
-        let dir = match parent {
-            Some(parent) => tempfile::tempdir_in(parent).unwrap(),
-            None => tempfile::tempdir().unwrap(),
-        };
-        let root = dir.path().to_path_buf();
-        fs::create_dir(root.join("bin")).unwrap();
-        write_exe(&root.join("bin/mise"), FAKE_MISE);
-        servers::install(&root.join("bin"));
-        // Knows no daemon by id, as once the fake supervisor stopped it.
-        write_exe(&root.join("bin/pitchfork"), "#!/bin/sh\ncase \"$1 $2\" in 'status --json') echo 'daemon not found' >&2; exit 1 ;; esac\nexit 0\n");
-        fs::write(root.join("daemons.json"), "[]").unwrap();
-        Self::finish(Some(dir), None, root, stack)
-    }
-
-    fn finish(dir: Option<TempDir>, sandbox: Option<Sandbox>, root: PathBuf, stack: &str) -> Self {
+    fn finish(sandbox: Sandbox, stack: &str) -> Self {
+        let root = sandbox.work().to_path_buf();
         fs::create_dir(root.join("repo")).unwrap();
         fs::write(root.join("repo/stack.toml"), stack).unwrap();
         git(&root.join("repo"), &["init", "-q"]);
         git(&root.join("repo"), &["add", "stack.toml"]);
-        // Natively, the pins of the releases the sandbox serves, committed: compile, here and in
-        // every worktree, then reaches no network.
-        if sandbox.as_ref().is_some_and(|s| !s.tools().is_empty()) {
+        // The pins of the releases the sandbox serves, committed: compile, here and in every
+        // worktree, then reaches no network.
+        if !sandbox.tools().is_empty() {
             let mut pins = vec![("db", "17")];
             if stack.contains("[services.cache]") {
                 pins.push(("cache", "8"));
@@ -154,7 +100,7 @@ impl Fixture {
             git(&root.join("repo"), &["add", "stack.toml", "stack.lock"]);
         }
         git(&root.join("repo"), &["commit", "-q", "-m", "stack"]);
-        let fixture = Self { _dir: dir, sandbox, root, roots: Default::default(), pins: Default::default() };
+        let fixture = Self { sandbox, root, roots: Default::default(), pins: Default::default() };
         fixture.env_for(&fixture.repo(), None);
         fixture
     }
@@ -163,15 +109,11 @@ impl Fixture {
         self.root.join("repo")
     }
 
-    /// Write `dir`'s stack.toml. Natively, when `pins` (each preset service `text` composes,
-    /// as it requests it) changed, also its lock, then compile it (offline: everything is
+    /// Write `dir`'s stack.toml. When `pins` (each preset service `text` composes, as it
+    /// requests it) changed, also its lock, then compile it (offline: everything is
     /// pinned) to record its bundles; that compile's own result is not the question. Unchanged
     /// pins keep the lock, so a stack that does not compile still meets its bundles recorded.
     fn write_stack(&self, dir: &Path, text: &str, pins: &[(&str, &str)]) {
-        if self.sandbox.is_none() {
-            fs::write(dir.join("stack.toml"), text).unwrap();
-            return;
-        }
         fs::write(dir.join("stack.toml"), format!("{}{text}", native::lock_table())).unwrap();
         let lock = lock_of(pins);
         if self.pins.borrow().get(dir) != Some(&lock) {
@@ -181,38 +123,21 @@ impl Fixture {
         }
     }
 
-    /// Rewrite `dir`'s stack.toml as `text` without changing what it pins: natively it keeps
-    /// the `[lock] platforms` table [`Fixture::write_stack`] gave it on a machine outside the
-    /// default platforms, so the pinned lock still covers it and nothing is resolved again.
+    /// Rewrite `dir`'s stack.toml as `text` without changing what it pins: it keeps the
+    /// `[lock] platforms` table [`Fixture::write_stack`] gave it on a machine outside the default
+    /// platforms, so the pinned lock still covers it and nothing is resolved again.
     fn rewrite_stack(&self, dir: &Path, text: &str) {
-        let table = if self.sandbox.is_some() { native::lock_table() } else { String::new() };
-        fs::write(dir.join("stack.toml"), format!("{table}{text}")).unwrap();
+        fs::write(dir.join("stack.toml"), format!("{}{text}", native::lock_table())).unwrap();
     }
 
-    /// Natively, nothing of the default path's ran or was written.
+    /// No provider ran and nothing of Stack 0.1's provider files was written.
     fn assert_untouched(&self) {
-        if let Some(sandbox) = &self.sandbox {
-            sandbox.assert_untouched();
-        }
+        self.sandbox.assert_untouched();
     }
 
     fn command(&self, at: &Path, args: &[&str]) -> Command {
-        if let Some(sandbox) = &self.sandbox {
-            let mut command = sandbox.command_at(at, args);
-            command.env("REVIEW_PYTHON", python::python());
-            return command;
-        }
-        // `STACK_TEST_BINARY` runs a packaged binary in place of this build's.
-        let binary = std::env::var_os("STACK_TEST_BINARY").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_stack")));
-        let mut command = Command::new(binary);
-        command
-            .args(["-C", at.to_str().unwrap()])
-            .args(args)
-            .env("PATH", format!("{}:{}", self.root.join("bin").display(), std::env::var("PATH").unwrap()))
-            .env("REVIEW_FIXTURE", &self.root)
-            .env("REVIEW_PYTHON", python::python())
-            .env("STACK_STATE_DIR", self.root.join("state"))
-            .env("STACK_CACHE_DIR", self.root.join("cache"));
+        let mut command = self.sandbox.command_at(at, args);
+        command.env("REVIEW_PYTHON", python::python());
         command
     }
 
@@ -234,28 +159,11 @@ impl Fixture {
         self.root.join("state/data").join(stack::state::project_key(&root)).join("db")
     }
 
-    /// What the provider reports for `checkout`: its data directory, its port, its env.
-    /// Natively there is no provider to answer: only the checkout's directory is recorded.
+    /// Record `at` as `checkout`'s directory.
     fn env_for(&self, at: &Path, checkout: Option<&str>) {
-        if self.sandbox.is_some() {
-            if let Some(checkout) = checkout {
-                self.roots.borrow_mut().insert(checkout.to_string(), at.canonicalize().unwrap());
-            }
-            return;
-        }
-        let mut env = json!({ "PATH": format!("{}:{}", self.root.join("bin").display(), std::env::var("PATH").unwrap()) });
         if let Some(checkout) = checkout {
-            let ports = self.ok(at, &["inspect"])["ports"].clone();
-            let port = ports["db"].as_u64().unwrap();
-            if let Some(cache) = ports["cache"].as_u64() {
-                env["REDIS_URL"] = json!(format!("redis://127.0.0.1:{cache}"));
-            }
             self.roots.borrow_mut().insert(checkout.to_string(), at.canonicalize().unwrap());
-            let data = self.data_dir(checkout);
-            env["DATABASE_URL"] = json!(format!("postgresql://postgres@127.0.0.1:{port}/postgres"));
-            env["DB_DATA"] = json!(data);
         }
-        fs::write(self.root.join("env.json"), env.to_string()).unwrap();
     }
 
     fn tasks_log(&self) -> String {
@@ -626,19 +534,13 @@ fn mcp_exposes_snapshots_and_init_options(runtime: Runtime) {
     assert_eq!(by_id(2)["structuredContent"]["data"]["project"]["kind"], "git");
     assert_eq!(by_id(3)["structuredContent"]["error"]["code"], "usage");
     assert_eq!(by_id(4)["structuredContent"]["error"]["code"], "snapshot_not_found");
-    // The session runs on the runtime the variant names: only the native path reports the
-    // `native` provider and writes a version 4 lock, so a lost `STACK_RUNTIME` fails here.
+    // The session compiles on Stack's own runtime: it reports the `native` provider and writes
+    // a version 4 lock.
     let compiled = by_id(5)["structuredContent"].clone();
     assert_eq!(compiled["ok"], true, "{compiled}");
     let lock = fs::read_to_string(plain.join("stack.lock")).unwrap();
-    let version_4 = lock.lines().any(|l| l.trim() == "version = 4");
-    if runtime.is_native() {
-        assert_eq!(compiled["data"]["provider"], "native", "{compiled}");
-        assert!(version_4, "{lock}");
-    } else {
-        assert_ne!(compiled["data"]["provider"], "native", "{compiled}");
-        assert!(!version_4, "{lock}");
-    }
+    assert_eq!(compiled["data"]["provider"], "native", "{compiled}");
+    assert!(lock.lines().any(|l| l.trim() == "version = 4"), "{lock}");
     f.assert_untouched();
 }
 

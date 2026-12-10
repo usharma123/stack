@@ -1,8 +1,7 @@
-//! `stack doctor`: check the providers stack relies on before the first `up` fails on them.
+//! `stack doctor`: check what Stack relies on before the first `up` fails on it.
 
 use crate::error::{Result, StackError};
 use crate::project::{self, Options};
-use crate::runtime::Mode;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -19,23 +18,17 @@ pub struct Check {
     pub storage: Option<Storage>,
 }
 
-/// Every check, or `doctor_failed` listing them all when any fails, on the runtime `runtime`
-/// names; `data` is Stack's data directory (the native store's parent). Stack's own runtime
-/// runs no provider: it checks no provider release, compiles natively, and checks fnox in the
-/// store.
-pub fn run_in(root: &Path, cache: &Path, state: &Path, data: &Path, runtime: Mode) -> Result<Vec<Check>> {
-    let native = runtime == Mode::Native;
-    // Services run under Stack's own supervisor, not `mise daemons`: nothing about mise's
-    // daemon support is checked.
-    let mut checks = Vec::new();
-    if !native {
-        checks.push(tool("mise", "mise", &["--version"], crate::setup::MISE_INSTALL_HINT));
-    }
-    checks.push(tool("git", "git", &["--version"], "install git; it fetches git+ bundles"));
-    checks.push(tool("tar", "tar", &["--version"], "install tar; it extracts git bundles"));
-    checks.push(writable(state));
-    checks.push(storage(root, state));
-    checks.push(stack_release(root, runtime));
+/// Every check, or `doctor_failed` listing them all when any fails; `data` is Stack's data
+/// directory (the store's parent). The project is compiled read-only against `stack.lock`
+/// version 4, and fnox is checked in the store.
+pub fn run_in(root: &Path, cache: &Path, state: &Path, data: &Path) -> Result<Vec<Check>> {
+    let mut checks = vec![
+        tool("git", "git", &["--version"], "install git; it fetches git+ bundles"),
+        tool("tar", "tar", &["--version"], "install tar; it extracts git bundles"),
+        writable(state),
+        storage(root, state),
+        stack_release(root),
+    ];
     if root.join(crate::manifest::PROJECT_FILE).exists() {
         let compiled = project::compile_in(
             &Options {
@@ -45,26 +38,14 @@ pub fn run_in(root: &Path, cache: &Path, state: &Path, data: &Path, runtime: Mod
                 cache: cache.to_path_buf(),
                 state: state.to_path_buf(),
                 reassign_ports: false,
-                resolver: None,
-                locker: None,
             },
-            runtime,
             data,
         );
         if let Ok(r) = &compiled {
-            let fnox = if native {
-                let host = r.host.clone().unwrap_or_else(crate::runtime::platform::Host::current);
-                let ctx = crate::session::Ctx { root: root.to_path_buf(), cache: cache.to_path_buf(), state: state.to_path_buf(), runtime, data: data.to_path_buf() };
-                let store = crate::session::native_store(&ctx);
-                crate::secrets::doctor_native(root, cache, &r.stack, r.native_lock.as_ref(), &host, &store)
-            } else {
-                if let Some(check) = provider_release(root, &project::install_requirements(r)) {
-                    checks.push(check);
-                }
-                let fnox = r.versions.iter().find(|v| v.kind == "tool" && v.name == crate::secrets::FNOX).and_then(|v| v.resolved.as_deref());
-                crate::secrets::doctor(root, cache, &r.stack, fnox)
-            };
-            if let Some(f) = fnox {
+            let host = r.host.clone().unwrap_or_else(crate::runtime::platform::Host::current);
+            let ctx = crate::session::Ctx { root: root.to_path_buf(), cache: cache.to_path_buf(), state: state.to_path_buf(), data: data.to_path_buf() };
+            let store = crate::session::native_store(&ctx);
+            if let Some(f) = crate::secrets::doctor_native(root, cache, &r.stack, r.native_lock.as_ref(), &host, &store) {
                 let hint = (!f.ok).then(|| f.hint.unwrap_or("run `fnox env --json --describe` in the project to see fnox's own message; stack never shows it"));
                 checks.push(Check { name: "fnox", ok: f.ok, detail: f.detail, hint, storage: None });
             }
@@ -114,22 +95,10 @@ fn tool(name: &'static str, program: &str, args: &[&str], hint: &'static str) ->
     }
 }
 
-/// Whether mise is new enough for what this project's configuration asks (`mr_boxington`).
-/// Nothing to check when the configuration needs nothing beyond any stack.
-fn provider_release(root: &Path, requirements: &[crate::provider::mise::Requirement]) -> Option<Check> {
-    use crate::provider::mise;
-    let version = match mise::require(root, requirements) {
-        Ok(version) => version?,
-        Err(e) => return Some(Check { name: "mise_release", ok: false, detail: e.message, hint: Some("upgrade mise (`mise self-update`)"), storage: None }),
-    };
-    let needs: Vec<String> = requirements.iter().map(|r| format!("{} ({})", r.minimum, r.reason)).collect();
-    Some(Check { name: "mise_release", ok: true, detail: format!("mise {version}; needs {}", needs.join(", ")), hint: None, storage: None })
-}
-
 /// This Stack's release and binary, and anything that disagrees with it: another `stack` first
 /// on PATH (which agents, hooks and `stack mcp` registrations run), or a stack.lock another
 /// release last wrote. A notice, not a failure: running a build by its path is legitimate.
-fn stack_release(root: &Path, runtime: Mode) -> Check {
+fn stack_release(root: &Path) -> Check {
     let me = std::env::current_exe().ok().and_then(|p| p.canonicalize().ok());
     let mut notes = vec![format!("{} at {}", crate::lock::writer(), me.as_ref().map_or("?".into(), |p| p.display().to_string()))];
     let on_path = std::env::var("PATH").ok().and_then(|path| crate::session::which_in(Some(&path), "stack")).and_then(|p| p.canonicalize().ok());
@@ -147,11 +116,7 @@ fn stack_release(root: &Path, runtime: Mode) -> Check {
         Some(_) => {}
         None => notes.push("warning: no `stack` on PATH; hooks and MCP clients that run `stack` will not find this one".into()),
     }
-    let written_by = match runtime {
-        Mode::Default => crate::lock::read(root).ok().flatten().and_then(|lock| lock.written_by),
-        Mode::Native => written_by(root),
-    };
-    if let Some(other) = written_by.filter(|w| *w != crate::lock::writer()) {
+    if let Some(other) = written_by(root).filter(|w| *w != crate::lock::writer()) {
         notes.push(format!("note: stack.lock was last written by {other}"));
     }
     let warned = notes.iter().any(|n| n.starts_with("warning:") || n.starts_with("note:"));
@@ -446,7 +411,7 @@ mod tests {
         for c in [writable(&state), storage(dir.path(), &state)] {
             serde_json::to_value(&c).unwrap_or_else(|e| panic!("{}: {e}", c.name));
         }
-        match run_in(dir.path(), &dir.path().join("cache"), &state, &dir.path().join("data"), Mode::Default) {
+        match run_in(dir.path(), &dir.path().join("cache"), &state, &dir.path().join("data")) {
             Ok(checks) => assert!(checks.iter().all(|c| serde_json::to_value(c).is_ok())),
             Err(e) => assert_eq!(e.code, "doctor_failed", "{e}"),
         }

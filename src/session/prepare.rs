@@ -9,7 +9,6 @@ use super::{
 use super::Lease;
 use crate::error::{Result, StackError};
 use crate::ports;
-use crate::provider::scratch;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -164,13 +163,7 @@ fn up_if_needed(ctx: &Ctx, ttl_secs: Option<u64>) -> Result<Option<Value>> {
 /// `--install`: `stack install` when a pinned release is not installed, else nothing.
 fn install_if_missing(ctx: &Ctx) -> Result<Option<Value>> {
     let report = ctx.compile(false)?;
-    let names: Vec<String> = if ctx.native() {
-        super::native::any_missing(ctx, &report)?
-    } else {
-        let pins = report.lock.as_ref().map(scratch::pins).unwrap_or_default();
-        let missing = scratch::not_installed(&ctx.cache, &pins)?;
-        missing.iter().map(|p| format!("{}@{}", p.tool, p.spec.version)).collect()
-    };
+    let names: Vec<String> = super::native::any_missing(ctx, &report)?;
     if names.is_empty() {
         return Ok(None);
     }

@@ -51,8 +51,8 @@ stack logs postgres --tail 20 --json >"$T/logs-appH.json"
 assert_json '.ok and (.data.lines | length > 0) and .data.truncated == false' "$T/logs-appH.json"
 
 echo 'A generation change whose new port is taken: the old services stop, the squatter is a conflict'
-# While the services run on `moved`, reassign again; mise now reports the daemons with their
-# new configured ports although they still listen on the old ones. Squat the new Postgres port.
+# While the services run on `moved`, reassign again: the configuration now names new ports
+# although the services still listen on the old ones. Squat the new Postgres port.
 stack compile --reassign-ports --json >"$T/reassign2-appH.json"
 next=$(jq -r '.data.ports.postgres' "$T/reassign2-appH.json")
 [[ "$next" != "$moved" ]] || fail 'second reassign kept the port'

@@ -12,10 +12,10 @@ stack renew --json >"$T/renew.json"
 assert_json '.ok' "$T/renew.json"
 sleep 2
 stack gc --json >"$T/gc.json"
-assert_json '.ok and (.data | length == 0)' "$T/gc.json"
+assert_json '.ok and (.data.reclaimed | length == 0)' "$T/gc.json"
 sleep 4
 stack gc --json >"$T/gc.json"
-assert_json '.ok and (.data | length == 1) and .data[0].stopped' "$T/gc.json"
+assert_json '.ok and (.data.reclaimed | length == 1) and .data.reclaimed[0].stopped' "$T/gc.json"
 [[ ! -e .stack/session.json ]] || fail 'expired record survived'
 # shellcheck disable=SC2046
 assert_dead $(recorded_pids "$T/lease.json")
@@ -26,14 +26,14 @@ stack exec --require-all -- bash -c 'sleep 7; psql "$DATABASE_URL" -Atc "select 
 EXEC_PID=$!
 sleep 4
 stack gc --json >"$T/gc.json"
-assert_json '.ok and (.data | length == 0)' "$T/gc.json"
+assert_json '.ok and (.data.reclaimed | length == 0)' "$T/gc.json"
 kill -0 "$EXEC_PID"
 [[ -e .stack/session.json ]] || fail 'GC removed an active session'
 wait "$EXEC_PID"
 [[ $(cat "$T/active-exec.log") == 1 ]] || fail 'active command lost its database'
 sleep 3
 stack gc --json >"$T/gc.json"
-assert_json '.ok and (.data | length == 1) and .data[0].stopped' "$T/gc.json"
+assert_json '.ok and (.data.reclaimed | length == 1) and .data.reclaimed[0].stopped' "$T/gc.json"
 # shellcheck disable=SC2046
 assert_dead $(recorded_pids "$T/active.json")
 

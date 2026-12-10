@@ -1,5 +1,5 @@
 #![cfg(unix)]
-//! `stack doctor` and MCP `stack_doctor` on Stack's own runtime (`STACK_RUNTIME=native`): no
+//! `stack doctor` and MCP `stack_doctor` on Stack's own runtime: no
 //! provider check, a native compile, and fnox checked in the store. Every command runs with a
 //! failing `mise` (and `pitchfork`) first on PATH, which logs any run; no test may leave a log
 //! or any of the default path's files. Artifacts come from a loopback HTTP fixture. Each case
@@ -140,7 +140,6 @@ impl Fixture {
             .env("STACK_STATE_DIR", work.join("state"))
             .env("STACK_CACHE_DIR", work.join("cache"))
             .env("STACK_DATA_DIR", if self.relative.get() { PathBuf::from("data") } else { work.join("data") })
-            .env("STACK_RUNTIME", "native")
             .env("STACK_TEST_ARTIFACT_ORIGIN", format!("http://127.0.0.1:{}", self.port))
             .env("NATIVE_SENTINEL_LOG", work.join("sentinel.log"))
             .env("REVIEW_FIXTURE", &work);
