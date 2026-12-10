@@ -275,6 +275,19 @@ jobs:
           scripts/ci/service-releases.sh dist-bin/stack "$RUNNER_TEMP/service-releases"
           echo "STACK_TEST_RELEASES=$RUNNER_TEMP/service-releases/releases" >> "$GITHUB_ENV"
           cargo +1.93.1 test --locked --no-run --lib --test worktree_isolation --test pg_template_preset --test data_lifecycle --test linux_namespaces
+      # The library's tests that run a real server (the Postgres template cloner's, and the wire
+      # probes' against Postgres and Valkey) on the same releases: STACK_TEST_PG_BIN names
+      # Postgres 17's bin, and it and Valkey's bin (redis-server, redis-cli) lead PATH, where the
+      # wire probes look first. The log must show none of them skipped for want of a server.
+      - name: Library tests against the real PostgreSQL 17 and Valkey 8
+        timeout-minutes: 15
+        run: |
+          pg_bin=$(echo "$STACK_TEST_RELEASES"/postgres/17.*/bin)
+          valkey_bin=$(echo "$STACK_TEST_RELEASES"/valkey/8.*/bin)
+          test -x "$pg_bin/postgres" && test -x "$valkey_bin/redis-server"
+          set -o pipefail
+          STACK_TEST_PG_BIN="$pg_bin" PATH="$pg_bin:$valkey_bin:$PATH" cargo +1.93.1 test --locked --lib -- --nocapture 2>&1 | tee "$RUNNER_TEMP/lib-tests.log"
+          if grep -Ei 'skipping: no (postgres|redis-server)' "$RUNNER_TEMP/lib-tests.log"; then exit 1; fi
       # This build's binary, not the packaged one: the releases are served from a loopback origin
       # (STACK_TEST_ARTIFACT_ORIGIN), which only a debug build reads.
       - name: Real multi-worktree isolation
