@@ -768,7 +768,7 @@ fn restore_recovery_leaves_data_in_the_old_state_directory_alone() {
 
     let cli = f.with_old_state(&old, &["--json", "snapshot", "restore", "seeded"]);
     let mut command = f.sandbox.command_at(&f.repo, &["mcp"]);
-    command.env("MISE_STATE_DIR", &old);
+    command.env(native::retired::STATE_DIR_VAR, &old);
     let [mcp]: [Value; 1] = mcp_session(command, &f.repo, &[("stack_snapshot_restore", json!({ "name": "seeded" }))]).try_into().unwrap();
     for (route, report) in [("cli", &cli), ("mcp", &mcp)] {
         refused_old_state(report, "snapshot_failed", &data);
@@ -808,10 +808,10 @@ fn mv_leaves_data_in_the_old_state_directory_alone() {
     let before = tree(&data);
     let moved = f.sandbox.work().join("moved");
     fs::rename(&f.repo, &moved).unwrap();
-    let mv = |args: &[&str]| json_of(&f.sandbox.command_at(f.sandbox.work(), args).env("MISE_STATE_DIR", &old).output().unwrap());
+    let mv = |args: &[&str]| json_of(&f.sandbox.command_at(f.sandbox.work(), args).env(native::retired::STATE_DIR_VAR, &old).output().unwrap());
     let cli = mv(&["--json", "mv", f.repo.to_str().unwrap(), moved.to_str().unwrap()]);
     let mut command = f.sandbox.command_at(f.sandbox.work(), &["mcp"]);
-    command.env("MISE_STATE_DIR", &old);
+    command.env(native::retired::STATE_DIR_VAR, &old);
     let [mcp]: [Value; 1] = mcp_session(command, f.sandbox.work(), &[("stack_mv", json!({ "from": f.repo, "to": moved }))]).try_into().unwrap();
     for (route, report) in [("cli", &cli), ("mcp", &mcp)] {
         refused_old_state(report, "mv_data_unmovable", &data);
