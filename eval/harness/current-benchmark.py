@@ -2,7 +2,7 @@
 """Release comparison, isolated containers, raw logs and timed steps.
 
 Usage: python3 eval/harness/current-benchmark.py RESULTS_DIR TOOL...
-RESULTS_DIR contains package/package and bin/linux/mise downloaded separately.
+RESULTS_DIR contains package/package (a Stack release, 0.2.0 or later: it needs no other tool).
 No product code is built or changed. Timings include docker exec transport.
 """
 import hashlib
@@ -32,7 +32,7 @@ def benchmark(tool):
     if latest_devenv:
         tool = 'devenv'
     name = 'comparison-' + tool + '-' + uuid.uuid4().hex[:7]
-    image = 'ev-' + ('mise' if tool == 'stack' else tool)
+    image = 'ev-' + ('base' if tool == 'stack' else tool)
     records = []
     metadata = dict(valid=False, completed=False, failed_steps=[])
 
@@ -64,10 +64,9 @@ def benchmark(tool):
                         started_utc=time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime()),
                         harness_commit=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip())
         (out/'metadata.json').write_text(json.dumps(metadata,indent=2)+'\n')
-        run('prepare', 'mkdir -p /srv; chown agent /srv; cp /bench/bin/linux/mise /usr/local/bin/mise; '
-            'chmod 755 /usr/local/bin/mise; '
+        run('prepare', 'mkdir -p /srv; chown agent /srv; '
             'if test -f /usr/local/bin/devbox; then chmod a+rx /usr/local/bin/devbox; fi', user='root')
-        prefix = 'export PATH=/bench/package/package/binaries/linux-arm64:$PATH MISE_YES=1 FLOX_DISABLE_METRICS=true; '
+        prefix = 'export PATH=/bench/package/package/binaries/linux-arm64:$PATH FLOX_DISABLE_METRICS=true; '
         if tool == 'stack':
             info=json.loads((OUT/'package/package/build-info.json').read_text())
             binary=OUT/'package/package/binaries/linux-arm64/stack'
@@ -78,14 +77,13 @@ def benchmark(tool):
             code,_=run('upgrade', upgrade, user='root', timeout=900)
             if code:
                 return
-        version = {'stack':'stack --version; mise --version','mise':'mise --version','flox':'flox --version; nix --version',
+        version = {'stack':'stack --version','flox':'flox --version; nix --version',
                    'devbox':'devbox version; nix --version','devenv':'devenv version; nix --version','nix':'nix --version'}[tool]
         run('versions',prefix+version)
         def setup(app):
             prep=f'cp -r /repo/eval/fixture /srv/{app}; cd /srv/{app}; '
             if tool=='stack':
                 prep+='cp /repo/examples/app/stack.toml .; test -d /srv/bundles || cp -r /repo/examples/bundles /srv/bundles'
-            elif tool=='mise': prep+='cp /repo/eval/configs/mise-daemons/mise.toml .; mise trust'
             elif tool=='flox': prep+='flox init --no-auto-setup; cp /repo/eval/configs/flox/manifest.toml .flox/env/manifest.toml'
             elif tool=='devenv': prep+='devenv init; cp /repo/eval/configs/devenv/devenv.nix .'
             elif tool=='devbox': prep+='cp /repo/eval/configs/devbox/devbox.json .'
@@ -93,9 +91,7 @@ def benchmark(tool):
             if dynamic and tool=='devenv':
                 prep+="; sed -i 's/config.services.postgres.port/config.processes.postgres.ports.main.value/g; s/config.services.redis.port/config.processes.redis.ports.main.value/g' devenv.nix"
             if configured and app=='appB':
-                if tool=='mise':
-                    prep+="; sed -i '0,/port = \"auto\"/s/port = \"auto\"/port = 55432/; s/port = \"auto\"/port = 56379/' mise.toml"
-                elif tool=='flox':
+                if tool=='flox':
                     prep+="; sed -i 's/5432/55432/g; s/6379/56379/g' .flox/env/manifest.toml"
                 elif tool=='devenv':
                     prep+="; sed -i '/services.postgres = {/a\\    port = 55432;' devenv.nix; sed -i '/services.redis.enable/a\\  services.redis.port = 56379;' devenv.nix"
@@ -104,10 +100,10 @@ def benchmark(tool):
             return run(app+'-prepare',prefix+prep)
         def cmd(app,body): return prefix+f'cd /srv/{app}; '+body
         def enter(body):
-            base={'stack':'stack exec --','mise':'mise exec --','flox':'flox activate --','devenv':'devenv shell --no-tui --',
+            base={'stack':'stack exec --','flox':'flox activate --','devenv':'devenv shell --no-tui --',
                   'devbox':'devbox run --','nix':'nix develop --command'}[tool]
             return base+' bash -c '+q(body)
-        install={'stack':'stack compile --json && stack up --json','mise':'mise install && mise daemons start',
+        install={'stack':'stack compile --json && stack up --json',
                  'flox':'flox activate -- true','devenv':'devenv shell --no-tui -- true',
                  'devbox':'devbox install','nix':'nix develop --command true'}[tool]
         setup('appA')
@@ -115,7 +111,7 @@ def benchmark(tool):
         if code: return
         run('resolved-versions',cmd('appA',enter('python --version; uv --version; postgres --version; redis-server --version')))
         for i in range(15): run(f'exec-{i:02}',cmd('appA',enter('true')))
-        start={'stack':'stack up --json','mise':'mise daemons start',
+        start={'stack':'stack up --json',
                'flox':'nohup flox activate --start-services -- sleep infinity >/tmp/hold-A.log 2>&1 </dev/null &',
                'devenv':'devenv up -d --no-tui && devenv processes wait --timeout 60','devbox':'devbox services up -b',
                'nix':'true'}[tool]
@@ -142,10 +138,10 @@ def benchmark(tool):
             # is no readiness check: assert started and healthy from its JSON.
             stack_status=('out=$(stack status --json); printf "%s\\n" "$out"; '
                           'grep -q \'"started":true\' <<<"$out" && grep -q \'"healthy":true\' <<<"$out"')
-            status={'stack':stack_status,'mise':'mise daemons status --json','flox':'flox services status --json',
+            status={'stack':stack_status,'flox':'flox services status --json',
                     'devenv':'devenv processes list','devbox':'devbox services ls'}[tool]
             run('status-B',cmd('appB',status))
-            stop={'stack':'stack down --json','mise':'mise daemons stop','flox':'flox activate -- flox services stop',
+            stop={'stack':'stack down --json','flox':'flox activate -- flox services stop',
                   'devenv':'devenv down','devbox':'devbox services stop'}[tool]
             run('stop-A',cmd('appA',stop))
             run('B-after-A-stop',cmd('appB',enter('uv run pytest -q')))

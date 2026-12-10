@@ -317,7 +317,9 @@ if [ -n "$mounts" ]; then
   printf '%s\n' "$mounts" | sed 's/^/  /' >&2
   exit 3
 fi
-if ! out=$(rm -rf "$work" 2>&1); then
+# Stack's store keeps its entries read-only: give the owner write access back first. chmod -R
+# follows no symlink it meets (BSD and GNU alike), so nothing outside the work directory changes.
+if ! out=$(chmod -R u+w "$work" 2>&1) || ! out=$(rm -rf "$work" 2>&1); then
   fail "cannot remove $work: $out"
   exit 3
 fi

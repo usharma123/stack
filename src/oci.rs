@@ -4086,7 +4086,7 @@ mod tests {
             // Resolve the proxy address synchronously so this controlled-clock test does not
             // depend on ureq's `DefaultResolver` thread scheduling or real `recv_timeout`.
             let resolver = FixedResolver(proxy_addr);
-            let uri: Uri = "http://target.example/mise.tar.gz".parse().unwrap();
+            let uri: Uri = "http://target.example/archive.tar.gz".parse().unwrap();
             let current_time = {
                 let clock = clock.clone();
                 Arc::new(move || *clock.lock().unwrap())

@@ -80,8 +80,9 @@ to a directory elsewhere, the harness leaves it alone and fails the run.
 
 - The mode-000 directories are restored to mode 700 and removed with `rmdir`. A directory the
   command wrote into is not empty, so it stays, readable.
-- After a clean run the work directory is removed with `rm -r`, but only once a check shows no
-  mount point at or below it:
+- After a clean run the work directory is removed with `rm -r`, after `chmod -R u+w` (Stack's
+  store keeps its entries read-only; `chmod -R` follows no symlink), but only once a check shows
+  no mount point at or below it:
   - every directory below it is walked without following symlinks (`find -P`), and its device
     ID is compared with the work directory's. That is complete on macOS, which has no
     same-device bind mounts;
@@ -102,8 +103,24 @@ to a directory elsewhere, the harness leaves it alone and fails the run.
 
 ## Scenarios and platforms
 
-[`scenarios.tsv`](scenarios.tsv) lists what the cutover PR must run through the harness. Every
-entry is `pending` for now: today's Stack needs mise, so none of them can pass yet.
+[`scenarios.tsv`](scenarios.tsv) lists the scenarios, and [`scenarios.sh`](scenarios.sh) holds
+them, one function each (`bash scenarios.sh <id>`, run from the harness). [`run.sh`](run.sh)
+runs them through the harness against one binary:
 
-Run it as a non-root user, because root ignores mode 000. It needs bash and `stat` (BSD or GNU).
-It is meant for macOS (bash 3.2, BSD userland) and Linux (GNU userland).
+```sh
+tests/e2e/no-mise-tripwire/run.sh --check                    # the table alone: none pending
+tests/e2e/no-mise-tripwire/run.sh --network <stack> [id...]  # every scenario (or those named)
+tests/e2e/no-mise-tripwire/run.sh <stack>                    # only those that need no network
+```
+
+Every scenario starts from an empty store, so each one downloads the releases its `stack.lock`
+pins (PostgreSQL and Valkey from `usharma123/stack-binaries`, the others from their upstream
+releases) and is marked `network`. CI runs them in the `services` job, on Linux x64, Linux arm64
+and macOS arm64, against the packaged binary. The `skills` scenario proves discovery and
+`[skills]` links without running anything; no catalog release ships a skill tree yet, so it
+checks that nothing is linked and `stack skill` answers `skill_not_found`, and it checks links
+into the store once one does.
+
+Run it as a non-root user, because root ignores mode 000. It needs bash and `stat` (BSD or GNU);
+the scenarios also need git, jq, curl and perl in the system directories. It is meant for macOS
+(bash 3.2, BSD userland) and Linux (GNU userland).

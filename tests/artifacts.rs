@@ -56,7 +56,7 @@ impl Sandbox {
 }
 
 #[test]
-fn version_2_locks_stay_usable_under_best_effort_and_migrate_on_compile() {
+fn locked_operations_refuse_a_version_2_lock_as_outdated_under_any_policy_and_leave_it() {
     let sb = Sandbox::new("[tools]\njq = \"1.7\"\n");
     let v2 = "version = 2\n[[tool]]\nname = \"jq\"\nrequested = \"1.7\"\nresolved = \"1.7.1\"\nresolved_on = \"macos-aarch64\"\n";
     fs::write(sb.root().join("stack.lock"), v2).unwrap();
@@ -76,7 +76,7 @@ fn version_2_locks_stay_usable_under_best_effort_and_migrate_on_compile() {
 fn compile_reports_inspect_artifacts_without_a_lock_as_unresolved() {
     let sb = Sandbox::new("[tools]\njq = \"1.7.1\"\n");
     let report = sb.run(stack::project::inspect_mode(&sb.root()), false).unwrap();
-    assert!(report.versions[0].artifacts.is_none(), "nothing is resolved by inspect without a lock");
+    assert!(report.versions[0].resolved.is_none(), "nothing is resolved by inspect without a lock");
     assert!(!sb.root().join("stack.lock").exists());
 }
 

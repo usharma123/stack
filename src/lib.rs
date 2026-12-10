@@ -1,6 +1,5 @@
 //! stack: compose reusable development bundles and run them on Stack's own runtime.
 
-pub mod artifacts;
 pub mod checkout;
 pub mod commands;
 pub mod compose;

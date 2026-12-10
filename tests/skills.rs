@@ -150,7 +150,7 @@ impl Fixture {
     }
 
     /// What the failing provider sentinels logged.
-    fn mise_log(&self) -> String {
+    fn sentinel_log(&self) -> String {
         self.sandbox.sentinel_log()
     }
 
@@ -292,7 +292,7 @@ fn mcp_lists_and_returns_skills_but_never_the_providers(runtime: Runtime) {
     assert_eq!(r["error"]["code"], "usage", "{r}");
     assert_eq!(r["error"]["details"][0]["names"], json!(["mbx", "mbx-advanced"]), "{r}");
     assert!(r["error"]["hint"].as_str().unwrap().contains("mbx, mbx-advanced"), "{r}");
-    for tool in ["jq", "pitchfork", "postgres"] {
+    for tool in ["jq", native::retired::PROGRAMS[1], "postgres"] {
         let r = mcp.call("stack_skill", json!({ "tool": tool }));
         assert_eq!(r["error"]["code"], "skill_not_found", "{tool}: {r}");
     }
@@ -328,7 +328,7 @@ fn the_cli_prints_the_same_skill_stack_skill_returns(runtime: Runtime) {
     let several = f.json(&["skill", "mbx"]);
     assert_eq!(several["error"]["code"], "usage", "{several}");
     assert_eq!(several["error"]["details"][0]["names"], json!(["mbx", "mbx-advanced"]), "{several}");
-    assert_eq!(f.json(&["skill", "pitchfork"])["error"]["code"], "skill_not_found");
+    assert_eq!(f.json(&["skill", native::retired::PROGRAMS[1]])["error"]["code"], "skill_not_found");
     let out = f.command(&["skill", "fnox", "--name", ""]).output().unwrap();
     assert_eq!(out.status.code(), Some(2), "an empty name is a usage error");
 }
@@ -348,10 +348,10 @@ fn install_links_available_skills_into_the_configured_directory(runtime: Runtime
     assert_eq!(linked, ["fnox", "mbx", "mbx-advanced"]);
     let dir = f.path("app/.claude/skills");
     assert_eq!(fs::read_link(dir.join("fnox")).unwrap(), f.skill("fnox", "1.39.0", "fnox"));
-    assert!(fs::symlink_metadata(dir.join("pitchfork")).is_err(), "the provider's skill was linked");
+    assert!(fs::symlink_metadata(dir.join(native::retired::PROGRAMS[1])).is_err(), "the provider's skill was linked");
     let registry: Value = serde_json::from_slice(&fs::read(dir.join(".stack-skills.json")).unwrap()).unwrap();
     assert_eq!(registry["links"].as_object().unwrap().len(), 3);
-    assert!(!f.mise_log().contains("skills sync"), "mise skills sync links the provider's skill too");
+    assert!(!f.sentinel_log().contains("skills sync"), "the provider's skills sync links its own skill too");
     // A user's own directory under a skill's name is kept; a second install changes nothing.
     fs::remove_file(dir.join("mbx")).unwrap();
     fs::create_dir(dir.join("mbx")).unwrap();

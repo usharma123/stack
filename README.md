@@ -8,18 +8,19 @@ and data, and Stack checks every service before a command runs. Run five agents 
 worktrees and none of them will touch another's database.
 
 Define the stack once in `stack.toml`, or share it as a bundle from Git, a local path or an
-OCI registry. Stack installs tools with [mise](https://mise.jdx.dev) and runs services
-itself: each checkout gets a small supervisor of its own, so checkouts never wait on each other.
+OCI registry. Stack installs tools and runs services itself: it downloads each pinned release
+into a verified store shared by every checkout, and gives each checkout a small supervisor of its
+own, so checkouts never wait on each other.
 
 ## Installation
 
 ```sh
 npm install -g @ushawarma/stack
-stack setup
 ```
 
-Needs Node.js 22.14+, on macOS 13+ or Linux (x64 or arm64). `stack setup` uses the mise on your
-`PATH`, or downloads the release Stack is tested against.
+Needs Node.js 22.14+, on macOS 13+ or Linux (x64 or arm64), and nothing else to install. The
+Postgres and Redis presets run Stack's own builds for macOS arm64 and Linux x64 or arm64 (glibc
+2.28 or newer). Upgrading from 0.1? See the [0.2.0 release notes](https://github.com/usharma123/stack/blob/main/docs/releases/v0.2.0.md).
 
 ## Quick start
 
@@ -60,7 +61,8 @@ run) rather than let the command reach the wrong server. See the [agent guide](h
 ## Some notes
 
 Stack is early. Expect rough edges, and pin a version in CI. Postgres and Redis are the generally
-available service presets; CockroachDB, NATS and SpiceDB are experimental. Services listen on
+available service presets (the `redis` preset runs Valkey 8, a Redis-compatible server);
+CockroachDB, NATS and SpiceDB are experimental. Services listen on
 loopback without authentication: Stack keeps checkouts apart, not local users (see
 [SECURITY.md](https://github.com/usharma123/stack/blob/main/SECURITY.md)).
 

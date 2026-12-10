@@ -85,8 +85,21 @@ pub fn holder(port: u16) -> Option<Holder> {
     lsof_holder(port).or_else(|| proc_holder(port))
 }
 
+/// Where `lsof` is installed when `PATH` does not name it: macOS ships it in `/usr/sbin`, which
+/// a non-login or trimmed `PATH` often lacks.
+const LSOF_DIRS: &[&str] = &["/usr/sbin", "/usr/bin", "/sbin", "/bin"];
+
+/// `lsof` on `path` (relative entries against `cwd`), else in the first of `fallback` that has
+/// it; `None` when neither does.
+fn find_lsof(path: Option<&std::ffi::OsStr>, cwd: &std::path::Path, fallback: &[&str]) -> Option<std::path::PathBuf> {
+    path.and_then(|p| crate::setup::find_executable(p, cwd, "lsof"))
+        .or_else(|| crate::setup::find_executable(&std::env::join_paths(fallback).ok()?, cwd, "lsof"))
+}
+
 fn lsof_holder(port: u16) -> Option<Holder> {
-    let mut command = std::process::Command::new("lsof");
+    let cwd = std::env::current_dir().unwrap_or_else(|_| "/".into());
+    let lsof = find_lsof(std::env::var_os("PATH").as_deref(), &cwd, LSOF_DIRS)?;
+    let mut command = std::process::Command::new(lsof);
     command.args(["-nP", "-Fpc", &format!("-iTCP:{port}"), "-sTCP:LISTEN"]);
     let out = crate::process::capture(&mut command, std::time::Duration::from_secs(3), 64 * 1024).ok()?;
     if out.timed_out {
@@ -557,6 +570,29 @@ mod tests {
         for bad in ["", "32768", "60999 32768", "x 1", "1 70000"] {
             assert_eq!(parse_port_range(bad), None, "{bad:?}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lsof_is_found_in_its_standard_locations_when_path_lacks_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let on_path = tempfile::tempdir().unwrap();
+        let standard = tempfile::tempdir().unwrap();
+        let empty = tempfile::tempdir().unwrap();
+        for dir in [on_path.path(), standard.path()] {
+            let exe = dir.join("lsof");
+            std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let fallback = [empty.path().to_str().unwrap(), standard.path().to_str().unwrap()];
+        let cwd = std::path::Path::new("/");
+        // Not on PATH (or no PATH at all): the first standard location that has it.
+        assert_eq!(find_lsof(Some(empty.path().as_os_str()), cwd, &fallback), Some(standard.path().join("lsof")));
+        assert_eq!(find_lsof(None, cwd, &fallback), Some(standard.path().join("lsof")));
+        // On PATH: PATH wins.
+        assert_eq!(find_lsof(Some(on_path.path().as_os_str()), cwd, &fallback), Some(on_path.path().join("lsof")));
+        // Nowhere: no holder lookup.
+        assert_eq!(find_lsof(None, cwd, &[empty.path().to_str().unwrap()]), None);
     }
 
     #[test]

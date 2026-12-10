@@ -3,19 +3,16 @@
 //! Postgres and Redis, started at once, never see each other's data, ports or services, and stop
 //! completely at once.
 //!
-//! The real releases are found in mise's installs (skipped when there is no such release, unless
-//! `STACK_REQUIRE_WORKTREE_ISOLATION` is set); no mise is run or needed. They are packed as
-//! `usharma123/stack-binaries` publishes its releases, served from loopback and pinned in each
-//! checkout's version 4 `stack.lock`, so Stack installs them into its own store. Valkey, which
-//! the `redis` preset runs, is not in those installs: its release is a stand-in, Valkey 8.1.12 by
-//! its name and version output, whose `valkey-server` and `valkey-cli` (and their `redis-*`
-//! names) run the real Redis 8's programs, which keep the data.
+//! The real releases, Postgres 17 and Valkey 8 (which the `redis` preset runs), are found as
+//! `support/releases.rs` says, under `STACK_TEST_RELEASES` (skipped when there is no such
+//! release, unless `STACK_REQUIRE_WORKTREE_ISOLATION` is set); nothing is run to find them. They
+//! are packed as `usharma123/stack-binaries` publishes its releases, served from loopback and
+//! pinned in each checkout's version 4 `stack.lock`, so Stack installs them into its own store.
 //!
 //! The commands are this build's: only a debug build reads `STACK_TEST_ARTIFACT_ORIGIN`, the
 //! loopback origin the releases are served from.
 
 use serde_json::Value;
-use std::ffi::OsString;
 use std::io::{Read, Seek};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -29,48 +26,22 @@ const WORKTREES: usize = 5;
 
 const MANIFEST: &str = "[services.postgres]\npreset = 'postgres'\nversion = '17'\n\n[services.redis]\npreset = 'redis'\nversion = '8'\n";
 
-/// mise's data directory, as mise finds it from the variables `var` gives: a nonempty
-/// `MISE_DATA_DIR`, else a nonempty `XDG_DATA_HOME`'s `mise`, else `~/.local/share/mise`.
-fn mise_data_dir(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
-    let set = |name: &str| var(name).filter(|v| !v.is_empty());
-    set("MISE_DATA_DIR")
-        .map(PathBuf::from)
-        .or_else(|| set("XDG_DATA_HOME").map(|d| PathBuf::from(d).join("mise")))
-        .or_else(|| set("HOME").map(|h| PathBuf::from(h).join(".local/share/mise")))
-}
+#[path = "support/releases.rs"]
+mod releases;
 
-#[test]
-fn mise_data_dir_is_found_as_mise_finds_it() {
-    let from = |vars: &[(&str, &str)]| {
-        let vars: Vec<(String, OsString)> = vars.iter().map(|(k, v)| (k.to_string(), OsString::from(v))).collect();
-        mise_data_dir(|name| vars.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone()))
-    };
-    assert_eq!(from(&[("MISE_DATA_DIR", "/m"), ("XDG_DATA_HOME", "/x"), ("HOME", "/h")]), Some(PathBuf::from("/m")));
-    assert_eq!(from(&[("MISE_DATA_DIR", ""), ("XDG_DATA_HOME", "/x"), ("HOME", "/h")]), Some(PathBuf::from("/x/mise")));
-    assert_eq!(from(&[("MISE_DATA_DIR", ""), ("XDG_DATA_HOME", ""), ("HOME", "/h")]), Some(PathBuf::from("/h/.local/share/mise")));
-    assert_eq!(from(&[("HOME", "")]), None);
-}
-
-/// mise's installs directory, when it holds a Postgres 17 and a Redis 8.
+/// The directory holding a Postgres 17 and a Valkey 8 (see the module documentation).
 fn installs() -> Option<PathBuf> {
-    let installs = mise_data_dir(|name| std::env::var_os(name))?.join("installs");
-    (release(&installs, "postgres", "17", &["postgres", "psql"]).is_some() && release(&installs, "redis", "8", &["redis-server", "redis-cli"]).is_some()).then_some(installs)
+    let installs = releases::root_here()?;
+    (release(&installs, "postgres", 17, PG_BINS).is_some() && release(&installs, "valkey", 8, VALKEY_BINS).is_some()).then_some(installs)
 }
 
-/// The newest release of `tool` at `major` in `installs` (a directory, not a link) with every
-/// one of `bins` in its `bin`: its version and directory.
-fn release(installs: &Path, tool: &str, major: &str, bins: &[&str]) -> Option<(String, PathBuf)> {
-    let mut found: Vec<(Vec<u64>, String, PathBuf)> = std::fs::read_dir(installs.join(tool))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-        .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
-        .filter(|(name, path)| name.starts_with(&format!("{major}.")) && bins.iter().all(|b| path.join("bin").join(b).is_file()))
-        .map(|(name, path)| (name.split('.').map(|p| p.parse().unwrap_or(0)).collect(), name, path))
-        .collect();
-    found.sort();
-    found.pop().map(|(_, name, path)| (name, path))
+const PG_BINS: &[&str] = &["postgres", "psql"];
+const VALKEY_BINS: &[&str] = &["valkey-server", "valkey-cli"];
+
+/// The newest release of `tool` at `major` in `installs` with every one of `bins` in its `bin`:
+/// its version and directory.
+fn release(installs: &Path, tool: &str, major: u64, bins: &[&str]) -> Option<(String, PathBuf)> {
+    releases::newest(installs, tool, major, bins)
 }
 
 /// `dir`'s `subdirs` as a `.tar.gz` under `top/`, links kept as links.
@@ -83,27 +54,21 @@ fn pack(dir: &Path, top: &str, subdirs: &[&str]) -> Vec<u8> {
     tar.into_inner().unwrap().finish().unwrap()
 }
 
-/// The real Postgres 17 and Redis 8 in `installs` as the `postgres` and
+/// The real Postgres 17 and Valkey 8 in `installs` as the `postgres` and
 /// `redis` services' releases (see the module documentation), packed once per test process.
 fn releases(installs: &Path) -> &'static [native::Tool] {
     static RELEASES: std::sync::OnceLock<Vec<native::Tool>> = std::sync::OnceLock::new();
     RELEASES.get_or_init(|| {
         let platform = native::platform();
         let at = "https://github.com/usharma123/stack-binaries/releases/download";
-        let (pg, pg_dir) = release(installs, "postgres", "17", &["postgres", "psql"]).unwrap();
+        let (pg, pg_dir) = release(installs, "postgres", 17, PG_BINS).unwrap();
         let top = format!("postgresql-{pg}-{platform}");
         let payload = native::Payload { format: native::Format::TarGz, bytes: pack(&pg_dir, &top, &["bin", "lib", "share"]), bin: vec!["bin".into()], name: None };
         let postgres = native::Tool::service("postgres", "postgres", &pg, payload).requested("17").published(&format!("{at}/postgres-{pg}/{top}.tar.gz"), 1);
-        let (_, redis_dir) = release(installs, "redis", "8", &["redis-server", "redis-cli"]).unwrap();
-        let valkey = "8.1.12";
+        let (valkey, valkey_dir) = release(installs, "valkey", 8, VALKEY_BINS).unwrap();
         let top = format!("valkey-{valkey}-{platform}");
-        let wrap = |program: &str| format!("#!/bin/sh
-case \"$1\" in --version) echo 'Valkey server v={valkey} sha=00000000:0 malloc=libc bits=64 build=0'; exit 0 ;; esac\nexec '{}' \"$@\"\n", redis_dir.join("bin").join(program).display());
-        let (server, cli) = (wrap("redis-server"), wrap("redis-cli"));
-        let files: Vec<(String, &str)> = [("valkey-server", &server), ("redis-server", &server), ("valkey-cli", &cli), ("redis-cli", &cli)].iter().map(|(name, script)| (format!("{top}/bin/{name}"), script.as_str())).collect();
-        let files: Vec<(&str, &str)> = files.iter().map(|(path, script)| (path.as_str(), *script)).collect();
-        let payload = native::Payload { format: native::Format::TarGz, bytes: native::tar_gz(&files), bin: vec!["bin".into()], name: None };
-        let valkey = native::Tool::service("redis", "valkey", valkey, payload).requested("8").published(&format!("{at}/valkey-{valkey}/{top}.tar.gz"), 1);
+        let payload = native::Payload { format: native::Format::TarGz, bytes: pack(&valkey_dir, &top, &["bin", "lib", "share"]), bin: vec!["bin".into()], name: None };
+        let valkey = native::Tool::service("redis", "valkey", &valkey, payload).requested("8").published(&format!("{at}/valkey-{valkey}/{top}.tar.gz"), 1);
         vec![postgres, valkey]
     })
 }
@@ -160,7 +125,7 @@ fn stack_bin() -> PathBuf {
 fn require_installs() -> Option<PathBuf> {
     let found = installs();
     if found.is_none() && std::env::var_os("STACK_REQUIRE_WORKTREE_ISOLATION").is_some() {
-        panic!("STACK_REQUIRE_WORKTREE_ISOLATION is set, but mise's installs hold no Postgres 17 and Redis 8");
+        panic!("STACK_REQUIRE_WORKTREE_ISOLATION is set, but STACK_TEST_RELEASES holds no Postgres 17 and Valkey 8");
     }
     found
 }
@@ -277,7 +242,7 @@ const READ: &str = r#"printf '%s|%s|%s\n' "$(psql "$DATABASE_URL" -X -Atc "selec
 #[test]
 fn worktrees_started_together_never_touch_each_others_services_or_data() {
     let Some(installs) = require_installs() else {
-        eprintln!("skipping: mise's installs hold no Postgres 17 and Redis 8");
+        eprintln!("skipping: STACK_TEST_RELEASES holds no Postgres 17 and Valkey 8");
         return;
     };
     let started = Instant::now();
@@ -377,7 +342,7 @@ fn worktrees_started_together_never_touch_each_others_services_or_data() {
 #[test]
 fn a_running_command_keeps_down_purge_from_removing_data_while_services_stop() {
     let Some(installs) = require_installs() else {
-        eprintln!("skipping: mise's installs hold no Postgres 17 and Redis 8");
+        eprintln!("skipping: STACK_TEST_RELEASES holds no Postgres 17 and Valkey 8");
         return;
     };
     let dir = tempfile::tempdir().unwrap();
@@ -494,7 +459,7 @@ fn stack_lines(fleet: &Fleet, repo: &Path) -> Vec<String> {
 #[test]
 fn install_builds_the_postgres_template_the_first_up_clones() {
     let Some(installs) = require_installs() else {
-        eprintln!("skipping: mise's installs hold no Postgres 17 and Redis 8");
+        eprintln!("skipping: STACK_TEST_RELEASES holds no Postgres 17 and Valkey 8");
         return;
     };
     let (fleet, repo) = one_checkout(&installs, PG_ENV_MANIFEST, None);

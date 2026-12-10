@@ -204,9 +204,9 @@ fn release(tool: &str, request: &str) -> String {
         .to_string()
 }
 
-/// Nothing of the provider's configuration Stack 0.1 generated.
-fn no_provider_config(root: &Path) -> bool {
-    !root.join(".config/mise").exists()
+/// Nothing of the configuration Stack 0.1 generated for its provider.
+fn no_old_config(root: &Path) -> bool {
+    !root.join(native::retired::CONFIG_DIR).exists()
 }
 
 /// Where a native pin of `tool` at `version` must point for this machine, when the catalog
@@ -309,7 +309,7 @@ fn compiles_git_bundle_with_services_files_and_pinned_commit() {
     }
     assert_eq!(report.ports.len(), 2);
     // Nothing of the provider's: the environment is composed when a command runs.
-    assert!(no_provider_config(&root));
+    assert!(no_old_config(&root));
 }
 
 #[test]
@@ -485,7 +485,7 @@ fn conflicting_bundles_require_an_explicit_override() {
     assert_eq!(err.code, "conflict");
     assert_eq!(err.details.len(), 1, "identical uv definitions must not conflict");
     assert_eq!(err.details[0]["key"], "LOG_LEVEL");
-    assert!(no_provider_config(&root), "nothing written on conflict");
+    assert!(no_old_config(&root), "nothing written on conflict");
 
     fs::write(root.join("stack.toml"), stack_toml(format!("{uses}[override.env]\nLOG_LEVEL = \"warn\"\n"))).unwrap();
     sb.pin_pybase(&root);
@@ -590,7 +590,7 @@ fn inspect_writes_nothing() {
 
     let report = sb.run(&sb.options(&root, Mode::Frozen, false)).unwrap();
     assert_eq!(report.stack.services.len(), 2);
-    assert!(no_provider_config(&root));
+    assert!(no_old_config(&root));
     assert_eq!(lock_text(&root), lock);
 }
 
@@ -688,7 +688,7 @@ fn inspect_previews_a_project_before_its_first_compile() {
     assert!(report.lock_changed);
     assert_eq!(report.stack.services.len(), 2);
     assert!(!root.join("stack.lock").exists());
-    assert!(no_provider_config(&root));
+    assert!(no_old_config(&root));
 }
 
 fn lock_text(root: &Path) -> String {
@@ -715,7 +715,7 @@ fn exact_tool_and_service_versions_survive_upstream_releases_and_a_fresh_cache()
     let pg = locked["service"].as_array().unwrap().iter().find(|s| s["name"].as_str() == Some("postgres")).unwrap();
     assert_eq!((pg["tool"].as_str(), pg["requested"].as_str(), pg["resolved"].as_str()), (Some("postgres"), Some("17"), Some("17.2")));
     let pinned = lock_text(&root);
-    assert!(!pinned.contains("pitchfork"), "Stack adds no provider tool");
+    assert!(!native::retired::PROGRAMS.iter().any(|p| pinned.contains(p)), "Stack adds no provider tool");
 
     // A fresh machine: empty bundle cache. Unchanged requests are never resolved again (a request
     // would reach the network and fail).
@@ -879,7 +879,7 @@ fn stack_session_is_reserved_in_every_env_layer_before_anything_is_written() {
     for (toml, origin) in &declared {
         refused(&root, toml, origin, &[(Mode::UseLock, true), (Mode::Update, true), (Mode::UseLock, false)]);
         assert!(!root.join("stack.lock").exists(), "{toml}");
-        assert!(no_provider_config(&root), "{toml}");
+        assert!(no_old_config(&root), "{toml}");
     }
 
     // A compiled project: locked operations (exec, run, up) and inspect refuse a declaration
@@ -894,7 +894,7 @@ fn stack_session_is_reserved_in_every_env_layer_before_anything_is_written() {
     ] {
         refused(&root, &toml, origin, &[(Mode::Frozen, true), (Mode::UseLock, true), (stack::project::inspect_mode(&root), false)]);
         assert_eq!(lock_text(&root), lock_before, "{toml}");
-        assert!(no_provider_config(&root), "{toml}");
+        assert!(no_old_config(&root), "{toml}");
     }
 
     // Only the exact name is reserved; the session itself is still handed to tasks at run time.
@@ -1037,7 +1037,7 @@ fn layers_that_disagree_on_an_option_conflict_until_overridden() {
     let report = sb.compile(&root, Mode::UseLock).unwrap();
     let rust = &report.stack.tools["rust"];
     assert_eq!((rust.origin.as_str(), rust.value.version.as_str()), ("override", "1.92"));
-    assert!(!rust.value.mr_boxington());
+    assert!(!rust.value.wraps_cargo());
     let record = report.stack.overrides.iter().find(|o| o.key == "rust").unwrap();
     assert_eq!(record.replaced, ["bundle:rust-mbx", "project"]);
     assert_eq!(resolved(&report, "rust"), "1.92.0");
@@ -1071,7 +1071,7 @@ fn options_outside_the_allowlist_are_invalid_tool_naming_the_layer() {
     let e = sb.compile(&sb.project(&uses), Mode::UseLock).unwrap_err();
     assert!(e.code == "invalid_tool" && e.message.starts_with("tools.rust in bundle:bad: "), "{e:?}");
 
-    // A packslip-named tool is refused whatever its options: Stack installs no `<backend>:` tool.
+    // A tool named with the signer backend's prefix is refused whatever its options: Stack installs no `<backend>:` tool.
     let root = sb.project(&format!(
         "[tools]\n\"packslip:example.com/acme/tool\" = {{ version = \"2\", pubkey = \"{key}\", identity = \"https://ci.example.com/acme\", issuer = \"https://token.example.com\" }}\n"
     ));
@@ -1215,7 +1215,7 @@ fn a_second_postgres_or_redis_service_fails_compile_before_anything_starts() {
         assert!(hint.contains(&format!("keep one {preset} service")) && hint.contains("[override.services."), "{hint}");
         assert_eq!(err.details.len(), 2, "{:?}", err.details);
         assert!(!root.join("stack.lock").exists(), "{toml}: compile wrote a lock");
-        assert!(no_provider_config(&root), "{toml}: compile wrote provider config");
+        assert!(no_old_config(&root), "{toml}: compile wrote provider config");
     }
 
     // Locked operations (`up`, `exec`, `run`) refuse it too, ahead of any lock check.

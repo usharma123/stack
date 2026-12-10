@@ -124,12 +124,12 @@ class FailureGateTests(unittest.TestCase):
         metadata = json.loads((self.base / 'stack/metadata.json').read_text())
         self.assertTrue(metadata['valid'])
         self.assertEqual(len([x for x in self.calls if x.startswith('exec-required-')]), 15)
-        self.execute('current-benchmark.py', tool='mise', fail='B-after-A-stop')
-        metadata = json.loads((self.base / 'mise/metadata.json').read_text())
+        self.execute('current-benchmark.py', tool='flox-configured', fail='B-after-A-stop')
+        metadata = json.loads((self.base / 'flox-configured/metadata.json').read_text())
         self.assertTrue(metadata['completed'])
         self.assertFalse(metadata['valid'])
         self.assertEqual(metadata['failed_steps'], ['B-after-A-stop'])
-        self.assertTrue((self.base / 'mise/B-after-A-stop.stdout').exists())
+        self.assertTrue((self.base / 'flox-configured/B-after-A-stop.stdout').exists())
 
     def test_each_critical_step_failure_invalidates_metadata(self):
         import shutil

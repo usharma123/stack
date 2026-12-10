@@ -1,9 +1,8 @@
 //! The command a declared task runs: `stack run`, MCP `stack_run` and service init tasks all
 //! build it here, through `session::plan_task`, under the project lock that plans the task.
 //!
-//! A task's body runs as `mise run --skip-deps --no-timings <task> -- <args>` ran it with the
-//! mise release Stack pins (2026.9.18), as recorded by running that release (the parity table
-//! in this module's tests):
+//! A task's body runs as Stack 0.1.x ran it through its old task runner, as recorded by running
+//! that runner (the parity table in this module's tests):
 //!
 //! - A body is trimmed of leading and trailing whitespace.
 //! - A body whose first characters are `#!` is a script: written to a file only this user can
@@ -22,21 +21,21 @@
 //!
 //! Two differences are deliberate (the known-difference rows of the parity table):
 //!
-//! - mise left some arguments unquoted, so a shell that expands braces (bash as `sh`, as on
+//! - The old runner left some arguments unquoted, so a shell that expands braces (bash as `sh`, as on
 //!   macOS) turned `{a,b}` into two arguments. Every argument here that is not made only of
 //!   characters no shell treats specially is single-quoted, and reaches the task as written.
-//! - mise ran a body it judged to be one simple external command (such as
+//! - The old runner ran a body it judged to be one simple external command (such as
 //!   `basename /tmp/example`; one with a pipe it gave to `sh`) directly, without a shell. Here
 //!   every body without `#!` runs in `sh`, so such a task fails with `command_not_found` when
-//!   the task's `PATH` has no `sh`, where mise ran it. Stack does not reproduce that
+//!   the task's `PATH` has no `sh`, where the old runner ran it. Stack does not reproduce that
 //!   judgement.
 //!
-//! Nothing mise added to the task's environment (`MISE_TASK_NAME`, `MISE_PROJECT_ROOT` and the
-//! like) is set, and mise's own `[task] $ …` lines are not printed.
+//! Nothing the old runner added to the task's environment (its task name, project root and the
+//! like) is set, and its own `[task] $ …` lines are not printed.
 //!
 //! Task bodies are not templates: until 0.3.0, [`check_body`] refuses every `{{`, `{%` and
-//! `{#` at compile time (shell text such as `${#name}` included), so a body written for mise's
-//! Tera templates fails with a migration message instead of running with another meaning.
+//! `{#` at compile time (shell text such as `${#name}` included), so a body written for the old
+//! runner's Tera templates fails with a migration message instead of running with another meaning.
 //! `{{bundle_dir}}` in a bundle's task is expanded by Stack when the bundle is loaded, before
 //! that check.
 //!
@@ -55,7 +54,7 @@ use std::path::{Path, PathBuf};
 /// The shell a body that is not a script runs in, found on the task's `PATH`.
 pub const SHELL: &str = "sh";
 
-/// What comes between [`SHELL`] and the script: the flags mise ran a task's shell with.
+/// What comes between [`SHELL`] and the script: the flags the old runner ran a task's shell with.
 pub const SHELL_FLAGS: [&str; 3] = ["-o", "errexit", "-c"];
 
 /// Where shebang scripts are written, under the cache.
@@ -64,7 +63,7 @@ const PURPOSE: &str = "tasks";
 /// The script file's name inside its private directory.
 const SCRIPT: &str = "script";
 
-/// The syntax a body may not contain: mise's Tera templates, which Stack does not evaluate.
+/// The syntax a body may not contain: Tera templates, which Stack does not evaluate.
 const TEMPLATE_SYNTAX: [&str; 3] = ["{{", "{%", "{#"];
 
 /// What a task runs: [`SHELL`], found on the task's `PATH` when the plan is made, or the body's
@@ -133,7 +132,7 @@ pub fn quote(arg: &str) -> Cow<'_, str> {
 
 /// What the refusal suggests for a value's length, `${#VAR}` being refused with the rest: its
 /// characters counted by `wc -m` in the active locale (so `café` is 4 under a UTF-8 locale, as
-/// mise's `length` counted it), the arithmetic dropping the padding some `wc` prints. Any POSIX
+/// Tera's `length` counted it), the arithmetic dropping the padding some `wc` prints. Any POSIX
 /// `sh` (bash, dash) runs it as written.
 pub const LENGTH_ALTERNATIVE: &str = r#"$(( $(printf '%s' "$VAR" | wc -m) ))"#;
 
@@ -142,19 +141,19 @@ pub const LENGTH_ALTERNATIVE: &str = r#"$(( $(printf '%s' "$VAR" | wc -m) ))"#;
 pub const LITERAL_ALTERNATIVE: &str = "'{''{'";
 
 /// Refuse template syntax in task `name`'s `body` (defined by `origin`): Stack runs a body as
-/// written, and mise's templates are no longer evaluated.
+/// written, and templates are no longer evaluated.
 ///
 /// Every `{{`, `{%` and `{#` is refused, wherever it is, shell syntax such as `${#VAR}`
 /// included: telling a Tera tag from shell text is not reliably possible (`${##}` is both), and
-/// a body mise would have rewritten must never run with a different meaning. Every body this
-/// refuses either failed or was rewritten by mise 2026.9.18, so no task that worked is broken.
+/// a body Stack 0.1.x would have rewritten must never run with a different meaning. Every body
+/// this refuses either failed or was rewritten by 0.1.x, so no task that worked is broken.
 /// Temporary: kept through 0.2.0, so that upgrades from 0.1.28 meet this migration error, and
 /// removed in Stack 0.3.0, tracked in issue #69.
 pub fn check_body(name: &str, origin: &str, body: &str) -> Result<()> {
     let Some(syntax) = TEMPLATE_SYNTAX.iter().find(|s| body.contains(*s)) else { return Ok(()) };
     Err(StackError::new(
         "manifest_invalid",
-        format!("tasks.{name} ({origin}) contains template syntax `{syntax}`; task bodies are no longer templates, and until Stack 0.3.0 a body containing `{{{{`, `{{%` or `{{#` is refused, so that one mise would have rewritten never runs with a different meaning"),
+        format!("tasks.{name} ({origin}) contains template syntax `{syntax}`; task bodies are no longer templates, and until Stack 0.3.0 a body containing `{{{{`, `{{%` or `{{#` is refused, so that one Stack 0.1.x would have rewritten never runs with a different meaning"),
     )
     .hint(format!("use shell `$VAR` expansion in task scripts (\"$STACK_PROJECT\" for the checkout root); for the length of $VAR's value in characters (in the active locale), {LENGTH_ALTERNATIVE}; for a literal pair such as `{{{{`, split it across quotes: {LITERAL_ALTERNATIVE}. A bundle's `{{{{bundle_dir}}}}` is still expanded"))
     .with_detail(serde_json::json!({ "task": name, "origin": origin, "syntax": syntax })))

@@ -281,22 +281,49 @@ Stack's machine state per checkout, never in a data directory.
 
 ## Where data directories live
 
-Stack runs the presets itself and owns their data. A new checkout's data directory is
+Stack runs the presets itself and owns their data. A checkout's data directory is
 `$STACK_STATE_DIR/data/<checkout key>/<service>` (by default under `~/.local/state/stack`),
 keyed by the checkout's path. The supervisor creates it on the service's first start (for
 Postgres, a copy of what `initdb -U postgres --auth=trust` writes under the pinned `C.UTF-8`
 locale, put in a sibling directory renamed into place; see *Postgres templates* below) and
-records the preset and major version in it
-(`.mise-daemon-version`, the file mise's presets wrote); it reuses the directory afterwards only
-while the major version matches, and refuses it otherwise, kept as it is. It also refuses to
-initialise data with a server whose major version is not the one stack.lock pins (one found on
-PATH because the pinned release is not installed). A checkout an older Stack ran keeps the
-directory mise's preset made for it (`$MISE_STATE_DIR/daemons/<hash>/data/<service>`): Stack
-finds it through its own data record, the session's record, or mise's state for that path, and
-never initialises a new one in its place. Stack records the directory for the checkout when `up`
-claims it. Snapshots copy and replace only that recorded
-directory. `stack down` and `stack gc` keep data directories unless asked to remove them
-(`down --purge`, `gc --reclaim-data`).
+records the preset and major version in it (`.stack-daemon-version`); it reuses the directory
+afterwards only while the major version matches, and refuses it otherwise, kept as it is. A
+directory an older Stack initialised has that record under its older name, which Stack still
+reads (and never writes); if both are there they must agree. It also refuses to initialise data
+with a server whose major version is not the one stack.lock pins (one found on PATH because the
+pinned release is not installed). Stack records the directory for the checkout when `up` claims
+it. Snapshots copy and replace only that recorded directory. `stack down` and `stack gc` keep
+data directories unless asked to remove them (`down --purge`, `gc --reclaim-data`).
+
+For the `redis` preset, which runs Valkey 8, the record says so (`redis:valkey-8`). Data that
+Redis wrote (recorded as `redis:7`, say) is never opened by Valkey: the service is not started,
+nothing in the directory is changed, and the error says how to reset it (`stack down --purge`,
+then `stack up`) or keep it by converting it with the Redis release that wrote it (rewrite its
+append-only file as plain commands with `CONFIG SET aof-use-rdb-preamble no` and
+`BGREWRITEAOF`, stop it, and change the record as the message says). Hash-field expiry and
+vector sets cannot be converted. A snapshot of Redis-written data is likewise refused by a
+checkout that runs Valkey (`snapshot_incompatible`).
+
+### Data from Stack 0.1
+
+A checkout an older Stack ran may keep its preset data where the presets of the tool Stack 0.1
+used created it, in that tool's state directory, not under `$STACK_STATE_DIR`. Stack 0.2 still
+finds that data (through its own data record, the session's
+record, or that tool's state for the checkout's path), but treats it as read-only: it never
+starts a service on it, writes into it, moves it or removes it.
+
+- `stack up` refuses a service whose data is only there (`start_failed`). The message names the
+  old directory and where Stack keeps data now, and the hint is the command that moves it:
+  `mkdir -p <parent> && mv <old> <new>` (or `rmdir <new> && mv <old> <new>` when Stack already
+  made an empty directory there). Run it, then `stack up` again. To start with empty data
+  instead, move the old directory away or delete it.
+- `snapshot restore` and `up --from-snapshot` refuse to replace such a directory, with the same
+  hint.
+- `down --purge` and `gc --reclaim-data` keep it and say so; delete it yourself when you no
+  longer need it.
+
+Stop the checkout's services before moving its data. Services Stack 0.1.24 to 0.1.28
+started can be stopped with this Stack's `stack down`.
 
 ### Postgres templates
 

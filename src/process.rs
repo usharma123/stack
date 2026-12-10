@@ -1012,8 +1012,8 @@ impl OwnedChild {
 }
 
 /// Start `command` as the leader of a new session (and so of a new process group), for a user's
-/// command stack may have to cut short. A process group is left with one `setpgid`, as `mise
-/// run` does for each task, and a group signal then misses the task; a session is left only
+/// command stack may have to cut short. A process group is left with one `setpgid`, as some
+/// task runners do for each task, and a group signal then misses the task; a session is left only
 /// with `setsid`, which a command calls to outlive what started it. So the session is what the
 /// command still runs in, and [`end_session`] ends it. Not combined with `process_group`: a
 /// group leader cannot start a session.
@@ -3848,7 +3848,7 @@ fn restore_dispositions(previous: &[(libc::c_int, libc::sigaction)]) {
 /// Run a command on the caller's stdout and stderr until it exits or `timeout` elapses, counted
 /// from this call so that starting the command spends it too, then kill its whole process group. The command gets its own group, in a session of its own, so
 /// descendants are stopped too, and when it is cut short also those that moved to another group
-/// of that session, as each `mise run` task does (see [`end_session`]); it therefore cannot
+/// of that session, as a task runner's task may (see [`end_session`]); it therefore cannot
 /// read the terminal (stdin is empty). Interrupt, terminate and
 /// hangup signals stack receives meanwhile are passed on to the group, unless ignored, and the
 /// group is killed once [`CANCEL_GRACE`] passes or a second one comes.
@@ -4943,7 +4943,7 @@ mod tests {
 
     /// Starts two gated workers (each polling `$1/release` with a 60s outer watchdog so survivors
     /// exit on gate release without PID-based teardown signals): one moved to a secondary process
-    /// group of its own (as `mise run` moves a task) and ignoring SIGTERM, and one detached in a
+    /// group of its own (as a task runner may move a task) and ignoring SIGTERM, and one detached in a
     /// session of its own. Records `pid pgid leader_sid` in `$1/moved` and `$1/left`.
     const SCATTERS: &str = r#"
         perl -e 'setpgrp(0, 0); $SIG{TERM} = "IGNORE"; open my $f, ">", "$ARGV[0].tmp" or die; print $f "$$ ", getpgrp(0), " $ARGV[1]\n"; close $f; rename "$ARGV[0].tmp", $ARGV[0]; my $end = time() + 60; while (!-e $ARGV[2] && time() < $end) { select(undef, undef, undef, 0.02); }' "$1/moved" "$$" "$1/release" >/dev/null 2>&1 &

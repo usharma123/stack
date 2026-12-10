@@ -1,6 +1,6 @@
 //! The `postgres` and `redis` presets on Stack's own runtime, end to end
-//! through the CLI and MCP, in the shared native sandbox (`tests/support/native.rs`): failing
-//! `mise` and `pitchfork` first on `PATH`, every artifact served from loopback.
+//! through the CLI and MCP, in the shared native sandbox (`tests/support/native.rs`): a failing
+//! sentinel for each retired program first on `PATH`, every artifact served from loopback.
 //!
 //! The servers are stand-ins packed as `usharma123/stack-binaries` publishes its releases: one
 //! top-level directory (stripped), `bin/`, licences under `share/licenses/`, PostgreSQL's
@@ -404,7 +404,7 @@ fn redis_data_is_refused_untouched_until_purged() {
     let data = f.data_dir(&f.repo, "cache");
     // What Stack 0.1.28's default path left: Redis 7's marker and an append-only file.
     fs::remove_file(data.join(".stack-daemon-version")).unwrap();
-    fs::write(data.join(".mise-daemon-version"), "redis:7").unwrap();
+    fs::write(data.join(native::retired::DATA_MARKER), "redis:7").unwrap();
     fs::create_dir_all(data.join("appendonlydir")).unwrap();
     fs::write(data.join("appendonlydir/appendonly.aof.1.base.rdb"), b"REDIS0011").unwrap();
     let before = tree(&data);
@@ -446,7 +446,7 @@ fn data_only_in_the_old_state_directory_is_refused_and_left_alone() {
     fs::write(old.join("data/bus/jetstream/meta.inf"), b"stream").unwrap();
     let before = tree(&old_state);
 
-    let up = |command: &mut std::process::Command| command.env("MISE_STATE_DIR", &old_state).output().unwrap();
+    let up = |command: &mut std::process::Command| command.env(native::retired::STATE_DIR_VAR, &old_state).output().unwrap();
     let cli = json_of(&up(&mut f.sandbox.command_at(&f.repo, &["--json", "up"])));
     // The rule holds unconditionally: with the switch set as Stack 0.1.x read its default path,
     // under which this data was writable, the refusal is the same.
@@ -456,7 +456,7 @@ fn data_only_in_the_old_state_directory_is_refused_and_left_alone() {
     }
     assert_eq!(switched["error"]["details"][0], cli["error"]["details"][0], "{switched}");
     let mut mcp_command = f.sandbox.command_at(&f.repo, &["mcp"]);
-    mcp_command.env("MISE_STATE_DIR", &old_state);
+    mcp_command.env(native::retired::STATE_DIR_VAR, &old_state);
     let [mcp]: [Value; 1] = mcp_session(mcp_command, &f.repo, &[("stack_up", json!({}))]).try_into().unwrap();
     let new = f.data_dir(&f.repo, "bus");
     for (route, report) in [("cli", &cli), ("mcp", &mcp)] {
@@ -689,7 +689,7 @@ fn a_presets_identity_client_comes_from_its_own_store_entry() {
 impl Fixture {
     /// `args` run with `old` as the old provider's state directory.
     fn with_old_state(&self, old: &Path, args: &[&str]) -> Value {
-        json_of(&self.sandbox.command_at(&self.repo, args).env("MISE_STATE_DIR", old).output().unwrap())
+        json_of(&self.sandbox.command_at(&self.repo, args).env(native::retired::STATE_DIR_VAR, old).output().unwrap())
     }
 }
 
@@ -768,7 +768,7 @@ fn restore_recovery_leaves_data_in_the_old_state_directory_alone() {
 
     let cli = f.with_old_state(&old, &["--json", "snapshot", "restore", "seeded"]);
     let mut command = f.sandbox.command_at(&f.repo, &["mcp"]);
-    command.env("MISE_STATE_DIR", &old);
+    command.env(native::retired::STATE_DIR_VAR, &old);
     let [mcp]: [Value; 1] = mcp_session(command, &f.repo, &[("stack_snapshot_restore", json!({ "name": "seeded" }))]).try_into().unwrap();
     for (route, report) in [("cli", &cli), ("mcp", &mcp)] {
         refused_old_state(report, "snapshot_failed", &data);
@@ -808,10 +808,10 @@ fn mv_leaves_data_in_the_old_state_directory_alone() {
     let before = tree(&data);
     let moved = f.sandbox.work().join("moved");
     fs::rename(&f.repo, &moved).unwrap();
-    let mv = |args: &[&str]| json_of(&f.sandbox.command_at(f.sandbox.work(), args).env("MISE_STATE_DIR", &old).output().unwrap());
+    let mv = |args: &[&str]| json_of(&f.sandbox.command_at(f.sandbox.work(), args).env(native::retired::STATE_DIR_VAR, &old).output().unwrap());
     let cli = mv(&["--json", "mv", f.repo.to_str().unwrap(), moved.to_str().unwrap()]);
     let mut command = f.sandbox.command_at(f.sandbox.work(), &["mcp"]);
-    command.env("MISE_STATE_DIR", &old);
+    command.env(native::retired::STATE_DIR_VAR, &old);
     let [mcp]: [Value; 1] = mcp_session(command, f.sandbox.work(), &[("stack_mv", json!({ "from": f.repo, "to": moved }))]).try_into().unwrap();
     for (route, report) in [("cli", &cli), ("mcp", &mcp)] {
         refused_old_state(report, "mv_data_unmovable", &data);
@@ -847,7 +847,7 @@ fn gc_reclaim_data_keeps_data_in_the_old_state_directory() {
     f.ok(&["--json", "down"]);
     let before = tree(&data);
     fs::remove_dir_all(&f.repo).unwrap();
-    let report = json_of(&f.sandbox.command_at(f.sandbox.work(), &["--json", "gc", "--reclaim-data"]).env("MISE_STATE_DIR", &old).output().unwrap());
+    let report = json_of(&f.sandbox.command_at(f.sandbox.work(), &["--json", "gc", "--reclaim-data"]).env(native::retired::STATE_DIR_VAR, &old).output().unwrap());
     assert!(report.to_string().contains(KEPT_OLD_STATE), "{report}");
     assert_eq!(tree(&data), before);
     f.sandbox.assert_untouched();

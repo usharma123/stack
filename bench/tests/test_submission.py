@@ -16,7 +16,9 @@ import arms  # noqa: E402
 import run as bench  # noqa: E402
 
 AGENT_GIT = ['git', '-c', 'user.name=agent', '-c', 'user.email=agent@example.invalid', '-c', 'commit.gpgsign=false',
-             '-c', 'core.hooksPath=/dev/null', '-c', 'init.defaultBranch=main']
+             '-c', 'core.hooksPath=/dev/null', '-c', 'init.defaultBranch=main',
+             # Git's background auto-maintenance writes under .git while git_state() walks it.
+             '-c', 'maintenance.auto=false']
 
 
 class SubmissionTest(unittest.TestCase):

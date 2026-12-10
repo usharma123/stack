@@ -84,7 +84,7 @@ Init ==
 \* before anything is reserved or started, in every compile (locked operations included).
 Compiles == ~dup \/ Fault("DuplicateAllowed")
 
-\* The provider's environment (mise::render): DATABASE_URL, PGHOST and PGPORT for the postgres
+\* The rendered environment (runtime::env::compose_env): DATABASE_URL, PGHOST and PGPORT for the postgres
 \* preset, REDIS_URL for redis. With two postgres services they share one DATABASE_URL, which
 \* names pg's port. [env] in stack.toml can point DATABASE_URL elsewhere (cfg c) or PGPORT at
 \* another port (cfg b); either is a configuration edit, so the digest changes.

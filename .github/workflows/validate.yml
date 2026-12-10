@@ -17,6 +17,16 @@ jobs:
       # Pinned actionlint, zizmor and shellcheck, each checked against its SHA-256.
       - run: scripts/ci/lint.sh
         timeout-minutes: 8
+      # The retired-tool proof's own tests: the whole-tree gate's, in throwaway repositories, and the
+      # runtime tripwire's harness and scenario table (no Stack binary needed).
+      - run: verification/no-mise/self-test.sh
+        timeout-minutes: 5
+      - run: tests/e2e/no-mise-tripwire/self-test.sh
+        timeout-minutes: 5
+      # The whole-tree gate on this commit: every occurrence of a retired tool's name is accounted
+      # for, and every allow-list entry still disposes of exactly what it names.
+      - run: verification/no-mise/gate.sh --enforce
+        timeout-minutes: 2
   dependencies:
     name: Dependency policy
     permissions:
@@ -181,7 +191,7 @@ jobs:
           - { runner: ubuntu-24.04-arm, platform: linux-arm64, registry: true, clone: copy }
           - { runner: macos-15, platform: darwin-arm64, registry: false, clone: clonefile }
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 75
+    timeout-minutes: 110
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         timeout-minutes: 5
@@ -219,6 +229,14 @@ jobs:
         env:
           STACK_SMOKE_EVIDENCE: ${{ runner.temp }}/evidence/smoke
           STACK_SMOKE_SECONDS: '660'
+      # Every scenario of the tripwire's scenarios.tsv, each from an empty store with failing
+      # stand-ins for the retired tools first on PATH and their directories unreadable; it fails
+      # if one ran or left a file. Each downloads the releases its lock pins.
+      - name: Retired-tool tripwire (every scenario, from an empty store)
+        timeout-minutes: 40
+        run: tests/e2e/no-mise-tripwire/run.sh --network dist-bin/stack
+        env:
+          TRIPWIRE_RESULTS: ${{ runner.temp }}/evidence/tripwire-results.jsonl
       - name: Start a local OCI registry
         timeout-minutes: 5
         if: matrix.registry
@@ -248,17 +266,29 @@ jobs:
         timeout-minutes: 1
         run: cat "$RUNNER_TEMP/evidence/e2e-results.jsonl" || true
       # The real PostgreSQL 17 and Valkey 8 the Rust tests below run, installed by the packaged
-      # binary from Stack's own releases into a store of the step's own and copied out.
-      # TEMPORARY: tests/worktree_isolation.rs and tests/pg_template_preset.rs still look for them
-      # where Stack 0.1.x's provider kept its installs, so MISE_DATA_DIR names the copies' root.
-      # Nothing of that provider is installed or run.
+      # binary from Stack's own releases into a store of the step's own and copied out:
+      # tests/worktree_isolation.rs and tests/pg_template_preset.rs find them through
+      # STACK_TEST_RELEASES (<tool>/<version>/ for postgres and valkey).
       - name: Install Rust, and PostgreSQL 17 and Valkey 8 from Stack's releases
         timeout-minutes: 15
         run: |
           rustup toolchain install 1.93.1 --profile minimal
           scripts/ci/service-releases.sh dist-bin/stack "$RUNNER_TEMP/service-releases"
-          echo "MISE_DATA_DIR=$RUNNER_TEMP/service-releases" >> "$GITHUB_ENV"
+          echo "STACK_TEST_RELEASES=$RUNNER_TEMP/service-releases/releases" >> "$GITHUB_ENV"
           cargo +1.93.1 test --locked --no-run --lib --test worktree_isolation --test pg_template_preset --test data_lifecycle --test linux_namespaces
+      # The library's tests that run a real server (the Postgres template cloner's, and the wire
+      # probes' against Postgres and Valkey) on the same releases: STACK_TEST_PG_BIN names
+      # Postgres 17's bin, and it and Valkey's bin (redis-server, redis-cli) lead PATH, where the
+      # wire probes look first. The log must show none of them skipped for want of a server.
+      - name: Library tests against the real PostgreSQL 17 and Valkey 8
+        timeout-minutes: 15
+        run: |
+          pg_bin=$(echo "$STACK_TEST_RELEASES"/postgres/17.*/bin)
+          valkey_bin=$(echo "$STACK_TEST_RELEASES"/valkey/8.*/bin)
+          test -x "$pg_bin/postgres" && test -x "$valkey_bin/redis-server"
+          set -o pipefail
+          STACK_TEST_PG_BIN="$pg_bin" PATH="$pg_bin:$valkey_bin:$PATH" cargo +1.93.1 test --locked --lib -- --nocapture 2>&1 | tee "$RUNNER_TEMP/lib-tests.log"
+          if grep -Ei 'skipping: no (postgres|redis-server)' "$RUNNER_TEMP/lib-tests.log"; then exit 1; fi
       # This build's binary, not the packaged one: the releases are served from a loopback origin
       # (STACK_TEST_ARTIFACT_ORIGIN), which only a debug build reads.
       - name: Real multi-worktree isolation

@@ -40,7 +40,8 @@ harness defaults, and the report says so.
 
 - `stack`: `stack.toml` and a committed `stack.lock`; the pinned `stack` on PATH; a README
   using `stack up`, `run`, `exec`, `restart` and `down`.
-- `existing`: `mise.toml` with the same pins and the same mise backends Stack locks; a
+- `existing`: an external tool's config (`existing/arm.py`) with the same tool pins and the
+  same PostgreSQL release as the Stack arm, and Redis 7.4.7 where Stack runs Valkey 8.1.12; a
   project-written `dev.py` that starts PostgreSQL, Redis and the app natively; a README
   using `dev.py`. A `stack` stub on PATH answers "command not found".
 
@@ -63,7 +64,8 @@ within each task/model block, starting from a seeded coin flip.
 Cache modes:
 
 - `cold`: everything is downloaded and installed inside the trial root.
-- `warm`: mise downloads, mise installs and the uv cache are shared through `--cache-root`.
+- `warm`: Stack's tool store (`$STACK_DATA_DIR`), the existing arm's downloads and installs,
+  and the uv cache are shared through `--cache-root`.
   Service data, state and the supervisor stay per trial.
 
 Locale is a plan variable. Inherited `LANG`/`LC_*`, `PG*` and service URL variables are
@@ -134,7 +136,7 @@ enough for product-wide claims. **Not implemented as agent tasks:**
 
 Where the hands-on sessions found defects in those areas, `regressions.py` covers them as
 scripted product checks instead. The full coverage table is in
-[SYNTHESIS.md](../eval/agentdx-20261020/SYNTHESIS.md#coverage).
+[SYNTHESIS.md](../eval/archive/agentdx-20261020/SYNTHESIS.md#coverage).
 
 ## Trials, transcripts and review
 
@@ -169,8 +171,8 @@ Tokens and cost are `null` unless the provider reports them; nothing is estimate
 
 ## Ownership and cleanup
 
-Cleanup runs through the arm's own `down`; in the Stack arm the harness then stops the
-trial root's Pitchfork supervisor. Afterwards the harness looks for the arm's recorded PIDs
+Cleanup runs through the arm's own `down`; in the Stack arm the checkout's supervisor exits
+with it. Afterwards the harness looks for the arm's recorded PIDs
 and ports, and for any process whose command line, working directory or an open file is under
 the trial root. That last check catches failed starts that recorded nothing. A process that
 detached with none of those under the root would be missed, so the record means "none
@@ -223,8 +225,8 @@ grading and startup controls too. Reclaim after an empty observation is an impos
 A grading or control runtime that required reclaim remains invalid even after recovery.
 A nonzero down with no leak remains a product observation, rather than a task failure.
 
-Global receipts hash the user's mise, Pitchfork and Stack config and state files, and list
-the user's mise installs. Another program on the host can change those too, so a difference
+Global receipts hash the user's Stack config and state files and the existing arm's, and list
+the existing arm's installs. Another program on the host can change those too, so a difference
 is reported with its paths and makes the run invalid until inspected.
 
 Disk use after `down` (root, service data, tool installs) and Stack's port reservations are

@@ -104,7 +104,8 @@ fn refused(text: &str, why: &str) {
 
 #[test]
 fn other_versions_are_refused_before_their_fields_are_read() {
-    refused(&golden().replacen("version = 4", "version = 3\n[provider_lock]\nprovider = \"mise\"", 1), "version 3, not 4");
+    // A table only version 3 had is never read.
+    refused(&golden().replacen("version = 4", "version = 3\n[artifact_table]\nprovider = \"x\"", 1), "version 3, not 4");
     refused(&golden().replacen("version = 4", "version = \"4\"", 1), "integer");
     refused(&golden().replacen("version = 4\n", "", 1), "no version");
     refused("version = 4\nversion = 4\n", "stack.lock");

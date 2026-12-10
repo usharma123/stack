@@ -6,11 +6,14 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 
-/// A failing `mise` and `pitchfork` that log any run, in `dir`.
+#[path = "support/retired.rs"]
+mod retired;
+
+/// A failing sentinel for each retired program, logging any run, in `dir`.
 fn sentinels(dir: &Path) -> std::path::PathBuf {
     fs::create_dir_all(dir).unwrap();
     let log = dir.join("ran.log");
-    for name in ["mise", "pitchfork"] {
+    for name in retired::PROGRAMS {
         let path = dir.join(name);
         fs::write(&path, format!("#!/bin/sh\necho {name} >> '{}'\nexit 87\n", log.display())).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
@@ -53,7 +56,7 @@ fn setup_is_an_informational_no_op_with_or_without_force() {
         assert!(text.status.success() && String::from_utf8_lossy(&text.stdout).contains("nothing to set up"));
     }
     assert!(!log.exists(), "no provider ran: {:?}", fs::read_to_string(&log));
-    // Nothing of 0.1.x's setup is written: no `bin/mise`, no `bin/mise.first`.
+    // Nothing of 0.1.x's setup is written: no `bin` directory of the provider's programs.
     let written: Vec<_> = fs::read_dir(data.path()).unwrap().map(|e| e.unwrap().file_name()).filter(|n| n != "sentinels").collect();
     assert!(written.iter().all(|n| n != "bin"), "{written:?}");
 }
@@ -64,19 +67,18 @@ fn setup_is_an_informational_no_op_with_or_without_force() {
 fn the_gc_agent_unit_passes_no_provider_variables() {
     let data = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_stack"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_stack"));
+    command
         .args(["setup", "--gc-agent", "--print"])
         .env_clear()
         .env("STACK_DATA_DIR", data.path())
         .env("STACK_STATE_DIR", data.path().join("state"))
         .env("HOME", home.path())
-        .env("PATH", "/usr/bin:/bin")
-        .env("MISE_DATA_DIR", "/m/data")
-        .env("MISE_STATE_DIR", "/m/state")
-        .env("MISE_CACHE_DIR", "/m/cache")
-        .env("PITCHFORK_STATE_DIR", "/p/state")
-        .output()
-        .unwrap();
+        .env("PATH", "/usr/bin:/bin");
+    for var in retired::VARIABLES {
+        command.env(var, format!("/retired/{var}"));
+    }
+    let out = command.output().unwrap();
     let unit = String::from_utf8_lossy(&out.stdout);
     if !out.status.success() {
         // A platform with no user service manager Stack knows.
@@ -84,7 +86,7 @@ fn the_gc_agent_unit_passes_no_provider_variables() {
         return;
     }
     assert!(unit.contains("STACK_STATE_DIR"), "{unit}");
-    for gone in ["MISE_", "PITCHFORK_", "/m/", "/p/state"] {
+    for gone in retired::VARIABLE_PREFIXES.into_iter().chain(["/retired/"]) {
         assert!(!unit.contains(gone), "{gone}: {unit}");
     }
 }

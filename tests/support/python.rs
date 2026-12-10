@@ -1,6 +1,6 @@
-//! The Python the fake mise runs, found once on the test's own PATH: tests that narrow the
-//! PATH stack sees (to leave out every other mise, say) must not change which Python the fake
-//! gets, and its TOML reading needs `tomllib` (Python 3.11 or newer).
+//! The Python the tests' stand-ins run, found once on the test's own PATH: tests that narrow the
+//! PATH stack sees must not change which Python the stand-ins get, and those that read TOML need
+//! `tomllib` (Python 3.11 or newer).
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -21,6 +21,6 @@ pub fn python() -> &'static PathBuf {
                         .output()
                         .is_ok_and(|out| out.status.success())
             })
-            .expect("the fake mise needs Python 3.11 or newer (with tomllib) on PATH")
+            .expect("the tests' stand-ins need Python 3.11 or newer (with tomllib) on PATH")
     })
 }

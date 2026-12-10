@@ -453,7 +453,7 @@ fn a_bad_upstream_checksum_fails_the_request() {
 }
 
 #[test]
-fn requests_outside_the_catalog_or_with_mise_selectors_are_refused() {
+fn requests_outside_the_catalog_or_with_retired_selectors_are_refused() {
     let offline = Recorded::offline();
     let mut s = Session::new(&offline);
     for w in [Wanted::tool("ruby", "3.4"), Wanted::tool("python", "prefix:3.13"), Wanted::service("db", "jq", "1.8.2"), Wanted::tool("redis", "7")] {

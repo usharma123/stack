@@ -129,11 +129,10 @@ echo dir; cat "$record"; echo
     );
 }
 
-/// A release of Postgres installed the way mise lays installs out
-/// (`<root>/installs/postgres/<version>/bin`), running the stand-ins of [`install`] (which must
+/// A release of Postgres in a directory of its own (`<root>/releases/postgres/<version>/bin`), running the stand-ins of [`install`] (which must
 /// be in `bin`) as that version. Returns its bin directory.
 pub fn postgres_release(root: &Path, bin: &Path, version: &str) -> std::path::PathBuf {
-    let dir = root.join("installs/postgres").join(version).join("bin");
+    let dir = root.join("releases/postgres").join(version).join("bin");
     fs::create_dir_all(&dir).unwrap();
     for tool in ["postgres", "initdb"] {
         script(&dir, tool, &format!("#!/bin/sh\nFAKE_PG_VERSION={version} exec \"{}\" \"$@\"\n", bin.join(tool).display()));

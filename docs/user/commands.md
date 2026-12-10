@@ -3,8 +3,8 @@
 | Command | Does |
 |---|---|
 | `stack init [--tool NAME[=VERSION]]... [--service NAME[=PRESET][@VERSION]]... [--detect]` | Write a starting `stack.toml` (never replaces one) |
-| `stack compile [--update \| --locked] [--reassign-ports]` | Resolve bundles and versions, write `stack.lock`, assign ports, write mise config |
-| `stack inspect [--all-skills]` | Show the composed stack without writing anything |
+| `stack compile [--update \| --locked] [--reassign-ports]` | Resolve bundles and versions, write `stack.lock`, assign ports |
+| `stack inspect` | Show the composed stack without writing anything |
 | `stack skill <tool> [--name N]` | Print a pinned tool's [agent skill](skills.md) |
 | `stack install` | Install the locked tools and service binaries; start nothing |
 | `stack up [--ttl 30m] [--owner-pid N \| ancestor:NAME] [--timeout D] [--reassign-ports] [--no-init \| --reinit S] [--from-snapshot NAME] [--label K=V]...` | Start services, verify them, run pending [init tasks](data.md), record a session |
@@ -15,19 +15,23 @@
 | `stack logs [service...] [--tail N] [--since-start] [--since D] [--grep TEXT [-i]] [--follow \| --project[=PATH] \| --label K=V]` | Show services' recent output (default 100 lines each) |
 | `stack env [--shell bash\|zsh\|fish]` | Print the environment `exec` would give a command, for `eval` |
 | `stack hook direnv` | Print an `.envrc` snippet that loads `stack env` |
-| `stack down [--keep-supervisor] [--purge] [--project[=PATH]] [--label K=V]...` | Stop services and confirm they are gone; the checkout's supervisor exits with them (for services an older Stack started under Pitchfork, its supervisor is stopped if Stack started it and nothing else uses it); `--purge` also removes their data |
+| `stack down [--purge] [--project[=PATH]] [--label K=V]...` | Stop services and confirm they are gone; the checkout's supervisor exits with them; `--purge` also removes their data |
 | `stack renew [--ttl D]` | Renew this session's lease, or set its TTL |
 | `stack snapshot save\|restore\|list\|rm [NAME]` | Save and restore service data, shared by every checkout of the project ([data](data.md)) |
-| `stack gc [--reclaim-data] [--stop-orphans] [--dry-run \| --watch [--interval 60s]]` | Reclaim expired sessions and what deleted checkouts left, machine-wide |
+| `stack gc [--reclaim-data] [--dry-run \| --watch [--interval 60s]]` | Reclaim expired sessions and what deleted checkouts left, machine-wide |
 | `stack ps [--no-size] [--project[=PATH]] [--state S] [--label K=V]... [--worktrees]` | List every checkout Stack has records for on this machine (read-only), or those selected |
 | `stack mv <old> <new>` | After moving a checkout, carry its session, ports, tokens and data to the new path |
 | `stack publish <dir> oci:<registry>/<repo>:<tag> [--force]` | Publish a bundle to an [OCI registry](registries.md) |
-| `stack setup [--force]` | Get mise, unless a working one is already on `PATH`; one it installs comes first on `PATH` for Stack |
+| `stack setup` | Nothing to set up: says that Stack installs tools into its store when a command needs them |
 | `stack setup --gc-agent [--print \| --remove] [--enable]` | Write a launchd agent or systemd user unit that runs `gc --watch` |
 | `stack completions <bash\|zsh\|fish\|elvish\|powershell>` | Print a shell completion script |
-| `stack doctor` | Check mise, git, tar, and that the project compiles |
+| `stack doctor` | Check git, tar, the state directory, and that the project compiles and its pinned fnox is intact |
 | `stack errors [--markdown]` | List every [error code](errors.md) with its meaning, default hint and whether a retry can succeed |
 | `stack mcp [--profile core] [--allow-host-purge]` | Serve these operations over MCP (stdio); `--profile core` offers only the daily loop; `--allow-host-purge` lets `stack_down` purge checkouts selected by label. See [coding agents](agents.md) |
+
+Some flags are accepted and ignored until Stack 0.3.0, where they are removed: `down
+--keep-supervisor` and `--stop-supervisor`, `inspect --all-skills`, `gc --stop-orphans` and `setup
+--force` (and the matching MCP arguments `stop_supervisor`, `all_skills` and `stop_orphans`).
 
 Every command accepts `-C <dir>` (the project directory), `--json` (from a command that returns a result, one result object on one line of
 stdout, or one per pass for `gc --watch`; the commands that print text still do; `stack mcp` speaks JSON-RPC instead; see [reading results](agents.md#reading-results)) and `--quiet` (`-q`).
@@ -93,7 +97,7 @@ outright (`>&-`) is, by the time Stack runs, `/dev/null`: the write succeeds, as
 
 | Command | Resolves versions | Installs | Starts | Verifies | Needs first |
 |---|---|---|---|---|---|
-| `compile` | New or changed requests (`--update`: all; `--locked`: none). Writes `stack.lock`, ports and the mise config | No | No | No | `stack.toml` |
+| `compile` | New or changed requests (`--update`: all; `--locked`: none). Writes `stack.lock` and ports | No | No | No | `stack.toml` |
 | `install` | No: uses `stack.lock` (`lock_outdated` if stale) | Pinned tools and service binaries | No | No | Current `stack.lock` |
 | `up` | No, like `install` | Whatever is missing | Every service (keeps unchanged ones running) | Every service, waiting until ready | Current `stack.lock` |
 | `restart` | No | No | Named services (all when none named) | Every service | A session from `up` with unchanged configuration |
@@ -151,8 +155,19 @@ nothing if resolution fails (`resolve_failed`).
   and reports what moved. `--locked` resolves nothing and fails with `lock_outdated` if
   `stack.lock` is missing or stale. `up`, `exec` and `status` behave like `--locked`.
 - `--reassign-ports` gives this checkout new ports, after a `port_conflict`.
-- Requests that name no release (`system`, `path:`, `ref:`) work but are warned about:
-  they are not reproducible.
+- `system` and `path:` tools name no release: they are locked as such and nothing is verified.
+  `ref:`, `prefix:` and backend-prefixed tools (`npm:...`) are refused; see
+  [tools](bundles.md#tools).
+- An older `stack.lock` (version 1 to 3, written by Stack 0.1) is migrated to version 4 in one
+  write: bundle pins are kept, and so is each exact release the catalog still provides; a
+  release it does not provide fails `resolve_failed` with a hint to run `compile --update`.
+  `install`, `up`, `exec`, `run`, `status`, `inspect` and `compile --locked` refuse an older
+  lock with `lock_outdated` until this compile has run; `down` still stops what an older Stack
+  started.
+- Any writing compile removes the files an older Stack generated for the tool it used to install
+  with, under `.config/` (`conf.d/stack.toml`, its lock and `.gitignore`), but only regular files
+  whose first line is Stack's header, then the directories that leaves empty, and says what it
+  removed. Files you wrote are never touched; `inspect` removes nothing.
 - Git bundle sources accept only `ref=` and `dir=`.
 - With `python` pinned, the environment sets `UV_PYTHON` and `UV_PYTHON_PREFERENCE=only-system`,
   so `uv` uses the locked Python. Set either in `[env]` to choose otherwise.
@@ -243,9 +258,8 @@ as usual.
   (`LANG=en_US.UTF-8` in a minimal Linux image) cannot keep it from starting.
 - **Recreated checkouts** start with empty data. If a checkout at the same path was deleted
   without `down`, its databases are moved to `<data dir>.replaced-<time>` (never deleted) and
-  a warning names them. A service's data directory is mise's, under its state directory
-  (`$MISE_STATE_DIR/daemons/<hash>/data/<service>`), not under `STACK_DATA_DIR`; `.stack/session.json`
-  names it, and [`gc`](#gc) reports and reclaims a deleted checkout's. The same checkout keeps its data across `down` and `up`.
+  a warning names them. A service's data directory is under Stack's state directory
+  (`$STACK_STATE_DIR/data/<checkout key>/<service>`); `.stack/session.json` names it, and [`gc`](#gc) reports and reclaims a deleted checkout's. The same checkout keeps its data across `down` and `up`.
 - **Result.** `--json` gives one check per service (port, readiness, identity) and the
   session's id and lease. The full record, with PIDs and data directories, is
   `.stack/session.json`.
@@ -259,8 +273,17 @@ as usual.
   [service data](data.md).
 - **Snapshots.** `--from-snapshot <name>` fills each data directory that does not exist yet from
   a snapshot before the first start. See [service data](data.md#snapshots).
-- `up` marks the generated mise config as trusted, so commands from the bundles you use run
-  without mise's trust prompt. Review bundles like any dependency.
+- **Data from Stack 0.1.** Preset data an older Stack kept in the state directory of the tool it
+  used to run services with is never written, moved or removed. When a service has no data where
+  Stack keeps it now but has some there, `up` refuses to start it (`start_failed`), naming both
+  directories, and the hint gives the `mv` that moves the data where Stack keeps it. Move it, or
+  move it away to start empty, then run `up` again. `snapshot restore`, `up --from-snapshot`,
+  `down --purge` and `gc --reclaim-data` likewise leave such a directory alone. See [data from
+  Stack 0.1](data.md#data-from-stack-01).
+- **Redis data.** The `redis` preset runs Valkey 8 (see [services](bundles.md#services)). Data
+  that Redis wrote under an older Stack is not opened: `up` refuses to start the service, leaves
+  the data exactly as it was, and says how to reset it (`stack down --purge`, then `stack up`) or
+  convert it with the Redis release that wrote it.
 
 ## status
 
@@ -533,34 +556,23 @@ argument after the name is the task's: `stack run test --timeout 3` gives the ta
 while `stack run --timeout 5m test` bounds the run. A `--` right after the name only separates
 (`stack run test -- -x` gives the task `-x`); any later `--` is passed on.
 
-### Moving from `mise run`
+### Tasks written for Stack 0.1
 
-Stack used to run tasks through `mise run --skip-deps --no-timings`. It now runs them as the mise
-release it pins (2026.9.18) did, measured against that release, with these differences:
+Stack 0.1 ran tasks through the tool it then installed with. Stack runs them itself, with these
+differences:
 
-- mise ran a body it judged to be one simple external command (such as `cargo build`, with no
-  pipe or other shell syntax) directly, without `sh`. Stack runs every body
-  without `#!` through `sh`, so a task that worked with no `sh` on the stack's PATH now fails with
-  `command_not_found`. Put a shell on the stack's PATH, or start the body with a `#!` line naming
-  an interpreter.
-- An argument such as `{a,b}` reaches the task as written; mise left it unquoted, and a `sh` that
-  expands braces (bash, as `/bin/sh` on macOS) split it in two.
-- The `MISE_*` variables mise set for a task (`MISE_TASK_NAME`, `MISE_PROJECT_ROOT`, ...) are not
-  set; use `$STACK_PROJECT` for the checkout root. mise's `[task] $ <command>` lines are no longer
-  printed on stderr; Stack still writes its own warnings and diagnostics there.
-- Stack no longer writes the project's tasks into its generated mise configuration
-  (`.config/mise/conf.d/stack.toml`), so `mise run <task>` and `mise tasks` in the checkout no
-  longer see them. A task's environment still names the project's mise configuration, so a task
-  that itself runs `mise exec` or `mise env` reads the project's configuration as it is when that
-  command runs, which may come from a `stack compile` made after the task was planned. The body
-  Stack starts, and the secrets it grants, are always the ones planned with the task.
-- Task bodies are no longer templates. While Stack moves off mise, a body containing `{{`, `{%`
-  or `{#` anywhere fails `stack compile` with `manifest_invalid`, so that a body mise would have
-  rewritten as a Tera template never runs with a different meaning. That includes shell text
-  such as `${#name}`: telling the two apart is not reliable (mise read `{#` up to a later `#}` as
-  a comment). Every such body failed or was rewritten under mise 2026.9.18, so no task that ran
-  as written is refused. This restriction is temporary: it stays through 0.2.0 and is removed in
-  Stack 0.3.0.
+- Every body without `#!` runs through `sh`, a one-line command such as `cargo build` included,
+  so a task needs a `sh` on the stack's PATH (`command_not_found` otherwise). Put a shell on the
+  stack's PATH, or start the body with a `#!` line naming an interpreter.
+- An argument such as `{a,b}` reaches the task as written; it is never split by brace expansion.
+- The old runner's own variables are not set; use `$STACK_PROJECT` for the checkout root. The
+  old runner's `[task] $ <command>` lines are no longer printed on stderr; Stack still writes its
+  own warnings and diagnostics there.
+- Task bodies are not templates. A body containing `{{`, `{%` or `{#` anywhere fails
+  `stack compile` with `manifest_invalid`, so that a body the old runner would have rewritten
+  as a template never runs with a different meaning. That includes shell text such as
+  `${#name}`: telling the two apart is not reliable. This check is temporary: it stays through
+  0.2 and is removed in Stack 0.3.0.
 
   Use shell expansion instead: `{{ env.HOME }}` becomes `"$HOME"` and `{{ config_root }}`
   becomes `"$STACK_PROJECT"`. For a value's length, count its characters with `wc -m`, which
@@ -573,12 +585,9 @@ release it pins (2026.9.18) did, measured against that release, with these diffe
 
   To write a literal `{{`, `{%` or `{#` (a `docker --format` template, say), split it across
   quotes: `'{''{.Id}}'`. A bundle's `{{bundle_dir}}` is still expanded, before this check.
-- A `ref:` tool (one a preset service names included) that is missing when a task starts is
-  still installed first, as `mise run` installed it, and the body does not start when that
-  fails, as before. The failure is now Stack's, as it already was for a missing pin: `stack run`
-  exits 70 with `install_failed` (it exited 1), and `stack_run` returns `isError: true` with
-  `error.code: install_failed` (it returned `isError: false` with `data.exit_code: 1`). Fix what
-  mise's output in the error's details shows, then run the task again.
+- A pinned tool that is missing when a task starts is installed first, and the body does not
+  start when that fails: `stack run` exits 70 with Stack's error (`store_failed`, say), and
+  `stack_run` returns `isError: true`.
 
 ## logs
 
@@ -621,8 +630,7 @@ single-service result.
   cursor naming a service no project can have (a name with `/` or NUL, `.` or `..`) is a
   `usage` error. A cursor of several services reads those
   services, a service with no log yet included (its output appears once it has some); a service
-  added to the project since needs a new cursor. Services an older Stack started under Pitchfork
-  have no cursor reads until the next `up`.
+  added to the project since needs a new cursor.
 
 The output is read from `logs/<service>.log` in the checkout's supervisor directory (see
 [worktrees](worktrees.md#services-and-the-supervisor)); no process is started for it. Each log is
@@ -637,8 +645,7 @@ allows; where it does not (or a crash cut a record), the cut record's line is en
 anything else is written, so the dropped-output note is always a record of its own, and that cut
 record is the only one not as it was read. Logs are read and written only as regular files of
 the checkout's own `logs` directory: a symbolic link in a log's place, or in the directory's, is
-an error, never followed. For services an older
-Stack started under Pitchfork, `logs` asks Pitchfork (`pitchfork logs`) until the next `up`.
+an error, never followed.
 `unknown_service` lists the project's services; `logs_failed` means the output could not be read
 (or the service never started in this checkout).
 
@@ -652,8 +659,7 @@ a TTL lease as `exec` does, but records no command as running. A
 comment, and a line on stderr, names each unverified service and what was withheld.
 `--json` returns `{env, unset, withheld, skipped}`.
 
-Stack's own mise selection variables (`MISE_*`) are left out (`skipped`), so the mise in your
-shell keeps reading its usual configuration.
+A variable whose name a shell cannot export is left out (`skipped`).
 
 The output is a snapshot. Unlike `exec`, which checks services every time, a shell keeps these
 values after a service stops or another checkout takes its port. Re-run `stack env` after
@@ -690,26 +696,12 @@ later) and exits; `supervisor` is then `{"stopped": true, "state_dir": "<its dir
 supervisor that was killed is not needed: `down` stops what it left by the recorded pid, start
 time and process group. A checkout without services gets no `supervisor` field.
 
-For services an older Stack started under Pitchfork, `down` asks Pitchfork to stop each one by its
-recorded id, and once they are confirmed gone stops the Pitchfork supervisor that ran them, and
-with it its `log-sink` helpers, when all of these hold:
-
-- That Stack started it: the supervisor carries the mark of this Stack state Stack 0.1.23 and
-  earlier kept in `<state dir>/supervisor-owner`. One without it, or whose environment cannot be
-  read, is kept. So is every supervisor if that file holds anything but a mark Stack wrote.
-- No other checkout's session in this Stack state records the same supervisor (its state
-  directory compared after resolving links), or records services without naming their
-  supervisor, and every session record can be read.
-- No daemon it tracks, Stack's or anyone's, is anything but stopped, failed or errored, has a
-  process still alive, or has a schedule (`cron` in its Pitchfork configuration), or one
-  `pitchfork status --json` does not report in a way Stack can read.
-- No other command holds its lock (`stack-supervisor.lock` in its state directory), which
-  `down` waits up to 5 seconds to take alone.
-
-Otherwise that supervisor is kept and `supervisor.reason` says why; that never fails `down`.
-`--keep-supervisor` (MCP: `"stop_supervisor": false`) keeps it in every case; Stack's own
-supervisor always exits with the checkout's services. `--stop-supervisor`, which turned this on
-before it was the default, is still accepted and changes nothing.
+A session started by Stack 0.1.23 or earlier ran its services under a supervisor this Stack no
+longer runs, so `down` (like `up`, `restart`, `status`, `logs` and `snapshot restore`) refuses it with
+`session_stale`: the details name each recorded process and whether it is alive, and the hint
+says to stop them with the Stack release that started them (or end the processes), then gives
+the `rm` that removes the record. Sessions started by Stack 0.1.24 to 0.1.28 are stopped as
+usual.
 
 ### Commands still running
 
@@ -915,6 +907,12 @@ one in place, if it cannot be renamed): `dir`, `reason` and `bytes`;
 one a build holds is left out, as a pass would skip it.
 `gc` removes them without listing them in its result.
 
+Each pass also collects Stack's [store](install.md): an entry that no lock of a checkout still
+on disk references, that no command has used for 14 days, and that no running command holds is
+removed. While some checkout's directory cannot be checked or its `stack.lock` read, nothing is
+removed. The result's `store` gives what was `removed` (`tool/version/entry`), how many entries
+were `kept`, and any `warnings`; with `--dry-run` the same report says what would go.
+
 A checkout counts as deleted only when that can be shown: its path is not found and the
 deepest directory above it that is there is on the very mount the checkout was on. With its
 session, port reservations, identity tokens, data records and supervisor, Stack records the
@@ -977,8 +975,7 @@ recreated at the path and left alone does not give `gc` evidence about the origi
 A deleted checkout that has no session left (it ran `down` before it was removed, or `gc`
 confirmed its services stopped) gets its port reservations released at once, and its
 supervisor directory (records and logs) removed. Its services' data, which Stack keeps under
-its state directory (`$STACK_STATE_DIR/data/<checkout key>/<service>`; data mise's presets kept
-for an older Stack stays where it was, under `$MISE_STATE_DIR/daemons/<hash>/data`), is
+its state directory (`$STACK_STATE_DIR/data/<checkout key>/<service>`), is
 reported with its size and kept; `--reclaim-data` removes it. Data is removed only when all of these hold, otherwise it is kept and the result says why:
 
 - `up` recorded that directory for that checkout, and its `.stack-checkout` marker still names
@@ -1003,40 +1000,19 @@ reported with its size and kept; `--reclaim-data` removes it. Data is removed on
 - no process carrying the checkout's token runs.
 
 A path that holds a directory again keeps everything: `up` moves the old data aside there (see
-[recreated checkouts](#up)). mise's own small state files for the project stay; `mise daemons
-prune` removes them, along with the data of any other deleted project mise knows about.
+[recreated checkouts](#up)). Data an older Stack kept in the state directory of the tool it used
+to run services with is never removed: the result says it was kept and where (see [data from
+Stack 0.1](data.md#data-from-stack-01)); delete it by hand once you no longer need it.
 
 A deleted checkout's services that Stack's own supervisor runs are stopped by `gc` through
 their recorded pid, process start time and group (never another process that took the pid).
-For services an older Stack started under Pitchfork, when it cannot confirm that a deleted
-checkout's service stopped, `gc` fails with `gc_incomplete` and keeps the record. Each such service comes with `recovery.inspect`, a
-command that shows the recorded process, and sometimes `recovery.stop`. Run inspect first,
-stop only if the PID still matches, then run `gc` again. The two steps are not atomic, which
-is why Stack does not do this for you by default.
-
-### Stopping orphans
-
-`gc --stop-orphans` opts in to stopping such a service itself. It acts only where `gc` would
-offer `recovery.stop`, and only when every recorded fact still matches:
-
-1. the supervisor (asked by its recorded binary and state directory) reports the recorded
-   daemon id as `running`, with the recorded pid and port;
-2. the live process with that pid started when the record says: no earlier than 2 seconds
-   before the recorded start (`started_at_ms`, taken just before the supervisor's start call)
-   and no later than 10 minutes after it. Records without a start time (from before Stack
-   0.1.18), and processes whose start time cannot be read, are refused;
-3. a second supervisor query, made after the start-time check, still reports the same id,
-   pid and port.
-
-Then it asks the supervisor to stop that id and waits until the pid is gone and the port
-closed. Anything else keeps the record and reports why, as without the flag. It cannot be
-combined with `--dry-run`.
-
-The remaining race: Pitchfork cannot compare and stop in one step, so it stops whatever runs
-under the id when the stop arrives. If, in the moment between the last check and the stop,
-the daemon is restarted under the same id (for example by a new checkout created at the same
-path running `stack up`), that new process is the one stopped. Do not use `--stop-orphans`
-while something may be starting services at a deleted checkout's path.
+For services Stack 0.1.23 or earlier started under its retired supervisor, which this Stack
+does not ask, `gc` cannot confirm that a deleted checkout's service stopped: it fails with
+`gc_incomplete` and keeps the record. A live process comes with `recovery.inspect`, a command
+that shows the recorded process, and sometimes `recovery.stop`. Run inspect first, stop only if
+the PID still matches, then run `gc` again. The two steps are not atomic, which is why Stack
+does not do this for you. (`gc --stop-orphans`, which once did, is accepted and ignored until
+0.3.0.)
 
 ## ps
 
@@ -1145,14 +1121,16 @@ stack completions fish > ~/.config/fish/completions/stack.fish
 
 ## doctor and setup
 
-`doctor` checks mise, git and tar, that
-mise is new enough for the project's options and lock, and that the project compiles. Its
+`doctor` checks that `git` and `tar` run, that the state directory is writable, and, inside a
+project, that it compiles against `stack.lock` without writing anything (a lock that needs
+`stack compile` is said in the `project` check, and an older lock version fails it with
+`lock_outdated`). When the stack pins fnox, it checks fnox's store entry and the declared secret
+names, without reading any values. It does not verify other installed tools. Its
 `stack` check names this release and binary, and warns when another `stack` comes first on
 `PATH` (which hooks, agents and `stack mcp` registrations run) or when `stack.lock` was last
 written by another release. `stack.lock` records that release as `written_by`; it is not part
 of what the lock pins, so it never makes the lock outdated, and `compile` changes it only when
-it rewrites the lock anyway (and otherwise warns when it differs). When
-the stack uses fnox it also checks the declared secret names, without reading any values.
+it rewrites the lock anyway (and otherwise warns when it differs).
 
 Its `storage` check is advisory and never fails. It clones a tiny file in a scratch directory
 inside this project's snapshot store (removed again; nothing is written outside
@@ -1169,12 +1147,9 @@ text for display: bytes that are not UTF-8 are shown as the Unicode replacement 
 check runs first and creates the state directory if its parent is writable, so a state
 directory that was missing is usually probed as created.
 
-`setup` downloads the mise release Stack is tested against, unless one is on `PATH`.
-`--force` installs it anyway. The download uses HTTPS only and follows at most five HTTPS
-redirects within its one timeout, without reading their bodies. A redirect to plain HTTP, or to a
-location with a backslash, a `.` or `..` path segment (literal or percent-encoded, even one that
-would stay inside the site), or a scheme without `//` (such as `https:../file`), is refused before it is requested and fails `setup_failed`
-without the location being shown.
+`setup` has nothing to set up: Stack installs tools into its store when a command needs them.
+It prints that and exits 0 (`--json`: `{runtime: "native", installed: false, detail}`).
+`--force` is accepted and ignored until 0.3.0.
 
 `setup --gc-agent` writes a per-user service that runs `stack gc --watch`, and prints the
 command that loads it. It loads nothing unless you add `--enable`.
@@ -1185,8 +1160,10 @@ command that loads it. It loads nothing unless you add `--enable`.
 | Linux | `~/.config/systemd/user/stack-gc.service` (`$XDG_CONFIG_HOME` if set; log: the journal) | `systemctl --user daemon-reload && systemctl --user enable --now stack-gc.service` |
 
 The service runs the `stack` on your `PATH` (else this executable) with your current `PATH`
-and any `STACK_*`, `PITCHFORK_STATE_DIR`, `MISE_*_DIR` and `XDG_*` store variables, so it sees
-the same sessions you do. Run it again after changing those. `--print` shows the file without
+and any of `STACK_STATE_DIR`, `STACK_CACHE_DIR`, `STACK_DATA_DIR`, `XDG_STATE_HOME`,
+`XDG_DATA_HOME` and `XDG_CACHE_HOME` that are set, so it sees the same sessions and store you
+do. A unit an older Stack wrote may carry other variables: run `stack setup --gc-agent` again to
+replace it. Run it again after changing those. `--print` shows the file without
 writing it. `--remove` deletes it and prints the unload command (`launchctl bootout
 gui/$(id -u)/dev.stack.gc`, or `systemctl --user disable --now stack-gc.service`); with
 `--enable` it runs that command first.
@@ -1195,16 +1172,19 @@ gui/$(id -u)/dev.stack.gc`, or `systemctl --user disable --now stack-gc.service`
 
 Every code, with its meaning, default hint and whether a retry can succeed, is in [error
 codes](errors.md); `stack errors` prints the same list. Malformed `stack.toml` and `bundle.toml` errors name the file, line and column, and show the
-line with a caret. Errors from mise keep its last diagnostic lines. A `stack.lock` written by a
-newer Stack fails with `lock_invalid`; upgrade Stack.
+line with a caret. A `stack.lock` written by a newer Stack fails with `lock_invalid`; upgrade
+Stack. One written by Stack 0.1 (version 1 to 3) fails with `lock_outdated`; run `stack
+compile`.
 
 ## Artifact checksums
 
-`stack.lock` embeds mise's own lock under `[provider_lock]`, with a checksum for every pinned
-download on every listed platform. A machine that downloads a locked release gets exactly
-those bytes, or the install fails naming the tool. Stack does not hash anything itself: mise
-records checksums (and a signer, for packslip tools) when it locks, and checks them when it
-downloads.
+`stack.lock` (version 4) records, for every pinned tool and preset service on every listed
+platform, exactly what Stack downloads: each artifact's URL, SHA-256 and size, how it unpacks,
+and which directories go on `PATH`. A machine that installs a locked release gets exactly those
+bytes, or the install fails naming the tool. Stack checks the size and digest of every download
+before it unpacks a byte, then seals the unpacked entry in its store read-only. The checksum is
+the one the upstream publishes where it publishes one (`checksum = "upstream"`); otherwise
+Stack hashes the download itself when it locks (`checksum = "computed"`).
 
 ```toml
 # stack.toml, project only (a bundle cannot set it)
@@ -1213,32 +1193,28 @@ platforms = ["macos-arm64", "linux-x64", "linux-arm64"]   # the default
 artifacts = "best-effort"                                 # or "required"
 ```
 
-`platforms` uses mise's names, including qualifiers such as `linux-x64-musl`; `"current"` means
-the compiling machine. `macos-x64` is left out by default because services cannot run there; a
-tools-only project can add it.
+`platforms` takes `macos-arm64`, `macos-x64`, `linux-x64` and `linux-arm64`, `linux-x64-musl`
+and `linux-arm64-musl` for musl Linux, or `"current"` for the compiling machine. The lock is the
+same whichever machine wrote it. `macos-x64` is left out by default because Stack's PostgreSQL
+and Valkey builds do not cover it; a tools-only project can add it. Bun gets a `-baseline` entry
+too on x64 Linux, for CPUs without AVX2.
 
-`compile`, `inspect`, `install` and `up` report coverage for each pin:
+A listed platform the upstream publishes no build for is recorded as a miss, so `compile` warns
+once (`<tool> has no build for <platform>`) and never asks the network about it again for an
+unchanged request. With `artifacts = "required"`, a miss on any listed platform fails `compile`
+with `artifact_unlocked`. Whatever the policy, a machine whose own platform is a miss cannot
+install that pin (`artifact_unlocked`), since Stack installs only verified builds: pin another
+release, or use `system` or `path:` for that tool.
 
-| State | Meaning |
-|---|---|
-| `verified` | a checksum and URL are recorded for the platform |
-| `exempt` | the backend records no download URL, and mise accepts that (`core:rust`, `cargo`, `go`, ...) |
-| `unsupported` | the backend locks a dependency graph Stack does not carry (`npm`, `pypi`, `pipx`) |
-| `missing` | nothing recorded for the platform, usually because upstream publishes no build |
-
-A committed checksum only changes under `compile --update`, which reports every change. A
-release already installed on the machine is not checked again.
+A committed checksum only changes under `compile --update`, which reports every change. An entry
+already in the store is checked against its own manifest, not downloaded again.
 
 | Code | When |
 |---|---|
-| `artifact_mismatch` | A download differs from `stack.lock`. Check upstream; if the change is expected, run `compile --update` and review the diff. `details` give `expected`, `actual` and `url` |
-| `artifact_unlocked` | `artifacts = "required"` and a pin is `missing` or `unsupported` on a listed platform. Drop the platform, pin another release, or use `best-effort` |
-| `artifact_lock_failed` | `mise lock` could not run or returned something unreadable; nothing changed |
-| `lock_invalid` | The embedded lock disagrees with the pins; `compile --update` replaces it |
-| `provider_outdated` | mise is older than 2026.9.16, which the embedded lock needs |
-| `install_failed` | Any other install failure, with mise's output |
-
-Postgres comes from conda, and every conda package it pulls in gets its own checksum per
-platform (about 25 for Postgres 17). Listing fewer platforms keeps that section smaller.
+| `artifact_mismatch` | A download differs from `stack.lock`. Check upstream; if the change is expected, run `compile --update` and review the diff. `details` give the `url`, `tool`, `version` and the recorded `sha256` and `size`. Also a store entry changed since it was installed (`reason: store_corrupted`): remove it and install again |
+| `artifact_unlocked` | A pin has no build for this machine, or `artifacts = "required"` and a pin has no build for a listed platform. Drop the platform, pin another release, or use `best-effort` |
+| `lock_invalid` | `stack.lock` is malformed or inconsistent (a row that does not match what the catalog would lock for it); `compile --update` replaces it |
+| `store_failed` | A download, unpack or store write failed (network, disk space, permissions); safe to retry |
+| `store_refused` | An archive or its lock entry breaks a store rule (a path leaving the entry, two artifacts writing one file, a `bin` that is not a directory); nothing was installed |
 
 [All docs](../README.md)

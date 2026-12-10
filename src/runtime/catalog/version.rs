@@ -4,7 +4,7 @@
 //! version with a suffix (`1.2.0-rc.1`), which only ever means itself. A numeric request of
 //! three or more components names exactly that release. A shorter one is a prefix: the newest
 //! stable release (all-numeric components) whose components start with it, so Go's `1.20` is
-//! `1.20.14`, not the release once named `go1.20`. mise's selector forms (`prefix:`, `ref:`,
+//! `1.20.14`, not the release once named `go1.20`. The selector forms 0.1.x took (`prefix:`, `ref:`,
 //! `sub-1:`) and ranges are not version requests.
 
 use std::cmp::Ordering;

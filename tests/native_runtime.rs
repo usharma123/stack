@@ -1,9 +1,17 @@
 #![cfg(unix)]
 //! Stack's own runtime behind the session commands: `compile`,
 //! `inspect`, `install`, `env`, `exec`, `run`, `up` and `gc`, on the CLI and over MCP, from a
-//! version 4 lock and the store. Every command runs with a failing `mise` (and `pitchfork`)
-//! first on PATH, which logs any run; no test may leave a log or any of the default path's
-//! files. Artifacts come from a loopback HTTP fixture that counts what it serves.
+//! version 4 lock and the store. Every command runs with a failing sentinel for each program of
+//! the provider Stack 0.1.x ran first on PATH, which logs any run; no test may leave a log or
+//! any of that provider's files (see `support/retired.rs`). Artifacts come from a loopback HTTP fixture that counts what it serves.
+
+#[path = "support/retired.rs"]
+mod retired;
+
+/// A variable of the caller's, named with the retired provider's prefix.
+fn caller_mark() -> String {
+    format!("{}CALLER_MARK", retired::VARIABLE_PREFIXES[0])
+}
 
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -24,9 +32,6 @@ const SENTINEL: &str = "#!/bin/sh\nprintf '%s %s\\n' \"${0##*/}\" \"$*\" >> \"$N
 
 /// The one tool the fixture serves: `bin/demo`, which says it ran and with what.
 const DEMO: &str = "#!/bin/sh\necho \"demo-ran $*\"\n";
-
-/// Files only the default path writes.
-const DEFAULT_PATH_FILES: [&str; 5] = ["mise-version.json", "mise.first", ".mise-daemon-version", "mise.lock", "mise.toml"];
 
 /// The platform this machine's builds are locked under, and the names the generic artifact
 /// template gives it.
@@ -126,7 +131,7 @@ impl Fixture {
         for sub in ["bin", "app", "home", "state", "cache", "data"] {
             fs::create_dir_all(work.join(sub)).unwrap();
         }
-        for name in ["mise", "pitchfork"] {
+        for name in retired::PROGRAMS {
             write_exe(&work.join("bin").join(name), SENTINEL);
         }
         let (platform, go_os, go_arch) = host();
@@ -186,8 +191,9 @@ impl Fixture {
             .env("NATIVE_SENTINEL_LOG", work.join("sentinel.log"))
             .env("NATIVE_WORK", &work)
             .env("REVIEW_FIXTURE", &work)
-            // A provider variable of the caller's: Stack's own runtime neither strips nor reads it.
-            .env("MISE_CALLER_MARK", "kept");
+            // A variable of the caller's named like the retired provider's: Stack's own runtime
+            // neither strips nor reads it.
+            .env(caller_mark(), "kept");
         command
     }
 
@@ -271,24 +277,18 @@ impl Fixture {
         entries[0].with_file_name(format!(".lease-{name}"))
     }
 
-    /// No provider ran, and nothing of the default path's was written anywhere in the fixture.
+    /// No retired program ran, and none of the retired provider's files was written anywhere in
+    /// the fixture.
     fn assert_untouched(&self) {
         let log = fs::read_to_string(self.work().join("sentinel.log")).unwrap_or_default();
         assert!(log.is_empty(), "a provider ran: {log}");
         let mut found = Vec::new();
         walk(&self.work(), &mut |path| {
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
-            let s = path.to_string_lossy();
-            if DEFAULT_PATH_FILES.contains(&name.as_ref())
-                || name.ends_with(".provider-env.json")
-                || (name == "mise" && !path.starts_with(self.work().join("bin")))
-                || s.contains(".stack/provider-config")
-                || s.contains(".config/mise")
-            {
+            if retired::is_retired_file(path, &self.work().join("bin")) {
                 found.push(path.to_path_buf());
             }
         });
-        assert!(found.is_empty(), "the default path's files: {found:?}");
+        assert!(found.is_empty(), "the retired provider's files: {found:?}");
     }
 }
 
@@ -371,38 +371,44 @@ fn compile_and_inspect_use_the_version_4_lock_alone() {
     f.assert_untouched();
 }
 
-/// With `[skills] dir = ".config/mise"`, compile's cleanup of what Stack 0.1.x generated for its
-/// old provider removes that file alone (on the CLI and over MCP): the skills directory's live
+/// With the skills directory set to the old provider's configuration directory, compile's
+/// cleanup of what Stack 0.1.x generated for that provider removes that file alone (on the CLI and over MCP): the skills directory's live
 /// ignore file, which starts with the same header, stays as it is (never removed and written
 /// again), so does a `conf.d` the cleanup did not empty, and the warning names only what went.
 #[test]
 fn compile_keeps_the_skills_ignore_file_and_directories_it_did_not_empty() {
     use std::os::unix::fs::MetadataExt;
-    let f = Fixture::new("[skills]\ndir = \".config/mise\"\n");
+    let f = Fixture::new(&format!("[skills]\ndir = \"{}\"\n", retired::CONFIG_DIR));
     assert!(Command::new("git").args(["init", "-q"]).current_dir(f.app()).status().unwrap().success());
-    let mise = f.app().join(".config/mise");
-    fs::create_dir_all(mise.join("conf.d")).unwrap();
-    fs::write(mise.join(".stack-skills.json"), r#"{"version":1,"links":{},"pending":{}}"#).unwrap();
-    let ignore = mise.join(".gitignore");
+    let old = f.app().join(retired::CONFIG_DIR);
+    fs::create_dir_all(old.join("conf.d")).unwrap();
+    fs::write(old.join(".stack-skills.json"), r#"{"version":1,"links":{},"pending":{}}"#).unwrap();
+    let ignore = old.join(".gitignore");
     let live = "# Generated by stack: its generated files in this directory. Do not edit.\n/.gitignore\n/.stack-skills.json\n";
     fs::write(&ignore, live).unwrap();
     let identity = |p: &Path| fs::symlink_metadata(p).map(|m| (m.dev(), m.ino())).unwrap();
     let before = identity(&ignore);
-    let generated = "# Generated by stack from stack.lock [provider_lock]. Do not edit; run `stack compile`.\n[[tools.demo]]\nversion = \"1.0.0\"\n";
+    let generated = format!("{}\n[[tools.demo]]\nversion = \"1.0.0\"\n", retired::GENERATED_LOCK_HEADER);
     for route in ["cli", "mcp"] {
-        fs::write(mise.join("mise.lock"), generated).unwrap();
+        fs::write(old.join(retired::GENERATED_LOCK), &generated).unwrap();
         let report = match route {
             "cli" => f.ok(&["--json", "compile"]),
             _ => f.mcp(&[("stack_compile", json!({}))]).remove(0),
         };
-        assert!(!mise.join("mise.lock").exists(), "{route}: {report}");
+        assert!(!old.join(retired::GENERATED_LOCK).exists(), "{route}: {report}");
         assert_eq!(fs::read_to_string(&ignore).unwrap(), live, "{route}");
         assert_eq!(identity(&ignore), before, "{route}: the skills ignore file was removed and written again");
-        assert!(mise.join("conf.d").is_dir(), "{route}: a conf.d the cleanup did not empty was removed");
+        assert!(old.join("conf.d").is_dir(), "{route}: a conf.d the cleanup did not empty was removed");
         let warnings = report["data"]["warnings"].to_string();
-        assert!(warnings.contains("removed .config/mise/mise.lock,"), "{route}: {report}");
+        assert!(warnings.contains(&format!("removed {}/{},", retired::CONFIG_DIR, retired::GENERATED_LOCK)), "{route}: {report}");
         assert!(!warnings.contains(".gitignore"), "{route}: {report}");
     }
+}
+
+/// A lock of each version Stack 0.1.x wrote (1, 2 and 3), pinning `demo` 1.0.0.
+fn older_locks() -> [(u32, String); 3] {
+    let tool = "[[tool]]\nname = \"demo\"\nrequested = \"1.0.0\"\nresolved = \"1.0.0\"\n";
+    [(1, "version = 1\n".to_string()), (2, format!("version = 2\n{tool}")), (3, format!("version = 3\n{tool}\n[provider_lock]\nprovider = \"mise\"\n"))]
 }
 
 /// Every locked command refuses a version 1, 2 or 3 lock (what Stack 0.1.x wrote) with
@@ -411,8 +417,7 @@ fn compile_keeps_the_skills_ignore_file_and_directories_it_did_not_empty() {
 #[test]
 fn every_locked_command_refuses_an_older_lock_with_lock_outdated_on_both_routes() {
     let f = Fixture::new(TASKS);
-    let tool = "[[tool]]\nname = \"demo\"\nrequested = \"1.0.0\"\nresolved = \"1.0.0\"\n";
-    for (version, text) in [(1, "version = 1\n".to_string()), (2, format!("version = 2\n{tool}")), (3, format!("version = 3\n{tool}\n[provider_lock]\nprovider = \"mise\"\n"))] {
+    for (version, text) in older_locks() {
         fs::write(f.app().join("stack.lock"), &text).unwrap();
         let calls: [(&[&str], (&str, Value)); 7] = [
             (&["--json", "compile", "--locked"], ("stack_compile", json!({ "locked": true }))),
@@ -442,7 +447,7 @@ fn every_locked_command_refuses_an_older_lock_with_lock_outdated_on_both_routes(
     let current = fs::read_to_string(f.app().join("stack.lock")).unwrap();
     let listeners = f.up(&["web"]);
     let served = f.server.served();
-    for (version, text) in [(1, "version = 1\n".to_string()), (2, format!("version = 2\n{tool}")), (3, format!("version = 3\n{tool}\n[provider_lock]\nprovider = \"mise\"\n"))] {
+    for (version, text) in older_locks() {
         fs::write(f.app().join("stack.lock"), &text).unwrap();
         let calls: [(&[&str], (&str, Value)); 2] = [
             (&["--json", "restart", "web"], ("stack_restart", json!({ "services": ["web"] }))),
@@ -496,7 +501,8 @@ fn env_and_exec_need_the_tools_installed_unless_asked_to_install() {
     assert_eq!(env_error["code"], "tools_not_installed", "{env_error}");
     assert_eq!(f.server.served(), 0);
 
-    let ran = f.ok(&["--json", "exec", "--install", "--", "sh", "-c", "demo x; echo \"MARK=$MISE_CALLER_MARK\""]);
+    let script = format!("demo x; echo \"MARK=${}\"", caller_mark());
+    let ran = f.ok(&["--json", "exec", "--install", "--", "sh", "-c", &script]);
     let stdout = ran["data"]["stdout"].as_str().unwrap();
     assert!(stdout.contains("demo-ran x") && stdout.contains("MARK=kept"), "{ran}");
     assert_eq!(f.server.served(), 1);
@@ -628,7 +634,7 @@ fn a_session_of_stack_0_1_24_to_0_1_28_on_a_version_3_lock_is_stopped_by_down() 
     f.ok(&["--json", "compile"]);
     let listeners = f.up(&["web"]);
     // The record is what 0.1.24 to 0.1.28 wrote and read: Stack's supervisor, with the
-    // `pitchfork` field they require present and empty.
+    // retired supervisor's field they require present and empty.
     for record in session_records(&f) {
         let v: Value = serde_json::from_str(&fs::read_to_string(&record).unwrap()).unwrap();
         assert_eq!((v["provider"]["pitchfork"].clone(), v["provider"]["supervisor"].clone()), (json!(""), json!("stack")), "{}: {v}", record.display());
@@ -656,9 +662,9 @@ fn a_session_of_stack_0_1_24_to_0_1_28_on_a_version_3_lock_is_stopped_by_down() 
     f.assert_untouched();
 }
 
-/// A session Stack 0.1.23 or earlier started under Pitchfork is still read, and every command
-/// that would control it refuses with the same clear message on the CLI and over MCP: nothing
-/// is asked of Pitchfork and no program is run. `gc` keeps the record, even once the checkout is
+/// A session Stack 0.1.23 or earlier started under the retired supervisor is still read, and
+/// every command that would control it refuses with the same clear message on the CLI and over
+/// MCP: nothing is asked of that supervisor and no program is run. `gc` keeps the record, even once the checkout is
 /// gone.
 #[test]
 fn a_session_under_the_retired_supervisor_is_read_and_refused_and_its_record_kept() {
@@ -683,7 +689,8 @@ fn a_session_under_the_retired_supervisor_is_read_and_refused_and_its_record_kep
     // Refused first, before the lock is read: with a version 4 lock and with the version 3
     // lock the Stack that started it may have left.
     let current = fs::read_to_string(f.app().join("stack.lock")).unwrap();
-    let v3 = "version = 3\n[[tool]]\nname = \"demo\"\nrequested = \"1.0.0\"\nresolved = \"1.0.0\"\n\n[provider_lock]\nprovider = \"mise\"\n";
+    let [.., (_, v3)] = older_locks();
+    let v3 = v3.as_str();
     for ((cli, mcp), lock) in calls.iter().flat_map(|call| [(call, current.as_str()), (call, v3)]) {
         let (cli, mcp) = (*cli, mcp.clone());
         fs::write(f.app().join("stack.lock"), lock).unwrap();

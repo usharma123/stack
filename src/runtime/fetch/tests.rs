@@ -43,7 +43,7 @@ fn download_rejects_unsuccessful_status_codes_before_reading_the_body() {
     let fixture = OneShotFixture::spawn(
         b"HTTP/1.1 600 Fixture\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n".to_vec(),
     );
-    let err = download_with(&format!("http://{}/mise.tar.gz", fixture.addr), direct_download_config()).unwrap_err();
+    let err = download_with(&format!("http://{}/tool.tar.gz", fixture.addr), direct_download_config()).unwrap_err();
     drop(fixture);
     assert!(matches!(err, Error::Status(600)), "{err:?}");
     assert_eq!(err.to_string(), "http status: 600");
@@ -71,7 +71,7 @@ fn download_rejects_unsuccessful_status_codes_before_reading_the_body() {
             format!("HTTP/1.1 {status} Fixture\r\n{length}Connection: close\r\n\r\n").into_bytes();
         response.extend_from_slice(body);
         let fixture = OneShotFixture::spawn(response);
-        let result = download_with(&format!("http://{}/mise.tar.gz", fixture.addr), direct_download_config());
+        let result = download_with(&format!("http://{}/tool.tar.gz", fixture.addr), direct_download_config());
         drop(fixture);
         if expected_ok {
             assert_eq!(result.unwrap(), body);
@@ -88,10 +88,10 @@ fn download_rejects_unsuccessful_status_codes_before_reading_the_body() {
         b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-1023/4096\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n".to_vec(),
     );
     let redirect = OneShotFixture::spawn(
-        format!("HTTP/1.1 302 Found\r\nLocation: http://{}/mise.tar.gz\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", target.addr)
+        format!("HTTP/1.1 302 Found\r\nLocation: http://{}/tool.tar.gz\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", target.addr)
             .into_bytes(),
     );
-    let result = download_with(&format!("http://{}/mise.tar.gz", redirect.addr), direct_download_config());
+    let result = download_with(&format!("http://{}/tool.tar.gz", redirect.addr), direct_download_config());
     drop(redirect);
     drop(target);
     let err = result.unwrap_err();
@@ -126,7 +126,7 @@ fn download_omits_malformed_redirect_location() {
     for &(label, response, hidden) in cases {
         let fixture = OneShotFixture::spawn(response.to_vec());
         let err = download_with(
-            &format!("http://{}/mise.tar.gz", fixture.addr),
+            &format!("http://{}/tool.tar.gz", fixture.addr),
             direct_download_config(),
         )
         .unwrap_err();
@@ -182,7 +182,7 @@ fn download_follows_a_redirect_without_reading_its_body() {
         .timeout_global(Some(std::time::Duration::from_secs(20)))
         .proxy(None)
         .build();
-    let result = download_with(&format!("http://{}/mise.tar.gz", redirect.addr), config);
+    let result = download_with(&format!("http://{}/tool.tar.gz", redirect.addr), config);
     assert_eq!(redirect.served(), 1);
     drop(redirect);
     drop(target);
@@ -198,7 +198,7 @@ fn download_stops_after_five_redirects() {
         );
         let _ = stream.write_all(head.as_bytes());
     });
-    let err = download_with(&format!("http://{}/mise.tar.gz", fixture.addr), direct_download_config()).unwrap_err();
+    let err = download_with(&format!("http://{}/tool.tar.gz", fixture.addr), direct_download_config()).unwrap_err();
     let served = fixture.served();
     drop(fixture);
     assert_eq!(served, 1 + MAX_REDIRECTS as usize, "{err:?}");
@@ -235,7 +235,7 @@ fn one_deadline_covers_every_redirect_hop() {
         let _ = stream.write_all(response.as_bytes());
     });
     let config = ureq::Agent::config_builder().timeout_global(Some(TIMEOUT)).proxy(None).build();
-    let result = download_with(&format!("http://{}/mise.tar.gz", fixture.addr), config);
+    let result = download_with(&format!("http://{}/tool.tar.gz", fixture.addr), config);
     let served = fixture.served();
     drop(fixture);
     let err = result.unwrap_err();
@@ -303,14 +303,14 @@ fn production_downloads_refuse_a_redirect_to_plain_http_before_requesting_it() {
     let plain = RedirectFixture::spawn(|_, mut stream, _| {
         let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\npayload");
     });
-    let location = format!("http://{}/mise.tar.gz?X-Amz-Signature=secret-signature", plain.addr);
+    let location = format!("http://{}/tool.tar.gz?X-Amz-Signature=secret-signature", plain.addr);
     let https = RedirectFixture::spawn(move |_, mut stream, _| {
         let head = format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         let _ = stream.write_all(head.as_bytes());
     });
     let config = config(DOWNLOAD_TIMEOUT).proxy(None).build();
     assert!(config.https_only());
-    let result = download_through(&format!("https://{}/mise.tar.gz", https.addr), config, pretend_https());
+    let result = download_through(&format!("https://{}/tool.tar.gz", https.addr), config, pretend_https());
     let (redirected, requested) = (https.served(), plain.served());
     drop(https);
     drop(plain);
@@ -333,7 +333,7 @@ fn download_succeeds_at_exactly_five_redirects() {
         };
         let _ = stream.write_all(response.as_bytes());
     });
-    let result = download_with(&format!("http://{}/mise.tar.gz", fixture.addr), direct_download_config());
+    let result = download_with(&format!("http://{}/tool.tar.gz", fixture.addr), direct_download_config());
     let served = fixture.served();
     drop(fixture);
     assert_eq!(result.unwrap(), b"payload");
@@ -342,7 +342,7 @@ fn download_succeeds_at_exactly_five_redirects() {
 
 #[test]
 fn redirect_targets_refuse_dot_segments_however_they_are_spelled() {
-    let from = url::Url::parse("https://example.invalid/releases/mise.tar.gz").unwrap();
+    let from = url::Url::parse("https://example.invalid/releases/tool.tar.gz").unwrap();
     for location in [
         "./asset",
         "../asset",
@@ -399,8 +399,8 @@ fn download_through_connect_proxy_bounds_stalled_reply_and_succeeds_with_tunnel(
     // 1. A proxy that accepts CONNECT and stalls before completing the CONNECT reply must
     // fail on the connect deadline for both HTTP and HTTPS targets.
     for url in [
-        "http://example.invalid/mise.tar.gz",
-        "https://example.invalid/mise.tar.gz",
+        "http://example.invalid/tool.tar.gz",
+        "https://example.invalid/tool.tar.gz",
     ] {
         let fixture = ProxyFixture::spawn(move |mut stream, stop_rx| {
             if let Ok(clone) = stream.try_clone() {
@@ -485,7 +485,7 @@ fn download_through_connect_proxy_bounds_stalled_reply_and_succeeds_with_tunnel(
         .max_redirects(5)
         .proxy(Some(ureq::Proxy::new(&format!("http://{}", fixture.addr)).unwrap()))
         .build();
-    let result = download_with("http://example.invalid/mise.tar.gz", config);
+    let result = download_with("http://example.invalid/tool.tar.gz", config);
     drop(fixture);
 
     assert_eq!(result.unwrap(), b"payload");

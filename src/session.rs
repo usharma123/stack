@@ -9,7 +9,6 @@ use crate::error::{io_error, Result, StackError};
 use crate::hash::sha256_hex;
 use crate::compose::{Composed, Entry};
 use crate::manifest::{Service, Task};
-use crate::artifacts;
 use crate::ports;
 use crate::project::{self, Options, Report};
 use crate::supervisor::{self, DaemonStatus};
@@ -153,8 +152,8 @@ pub struct ProviderRecord {
     // TEMPORARY: read-only, removed in 0.3.0 with the refusal of records this old.
     /// The retired supervisor's binary (sessions of Stack 0.1.23 and earlier); empty for Stack's
     /// own supervisor, and still written empty because 0.1.24 to 0.1.28 require the field.
-    #[serde(default, with = "crate::state::required_path")]
-    pub pitchfork: Option<PathBuf>,
+    #[serde(default, rename = "pitchfork", with = "crate::state::required_path")]
+    pub retired_binary: Option<PathBuf>,
     /// Stack's supervisor directory, or the retired supervisor's state directory.
     pub state_dir: PathBuf,
     /// `stack` for Stack's own supervisor.
@@ -164,12 +163,12 @@ pub struct ProviderRecord {
 
 impl ProviderRecord {
     pub fn native(dir: PathBuf) -> Self {
-        Self { pitchfork: None, state_dir: dir, supervisor: Some("stack".into()) }
+        Self { retired_binary: None, state_dir: dir, supervisor: Some("stack".into()) }
     }
 
     /// The retired supervisor's binary, for a session Stack 0.1.23 or earlier started.
     pub fn legacy(&self) -> Option<&Path> {
-        self.pitchfork.as_deref()
+        self.retired_binary.as_deref()
     }
 }
 
@@ -986,7 +985,7 @@ fn recorded_data_dir(ctx: &Ctx, service: &str) -> Option<PathBuf> {
     read_json::<Session>(&ctx.index_file()).ok().and_then(|s| s.services.get(service).and_then(|r| r.data_dir.clone())).map(PathBuf::from)
 }
 
-/// Whether `dir`, wherever its links lead, is inside the old provider's state directory: both
+/// Whether `dir`, wherever its links lead, is inside 0.1.x's preset state directory: both
 /// are compared as their canonical paths (see [`canonical`]), never as spelled.
 fn in_legacy_state(dir: &Path) -> bool {
     supervisor::mise_state_dir().is_some_and(|state| canonical(dir).starts_with(canonical(&state)))
@@ -1147,9 +1146,9 @@ fn recorded_exits(dir: &Path, services: &[&str]) -> supervisor::State {
     }
 }
 
-/// How the supervisor runs each service of `report`, with `env` (the provider's environment for
-/// this checkout) over what this command inherited, the preset's own variables and the
-/// checkout's token and the service's `$PORT` (a project's `[env]` value wins, as under mise).
+/// How the supervisor runs each service of `report`, with `env` (this checkout's environment)
+/// over what this command inherited, the preset's own variables and the checkout's token and
+/// the service's `$PORT` (a project's `[env]` value wins).
 /// On the native runtime `native` is the environment's entries: a preset service's own release
 /// goes first on its `PATH`, and each service names the entries on its `PATH` for the
 /// supervisor to lease while it runs.
@@ -1221,7 +1220,7 @@ fn service_specs(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, nat
 /// with it: Stack's own (its state). Data an older Stack recorded under its retired supervisor
 /// is never confirmed stopped: that supervisor is not asked, and no program is run.
 pub(crate) fn service_stopped(supervisor: &crate::datadirs::Supervisor) -> std::result::Result<(), String> {
-    match &supervisor.pitchfork {
+    match &supervisor.retired_binary {
         None => {
             let state = supervisor::state_lossy(&supervisor.state_dir);
             if let Some((i, p)) = state.services.get(&supervisor.id).and_then(|i| i.live().map(|p| (i, p))) {
@@ -1909,8 +1908,8 @@ pub(crate) fn data_marker(dir: &Path) -> PathBuf {
     dir.with_file_name(name)
 }
 
-/// Make the data directories of the services about to start this checkout's. mise keeps a
-/// preset's data under a directory keyed by the project's path alone, so a checkout deleted
+/// Make the data directories of the services about to start this checkout's. A preset's data
+/// directory is keyed by the project's path alone, so a checkout deleted
 /// and recreated at the same path would find its predecessor's databases. Data marked for
 /// another checkout is moved aside, never deleted, to `<dir>.replaced-<unix time>` with its
 /// marker, and reported; this checkout then starts with empty data. Data of this checkout stays.
@@ -1953,7 +1952,7 @@ fn claim_each(
         let marker = data_marker(&dir);
         let owner = data_owner(&dir);
         // Where this checkout's data is, so `gc` can find it once the checkout is deleted.
-        let supervisor = provider.map(|p| crate::datadirs::Supervisor { pitchfork: p.pitchfork.clone(), state_dir: p.state_dir.clone(), id: daemon.id.clone().unwrap_or_else(|| daemon.name.clone()) });
+        let supervisor = provider.map(|p| crate::datadirs::Supervisor { retired_binary: p.retired_binary.clone(), state_dir: p.state_dir.clone(), id: daemon.id.clone().unwrap_or_else(|| daemon.name.clone()) });
         let (location, identity) = crate::datadirs::locate(&dir);
         let entry = crate::datadirs::Entry {
             project: ctx.root.clone(),
@@ -2062,8 +2061,8 @@ fn start_wave(ctx: &Ctx, report: &Report, names: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// The environment [`service_specs`] runs services with: the provider's ([`provider_env`]), and
-/// on the native runtime the leased entries it was composed from ([`native::service_environment`]).
+/// The environment [`service_specs`] runs services with ([`checkout_env`]), and the leased
+/// entries it was composed from ([`native::service_environment`]).
 fn service_env(ctx: &Ctx, report: &Report) -> Result<(IndexMap<String, String>, Option<native::ServiceEnv>)> {
     let native = native::service_environment(ctx, report)?;
     Ok((native.env.clone(), Some(native)))
@@ -2200,7 +2199,7 @@ fn run_setups(ctx: &Ctx, report: &Report, names: &[String]) -> Result<()> {
     if wanted.is_empty() {
         return Ok(());
     }
-    let env = provider_env(ctx, report)?;
+    let env = checkout_env(ctx, report)?;
     for (name, setup) in wanted {
         let mut sh = Command::new("sh");
         sh.args(["-c", setup]).current_dir(&ctx.root);
@@ -2267,7 +2266,7 @@ fn prerequisites_ready(ctx: &Ctx, report: &Report, starting: &[String], names: &
     if outside.is_empty() {
         return Ok(());
     }
-    let (env, statuses) = (provider_env(ctx, report)?, listing(ctx, report));
+    let (env, statuses) = (checkout_env(ctx, report)?, listing(ctx, report));
     let mut unready = Vec::new();
     for name in &outside {
         let Some(entry) = report.stack.services.get(name) else { continue };
@@ -2350,7 +2349,7 @@ fn stop_and_wait(ctx: &Ctx, names: &[String], session: Option<&Session>) -> Resu
 fn await_readiness(ctx: &Ctx, report: &Report, names: &[String]) -> Result<()> {
     let window = Instant::now() + READY_TIMEOUT;
     let timings = Timings::new("start_watch");
-    let env = provider_env(ctx, report)?;
+    let env = checkout_env(ctx, report)?;
     let mut seen: Option<Vec<DaemonStatus>> = None;
     let mut pause = Pause::new();
     loop {
@@ -2490,7 +2489,7 @@ fn startup_timed_out(mut error: StackError, command: &str, timeout: Duration) ->
 /// when every declared check passes or none is declared.
 fn with_readiness(ctx: &Ctx, report: &Report, names: &[String], error: StackError) -> StackError {
     let _grace = crate::process::grace_scope(READINESS_GRACE);
-    let Ok(env) = provider_env(ctx, report) else { return error };
+    let Ok(env) = checkout_env(ctx, report) else { return error };
     let failing: Vec<Value> = names.iter().filter_map(|name| ready_failure(ctx, report, &env, name)).collect();
     if failing.is_empty() {
         return error;
@@ -2581,7 +2580,7 @@ fn verify_until_ready(
     let timings = Timings::new(timings);
     let names: Vec<String> = report.stack.services.keys().cloned().collect();
     // The environment is the provider's for this configuration: asked once.
-    let env = provider_env(ctx, report).map_err(|e| ("verify", e))?;
+    let env = checkout_env(ctx, report).map_err(|e| ("verify", e))?;
     let mut seen: Option<Vec<DaemonStatus>> = None;
     // Each service's last real check: a service the supervisor still reports starting is not
     // checked (it cannot pass), one that passed is kept (a service that exits after is caught
@@ -2769,7 +2768,7 @@ fn restart_within(ctx: &Ctx, services: &[String], changed_only: bool) -> Result<
             })
             .collect();
         if names.is_empty() {
-            let (env, statuses) = (provider_env(ctx, &report)?, listing(ctx, &report));
+            let (env, statuses) = (checkout_env(ctx, &report)?, listing(ctx, &report));
             let checks = verify_session(ctx, &report, &env, &statuses, Some(&session), &Timings::new("restart"));
             steps.ok("changed", json!([]));
             return Ok(RestartReport { session, restarted: Vec::new(), checks, steps: steps.0 });
@@ -4124,10 +4123,6 @@ pub struct StatusReport {
     /// checkout's services, and `stack down` here stops it too.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub other_checkout: Vec<String>,
-    /// Artifact coverage of the locked releases on this machine's platform. Read from
-    /// stack.lock; nothing is fetched.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub artifacts: Option<artifacts::PlatformSummary>,
     /// Init state of each service, when any declares init tasks (see `init_tasks`).
     #[serde(skip_serializing_if = "IndexMap::is_empty")]
     pub init: IndexMap<String, crate::init_tasks::InitState>,
@@ -4175,10 +4170,10 @@ fn status_with(ctx: &Ctx, renew: bool) -> Result<StatusReport> {
     let report = ctx.compile(false).map_err(|e| older_lock_with_session(e, session.as_ref()))?;
     let checks = if report.stack.services.is_empty() {
         Vec::new()
-    } else if !has_provider_config(ctx, &report, session.is_some())? {
+    } else if !has_compiled_output(ctx, &report, session.is_some())? {
         not_launched(&report)
     } else {
-        let (env, statuses) = (provider_env(ctx, &report)?, observed(ctx, &report, session.as_ref()));
+        let (env, statuses) = (checkout_env(ctx, &report)?, observed(ctx, &report, session.as_ref()));
         verify_session(
             ctx,
             &report,
@@ -4191,7 +4186,6 @@ fn status_with(ctx: &Ctx, renew: bool) -> Result<StatusReport> {
     let stale = session
         .as_ref()
         .is_some_and(|s| !same_config(s, ctx, &report));
-    let artifacts = (!report.pins().is_empty()).then(|| report.current_artifacts());
     // Services of an expired lease still answer, but the next `gc` or `up` stops them: not
     // something to rely on, so not healthy.
     let lease_expired = session
@@ -4241,7 +4235,6 @@ fn status_with(ctx: &Ctx, renew: bool) -> Result<StatusReport> {
         commands,
         commands_error,
         init,
-        artifacts,
         healthy: !stale && lease_expired.is_none() && checks.iter().all(|c| c.ready),
         stale,
         lease: LeaseSummary::of(session.as_ref().and_then(|s| s.lease.as_ref())),
@@ -4322,11 +4315,10 @@ fn other_checkout(state: &supervisor::State) -> Vec<String> {
     lines
 }
 
-/// Whether the provider can be asked about this checkout. A fresh checkout (a committed
-/// stack.lock, no generated config yet) cannot be: an unconfigured `mise daemons` blames its own
-/// settings. Without a launch record either, nothing was started from here. With one, the
-/// derived config is only missing (deleted, say) and is written again from stack.lock.
-fn has_provider_config(ctx: &Ctx, report: &Report, launched: bool) -> Result<bool> {
+/// Whether this checkout's services can be observed: its compile output exists. Without it and
+/// without a launch record, nothing was started from here. With a launch record, the output is
+/// only missing (deleted, say) and is written again.
+fn has_compiled_output(ctx: &Ctx, report: &Report, launched: bool) -> Result<bool> {
     if report.output.exists() {
         return Ok(true);
     }
@@ -4706,7 +4698,7 @@ fn percent_encode(bytes: &[u8]) -> String {
 
 /// This checkout's environment, composed from its leased store entries (see
 /// [`native::environment`]).
-fn provider_env(ctx: &Ctx, report: &Report) -> Result<IndexMap<String, String>> {
+fn checkout_env(ctx: &Ctx, report: &Report) -> Result<IndexMap<String, String>> {
     native::environment(ctx, report)
 }
 
@@ -4752,8 +4744,7 @@ pub fn plan_env(ctx: &Ctx) -> Result<ExecPlan> {
 /// installed under the lock, against the stack.lock that compile validated (see
 /// [`install_task_tools`]), before any grant resolves. The plan runs the body, env, tool pins
 /// and grant it was planned with, whatever is compiled while it waits or runs. What the task
-/// itself reads is its own: its environment names the project's mise configuration, so a task
-/// that runs `mise exec` or `mise env` reads that configuration as it is then.
+/// itself reads is its own: a file of the project it opens is read as it is then.
 pub fn plan_task(ctx: &Ctx, name: &str, args: &[String], captured: bool) -> Result<ExecPlan> {
     plan(ctx, Target::Task { name, args, captured })
 }
@@ -5296,7 +5287,7 @@ fn gc_locked(state: &Path, path: &Path) -> Result<Option<GcEntry>> {
 
 /// What a deleted checkout leaves once no session record of it is left (after `down`, or once
 /// GC confirmed its services stopped): its port reservations, released here, and its services'
-/// data, which mise keeps under its own state directory and nothing else removes. Data is
+/// data, which nothing else removes. Data is
 /// reported, and removed only with `remove_data`, and only data `up` recorded for that checkout
 /// (see [`crate::datadirs`]) whose marker still names it, while no process carrying the
 /// checkout's token runs. A checkout whose session record is kept (`gc_incomplete`), and a
@@ -6440,9 +6431,9 @@ pub fn stale_session(ctx: &Ctx, report: &Report) -> Option<String> {
 /// of it: they change what `stack run` runs, never a service. A session recorded by an earlier
 /// release, whose digest included the tasks, still counts while nothing else changed.
 ///
-/// The lock counts without what is the provider's alone (the Pitchfork pin Stack 0.1.23 and
-/// earlier added, see `project::without_provider_pitchfork`) and without who last wrote it, so
-/// `stack compile` dropping that pin leaves a running session current. Records whose digest
+/// The lock counts without what is the old supervisor's alone (the pin Stack 0.1.23 and earlier
+/// added for it) and without who last wrote it, so `stack compile` dropping that pin leaves a
+/// running session current. Records whose digest
 /// was taken over the lock file as it was (before this) are accepted too.
 fn same_config(session: &Session, ctx: &Ctx, report: &Report) -> bool {
     [(false, true), (true, true), (false, false), (true, false)]
@@ -6843,7 +6834,6 @@ mod tests {
                 skills: None,
                 provider_skills: None,
                 skills_dir: None,
-                lock: None,
                 artifact_policy: Default::default(),
                 default_ttl_secs: None,
                 native_lock: None,
@@ -7605,7 +7595,7 @@ mod tests {
         // SpiceDB's preshared key is a credential, not an address: never listed.
         let spicedb = endpoints("authz", &preset("spicedb"), 41004, &env);
         assert_eq!(spicedb.keys().collect::<Vec<_>>(), ["SPICEDB_ENDPOINT", "SPICEDB_HTTP_PORT", "SPICEDB_METRICS_PORT"]);
-        assert!(!spicedb.values().any(|v| v.contains("mise-dev-key")), "{spicedb:?}");
+        assert!(!spicedb.values().any(|v| v.contains("-dev-key")), "{spicedb:?}");
         let custom = Service { run: Some("serve".into()), ..Service::default() };
         assert_eq!(
             pairs(endpoints("api-gw", &custom, 41005, &env)),
@@ -8126,8 +8116,8 @@ mod tests {
 mod native_records {
     use super::*;
 
-    /// A session or data record Stack's own supervisor wrote still has the `pitchfork` field
-    /// older releases require (empty, naming nothing), and reads back as Stack's.
+    /// A session or data record Stack's own supervisor wrote still has the retired supervisor's
+    /// field older releases require (empty, naming nothing), and reads back as Stack's.
     #[test]
     fn records_of_stacks_supervisor_stay_readable_by_older_releases() {
         let native = ProviderRecord::native("/s/supervisors/abc".into());
@@ -8138,7 +8128,7 @@ mod native_records {
         assert!(back.legacy().is_none());
         let old: ProviderRecord = serde_json::from_value(serde_json::json!({ "pitchfork": "/pf", "state_dir": "/st" })).unwrap();
         assert_eq!(old.legacy(), Some(Path::new("/pf")));
-        let data = crate::datadirs::Supervisor { pitchfork: None, state_dir: "/d".into(), id: "db".into() };
+        let data = crate::datadirs::Supervisor { retired_binary: None, state_dir: "/d".into(), id: "db".into() };
         assert_eq!(serde_json::to_value(&data).unwrap()["pitchfork"], "");
     }
 
@@ -8412,7 +8402,7 @@ mod native_records {
             service: "pg".into(),
             dir: dir.clone(),
             checkout: "t-mount".into(),
-            supervisor: Some(crate::datadirs::Supervisor { pitchfork: None, state_dir: sup, id: "pg".into() }),
+            supervisor: Some(crate::datadirs::Supervisor { retired_binary: None, state_dir: sup, id: "pg".into() }),
             location,
             identity,
             project_at: Default::default(),
@@ -8470,7 +8460,7 @@ mod native_records {
             token: None,
         };
         fs::write(dir.path().join("state.json"), serde_json::to_vec(&state).unwrap()).unwrap();
-        let record = crate::datadirs::Supervisor { pitchfork: None, state_dir: dir.path().into(), id: "db".into() };
+        let record = crate::datadirs::Supervisor { retired_binary: None, state_dir: dir.path().into(), id: "db".into() };
         assert!(service_stopped(&record).unwrap_err().contains("reports db running"));
         // Nothing of the checkout still runs: confirmed stopped.
         let empty = tempfile::tempdir().unwrap();
@@ -8557,7 +8547,7 @@ mod native_records {
             fs::write(dir.join("rows"), b"keep").unwrap();
             fs::write(data_marker(&dir), json!({ "checkout": "t-unread" }).to_string()).unwrap();
             let (location, identity) = crate::datadirs::locate(&dir);
-            let record = crate::datadirs::Supervisor { pitchfork: None, state_dir: sup.clone(), id: "pg".into() };
+            let record = crate::datadirs::Supervisor { retired_binary: None, state_dir: sup.clone(), id: "pg".into() };
             let why = service_stopped(&record).unwrap_err();
             assert!(why.contains("could not be confirmed stopped") && why.contains("cannot be read"), "{kind}: {why}");
             let entry = crate::datadirs::Entry {

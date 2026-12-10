@@ -1,31 +1,72 @@
 # EXTERNAL-COMPETITOR-ARM: mise - baseline comparison only; not used by Stack
 """The `existing` arm: a project's own `mise.toml` plus `dev.py`, the matched control for Stack.
 
-Everything the benchmark knows about this arm's mise setup lives here and in `dev.py`. The
-Stack arm (`bench/arms.py`) imports only the names it needs to keep the two arms matched.
+Everything the benchmark knows about this arm's mise setup lives here and in `dev.py`: its
+config file, its environment isolation, its global state and where it keeps installs. The
+shared harness (`bench/arms.py`, `bench/run.py`) and the tests reach this arm only through the
+neutral names below, so mise is named nowhere else in `bench/`.
 Nothing in this module is copied into an agent's workspace; `dev.py` is, without its marker line.
 """
 import json
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import uuid
 
 HERE = Path(__file__).resolve().parent
 MARKER = b'# EXTERNAL-COMPETITOR-ARM:'
 
-# The mise backends Stack 0.1.22's postgres and redis presets lock these versions to
-# (provider_lock in stack.lock). The existing arm installs the same artifacts directly.
-NATIVE_BACKENDS = {'postgres': 'conda:postgresql', 'redis': 'conda:redis-server'}
+# The program this arm drives, and the project's tool config as the agent sees it.
+TOOL = 'mise'
+CONFIG_NAME = 'mise.toml'
+
+# The mise backend and version this arm installs for each service. PostgreSQL is the same
+# release Stack's preset runs (17.12). Stack's redis preset runs Valkey 8.1, which conda-forge
+# does not publish, so this arm keeps Redis 7.4.7: the same protocol and client commands, not
+# the same server build. Tool versions come from the shared pins.
+SERVICE_BACKENDS = {'postgres': ('conda:postgresql', '17.12'), 'redis': ('conda:redis-server', '7.4.7')}
 
 # Files the grader always takes from the benchmark for this arm, never from a submission.
-PROTECTED = {'mise.toml', 'mise.lock', 'dev.py', '.dev.json'}
+PROTECTED = {CONFIG_NAME, 'mise.lock', 'dev.py', '.dev.json'}
+
+# Environment variables this arm's tool reads from the caller: dropped from the inherited
+# environment, then set to per-trial stores by `isolated_env`.
+ENV_PREFIXES = ('MISE_', '__MISE')
+
+# The user's own mise config and state, hashed before and after a run (`arms.globals_snapshot`).
+GLOBAL_ROOTS = ['.config/mise']
+GLOBAL_LISTINGS = ['.local/share/mise/installs', '.local/state/mise']
 
 
-def mise_toml(spec, pins):
+def tool_config(spec, pins):
     lines = ['[tools]'] + [f'{tool} = "{pins[tool]}"' for tool in spec['tools']]
-    lines += [f'"{NATIVE_BACKENDS[service]}" = "{pins[service]}"' for service in spec['services']]
+    lines += [f'"{SERVICE_BACKENDS[service][0]}" = "{SERVICE_BACKENDS[service][1]}"' for service in spec['services']]
     return '\n'.join(lines) + '\n'
+
+
+def isolated_env(root, cache=None):
+    """mise's stores under the trial's `root`; with `cache`, downloads and installs shared
+    between trials. Both arms run with it; Stack reads none of these variables."""
+    env = {'MISE_DATA_DIR': str(root / 'mise/data'), 'MISE_CACHE_DIR': str(root / 'mise/cache'),
+           'MISE_STATE_DIR': str(root / 'mise/state'), 'MISE_CONFIG_DIR': str(root / 'mise/config'),
+           'MISE_GLOBAL_CONFIG_FILE': str(root / 'mise/config/config.toml'),
+           'MISE_SYSTEM_CONFIG_FILE': str(root / 'mise/config/system.toml'), 'MISE_YES': '1'}
+    if cache:
+        env.update(MISE_DATA_DIR=str(cache / 'mise-data'), MISE_CACHE_DIR=str(cache / 'mise-cache'))
+    return env
+
+
+def tool_info(env):
+    """Where this arm's program is on `env`'s PATH and the version it reports; path None when absent."""
+    path = shutil.which(TOOL, path=env.get('PATH'))
+    version = None
+    if path:
+        try:
+            version = subprocess.run([path, '--version'], env=env, capture_output=True, text=True, timeout=60).stdout.strip() or None
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return {'name': TOOL, 'path': path, 'version': version}
 
 
 def dev_py(source=HERE / 'dev.py'):
@@ -55,7 +96,7 @@ def readme_body(project, spec):
 
 
 def prepare(project, spec, pins, workspace):
-    (workspace / 'mise.toml').write_text(mise_toml(spec, pins))
+    (workspace / CONFIG_NAME).write_text(tool_config(spec, pins))
     target = workspace / 'dev.py'
     target.write_bytes(dev_py())
     shutil.copystat(HERE / 'dev.py', target)  # what the earlier copy2() preserved
