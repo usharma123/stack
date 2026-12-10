@@ -1752,9 +1752,10 @@ extern "C" fn on_signal(signal: libc::c_int) {
 /// How long the supervisor may run services without publishing their record before it stops
 /// them: nothing may run that no record names.
 const PUBLISH_BOUND: Duration = Duration::from_secs(5);
-/// How long shutdown waits for service log pumps and writers to flush after every service has
-/// exited; bounded so an escaped descendant holding stdout open cannot hang shutdown.
-const LOG_DRAIN_BOUND: Duration = Duration::from_millis(500);
+/// How long shutdown waits, in all, for the service log writers to finish after every service
+/// has exited: comfortably above the slowest single write (the debug-build delay hook tests use),
+/// and bounded so an escaped descendant holding stdout open cannot hang shutdown.
+const LOG_DRAIN_BOUND: Duration = Duration::from_secs(2);
 /// Readiness is checked this often at first, then less often (up to [`READY_INTERVAL_MAX`]) for
 /// a service still not ready after [`READY_PATIENCE`].
 const READY_INTERVAL: Duration = Duration::from_millis(10);
@@ -1931,6 +1932,8 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
     let mut unpublished: Option<Instant> = None;
     let mut forced = false;
     let mut first = true;
+    // The deadline for the output of what a stop in progress reaps (see the exits below).
+    let mut stop_output_until: Option<Instant> = None;
     loop {
         let woken = drain(wake_read) || first;
         first = false;
@@ -1950,21 +1953,33 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
         // Exits first, so a stop or start below sees them. A leader that exited is killed with
         // its group while it is still unreaped, and only then reaped.
         let exited: Vec<String> = live.iter().filter(|(_, l)| has_exited(l.process.pid)).map(|(n, _)| n.clone()).collect();
-        // A service that ended on its own (one that failed to start, say) has its output in
-        // the log before its exit is in the state, so whoever reads the exit reads why with it.
-        // Reaping killed its group, so its output is closed unless a process of another session
-        // holds it: the exits reaped together share one bounded wait, and while anything is
-        // being stopped (a shutdown included) none is waited for, so no stop runs past its
-        // deadline on a pipe a surviving process holds. The writers are drained before the
-        // supervisor exits.
+        // A service's output is in its log before its exit is in the state, so whoever reads the
+        // exit reads why with it (why it failed to start, what it said when asked to stop).
+        // Reaping kills its group, so its output is closed unless a process of another session
+        // holds it. Every exit of this pass is reaped first, then all their output is waited for
+        // against one deadline: each whose output ended by then is complete, and one held open
+        // costs the others nothing. While anything is being stopped (a shutdown included) that
+        // deadline is the stop's own, set at its first exit, so a stop is held up by at most
+        // [`OUTPUT_WRITTEN_WAIT`] in all, however many services it stops.
         let stopping = shutting || live.values().any(|l| l.stopping.is_some());
-        let output_until = now + OUTPUT_WRITTEN_WAIT;
-        for name in exited {
-            let l = live.shift_remove(&name).expect("listed");
-            let how = finish(l.process.pid);
-            if !stopping {
-                let _ = l.output.recv_timeout(output_until.saturating_duration_since(Instant::now()));
+        if !stopping {
+            stop_output_until = None;
+        }
+        let reaped: Vec<(String, Live, String)> = exited
+            .into_iter()
+            .map(|name| {
+                let l = live.shift_remove(&name).expect("listed");
+                let how = finish(l.process.pid);
+                (name, l, how)
+            })
+            .collect();
+        if !reaped.is_empty() {
+            let until = if stopping { *stop_output_until.get_or_insert(now + OUTPUT_WRITTEN_WAIT) } else { now + OUTPUT_WRITTEN_WAIT };
+            for (_, l, _) in &reaped {
+                let _ = l.output.recv_timeout(until.saturating_duration_since(Instant::now()));
             }
+        }
+        for (name, l, how) in reaped {
             let was_stopping = l.stopping.is_some();
             orphan_probes.extend(l.probe.map(|(pid, _)| pid));
             let retries = spec.services.get(&name).map_or(0, |s| s.retries);
@@ -2440,9 +2455,9 @@ impl PartialEq for Written {
 
 impl Eq for Written {}
 
-/// How long the supervisor waits, once service processes that ended on their own are reaped,
-/// for the log to hold their output before it records how they ended: once for all reaped
-/// together, and not at all while a stop is in progress (see [`supervise`]). A command that
+/// How long the supervisor waits, once service processes are reaped, for the log to hold their
+/// output before it records how they ended: once for all reaped together, and once for a whole
+/// stop (see [`supervise`]). A command that
 /// finds the exit recorded then reads the output with it (`stack up`'s report of a service that
 /// exited at once). Bounded, because a process the service started in a session of its own can
 /// keep the output open.
