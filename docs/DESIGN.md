@@ -383,7 +383,7 @@ disk references, unused for 14 days, whose lease and lock it can take without wa
     (`stack-pg-template-4`: a template recorded under another is rebuilt, and removed by `stack
     gc`). No key is made, and `initdb` runs, when the share directory or the `plpgsql` module is
     not found, a link dangles or loops, a PATH entry before `initdb` is empty or relative, an
-    install entry changed in the last 2 seconds, or (Linux) no system C library is found or one
+    install has an unsettled change (see below), or (Linux) no system C library is found or one
     of those library directories exists but cannot be listed, a value of `LC_ALL`, `LC_COLLATE`,
     `LC_CTYPE`, `LC_MESSAGES`, `LC_MONETARY`, `LC_NUMERIC`, `LC_TIME` or `LANG` holds a `/`
     (glibc looks for that locale below its locale directory), or `LOCPATH`, `LOCALE_ARCHIVE` or
@@ -401,9 +401,12 @@ disk references, unused for 14 days, whose lease and lock it can take without wa
     has a verified layout by running that service's own `stack __preset postgres ... warm`
     with the argv, environment and working directory `up` gives the supervisor for it (the same
     `service_specs`), so the version probe, the key and `initdb` see exactly what that start's
-    would (`pgtemplate::warm`). An install entry changed in the last 2 seconds (one just
-    installed) is waited out once, then skipped; a held `<key>.lock` is not waited for
-    (`skipped`: its holder is building it). It builds exactly as a start does, without making
+    would (`pgtemplate::warm`). The store seals the directory read-only after installing all
+    files. A fresh release is eligible immediately when the receipt identifies that directory
+    and full key, and the newest input change time matches the seal with subsecond precision.
+    The build still checks the full recipe again before publishing. Other changes in the last
+    two seconds make `up` use `initdb` directly. A warm waits once, then skips a still-changing
+    install. A warm also skips a held `<key>.lock`. It builds exactly as a start does, without making
     a data directory (a build kept for one data directory only is discarded); `initdb`'s
     standard output is discarded, since install's is its result. The helper bounds itself:
     `warm=<ms>,<pid>` gives its budget (60 seconds, less when the call's deadline is nearer; at

@@ -655,17 +655,23 @@ impl Store {
             Err(_) if missing() => return Ok(None),
             Err(why) => return Err(corrupted(&format!("its receipt {why}"))),
         };
-        let identity = receipt.identity;
-        let req = Request { tool: identity.tool, version: identity.version, platform: identity.platform, bin: identity.bin, skills_dir: identity.skills_dir, artifacts: identity.artifacts };
-        // The entry the receipt's request leads to, as `Store::lease` will plan it (artifacts in
-        // canonical order): it must be the one `target` names, by full key and name, before any
-        // lease file is opened. A receipt hashed in another order names another entry.
         let foreign = || corrupted("its receipt is for another entry");
-        let plan = self.plan(&req).map_err(|_| foreign())?;
-        if receipt.format != FORMAT || receipt.key != *key || plan.key != *key || req.tool != *tool || req.version != *version || plan.dir != dir {
+        if receipt.key != *key {
             return Err(foreign());
         }
+        let req = self.receipt_request(&dir, receipt).ok_or_else(foreign)?;
         Ok(self.lease(&req, Check::Lookup)?.map(|(_, lease)| lease))
+    }
+
+    /// Reconstruct a request only if it leads back to the same directory and full key.
+    fn receipt_request(&self, dir: &Path, receipt: Receipt) -> Option<Request> {
+        if receipt.format != FORMAT || !receipt.identity.artifacts.is_sorted() {
+            return None;
+        }
+        let Identity { tool, version, platform, bin, skills_dir, artifacts } = receipt.identity;
+        let req = Request { tool, version, platform, bin, skills_dir, artifacts };
+        let plan = self.plan(&req).ok()?;
+        (plan.dir == dir && plan.key == receipt.key).then_some(req)
     }
 
     #[cfg(not(test))]
@@ -1540,6 +1546,20 @@ fn read_receipt(path: &Path) -> std::result::Result<Receipt, String> {
     }
     let bytes = read_bounded(file, MAX_RECEIPT)?;
     serde_json::from_slice(&bytes).map_err(|e| format!("is not valid ({e})"))
+}
+
+/// Identify a sealed release from its install path, without opening a lock or
+/// writing into a store. A preset knows its executable path but has no lock row.
+pub(crate) fn sealed_entry(dir: &Path, tool: &str) -> Option<fs::Metadata> {
+    let meta = fs::symlink_metadata(dir).ok()?;
+    if !meta.is_dir() || meta.mode() & 0o7777 != 0o555 {
+        return None;
+    }
+    let receipt = read_receipt(&dir.join(RECEIPT)).ok()?;
+    // Store layout: <store>/<tool>/<version>/<platform>-<key prefix>.
+    let store = Store::open(dir.ancestors().nth(3)?.to_owned());
+    let request = store.receipt_request(dir, receipt)?;
+    (request.tool == tool).then_some(meta)
 }
 
 /// The manifest of `plan`'s entry, checked against `receipt`, compared with the entry's tree,

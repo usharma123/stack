@@ -187,6 +187,8 @@ fn an_install_downloads_unpacks_seals_and_publishes_one_entry() {
 
     let entry = store.install(&req, Check::Lookup).unwrap();
     let key = key(&req);
+    assert!(sealed_entry(&entry.dir, "demo").is_some());
+    assert!(sealed_entry(&entry.dir, "postgres").is_none());
     assert_eq!(entry.dir, root.path().join(format!("demo/1.0.0/macos-arm64-{}", &key[..16])));
     assert_eq!(entry.bin, vec![entry.dir.join("bin")]);
     assert_eq!(fs::read(entry.dir.join("bin/alias")).unwrap(), b"#!/bin/sh\necho one\n");
@@ -762,6 +764,7 @@ fn lookup_refuses_an_unsealed_entry_a_special_receipt_or_another_identity() {
         let (root_path, req_copy) = (root.path().to_path_buf(), req.clone());
         // On a thread, so a lookup that blocked (on the FIFO) fails the test instead of hanging it.
         std::thread::spawn(move || {
+            assert!(sealed_entry(&entry.dir, &req_copy.tool).is_none(), "{label}: accepted a broken seal");
             let _ = tx.send(store(&root_path).lookup(&req_copy).map(|_| ()));
         });
         let err = rx.recv_timeout(Duration::from_secs(30)).unwrap_or_else(|_| panic!("{label}: lookup hung")).unwrap_err();

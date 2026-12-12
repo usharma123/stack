@@ -265,6 +265,18 @@ fn worktrees_started_together_never_touch_each_others_services_or_data() {
 
     // Started together, each writes its own marker using only the environment Stack gives it.
     fleet.each(&["up", "--timeout", "2m"]);
+    // This is the very first install. Only one worktree should pay for initdb.
+    let mut built = 0;
+    let mut identifiers = std::collections::HashSet::new();
+    for w in &fleet.worktrees {
+        let lines = stack_lines(&fleet, w);
+        let source = lines.iter().find(|l| l.starts_with("stack: initialised from the template in "))
+            .unwrap_or_else(|| panic!("{} did not clone the shared template: {lines:?}", w.display()));
+        built += usize::from(source.contains("(built now, "));
+        let id = fleet.exec(w, r#"psql "$DATABASE_URL" -X -Atc "select system_identifier from pg_control_system()""#);
+        assert!(identifiers.insert(id.parse::<u64>().unwrap()), "worktrees share a database identifier");
+    }
+    assert_eq!(built, 1);
     std::thread::scope(|s| {
         for (i, w) in fleet.worktrees.iter().enumerate() {
             let fleet = &fleet;
@@ -484,10 +496,7 @@ fn install_builds_the_postgres_template_the_first_up_clones() {
     assert_eq!(fleet.ok(&repo, &["down"])["confirmed"], true);
 
     // A cold start, with state of its own: it builds the template, under the same key, and
-    // its cluster has the same settings. Its releases are installed already: it shares the first
-    // store. (A start right after
-    // its install unpacked the release builds no template: the install "changed in the last
-    // 2s", and initdb runs instead.)
+    // its cluster has the same settings. Both checkouts share the sealed release.
     let (cold, cold_repo) = one_checkout(&installs, PG_ENV_MANIFEST, Some(&fleet));
     cold.ok(&cold_repo, &["up", "--timeout", "2m"]);
     let lines = stack_lines(&cold, &cold_repo);

@@ -199,8 +199,9 @@ whatever release `PATH` holds.
 For each Postgres preset whose release Stack makes templates for, `install` then builds the
 [Postgres template](data.md#postgres-templates) its first `up` would build, in the service's
 own environment and working directory, so that start (and every worktree started with it)
-clones one. A release installed in the last 2 seconds is waited out first; a template another
-start or install is building is not waited for. The install step's detail says what came of it
+clones one. A newly sealed release can be used immediately on filesystems with subsecond
+timestamps. For other recent changes, `install` waits up to two seconds. If another start
+or install is building the template, `install` skips it. The install step reports the outcome
 under `postgres_template.<service>`: `status` `built` or `cached` (with the template's `dir`)
 or `skipped` (with a `reason`); the human output prints one line per service. A build that
 fails publishes nothing and is a warning (with the end of its error output) and `skipped`,

@@ -74,7 +74,7 @@ const ENV: &[&str] = &["LC_ALL", "LC_COLLATE", "LC_CTYPE", "LC_MESSAGES", "LC_MO
 /// How long a first start waits for another to finish building the template it needs before
 /// running `initdb` itself.
 pub const BUILD_WAIT: Duration = Duration::from_secs(60);
-/// See the module documentation: an install or template entry must be at least this old.
+/// Age required for mutable installs and coarse template timestamps.
 /// Covers coarse kernel clocks and filesystems with 1 or 2 second timestamps.
 pub const SETTLE: Duration = Duration::from_secs(2);
 /// How long a start whose copy of a template failed waits for the template's lock to remove it.
@@ -476,7 +476,16 @@ impl Recipe {
         if tests::INSTALLS_SETTLED.with(|s| s.get()) {
             return true;
         }
-        self.newest.is_none_or(|at| SystemTime::now().duration_since(at).is_ok_and(|age| age >= SETTLE))
+        let Some(at) = self.newest else { return true };
+        let Ok(age) = SystemTime::now().duration_since(at) else { return false };
+        if age >= SETTLE {
+            return true;
+        }
+        // The store seals the release directory last. On a fine-grained filesystem
+        // that final chmod can account for the entire install's newest timestamp.
+        // A later edit to any input still forces the wait. Build rechecks the key.
+        crate::runtime::store::sealed_entry(&self.install, "postgres")
+            .is_some_and(|meta| meta.ctime_nsec() != 0 && changed_at(&meta) == Some(at))
     }
 }
 
@@ -1008,8 +1017,8 @@ pub enum Warmed {
 /// [`crate::supervisor::main_preset`]), so `initdb` runs with exactly the environment and
 /// working directory a start's would. Keyed, built and published exactly as a start's build is;
 /// a template already there is only looked up (a start checks it at each clone). An install
-/// that changed in the last [`SETTLE`] is waited out once (it was usually just installed), then
-/// skipped if it is still not settled. The template's lock is not waited for: whoever holds it
+/// without a matching fresh seal waits once for [`SETTLE`] and is skipped if still changing.
+/// The template's lock is not waited for: whoever holds it
 /// is building it. Bounded by this thread's deadline and cancellation: the version probe and
 /// `initdb` are killed with their process groups when either ends them, and nothing is
 /// published after (see [`stopped`]). A build `initdb` chose constrained settings for is discarded, as a start
