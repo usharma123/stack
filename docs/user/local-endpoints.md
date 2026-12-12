@@ -34,8 +34,11 @@ requirement for access to the same data.
 
 ## Supported services
 
-Use Stack's `postgres` preset with PostgreSQL 17 or 18, or `redis` with Valkey 8.1
-(including the existing `version = "7"` alias). Stack checks the resolved release too.
+Use `postgres` with PostgreSQL 17 or `redis` with Valkey 8.1 (including the existing
+`version = "7"` alias). The authentication policy also accepts PostgreSQL 18, but
+`stack compile` requires a [published Stack build](install.md#platforms-for-services)
+for the requested major. Stack checks the resolved release too.
+
 An authenticated project must use at least one of these presets. Other presets and
 `ready_port` for a Unix-only preset are rejected. A custom `run` service may be present.
 You are responsible for its own listeners and authentication.
