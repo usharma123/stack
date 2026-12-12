@@ -1,10 +1,20 @@
-//! Fallback after FICLONE. Neither sendfile nor the manual loop remaps extents.
+//! FICLONE and its fallback. Neither sendfile nor the manual loop remaps extents.
 
 use super::{denied, read_write, Step};
 use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
+
+/// The same clone request for a file copy and the storage probe.
+pub(super) fn reflink(source: &File, dest: &File) -> io::Result<()> {
+    // SAFETY: two valid open descriptors. FICLONE shares the source's extents or fails.
+    if unsafe { libc::ioctl(dest.as_raw_fd(), libc::FICLONE, source.as_raw_fd()) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
 
 /// Both descriptors start at zero and the destination is empty. The source is stable
 /// (a stopped service or a template). Keep the sequential path for generated files

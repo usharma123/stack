@@ -73,8 +73,7 @@ pub fn clone_file(from: &Path, to: &Path) -> io::Result<Cloned> {
     let dest = fs::OpenOptions::new().write(true).create_new(true).mode(mode & 0o700).open(to)?;
     #[cfg(target_os = "linux")]
     if !denied(Step::FileClone) {
-        // SAFETY: two valid open descriptors; FICLONE shares the source's extents or fails.
-        if unsafe { libc::ioctl(dest.as_raw_fd(), libc::FICLONE, source.as_raw_fd()) } == 0 {
+        if linux::reflink(&source, &dest).is_ok() {
             dest.set_permissions(fs::Permissions::from_mode(mode))?;
             return Ok(Cloned::Shared);
         }
@@ -205,67 +204,16 @@ pub(crate) fn deny(steps: &[Step]) -> impl Drop {
 pub enum Support {
     /// It clones, the way named (`clonefile` or `reflink`).
     Yes(&'static str),
-    /// It refused to clone: copies there are full copies.
+    /// It does not support clones.
     No(String),
     /// It could not be checked (missing or unwritable directory, another error, an unchecked
     /// platform).
     Unknown(String),
 }
 
-/// Clone a tiny file inside a fresh directory under `dir` and remove both again: whether `dir`'s
-/// filesystem supports copy-on-write clones. Nothing is written outside `dir`, and nothing is
-/// created when `dir` does not exist.
-pub fn probe(dir: &Path) -> Support {
-    if let Err(e) = fs::metadata(dir) {
-        return Support::Unknown(format!("{}: {e}", dir.display()));
-    }
-    let scratch = match tempfile::Builder::new().prefix(".stack-cow-probe").tempdir_in(dir) {
-        Ok(t) => t,
-        Err(e) => return Support::Unknown(format!("cannot write in {}: {e}", dir.display())),
-    };
-    let (src, dst) = (scratch.path().join("a"), scratch.path().join("b"));
-    if let Err(e) = fs::write(&src, b"stack") {
-        return Support::Unknown(format!("cannot write in {}: {e}", dir.display()));
-    }
-    classify(clone_once(&src, &dst))
-}
-
-/// The way a single clone of `src` to `dst` was attempted, and what it returned.
-#[allow(unused_variables)]
-fn clone_once(src: &Path, dst: &Path) -> (&'static str, io::Result<()>) {
-    #[cfg(target_os = "macos")]
-    {
-        ("clonefile", clonefile(src, dst))
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let result = fs::File::open(src).and_then(|source| {
-            let dest = fs::OpenOptions::new().write(true).create_new(true).open(dst)?;
-            // SAFETY: two valid open descriptors; FICLONE shares the source's extents or fails.
-            match unsafe { libc::ioctl(dest.as_raw_fd(), libc::FICLONE, source.as_raw_fd()) } {
-                0 => Ok(()),
-                _ => Err(io::Error::last_os_error()),
-            }
-        });
-        ("reflink", result)
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        ("", Err(io::Error::new(io::ErrorKind::Unsupported, "copy-on-write is not checked on this platform")))
-    }
-}
-
-/// A refusal that says the filesystem cannot clone is `No`; any other error says nothing about
-/// it, and is `Unknown`.
-fn classify((how, result): (&'static str, io::Result<()>)) -> Support {
-    match result {
-        Ok(()) => Support::Yes(how),
-        Err(e) if e.raw_os_error().is_some_and(|n| [libc::EOPNOTSUPP, libc::ENOTSUP, libc::ENOTTY, libc::EINVAL, libc::EXDEV, libc::ENOSYS].contains(&n)) => {
-            Support::No(format!("the filesystem refused {how} ({e})"))
-        }
-        Err(e) => Support::Unknown(e.to_string()),
-    }
-}
+mod storage;
+pub use storage::probe;
+pub(crate) use storage::ProbeDir;
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod sparse_tests;
@@ -449,17 +397,6 @@ mod tests {
         clonefile(&dir.path().join("a"), &dir.path().join("b")).unwrap();
         assert_eq!(fs::read(dir.path().join("b/f")).unwrap(), b"data");
         assert!(clonefile(&dir.path().join("a"), &dir.path().join("b")).is_err(), "never over an existing directory");
-    }
-
-    #[test]
-    fn refusals_are_no_and_other_errors_unknown() {
-        assert_eq!(classify(("reflink", Ok(()))), Support::Yes("reflink"));
-        for errno in [libc::EOPNOTSUPP, libc::ENOTTY, libc::EINVAL, libc::EXDEV] {
-            assert!(matches!(classify(("reflink", Err(io::Error::from_raw_os_error(errno)))), Support::No(_)), "{errno}");
-        }
-        for errno in [libc::EACCES, libc::EROFS, libc::EIO] {
-            assert!(matches!(classify(("clonefile", Err(io::Error::from_raw_os_error(errno)))), Support::Unknown(_)), "{errno}");
-        }
     }
 
     #[test]
