@@ -86,7 +86,7 @@ One checkout with one service, seen by every Stack command that acts on it and b
 - `datadirs::tests::*` for `RmPreflight` and `RmRemove`, including `Mount::same` (mount ids where the kernel gives them, devices where it does not, an id for one side only refused), a mounted directory that cannot be opened, and a directory that vanishes during the check.
 - `a_process_found_only_by_the_last_rescan_is_still_stopped` for `DownWait`.
 
-The CLI-level tests `a_supervisor_record_of_a_newer_stack_is_refused_and_left_as_it_is` (`tests/runtime.rs`), for `UpBegin`, `DownBegin` and `RestartBegin`, and `a_supervisor_never_starts_over_a_state_a_newer_stack_wrote` (`tests/supervisor.rs`), for `Start`, also cover these transitions but are not run by this script.
+The CLI-level tests `a_supervisor_record_of_a_newer_stack_is_refused_and_left_as_it_is` (`tests/runtime.rs`), for `UpBegin`, `DownBegin` and `RestartBegin`, and `a_supervisor_never_starts_over_a_state_a_newer_stack_wrote` (`tests/integration/supervisor.rs`), for `Start`, also cover these transitions but are not run by this script.
 
 ## Reading a result
 

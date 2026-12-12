@@ -15,13 +15,16 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
-#[path = "support/python.rs"]
-mod python;
+use crate::python;
 
-const FAKE_MISE: &str = include_str!("fakes/mise.sh");
+const FAKE_MISE: &str = include_str!("../fakes/mise.sh");
 
 /// An argument every held command gets, standing for a secret: no output may show it.
 const SECRET_ARG: &str = "hunter2-SECRET-ARG";
+
+/// [`holder`]'s name in this test binary, as `--exact` takes it: this file is a module of
+/// tests/integration.
+const HOLDER: &str = "down_commands::holder";
 
 struct Fixture {
     dir: TempDir,
@@ -114,7 +117,7 @@ impl Fixture {
     fn hold_at(&self, dir: &Path, mode: &str, secs: u64, pidfile: &Path) -> Child {
         let holder = std::env::current_exe().unwrap();
         // The last argument stands for a secret given on the command line: never reported.
-        self.command_at(dir, &["exec", "--", holder.to_str().unwrap(), "--exact", "holder", "--ignored", "--test-threads", "1", SECRET_ARG])
+        self.command_at(dir, &["exec", "--", holder.to_str().unwrap(), "--exact", HOLDER, "--ignored", "--test-threads", "1", SECRET_ARG])
             .env("HOLD_MODE", mode)
             .env("HOLD_SECS", secs.to_string())
             .env("HOLD_PIDFILE", pidfile)
@@ -177,7 +180,7 @@ fn holder() {
     if mode == "group" || mode == "session" {
         let child_mode = std::env::var("HOLD_CHILD_MODE").unwrap_or_else(|_| "sleep".into());
         let mut child = Command::new(std::env::current_exe().unwrap());
-        child.args(["--exact", "holder", "--ignored", "--test-threads", "1"]).env("HOLD_MODE", child_mode).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        child.args(["--exact", HOLDER, "--ignored", "--test-threads", "1"]).env("HOLD_MODE", child_mode).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         if mode == "group" {
             child.process_group(0);
         } else {
@@ -227,7 +230,7 @@ fn holder() {
     let worker_file = std::env::var("HOLD_WORKER_PIDFILE").unwrap();
     let mut child = Command::new(std::env::current_exe().unwrap());
     child
-        .args(["--exact", "holder", "--ignored", "--test-threads", "1"])
+        .args(["--exact", HOLDER, "--ignored", "--test-threads", "1"])
         .env("HOLD_MODE", worker)
         .env("HOLD_SECS", "60")
         .env("HOLD_PIDFILE", &worker_file)
@@ -581,7 +584,7 @@ fn a_command_carrying_the_service_token_is_reported_and_never_signalled() {
     let token = stack::checkout::token(&fixture.path("app")).unwrap();
     let pidfile = fixture.path("holder.pid");
     let exec = {
-        let mut command = fixture.command(&["exec", "--", std::env::current_exe().unwrap().to_str().unwrap(), "--exact", "holder", "--ignored", "--test-threads", "1"]);
+        let mut command = fixture.command(&["exec", "--", std::env::current_exe().unwrap().to_str().unwrap(), "--exact", HOLDER, "--ignored", "--test-threads", "1"]);
         command.env(stack::checkout::TOKEN_VAR, &token).env("HOLD_SECS", "60").env("HOLD_PIDFILE", &pidfile).stdout(Stdio::null()).stderr(Stdio::null());
         reaper.child(command.spawn().unwrap())
     };
@@ -663,7 +666,7 @@ fn run_tasks_and_mcp_calls_are_reported_per_command_and_per_checkout() {
     for (i, (dir, idle)) in [(other.clone(), fixture.path("app")), (fixture.path("app"), other.clone())].into_iter().enumerate() {
         let _ = fs::remove_file(&pidfile);
         let call = json!({"jsonrpc":"2.0","id":i + 1,"method":"tools/call","params":{"name":"stack_exec","arguments":{
-            "dir": dir, "command": [holder, "--exact", "holder", "--ignored", "--test-threads", "1", SECRET_ARG]}}});
+            "dir": dir, "command": [holder, "--exact", HOLDER, "--ignored", "--test-threads", "1", SECRET_ARG]}}});
         writeln!(input, "{call}").unwrap();
         let held = reaper.pid(pid_in(&pidfile));
         recorded(&fixture, &dir, held);
@@ -867,7 +870,7 @@ fn a_leftover_group_holding_another_checkouts_command_is_not_signalled_as_a_grou
     let leftover_file = fixture.path("leftover.pid");
     let leftover = reaper.child(
         Command::new(&holder)
-            .args(["--exact", "holder", "--ignored", "--test-threads", "1"])
+            .args(["--exact", HOLDER, "--ignored", "--test-threads", "1"])
             .env("HOLD_MODE", "listen")
             .env("HOLD_PORT", port.to_string())
             .env("HOLD_PIDFILE", &leftover_file)
@@ -883,7 +886,7 @@ fn a_leftover_group_holding_another_checkouts_command_is_not_signalled_as_a_grou
     let worker_file = fixture.path("worker.pid");
     let worker = reaper.child(
         Command::new(&holder)
-            .args(["--exact", "holder", "--ignored", "--test-threads", "1"])
+            .args(["--exact", HOLDER, "--ignored", "--test-threads", "1"])
             .env("HOLD_SECS", "60")
             .env("HOLD_PIDFILE", &worker_file)
             .process_group(leftover as i32)
@@ -895,7 +898,7 @@ fn a_leftover_group_holding_another_checkouts_command_is_not_signalled_as_a_grou
     pid_in(&worker_file);
     let pidfile = fixture.path("other.pid");
     let exec = {
-        let mut command = fixture.command_at(&other, &["exec", "--", holder.to_str().unwrap(), "--exact", "holder", "--ignored", "--test-threads", "1"]);
+        let mut command = fixture.command_at(&other, &["exec", "--", holder.to_str().unwrap(), "--exact", HOLDER, "--ignored", "--test-threads", "1"]);
         command.env("HOLD_SECS", "60").env("HOLD_PIDFILE", &pidfile).process_group(leftover as i32).stdout(Stdio::null()).stderr(Stdio::null());
         reaper.child(command.spawn().unwrap())
     };
@@ -930,7 +933,7 @@ fn a_late_worker_of_a_mixed_group_is_stopped_only_while_it_stays_in_the_group() 
         let (leftover_file, worker_file) = (fixture.path("leftover.pid"), fixture.path("worker.pid"));
         let leftover = reaper.child(
             Command::new(&holder)
-                .args(["--exact", "holder", "--ignored", "--test-threads", "1"])
+                .args(["--exact", HOLDER, "--ignored", "--test-threads", "1"])
                 .env("HOLD_MODE", "listen")
                 .env("HOLD_PORT", port.to_string())
                 .env("HOLD_PIDFILE", &leftover_file)
@@ -947,7 +950,7 @@ fn a_late_worker_of_a_mixed_group_is_stopped_only_while_it_stays_in_the_group() 
         pid_in(&leftover_file);
         let pidfile = fixture.path("other.pid");
         let exec = {
-            let mut command = fixture.command_at(&other, &["exec", "--", holder.to_str().unwrap(), "--exact", "holder", "--ignored", "--test-threads", "1"]);
+            let mut command = fixture.command_at(&other, &["exec", "--", holder.to_str().unwrap(), "--exact", HOLDER, "--ignored", "--test-threads", "1"]);
             command.env("HOLD_SECS", "60").env("HOLD_PIDFILE", &pidfile).process_group(leftover as i32).stdout(Stdio::null()).stderr(Stdio::null());
             reaper.child(command.spawn().unwrap())
         };
@@ -1036,7 +1039,7 @@ fn status_stays_started_after_an_unconfirmed_down_whose_process_hid_its_environm
     let holder = std::env::current_exe().unwrap();
     let exec = reaper.child(
         fixture
-            .command(&["exec", "--", holder.to_str().unwrap(), "--exact", "holder", "--ignored", "--test-threads", "1"])
+            .command(&["exec", "--", holder.to_str().unwrap(), "--exact", HOLDER, "--ignored", "--test-threads", "1"])
             .env("HOLD_MODE", "group")
             .env("HOLD_CHILD_MODE", "exec")
             .env("HOLD_TRIGGER", &trigger)
@@ -1078,7 +1081,7 @@ fn another_checkouts_command_holding_this_token_is_reported_as_such() {
     let token = stack::checkout::token(&fixture.path("app")).unwrap();
     let pidfile = fixture.path("other.pid");
     let exec = {
-        let mut command = fixture.command_at(&other, &["exec", "--", std::env::current_exe().unwrap().to_str().unwrap(), "--exact", "holder", "--ignored", "--test-threads", "1"]);
+        let mut command = fixture.command_at(&other, &["exec", "--", std::env::current_exe().unwrap().to_str().unwrap(), "--exact", HOLDER, "--ignored", "--test-threads", "1"]);
         command.env(stack::checkout::TOKEN_VAR, &token).env("HOLD_SECS", "60").env("HOLD_PIDFILE", &pidfile).stdout(Stdio::null()).stderr(Stdio::null());
         reaper.child(command.spawn().unwrap())
     };
@@ -1108,7 +1111,7 @@ fn a_leftover_carrying_an_arbitrary_mark_is_stopped() {
     let pidfile = fixture.path("leftover.pid");
     let leftover = reaper.child(
         Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "holder", "--ignored", "--test-threads", "1"])
+            .args(["--exact", HOLDER, "--ignored", "--test-threads", "1"])
             .env("HOLD_MODE", "listen")
             .env("HOLD_PORT", port.to_string())
             .env("HOLD_PIDFILE", &pidfile)
@@ -1184,7 +1187,7 @@ fn a_detached_helper_of_a_command_a_service_ran_is_never_signalled() {
     let token = stack::checkout::token(&fixture.path("app")).unwrap();
     let pidfile = fixture.path("helper.pid");
     let exec = {
-        let mut command = fixture.command(&["exec", "--", std::env::current_exe().unwrap().to_str().unwrap(), "--exact", "holder", "--ignored", "--test-threads", "1"]);
+        let mut command = fixture.command(&["exec", "--", std::env::current_exe().unwrap().to_str().unwrap(), "--exact", HOLDER, "--ignored", "--test-threads", "1"]);
         command.env(stack::checkout::TOKEN_VAR, &token).env("HOLD_MODE", "session").env("HOLD_SECS", "60").env("HOLD_PIDFILE", &pidfile).stdout(Stdio::null()).stderr(Stdio::null());
         reaper.child(command.spawn().unwrap())
     };
@@ -1215,7 +1218,7 @@ fn another_checkouts_detached_helper_holding_this_token_is_never_signalled() {
     let token = stack::checkout::token(&fixture.path("app")).unwrap();
     let pidfile = fixture.path("helper.pid");
     let exec = {
-        let mut command = fixture.command_at(&other, &["exec", "--", std::env::current_exe().unwrap().to_str().unwrap(), "--exact", "holder", "--ignored", "--test-threads", "1"]);
+        let mut command = fixture.command_at(&other, &["exec", "--", std::env::current_exe().unwrap().to_str().unwrap(), "--exact", HOLDER, "--ignored", "--test-threads", "1"]);
         command.env(stack::checkout::TOKEN_VAR, &token).env("HOLD_MODE", "session").env("HOLD_SECS", "60").env("HOLD_PIDFILE", &pidfile).stdout(Stdio::null()).stderr(Stdio::null());
         reaper.child(command.spawn().unwrap())
     };
@@ -1243,7 +1246,7 @@ fn with_an_unreadable_registry_down_signals_nothing_beyond_the_services() {
     let token = stack::checkout::token(&fixture.path("app")).unwrap();
     let pidfile = fixture.path("holder.pid");
     let exec = {
-        let mut command = fixture.command(&["exec", "--", std::env::current_exe().unwrap().to_str().unwrap(), "--exact", "holder", "--ignored", "--test-threads", "1"]);
+        let mut command = fixture.command(&["exec", "--", std::env::current_exe().unwrap().to_str().unwrap(), "--exact", HOLDER, "--ignored", "--test-threads", "1"]);
         command.env(stack::checkout::TOKEN_VAR, &token).env("HOLD_SECS", "60").env("HOLD_PIDFILE", &pidfile).stdout(Stdio::null()).stderr(Stdio::null());
         reaper.child(command.spawn().unwrap())
     };

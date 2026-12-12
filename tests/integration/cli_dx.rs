@@ -8,10 +8,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use tempfile::TempDir;
 
-#[path = "support/python.rs"]
-mod python;
+use crate::python;
 
-const FAKE_MISE: &str = include_str!("fakes/mise.sh");
+const FAKE_MISE: &str = include_str!("../fakes/mise.sh");
 
 struct Fixture {
     dir: TempDir,

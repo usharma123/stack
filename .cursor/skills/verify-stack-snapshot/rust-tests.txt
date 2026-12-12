@@ -1,5 +1,5 @@
 # Rust tests that exercise the real functions behind SnapshotAtomicity's transitions (see SKILL.md).
-# Library tests by path; integration tests as `tests/<crate>.rs <name>`.
+# Library tests by path; integration tests as `tests/<crate>.rs <name>` (`tests/integration.rs <module>::<name>` for a module of tests/integration).
 snapshot::tests::a_forced_save_replaces_the_published_generation_whole
 snapshot::tests::a_save_interrupted_between_its_renames_keeps_the_old_generation_readable_and_recovers_it
 snapshot::tests::recovery_takes_the_newest_valid_generation_and_ignores_invalid_ones

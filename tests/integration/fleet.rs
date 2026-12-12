@@ -10,10 +10,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use tempfile::TempDir;
 
-#[path = "support/python.rs"]
-mod python;
+use crate::python;
 
-const FAKE_MISE: &str = include_str!("fakes/mise.sh");
+const FAKE_MISE: &str = include_str!("../fakes/mise.sh");
 
 /// A service that listens on its port, says so, and waits.
 const LISTEN: &str = r#"exec "$REVIEW_PYTHON" -c 'import os,socket,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", int(os.environ["PORT"]))); s.listen(); print("web listening", flush=True); time.sleep(600)'"#;
