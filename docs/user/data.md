@@ -63,11 +63,11 @@ appears in `up`'s steps as `{"step": "init", "detail": {"service", "task", "exit
 `resumed_after` when it continued an earlier attempt.
 
 - **Once per database.** Stack records completion per checkout and service, in its machine
-  state (never inside the data directory). The record names the data directory as Stack's data
-  record does (where it resolved and which directory it is: device and inode), and a digest of
-  the init list and the definitions of its tasks. A data directory that is deleted and
-  recreated is a new database, so init runs again. `up` against a database that completed init
-  never runs it again.
+  state (never inside the data directory). Stack records the resolved path, device, inode
+  and, where available, creation time, along with a digest of the init list and task
+  definitions. When a preset starts with a missing or empty data directory, Stack treats it
+  as a new database even if the filesystem reuses an inode. Older records without creation
+  times still apply to existing databases.
 - **Purge and move.** `stack down --purge` forgets the record of each service whose data it
   removed, so the next `up` initialises the new database; data it kept keeps its record.
   `stack gc --reclaim-data` does the same for a deleted checkout. `stack mv` carries the

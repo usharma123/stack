@@ -1541,7 +1541,14 @@ fn restore_services(ctx: &Ctx, name: &str, snapshot: &Path, plan: &[(String, Sna
         return Err(refused_unchanged(e, untouched()));
     }
     // 2. The journal.
-    let markers = plan.iter().zip(&swaps).map(|((service, snap, data), swap)| (service.clone(), restored_marker(name, snap, DirIdentity { location: data.location.clone(), identity: swap.new }))).collect();
+    let markers = plan
+        .iter()
+        .zip(&swaps)
+        .map(|((service, snap, data), swap)| {
+            let dir = DirIdentity { location: data.location.clone(), identity: swap.new, created: crate::session::dir_created(&swap.fresh) };
+            (service.clone(), restored_marker(name, snap, dir))
+        })
+        .collect();
     let mut journal = Journal { snapshot: name.to_string(), phase: "swapping".into(), token, swaps, markers };
     if let Err(e) = write_json(&path, &journal) {
         journal.swaps.iter().for_each(|s| discard(&s.fresh, s.new));

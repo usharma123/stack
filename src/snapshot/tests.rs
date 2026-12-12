@@ -233,7 +233,7 @@ fn a_restore_replaces_every_service_and_records_them_at_once() {
         for (name, was) in r.names.iter().zip(before) {
             let m = &markers[name];
             assert_eq!((m.status.as_str(), m.digest.as_str(), m.source.as_str()), ("done", "d1", "snapshot:base"));
-            assert_eq!(m.data_dir.as_ref().unwrap().identity, dir_at(&r.target(name)).unwrap(), "the marker names the restored directory");
+            assert_eq!(m.data_dir, DirIdentity::of(&r.target(name)), "the marker names the restored directory");
             assert_ne!(Some(m.data_dir.as_ref().unwrap().identity), was);
             let entry = datadirs::entries(&r.ctx.state).unwrap().into_iter().find(|e| e.service == *name).unwrap();
             assert_eq!(entry.identity, dir_at(&r.target(name)), "the record is bound to the restored directory");
@@ -615,7 +615,7 @@ fn undoing_a_swap_reads_where_each_directory_is() {
 
 #[test]
 fn restored_data_carries_the_init_state_it_was_saved_with() {
-    let id = DirIdentity { location: "/d".into(), identity: [1, 2] };
+    let id = DirIdentity { location: "/d".into(), identity: [1, 2], created: None };
     let snap = |init: InitState, digest: Option<&str>, resume: Option<Resume>| SnapService {
         preset: "postgres".into(),
         version: "17".into(),

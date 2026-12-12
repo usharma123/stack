@@ -627,6 +627,36 @@ fn two_services() -> String {
     format!("{STACK}\n[services.cache]\npreset = \"redis\"\nversion = \"8\"\n")
 }
 
+#[test]
+fn a_fresh_database_cannot_inherit_init_from_an_earlier_one_at_the_same_inode() {
+    let f = Fixture::with_presets(&format!("{}init = ['warm']\n[tasks.warm]\nrun = 'echo warm >> warms'\n", two_services()));
+    let a = f.repo();
+    f.compile(&a);
+    f.ok(&a, &["up"]);
+    f.ok(&a, &["down"]);
+    let cache = f.data_of(&a, "cache");
+    let original = ino(&cache);
+    // Valkey bootstraps an empty directory in place. This exercises the same identity
+    // collision as a deleted directory whose inode the filesystem immediately reuses.
+    for entry in fs::read_dir(&cache).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            fs::remove_dir_all(path).unwrap();
+        } else {
+            fs::remove_file(path).unwrap();
+        }
+    }
+    let up = f.ok(&a, &["up", "--no-init"]);
+    assert_eq!(ino(&cache), original);
+    assert_eq!(up["init"]["db"]["status"], "done", "{up}");
+    assert_eq!(up["init"]["cache"]["status"], "pending", "{up}");
+    let up = f.ok(&a, &["up"]);
+    assert_eq!(up["init"]["cache"]["ran"], json!(["warm"]), "{up}");
+    assert_eq!(fs::read_to_string(a.join("warms")).unwrap(), "warm\nwarm\n");
+    assert_eq!(f.applied(&a), "migrate\nseed\n");
+    f.ok(&a, &["down"]);
+}
+
 impl Fixture {
     /// Where Stack keeps `service`'s data for `checkout`.
     fn data_of(&self, checkout: &Path, service: &str) -> PathBuf {
