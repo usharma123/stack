@@ -74,6 +74,7 @@ fn git(dir: &Path, args: &[&str]) {
 
 struct Fixture {
     sandbox: sandbox::Sandbox,
+    ports: sandbox::FixturePorts,
     /// The state directory every command uses unless a test overrides it.
     state: PathBuf,
 }
@@ -85,7 +86,7 @@ impl Fixture {
 
     fn with_tools(tools: Vec<sandbox::Tool>) -> Self {
         let sandbox = sandbox::Sandbox::serving(tools);
-        Self { state: sandbox.state(), sandbox }
+        Self { state: sandbox.state(), sandbox, ports: sandbox::FixturePorts::default() }
     }
 
     fn root(&self) -> PathBuf {
@@ -130,6 +131,14 @@ impl Fixture {
         let out = self.run(dir, args);
         assert!(out.status.success(), "{args:?}: {}", text(&out));
         out
+    }
+
+    fn compile_services(&self, dir: &Path) {
+        self.ports.compile(&self.state, || {
+            let (mut result, all) = self.json(dir, &["compile"], b"");
+            assert_eq!(result["ok"], true, "{all}");
+            result["data"].take()
+        });
     }
 
     /// `stack --json <args>` with `input` on stdin: the envelope and both streams.
@@ -1302,7 +1311,7 @@ secrets = ["TASK_KEY"]
 "#);
     let app = f.worktree(&main, "other");
     fs::write(app.join("service.py"), SERVICE).unwrap();
-    f.ok(&app, &["compile"]);
+    f.compile_services(&app);
     let multiline = "fake-part-one-567\nfake-part-two-456";
     f.set(&main, "API_KEY", multiline);
     f.set(&main, "OTHER_KEY", STRIPE);
@@ -1370,6 +1379,7 @@ fn mixed_service_grants_and_diagnostics_never_expose_either_source() {
 run = 'printf "api=%s\nsentry=%s\n" "$API_KEY" "$SENTRY_DSN"; exit 7'
 secrets = ["API_KEY", "SENTRY_DSN"]
 "#);
+    f.compile_services(&app);
     f.set(&app, "API_KEY", SENTINEL);
     let (doctor, all) = f.json(&app, &["doctor"], b"");
     assert_eq!(doctor["ok"], true, "{all}");
@@ -1412,7 +1422,7 @@ fn invalid_service_grants_stop_before_setup_or_spawn() {
         ("MARKER", Some("redacted"), "secret_unsupported"),
     ] {
         manifest(&[name]);
-        f.ok(&app, &["compile"]);
+        f.compile_services(&app);
         if let Some(v) = value { f.set(&app, name, v); }
         let (v, all) = f.json(&app, &["up", "--timeout", "10s"], b"");
         assert_eq!(v["error"]["code"], code, "{name}: {all}");
@@ -1429,7 +1439,7 @@ fn a_kept_service_uses_no_new_socket_and_a_dead_supervisor_needs_a_fresh_grant()
     let manifest = "[services.api]\nrun='echo ran >> started; exec python3 -I service.py'\nsecrets=['API_KEY']\n";
     let app = f.repo("repo", ".", manifest);
     fs::write(app.join("service.py"), SERVICE).unwrap();
-    f.ok(&app, &["compile"]);
+    f.compile_services(&app);
     f.set(&app, "API_KEY", SENTINEL);
     f.ok(&app, &["up", "--timeout", "20s"]);
     let dir = supervisor::dir(&f.state, &app);
@@ -1554,7 +1564,7 @@ with socket.create_connection(("127.0.0.1", int(os.environ["API_PORT"])), 2) as 
     print(c.recv(1024).decode())
     sys.exit(int(op == "ready" and os.path.exists(op)))
 "#).unwrap();
-    f.ok(&app, &["compile"]);
+    f.compile_services(&app);
     f.set(&app, "API_KEY", SENTINEL);
     f.ok(&app, &["up", "--timeout", "20s"]);
     f.set(&app, "API_KEY", STRIPE);
