@@ -133,19 +133,19 @@ fn require_installs() -> Option<PathBuf> {
 
 impl Fleet {
     fn stack(&self, dir: &Path, args: &[&str]) -> Output {
-        self.stack_with(dir, args, &[])
+        self.stack_with(dir, args, |_| {})
     }
 
-    /// [`Fleet::stack`] with `env` set over this process's environment.
-    fn stack_with(&self, dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
+    /// [`Fleet::stack`] with a command-specific environment.
+    fn stack_with(&self, dir: &Path, args: &[&str], configure: fn(&mut Command)) -> Output {
         let mut stdout = tempfile::tempfile().unwrap();
         let mut stderr = tempfile::tempfile().unwrap();
         let mut command = Command::new(stack_bin());
         self.runtime_env(&mut command);
+        configure(&mut command);
         let mut child = command
             .args(["-C", dir.to_str().unwrap()])
             .args(args)
-            .envs(env.iter().copied())
             .env("STACK_STATE_DIR", self.dir.path().join("state"))
             .env("STACK_CACHE_DIR", self.dir.path().join("cache"))
             .env_remove("STACK_COMMAND_MARK")
@@ -189,13 +189,13 @@ impl Fleet {
 
     /// `--json <args>` in `dir`, which must succeed; its `data`.
     fn ok(&self, dir: &Path, args: &[&str]) -> Value {
-        let run = |args: &[&str]| self.ok_with(dir, args, &[]);
+        let run = |args: &[&str]| self.ok_with(dir, args, |_| {});
         if args.starts_with(&["compile"]) { self.ports.compile(args, run) } else { run(args) }
     }
 
-    /// [`Fleet::ok`] with `env` set over this process's environment.
-    fn ok_with(&self, dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Value {
-        let out = self.stack_with(dir, &[&["--json"], args].concat(), env);
+    /// [`Fleet::ok`] with a command-specific environment.
+    fn ok_with(&self, dir: &Path, args: &[&str], configure: fn(&mut Command)) -> Value {
+        let out = self.stack_with(dir, &[&["--json"], args].concat(), configure);
         let result: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{args:?}: {e}: {}", String::from_utf8_lossy(&out.stdout)));
         assert!(out.status.success() && result["ok"] == true, "{} {args:?}: {result}", dir.display());
         result["data"].clone()
@@ -211,8 +211,12 @@ impl Fleet {
 
     /// `args` in every worktree at once.
     fn each(&self, args: &[&str]) -> Vec<Value> {
+        self.in_parallel(|w| self.ok(w, args))
+    }
+
+    fn in_parallel(&self, run: impl Fn(&Path) -> Value + Sync) -> Vec<Value> {
         std::thread::scope(|s| {
-            let handles: Vec<_> = self.worktrees.iter().map(|w| s.spawn(move || self.ok(w, args))).collect();
+            let handles: Vec<_> = self.worktrees.iter().map(|w| s.spawn(|| run(w))).collect();
             handles.into_iter().map(|h| h.join().unwrap()).collect()
         })
     }
@@ -235,6 +239,18 @@ fn git(dir: &Path, args: &[&str]) {
 
 fn accepting(port: u64) -> bool {
     std::net::TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], port as u16)), Duration::from_millis(200)).is_ok()
+}
+
+/// Only calls that assert a template was built or cloned need system locale data.
+/// Other commands may need a locale provided solely by the runner's LOCPATH.
+fn template_env(command: &mut Command) {
+    if cfg!(target_os = "linux") {
+        for (name, value) in std::env::vars_os() {
+            if !value.is_empty() && (name == "LOCPATH" || name == "LOCALE_ARCHIVE" || name.as_encoded_bytes().starts_with(b"LOCALE_ARCHIVE_")) {
+                command.env_remove(name).env("LC_ALL", "C");
+            }
+        }
+    }
 }
 
 /// Each worktree's marker: written through `stack exec` with only `DATABASE_URL` and
@@ -267,7 +283,7 @@ fn worktrees_started_together_never_touch_each_others_services_or_data() {
     fleet.each(&["compile", "--locked"]);
 
     // Started together, each writes its own marker using only the environment Stack gives it.
-    fleet.each(&["up", "--timeout", "2m"]);
+    fleet.in_parallel(|w| fleet.ok_with(w, &["up", "--timeout", "2m"], template_env));
     // This is the very first install. Only one worktree should pay for initdb.
     let mut built = 0;
     let mut identifiers = std::collections::HashSet::new();
@@ -439,7 +455,10 @@ fn a_running_command_keeps_down_purge_from_removing_data_while_services_stop() {
 /// tests run `stack install` with.
 const PG_ENV_MANIFEST: &str = "[env]\nLANG = 'C.UTF-8'\nLC_ALL = 'C.UTF-8'\nTZ = 'Pacific/Honolulu'\n\n[services.postgres]\npreset = 'postgres'\nversion = '17'\n";
 /// The caller's own locale and time zone, which must not reach the template.
-const AMBIENT: &[(&str, &str)] = &[("LC_ALL", "C"), ("LANG", "C"), ("TZ", "UTC")];
+fn install_env(command: &mut Command) {
+    template_env(command);
+    command.env("LC_ALL", "C").env("LANG", "C").env("TZ", "UTC");
+}
 /// The cluster settings `initdb` chose, as the server reports them.
 const SETTINGS: &str = r#"psql "$DATABASE_URL" -X -Atc "select current_setting('server_encoding'), current_setting('TimeZone'), datcollate, datctype from pg_database where datname = current_database()""#;
 
@@ -480,18 +499,18 @@ fn install_builds_the_postgres_template_the_first_up_clones() {
     let (fleet, repo) = one_checkout(&installs, PG_ENV_MANIFEST, None);
     let template = |data: &Value| data["steps"].as_array().unwrap().iter().find(|s| s["step"] == "install").unwrap()["detail"]["postgres_template"]["postgres"].clone();
 
-    let first = fleet.ok_with(&repo, &["install"], AMBIENT);
+    let first = fleet.ok_with(&repo, &["install"], install_env);
     assert_eq!(template(&first)["status"], "built", "{first}");
     let built = PathBuf::from(template(&first)["dir"].as_str().unwrap());
     assert!(built.join("template.json").is_file() && built.starts_with(fleet.dir.path().join("state/templates/postgres")), "{first}");
     assert!(first.get("warnings").is_none(), "{first}");
-    let again = fleet.ok_with(&repo, &["install"], AMBIENT);
+    let again = fleet.ok_with(&repo, &["install"], install_env);
     assert_eq!(template(&again), serde_json::json!({ "status": "cached", "dir": built }), "{again}");
     // Human output says it too.
-    let human = String::from_utf8_lossy(&fleet.stack_with(&repo, &["install"], AMBIENT).stdout).into_owned();
+    let human = String::from_utf8_lossy(&fleet.stack_with(&repo, &["install"], install_env).stdout).into_owned();
     assert!(human.contains("postgres     postgres template cached"), "{human}");
 
-    fleet.ok(&repo, &["up", "--timeout", "2m"]);
+    fleet.ok_with(&repo, &["up", "--timeout", "2m"], template_env);
     let lines = stack_lines(&fleet, &repo);
     let cloned = format!("stack: initialised from the template in {} (", built.display());
     assert!(lines.iter().any(|l| l.starts_with(&cloned) && !l.contains("built now, ")), "the first start cloned the template install built: {lines:?}");
@@ -501,7 +520,7 @@ fn install_builds_the_postgres_template_the_first_up_clones() {
     // A cold start, with state of its own: it builds the template, under the same key, and
     // its cluster has the same settings. Both checkouts share the sealed release.
     let (cold, cold_repo) = one_checkout(&installs, PG_ENV_MANIFEST, Some(&fleet));
-    cold.ok(&cold_repo, &["up", "--timeout", "2m"]);
+    cold.ok_with(&cold_repo, &["up", "--timeout", "2m"], template_env);
     let lines = stack_lines(&cold, &cold_repo);
     let cold_built = cold.dir.path().join("state/templates/postgres").join(built.file_name().unwrap());
     assert!(lines.iter().any(|l| l.starts_with(&format!("stack: initialised from the template in {} (built now, ", cold_built.display()))), "the cold start built the same key: {lines:?}");
@@ -514,7 +533,7 @@ fn install_builds_the_postgres_template_the_first_up_clones() {
     let templates = fleet.dir.path().join("state/templates");
     std::fs::remove_dir_all(&templates).unwrap();
     std::fs::write(&templates, "").unwrap();
-    let warned = fleet.ok(&repo, &["install"]);
+    let warned = fleet.ok_with(&repo, &["install"], template_env);
     assert_eq!(template(&warned)["status"], "skipped", "{warned}");
     let warnings = warned["warnings"].as_array().unwrap();
     assert!(
