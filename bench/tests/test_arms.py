@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from unittest import mock
 
@@ -112,9 +113,23 @@ class PrepareTest(unittest.TestCase):
             self.assertEqual(json.loads((root / 'prepare-compile.json').read_text())[0]['exit_code'], 0)
 
     def test_stack_pins_the_releases_its_presets_run(self):
-        toml = arms.stack_toml('ledger')
-        self.assertIn('[services.postgres]\npreset = "postgres"\nversion = "17.12"', toml)
-        self.assertIn('[services.redis]\npreset = "redis"\nversion = "8.1.12"', toml)
+        manifest = tomllib.loads(arms.stack_toml('ledger'))
+        self.assertEqual(manifest['services']['postgres'], {'preset': 'postgres', 'version': '17.12'})
+        self.assertEqual(manifest['services']['redis'], {'preset': 'redis', 'version': '8'})
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lock = (HERE.parent / 'examples/app/stack.lock').read_text()
+            (root / 'stack.lock').write_text(lock)
+            arms.check_service_pins(root, ['postgres', 'redis'])
+            (root / 'stack.lock').write_text(lock.replace('resolved = "8.1.12"', 'resolved = "8.1.13"'))
+            with self.assertRaisesRegex(ValueError, 'redis.*8.1.13'):
+                arms.check_service_pins(root, ['redis'])
+
+    def test_an_outer_checkout_cannot_redirect_fixture_git_commands(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, GIT_DIR='/outer', GIT_INDEX_FILE='/outer-index'):
+            env = arms.isolated_env(Path(tmp))
+            self.assertNotIn('GIT_DIR', env)
+            self.assertNotIn('GIT_INDEX_FILE', env)
 
     def test_down_before_up_runs(self):
         class Runtime:

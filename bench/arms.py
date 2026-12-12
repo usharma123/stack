@@ -60,7 +60,7 @@ def isolated_env(root, cache=None, locale=None, bin_dir=None):
     arms see exactly the locale the plan names.
     """
     dropped = ('STACK_', 'XDG_', 'UV_', 'FNOX_', 'npm_config_', 'NPM_CONFIG_',
-               'PG', 'LC_', 'VIRTUAL_ENV', 'CONDA_', 'PYTHON') + existing_arm.ENV_PREFIXES
+               'PG', 'LC_', 'VIRTUAL_ENV', 'CONDA_', 'PYTHON', 'GIT_') + existing_arm.ENV_PREFIXES
     env = {key: value for key, value in os.environ.items()
            if not key.startswith(dropped) and key not in {'LANG', 'LANGUAGE', 'DATABASE_URL', 'REDIS_URL', 'API_URL', 'WEB_URL'}}
     paths = {'STACK_STATE_DIR': 'stack/state', 'STACK_DATA_DIR': 'stack/data', 'STACK_CACHE_DIR': 'stack/cache',
@@ -79,11 +79,27 @@ def isolated_env(root, cache=None, locale=None, bin_dir=None):
     return env
 
 
+def preset_toml(name):
+    # The redis preset takes a protocol major. Check the actual Valkey release in the lock.
+    version = '8' if name == 'redis' else PINS[name]
+    return f'[services.{name}]\npreset = "{name}"\nversion = "{version}"\n'
+
+
+def check_service_pins(workspace, services):
+    if not services:
+        return
+    lock = read_lock(workspace) or {}
+    versions = {row['name']: row.get('resolved') for row in lock.get('service', [])}
+    for name in services:
+        if versions.get(name) != PINS[name]:
+            raise ValueError(f'{name}: expected {PINS[name]}, stack.lock resolved {versions.get(name)}')
+
+
 def stack_toml(project):
     spec = PROJECTS[project]
     lines = ['[tools]'] + [f'{tool} = "{PINS[tool]}"' for tool in spec['tools']]
     for service in spec['services']:
-        lines += ['', f'[services.{service}]', f'preset = "{service}"', f'version = "{PINS[service]}"']
+        lines += ['', preset_toml(service).rstrip()]
     name = spec['app']
     if name:
         variable = f'{name.upper()}_PORT'
@@ -166,6 +182,7 @@ def prepare(task_id, arm, root, binary, env):
         (root / 'prepare-compile.json').write_text(json.dumps(attempts, indent=2))
         if compiled.returncode:
             raise RuntimeError(f'stack compile failed while preparing: {compiled.stdout[-2000:]} {compiled.stderr[-2000:]}')
+        check_service_pins(workspace, PROJECTS[project]['services'])
     else:
         existing_arm.prepare(project, PROJECTS[project], PINS, workspace)
     git = ['git', '-c', 'user.name=bench', '-c', 'user.email=bench@example.invalid', '-c', 'core.hooksPath=/dev/null',

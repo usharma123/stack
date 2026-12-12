@@ -117,7 +117,7 @@ def postgres_locale_independent(rt):
     observed = {}
     for label, locale in [('C', {'LC_ALL': 'C'}), ('utf8', {'LANG': 'en_US.UTF-8'})]:
         sub = rt.spawn(locale)
-        app = sub.project(f'pg-{label}', {'stack.toml': '[services.postgres]\npreset = "postgres"\nversion = "17.12"\n'})
+        app = sub.project(f'pg-{label}', {'stack.toml': arms.preset_toml('postgres')})
         for step in ['compile', 'up']:
             if sub.stack(f'{label}-{step}', app, step, *(['--ttl', '20m'] if step == 'up' else []))['exit_code']:
                 return {'error': f'{label} {step} failed', 'observed': observed}
@@ -184,11 +184,13 @@ def stop_exact(processes):
 
 @check('P2-4: `down` then deleting the checkout keeps its port reservations; `gc` does not reclaim them')
 def removed_checkout_reclaim(rt):
-    app = rt.project('reclaim', {'stack.toml': '[services.redis]\npreset = "redis"\nversion = "8.1.12"\n'})
+    app = rt.project('reclaim', {'stack.toml': arms.preset_toml('redis')})
     for step in ['compile', 'up', 'down']:
         record = rt.stack(step, app, step, *(['--ttl', '20m'] if step == 'up' else []))
         if record['exit_code']:
             return {'error': f'{step} failed'}
+        if step == 'compile':
+            arms.check_service_pins(app, ['redis'])
     confirmed = data(record).get('confirmed') is True
     shutil.rmtree(app)  # The check's own scratch checkout, after a confirmed `down`.
     gc = rt.stack('gc', rt.root, 'gc')

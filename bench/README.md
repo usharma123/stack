@@ -49,8 +49,9 @@ The apps are small, made-up projects, not established repositories. The existing
 `dev.py` is glue written for this benchmark in the style of a project's own scripts, not a
 real project's history. It pins the same tool versions as the Stack arm and installs the same
 PostgreSQL release from conda-forge (`conda:postgresql`). Stack's redis preset runs Valkey
-8.1.12, which conda-forge does not publish, so that arm runs Redis 7.4.7 (`conda:redis-server`):
-the same protocol, not the same server. It initializes PostgreSQL with `-E UTF8`.
+8.1.12. The fixture requests `redis` version `8` and checks both resolved server versions in
+`stack.lock` before accepting the run. The external arm uses Redis 7.4.7 (`conda:redis-server`)
+and initializes PostgreSQL with `-E UTF8`.
 
 Each arm's README describes only its own workflow. In the existing arm a `stack` stub on
 PATH answers "command not found", so a host-wide `stack` cannot leak into the control.

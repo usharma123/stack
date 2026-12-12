@@ -418,6 +418,8 @@ class Runner:
         record = {'args': args, 'kind': kind, 'seq': seq, 'start_unix': round(start_unix, 3), 'end_unix': round(time.time(), 3),
                   'exit_code': code, 'wall_ms': round(wall_ms, 1)}
         self.outcome(record, code, stdout, stderr)
+        if record['ok'] and self.arm == 'stack' and args[0] == 'compile' and self.scenario.presets:
+            arms.check_service_pins(app, self.scenario.presets)
         if self.origin:
             record['downloads'] = len(self.origin.requests) - before
         if log:
