@@ -12,6 +12,10 @@
 | `stack restart [service... \| --changed] [--timeout D]` | Restart services (all when none named) and verify again |
 | `stack run [--timeout D] [--up [--ttl D]] <task> [args]` | Run a `[tasks.<name>]` once the services it declares verify |
 | `stack exec [--require S \| --require-all] [--timeout D] [--secret KEY]... [--up [--ttl D]] [--install] -- <cmd>` | Run a command with the stack's tools and env |
+| `stack secrets import <PATH\|->` | [Import a dotenv file](secrets.md#store-values) from disk or stdin |
+| `stack secrets set NAME` | Read one value from a pipe or redirected stdin |
+| `stack secrets list` | List stored names in sorted order |
+| `stack secrets rm NAME` | Remove a key from the project's shared store |
 | `stack logs [service...] [--tail N] [--since-start] [--since D] [--grep TEXT [-i]] [--follow \| --project[=PATH] \| --label K=V]` | Show services' recent output (default 100 lines each) |
 | `stack env [--shell bash\|zsh\|fish]` | Print the environment `exec` would give a command, for `eval` |
 | `stack hook direnv` | Print an `.envrc` snippet that loads `stack env` |
@@ -25,7 +29,7 @@
 | `stack setup` | Nothing to set up: says that Stack installs tools into its store when a command needs them |
 | `stack setup --gc-agent [--print \| --remove] [--enable]` | Write a launchd agent or systemd user unit that runs `gc --watch` |
 | `stack completions <bash\|zsh\|fish\|elvish\|powershell>` | Print a shell completion script |
-| `stack doctor` | Check the machine and project, then verify installed tools and presets |
+| `stack doctor` | Check the machine, project and declared secrets, then verify installed tools and presets |
 | `stack errors [--markdown]` | List every [error code](errors.md) with its meaning, default hint and whether a retry can succeed |
 | `stack mcp [--profile core] [--allow-host-purge]` | Serve these operations over MCP (stdio); `--profile core` offers only the daily loop; `--allow-host-purge` lets `stack_down` purge checkouts selected by label. See [coding agents](agents.md) |
 
@@ -563,7 +567,7 @@ neither mark, and `[env]` cannot set it.
   terminal and gets Ctrl-C and SIGHUP directly, while Stack takes its immediate default action on
   SIGINT or SIGHUP), and a SIGTERM sent to Stack alone is passed on to the command's leader
   process only, as is the kill after the grace or a second SIGTERM. `run` behaves the same. A SIGKILL cannot be passed on.
-- `--secret KEY` (repeatable) grants a named fnox secret. See [secrets](secrets.md).
+- `--secret KEY` (repeatable) grants one key from the built-in store or pinned fnox. See [secrets](secrets.md).
 - `--up` runs `stack up` first when there is no session, or it is stale (the configuration
   changed), expired, incomplete or has a service that does not verify. It also runs pending
   init tasks and resumes failed ones. After `stack up --no-init`, omit `--up` to leave init
@@ -662,13 +666,22 @@ differences:
   start when that fails: `stack run` exits 70 with Stack's error (`store_failed`, say), and
   `stack_run` returns `isError: true`.
 
+## secrets
+
+`stack secrets import .env` reads the file once. Linked worktrees of this project can then
+use the keys without copying the file. `import -` and `set NAME` take non-terminal stdin.
+`list` shows names and `rm NAME` affects every worktree sharing the store. Only these CLI
+commands manage the store. Stack stores values in plaintext outside the repository.
+See [secret grants](secrets.md) for location, modes, limits and fnox fallback.
+
 ## logs
 
 Prints up to `--tail` lines (default 100, at most 10000) that the supervisor kept for a
 service. With no service named, or several, it shows each one with lines prefixed
 `<service> | `; with `--json` the result is `{services: {<name>: {lines, ...}}, errors}`, where
 `errors` lists services whose output could not be read. One named service keeps the
-single-service result.
+single-service result. The supervisor redacts a service's literal [granted
+values](secrets.md#redaction-in-captured-output) before writing its output to disk.
 
 - `--since-start` keeps only the current process's output, which helps after a restart. The
   supervisor stamps each line with the millisecond it was read, so the cut is exact.
@@ -1211,8 +1224,9 @@ For tools and presets pinned for this machine, `doctor` compares each installed 
 its manifest, including each file's SHA-256. An available release that hasn't been installed
 yet passes with a reminder to run `stack install`. A damaged entry or a release with no
 build for this machine fails the check. The `store` checks skip `system` and `path:` tools.
-The separate `fnox` check verifies its entry and checks the declared secret names without
-reading any values. These checks never download or repair a release.
+Stack checks [declared secrets](secrets.md#diagnosis) against the built-in store. When a
+pinned fnox is needed, Stack verifies its installation and asks for a description of the
+remaining keys without requesting values. These checks never download or repair a release.
 
 The `stack` check names this release and binary, and warns when another `stack` comes first on
 `PATH` (which hooks, agents and `stack mcp` registrations run) or when `stack.lock` was last

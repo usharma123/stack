@@ -213,12 +213,15 @@ disk references, unused for 14 days, whose lease and lock it can take without wa
   service connection variables, identity tokens, then the stack's explicit `[env]`. Session
   markers, withholding and secrets are applied on top. `exec` requires every pinned entry to be
   in the store (`tools_not_installed` otherwise) rather than run what `PATH` holds.
-- **Secret grants.** Stack resolves grants itself, because it composes every command's
-  environment and runs the program itself. Names are checked at compile and plan time
-  against service endpoints, `[env]` and reserved variables. After verification, stack runs the
-  pinned `fnox` twice (`--describe`, then `--keys`), bounded in time and output, validates the
-  whole answer before applying it, and never forwards what fnox printed. Captured output passes
-  through a streaming matcher before it is bounded. See [secret grants](user/secrets.md).
+- **Secret grants.** A service, task or CLI command names the variables it needs. Stack
+  validates the names against the composed stack and the planned environment. The private
+  store under `<state>/secrets` is keyed by Git common directory and project subdirectory,
+  or by canonical checkout path outside Git. Each writer holds a project-specific lock and
+  replaces the mode-`0600` file by rename inside a verified mode-`0700` directory. A pinned
+  fnox handles only missing names through bounded `--describe` and `--keys` requests.
+  Ad-hoc MCP grants refuse any stored key. Stack validates the complete grant before launch
+  and redacts matches in captured output and service logs before bounding or splitting them.
+  See [secret grants](user/secrets.md).
 - **Leases.** `--ttl` (renewed by `exec`/`run`/`renew`, and by `status` while not yet
   expired; `renew --ttl` changes it) or `--owner-pid` (a long-lived runner, not the
   short-lived shell that ran `stack up`). Owner PIDs must be 1 to 2147483647 (a positive
@@ -325,9 +328,9 @@ disk references, unused for 14 days, whose lease and lock it can take without wa
   `exec` would get, so migrations and seeding need not be chained into `run`.
 - **Starting.** Each checkout's services run under a supervisor of its own: the `stack` binary
   re-executed as `stack __supervise <dir>`, forked twice into a session of its own, with no
-  socket and nothing shared with another checkout. `<dir>` is
+  persistent socket or cross-checkout daemon. `<dir>` is
   `$STACK_STATE_DIR/supervisors/<checkout key>`. Commands talk to it through files: under the
-  project lock they replace `spec.json` (each service's argv, its whole environment, port,
+  project lock they replace `spec.json` (each service's argv, non-secret environment, port,
   readiness check, stop signal, data directory, whether it is wanted, and a start counter;
   `shutdown` to stop everything and exit), with a revision one higher, then send `SIGHUP` to the
   pid `state.json` records while that pid still has the recorded process start time, or start a
@@ -338,9 +341,14 @@ disk references, unused for 14 days, whose lease and lock it can take without wa
   for each service its status (`starting`, `running`, `stopping`, `stopped`, `failed`), pid,
   process start time, process group, port, data directory and how it last ended. Each service is
   spawned directly (a `run` command through `/bin/sh -c`) in a session and process group of its
-  own, with signal dispositions reset, its environment exactly the spec's: what the command that
-  started it inherited (without `STACK_*`), the preset's locale, `STACK_CHECKOUT_TOKEN`,
-  `$PORT`, then the stack's composed environment (see *Environment*), which wins. Its output goes through a pipe the supervisor drains into `logs/<service>.log`,
+  own, with signal dispositions reset. Its base environment includes what the command that
+  started it inherited (without `STACK_*` or declared secret names), the preset's locale, `STACK_CHECKOUT_TOKEN`,
+  `$PORT`, then the stack's composed environment (see *Environment*), which wins. For a
+  service grant, the spec additionally names the keys and a one-use socket. The calling
+  process serves the grant while waiting for the revision. Both ends check the peer's UID.
+  The supervisor checks the full set before adding it only to the service command. A stale
+  or unavailable socket cannot authorize a launch. The supervisor redacts the raw output
+  stream before the log writer splits it into lines in `logs/<service>.log`,
   each line stamped with the millisecond it was read; logs rotate at 16 MiB. A service is
   `starting` until its readiness passes (its `ready_cmd`, run through `sh` from its PATH and
   bounded at 5 seconds per try, else its `ready_port`, else for Postgres and Redis the assigned
@@ -605,11 +613,12 @@ disk references, unused for 14 days, whose lease and lock it can take without wa
   reads the state again after staging its write, and keeps one it can no longer read). A
   supervisor starts over a `state.json` it may not read only when a directory is in its place;
   any other read error stops it before anything starts. Both records carry
-  `schema_version`. Plain records use 1. A spec with store leases needs 2. A state with
-  unconfirmed readiness probe groups needs 3 so an older reader cannot discard those groups
-  and report a successful shutdown. Clearing the groups restores the ordinary state version.
-  Stack reads an unversioned record from 0.1.24 or earlier as version 1. A version newer than
-  the reader supports yields `state_invalid`. `up`, `restart`, `down` and `gc` stop, start, write and
+  `schema_version`. Plain records use 1. A spec with store leases needs 2. Service
+  grants require a version 3 spec so older supervisors cannot launch without a grant.
+  A state with unconfirmed readiness probe groups needs 3 so an older reader cannot
+  discard those groups and report a successful shutdown. Clearing the groups restores
+  the ordinary state version. Stack reads an unversioned record from 0.1.24 or earlier
+  as version 1. A newer version yields `state_invalid`. `up`, `restart`, `down` and `gc` stop, start, write and
   remove nothing on its word, `up` checks both records before its port check could take a
   listed-as-gone service for a stray, and a supervisor refuses to start over such a state. A start asked of a
   service already running is consumed by it: it is not started again when it later exits. A

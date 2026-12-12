@@ -36,6 +36,8 @@ entry and different pins never collide. There is no setup step: `stack setup` wi
 `--gc-agent` only says so. Inside a project, [`stack doctor`](commands.md#doctor-and-setup)
 checks the machine, the project configuration and detected requirements. It verifies installed
 tools and presets against their manifests and reports any that still need `stack install`.
+It also checks [declared secrets](secrets.md#diagnosis) against the built-in store and
+uses the pinned fnox when needed.
 
 ### Platforms for services
 

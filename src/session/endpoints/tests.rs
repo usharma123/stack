@@ -384,6 +384,7 @@ fn binding_vars_cover_preset_and_port_references() {
         identity: None,
         watch: Vec::new(),
         depends_on: Vec::new(),
+        secrets: Vec::new(),
         setup: None,
         init: None,
     };

@@ -1,22 +1,12 @@
-//! Per-task and per-command secret grants, resolved through the stack's pinned fnox.
-//!
-//! A task declares the names of the secrets it needs (`[tasks.x] secrets = [...]`); `stack exec
-//! --secret KEY` and MCP `stack_exec.secrets` grant names for one command. Names are checked
-//! when the stack compiles and when a command is planned: they must be environment variable
-//! names, and none may name a variable stack itself controls (service endpoints, `[env]`,
-//! `PATH`, `STACK_*`, `PG*`).
-//!
-//! Values are resolved only after services are verified, by running the fnox release stack.lock
-//! pins, twice: `fnox env --json --describe` (value-free) to refuse keys stack cannot inject,
-//! then `fnox env --json --keys <names>`. Both calls are non-interactive with time and output
-//! limits. Stack tries to stop fnox and its process group at the deadline. The whole response
-//! is validated before anything is applied. Nothing fnox prints (stdout, stderr, or a message
-//! inside its protocol) is forwarded. Errors carry Stack's own text, key names, fnox's error
-//! kind, the exit status and whether the deadline passed.
-//!
-//! Values never enter stack.lock, generated configuration, session records, timings or any
-//! report. They live in the planned environment of one command and in the [`Redactor`] that
-//! replaces them in captured output.
+//! Per-service, task and command grants. The private store answers first. Only missing
+//! keys go to the pinned fnox, via a bounded, non-interactive description and value query.
+//! No provider output or parser diagnostic is forwarded. The whole grant is checked
+//! against the planned environment before injection. A single redactor covers both
+//! sources in captured command output and service logs.
+
+pub mod dotenv;
+mod placement;
+pub mod store;
 
 use crate::compose::Composed;
 use crate::error::{Result, StackError};
@@ -30,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-/// The tool that resolves secrets. A project that grants any must list it in `[tools]`.
+/// Optional fallback for keys the built-in store does not hold.
 pub const FNOX: &str = "fnox";
 
 /// Shortest value stack accepts when output is captured. Replacing every occurrence of a
@@ -41,7 +31,7 @@ pub const MIN_CAPTURED_LEN: usize = 8;
 /// Why a value whose replacement could spell it (or another value) out is refused.
 const CONFLICT: &str = "text stack inserts into captured output (a redaction marker, the truncation notice or U+FFFD) could reproduce the value";
 
-/// Each fnox (and the provider query locating it) must answer within this, or the deadline.
+/// Each fnox call must answer within this or the caller's earlier deadline.
 pub const RESOLVE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Most bytes of fnox's stdout stack reads; a larger answer is refused, not truncated.
@@ -95,14 +85,25 @@ fn is_service_var(key: &str, name: &str, preset: Option<&str>) -> bool {
 #[derive(Clone, Copy)]
 pub enum Origin<'a> {
     Task(&'a str),
+    Service(&'a str),
     Command,
+}
+
+/// Preserve useful name typos, but never repeat a pasted assignment, terminal
+/// escape or unbounded argument in a grant diagnostic.
+fn shown_typo(key: &str) -> &str {
+    if key.len() <= 128 && key.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')) {
+        key
+    } else {
+        "<not a variable name>"
+    }
 }
 
 /// `invalid_secret` for names that are not environment variable names, before anything about
 /// the stack is known, as [`validate`] reports them: what MCP checks against a tool's schema
 /// before any planning gives the same error as `--secret` on the CLI.
 pub fn malformed(keys: &[String]) -> Result<()> {
-    let bad: Vec<&String> = keys.iter().filter(|k| !valid_name(k)).collect();
+    let bad: Vec<&str> = keys.iter().filter(|k| !valid_name(k)).map(|k| shown_typo(k)).collect();
     let Some(first) = bad.first() else { return Ok(()) };
     Err(StackError::new("invalid_secret", format!("{} secret name(s) of this command cannot be granted; first: {first}", bad.len()))
         .hint("secret names are upper-case variable names that no service, [env] entry or Stack variable uses")
@@ -110,7 +111,7 @@ pub fn malformed(keys: &[String]) -> Result<()> {
 }
 
 /// Check one grant's names against the stack: format, duplicates, protected variables, and
-/// fnox among the tools at an exact release. `invalid_secret` lists every problem.
+/// an exact release if fnox is among the tools. `invalid_secret` lists every problem.
 pub fn validate(keys: &[String], stack: &Composed, origin: Origin<'_>) -> Result<()> {
     if keys.is_empty() {
         return Ok(());
@@ -118,16 +119,21 @@ pub fn validate(keys: &[String], stack: &Composed, origin: Origin<'_>) -> Result
     let mut problems: Vec<Value> = Vec::new();
     let mut detail = |key: &str, reason: String| {
         let mut d = json!({ "key": key, "operation": "declare", "reason": reason });
-        if let Origin::Task(task) = origin {
-            d["task"] = task.into();
+        match origin {
+            Origin::Task(task) => d["task"] = task.into(),
+            Origin::Service(service) => d["service"] = service.into(),
+            Origin::Command => {}
         }
         problems.push(d);
     };
-    for (i, key) in keys.iter().enumerate() {
+    let mut seen = std::collections::BTreeSet::new();
+    for key in keys {
         if !valid_name(key) {
-            detail(key, "not an environment variable name ([A-Z_][A-Z0-9_]*)".into());
-        } else if keys[..i].contains(key) {
+            detail(shown_typo(key), "not an environment variable name ([A-Z_][A-Z0-9_]*)".into());
+        } else if !seen.insert(key) {
             detail(key, "listed twice".into());
+        } else if key == "PORT" && matches!(origin, Origin::Service(_)) {
+            detail(key, "protected: the service's assigned port".into());
         } else if let Some(why) = protected(key, stack) {
             detail(key, format!("protected: {why}"));
         }
@@ -135,6 +141,7 @@ pub fn validate(keys: &[String], stack: &Composed, origin: Origin<'_>) -> Result
     let fnox = stack.tools.get(FNOX);
     let where_ = match origin {
         Origin::Task(task) => format!("task '{task}'"),
+        Origin::Service(service) => format!("service '{service}'"),
         Origin::Command => "this command".into(),
     };
     if !problems.is_empty() {
@@ -147,9 +154,7 @@ pub fn validate(keys: &[String], stack: &Composed, origin: Origin<'_>) -> Result
         .details(problems));
     }
     match fnox {
-        None => Err(StackError::new("invalid_secret", format!("{where_} is granted secrets, but fnox is not among the stack's tools"))
-            .hint("add `fnox = \"<version>\"` to [tools] in stack.toml; stack resolves secrets only through the fnox release stack.lock pins")
-            .details(keys.iter().map(|k| json!({ "key": k, "operation": "declare", "reason": "fnox is not in [tools]" })).collect())),
+        None => Ok(()),
         Some(e) if crate::tool::unversioned(&e.value.version) => Err(StackError::new(
             "invalid_secret",
             format!("tools.fnox = \"{}\" ({}) names no release, so stack cannot bind secrets to a pinned fnox", e.value.version, e.origin),
@@ -160,8 +165,38 @@ pub fn validate(keys: &[String], stack: &Composed, origin: Origin<'_>) -> Result
     }
 }
 
-/// Every task's declared secrets, checked when the stack compiles.
-pub fn validate_tasks(stack: &Composed) -> Result<()> {
+/// Reject unsafe names in fetched bundles before expansion, display or publication, even
+/// for definitions that a project might later override. Never repeat an untrusted token
+/// (it might contain terminal escapes or a pasted assignment). Environment-dependent
+/// restrictions, including other services' preset exports, are checked after composition.
+pub(crate) fn validate_bundle_names(bundle: &crate::manifest::BundleManifest) -> Result<()> {
+    let services = bundle.services.iter().map(|(name, service)| ("service", name, &service.secrets));
+    let tasks = bundle.tasks.iter().map(|(name, task)| ("task", name, &task.secrets));
+    for (kind, name, keys) in services.chain(tasks) {
+        for (i, key) in keys.iter().enumerate() {
+            let problem = if kind == "service" && key == "PORT" {
+                Some("reserved for the service's assigned port")
+            } else {
+                dotenv::name_problem(key)
+            };
+            if let Some(why) = problem {
+                let name = crate::error::shown_archive_text(name);
+                let origin = crate::error::shown_archive_text(&bundle.bundle.name);
+                return Err(StackError::new("invalid_secret", format!(
+                    "bundle:{origin} {kind} '{name}' cannot grant secret #{}: {why}", i + 1,
+                )).with_detail(json!({ (kind): name, "operation": "declare", "reason": why, "index": i })));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Check the final composed grants, including bundle definitions and project overrides.
+pub fn validate_declarations(stack: &Composed) -> Result<()> {
+    for (name, e) in &stack.services {
+        validate(&e.value.secrets, stack, Origin::Service(name))
+            .map_err(|err| StackError { message: format!("{} ({})", err.message, e.origin), ..err })?;
+    }
     for (name, e) in &stack.tasks {
         validate(&e.value.secrets, stack, Origin::Task(name))
             .map_err(|err| StackError { message: format!("{} ({})", err.message, e.origin), ..err })?;
@@ -174,9 +209,11 @@ pub fn validate_tasks(stack: &Composed) -> Result<()> {
 pub struct Grant {
     pub keys: Vec<String>,
     pub captured: bool,
+    /// Ad-hoc MCP execution may request fnox keys only.
+    pub refuse_store: bool,
 }
 
-/// Resolved values for one command. Neither `Debug` nor `Serialize`: it holds values.
+/// Resolved values for one command. Never serialized or printed as a whole.
 pub struct Resolved {
     /// Granted names, in the order requested.
     pub keys: Vec<String>,
@@ -213,17 +250,67 @@ fn unavailable(message: impl Into<String>, detail: Value) -> StackError {
     StackError::new("secret_unavailable", message).with_detail(detail)
 }
 
-/// Ask the pinned fnox what it can inject, resolve `grant`'s keys and validate the
-/// whole answer. `protected` says whether stack controls a variable in this command's
-/// environment (a superset of the compile-time check: everything the planned environment sets
-/// or withholds).
-pub fn resolve(request: &Request<'_>, grant: &Grant, protected: impl Fn(&str) -> bool) -> Result<Resolved> {
-    let exe = &request.exe;
-    let described = run(request, exe, &["env", "--json", "--describe"], "describe", &grant.keys)?;
-    check_described(&described, &grant.keys)?;
-    let joined = grant.keys.join(",");
-    let answer = run(request, exe, &["env", "--json", "--keys", &joined], "keys", &grant.keys)?;
-    interpret(answer, grant, &protected)
+/// Resolve `grant`: each key from the built-in store when it holds it, the rest from the pinned
+/// fnox (`fnox` gives its request, or `None` when the stack does not list fnox; it is not called
+/// when the store holds every key). `protected` says whether stack controls a variable in this
+/// command's environment (a superset of the compile-time check: everything the planned
+/// environment sets or withholds). Values from both sources pass the same checks and one
+/// redactor.
+pub fn resolve<'a>(
+    stored: Option<&store::Secrets>,
+    grant: &Grant,
+    fnox: impl FnOnce() -> Result<Option<Request<'a>>>,
+    protected: impl Fn(&str) -> bool,
+) -> Result<Resolved> {
+    let held: Vec<&String> = grant.keys.iter().filter(|k| stored.is_some_and(|s| s.contains(k))).collect();
+    if grant.refuse_store && !held.is_empty() {
+        let names = held.iter().map(|k| k.as_str()).collect::<Vec<_>>().join(", ");
+        return Err(StackError::new("secret_unsupported", format!("{names} would come from the built-in secret store, which an ad-hoc stack_exec cannot use"))
+            .hint("declare a task with `secrets = [...]` under [tasks.<name>] in stack.toml and call stack_run")
+            .details(held.iter().map(|k| json!({ "key": k, "reason": "held by the built-in secret store; use a declared task with stack_run" })).collect()));
+    }
+    let touched: Vec<Value> = held
+        .iter()
+        .filter(|k| protected(k))
+        .map(|k| json!({ "key": k, "operation": "set", "reason": "protected: stack controls this variable" }))
+        .collect();
+    if !touched.is_empty() {
+        return Err(StackError::new("invalid_secret", format!("the secret store supplies {}, which stack controls in this command; nothing was applied", key_list(&touched)))
+            .hint("rename the secret so it does not shadow a service endpoint or stack variable")
+            .details(touched));
+    }
+    let rest: Vec<String> = grant.keys.iter().filter(|k| !stored.is_some_and(|s| s.contains(k))).cloned().collect();
+    let answer = if rest.is_empty() {
+        FnoxAnswer::default()
+    } else {
+        match fnox()? {
+            None => {
+                return Err(StackError::new("secret_missing", format!("the secret store does not hold {}", rest.join(", ")))
+                    .hint("store it with `stack secrets set <KEY>` (value on stdin) or `stack secrets import <file>`, or pin fnox in [tools] to resolve it there")
+                    .details(rest.iter().map(|k| json!({ "key": k, "reason": "not in the secret store, and the stack lists no fnox" })).collect()));
+            }
+            Some(request) => {
+                let exe = &request.exe;
+                let described = run(&request, exe, &["env", "--json", "--describe"], "describe", &rest)?;
+                check_described(&described, &rest)?;
+                let joined = rest.join(",");
+                let object = run(&request, exe, &["env", "--json", "--keys", &joined], "keys", &rest)?;
+                interpret_fnox(object, &rest, &grant.keys, &protected)?
+            }
+        }
+    };
+    let values = grant
+        .keys
+        .iter()
+        .map(|k| {
+            let value = match stored.and_then(|s| s.get(k)) {
+                Some(v) => v.to_string(),
+                None => answer.set[k].clone(),
+            };
+            (k.clone(), value)
+        })
+        .collect();
+    finish(grant, values, answer)
 }
 
 fn exit_text(code: Option<i32>) -> String {
@@ -319,9 +406,7 @@ fn known_kind(kind: &str) -> Option<&'static str> {
     KNOWN_KINDS.iter().find(|k| **k == kind).copied()
 }
 
-/// What `stack doctor` reports about fnox: whether the stack lists it, whether the pinned
-/// release is installed, and fnox's own value-free description of the declared keys. Never
-/// resolves a value. `None` when the stack does not use fnox.
+/// A value-free report for the secrets check in `stack doctor`.
 pub struct DoctorReport {
     pub ok: bool,
     pub detail: String,
@@ -329,14 +414,43 @@ pub struct DoctorReport {
     pub hint: Option<&'static str>,
 }
 
-/// Every key the stack's tasks declare, each once, in order.
-fn declared(stack: &Composed) -> Vec<String> {
-    stack.tasks.values().flat_map(|e| e.value.secrets.iter().cloned()).fold(Vec::new(), |mut acc, k| {
-        if !acc.contains(&k) {
-            acc.push(k);
+/// All declarations, in order, without duplicates. Values never enter the manifest.
+pub(crate) fn declared(stack: &Composed) -> indexmap::IndexSet<&str> {
+    stack.tasks.values().flat_map(|e| &e.value.secrets)
+        .chain(stack.services.values().flat_map(|e| &e.value.secrets))
+        .map(String::as_str).collect()
+}
+
+/// Check the private store first. Never ask fnox for values, or even a description if the
+/// store supplies every declaration. Preserve the fnox-only check when no keys are stored.
+pub(crate) fn doctor(ctx: &crate::project::Ctx, r: &crate::project::Report, store: &crate::runtime::store::Store) -> Option<(&'static str, DoctorReport)> {
+    let keys = declared(&r.stack);
+    let mut missing = Vec::new();
+    if !keys.is_empty() {
+        let held = match store::list(&ctx.state, &ctx.root) {
+            Ok(list) => list.keys,
+            Err(err) => return Some(("secrets", DoctorReport {
+                ok: false, detail: err.message,
+                hint: Some("check the store permissions and location with `stack secrets list`"),
+            })),
+        };
+        missing.extend(keys.iter().filter(|key| held.binary_search_by(|k| k.as_str().cmp(key)).is_err()).map(|k| k.to_string()));
+        if missing.is_empty() || !r.stack.tools.contains_key(FNOX) {
+            let mut detail = format!("{} of {} declared secret(s) in the built-in store", keys.len() - missing.len(), keys.len());
+            if !missing.is_empty() {
+                detail.push_str(&format!(", missing {}", missing.join(", ")));
+            }
+            return Some(("secrets", DoctorReport {
+                ok: missing.is_empty(), detail,
+                hint: (!missing.is_empty()).then_some("store each with `stack secrets set <KEY>` (value on stdin) or `stack secrets import <file>`"),
+            }));
         }
-        acc
-    })
+    }
+    let mut report = doctor_native(&ctx.root, &ctx.cache, &r.stack, r.native_lock.as_ref(), &r.host, store, &missing)?;
+    if missing.len() < keys.len() {
+        report.detail = format!("{} of {} declared secret(s) in the built-in store, {}", keys.len() - missing.len(), keys.len(), report.detail);
+    }
+    Some(("fnox", report))
 }
 
 /// The secrets check of `stack doctor`: the build stack.lock pins for this
@@ -344,16 +458,16 @@ fn declared(stack: &Composed) -> Vec<String> {
 /// failure, and nothing from the entry runs), its fnox found in its `bin` directories as a
 /// command's secrets find it, and asked only for its value-free description. `lock` is the
 /// version 4 lock the stack compiled against, `None` when there is none yet.
-pub(crate) fn doctor_native(
+fn doctor_native(
     root: &Path,
     cache: &Path,
     stack: &Composed,
     lock: Option<&crate::runtime::lock::Lock>,
     host: &crate::runtime::platform::Host,
     store: &crate::runtime::store::Store,
+    declared: &[String],
 ) -> Option<DoctorReport> {
     use crate::runtime::lock::Coverage;
-    let declared = declared(stack);
     let entry = stack.tools.get(FNOX)?;
     let report = |ok: bool, detail: String, hint: Option<&'static str>| Some(DoctorReport { ok, detail, hint });
     let Some(pin) = lock.and_then(|l| l.tools.iter().find(|p| p.name == FNOX)) else {
@@ -391,7 +505,8 @@ pub(crate) fn doctor_native(
     let Some(exe) = contained_exe(&installed.dir, &found) else {
         return report(false, format!("fnox {version}: {} is not a file inside its verified store entry {}; it was not run", found.display(), installed.dir.display()), Some("check the fnox pin's `bin` in stack.toml"));
     };
-    Some(describe(root, cache, entry.value.at(version), &exe, &[], &declared))
+    let source = if stack.services.values().any(|s| !s.value.secrets.is_empty()) { "tasks or services" } else { "tasks" };
+    Some(describe(root, cache, entry.value.at(version), &exe, declared, source))
 }
 
 /// The fnox executable in a store entry's `bin` directories (the first that has one), as a
@@ -411,12 +526,11 @@ fn contained_exe(dir: &Path, exe: &Path) -> Option<PathBuf> {
     (resolved != dir && resolved.starts_with(&dir) && std::fs::metadata(&resolved).is_ok_and(|m| m.is_file())).then_some(resolved)
 }
 
-/// fnox at `exe` asked for its value-free description, with `removed` taken out of its
-/// environment, checked against the `declared` keys.
-fn describe(root: &Path, cache: &Path, pin: ToolSpec, exe: &Path, removed: &[String], declared: &[String]) -> DoctorReport {
+/// fnox at `exe` asked for its value-free description, checked against the declared keys.
+fn describe(root: &Path, cache: &Path, pin: ToolSpec, exe: &Path, declared: &[String], source: &str) -> DoctorReport {
     let version = pin.version.clone();
     let env = IndexMap::new();
-    let request = Request { root, cache, pin, env: &env, removed, exe: exe.to_path_buf() };
+    let request = Request { root, cache, pin, env: &env, removed: &[], exe: exe.to_path_buf() };
     let report = |ok: bool, detail: String| DoctorReport { ok, detail, hint: None };
     let described = match run(&request, exe, &["env", "--json", "--describe"], "describe", declared) {
         Ok(described) => described,
@@ -424,7 +538,7 @@ fn describe(root: &Path, cache: &Path, pin: ToolSpec, exe: &Path, removed: &[Str
     };
     let count = described.get("keys").and_then(Value::as_array).map_or(0, Vec::len);
     match check_described(&described, declared) {
-        Ok(()) => report(true, format!("fnox {version} at {}; {count} key(s) described, {} declared by tasks and injectable", exe.display(), declared.len())),
+        Ok(()) => report(true, format!("fnox {version} at {}; {count} key(s) described, {} declared by {source} and injectable", exe.display(), declared.len())),
         Err(e) => report(false, format!("fnox {version}: {}", e.message)),
     }
 }
@@ -515,13 +629,21 @@ struct Answer {
     leases: Vec<Value>,
 }
 
-/// Validate fnox's whole answer, then decide what to set and remove. Nothing is applied by
-/// the caller unless this succeeds.
-fn interpret(object: serde_json::Map<String, Value>, grant: &Grant, protected: &impl Fn(&str) -> bool) -> Result<Resolved> {
+/// fnox's validated answer: everything it set (requested keys and dependencies), what stack may
+/// remove, and what it declined to.
+#[derive(Default)]
+struct FnoxAnswer {
+    set: IndexMap<String, String>,
+    remove: Vec<String>,
+    warnings: Vec<String>,
+}
+
+/// Validate fnox's whole answer for `requested`, then decide what to remove. `granted` is the
+/// whole grant: fnox never removes a granted key, whichever source supplies it.
+fn interpret_fnox(object: serde_json::Map<String, Value>, requested: &[String], granted: &[String], protected: &impl Fn(&str) -> bool) -> Result<FnoxAnswer> {
     let answer: Answer = serde_json::from_value(Value::Object(object)).map_err(|_| {
         unavailable("fnox env --keys did not answer with its JSON protocol", json!({ "step": "keys", "kind": "protocol", "timed_out": false }))
     })?;
-    let requested = &grant.keys;
     let named = |values: &[Value]| -> Vec<String> { requested.iter().filter(|k| values.iter().any(|v| mentions(v, k))).cloned().collect() };
 
     if !answer.leases.is_empty() || !answer.files.is_empty() {
@@ -539,7 +661,7 @@ fn interpret(object: serde_json::Map<String, Value>, grant: &Grant, protected: &
     }
     let mut unresolved = named(&answer.missing);
     if !answer.missing.is_empty() && unresolved.is_empty() {
-        unresolved = requested.clone();
+        unresolved = requested.to_vec();
     }
     for key in requested {
         if !answer.set.contains_key(key) && !unresolved.contains(key) {
@@ -562,24 +684,10 @@ fn interpret(object: serde_json::Map<String, Value>, grant: &Grant, protected: &
             .hint("rename the secret in fnox.toml so it does not shadow a service endpoint or stack variable")
             .details(touched));
     }
-    let mut refused = Vec::new();
-    for key in requested {
-        let value = &answer.set[key];
-        if value.contains('\0') {
-            refused.push(json!({ "key": key, "reason": "the value contains a NUL byte" }));
-        } else if grant.captured && value.len() < MIN_CAPTURED_LEN {
-            refused.push(json!({ "key": key, "reason": format!("the value is shorter than {MIN_CAPTURED_LEN} bytes, too short to redact from captured output") }));
-        }
-    }
-    if !refused.is_empty() {
-        return Err(StackError::new("secret_unsupported", format!("stack cannot grant {} here", key_list(&refused)))
-            .hint("run without --json (the command then owns the terminal and nothing is captured), or use a longer value")
-            .details(refused));
-    }
     let mut warnings = Vec::new();
     let mut remove = Vec::new();
     for name in &answer.remove {
-        if name.is_empty() || name.contains(['=', '\0']) || requested.contains(name) {
+        if name.is_empty() || name.contains(['=', '\0']) || granted.contains(name) {
             continue;
         }
         if protected(name) {
@@ -590,32 +698,54 @@ fn interpret(object: serde_json::Map<String, Value>, grant: &Grant, protected: &
             remove.push(name.clone());
         }
     }
-    let mut redactor = Redactor::default();
-    let mut set = Vec::new();
-    for key in requested {
-        let value = answer.set[key].clone();
-        redactor.add(key, value.as_bytes());
-        set.push((key.clone(), value));
+    Ok(FnoxAnswer { set: answer.set, remove, warnings })
+}
+
+/// The checks every granted value passes, whichever source gave it, and the one redactor for
+/// all of them. `values` are the grant's keys in order; fnox's other answers are dependencies,
+/// redacted where that is safe and never given to the command.
+fn finish(grant: &Grant, values: Vec<(String, String)>, fnox: FnoxAnswer) -> Result<Resolved> {
+    let mut refused = Vec::new();
+    for (key, value) in &values {
+        if value.contains('\0') {
+            refused.push(json!({ "key": key, "reason": "the value contains a NUL byte" }));
+        } else if grant.captured && value.len() < MIN_CAPTURED_LEN {
+            refused.push(json!({ "key": key, "reason": format!("the value is shorter than {MIN_CAPTURED_LEN} bytes, too short to redact from captured output") }));
+        }
     }
+    if !refused.is_empty() {
+        return Err(StackError::new("secret_unsupported", format!("stack cannot grant {} here", key_list(&refused)))
+            .hint("use a longer value. For CLI tasks and commands only, running without --json leaves output uncaptured")
+            .details(refused));
+    }
+    let mut redactor = Redactor::granted(&values);
     // A value that a marker (with its key or without), the truncation notice or lossy decoding
     // could spell out cannot be kept out of captured output, so it is not granted there.
     let conflicts = redactor.conflicts();
     if grant.captured && !conflicts.is_empty() {
         let refused: Vec<Value> = conflicts.iter().map(|k| json!({ "key": k, "reason": CONFLICT })).collect();
         return Err(StackError::new("secret_unsupported", format!("stack cannot grant {} here", key_list(&refused)))
-            .hint("run without --json (the command then owns the terminal and nothing is captured), or change the value")
+            .hint("change the value. For CLI tasks and commands only, running without --json leaves output uncaptured")
             .details(refused));
     }
     // Dependencies fnox resolved along the way are never given to the command; they are
     // replaced too where that is safe (one that conflicts is left out, like a short one).
-    for (key, value) in answer.set.iter().filter(|(k, v)| !requested.contains(k) && v.len() >= MIN_CAPTURED_LEN) {
+    for (key, value) in fnox.set.iter().filter(|(k, v)| !grant.keys.contains(k) && v.len() >= MIN_CAPTURED_LEN) {
         let mut with = redactor.clone();
         with.add(key, value.as_bytes());
         if with.conflicts().is_empty() {
             redactor = with;
         }
     }
-    Ok(Resolved { keys: requested.clone(), set, remove, warnings, redactor })
+    Ok(Resolved { keys: grant.keys.clone(), set: values, remove: fnox.remove, warnings: fnox.warnings, redactor })
+}
+
+/// Validate fnox's whole answer for the whole grant, then decide what to set and remove.
+#[cfg(test)]
+fn interpret(object: serde_json::Map<String, Value>, grant: &Grant, protected: &impl Fn(&str) -> bool) -> Result<Resolved> {
+    let answer = interpret_fnox(object, &grant.keys, &grant.keys, protected)?;
+    let values = grant.keys.iter().map(|k| (k.clone(), answer.set[k].clone())).collect();
+    finish(grant, values, answer)
 }
 
 #[cfg(test)]
@@ -638,6 +768,7 @@ mod tests {
             identity: None,
             watch: vec![],
             depends_on: vec![],
+            secrets: Vec::new(),
             setup: None,
             init: None,
         };
@@ -684,18 +815,16 @@ mod tests {
     }
 
     #[test]
-    fn grants_need_fnox_pinned_among_the_tools() {
+    fn grants_allow_no_fnox_but_require_a_release_when_it_is_listed() {
         let mut s = stack();
         s.tools.shift_remove("fnox");
-        let e = validate(&["DEPLOY_KEY".into()], &s, Origin::Command).unwrap_err();
-        assert_eq!(e.code, "invalid_secret");
-        assert!(e.message.contains("fnox is not among"), "{}", e.message);
+        validate(&["DEPLOY_KEY".into()], &s, Origin::Command).unwrap();
         s.tools.insert("fnox".into(), Entry { value: ToolSpec::new("system"), origin: "project".into() });
         assert_eq!(validate(&["DEPLOY_KEY".into()], &s, Origin::Command).unwrap_err().code, "invalid_secret");
         // No grant, no requirement.
         validate(&[], &s, Origin::Command).unwrap();
         s.tasks.insert("t".into(), Entry { value: Task { run: "x".into(), description: None, services: None, secrets: vec!["K".into()] }, origin: "bundle:b".into() });
-        let e = validate_tasks(&s).unwrap_err();
+        let e = validate_declarations(&s).unwrap_err();
         assert!(e.message.ends_with("(bundle:b)"), "{}", e.message);
     }
 
@@ -705,7 +834,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = crate::runtime::store::Store::open(dir.path().join("store"));
         let lock = pin.map(|p| crate::runtime::lock::Lock { tools: vec![p], ..Default::default() });
-        let report = doctor_native(dir.path(), dir.path(), &stack(), lock.as_ref(), host, &store).expect("the stack lists fnox");
+        let report = doctor_native(dir.path(), dir.path(), &stack(), lock.as_ref(), host, &store, &[]).expect("the stack lists fnox");
         assert!(!dir.path().join("store").exists(), "the store was touched");
         report
     }
@@ -890,7 +1019,7 @@ mod tests {
     }
 
     fn grant(keys: &[&str], captured: bool) -> Grant {
-        Grant { keys: keys.iter().map(|k| k.to_string()).collect(), captured }
+        Grant { keys: keys.iter().map(|k| k.to_string()).collect(), captured, refuse_store: false }
     }
 
     #[test]
@@ -966,6 +1095,64 @@ mod tests {
         assert_eq!(format!("{:?}", r.redactor), r#"Redactor { keys: ["DEPLOY_KEY", "DEP_LEAKVALUE9", "odd dep"] }"#);
         let out = r.redactor.redact("LEAKVALUE9 dependency-value-1 dependency-value-2");
         assert_eq!(out, "[redacted:DEPLOY_KEY] [redacted] [redacted]");
+    }
+
+    fn stored(pairs: &[(&str, &str)]) -> store::Secrets {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn the_store_answers_first_and_fnox_is_not_asked_when_it_holds_every_key() {
+        let none = |_: &str| false;
+        let s = stored(&[("DEPLOY_KEY", "fake-stripe-key-0001"), ("OTHER", "fake-other-value-02")]);
+        let never = || -> Result<Option<Request<'static>>> { panic!("fnox was asked for a grant the store satisfies") };
+        let r = resolve(Some(&s), &grant(&["DEPLOY_KEY"], true), never, none).unwrap();
+        assert_eq!(r.set, [("DEPLOY_KEY".to_string(), "fake-stripe-key-0001".to_string())]);
+        assert_eq!(r.redactor.redact("x fake-stripe-key-0001 fake-other-value-02"), "x [redacted:DEPLOY_KEY] fake-other-value-02");
+        assert!(!format!("{r:?}").contains("fake-stripe"));
+
+        // Without fnox, a key the store lacks is missing and the hint names the store commands.
+        let e = resolve(Some(&s), &grant(&["DEPLOY_KEY", "ABSENT"], true), || Ok(None), none).unwrap_err();
+        assert_eq!((e.code, e.details.len()), ("secret_missing", 1));
+        assert_eq!(e.details[0]["key"], "ABSENT");
+        assert!(e.hint.as_deref().unwrap().contains("stack secrets set") && e.hint.as_deref().unwrap().contains("stack secrets import"));
+        assert_eq!(resolve(None, &grant(&["ABSENT"], true), || Ok(None), none).unwrap_err().code, "secret_missing");
+        assert!(!serde_json::to_string(&e).unwrap().contains("fake-"));
+
+        // A store-held key stack controls in this command is refused, naming only the key.
+        let e = resolve(Some(&s), &grant(&["DEPLOY_KEY"], true), never, |k: &str| k == "DEPLOY_KEY").unwrap_err();
+        assert_eq!(e.code, "invalid_secret");
+        assert!(!serde_json::to_string(&e).unwrap().contains("fake-"));
+    }
+
+    #[test]
+    fn stored_values_pass_the_same_captured_rules_and_ad_hoc_mcp_cannot_use_them() {
+        let none = |_: &str| false;
+        let never = || -> Result<Option<Request<'static>>> { panic!("fnox was asked") };
+        for value in ["seven77", "redacted"] {
+            let s = stored(&[("DEPLOY_KEY", value)]);
+            let e = resolve(Some(&s), &grant(&["DEPLOY_KEY"], true), never, none).unwrap_err();
+            assert_eq!(e.code, "secret_unsupported", "{value}");
+            assert_eq!(e.details[0]["key"], "DEPLOY_KEY");
+            assert!(!serde_json::to_string(&e).unwrap().contains(value) || value == "redacted", "{value}");
+            let r = resolve(Some(&s), &grant(&["DEPLOY_KEY"], false), never, none).unwrap();
+            assert_eq!(r.set[0].1, value);
+        }
+        let s = stored(&[("DEPLOY_KEY", "fake-stripe-key-0001")]);
+        let mut g = grant(&["DEPLOY_KEY", "FNOX_ONLY"], true);
+        g.refuse_store = true;
+        let e = resolve(Some(&s), &g, never, none).unwrap_err();
+        assert_eq!(e.code, "secret_unsupported");
+        assert_eq!(e.details, vec![json!({ "key": "DEPLOY_KEY", "reason": "held by the built-in secret store; use a declared task with stack_run" })]);
+        assert!(e.hint.as_deref().unwrap().contains("stack_run"));
+    }
+
+    #[test]
+    fn fnox_never_removes_a_key_the_store_supplied() {
+        let none = |_: &str| false;
+        let answer = object(r#"{"schema":1,"set":{"FNOX_KEY":"fnox-value-12345"},"remove":["STORED","HIDDEN"]}"#);
+        let a = interpret_fnox(answer, &["FNOX_KEY".into()], &["STORED".into(), "FNOX_KEY".into()], &none).unwrap();
+        assert_eq!(a.remove, ["HIDDEN"]);
     }
 
     #[cfg(unix)]

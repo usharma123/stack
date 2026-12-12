@@ -262,6 +262,11 @@ pub(super) struct ServiceEnv<'a> {
 }
 
 impl ServiceEnv<'_> {
+    /// Leased tool binaries. Service grants resolve through the same pinned fnox as tasks.
+    pub(super) fn tool_bins(&self, name: &str) -> Option<&[PathBuf]> {
+        self.slots.iter().find(|s| !s.service && s.name == name).map(|s| s.located.bin.as_slice())
+    }
+
     /// A setup or a dependency may have created a local bin directory. The
     /// immutable releases stay leased across every wave.
     pub(super) fn refresh_local(&mut self) -> Result<()> {

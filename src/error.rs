@@ -414,12 +414,16 @@ codes! {
         "Run the snapshot command again or `stack up`: Stack first finishes or undoes the interrupted restore. Data marked `manual_recovery` must be moved back where details say, then the journal they name removed.";
     "root_unsupported", false, [], "PostgreSQL refuses to run as root, and Stack is running as root.",
         "Run Stack as an unprivileged user that owns the checkout (e.g. `su dev -c 'stack up'`); installs and tools-only commands work as root.";
-    "secret_missing", false, [], "fnox does not know a granted secret.",
-        "Define the key in fnox.toml for the active profile (FNOX_PROFILE), or remove the grant.";
+    "secret_import_invalid", false, [], "A secret value or dotenv input is malformed, contains a NUL byte, is outside UTF-8 or exceeds a size or count limit. No keys changed.",
+        "Fix the line the details name (KEY=value, optional `export `, quotes, # comments) and run `stack secrets import` again.";
+    "secret_missing", false, [], "A key is absent from the store on removal, or a requested key could not be found in the store or resolved by fnox.",
+        "Store it with `stack secrets set <KEY>` or `stack secrets import <file>`, define it in fnox.toml, or remove the grant.";
+    "secret_store_invalid", false, [], "Stack could not verify the location, ownership, permissions, format or project scope of the secret store.",
+        "Fix what the message names (`chmod 700` the directory, `chmod 600` its files, or set STACK_STATE_DIR outside the repository), or remove the store file.";
     "secret_unavailable", true, [], "fnox could not be run or could not resolve the secrets.",
         "Run `stack doctor`, then `fnox env --json --describe` in the project to see fnox's own message.";
-    "secret_unsupported", false, [], "A granted secret cannot be injected or redacted safely.",
-        "Use `stack exec -- fnox exec -- <command>` for file secrets and leases, or a longer secret value.";
+    "secret_unsupported", false, [], "A secret cannot be injected or redacted safely, or an ad-hoc MCP command requested a built-in key.",
+        "Use a declared task for built-in keys over MCP, a longer value for captured output, or `fnox exec` for files and leases.";
     "service_unavailable", false, [UP], "A required service did not verify, so the command was not run.",
         "Run `stack up` (or `stack restart <service>`), then retry.";
     "session_busy", true, [], "Commands are still running in the session.",

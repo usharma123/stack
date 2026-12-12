@@ -96,10 +96,11 @@ is not verified has its endpoints withheld from the task, as `stack exec --requi
 them. A layer that omits `services` and one that sets `services = []` define different tasks, so
 they conflict until `[override.tasks.<name>]` decides.
 
-A task can also list `secrets = ["DEPLOY_KEY"]`: names of fnox secrets `stack run` grants it.
-Bundles may declare names (never values); the stack must list `fnox` in `[tools]`, and a name
-may not be a service endpoint, an `[env]` key or a variable stack reserves. See
-[secret grants](secrets.md).
+A task or service can list `secrets = ["API_KEY"]`. Put only names in the bundle. Stack
+grants them to that task or service from the project's private store, with an optional
+pinned fnox for missing keys. It rejects names that conflict with service endpoints,
+`[env]` or reserved variables. Review grants before using a bundle because linked worktrees
+share the same stored values. See [secret grants](secrets.md).
 
 `[env]` values are literal text. Only `{{bundle_dir}}` (in a bundle) and `{{project_root}}` (the
 checkout's root) are expanded; any other `{{`, `{%` or `{#` fails `stack compile` with

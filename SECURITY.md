@@ -22,8 +22,9 @@ security boundary between users or processes on one machine:
   Meilisearch, Qdrant and Temporal also allow unauthenticated access. Any local process,
   of any user, can connect to them.
 - Stack, its supervisors, services, tasks and `stack mcp` run as your user. Anything else
-  running as you can read or change Stack's state and call fnox for secrets that were not
-  granted. Secret grants control what Stack injects; they are not access control.
+  running as you can read or change Stack's state, including the plaintext `0600`
+  [secret store](docs/user/secrets.md), and can call fnox independently. Grants limit which
+  values Stack injects into a service, task or command.
 - Bundles are code you run: their tasks, setup commands, probes and services run with your
   privileges.
 - MCP roots and `dir` choose the checkout a call acts on; they are not a sandbox. Purging

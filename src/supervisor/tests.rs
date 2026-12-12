@@ -53,6 +53,8 @@ fn record(project: &str, token: &str, process: Option<Proc>, supervisor: Option<
         retries: 0,
         want: true,
         start_seq: 1,
+        secrets: Vec::new(),
+        secret_socket: None,
         store_leases: Vec::new(),
     };
     let spec = Spec { revision: applied.max(1), shutdown: false, project: Some(project.into()), project_at: Default::default(), token: Some(token.into()), services: IndexMap::from([("web".to_string(), service)]) };
@@ -322,6 +324,96 @@ fn pending_probe_groups_require_a_reader_that_rechecks_them() {
 }
 
 #[test]
+fn a_service_grant_requires_a_supervisor_that_understands_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut spec, _) = record("/checkouts/mine", "mine-token", None, None, 3);
+    spec.services["web"].secrets = vec!["API_KEY".into()];
+    let bytes = record_bytes(&spec);
+    let grant: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(grant["schema_version"], 3);
+    let path = spec_path(dir.path());
+    assert_eq!(check_schema_upto(&path, &grant, 2).unwrap_err().code, "state_invalid");
+    assert_eq!(parse_record::<Spec>(&path, &bytes).unwrap(), spec);
+    let mut command = std::process::Command::new("true");
+    let err = grants::receive(&spec.services["web"], &mut command).unwrap_err();
+    assert!(err.to_string().contains("grant unavailable"));
+    assert_eq!(command.get_envs().count(), 0);
+}
+
+#[test]
+fn a_grant_is_single_use_and_never_applies_an_incomplete_or_unsafe_answer() {
+    use std::os::unix::net::UnixListener;
+    let tmp = tempfile::Builder::new().prefix("stack-grant-test-").tempdir_in("/tmp").unwrap();
+    let socket = tmp.path().join("grant");
+    let (mut spec, _) = record("/checkouts/mine", "mine-token", None, None, 1);
+    let service = &mut spec.services["web"];
+    service.secret_socket = Some(socket.clone());
+    let fake = "fake-private-value";
+    for (keys, answer) in [
+        (vec!["API_KEY"], format!("[[\"API_KEY\",\"{fake}")),
+        (vec!["API_KEY"], format!("[[\"OTHER\",\"{fake}\"]]")),
+        (vec!["API_KEY", "OTHER"], format!("[[\"API_KEY\",\"{fake}\"]]")),
+        (vec!["API_KEY", "API_KEY"], format!("[[\"API_KEY\",\"{fake}\"],[\"API_KEY\",\"{fake}\"]]")),
+        (vec!["API_KEY"], "[[\"API_KEY\",\"short\"]]".into()),
+        (vec!["API_KEY"], "[[\"API_KEY\",\"redacted\"]]".into()),
+        (vec!["PATH"], format!("[[\"PATH\",\"{fake}\"]]")),
+        (vec!["PORT"], format!("[[\"PORT\",\"{fake}\"]]")),
+    ] {
+        service.secrets = keys.into_iter().map(String::from).collect();
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut peer, _) = listener.accept().unwrap();
+            peer.write_all(answer.as_bytes()).unwrap();
+        });
+        let mut command = std::process::Command::new("true");
+        let err = grants::receive(service, &mut command).unwrap_err();
+        server.join().unwrap();
+        assert_eq!(command.get_envs().count(), 0);
+        assert!(!err.to_string().contains(fake));
+        // A socket inode left behind by a dead sender is not a grant.
+        assert!(grants::receive(service, &mut command).is_err());
+        fs::remove_file(&socket).unwrap();
+    }
+}
+
+#[test]
+fn a_grant_for_a_kept_service_expires_when_the_request_finishes() {
+    let (mut spec, _) = record("/checkouts/mine", "mine-token", None, None, 1);
+    let keys = vec!["API_KEY".to_string()];
+    spec.services["web"].secrets = keys.clone();
+    let set = vec![(keys[0].clone(), "fake-private-value".to_string())];
+    let grant = crate::secrets::Resolved {
+        keys, redactor: crate::process::Redactor::granted(&set), set, remove: vec![], warnings: vec![],
+    };
+    let delivery = grants::Delivery::prepare(&mut spec.services, IndexMap::from([("web".into(), grant)])).unwrap();
+    let socket = spec.services["web"].secret_socket.as_deref().unwrap();
+    assert!(socket.exists());
+    assert!(!String::from_utf8(record_bytes(&spec)).unwrap().contains("fake-private-value"));
+    drop(delivery);
+    assert!(!socket.exists() && !socket.parent().unwrap().exists());
+    let mut command = std::process::Command::new("true");
+    assert!(grants::receive(&spec.services["web"], &mut command).is_err());
+    assert_eq!(command.get_envs().count(), 0);
+}
+
+#[test]
+fn service_redaction_streams_complete_lines_without_waiting_for_another_write() {
+    let set = vec![("API_KEY".into(), "fake-grant-001".into()), ("MULTI".into(), "fake\nmultiline".into())];
+    let redactor = crate::process::Redactor::granted(&set);
+    let mut stream = redactor.stream();
+    assert_eq!(stream.push(b"ready\n"), b"ready\n");
+    assert_eq!(stream.push(b"v=fake-"), b"v=");
+    assert_eq!(stream.push(b"grant-001\n"), b"[redacted:API_KEY]\n");
+    assert_eq!(stream.push(b"fake\n"), b"");
+    assert_eq!(stream.push(b"multiline\n"), b"[redacted:MULTI]\n");
+    let mut raw = vec![b'x'; LOG_RECORD_BYTES - 3];
+    raw.extend_from_slice(b"fake-grant-001 fake\nmultiline");
+    let mut safe = Vec::new();
+    grants::redacted(&raw[..], &redactor).read_to_end(&mut safe).unwrap();
+    assert_eq!(&safe[LOG_RECORD_BYTES - 3..], b"[redacted:API_KEY] [redacted:MULTI]");
+}
+
+#[test]
 fn a_record_of_a_newer_schema_is_refused_and_nothing_is_written_over_it_or_forgotten() {
     let dir = tempfile::tempdir().unwrap();
     let (spec, state) = record("/checkouts/mine", "mine-token", None, None, 3);
@@ -585,24 +677,31 @@ fn found(path: &Path) -> Bad {
 fn an_expired_up_reports_only_waves_it_did_not_publish() {
     // The call's Cancel makes its deadline pass immediately at a chosen point.
     // A supervisor that never acknowledges lets us test both sides of the rename.
-    for point in ["before_wave", "start_staged", "apply_poll"] {
+    for (point, grant) in ["before_wave", "start_staged", "apply_poll"].into_iter().flat_map(|p| [(p, false), (p, true)]) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let ctx = crate::project::Ctx {
             root: root.join("app"), state: root.join("state"), cache: root.join("cache"), data: root.join("data"),
         };
         fs::create_dir(&ctx.root).unwrap();
-        fs::write(ctx.root.join("stack.toml"), "\
+        let keys = if grant {
+            crate::secrets::store::set(&ctx.state, &ctx.root, "API_KEY", "fake-web-secret".into()).unwrap();
+            "secrets = ['API_KEY']"
+        } else {
+            ""
+        };
+        fs::write(ctx.root.join("stack.toml"), format!("\
 [services.api]
 run = 'true'
 depends_on = ['web']
 [services.web]
+{keys}
 setup = 'touch setup-ran'
 run = 'true'
 [services.worker]
 run = 'true'
 depends_on = ['api']
-").unwrap();
+")).unwrap();
         ctx.compile(crate::source::Mode::UseLock, false).unwrap();
         let supervisor = child(true);
         let (mut spec, state) = record(ctx.root.to_str().unwrap(), "test", None, Proc::observe(supervisor.id()), 3);
@@ -630,6 +729,7 @@ depends_on = ['api']
                 assert_eq!(new.revision, 4);
                 assert_eq!(new.services["web"].start_seq, 2);
                 assert!(new.services["web"].want);
+                assert_eq!(new.services["web"].secret_socket.as_ref().is_some_and(|socket| socket.exists()), grant);
                 assert_eq!(read_spec(&target).unwrap().unwrap().revision, 3);
             }
             cancel.cancel();
@@ -648,6 +748,9 @@ depends_on = ['api']
             let sent = read_spec(&path).unwrap().unwrap();
             assert_eq!(sent.revision, 4);
             assert_eq!(sent.services["web"].start_seq, 2);
+            let socket = &sent.services["web"].secret_socket;
+            assert_eq!(socket.is_some(), grant);
+            assert!(!socket.as_ref().is_some_and(|p| p.exists()));
         } else {
             assert!(fs::read(spec_path(&path)).unwrap() == original, "{point}: the stored spec changed");
         }
@@ -1121,6 +1224,8 @@ fn a_service_holds_its_store_leases_until_it_is_reaped_and_starts_without_none()
         retries: 0,
         want: true,
         start_seq: 1,
+        secrets: Vec::new(),
+        secret_socket: None,
         store_leases: leases,
     };
     let logs = tmp.path().join("sup");

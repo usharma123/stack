@@ -111,6 +111,8 @@ fn warm_commands(probe: &str, helper: &str) -> (tempfile::TempDir, supervisor::S
     let spec = supervisor::ServiceSpec {
         argv: vec!["/bin/sh".into(), "-c".into(), helper.into()],
         env,
+        secrets: Vec::new(),
+        secret_socket: None,
         cwd: dir.path().into(),
         port: 5432,
         ready: supervisor::Ready::Spawned,
@@ -853,18 +855,20 @@ fn a_postgres_cluster_that_is_not_utf8_is_warned_about_and_a_utf8_one_is_not() {
     // A host name: not a URL Stack asks over the wire, so psql is asked (see `wire`).
     let (_dir, mut env) = fake_client("psql", r#"test "$1" = -X && test "$4" = 'show server_encoding' && echo SQL_ASCII"#);
     env.insert("DATABASE_URL".into(), "postgresql://postgres@localhost:1/postgres".into());
-    let warning = encoding_warning(&env, &check("/data/pg")).expect("SQL_ASCII is warned about");
+    let warning = encoding_warning(&env, &check("/data/pg"), &IndexSet::new(), false).expect("SQL_ASCII is warned about");
     assert!(warning.starts_with("postgres: the cluster in /data/pg uses encoding SQL_ASCII"), "{warning}");
     assert!(warning.contains("kept as it is") && warning.contains("C.UTF-8") && warning.contains("pg_dumpall"), "{warning}");
+    let hidden = encoding_warning(&env, &check("/data/pg"), &IndexSet::new(), true).unwrap();
+    assert!(!hidden.contains("SQL_ASCII") && hidden.contains("output withheld"), "{hidden}");
     let (_dir, mut env) = fake_client("psql", "echo UTF8");
     env.insert("DATABASE_URL".into(), "postgresql://x".into());
-    assert_eq!(encoding_warning(&env, &check("/data/pg")), None);
+    assert_eq!(encoding_warning(&env, &check("/data/pg"), &IndexSet::new(), false), None);
     // A query that fails, or no URL, warns about nothing.
     let (_dir, mut env) = fake_client("psql", "exit 2");
     env.insert("DATABASE_URL".into(), "postgresql://x".into());
-    assert_eq!(encoding_warning(&env, &check("/data/pg")), None);
+    assert_eq!(encoding_warning(&env, &check("/data/pg"), &IndexSet::new(), false), None);
     env.shift_remove("DATABASE_URL");
-    assert_eq!(encoding_warning(&env, &check("/data/pg")), None);
+    assert_eq!(encoding_warning(&env, &check("/data/pg"), &IndexSet::new(), false), None);
 }
 
 /// A Postgres on a free port that reports `data_dir` for every query, to each connection
@@ -915,6 +919,17 @@ fn an_answer_asked_over_the_wire_is_compared_as_the_clients_was() {
     let (code, why) = verify_one(root, &service, Some(other), Some(&status(other, "/data/this-checkout")), &env(other), None).unwrap_err();
     assert_eq!(code, ReasonCode::WrongInstance);
     assert!(why.contains("data dir '/data/another-checkout', expected '/data/this-checkout'"), "{why}");
+    // A granted service may have returned its launch-time secret in either a reply or
+    // a client diagnostic, even after the store has changed.
+    let granted = Service { secrets: vec!["TOKEN".into()], ..service.clone() };
+    let (code, why) = verify_one(root, &granted, Some(other), Some(&status(other, "/data/this-checkout")), &env(other), None).unwrap_err();
+    assert_eq!(code, ReasonCode::WrongInstance);
+    assert!(!why.contains("/data/another-checkout") && why.contains("output withheld"), "{why}");
+    let (_dir, mut failing) = fake_client("psql", "echo fake-launch-time-value >&2; exit 2");
+    failing.insert("DATABASE_URL".into(), format!("postgresql://postgres@localhost:{port}/postgres"));
+    let (code, why) = verify_one(root, &granted, Some(port), Some(&status(port, "/data/this-checkout")), &failing, None).unwrap_err();
+    assert_eq!(code, ReasonCode::ProbeFailed);
+    assert!(!why.contains("fake-launch") && why.contains("output withheld"), "{why}");
     // A URL Stack does not read itself goes to psql, run without ~/.psqlrc.
     let (_dir, mut with_psql) = fake_client("psql", r#"test "$1" = -X && echo /data/this-checkout"#);
     with_psql.insert("DATABASE_URL".into(), format!("postgresql://postgres@localhost:{port}/postgres"));
@@ -930,7 +945,7 @@ fn an_answer_asked_over_the_wire_is_compared_as_the_clients_was() {
 #[test]
 fn run_probe_returns_client_output() {
     let (_dir, env) = fake_client("psql", r#"echo "$PGCONNECT_TIMEOUT $1""#);
-    assert_eq!(run_probe(&env, "psql", &["arg"]).unwrap(), "3 arg\n");
+    assert_eq!(run_probe(&env, "psql", &["arg"], &IndexSet::new()).unwrap(), "3 arg\n");
 }
 
 #[cfg(unix)]
@@ -941,7 +956,7 @@ fn run_probe_reports_the_first_stderr_line_of_a_failed_client() {
         "echo 'psql: error: refused' >&2; echo more >&2; exit 2",
     );
     assert_eq!(
-        run_probe(&env, "psql", &[]).unwrap_err(),
+        run_probe(&env, "psql", &[], &IndexSet::new()).unwrap_err(),
         "psql failed: psql: error: refused"
     );
 }
@@ -953,7 +968,7 @@ fn run_probe_rejects_oversized_output_instead_of_reading_its_tail() {
         "redis-cli",
         "head -c 100000 /dev/zero; echo; echo /expected/dir",
     );
-    let err = run_probe(&env, "redis-cli", &[]).unwrap_err();
+    let err = run_probe(&env, "redis-cli", &[], &IndexSet::new()).unwrap_err();
     assert!(err.contains("printed more than"), "{err}");
 }
 

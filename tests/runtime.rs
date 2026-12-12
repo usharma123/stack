@@ -6343,6 +6343,17 @@ fn a_preset_export_is_refused_at_compile_and_command_planning_before_fnox_runs()
         assert_eq!(detail["operation"], "declare");
         assert!(detail["reason"].as_str().unwrap().contains("service 'events'"), "{detail}");
     }
+    // A stored primary endpoint is still protected when the service came from a
+    // bundle. Drive the actual command planner, without a simulated exclusion list.
+    let key = "NATS_URL";
+    let value = "fake-nats-url-0119";
+    let root = fixture.dir.path();
+    stack::secrets::store::set(&root.join("state"), &root.join("app"), key, value.into()).unwrap();
+    let (exec, all, _) = json_run(&fixture, &["exec", "--secret", key, "--", "true"]);
+    assert_eq!(exec["error"]["code"], "invalid_secret", "{exec}");
+    assert_eq!(exec["error"]["details"][0]["key"], key);
+    assert_eq!(exec["error"]["details"][0]["operation"], "declare");
+    assert!(!all.contains(value));
     assert!(fnox_log(&fixture).is_empty());
 }
 
@@ -7022,7 +7033,7 @@ fn secret_declarations_are_checked_when_the_stack_compiles() {
     };
     let fnox = fnox_tools();
     let fnox = fnox.as_str();
-    // A bundle may declare names; the project provides fnox.
+    // The project pins the fallback even if the bundle only declares names.
     let ok = compile(fnox, "[tasks.deploy]\nrun = 'x'\nsecrets = ['DEPLOY_KEY']\n");
     assert_eq!(ok["ok"], true, "{ok}");
     assert_eq!(ok["data"]["stack"]["tasks"]["deploy"]["value"]["secrets"], json!(["DEPLOY_KEY"]));
@@ -7032,7 +7043,6 @@ fn secret_declarations_are_checked_when_the_stack_compiles() {
         (format!("{fnox}[tasks.t]\nrun='x'\nsecrets=['lower']\n"), "", "lower"),
         (format!("{fnox}[env]\nAPP_KEY='1'\n[tasks.t]\nrun='x'\nsecrets=['APP_KEY']\n"), "", "APP_KEY"),
         (format!("{fnox}[override.tasks.t]\nrun='x'\nsecrets=['STACK_SESSION']\n"), "[tasks.t]\nrun='y'\n", "STACK_SESSION"),
-        ("[tasks.t]\nrun='x'\nsecrets=['DEPLOY_KEY']\n".to_string(), "", "DEPLOY_KEY"),
         ("[tools]\nfnox='system'\n[tasks.t]\nrun='x'\nsecrets=['DEPLOY_KEY']\n".to_string(), "", "DEPLOY_KEY"),
         (fnox.to_string(), "[tasks.t]\nrun='x'\nsecrets=['DEPLOY_KEY', 'DEPLOY_KEY']\n", "DEPLOY_KEY"),
     ] {
@@ -7040,6 +7050,26 @@ fn secret_declarations_are_checked_when_the_stack_compiles() {
         assert_eq!(failed["error"]["code"], "invalid_secret", "{stack}{bundle}: {failed}");
         assert_eq!(failed["error"]["details"][0]["key"], key, "{stack}{bundle}: {failed}");
         assert_eq!(failed["error"]["details"][0]["operation"], "declare");
+    }
+    // An override cannot hide unsafe names in a fetched bundle. The diagnostic never
+    // repeats the untrusted token, even when it looks like an accidental assignment.
+    for token in ["PORT", "STACK_SESSION", "API_KEY=fake-bundle-value"] {
+        let bundle = format!("[services.api]\nrun='x'\nsecrets=[{}]\n", json!(token));
+        let failed = compile(&format!("{fnox}[override.services.api]\nrun='y'\n"), &bundle);
+        assert_eq!(failed["error"]["code"], "invalid_secret", "{failed}");
+        assert_eq!(failed["error"]["details"][0]["service"], "api");
+        let message = failed["error"]["message"].as_str().unwrap();
+        assert!(!message.contains("fake-bundle-value") && !message.chars().any(char::is_control), "{message:?}");
+    }
+    // The bundle reader checks decoded labels before grant validation.
+    // A control character must not cause a pasted assignment to be echoed.
+    for kind in ["services", "tasks"] {
+        let bundle = format!("[{kind}.api]\nrun='x'\nsecrets=[{}]\n", json!("API_KEY=fake-bundle-value\u{1b}[31m"));
+        let failed = compile(&format!("{fnox}[override.{kind}.api]\nrun='y'\n"), &bundle);
+        assert_eq!(failed["error"]["code"], "bundle_invalid", "{failed}");
+        assert_eq!(failed["error"]["details"][0]["field"], format!("{kind}.<name>.secrets"));
+        assert!(!failed.to_string().contains("fake-bundle-value"));
+        assert!(!failed["error"]["message"].as_str().unwrap().chars().any(char::is_control));
     }
     // Two layers that disagree on a task's secrets conflict, as on any other field.
     let conflict = compile(&format!("{fnox}[tasks.t]\nrun='x'\nsecrets=['A_KEY']\n"), "[tasks.t]\nrun='x'\nsecrets=['B_KEY']\n");
@@ -7051,6 +7081,11 @@ fn secret_declarations_are_checked_when_the_stack_compiles() {
         assert_eq!(envelope["error"]["code"], "invalid_secret", "{key}: {envelope}");
     }
     assert!(!fixture.dir.path().join("fnox-ls.log").exists());
+    // Drop the pinned tool last. A bundle may declare both kinds of grant with only
+    // the built-in store, without resolving a new artifact or needing a provider.
+    let builtin = compile("", "[tasks.deploy]\nrun = 'x'\nsecrets = ['DEPLOY_KEY']\n[services.api]\nrun = 'x'\nsecrets = ['API_KEY']\n");
+    assert_eq!(builtin["ok"], true, "{builtin}");
+    assert_eq!(builtin["data"]["stack"]["services"]["api"]["value"]["secrets"], json!(["API_KEY"]));
     assert!(fnox_log(&fixture).is_empty());
 }
 

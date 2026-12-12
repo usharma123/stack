@@ -188,11 +188,10 @@ enum Cmd {
         /// the call: planning (the project lock, compile, environment) is included. Default: no limit
         #[arg(long, value_name = "DURATION")]
         timeout: Option<String>,
-        /// Grant this fnox secret to the command (repeatable), resolved through the stack's
-        /// pinned fnox. With --json its value is redacted from the captured output (and values
-        /// under 8 bytes, or ones a redaction marker could spell out, are refused); without --json the command owns the terminal and its
-        /// output is shown as written, unredacted. Not access control: the command can still run
-        /// fnox itself to read ungranted secrets, which are not redacted
+        /// Grant one key from the built-in store or pinned fnox (repeatable). With --json
+        /// Stack redacts the value from captured output and refuses values under 8 bytes
+        /// or unsafe to redact. Without --json the command owns the terminal. Grants control
+        /// injection only. The command runs as you
         #[arg(long = "secret", value_name = "KEY")]
         secret: Vec<String>,
         /// Run `stack up` for missing, stale, expired or unhealthy sessions and pending or failed init
@@ -361,7 +360,7 @@ enum Cmd {
         #[arg(value_enum)]
         shell: clap_complete::Shell,
     },
-    /// Check the machine and project, then verify installed tools and presets
+    /// Check the machine, project and declared secrets, then verify installed tools and presets
     Doctor,
     /// List every error code with its meaning, default hint and whether a retry can succeed
     Errors {
@@ -387,6 +386,33 @@ enum Cmd {
     Snapshot {
         #[command(subcommand)]
         action: SnapshotCmd,
+    },
+    /// Manage secret values outside the repository, shared across its worktrees
+    Secrets {
+        #[command(subcommand)]
+        action: SecretsCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum SecretsCmd {
+    /// Import a dotenv file (`-` reads stdin) into the project's store, all keys or none
+    Import {
+        #[arg(value_name = "PATH")]
+        path: PathBuf,
+    },
+    /// Store one value from piped or redirected stdin. Strips one final LF or CRLF.
+    /// No terminal prompt or value argument
+    Set {
+        #[arg(value_name = "NAME")]
+        name: String,
+    },
+    /// List the stored names (never values)
+    List,
+    /// Remove a stored secret
+    Rm {
+        #[arg(value_name = "NAME")]
+        name: String,
     },
 }
 
@@ -415,7 +441,7 @@ impl Cmd {
             Self::Init { .. } | Self::Compile { .. } | Self::Inspect { .. } | Self::Skill { .. }
             | Self::Install | Self::Up { .. } | Self::Restart { .. } | Self::Exec { .. }
             | Self::Run { .. } | Self::Renew { .. } | Self::Env { .. } | Self::Doctor
-            | Self::Snapshot { .. } => true,
+            | Self::Snapshot { .. } | Self::Secrets { .. } => true,
         }
     }
 }
@@ -770,7 +796,7 @@ fn dispatch(cli: Cli) -> ExitCode {
             };
             prepare(*up, ttl.as_deref(), *install).and_then(|prepare| {
                 run_command(&ctx, cli.json, timeout.as_deref(), |captured| {
-                    prepare.exec(&ctx, cmd, &req, &Grant { keys: secret.clone(), captured }).map(|mut plan| {
+                    prepare.exec(&ctx, cmd, &req, &Grant { keys: secret.clone(), captured, refuse_store: false }).map(|mut plan| {
                         plan.dir = child_dir.clone();
                         plan
                     })
@@ -893,6 +919,7 @@ fn dispatch(cli: Cli) -> ExitCode {
         }),
         Cmd::Mcp { .. } | Cmd::Errors { .. } => unreachable!("handled above"),
         Cmd::Snapshot { action } => snapshot(&ctx, cli.json, action),
+        Cmd::Secrets { action } => secrets(&ctx, cli.json, action),
     };
     // Without -C, a missing stack.toml says where the search looked.
     let result = result.map_err(|e| match &discovery {
@@ -1031,6 +1058,88 @@ fn gc_agent(as_json: bool, print: bool, remove: bool, enable: bool) -> Result<Ex
             }
         }
     }))
+}
+
+/// `stack secrets`: names in, names out. Values come from a file or stdin and go only to the
+/// store; nothing here prints one.
+fn secrets(ctx: &Ctx, as_json: bool, action: &SecretsCmd) -> Result<ExitCode> {
+    use stack::secrets::store;
+    if !ctx.root.join(stack::manifest::PROJECT_FILE).is_file() {
+        return Err(StackError::new("manifest_missing", format!("no {} in {}", stack::manifest::PROJECT_FILE, ctx.root.display())));
+    }
+    let (state, root) = (&ctx.state, &ctx.root);
+    match action {
+        SecretsCmd::Import { path } => {
+            let bytes = read_import(path)?;
+            store::import(state, root, &bytes).map(|r| {
+                emit(as_json, &r, || {
+                    outln!("imported {} key(s) into {}: {} added, {} updated, {} unchanged", r.keys.len(), r.store.display(), r.added, r.updated, r.unchanged);
+                    for k in &r.keys {
+                        outln!("  {k}");
+                    }
+                })
+            })
+        }
+        SecretsCmd::Set { name } => {
+            store::check_name(name)?;
+            let value = read_secret_value()?;
+            store::set(state, root, name, value).map(|r| {
+                let verb = match r.change {
+                    store::Change::Added => "added",
+                    store::Change::Updated => "updated",
+                    store::Change::Unchanged => "unchanged",
+                };
+                emit(as_json, &r, || outln!("{} {verb} in {}", r.key, r.store.display()))
+            })
+        }
+        SecretsCmd::List => store::list(state, root).map(|r| {
+            emit(as_json, &r, || {
+                for k in &r.keys {
+                    outln!("{k}");
+                }
+            })
+        }),
+        SecretsCmd::Rm { name } => store::rm(state, root, name).map(|r| emit(as_json, &r, || outln!("removed {}", r.key))),
+    }
+}
+
+/// Management commands never prompt or change terminal settings.
+fn read_secret_input(reader: impl std::io::Read + std::io::IsTerminal, limit: usize) -> Result<Vec<u8>> {
+    use std::io::Read;
+    if reader.is_terminal() {
+        return Err(StackError::new("usage", "stack secrets refuses terminal input")
+            .hint("pipe or redirect stdin from a password manager, or use `stack secrets import <file>`"));
+    }
+    let mut bytes = Vec::new();
+    reader.take(limit as u64 + 1).read_to_end(&mut bytes)
+        .map_err(|e| StackError::new("io", format!("cannot read secret input: {}", e.kind())))?;
+    Ok(bytes)
+}
+
+fn read_secret_value() -> Result<String> {
+    // Allow room for CRLF. An extra byte always leaves an oversized value after stripping.
+    let mut bytes = read_secret_input(std::io::stdin().lock(), stack::secrets::dotenv::MAX_VALUE + 2)?;
+    if bytes.ends_with(b"\r\n") {
+        bytes.truncate(bytes.len() - 2);
+    } else if bytes.ends_with(b"\n") {
+        bytes.pop();
+    }
+    String::from_utf8(bytes).map_err(|_| StackError::new("secret_import_invalid", "the value is not valid UTF-8"))
+}
+
+/// A dotenv file's bytes, at most the import limit plus one byte to detect overflow.
+fn read_import(path: &Path) -> Result<Vec<u8>> {
+    let limit = stack::secrets::dotenv::MAX_INPUT;
+    if path == Path::new("-") {
+        return read_secret_input(std::io::stdin().lock(), limit);
+    }
+    use std::os::unix::fs::OpenOptionsExt;
+    let failed = |e: std::io::Error| StackError::new("io", format!("cannot open the dotenv file: {}", e.kind()));
+    let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY).open(path).map_err(failed)?;
+    if !file.metadata().map_err(failed)?.is_file() {
+        return Err(StackError::new("usage", "expected a regular dotenv file or - for piped stdin"));
+    }
+    read_secret_input(file, limit)
 }
 
 fn snapshot(ctx: &Ctx, as_json: bool, action: &SnapshotCmd) -> Result<ExitCode> {
@@ -1458,7 +1567,19 @@ fn publish(bundle: &Path, target: &str, force: bool) -> Result<serde_json::Value
 /// Argument errors honour `--json` too; help and version output are not errors.
 fn usage_error(e: clap::Error) -> ExitCode {
     use clap::error::ErrorKind;
-    if matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand) || !json_requested() {
+    if matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand) {
+        return stack::diagnostics::usage(e);
+    }
+    // clap quotes the offending argument, and under `secrets` that can be a value typed where a
+    // name belongs (`secrets set NAME value`): say what is wrong without repeating any of it.
+    if command_from_args() == "secrets" {
+        return fail(
+            json_requested(),
+            StackError::new("usage", "invalid arguments for `stack secrets` (not repeated here, in case one was a secret value)")
+                .hint("usage: stack secrets import <PATH> | set <NAME> | list | rm <NAME>; `set` reads the value from stdin, never from an argument"),
+        );
+    }
+    if !json_requested() {
         return stack::diagnostics::usage(e);
     }
     let (message, hint) = usage_text(&e.render().to_string());
