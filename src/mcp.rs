@@ -462,12 +462,12 @@ fn exec(args: &Value, ctx: &Ctx, here: Option<PathBuf>) -> Result<Value> {
     let secrets = strings(args, "secrets")?;
     let require = if args["require_all"] == true { Require::All } else { Require::Only(strings(args, "require")?) };
     let prepare = prepare(args, args["install"] == true)?;
-    captured(args, ctx, || session::plan_prepared(ctx, prepare, || {
-        session::plan_exec_with(ctx, &command, &require, &Grant { keys: secrets, captured: true }).map(|mut plan| {
+    captured(args, ctx, || {
+        prepare.exec(ctx, &command, &require, &Grant { keys: secrets, captured: true }).map(|mut plan| {
             plan.dir = here;
             plan
         })
-    }))
+    })
 }
 
 /// `up`, `ttl` and (`stack_exec` only) `install`, checked before anything runs.
@@ -493,7 +493,7 @@ fn run(args: &Value, ctx: &Ctx) -> Result<Value> {
     let task = args["task"].as_str().ok_or_else(|| StackError::new("usage", "task is required"))?;
     let extra = strings(args, "args")?;
     let prepare = prepare(args, false)?;
-    captured(args, ctx, || session::plan_prepared(ctx, prepare, || session::plan_task(ctx, task, &extra, true)))
+    captured(args, ctx, || prepare.task(ctx, task, &extra, true))
 }
 
 /// Plan and run within `timeout_secs` (or `timeout`), which counts from the call: planning (including a

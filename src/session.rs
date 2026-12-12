@@ -26,7 +26,7 @@ use crate::commands;
 pub use crate::commands::RunningCommand;
 use endpoints::{binding_vars, poison};
 pub use endpoints::UNVERIFIED_HOST;
-pub use prepare::{needs_up, plan_prepared, up_with, Prepare, ReassignedPort, UpOptions};
+pub use prepare::{up_with, Prepare, ReassignedPort, UpOptions};
 pub(crate) use gc_pass::readable_session;
 pub use native::StoreGc;
 pub use gc_pass::{gc_plan, gc_with, DeletedPlan, GcDryRun, GcOptions, GcPass, GcPlanned, GcSkipped, PlannedData, PlannedPort, PlannedService};
@@ -37,6 +37,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::net::{SocketAddr, TcpStream};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread::sleep;
@@ -3891,6 +3892,14 @@ pub(crate) fn status_readonly(ctx: &Ctx) -> Result<StatusReport> {
     status_with(ctx, false)
 }
 
+fn init_states(ctx: &Ctx, report: &Report, checks: &[Check]) -> IndexMap<String, crate::init_tasks::InitState> {
+    if report.stack.init.is_empty() {
+        return IndexMap::new();
+    }
+    let dirs = checks.iter().map(|c| (c.service.clone(), c.data_dir.clone())).collect();
+    crate::init_tasks::statuses(&ctx.state, &ctx.root, &report.stack, &dirs)
+}
+
 fn status_with(ctx: &Ctx, renew: bool) -> Result<StatusReport> {
     let _guard = project_lock(&ctx.state, &ctx.root)?;
     let mut session = load(ctx)?;
@@ -3931,8 +3940,7 @@ fn status_with(ctx: &Ctx, renew: bool) -> Result<StatusReport> {
             renew_in_status(ctx, session)?;
         }
     }
-    let data_dirs = checks.iter().map(|c| (c.service.clone(), c.data_dir.clone())).collect();
-    let init = crate::init_tasks::statuses(&ctx.state, &ctx.root, &report.stack, &data_dirs);
+    let init = init_states(ctx, &report, &checks);
     let (commands, commands_error) = match commands::listed(&ctx.state, &ctx.root) {
         Ok(listed) => listed,
         Err(e) => (Vec::new(), Some(e.message)),
@@ -4149,14 +4157,14 @@ pub fn plan_exec(ctx: &Ctx, cmd: &[String], require: &Require) -> Result<ExecPla
 /// [`plan_exec`], resolving `grant`'s secrets through the stack's pinned fnox once services
 /// are verified and endpoints withheld. The names are checked before any provider call.
 pub fn plan_exec_with(ctx: &Ctx, cmd: &[String], require: &Require, grant: &Grant) -> Result<ExecPlan> {
-    plan(ctx, Target::Command { cmd, require, grant, register: true })
+    Prepare::default().exec(ctx, cmd, require, grant)
 }
 
 /// The environment a command would get now (`stack env`), planned as [`plan_exec`] plans one
 /// but with no command to run: nothing is registered as running, and a lease is renewed as
 /// `status` renews it.
 pub fn plan_env(ctx: &Ctx) -> Result<ExecPlan> {
-    plan(ctx, Target::Command { cmd: &["sh".to_string()], require: &Require::Nothing, grant: &Grant::default(), register: false })
+    Prepare::default().plan(ctx, Target::Command { cmd: &["sh".to_string()], require: &Require::Nothing, grant: &Grant::default(), register: false })
 }
 
 /// A declared task, planned with the services its `services` list requires: every service when
@@ -4172,12 +4180,12 @@ pub fn plan_env(ctx: &Ctx) -> Result<ExecPlan> {
 /// The lock is released before the task runs, and an ordinary compile may then publish a new
 /// definition. Nothing the task runs is read after that: its body is in the plan's command (or
 /// its script file), its environment in the plan, and pins that were not installed are
-/// installed under the lock, against the stack.lock that compile validated (see
-/// [`install_task_tools`]), before any grant resolves. The plan runs the body, env, tool pins
+/// installed under the lock against the lockfile that compile validated, before any
+/// grant resolves. The plan runs the body, env, tool pins
 /// and grant it was planned with, whatever is compiled while it waits or runs. What the task
 /// itself reads is its own: a file of the project it opens is read as it is then.
 pub fn plan_task(ctx: &Ctx, name: &str, args: &[String], captured: bool) -> Result<ExecPlan> {
-    plan(ctx, Target::Task { name, args, captured })
+    Prepare::default().task(ctx, name, args, captured)
 }
 
 /// Plan an exec or task (`plan`) under a deadline of `timeout` from now, which bounds the whole
@@ -4213,8 +4221,9 @@ pub fn not_started(timeout: Duration, raise: &str) -> StackError {
         .hint(format!("{raise}: the time counts from the call, including waiting for the project lock, compiling and installing missing pins"))
 }
 
-/// What [`plan`] prepares: an explicit command with its own grant, or a declared task whose
+/// What [`plan_locked`] prepares: an explicit command with its own grant, or a declared task whose
 /// command and grant come from the compile that plans it.
+#[derive(Clone, Copy)]
 enum Target<'a> {
     /// `register`: the command runs once planned, and is recorded as running until it ends.
     Command { cmd: &'a [String], require: &'a Require, grant: &'a Grant, register: bool },
@@ -4232,12 +4241,12 @@ fn declared_task<'a>(stack: &'a Composed, name: &str) -> Result<&'a Entry<Task>>
     })
 }
 
-fn plan(ctx: &Ctx, target: Target<'_>) -> Result<ExecPlan> {
+fn plan_locked(ctx: &Ctx, target: Target<'_>, prepare: Prepare) -> Result<ControlFlow<prepare::Step, ExecPlan>> {
     let mut timings = Timings::new("exec");
     // Planning a command writes only what it writes holding the project's write lock (the
     // compiled configuration and its trust, then the session's record of this execution), so
     // commands in one checkout plan side by side while nothing that changes the project runs.
-    // A task may install its missing pins, writing the provider's rendered lock: it plans alone.
+    // A task can install missing pins under this lock, so it plans alone.
     let shared = matches!(target, Target::Command { .. });
     let (_alone, _sharing) = if shared {
         (None, Some(crate::state::project_lock_shared(&ctx.state, &ctx.root, true)?))
@@ -4250,11 +4259,14 @@ fn plan(ctx: &Ctx, target: Target<'_>) -> Result<ExecPlan> {
     let mut writing = write_lock()?;
     timings.mark("lock");
     let mut session = load(ctx)?;
+    if let Some(legacy) = session.as_ref().filter(|s| prepare.up && legacy_provider(Some(s)).is_some()) {
+        return Err(retired_supervisor(ctx, legacy));
+    }
     let report = match target {
-        Target::Command { .. } => ctx.compile_locked(true)?,
+        Target::Command { .. } => ctx.compile_locked(true),
         // An unknown task is refused before the compile writes anything.
-        Target::Task { name, .. } => ctx.compile_locked_with(true, &|stack, _| declared_task(stack, name).map(drop))?,
-    };
+        Target::Task { name, .. } => ctx.compile_locked_with(true, &|stack, _| declared_task(stack, name).map(drop)),
+    }.map_err(|e| older_lock_with_session(e, session.as_ref()))?;
     timings.mark("compile");
     let task_require;
     let task_grant;
@@ -4291,12 +4303,13 @@ fn plan(ctx: &Ctx, target: Target<'_>) -> Result<ExecPlan> {
             return Err(unknown_service(&report, name));
         }
     }
-    // The store's entries this command uses, leased until it ends.
     drop(writing.take());
-    let provided = native::provide(ctx, &report, matches!(target, Target::Task { .. }), &required, session.as_ref(), &mut timings)?;
-    let store_leases = provided.leases;
-    let store_bins = provided.bins;
-    let (mut env, checks) = (provided.env, provided.checks);
+
+    let prepare::Environment { mut env, checks, releases } = match prepare.environment(ctx, &report, session.as_ref(), target, &required, &mut timings)? {
+        ControlFlow::Break(step) => return Ok(ControlFlow::Break(step)),
+        ControlFlow::Continue(ready) => ready,
+    };
+    let (store_leases, store_bins) = releases.into_command();
 
     // Unsetting is not enough: apps often fall back to a default like localhost:5432, which may
     // be some other server. Poison host-bearing values so connections fail loudly instead.
@@ -4443,7 +4456,7 @@ fn plan(ctx: &Ctx, target: Target<'_>) -> Result<ExecPlan> {
         Some(r) => (r.keys, r.warnings, r.redactor),
         None => Default::default(),
     };
-    Ok(ExecPlan {
+    Ok(ControlFlow::Continue(ExecPlan {
         prepared: Vec::new(),
         program,
         args: args.to_vec(),
@@ -4458,7 +4471,7 @@ fn plan(ctx: &Ctx, target: Target<'_>) -> Result<ExecPlan> {
         dir: None,
         command,
         store_leases,
-    })
+    }))
 }
 
 /// `service_unavailable` naming each service in `required` that did not verify, if any.
@@ -5722,7 +5735,7 @@ pub(crate) fn completions_dir(state: &Path, root: &Path) -> PathBuf {
     state.join("completed").join(project_key(root))
 }
 
-/// An execution token as [`plan`] makes it: a SHA-256 in lowercase hex.
+/// An execution token as [`plan_locked`] makes it: a SHA-256 in lowercase hex.
 fn is_token(name: &str) -> bool {
     name.len() == 64 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }

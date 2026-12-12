@@ -193,7 +193,7 @@ enum Cmd {
         /// fnox itself to read ungranted secrets, which are not redacted
         #[arg(long = "secret", value_name = "KEY")]
         secret: Vec<String>,
-        /// Run `stack up` first when there is no session, or it is stale, expired or unhealthy
+        /// Run `stack up` for missing, stale, expired or unhealthy sessions and pending or failed init
         #[arg(long)]
         up: bool,
         /// With --up: the lease of a session `up` records (default: keep the current lease; a
@@ -216,7 +216,7 @@ enum Cmd {
         /// call: planning, including installing missing pins, is included. Default: no limit
         #[arg(long, value_name = "DURATION")]
         timeout: Option<String>,
-        /// Run `stack up` first when there is no session, or it is stale, expired or unhealthy
+        /// Run `stack up` for missing, stale, expired or unhealthy sessions and pending or failed init
         #[arg(long)]
         up: bool,
         /// With --up: the lease of a session `up` records (default: keep the current lease; a
@@ -732,11 +732,9 @@ fn main() -> ExitCode {
             };
             prepare(*up, ttl.as_deref(), *install).and_then(|prepare| {
                 run_command(&ctx, cli.json, timeout.as_deref(), |captured| {
-                    session::plan_prepared(&ctx, prepare, || {
-                        session::plan_exec_with(&ctx, cmd, &req, &Grant { keys: secret.clone(), captured }).map(|mut plan| {
-                            plan.dir = child_dir.clone();
-                            plan
-                        })
+                    prepare.exec(&ctx, cmd, &req, &Grant { keys: secret.clone(), captured }).map(|mut plan| {
+                        plan.dir = child_dir.clone();
+                        plan
                     })
                 })
             })
@@ -744,7 +742,7 @@ fn main() -> ExitCode {
         Cmd::Run { task, timeout, up, ttl } => prepare(*up, ttl.as_deref(), false).and_then(|prepare| {
             let (task, args) = task_and_args(task);
             run_command(&ctx, cli.json, timeout.as_deref(), |captured| {
-                session::plan_prepared(&ctx, prepare, || session::plan_task(&ctx, task, args, captured))
+                prepare.task(&ctx, task, args, captured)
             })
         }),
         Cmd::Down { keep_supervisor, purge, project, labels, .. } if !single_checkout => fleet_filter(&root, project.as_ref(), labels, false)

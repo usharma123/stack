@@ -168,6 +168,62 @@ impl Fixture {
 }
 
 #[test]
+fn command_up_completes_pending_and_failed_init_before_running_the_command() {
+    let f = Fixture::with_presets(STACK);
+    let a = f.repo();
+    f.compile(&a);
+
+    f.ok(&a, &["up", "--no-init"]);
+    assert!(f.command(&a, &["exec", "--", "true"]).status().unwrap().success());
+    assert_eq!(f.ok(&a, &["status"])["init"]["db"], "pending");
+    assert!(f.applied(&a).is_empty());
+
+    let fail = f.root.join("fail-seed");
+    fs::write(&fail, "").unwrap();
+    let run = || result(&f.command(&a, &["--json", "exec", "--up", "--", "touch", "ran"]).output().unwrap());
+    assert_eq!(run()["error"]["code"], "init_failed");
+    assert_eq!(f.ok(&a, &["status"])["init"]["db"], "failed");
+    assert_eq!(run()["error"]["code"], "init_failed");
+    assert!(!a.join("ran").exists());
+
+    fs::remove_file(fail).unwrap();
+    let retry = run();
+    assert_eq!(retry["passed"], true, "{retry}");
+    assert_eq!(retry["data"]["prepared"][0]["step"], "up");
+    assert_eq!(f.applied(&a), "migrate\nseed\n");
+    assert!(a.join("ran").exists());
+    assert_eq!(f.ok(&a, &["status"])["init"]["db"], "done");
+    assert!(run()["data"].get("prepared").is_none());
+    f.ok(&a, &["down"]);
+}
+
+#[test]
+fn reinit_withdraws_the_old_completion_before_the_first_task_runs() {
+    let f = Fixture::with_presets(r#"
+[services.db]
+preset = "postgres"
+version = "17"
+init = ["observe"]
+
+[tasks.observe]
+run = '"$REVIEW_STACK" --json status > during.json'
+"#);
+    let a = f.repo();
+    f.compile(&a);
+
+    for args in [&["--json", "up"][..], &["--json", "up", "--reinit", "db"]] {
+        let out = f.command(&a, args).env("REVIEW_STACK", env!("CARGO_BIN_EXE_stack")).output().unwrap();
+        let up = result(&out);
+        assert_eq!(up["passed"], true, "{up}");
+        let during: Value = serde_json::from_slice(&fs::read(a.join("during.json")).unwrap()).unwrap();
+        assert_eq!(during["data"]["init"]["db"], "pending", "{args:?}: {during}");
+        assert_eq!(f.ok(&a, &["status"])["init"]["db"], "done");
+        fs::remove_file(a.join("during.json")).unwrap();
+    }
+    f.ok(&a, &["down"]);
+}
+
+#[test]
 fn init_runs_once_per_data_directory_and_resumes_after_a_failure() {
     let f = Fixture::with_presets(STACK);
     let a = f.repo();

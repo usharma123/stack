@@ -13,7 +13,7 @@
 //!   required service is down (before any download), installs what is missing, then composes
 //!   and verifies again; only that second pass is used.
 
-use super::{observed, unavailable_error, verify_session, Check, Ctx, Session};
+use super::{observed, verify_session, Check, Ctx, Session};
 use crate::error::{io_error, Result, StackError};
 use crate::project::Report;
 use crate::runtime::env::{self, Located};
@@ -156,7 +156,7 @@ impl<'a> Releases<'a> {
             .details(missing.iter().map(|r| r.json()).collect()))
     }
 
-    fn install_missing(&mut self, trust: Trust) -> Result<Vec<String>> {
+    pub(super) fn install_missing(&mut self, trust: Trust) -> Result<Vec<String>> {
         let mut installed = Vec::new();
         for row in self.rows.iter_mut().filter(|r| r.entry.is_none()) {
             self.store.install(&row.request, trust)?;
@@ -305,62 +305,34 @@ impl ServiceEnv<'_> {
     }
 }
 
-/// What [`provide`] gives a planned command.
-pub(super) struct Provided {
-    pub env: IndexMap<String, String>,
-    pub checks: Vec<Check>,
-    /// Held while the command runs.
-    pub leases: Vec<Lease>,
-    /// Each leased entry's `bin` directories, by tool.
-    pub bins: BTreeMap<String, Vec<PathBuf>>,
-}
-
-/// A command's (`task` false) or task's environment and service checks (see the module
-/// documentation for the order). A command with missing entries is `tools_not_installed`.
-pub(super) fn provide(ctx: &Ctx, report: &Report, task: bool, required: &[&String], session: Option<&Session>, timings: &mut Timings) -> Result<Provided> {
-    let mut releases = Releases::lookup(ctx, report, Trust::Lookup)?;
-    if !task {
-        releases.require_installed("run `stack install`, or repeat with `stack exec --install` (MCP `install: true`); exec does not fall back to another release on PATH")?;
+/// Environment and service checks for a command or task.
+impl Releases<'_> {
+    pub(super) fn missing(&self) -> Vec<String> {
+        self.rows.iter().filter(|r| r.entry.is_none()).map(Release::label).collect()
     }
-    let observe = !report.stack.services.is_empty();
-    let pass = |releases: &Releases<'_>, timings: &mut Timings| -> Result<(IndexMap<String, String>, Vec<Check>)> {
-        let env = releases.compose()?;
+
+    pub(super) fn require_command_tools(&self) -> Result<()> {
+        self.require_installed("run `stack install`, or repeat with `stack exec --install` (MCP `install: true`); exec does not fall back to another release on PATH")
+    }
+
+    pub(super) fn check(&self, session: Option<&Session>, timings: &mut Timings) -> Result<(IndexMap<String, String>, Vec<Check>)> {
+        let env = self.compose()?;
         timings.mark("env");
-        let checks = if observe {
-            let statuses = observed(ctx, report, session);
-            let checks = verify_session(ctx, report, &env, &statuses, session, timings);
+        let checks = if self.report.stack.services.is_empty() {
+            Vec::new()
+        } else {
+            let statuses = observed(self.ctx, self.report, session);
+            let checks = verify_session(self.ctx, self.report, &env, &statuses, session, timings);
             timings.mark("verify");
             checks
-        } else {
-            Vec::new()
         };
-        if let Some(e) = unavailable_error(&checks, required) {
-            return Err(e);
-        }
         Ok((env, checks))
-    };
-    // Before anything is downloaded: a task refused for a required service that is down
-    // installs nothing.
-    let (mut env, mut checks) = pass(&releases, timings)?;
-    if task && !releases.install_missing(Trust::Lookup)?.is_empty() {
-        timings.mark("install");
-        (env, checks) = pass(&releases, timings)?;
     }
-    let bins = releases.rows.into_iter().filter_map(|r| Some((r.request.tool, r.entry?.bin))).collect();
-    Ok(Provided { env, checks, leases: releases.leases, bins })
-}
 
-/// Whether any entry the stack uses is not installed (`exec --install`).
-pub(super) fn any_missing(ctx: &Ctx, report: &Report) -> Result<Vec<String>> {
-    let needed = needed(report)?;
-    let store = store(ctx);
-    let mut missing = Vec::new();
-    for n in &needed {
-        if store.lookup(&n.request)?.is_none() {
-            missing.push(n.label());
-        }
+    pub(super) fn into_command(self) -> (Vec<Lease>, BTreeMap<String, Vec<PathBuf>>) {
+        let bins = self.rows.into_iter().filter_map(|r| Some((r.request.tool, r.entry?.bin))).collect();
+        (self.leases, bins)
     }
-    Ok(missing)
 }
 
 /// What `stack install` says it did on the native runtime: every download is checked, and an

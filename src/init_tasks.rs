@@ -434,6 +434,10 @@ pub fn run(ctx: &Ctx, report: &mut session::UpReport, stack: &Composed, options:
                 .hint("run `stack status`; the service may have been reset while `up` ran");
             return Err(progress(report, "init", e, None));
         }
+        // A forced rerun invalidates the previous completion before any task can change data.
+        if forced && marker.is_some() {
+            set_marker(&ctx.state, &ctx.root, service, None).map_err(|e| progress(report, "init", e, None))?;
+        }
         for task in list.iter().skip(completed.len()) {
             let started = Instant::now();
             match run_task(ctx, task) {

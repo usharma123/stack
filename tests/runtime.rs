@@ -3666,6 +3666,8 @@ run='true'
 [services.web.identity]
 command = 'python3 {{bundle_dir}}/probe.py & echo $! >> "$REVIEW_FIXTURE/probe-pids"; wait $!'
 timeout = '2s'
+[tasks.check]
+run = "true"
 "#;
 
 const PROBE_PY: &str = r#"import os, socket, sys
@@ -3709,6 +3711,14 @@ fn identity_probes_accept_only_this_checkouts_instance() {
     let result: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(result["data"]["checks"][0]["identity"], "instance", "{result}");
     fixture.ok(&["exec", "--require", "web", "--", "true"]);
+
+    // --up must use this command's own check, once, including on a warm checkout.
+    let pids = fixture.dir.path().join("probe-pids");
+    for args in [&["exec", "--up", "--", "true"][..], &["run", "--up", "check"], &["exec", "--up", "--install", "--", "true"]] {
+        fs::write(&pids, "").unwrap();
+        fixture.ok(args);
+        assert_eq!(fs::read_to_string(&pids).unwrap().lines().count(), 1, "{args:?}");
+    }
 
     let refused = |reply: Vec<u8>, delay: Duration, reason: &str| {
         responder.set(reply, delay);

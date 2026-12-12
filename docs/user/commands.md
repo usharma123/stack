@@ -500,8 +500,10 @@ neither mark, and `[env]` cannot set it.
   process only, as is the kill after the grace or a second SIGTERM. `run` behaves the same. A SIGKILL cannot be passed on.
 - `--secret KEY` (repeatable) grants a named fnox secret. See [secrets](secrets.md).
 - `--up` runs `stack up` first when there is no session, or it is stale (the configuration
-  changed), expired, incomplete or has a service that does not verify. Otherwise it does
-  nothing. The session keeps its lease (a TTL, or an owner still alive) unless `--ttl` gives
+  changed), expired, incomplete or has a service that does not verify. It also runs pending
+  init tasks and resumes failed ones. After `stack up --no-init`, omit `--up` to leave init
+  pending. Stale init tasks still require `stack up --reinit <service>`.
+  The session keeps its lease (a TTL, or an owner still alive) unless `--ttl` gives
   it a new one. A session it starts without a lease to keep gets the project's `[session]
   default_ttl`, else 30 minutes, so a one-shot call never leaves services running forever. `up` gets what is left of `--timeout`, at most its usual 10 minutes. What it
   did is listed under `prepared` in the `--json` result (`step` `up`, with the `reason`), and

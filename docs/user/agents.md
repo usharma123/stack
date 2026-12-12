@@ -100,8 +100,11 @@ stack down                               # before you finish or remove the check
 ```
 
 To save a round-trip, `stack exec --up -- <command>` and `stack run --up <task>` start the
-stack first when it needs it (no session, a stale or expired one, or a service that does not
-verify), and `stack exec --install` installs missing pinned tools instead of failing with
+stack if the session is missing, stale or expired, a service fails verification, or init is
+pending or failed. If another command is still initializing this checkout, a `session_busy`
+response means you can retry once it finishes. After `stack up --no-init`, omit `--up`
+to keep skipping init.
+`stack exec --install` installs missing pinned tools instead of failing with
 `tools_not_installed`. Over MCP these are `up`, `ttl` and `install` on `stack_exec` and
 `stack_run`; what ran is listed under `prepared`. A session `--up` starts without a lease to
 keep gets the project's `[session] default_ttl`, else a 30-minute TTL, so a one-shot call never
