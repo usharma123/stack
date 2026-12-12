@@ -1,6 +1,6 @@
 use super::*;
 use std::cell::Cell;
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 
 thread_local! {
     /// Treat every install as settled (fake installs are made seconds before they are keyed).
@@ -199,66 +199,19 @@ fn tool(bin: &Path, name: &str, args: &[&str]) -> std::process::Output {
     std::process::Command::new(bin.join(name)).args(args).env("LC_ALL", "C").output().unwrap()
 }
 
-/// A server this test started, stopped with `SIGINT` when dropped (a killed Postgres leaks its
-/// System V shared memory segment).
-struct Server(std::process::Child);
+#[path = "../../tests/support/child.rs"]
+mod child;
+#[path = "../../tests/support/postmaster.rs"]
+mod postmaster;
+use postmaster::{psql, Server};
 
 impl Server {
     fn start(bin: &Path, data: &Path) -> (Self, u16) {
         let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let child = std::process::Command::new(bin.join("postgres"))
-            .args(["-D", data.to_str().unwrap(), "-p", &port.to_string(), "-h", "127.0.0.1", "-k", ""])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
-        let server = Self(child);
-        let until = Instant::now() + Duration::from_secs(30);
-        while TcpStream::connect(("127.0.0.1", port)).is_err() {
-            assert!(Instant::now() < until, "postgres in {} did not listen", data.display());
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        (server, port)
-    }
-
-    fn stop(mut self) {
-        self.halt(libc::SIGINT);
-    }
-
-    fn halt(&mut self, signal: i32) {
-        // SAFETY: signals only the child this test started, not yet reaped.
-        unsafe { libc::kill(self.0.id() as i32, signal) };
-        let until = Instant::now() + Duration::from_secs(15);
-        while Instant::now() < until {
-            if self.0.try_wait().ok().flatten().is_some() {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        if self.0.try_wait().ok().flatten().is_none() {
-            self.halt(libc::SIGINT);
-        }
-    }
-}
-
-fn psql(bin: &Path, port: u16, sql: &str) -> String {
-    let url = format!("postgresql://postgres@127.0.0.1:{port}/postgres");
-    let until = Instant::now() + Duration::from_secs(30);
-    loop {
-        let out = std::process::Command::new(bin.join("psql")).args(["-X", &url, "-Atc", sql]).output().unwrap();
-        if out.status.success() {
-            return String::from_utf8_lossy(&out.stdout).trim().to_string();
-        }
-        let err = String::from_utf8_lossy(&out.stderr).into_owned();
-        assert!((err.contains("starting up") || err.contains("recovery")) && Instant::now() < until, "{sql}: {err}");
-        std::thread::sleep(Duration::from_millis(30));
+        let mut command = std::process::Command::new(bin.join("postgres"));
+        command.args(["-D", data.to_str().unwrap(), "-p", &port.to_string(), "-h", "127.0.0.1", "-k", ""]);
+        let log = data.with_extension("postmaster.log");
+        (Self::launch(&mut command, data, port, &log), port)
     }
 }
 
@@ -367,18 +320,34 @@ fn a_clone_is_a_fresh_cluster_of_its_own_on_every_installed_major() {
     }
 }
 
-/// The SysV shared memory id a postmaster recorded in its `postmaster.pid` (line 7).
-fn shm_id(data: &Path) -> Option<String> {
-    let pid = fs::read_to_string(data.join("postmaster.pid")).ok()?;
-    pid.lines().nth(6)?.split_whitespace().nth(1).map(str::to_string)
-}
+/// A killed postmaster cannot remove its SysV segment. Read its ID from
+/// line 7 of the same pid file used for readiness. Wait for the old backends
+/// to detach before starting another postmaster on these files.
+fn crash(mut server: Server, data: &Path) {
+    use std::os::unix::process::ExitStatusExt;
+    let record = fs::read_to_string(data.join("postmaster.pid")).unwrap();
+    let pid = server.pid() as libc::pid_t;
+    assert_eq!(record.lines().next().unwrap().parse::<libc::pid_t>().unwrap(), pid);
+    let segment = record.lines().nth(6).unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
+    let status = server.halt(libc::SIGKILL).unwrap();
+    assert_eq!(status.signal(), Some(libc::SIGKILL), "expected a real postmaster crash: {status}");
 
-fn shm_attached(id: &str) -> Option<u32> {
-    let out = std::process::Command::new("ipcs").args(["-m", "-o"]).output().ok()?;
-    String::from_utf8_lossy(&out.stdout).lines().find_map(|l| {
-        let cols: Vec<&str> = l.split_whitespace().collect();
-        (cols.len() > 6 && cols[0] == "m" && cols[1] == id).then(|| cols[6].parse().ok()).flatten()
-    })
+    child::poll(Instant::now() + Duration::from_secs(20), || {
+        // SAFETY: IPC_STAT fills the zeroed descriptor for this segment.
+        let mut info: libc::shmid_ds = unsafe { std::mem::zeroed() };
+        if unsafe { libc::shmctl(segment, libc::IPC_STAT, &mut info) } < 0 {
+            let e = std::io::Error::last_os_error();
+            assert!(matches!(e.raw_os_error(), Some(libc::EINVAL | libc::EIDRM)), "shmctl: {e}");
+            return Some(());
+        }
+        assert_eq!(info.shm_cpid, pid, "segment {segment} belongs to another process");
+        if info.shm_nattch != 0 {
+            return None;
+        }
+        // SAFETY: only this postmaster's unattached segment. IPC_RMID ignores the pointer.
+        assert_eq!(unsafe { libc::shmctl(segment, libc::IPC_RMID, std::ptr::null_mut()) }, 0, "shmctl: {}", std::io::Error::last_os_error());
+        Some(())
+    }).expect("Postgres backends still attached to the crashed postmaster's segment");
 }
 
 #[test]
@@ -388,20 +357,13 @@ fn a_clone_recovers_from_a_crash_through_its_edited_wal() {
         let root = tmp.path().join("templates");
         let data = tmp.path().join("d");
         make(&root, &bin, &data).unwrap();
-        let (mut server, port) = Server::start(&bin, &data);
+        // The startup message is no longer on stderr when the collector is on.
+        writeln!(fs::OpenOptions::new().append(true).open(data.join("postgresql.auto.conf")).unwrap(), "logging_collector = on").unwrap();
+        let (server, port) = Server::start(&bin, &data);
+        assert_eq!(psql(&bin, port, "show logging_collector"), "on");
         // No checkpoint before the crash: redo starts in the first segment, the edited one.
         psql(&bin, port, "create table t (x int); insert into t select generate_series(1, 20000)");
-        let id = shm_id(&data);
-        // The one deliberate kill: this test's own postmaster.
-        server.halt(libc::SIGKILL);
-        if let Some(id) = &id {
-            let until = Instant::now() + Duration::from_secs(20);
-            while shm_attached(id).is_some_and(|n| n > 0) && Instant::now() < until {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            // Its segment, which the kill leaked; only this test's.
-            let _ = std::process::Command::new("ipcrm").args(["-m", id]).status();
-        }
+        crash(server, &data);
         let (server, port) = Server::start(&bin, &data);
         assert_eq!(psql(&bin, port, "select count(*) from t"), "20000", "{}", bin.display());
         let id_now = control(&bin, &data, "Database system identifier");
@@ -621,17 +583,18 @@ fn plain_copies_must_match_every_chunk_and_the_original_length() {
 }
 
 #[test]
-fn a_coarse_template_is_cloned_only_once_settle_has_passed_since_its_newest_entry() {
+fn only_the_builder_can_clone_a_coarse_template_before_settle() {
     let newest = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
     let at = |age: Duration| newest + age;
     let tick = Duration::from_nanos(1);
     // Refused until SETTLE has passed, and while the newest entry is from a time not yet past.
-    assert!(unsettled(newest, newest - Duration::from_secs(1)), "from the future");
-    assert!(unsettled(newest, newest - tick), "from the future");
-    assert!(unsettled(newest, at(Duration::ZERO)), "age 0");
-    assert!(unsettled(newest, at(SETTLE - tick)), "just below SETTLE");
-    assert!(!unsettled(newest, at(SETTLE)), "exactly SETTLE");
-    assert!(!unsettled(newest, at(SETTLE + tick)), "just above SETTLE");
+    assert!(unsettled(newest, newest - Duration::from_secs(1), false), "from the future");
+    assert!(unsettled(newest, newest - tick, false), "from the future");
+    assert!(unsettled(newest, at(Duration::ZERO), false), "age 0");
+    assert!(unsettled(newest, at(SETTLE - tick), false), "just below SETTLE");
+    assert!(!unsettled(newest, at(SETTLE), false), "exactly SETTLE");
+    assert!(!unsettled(newest, at(SETTLE + tick), false), "just above SETTLE");
+    assert!(!unsettled(newest, at(Duration::ZERO), true), "the builder holds the lock");
 }
 
 /// A minimal `pg_control` of `layout` (system identifier `id`, its checksum at the layout's
