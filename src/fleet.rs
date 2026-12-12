@@ -472,8 +472,8 @@ fn endpoint(manifest: Option<&ProjectManifest>, name: &str, data_dir: Option<&st
     let preset = match defined {
         Some(s) => s.preset.clone(),
         None => data_dir
-            .and_then(|d| fs::read_to_string(Path::new(d).join(crate::supervisor::VERSION_FILE)).ok())
-            .and_then(|text| text.trim().split(':').next().map(String::from))
+            .and_then(|d| crate::supervisor::read_version_marker(Path::new(d)).ok().flatten())
+            .and_then(|text| text.split(':').next().map(String::from))
             .filter(|p| !p.is_empty()),
     };
     match preset {
@@ -741,8 +741,10 @@ pub fn select(state: &Path, filter: &FleetFilter, manifest: bool) -> Result<Vec<
     Ok(out)
 }
 
-fn ctx_for(state: &Path, cache: &Path, target: &Target) -> Ctx {
-    Ctx { root: target.path.clone(), cache: cache.to_path_buf(), state: state.to_path_buf(), runtime: crate::runtime::Mode::Default, data: crate::runtime::data_dir() }
+/// The context of `target`'s checkout for a fleet command run from `base`: the same state,
+/// cache, runtime and data directory.
+fn ctx_for(base: &Ctx, target: &Target) -> Ctx {
+    Ctx { root: target.path.clone(), cache: base.cache.clone(), state: base.state.clone(), runtime: base.runtime, data: base.data.clone() }
 }
 
 /// One checkout's `status` in a fleet status.
@@ -773,10 +775,10 @@ pub struct FleetStatusReport {
 }
 
 /// `status` of every checkout `filter` selects, one after another (each under its own lock).
-pub fn status(state: &Path, cache: &Path, filter: &FleetFilter) -> Result<FleetStatusReport> {
+pub fn status(base: &Ctx, filter: &FleetFilter) -> Result<FleetStatusReport> {
     let mut checkouts = Vec::new();
-    for target in select(state, filter, true)? {
-        let (status, error) = match session::status_readonly(&ctx_for(state, cache, &target)) {
+    for target in select(&base.state, filter, true)? {
+        let (status, error) = match session::status_readonly(&ctx_for(base, &target)) {
             Ok(r) => (Some(r), None),
             Err(e) => (None, Some(e)),
         };
@@ -813,10 +815,10 @@ pub struct FleetLogsReport {
 
 /// What `q` selects of every checkout `filter` selects. A service name `q` gives that a checkout
 /// does not define is that checkout's error, not the whole call's.
-pub fn logs(state: &Path, cache: &Path, filter: &FleetFilter, q: &crate::logs::Query) -> Result<FleetLogsReport> {
+pub fn logs(base: &Ctx, filter: &FleetFilter, q: &crate::logs::Query) -> Result<FleetLogsReport> {
     let mut checkouts = Vec::new();
-    for target in select(state, filter, true)? {
-        let (logs, error) = match crate::logs::fetch(&ctx_for(state, cache, &target), q) {
+    for target in select(&base.state, filter, true)? {
+        let (logs, error) = match crate::logs::fetch(&ctx_for(base, &target), q) {
             Ok(l) => (Some(l), None),
             Err(e) => (None, Some(e)),
         };
@@ -849,11 +851,11 @@ pub struct FleetDownReport {
 
 /// `down` of every checkout `filter` selects, one after another; one that fails does not keep
 /// the others from stopping.
-pub fn down(state: &Path, cache: &Path, filter: &FleetFilter, stop_supervisor: bool, purge: bool) -> Result<FleetDownReport> {
+pub fn down(base: &Ctx, filter: &FleetFilter, stop_supervisor: bool, purge: bool) -> Result<FleetDownReport> {
     let mut checkouts = Vec::new();
-    for target in select(state, filter, false)? {
+    for target in select(&base.state, filter, false)? {
         let (down, error) = match session::down_matching(
-            &ctx_for(state, cache, &target),
+            &ctx_for(base, &target),
             stop_supervisor,
             purge,
             &filter.labels,

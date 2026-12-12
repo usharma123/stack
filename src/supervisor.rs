@@ -3161,7 +3161,7 @@ pub fn init_data(p: &Preset, data_dir: &Path, pinned: Option<&str>, templates: O
 pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
     use std::os::unix::process::CommandExt;
     let usage = || {
-        eprintln!("usage: stack {PRESET} <preset> <data dir> <port> [<pinned version>|-] [<role>=<port>...] [{TEMPLATES_ARG}<dir>] [{MARKER_ARG}] [{WARM_ARG}<ms>,<parent pid>]");
+        eprintln!("usage: stack {PRESET} <preset> <data dir> <port> [<pinned version>|-] [<role>=<port>...] [{TEMPLATES_ARG}<dir>] [{MARKER_ARG}] [{BIN_ARG}<dir>] [{WARM_ARG}<ms>,<parent pid>]");
         2
     };
     let [preset_name, data_dir, port, rest @ ..] = args else { return usage() };
@@ -3175,9 +3175,14 @@ pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
     let mut templates = None;
     let mut warm = None;
     let mut file = MarkerFile::Legacy;
+    let mut bin = None;
     for arg in rest.iter().skip(1) {
         if arg == MARKER_ARG {
             file = MarkerFile::Stack;
+            continue;
+        }
+        if let Some(dir) = arg.to_str().and_then(|a| a.strip_prefix(BIN_ARG)) {
+            bin = Some(PathBuf::from(dir));
             continue;
         }
         if let Some(dir) = arg.to_str().and_then(|a| a.strip_prefix(TEMPLATES_ARG)) {
@@ -3210,6 +3215,16 @@ pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
         eprintln!("stack: invalid port {port:?}");
         return 2;
     };
+    let p = match bin.as_deref() {
+        None => p,
+        Some(bin) => match from_entry(p, bin, std::env::var_os("PATH").as_deref()) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("stack: {e}");
+                return 1;
+            }
+        },
+    };
     if let Some((budget, parent)) = warm {
         return warm_template(&p, pinned, templates.as_deref(), file, budget, parent);
     }
@@ -3225,6 +3240,54 @@ pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
 
 /// How `stack __preset` is told where Postgres templates are kept (see [`crate::pgtemplate`]).
 pub const TEMPLATES_ARG: &str = "templates=";
+/// Appended to a preset's argv by the native runtime ([`preset_argv_marked`] with `bin`): the
+/// absolute `bin` directory of the store entry the service runs, which the preset's programs
+/// are run from and nowhere else (see [`from_entry`]).
+pub const BIN_ARG: &str = "bin=";
+
+/// The programs a preset runs besides its server: Postgres's `initdb`, found beside it.
+fn helpers(preset: &str) -> &'static [&'static str] {
+    match preset {
+        "postgres" => &["initdb"],
+        _ => &[],
+    }
+}
+
+/// `p` running its server from the store entry directory `bin` by absolute path, once `bin`
+/// holds the server and each of its [`helpers`], and is first on `path` (the service's `PATH`,
+/// where a helper is looked up, so it is found there and nowhere else). A program missing from
+/// the entry is refused, naming the entry and the file: nothing is looked up elsewhere.
+fn from_entry(p: Preset, bin: &Path, path: Option<&std::ffi::OsStr>) -> std::result::Result<Preset, String> {
+    if !bin.is_absolute() {
+        return Err(format!("{BIN_ARG}{} is not an absolute directory", bin.display()));
+    }
+    for program in std::iter::once(p.server).chain(helpers(p.name).iter().copied()) {
+        let file = bin.join(program);
+        if !fs::metadata(&file).is_ok_and(|m| m.is_file()) {
+            return Err(format!(
+                "the store entry {} has no bin/{program}, which the {} preset runs, so the service was not started; run `stack install` (an entry that still lacks it is not a build Stack can run)",
+                bin.parent().unwrap_or(bin).display(),
+                p.name
+            ));
+        }
+        // A file without an execute bit is not found by a lookup on `path`, which would go on
+        // to the next directory: refuse it here, so another install's program is never run.
+        if !crate::hash::is_executable(&file) {
+            return Err(format!(
+                "bin/{program} in the store entry {} is not executable, so the {} preset cannot run it and the service was not started; run `stack install` (an entry that still has it so is not a build Stack can run)",
+                bin.parent().unwrap_or(bin).display(),
+                p.name
+            ));
+        }
+    }
+    let first = path.and_then(|path| std::env::split_paths(path).next());
+    if first.as_deref() != Some(bin) {
+        return Err(format!("the service's PATH does not start with {}, the store entry it runs; run `stack up` again", bin.display()));
+    }
+    // This process execs the server soon after: the name lives as long as it needs to.
+    let server: &'static str = Box::leak(bin.join(p.server).to_string_lossy().into_owned().into_boxed_str());
+    Ok(Preset { server, ..p })
+}
 /// Appended to a preset's argv by the native runtime ([`preset_argv_marked`] with
 /// [`MarkerFile::Stack`]): a fresh data directory records its version in
 /// [`STACK_VERSION_FILE`], and a Postgres template is keyed and built for that file. Removed at
@@ -3306,12 +3369,14 @@ fn warm_template(p: &Preset, pinned: Option<&str>, templates: Option<&Path>, fil
 /// The argv the supervisor runs for a preset service. `templates`: where Stack keeps Postgres
 /// templates, passed to a Postgres service.
 pub fn preset_argv(preset: &str, data_dir: &Path, port: u16, pinned: Option<&str>, secondary: &Secondary, templates: Option<&Path>) -> Result<Vec<String>> {
-    preset_argv_marked(preset, data_dir, port, pinned, secondary, templates, MarkerFile::Legacy)
+    preset_argv_marked(preset, data_dir, port, pinned, secondary, templates, MarkerFile::Legacy, None)
 }
 
 /// [`preset_argv`], recording a fresh data directory's version in `file`'s marker
-/// ([`MARKER_ARG`] for [`MarkerFile::Stack`]).
-pub fn preset_argv_marked(preset: &str, data_dir: &Path, port: u16, pinned: Option<&str>, secondary: &Secondary, templates: Option<&Path>, file: MarkerFile) -> Result<Vec<String>> {
+/// ([`MARKER_ARG`] for [`MarkerFile::Stack`]), and running the preset's programs from the store
+/// entry directory `bin` only ([`BIN_ARG`]) when given.
+#[allow(clippy::too_many_arguments)]
+pub fn preset_argv_marked(preset: &str, data_dir: &Path, port: u16, pinned: Option<&str>, secondary: &Secondary, templates: Option<&Path>, file: MarkerFile, bin: Option<&Path>) -> Result<Vec<String>> {
     let exe = std::env::current_exe().map_err(|e| StackError::new("start_failed", format!("cannot find the stack executable: {e}")))?;
     let mut argv = vec![exe.to_string_lossy().into_owned(), PRESET.into(), preset.into(), data_dir.to_string_lossy().into_owned(), port.to_string()];
     argv.push(pinned.unwrap_or("-").to_string());
@@ -3321,6 +3386,9 @@ pub fn preset_argv_marked(preset: &str, data_dir: &Path, port: u16, pinned: Opti
     }
     if file == MarkerFile::Stack {
         argv.push(MARKER_ARG.into());
+    }
+    if let Some(bin) = bin {
+        argv.push(format!("{BIN_ARG}{}", bin.display()));
     }
     Ok(argv)
 }
@@ -3352,7 +3420,7 @@ pub fn new_data_dir(state: &Path, root: &Path, service: &str) -> PathBuf {
 }
 
 /// mise's state directory, as mise finds it.
-fn mise_state_dir() -> Option<PathBuf> {
+pub(crate) fn mise_state_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("MISE_STATE_DIR").filter(|d| !d.is_empty()) {
         return Some(PathBuf::from(dir));
     }
@@ -3990,6 +4058,23 @@ mod tests {
     }
 
     #[test]
+    fn a_preset_helper_without_an_execute_bit_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().canonicalize().unwrap().join("entry/bin");
+        fs::create_dir_all(&bin).unwrap();
+        for (program, mode) in [("postgres", 0o755), ("initdb", 0o644)] {
+            fs::write(bin.join(program), "#!/bin/sh\n").unwrap();
+            fs::set_permissions(bin.join(program), fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let path = std::env::join_paths([bin.clone(), PathBuf::from("/usr/bin")]).unwrap();
+        let refused = from_entry(preset("postgres").unwrap(), &bin, Some(&path)).map(|p| p.server).unwrap_err();
+        assert!(refused.contains("bin/initdb") && refused.contains("is not executable"), "{refused}");
+        fs::set_permissions(bin.join("initdb"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(from_entry(preset("postgres").unwrap(), &bin, Some(&path)).map(|p| p.server).unwrap(), bin.join("postgres").to_str().unwrap());
+    }
+
+    #[test]
     fn presets_export_what_mise_exported() {
         let none = Secondary::new();
         let pg: IndexMap<_, _> = preset_exports("postgres", 25085, &none).into_iter().collect();
@@ -4085,7 +4170,7 @@ mod tests {
         assert!(e.contains("is version 8.1.12, but stack.lock pins 8.1.13") && e.contains("Run `stack install`, then `stack up`") && !e.contains(" where "), "{e}");
         assert!(!root.path().join("data/other").exists());
 
-        let argv = |file| preset_argv_marked("redis", &data, 6379, Some("8.1.12"), &Secondary::new(), None, file).unwrap();
+        let argv = |file| preset_argv_marked("redis", &data, 6379, Some("8.1.12"), &Secondary::new(), None, file, None).unwrap();
         assert_eq!(argv(MarkerFile::Stack).last().map(String::as_str), Some(MARKER_ARG));
         assert!(!argv(MarkerFile::Legacy).iter().any(|a| a.starts_with("marker=")), "the default path's argv is unchanged");
         assert_eq!(argv(MarkerFile::Legacy), preset_argv("redis", &data, 6379, Some("8.1.12"), &Secondary::new(), None).unwrap());

@@ -59,8 +59,6 @@ enum NotNative {
     Doctor,
     /// What it checks of the default path is checked natively by `tests/native_runtime.rs`.
     Covered,
-    /// The two paths behave differently here; the text says how.
-    Differs(&'static str),
 }
 
 impl NotNative {
@@ -72,7 +70,6 @@ impl NotNative {
             NotNative::Rewrite => "checks Stack through the fakes' files (to be rewritten)",
             NotNative::Doctor => "needs the doctor rewrite",
             NotNative::Covered => "covered by tests/native_runtime.rs",
-            NotNative::Differs(how) => how,
         }
     }
 }
@@ -2402,11 +2399,6 @@ fn one_json_object(fixture: &Fixture, args: &[&str]) -> (Option<i32>, Value) {
 
 #[test]
 fn a_json_result_stdout_cannot_take_is_never_reported_as_success_by_any_command() {
-    // `status --all`, `status --label` and `logs --label` read each checkout's version 4 stack.lock
-    // on the default path's parser: "unsupported stack.lock version 4" (`fleet::ctx_for`).
-    if skip_native(NotNative::Differs("multi-checkout commands reject a version 4 stack.lock")) {
-        return;
-    }
     let fixture = Fixture::new();
     fs::write(fixture.dir.path().join("app/stack.toml"), "[[use]]\nbundle='path:../bundle'\n[tasks.probe]\nrun = 'true'\n").unwrap();
     let sentinel = fixture.dir.path().join("read-only");
@@ -3899,14 +3891,6 @@ fn argument_errors_honour_json() {
 
 #[test]
 fn a_failed_start_keeps_ownership_even_after_the_service_is_removed() {
-    // Intermittent on the native runtime (stable on the default path): a service that exits at
-    // once is seen mid-exit. `supervisor::daemons` calls it `failed` as soon as its pid is gone,
-    // before the supervisor has written how it ended, so `up` reports "(it ended)" with
-    // `exit: null` (or records the pid of a service that already exited); the default path's
-    // extra provider calls before verification hide the window.
-    if skip_native(NotNative::Differs("a service that exits at once is caught before its exit is recorded")) {
-        return;
-    }
     let fixture = Fixture::with_bundle("[bundle]\nname='test'\n[services.web]\nrun='exit 3'\n");
     let out = fixture.command(&["up", "--json"]).output().unwrap();
     let result: Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -3929,14 +3913,6 @@ fn a_failed_start_keeps_ownership_even_after_the_service_is_removed() {
 
 #[test]
 fn a_failed_start_reports_the_services_error_without_the_supervisors_animation() {
-    // Intermittent on the native runtime (stable on the default path): a service that exits at
-    // once is seen mid-exit. `supervisor::daemons` calls it `failed` as soon as its pid is gone,
-    // before the supervisor has written how it ended, so `up` reports "(it ended)" with
-    // `exit: null` (or records the pid of a service that already exited); the default path's
-    // extra provider calls before verification hide the window.
-    if skip_native(NotNative::Differs("a service that exits at once is caught before its exit is recorded")) {
-        return;
-    }
     let run = r#"printf 'Traceback (most recent call last):\n  File "/p/server.py", line 2, in <module>\nRuntimeError: bad edit\n' >&2; exit 1"#;
     let fixture = Fixture::with_bundle(&format!("[bundle]\nname='test'\n[services.web]\nrun='''{run}'''\n"));
     let out = fixture.command(&["up", "--json"]).output().unwrap();
@@ -4726,14 +4702,6 @@ fn watch_mode_reclaims_an_expired_lease_without_another_up_but_not_a_renewed_one
 
 #[test]
 fn every_partial_start_failure_preserves_observed_ownership() {
-    // Intermittent on the native runtime (stable on the default path): a service that exits at
-    // once is seen mid-exit. `supervisor::daemons` calls it `failed` as soon as its pid is gone,
-    // before the supervisor has written how it ended, so `up` reports "(it ended)" with
-    // `exit: null` (or records the pid of a service that already exited); the default path's
-    // extra provider calls before verification hide the window.
-    if skip_native(NotNative::Differs("a service that exits at once is caught before its exit is recorded")) {
-        return;
-    }
     // One service runs (without listening, so it never verifies), the other exits at once.
     let fixture = Fixture::with_bundle("[bundle]\nname='test'\n[services.web]\nrun='true'\n[services.other]\nrun='false'\n");
     fixture.sleepers();
@@ -4750,7 +4718,16 @@ fn every_partial_start_failure_preserves_observed_ownership() {
         let record: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
         assert_eq!(record["launching"], true, "{record}");
         assert_eq!(record["services"]["web"]["pid"], web, "{record}");
-        assert!(record["services"]["other"]["pid"].is_null(), "{record}");
+        if native() {
+            // The native start is fast enough to observe `other` alive before `false` exits,
+            // and an observed pid is kept until `down` confirms it gone (ownership is never
+            // dropped on a later observation that does not show it): natively it may be
+            // recorded, but only as a process that no longer runs.
+            let other = &record["services"]["other"]["pid"];
+            assert!(other.is_null() || other.as_u64().is_some_and(|pid| !pid_alive(pid as u32)), "{record}");
+        } else {
+            assert!(record["services"]["other"]["pid"].is_null(), "{record}");
+        }
         assert_eq!(record["provider"]["supervisor"], "stack", "{record}");
     }
     fixture.ok(&["down"]);
