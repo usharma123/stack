@@ -6963,6 +6963,31 @@ impl Stall {
 }
 
 #[test]
+fn a_task_can_time_out_behind_another_checkouts_install_and_retry() {
+    let installer = served_jq_fixture("");
+    let waiter = served_jq_fixture("[tasks.q]\nrun='jq --version'\n");
+    waiter.set_data(installer.dir.path().join("data"));
+    let stall = Stall::start();
+    let mut command = installer.command(&["install"]);
+    command.env("STACK_TEST_ARTIFACT_ORIGIN", stall.origin());
+    let held = Queued(Some(command.spawn().unwrap()));
+    wait_until("the first installer is downloading jq", || stall.accepted() > 0, String::new);
+
+    let mut run = waiter.command(&["--json", "run", "--timeout", "1s", "q"]);
+    let out = output_within(&mut run, None, waiter.dir.path(), "waiting-install", Duration::from_secs(10));
+    let error = &json_result(&out)["error"];
+    assert_eq!(out.status.code(), Some(124), "{error}");
+    assert_eq!(error["code"], "timed_out", "{error}");
+    assert_eq!(error["details"][0]["cause"]["code"], "lock_busy", "{error}");
+    assert_eq!(waiter.served(), 0);
+
+    drop(held);
+    let result = json_result(&waiter.ok(&["--json", "run", "q"]));
+    assert_eq!(result["data"]["stdout"], "jq-1.7.1\n", "{result}");
+    assert_eq!(waiter.served(), 1);
+}
+
+#[test]
 fn refused_downloads_and_signers_are_artifact_mismatch_and_other_failures_install_failed() {
     // The store's own refusal of a download that differs from stack.lock, and of one that
     // cannot be had. (A verified artifact names no signer: there is no signer case.)

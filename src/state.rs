@@ -79,30 +79,56 @@ impl Backoff {
     }
 }
 
+pub(crate) enum LockMode {
+    Shared,
+    Exclusive,
+}
+
+impl LockMode {
+    /// Lock the caller's open file so a store lock keeps its validated descriptor.
+    /// Only calls with a deadline or a cancellation handle need to poll.
+    pub(crate) fn acquire(self, file: &File, path: &Path) -> Result<()> {
+        if !crate::process::interruptible() {
+            return match self {
+                Self::Shared => FileExt::lock_shared(file),
+                Self::Exclusive => file.lock_exclusive(),
+            }.map_err(|e| io_error(path.display(), e));
+        }
+        let mut backoff = Backoff::new();
+        loop {
+            let attempt = match self {
+                Self::Shared => FileExt::try_lock_shared(file),
+                Self::Exclusive => file.try_lock_exclusive(),
+            };
+            match attempt {
+                Ok(()) => return Ok(()),
+                Err(e) if e.raw_os_error() != fs2::lock_contended_error().raw_os_error() => {
+                    return Err(io_error(path.display(), e))
+                }
+                Err(_) => backoff.wait(crate::process::bounded(Backoff::LONGEST)),
+            }
+            if crate::process::expired() {
+                return Err(StackError::new("lock_busy", format!("{} is still locked by another stack command", path.display()))
+                    .hint("retry when the other Stack command finishes"));
+            }
+        }
+    }
+}
+
+fn project_busy(e: StackError) -> StackError {
+    if e.code == "lock_busy" {
+        e.hint("another `stack up`, `restart` or `down` may be running for this project; retry when it finishes")
+    } else {
+        e
+    }
+}
+
 impl FileLock {
     pub fn acquire(path: &Path) -> Result<Self> {
         // Keep the inode: unlinking a lock file lets other processes lock a different inode.
         let file = open_lock(path)?;
-        if !crate::process::interruptible() {
-            file.lock_exclusive().map_err(|e| io_error(path.display(), e))?;
-            return Ok(Self { _file: file, _gate: None });
-        }
-        // Under a deadline (or in a call that may be cancelled), wait for another holder only as
-        // long as it allows.
-        let mut backoff = Backoff::new();
-        loop {
-            match file.try_lock_exclusive() {
-                Ok(()) => return Ok(Self { _file: file, _gate: None }),
-                Err(e) if e.raw_os_error() != fs2::lock_contended_error().raw_os_error() => {
-                    return Err(io_error(path.display(), e))
-                }
-                Err(_) if crate::process::expired() => {
-                    return Err(StackError::new("lock_busy", format!("{} is still locked by another stack command", path.display()))
-                        .hint("another `stack up`, `restart` or `down` may be running for this project; retry when it finishes"))
-                }
-                Err(_) => backoff.wait(crate::process::bounded(Backoff::LONGEST)),
-            }
-        }
+        LockMode::Exclusive.acquire(&file, path).map_err(project_busy)?;
+        Ok(Self { _file: file, _gate: None })
     }
 
     /// Take the lock only if nobody holds it: `None` while another process does.
@@ -141,26 +167,11 @@ pub struct SharedLock {
 impl SharedLock {
     /// Share the lock, waiting for an exclusive holder as long as the caller's deadline allows.
     pub fn shared(path: &Path) -> Result<Self> {
-        let mut file = open_lock(path)?;
-        let mut backoff = Backoff::new();
         loop {
-            let locked = if !crate::process::interruptible() {
-                FileExt::lock_shared(&file).map(|()| true)
-            } else {
-                FileExt::try_lock_shared(&file).map(|()| true).or_else(|e| match e.raw_os_error() {
-                    code if code == fs2::lock_contended_error().raw_os_error() => Ok(false),
-                    _ => Err(e),
-                })
-            };
-            match locked {
-                Ok(true) if still_at(&file, path) => return Ok(Self { file, path: path.to_path_buf() }),
-                Ok(true) => file = open_lock(path)?,
-                Ok(false) if crate::process::expired() => {
-                    return Err(StackError::new("lock_busy", format!("{} is still locked by another stack command", path.display()))
-                        .hint("retry when the other Stack command finishes"))
-                }
-                Ok(false) => backoff.wait(crate::process::bounded(Backoff::LONGEST)),
-                Err(e) => return Err(io_error(path.display(), e)),
+            let file = open_lock(path)?;
+            LockMode::Shared.acquire(&file, path)?;
+            if still_at(&file, path) {
+                return Ok(Self { file, path: path.to_path_buf() });
             }
         }
     }
@@ -226,16 +237,10 @@ pub fn project_lock(state: &Path, root: &Path) -> Result<FileLock> {
 /// there behind a command waiting to change the project); a finishing command does not, so it
 /// is never held up by one that is only waiting.
 pub fn project_lock_shared(state: &Path, root: &Path, through_gate: bool) -> Result<SharedLock> {
-    let busy = |e: StackError| {
-        if e.code != "lock_busy" {
-            return e;
-        }
-        StackError::new("lock_busy", e.message).hint("another `stack up`, `restart` or `down` may be running for this project; retry when it finishes")
-    };
     if through_gate {
-        drop(SharedLock::shared(&project_file(state, root, "gate")).map_err(busy)?);
+        drop(SharedLock::shared(&project_file(state, root, "gate")).map_err(project_busy)?);
     }
-    SharedLock::shared(&project_lock_path(state, root)).map_err(busy)
+    SharedLock::shared(&project_lock_path(state, root)).map_err(project_busy)
 }
 
 /// Held briefly by a sharer of the project lock around each of its writes (the compiled

@@ -89,6 +89,7 @@ use crate::error::{io_error, Result, StackError};
 use crate::runtime::archive::{self, Extractor, Format, Limits, Unpack};
 use crate::runtime::catalog::{Os, Platform};
 use crate::runtime::fetch;
+use crate::state::LockMode;
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -591,8 +592,7 @@ impl Store {
         if !self.real_dirs(&[&req.tool, &req.version])? || entry_metadata(&plan)?.is_none() {
             return Ok(None);
         }
-        let file = open_lock(&plan.lease)?;
-        FileExt::lock_shared(&file).map_err(|e| io_error(plan.lease.display(), e))?;
+        let file = locked_file(&plan.lease, LockMode::Shared)?;
         touch(&file, || self.now()).map_err(|e| io_error(plan.lease.display(), e))?;
         #[cfg(test)]
         self.at(tests::Point::Leased);
@@ -770,16 +770,19 @@ impl Store {
         self.ensure_dirs(&[LOCKS])?;
         self.ensure_dirs(&[TMP])?;
         self.ensure_dirs(&[&plan.req.tool, &plan.req.version])?;
-        let lock = open_lock(&plan.lock)?;
-        lock.lock_exclusive().map_err(|e| io_error(plan.lock.display(), e))?;
+        let lock = locked_file(&plan.lock, LockMode::Exclusive)?;
         #[cfg(test)]
         self.at(tests::Point::Locked);
         if let Some(entry) = self.check(&plan, check, true)? {
             return Ok(entry);
         }
         // Best effort: a sweep that fails leaves what it could not remove for the next one.
-        let _ = self.sweep(&plan.parent);
-        let order = open_lock(&self.root.join(LOCKS).join(STAGING_LOCK))?;
+        if let Err(e) = self.sweep(&plan.parent) {
+            if e.code == "lock_busy" {
+                return Err(e);
+            }
+        }
+        let order = locked_file(&self.root.join(LOCKS).join(STAGING_LOCK), LockMode::Shared)?;
         let stage = Scratch::new(order, &plan.parent, STAGE, true).map_err(|e| io_error(plan.parent.display(), e))?;
         let receipt = self.build(&plan, &stage.dir)?;
         drop(stage);
@@ -896,8 +899,7 @@ impl Store {
         // No install or removal is between creating its lock file and creating (or renaming
         // into) its directory while this is held, so every directory listed has its lock file,
         // held while its owner lives.
-        let order = open_lock(&locks.join(STAGING_LOCK))?;
-        order.lock_exclusive().map_err(|e| io_error(STAGING_LOCK, e))?;
+        let _order = locked_file(&locks.join(STAGING_LOCK), LockMode::Exclusive)?;
         let mut swept = std::collections::BTreeSet::new();
         for found in listed.flatten() {
             let name = found.file_name();
@@ -1009,9 +1011,7 @@ impl Store {
         if !self.real_dirs(&[&entry.tool, &entry.version])? {
             return Ok(());
         }
-        let lock_path = parent.join(entry_lock(&entry.name));
-        let lock = open_lock(&lock_path)?;
-        lock.lock_exclusive().map_err(|e| io_error(lock_path.display(), e))?;
+        let _lock = locked_file(&parent.join(entry_lock(&entry.name)), LockMode::Exclusive)?;
         self.remove_locked(entry, &parent)
     }
 
@@ -1030,7 +1030,7 @@ impl Store {
     /// directory, checked to be a real directory) exclusively.
     fn remove_locked(&self, entry: &Listed, parent: &Path) -> Result<()> {
         self.ensure_dirs(&[LOCKS])?;
-        let order = open_lock(&self.root.join(LOCKS).join(STAGING_LOCK))?;
+        let order = locked_file(&self.root.join(LOCKS).join(STAGING_LOCK), LockMode::Shared)?;
         let trash = match Scratch::new(order, parent, TRASH, false) {
             Ok(trash) => trash,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -1323,19 +1323,17 @@ struct Scratch {
 
 impl Scratch {
     /// Makes the lock file, locked, then (`make_dir`) the directory; a removal renames the entry
-    /// to the directory's name instead. `order` is `locks/staging.lock`, opened by [`open_lock`]
+    /// to the directory's name instead. `order` is `locks/staging.lock`, locked by [`locked_file`]
     /// and held shared until the names exist.
     fn new(order: fs::File, parent: &Path, kind: &str, make_dir: bool) -> std::io::Result<Scratch> {
-        // Shared: installs make scratch names side by side; a sweep waits for them.
-        FileExt::lock_shared(&order)?;
-        let (lock, lock_path) = tempfile::Builder::new()
+        let scratch = tempfile::Builder::new()
             .prefix(&format!("{kind}{}-", std::process::id()))
             .suffix(".lock")
             .rand_bytes(RANDOM_LEN)
-            .tempfile_in(parent)?
-            .keep()
-            .map_err(|e| e.error)?;
-        lock.lock_exclusive()?;
+            .tempfile_in(parent)?;
+        // This file is new and the shared ordering lock keeps sweepers out.
+        scratch.as_file().try_lock_exclusive()?;
+        let (lock, lock_path) = scratch.keep().map_err(|e| e.error)?;
         let name = lock_path.file_name().unwrap_or_default().as_bytes();
         let dir = lock_path.with_file_name(OsStr::from_bytes(&name[..name.len() - ".lock".len()]));
         if make_dir {
@@ -1463,6 +1461,12 @@ fn open_lock(path: &Path) -> Result<fs::File> {
     if !meta.is_file() || meta.nlink() != 1 {
         return Err(not_a_store_file(path));
     }
+    Ok(file)
+}
+
+fn locked_file(path: &Path, mode: LockMode) -> Result<fs::File> {
+    let file = open_lock(path)?;
+    mode.acquire(&file, path)?;
     Ok(file)
 }
 

@@ -143,7 +143,7 @@ fn scratch(root: &Path) -> Vec<String> {
 /// `locks/staging.lock` of the store at `root`, opened as an install opens it, for
 /// [`Scratch::new`].
 fn ordering(root: &Path) -> fs::File {
-    open_lock(&root.join(LOCKS).join(STAGING_LOCK)).unwrap()
+    locked_file(&root.join(LOCKS).join(STAGING_LOCK), LockMode::Shared).unwrap()
 }
 
 /// Makes a FIFO at `path`.
@@ -1650,6 +1650,36 @@ fn aged(root: &Path, days: u64) -> Store {
 /// The lease file of `entry`.
 fn lease_file(entry: &Entry) -> PathBuf {
     entry.dir.with_file_name(entry_lease(&entry.dir.file_name().unwrap().to_string_lossy()))
+}
+
+#[test]
+fn cancellation_interrupts_store_waits_without_a_deadline() {
+    fn check(path: &Path, wait: impl FnOnce() -> Result<()> + Send) {
+        let held = locked_file(path, LockMode::Exclusive).unwrap();
+        let cancel = crate::process::Cancel::new();
+        let call = cancel.clone();
+        let (send, recv) = mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let _scope = crate::process::cancellation_scope(Some(call));
+                send.send(wait()).unwrap();
+            });
+            assert!(matches!(recv.recv_timeout(Duration::from_millis(100)), Err(mpsc::RecvTimeoutError::Timeout)));
+            cancel.cancel();
+            let result = recv.recv_timeout(Duration::from_secs(5));
+            drop(held);
+            let error = result.expect("the caller stayed blocked after cancellation").unwrap_err();
+            assert_eq!(error.code, "lock_busy");
+            assert!(error.message.contains(&path.display().to_string()), "{error}");
+        });
+    }
+
+    let (root, mut req, entry) = installed();
+    let store = store(root.path());
+    check(&lease_file(&entry), || store.lease(&req, Check::Lookup).map(drop));
+    req.version = "2.0.0".into();
+    check(&root.path().join(LOCKS).join(STAGING_LOCK), || store.install(&req, Check::Lookup).map(drop));
+    cleanup(root);
 }
 
 fn mtime(path: &Path) -> SystemTime {
