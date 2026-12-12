@@ -1206,10 +1206,13 @@ gui/$(id -u)/dev.stack.gc`, or `systemctl --user disable --now stack-gc.service`
 ## Errors
 
 Every code, with its meaning, default hint and whether a retry can succeed, is in [error
-codes](errors.md); `stack errors` prints the same list. Malformed `stack.toml` and `bundle.toml` errors name the file, line and column, and show the
-line with a caret. A `stack.lock` written by a newer Stack fails with `lock_invalid`; upgrade
-Stack. One written by Stack 0.1 (version 1 to 3) fails with `lock_outdated`; run `stack
-compile`.
+codes](errors.md). `stack errors` prints the same list. For syntax errors in `stack.toml` or
+`bundle.toml`, Stack names the file, line and column and shows the line with a caret. For a
+[name that breaks the bundle rules](bundles.md#names-in-a-bundle), Stack identifies the
+source, file and field.
+
+Upgrade Stack if a newer version wrote `stack.lock` (`lock_invalid`). If Stack 0.1 wrote
+the lock (version 1 to 3), run `stack compile` to update it (`lock_outdated`).
 
 ## Artifact checksums
 

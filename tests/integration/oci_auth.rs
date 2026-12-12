@@ -241,6 +241,20 @@ fn approved_token_service_cannot_redirect_credentials_to_another_server() {
 }
 
 #[test]
+fn publish_rejects_an_invalid_bundle_name_before_contacting_the_registry() {
+    let registry = Server::new(|_| Response::new(500, "unexpected request"));
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("bundle.toml"), "[bundle]\nname=\"bad\\u202ename\"\n").unwrap();
+    let target = format!("oci:{}/bundle:1", registry.origin.trim_start_matches("http://"));
+    let output = command(&dir).args(["publish", dir.path().to_str().unwrap(), &target]).output().unwrap();
+    assert!(!output.status.success());
+    assert!(registry.seen().is_empty());
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["error"]["code"], "bundle_invalid", "{result}");
+    assert!(result["error"]["message"].as_str().unwrap().contains(r"bad\u{202e}name"), "{result}");
+}
+
+#[test]
 fn absolute_upload_locations_do_not_receive_registry_authorization() {
     let upload = Server::new(|_| Response::new(201, ""));
     let location = format!("{}/upload", upload.origin);

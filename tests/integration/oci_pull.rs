@@ -233,7 +233,7 @@ fn layer(extra: impl FnOnce(&mut tar::Builder<Vec<u8>>)) -> Vec<u8> {
 }
 
 #[test]
-fn layers_with_links_or_excluded_directories_never_reach_the_cache() {
+fn layers_with_links_excluded_directories_or_overlong_paths_never_reach_the_cache() {
     let link = layer(|tar| {
         let mut header = tar::Header::new_gnu();
         header.set_entry_type(tar::EntryType::Symlink);
@@ -254,7 +254,19 @@ fn layers_with_links_or_excluded_directories_never_reach_the_cache() {
         header.set_entry_type(tar::EntryType::Regular);
         tar.append_data(&mut header, ".GIT/config", &b"x"[..]).unwrap();
     });
-    for (blob, reason) in [(link, "unsupported layer entry type"), (hidden, "inside .stack"), (folded, "inside .GIT")] {
+    let long = layer(|tar| {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(1);
+        header.set_mode(0o644);
+        header.set_entry_type(tar::EntryType::Regular);
+        tar.append_data(&mut header, "x".repeat(4097), &b"x"[..]).unwrap();
+    });
+    for (blob, reason) in [
+        (link, "unsupported layer entry type"),
+        (hidden, "inside .stack"),
+        (folded, "inside .GIT"),
+        (long, "is longer than 4096 bytes"),
+    ] {
         let (manifest, digest) = manifest_for(&blob);
         let registry = Registry::new(manifest, blob, 1);
         let machine = tempfile::tempdir().unwrap();
@@ -289,6 +301,32 @@ fn a_link_added_to_a_cached_bundle_is_refused_when_it_is_read() {
     let result: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(result["error"]["code"], "bundle_invalid", "{result}");
     assert!(result["error"]["message"].as_str().unwrap().contains("bin/hosts is a symbolic link"), "{result}");
+}
+
+#[test]
+fn an_override_cannot_hide_an_invalid_name_in_a_pulled_bundle() {
+    let source = bundle();
+    let text = "[bundle]\nname='shared'\n[tasks.t]\nrun='true'\nservices=[\"bad\\e[2J\\nline\"]\n";
+    std::fs::write(source.path().join("bundle.toml"), text).unwrap();
+    let blob = stack::oci::archive(source.path()).unwrap();
+    let (manifest, digest) = manifest_for(&blob);
+    let registry = Registry::new(manifest, blob, 1);
+    let machine = tempfile::tempdir().unwrap();
+    let (dir, mut compile) = project(machine.path(), &registry, &digest);
+    let mut project = std::fs::OpenOptions::new().append(true).open(dir.path().join("stack.toml")).unwrap();
+    writeln!(project, "[override.tasks.t]\nrun='true'\nservices=[]").unwrap();
+    // Check a cold pull and a second compile from the digest-verified cache.
+    for _ in 0..2 {
+        let output = compile.output().unwrap();
+        assert!(!output.status.success());
+        let error = error_of(&output);
+        assert_eq!(error["code"], "bundle_invalid", "{error}");
+        let message = error["message"].as_str().unwrap();
+        assert!(message.contains("services") && message.contains(r"bad\u{1b}[2J\nline"), "{error}");
+        assert!(!message.chars().any(char::is_control), "{error}");
+        assert!(!dir.path().join("stack.lock").exists());
+    }
+    assert_eq!(registry.blob_requests(), 1);
 }
 
 #[test]

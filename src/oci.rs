@@ -80,6 +80,10 @@ pub const EXTRACT_LIMITS: ExtractLimits = ExtractLimits {
 /// Tar headers, long names and padding allowed per entry beyond file contents.
 const ENTRY_OVERHEAD: u64 = 8 * 1024;
 
+/// Bytes in a pulled entry's normalized path relative to the bundle root. Individual
+/// components are left to the filesystem (macOS can accept more than 255 UTF-8 bytes).
+const MAX_ENTRY_PATH_BYTES: usize = 4096;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Reference {
     pub registry: String,
@@ -1514,9 +1518,10 @@ fn remove_tree(path: &Path) {
 }
 
 /// Unpack only regular files and directories, within `limits`, refusing any entry that would
-/// land outside `into`, inside a directory the content hash excludes, or under a non-UTF-8 name. The whole gzip stream is then read through the same budget: its length
-/// and CRC must check out, anything after the tar end marker must be zero padding, and nothing
-/// may follow the single gzip member.
+/// land outside `into`, inside a directory the content hash excludes, or under an overlong or
+/// non-UTF-8 path. The whole gzip stream is then read through the same budget: its length and
+/// CRC must check out, anything after the tar end marker must be zero padding, and nothing may
+/// follow the single gzip member.
 fn extract(blob: &[u8], into: &Path, limits: ExtractLimits) -> Result<()> {
     let into = into
         .canonicalize()
@@ -1569,7 +1574,16 @@ fn extract(blob: &[u8], into: &Path, limits: ExtractLimits) -> Result<()> {
         let path = entry.path().map_err(invalid)?;
         let mut relative = std::path::PathBuf::new();
         for part in path.components() {
+            let prefix = relative.as_os_str().len();
             match part {
+                // Count only the separators between normal components. Check before folding
+                // or copying a long name, and before tar can build an error naming the full
+                // destination or create any of its parents.
+                std::path::Component::Normal(part) if prefix + usize::from(prefix != 0) + part.len() > MAX_ENTRY_PATH_BYTES => {
+                    let shown = shown_archive_display(&path.display());
+                    return Err(malformed(&format!("entry {shown} is longer than {MAX_ENTRY_PATH_BYTES} bytes"))
+                        .hint("shorten the path inside the bundle and publish it again"));
+                }
                 // Never hashed, so never let into the shared cache (`archive` never writes them).
                 std::path::Component::Normal(part) if crate::hash::excluded(part) => {
                     // Both pieces share the one limit; the directory is short unless padded
