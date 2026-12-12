@@ -3,7 +3,7 @@
 //!
 //! - [`platform`]: the machine's platform name, C library and CPU baseline.
 //! - [`fetch`]: HTTPS-only streaming downloads, hashed and counted as they are written.
-//! - [`archive`]: the tool-profile extractor (`.tar.gz` and raw executables).
+//! - [`archive`]: the tool-profile extractor (`.tar.gz`, `.zip` and raw executables).
 //! - [`store`]: `$STACK_DATA_DIR/store/`, entries installed once under a lock and sealed
 //!   read-only before they appear, found by their receipt and verified against their content
 //!   manifest on request.

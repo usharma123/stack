@@ -572,3 +572,18 @@ fn updating_everything_resolves_every_row_again() {
     // jq's request names one release, so resolving it again gives the same row.
     assert_eq!(again.tools[1], lock.tools[1]);
 }
+
+#[test]
+fn only_a_typed_404_status_is_not_found() {
+    use crate::runtime::fetch::Error as Fetch;
+    assert!(matches!(from_fetch(Fetch::Status(404)), FetchError::NotFound));
+    match from_fetch(Fetch::Status(500)) {
+        FetchError::Failed(why) => assert_eq!(why, "http status: 500"),
+        other => panic!("{other:?}"),
+    }
+    // Text that reads like a 404 is not one: the status is typed, never matched as a string.
+    match from_fetch(Fetch::Download("http status: 404".into())) {
+        FetchError::Failed(why) => assert_eq!(why, "http status: 404"),
+        other => panic!("{other:?}"),
+    }
+}

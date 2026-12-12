@@ -1,15 +1,17 @@
-//! The tool-profile extractor: unpacks verified tool archives (`.tar.gz`) and raw executables
-//! into a directory Stack owns, for the store and for `stack setup`.
+//! The tool-profile extractor: unpacks verified tool archives (`.tar.gz`, `.zip`) and raw
+//! executables into a directory Stack owns, for the store and for `stack setup`.
 //!
 //! A toolchain needs what bundle extraction refuses on purpose (`oci.rs` takes no links at all),
 //! so this is a separate extractor with its own rules:
 //!
 //! - **Kept:** regular files with their executable bits (as `0o755`, else `0o644`; set-id and
 //!   sticky bits dropped), directories, symbolic links that resolve inside the tree, and hard
-//!   links to a file already extracted into it.
+//!   links to a regular file the same archive already extracted.
 //! - **Refused:** absolute paths and `..` components (in entry names and hard-link targets),
 //!   hard links to an entry that comes later in the archive (a forward hard link: writers put
-//!   the file first, and accepting one would mean holding the link until its target appears),
+//!   the file first, as pnpm 12's archives do, and accepting one would mean holding the link
+//!   until its target appears), hard links to a file another archive of the tree extracted (so
+//!   the order artifacts are added in changes nothing) or to another hard link,
 //!   symbolic links that are absolute, climb out lexically or, once everything is unpacked,
 //!   climb above the tree at any step of their resolution or resolve nowhere
 //!   ([`Extractor::finish`], [`resolve`]), anything written through a link or onto an existing
@@ -29,14 +31,30 @@
 //! refused, so no other tar reader can see a different archive in the same bytes. Other global
 //! keys (`comment`, times, owners) are ignored.
 //!
-//! Several archives may be unpacked into one tree (a toolchain's components); links are checked
-//! once all are in, when [`Extractor::finish`] is called.
+//! A ZIP archive is read from its central directory, after the reader has checked that every
+//! local header agrees with its central entry, that no entries overlap or hide between listed
+//! ones and that no name is listed twice (a reader that saw only one of two would unpack a
+//! different tree); data before the first local header is refused. Entries are `Stored` or `Deflated`
+//! and never encrypted. Names are checked as raw bytes: a NUL or a backslash is refused. An
+//! entry's type comes from the Unix mode in its external attributes: a directory, a regular file
+//! (executable when any `0o111` bit is set) or a symbolic link (its target is its body, at most
+//! [`MAX_METADATA`] bytes); any other type is refused. An entry whose name ends in `/` is a
+//! directory whatever its mode (DOS-made archives mark directories by name, and the reader gives
+//! their entries a regular-file mode unless the DOS directory attribute is set); one with no
+//! mode at all is a regular file. Each body must
+//! be exactly as long as its central entry says, and counts against [`Limits`] as a tar body
+//! does.
+//!
+//! Several archives may be unpacked into one tree (a toolchain's components). They may share
+//! directories; any file, link or hard link two of them both write is refused. Symbolic links
+//! are checked once all are in, when [`Extractor::finish`] is called, so one may point into
+//! another archive's files.
 
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
@@ -56,16 +74,33 @@ const ENTRY_OVERHEAD: u64 = 8 * 1024;
 /// Most symbolic links one resolution follows: Linux's `MAXSYMLINKS`.
 const MAX_HOPS: u32 = 40;
 
-/// How an artifact is packed. More formats come (ZIP for Windows toolchains), so match on it
-/// with that in mind.
+/// How an artifact is packed: one type for the store and the lock.
+///
+/// Declared in the order of the names it is written as ([`Format::as_str`]), so the derived
+/// `Ord` sorts formats as their names sort: the store's identity and the lock's artifact order
+/// agree by construction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Format {
+    /// A single executable, stored as it is (written as the artifact's `name`).
+    #[serde(rename = "bin")]
+    Bin,
     /// A gzip-compressed tar archive.
     #[serde(rename = "tar.gz")]
     TarGz,
-    /// A single executable, stored as it is.
-    #[serde(rename = "bin")]
-    Bin,
+    /// A ZIP archive (Bun's releases).
+    #[serde(rename = "zip")]
+    Zip,
+}
+
+impl Format {
+    /// The name the store and the lock write it as.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Format::Bin => "bin",
+            Format::TarGz => "tar.gz",
+            Format::Zip => "zip",
+        }
+    }
 }
 
 /// Bounds on what one [`Extractor`] unpacks, across every archive added to it.
@@ -164,6 +199,9 @@ pub(crate) struct Extractor {
     dirs: HashSet<PathBuf>,
     /// Every symbolic link created, relative to `root`, for [`Extractor::finish`].
     links: Vec<PathBuf>,
+    /// The regular files the archive being added has written, relative to `root`: the only
+    /// targets its hard links may have. Emptied at the start of each [`Extractor::add`].
+    archive_files: HashSet<PathBuf>,
 }
 
 impl Extractor {
@@ -176,22 +214,19 @@ impl Extractor {
             exceeded: Rc::new(Cell::new(false)),
             dirs: HashSet::new(),
             links: Vec::new(),
+            archive_files: HashSet::new(),
         }
     }
 
-    /// Unpacks one artifact read from `src`.
-    pub(crate) fn add(&mut self, src: impl Read, unpack: &Unpack) -> Result<(), Error> {
-        match unpack.format {
+    /// Unpacks one artifact read from `src` (a ZIP archive is read from its end, hence `Seek`).
+    pub(crate) fn add(&mut self, src: impl Read + Seek, unpack: &Unpack) -> Result<(), Error> {
+        self.archive_files.clear();
+        let result = match unpack.format {
             Format::TarGz => {
                 let stream = Budget { inner: flate2::read::GzDecoder::new(src), left: self.expanded.clone(), exceeded: self.exceeded.clone() };
-                match self.add_tar(stream, unpack) {
-                    // Whatever failed reading past the budget failed because of it.
-                    Err(Error::Io(_)) if self.exceeded.get() => {
-                        refused(format!("archive expands to more than {} bytes", self.limits.expanded()))
-                    }
-                    other => other,
-                }
+                self.add_tar(stream, unpack)
             }
+            Format::Zip => self.add_zip(src, unpack),
             Format::Bin => {
                 if unpack.strip != 0 || !unpack.include.is_empty() {
                     return refused("a raw executable takes no strip or include");
@@ -201,8 +236,13 @@ impl Extractor {
                     Error::Refused(format!("{} is not a file name for a raw executable", shown(Path::new(name))))
                 })?;
                 self.count_entry()?;
-                self.write_file(&rel, src, true, None)
+                self.write_file(&rel, src, true, None).map(drop)
             }
+        };
+        match result {
+            // Whatever failed reading past the budget failed because of it.
+            Err(Error::Io(_)) if self.exceeded.get() => refused(format!("archive expands to more than {} bytes", self.limits.expanded())),
+            other => other,
         }
     }
 
@@ -228,11 +268,7 @@ impl Extractor {
     }
 
     fn add_tar(&mut self, src: impl Read, unpack: &Unpack) -> Result<(), Error> {
-        let include = unpack
-            .include
-            .iter()
-            .map(|i| relative(Path::new(i)).ok_or_else(|| Error::Refused(format!("include path {} is not relative", shown(Path::new(i))))))
-            .collect::<Result<Vec<_>, _>>()?;
+        let include = includes(unpack)?;
         let mut archive = tar::Archive::new(src);
         let mut pending = Pending::default();
         for entry in archive.entries()?.raw(true) {
@@ -269,6 +305,7 @@ impl Extractor {
                     let executable = entry.header().mode()? & 0o111 != 0;
                     let size = entry.size();
                     self.write_file(&rel, &mut entry, executable, Some(size))?;
+                    self.archive_files.insert(rel);
                 }
                 tar::EntryType::Symlink => {
                     let target = link.ok_or_else(|| Error::Refused(format!("link {} has no target", shown(&rel))))?;
@@ -287,6 +324,99 @@ impl Extractor {
         }
         if !pending.is_empty() {
             return refused("archive ends with a long-name or PAX record describing an entry that never comes");
+        }
+        Ok(())
+    }
+
+    fn add_zip(&mut self, src: impl Read + Seek, unpack: &Unpack) -> Result<(), Error> {
+        let include = includes(unpack)?;
+        let mut zip = zip::ZipArchive::new(src).map_err(zip_error)?;
+        // Names listed twice (the reader keeps one of them), local headers that disagree with
+        // the central directory, overlapping entries and entries hidden between listed ones:
+        // each lets another reader see a different archive in the same bytes.
+        zip.validate_header_consistency().map_err(zip_error)?;
+        // Nothing before the first entry, measured in the file itself: `header_start` is where a
+        // local header physically is, whether the archive's own offsets count a preamble (a
+        // shifted archive, `offset()` above zero) or include it (`offset()` zero).
+        let mut first = if zip.is_empty() { zip.offset() } else { u64::MAX };
+        for index in 0..zip.len() {
+            first = first.min(zip.by_index_data(index).map_err(zip_error)?.header_start());
+        }
+        if first != 0 {
+            return refused(format!("archive has {first} bytes before its first entry"));
+        }
+        for index in 0..zip.len() {
+            self.count_entry()?;
+            let (raw, method, encrypted, size, mode) = {
+                let meta = zip.by_index_data(index).map_err(zip_error)?;
+                (meta.name_raw().to_vec(), meta.compression(), meta.encrypted(), meta.size(), meta.unix_mode())
+            };
+            let name = Path::new(OsStr::from_bytes(&raw));
+            if raw.contains(&0) {
+                return refused(format!("entry {} has a NUL byte in its name", shown(name)));
+            }
+            if raw.contains(&b'\\') {
+                return refused(format!("entry {} has a backslash in its name", shown(name)));
+            }
+            if encrypted {
+                return refused(format!("entry {} is encrypted", shown(name)));
+            }
+            if !matches!(method, zip::CompressionMethod::Stored | zip::CompressionMethod::Deflated) {
+                return refused(format!("entry {} is compressed with {method:?}; a tool archive may use only Stored or Deflated", shown(name)));
+            }
+            let Some(rel) = relative(name) else {
+                return refused(format!("entry {} is absolute or climbs out with ..", shown(name)));
+            };
+            // The reader turns DOS attributes into a Unix mode before this sees them (the
+            // directory attribute into a directory type, anything else into a regular file), so
+            // the mode is a Unix mode or none at all. A directory is an entry whose mode says so
+            // or whose name ends in `/`; anything else is what its mode says, a regular file if
+            // it has none.
+            let mode = mode.unwrap_or(0);
+            let kind = match mode & 0o170000 {
+                _ if raw.ends_with(b"/") => ZipKind::Dir,
+                0o040000 => ZipKind::Dir,
+                0o100000 | 0 => ZipKind::File,
+                0o120000 => ZipKind::Symlink,
+                other => return refused(format!("entry {} has file type {other:o}, which a tool archive may not hold", shown(name))),
+            };
+            if kind == ZipKind::Dir && size != 0 {
+                return refused(format!("directory {} has {size} bytes of content", shown(name)));
+            }
+            let Some(rel) = stripped(&rel, unpack.strip) else { continue };
+            if !include.is_empty() && !include.iter().any(|i| rel.starts_with(i)) {
+                continue;
+            }
+            match kind {
+                ZipKind::Dir => self.make_dir(&rel)?,
+                ZipKind::File => {
+                    let entry = zip.by_index(index).map_err(zip_error)?;
+                    let body = Budget { inner: entry, left: self.expanded.clone(), exceeded: self.exceeded.clone() };
+                    let written = self.write_file(&rel, body.take(size.saturating_add(1)), mode & 0o111 != 0, Some(size)).map_err(|e| corrupt(&rel, e))?;
+                    if written != size {
+                        return refused(format!("entry {} unpacks to {written} bytes, but the archive says {size}", shown(&rel)));
+                    }
+                    self.archive_files.insert(rel);
+                }
+                ZipKind::Symlink => {
+                    if size == 0 || size > MAX_METADATA {
+                        return refused(format!("link {} has a target of {size} bytes; a link target is 1 to {MAX_METADATA} bytes", shown(&rel)));
+                    }
+                    let entry = zip.by_index(index).map_err(zip_error)?;
+                    let mut target = Vec::new();
+                    Budget { inner: entry, left: self.expanded.clone(), exceeded: self.exceeded.clone() }
+                        .take(size + 1)
+                        .read_to_end(&mut target)
+                        .map_err(|e| corrupt(&rel, e.into()))?;
+                    if target.len() as u64 != size {
+                        return refused(format!("link {} has a target of {} bytes, but the archive says {size}", shown(&rel), target.len()));
+                    }
+                    if target.contains(&0) {
+                        return refused(format!("link {} has a NUL byte in its target", shown(&rel)));
+                    }
+                    self.make_symlink(&rel, Path::new(OsStr::from_bytes(&target)))?;
+                }
+            }
         }
         Ok(())
     }
@@ -333,8 +463,8 @@ impl Extractor {
     }
 
     /// Writes a new file at `rel` (never over an existing entry, never through a link), counting
-    /// its bytes against the limit, and flushes it.
-    fn write_file(&mut self, rel: &Path, mut src: impl Read, executable: bool, announced: Option<u64>) -> Result<(), Error> {
+    /// its bytes against the limit, and flushes it. Returns how many bytes it wrote.
+    fn write_file(&mut self, rel: &Path, mut src: impl Read, executable: bool, announced: Option<u64>) -> Result<u64, Error> {
         let left = self.limits.bytes - self.done.bytes;
         if announced.is_some_and(|n| n > left) {
             return refused(format!("archive unpacks to more than {} bytes", self.limits.bytes));
@@ -357,7 +487,7 @@ impl Extractor {
         }
         file.flush()?;
         flush(&file)?;
-        Ok(())
+        Ok(written)
     }
 
     fn make_symlink(&mut self, rel: &Path, target: &Path) -> Result<(), Error> {
@@ -386,7 +516,11 @@ impl Extractor {
     }
 
     fn make_hard_link(&mut self, rel: &Path, target: &Path) -> Result<(), Error> {
-        // The target must be a file already in the tree, reached through directories only.
+        // The target must be a regular file this archive already wrote (not another archive's,
+        // not another hard link), reached through directories only.
+        if !self.archive_files.contains(target) {
+            return refused(format!("hard link {} does not point to a file extracted before it from the same archive", shown(rel)));
+        }
         let mut at = PathBuf::new();
         let parts: Vec<_> = target.components().collect();
         for (i, part) in parts.iter().enumerate() {
@@ -404,6 +538,41 @@ impl Extractor {
             Err(e) => Err(e.into()),
         }
     }
+}
+
+/// What a ZIP entry is, from its Unix mode (or its name, when it has none).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ZipKind {
+    Dir,
+    File,
+    Symlink,
+}
+
+/// A ZIP reader's failure: an I/O error as such, anything else a refusal.
+fn zip_error(e: zip::result::ZipError) -> Error {
+    match e {
+        zip::result::ZipError::Io(e) => Error::Io(e),
+        other => Error::Refused(format!("archive is not a ZIP archive Stack unpacks: {other}")),
+    }
+}
+
+/// A ZIP entry's body failing to inflate, or to match its CRC-32 or its declared size, as the
+/// reader reports it (`InvalidData`): the archive is corrupt, which is a refusal, not an I/O
+/// failure.
+fn corrupt(rel: &Path, e: Error) -> Error {
+    match e {
+        Error::Io(e) if e.kind() == std::io::ErrorKind::InvalidData => Error::Refused(format!("entry {} is corrupt: {e}", shown(rel))),
+        other => other,
+    }
+}
+
+/// An artifact's `include` paths, each relative.
+fn includes(unpack: &Unpack) -> Result<Vec<PathBuf>, Error> {
+    unpack
+        .include
+        .iter()
+        .map(|i| relative(Path::new(i)).ok_or_else(|| Error::Refused(format!("include path {} is not relative", shown(Path::new(i))))))
+        .collect()
 }
 
 /// The GNU long-name and long-link records and the PAX extended header read so far for the

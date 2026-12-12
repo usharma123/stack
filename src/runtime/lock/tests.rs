@@ -265,3 +265,45 @@ fn strings_are_quoted_as_toml_basic_strings() {
     let parsed: toml::Table = toml::from_str(&format!("x = {}", quote(s))).unwrap();
     assert_eq!(parsed["x"].as_str(), Some(s));
 }
+
+#[test]
+fn the_lock_orders_artifacts_as_the_store_identity_does() {
+    use crate::runtime::store;
+    // Every variant pair: the derived order is the order of the names written.
+    let formats = [Format::Bin, Format::TarGz, Format::Zip];
+    let roles = [Role::Component, Role::Main, Role::Skills];
+    for a in formats {
+        for b in formats {
+            assert_eq!(a.cmp(&b), a.as_str().cmp(b.as_str()), "{a:?} {b:?}");
+        }
+    }
+    for a in roles {
+        for b in roles {
+            assert_eq!(a.cmp(&b), a.as_str().cmp(b.as_str()), "{a:?} {b:?}");
+        }
+    }
+    // Artifacts that tie on every field before `format` or `role`, so those decide.
+    let mut artifacts = Vec::new();
+    for format in formats {
+        for role in roles {
+            for url in ["https://x/b", "https://x/a"] {
+                let name = (format == Format::Bin).then(|| "tool".to_string());
+                let strip = if format == Format::Bin { 0 } else { 1 };
+                artifacts.push(Artifact { role, url: url.into(), sha256: "0".repeat(64), size: 1, format, strip, include: Vec::new(), name, checksum: Checksum::Upstream });
+            }
+        }
+    }
+    artifacts.reverse();
+    let mut by_lock = artifacts.clone();
+    by_lock.sort_by(store_order);
+    let request = store::Request {
+        tool: "demo".into(),
+        version: "1".into(),
+        platform: "linux-x64".into(),
+        bin: vec![".".into()],
+        artifacts: artifacts.iter().map(Artifact::store).collect(),
+    };
+    let by_store = store::Identity::of(&request).artifacts;
+    assert_eq!(by_lock.iter().map(Artifact::store).collect::<Vec<_>>(), by_store);
+    assert_eq!((by_store[0].format, by_store[0].role, by_store[0].url.as_str()), (Format::Bin, Role::Component, "https://x/a"));
+}

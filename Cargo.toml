@@ -28,6 +28,8 @@ tempfile = { version = "3", default-features = false }
 toml = { version = "1.2", features = ["preserve_order"] }
 ureq = "~3.5.2"
 url = "2"
+# Bun ships as ZIP. Inflate only, through the flate2 above; 9.8 needs Rust 1.89.
+zip = { version = "~9.7.3", default-features = false, features = ["deflate-flate2"] }
 
 [profile.release]
 strip = true

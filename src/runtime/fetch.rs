@@ -46,8 +46,10 @@ pub struct Fetched {
 /// Why a download failed. None of these echoes a redirect location.
 #[derive(Debug)]
 pub enum Error {
-    /// The request, a redirect, the status or the connection failed.
+    /// The request, a redirect or the connection failed.
     Download(String),
+    /// The server answered with this HTTP status instead of 200 (after any redirects).
+    Status(u16),
     /// More than [`Expect::limit`] bytes were offered or sent.
     TooLarge { limit: u64 },
     /// The body was not the size expected (sent or announced).
@@ -62,6 +64,7 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Error::Download(why) => f.write_str(why),
+            Error::Status(code) => write!(f, "http status: {code}"),
             Error::TooLarge { limit } => write!(f, "archive exceeds {}", bytes(*limit)),
             Error::Size { expected, actual } => write!(f, "download is {actual} bytes, expected {expected}"),
             Error::Digest { expected, actual } => write!(f, "download has SHA-256 {actual}, expected {expected}"),
@@ -201,7 +204,7 @@ pub fn stream_via(
     };
     // Only 200 is the whole archive: no `Range` was sent, so a 206 is part of one and a 204 none.
     if resp.status() != 200 {
-        return Err(Error::Download(ureq::Error::StatusCode(resp.status().as_u16()).to_string()));
+        return Err(Error::Status(resp.status().as_u16()));
     }
     if let Some(announced) = resp.body().content_length() {
         if announced > expect.limit {
