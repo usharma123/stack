@@ -270,6 +270,8 @@ project rather than by checkout path:
 - In Git, the project is the repository's common directory (shared by a clone and all its
   worktrees) plus the path of `stack.toml` inside the checkout, so two Stack projects in one
   repository keep separate snapshots. Separate clones of the same remote are separate projects.
+  If Git fails or times out, Stack checks the local Git directories to recover the same
+  identity for a regular repository or linked worktree.
 - Outside Git, the project is the checkout directory itself.
 
 `stack snapshot list` shows the project identity it used.
