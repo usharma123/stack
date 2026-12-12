@@ -6,9 +6,6 @@ import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { run } from './support/run.mjs';
 
-// Stack's own state overrides, which an isolated run must never inherit.
-const overrides = ['STACK_STATE_DIR', 'STACK_CACHE_DIR'];
-
 // Most of these tests wait on grace periods and stalled children rather than compute, and each
 // keeps its own scratch directories and processes, so they are declared here and run four at a
 // time at the end of the file.
@@ -21,15 +18,16 @@ test.alone = (...args) => alone.push(args);
 
 test('pilot discards inherited Stack state and isolates HOME', () => {
   execFileSync('python3', ['-c', `
-import importlib.util, pathlib
-spec = importlib.util.spec_from_file_location('pilot', 'eval/harness/pilot.py')
-m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
-env = m.isolated_env(pathlib.Path('/tmp/isolated'), {**{k: '/sentinel' for k in ${JSON.stringify(overrides)}}, 'PATH': '/usr/bin'})
+from pathlib import Path
+from pilot import isolated_env
+
+keys = ['STACK_STATE_DIR', 'STACK_CACHE_DIR', 'STACK_DATA_DIR']
+env = isolated_env(Path('/tmp/isolated'), {**dict.fromkeys(keys, '/sentinel'), 'PATH': '/usr/bin'})
 assert env['PATH'] == '/usr/bin'
 assert env['HOME'] == '/tmp/isolated/h'
-for key in ${JSON.stringify(overrides)}:
+for key in keys:
     assert env[key].startswith('/tmp/isolated/h/'), key
-`]);
+`], { cwd: 'eval/harness' });
 });
 
 test('native runner passes Stack only the variables it names, before any Stack invocation', async () => {
