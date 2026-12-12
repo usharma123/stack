@@ -267,7 +267,7 @@ fn a_spec_with_store_leases_is_never_read_by_a_supervisor_that_would_ignore_them
     assert_eq!(plain["schema_version"], 1);
     assert!(plain["services"]["web"].get("store_leases").is_none());
     let state_written: serde_json::Value = serde_json::from_slice(&record_bytes(&state)).unwrap();
-    assert_eq!(state_written["schema_version"], 1, "a state never needs more");
+    assert_eq!(state_written["schema_version"], 1, "plain state must stay readable by older releases");
     // With leases: a version a reader of version 1 (Stack 0.1.25 to 0.1.28, and this one before
     // leases) refuses, so its supervisor never applies, or acknowledges, the change.
     spec.services["web"].store_leases = vec![crate::runtime::store::LeaseTarget {
@@ -286,6 +286,24 @@ fn a_spec_with_store_leases_is_never_read_by_a_supervisor_that_would_ignore_them
     check_schema_upto(&path, &plain, 1).unwrap();
     // This Stack reads both.
     assert_eq!(parse_record::<Spec>(&path, &bytes).unwrap(), spec);
+}
+
+#[test]
+fn pending_probe_groups_require_a_reader_that_rechecks_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = state_path(dir.path());
+    let mut state = State { unconfirmed_probe_groups: vec![123, 456], ..State::default() };
+    let bytes = record_bytes(&state);
+    let pending: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    // Stack 0.2.0 would otherwise confirm shutdown and discard the only remaining evidence.
+    assert_eq!(check_schema_upto(&path, &pending, 2).unwrap_err().code, "state_invalid");
+    assert_eq!(pending["schema_version"], 3);
+    assert_eq!(parse_record::<State>(&path, &bytes).unwrap(), state);
+
+    state.unconfirmed_probe_groups.clear();
+    let cleared: serde_json::Value = serde_json::from_slice(&record_bytes(&state)).unwrap();
+    check_schema_upto(&path, &cleared, 1).unwrap();
+    assert!(cleared.get("unconfirmed_probe_groups").is_none());
 }
 
 #[test]

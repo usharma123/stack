@@ -115,12 +115,15 @@ fn exempt_for(dir: &Path) -> crate::commands::Exempt {
 /// change older readers would misread: an added field with a default is not one (every reader
 /// ignores unknown fields), unless ignoring it would do harm, as with [`LEASES_SCHEMA_VERSION`].
 /// Each record is written with the lowest version that reads it right ([`Versioned`]).
-pub const SCHEMA_VERSION: u64 = LEASES_SCHEMA_VERSION;
+pub const SCHEMA_VERSION: u64 = PROBE_GROUPS_SCHEMA_VERSION;
+
+/// Stack 0.2.0 would ignore unresolved probe groups and overwrite the record
+/// with a confirmed shutdown. Require a new reader until the recheck succeeds.
+const PROBE_GROUPS_SCHEMA_VERSION: u64 = 3;
 
 /// The version of a spec whose services carry store leases ([`ServiceSpec::store_leases`]): a
 /// supervisor of version 1 would ignore them and run the services unleased, so it must refuse
-/// the spec (and never acknowledge it) instead. Every other record stays at version 1, written
-/// byte for byte as before.
+/// the spec (and never acknowledge it) instead. Specs without leases stay at version 1.
 const LEASES_SCHEMA_VERSION: u64 = 2;
 
 /// The `schema_version` a record is written with.
@@ -130,7 +133,11 @@ trait Versioned {
     }
 }
 
-impl Versioned for State {}
+impl Versioned for State {
+    fn schema_version(&self) -> u64 {
+        if self.unconfirmed_probe_groups.is_empty() { 1 } else { PROBE_GROUPS_SCHEMA_VERSION }
+    }
+}
 
 impl Versioned for Spec {
     fn schema_version(&self) -> u64 {

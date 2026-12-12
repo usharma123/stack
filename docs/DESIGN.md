@@ -566,10 +566,11 @@ disk references, unused for 14 days, whose lease and lock it can take without wa
   reads the state again after staging its write, and keeps one it can no longer read). A
   supervisor starts over a `state.json` it may not read only when a directory is in its place;
   any other read error stops it before anything starts. Both records carry
-  `schema_version` (1). One without it was written by Stack 0.1.24 or earlier, or by a
-  supervisor of such a release still running after an upgrade, and is read as before (every
-  reader ignores fields it does not know, so such a supervisor reads this Stack's spec too). One
-  of a later version is `state_invalid`: `up`, `restart`, `down` and `gc` stop, start, write and
+  `schema_version`. Plain records use 1. A spec with store leases needs 2. A state with
+  unconfirmed readiness probe groups needs 3 so an older reader cannot discard those groups
+  and report a successful shutdown. Clearing the groups restores the ordinary state version.
+  Stack reads an unversioned record from 0.1.24 or earlier as version 1. A version newer than
+  the reader supports yields `state_invalid`. `up`, `restart`, `down` and `gc` stop, start, write and
   remove nothing on its word, `up` checks both records before its port check could take a
   listed-as-gone service for a stray, and a supervisor refuses to start over such a state. A start asked of a
   service already running is consumed by it: it is not started again when it later exits. A
