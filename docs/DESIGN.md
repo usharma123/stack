@@ -111,21 +111,25 @@ disk references, unused for 14 days, whose lease and lock it can take without wa
 
 ## Runtime contract
 
-- **Ports.** Assigned per checkout from 20000-29999 via a locked machine-wide registry; reused
-  across restarts; never inside the system's ephemeral range, where an outgoing connection can
-  hold a stopped service's port (a reservation made there earlier is replaced); pruned when a
-  project directory disappears (by the next compile anywhere, and by `gc` once no session of
-  it is left); `--reassign-ports` after a foreign program takes one (`compile
-  --reassign-ports` gives every assigned service a new port, never one the checkout gives up,
-  even when the old one is free at that moment). Projects
-  may pin ports in `[override.services]`; pins are checked against other projects'
-  reservations, and a pin added on a port Stack had given another service of the same checkout
-  takes it at the next compile (that service is assigned another). Service defaults (5432, 6379) are never used. Before starting,
-  `up` checks every assigned port: one that accepts connections without a running or starting
-  supervisor daemon of that service behind it is a `port_conflict`, naming the service, the port
-  and, when `lsof` or `/proc` can say, the holding process. The hint is `--reassign-ports` for
-  assigned ports and the override for pinned ones. Stack never reassigns on its own: `down`
-  removes the session while reservations persist, so "no session" does not mean "never used".
+- **Ports.** Stack records each checkout's assignments in a machine-wide registry. Writers
+  hold an exclusive lock while they plan and replace the file. On Unix, a compile that
+  reuses every reservation can read concurrently and checks that the file it opened
+  is still current before returning. The same rule applies to service identity tokens.
+  Stack assigns ports from 20000-29999 and reuses them across restarts. It excludes the
+  system's ephemeral range, where an outgoing connection can hold a stopped service's
+  port, and replaces reservations that fall inside that range.
+  The next compile anywhere prunes reservations for deleted checkouts. So does `gc` once
+  the checkout's sessions are gone. If another program takes a port, `compile --reassign-ports`
+  gives every unpinned service a new port, excluding every port the checkout gives up.
+  Projects may pin ports in `[override.services]`. Pins cannot take another project's
+  reservation. A pin can take an automatically assigned port in the same checkout.
+  The displaced service gets a new port at the next compile. Stack never assigns service
+  defaults such as 5432 or 6379 automatically.
+  Before starting, `up` checks every assigned port. If one accepts connections without a
+  running or starting supervisor for that service, `port_conflict` names the service, port
+  and, when `lsof` or `/proc` can tell, the holding process. The hint points to
+  `--reassign-ports` for assigned ports and the override for pinned ones. `down` removes
+  the session and keeps the reservations.
   `up --reassign-ports` is the explicit opt-in: on a `port_conflict` at the `ports` step with no
   pinned port involved, only the conflicting services get new reservations (every port they
   give up stays excluded until each has its new one, even once nothing holds it; with no free

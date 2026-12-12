@@ -33,7 +33,7 @@ One module, two machines that share no variable, checked as a disjoint union: `I
 
 | Model action | Rust |
 |---|---|
-| `CompileRead(c, r, o)` | `runtime::compile::compile_checked` → `ports::assign` → `assign_outside` → `state::update_registry`. The model uses the read under the lock that decides the result; `o` is the order of the requests (the manifest's order of services), both orders for a checkout with a pin (`OrdersOf`) |
+| `CompileRead(c, r, o)` | `runtime::compile::compile_checked` → `ports::assign` → `assign_outside` → `state::update_registry`. The model uses the read that decides the result (under the exclusive lock for any write); `o` is the order of the requests (the manifest's order of services), both orders for a checkout with a pin (`OrdersOf`) |
 | `CompileWrite(c)` | `Registry::assign` and `state::update_registry`: `retain(!checkout_gone())` (`Pruned`), dropping the checkout's own when reassigning and otherwise its reservations on a port one of its services pins held by a service not pinned there (`GivenUpFirst`), then per request in order (`o`): a pin checked against every other reservation (`port_conflict`), else a reservation outside the ephemeral range reused, else `find_free` (in range, not ephemeral, not reserved, not `excluded` = the checkout's pins and, reassigning, the ports it gives up, and one `TcpListener::bind` accepts: `Listening`); `write_json` only on success; the lock released. The checkout renders what it got (`given`: `runtime::env::compose_env`) |
 | `Up(c)` | `session::up_within`'s port step: each assigned port that accepts connections without this checkout's service behind it is a `port_conflict` (nothing starts); else every service starts on its rendered port |
 | `UpReassign(c)` | `session::prepare::up_reassigning` on a `port_conflict` at `ports` naming no pinned port → `ports::reassign(state, root, services)` → `reassign_outside`: each service in turn (`Moves`, in `Order`) given `find_free` against the registry as it stands then and `excluded` = every port the services give up (`surrendered`); a `ports_exhausted` writes nothing (the action is disabled) → `up_within` again. The programs holding the old ports may exit meanwhile (`freed`) |
@@ -43,9 +43,18 @@ One module, two machines that share no variable, checked as a disjoint union: `I
 | `Unmount`, `Remount`, `Delete`, `Reap` | `checkout::presence` = `Unknown` (lookup refused, volume unmounted), `Present` again, `Absent`; the deleted checkout's supervisor confirming its services gone |
 | `ForeignListen(p)`, `ForeignExit(p)` | other programs (up to two at once) |
 
-`Gone(c)` means `checkout::presence` returned `Absent`. All registry writes take `ports.lock` exclusively. An unchanged assignment may return under a shared lock. These readers can be ordered one after another, since the registry cannot change between them. A proposed change is discarded when the shared lock is released. The writer reads again and recomputes the whole assignment under the exclusive lock. Only this second read corresponds to `CompileRead` for a write. Reports use `lookup` and `all` without locking because writes replace the file atomically.
+`Gone(c)` means `checkout::presence` returned `Absent`. Writers hold `ports.lock` exclusively
+through the read, assignment and atomic file replacement. On Unix, an unchanged plan can
+return without taking that lock. Its open file keeps the inode alive. Stack checks that
+the path still names that inode at the end of planning, or is still absent for a missing
+registry. That check places the unchanged plan before or after a concurrent replacement.
+A stale plan gets one retry from a new snapshot, then starts over under the lock.
+A proposed change goes directly to the locked path.
+Reports use `lookup` and `all` without taking the lock.
 
-The Rust regressions exercise both the overlap of unchanged reads and a pair of writers that start from the same snapshot. The model covers the resulting assignments. It does not establish fairness of the underlying file locks.
+Rust tests pause a reader while a writer commits, then check that the reader uses the
+replacement. Another test starts two writers from the same snapshot. The model covers
+the resulting assignments and makes no claim about file-lock fairness.
 
 ## Action table: MCP (src/mcp/server.rs at the sync commit)
 
@@ -132,9 +141,10 @@ a path, the plan keeps all its reservations for that pass. It never shares evide
 of absence between records. The exclusive retry starts over. A checkout deleted
 after the observation can keep its ports until the next pass, as before.
 
-The checkout in a model call is fixed at acceptance. The queue and worker now use
-the same discovery result. A Rust test retargets a symlink after acceptance and
-before admission. The model does not describe filesystem changes within a checkout.
+The queue and worker use the checkout fixed at acceptance. A pending init can
+set the project boundary before a manifest exists. Rust tests cover a pipelined
+init and a symlink retargeted before admission. The model does not describe
+filesystem changes within a checkout.
 
 ## Reading a result
 

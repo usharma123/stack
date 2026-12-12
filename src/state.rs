@@ -259,19 +259,26 @@ fn project_lock_path(state: &Path, root: &Path) -> PathBuf {
 }
 
 pub fn read_json<T: DeserializeOwned + Default>(path: &Path) -> Result<T> {
-    match fs::read_to_string(path) {
-        Ok(text) => serde_json::from_str(&text).map_err(|e| {
-            StackError::new("state_invalid", format!("{}: {e}", path.display()))
-                .hint("delete the file to reset it")
-        }),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
-        Err(e) => Err(io_error(path.display(), e)),
-    }
+    read_snapshot(path).map(|(value, _)| value)
 }
 
-/// Plan from a registry under a shared lock. A change must be planned again under
-/// the exclusive lock, since another checkout may have written in between. The
-/// callback only edits its private snapshot and reports whether it needs saving.
+fn read_snapshot<T: DeserializeOwned + Default>(path: &Path) -> Result<(T, Option<File>)> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((T::default(), None)),
+        Err(e) => return Err(io_error(path.display(), e)),
+    };
+    let text = std::io::read_to_string(&file).map_err(|e| io_error(path.display(), e))?;
+    let value = serde_json::from_str(&text).map_err(|e| {
+        StackError::new("state_invalid", format!("{}: {e}", path.display()))
+            .hint("delete the file to reset it")
+    })?;
+    Ok((value, Some(file)))
+}
+
+/// Plan against a private copy. Writers always replan under the exclusive lock
+/// and replace the file atomically. On Unix the open file pins its inode, so an
+/// unchanged plan can detect replacement without holding up a writer.
 pub(crate) fn update_registry<T, R>(
     file: &Path,
     lock: &Path,
@@ -280,12 +287,22 @@ pub(crate) fn update_registry<T, R>(
 where
     T: DeserializeOwned + Default + Serialize,
 {
-    {
+    // One retry lets a batch of readers follow a write without queuing them
+    // all for the exclusive lock. Under repeated changes, take the lock.
+    for _ in 0..2 {
+        #[cfg(not(unix))]
         let _reader = SharedLock::shared(lock)?;
-        let mut current = read_json(file)?;
-        let (result, changed) = plan(&mut current)?;
-        if !changed {
-            return Ok(result);
+        let (mut current, snapshot) = read_snapshot(file)?;
+        let planned = plan(&mut current);
+        if matches!(planned, Ok((_, true))) {
+            break;
+        }
+        let fresh = match snapshot {
+            Some(ref opened) => still_at(opened, file),
+            None => matches!(file.try_exists(), Ok(false)),
+        };
+        if fresh {
+            return planned.map(|(result, _)| result);
         }
     }
     let _writer = FileLock::acquire(lock)?;
@@ -396,6 +413,35 @@ mod tests {
         let shown = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
         assert!(!run.timed_out, "{name} did not finish within 60s\n{shown}");
         assert!(run.exit_code == Some(0) && run.stdout.contains("1 passed"), "{shown}");
+    }
+
+    #[test]
+    fn a_slow_registry_reader_allows_a_writer_and_retries_the_replaced_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("registry.json");
+        let lock = dir.path().join("registry.lock");
+        let write = || {
+            let _deadline = crate::process::deadline_scope(Some(std::time::Instant::now()));
+            update_registry(&file, &lock, |value: &mut u32| {
+                *value += 1;
+                Ok(((), true))
+            }).unwrap();
+        };
+
+        // First create the missing file, then replace it. Both an error and
+        // a successful assignment can become stale while the reader plans.
+        for initial in [0, 1] {
+            let read = update_registry(&file, &lock, |value: &mut u32| {
+                if *value == initial {
+                    std::thread::scope(|scope| scope.spawn(write).join().unwrap());
+                    if initial == 0 {
+                        return Err(StackError::new("conflict", "stale error"));
+                    }
+                }
+                Ok((*value, false))
+            });
+            assert_eq!(read.unwrap(), initial + 1);
+        }
     }
 
     #[test]
