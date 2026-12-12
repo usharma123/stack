@@ -238,7 +238,7 @@ fn a_clone_is_a_fresh_cluster_of_its_own_on_every_installed_major() {
 
         // What initdb itself writes, beside it.
         run_initdb(&bin.join("initdb"), &fresh).unwrap();
-        write_marker(&fresh, &marker(&bin)).unwrap();
+        write_marker(&fresh, crate::supervisor::MarkerFile::Legacy, &marker(&bin)).unwrap();
         assert_eq!(listing(&second), listing(&fresh), "{}: same entries, modes and sizes as initdb's", bin.display());
         for file in ["postgresql.conf", "postgresql.auto.conf", "pg_hba.conf", "pg_ident.conf", "PG_VERSION", crate::supervisor::VERSION_FILE] {
             assert_eq!(fs::read(second.join(file)).unwrap(), fs::read(fresh.join(file)).unwrap(), "{file}");
@@ -691,7 +691,7 @@ fn only_a_build_like_any_other_is_kept_and_a_failed_one_retries_at_the_data_dire
         let root = base.join("templates");
         fs::create_dir_all(base.join("staging")).unwrap();
         let target = base.join("staging/data");
-        let made = super::make(Some(&root), "postgres:17", &target, &path_env(&bin));
+        let made = super::make(Some(&root), "postgres:17", crate::supervisor::MarkerFile::Legacy, &target, &path_env(&bin));
         (made, root, target)
     };
 
@@ -729,7 +729,7 @@ fn only_a_build_like_any_other_is_kept_and_a_failed_one_retries_at_the_data_dire
     let bin = fake_install(&base.join("install"), &copying_initdb(&base.join("fixture"), false, false));
     fs::write(base.join("templates"), "").unwrap();
     fs::create_dir_all(base.join("staging")).unwrap();
-    let notes = super::make(Some(&base.join("templates")), "postgres:17", &base.join("staging/data"), &path_env(&bin)).unwrap();
+    let notes = super::make(Some(&base.join("templates")), "postgres:17", crate::supervisor::MarkerFile::Legacy, &base.join("staging/data"), &path_env(&bin)).unwrap();
     assert!(notes[0].contains("running initdb for this data directory"), "{notes:?}");
     assert!(base.join("staging/data/global/pg_control").exists());
 }
@@ -774,7 +774,7 @@ fn a_build_the_identity_edit_refuses_is_neither_the_data_directory_nor_a_templat
         let root = base.join("templates");
         fs::create_dir_all(base.join("staging")).unwrap();
         let target = base.join("staging/data");
-        let notes = super::make(Some(&root), "postgres:18", &target, &path_env(&bin)).unwrap();
+        let notes = super::make(Some(&root), "postgres:18", crate::supervisor::MarkerFile::Legacy, &target, &path_env(&bin)).unwrap();
         assert!(notes[0].contains("running initdb for this data directory") && notes[0].contains("discarded"), "{how}: {notes:?}");
         // The data directory is what initdb wrote there, untouched: not the build, not a clone.
         for file in ["global/pg_control", "pg_wal/000000010000000000000001", "postgresql.conf"] {
@@ -784,7 +784,7 @@ fn a_build_the_identity_edit_refuses_is_neither_the_data_directory_nor_a_templat
         assert!(dirs_in(&root).is_empty(), "{how}: nothing published, no build left: {:?}", dirs_in(&root));
         // And the next start tries again, with the same result.
         let again = base.join("staging/again");
-        assert!(super::make(Some(&root), "postgres:18", &again, &path_env(&bin)).unwrap()[0].contains("discarded"));
+        assert!(super::make(Some(&root), "postgres:18", crate::supervisor::MarkerFile::Legacy, &again, &path_env(&bin)).unwrap()[0].contains("discarded"));
         assert!(dirs_in(&root).is_empty());
     }
 }
@@ -798,7 +798,7 @@ fn a_published_template_whose_copy_the_edit_refuses_is_removed() {
     let bin = fake_install(&tmp.path().join("install"), &copying_initdb(&good, false, false));
     let root = tmp.path().join("templates");
     fs::create_dir_all(tmp.path().join("staging")).unwrap();
-    assert!(super::make(Some(&root), "postgres:18", &tmp.path().join("staging/a"), &path_env(&bin)).unwrap()[0].contains("built now"));
+    assert!(super::make(Some(&root), "postgres:18", crate::supervisor::MarkerFile::Legacy, &tmp.path().join("staging/a"), &path_env(&bin)).unwrap()[0].contains("built now"));
     // As a template an earlier Stack published with a WAL segment the edit refuses: its record
     // matches what is there, so only the edit of its copy can tell.
     let key = dirs_in(&root).remove(0);
@@ -809,14 +809,14 @@ fn a_published_template_whose_copy_the_edit_refuses_is_removed() {
     fs::write(dir.join(RECORD), serde_json::to_vec(&record).unwrap()).unwrap();
 
     let target = tmp.path().join("staging/b");
-    let notes = super::make(Some(&root), "postgres:18", &target, &path_env(&bin)).unwrap();
+    let notes = super::make(Some(&root), "postgres:18", crate::supervisor::MarkerFile::Legacy, &target, &path_env(&bin)).unwrap();
     assert!(notes[0].contains("cannot give the copy") && notes[0].contains("not a WAL segment") && notes[0].contains("it was removed"), "{notes:?}");
     assert!(dirs_in(&root).is_empty(), "{:?}", dirs_in(&root));
     for file in ["global/pg_control", "pg_wal/000000010000000000000001"] {
         assert_eq!(fs::read(target.join(file)).unwrap(), fs::read(good.join(file)).unwrap(), "{file}: initdb's, untouched");
     }
     // The next start builds a good one again.
-    assert!(super::make(Some(&root), "postgres:18", &tmp.path().join("staging/c"), &path_env(&bin)).unwrap()[0].contains("built now"));
+    assert!(super::make(Some(&root), "postgres:18", crate::supervisor::MarkerFile::Legacy, &tmp.path().join("staging/c"), &path_env(&bin)).unwrap()[0].contains("built now"));
 }
 
 /// A fake install whose `initdb` copies a good 18 fixture, the template built from it, and a
@@ -845,7 +845,7 @@ impl Published {
     }
 
     fn make(&self, name: &str) -> Result<Vec<String>, String> {
-        super::make(Some(&self.root), "postgres:18", &self.tmp.path().join("staging").join(name), &path_env(&self.bin))
+        super::make(Some(&self.root), "postgres:18", crate::supervisor::MarkerFile::Legacy, &self.tmp.path().join("staging").join(name), &path_env(&self.bin))
     }
 
     fn initialise(&self, name: &str, retire_wait: Duration) -> Result<String, Failure> {
@@ -1148,7 +1148,7 @@ fn a_release_without_a_verified_layout_builds_no_template() {
     let root = tmp.path().join("templates");
     fs::create_dir_all(tmp.path().join("staging")).unwrap();
     let target = tmp.path().join("staging/data");
-    let notes = super::make(Some(&root), "postgres:16", &target, &path_env(&bin)).unwrap();
+    let notes = super::make(Some(&root), "postgres:16", crate::supervisor::MarkerFile::Legacy, &target, &path_env(&bin)).unwrap();
     assert!(notes[0].contains("running initdb for this data directory: no template for Postgres 16"), "{notes:?}");
     assert_eq!(fs::read(target.join("global/pg_control")).unwrap(), fs::read(good.join("global/pg_control")).unwrap());
     assert!(!root.exists(), "nothing made under templates");
@@ -1336,12 +1336,12 @@ fn on_linux_locpath_or_a_locale_archive_set_makes_no_key() {
     fs::create_dir_all(tmp.path().join("staging")).unwrap();
     for (name, value) in [("LOCPATH", "/usr/share/locale"), ("LOCALE_ARCHIVE", "/a")] {
         let target = tmp.path().join("staging").join(name);
-        let notes = super::make(Some(&root), "postgres:18", &target, &vars(&bin, &[(name, value)])).unwrap();
+        let notes = super::make(Some(&root), "postgres:18", crate::supervisor::MarkerFile::Legacy, &target, &vars(&bin, &[(name, value)])).unwrap();
         assert!(notes.len() == 1 && notes[0].starts_with(&format!("running initdb for this data directory: {name} is set")), "{notes:?}");
         assert!(target.join("PG_VERSION").exists(), "initdb made it");
         assert!(!root.exists() || dirs_in(&root).is_empty(), "no template for it");
     }
-    let notes = super::make(Some(&root), "postgres:18", &tmp.path().join("staging/plain"), &path_env(&bin)).unwrap();
+    let notes = super::make(Some(&root), "postgres:18", crate::supervisor::MarkerFile::Legacy, &tmp.path().join("staging/plain"), &path_env(&bin)).unwrap();
     assert!(notes[0].contains("built now"), "{notes:?}");
 }
 
@@ -1369,12 +1369,12 @@ fn existing_postgres_data_is_never_touched() {
     let data = tmp.path().join("data");
     fs::create_dir_all(&data).unwrap();
     fs::write(data.join("PG_VERSION"), "17").unwrap();
-    let e = crate::supervisor::init_data(&p, &data, None, Some(&root)).unwrap_err();
+    let e = crate::supervisor::init_data(&p, &data, None, Some(&root), crate::supervisor::MarkerFile::Legacy).unwrap_err();
     assert!(e.contains("not initialized completely"), "{e}");
     fs::write(data.join(crate::supervisor::VERSION_FILE), "postgres:16").unwrap();
-    assert!(crate::supervisor::init_data(&p, &data, None, Some(&root)).unwrap_err().contains("incompatible postgres data"));
+    assert!(crate::supervisor::init_data(&p, &data, None, Some(&root), crate::supervisor::MarkerFile::Legacy).unwrap_err().contains("incompatible postgres data"));
     fs::write(data.join(crate::supervisor::VERSION_FILE), "postgres:17").unwrap();
-    crate::supervisor::init_data(&p, &data, None, Some(&root)).unwrap();
+    crate::supervisor::init_data(&p, &data, None, Some(&root), crate::supervisor::MarkerFile::Legacy).unwrap();
     assert!(!root.exists(), "no template is made or read for existing data");
     assert_eq!(listing(&data).len(), 3);
     assert_eq!(fs::read_to_string(data.join("PG_VERSION")).unwrap(), "17");
@@ -1466,9 +1466,9 @@ fn warm_builds_the_template_a_first_start_then_clones() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("templates");
     let dir = root.join(recipe_for(&bin).key);
-    assert_eq!(warm(&root, &marker(&bin), &env_for(&bin)), Ok(Warmed::Built { dir: dir.clone() }));
+    assert_eq!(warm(&root, &marker(&bin), crate::supervisor::MarkerFile::Legacy, &env_for(&bin)), Ok(Warmed::Built { dir: dir.clone() }));
     assert_eq!(dirs_in(&root), vec![recipe_for(&bin).key], "one template, no build left behind");
-    assert_eq!(warm(&root, &marker(&bin), &env_for(&bin)), Ok(Warmed::Cached { dir: dir.clone() }));
+    assert_eq!(warm(&root, &marker(&bin), crate::supervisor::MarkerFile::Legacy, &env_for(&bin)), Ok(Warmed::Cached { dir: dir.clone() }));
     let note = make(&root, &bin, &tmp.path().join("data")).unwrap();
     assert!(note.starts_with(&format!("initialised from the template in {} (", dir.display())) && !note.contains("built now"), "{note}");
     assert_eq!(fs::read_to_string(tmp.path().join("data").join(crate::supervisor::VERSION_FILE)).unwrap(), marker(&bin));
@@ -1480,7 +1480,7 @@ fn warm_fails_without_failing_anything_else_where_templates_cannot_be_kept() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("templates");
     fs::write(&root, "").unwrap();
-    let err = warm(&root, &marker(&bin), &env_for(&bin)).unwrap_err();
+    let err = warm(&root, &marker(&bin), crate::supervisor::MarkerFile::Legacy, &env_for(&bin)).unwrap_err();
     assert!(err.starts_with(&format!("cannot create {}", root.display())), "{err}");
 }
 
@@ -1490,13 +1490,13 @@ fn warm_skips_a_release_without_a_verified_layout_and_needs_initdb() {
     let tmp = tempfile::tempdir().unwrap();
     let bin = fake_install(&tmp.path().join("install"), "exit 1");
     let root = tmp.path().join("templates");
-    match warm(&root, "postgres:16", &path_env(&bin)) {
+    match warm(&root, "postgres:16", crate::supervisor::MarkerFile::Legacy, &path_env(&bin)) {
         Ok(Warmed::Skipped { reason: why }) => assert!(why.starts_with("no template for Postgres 16"), "{why}"),
         other => panic!("{other:?}"),
     }
     let empty = tmp.path().join("empty");
     fs::create_dir(&empty).unwrap();
-    assert!(warm(&root, "postgres:17", &path_env(&empty)).unwrap_err().contains("initdb is not found"));
+    assert!(warm(&root, "postgres:17", crate::supervisor::MarkerFile::Legacy, &path_env(&empty)).unwrap_err().contains("initdb is not found"));
     assert!(!root.exists(), "nothing made under templates");
 }
 
@@ -1511,10 +1511,54 @@ fn warm_does_not_wait_for_a_build_another_holds_the_lock_for() {
     let key = Recipe::new(&bin.join("initdb"), &path_env(&bin)).unwrap().key;
     let _held = lock(&root, &key, Duration::ZERO).ok().unwrap();
     let started = Instant::now();
-    match warm(&root, "postgres:17", &path_env(&bin)) {
+    match warm(&root, "postgres:17", crate::supervisor::MarkerFile::Legacy, &path_env(&bin)) {
         Ok(Warmed::Skipped { reason }) => assert!(reason.starts_with("another start or install holds") && reason.ends_with("it is building the template"), "{reason}"),
         other => panic!("{other:?}"),
     }
     assert!(started.elapsed() < Duration::from_secs(1), "no wait for the lock");
     assert_eq!(dirs_in(&root), Vec::<String>::new(), "nothing built");
+}
+
+#[test]
+fn a_native_marker_keys_its_own_template_and_the_default_keys_are_unchanged() {
+    use crate::supervisor::MarkerFile;
+    let _settled = Settled::new();
+    let tmp = tempfile::tempdir().unwrap();
+    // An initdb that makes the directory it is given, as `initdb -D <dir> ...` does.
+    let bin = fake_install(&tmp.path().join("install"), "#!/bin/sh\nmkdir -p \"$2\"\n");
+    let env = path_env(&bin);
+    let legacy = Recipe::marked(&bin.join("initdb"), &env, MarkerFile::Legacy).unwrap();
+    let stack = Recipe::marked(&bin.join("initdb"), &env, MarkerFile::Stack).unwrap();
+    assert_eq!(Recipe::new(&bin.join("initdb"), &env).unwrap(), legacy, "the default path's recipe, key and text are what they were");
+    assert!(!legacy.text.contains("marker_file"), "{}", legacy.text);
+    assert!(stack.text.ends_with(&format!("marker_file={}\n", crate::supervisor::STACK_VERSION_FILE)), "{}", stack.text);
+    assert_ne!(stack.key, legacy.key, "a native cluster is never cloned from a template holding the old marker");
+
+    // Made by initdb (no template): the marker goes to the file asked for, and only there.
+    for (file, name, other) in [(MarkerFile::Stack, crate::supervisor::STACK_VERSION_FILE, crate::supervisor::VERSION_FILE), (MarkerFile::Legacy, crate::supervisor::VERSION_FILE, crate::supervisor::STACK_VERSION_FILE)] {
+        let target = tmp.path().join(format!("data-{name}"));
+        assert_eq!(super::make(None, "postgres:17", file, &target, &env).unwrap(), Vec::<String>::new());
+        assert_eq!(fs::read_to_string(target.join(name)).unwrap(), "postgres:17");
+        assert!(!target.join(other).exists(), "{name}: no {other}");
+    }
+}
+
+#[test]
+fn a_template_for_the_native_marker_holds_only_that_marker() {
+    use crate::supervisor::MarkerFile;
+    let bin = pg_or_skip!().remove(0);
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("templates");
+    let target = tmp.path().join("native");
+    let notes = super::make(Some(&root), &marker(&bin), MarkerFile::Stack, &target, &env_for(&bin)).unwrap();
+    assert!(notes[0].contains("built now"), "{notes:?}");
+    let key = Recipe::marked(&bin.join("initdb"), &env_for(&bin), MarkerFile::Stack).unwrap().key;
+    for data in [root.join(&key).join("data"), target.clone()] {
+        assert_eq!(fs::read_to_string(data.join(crate::supervisor::STACK_VERSION_FILE)).unwrap(), marker(&bin), "{}", data.display());
+        assert!(!data.join(crate::supervisor::VERSION_FILE).exists(), "{}", data.display());
+    }
+    // The default path's start builds a template of its own beside it, never this one.
+    make(&root, &bin, &tmp.path().join("default")).unwrap();
+    assert_eq!(dirs_in(&root).len(), 2, "{:?}", dirs_in(&root));
+    assert!(tmp.path().join("default").join(crate::supervisor::VERSION_FILE).exists());
 }

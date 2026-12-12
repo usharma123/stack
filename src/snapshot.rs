@@ -444,6 +444,11 @@ pub struct SnapService {
     /// (init runs from the start), never as `done`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub init_resume: Option<Resume>,
+    /// The data's version marker when saved ([`crate::supervisor::read_version_marker`]):
+    /// `redis:valkey-8` for Valkey's data, which tells it from Redis's of the same major. None
+    /// in snapshots saved before Stack recorded it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker: Option<String>,
 }
 
 /// The progress of an init that failed, as its marker recorded it.
@@ -585,11 +590,18 @@ fn locked_version(report: &Report, service: &str) -> Option<String> {
     report.versions.iter().find(|v| v.kind == "service" && v.name == service).and_then(|v| v.resolved.clone())
 }
 
+/// The tool stack.lock runs a preset service with (`valkey` for the redis preset on the native
+/// runtime).
+fn locked_tool<'a>(report: &'a Report, service: &str) -> Option<&'a str> {
+    report.versions.iter().find(|v| v.kind == "service" && v.name == service).and_then(|v| v.tool.as_deref())
+}
+
 fn preset<'a>(report: &'a Report, service: &str) -> Option<&'a str> {
     report.stack.services.get(service).and_then(|e| e.value.preset.as_deref())
 }
 
-/// Every snapshotted service exists here with the same preset and major version.
+/// Every snapshotted service exists here with the same preset and major version (and, for the
+/// redis preset, the same server: Valkey or Redis).
 fn compatible(meta: &Meta, report: &Report) -> Result<()> {
     for (service, snap) in &meta.services {
         let here = preset(report, service);
@@ -610,8 +622,64 @@ fn compatible(meta: &Meta, report: &Report) -> Result<()> {
             .hint("pin the snapshot's major version, or save a new snapshot from a checkout on this version")
             .with_detail(json!({ "service": service, "snapshot": snap.version, "locked": version })));
         }
+        same_redis_server(&meta.name, service, snap, locked_tool(report, service), &version)?;
     }
     Ok(())
+}
+
+/// The version marker of `service`'s data copied to `copy`, for its snapshot: read from the
+/// copy, so it describes what was saved. One that cannot be read, or two that disagree, fail the
+/// save: recorded as none, the snapshot would pass for Redis's data from before markers.
+fn saved_marker(service: &str, copy: &Path) -> Result<Option<String>> {
+    crate::supervisor::read_version_marker(copy).map_err(|why| {
+        StackError::new("snapshot_failed", format!("cannot tell which server wrote the data of '{service}': {why}"))
+            .hint("fix the data directory's version marker (`stack up` refuses it too), then save again")
+    })
+}
+
+/// Refuses `snap` (snapshot `name`'s data of `service`) when one of Valkey and Redis wrote it and
+/// the other runs `service` here (`tool` and `version` from stack.lock): their data carries the
+/// same preset and may carry the same major, and only the marker tells them apart. A snapshot
+/// saved before markers were recorded is Redis's.
+fn same_redis_server(name: &str, service: &str, snap: &SnapService, tool: Option<&str>, version: &str) -> Result<()> {
+    if snap.preset != "redis" {
+        return Ok(());
+    }
+    let valkey_here = tool == Some("valkey");
+    // Valkey's marker exactly as startup writes it, `redis:valkey-<major>`, with the snapshot's
+    // major; any other `redis:valkey-` marker is no marker Stack writes.
+    let valkey_snap = match snap.marker.as_deref() {
+        Some(m) if m.starts_with("redis:valkey-") => {
+            let major = &m["redis:valkey-".len()..];
+            if major.is_empty() || !major.bytes().all(|b| b.is_ascii_digit()) || major != snap.major {
+                return Err(StackError::new(
+                    "snapshot_incompatible",
+                    format!("snapshot '{name}' holds redis data for '{service}' whose version marker {m} is not one Stack writes for Valkey {}", snap.version),
+                )
+                .hint("save a new snapshot from a checkout whose data Stack initialised")
+                .with_detail(json!({ "service": service, "snapshot": snap.version, "marker": m })));
+            }
+            true
+        }
+        _ => false,
+    };
+    if valkey_here == valkey_snap {
+        return Ok(());
+    }
+    let (message, hint) = if valkey_here {
+        (
+            format!("snapshot '{name}' holds redis data for '{service}' written by Redis {}, but this checkout's redis preset runs Valkey {version}, which cannot read data files written by Redis 7.4 and later", snap.version),
+            "save a new snapshot from a checkout that runs Valkey, or restore this one where Redis runs it",
+        )
+    } else {
+        (
+            format!("snapshot '{name}' holds redis data for '{service}' written by Valkey {}, but this checkout's '{service}' runs Redis {version}", snap.version),
+            "restore it into a checkout whose redis preset runs Valkey, or save a new snapshot from this one",
+        )
+    };
+    Err(StackError::new("snapshot_incompatible", message)
+        .hint(hint)
+        .with_detail(json!({ "service": service, "snapshot": snap.version, "marker": snap.marker, "locked": version, "tool": tool })))
 }
 
 /// A service's data directory, as the supervisor names it for this checkout and `up` recorded
@@ -1626,6 +1694,7 @@ pub fn save(ctx: &Ctx, name: &str, named: &[String], force: bool) -> Result<Snap
                     init,
                     init_digest,
                     init_resume,
+                    marker: saved_marker(service, &tmp.join("data").join(service))?,
                 });
                 copied.push(json!({ "service": service, "from": dir, "copy": copy.how, "files": tally.files, "bytes": tally.bytes }));
             }
@@ -1891,7 +1960,7 @@ mod tests {
     #[test]
     fn a_copied_restore_warns_with_its_bytes() {
         let r = Restore::new(&["db"], true);
-        let snap = SnapService { preset: "postgres".into(), version: "17.1".into(), major: "17".into(), files: 1, bytes: 1, init: InitState::Done, init_digest: Some("d1".into()), init_resume: None };
+        let snap = SnapService { preset: "postgres".into(), version: "17.1".into(), major: "17".into(), files: 1, bytes: 1, init: InitState::Done, init_digest: Some("d1".into()), init_resume: None, marker: None };
         let mut warnings = Vec::new();
         let restored = restore_services(&r.ctx, "base", &r.snapshot, &r.plan(&snap), &mut warnings).unwrap();
         let how = restored[0]["copy"].as_str().unwrap();
@@ -1971,7 +2040,7 @@ mod tests {
         }
 
         fn run(&self) -> Result<Vec<Value>> {
-            let snap = SnapService { preset: "postgres".into(), version: "17.1".into(), major: "17".into(), files: 1, bytes: 1, init: InitState::Done, init_digest: Some("d1".into()), init_resume: None };
+            let snap = SnapService { preset: "postgres".into(), version: "17.1".into(), major: "17".into(), files: 1, bytes: 1, init: InitState::Done, init_digest: Some("d1".into()), init_resume: None, marker: None };
             restore_services(&self.ctx, "base", &self.snapshot, &self.plan(&snap), &mut Vec::new())
         }
 
@@ -2082,7 +2151,7 @@ mod tests {
     #[test]
     fn a_data_directory_replaced_after_its_check_is_never_swapped() {
         let r = Restore::new(&["db", "cache"], true);
-        let snap = SnapService { preset: "postgres".into(), version: "17.1".into(), major: "17".into(), files: 1, bytes: 1, init: InitState::None, init_digest: None, init_resume: None };
+        let snap = SnapService { preset: "postgres".into(), version: "17.1".into(), major: "17".into(), files: 1, bytes: 1, init: InitState::None, init_digest: None, init_resume: None, marker: None };
         let plan = r.plan(&snap);
         // Something else put at cache's place once it was checked and held.
         fs::rename(r.target("cache"), r.ctx.state.parent().unwrap().join("moved")).unwrap();
@@ -2289,7 +2358,7 @@ mod tests {
         let with_db = |path: &Path, created_at: u64, services: &[&str]| {
             snapshot_dir(path, "base", created_at, "data");
             let mut meta: Meta = serde_json::from_str(&fs::read_to_string(path.join(META)).unwrap()).unwrap();
-            let snap = SnapService { preset: "postgres".into(), version: "17.1".into(), major: "17".into(), files: 1, bytes: 1, init: InitState::None, init_digest: None, init_resume: None };
+            let snap = SnapService { preset: "postgres".into(), version: "17.1".into(), major: "17".into(), files: 1, bytes: 1, init: InitState::None, init_digest: None, init_resume: None, marker: None };
             meta.services = services.iter().map(|s| (s.to_string(), snap.clone())).collect();
             write(&path.join(META), &serde_json::to_string(&meta).unwrap());
         };
@@ -2429,6 +2498,7 @@ mod tests {
             init,
             init_digest: digest.map(String::from),
             init_resume: resume,
+            marker: None,
         };
         let done = restored_marker("s", &snap(InitState::Done, Some("d"), None), id.clone()).unwrap();
         assert_eq!((done.status.as_str(), done.digest.as_str(), done.data_dir.as_ref()), ("done", "d", Some(&id)));
@@ -2871,7 +2941,7 @@ mod tests {
     }
 
     fn plain() -> SnapService {
-        SnapService { preset: "postgres".into(), version: "17.1".into(), major: "17".into(), files: 1, bytes: 1, init: InitState::None, init_digest: None, init_resume: None }
+        SnapService { preset: "postgres".into(), version: "17.1".into(), major: "17".into(), files: 1, bytes: 1, init: InitState::None, init_digest: None, init_resume: None, marker: None }
     }
 
     fn tree(data: &DataDir) -> Tree<'_> {
@@ -3210,5 +3280,71 @@ mod tests {
         assert_eq!(restored.len(), 1, "{restored:?}");
         assert_eq!(fs::read_to_string(r.target("db").join("base/1/1259")).unwrap(), "rows");
         assert!(r.leftovers().is_empty() && r.journal().is_none());
+    }
+
+    #[test]
+    fn a_redis_snapshot_restores_only_where_the_server_that_wrote_it_runs() {
+        let redis = |version: &str, marker: Option<&str>| SnapService {
+            preset: "redis".into(),
+            version: version.into(),
+            major: major(version),
+            marker: marker.map(String::from),
+            ..plain()
+        };
+        // Saved by a Stack before markers were recorded, or from Redis's data: Valkey refuses it
+        // before any file is swapped, though the majors match.
+        for snap in [redis("8.2.1", None), redis("8.2.1", Some("redis:8")), redis("7.4.2", Some("redis:7"))] {
+            let err = same_redis_server("s", "cache", &snap, Some("valkey"), "8.1.12").unwrap_err();
+            assert_eq!(err.code, "snapshot_incompatible", "{snap:?}");
+            assert!(err.message.contains(&format!("written by Redis {}", snap.version)) && err.message.contains("runs Valkey 8.1.12"), "{}", err.message);
+        }
+        // Valkey's data: restored where Valkey runs it, refused where Redis does.
+        let valkey = redis("8.1.12", Some("redis:valkey-8"));
+        same_redis_server("s", "cache", &valkey, Some("valkey"), "8.1.12").unwrap();
+        let err = same_redis_server("s", "cache", &valkey, Some("redis"), "8.2.1").unwrap_err();
+        assert!(err.message.contains("written by Valkey 8.1.12") && err.message.contains("runs Redis 8.2.1"), "{}", err.message);
+        // Redis's data where Redis runs it, and every other preset: as before.
+        same_redis_server("s", "cache", &redis("8.2.1", Some("redis:8")), Some("redis"), "8.2.1").unwrap();
+        same_redis_server("s", "cache", &redis("8.2.1", None), None, "8.2.1").unwrap();
+        same_redis_server("s", "db", &plain(), Some("postgres"), "17.1").unwrap();
+        // The marker survives the metadata file, and one without it reads as before.
+        let json = serde_json::to_value(&valkey).unwrap();
+        assert_eq!(json["marker"], "redis:valkey-8");
+        assert!(serde_json::to_value(plain()).unwrap().get("marker").is_none(), "no field when there is no marker");
+        assert_eq!(serde_json::from_value::<SnapService>(json).unwrap().marker.as_deref(), Some("redis:valkey-8"));
+    }
+
+    #[test]
+    fn a_valkey_marker_counts_only_as_startup_writes_it() {
+        let redis = |marker: &str| SnapService { preset: "redis".into(), version: "8.1.12".into(), major: "8".into(), marker: Some(marker.into()), ..plain() };
+        // Not a marker Stack writes, or one of another major than the snapshot's: refused,
+        // whichever server runs the service here.
+        for bad in ["redis:valkey-", "redis:valkey-x", "redis:valkey-8.1", "redis:valkey-9"] {
+            for (tool, version) in [(Some("valkey"), "8.1.12"), (Some("redis"), "8.2.1"), (None, "8.2.1")] {
+                let err = same_redis_server("s", "cache", &redis(bad), tool, version).unwrap_err();
+                assert_eq!(err.code, "snapshot_incompatible", "{bad} {tool:?}");
+                assert!(err.message.contains(bad), "{bad}: {}", err.message);
+            }
+        }
+        same_redis_server("s", "cache", &redis("redis:valkey-8"), Some("valkey"), "8.1.12").unwrap();
+    }
+
+    #[test]
+    fn a_saved_marker_that_cannot_be_read_fails_the_save() {
+        let tmp = tempfile::tempdir().unwrap();
+        let copy = tmp.path().join("cache");
+        fs::create_dir(&copy).unwrap();
+        assert_eq!(saved_marker("cache", &copy).unwrap(), None, "no marker: none recorded");
+        fs::write(copy.join(crate::supervisor::VERSION_FILE), "redis:8").unwrap();
+        assert_eq!(saved_marker("cache", &copy).unwrap().as_deref(), Some("redis:8"));
+        // Two that disagree: which server wrote the data cannot be told.
+        fs::write(copy.join(crate::supervisor::STACK_VERSION_FILE), "redis:valkey-8").unwrap();
+        let err = saved_marker("cache", &copy).unwrap_err();
+        assert_eq!(err.code, "snapshot_failed", "{err:?}");
+        assert!(err.message.contains("'cache'") && err.message.contains("conflicting version markers"), "{}", err.message);
+        // One that cannot be read.
+        fs::remove_file(copy.join(crate::supervisor::STACK_VERSION_FILE)).unwrap();
+        fs::create_dir(copy.join(crate::supervisor::STACK_VERSION_FILE)).unwrap();
+        assert_eq!(saved_marker("cache", &copy).unwrap_err().code, "snapshot_failed");
     }
 }
