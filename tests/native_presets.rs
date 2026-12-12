@@ -529,6 +529,48 @@ fn fleet_commands_read_a_native_checkout() {
     f.sandbox.assert_untouched();
 }
 
+#[test]
+fn an_invalid_local_tool_in_a_new_generation_cannot_stop_a_healthy_service() {
+    let f = Fixture::new(vec![valkey("cache", "8.1.12", "8")], CACHE);
+    let up = f.ok(&["--json", "up"]);
+    let pid = &up["data"]["checks"][0]["pid"];
+    let manifest = f.repo.join("stack.toml");
+    let old = fs::read_to_string(&manifest).unwrap();
+    fs::write(&manifest, format!("{old}\n[tools]\nhelper='path:missing'\n")).unwrap();
+    f.ok(&["--json", "compile"]);
+    let changed = f.run(&["--json", "up"]);
+    f.checkout(&f.repo, CACHE);
+    let status = f.run(&["--json", "status"]);
+    f.ok(&["--json", "down"]);
+    let status: Value = serde_json::from_slice(&status.stdout).unwrap();
+    let result: Value = serde_json::from_slice(&changed.stdout).unwrap();
+    assert_eq!(result["error"]["code"], "missing_path", "{result}");
+    assert_eq!(status["data"]["healthy"], true, "{status}");
+    assert!(pid.is_number(), "{up}");
+    assert_eq!(&status["data"]["checks"][0]["pid"], pid);
+}
+
+#[test]
+fn a_missing_release_leaves_a_running_service_alone_during_restart_and_snapshot() {
+    for args in [&["--json", "restart", "cache"][..], &["--json", "snapshot", "save", "keep"]] {
+        let f = Fixture::new(vec![valkey("cache", "8.1.12", "8")], CACHE);
+        let up = f.ok(&["--json", "up"]);
+        let pid = &up["data"]["checks"][0]["pid"];
+        let changed = f.sandbox.command_at(&f.repo, args)
+            .env("STACK_DATA_DIR", f.sandbox.work().join("empty"))
+            .output().unwrap();
+        let status = f.run(&["--json", "status"]);
+        f.ok(&["--json", "down"]);
+        let status: Value = serde_json::from_slice(&status.stdout).unwrap();
+        let result: Value = serde_json::from_slice(&changed.stdout).unwrap();
+        assert_eq!(result["error"]["code"], "tools_not_installed", "{args:?}: {result}");
+        assert_eq!(status["data"]["healthy"], true, "{args:?}: {status}");
+        assert!(pid.is_number(), "{up}");
+        assert_eq!(&status["data"]["checks"][0]["pid"], pid);
+        f.sandbox.assert_untouched();
+    }
+}
+
 /// Snapshots of a native checkout's data are saved and restored through the CLI and MCP.
 #[test]
 fn snapshots_of_a_native_checkout_save_and_restore() {

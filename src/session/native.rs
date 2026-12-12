@@ -54,21 +54,16 @@ fn test_origin() -> Option<url::Url> {
     None
 }
 
-/// The store request for `pin` (a tool, or a service's tool) built for `target`.
-fn request(pin: &Pin, target: &Target) -> store::Request {
-    store::request_for(pin, target)
+/// One tool or preset release selected for this host.
+struct Release<'a> {
+    name: &'a str,
+    service: bool,
+    request: store::Request,
+    target: &'a Target,
+    entry: Option<Entry>,
 }
 
-/// One store entry a command in this checkout uses on this machine.
-pub(super) struct Needed {
-    /// The tool's name, or the preset service's.
-    pub name: String,
-    pub service: bool,
-    pub request: store::Request,
-    pub target: Target,
-}
-
-impl Needed {
+impl Release<'_> {
     fn label(&self) -> String {
         format!("{}@{}", self.request.tool, self.request.version)
     }
@@ -85,7 +80,7 @@ fn lock(report: &Report) -> Result<&Lock> {
 
 /// Every store entry the stack uses on this machine (see the module documentation), in the
 /// lock's order: tools, then preset services.
-pub(super) fn needed(report: &Report) -> Result<Vec<Needed>> {
+fn needed(report: &Report) -> Result<Vec<Release<'_>>> {
     let lock = lock(report)?;
     let host = &report.host;
     let pins: Vec<(&Pin, bool)> = lock
@@ -108,7 +103,7 @@ pub(super) fn needed(report: &Report) -> Result<Vec<Needed>> {
     for (pin, service) in pins {
         let key = crate::runtime::compile::host_key(pin, host);
         match pin.coverage(&key) {
-            Coverage::Locked(target) => out.push(Needed { name: pin.name.clone(), service, request: request(pin, target), target: target.clone() }),
+            Coverage::Locked(target) => out.push(Release { name: &pin.name, service, request: store::request_for(pin, target), target, entry: None }),
             Coverage::Missing => misses.push(json!({ "name": pin.name, "version": pin.resolved, "platform": key, "state": "missing" })),
             Coverage::NotLocked => unresolved.push(json!({ "name": pin.name, "platforms": [key] })),
         }
@@ -126,49 +121,104 @@ pub(super) fn needed(report: &Report) -> Result<Vec<Needed>> {
     Ok(out)
 }
 
-/// What a command leased: each entry it found, by its index in [`needed`], and the leases.
-#[derive(Default)]
-pub(super) struct Leased {
-    pub entries: BTreeMap<usize, Entry>,
-    pub leases: Vec<Lease>,
+/// The releases a command selected and leased. A task can check its service
+/// requirements before filling the missing rows. Service launches need every row.
+pub(super) struct Releases<'a> {
+    ctx: &'a Ctx,
+    report: &'a Report,
+    store: Store,
+    rows: Vec<Release<'a>>,
+    leases: Vec<Lease>,
 }
 
-impl Leased {
-    fn missing<'a>(&self, needed: &'a [Needed]) -> Vec<&'a Needed> {
-        needed.iter().enumerate().filter(|(i, _)| !self.entries.contains_key(i)).map(|(_, n)| n).collect()
-    }
-}
-
-/// Leases every entry of `needed` that is installed, checked as `trust` says.
-fn lease_present(store: &Store, needed: &[Needed], trust: Trust) -> Result<Leased> {
-    let mut leased = Leased::default();
-    for (i, n) in needed.iter().enumerate() {
-        if let Some((entry, lease)) = store.lease(&n.request, trust)? {
-            leased.entries.insert(i, entry);
-            leased.leases.push(lease);
+impl<'a> Releases<'a> {
+    fn lookup(ctx: &'a Ctx, report: &'a Report, trust: Trust) -> Result<Self> {
+        let mut rows = needed(report)?;
+        let store = store(ctx);
+        let mut leases = Vec::with_capacity(rows.len());
+        for row in &mut rows {
+            if let Some((entry, lease)) = store.lease(&row.request, trust)? {
+                row.entry = Some(entry);
+                leases.push(lease);
+            }
         }
+        Ok(Self { ctx, report, store, rows, leases })
     }
-    Ok(leased)
-}
 
-/// Installs entry `i` of `needed`, then leases it.
-fn install_one(store: &Store, needed: &[Needed], i: usize, trust: Trust, leased: &mut Leased) -> Result<()> {
-    let n = &needed[i];
-    store.install(&n.request, trust)?;
-    let (entry, lease) = store.lease(&n.request, Trust::Lookup)?.ok_or_else(|| {
-        StackError::new("store_failed", format!("{} was installed into Stack's store and is gone again", n.label())).hint("run `stack install` again")
-    })?;
-    leased.entries.insert(i, entry);
-    leased.leases.push(lease);
-    Ok(())
-}
+    fn require_installed(&self, hint: &str) -> Result<()> {
+        let missing: Vec<_> = self.rows.iter().filter(|r| r.entry.is_none()).collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let names: Vec<String> = missing.iter().map(|r| r.label()).collect();
+        Err(StackError::new("tools_not_installed", format!("pinned release(s) not installed: {}", names.join(", ")))
+            .hint(hint)
+            .details(missing.iter().map(|r| r.json()).collect()))
+    }
 
-/// `tools_not_installed` naming `missing`. Nothing is installed here.
-pub(super) fn not_installed(missing: &[&Needed]) -> StackError {
-    let names: Vec<String> = missing.iter().map(|n| n.label()).collect();
-    StackError::new("tools_not_installed", format!("pinned release(s) not installed: {}", names.join(", ")))
-        .hint("run `stack install`, or repeat with `stack exec --install` (MCP `install: true`); exec does not fall back to another release on PATH")
-        .details(missing.iter().map(|n| n.json()).collect())
+    fn install_missing(&mut self, trust: Trust) -> Result<Vec<String>> {
+        let mut installed = Vec::new();
+        for row in self.rows.iter_mut().filter(|r| r.entry.is_none()) {
+            self.store.install(&row.request, trust)?;
+            let (entry, lease) = self.store.lease(&row.request, Trust::Lookup)?.ok_or_else(|| {
+                StackError::new("store_failed", format!("{} was installed into Stack's store and is gone again", row.label())).hint("run `stack install` again")
+            })?;
+            row.entry = Some(entry);
+            self.leases.push(lease);
+            installed.push(row.label());
+        }
+        Ok(installed)
+    }
+
+    /// A missing row contributes no paths or variables during a task's initial checks.
+    fn compose(&self) -> Result<IndexMap<String, String>> {
+        let (ctx, report) = (self.ctx, self.report);
+        let mut tools = BTreeMap::new();
+        let mut services = BTreeMap::new();
+        for row in &self.rows {
+            let located = match &row.entry {
+                Some(entry) => Located::new(entry, row.target),
+                None => Located { dir: PathBuf::new(), bin: Vec::new(), env: BTreeMap::new() },
+            };
+            let entries = if row.service { &mut services } else { &mut tools };
+            entries.insert(row.name.to_string(), located);
+        }
+        let caller = caller_path();
+        env::compose_env(&env::Input {
+            root: &ctx.root,
+            state: &ctx.state,
+            stack: &report.stack,
+            lock: lock(report)?,
+            tools: &tools,
+            services: &services,
+            ports: &report.ports,
+            secondary_ports: &report.secondary_ports,
+            identities: &report.identities,
+            caller_path: caller.as_deref(),
+        })
+    }
+
+    pub(super) fn into_service_env(self) -> Result<ServiceEnv> {
+        self.require_installed("run `stack install` in this checkout, then retry")?;
+        let env = self.compose()?;
+        let slots = self.rows.iter().filter_map(|row| {
+            let entry = row.entry.as_ref()?;
+            Some(Slot {
+                name: row.name.to_owned(),
+                service: row.service,
+                located: Located::new(entry, row.target),
+                target: self.store.lease_target(entry),
+            })
+        }).collect();
+        let local = lock(self.report)?.tools.iter()
+            .filter(|p| self.report.stack.tools.contains_key(&p.name) && p.kind == Some(crate::runtime::lock::Kind::Path))
+            .filter_map(|p| {
+                let dir = self.ctx.root.join(p.path.as_deref()?);
+                let bin = dir.join("bin");
+                Some((p.name.clone(), if bin.is_dir() { bin } else { dir }))
+            }).collect();
+        Ok(ServiceEnv { env, slots, local, _leases: self.leases })
+    }
 }
 
 /// The caller's `PATH`, keeping only entries that are UTF-8 text: one that is not cannot be
@@ -184,40 +234,9 @@ fn caller_path() -> Option<OsString> {
     std::env::join_paths(kept).ok()
 }
 
-/// The command environment from what `leased` holds; an entry not leased puts nothing on
-/// `PATH` and sets nothing.
-fn compose(ctx: &Ctx, report: &Report, needed: &[Needed], leased: &Leased) -> Result<IndexMap<String, String>> {
-    let mut tools = BTreeMap::new();
-    let mut services = BTreeMap::new();
-    for (i, n) in needed.iter().enumerate() {
-        let located = match leased.entries.get(&i) {
-            Some(entry) => Located::new(entry, &n.target),
-            None => Located { dir: PathBuf::new(), bin: Vec::new(), env: BTreeMap::new() },
-        };
-        if n.service { services.insert(n.name.clone(), located) } else { tools.insert(n.name.clone(), located) };
-    }
-    let caller = caller_path();
-    env::compose_env(&env::Input {
-        root: &ctx.root,
-        state: &ctx.state,
-        stack: &report.stack,
-        lock: lock(report)?,
-        tools: &tools,
-        services: &services,
-        ports: &report.ports,
-        secondary_ports: &report.secondary_ports,
-        identities: &report.identities,
-        caller_path: caller.as_deref(),
-    })
-}
-
-/// The environment of this checkout's services and commands now, for what reads it without
-/// running a command (`up` once it installed everything, `status`), from the entries that are
-/// installed; nothing is kept leased.
+/// A read-only operation such as status can report on a partially installed checkout.
 pub(super) fn environment(ctx: &Ctx, report: &Report) -> Result<IndexMap<String, String>> {
-    let needed = needed(report)?;
-    let leased = lease_present(&store(ctx), &needed, Trust::Lookup)?;
-    compose(ctx, report, &needed, &leased)
+    Releases::lookup(ctx, report, Trust::Lookup)?.compose()
 }
 
 /// One store entry a service environment put on `PATH`: whose it is and where it is.
@@ -225,8 +244,6 @@ struct Slot {
     /// The tool's name, or the preset service's.
     name: String,
     service: bool,
-    /// The catalog tool the entry is a release of.
-    tool: String,
     located: Located,
     target: store::LeaseTarget,
 }
@@ -244,34 +261,11 @@ pub(super) struct ServiceEnv {
     _leases: Vec<Lease>,
 }
 
-/// [`ServiceEnv`] from the entries that are installed now.
-pub(super) fn service_environment(ctx: &Ctx, report: &Report) -> Result<ServiceEnv> {
-    let needed = needed(report)?;
-    let store = store(ctx);
-    let leased = lease_present(&store, &needed, Trust::Lookup)?;
-    let env = compose(ctx, report, &needed, &leased)?;
-    let slots = needed
-        .iter()
-        .enumerate()
-        .filter_map(|(i, n)| {
-            let entry = leased.entries.get(&i)?;
-            Some(Slot { name: n.name.clone(), service: n.service, tool: n.request.tool.clone(), located: Located::new(entry, &n.target), target: store.lease_target(entry) })
-        })
-        .collect();
-    let local = lock(report)?
-        .tools
-        .iter()
-        .filter(|p| report.stack.tools.contains_key(&p.name) && p.kind == Some(crate::runtime::lock::Kind::Path))
-        .filter_map(|p| {
-            let dir = ctx.root.join(p.path.as_deref()?);
-            let bin = dir.join("bin");
-            Some((p.name.clone(), if bin.is_dir() { bin } else { dir }))
-        })
-        .collect();
-    Ok(ServiceEnv { env, slots, local, _leases: leased.leases })
-}
-
 impl ServiceEnv {
+    pub(super) fn load(ctx: &Ctx, report: &Report) -> Result<Self> {
+        Releases::lookup(ctx, report, Trust::Lookup)?.into_service_env()
+    }
+
     /// `path` (preset service `service`'s `PATH`) with its own release's `bin` directories first
     /// and no other release of its tool anywhere: not the stack's `[tools]` entry of that tool
     /// (a `path:` one included), not another service's (see [`env::service_path`]).
@@ -283,10 +277,10 @@ impl ServiceEnv {
         let local: Vec<Located> = self
             .local
             .iter()
-            .filter(|(name, _)| *name == own.tool)
+            .filter(|(name, _)| *name == own.target.tool)
             .map(|(_, dir)| Located { dir: dir.clone(), bin: vec![dir.clone()], env: BTreeMap::new() })
             .collect();
-        let others: Vec<&Located> = self.slots.iter().filter(|s| s.tool == own.tool && s.located.dir != own.located.dir).map(|s| &s.located).chain(&local).collect();
+        let others: Vec<&Located> = self.slots.iter().filter(|s| s.target.tool == own.target.tool && s.located.dir != own.located.dir).map(|s| &s.located).chain(&local).collect();
         env::service_path(std::ffi::OsStr::new(path), &own.located, &others)
     }
 
@@ -319,16 +313,13 @@ pub(super) struct Provided {
 /// A command's (`task` false) or task's environment and service checks (see the module
 /// documentation for the order). A command with missing entries is `tools_not_installed`.
 pub(super) fn provide(ctx: &Ctx, report: &Report, task: bool, required: &[&String], session: Option<&Session>, timings: &mut Timings) -> Result<Provided> {
-    let needed = needed(report)?;
-    let store = store(ctx);
-    let mut leased = lease_present(&store, &needed, Trust::Lookup)?;
-    let missing: Vec<usize> = (0..needed.len()).filter(|i| !leased.entries.contains_key(i)).collect();
-    if !task && !missing.is_empty() {
-        return Err(not_installed(&leased.missing(&needed)));
+    let mut releases = Releases::lookup(ctx, report, Trust::Lookup)?;
+    if !task {
+        releases.require_installed("run `stack install`, or repeat with `stack exec --install` (MCP `install: true`); exec does not fall back to another release on PATH")?;
     }
     let observe = !report.stack.services.is_empty();
-    let pass = |leased: &Leased, timings: &mut Timings| -> Result<(IndexMap<String, String>, Vec<Check>)> {
-        let env = compose(ctx, report, &needed, leased)?;
+    let pass = |releases: &Releases<'_>, timings: &mut Timings| -> Result<(IndexMap<String, String>, Vec<Check>)> {
+        let env = releases.compose()?;
         timings.mark("env");
         let checks = if observe {
             let statuses = observed(ctx, report, session);
@@ -345,16 +336,13 @@ pub(super) fn provide(ctx: &Ctx, report: &Report, task: bool, required: &[&Strin
     };
     // Before anything is downloaded: a task refused for a required service that is down
     // installs nothing.
-    let (mut env, mut checks) = pass(&leased, timings)?;
-    if !missing.is_empty() {
-        for i in missing {
-            install_one(&store, &needed, i, Trust::Lookup, &mut leased)?;
-        }
+    let (mut env, mut checks) = pass(&releases, timings)?;
+    if task && !releases.install_missing(Trust::Lookup)?.is_empty() {
         timings.mark("install");
-        (env, checks) = pass(&leased, timings)?;
+        (env, checks) = pass(&releases, timings)?;
     }
-    let bins = needed.iter().enumerate().filter_map(|(i, n)| Some((n.request.tool.clone(), leased.entries.get(&i)?.bin.clone()))).collect();
-    Ok(Provided { env, checks, leases: leased.leases, bins })
+    let bins = releases.rows.into_iter().filter_map(|r| Some((r.request.tool, r.entry?.bin))).collect();
+    Ok(Provided { env, checks, leases: releases.leases, bins })
 }
 
 /// Whether any entry the stack uses is not installed (`exec --install`).
@@ -385,18 +373,10 @@ fn boundary(trust: Trust) -> &'static str {
 /// was.
 /// The entries' leases are returned, for the caller to hold until what it starts from them
 /// holds its own (the supervisor, a Postgres template build).
-pub(super) fn install(ctx: &Ctx, report: &Report, trust: Trust) -> Result<(Value, Vec<Lease>)> {
-    let needed = needed(report)?;
-    let store = store(ctx);
-    let mut leased = lease_present(&store, &needed, trust)?;
-    let cached: Vec<String> = leased.entries.keys().map(|i| needed[*i].label()).collect();
-    let mut installed = Vec::new();
-    for i in 0..needed.len() {
-        if !leased.entries.contains_key(&i) {
-            install_one(&store, &needed, i, trust, &mut leased)?;
-            installed.push(needed[i].label());
-        }
-    }
+pub(super) fn install<'a>(ctx: &'a Ctx, report: &'a Report, trust: Trust) -> Result<(Value, Releases<'a>)> {
+    let mut releases = Releases::lookup(ctx, report, trust)?;
+    let cached: Vec<String> = releases.rows.iter().filter(|r| r.entry.is_some()).map(Release::label).collect();
+    let installed = releases.install_missing(trust)?;
     let lock = lock(report)?;
     let local: Vec<&String> = lock.tools.iter().filter(|p| p.is_local()).map(|p| &p.name).collect();
     let detail = json!({
@@ -407,7 +387,7 @@ pub(super) fn install(ctx: &Ctx, report: &Report, trust: Trust) -> Result<(Value
         "artifacts": report.artifact_policy.artifacts,
         "boundary": boundary(trust),
     });
-    Ok((detail, leased.leases))
+    Ok((detail, releases))
 }
 
 // ---- gc ----
@@ -491,7 +471,7 @@ fn referenced_by(store: &Store, root: &Path, into: &mut BTreeSet<store::EntryNam
     let lock = crate::runtime::lock::from_table(table).map_err(|e| format!("{}: {e}", path.display()))?;
     for pin in lock.tools.iter().chain(&lock.services).filter(|p| !p.is_local()) {
         for target in &pin.targets {
-            into.insert(store.name(&request(pin, target)).map_err(|e| e.message)?);
+            into.insert(store.name(&store::request_for(pin, target)).map_err(|e| e.message)?);
         }
     }
     Ok(())

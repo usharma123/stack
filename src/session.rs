@@ -1117,13 +1117,9 @@ fn recorded_exits(dir: &Path, services: &[&str]) -> supervisor::State {
     }
 }
 
-/// How the supervisor runs each service of `report`, with `env` (this checkout's environment)
-/// over what this command inherited, the preset's own variables and the checkout's token and
-/// the service's `$PORT` (a project's `[env]` value wins).
-/// On the native runtime `native` is the environment's entries: a preset service's own release
-/// goes first on its `PATH`, and each service names the entries on its `PATH` for the
-/// supervisor to lease while it runs.
-fn service_specs(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, native: Option<&native::ServiceEnv>) -> Result<IndexMap<String, supervisor::ServiceSpec>> {
+/// Each preset runs its own release first on PATH. The supervisor leases every
+/// store entry left on a service's final PATH, including tools from the project.
+fn service_specs(ctx: &Ctx, report: &Report, tools: &native::ServiceEnv) -> Result<IndexMap<String, supervisor::ServiceSpec>> {
     let token = crate::checkout::token(&ctx.root);
     let base: IndexMap<String, String> = inherited_env().into_iter().filter(|(k, _)| !k.starts_with("STACK_")).collect();
     let mut specs = IndexMap::new();
@@ -1138,7 +1134,7 @@ fn service_specs(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, nat
             service_env.insert(crate::checkout::TOKEN_VAR.into(), token.clone());
         }
         service_env.insert("PORT".into(), port.to_string());
-        service_env.extend(env.iter().map(|(k, v)| (k.clone(), v.clone())));
+        service_env.extend(tools.env.iter().map(|(k, v)| (k.clone(), v.clone())));
         // Never a command's mark, whatever the provider's environment holds: a service carrying
         // one would be taken for a command and never stopped (see `crate::commands`).
         service_env.shift_remove(crate::checkout::COMMAND_VAR);
@@ -1158,10 +1154,8 @@ fn service_specs(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, nat
                 let pinned = report.versions.iter().find(|v| v.kind == "service" && v.name == *name).and_then(|v| v.resolved.as_deref());
                 // Its own pin's server first on its PATH, whatever other releases of the preset
                 // the stack installs.
-                if let Some(native) = native {
-                    let path = native.preset_path(name, service_env.get("PATH").map_or("", String::as_str))?;
-                    service_env.insert("PATH".into(), path);
-                }
+                let path = tools.preset_path(name, service_env.get("PATH").map_or("", String::as_str))?;
+                service_env.insert("PATH".into(), path);
                 let secondary: supervisor::Secondary = supervisor::secondary_roles(preset.name)
                     .iter()
                     .filter_map(|role| Some((role.to_string(), *report.secondary_ports.get(&format!("{name}.{role}"))?)))
@@ -1170,7 +1164,7 @@ fn service_specs(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, nat
                     Some(ready) => ready,
                     None => supervisor::preset_ready(preset.name, port, &secondary)?,
                 };
-                let bin = native.and_then(|n| n.own_bin(name));
+                let bin = tools.own_bin(name);
                 (supervisor::preset_argv(preset.name, &dir, port, pinned, &secondary, Some(&crate::pgtemplate::root(&ctx.state)), bin.as_deref())?, ready, preset.stop_signal, Some(dir))
             }
             None => {
@@ -1178,7 +1172,7 @@ fn service_specs(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, nat
                 (vec!["/bin/sh".into(), "-c".into(), run], declared.unwrap_or(supervisor::Ready::Spawned), libc::SIGTERM, None)
             }
         };
-        let store_leases = native.map(|n| n.leases_on(service_env.get("PATH").map_or("", String::as_str))).unwrap_or_default();
+        let store_leases = tools.leases_on(service_env.get("PATH").map_or("", String::as_str));
         specs.insert(
             name.clone(),
             supervisor::ServiceSpec { argv, env: service_env, cwd: ctx.root.clone(), port, ready, stop_signal, data_dir, retries: 0, want: false, start_seq: 0, store_leases },
@@ -1522,14 +1516,21 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
     steps.begin("install");
     // Warm entries are used as sealed; `stack install` checks them in full.
     // Held until the services are started, and the supervisor holds its own.
-    let mut install_leases = match native::install(ctx, &report, native::Trust::Lookup) {
-        Ok((detail, leases)) => {
+    let releases = match native::install(ctx, &report, native::Trust::Lookup) {
+        Ok((detail, releases)) => {
             steps.ok("install", detail);
-            leases
+            releases
         }
         Err(e) => return Err(steps.fail("install", e, false)),
     };
     timings.mark("install");
+    // Compose before stopping a previous generation. A missing local tool or
+    // unusable PATH must leave a running checkout intact.
+    let services = if report.stack.services.is_empty() {
+        None
+    } else {
+        Some(releases.into_service_env().map_err(|e| steps.clone().fail("start", e, false))?)
+    };
     let mut warnings = steps.skills(ctx, &report);
     // Recorded before anything starts, so a deleted project's services can still be found.
     let provider = (!report.stack.services.is_empty()).then(|| ProviderRecord::native(supervisor_dir(ctx)));
@@ -1647,7 +1648,7 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
     let owner = bind_owner(lease.owner_pid, owner_pid, previous_lease, crate::lease::OwnerIdentity::observe);
     let lease = (ttl_secs.is_some() || owner_pid.is_some()).then_some(Lease { ttl_secs, owner_pid, owner, renewed_at: stamp });
     let mut checks = Vec::new();
-    if !report.stack.services.is_empty() {
+    if let Some(mut tools) = services {
         // Ownership is recorded before anything starts. If start or verification fails, or the
         // service is later removed from the configuration, `down` still knows what to reconcile.
         let unverified = restart || previous.as_ref().is_none_or(|p| p.launching);
@@ -1724,7 +1725,7 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
             && previous.as_ref().is_some_and(|p| p.provider == provider)
             && names.iter().all(|n| before.iter().any(|d| d.name == *n && d.status == "running" && d.pid.is_some_and(pid_alive)));
         steps.begin("start");
-        let started = if settled { Ok(()) } else { start_in_order(ctx, &report, &names) };
+        let started = if settled { Ok(()) } else { start_in_order(ctx, &report, &names, &mut tools) };
         if let Err(start_error) = started {
             let observed = record_after_failed_start(ctx, &report);
             if let Err(error) = observed {
@@ -1734,11 +1735,9 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
         }
         steps.ok("start", json!(null));
         timings.mark("start");
-        drop(std::mem::take(&mut install_leases));
 
         steps.begin("verify");
-        let env;
-        (checks, env) = verify_launch(ctx, &report, "up_verify").map_err(|(step, e)| steps.clone().fail(step, with_readiness(ctx, &report, &names, e), true))?;
+        checks = verify_launch(ctx, &report, &tools.env, "up_verify").map_err(|(step, e)| steps.clone().fail(step, with_readiness(ctx, &report, &names, e), true))?;
         steps.ok(
             "verify",
             json!(checks
@@ -1747,7 +1746,7 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
                 .collect::<IndexMap<_, _>>()),
         );
         timings.mark("verify");
-        warnings.extend(encoding_warnings(&report, &env, &checks));
+        warnings.extend(encoding_warnings(&report, &tools.env, &checks));
         bind_data(ctx, &checks);
         timings.mark("encoding_bind");
     }
@@ -1998,45 +1997,34 @@ fn bind_data(ctx: &Ctx, checks: &[Check]) {
 ///
 /// A signal stack passed on to a setup (see [`cancelled`]) ends it there: no later setup runs
 /// and nothing more is started, however the setup itself exited.
-fn start_in_order(ctx: &Ctx, report: &Report, names: &[String]) -> Result<()> {
+fn start_in_order(ctx: &Ctx, report: &Report, names: &[String], tools: &mut native::ServiceEnv) -> Result<()> {
     let waves = dependency_waves(&report.stack.services, names);
     let last = waves.len().saturating_sub(1);
     for (i, wave) in waves.iter().enumerate() {
         let later = || json!({ "not_started": waves[i + 1..].iter().flatten().collect::<Vec<_>>() });
-        prerequisites_ready(ctx, report, wave, names).map_err(|e| if waves.len() > 1 { e.with_detail(later()) } else { e })?;
-        run_setups(ctx, report, wave).and_then(|()| cancelled(wave)).map_err(|e| if e.code == "cancelled" && waves.len() > 1 { e.with_detail(later()) } else { e })?;
-        start_wave(ctx, report, wave)?;
+        prerequisites_ready(ctx, report, &tools.env, wave, names).map_err(|e| if waves.len() > 1 { e.with_detail(later()) } else { e })?;
+        let ran_setup = run_setups(ctx, report, &tools.env, wave)
+            .and_then(|ran| cancelled(wave).map(|()| ran))
+            .map_err(|e| if e.code == "cancelled" && waves.len() > 1 { e.with_detail(later()) } else { e })?;
+        // A setup can change local tool directories or install files. Acquire the
+        // new leases before releasing the old ones.
+        if ran_setup {
+            *tools = native::ServiceEnv::load(ctx, report)?;
+        }
+        let specs = service_specs(ctx, report, tools)?;
+        let mut timings = Timings::new("start");
+        supervisor::start(&supervisor_dir(ctx), &ctx.root, &specs, wave)?;
+        timings.mark("spawn");
         // What depends on this wave starts only once Stack verified it and its declared
         // readiness passes.
         if i < last {
-            await_readiness(ctx, report, wave).map_err(|e| {
+            await_readiness(ctx, report, &tools.env, wave).map_err(|e| {
                 let waiting: Vec<&String> = waves[i + 1..].iter().flatten().collect();
                 e.with_detail(json!({ "not_started": waiting }))
             })?;
         }
     }
     Ok(())
-}
-
-/// Have the supervisor run `names`, with every service's definition as `report` and the
-/// provider's environment make it now. Returns once they are spawned.
-/// On the native runtime the entries the services run from stay leased here until `start`
-/// returns, by when the supervisor holds its own leases on them.
-fn start_wave(ctx: &Ctx, report: &Report, names: &[String]) -> Result<()> {
-    let (env, native) = service_env(ctx, report)?;
-    let specs = service_specs(ctx, report, &env, native.as_ref())?;
-    let mut timings = Timings::new("start");
-    supervisor::start(&supervisor_dir(ctx), &ctx.root, &specs, names)?;
-    timings.mark("spawn");
-    drop(native);
-    Ok(())
-}
-
-/// The environment [`service_specs`] runs services with ([`checkout_env`]), and the leased
-/// entries it was composed from ([`native::service_environment`]).
-fn service_env(ctx: &Ctx, report: &Report) -> Result<(IndexMap<String, String>, Option<native::ServiceEnv>)> {
-    let native = native::service_environment(ctx, report)?;
-    Ok((native.env.clone(), Some(native)))
 }
 
 /// `cancelled` once stack passed an interrupt, terminate or hangup signal on to a command it ran
@@ -2155,26 +2143,25 @@ fn setup_outcome(
 /// running): through `sh -c` in the project, with the stack's tools and environment and the
 /// service's `$PORT`, as `stack exec` would, bounded by the startup deadline. The services
 /// it depends on were started and verified before it. A failing setup is `setup_failed`
-/// with its exit status and last lines, and the service is not started.
-fn run_setups(ctx: &Ctx, report: &Report, names: &[String]) -> Result<()> {
+/// with its exit status and last lines. Returns whether any setup ran.
+fn run_setups(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, names: &[String]) -> Result<bool> {
     let wanted: Vec<(&String, &String)> = names
         .iter()
         .filter_map(|n| Some((n, report.stack.services.get(n)?.value.setup.as_ref()?)))
         .collect();
     if wanted.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let statuses = listing(ctx, report);
     let running = |name: &String| statuses.iter().any(|d| d.name == *name && matches!(d.status.as_str(), "running" | "starting") && d.pid.is_some_and(pid_alive));
     let wanted: Vec<_> = wanted.into_iter().filter(|(n, _)| !running(n)).collect();
     if wanted.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
-    let env = checkout_env(ctx, report)?;
     for (name, setup) in wanted {
         let mut sh = Command::new("sh");
         sh.args(["-c", setup]).current_dir(&ctx.root);
-        sh.envs(&env);
+        sh.envs(env);
         if let Some(port) = report.ports.get(name) {
             sh.env("PORT", port.to_string());
         }
@@ -2183,7 +2170,7 @@ fn run_setups(ctx: &Ctx, report: &Report, names: &[String]) -> Result<()> {
             .map_err(|e| setup_capture_error(name, e))?;
         setup_outcome(name, setup, names, &out, crate::process::passed_on(), crate::process::expired(), crate::process::cancelled())?;
     }
-    Ok(())
+    Ok(true)
 }
 
 /// `names` grouped by dependency depth among themselves (no dependency on another of `names`
@@ -2232,23 +2219,23 @@ fn prerequisites_of(services: &IndexMap<String, Entry<Service>>, names: &[String
 /// the services it was given and their dependents, so a prerequisite it was not given must
 /// already be up. `stack restart <it>` (which restarts its dependents too) or `stack up`
 /// recovers it. Nothing is asked of the supervisor when there is no such service.
-fn prerequisites_ready(ctx: &Ctx, report: &Report, starting: &[String], names: &[String]) -> Result<()> {
+fn prerequisites_ready(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, starting: &[String], names: &[String]) -> Result<()> {
     let outside: Vec<String> = prerequisites_of(&report.stack.services, starting).into_iter().filter(|p| !names.contains(p)).collect();
     if outside.is_empty() {
         return Ok(());
     }
-    let (env, statuses) = (checkout_env(ctx, report)?, listing(ctx, report));
+    let statuses = listing(ctx, report);
     let mut unready = Vec::new();
     for name in &outside {
         let Some(entry) = report.stack.services.get(name) else { continue };
         let status = statuses.iter().find(|d| d.name == *name);
         let token = report.identities.get(name).map(String::as_str);
         let own = native_supervisor(ctx);
-        let reason = match (verify_one_in(&ctx.root, own.as_deref().map(|dir| (dir, name.as_str())), &entry.value, report.ports.get(name).copied(), status, &env, token), &entry.value.ready_cmd) {
+        let reason = match (verify_one_in(&ctx.root, own.as_deref().map(|dir| (dir, name.as_str())), &entry.value, report.ports.get(name).copied(), status, env, token), &entry.value.ready_cmd) {
             (Err((_, reason)), _) => Some((reason, None)),
             // A declared ready_cmd runs once, kept with what it answered when it fails. One that
             // cannot be run says nothing of readiness, so it does not pass either.
-            (Ok(_), Some(command)) => match check_ready_cmd(ctx, report, &env, name, command) {
+            (Ok(_), Some(command)) => match check_ready_cmd(ctx, report, env, name, command) {
                 Ok(()) => None,
                 Err(failure) => {
                     let reason = match failure["error"].as_str() {
@@ -2258,7 +2245,7 @@ fn prerequisites_ready(ctx: &Ctx, report: &Report, starting: &[String], names: &
                     Some((reason, Some(failure)))
                 }
             },
-            (Ok(_), None) => (declared_ready(ctx, report, &env, name) == Some(false)).then(|| ("its ready_port is not accepting connections".to_string(), None)),
+            (Ok(_), None) => (declared_ready(ctx, report, env, name) == Some(false)).then(|| ("its ready_port is not accepting connections".to_string(), None)),
         };
         if let Some((reason, readiness)) = reason {
             let needed_by: Vec<&String> = starting.iter().filter(|s| prerequisites_of(&report.stack.services, &[(*s).clone()]).contains(name)).collect();
@@ -2317,10 +2304,9 @@ fn stop_and_wait(ctx: &Ctx, names: &[String], session: Option<&Session>) -> Resu
 }
 
 /// Wait, as verification does, for `names` to verify and pass their declared readiness.
-fn await_readiness(ctx: &Ctx, report: &Report, names: &[String]) -> Result<()> {
+fn await_readiness(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, names: &[String]) -> Result<()> {
     let window = Instant::now() + READY_TIMEOUT;
     let timings = Timings::new("start_watch");
-    let env = checkout_env(ctx, report)?;
     let mut seen: Option<Vec<DaemonStatus>> = None;
     let mut pause = Pause::new();
     loop {
@@ -2335,12 +2321,12 @@ fn await_readiness(ctx: &Ctx, report: &Report, names: &[String]) -> Result<()> {
         let pending: Vec<String> = if starting && !out_of_time {
             names.to_vec()
         } else {
-            let checks = verify_some(&ctx.root, native_supervisor(ctx).as_deref(), report, &env, &statuses, &timings, Some(names));
+            let checks = verify_some(&ctx.root, native_supervisor(ctx).as_deref(), report, env, &statuses, &timings, Some(names));
             names
                 .iter()
                 .filter(|n| {
                     !checks.iter().any(|c| c.service == **n && c.ready)
-                        || match declared_ready(ctx, report, &env, n) {
+                        || match declared_ready(ctx, report, env, n) {
                             Some(ready) => !ready,
                             // The preset's own check, which the supervisor runs: it reports the
                             // service starting until that check passes.
@@ -2394,12 +2380,12 @@ fn declared_ready(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, na
 
 /// Every service's passing check with the environment they were verified with, or the step
 /// that failed and its error.
-type Verified = std::result::Result<(Vec<Check>, IndexMap<String, String>), (&'static str, StackError)>;
+type Verified = std::result::Result<Vec<Check>, (&'static str, StackError)>;
 
 /// Verify what a start launched, recording each supervisor listing as it is seen. Should the
 /// deadline end verification before any listing was seen, what launched is recorded anyway.
-fn verify_launch(ctx: &Ctx, report: &Report, timings: &'static str) -> Verified {
-    verify_until_ready(ctx, report, timings, |statuses| record_launch_observations(ctx, statuses)).inspect_err(|_| {
+fn verify_launch(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, timings: &'static str) -> Verified {
+    verify_until_ready(ctx, report, env, timings, |statuses| record_launch_observations(ctx, statuses)).inspect_err(|_| {
         if crate::process::expired() {
             // Best effort: the launch record already names the provider that can stop them.
             let _ = record_after_failed_start(ctx, report);
@@ -2543,6 +2529,7 @@ fn unready_hint(error: &StackError) -> Option<String> {
 fn verify_until_ready(
     ctx: &Ctx,
     report: &Report,
+    env: &IndexMap<String, String>,
     timings: &'static str,
     mut observe: impl FnMut(&[DaemonStatus]) -> Result<()>,
 ) -> Verified {
@@ -2550,8 +2537,6 @@ fn verify_until_ready(
     let deadline = crate::process::deadline().map_or(window, |d| d.min(window));
     let timings = Timings::new(timings);
     let names: Vec<String> = report.stack.services.keys().cloned().collect();
-    // The environment is the provider's for this configuration: asked once.
-    let env = checkout_env(ctx, report).map_err(|e| ("verify", e))?;
     let mut seen: Option<Vec<DaemonStatus>> = None;
     // Each service's last real check: a service the supervisor still reports starting is not
     // checked (it cannot pass), one that passed is kept (a service that exits after is caught
@@ -2569,7 +2554,7 @@ fn verify_until_ready(
         let starting: Vec<String> = statuses.iter().filter(|d| d.status == "starting").map(|d| d.name.clone()).collect();
         let due: Vec<String> = names.iter().filter(|n| !starting.contains(n) && !last.get(*n).is_some_and(|c| c.ready)).cloned().collect();
         if !due.is_empty() && !crate::process::expired() {
-            for check in verify_some(&ctx.root, native_supervisor(ctx).as_deref(), report, &env, &statuses, &timings, Some(&due)) {
+            for check in verify_some(&ctx.root, native_supervisor(ctx).as_deref(), report, env, &statuses, &timings, Some(&due)) {
                 last.insert(check.service.clone(), check);
             }
         }
@@ -2578,7 +2563,7 @@ fn verify_until_ready(
         }
         if starting.is_empty() && names.iter().all(|n| last.get(n).is_some_and(|c| c.ready)) {
             let checks = names.iter().filter_map(|n| last.shift_remove(n)).collect();
-            return Ok((checks, env));
+            return Ok(checks);
         }
         let now = Instant::now();
         if now >= deadline || crate::process::expired() {
@@ -2759,18 +2744,12 @@ fn restart_within(ctx: &Ctx, services: &[String], changed_only: bool) -> Result<
         names.extend(dependents);
     }
 
-    // What they depend on and are not restarted with must already run, or nothing is touched.
-    if let Err(e) = prerequisites_ready(ctx, &report, &names, &names) {
+    // Check the entire release set and hold its leases across the stop. A missing
+    // executable must not cost the checkout its healthy service.
+    let mut tools = native::ServiceEnv::load(ctx, &report).map_err(|e| steps.clone().fail("stop", e, false))?;
+    if let Err(e) = prerequisites_ready(ctx, &report, &tools.env, &names, &names) {
         return Err(steps.fail("dependencies", e, false));
     }
-
-    // The entries the services run from are leased before the old processes (whose supervisor
-    // holds them) stop, and stay leased through the setups until the supervisor holds them
-    // again for the new ones, as `up` holds its install's.
-    let held = match native::service_environment(ctx, &report) {
-        Ok(held) => held,
-        Err(e) => return Err(steps.fail("stop", e, false)),
-    };
     // Confirm the old processes are gone before starting new ones on the same ports.
     steps.begin("stop");
     if let Err(e) = stop_and_wait(ctx, &names, Some(&session)) {
@@ -2794,17 +2773,16 @@ fn restart_within(ctx: &Ctx, services: &[String], changed_only: bool) -> Result<
     session.provider = Some(ProviderRecord::native(supervisor_dir(ctx)));
     save(ctx, &session).map_err(|e| steps.clone().fail("record_launch", e, true))?;
     steps.begin("start");
-    if let Err(start_error) = start_in_order(ctx, &report, &names) {
+    if let Err(start_error) = start_in_order(ctx, &report, &names, &mut tools) {
         let observed = record_after_failed_start(ctx, &report);
         if let Err(error) = observed {
             return Err(steps.fail("record_partial_start", error.with_detail(json!({ "start_error": start_error })), true));
         }
         return Err(steps.fail("start", with_readiness_unless_cancelled(ctx, &report, &names, start_error), true));
     }
-    drop(held);
     steps.ok("start", json!(names));
     steps.begin("verify");
-    let (checks, _) = verify_launch(ctx, &report, "restart_verify").map_err(|(step, e)| steps.clone().fail(step, with_readiness(ctx, &report, &names, e), true))?;
+    let checks = verify_launch(ctx, &report, &tools.env, "restart_verify").map_err(|(step, e)| steps.clone().fail(step, with_readiness(ctx, &report, &names, e), true))?;
     steps.ok("verify", json!(checks.iter().map(|c| (c.service.clone(), c.identity)).collect::<IndexMap<_, _>>()));
     bind_data(ctx, &checks);
 
@@ -2893,6 +2871,7 @@ pub fn with_stopped(
         )
         .hint("run `stack down`, which stops what it can show is this checkout's, then retry"));
     }
+    let mut resume = None;
     let mut stopping: Vec<String> = confirm.iter().filter(|n| report.stack.services.contains_key(*n) && live(n)).cloned().collect();
     if !stopping.is_empty() {
         let current = session.as_ref().is_some_and(|s| !s.launching && same_config(s, &report));
@@ -2906,6 +2885,7 @@ pub fn with_stopped(
         // What holds connections to a stopped service is stopped with it and started after it.
         let dependents: Vec<String> = dependents_of(&report.stack.services, &stopping).into_iter().filter(|n| live(n)).collect();
         stopping.extend(dependents);
+        resume = Some(native::ServiceEnv::load(ctx, &report).map_err(|e| steps.clone().fail("stop", e, false))?);
         steps.begin("stop");
         if let Err(e) = stop_and_wait(ctx, &stopping, session.as_ref()) {
             return Err(steps.fail("stop", e, true));
@@ -2959,7 +2939,7 @@ pub fn with_stopped(
             let _ = save(ctx, &session);
         }
     }
-    if let Some(mut session) = session.filter(|_| !stopping.is_empty()) {
+    if let (Some(mut session), Some(mut tools)) = (session, resume) {
         let started_at = now_ms();
         for name in &stopping {
             if let Some(record) = session.services.get_mut(name) {
@@ -2972,12 +2952,12 @@ pub fn with_stopped(
         let restarted = save(ctx, &session)
             .map_err(|e| ("record_launch", e))
             .and_then(|()| {
-                start_in_order(ctx, &report, &stopping).map_err(|e| {
+                start_in_order(ctx, &report, &stopping, &mut tools).map_err(|e| {
                     let _ = record_after_failed_start(ctx, &report);
                     ("start", with_readiness_unless_cancelled(ctx, &report, &stopping, e))
                 })
             })
-            .and_then(|()| verify_launch(ctx, &report, "snapshot_verify").map(|(checks, _)| checks));
+            .and_then(|()| verify_launch(ctx, &report, &tools.env, "snapshot_verify"));
         match restarted {
             Ok(verified) => {
                 steps.ok("start", json!(stopping));
@@ -3042,11 +3022,11 @@ pub fn install(ctx: &Ctx) -> Result<InstallReport> {
     steps.ok("compile", json!({ "ports": report.ports }));
     steps.begin("install");
     // Held until every template is built from the entries.
-    let (mut detail, _leases) = match native::install(ctx, &report, native::Trust::Verify) {
+    let (mut detail, releases) = match native::install(ctx, &report, native::Trust::Verify) {
         Ok(installed) => installed,
         Err(e) => return Err(steps.fail("install", e, false)),
     };
-    let (templates, mut warnings) = warm_templates(ctx, &report);
+    let (templates, mut warnings) = warm_templates(ctx, &report, releases);
     if !templates.is_empty() {
         detail["postgres_template"] = json!(templates);
     }
@@ -3092,7 +3072,7 @@ const WARM_STDERR: usize = 1024;
 /// what became of its template (`built`, `cached` or `skipped` with the reason), and a warning
 /// for each that failed. Nothing is looked up for a stack without a Postgres preset whose
 /// release has a verified layout.
-fn warm_templates(ctx: &Ctx, report: &Report) -> (IndexMap<String, Value>, Vec<String>) {
+fn warm_templates(ctx: &Ctx, report: &Report, releases: native::Releases<'_>) -> (IndexMap<String, Value>, Vec<String>) {
     let mut out = IndexMap::new();
     let mut warnings = Vec::new();
     let pinned = |name: &str| report.versions.iter().find(|v| v.kind == "service" && v.name == name).and_then(|v| v.resolved.clone());
@@ -3115,10 +3095,9 @@ fn warm_templates(ctx: &Ctx, report: &Report) -> (IndexMap<String, Value>, Vec<S
         }
         return (out, warnings);
     }
-    // The entries stay leased (on the native runtime) until every template is built.
-    let environment = service_env(ctx, report);
+    let environment = releases.into_service_env();
     let specs = match &environment {
-        Ok((env, native)) => service_specs(ctx, report, env, native.as_ref()).map_err(|e| e.message),
+        Ok(tools) => service_specs(ctx, report, tools).map_err(|e| e.message),
         Err(e) => Err(e.message.clone()),
     };
     for name in wanted {

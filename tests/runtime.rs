@@ -4752,6 +4752,27 @@ fn nats_diagnostics(fixture: &Fixture, (client, monitor): (u16, u16), since: Ins
     )
 }
 
+#[test]
+fn service_setup_can_create_a_local_tools_bin_directory_before_launch() {
+    let bundle = format!(r#"[bundle]
+name = "test"
+[tools]
+helper = "path:local"
+[services.web]
+setup = "mkdir -p local/bin && cp hello local/bin/helper"
+run = '''helper && {LISTEN}'''
+ready_cmd = "helper"
+"#);
+    let fixture = Fixture::with_bundle(&bundle);
+    let app = fixture.dir.path().join("app");
+    fs::create_dir(app.join("local")).unwrap();
+    write_exe(&app.join("hello"), "#!/bin/sh\necho ok > helper-ran\n");
+    let up = fixture.command(&["up", "--timeout", "7s", "--json"]).output().unwrap();
+    fixture.ok(&["down"]);
+    assert!(up.status.success(), "{}", String::from_utf8_lossy(&up.stdout));
+    assert_eq!(fs::read_to_string(app.join("helper-ran")).unwrap(), "ok\n");
+}
+
 /// A preset whose readiness check is the supervisor's own (NATS here; CockroachDB and SpiceDB
 /// alike): what depends on it is held back while that check fails, and starts once it passes,
 /// without waiting out the deadline.

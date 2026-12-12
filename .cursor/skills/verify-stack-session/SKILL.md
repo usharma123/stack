@@ -106,6 +106,13 @@ The model was confirmed against these files at `e32c089`. At `5d35a152` (v0.1.28
 
 A known gap, not modeled: dependency readiness. `start_in_order` starts services in waves, checking `prerequisites_ready` before each wave and waiting in `await_readiness` after each wave but the last. `await_readiness` takes a service as ready once `verify_some` checks it and `declared_ready` holds. That is a `ready_cmd` exiting 0 within 5 s (`run_ready_cmd`); else a `ready_port` accepting connections (for any preset since a28fc681); else Postgres and Redis count as ready on their protocol verification alone, with no declared readiness; else, for another preset with neither, the check the supervisor runs for it, which reports the service `starting` until it passes (1fbb88e7). The model has one service and no dependencies (see "outside" above), so it says nothing about the order of starts or what a dependent sees at its start.
 
+`up_within` checks the service environment before stopping a previous generation.
+`restart_within` and `with_stopped` require installed releases before stopping a live
+service. These early failures leave the old session and processes alone. The CLI holds
+leases through startup and refreshes them after setup before dropping the old set.
+Lease handoff to the supervisor is outside the model. The native preset regressions
+check the process IDs after failed preflight and the lease during restart.
+
 For native presets, `up_within` holds leases on installed tools through `start_in_order`. Before recovery and data claiming, it refuses to start when the only data is in the previous runtime’s directory. This refusal leaves the launch record unchanged.
 
 If any covered function changes, recheck the action table, the bounds, `expected.tsv` and the Rust list. Move the sync commit forward only after confirming that the model describes the new code and rerunning the check. Use `/maintain-formal-verification-skill` to reconcile intervening changes. If a config is intended to change, update its row in `expected.tsv` and say why in the commit.
