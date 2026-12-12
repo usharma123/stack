@@ -135,7 +135,7 @@ pub(crate) fn compile_checked(opts: &Options, native: &Native, preflight: Prefli
     project::check_secondary_collisions(&stack)?;
     project::check_single_instance_presets(&stack)?;
     let artifacts = artifact_specs(&mut stack, &layers, &override_artifacts)?;
-    let requests = requests(&stack, &artifacts, opts.mode)?;
+    let wanted = requests(&stack, artifacts, opts.mode)?;
 
     let current = match &previous {
         Previous::Current(l) => Some(l),
@@ -145,12 +145,11 @@ pub(crate) fn compile_checked(opts: &Options, native: &Native, preflight: Prefli
     // A frozen command uses the lock it just checked. Only a writing, unlocked
     // compile needs to resolve a second candidate or compare canonical forms.
     let mut new_lock = if opts.mode == Mode::Frozen {
-        check_locked(current.expect("a frozen compile has a version 4 lock"), &locked, &requests, &policy, host)?;
+        check_locked(current.expect("a frozen compile has a version 4 lock"), &locked, &wanted, &stack, &policy, host)?;
         None
     } else if !opts.write {
         None
     } else {
-        let wanted: Vec<Wanted> = requests.iter().map(|r| r.wanted.clone()).collect();
         let mut s = Session::new(native.fetch);
         let update = opts.mode == Mode::Update;
         let migrated = match &previous {
@@ -158,7 +157,7 @@ pub(crate) fn compile_checked(opts: &Options, native: &Native, preflight: Prefli
             _ => None,
         };
         let existing = current.or(migrated.as_ref());
-        let refreshed = resolve::refresh(&mut s, existing, &wanted, &policy.platforms, if update { &Update::All } else { &Update::None }).map_err(resolve_failed)?;
+        let refreshed = resolve::refresh(&mut s, existing, &wanted, &policy.platforms, if update { &Update::All } else { &Update::None }).map_err(|e| resolve_failed(e, &stack))?;
         for u in &refreshed.unsupported {
             warnings.push(format!("{} has no build for {}: {}", u.name, u.platform, u.reason));
         }
@@ -179,7 +178,7 @@ pub(crate) fn compile_checked(opts: &Options, native: &Native, preflight: Prefli
         lock.written_by = if lock_changed { Some(crate::lock::writer()) } else { current.and_then(|c| c.written_by.clone()) };
     }
     let selected = if opts.mode == Mode::Frozen { current } else { new_lock.as_ref() };
-    let versions = versions(&requests, selected, &previous);
+    let versions = versions(&wanted, &stack, selected, &previous);
     if opts.write && opts.mode != Mode::Frozen {
         warnings.extend(relocked_warnings(&versions, &previous));
     }
@@ -445,10 +444,12 @@ fn artifact_specs(stack: &mut Composed, layers: &[(String, IndexMap<String, Opti
     Ok(out)
 }
 
-/// One tool or preset service request and where the stack defines it.
-struct Requested {
-    wanted: Wanted,
-    origin: String,
+fn origin<'a>(request: &Wanted, stack: &'a Composed) -> &'a str {
+    if request.service.is_some() {
+        &stack.services[&request.name].origin
+    } else {
+        &stack.tools[&request.name].origin
+    }
 }
 
 /// The catalog tool a preset runs on the native runtime; an unknown preset has none. The
@@ -501,33 +502,57 @@ fn check_preset_version(name: &str, preset: &str, tool: &str, version: &str, ori
     }
 }
 
-/// Every tool, then every preset service, as resolution requests, refusing what the native
-/// runtime cannot honour (see [`crate::tool::check_native`]).
-fn requests(stack: &Composed, artifacts: &BTreeMap<String, ArtifactSpec>, mode: Mode) -> Result<Vec<Requested>> {
-    let mut out = Vec::new();
+/// Keep single errors intact. For several invalid entries, report each fix with
+/// its source while preserving the first error code for existing clients.
+fn check_requests(mut errors: Vec<StackError>) -> Result<()> {
+    match errors.len() {
+        0 => return Ok(()),
+        1 => return Err(errors.pop().unwrap()),
+        _ => {}
+    }
+    let code = errors[0].code;
+    let message = errors.iter().map(|e| e.message.as_str()).collect::<Vec<_>>().join("\n");
+    let details = errors.into_iter().map(|mut e| {
+        let mut detail = e.details.pop().unwrap_or_else(|| json!({}));
+        detail["code"] = json!(e.code);
+        detail["hint"] = json!(e.effective_hint());
+        detail["error"] = json!(e.message);
+        detail
+    }).collect();
+    Err(StackError::new(code, message).hint("fix the listed requests and run `stack compile` again").details(details))
+}
+
+fn requests(stack: &Composed, mut artifacts: BTreeMap<String, ArtifactSpec>, mode: Mode) -> Result<Vec<Wanted>> {
+    let mut out = Vec::with_capacity(stack.tools.len() + stack.services.len());
+    let mut errors = Vec::new();
     for (name, e) in &stack.tools {
-        let artifact = artifacts.get(name);
-        crate::tool::check_native(name, &e.value, &e.origin, artifact.is_some())?;
-        let wanted = match artifact {
-            Some(spec) => Wanted::artifact(name, &e.value.version, spec.clone()),
+        let artifact = artifacts.remove(name);
+        if let Err(error) = crate::tool::check_native(name, &e.value, &e.origin, artifact.is_some()) {
+            errors.push(error);
+            continue;
+        }
+        out.push(match artifact {
+            Some(spec) => Wanted::artifact(name, &e.value.version, spec),
             None => Wanted::tool(name, &e.value.version),
-        };
-        out.push(Requested { wanted, origin: e.origin.clone() });
+        });
     }
     for (name, e) in &stack.services {
         let Some(preset) = e.value.preset.as_deref() else { continue };
-        match preset_tool(preset) {
-            Some(tool) => {
-                let version = e.value.version.clone().unwrap_or_else(|| "latest".into());
-                check_preset_version(name, preset, tool, &version, &e.origin)?;
-                out.push(Requested { wanted: Wanted::service(name, tool, &version), origin: e.origin.clone() });
+        let Some(tool) = preset_tool(preset) else {
+            if mode == Mode::Frozen {
+                errors.push(StackError::new("unlocked_service", format!("services.{name} uses unsupported preset {preset:?}; locked mode cannot establish its tool or version"))
+                    .with_detail(json!({ "service": name, "origin": e.origin, "preset": preset })));
             }
-            None if mode == Mode::Frozen => {
-                return Err(StackError::new("unlocked_service", format!("services.{name} uses unsupported preset {preset:?}; locked mode cannot establish its tool or version")));
-            }
-            None => {}
+            continue;
+        };
+        let version = e.value.version.as_deref().unwrap_or("latest");
+        if let Err(error) = check_preset_version(name, preset, tool, version, &e.origin) {
+            errors.push(error);
+            continue;
         }
+        out.push(Wanted::service(name, tool, version));
     }
+    check_requests(errors)?;
     Ok(out)
 }
 
@@ -545,10 +570,16 @@ fn preset_warnings(stack: &Composed) -> Vec<String> {
 
 // ---- resolving ----
 
-fn resolve_failed(e: resolve::Error) -> StackError {
-    StackError::new("resolve_failed", format!("{e}; stack.lock was not changed"))
-        .hint("fix the tool name or version, or check network access to the tool's release source")
-        .with_detail(json!({ "error": e.to_string() }))
+fn resolve_failed(e: resolve::Error, stack: &Composed) -> StackError {
+    let error = StackError::new("resolve_failed", format!("{e}; stack.lock was not changed"))
+        .hint("fix the tool name or version, or check network access to the tool's release source");
+    let resolve::Error::Several(failures) = e else {
+        return error.with_detail(json!({ "error": e.to_string() }));
+    };
+    error.details(failures.into_iter().map(|(w, why)| {
+        let key = if w.service.is_some() { "service" } else { "tool" };
+        json!({ (key): w.name, "requested": w.requested, "origin": origin(&w, stack), "error": why })
+    }).collect())
 }
 
 /// The pins of `old` (version 1 to 3) as version 4 pins: each tool and service whose request is
@@ -750,7 +781,7 @@ fn check_required(lock: &Lock, policy: &Policy) -> Result<()> {
 
 /// A locked operation's checks of `lock` against the composed requests and the bundles this
 /// compile fetched at their pins, from the lock alone.
-fn check_locked(lock: &Lock, bundles: &[v4::Bundle], requests: &[Requested], policy: &Policy, host: &Host) -> Result<()> {
+fn check_locked(lock: &Lock, bundles: &[v4::Bundle], wanted: &[Wanted], stack: &Composed, policy: &Policy, host: &Host) -> Result<()> {
     let mut theirs: Vec<&v4::Bundle> = lock.bundles.iter().collect();
     let mut ours: Vec<&v4::Bundle> = bundles.iter().collect();
     theirs.sort_by(|a, b| a.source.cmp(&b.source));
@@ -758,20 +789,18 @@ fn check_locked(lock: &Lock, bundles: &[v4::Bundle], requests: &[Requested], pol
     if theirs != ours {
         return Err(StackError::new("lock_outdated", "stack.toml and stack.lock disagree about bundles").hint("run `stack compile` and commit stack.lock"));
     }
-    let wanted: Vec<Wanted> = requests.iter().map(|r| r.wanted.clone()).collect();
-    let steps = resolve::steps(Some(lock), &wanted, &policy.platforms, &Update::None).map_err(|e| StackError::new("lock_invalid", e.to_string()))?;
+    let steps = resolve::steps(Some(lock), wanted, &policy.platforms, &Update::None).map_err(|e| StackError::new("lock_invalid", e.to_string()))?;
     let mut stale = Vec::new();
     let mut not_locked = Vec::new();
     let mut unlocked = Vec::new();
     // Pins this machine installs from; with no key to name for it, none can be checked.
     let mut on_host: Vec<Pin> = Vec::new();
     let undetermined = host.undetermined().is_some();
-    for (r, step) in requests.iter().zip(steps) {
-        let w = &r.wanted;
+    for (w, step) in wanted.iter().zip(steps) {
         let rows = if w.service.is_some() { &lock.services } else { &lock.tools };
         let pin = match step {
             Step::Resolve => {
-                stale.push(json!({ "name": w.name, "requested": w.requested, "origin": r.origin, "locked": rows.iter().find(|p| p.name == w.name).map(|p| &p.requested) }));
+                stale.push(json!({ "name": w.name, "requested": w.requested, "origin": origin(w, stack), "locked": rows.iter().find(|p| p.name == w.name).map(|p| &p.requested) }));
                 continue;
             }
             Step::Extend(_, missing) => {
@@ -786,7 +815,7 @@ fn check_locked(lock: &Lock, bundles: &[v4::Bundle], requests: &[Requested], pol
         }
         let mut platforms = if policy.required() { needed(&pin, &policy.platforms) } else { Vec::new() };
         if undetermined {
-            on_host.push(pin.clone());
+            on_host.push(pin.as_ref().clone());
         } else {
             platforms.push(host_key(&pin, host));
         }
@@ -831,11 +860,10 @@ fn check_locked(lock: &Lock, bundles: &[v4::Bundle], requests: &[Requested], pol
 
 /// Each request with the exact release the lock pins (its request, for `system` and `path:`),
 /// and the release it moved from when that changed.
-fn versions(requests: &[Requested], lock: Option<&Lock>, previous: &Previous) -> Vec<VersionReport> {
+fn versions(requests: &[Wanted], stack: &Composed, lock: Option<&Lock>, previous: &Previous) -> Vec<VersionReport> {
     requests
         .iter()
-        .map(|r| {
-            let w = &r.wanted;
+        .map(|w| {
             let find = |pins: &[Pin]| pins.iter().find(|p| p.name == w.name).map(|p| p.resolved.clone());
             let pinned = lock.and_then(|l| {
                 let rows = if w.service.is_some() { &l.services } else { &l.tools };
@@ -854,7 +882,7 @@ fn versions(requests: &[Requested], lock: Option<&Lock>, previous: &Previous) ->
                 options: ToolOptions::new(),
                 moved_from: before.filter(|b| !b.is_empty() && pinned.as_ref().is_some_and(|p| p != b)),
                 resolved: pinned,
-                origin: r.origin.clone(),
+                origin: origin(w, stack).to_owned(),
             }
         })
         .collect()

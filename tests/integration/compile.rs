@@ -768,13 +768,14 @@ fn failed_resolution_changes_nothing_and_reports_every_request() {
     sb.pin(&root, &[tool("python", "3.13")]);
     sb.compile(&root, Mode::UseLock).unwrap();
     let pinned = lock_text(&root);
-    fs::write(root.join("stack.toml"), stack_toml("[tools]\npython = \"3.99\"\nnosuchtool = \"1\"\n")).unwrap();
+    fs::write(root.join("stack.toml"), stack_toml("[tools]\npython = \"3.99\"\nnosuchtool = \"1\"\njq = \"ref:main\"\n")).unwrap();
     let err = sb.compile(&root, Mode::UseLock).unwrap_err();
-    // A tool outside Stack's catalog is refused before anything resolves; a release the catalog
-    // lacks failing resolution is covered by
-    // runtime::compile::tests::a_release_the_catalog_cannot_provide_fails_the_migration_and_keeps_the_file.
+    // Local errors come first. No release lookup for python until both are fixed.
     assert_eq!(err.code, "tool_unsupported", "{err:?}");
-    assert!(err.message.contains("tools.nosuchtool"), "{err:?}");
+    assert_eq!(err.details.len(), 2);
+    assert_eq!(err.details[0]["tool"], "nosuchtool");
+    assert_eq!(err.details[1]["tool"], "jq");
+    assert!(err.message.contains("tools.nosuchtool") && err.message.contains("tools.jq"), "{err:?}");
     assert_eq!(lock_text(&root), pinned);
 }
 

@@ -389,6 +389,34 @@ fn local_tools_are_pinned_without_a_request() {
 }
 
 #[test]
+fn compile_reports_independent_release_failures_from_one_catalog_snapshot() {
+    let c = Checkout::new(JQ_ONLY);
+    c.run(Mode::UseLock, true, &Recorded::load(), &linux()).unwrap();
+    let before = c.lock();
+    fs::write(c.root.join("stack.toml"), "[tools]\npostgres='16'\n[services.db]\npreset='postgres'\nversion='17.6'\n").unwrap();
+    let fetch = Recorded::load();
+    let error = c.run(Mode::UseLock, true, &fetch, &linux()).unwrap_err();
+    assert_eq!(error.code, "resolve_failed", "{error:?}");
+    assert_eq!(error.details.len(), 2, "{error:?}");
+    assert_eq!(error.details[0]["tool"], "postgres");
+    assert_eq!(error.details[1]["service"], "db");
+    assert_eq!(error.details[1]["requested"], "17.6");
+    assert!(error.message.contains("postgres") && error.message.contains("services.db"), "{error}");
+    assert_eq!(fetch.log.borrow().len(), 1, "reuse the release index");
+    assert_eq!(c.lock(), before);
+}
+
+#[test]
+fn a_transport_failure_stops_catalog_requests() {
+    let c = Checkout::new("[tools]\npython='3.13'\nnode='24'\n");
+    let offline = Recorded::offline();
+    let error = c.run(Mode::UseLock, true, &offline, &linux()).unwrap_err();
+    assert_eq!(error.code, "resolve_failed", "{error:?}");
+    assert_eq!(offline.log.borrow().len(), 1);
+    assert!(!c.root.join(LOCK_FILE).exists());
+}
+
+#[test]
 fn what_the_native_runtime_cannot_honour_is_refused_before_resolving() {
     let offline = Recorded::offline();
     for (manifest, code) in [

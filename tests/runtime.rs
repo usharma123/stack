@@ -1868,6 +1868,43 @@ fn libpq_never_reaches_a_listener_through_a_withheld_postgres_endpoint() {
 }
 
 #[test]
+fn cli_and_mcp_report_each_rejected_request_before_fetching_or_writing() {
+    let fixture = Fixture::new();
+    let app = fixture.dir.path().join("app");
+    let lock = fs::read(app.join("stack.lock")).unwrap();
+    fs::write(app.join("stack.toml"), r#"
+[tools]
+python = "3.13"
+missing = "1"
+jq = "ref:main"
+[services.cache]
+preset = "redis"
+version = "6"
+"#).unwrap();
+    let cli = json_result(&fixture.command(&["compile", "--json"]).output().unwrap());
+    let mcp = fixture.mcp(&[("stack_compile", json!({}))], &[]);
+    let error = &cli["error"];
+    assert_eq!(error, &mcp[0]["structuredContent"]["error"], "{mcp:?}");
+    assert_eq!(error["code"], "tool_unsupported");
+    let details = error["details"].as_array().unwrap();
+    assert_eq!(details.len(), 3, "{error}");
+    assert_eq!(details[0]["tool"], "missing");
+    assert_eq!(details[1]["code"], "invalid_tool");
+    assert_eq!(details[2]["service"], "cache");
+    assert_eq!(details[2]["accepted"], json!(["latest", "7", "8"]));
+    for item in details {
+        assert_eq!(item["origin"], "project");
+        assert!(item["hint"].is_string() && item["error"].is_string());
+    }
+    let human = fixture.command(&["compile"]).output().unwrap();
+    let message = String::from_utf8(human.stderr).unwrap();
+    for name in ["tools.missing", "tools.jq", "services.cache"] {
+        assert!(message.contains(name), "{message}");
+    }
+    assert_eq!(fs::read(app.join("stack.lock")).unwrap(), lock);
+}
+
+#[test]
 fn mcp_rejects_malformed_arguments_before_any_work() {
     let fixture = Fixture::with_bundle("[bundle]\nname='test'\n[tasks.t]\nrun='true'\n");
     let root = fixture.dir.path();

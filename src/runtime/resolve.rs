@@ -14,6 +14,7 @@
 
 use crate::runtime::catalog::{self, generic, version::Spec, ChecksumError, Digest, Plan, Planned, Recipe};
 use crate::runtime::lock::{Artifact, ArtifactSpec, Kind, Lock, Pin, Target};
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
@@ -53,6 +54,8 @@ pub(crate) enum Error {
     Version { tool: String, requested: String, why: String },
     /// The request itself is wrong.
     Invalid(String),
+    /// Independent requests that failed during the same refresh, in manifest order.
+    Several(Vec<(Wanted, String)>),
 }
 
 impl Error {
@@ -78,6 +81,16 @@ impl std::fmt::Display for Error {
             Error::Upstream { url, why } => write!(f, "{url}: {why}"),
             Error::Version { tool, requested, why } => write!(f, "{tool} {requested}: {why}"),
             Error::Invalid(why) => f.write_str(why),
+            Error::Several(failures) => {
+                for (i, (w, why)) in failures.iter().enumerate() {
+                    if i > 0 {
+                        writeln!(f)?;
+                    }
+                    let section = if w.service.is_some() { "services" } else { "tools" };
+                    write!(f, "{section}.{}: {why}", w.name)?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -315,13 +328,13 @@ pub(crate) fn resolve(s: &mut Session, wanted: &Wanted, platforms: &[String]) ->
 }
 
 /// Adds `missing` platforms to `pin`, at its resolved version (and tag).
-fn extend(s: &mut Session, wanted: &Wanted, pin: &Pin, missing: &[String]) -> Result<Resolved, Error> {
+fn extend(s: &mut Session, wanted: &Wanted, pin: Pin, missing: &[String]) -> Result<Resolved, Error> {
     let source = match wanted.recipe()? {
         // A pinned version is exact whatever its component count, and keeps its build.
         Some(recipe) => Source::Catalog(recipe, recipe.pinned(&pin.resolved, pin.tag.as_deref(), s)?),
         None => Source::Generic { version: pin.resolved.clone(), tag: pin.tag.clone() },
     };
-    complete(s, wanted, source, missing, pin.platforms.clone(), pin.targets.clone())
+    complete(s, wanted, source, missing, pin.platforms, pin.targets)
 }
 
 enum Source {
@@ -448,26 +461,26 @@ impl Update {
 
 /// What [`refresh`] does with one request.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Step {
+pub(crate) enum Step<'a> {
     /// The existing row answers it and was resolved for every platform (whether or not each has
     /// a build): kept as it is, with platforms no longer locked dropped.
-    Keep(Pin),
+    Keep(Cow<'a, Pin>),
     /// The existing row answers it but was never resolved for these platforms: kept, with them
     /// added at the pinned version.
-    Extend(Pin, Vec<String>),
+    Extend(Cow<'a, Pin>, Vec<String>),
     /// No row answers it, or it is being updated.
     Resolve,
 }
 
 /// What [`refresh`] will do with each of `wanted`, from the lock alone.
-pub(crate) fn steps(existing: Option<&Lock>, wanted: &[Wanted], platforms: &[String], update: &Update) -> Result<Vec<Step>, Error> {
+pub(crate) fn steps<'a>(existing: Option<&'a Lock>, wanted: &[Wanted], platforms: &[String], update: &Update) -> Result<Vec<Step<'a>>, Error> {
     if let Update::Only(names) = update {
         if let Some(stray) = names.iter().find(|n| !wanted.iter().any(|w| &w.name == *n)) {
             return Err(Error::Invalid(format!("nothing named {stray} is requested, so it cannot be updated")));
         }
     }
     let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(wanted.len());
     for w in wanted {
         if !seen.insert((w.service.is_some(), w.name.as_str())) {
             return Err(Error::Invalid(format!("{} is requested twice", w.name)));
@@ -477,9 +490,13 @@ pub(crate) fn steps(existing: Option<&Lock>, wanted: &[Wanted], platforms: &[Str
         let step = match pin {
             Some(pin) if !update.includes(&w.name) && w.answered_by(pin) => {
                 let needed = w.lock_platforms(platforms)?;
-                let mut kept = pin.clone();
-                kept.targets.retain(|t| needed.contains(&t.platform));
-                kept.platforms.retain(|p| needed.contains(p));
+                // Frozen plans borrow the artifact rows unless the policy drops a platform.
+                let mut kept = Cow::Borrowed(pin);
+                if pin.platforms.iter().any(|p| !needed.contains(p)) {
+                    let trimmed = kept.to_mut();
+                    trimmed.targets.retain(|t| needed.contains(&t.platform));
+                    trimmed.platforms.retain(|p| needed.contains(p));
+                }
                 let missing: Vec<String> = needed.into_iter().filter(|p| !kept.platforms.contains(p)).collect();
                 if missing.is_empty() {
                     Step::Keep(kept)
@@ -513,25 +530,35 @@ pub(crate) fn refresh(s: &mut Session, existing: Option<&Lock>, wanted: &[Wanted
         services: Vec::new(),
     };
     let mut unsupported = Vec::new();
+    let mut failures = Vec::new();
     for (w, step) in wanted.iter().zip(plan) {
-        let pin = match step {
-            Step::Keep(pin) => pin,
-            Step::Extend(pin, missing) => {
-                let r = extend(s, w, &pin, &missing)?;
-                unsupported.extend(r.unsupported);
-                r.pin
-            }
-            Step::Resolve => {
-                let r = resolve(s, w, platforms)?;
-                unsupported.extend(r.unsupported);
-                r.pin
-            }
+        let result = match step {
+            Step::Keep(pin) => Ok(Resolved { pin: pin.into_owned(), unsupported: Vec::new() }),
+            Step::Extend(pin, missing) => extend(s, w, pin.into_owned(), &missing),
+            Step::Resolve => resolve(s, w, platforms),
         };
-        if w.service.is_some() {
-            lock.services.push(pin);
-        } else {
-            lock.tools.push(pin);
+        match result {
+            Ok(row) => {
+                unsupported.extend(row.unsupported);
+                let rows = if w.service.is_some() { &mut lock.services } else { &mut lock.tools };
+                rows.push(row.pin);
+            }
+            Err(error) => {
+                // A bad version says nothing about the next request. Stop on transport,
+                // integrity or upstream errors instead of making more calls to a failing host.
+                let independent = matches!(error, Error::Version { .. } | Error::Invalid(_) | Error::NotFound { .. });
+                failures.push((w, error));
+                if !independent || crate::process::expired() {
+                    break;
+                }
+            }
         }
+    }
+    if failures.len() == 1 {
+        return Err(failures.pop().unwrap().1);
+    }
+    if !failures.is_empty() {
+        return Err(Error::Several(failures.into_iter().map(|(w, e)| (w.clone(), e.to_string())).collect()));
     }
     crate::runtime::lock::validate(&lock).map_err(|e| Error::Invalid(e.0))?;
     Ok(Refreshed { lock, unsupported })
