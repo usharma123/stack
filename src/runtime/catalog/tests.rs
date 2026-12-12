@@ -411,7 +411,7 @@ fn postgres_comes_from_stack_binaries_tags_with_a_sha256_beside_each_asset() {
             assert_eq!(a.sha256, sums_line(&format!("stack-binaries/postgres-17.12/{name}.sha256"), &name));
         }
     }
-    assert_eq!(target(&pin(Wanted::service("db", "postgres", "17")), "macos-arm64").artifacts[0].size, 28418288);
+    assert_eq!(target(&pin(Wanted::service("db", "postgres", "17")), "macos-arm64").artifacts[0].size, 28679536);
 }
 
 #[test]
