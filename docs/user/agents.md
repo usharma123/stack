@@ -45,7 +45,7 @@ its project (`project: true`), is unaffected, as is the CLI's `stack down --labe
 |---|---|
 | `stack_status` | Checks every service now and renews the lease. Start here |
 | `stack_up` | Compiles if needed, installs, starts and verifies services |
-| `stack_run` | Runs a `[tasks.<name>]` once every service checks out |
+| `stack_run` | Runs a `[tasks.<name>]` once the services it declares check out |
 | `stack_exec` | Runs any other command (an argv list) with the stack's tools and env |
 | `stack_restart` | Restarts services after you edit code they loaded |
 | `stack_logs` | Shows recent output of one service, or of every service; `grep`, `ignore_case` and `since` filter it; `cursor` (from a previous result, `""` to begin) returns only newer output, each line once with `timestamps` |
@@ -390,7 +390,8 @@ refused, not split. `null` counts as omitted.
 
 `stack_exec` takes `secrets: ["KEY"]` to grant named fnox secrets to one command. A name that
 is not an upper-case variable name is `invalid_secret`, as `--secret` reports it on the CLI. `stack_run`
-grants the task's declared `secrets`. Granted values show up as `[redacted:KEY]` in captured
+grants the task's declared `secrets`, and requires the services its `services` list declares
+(every service when it is omitted, none for `[]`); it takes no `require` of its own. Granted values show up as `[redacted:KEY]` in captured
 output. A grant controls what Stack injects. It does not limit what the command can read on
 its own. See [secrets](secrets.md).
 

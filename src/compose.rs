@@ -376,12 +376,18 @@ fn validate_service_dependencies(out: &Composed) -> Result<()> {
 fn validate_tasks(out: &Composed) -> Result<()> {
     for (name, task) in &out.tasks {
         crate::runtime::task::check_body(name, &task.origin, &task.value.run)?;
-        for service in &task.value.services {
+        for service in task.value.services.iter().flatten() {
             if !out.services.contains_key(service) {
+                let known: Vec<&str> = out.services.keys().map(String::as_str).collect();
                 return Err(StackError::new(
                     "unknown_service",
                     format!("task '{name}' ({}) requires service '{service}', which no layer defines", task.origin),
-                ));
+                )
+                .hint(if known.is_empty() {
+                    "this stack defines no services; use services = [] if this task needs none".to_string()
+                } else {
+                    format!("services: {}", known.join(", "))
+                }));
             }
         }
     }

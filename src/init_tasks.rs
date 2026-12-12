@@ -94,7 +94,8 @@ pub fn validate(stack: &Composed) -> Result<()> {
                     detail,
                 ));
             };
-            if !def.value.services.is_empty() && !def.value.services.contains(service) {
+            // Omitted, the task requires every service, this one included.
+            if def.value.services.as_ref().is_some_and(|services| !services.contains(service)) {
                 return Err(invalid(
                     format!(
                         "task '{task}' ({}) is an init task of service '{service}' but its `services` list does not include it",

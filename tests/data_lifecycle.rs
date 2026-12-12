@@ -412,6 +412,16 @@ fn init_lists_are_validated_composed_and_shown_with_their_origin() {
     assert_eq!(e["error"]["code"], "init_invalid", "{e}");
     assert!(e["error"]["hint"].as_str().unwrap().contains("add \"db\" to [tasks.m] services"), "{e}");
 
+    // An init task that requires nothing would run without the service it initializes; one
+    // that omits `services` requires every service, this one included.
+    let none = "[services.db]\npreset = 'postgres'\ninit = ['m']\n[tasks.m]\nrun = 'true'\nservices = []\n";
+    fs::write(f.repo().join("stack.toml"), none).unwrap();
+    let e = f.json(&f.repo(), &["inspect"]);
+    assert_eq!(e["error"]["code"], "init_invalid", "{e}");
+    fs::write(f.repo().join("stack.toml"), "[services.db]\npreset = 'postgres'\ninit = ['m']\n[tasks.m]\nrun = 'true'\n").unwrap();
+    let inspect = f.ok(&f.repo(), &["inspect"]);
+    assert!(inspect["stack"]["tasks"]["m"]["value"].get("services").is_none(), "{inspect}");
+
     // A bundle declares a service with its init; the project adds nothing but an init-only
     // table for another service, and must override to change the bundle's list.
     fs::create_dir(f.dir.path().join("bundle")).unwrap();

@@ -405,7 +405,7 @@ fn verify_some(
             Err((code, reason)) => {
                 check.reason = Some(reason);
                 check.reason_code = Some(code);
-                check.withheld = binding_vars(name, service, port, env, &inherited);
+                check.withheld = binding_vars(name, service, port, &secondary_ports(report, name, service), env, &inherited);
             }
         }
         check
@@ -639,12 +639,36 @@ pub fn which_in(path: Option<&str>, bin: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// Variables that point a command at this service: its preset's and name's variables, whether
-/// set by the provider or inherited from the caller, and provider values naming its port.
+/// A preset service's further ports, by role, as the compile reserved them (`<service>.<role>`).
+fn secondary_ports(report: &Report, name: &str, service: &Service) -> supervisor::Secondary {
+    let roles = service.preset.as_deref().map(supervisor::secondary_roles).unwrap_or_default();
+    roles
+        .iter()
+        .filter_map(|role| Some((role.to_string(), *report.secondary_ports.get(&format!("{name}.{role}"))?)))
+        .collect()
+}
+
+/// Whether `value` names `port`: its digits appear in it as a whole number, with no digit
+/// directly before or after them (`:2412/`, `port=2412`, `2412`, never `:24123`).
+fn mentions_port(value: &str, port: u16) -> bool {
+    let digits = port.to_string();
+    let bytes = value.as_bytes();
+    value.match_indices(&digits).any(|(at, _)| {
+        let before = at.checked_sub(1).map(|i| bytes[i]);
+        let after = bytes.get(at + digits.len()).copied();
+        !before.is_some_and(|b| b.is_ascii_digit()) && !after.is_some_and(|b| b.is_ascii_digit())
+    })
+}
+
+/// Variables that point a command at this service, whether set by the provider or inherited
+/// from the caller: its preset's, the names Stack renders for it (spelled as
+/// the renderer (`service_urls`) spells them, its further ports' included), `<NAME>_HOST`, and
+/// provider values naming any port it owns (`port` and `secondary`).
 fn binding_vars(
     name: &str,
     service: &Service,
     port: Option<u16>,
+    secondary: &supervisor::Secondary,
     env: &IndexMap<String, String>,
     inherited: &IndexMap<String, String>,
 ) -> Vec<String> {
@@ -664,18 +688,24 @@ fn binding_vars(
         Some("redis") => vec!["REDIS_URL".into()],
         _ => Vec::new(),
     };
-    let folded = name.to_uppercase().replace('-', "_");
-    vars.push(format!("{folded}_HOST"));
-    vars.push(format!("{folded}_PORT"));
-    vars.push(format!("{folded}_URL"));
-    if let Some(port) = port {
-        let (bare, colon) = (port.to_string(), format!(":{port}"));
-        vars.extend(
-            env.iter()
-                .filter(|(_, v)| **v == bare || v.contains(&colon))
-                .map(|(k, _)| k.clone()),
-        );
+    // The names the renderer gives this service; they do not depend on the port's value.
+    let reserved: IndexMap<String, u16> = secondary.iter().map(|(role, p)| (format!("{name}.{role}"), *p)).collect();
+    let rendered = mise::service_urls(name, service.preset.as_deref(), port.unwrap_or(0), &reserved);
+    vars.extend(rendered.into_iter().map(|(k, _)| k));
+    // `<NAME>_URL`, `<NAME>_PORT` as a service without a preset gets them, preset or not, and
+    // `<NAME>_HOST` with the same spelling.
+    for (key, _) in mise::service_urls(name, None, 0, &IndexMap::new()) {
+        if let Some(base) = key.strip_suffix("_URL") {
+            vars.push(format!("{base}_HOST"));
+        }
+        vars.push(key);
     }
+    // The upper-cased spelling withheld before the renderer's was used. The two differ for a
+    // name such as `straße` (`STRASSE_HOST` here, `STRA_E_HOST` rendered); both stay withheld.
+    let folded = name.to_uppercase().replace('-', "_");
+    vars.extend(["HOST", "PORT", "URL"].map(|suffix| format!("{folded}_{suffix}")));
+    let owned: Vec<u16> = port.into_iter().chain(secondary.values().copied()).collect();
+    vars.extend(env.iter().filter(|(_, v)| owned.iter().any(|p| mentions_port(v, *p))).map(|(k, _)| k.clone()));
     let mut out: Vec<String> = Vec::new();
     for v in vars {
         // libpq falls back to its default host when PGHOST is unset, so it is always poisoned.
@@ -4913,8 +4943,10 @@ pub fn plan_env(ctx: &Ctx) -> Result<ExecPlan> {
     plan(ctx, Target::Command { cmd: &["sh".to_string()], require: &Require::Nothing, grant: &Grant::default(), register: false })
 }
 
-/// A declared task, planned with every service required, whatever its `services` list. Its
-/// body runs as Stack's task runner builds it (see [`crate::runtime::task`]): in `sh` or as a
+/// A declared task, planned with the services its `services` list requires: every service when
+/// the list is omitted, none when it is `[]`, exactly those listed otherwise (a listed service's
+/// `depends_on` is not added). A required service that does not verify refuses the task before
+/// anything is installed; any other unverified service has its endpoints withheld. Its body runs as Stack's task runner builds it (see [`crate::runtime::task`]): in `sh` or as a
 /// shebang script, never through the provider.
 ///
 /// The task is granted exactly the secrets it declares, read from the same compile, under the
@@ -5011,7 +5043,7 @@ fn plan(ctx: &Ctx, target: Target<'_>) -> Result<ExecPlan> {
         }
     };
     timings.mark("compile");
-    let all = Require::All;
+    let task_require;
     let task_grant;
     let task_args: Vec<String>;
     let mut task_program = None;
@@ -5027,8 +5059,12 @@ fn plan(ctx: &Ctx, target: Target<'_>) -> Result<ExecPlan> {
             task_args = command.args;
             task_script = command.script;
             task_grant = Grant { keys: task.value.secrets.clone(), captured };
-            // Every service, whatever the task's `services` lists, as `stack run` promises.
-            (task_args.as_slice(), &all, &task_grant, secrets::Origin::Task(name))
+            task_require = match &task.value.services {
+                None => Require::All,
+                Some(services) if services.is_empty() => Require::Nothing,
+                Some(services) => Require::Only(services.clone()),
+            };
+            (task_args.as_slice(), &task_require, &task_grant, secrets::Origin::Task(name))
         }
     };
     secrets::validate(&grant.keys, &report.stack, origin)?;
@@ -5096,15 +5132,22 @@ fn plan(ctx: &Ctx, target: Target<'_>) -> Result<ExecPlan> {
         .filter(|c| !c.ready && required.contains(&&c.service))
         .map(|c| json!({ "service": c.service, "reason": c.reason }))
         .collect();
+    // Before a task installs anything: a task refused for a required service that is down
+    // installs neither its missing pins nor its `ref:` tools.
+    if !unavailable.is_empty() {
+        return Err(StackError::new(
+            "service_unavailable",
+            format!("{} required service(s) not verified", unavailable.len()),
+        )
+        .hint("run `stack up`, or `stack status` to see why")
+        .details(unavailable));
+    }
     // Under the lock, against what this compile wrote and the stack.lock it validated.
     if let Target::Task { .. } = target {
-        // A `ref:` request is no pin, so nothing above asked about it; `mise run` installed
-        // one that was missing before a task started, and so does Stack, but not for a task
-        // refused below for a service that is down.
+        // A `ref:` request is no pin, so nothing above asked about it; a missing one is
+        // installed before the task starts.
         let mut missing = missing;
-        if unavailable.is_empty() {
-            missing.extend(scratch::not_installed(&ctx.cache, &ref_requests(&report))?);
-        }
+        missing.extend(scratch::not_installed(&ctx.cache, &ref_requests(&report))?);
         if !missing.is_empty() {
             install_task_tools(ctx, &report, &missing)?;
             // A pin's directory joins the provider's PATH only once it is installed, and a
@@ -5113,15 +5156,6 @@ fn plan(ctx: &Ctx, target: Target<'_>) -> Result<ExecPlan> {
             env = provider_env(ctx, &report)?;
             timings.mark("env");
         }
-    }
-
-    if !unavailable.is_empty() {
-        return Err(StackError::new(
-            "service_unavailable",
-            format!("{} required service(s) not verified", unavailable.len()),
-        )
-        .hint("run `stack up`, or `stack status` to see why")
-        .details(unavailable));
     }
 
     // Unsetting is not enough: apps often fall back to a default like localhost:5432, which may
@@ -6647,6 +6681,15 @@ fn digest_of(ctx: &Ctx, report: &Report, with_tasks: bool, normalized: bool) -> 
                 overrides.retain(|o| o["kind"] != "tasks");
             }
         }
+    } else if let Some(Value::Object(tasks)) = stack.get_mut("tasks") {
+        // As Stack 0.1.22 wrote them: an empty `services` was left out.
+        for task in tasks.values_mut() {
+            if let Some(value) = task.get_mut("value").and_then(Value::as_object_mut) {
+                if value.get("services").is_some_and(|s| s.as_array().is_some_and(Vec::is_empty)) {
+                    value.remove("services");
+                }
+            }
+        }
     }
     let mut config =
         json!({ "lock": if normalized { normalized_lock_digest(&ctx.root, &report.stack) } else { lock_digest(&ctx.root) }, "stack": stack, "ports": report.ports });
@@ -6708,10 +6751,12 @@ fn verify_session(
             check.endpoints.clear();
             check.reason = Some(reason);
             check.reason_code = Some(code);
+            let service = &report.stack.services[&check.service].value;
             check.withheld = binding_vars(
                 &check.service,
-                &report.stack.services[&check.service].value,
+                service,
                 check.port,
+                &secondary_ports(report, &check.service, service),
                 env,
                 &inherited_env(),
             );
@@ -6950,6 +6995,55 @@ fn lock_digest(root: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_port_is_mentioned_only_as_a_whole_number() {
+        for value in ["2412", ":2412", "http://h:2412/", "host=h port=2412", "a,2412,b", "x2412"] {
+            assert!(mentions_port(value, 2412), "{value}");
+        }
+        for value in ["24123", "http://h:24123/", "12412", "port=24120", ""] {
+            assert!(!mentions_port(value, 2412), "{value}");
+        }
+    }
+
+    /// A session Stack 0.1.21 or earlier recorded took its digest over the tasks too, and left an empty
+    /// `services` out of a task: a task declaring `services = []` still matches it.
+    #[test]
+    fn a_legacy_digest_with_tasks_spells_an_empty_services_list_as_omitted() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Ctx { root: dir.path().to_path_buf(), cache: dir.path().join("cache"), state: dir.path().join("state") };
+        let report = |services: Option<Vec<String>>| {
+            let mut stack = Composed::default();
+            let task = Task { run: "true".into(), description: None, services, secrets: Vec::new() };
+            stack.tasks.insert("unit".into(), Entry { value: task, origin: "project".into() });
+            Report {
+                bundles: Vec::new(),
+                stack,
+                init: IndexMap::new(),
+                ports: IndexMap::new(),
+                secondary_ports: IndexMap::new(),
+                versions: Vec::new(),
+                identities: IndexMap::new(),
+                lock_changed: false,
+                provider: "test",
+                output: PathBuf::new(),
+                written: false,
+                warnings: Vec::new(),
+                skills: None,
+                provider_skills: None,
+                skills_dir: None,
+                lock: None,
+                artifact_policy: Default::default(),
+                default_ttl_secs: None,
+            }
+        };
+        // What 0.1.22 serialized for `services = []` is what an omitted list serializes as now.
+        let (none, omitted, listed) = (report(Some(Vec::new())), report(None), report(Some(vec!["db".into()])));
+        for normalized in [true, false] {
+            assert_eq!(digest_of(&ctx, &none, true, normalized), digest_of(&ctx, &omitted, true, normalized));
+            assert_ne!(digest_of(&ctx, &listed, true, normalized), digest_of(&ctx, &omitted, true, normalized));
+        }
+    }
 
     fn helper_ran(exit_code: Option<i32>, stdout: &str, stderr: &str, timed_out: bool, stdout_truncated: bool) -> crate::process::Captured {
         crate::process::Captured {
@@ -7833,7 +7927,7 @@ mod tests {
             setup: None,
             init: None,
         };
-        let vars = binding_vars("postgres", &service, Some(41234), &env, &inherited);
+        let vars = binding_vars("postgres", &service, Some(41234), &Default::default(), &env, &inherited);
         for v in [
             "DATABASE_URL",
             "PGPORT",
@@ -7850,8 +7944,14 @@ mod tests {
         }
 
         service.preset = Some("redis".into());
-        let vars = binding_vars("cache", &service, None, &env, &map(&[("CACHE_URL", "x")]));
+        let vars = binding_vars("cache", &service, None, &Default::default(), &env, &map(&[("CACHE_URL", "x")]));
         assert_eq!(vars, ["REDIS_URL", "CACHE_URL"]);
+
+        // Both spellings of a name whose upper case differs from the renderer's.
+        service.preset = None;
+        let set = map(&[("STRASSE_HOST", "127.0.0.1"), ("STRA_E_HOST", "127.0.0.1")]);
+        let vars = binding_vars("straße", &service, None, &Default::default(), &set, &IndexMap::new());
+        assert_eq!(vars, ["STRA_E_HOST", "STRASSE_HOST"]);
     }
 
     #[test]

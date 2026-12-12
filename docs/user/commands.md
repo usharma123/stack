@@ -10,7 +10,7 @@
 | `stack up [--ttl 30m] [--owner-pid N \| ancestor:NAME] [--timeout D] [--reassign-ports] [--no-init \| --reinit S] [--from-snapshot NAME] [--label K=V]...` | Start services, verify them, run pending [init tasks](data.md), record a session |
 | `stack status [--project[=PATH] \| --all] [--label K=V]...` | Verify every service now (exit 1 if any fails in a started checkout) and renew the lease; with a [fleet selection](#fleet-selections), of every matching checkout |
 | `stack restart [service... \| --changed] [--timeout D]` | Restart services (all when none named) and verify again |
-| `stack run [--timeout D] [--up [--ttl D]] <task> [args]` | Run a `[tasks.<name>]` once every service verifies |
+| `stack run [--timeout D] [--up [--ttl D]] <task> [args]` | Run a `[tasks.<name>]` once the services it declares verify |
 | `stack exec [--require S \| --require-all] [--timeout D] [--secret KEY]... [--up [--ttl D]] [--install] -- <cmd>` | Run a command with the stack's tools and env |
 | `stack logs [service...] [--tail N] [--since-start] [--since D] [--grep TEXT [-i]] [--follow \| --project[=PATH] \| --label K=V]` | Show services' recent output (default 100 lines each) |
 | `stack env [--shell bash\|zsh\|fish]` | Print the environment `exec` would give a command, for `eval` |
@@ -483,10 +483,16 @@ neither mark, and `[env]` cannot set it.
 
 ## run
 
-Runs a `[tasks.<name>]` itself, in the project root with the stack's environment. Every service
-must verify first, whatever the task's `services` list says; for a command that should run with
-services down, use `exec`. A task gets the secrets it declares, and installs any missing pinned
-tool before it starts. `unknown_task` lists the tasks the project defines. `--up` and `--ttl`
+Runs a `[tasks.<name>]` itself, in the project root with the stack's environment, once the
+services its `services` list requires verify: every service when the list is omitted, none when
+it is `services = []`, and exactly the listed ones otherwise (a listed service's `depends_on` is
+not added). When a required service does not verify, the task is refused with
+`service_unavailable`, whose `details` name only the required services that failed, and nothing
+is installed or run. Any other service that does not verify is withheld as `exec` withholds it:
+its endpoints carry `unverified.stack.invalid`, it is listed in `STACK_UNVERIFIED` and under
+`unverified`, and a warning names it on stderr. A service that verifies keeps its endpoints,
+listed or not. `--up` still starts the whole stack when it needs it. A task gets the secrets it
+declares, and installs any missing pinned tool before it starts. `unknown_task` lists the tasks the project defines. `--up` and `--ttl`
 work as for [`exec`](#exec).
 
 A body whose first characters are `#!` is a script: Stack writes it to a private file under its

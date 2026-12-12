@@ -216,6 +216,9 @@ fn validate(name: &str, args: &Value) -> Result<serde_json::Map<String, Value>> 
                 _ if name == "stack_run" && key.starts_with("secret") => {
                     "stack_run grants exactly the secrets the task declares: declare them under [tasks.<name>] secrets = [...] in stack.toml, or use stack_exec with secrets".to_string()
                 }
+                _ if name == "stack_run" && (key.starts_with("require") || key == "services") => {
+                    "stack_run requires exactly the services the task declares: list them under [tasks.<name>] services = [...] in stack.toml, or use stack_exec with require".to_string()
+                }
                 Some(near) => format!("did you mean `{near}`? {name} accepts: {}", known.join(", ")),
                 None => format!("{name} accepts: {}", known.join(", ")),
             };
@@ -524,7 +527,7 @@ fn tool_definitions() -> Value {
             &format!("Run argv (no shell) with stack env; unverified endpoints withheld. Use it outside tasks; check exit_code. {EXEC_SESSION}"),
             schema(exec, &["command"])),
         tool("stack_run", annotations("Run task", false, None, false, true),
-            &format!("Run a stack.toml task with declared secrets once services verify. Use it for tests; check exit_code. {EXEC_SESSION}"),
+            &format!("Run a stack.toml task with its secrets once its services verify; unverified endpoints withheld. Use it for tests; check exit_code. {EXEC_SESSION}"),
             schema(run, &["task"])),
         tool("stack_renew", annotations("Renew lease", false, Some(false), true, false),
             "Renew session lease. Use it during idle work.",
@@ -1474,6 +1477,15 @@ mod tests {
             assert!(e.message.contains("cannot be given together"), "{tool}: {}", e.message);
             args.as_object_mut().unwrap().remove("timeout_secs");
             assert!(validate(tool, &args).is_ok(), "{tool}");
+        }
+    }
+
+    #[test]
+    fn stack_run_points_a_requirement_argument_at_the_tasks_services() {
+        for key in ["require", "require_all", "services"] {
+            let e = validate("stack_run", &json!({ "task": "t", key: ["db"] })).unwrap_err();
+            assert_eq!(e.code, "usage", "{key}");
+            assert!(e.hint.as_deref().unwrap().contains("[tasks.<name>] services = [...]"), "{key}: {e:?}");
         }
     }
 
