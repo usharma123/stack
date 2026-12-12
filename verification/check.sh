@@ -6,8 +6,8 @@
 # VERIFY_SKIP_RUST=1 checks only the models; VERIFY_SKIP_MODELS=1 only the Rust regressions (no
 # Java needed), and then every skill named must run its list, and the run ends with each skill's
 # count. CARGO="cargo +1.93.1" picks the toolchain, CARGO_BUILD_JOBS bounds the build and
-# VERIFY_TARGET_DIR moves the build (see verify_rust in lib.sh). VERIFY_TLC_JOBS=4 checks up to
-# four of a skill's configs at once (default 1; see verify_model in lib.sh).
+# VERIFY_TARGET_DIR moves the build (see verify_rust in lib.sh). VERIFY_TLC_JOBS=4 gives a skill
+# four TLC workers across its configs (default 1, see verify_model in lib.sh).
 set -euo pipefail
 root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 skills=("$@")
