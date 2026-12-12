@@ -32,6 +32,7 @@ use crate::project::{self, BundleReport, Options, Report, VersionReport};
 use crate::runtime::catalog;
 use crate::runtime::lock::{self as v4, ArtifactSpec, Coverage, Kind, Lock, Pin};
 use crate::runtime::platform::Host;
+use crate::runtime::preset::Preset;
 use crate::runtime::resolve::{self, Fetch, Session, Step, Update, Wanted};
 use crate::source::{Mode, Source};
 use crate::tool::ToolOptions;
@@ -132,7 +133,7 @@ pub(crate) fn compile_checked(opts: &Options, native: &Native, preflight: Prefli
     crate::compose::literal_env(&mut stack, &opts.root)?;
     project::reserved_env(&stack)?;
     let probed = project::probed_services(&stack)?;
-    project::check_secondary_collisions(&stack)?;
+    let wanted_secondary = project::secondary_keys(&stack)?;
     project::check_single_instance_presets(&stack)?;
     let artifacts = artifact_specs(&mut stack, &layers, &override_artifacts)?;
     let wanted = requests(&stack, artifacts, opts.mode)?;
@@ -191,7 +192,7 @@ pub(crate) fn compile_checked(opts: &Options, native: &Native, preflight: Prefli
     let mut ignore_warning = None;
     let (ports, identities) = if opts.write {
         let mut requests: Vec<Request> = stack.services.iter().map(|(name, e)| Request { service: name.clone(), fixed: e.value.fixed_port() }).collect();
-        requests.extend(project::secondary_keys(&stack).into_iter().map(|service| Request { service, fixed: None }));
+        requests.extend(wanted_secondary.iter().map(|service| Request { service: service.clone(), fixed: None }));
         // Every step that can fail comes before the lock is written, so a failed compile leaves
         // stack.lock as it was.
         let text = match (lock_changed, &new_lock) {
@@ -212,7 +213,6 @@ pub(crate) fn compile_checked(opts: &Options, native: &Native, preflight: Prefli
         identities.retain(|service, _| probed.contains(service));
         (ports::lookup(&opts.state, &opts.root)?, identities)
     };
-    let wanted_secondary = project::secondary_keys(&stack);
     let (secondary_ports, ports): (IndexMap<String, u16>, IndexMap<String, u16>) =
         ports.into_iter().filter(|(k, _)| stack.services.contains_key(k) || wanted_secondary.contains(k)).partition(|(k, _)| wanted_secondary.contains(k));
 
@@ -452,19 +452,6 @@ fn origin<'a>(request: &Wanted, stack: &'a Composed) -> &'a str {
     }
 }
 
-/// The catalog tool a preset runs on the native runtime; an unknown preset has none. The
-/// `redis` preset runs Valkey.
-fn preset_tool(preset: &str) -> Option<&'static str> {
-    match preset {
-        "cockroachdb" => Some("cockroach"),
-        "nats" => Some("nats-server"),
-        "postgres" => Some("postgres"),
-        "redis" => Some("valkey"),
-        "spicedb" => Some("spicedb"),
-        _ => None,
-    }
-}
-
 /// The versions the `redis` preset accepts, all meaning Valkey 8.1.x.
 const REDIS_VERSIONS: [&str; 3] = ["latest", "7", "8"];
 
@@ -486,16 +473,17 @@ fn check_redis_version(name: &str, version: &str, origin: &str) -> Result<()> {
 /// A preset service's version, checked the same way by every mode (compile, `--update`,
 /// `--locked`, `inspect`) before anything is resolved: a version request at all, and for the
 /// presets Stack builds itself, one of the forms those builds answer.
-fn check_preset_version(name: &str, preset: &str, tool: &str, version: &str, origin: &str) -> Result<()> {
-    if preset == "redis" {
+fn check_preset_version(name: &str, preset: Preset, version: &str, origin: &str) -> Result<()> {
+    if preset == Preset::Redis {
         return check_redis_version(name, version, origin);
     }
     let refused = |why: String| {
+        let preset = preset.name();
         StackError::new("version_unavailable", format!("services.{name} ({origin}): version = {version:?} is not available: {why}"))
             .hint(format!("use a version the {preset} preset accepts, as the message says, or omit version"))
             .with_detail(json!({ "service": name, "origin": origin, "preset": preset, "requested": version }))
     };
-    catalog::find(tool).expect("a preset has a catalog recipe").check_request(version).map_err(refused)
+    preset.recipe().check_request(version).map_err(refused)
 }
 
 /// Keep single errors intact. For several invalid entries, report each fix with
@@ -534,7 +522,7 @@ fn requests(stack: &Composed, mut artifacts: BTreeMap<String, ArtifactSpec>, mod
     }
     for (name, e) in &stack.services {
         let Some(preset) = e.value.preset.as_deref() else { continue };
-        let Some(tool) = preset_tool(preset) else {
+        let Some(preset) = Preset::find(preset) else {
             if mode == Mode::Frozen {
                 errors.push(StackError::new("unlocked_service", format!("services.{name} uses unsupported preset {preset:?}; locked mode cannot establish its tool or version"))
                     .with_detail(json!({ "service": name, "origin": e.origin, "preset": preset })));
@@ -542,11 +530,11 @@ fn requests(stack: &Composed, mut artifacts: BTreeMap<String, ArtifactSpec>, mod
             continue;
         };
         let version = e.value.version.as_deref().unwrap_or("latest");
-        if let Err(error) = check_preset_version(name, preset, tool, version, &e.origin) {
+        if let Err(error) = check_preset_version(name, preset, version, &e.origin) {
             errors.push(error);
             continue;
         }
-        out.push(Wanted::service(name, tool, version));
+        out.push(Wanted::service(name, preset.recipe().name(), version));
     }
     check_requests(errors)?;
     Ok(out)
@@ -557,9 +545,9 @@ fn preset_warnings(stack: &Composed) -> Vec<String> {
         .services
         .iter()
         .filter_map(|(name, e)| Some((name, e, e.value.preset.as_deref()?)))
-        .filter(|(_, _, preset)| !project::KNOWN_PRESETS.contains(preset))
+        .filter(|(_, _, preset)| Preset::find(preset).is_none())
         .map(|(name, e, preset)| {
-            format!("services.{name} ({}) uses preset '{preset}', which Stack does not know (known: {}); `stack up` will fail to start it", e.origin, project::KNOWN_PRESETS.join(", "))
+            format!("services.{name} ({}) uses preset '{preset}', which Stack does not know (known: {}); `stack up` will fail to start it", e.origin, Preset::names())
         })
         .collect()
 }

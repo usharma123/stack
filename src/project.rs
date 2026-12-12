@@ -5,9 +5,10 @@ use crate::compose::{Composed, Entry};
 use crate::error::{io_error, Result, StackError};
 use crate::lock;
 use crate::manifest::Service;
+use crate::runtime::preset::Preset;
 use crate::source::Mode;
 use crate::tool::ToolOptions;
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -214,10 +215,6 @@ pub fn inspect_mode(root: &Path) -> Mode {
     }
 }
 
-/// Presets Stack's supervisor runs (`stack __preset`, see [`crate::supervisor::main_preset`]).
-/// Another name only warns here; `stack up` fails on it.
-pub(crate) const KNOWN_PRESETS: &[&str] = &["cockroachdb", "nats", "postgres", "redis", "spicedb"];
-
 pub fn default_cache_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("STACK_CACHE_DIR") {
         return PathBuf::from(dir);
@@ -287,12 +284,13 @@ pub(crate) fn probed_services(stack: &Composed) -> Result<Vec<String>> {
     Ok(seen.into_values().cloned().collect())
 }
 
-/// Secondary ports are reserved under `<service>.<role>` (see [`secondary_keys`]); reject any
-/// service whose name collides with one so port reservations and lookups stay unambiguous.
-pub(crate) fn check_secondary_collisions(stack: &Composed) -> Result<()> {
+/// Plan each reserved `<service>.<role>` once, rejecting collisions with service names.
+pub(crate) fn secondary_keys(stack: &Composed) -> Result<IndexSet<String>> {
+    let mut keys = IndexSet::new();
     for (name, e) in &stack.services {
         let Some(preset) = e.value.preset.as_deref() else { continue };
-        for role in crate::supervisor::secondary_roles(preset) {
+        let Some(known) = Preset::find(preset) else { continue };
+        for (role, _) in known.roles() {
             let key = format!("{name}.{role}");
             if let Some(other) = stack.services.get(&key) {
                 return Err(StackError::new(
@@ -304,21 +302,23 @@ pub(crate) fn check_secondary_collisions(stack: &Composed) -> Result<()> {
                 )
                 .hint(format!("rename service '{key}' or '{name}' so neither matches '<service>.<role>'")));
             }
+            keys.insert(key);
         }
     }
-    Ok(())
+    Ok(keys)
 }
 
 /// Presets every service of which exports the same connection variables, through which Stack
 /// also verifies it is reaching that service's own server. With two in one stack only one
 /// service's values reach the app, and the other can never verify.
-const SINGLE_INSTANCE_PRESETS: [(&str, &str); 2] = [("postgres", "DATABASE_URL and PG*"), ("redis", "REDIS_URL")];
+const SINGLE_INSTANCE_PRESETS: [(Preset, &str); 2] = [(Preset::Postgres, "DATABASE_URL and PG*"), (Preset::Redis, "REDIS_URL")];
 
 /// At most one service per [`SINGLE_INSTANCE_PRESETS`] preset in the composed stack, whichever
 /// layers define them: refused at compile, before any port is reserved or service started,
 /// instead of `up` failing for one of them.
 pub(crate) fn check_single_instance_presets(stack: &Composed) -> Result<()> {
     for (preset, vars) in SINGLE_INSTANCE_PRESETS {
+        let preset = preset.name();
         let services: Vec<(&String, &Entry<Service>)> =
             stack.services.iter().filter(|(_, e)| e.value.preset.as_deref() == Some(preset)).collect();
         if services.len() < 2 {
@@ -345,17 +345,6 @@ pub(crate) fn check_single_instance_presets(stack: &Composed) -> Result<()> {
         ));
     }
     Ok(())
-}
-
-/// `<service>.<role>` for each further port the stack's presets need (see
-/// [`crate::supervisor::secondary_roles`]).
-pub(crate) fn secondary_keys(stack: &Composed) -> Vec<String> {
-    stack
-        .services
-        .iter()
-        .filter_map(|(name, e)| Some((name, e.value.preset.as_deref()?)))
-        .flat_map(|(name, preset)| crate::supervisor::secondary_roles(preset).iter().map(move |role| format!("{name}.{role}")))
-        .collect()
 }
 
 pub(crate) fn write_if_changed(path: &Path, contents: &str) -> Result<()> {

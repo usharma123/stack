@@ -24,6 +24,7 @@
 use crate::compose::Composed;
 use crate::error::{Result, StackError};
 use crate::runtime::lock::{Kind, Lock, Pin, Target};
+use crate::runtime::preset::Preset;
 use crate::runtime::store;
 use indexmap::IndexMap;
 use std::collections::{BTreeMap, HashSet};
@@ -266,23 +267,16 @@ pub(crate) fn exact_release(tool: &str, version: &str) -> bool {
     numeric.split('.').take(components).filter(|part| part.starts_with(|c: char| c.is_ascii_digit())).count() == components
 }
 
-/// Resolve a preset's reserved `<service>.<role>` ports for both launch and reporting.
-pub(crate) fn secondary_ports(name: &str, preset: &str, ports: &IndexMap<String, u16>) -> crate::supervisor::Secondary {
-    crate::supervisor::secondary_roles(preset)
-        .iter()
-        .filter_map(|role| Some((role.to_string(), *ports.get(&format!("{name}.{role}"))?)))
-        .collect()
-}
-
 /// The connection variables of one service on `port`: a preset's exports (see
-/// [`crate::supervisor::preset_exports`]), else `<NAME>_URL` and `<NAME>_PORT` (nothing for a
+/// [`Preset::exports`]), else `<NAME>_URL` and `<NAME>_PORT` (nothing for a
 /// name whose variable would start with a digit). `ports` holds the preset's further ports, as
 /// `<service>.<role>`.
 pub fn service_urls(name: &str, preset: Option<&str>, port: u16, ports: &IndexMap<String, u16>) -> Vec<(String, String)> {
     match preset {
         Some(preset) => {
-            let secondary = secondary_ports(name, preset, ports);
-            crate::supervisor::preset_exports(preset, port, &secondary).into_iter().map(|(k, v)| (k.to_string(), v)).collect()
+            let Some(preset) = Preset::find(preset) else { return Vec::new() };
+            let secondary = preset.ports(name, ports);
+            preset.exports(port, &secondary).into_iter().map(|(k, v)| (k.to_string(), v)).collect()
         }
         None if !name.starts_with(|c: char| c.is_ascii_digit()) => {
             let base: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' }).collect();

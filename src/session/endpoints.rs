@@ -1,7 +1,8 @@
 //! Connection variables exposed by a verified service or withheld from a command.
 
 use crate::manifest::Service;
-use crate::runtime::env::{secondary_ports, service_urls};
+use crate::runtime::env::service_urls;
+use crate::runtime::preset::Preset;
 use indexmap::IndexMap;
 use percent_encoding::{percent_decode_str, percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use std::borrow::Cow;
@@ -61,7 +62,7 @@ pub(super) fn binding_vars(
     // name such as `straße` (`STRASSE_HOST` here, `STRA_E_HOST` rendered); both stay withheld.
     let folded = name.to_uppercase().replace('-', "_");
     vars.extend(["HOST", "PORT", "URL"].map(|suffix| format!("{folded}_{suffix}")));
-    let secondary = preset.map(|p| secondary_ports(name, p, reservations)).unwrap_or_default();
+    let secondary = preset.and_then(Preset::find).map(|p| p.ports(name, reservations)).unwrap_or_default();
     let owned: Vec<_> = port.iter().chain(secondary.values()).map(u16::to_string).collect();
     vars.extend(env.iter().filter(|(_, v)| owned.iter().any(|p| mentions_port(v, p))).map(|(k, _)| k.clone()));
     let mut out: Vec<String> = Vec::new();

@@ -40,6 +40,7 @@
 
 use crate::error::{io_error, Result, StackError};
 use crate::procinfo;
+use crate::runtime::preset::{Preset, Secondary, SPICEDB_KEY};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -2928,118 +2929,22 @@ fn spawn_probe(command: &str, env: &IndexMap<String, String>, cwd: &Path) -> std
 
 // ---- presets -------------------------------------------------------------------------------
 
-/// What Stack runs for each service preset (as the presets Stack 0.1.x used did, so data they
-/// initialised keeps working): the server, its readiness check, the signal that stops it, and
-/// whether it keeps data.
-pub struct Preset {
-    pub name: &'static str,
-    /// Its server binary, found on the service's PATH.
-    pub server: &'static str,
-    pub stop_signal: i32,
-    pub keeps_data: bool,
-}
-
-pub fn preset(name: &str) -> Option<Preset> {
-    let (server, stop_signal, keeps_data) = match name {
-        "postgres" => ("postgres", libc::SIGINT, true),
-        "redis" => ("redis-server", libc::SIGTERM, true),
-        "cockroachdb" => ("cockroach", libc::SIGTERM, true),
-        "nats" => ("nats-server", libc::SIGTERM, true),
-        "spicedb" => ("spicedb", libc::SIGTERM, true),
-        _ => return None,
-    };
-    let name = match name {
-        "postgres" => "postgres",
-        "redis" => "redis",
-        "cockroachdb" => "cockroachdb",
-        "nats" => "nats",
-        _ => "spicedb",
-    };
-    Some(Preset { name, server, stop_signal, keeps_data })
-}
-
-/// The ports the 0.1.x presets fixed besides the service's own, by role, which Stack now reserves
-/// per checkout (as `<service>.<role>`, see [`secondary_roles`]); these are only the defaults
-/// for a service whose reservation is missing.
-fn default_secondary(role: &str) -> u16 {
-    match role {
-        "http" => 8080,
-        "monitor" => 8222,
-        "spicedb_http" => 8443,
-        _ => 9090,
-    }
-}
-
-const SPICEDB_KEY: &str = "stack-dev-key";
-
-/// The further ports a preset listens on besides its own, by role: each is reserved per
-/// checkout, so two checkouts can run the preset at once and a readiness check reaches the
-/// checkout's own server.
-pub fn secondary_roles(preset: &str) -> &'static [&'static str] {
-    match preset {
-        "cockroachdb" => &["http"],
-        "nats" => &["monitor"],
-        "spicedb" => &["http", "metrics"],
-        _ => &[],
-    }
-}
-
-/// A preset service's further ports, by role.
-pub type Secondary = IndexMap<String, u16>;
-
-fn role(secondary: &Secondary, preset: &str, role: &str) -> u16 {
-    secondary.get(role).copied().unwrap_or_else(|| default_secondary(if preset == "spicedb" && role == "http" { "spicedb_http" } else { role }))
-}
-
-/// The connection variables a preset exports for its ports, as the 0.1.x presets did. A project's
-/// own `[env]` value for one of them wins.
-pub fn preset_exports(preset: &str, port: u16, secondary: &Secondary) -> Vec<(&'static str, String)> {
-    let r = |name: &str| role(secondary, preset, name);
-    match preset {
-        "postgres" => vec![
-            ("DATABASE_URL", format!("postgresql://postgres@127.0.0.1:{port}/postgres")),
-            ("PGDATABASE", "postgres".into()),
-            ("PGHOST", "127.0.0.1".into()),
-            ("PGPORT", port.to_string()),
-            ("PGUSER", "postgres".into()),
-        ],
-        "redis" => vec![("REDIS_URL", format!("redis://127.0.0.1:{port}"))],
-        "cockroachdb" => vec![
-            ("COCKROACH_HOST", format!("127.0.0.1:{port}")),
-            ("COCKROACH_URL", format!("postgresql://root@127.0.0.1:{port}/defaultdb?sslmode=disable")),
-            ("CRDB_HTTP_PORT", r("http").to_string()),
-        ],
-        "nats" => vec![
-            ("NATS_URL", format!("nats://127.0.0.1:{port}")),
-            ("NATS_MONITOR_PORT", r("monitor").to_string()),
-            ("NATS_MONITORING_URL", format!("http://127.0.0.1:{}", r("monitor"))),
-        ],
-        "spicedb" => vec![
-            ("SPICEDB_ENDPOINT", format!("127.0.0.1:{port}")),
-            ("SPICEDB_HTTP_PORT", r("http").to_string()),
-            ("SPICEDB_METRICS_PORT", r("metrics").to_string()),
-            ("SPICEDB_PRESHARED_KEY", SPICEDB_KEY.into()),
-        ],
-        _ => Vec::new(),
-    }
-}
-
 /// How the supervisor tells a preset's server is ready. Postgres and Redis: their port, since
 /// Stack then verifies each through its protocol; the others: the check the 0.1.x presets ran,
 /// against this checkout's own ports. NATS's and SpiceDB's `curl -fsS` of their health
 /// endpoint is this executable's [`HTTP_PROBE`] mode, so no `curl` is needed; it stays a
 /// command run as a probe, so the spec keeps its layout and the check its bound.
-pub fn preset_ready(preset: &str, port: u16, secondary: &Secondary) -> Result<Ready> {
-    let r = |name: &str| role(secondary, preset, name);
+pub(crate) fn preset_ready(preset: Preset, port: u16, secondary: &Secondary) -> Result<Ready> {
+    let r = |name: &str| preset.port(secondary, name);
     let healthz = |port: u16| -> Result<Ready> {
         let exe = std::env::current_exe().map_err(|e| StackError::new("start_failed", format!("cannot find the stack executable: {e}")))?;
         Ok(Ready::Command { command: http_probe_command(&exe, port, "/healthz") })
     };
     Ok(match preset {
-        "cockroachdb" => Ready::Command { command: format!("cockroach sql --insecure --host=127.0.0.1:{port} -e 'SELECT 1'") },
-        "nats" => healthz(r("monitor"))?,
-        "spicedb" => healthz(r("http"))?,
-        _ => Ready::Port { port },
+        Preset::CockroachDb => Ready::Command { command: format!("cockroach sql --insecure --host=127.0.0.1:{port} -e 'SELECT 1'") },
+        Preset::Nats => healthz(r("monitor"))?,
+        Preset::SpiceDb => healthz(r("http"))?,
+        Preset::Postgres | Preset::Redis => Ready::Port { port },
     })
 }
 
@@ -3116,23 +3021,23 @@ pub fn main_http_probe(args: &[std::ffi::OsString]) -> i32 {
 }
 
 /// The server's arguments for `data_dir` and its ports, as the 0.1.x presets ran it.
-fn server_args(preset: &str, data_dir: &str, port: u16, secondary: &Secondary) -> Vec<String> {
+fn server_args(preset: Preset, data_dir: &str, port: u16, secondary: &Secondary) -> Vec<String> {
     let s = |v: &[&str]| v.iter().map(|a| a.to_string()).collect::<Vec<_>>();
-    let r = |name: &str| role(secondary, preset, name);
+    let r = |name: &str| preset.port(secondary, name);
     let port_s = port.to_string();
     match preset {
         // `-k ""`: no Unix socket, only TCP on loopback.
-        "postgres" => s(&["-D", data_dir, "-p", &port_s, "-h", "127.0.0.1", "-k", ""]),
-        "redis" => s(&["--bind", "127.0.0.1", "--port", &port_s, "--dir", data_dir, "--appendonly", "yes"]),
-        "cockroachdb" => vec![
+        Preset::Postgres => s(&["-D", data_dir, "-p", &port_s, "-h", "127.0.0.1", "-k", ""]),
+        Preset::Redis => s(&["--bind", "127.0.0.1", "--port", &port_s, "--dir", data_dir, "--appendonly", "yes"]),
+        Preset::CockroachDb => vec![
             "start-single-node".into(),
             "--insecure".into(),
             format!("--store={data_dir}"),
             format!("--listen-addr=127.0.0.1:{port}"),
             format!("--http-addr=127.0.0.1:{}", r("http")),
         ],
-        "nats" => s(&["--addr", "127.0.0.1", "--port", &port_s, "--http_port", &r("monitor").to_string(), "--jetstream", "--store_dir", data_dir]),
-        _ => vec![
+        Preset::Nats => s(&["--addr", "127.0.0.1", "--port", &port_s, "--http_port", &r("monitor").to_string(), "--jetstream", "--store_dir", data_dir]),
+        Preset::SpiceDb => vec![
             "serve".into(),
             "--grpc-addr".into(),
             format!("127.0.0.1:{port}"),
@@ -3149,20 +3054,26 @@ fn server_args(preset: &str, data_dir: &str, port: u16, secondary: &Secondary) -
     }
 }
 
+/// The executable selected for a preset in this process.
+pub(crate) struct Server {
+    pub preset: Preset,
+    pub binary: PathBuf,
+}
+
 /// The version of the preset's server first on PATH, from its version output
 /// (`postgres (PostgreSQL) 17.12`, `Redis server v=8.10.3`, `Valkey server v=8.1.12`,
 /// `Build Tag: v25.4.20`, `nats-server: v2.15.3`, `spicedb v1.57.1`), and whether that output
 /// names Valkey (the redis preset's server in the native runtime).
-fn server_version(p: &Preset) -> std::result::Result<(String, bool), String> {
-    let args: &[&str] = match p.name {
-        "cockroachdb" | "spicedb" => &["version"],
+fn server_version(p: &Server) -> std::result::Result<(String, bool), String> {
+    let args: &[&str] = match p.preset {
+        Preset::CockroachDb | Preset::SpiceDb => &["version"],
         _ => &["--version"],
     };
     // Bounded by this thread's deadline and cancellation, which only a warm has (see `WARM_ARG`).
-    let out = crate::process::output(std::process::Command::new(p.server).args(args))
-        .map_err(|e| format!("cannot run {}: {e}", p.server))?;
+    let out = crate::process::output(std::process::Command::new(&p.binary).args(args))
+        .map_err(|e| format!("cannot run {}: {e}", p.binary.display()))?;
     let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
-    let version = parse_version(&text).ok_or_else(|| format!("cannot read a version from `{} {}`: {:?}", p.server, args.join(" "), text.trim()))?;
+    let version = parse_version(&text).ok_or_else(|| format!("cannot read a version from `{} {}`: {:?}", p.binary.display(), args.join(" "), text.trim()))?;
     Ok((version, is_valkey(&text)))
 }
 
@@ -3191,17 +3102,17 @@ pub fn parse_major(text: &str) -> Option<String> {
 /// on PATH; for the redis preset run by Valkey, `redis:valkey-<major>`, so data Redis wrote is
 /// never taken for Valkey's. A server whose version is not exactly the pinned one is an error
 /// (see [`init_data`]).
-fn preset_marker(p: &Preset, pinned: Option<&str>) -> std::result::Result<String, String> {
+fn preset_marker(p: &Server, pinned: Option<&str>) -> std::result::Result<String, String> {
     let (version, valkey) = server_version(p)?;
     if let Some(pinned) = pinned.filter(|v| parse_version(v).as_deref() == Some(*v)) {
         if version != pinned {
             return Err(format!(
                 "the {} this service found is version {version}, but stack.lock pins {pinned}: the pinned release is not first on the service's PATH, so another release was found. Run `stack install`, then `stack up`",
-                p.server
+                p.binary.display()
             ));
         }
     }
-    Ok(marker_for(p.name, &version, valkey))
+    Ok(marker_for(p.preset.name(), &version, valkey))
 }
 
 /// The marker of preset `name`'s data for a server of `version` (Valkey's when `valkey`).
@@ -3235,7 +3146,7 @@ fn written_by_redis(data_dir: &Path, stored: &str, marker: &str) -> Option<Strin
 /// The version is read from either marker file ([`read_version_marker`]) and a fresh one written
 /// to [`STACK_VERSION_FILE`]. Redis data refused by Valkey (see [`written_by_redis`]) is left as
 /// it is.
-pub fn init_data(p: &Preset, data_dir: &Path, pinned: Option<&str>, templates: Option<&Path>) -> std::result::Result<(), String> {
+pub(crate) fn init_data(p: &Server, data_dir: &Path, pinned: Option<&str>, templates: Option<&Path>) -> std::result::Result<(), String> {
     let marker = preset_marker(p, pinned)?;
     let fresh = match fs::read_dir(data_dir) {
         Ok(mut entries) => entries.next().is_none(),
@@ -3246,14 +3157,14 @@ pub fn init_data(p: &Preset, data_dir: &Path, pinned: Option<&str>, templates: O
         return match read_version_marker(data_dir)? {
             Some(stored) if stored == marker => Ok(()),
             Some(stored) => Err(written_by_redis(data_dir, &stored, &marker).unwrap_or_else(|| {
-                format!("incompatible {} data in {} (stored {stored}, current {marker}); migrate or reset it explicitly", p.name, data_dir.display())
+                format!("incompatible {} data in {} (stored {stored}, current {marker}); migrate or reset it explicitly", p.preset.name(), data_dir.display())
             })),
             None => Err(format!("data in {} was not initialized completely; inspect it and migrate or reset it explicitly", data_dir.display())),
         };
     }
     let parent = data_dir.parent().ok_or_else(|| format!("{} has no parent directory", data_dir.display()))?;
     fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
-    if p.name != "postgres" {
+    if p.preset != Preset::Postgres {
         use std::os::unix::fs::DirBuilderExt;
         fs::DirBuilder::new().recursive(true).mode(0o700).create(data_dir).map_err(|e| format!("cannot create {}: {e}", data_dir.display()))?;
         return fs::write(data_dir.join(STACK_VERSION_FILE), &marker).map_err(|e| format!("cannot write {}: {e}", data_dir.display()));
@@ -3322,7 +3233,7 @@ pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
         let Ok(port) = port.parse::<u16>() else { return usage() };
         secondary.insert(role.to_string(), port);
     }
-    let Some(p) = preset_name.to_str().and_then(preset) else {
+    let Some(preset) = preset_name.to_str().and_then(Preset::find) else {
         eprintln!("stack: unknown preset {preset_name:?}");
         return 2;
     };
@@ -3330,16 +3241,17 @@ pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
         eprintln!("stack: invalid port {port:?}");
         return 2;
     };
-    let p = match bin.as_deref() {
-        None => p,
-        Some(bin) => match from_entry(p, bin, std::env::var_os("PATH").as_deref()) {
-            Ok(p) => p,
+    let binary = match bin.as_deref() {
+        None => PathBuf::from(preset.server()),
+        Some(bin) => match from_entry(preset, bin, std::env::var_os("PATH").as_deref()) {
+            Ok(path) => path,
             Err(e) => {
                 eprintln!("stack: {e}");
                 return 1;
             }
         },
     };
+    let p = Server { preset, binary };
     if let Some((budget, parent)) = warm {
         return warm_template(&p, pinned, templates.as_deref(), budget, parent);
     }
@@ -3348,8 +3260,8 @@ pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
         eprintln!("stack: {e}");
         return 1;
     }
-    let err = std::process::Command::new(p.server).args(server_args(p.name, &dir.to_string_lossy(), port, &secondary)).exec();
-    eprintln!("stack: cannot run {}: {err}", p.server);
+    let err = std::process::Command::new(&p.binary).args(server_args(p.preset, &dir.to_string_lossy(), port, &secondary)).exec();
+    eprintln!("stack: cannot run {}: {err}", p.binary.display());
     127
 }
 
@@ -3360,29 +3272,20 @@ pub const TEMPLATES_ARG: &str = "templates=";
 /// are run from and nowhere else (see [`from_entry`]).
 pub const BIN_ARG: &str = "bin=";
 
-/// The programs a preset runs besides its server: Postgres's `initdb`, found beside it.
-fn helpers(preset: &str) -> &'static [&'static str] {
-    match preset {
-        "postgres" => &["initdb"],
-        _ => &[],
-    }
-}
-
-/// `p` running its server from the store entry directory `bin` by absolute path, once `bin`
-/// holds the server and each of its [`helpers`], and is first on `path` (the service's `PATH`,
-/// where a helper is looked up, so it is found there and nowhere else). A program missing from
-/// the entry is refused, naming the entry and the file: nothing is looked up elsewhere.
-fn from_entry(p: Preset, bin: &Path, path: Option<&std::ffi::OsStr>) -> std::result::Result<Preset, String> {
+/// `bin` must contain the server and its helpers, and lead the service's PATH so a
+/// missing program cannot fall through to a different installation.
+fn from_entry(preset: Preset, bin: &Path, path: Option<&std::ffi::OsStr>) -> std::result::Result<PathBuf, String> {
     if !bin.is_absolute() {
         return Err(format!("{BIN_ARG}{} is not an absolute directory", bin.display()));
     }
-    for program in std::iter::once(p.server).chain(helpers(p.name).iter().copied()) {
+    let helper = (preset == Preset::Postgres).then_some("initdb");
+    for program in std::iter::once(preset.server()).chain(helper) {
         let file = bin.join(program);
         if !fs::metadata(&file).is_ok_and(|m| m.is_file()) {
             return Err(format!(
                 "the store entry {} has no bin/{program}, which the {} preset runs, so the service was not started; run `stack install` (an entry that still lacks it is not a build Stack can run)",
                 bin.parent().unwrap_or(bin).display(),
-                p.name
+                preset.name()
             ));
         }
         // A file without an execute bit is not found by a lookup on `path`, which would go on
@@ -3391,7 +3294,7 @@ fn from_entry(p: Preset, bin: &Path, path: Option<&std::ffi::OsStr>) -> std::res
             return Err(format!(
                 "bin/{program} in the store entry {} is not executable, so the {} preset cannot run it and the service was not started; run `stack install` (an entry that still has it so is not a build Stack can run)",
                 bin.parent().unwrap_or(bin).display(),
-                p.name
+                preset.name()
             ));
         }
     }
@@ -3399,10 +3302,9 @@ fn from_entry(p: Preset, bin: &Path, path: Option<&std::ffi::OsStr>) -> std::res
     if first.as_deref() != Some(bin) {
         return Err(format!("the service's PATH does not start with {}, the store entry it runs; run `stack up` again", bin.display()));
     }
-    // This process execs the server soon after: the name lives as long as it needs to.
-    let server: &'static str = Box::leak(bin.join(p.server).to_string_lossy().into_owned().into_boxed_str());
-    Ok(Preset { server, ..p })
+    Ok(bin.join(preset.server()))
 }
+
 // TEMPORARY: removed in 0.3.0, once no supervisor spec Stack 0.1.x wrote can still be run.
 /// What Stack 0.1.x appended to a preset's argv on its native runtime, when a fresh data
 /// directory could record its version in either file. [`STACK_VERSION_FILE`] is now the only
@@ -3442,8 +3344,8 @@ fn parse_warm(value: &str) -> std::result::Result<(Duration, libc::pid_t), Strin
 }
 
 /// `stack __preset postgres ... warm=<ms>,<pid>`: see [`WARM_ARG`].
-fn warm_template(p: &Preset, pinned: Option<&str>, templates: Option<&Path>, budget: Duration, parent: libc::pid_t) -> i32 {
-    let Some(templates) = templates.filter(|_| p.name == "postgres") else {
+fn warm_template(p: &Server, pinned: Option<&str>, templates: Option<&Path>, budget: Duration, parent: libc::pid_t) -> i32 {
+    let Some(templates) = templates.filter(|_| p.preset == Preset::Postgres) else {
         eprintln!("stack: {WARM_ARG} builds a Postgres template and needs {TEMPLATES_ARG}<dir>");
         return 2;
     };

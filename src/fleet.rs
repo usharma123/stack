@@ -483,12 +483,8 @@ fn endpoint(manifest: Option<&ProjectManifest>, name: &str, data_dir: Option<&st
     }
 }
 
-/// A preset's connection URL on `port`, as the preset exports it (its `*_URL`, else its
-/// `*_ENDPOINT`); `None` for a preset Stack does not know.
 fn preset_endpoint(preset: &str, port: u16) -> Option<String> {
-    let exports = crate::supervisor::preset_exports(preset, port, &crate::supervisor::Secondary::new());
-    let by_suffix = |suffix: &str| exports.iter().find(|(k, _)| k.ends_with(suffix)).map(|(_, v)| v.clone());
-    by_suffix("_URL").or_else(|| by_suffix("_ENDPOINT"))
+    Some(crate::runtime::preset::Preset::find(preset)?.endpoint(port).1)
 }
 
 /// The session index: each readable record. A file another command removes between listing and

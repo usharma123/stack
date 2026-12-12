@@ -607,48 +607,40 @@ fn a_preset_helper_without_an_execute_bit_is_refused() {
         fs::set_permissions(bin.join(program), fs::Permissions::from_mode(mode)).unwrap();
     }
     let path = std::env::join_paths([bin.clone(), PathBuf::from("/usr/bin")]).unwrap();
-    let refused = from_entry(preset("postgres").unwrap(), &bin, Some(&path)).map(|p| p.server).unwrap_err();
+    let refused = from_entry(Preset::Postgres, &bin, Some(&path)).unwrap_err();
     assert!(refused.contains("bin/initdb") && refused.contains("is not executable"), "{refused}");
     fs::set_permissions(bin.join("initdb"), fs::Permissions::from_mode(0o755)).unwrap();
-    assert_eq!(from_entry(preset("postgres").unwrap(), &bin, Some(&path)).map(|p| p.server).unwrap(), bin.join("postgres").to_str().unwrap());
+    assert_eq!(from_entry(Preset::Postgres, &bin, Some(&path)).unwrap(), bin.join("postgres"));
 }
 
 #[test]
 fn presets_export_what_the_0_1_presets_exported() {
     let none = Secondary::new();
-    let pg: IndexMap<_, _> = preset_exports("postgres", 25085, &none).into_iter().collect();
+    let pg: IndexMap<_, _> = Preset::Postgres.exports(25085, &none).into_iter().collect();
     assert_eq!(pg["DATABASE_URL"], "postgresql://postgres@127.0.0.1:25085/postgres");
     assert_eq!((pg["PGHOST"].as_str(), pg["PGPORT"].as_str(), pg["PGUSER"].as_str()), ("127.0.0.1", "25085", "postgres"));
-    assert_eq!(preset_exports("redis", 25282, &none), vec![("REDIS_URL", "redis://127.0.0.1:25282".to_string())]);
-    assert!(preset_exports("custom", 1, &none).is_empty());
-    assert_eq!(preset_ready("redis", 9, &none).unwrap(), Ready::Port { port: 9 });
-    assert!(matches!(preset_ready("nats", 9, &none).unwrap(), Ready::Command { .. }));
-    assert_eq!(server_args("postgres", "/d", 5, &none), vec!["-D", "/d", "-p", "5", "-h", "127.0.0.1", "-k", ""]);
+    assert_eq!(Preset::Redis.exports(25282, &none), vec![("REDIS_URL", "redis://127.0.0.1:25282".to_string())]);
+    assert!(crate::runtime::env::service_urls("svc", Some("custom"), 1, &none).is_empty());
+    assert_eq!(preset_ready(Preset::Redis, 9, &none).unwrap(), Ready::Port { port: 9 });
+    assert!(matches!(preset_ready(Preset::Nats, 9, &none).unwrap(), Ready::Command { .. }));
+    assert_eq!(server_args(Preset::Postgres, "/d", 5, &none), vec!["-D", "/d", "-p", "5", "-h", "127.0.0.1", "-k", ""]);
     // The further ports are the checkout's own.
     let own: Secondary = [("monitor".to_string(), 21001), ("http".to_string(), 21002), ("metrics".to_string(), 21003)].into_iter().collect();
     let exe = std::env::current_exe().unwrap();
     let probe = |port: u16| Ready::Command { command: http_probe_command(&exe, port, "/healthz") };
-    assert_eq!(preset_ready("nats", 9, &own).unwrap(), probe(21001));
-    assert_eq!(preset_ready("spicedb", 9, &own).unwrap(), probe(21002));
-    assert!(server_args("nats", "/d", 9, &own).contains(&"21001".to_string()));
-    let spice = server_args("spicedb", "/d", 9, &own);
+    assert_eq!(preset_ready(Preset::Nats, 9, &own).unwrap(), probe(21001));
+    assert_eq!(preset_ready(Preset::SpiceDb, 9, &own).unwrap(), probe(21002));
+    assert!(server_args(Preset::Nats, "/d", 9, &own).contains(&"21001".to_string()));
+    let spice = server_args(Preset::SpiceDb, "/d", 9, &own);
     assert!(spice.contains(&"127.0.0.1:21002".to_string()) && spice.contains(&"127.0.0.1:21003".to_string()), "{spice:?}");
-    assert!(server_args("cockroachdb", "/d", 9, &own).contains(&"--http-addr=127.0.0.1:21002".to_string()));
-    assert!(preset_exports("nats", 9, &own).contains(&("NATS_MONITORING_URL", "http://127.0.0.1:21001".to_string())));
+    assert!(server_args(Preset::CockroachDb, "/d", 9, &own).contains(&"--http-addr=127.0.0.1:21002".to_string()));
+    assert!(Preset::Nats.exports(9, &own).contains(&("NATS_MONITORING_URL", "http://127.0.0.1:21001".to_string())));
 }
 
 #[test]
 fn existing_data_is_kept_only_for_the_same_major_version() {
     let root = tempfile::tempdir().unwrap();
-    // A preset whose "server" is a script printing a version.
-    let bin = root.path().join("bin");
-    fs::create_dir_all(&bin).unwrap();
-    let script = bin.join("nats-server");
-    fs::write(&script, "#!/bin/sh\necho 'nats-server: v2.15.3'\n").unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-    let p = Preset { name: "nats", server: "placeholder", stop_signal: libc::SIGTERM, keeps_data: true };
-    let p = Preset { server: Box::leak(script.to_string_lossy().into_owned().into_boxed_str()), ..p };
+    let p = fake_server(&root.path().join("bin"), "nats", "nats-server", "nats-server: v2.15.3");
     let data = root.path().join("data/nats");
     let e = init_data(&p, &data, Some("3.0.1"), None).unwrap_err();
     assert!(e.contains("is version 2.15.3, but stack.lock pins 3.0.1") && !e.contains(VERSION_FILE), "{e}");
@@ -669,14 +661,13 @@ fn existing_data_is_kept_only_for_the_same_major_version() {
 }
 
 /// The preset `name` with a "server" that prints `version_output`, in `dir`.
-fn fake_server(dir: &Path, name: &'static str, server: &str, version_output: &str) -> Preset {
+fn fake_server(dir: &Path, name: &str, server: &str, version_output: &str) -> Server {
     use std::os::unix::fs::PermissionsExt;
     fs::create_dir_all(dir).unwrap();
     let script = dir.join(server);
     fs::write(&script, format!("#!/bin/sh\necho '{version_output}'\n")).unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-    let p = preset(name).unwrap();
-    Preset { server: Box::leak(script.to_string_lossy().into_owned().into_boxed_str()), ..p }
+    Server { preset: Preset::find(name).unwrap(), binary: script }
 }
 
 /// What is in `dir` with each file's contents (a directory's are empty), to show nothing

@@ -1356,7 +1356,7 @@ fn existing_postgres_data_is_never_touched() {
     let script = tmp.path().join("postgres");
     fs::write(&script, "#!/bin/sh\necho 'postgres (PostgreSQL) 17.12'\n").unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-    let p = crate::supervisor::Preset { name: "postgres", server: Box::leak(script.to_string_lossy().into_owned().into_boxed_str()), stop_signal: libc::SIGINT, keeps_data: true };
+    let p = crate::supervisor::Server { preset: crate::runtime::preset::Preset::Postgres, binary: script };
     let root = tmp.path().join("templates");
     let data = tmp.path().join("data");
     fs::create_dir_all(&data).unwrap();

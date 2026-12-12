@@ -1,5 +1,6 @@
 //! `stack init`: a starting `stack.toml`, so a new project need not be written from the docs.
 
+use crate::runtime::preset::Preset;
 use crate::error::{io_error, Result, StackError};
 use crate::manifest::PROJECT_FILE;
 use serde::Serialize;
@@ -32,9 +33,6 @@ pub struct DetectedItem {
     /// The file, relative to the project directory.
     pub source: String,
 }
-
-/// Presets `--service` accepts, as `NAME`, `NAME=PRESET` or either with `@VERSION`.
-const PRESETS: &[&str] = &["postgres", "redis", "cockroachdb", "nats", "spicedb"];
 
 /// Write `root/stack.toml` with `tools` (`NAME` or `NAME=VERSION`, `latest` when no version is
 /// given) and preset `services` (`NAME[=PRESET][@VERSION]`). The file is parsed back as a
@@ -96,8 +94,8 @@ pub fn init(root: &Path, tools: &[String], services: &[String], detect: bool) ->
         };
         let (name, preset) = named.split_once('=').unwrap_or((named, named));
         let (name, preset) = (name.trim(), preset.trim());
-        if !PRESETS.contains(&preset) {
-            return Err(usage("--service", spec, format!("presets are {}; write a service with its own `run` in stack.toml", PRESETS.join(", "))));
+        if Preset::find(preset).is_none() {
+            return Err(usage("--service", spec, format!("presets are {}; write a service with its own `run` in stack.toml", Preset::names())));
         }
         if name.is_empty() || version.is_some_and(str::is_empty) {
             return Err(usage("--service", spec, "needs a name, and a version after `@` when one is given".into()));
@@ -301,7 +299,7 @@ pub fn detect(root: &Path) -> Vec<DetectedItem> {
                 Value::Table(t) => t.get("version").and_then(Value::as_str),
                 _ => None,
             };
-            if let (Some(name), Some(version)) = (tool_name(name).filter(|n| !PRESETS.contains(&n.as_str())), version.and_then(pin)) {
+            if let (Some(name), Some(version)) = (tool_name(name).filter(|n| Preset::find(n).is_none()), version.and_then(pin)) {
                 found.tool(&name, Some(version), source);
             }
         }
@@ -309,7 +307,7 @@ pub fn detect(root: &Path) -> Vec<DetectedItem> {
     if let Some(text) = tree.read(".tool-versions") {
         for line in text.lines().map(|l| l.split('#').next().unwrap_or_default()) {
             let mut words = line.split_whitespace();
-            let name = words.next().and_then(tool_name).filter(|n| !PRESETS.contains(&n.as_str()));
+            let name = words.next().and_then(tool_name).filter(|n| Preset::find(n).is_none());
             if let (Some(name), Some(version)) = (name, words.next().and_then(pin)) {
                 found.tool(&name, Some(version), ".tool-versions");
             }

@@ -10,6 +10,7 @@ use crate::hash::sha256_hex;
 use crate::compose::{Composed, Entry};
 use crate::manifest::{Service, Task};
 use crate::ports;
+use crate::runtime::preset::Preset;
 use crate::project::{self, Ctx, Report};
 use crate::supervisor::{self, DaemonStatus};
 use crate::secrets::{self, Grant};
@@ -718,7 +719,7 @@ fn supervisor_dir(ctx: &Ctx) -> PathBuf {
     supervisor::dir(&ctx.state, &ctx.root)
 }
 
-/// Each configured service with its port and, for a preset that keeps data, its data directory.
+/// Each configured service with its port and, for a known preset, its data directory.
 fn configured(ctx: &Ctx, report: &Report) -> Vec<(String, u16, Option<PathBuf>)> {
     report
         .stack
@@ -726,8 +727,8 @@ fn configured(ctx: &Ctx, report: &Report) -> Vec<(String, u16, Option<PathBuf>)>
         .iter()
         .filter_map(|(name, e)| {
             let port = *report.ports.get(name)?;
-            let keeps = e.value.preset.as_deref().and_then(supervisor::preset).is_some_and(|p| p.keeps_data);
-            Some((name.clone(), port, keeps.then(|| data_dir_for(ctx, name))))
+            let data = e.value.preset.as_deref().and_then(Preset::find).map(|_| data_dir_for(ctx, name));
+            Some((name.clone(), port, data))
         })
         .collect()
 }
@@ -949,9 +950,9 @@ fn service_specs(ctx: &Ctx, report: &Report, tools: &native::ServiceEnv) -> Resu
         };
         let (argv, ready, stop_signal, data_dir) = match service.preset.as_deref() {
             Some(name_of) => {
-                let preset = supervisor::preset(name_of).ok_or_else(|| {
+                let preset = Preset::find(name_of).ok_or_else(|| {
                     StackError::new("start_failed", format!("services.{name} uses preset {name_of:?}, which Stack does not run"))
-                        .hint("use one of postgres, redis, cockroachdb, nats, spicedb, or give the service a `run` command")
+                        .hint(format!("use one of {}, or give the service a `run` command", Preset::names()))
                 })?;
                 let dir = data_dir_for(ctx, name);
                 writable_natively(ctx, "start_failed", name, &dir, &format!("{name} was not started"))?;
@@ -960,13 +961,13 @@ fn service_specs(ctx: &Ctx, report: &Report, tools: &native::ServiceEnv) -> Resu
                 // the stack installs.
                 let path = tools.preset_path(name, service_env.get("PATH").map_or("", String::as_str))?;
                 service_env.insert("PATH".into(), path);
-                let secondary = crate::runtime::env::secondary_ports(name, preset.name, &report.secondary_ports);
+                let secondary = preset.ports(name, &report.secondary_ports);
                 let ready = match declared {
                     Some(ready) => ready,
-                    None => supervisor::preset_ready(preset.name, port, &secondary)?,
+                    None => supervisor::preset_ready(preset, port, &secondary)?,
                 };
                 let bin = tools.own_bin(name);
-                (supervisor::preset_argv(preset.name, &dir, port, pinned, &secondary, Some(&crate::pgtemplate::root(&ctx.state)), bin.as_deref())?, ready, preset.stop_signal, Some(dir))
+                (supervisor::preset_argv(preset.name(), &dir, port, pinned, &secondary, Some(&crate::pgtemplate::root(&ctx.state)), bin.as_deref())?, ready, preset.stop_signal(), Some(dir))
             }
             None => {
                 let run = service.run.clone().ok_or_else(|| StackError::new("start_failed", format!("services.{name} has neither a preset nor a run command")))?;

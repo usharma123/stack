@@ -295,7 +295,7 @@ impl Recipe {
 
     /// Whether a `[[service]]` may run it.
     pub(crate) fn is_service(self) -> bool {
-        matches!(self, Recipe::Cockroach | Recipe::Nats | Recipe::Postgres | Recipe::Spicedb | Recipe::Valkey)
+        crate::runtime::preset::Preset::ALL.iter().any(|preset| preset.recipe() == self)
     }
 
     /// The platform keys a lock holds for `requested` platforms: the same, except that Bun

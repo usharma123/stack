@@ -1,5 +1,6 @@
 # Rust tests that exercise the real functions behind EndpointWithholding's transitions (see SKILL.md).
 # Library tests by path; integration tests as `tests/<crate>.rs <name>` (`tests/integration.rs <module>::<name>` for a module of tests/integration).
+runtime::preset::tests::every_reserved_role_is_exported_on_the_assigned_port
 session::endpoints::tests::binding_vars_cover_preset_and_port_references
 session::endpoints::tests::a_port_is_mentioned_only_as_a_whole_number
 session::endpoints::tests::poison_replaces_every_url_host_and_keeps_the_rest
