@@ -101,7 +101,10 @@ fn mailpit_is_ready_on_its_own_http_port_and_loses_its_endpoints_if_the_ui_close
     native::write_exe(&s.bin().join("curl"), "#!/bin/sh\ntouch \"$NATIVE_WORK/curl-ran\"; exit 1\n");
     native::write_exe(&s.bin().join("mailpit"), "#!/bin/sh\nexit 1\n");
     fs::write(s.work().join("home/.curlrc"), "proxy = http://127.0.0.1:1\n").unwrap();
+    // The CLI starts outside the checkout. Its supervisor starts in / and the
+    // server in the data directory. All three must use the very same state.
     let out = s.command_at(&dir, &["--json", "up", "--timeout", "20s"])
+        .current_dir(s.work()).env("STACK_STATE_DIR", "./state")
         .env("MP_SMTP_RELAY_ALL", "true").env("mp_pop3_bind_addr", "127.0.0.1:1")
         .env("http_proxy", "http://127.0.0.1:1").output().unwrap();
     let up = json_of(&out);
