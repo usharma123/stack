@@ -212,6 +212,8 @@ class DiskUsageTest(unittest.TestCase):
                     return path
 
                 def stack(self, label, checkout, *args, **kwargs):
+                    if label == 'compile':
+                        (checkout / 'stack.lock').write_text('version = 4\n[[service]]\nname = "redis"\nresolved = "8.1.12"\n')
                     return {'exit_code': 0, 'json': {'data': {'confirmed': True}}}
 
             with mock.patch.object(regressions, 'invoke') as invoke:
