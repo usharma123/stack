@@ -1,8 +1,8 @@
 # Coding agents
 
-Stack gives each checkout its own services, so agents working in parallel worktrees never
-share a database or fight over a port. Agents can drive it two ways: the CLI with `--json`, or
-`stack mcp`, a stdio MCP server with the same operations and the same results.
+Give each agent a Git worktree. Stack shares installed releases across worktrees and
+keeps service processes, ports and data separate. Use the CLI with `--json` or run
+`stack mcp` to get the same operations and results over stdio.
 
 ## Connect over MCP
 
@@ -13,9 +13,8 @@ codex mcp add stack -- stack mcp      # Codex
 
 Any other MCP client: launch the command `stack` with the argument `mcp`.
 
-**Pass `dir` on every call.** One registered server is shared by every agent on the machine,
-whatever checkout it works in, so the server never acts on its own working directory. Each tool
-takes `dir`, an absolute path. It may be left out only when the client
+**Pass an absolute `dir` on every project call.** One server can handle several worktrees.
+It never uses its own working directory as the project. You can omit `dir` when the client
 supports MCP roots and exposes exactly one: the server asks for `roots/list` after
 `initialize` (and again on `notifications/roots/list_changed`) and uses that root. Otherwise a
 call without `dir`, or with a relative one, fails with a `usage` error, and a `dir` that does
@@ -345,10 +344,13 @@ try again.
 
 ## Long calls over MCP
 
-The server reads requests while a call runs, so `ping`, `tools/list` and calls on other
-checkouts are answered meanwhile. Calls on the same checkout run one at a time, in the order
-they arrived. The server resolves `dir` when it queues the call. Changing a symlink in `dir`
-after that leaves the call assigned to the original checkout path. If a preceding
+One server runs calls for different checkouts concurrently. Calls for the same checkout
+run in arrival order. If two agents need to work independently, give them different
+worktrees. Separate clients and CLI processes coordinate through Stack's filesystem locks.
+The server can answer `ping` and `tools/list` while calls run.
+
+Stack resolves `dir` when it queues a call. Changing a symlink in `dir` later leaves
+the call assigned to the original checkout path. If a preceding
 `stack_init` is creating a nearer manifest, the call waits for it and stays in that
 project even if initialization fails. It cannot fall through to the parent's services.
 
