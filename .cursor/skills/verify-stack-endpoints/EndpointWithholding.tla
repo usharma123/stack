@@ -1,6 +1,6 @@
 ---- MODULE EndpointWithholding ----
 \* Which service endpoints Stack gives commands and reports (src/session.rs: verify_one,
-\* verify_session, binding_vars, poison, endpoints, sanitize_endpoint, plan; src/project.rs:
+\* verify_session, Bindings::withheld, poison, endpoints, sanitize_endpoint, plan; src/project.rs:
 \* check_single_instance_presets; src/shell.rs, src/main.rs and src/mcp.rs as surfaces).
 \*
 \* One checkout with a Postgres service `pg` and a Redis service `rd`, and in some worlds a
@@ -134,12 +134,12 @@ Launched(s) ==
 Confirmed(s, c) == Launched(s) /\ Server(RealTarget(s, c)) = s
 
 ---------------------------------------------------------------------------------------------
-\* Withholding (binding_vars, then poison in plan).
+\* Withholding (Bindings::withheld, then poison in plan).
 
-\* binding_vars: the preset's variables and the names the renderer gives the service, set by the
-\* provider or inherited from the caller (PGHOST always, since libpq defaults it), plus variables
-\* naming any port the service owns, its own or a preset's further ports, as a whole number (no
-\* digit directly next to it). Before b623433 only the provider's were considered.
+\* Bindings::withheld: the preset's variables and the names the renderer gives the service, set by the
+\* provider or inherited from the caller (PGHOST always, since libpq defaults it), plus project
+\* aliases selecting its local listeners. The model uses the strict Postgres and Redis
+\* bindings below. Rust tests cover parsing aliases and disambiguating shared names.
 Withheld(s, c) ==
     IF ~Postgres(s) THEN {"REDIS_URL"}
     ELSE {"DATABASE_URL", "PGHOST", "PGPORT"}
