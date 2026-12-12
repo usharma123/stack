@@ -9,15 +9,17 @@ import { createHash } from 'node:crypto';
 const script = path.resolve('scripts/package.mjs');
 const dir = mkdtempSync(path.join(tmpdir(), 'stack-package-test-'));
 const platforms = ['linux-x64', 'linux-arm64', 'darwin-x64', 'darwin-arm64'];
-const run = env => spawnSync(process.execPath, [script], { cwd: dir, env: { ...process.env, ...env }, encoding: 'utf8' });
+const fixture = { cwd: dir, env: { HOME: dir, PATH: process.env.PATH }, encoding: 'utf8' };
+const git = (...args) => execFileSync('git', args, fixture);
+const run = env => spawnSync(process.execPath, [script], { ...fixture, env: { ...fixture.env, ...env } });
 try {
   mkdirSync(path.join(dir, 'npm'));
   copyFileSync('npm/package.json', path.join(dir, 'npm/package.json'));
   copyFileSync('Cargo.toml', path.join(dir, 'Cargo.toml'));
   copyFileSync('README.md', path.join(dir, 'README.md'));
-  execFileSync('git', ['init', '-q', dir]);
-  execFileSync('git', ['-C', dir, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-qm', 'fixture']);
-  const commit = execFileSync('git', ['-C', dir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  git('init', '-q');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-qm', 'fixture');
+  const commit = git('rev-parse', 'HEAD').trim();
   const version = JSON.parse(readFileSync('npm/package.json')).version;
   for (const platform of platforms) {
     const target = path.join(dir, 'artifacts', platform);

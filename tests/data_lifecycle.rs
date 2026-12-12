@@ -49,7 +49,7 @@ struct Fixture {
 fn git(dir: &Path, args: &[&str]) {
     // No global or system configuration and no hooks: nothing of the developer's runs or
     // writes outside the fixture.
-    let out = Command::new("git")
+    let out = stack::git::command()
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .arg("-C")

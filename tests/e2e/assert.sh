@@ -7,6 +7,9 @@ set -Eeuo pipefail
 # shellcheck disable=SC2034
 EX=$STACK_E2E_EXAMPLES SRV=$STACK_E2E_SRV W=$STACK_E2E_WORK T=$STACK_E2E_TMP
 export PATH="${STACK_E2E_BIN:-/opt/stack}:$PATH"
+# A parent hook can point even git init at the parent's repository.
+git_vars=$(git rev-parse --local-env-vars)
+while IFS= read -r git_var; do unset "$git_var"; done <<<"$git_vars"
 # Never touch the user's own git configuration.
 export GIT_CONFIG_GLOBAL="$T/stack-e2e-gitconfig"
 

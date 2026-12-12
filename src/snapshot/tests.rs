@@ -976,7 +976,7 @@ fn worktrees_of_one_repository_share_an_identity() {
     let repo = dir.path().join("repo");
     fs::create_dir(&repo).unwrap();
     let git = |args: &[&str], at: &Path| {
-        let ok = std::process::Command::new("git")
+        let ok = crate::git::command()
             .arg("-C")
             .arg(at)
             .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "init.defaultBranch=main"])

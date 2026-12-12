@@ -19,7 +19,6 @@
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 /// The first line of every `.gitignore` stack writes, and how it knows one is its own.
@@ -146,9 +145,9 @@ fn locate(root: &Path) -> Option<PathBuf> {
 ///
 /// `None` is "ask git", never "not a work tree": anything else (a checkout below the top of
 /// its work tree, a `.git` that is a symbolic link, a repository that is bare or names its work
-/// tree, git redirected through its environment) is git's to answer.
+/// tree, inline configuration) is git's to answer.
 fn located_plainly(root: &Path) -> Option<PathBuf> {
-    if ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"].iter().any(|var| std::env::var_os(var).is_some()) {
+    if ["GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"].iter().any(|var| std::env::var_os(var).is_some()) {
         return None;
     }
     let dot = root.join(".git");
@@ -193,8 +192,8 @@ fn unusual(line: &str, linked: bool) -> bool {
 }
 
 fn ask_git(root: &Path) -> Option<PathBuf> {
-    let mut command = Command::new("git");
-    command.arg("-C").arg(root).args(["rev-parse", "--is-inside-work-tree", "--git-path", "info/exclude"]).env("GIT_TERMINAL_PROMPT", "0");
+    let mut command = crate::git::command();
+    command.arg("-C").arg(root).args(["rev-parse", "--is-inside-work-tree", "--git-path", "info/exclude"]);
     let out = crate::process::output(&mut command).ok().filter(|o| o.status.success())?;
     let text = String::from_utf8(out.stdout).ok()?;
     let mut lines = text.lines();
@@ -252,8 +251,8 @@ fn unignored(root: &Path, dir: &Path, entries: &[String], ignore: &Path) -> Opti
     if present.is_empty() {
         return None;
     }
-    let mut command = Command::new("git");
-    command.arg("-C").arg(root).args(["check-ignore", "--no-index", "--"]).args(&present).env("GIT_TERMINAL_PROMPT", "0");
+    let mut command = crate::git::command();
+    command.arg("-C").arg(root).args(["check-ignore", "--no-index", "--"]).args(&present);
     // Exit 1 with nothing printed: none is ignored. Anything else unreadable: assume none is.
     let ignored: Vec<PathBuf> = crate::process::output(&mut command)
         .ok()
@@ -399,7 +398,7 @@ mod tests {
     use super::*;
 
     fn git(dir: &Path, args: &[&str]) {
-        let out = Command::new("git")
+        let out = crate::git::command()
             .arg("-C")
             .arg(dir)
             .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "init.defaultBranch=main"])

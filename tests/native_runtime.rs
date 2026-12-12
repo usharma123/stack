@@ -379,7 +379,7 @@ fn compile_and_inspect_use_the_version_4_lock_alone() {
 fn compile_keeps_the_skills_ignore_file_and_directories_it_did_not_empty() {
     use std::os::unix::fs::MetadataExt;
     let f = Fixture::new(&format!("[skills]\ndir = \"{}\"\n", retired::CONFIG_DIR));
-    assert!(Command::new("git").args(["init", "-q"]).current_dir(f.app()).status().unwrap().success());
+    assert!(stack::git::command().args(["init", "-q"]).current_dir(f.app()).status().unwrap().success());
     let old = f.app().join(retired::CONFIG_DIR);
     fs::create_dir_all(old.join("conf.d")).unwrap();
     fs::write(old.join(".stack-skills.json"), r#"{"version":1,"links":{},"pending":{}}"#).unwrap();

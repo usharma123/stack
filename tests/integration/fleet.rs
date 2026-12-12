@@ -116,7 +116,7 @@ impl Drop for Fixture {
 }
 
 fn git(at: &Path, args: &[&str]) {
-    let out = Command::new("git")
+    let out = stack::git::command()
         .arg("-C")
         .arg(at)
         .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "init.defaultBranch=main"])

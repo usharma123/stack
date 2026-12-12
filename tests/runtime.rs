@@ -299,7 +299,7 @@ fn exec_refuses_a_pin_that_is_not_installed_instead_of_running_another_release_o
 
 /// `git <args>` in `dir`, which must succeed; its stdout.
 fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
+    let out = stack::git::command()
         .arg("-C")
         .arg(dir)
         .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "init.defaultBranch=main"])

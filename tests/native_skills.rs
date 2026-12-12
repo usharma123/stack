@@ -341,7 +341,7 @@ fn names(list: &Value) -> Vec<String> {
 
 /// `git init` in `dir`, so the skills directory's `.gitignore` is kept.
 fn git_init(dir: &Path) {
-    let out = Command::new("git").arg("-C").arg(dir).args(["-c", "init.defaultBranch=main", "init", "-q"]).env("HOME", dir).output().unwrap();
+    let out = stack::git::command().arg("-C").arg(dir).args(["-c", "init.defaultBranch=main", "init", "-q"]).env("HOME", dir).output().unwrap();
     assert!(out.status.success(), "git init: {}", String::from_utf8_lossy(&out.stderr));
 }
 

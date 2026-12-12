@@ -257,7 +257,7 @@ fn lock_toml(root: &Path) -> toml::Table {
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
+    let out = stack::git::command()
         .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
         .args(args)
         .current_dir(dir)
@@ -275,6 +275,36 @@ fn commit_all(repo: &Path, msg: &str) -> String {
 
 fn use_git(repo: &Path, reference: &str) -> String {
     format!("[[use]]\nbundle = \"git+file://{}?ref={reference}\"\n", repo.display())
+}
+
+#[test]
+fn updating_a_bundle_from_a_hook_cannot_fetch_into_the_callers_repository() {
+    let sb = Sandbox::new();
+    let repo = sb.bundle("upstream", BARE);
+    let root = sb.project(&use_git(&repo, "main"));
+    git(&root, &["init", "-q"]);
+    sb.compile(&root, Mode::UseLock).unwrap();
+    fs::write(repo.join("fixtures/seed.sql"), "select 2;\n").unwrap();
+    let head = commit_all(&repo, "v2");
+
+    // A hook in a different repository invokes Stack with -C. Its refs must remain private.
+    let caller = sb.bundle("caller", BARE);
+    git(&caller, &["tag", "caller-only"]);
+    let before = git(&caller, &["show-ref"]);
+    let out = Command::new(env!("CARGO_BIN_EXE_stack"))
+        .current_dir(&caller)
+        .arg("-C").arg(&root).args(["compile", "--update"])
+        .env("GIT_DIR", caller.join(".git"))
+        .env("GIT_WORK_TREE", &caller)
+        .env("GIT_COMMON_DIR", caller.join(".git"))
+        .env("GIT_INDEX_FILE", caller.join(".git/index"))
+        .env("STACK_CACHE_DIR", sb.path("cache"))
+        .env("STACK_STATE_DIR", sb.path("state"))
+        .env("STACK_DATA_DIR", sb.path("data"))
+        .output().unwrap();
+    assert_eq!(git(&caller, &["show-ref"]), before);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(lock_toml(&root)["bundle"][0]["commit"].as_str(), Some(head.as_str()));
 }
 
 #[test]

@@ -52,6 +52,9 @@ grep -q '^db-path = ' deny.toml || { echo 'deny.toml has no db-path line to repl
 sed "s|^db-path = .*|db-path = \"$dbs\"|" deny.toml >"$work/deny.toml"
 db="$dbs/$ADVISORY_DB_DIR"
 
+# A parent hook can point even git init at the parent's repository.
+git_vars=$(git rev-parse --local-env-vars)
+while IFS= read -r git_var; do unset "$git_var"; done <<<"$git_vars"
 if [ "$mode" = pinned ]; then
   if [ "$(git -C "$db" rev-parse HEAD 2>/dev/null)" != "$ADVISORY_DB_COMMIT" ]; then
     rm -rf "$db"

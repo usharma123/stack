@@ -26,7 +26,7 @@ version = "17"
 preset = "redis"
 version = "8"
 TOML
-git -C "$project" init -q
+env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$dir/home" git -C "$project" init -q
 stack() {
   env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$dir/home" LANG=C \
     STACK_STATE_DIR="$dir/state" STACK_DATA_DIR="$dir/data" STACK_CACHE_DIR="$dir/cache" \

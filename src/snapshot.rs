@@ -64,12 +64,11 @@ pub struct ProjectId {
 /// path inside its worktree; the checkout itself outside Git.
 pub fn project_id(root: &Path) -> ProjectId {
     let git = || -> Option<(PathBuf, String)> {
-        let mut command = std::process::Command::new("git");
+        let mut command = crate::git::command();
         command
             .arg("-C")
             .arg(root)
-            .args(["rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel"])
-            .env("GIT_TERMINAL_PROMPT", "0");
+            .args(["rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel"]);
         let out = crate::process::capture(&mut command, std::time::Duration::from_secs(10), 64 * 1024).ok()?;
         if out.exit_code != Some(0) || out.timed_out {
             return None;

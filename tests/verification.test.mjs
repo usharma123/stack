@@ -173,7 +173,7 @@ const rustOnly = (env, args = []) => {
   const dir = mkdtempSync(path.join(tmpdir(), 'stack-verify-rust-'));
   writeFileSync(path.join(dir, 'cargo'), FAKE_CARGO, { mode: 0o755 });
   const result = spawnSync('verification/check.sh', args, {
-    env: { ...process.env, CARGO: path.join(dir, 'cargo'), FAKE_DIR: dir, FAKE_FAIL: '', VERIFY_SKIP_MODELS: '1', VERIFY_SKIP_RUST: '', ...env },
+    env: { ...process.env, CARGO: path.join(dir, 'cargo'), FAKE_DIR: dir, FAKE_FAIL: '', VERIFY_SKIP_MODELS: '1', VERIFY_SKIP_RUST: '', VERIFY_TARGET_DIR: undefined, ...env },
     encoding: 'utf8', timeout: 120000, killSignal: 'SIGKILL' });
   for (const [, evidence] of result.stdout.matchAll(/^Evidence: (.*)$/gm)) rmSync(evidence, { recursive: true, force: true });
   const dirs = existsSync(path.join(dir, 'target-dirs')) ? readFileSync(path.join(dir, 'target-dirs'), 'utf8').trim().split('\n') : [];

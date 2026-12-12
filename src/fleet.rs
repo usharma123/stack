@@ -1444,7 +1444,7 @@ mod tests {
     }
 
     fn git(at: &Path, args: &[&str]) -> String {
-        let out = std::process::Command::new("git")
+        let out = crate::git::command()
             .arg("-C")
             .arg(at)
             .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "init.defaultBranch=main"])

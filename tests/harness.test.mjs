@@ -139,6 +139,25 @@ test.alone('within and eventually stop a stalled client, show the diagnosis and 
   }
 });
 
+test('a nested git init cannot reconfigure the repository running the harness', async () => {
+  const { dir, env } = e2eFixture('exit 0');
+  try {
+    const caller = path.join(dir, 'caller');
+    const git = path.join(caller, '.git');
+    const config = path.join(git, 'config');
+    execFileSync('git', ['init', '-q', caller], { env: { HOME: dir, PATH: process.env.PATH } });
+    const before = readFileSync(config, 'utf8');
+    const result = await probeIn({
+      ...env, GIT_DIR: git, GIT_COMMON_DIR: git, GIT_WORK_TREE: dir, GIT_INDEX_FILE: path.join(dir, 'index'),
+    }, 'git -C "$STACK_E2E_WORK" init -q');
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(readFileSync(config, 'utf8'), before);
+    assert.ok(existsSync(path.join(env.STACK_E2E_WORK, '.git', 'HEAD')));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('scenario 15 stops an MCP server that never finishes after its input ends, and reports it', async () => {
   // compile and install succeed; mcp ignores its input's end and TERM.
   const { dir, env } = e2eFixture(`case "$1" in mcp) trap '' TERM; echo $$ >>"$STACK_E2E_TMP/fake.pids"; while :; do sleep 0.2; done ;; esac`);
