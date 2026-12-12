@@ -335,7 +335,9 @@ jobs:
   # runners are scarce and slow, and its code paths are the arm64 build's.
   # Scenario 5 (OCI) runs where Docker provides a registry (Linux); elsewhere it is reported as
   # skipped. Each step that runs Stack gives it state of its own (a scenario's, a test's or the
-  # smoke's isolated HOME); none shares a STACK_STATE_DIR with another.
+  # smoke's isolated HOME); none shares a STACK_STATE_DIR with another step. Within the scenario
+  # step, tests/e2e/native-shards.sh runs two shards at once that share one STACK_STATE_DIR (one
+  # port registry, as two worktrees on one machine do) and nothing else.
   # One job per platform, so each waits only for its own build: each is a one-row matrix and
   # runs the same steps (a YAML alias of services-linux-x64's).
   services-linux-x64:
@@ -427,7 +429,7 @@ jobs:
           echo "STACK_E2E_REGISTRY=localhost:5000" >> "$GITHUB_ENV"
       # Every scenario, those added in pass 2 (13 port isolation, 14 run and log cursors, 15 MCP
       # admission at input's end) included.
-      - run: bash tests/e2e/native.sh dist-bin/stack
+      - run: bash tests/e2e/native-shards.sh dist-bin/stack
         timeout-minutes: 25
         env:
           STACK_E2E_RESULTS: ${{ runner.temp }}/evidence/e2e-results.jsonl
