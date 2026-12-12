@@ -2482,7 +2482,7 @@ impl ProbeGroups {
         if let (true, Err(why)) = (stopping, result) {
             let since = self.unavailable_since.get_or_insert(now);
             if now.duration_since(*since) >= VERIFY_WAIT {
-                eprintln!("stack supervisor: cannot confirm readiness probe groups {:?} stopped: {why}", self.groups);
+                crate::diagnostic!("stack supervisor: cannot confirm readiness probe groups {:?} stopped: {why}", self.groups);
                 return true;
             }
             return false;
