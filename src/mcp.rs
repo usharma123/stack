@@ -153,10 +153,6 @@ fn call_at(profile: Profile, params: &Value, target: Target) -> Value {
             }
         }
     }
-    // Which checkout the call acted on, so a wrong one shows in every result.
-    if let Some(project) = &call.dir {
-        envelope["project"] = json!(project);
-    }
     // Both representations are part of the MCP contract. Move large results
     // directly into the reply instead of serializing them through json! again.
     let mut reply = json!({

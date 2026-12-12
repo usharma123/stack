@@ -629,13 +629,44 @@ fn a_pipelined_call_waits_for_init_instead_of_running_in_the_parent_project() {
     }
 }
 
-fn pipelined_init(valid: bool) {
+fn nested_project() -> (tempfile::TempDir, std::path::PathBuf) {
     let tmp = tempfile::tempdir().unwrap();
     let parent = tmp.path().canonicalize().unwrap();
     let child = parent.join("nested");
     std::fs::create_dir_all(child.join("src")).unwrap();
     std::fs::write(parent.join("stack.toml"), "[tools]\n").unwrap();
+    (tmp, child)
+}
 
+#[test]
+fn cancelling_a_queued_init_keeps_accepted_calls_off_the_parent() {
+    let (_tmp, child) = nested_project();
+    let gate = Arc::new(Gate::default());
+    let wait = gate.caller();
+    let session = Session::start(Arc::new(move |params, target| {
+        if params["name"] == "stack_ps" { wait(params, target) } else { call(params, target) }
+    }));
+    for id in 10..10 + MAX_RUNNING as u64 {
+        session.send(tool_call(id, "stack_ps", json!({})));
+    }
+    gate.running(MAX_RUNNING);
+    session.send(tool_call(1, "stack_init", json!({"dir": child})));
+    session.send(tool_call(2, "stack_inspect", json!({"dir": child.join("src")})));
+    session.send(json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}}));
+    session.send(json!({"jsonrpc": "2.0", "id": 3, "method": "ping"}));
+    let ping = session.recv();
+    gate.open();
+    let replies = session.close();
+    assert_eq!(ping["id"], 3);
+    assert!(replies.iter().all(|r| r["id"] != 1), "{replies:?}");
+    assert!(!child.join("stack.toml").exists());
+    let inspect = &replies.iter().find(|r| r["id"] == 2).unwrap()["result"]["structuredContent"];
+    assert_eq!(inspect["project"], json!(child), "{inspect}");
+    assert_eq!(inspect["error"]["code"], "manifest_missing", "{inspect}");
+}
+
+fn pipelined_init(valid: bool) {
+    let (_tmp, child) = nested_project();
     let gate = Arc::new(Gate::default());
     let wait = gate.caller();
     let session = Session::start(Arc::new(move |params, target| {

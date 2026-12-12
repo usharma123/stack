@@ -47,7 +47,7 @@ pub fn child_exit(code: Option<i64>, signal: Option<i64>) -> u8 {
 pub struct Call {
     /// The operation: a CLI subcommand, or an MCP tool's name without `stack_`.
     pub command: String,
-    /// The canonical project directory, once known. Fills in `error.next`.
+    /// The resolved checkout, shared by the response and its suggested next steps.
     pub dir: Option<PathBuf>,
     pub started: Instant,
 }
@@ -65,18 +65,20 @@ impl Call {
         head.insert("stack_version".into(), env!("CARGO_PKG_VERSION").into());
         head.insert("schema".into(), SCHEMA.into());
         head.insert("duration_ms".into(), (self.started.elapsed().as_millis() as u64).into());
+        if let Some(dir) = &self.dir {
+            head.insert("project".into(), dir.display().to_string().into());
+        }
         head
     }
 
-    /// `{ok: true, passed, command, stack_version, schema, duration_ms, data}`.
+    /// A completed operation, including the result of the command it ran.
     pub fn success(&self, data: Value) -> Value {
         let mut envelope = self.head(true, passed(&self.command, &data));
         envelope.insert("data".into(), data);
         Value::Object(envelope)
     }
 
-    /// `{ok: false, passed: false, command, stack_version, schema, duration_ms, error}`, with
-    /// `error.next` filled in from the registry for this project directory.
+    /// A failed operation, with `error.next` filled in for the resolved checkout.
     pub fn failure(&self, e: &StackError) -> Value {
         let mut error = serde_json::to_value(e).expect("errors serialize");
         let next = e.next(self.dir.as_deref());

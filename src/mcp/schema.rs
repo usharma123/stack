@@ -5,13 +5,12 @@ use crate::session;
 use serde_json::{json, Value};
 use std::sync::LazyLock;
 
-fn startup_timeout_schema() -> Value {
-    json!({ "type": "integer", "minimum": 1, "description": "Seconds allowed (600)" })
+fn seconds_schema() -> Value {
+    json!({ "type": "integer", "minimum": 1, "description": "Default 600" })
 }
 
-/// `timeout`: the same bound as `timeout_secs`, as a duration string like the CLI's `--timeout`.
-fn duration_schema(what: &str) -> Value {
-    json!({ "type": "string", "description": format!("{what}, e.g. \"5m\"") })
+fn duration_schema() -> Value {
+    json!({ "type": "string", "description": "e.g. 5m" })
 }
 
 /// `dir` of a tool that acts on one checkout.
@@ -44,7 +43,7 @@ fn labels_schema(what: &str) -> Value {
 
 /// The fleet selection of `stack_status`, `stack_logs` and `stack_down`.
 fn fleet_props(mut props: Value, verb: &str, all: bool) -> Value {
-    props["project"] = json!({ "type": "boolean", "description": format!("{verb} ALL worktrees of dir's repo (not just dir)") });
+    props["project"] = json!({ "type": "boolean", "description": format!("{verb} ALL worktrees of dir's repo") });
     props["labels"] = labels_schema("Match labels");
     if all {
         props["all"] = json!({ "type": "boolean", "description": format!("{verb} all checkouts") });
@@ -252,6 +251,7 @@ pub(super) fn output_schema() -> Value {
             "stack_version": { "type": "string" },
             "schema": { "type": "integer" },
             "duration_ms": { "type": "integer" },
+            "project": { "type": "string" },
             "data": {},
             "error": {
                 "type": "object",
@@ -310,8 +310,8 @@ const EXEC_SESSION: &str = "Own session; timeout excludes time queued behind oth
 
 /// `up` and `ttl` of `stack_exec` and `stack_run`.
 fn prepare_schemas(props: &mut Value) {
-    props["up"] = json!({ "type": "boolean", "description": "Run stack_up first if needed" });
-    props["ttl"] = json!({ "type": "string", "description": "With up: its lease, e.g. \"30m\"" });
+    props["up"] = json!({ "type": "boolean", "description": "Start if needed" });
+    props["ttl"] = json!({ "type": "string", "description": "Lease with up, e.g. 30m" });
 }
 
 fn tool_definitions() -> Vec<Value> {
@@ -320,82 +320,82 @@ fn tool_definitions() -> Vec<Value> {
         "require": { "type": "array", "items": { "type": "string" }, "description": "Required services" },
         "require_all": { "type": "boolean", "description": "Require all services" },
         "secrets": { "type": "array", "items": { "type": "string", "pattern": SECRET_NAME_PATTERN }, "description": "fnox secrets (redacted, not ACL)" },
-        "timeout_secs": { "type": "integer", "minimum": 1, "description": "Timeout seconds (600)" },
-        "timeout": duration_schema("Duration"),
+        "timeout_secs": seconds_schema(),
+        "timeout": duration_schema(),
         "install": { "type": "boolean", "description": "Install missing pins" }
     });
     prepare_schemas(&mut exec);
     let mut run = json!({
         "task": { "type": "string" },
         "args": { "type": "array", "items": { "type": "string" }, "description": "Extra args" },
-        "timeout_secs": { "type": "integer", "minimum": 1, "description": "Timeout seconds (600)" },
-        "timeout": duration_schema("Duration")
+        "timeout_secs": seconds_schema(),
+        "timeout": duration_schema()
     });
     prepare_schemas(&mut run);
     vec![
         tool("stack_inspect", annotations("Inspect stack", true, None, true, false),
-            "Show tools, env, services, tasks, ports and `skills`. Use it to inspect a checkout.",
+            "Preview tools, skills, tasks, services, ports and env.",
             schema(json!({ "all_skills": { "type": "boolean", "description": "Accepted and ignored since 0.2.0; removed in 0.3.0" } }), &[])),
         tool("stack_skill", annotations("Read tool skill", true, None, true, false),
-            "Return SKILL.md of a tool in `skills`. Use it to learn a tool; read, never run.",
-            schema(json!({ "tool": { "type": "string", "description": "Tool name" }, "name": { "type": "string", "description": "Skill name" } }), &["tool"])),
+            "Read a tool's SKILL.md without running it.",
+            schema(json!({ "tool": { "type": "string", "description": "Tool name" }, "name": { "type": "string" } }), &["tool"])),
         tool("stack_init", annotations("Init stack.toml", false, Some(false), false, false),
-            "Write stack.toml in `dir` (never overwrites). Use it on manifest_missing, then stack_compile.",
+            "On manifest_missing, create stack.toml in dir if absent. Then call stack_compile.",
             dir_schema(json!({
                 "tools": { "type": "array", "items": { "type": "string" }, "description": "NAME[=VER]" },
                 "services": { "type": "array", "items": { "type": "string" }, "description": "Presets, e.g. postgres@17" },
                 "detect": { "type": "boolean", "description": "Detect from project files" }
             }), &[], INIT_DIR)),
         tool("stack_compile", annotations("Compile stack.lock", false, Some(false), true, true),
-            "Resolve versions and write stack.lock. Writing, locked too, also removes Stack 0.1.x's provider files. Use it after editing stack.toml or on lock_outdated.",
+            "Write stack.lock after manifest edits or lock_outdated. Even locked mode removes Stack 0.1.x provider files.",
             schema(json!({
                 "update": { "type": "boolean", "description": "Update pins" },
                 "locked": { "type": "boolean", "description": "Fail instead of changing stack.lock" },
                 "reassign_ports": { "type": "boolean", "description": "New ports" }
             }), &[])),
         tool("stack_up", annotations("Start services", false, Some(false), true, true),
-            "Start and verify services. Use it before work needing them; unchanged services are kept, not restarted (call stack_restart after edits).",
+            "Start and verify services. Unchanged services are kept, not restarted. Use stack_restart after edits.",
             schema(json!({
                 "ttl": { "type": "string", "description": "Idle lease TTL" },
                 "owner_pid": { "type": "integer", "minimum": 1, "maximum": session::MAX_OWNER_PID, "description": "Lease owner PID" },
                 "owner_ancestor": { "type": "string", "description": "Lease ancestor name" },
                 "reassign_ports": { "type": "boolean", "description": "Move conflicting ports" },
-                "timeout_secs": startup_timeout_schema(),
-                "timeout": duration_schema("Duration"),
+                "timeout_secs": seconds_schema(),
+                "timeout": duration_schema(),
                 "no_init": { "type": "boolean" },
                 "reinit": { "type": "array", "items": { "type": "string" }, "description": "Re-run init tasks" },
                 "from_snapshot": { "type": "string", "description": "Seed from snapshot" },
                 "labels": labels_schema("Session labels")
             }), &[])),
         tool("stack_snapshot_save", annotations("Save snapshot", false, Some(false), false, false),
-            "Save postgres/redis data for worktrees to restore. Use it after seeding.",
+            "Save seeded Postgres or Redis data for other worktrees.",
             schema(json!({
-                "name": { "type": "string", "description": "Snapshot name" },
+                "name": { "type": "string" },
                 "services": { "type": "array", "items": { "type": "string" } },
                 "force": { "type": "boolean" }
             }), &["name"])),
         tool("stack_snapshot_restore", annotations("Restore snapshot", false, Some(true), true, false),
-            "Replace checkout service data with a snapshot. Use it to reset DB state.",
+            "Replace this checkout's data with a snapshot.",
             schema(json!({ "name": { "type": "string" } }), &["name"])),
         tool("stack_snapshot_list", annotations("List snapshots", true, None, true, false),
-            "List project snapshots. Use it to find one to restore.",
+            "Find project snapshots to restore.",
             schema(json!({}), &[])),
         tool("stack_snapshot_rm", annotations("Remove snapshot", false, Some(true), true, false),
-            "Delete a project snapshot. Use it to free disk.",
+            "Delete a snapshot to free space.",
             schema(json!({ "name": { "type": "string" } }), &["name"])),
         tool("stack_install", annotations("Install tools", false, Some(false), true, true),
-            "Install locked tools without starting services. Use it on tools_not_installed.",
+            "Install pins on tools_not_installed. Starts no services.",
             schema(json!({}), &[])),
         tool("stack_restart", annotations("Restart services", false, Some(false), false, false),
-            "Restart and verify services. Use it after code edits: `watch` only reports, it never reloads.",
+            "Restart and verify after edits. A watch reports changes but it never reloads.",
             schema(json!({
                 "services": { "type": "array", "items": { "type": "string" } },
                 "changed": { "type": "boolean", "description": "Watched-changed only" },
-                "timeout_secs": startup_timeout_schema(),
-                "timeout": duration_schema("Duration")
+                "timeout_secs": seconds_schema(),
+                "timeout": duration_schema()
             }), &[])),
         tool("stack_logs", annotations("Service logs", true, None, true, false),
-            "Return recent service output. Use it when a check fails.",
+            "Read service output after a failed check.",
             schema(fleet_props(json!({
                 "service": { "type": "string" },
                 "tail": { "type": "integer", "minimum": 1, "maximum": 10000, "description": "Lines (100)" },
@@ -406,36 +406,36 @@ fn tool_definitions() -> Vec<Value> {
                 "cursor": { "type": "string", "description": "A result's cursor: only newer output (\"\" to begin)" }
             }), "Read", false), &[])),
         tool("stack_env", annotations("Command env", true, None, true, false),
-            "Return stack_exec env. Use it for unwrapped tools; prefer stack_exec.",
+            "Get stack_exec env for unwrapped tools.",
             schema(json!({}), &[])),
         tool("stack_status", annotations("Check services", true, None, true, false),
-            "Verify services and renew lease. Start here; edited `watch` files: nothing reloads them, so call stack_restart.",
+            "Check services and renew the lease. If watched files change, nothing reloads them, so call stack_restart.",
             schema(fleet_props(json!({}), "Check", true), &[])),
         tool("stack_exec", annotations("Run command", false, None, false, true),
-            &format!("Run argv (no shell) with stack env; unverified endpoints withheld. Use it outside tasks; check exit_code. {EXEC_SESSION}"),
+            &format!("Run argv outside tasks with Stack env and no shell. Check exit_code. Unverified endpoints are withheld. {EXEC_SESSION}"),
             schema(exec, &["command"])),
         tool("stack_run", annotations("Run task", false, None, false, true),
-            &format!("Run a stack.toml task with its secrets once its services verify; unverified endpoints withheld. Use it for tests; check exit_code. {EXEC_SESSION}"),
+            &format!("Run a declared task with its secrets after its services verify. Check exit_code. Unverified endpoints are withheld. {EXEC_SESSION}"),
             schema(run, &["task"])),
         tool("stack_renew", annotations("Renew lease", false, Some(false), true, false),
-            "Renew session lease. Use it during idle work.",
+            "Extend a lease during idle work.",
             schema(json!({ "ttl": { "type": "string", "description": "New TTL" } }), &[])),
         tool("stack_down", annotations("Stop services", false, Some(true), true, false),
-            "Stop services; stop_unconfirmed while a started command runs. Use it when finished; keeps data unless purge.",
+            "Stop services after work. Keeps data unless purge. Active commands cause stop_unconfirmed.",
             schema(fleet_props(json!({
                 "stop_supervisor": { "type": "boolean", "description": "Accepted and ignored since 0.2.0; removed in 0.3.0" },
                 "purge": { "type": "boolean", "description": "Delete service data (with labels: server must allow)" },
                 "forget_unrecorded": { "type": "boolean", "description": "Forget dead unrecorded cmds" }
             }), "Stop", false), &[])),
         tool("stack_gc", annotations("Reclaim sessions", false, Some(true), true, false),
-            "Reclaim expired sessions and deleted checkouts machine-wide. Use it for cleanup only.",
+            "Reclaim expired sessions and deleted checkouts machine-wide.",
             dir_schema(json!({
                 "reclaim_data": { "type": "boolean", "description": "Delete their data" },
                 "stop_orphans": { "type": "boolean", "description": "Accepted and ignored since 0.2.0; removed in 0.3.0" },
                 "dry_run": { "type": "boolean" }
             }), &[], REPORTED_DIR)),
         tool("stack_ps", annotations("List checkouts", true, None, true, false),
-            "List checkouts machine-wide. Use it to see what runs where.",
+            "List checkouts and their state machine-wide.",
             dir_schema(json!({
                 "no_size": { "type": "boolean" },
                 "project": { "type": "boolean", "description": "Only dir's project" },
@@ -444,16 +444,16 @@ fn tool_definitions() -> Vec<Value> {
                 "worktrees": { "type": "boolean", "description": "Include unstarted worktrees" }
             }), &[], "Base dir for project/worktrees")),
         tool("stack_mv", annotations("Move checkout", false, Some(false), false, false),
-            "Move checkout records, ports and data to a new path. Use it after moving one.",
+            "Transfer records, ports and data after moving a checkout.",
             dir_schema(json!({
                 "from": { "type": "string" },
                 "to": { "type": "string" }
             }), &["from", "to"], "Base for relative from/to")),
         tool("stack_doctor", annotations("Check setup", true, None, true, false),
-            "Check project settings, tools and storage. Use it to diagnose setup failures.",
+            "Diagnose project, tool and storage failures.",
             schema(json!({}), &[])),
         tool("stack_errors", annotations("List error codes", true, None, true, false),
-            "List error codes and fixes. Use it to inspect a code.",
+            "Look up fixes by error code.",
             dir_schema(json!({}), &[], REPORTED_DIR)),
     ]
 }

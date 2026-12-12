@@ -61,7 +61,7 @@ the resulting assignments and makes no claim about file-lock fairness.
 | Model action | Rust |
 |---|---|
 | `SendCall`, `SendBatch`, `SendCancel`, `Close` with `Room` | the client writing a line; `read_frames` takes `Credit` (at most `MAX_PENDING_FRAMES` lines read and not handled) before reading each, then `Event::End` after the last |
-| `HandleLine` (call) | `Server::line` → `message` → `request("tools/call")`: refused with `BUSY` (-32000, retryable) when `waiting.len() + deferred.len() >= MAX_WAITING`, else `accept` resolves the checkout, stopping at a nearer queued or running `stack_init`, saves it in `Waiting.target`, then calls `admit` uses its root |
+| `HandleLine` (call) | `Server::line` → `message` → `request("tools/call")`: refused with `BUSY` (-32000, retryable) when `waiting.len() + deferred.len() >= MAX_WAITING`, else `accept` resolves the checkout, stopping at a nearer queued or running `stack_init`, saves it in `Waiting.target`, then calls `admit`, which uses the saved root |
 | `HandleLine` (batch) | `Server::batch`: a `Batch` owing one hold, then each item `expect`ed and dispatched in order (`ping` answered at once), then the hold released (`skip`); sent once nothing is owed and a response is in (`Batch::add`) |
 | `HandleLine` (cancel) | `notifications/cancelled` → `Server::cancel`: an in-flight call's `Cancel` fires; a waiting one is removed and `skip`ped |
 | `Admit` / `Scan` | `Server::admit`: once `stopping()`, `drop_waiting`; else oldest first while `running < MAX_RUNNING`, passing over a call whose checkout is `busy` (it keeps its place); `start` gives a worker (`running += 1`, `busy.insert`) |
@@ -142,8 +142,8 @@ of absence between records. The exclusive retry starts over. A checkout deleted
 after the observation can keep its ports until the next pass, as before.
 
 The queue and worker use the checkout fixed at acceptance. A pending init can
-set the project boundary before a manifest exists. Rust tests cover a pipelined
-init and a symlink retargeted before admission. The model does not describe
+set the project boundary before a manifest exists. Rust tests cover successful, failed
+and cancelled init calls and a symlink retargeted before admission. The model does not describe
 filesystem changes within a checkout.
 
 ## Reading a result

@@ -388,6 +388,24 @@ enum Cmd {
     },
 }
 
+impl Cmd {
+    /// A fleet selector can use the caller's directory to find a repository,
+    /// but the result does not describe that checkout alone.
+    fn single_checkout(&self) -> bool {
+        match self {
+            Self::Status { all: true, .. } | Self::Ps { .. } | Self::Mv { .. } | Self::Gc { .. }
+            | Self::Setup { .. } | Self::Publish { .. } | Self::Mcp { .. } | Self::Errors { .. }
+            | Self::Hook { .. } | Self::Completions { .. } => false,
+            Self::Status { project, labels, .. } | Self::Down { project, labels, .. }
+            | Self::Logs { project, labels, .. } => project.is_none() && labels.is_empty(),
+            Self::Init { .. } | Self::Compile { .. } | Self::Inspect { .. } | Self::Skill { .. }
+            | Self::Install | Self::Up { .. } | Self::Restart { .. } | Self::Exec { .. }
+            | Self::Run { .. } | Self::Renew { .. } | Self::Env { .. } | Self::Doctor
+            | Self::Snapshot { .. } => true,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum SnapshotCmd {
     /// Copy this checkout's postgres and redis data (stopping and restarting them if running)
@@ -526,7 +544,10 @@ fn main() -> ExitCode {
     let child_dir = discovery.as_ref().map(|d| d.from.clone()).filter(|from| *from != root);
     // Steps as they start and end, for people at a terminal only.
     let _progress = (!cli.json && !cli.quiet).then(stack::progress::Terminal::if_tty).flatten().map(stack::progress::observe);
-    update_call(|c| c.dir = Some(root.clone()));
+    let single_checkout = cli.cmd.single_checkout();
+    if single_checkout {
+        update_call(|c| c.dir = Some(root.clone()));
+    }
     let ctx = Ctx::new(root.clone());
 
     let result: Result<ExitCode> = match &cli.cmd {
@@ -638,7 +659,7 @@ fn main() -> ExitCode {
                     println!("session {}", r.session.id);
                 })
             }),
-        Cmd::Status { project, all, labels } if project.is_some() || *all || !labels.is_empty() => fleet_filter(&root, project.as_ref(), labels, *all)
+        Cmd::Status { project, all, labels } if !single_checkout => fleet_filter(&root, project.as_ref(), labels, *all)
             .and_then(|fleet| stack::fleet::status(&ctx, &fleet))
             .map(|r| {
                 let code = emit(cli.json, &r, || stack::fleet::print_fleet_status(&r));
@@ -726,7 +747,7 @@ fn main() -> ExitCode {
                 session::plan_prepared(&ctx, prepare, || session::plan_task(&ctx, task, args, captured))
             })
         }),
-        Cmd::Down { keep_supervisor, purge, project, labels, .. } if project.is_some() || !labels.is_empty() => fleet_filter(&root, project.as_ref(), labels, false)
+        Cmd::Down { keep_supervisor, purge, project, labels, .. } if !single_checkout => fleet_filter(&root, project.as_ref(), labels, false)
             .and_then(|fleet| stack::fleet::down(&ctx, &fleet, !*keep_supervisor, *purge))
             .map(|r| {
                 let code = emit(cli.json, &r, || stack::fleet::print_fleet_down(&r));

@@ -323,7 +323,7 @@ fn the_cli_prints_the_same_skill_stack_skill_returns() {
     let mut mcp = Mcp::start(&f);
     mcp.request("initialize", json!({ "protocolVersion": "2025-06-18" }));
     let mut over_mcp = mcp.call("stack_skill", json!({ "tool": "fnox" }));
-    over_mcp.as_object_mut().unwrap().remove("project");
+    assert!(cli["project"].is_string(), "{cli}");
     // How long each call took is the one field that may differ.
     assert!(cli.as_object_mut().unwrap().remove("duration_ms").is_some_and(|d| d.is_u64()), "{cli}");
     assert!(over_mcp.as_object_mut().unwrap().remove("duration_ms").is_some_and(|d| d.is_u64()), "{over_mcp}");

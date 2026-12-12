@@ -30,6 +30,7 @@ mcp::server::tests::calls_on_one_checkout_take_turns_and_others_run_alongside
 mcp::server::tests::a_busy_checkout_holds_only_its_own_calls_and_keeps_their_order
 mcp::server::tests::a_queued_call_stays_with_the_checkout_it_waited_for_when_an_alias_moves
 mcp::server::tests::a_pipelined_call_waits_for_init_instead_of_running_in_the_parent_project
+mcp::server::tests::cancelling_a_queued_init_keeps_accepted_calls_off_the_parent
 mcp::server::tests::a_call_cancelled_while_waiting_its_turn_never_runs
 mcp::server::tests::a_cancelled_call_stops_its_command_and_gets_no_response
 mcp::server::tests::after_a_signal_a_call_ending_admits_no_waiting_call

@@ -122,11 +122,14 @@ fn a_subdirectory_finds_its_project_and_exec_runs_where_it_was_called() {
     let deep = fixture.app().join("src/deep");
     let inspect = json_result(&fixture.ok_in(&deep, &["inspect", "--json"]));
     assert_eq!(inspect["ok"], true, "{inspect}");
+    assert_eq!(inspect["project"], json!(fixture.app()));
     // The child runs in the caller's directory, and STACK_PROJECT names the project.
     let out = fixture.ok_in(&deep, &["exec", "--", "sh", "-c", "pwd -P; echo $STACK_PROJECT"]);
     assert_eq!(stdout(&out), format!("{}\n{}\n", deep.display(), fixture.app().display()));
     let out = fixture.ok_in(&deep, &["--json", "exec", "--", "pwd", "-P"]);
-    assert_eq!(json_result(&out)["data"]["stdout"], format!("{}\n", deep.display()));
+    let result = json_result(&out);
+    assert_eq!(result["project"], json!(fixture.app()));
+    assert_eq!(result["data"]["stdout"], format!("{}\n", deep.display()));
     // An explicit -C keeps the project root as the working directory.
     let out = fixture.ok_in(&deep, &["-C", fixture.app().to_str().unwrap(), "exec", "--", "pwd", "-P"]);
     assert_eq!(stdout(&out), format!("{}\n", fixture.app().display()));
@@ -138,7 +141,9 @@ fn without_a_manifest_the_error_says_where_it_looked_and_points_at_init() {
     fs::remove_file(fixture.app().join("stack.toml")).unwrap();
     let deep = fixture.app().join("src/deep");
     let out = fixture.command_in(&deep, &["inspect", "--json"]).output().unwrap();
-    let error = &json_result(&out)["error"];
+    let result = json_result(&out);
+    assert_eq!(result["project"], json!(deep));
+    let error = &result["error"];
     assert_eq!(error["code"], "manifest_missing", "{error}");
     let message = error["message"].as_str().unwrap();
     assert!(message.contains(&deep.display().to_string()) && message.contains(&format!("up to {}", fixture.app().display())), "{message}");
@@ -152,6 +157,20 @@ fn without_a_manifest_the_error_says_where_it_looked_and_points_at_init() {
     let error = &json_result(&out)["error"];
     assert_eq!(error["code"], "manifest_missing", "{error}");
     assert!(!error["message"].as_str().unwrap().contains("up to"), "{error}");
+}
+
+#[test]
+fn machine_and_fleet_json_do_not_claim_the_callers_checkout() {
+    let fixture = Fixture::new("[bundle]\nname='test'\n");
+    for args in [
+        &["ps"][..], &["gc", "--dry-run"], &["status", "--all"], &["status", "--project"],
+        &["logs", "--label", "job=other"], &["down", "--label", "job=other"],
+    ] {
+        let out = fixture.command_in(&fixture.app(), args).arg("--json").output().unwrap();
+        let result = json_result(&out);
+        assert!(result.get("project").is_none(), "{args:?}: {result}");
+        assert_ne!(result["error"]["code"], "usage", "{args:?}: {result}");
+    }
 }
 
 #[test]

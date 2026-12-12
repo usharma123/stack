@@ -186,11 +186,38 @@ fn stack_run_points_a_requirement_argument_at_the_tasks_services() {
 
 #[test]
 fn every_tool_says_what_it_does_and_how_it_behaves() {
+    // Each tool names a concrete use case, trigger or effect.
+    let mut guidance = std::collections::BTreeMap::from([
+        ("stack_compile", "lock_outdated"),
+        ("stack_doctor", "Diagnose"),
+        ("stack_down", "stop_unconfirmed"),
+        ("stack_env", "unwrapped"),
+        ("stack_errors", "fixes"),
+        ("stack_exec", "outside tasks"),
+        ("stack_gc", "expired"),
+        ("stack_init", "manifest_missing"),
+        ("stack_inspect", "Preview"),
+        ("stack_install", "tools_not_installed"),
+        ("stack_logs", "failed check"),
+        ("stack_mv", "after moving"),
+        ("stack_ps", "machine-wide"),
+        ("stack_renew", "idle"),
+        ("stack_restart", "after edits"),
+        ("stack_run", "declared task"),
+        ("stack_skill", "SKILL.md"),
+        ("stack_snapshot_list", "restore"),
+        ("stack_snapshot_restore", "Replace"),
+        ("stack_snapshot_rm", "Delete"),
+        ("stack_snapshot_save", "seeded"),
+        ("stack_status", "stack_restart"),
+        ("stack_up", "verify"),
+    ]);
     for tool in tools_for(Profile::Full).as_array().unwrap() {
         let name = tool["name"].as_str().unwrap();
         let description = tool["description"].as_str().unwrap();
         assert!(description.len() < 400, "{name}: description is {} bytes", description.len());
-        assert!(description.contains("Use it") || description.contains("Start here"), "{name}: say when to use it");
+        let cue = guidance.remove(name).unwrap_or_else(|| panic!("unexpected tool {name}"));
+        assert!(description.contains(cue), "{name}: missing {cue:?} in {description}");
         assert!(tool["annotations"]["title"].is_string() && tool.get("title").is_none(), "{name}: the title is in the annotations, once");
         for hint in ["readOnlyHint", "idempotentHint", "openWorldHint"] {
             assert!(tool["annotations"][hint].is_boolean(), "{name}: {hint}");
@@ -206,6 +233,7 @@ fn every_tool_says_what_it_does_and_how_it_behaves() {
             assert!(property["description"].as_str().map_or(0, str::len) <= 80, "{name}.{key}: one short line");
         }
     }
+    assert!(guidance.is_empty(), "missing tools: {guidance:?}");
     let annotation = |name: &str, hint: &str| tools_for(Profile::Full).as_array().unwrap().iter().find(|t| t["name"] == name).unwrap()["annotations"][hint].clone();
     for name in ["stack_inspect", "stack_status", "stack_logs", "stack_skill", "stack_doctor", "stack_ps", "stack_env"] {
         assert_eq!(annotation(name, "readOnlyHint"), true, "{name}");
@@ -313,24 +341,15 @@ fn exec_and_run_describe_their_deadline_and_session_cleanup() {
 }
 
 #[test]
-fn tools_list_stays_small_and_keeps_every_tool() {
+fn tools_list_stays_small_and_keeps_the_output_schema() {
     let size = |profile| json!({ "tools": tools_for(profile) }).to_string().len();
     let (full, core) = (size(Profile::Full), size(Profile::Core));
     assert!(full < 26_800, "full tools/list is {full} bytes");
     assert!(core < 10_000, "core tools/list is {core} bytes");
-    let mut all = names(Profile::Full);
-    all.sort();
-    let mut expected = vec![
-        "stack_inspect", "stack_skill", "stack_init", "stack_compile", "stack_up", "stack_snapshot_save", "stack_snapshot_restore", "stack_snapshot_list",
-        "stack_snapshot_rm", "stack_install", "stack_restart", "stack_logs", "stack_env", "stack_status", "stack_exec", "stack_run", "stack_renew", "stack_down",
-        "stack_gc", "stack_ps", "stack_mv", "stack_doctor", "stack_errors",
-    ];
-    expected.sort();
-    assert_eq!(all, expected);
     // The envelope keeps its whole shape, without the prose said once in the instructions.
     let schema = output_schema();
     let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
-    assert_eq!(keys(&schema["properties"]), ["ok", "passed", "command", "stack_version", "schema", "duration_ms", "data", "error"]);
+    assert_eq!(keys(&schema["properties"]), ["ok", "passed", "command", "stack_version", "schema", "duration_ms", "project", "data", "error"]);
     assert_eq!(keys(&schema["properties"]["error"]["properties"]), ["code", "message", "hint", "retryable", "next", "details"]);
     assert_eq!(schema["required"], json!(["ok", "passed", "command", "stack_version", "schema", "duration_ms"]));
     assert!(!schema.to_string().contains("description"), "{schema}");
@@ -433,7 +452,7 @@ fn arguments_describe_what_they_do_now() {
     assert!(tools.as_array().unwrap().iter().find(|t| t["name"] == "stack_compile").unwrap()["description"]
         .as_str()
         .unwrap()
-        .contains("Writing, locked too, also removes Stack 0.1.x's provider files."));
+        .contains("Even locked mode removes Stack 0.1.x provider files."));
     for (tool, key) in [("stack_inspect", "all_skills"), ("stack_down", "stop_supervisor"), ("stack_gc", "stop_orphans")] {
         assert_eq!(property(tool, key), "Accepted and ignored since 0.2.0; removed in 0.3.0", "{tool}.{key}");
     }

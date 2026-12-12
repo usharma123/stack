@@ -130,10 +130,10 @@ disk references, unused for 14 days, whose lease and lock it can take without wa
   and, when `lsof` or `/proc` can tell, the holding process. The hint points to
   `--reassign-ports` for assigned ports and the override for pinned ones. `down` removes
   the session and keeps the reservations.
-  `up --reassign-ports` is the explicit opt-in: on a `port_conflict` at the `ports` step with no
-  pinned port involved, only the conflicting services get new reservations (every port they
-  give up stays excluded until each has its new one, even once nothing holds it; with no free
-  port for one, none moves) and `up` runs again once, reporting `reassigned_ports`.
+  With `up --reassign-ports` Stack retries a port conflict once if no pinned port is
+  involved. Only the conflicting services move. Their old ports stay excluded throughout
+  reassignment. If there are too few free ports, none moves. The retry reports
+  `reassigned_ports`.
 - **Fewer round-trips.** `exec`/`run --up` run a live `status` first and `up` only when it finds
   no session, a launching, stale or expired one, or a service that does not verify; the lease is
   carried over unless `--ttl` is given. `exec --install` runs `install` when a pin is missing.

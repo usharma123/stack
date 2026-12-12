@@ -86,6 +86,10 @@ accepted only in 2025-03-26, the one revision that has them.
 
 ## The loop
 
+Start with a current `stack.lock`. If you just created the project or changed its tool
+requests, run `stack compile` first (`stack_compile` in the full profile). `--up` installs
+missing releases from the lock. It never updates the lock for you.
+
 ```sh
 stack up --ttl 30m --timeout 5m          # start and verify; safe to repeat
 stack run test                           # a task from stack.toml
@@ -149,8 +153,9 @@ A few things that are easy to get wrong:
   `stack logs --grep error -i` searches every service's output at once.
 - **The CLI and MCP `dir` find the project from a subdirectory**, up to the Git worktree root.
   `exec` (and `stack_exec`) runs your command in the directory you called it from. Pass `-C`
-  to be explicit; `-C` is never searched upward. `init` (and `stack_init`) writes in exactly
-  the directory given.
+  to select an exact directory. To start a nested project, use `stack -C <dir> init`
+  or `stack_init` with `dir`. Plain `stack init` finds an existing parent project and
+  refuses to create a second manifest.
 
 ## Reading results
 
@@ -213,11 +218,16 @@ Every envelope also answers the first check itself: **`passed`** is false when `
 in a started checkout, so `envelope["passed"]` is the same test without the table. Beside it, `command` names the
 operation (MCP tool names without `stack_`), `stack_version` the Stack release that answered,
 `schema` the version of these shapes (currently `1`, raised only on an incompatible change)
-and `duration_ms` how long the call took:
+and `duration_ms` how long the call took.
+
+**Check `project` before using a result.** Once Stack resolves a checkout, both success
+and error responses name its absolute path. Even when `exec` runs in a subdirectory,
+`project` is the root. CLI fleet selections, machine-wide commands and errors before
+discovery omit this field. For example, this command ran in the API checkout and exited 3.
 
 ```json
-{"ok": true, "passed": false, "command": "exec", "stack_version": "0.1.22", "schema": 1,
- "duration_ms": 412, "data": {"exit_code": 3, "signal": null, "stdout": "...", "stderr": "..."}}
+{"ok": true, "passed": false, "command": "exec", "stack_version": "0.2.0", "schema": 1,
+ "project": "/work/api", "duration_ms": 412, "data": {"exit_code": 3, "signal": null, "stdout": "...", "stderr": "..."}}
 ```
 
 - A command that exits 7 gives `ok: true` and `data.exit_code: 7`, and the CLI exits 7 too.
@@ -352,7 +362,8 @@ The server can answer `ping` and `tools/list` while calls run.
 Stack resolves `dir` when it queues a call. Changing a symlink in `dir` later leaves
 the call assigned to the original checkout path. If a preceding
 `stack_init` is creating a nearer manifest, the call waits for it and stays in that
-project even if initialization fails. It cannot fall through to the parent's services.
+project even if initialization fails or is cancelled. It cannot fall through to the
+parent's services.
 
 Up to 16 calls run at once. Another 256 can wait without holding a thread. When the queue
 fills, new calls get JSON-RPC error `-32000` (`data.retryable: true`). Retry once some finish.

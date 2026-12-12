@@ -49,16 +49,16 @@ environment (`DATABASE_URL`, `REDIS_URL`, `<NAME>_PORT`), so nothing hardcodes a
 
 ## For coding agents
 
-Give each agent a worktree. With the manifest above, one call starts the stack if
-needed and runs the test task.
+Give each agent a worktree with the committed `stack.toml` and `stack.lock`. One call
+starts the stack if needed and runs the test task.
 
 ```sh
 stack run --up --timeout 5m --json test
 ```
 
 Put Stack's flags before the task name. Check the exit code and the
-[JSON result](docs/user/agents.md#reading-results). The task runs only if its required
-services pass verification.
+[JSON result](docs/user/agents.md#reading-results). `project` identifies the worktree.
+The task runs only if its required services pass verification.
 
 For MCP clients, start `stack mcp --profile core` and pass the worktree's absolute path
 as `dir` on every project call. Use `stack mcp` for the full set of tools, including compile and

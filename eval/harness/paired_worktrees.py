@@ -119,8 +119,9 @@ def validate(lines, transport, tool, expected):
     for (root, ports), reply in zip(expected.items(), replies):
         if not reply['ok'] or not reply['passed'] or reply['command'] != tool:
             raise RuntimeError(f'{tool} failed in {root}: {reply}')
-        if transport == 'mcp' and reply['project'] != str(root):
-            raise RuntimeError(f'MCP returned a different project for {root}')
+        # Older CLI baselines omit project. MCP has always returned it.
+        if (transport == 'mcp' or 'project' in reply) and reply.get('project') != str(root):
+            raise RuntimeError(f'{transport} returned a different project for {root}')
         data = reply['data']
         if tool in ('exec', 'run'):
             if data['exit_code'] != 0 or data['stdout'].strip() != str(root):

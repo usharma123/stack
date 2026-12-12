@@ -22,6 +22,12 @@ class WorktreeResults(unittest.TestCase):
             with self.subTest(batch=bad), self.assertRaises(RuntimeError):
                 validate(bad, 'mcp', 'inspect', self.expected)
 
+    def test_cli_project_matches_the_request_even_when_the_ports_are_right(self):
+        replies = [json.dumps(dict(ok=True, passed=True, command='inspect', project='/a', data={'ports': ports}))
+                   for ports in self.expected.values()]
+        with self.assertRaisesRegex(RuntimeError, 'different project'):
+            validate(replies, 'cli', 'inspect', self.expected)
+
     def test_text_and_structured_results_must_agree(self):
         first = json.loads(frame(0, '/a', 22222))
         first['result']['content'][0]['text'] = '{}'
