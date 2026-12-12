@@ -485,10 +485,10 @@ fn referenced_by(store: &Store, root: &Path, into: &mut BTreeSet<store::EntryNam
     let table: toml::Table = toml::from_str(&text).map_err(|e| format!("{}: {}", path.display(), e.message()))?;
     match table.get("version").and_then(toml::Value::as_integer) {
         Some(v) if v == i64::from(crate::runtime::lock::VERSION) => {}
-        Some(1..=3) => return crate::lock::read(root).map(drop).map_err(|e| format!("{}: {}", path.display(), e.message)),
+        Some(1..=3) => return crate::lock::parse(&text).map(drop).map_err(|e| format!("{}: {}", path.display(), e.message)),
         _ => return Err(format!("{} is not a stack.lock of version 1 to {}", path.display(), crate::runtime::lock::VERSION)),
     }
-    let lock = crate::runtime::lock::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    let lock = crate::runtime::lock::from_table(table).map_err(|e| format!("{}: {e}", path.display()))?;
     for pin in lock.tools.iter().chain(&lock.services).filter(|p| !p.is_local()) {
         for target in &pin.targets {
             into.insert(store.name(&request(pin, target)).map_err(|e| e.message)?);

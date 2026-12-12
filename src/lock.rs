@@ -2,11 +2,9 @@
 //! can migrate them to version 4 (see [`crate::runtime::compile`]) and every locked operation
 //! can refuse them by name. Version 4 is [`crate::runtime::lock`].
 
-use crate::error::{io_error, Result, StackError};
+use crate::error::{Result, StackError};
 use crate::tool::ToolOptions;
 use serde::{Deserialize, Serialize};
-use std::fs;
-use std::path::Path;
 
 pub const LOCK_FILE: &str = "stack.lock";
 /// Version 3 also embedded an artifact table of 0.1.x's own, which Stack no longer reads.
@@ -82,15 +80,10 @@ impl Lockfile {
     }
 }
 
-/// The version 1 to 3 lock in `root`, if there is one.
-pub fn read(root: &Path) -> Result<Option<Lockfile>> {
-    let path = root.join(LOCK_FILE);
-    if !path.exists() {
-        return Ok(None);
-    }
-    let text = fs::read_to_string(&path).map_err(|e| io_error(path.display(), e))?;
-    let lock: Lockfile = toml::from_str(&text).map_err(|e| {
-        let at = crate::manifest::error_line_column(&text, &e).map(|(line, column)| format!(":{line}:{column}")).unwrap_or_default();
+/// Parse legacy pins from the same bytes used to select the lock version.
+pub(crate) fn parse(text: &str) -> Result<Lockfile> {
+    let lock: Lockfile = toml::from_str(text).map_err(|e| {
+        let at = crate::manifest::error_line_column(text, &e).map(|(line, column)| format!(":{line}:{column}")).unwrap_or_default();
         StackError::new("lock_invalid", format!("{LOCK_FILE}{at}: {}", e.message()))
     })?;
     if ![V3, V2, LEGACY_VERSION].contains(&lock.version) {
@@ -112,18 +105,12 @@ pub fn read(root: &Path) -> Result<Option<Lockfile>> {
             format!("{LOCK_FILE} version {} cannot contain [provider_lock]", lock.version),
         ));
     }
-    Ok(Some(lock))
+    Ok(lock)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn parse(text: &str) -> Result<Lockfile> {
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join(LOCK_FILE), text).unwrap();
-        read(dir.path()).map(Option::unwrap)
-    }
 
     #[test]
     fn versions_1_to_3_parse_and_newer_versions_are_refused() {

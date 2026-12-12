@@ -1546,8 +1546,8 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
 
     // `start` can reuse an already-running daemon with an old definition. Stop it first
     // when changing generations, or when no launch record establishes its configuration.
-    let digest = config_digest(ctx, &report);
-    let restart = previous.as_ref().is_some_and(|s| !same_config(s, ctx, &report));
+    let digest = config_digest(&report).to_owned();
+    let restart = previous.as_ref().is_some_and(|s| !same_config(s, &report));
     let unrecorded = previous.is_none() && !report.stack.services.is_empty();
     // What the supervisor's records say decides what is stopped below (the port check takes a
     // service it does not list for a stray): records that cannot be read (damaged, or a newer
@@ -1650,7 +1650,7 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
     if !report.stack.services.is_empty() {
         // Ownership is recorded before anything starts. If start or verification fails, or the
         // service is later removed from the configuration, `down` still knows what to reconcile.
-        let unverified = restart || previous.as_ref().is_none_or(|p| p.launching || !same_config(p, ctx, &report));
+        let unverified = restart || previous.as_ref().is_none_or(|p| p.launching);
         // Retrying an incomplete launch of this same generation stopped nothing, so whatever it
         // recorded (a process an interrupted `up` or `restart` observed) may still run. Those
         // identifiers are kept until observations replace them or `down` confirms them gone.
@@ -1661,7 +1661,7 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
             let mut launch = Session {
                 id: new_session_id(ctx),
                 project: ctx.root.clone(),
-                lock_digest: lock_digest(&ctx.root),
+                lock_digest: report.lock_digest.clone(),
                 config_digest: digest.clone(),
                 active_executions: IndexMap::new(),
                 started_at: stamp,
@@ -1759,12 +1759,12 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
     // records stay valid.
     let reused = previous
         .as_ref()
-        .filter(|p| !p.launching && same_config(p, ctx, &report) && !restart && checks_match(p, &checks))
+        .filter(|p| !p.launching && !restart && checks_match(p, &checks))
         .map(|p| (p.id.clone(), p.started_at));
     let session = Session {
         id: reused.as_ref().map_or_else(|| new_session_id(ctx), |(id, _)| id.clone()),
         project: ctx.root.clone(),
-        lock_digest: lock_digest(&ctx.root),
+        lock_digest: report.lock_digest.clone(),
         config_digest: digest,
         active_executions: IndexMap::new(),
         started_at: reused.map_or(stamp, |(_, started)| started),
@@ -2711,7 +2711,7 @@ fn restart_within(ctx: &Ctx, services: &[String], changed_only: bool) -> Result<
         return Err(StackError::new("session_stale", "the last start or restart of this session did not finish verifying")
             .hint("run `stack up`; it starts and verifies every service"));
     }
-    if !same_config(&session, ctx, &report) {
+    if !same_config(&session, &report) {
         return Err(StackError::new(
             "session_stale",
             "the running services were started from a different configuration",
@@ -2895,7 +2895,7 @@ pub fn with_stopped(
     }
     let mut stopping: Vec<String> = confirm.iter().filter(|n| report.stack.services.contains_key(*n) && live(n)).cloned().collect();
     if !stopping.is_empty() {
-        let current = session.as_ref().is_some_and(|s| !s.launching && same_config(s, ctx, &report));
+        let current = session.as_ref().is_some_and(|s| !s.launching && same_config(s, &report));
         if !current {
             return Err(StackError::new(
                 "session_stale",
@@ -4132,7 +4132,7 @@ fn status_with(ctx: &Ctx, renew: bool) -> Result<StatusReport> {
     };
     let stale = session
         .as_ref()
-        .is_some_and(|s| !same_config(s, ctx, &report));
+        .is_some_and(|s| !same_config(s, &report));
     // Services of an expired lease still answer, but the next `gc` or `up` stops them: not
     // something to rely on, so not healthy.
     let lease_expired = session
@@ -4900,12 +4900,12 @@ fn plan(ctx: &Ctx, target: Target<'_>) -> Result<ExecPlan> {
         session = load(ctx)?.filter(|fresh| verified.as_ref() == Some(&fresh.id));
     }
     let register = !matches!(target, Target::Command { register: false, .. });
-    if let Some(session) = session.as_mut().filter(|s| !s.launching && same_config(s, ctx, &report) && !register) {
+    if let Some(session) = session.as_mut().filter(|s| !s.launching && same_config(s, &report) && !register) {
         renew_in_status(ctx, session)?;
         env.insert("STACK_SESSION".into(), session.id.clone());
     } else if let Some(session) = session
         .as_mut()
-        .filter(|s| !s.launching && same_config(s, ctx, &report))
+        .filter(|s| !s.launching && same_config(s, &report))
     {
         if let Some(lease) = session.lease.as_mut() {
             lease.renewed_at = now();
@@ -6356,7 +6356,7 @@ fn busy(session: &Session, operation: &str) -> StackError {
 /// `report` (such as an edited `[env]`), for `inspect`. Read-only: no lock, no provider calls.
 pub fn stale_session(ctx: &Ctx, report: &Report) -> Option<String> {
     let session = load(ctx).ok()??;
-    (!same_config(&session, ctx, report)).then(|| {
+    (!same_config(&session, report)).then(|| {
         "the running services were started from a different configuration; `stack up` restarts them with this one".to_string()
     })
 }
@@ -6369,19 +6369,20 @@ pub fn stale_session(ctx: &Ctx, report: &Report) -> Option<String> {
 /// added for it) and without who last wrote it, so `stack compile` dropping that pin leaves a
 /// running session current. Records whose digest
 /// was taken over the lock file as it was (before this) are accepted too.
-fn same_config(session: &Session, ctx: &Ctx, report: &Report) -> bool {
-    [(false, true), (true, true), (false, false), (true, false)]
-        .into_iter()
-        .any(|(with_tasks, normalized)| session.config_digest == digest_of(ctx, report, with_tasks, normalized))
+fn same_config(session: &Session, report: &Report) -> bool {
+    session.config_digest == config_digest(report)
+        || [(true, true), (false, false), (true, false)]
+            .into_iter()
+            .any(|(with_tasks, normalized)| session.config_digest == digest_of(report, with_tasks, normalized))
 }
 
-/// The fingerprint a session records: everything that decides what its services run, which
-/// leaves out the tasks.
-fn config_digest(ctx: &Ctx, report: &Report) -> String {
-    digest_of(ctx, report, false, true)
+/// A launch and every verification use the lock snapshot that selected their binaries,
+/// even if an editor replaces stack.lock between planning and recording the session.
+fn config_digest(report: &Report) -> &str {
+    report.config_digest.get_or_init(|| digest_of(report, false, true))
 }
 
-fn digest_of(ctx: &Ctx, report: &Report, with_tasks: bool, normalized: bool) -> String {
+fn digest_of(report: &Report, with_tasks: bool, normalized: bool) -> String {
     let mut stack = serde_json::to_value(&report.stack).expect("composed stack serializes");
     if !with_tasks {
         if let Some(stack) = stack.as_object_mut() {
@@ -6401,7 +6402,7 @@ fn digest_of(ctx: &Ctx, report: &Report, with_tasks: bool, normalized: bool) -> 
         }
     }
     let mut config =
-        json!({ "lock": if normalized { normalized_lock_digest(&ctx.root, &report.stack) } else { lock_digest(&ctx.root) }, "stack": stack, "ports": report.ports });
+        json!({ "lock": if normalized { normalized_lock_digest(report.native_lock.as_ref()) } else { report.lock_digest.clone() }, "stack": stack, "ports": report.ports });
     // Only when a service has a probe, so records written before probes existed stay current.
     if !report.identities.is_empty() {
         config["identities"] = json!(report.identities);
@@ -6434,7 +6435,7 @@ fn verify_session(
             ReasonCode::LaunchIncomplete,
             "`stack up` did not finish verifying this launch (its error says why); run `stack up` to keep waiting, or `stack down`",
         )),
-        Some(s) if !same_config(s, ctx, report) => {
+        Some(s) if !same_config(s, report) => {
             Some((ReasonCode::ConfigChanged, "session configuration changed; run `stack up` to restart and verify it"))
         }
         _ => None,
@@ -6683,32 +6684,8 @@ fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-/// The digest of stack.lock as far as it decides what runs: without `written_by`. Empty for a
-/// lock of an older version, which no command plans against (`lock_outdated`).
-fn normalized_lock_digest(root: &Path, _stack: &Composed) -> String {
-    normalized_v4_digest(root).unwrap_or_default()
-}
-
-/// A version 4 lock's digest: its canonical text without who last wrote it. `None` for a lock
-/// of another version (or none); a version 4 lock that cannot be read digests to nothing, as
-/// an unreadable older one does.
-fn normalized_v4_digest(root: &Path) -> Option<String> {
-    let text = fs::read_to_string(root.join(crate::lock::LOCK_FILE)).ok()?;
-    let table: toml::Table = toml::from_str(&text).ok()?;
-    if table.get("version").and_then(toml::Value::as_integer) != Some(i64::from(crate::runtime::lock::VERSION)) {
-        return None;
-    }
-    let canonical = crate::runtime::lock::parse(&text)
-        .and_then(|lock| crate::runtime::lock::render(&crate::runtime::lock::Lock { written_by: None, ..lock }))
-        .map(|text| sha256_hex(text.as_bytes()))
-        .unwrap_or_default();
-    Some(canonical)
-}
-
-fn lock_digest(root: &Path) -> String {
-    fs::read(root.join(crate::lock::LOCK_FILE))
-        .map(|b| sha256_hex(&b))
-        .unwrap_or_default()
+fn normalized_lock_digest(lock: Option<&crate::runtime::lock::Lock>) -> String {
+    lock.map(|lock| sha256_hex(crate::runtime::lock::content(lock).as_bytes())).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -6718,18 +6695,31 @@ mod tests {
     /// A version 4 lock counts by its content, without who last wrote it, as an older one does.
     #[test]
     fn a_version_4_lock_digests_by_its_canonical_content() {
-        let dir = tempfile::tempdir().unwrap();
         let lock = |by: &str, version: &str| {
             format!("# Generated by `stack compile`. Commit this file.\nversion = 4\n{by}\n[[tool]]\nname = \"sh\"\nkind = \"system\"\n\n[[tool]]\nname = \"local\"\nkind = \"path\"\npath = \"{version}\"\n")
         };
-        let digest = |text: &str| {
-            fs::write(dir.path().join("stack.lock"), text).unwrap();
-            normalized_lock_digest(dir.path(), &Composed::default())
-        };
+        let digest = |text: &str| normalized_lock_digest(Some(&crate::runtime::lock::parse(text).unwrap()));
         let first = digest(&lock("", "tools/a"));
         assert!(!first.is_empty());
         assert_eq!(digest(&lock("written_by = \"stack 9.9.9\"", "tools/a")), first);
         assert_ne!(digest(&lock("", "tools/b")), first);
+    }
+
+    #[test]
+    fn a_session_fingerprints_the_lock_used_to_plan_its_services() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("app");
+        fs::create_dir(&root).unwrap();
+        let ctx = Ctx { root, cache: dir.path().join("cache"), state: dir.path().join("state"), data: dir.path().join("data") };
+        let compile = |path: &str| {
+            fs::write(ctx.root.join("stack.toml"), format!("[tools]\nlocal = 'path:{path}'\n")).unwrap();
+            ctx.compile(crate::source::Mode::UseLock, false).unwrap()
+        };
+        let first = compile("tools/a");
+        let digest = config_digest(&first).to_owned();
+        let second = compile("tools/b");
+        assert_ne!(config_digest(&second), digest);
+        assert_eq!(digest_of(&first, false, true), digest, "a later write cannot change what this launch used");
     }
 
     #[test]
@@ -6771,6 +6761,8 @@ mod tests {
                 artifact_policy: Default::default(),
                 default_ttl_secs: None,
                 native_lock: None,
+                lock_digest: String::new(),
+                config_digest: Default::default(),
                 store: ctx.data.join("store"),
                 host: crate::runtime::platform::Host::current(),
             }
@@ -6778,8 +6770,8 @@ mod tests {
         // What 0.1.22 serialized for `services = []` is what an omitted list serializes as now.
         let (none, omitted, listed) = (report(Some(Vec::new())), report(None), report(Some(vec!["db".into()])));
         for normalized in [true, false] {
-            assert_eq!(digest_of(&ctx, &none, true, normalized), digest_of(&ctx, &omitted, true, normalized));
-            assert_ne!(digest_of(&ctx, &listed, true, normalized), digest_of(&ctx, &omitted, true, normalized));
+            assert_eq!(digest_of(&none, true, normalized), digest_of(&omitted, true, normalized));
+            assert_ne!(digest_of(&listed, true, normalized), digest_of(&omitted, true, normalized));
         }
     }
 

@@ -77,7 +77,7 @@ pub(crate) fn compile_checked(opts: &Options, native: &Native, preflight: Prefli
     }
     let host = &native.host;
     let policy = Policy::from_settings_on(&project.lock, host)?;
-    let previous = read(&opts.root, opts.mode)?;
+    let (previous, mut lock_digest) = read(&opts.root, opts.mode)?;
     if opts.mode == Mode::Frozen {
         match &previous {
             Previous::None => return Err(StackError::new("lock_outdated", "stack.lock does not exist").hint("run `stack compile` and commit stack.lock")),
@@ -136,57 +136,55 @@ pub(crate) fn compile_checked(opts: &Options, native: &Native, preflight: Prefli
     project::check_single_instance_presets(&stack)?;
     let artifacts = artifact_specs(&mut stack, &layers, &override_artifacts)?;
     let requests = requests(&stack, &artifacts, opts.mode)?;
-    let wanted: Vec<Wanted> = requests.iter().map(|r| r.wanted.clone()).collect();
 
     let current = match &previous {
         Previous::Current(l) => Some(l),
         _ => None,
     };
     let mut warnings = preset_warnings(&stack);
-    let new_lock = if opts.mode == Mode::Frozen {
-        let lock = current.expect("a locked operation has a version 4 lock").clone();
-        check_locked(&lock, &locked, &requests, &policy, host)?;
-        Some(lock)
+    // A frozen command uses the lock it just checked. Only a writing, unlocked
+    // compile needs to resolve a second candidate or compare canonical forms.
+    let mut new_lock = if opts.mode == Mode::Frozen {
+        check_locked(current.expect("a frozen compile has a version 4 lock"), &locked, &requests, &policy, host)?;
+        None
     } else if !opts.write {
-        // `inspect` of a project without a lock: nothing is resolved.
         None
     } else {
+        let wanted: Vec<Wanted> = requests.iter().map(|r| r.wanted.clone()).collect();
         let mut s = Session::new(native.fetch);
         let update = opts.mode == Mode::Update;
-        let existing = match &previous {
-            Previous::Current(l) => Some(l.clone()),
+        let migrated = match &previous {
             Previous::Older(old) if !update => Some(migrate(&mut s, old, &wanted, &policy.platforms)?),
             _ => None,
         };
-        let refreshed = resolve::refresh(&mut s, existing.as_ref(), &wanted, &policy.platforms, if update { &Update::All } else { &Update::None }).map_err(resolve_failed)?;
+        let existing = current.or(migrated.as_ref());
+        let refreshed = resolve::refresh(&mut s, existing, &wanted, &policy.platforms, if update { &Update::All } else { &Update::None }).map_err(resolve_failed)?;
         for u in &refreshed.unsupported {
             warnings.push(format!("{} has no build for {}: {}", u.name, u.platform, u.reason));
         }
         let mut lock = refreshed.lock;
         check_built(&lock, &refreshed.unsupported)?;
-        lock.bundles = locked.clone();
+        lock.bundles = locked;
         if policy.required() {
             check_required(&lock, &policy)?;
         }
         Some(lock)
     };
     let lock_changed = match (&new_lock, current) {
-        (Some(new), Some(old)) => canonical(new)? != canonical(old)?,
-        // No version 4 lock on disk, so a compile would write one: inspect says so, without
-        // resolving anything to find out what it would hold.
+        (Some(new), Some(old)) => new != old && v4::content(new) != v4::content(old),
         (_, None) => true,
         (None, Some(_)) => false,
     };
-    let new_lock = new_lock.map(|mut l| {
-        l.written_by = if lock_changed { Some(crate::lock::writer()) } else { current.and_then(|c| c.written_by.clone()) };
-        l
-    });
-    let versions = versions(&requests, new_lock.as_ref(), &previous);
+    if let Some(lock) = &mut new_lock {
+        lock.written_by = if lock_changed { Some(crate::lock::writer()) } else { current.and_then(|c| c.written_by.clone()) };
+    }
+    let selected = if opts.mode == Mode::Frozen { current } else { new_lock.as_ref() };
+    let versions = versions(&requests, selected, &previous);
     if opts.write && opts.mode != Mode::Frozen {
         warnings.extend(relocked_warnings(&versions, &previous));
     }
     let notice = if opts.write && opts.mode != Mode::Frozen { ValkeyNotice::pending(&stack, &opts.state, &opts.root) } else { None };
-    if let Some(lock) = &new_lock {
+    if let Some(lock) = selected {
         preflight(&stack, lock)?;
     }
 
@@ -205,6 +203,7 @@ pub(crate) fn compile_checked(opts: &Options, native: &Native, preflight: Prefli
         let identities = crate::identity::assign(&opts.state, &opts.root, &probed)?;
         if let Some(text) = text {
             project::write_if_changed(&output, &text)?;
+            lock_digest = crate::hash::sha256_hex(text.as_bytes());
         }
         warnings.extend(remove_generated_provider_files(&opts.root, project.skills.as_ref().map(|s| s.dir.as_str())));
         ignore_warning = crate::ignore::update(&opts.root, project.skills.as_ref().map(|s| s.dir.as_str()));
@@ -226,9 +225,14 @@ pub(crate) fn compile_checked(opts: &Options, native: &Native, preflight: Prefli
         warnings.extend(text);
         notice.given();
     }
-    let native_lock = if opts.write || opts.mode == Mode::Frozen { new_lock } else { current.cloned() };
+    let native_lock = new_lock.or(match previous {
+        Previous::Current(lock) => Some(lock),
+        _ => None,
+    });
     Ok(Report {
         native_lock,
+        lock_digest,
+        config_digest: Default::default(),
         store: native.data.join("store"),
         host: host.clone(),
         artifact_policy: policy,
@@ -352,34 +356,37 @@ pub(crate) fn remove_generated_provider_files(root: &Path, skills_dir: Option<&s
     (!parts.is_empty()).then(|| parts.join("; "))
 }
 
-fn read(root: &Path, mode: Mode) -> Result<Previous> {
+fn read(root: &Path, mode: Mode) -> Result<(Previous, String)> {
     let path = root.join(LOCK_FILE);
-    if !path.exists() {
-        return Ok(Previous::None);
-    }
-    let bytes = std::fs::read(&path).map_err(|e| io_error(path.display(), e))?;
-    let parsed = String::from_utf8(bytes).map_err(|e| StackError::new("lock_invalid", format!("{LOCK_FILE} is not UTF-8 text: {}", e.utf8_error()))).and_then(|text| parse(root, &text));
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Previous::None, String::new())),
+        Err(e) => return Err(io_error(path.display(), e)),
+    };
+    let parsed = std::str::from_utf8(&bytes)
+        .map_err(|e| StackError::new("lock_invalid", format!("{LOCK_FILE} is not UTF-8 text: {e}")))
+        .and_then(parse);
     match parsed {
-        Err(e) if mode == Mode::Update && e.code == "lock_invalid" => Ok(Previous::None),
-        other => other,
+        Err(e) if mode == Mode::Update && e.code == "lock_invalid" => Ok((Previous::None, String::new())),
+        other => other.map(|previous| (previous, crate::hash::sha256_hex(&bytes))),
     }
 }
 
-fn parse(root: &Path, text: &str) -> Result<Previous> {
+fn parse(text: &str) -> Result<Previous> {
     let table: toml::Table = toml::from_str(text).map_err(|e| {
         let at = crate::manifest::error_line_column(text, &e).map(|(line, column)| format!(":{line}:{column}")).unwrap_or_default();
         StackError::new("lock_invalid", format!("{LOCK_FILE}{at}: {}", e.message()))
     })?;
     match table.get("version").and_then(toml::Value::as_integer) {
         Some(4) => {
-            let lock = v4::parse(text).map_err(|e| StackError::new("lock_invalid", format!("{LOCK_FILE}: {e}")))?;
+            let lock = v4::from_table(table).map_err(|e| StackError::new("lock_invalid", format!("{LOCK_FILE}: {e}")))?;
             for pin in lock.tools.iter().chain(&lock.services) {
                 catalog::check_pin(pin).map_err(|why| StackError::new("lock_invalid", format!("{LOCK_FILE}: {}: {why}", pin.name)))?;
             }
             Ok(Previous::Current(lock))
         }
         Some(n) if n > 4 => Err(StackError::new("lock_invalid", format!("unsupported {LOCK_FILE} version {n}")).hint("this stack.lock was written by a newer stack; upgrade stack")),
-        Some(1..=3) => Ok(crate::lock::read(root)?.map_or(Previous::None, Previous::Older)),
+        Some(1..=3) => crate::lock::parse(text).map(Previous::Older),
         _ => Err(StackError::new("lock_invalid", format!("{LOCK_FILE} has no supported `version`"))),
     }
 }
@@ -388,11 +395,6 @@ fn older_lock(version: u32) -> StackError {
     StackError::new("lock_outdated", format!("stack.lock is version {version}, and Stack's own runtime requires version 4"))
         .hint("run `stack compile` once to migrate stack.lock to version 4 (bundle and pinned versions are preserved where supported), then commit stack.lock")
         .with_detail(json!({ "lock_version": version, "required_version": v4::VERSION }))
-}
-
-/// The text a lock renders to, whichever Stack wrote it.
-fn canonical(lock: &Lock) -> Result<String> {
-    v4::render(&Lock { written_by: None, ..lock.clone() }).map_err(|e| StackError::new("lock_invalid", format!("{LOCK_FILE}: {e}")))
 }
 
 // ---- requests ----

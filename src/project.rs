@@ -169,6 +169,12 @@ pub struct Report {
     /// writes).
     #[serde(skip)]
     pub(crate) native_lock: Option<crate::runtime::lock::Lock>,
+    /// Hash of the bytes actually read or written, used by older session records.
+    #[serde(skip)]
+    pub(crate) lock_digest: String,
+    /// Computed only when comparing or recording the session for this compilation.
+    #[serde(skip)]
+    pub(crate) config_digest: std::sync::OnceLock<String>,
     /// Store used for skill discovery.
     #[serde(skip)]
     pub(crate) store: PathBuf,

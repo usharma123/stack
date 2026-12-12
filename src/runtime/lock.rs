@@ -314,16 +314,21 @@ struct RawArtifact {
     checksum: Checksum,
 }
 
-/// Reads a version 4 lock. Any other version is refused before its fields are looked at.
+#[cfg(test)]
 pub(crate) fn parse(text: &str) -> Result<Lock, Error> {
     let table: toml::Table = toml::from_str(text).map_err(|e| Error(format!("stack.lock: {}", e.message())))?;
+    from_table(table)
+}
+
+/// Reuse the parsed document that identified the version. Validate before any pin is used.
+pub(crate) fn from_table(table: toml::Table) -> Result<Lock, Error> {
     match table.get("version") {
         Some(toml::Value::Integer(v)) if *v == i64::from(VERSION) => {}
         Some(toml::Value::Integer(v)) => return err(format!("stack.lock is version {v}, not {VERSION}")),
         Some(_) => return err("stack.lock: version must be an integer"),
         None => return err("stack.lock has no version"),
     }
-    let raw: RawLock = toml::from_str(text).map_err(|e| Error(format!("stack.lock: {}", e.message())))?;
+    let raw: RawLock = RawLock::deserialize(table).map_err(|e| Error(format!("stack.lock: {}", e.message())))?;
     debug_assert_eq!(raw.version, VERSION);
     let tools = raw.tools.into_iter().map(|p| pin(p, false)).collect::<Result<Vec<_>, _>>()?;
     let services = raw.services.into_iter().map(|p| pin(p, true)).collect::<Result<Vec<_>, _>>()?;
@@ -635,11 +640,20 @@ pub(crate) fn template(value: &str) -> Result<(), String> {
 /// The canonical text of `lock`. Refuses a lock [`validate`] refuses.
 pub(crate) fn render(lock: &Lock) -> Result<String, Error> {
     validate(lock)?;
+    Ok(encode(lock, lock.written_by.as_deref()))
+}
+
+/// Canonical bytes of the pins, independent of the Stack release that wrote them.
+pub(crate) fn content(lock: &Lock) -> String {
+    encode(lock, None)
+}
+
+fn encode(lock: &Lock, writer: Option<&str>) -> String {
     let mut out = String::new();
     let w = &mut out;
     let _ = writeln!(w, "{HEADER}");
     let _ = writeln!(w, "version = {VERSION}");
-    if let Some(by) = &lock.written_by {
+    if let Some(by) = writer {
         let _ = writeln!(w, "written_by = {}", quote(by));
     }
     let mut bundles: Vec<&Bundle> = lock.bundles.iter().collect();
@@ -663,7 +677,7 @@ pub(crate) fn render(lock: &Lock) -> Result<String, Error> {
             render_pin(w, section, p);
         }
     }
-    Ok(out)
+    out
 }
 
 fn render_pin(w: &mut String, section: &str, p: &Pin) {
