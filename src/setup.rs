@@ -115,8 +115,14 @@ pub fn find_on_path_from(dir: &Path) -> Option<PathBuf> {
 /// directory named `mise` is skipped even with its search bits set, and so is a file whose
 /// execute bits are all for someone else, as the OS skips both.
 fn find_in(paths: &std::ffi::OsStr, dir: &Path) -> Option<PathBuf> {
+    find_executable(paths, dir, "mise")
+}
+
+/// The first file named `name` in `paths` this process may run, searched as from `dir` (as
+/// [`find_in`] searches for `mise`): what a command named `name` run in `dir` runs.
+pub fn find_executable(paths: &std::ffi::OsStr, dir: &Path, name: &str) -> Option<PathBuf> {
     std::env::split_paths(paths)
-        .map(|d| dir.join(d).join("mise"))
+        .map(|d| dir.join(d).join(name))
         .find(|p| p.is_file() && may_execute(p))
 }
 

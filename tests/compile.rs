@@ -236,6 +236,10 @@ fn compiles_git_bundle_with_services_files_and_pinned_commit() {
     assert_eq!(seed, &format!("{}/fixtures/seed.sql", bundle_dir.display()));
     assert!(Path::new(seed).exists());
     assert!(report.stack.bin_paths[0].join("acme").exists());
+    // A bundle task's `{{bundle_dir}}` is Stack's own, expanded before task bodies are checked
+    // for template syntax; tasks are not provider configuration.
+    let task = &report.stack.tasks["seed"].value.run;
+    assert_eq!(task, &format!("psql \"$DATABASE_URL\" -f {}/fixtures/seed.sql", bundle_dir.display()));
 
     let rendered = fs::read_to_string(mise::output_path(&root)).unwrap();
     for expected in [
@@ -250,8 +254,8 @@ fn compiles_git_bundle_with_services_files_and_pinned_commit() {
         assert!(rendered.contains(expected), "missing `{expected}` in:\n{rendered}");
     }
     assert!(!rendered.contains("{{bundle_dir}}"));
-    // Services are Stack's own: nothing of them, nor of Pitchfork, is provider configuration.
-    for absent in ["pitchfork", "[daemons", "experimental", "daemons = ", "STACK_SUPERVISOR_BINDING"] {
+    // Services and tasks are Stack's own: nothing of them, nor of Pitchfork, is provider configuration.
+    for absent in ["pitchfork", "[daemons", "experimental", "daemons = ", "STACK_SUPERVISOR_BINDING", "[tasks"] {
         assert!(!rendered.contains(absent), "`{absent}` in:\n{rendered}");
     }
 
@@ -1462,8 +1466,4 @@ const COMPILED_CONFIG: &str = concat!(
     "PGUSER = \"postgres\"\n",
     "API_URL = \"http://127.0.0.1:8123\"\n",
     "API_PORT = \"8123\"\n",
-    "\n",
-    "[tasks.check]\n",
-    "run = \"pytest -q\"\n",
-    "description = 'Run the \"tests\"'\n",
 );

@@ -55,7 +55,7 @@ that must not run twice.
 
 A service lists the names of `[tasks.*]` under `init`. After every service verifies, `up` runs
 the init tasks of each service whose current data directory has not completed them, in the
-order listed. Each task runs the way `stack run <task>` runs it: through `mise run`, with the
+order listed. Each task runs the way [`stack run <task>`](commands.md#run) runs it: with the
 stack's environment, granted the secrets it declares (values under 8 bytes are refused, as for
 captured output), its output captured. Init tasks count against `up`'s `--timeout`, and each
 appears in `up`'s steps as `{"step": "init", "detail": {"service", "task", "exit_code"}}`.

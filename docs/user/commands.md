@@ -419,7 +419,7 @@ neither mark, and `[env]` cannot set it.
   controlling terminal (opening `/dev/tty` returns `ENXIO`; inherited stdout and stderr can
   still be TTYs). When the deadline expires, Stack kills the command's primary group and sweeps
   visible live processes and thread groups still in its session, whatever process group they
-  moved to (mise can give each task its own), and exits 124 (`timed_out`). For captured timeouts
+  moved to (a command, or anything it starts, can move to a group of its own), and exits 124 (`timed_out`). For captured timeouts
   after command start (`--json` and MCP), `error.details[0].cleanup` reports the cleanup status
   (`confirmed`, `unverifiable`, or `still_running`); plain CLI writes the diagnostic to stderr
   best effort, and a closed stderr does not change exit 124 or the command's own exit code.
@@ -483,16 +483,96 @@ neither mark, and `[env]` cannot set it.
 
 ## run
 
-Runs a `[tasks.<name>]` through `mise run`, so mise's task rules apply (templates, shebangs,
-arguments after `--`). Every service must verify first, whatever the task's `services` list
-says; for a command that should run with services down, use `exec`. A task gets the secrets it
-declares, and installs any missing pinned tool before it starts. `unknown_task` lists the
-tasks the project defines. `--up` and `--ttl` work as for [`exec`](#exec).
+Runs a `[tasks.<name>]` itself, in the project root with the stack's environment. Every service
+must verify first, whatever the task's `services` list says; for a command that should run with
+services down, use `exec`. A task gets the secrets it declares, and installs any missing pinned
+tool before it starts. `unknown_task` lists the tasks the project defines. `--up` and `--ttl`
+work as for [`exec`](#exec).
+
+A body whose first characters are `#!` is a script: Stack writes it to a private file under its
+cache directory (`$STACK_CACHE_DIR`, else `$XDG_CACHE_HOME/stack`, else `~/.cache/stack`), runs it
+with the task's arguments as its arguments, and removes it when the task ends. The kernel runs
+that file, so a cache directory on a `noexec` mount stops every shebang task (`permission
+denied`); point `STACK_CACHE_DIR` at a file system that allows executables.
+
+Any other body, one line or many, runs as `sh -o errexit -c '<body>'`, so the first command that
+fails stops it. `sh` is the first executable `sh` on the stack's PATH, a relative PATH entry being
+found from the project root; with none, the task fails with `command_not_found` before it starts.
+The task's arguments are added to the end of the body, each quoted as one word: with
+`run = "pytest -q"`, `stack run test -k 'a or b'` runs `pytest -q -k 'a or b'`. They are not
+positional parameters (`$1` and `"$@"` are empty), and since they are appended text, how they
+parse depends on how the body ends:
+
+- A body that ends in `;` (or `&&`, `|`) makes the first argument the next command:
+  `run = "make build;"` with `stack run t clean` runs `clean` as a command.
+- A trailing comment swallows them (`run = "pytest # fast"` drops every argument), a body ending
+  in a heredoc's terminator puts them on that line (so it no longer ends the heredoc, and they
+  become its text), a trailing backslash makes the space before the first one part of the last
+  word, and an unmatched quote takes them into the quoted string.
+- A body of many lines gets them on its last line only.
+
+When a task must receive arbitrary input as its arguments, write it as a script that uses
+`"$@"`:
+
+```toml
+[tasks.grep]
+run = """
+#!/bin/sh
+exec rg --hidden "$@"
+"""
+```
 
 Stack's options, global ones such as `--json` included, go before the task's name. Every
 argument after the name is the task's: `stack run test --timeout 3` gives the task `--timeout 3`,
 while `stack run --timeout 5m test` bounds the run. A `--` right after the name only separates
 (`stack run test -- -x` gives the task `-x`); any later `--` is passed on.
+
+### Moving from `mise run`
+
+Stack used to run tasks through `mise run --skip-deps --no-timings`. It now runs them as the mise
+release it pins (2026.9.18) did, measured against that release, with these differences:
+
+- mise ran a body it judged to be one simple external command (such as `cargo build`, with no
+  pipe or other shell syntax) directly, without `sh`. Stack runs every body
+  without `#!` through `sh`, so a task that worked with no `sh` on the stack's PATH now fails with
+  `command_not_found`. Put a shell on the stack's PATH, or start the body with a `#!` line naming
+  an interpreter.
+- An argument such as `{a,b}` reaches the task as written; mise left it unquoted, and a `sh` that
+  expands braces (bash, as `/bin/sh` on macOS) split it in two.
+- The `MISE_*` variables mise set for a task (`MISE_TASK_NAME`, `MISE_PROJECT_ROOT`, ...) are not
+  set; use `$STACK_PROJECT` for the checkout root. mise's `[task] $ <command>` lines are no longer
+  printed on stderr; Stack still writes its own warnings and diagnostics there.
+- Stack no longer writes the project's tasks into its generated mise configuration
+  (`.config/mise/conf.d/stack.toml`), so `mise run <task>` and `mise tasks` in the checkout no
+  longer see them. A task's environment still names the project's mise configuration, so a task
+  that itself runs `mise exec` or `mise env` reads the project's configuration as it is when that
+  command runs, which may come from a `stack compile` made after the task was planned. The body
+  Stack starts, and the secrets it grants, are always the ones planned with the task.
+- Task bodies are no longer templates. While Stack moves off mise, a body containing `{{`, `{%`
+  or `{#` anywhere fails `stack compile` with `manifest_invalid`, so that a body mise would have
+  rewritten as a Tera template never runs with a different meaning. That includes shell text
+  such as `${#name}`: telling the two apart is not reliable (mise read `{#` up to a later `#}` as
+  a comment). Every such body failed or was rewritten under mise 2026.9.18, so no task that ran
+  as written is refused. This restriction is temporary: it stays through 0.2.0 and is removed in
+  Stack 0.3.0.
+
+  Use shell expansion instead: `{{ env.HOME }}` becomes `"$HOME"` and `{{ config_root }}`
+  becomes `"$STACK_PROJECT"`. For a value's length, count its characters with `wc -m`, which
+  counts in the active locale (`café` is 4 under a UTF-8 locale; under the `C` locale it counts
+  bytes). Here, of `$name`; this works in any POSIX `sh`, bash and dash included:
+
+  ```sh
+  echo $(( $(printf '%s' "$name" | wc -m) ))
+  ```
+
+  To write a literal `{{`, `{%` or `{#` (a `docker --format` template, say), split it across
+  quotes: `'{''{.Id}}'`. A bundle's `{{bundle_dir}}` is still expanded, before this check.
+- A `ref:` tool (one a preset service names included) that is missing when a task starts is
+  still installed first, as `mise run` installed it, and the body does not start when that
+  fails, as before. The failure is now Stack's, as it already was for a missing pin: `stack run`
+  exits 70 with `install_failed` (it exited 1), and `stack_run` returns `isError: true` with
+  `error.code: install_failed` (it returned `isError: false` with `data.exit_code: 1`). Fix what
+  mise's output in the error's details shows, then run the task again.
 
 ## logs
 
