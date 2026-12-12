@@ -6087,6 +6087,56 @@ fn fnox_log(fixture: &Fixture) -> Vec<String> {
 }
 
 #[test]
+fn a_preset_export_is_refused_at_compile_and_command_planning_before_fnox_runs() {
+    let fnox = fnox_tool();
+    let bundle = format!("[bundle]\nname='test'\n[tools]\n{}[services.events]\npreset='nats'\nversion='2.10.1'\n", fnox.declaration());
+    let fixture = Fixture::with_pins(&bundle, &[fnox, nats_pin("events", "2.10.1")]);
+    fixture.ok(&["install"]);
+    let manifest = fixture.dir.path().join("app/stack.toml");
+    let project = fs::read_to_string(&manifest).unwrap();
+    let task = |key: &str| format!("{project}[tasks.publish]\nrun='true'\nservices=[]\nsecrets=['{key}']\n");
+
+    // The grant is checked against the composed services, even when the task needs none.
+    fs::write(&manifest, task("NATS_MONITORING_URL")).unwrap();
+    let (compile, _, compile_out) = json_run(&fixture, &["compile", "--locked"]);
+    assert!(!compile_out.status.success(), "{compile}");
+    assert_eq!(compile["error"]["details"][0]["task"], "publish", "{compile}");
+    // A similar name that the preset does not export remains available.
+    fs::write(&manifest, task("NATS_TOKEN")).unwrap();
+    fixture.ok(&["compile", "--locked"]);
+    let (exec, _, exec_out) = json_run(&fixture, &["exec", "--secret", "NATS_MONITORING_URL", "--", "true"]);
+    assert!(!exec_out.status.success(), "{exec}");
+    for result in [compile, exec] {
+        assert_eq!(result["error"]["code"], "invalid_secret", "{result}");
+        let detail = &result["error"]["details"][0];
+        assert_eq!(detail["key"], "NATS_MONITORING_URL");
+        assert_eq!(detail["operation"], "declare");
+        assert!(detail["reason"].as_str().unwrap().contains("service 'events'"), "{detail}");
+    }
+    assert!(fnox_log(&fixture).is_empty());
+}
+
+#[test]
+fn a_secret_cannot_replace_a_variable_added_only_when_planning_the_command() {
+    // A path tool sets GOROOT in the planned environment. No preset, prefix or [env]
+    // protects it at compile time, so this exercises the resolver's environment check.
+    let fixture = secrets_fixture("go = 'path:.'\n[tasks.deploy]\nrun = 'touch ran'\nsecrets = ['GOROOT']\n");
+    assert!(compiled_env(&fixture).contains_key("GOROOT"));
+    let root = fixture.dir.path();
+    fs::write(root.join("fnox-describe-mode"), "file").unwrap();
+    fs::write(root.join("fnox-describe.json"), r#"{"schema":1,"keys":[{"key":"GOROOT","injectable":{"exec":true}}]}"#).unwrap();
+    answer_keys(&fixture, json!({ "GOROOT": DEPLOY_VALUE }));
+    let (result, text, out) = json_run(&fixture, &["run", "deploy"]);
+    assert!(!out.status.success(), "{result}");
+    assert_eq!(result["error"]["code"], "invalid_secret", "{result}");
+    assert_eq!(result["error"]["details"][0]["key"], "GOROOT");
+    assert_eq!(result["error"]["details"][0]["operation"], "set");
+    assert!(fnox_log(&fixture).iter().any(|call| call.contains("--keys GOROOT|")));
+    assert!(!root.join("app/ran").exists());
+    assert_no_leak(&text, "planned environment");
+}
+
+#[test]
 fn a_secret_provider_cannot_remove_the_postgres_presets_unverified_endpoints() {
     let fnox = fnox_tool();
     let bundle = format!("[bundle]\nname='test'\n[tools]\n{}[services.db]\npreset='postgres'\n", fnox.declaration());

@@ -846,6 +846,34 @@ fn a_lock_row_outside_what_its_request_selects_is_invalid() {
 }
 
 #[test]
+fn a_task_cannot_claim_any_preset_export_as_a_secret() {
+    let offline = Recorded::offline();
+    for preset in Preset::ALL {
+        // Ask the command environment for the names, including any auxiliary ports. The
+        // service name must not accidentally protect the preset's own names.
+        let ports = preset.roles().iter().enumerate()
+            .map(|(i, (role, _))| (format!("my-service.{role}"), 24001 + i as u16)).collect();
+        let keys: Vec<_> = crate::runtime::env::service_urls("my-service", Some(preset.name()), 24000, &ports)
+            .into_iter().map(|(key, _)| key).collect();
+        let c = Checkout::new(&format!(
+            "[tools]\nfnox = '1.39.0'\n[services.my-service]\npreset = '{}'\n[tasks.deploy]\nrun = 'true'\nservices = []\nsecrets = {keys:?}\n",
+            preset.name()
+        ));
+        let e = c.run(Mode::UseLock, true, &offline, &linux()).unwrap_err();
+        assert_eq!(e.code, "invalid_secret", "{preset:?}: {e:?}");
+        assert_eq!(e.details.len(), keys.len(), "{preset:?}: {e:?}");
+        for (detail, key) in e.details.iter().zip(keys) {
+            assert_eq!(detail["key"], key, "{preset:?}: {detail}");
+            assert_eq!(detail["operation"], "declare");
+            assert_eq!(detail["task"], "deploy");
+            assert!(detail["reason"].as_str().unwrap().starts_with("protected:"), "{detail}");
+        }
+        assert!(!c.root.join(LOCK_FILE).exists());
+    }
+    assert!(offline.log.borrow().is_empty());
+}
+
+#[test]
 fn a_preset_version_is_checked_alike_by_every_mode() {
     let offline = Recorded::offline();
     for (preset, bad, good) in [("postgres", "prefix:17", "17"), ("postgres", "18beta1", "17"), ("postgres", "17.12.1", "17"), ("nats", "ref:main", "2.15"), ("redis", "8.1.12", "8")] {

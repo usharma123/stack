@@ -21,6 +21,7 @@
 use crate::compose::Composed;
 use crate::error::{Result, StackError};
 use crate::process::{self, Captured, Redactor};
+use crate::runtime::preset::{Preset, Secondary};
 use crate::tool::ToolSpec;
 use indexmap::IndexMap;
 use serde::Deserialize;
@@ -53,9 +54,8 @@ pub fn valid_name(key: &str) -> bool {
         && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
 }
 
-/// Why a grant may not name `key` in this stack, if it may not. Every variable of every service
-/// (whether or not a task uses it), `[env]` keys, variables the provider config adds, and the
-/// prefixes stack reserves.
+/// Why a grant may not name `key`, given the composed stack. Every service counts, even if
+/// the task does not require it. Planning also protects the command's actual environment.
 pub fn protected(key: &str, stack: &Composed) -> Option<String> {
     if key == "PATH" {
         return Some("PATH is set by the stack".into());
@@ -72,23 +72,23 @@ pub fn protected(key: &str, stack: &Composed) -> Option<String> {
         return Some("set by stack for the locked Python".into());
     }
     for (name, e) in &stack.services {
-        if service_vars(name, e.value.preset.as_deref()).iter().any(|v| v == key) {
+        if is_service_var(key, name, e.value.preset.as_deref()) {
             return Some(format!("an endpoint variable of service '{name}'"));
         }
     }
     None
 }
 
-/// The variables that point a command at a service, as stack withholds them.
-fn service_vars(name: &str, preset: Option<&str>) -> Vec<String> {
-    let mut vars: Vec<String> = match preset {
-        Some("postgres") => vec!["DATABASE_URL".into()],
-        Some("redis") => vec!["REDIS_URL".into()],
-        _ => Vec::new(),
-    };
+fn is_service_var(key: &str, name: &str, preset: Option<&str>) -> bool {
+    // Keep the service's own aliases reserved even when its preset exports different names.
     let folded = name.to_uppercase().replace('-', "_");
-    vars.extend(["HOST", "PORT", "URL"].map(|s| format!("{folded}_{s}")));
-    vars
+    if matches!(key.strip_prefix(&folded), Some("_HOST" | "_PORT" | "_URL")) {
+        return true;
+    }
+    // Compile runs before port assignment. Only the values depend on the ports.
+    preset.and_then(Preset::find).is_some_and(|p| {
+        p.exports(0, &Secondary::new()).into_iter().any(|(var, _)| var == key)
+    })
 }
 
 /// How a grant was given, for error details.
@@ -658,11 +658,11 @@ mod tests {
         let s = stack();
         for key in [
             "PATH", "STACK_SESSION", "STACK_IDENTITY_DB", "PGHOST", "PGPASSWORD", "DATABASE_URL",
-            "REDIS_URL", "DB_URL", "DB_PORT", "CACHE_HOST", "SEARCH_API_URL", "SEARCH_API_PORT", "APP_MODE",
+            "REDIS_URL", "DB_URL", "DB_PORT", "CACHE_HOST", "SEARCH_API_HOST", "SEARCH_API_URL", "SEARCH_API_PORT", "APP_MODE",
         ] {
             assert!(protected(key, &s).is_some(), "{key}");
         }
-        for key in ["DEPLOY_KEY", "SENTRY_DSN", "UV_PYTHON"] {
+        for key in ["DEPLOY_KEY", "SENTRY_DSN", "UV_PYTHON", "SEARCH_API_PORT_KEY", "NATS_URL", "CRDB_HTTP_PORT", "SPICEDB_PRESHARED_KEY"] {
             assert!(protected(key, &s).is_none(), "{key}");
         }
     }

@@ -54,10 +54,13 @@ Checked when the stack compiles and, for `--secret`, before any provider call. E
 
 - A name matches `[A-Z_][A-Z0-9_]*` and is listed once.
 - The stack must list `fnox` in its `[tools]` at a release. Stack adds nothing implicitly.
-- A grant may not name a variable stack controls: `PATH`; anything starting `STACK_` or `PG`;
-  a key of `[env]`; `UV_PYTHON` and `UV_PYTHON_PREFERENCE` when Python is
-  pinned; and every endpoint variable of every service
-  (`DATABASE_URL`, `REDIS_URL`, and `<NAME>_HOST`, `<NAME>_PORT`, `<NAME>_URL`).
+- Stack reserves `PATH`, anything starting with `STACK_` or `PG`, every key in `[env]` and,
+  when Python is pinned, `UV_PYTHON` and `UV_PYTHON_PREFERENCE`.
+- Every service reserves `<NAME>_HOST`, `<NAME>_PORT` and `<NAME>_URL`, even for tasks with
+  `services = []`. A preset also reserves **all** its exports, including
+  [auxiliary ports and URLs](commands.md#endpoints) and keys such as `SPICEDB_PRESHARED_KEY`.
+  For example, a `nats` service named `events` reserves `NATS_URL`, `NATS_MONITOR_PORT` and
+  `NATS_MONITORING_URL` alongside `EVENTS_HOST`, `EVENTS_PORT` and `EVENTS_URL`.
 
 ## How values are resolved
 
@@ -70,9 +73,10 @@ Only for a command with at least one grant, after services verify:
 2. Stack runs `fnox env --json --describe`, which reads no values, then `fnox env --json --keys
    <names>`, both non-interactive and bounded by 30 seconds. File secrets, leases and keys that
    cannot be injected into an environment are refused before any value is requested.
-3. Only the requested keys are set. If fnox asks to set a protected variable, nothing is
-   applied (`invalid_secret`). If it asks to remove one, the variable is kept and the result
-   says so in `warnings`.
+3. Only the requested keys are set. Stack also protects any variable it sets or withholds
+   while planning the command. If fnox asks to set a protected variable, nothing is applied
+   (`invalid_secret`). If it asks to remove one, the variable is kept and the result says so
+   in `warnings`.
 
 Nothing fnox prints reaches you through stack, because its output can quote configuration lines
 and therefore values. Errors carry stack's own message, key names, fnox's error kind, the exit
