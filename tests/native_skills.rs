@@ -9,6 +9,8 @@
 
 #[path = "support/retired.rs"]
 mod retired;
+#[path = "support/tree.rs"]
+mod tree;
 
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -296,18 +298,7 @@ impl Drop for Fixture {
         if self.app().join(".stack/session.json").exists() {
             let _ = self.command(&["down"]).output();
         }
-        // Store entries are sealed read-only.
-        walk(self.dir.path());
-    }
-}
-
-fn walk(dir: &Path) {
-    if !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
-        return;
-    }
-    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
-    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
-        walk(&entry.path());
+        tree::unseal(self.dir.path());
     }
 }
 

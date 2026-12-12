@@ -89,7 +89,7 @@ impl Fixture {
         f.ok(&["compile"]);
         f.ok(&["install"]);
         for entry in f.sandbox.entries("postgres", "17.11") {
-            native::walk(&entry, &mut |_| {});
+            native::tree::unseal(&entry);
             fs::remove_dir_all(&entry).unwrap();
         }
         f.write_project(&f.path("app"), project);

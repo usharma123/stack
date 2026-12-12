@@ -224,6 +224,7 @@ impl Drop for Fleet {
         for w in &self.worktrees {
             let _ = self.stack(w, &["down"]);
         }
+        native::tree::unseal(self.dir.path());
     }
 }
 

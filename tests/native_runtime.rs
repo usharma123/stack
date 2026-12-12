@@ -7,6 +7,8 @@
 
 #[path = "support/retired.rs"]
 mod retired;
+#[path = "support/tree.rs"]
+mod tree;
 
 /// A variable of the caller's, named with the retired provider's prefix.
 fn caller_mark() -> String {
@@ -283,7 +285,7 @@ impl Fixture {
         let log = fs::read_to_string(self.work().join("sentinel.log")).unwrap_or_default();
         assert!(log.is_empty(), "a provider ran: {log}");
         let mut found = Vec::new();
-        walk(&self.work(), &mut |path| {
+        tree::walk(&self.work(), &mut |path, _| {
             if retired::is_retired_file(path, &self.work().join("bin")) {
                 found.push(path.to_path_buf());
             }
@@ -297,23 +299,7 @@ impl Drop for Fixture {
         if self.app().join(".stack/session.json").exists() {
             let _ = self.command(&["down"]).output();
         }
-        // Store entries are sealed read-only.
-        walk(self.dir.path(), &mut |path| {
-            if fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
-                let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o755));
-            }
-        });
-    }
-}
-
-fn walk(dir: &Path, visit: &mut dyn FnMut(&Path)) {
-    visit(dir);
-    if !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
-        return;
-    }
-    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
-    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
-        walk(&entry.path(), visit);
+        tree::unseal(self.dir.path());
     }
 }
 

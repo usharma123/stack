@@ -12,6 +12,8 @@
 
 #[path = "retired.rs"]
 pub mod retired;
+#[path = "tree.rs"]
+pub mod tree;
 
 use serde_json::{json, Value};
 use std::cell::RefCell;
@@ -659,7 +661,7 @@ impl Sandbox {
         let log = self.sentinel_bytes();
         assert!(log.is_empty(), "a provider ran: {}", String::from_utf8_lossy(&log));
         let mut found = Vec::new();
-        walk(&self.work, &mut |path| {
+        tree::walk(&self.work, &mut |path, _| {
             if retired::is_retired_file(path, &self.bin()) {
                 found.push(path.to_path_buf());
             }
@@ -689,7 +691,7 @@ impl Drop for Sandbox {
     fn drop(&mut self) {
         // Stop every checkout's session, then make the sealed store entries removable.
         let mut sessions = Vec::new();
-        walk(&self.work, &mut |path| {
+        tree::walk(&self.work, &mut |path, _| {
             if path.ends_with(".stack/session.json") {
                 sessions.push(path.parent().unwrap().parent().unwrap().to_path_buf());
             }
@@ -697,20 +699,7 @@ impl Drop for Sandbox {
         for checkout in sessions {
             let _ = self.command_at(&checkout, &["down"]).output();
         }
-        walk(self.dir.path(), &mut |_| {});
-    }
-}
-
-/// Visits `dir` and everything under it, making each directory writable on the way (store
-/// entries are sealed read-only).
-pub fn walk(dir: &Path, visit: &mut dyn FnMut(&Path)) {
-    visit(dir);
-    if !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
-        return;
-    }
-    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
-    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
-        walk(&entry.path(), visit);
+        tree::unseal(self.dir.path());
     }
 }
 

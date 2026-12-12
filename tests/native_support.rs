@@ -16,6 +16,17 @@ fn say(word: &str) -> String {
 }
 
 #[test]
+fn inspecting_a_sandbox_leaves_the_store_sealed() {
+    use std::os::unix::fs::PermissionsExt;
+    let sandbox = Sandbox::new();
+    let entry = sandbox.work().join("data/store/tool");
+    fs::create_dir_all(&entry).unwrap();
+    fs::set_permissions(&entry, fs::Permissions::from_mode(0o555)).unwrap();
+    sandbox.assert_untouched();
+    assert_eq!(fs::metadata(entry).unwrap().permissions().mode() & 0o777, 0o555);
+}
+
+#[test]
 fn every_format_and_kind_of_pin_installs_and_runs_without_a_provider() {
     let sandbox = Sandbox::serving(vec![
         Tool::artifact("targz", "1.0.0", Payload::tar_gz("targz", &say("targz-ran"))),

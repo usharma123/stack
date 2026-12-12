@@ -7,6 +7,8 @@
 
 #[path = "support/retired.rs"]
 mod retired;
+#[path = "support/tree.rs"]
+mod tree;
 
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -209,7 +211,7 @@ impl Fixture {
         let log = fs::read_to_string(self.work().join("sentinel.log")).unwrap_or_default();
         assert!(log.is_empty(), "a provider ran: {log}");
         let mut found = Vec::new();
-        walk(&self.work(), &mut |path| {
+        tree::walk(&self.work(), &mut |path, _| {
             if retired::is_retired_file(path, &self.work().join("bin")) {
                 found.push(path.to_path_buf());
             }
@@ -220,19 +222,7 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        // Store entries are sealed read-only.
-        walk(self.dir.path(), &mut |_| {});
-    }
-}
-
-fn walk(dir: &Path, visit: &mut dyn FnMut(&Path)) {
-    visit(dir);
-    if !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
-        return;
-    }
-    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
-    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
-        walk(&entry.path(), visit);
+        tree::unseal(self.dir.path());
     }
 }
 

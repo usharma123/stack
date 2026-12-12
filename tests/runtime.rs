@@ -46,6 +46,31 @@ fn lock_of(tools: &[sandbox::Tool]) -> String {
 }
 
 #[test]
+fn dropping_a_fixture_removes_sealed_entries_without_following_links() {
+    let outside = tempfile::tempdir().unwrap();
+    let file = outside.path().join("cached");
+    fs::write(&file, "original").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
+
+    let fixture = Fixture::new();
+    let root = fixture.dir.path().to_owned();
+    let entry = root.join("data/store/tool");
+    fs::create_dir_all(&entry).unwrap();
+    fs::hard_link(&file, entry.join("tool")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), entry.join("link")).unwrap();
+    fs::set_permissions(&entry, fs::Permissions::from_mode(0o555)).unwrap();
+    fs::set_permissions(outside.path(), fs::Permissions::from_mode(0o555)).unwrap();
+    drop(fixture);
+
+    let mode = fs::metadata(outside.path()).unwrap().permissions().mode() & 0o777;
+    fs::set_permissions(outside.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(mode, 0o555);
+    assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o444);
+    assert_eq!(fs::read_to_string(file).unwrap(), "original");
+    assert!(!root.try_exists().unwrap(), "fixture left behind {}", root.display());
+}
+
+#[test]
 fn fixture_ports_cannot_overlap_before_the_services_bind() {
     let fixture = Fixture::with_pins("[bundle]\nname='test'\n[services.queue]\npreset='nats'\nversion='2.10.1'\n", &[nats_pin("queue", "2.10.1")]);
     let (client, monitor) = nats_ports(&json_result(&fixture.ok(&["compile", "--json"])));
@@ -65,6 +90,7 @@ struct Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
+        sandbox::tree::unseal(self.dir.path());
         if thread::panicking() {
             return;
         }

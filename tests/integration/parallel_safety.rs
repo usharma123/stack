@@ -738,7 +738,7 @@ fn a_repeated_up_skips_the_install_only_while_every_pin_is_installed() {
     let entries = fixture.sandbox.entries("jq", "1.8.2");
     assert!(!entries.is_empty(), "the first up installed jq into the store");
     for entry in entries {
-        native::walk(&entry, &mut |_| {});
+        native::tree::unseal(&entry);
         fs::remove_dir_all(&entry).unwrap();
     }
     let third = fixture.json(&["up", "--json"]);
