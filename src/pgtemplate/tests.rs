@@ -1097,8 +1097,28 @@ impl Published {
     }
 }
 
+/// A concurrent test's fork can keep the build or retirement lock open until exec.
+/// Run the whole sequence alone so the first attempt after each release is meaningful.
+fn rerun_retirement_alone() -> bool {
+    const ISOLATED: &str = "STACK_TEST_PGTEMPLATE_RETIRE_ISOLATED";
+    if std::env::var_os(ISOLATED).is_some() {
+        return false;
+    }
+    let thread = std::thread::current();
+    let name = thread.name().expect("libtest names its test threads");
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command.args([name, "--exact", "--test-threads=1"]).env(ISOLATED, "1");
+    let run = crate::process::capture(&mut command, Duration::from_secs(60), 1 << 20).unwrap();
+    assert!(!run.timed_out && run.exit_code == Some(0) && run.stdout.contains("test result: ok. 1 passed;"),
+        "{name} failed in isolation\nstdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
+    true
+}
+
 #[test]
 fn a_bad_template_whose_lock_is_held_is_left_in_place_and_the_log_says_so() {
+    if rerun_retirement_alone() {
+        return;
+    }
     let _settled = Settled::new();
     let p = Published::new();
     p.damage_wal();
@@ -1129,15 +1149,7 @@ fn a_bad_template_whose_lock_is_held_is_left_in_place_and_the_log_says_so() {
 
 #[test]
 fn retire_reports_what_became_of_the_template() {
-    const ISOLATED: &str = "STACK_TEST_PGTEMPLATE_RETIRE_ISOLATED";
-    if std::env::var_os(ISOLATED).is_none() {
-        // A concurrent fork in this test binary can briefly inherit the flock descriptor, and
-        // `retire` reacquires the lock at once after each outcome, so run the sequence alone.
-        let name = "pgtemplate::tests::retire_reports_what_became_of_the_template";
-        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-        command.args([name, "--exact", "--test-threads=1"]).env(ISOLATED, "1");
-        let run = crate::process::capture(&mut command, Duration::from_secs(60), 1 << 20).unwrap();
-        assert!(run.exit_code == Some(0) && run.stdout.contains("1 passed"), "stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
+    if rerun_retirement_alone() {
         return;
     }
     let _settled = Settled::new();
