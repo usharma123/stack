@@ -27,8 +27,9 @@ security boundary between users or processes on one machine:
   values Stack injects into a service, task or command.
 - Bundles are code you run: their tasks, setup commands, probes and services run with your
   privileges.
-- MCP roots and `dir` choose the checkout a call acts on; they are not a sandbox. Purging
-  checkouts selected machine-wide by labels over MCP needs `stack mcp --allow-host-purge`.
+- MCP roots and `dir` choose the checkout. [`stack mcp --scope DIR`](docs/user/agents.md#restrict-checkout-selection)
+  restricts that choice and disables fleet and shared snapshot operations. Commands still
+  run with your filesystem access. Unscoped label-based purges need `--allow-host-purge`.
 
 The read-only `security` row in [stack doctor](docs/user/commands.md#doctor-and-setup)
 reports host capabilities. It never gates the command. A successful report does not mean

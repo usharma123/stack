@@ -1,7 +1,7 @@
 //! Startup options and the lifecycle steps a command may request while planning.
 
 use super::{
-    install, native, startup_deadline, startup_timed_out, up, up_within, Check, Ctx, ExecPlan, Grant, LeaseOptions, Report, Require, Session, Target, Timings, UpReport,
+    install, native, startup_deadline, startup_timed_out, up_within, Check, Ctx, ExecPlan, Grant, LeaseOptions, Report, Require, Session, Target, Timings, UpReport,
     DEFAULT_PREPARED_TTL, DEFAULT_STARTUP_TIMEOUT,
 };
 #[cfg(test)]
@@ -18,6 +18,8 @@ use std::time::Duration;
 /// Options of `up` that are not about the lease.
 #[derive(Debug, Clone, Default)]
 pub struct UpOptions {
+    /// Scoped MCP skips the machine-wide garbage collection pass.
+    pub checkout_only: bool,
     /// On `port_conflict` with a program Stack does not own, move this checkout's conflicting
     /// (unpinned) ports and continue.
     pub reassign_ports: bool,
@@ -81,6 +83,8 @@ fn failed_step(error: &StackError) -> Option<&str> {
 /// What `exec` and `run` do before planning the command.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Prepare {
+    /// Forward the MCP checkout restriction when preparation needs startup.
+    pub checkout_only: bool,
     /// `--up`: start the stack first when there is no session, or it is stale, expired,
     /// incomplete, unhealthy or still needs initialization.
     pub up: bool,
@@ -128,7 +132,7 @@ impl Prepare {
                         return Err(StackError::new("service_unavailable", format!("stack is not ready after startup: {reason}"))
                             .hint("run `stack status` to check the session before retrying"));
                     }
-                    prepared.push(start(ctx, self.ttl_secs, &reason)?);
+                    prepared.push(start(ctx, self, &reason)?);
                     started = true;
                 }
                 ControlFlow::Break(Step::Install(missing)) => {
@@ -230,13 +234,13 @@ fn prepared_lease(ttl_secs: Option<u64>) -> LeaseOptions {
 }
 
 /// Startup uses the time left on the command's deadline, at most the default.
-fn start(ctx: &Ctx, ttl_secs: Option<u64>, reason: &str) -> Result<Value> {
-    let lease = prepared_lease(ttl_secs);
+fn start(ctx: &Ctx, prepare: Prepare, reason: &str) -> Result<Value> {
+    let lease = prepared_lease(prepare.ttl_secs);
     let timeout = crate::process::remaining().map_or(DEFAULT_STARTUP_TIMEOUT, |r| r.min(DEFAULT_STARTUP_TIMEOUT));
     if timeout.is_zero() {
         return Err(StackError::new("timed_out", "no time is left to start the stack"));
     }
-    let started = up(ctx, lease, timeout)?;
+    let started = up_with(ctx, lease, timeout, UpOptions { checkout_only: prepare.checkout_only, ..UpOptions::default() })?;
     Ok(json!({
         "step": "up",
         "reason": reason,
@@ -266,7 +270,7 @@ mod tests {
                 tx.send(crate::process::deadline()).unwrap();
             }
         })));
-        start(&ctx, None, "no session").unwrap();
+        start(&ctx, Prepare { up: true, checkout_only: true, ..Prepare::default() }, "no session").unwrap();
         assert_eq!(rx.try_recv().unwrap(), Some(at));
         assert_eq!(crate::process::deadline(), Some(at));
     }

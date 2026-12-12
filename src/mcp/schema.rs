@@ -1,5 +1,5 @@
 //! The schemas sent by tools/list and used to validate tools/call.
-use super::Profile;
+use super::{Policy, Profile};
 use crate::error::{Result, StackError};
 use crate::session;
 use serde_json::{json, Value};
@@ -280,8 +280,23 @@ pub(super) fn definition(name: &str) -> Option<&'static Value> {
     TOOLS.iter().find(|t| t["name"] == name)
 }
 
-pub(super) fn tools_for(profile: Profile) -> Value {
-    let mut tools: Vec<_> = TOOLS.iter().filter(|t| profile.offers(t["name"].as_str().unwrap())).cloned().collect();
+pub(super) fn tools_for(profile: Profile, policy: &Policy) -> Value {
+    let mut tools = Vec::new();
+    for template in TOOLS.iter() {
+        let name = template["name"].as_str().unwrap();
+        if !profile.offers(name) || !policy.allows(name) {
+            continue;
+        }
+        let mut tool = template.clone();
+        let props = tool["inputSchema"]["properties"].as_object_mut().unwrap();
+        for key in policy.excluded_args(name) {
+            props.remove(*key);
+        }
+        if policy.scope.is_some() && name == "stack_down" {
+            props["purge"]["description"] = json!("Delete this checkout's service data");
+        }
+        tools.push(tool);
+    }
     if profile == Profile::Full {
         let schema = output_schema();
         for tool in &mut tools {

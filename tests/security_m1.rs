@@ -133,3 +133,72 @@ fn advisory_security_check_is_read_only_and_passes_through_doctor_failures_and_m
     assert_eq!(fs::read_dir(&f.app).unwrap().count(), 0);
     fs::set_permissions(&f.app, fs::Permissions::from_mode(0o700)).unwrap();
 }
+
+#[test]
+fn scoped_mcp_keeps_shared_snapshot_and_fleet_operations_out_of_both_profiles() {
+    let f = Fixture::new();
+    let git = |args: &[&str]| {
+        let status = Command::new("git").env_clear().env("HOME", f.work.join("home")).env("PATH", "/usr/bin:/bin")
+            .current_dir(&f.app).args(args).status().unwrap();
+        assert!(status.success(), "git {args:?}");
+    };
+    git(&["init", "-q"]);
+    fs::write(f.app.join("stack.toml"), "[env]\nMARK = 'app'\n").unwrap();
+    git(&["add", "stack.toml"]);
+    git(&["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "fixture"]);
+    let other = f.work.join("other");
+    git(&["worktree", "add", "-q", "--detach", other.to_str().unwrap()]);
+    std::os::unix::fs::symlink(&other, f.app.join("alias")).unwrap();
+    let requests = [
+        json!({"method":"tools/list"}),
+        call("stack_status", json!({"dir": other})),
+        call("stack_status", json!({"dir": f.app.join("alias")})),
+        call("stack_down", json!({"labels":{"run":"1"},"purge":true})),
+        call("stack_logs", json!({"project":true})),
+        call("stack_status", json!({"all":true})),
+        call("stack_ps", json!({"worktrees":true})),
+        call("stack_gc", json!({})),
+        call("stack_mv", json!({"from": other, "to": f.app})),
+        call("stack_snapshot_save", json!({"name":"shared"})),
+        call("stack_snapshot_list", json!({})),
+        call("stack_snapshot_restore", json!({"name":"shared"})),
+        call("stack_snapshot_rm", json!({"name":"shared"})),
+        call("stack_up", json!({"from_snapshot":"shared"})),
+    ];
+    for profile in ["full", "core"] {
+        let replies = f.mcp(&["--scope", ".", "--profile", profile], &requests);
+        let instructions = replies[0]["result"]["instructions"].as_str().unwrap();
+        assert!(instructions.contains("--scope") && !instructions.contains("project: true"));
+        let list = replies[1]["result"]["tools"].as_array().unwrap();
+        assert!(list.iter().any(|t| t["name"] == "stack_up"));
+        for tool in list {
+            let name = tool["name"].as_str().unwrap();
+            assert!(!matches!(name, "stack_ps" | "stack_gc" | "stack_mv") && !name.starts_with("stack_snapshot_"));
+            let props = &tool["inputSchema"]["properties"];
+            for key in ["project", "all", "labels", "from_snapshot"] {
+                if name != "stack_up" || key != "labels" {
+                    assert!(props.get(key).is_none(), "{name}: {key}");
+                }
+            }
+        }
+        for reply in &replies[2..] {
+            assert_eq!(reply["result"]["structuredContent"]["error"]["code"], "scope_denied", "{reply}");
+        }
+    }
+    let inv = f.mcp(&["--scope", "."], &[call("stack_inspect", json!({})), call("stack_errors", json!({}))]);
+    assert_eq!(inv[1]["result"]["structuredContent"]["project"], json!(f.app));
+    assert_eq!(inv[1]["result"]["structuredContent"]["ok"], true);
+    assert_eq!(inv[2]["result"]["structuredContent"]["ok"], true);
+    assert!(f.command().arg("compile").output().unwrap().status.success());
+    // Starting here must not run the normal machine-wide pre-start GC pass.
+    fs::create_dir_all(f.work.join("state/sessions")).unwrap();
+    fs::write(f.work.join("state/sessions/sibling.json"), b"{").unwrap();
+    let launched = f.mcp(&["--scope", "."], &[call("stack_up", json!({})), call("stack_down", json!({}))]);
+    assert_eq!(launched[1]["result"]["structuredContent"]["ok"], true, "{launched:?}");
+    assert!(!launched[1].to_string().contains("sibling.json"));
+    assert_eq!(launched[2]["result"]["structuredContent"]["ok"], true);
+    fs::remove_file(f.app.join("stack.toml")).unwrap();
+    std::os::unix::fs::symlink(other.join("stack.toml"), f.app.join("stack.toml")).unwrap();
+    let inv = f.mcp(&["--scope", "."], &[call("stack_inspect", json!({}))]);
+    assert_eq!(inv[1]["result"]["structuredContent"]["error"]["code"], "scope_denied");
+}

@@ -380,6 +380,10 @@ enum Cmd {
         /// checkout or `dir`'s project (`project: true`) needs no consent
         #[arg(long)]
         allow_host_purge: bool,
+        /// Limit checkout selection to this directory tree. Disable fleet and shared
+        /// snapshot operations. Commands still run with your OS privileges.
+        #[arg(long, value_name = "DIR", conflicts_with = "allow_host_purge")]
+        scope: Option<PathBuf>,
     },
     /// Save, restore, list or remove snapshots of service data, shared by every checkout of
     /// the project
@@ -553,8 +557,12 @@ fn main() -> ExitCode {
 }
 
 fn dispatch(cli: Cli) -> ExitCode {
-    if let Cmd::Mcp { profile, allow_host_purge } = cli.cmd {
-        let outcome = mcp::serve(profile, mcp::Policy { host_purge: allow_host_purge });
+    if let Cmd::Mcp { profile, allow_host_purge, scope } = cli.cmd {
+        let policy = match mcp::Policy::new(allow_host_purge, scope.as_deref()) {
+            Ok(policy) => policy,
+            Err(e) => return fail(false, e),
+        };
+        let outcome = mcp::serve(profile, policy);
         stack::process::wait_for_deferred_shutdown();
         return match outcome {
             Ok(()) => stack::process::passed_on().map_or(ExitCode::SUCCESS, |signal| ExitCode::from(contract::child_exit(None, Some(signal.into())))),
@@ -643,7 +651,7 @@ fn dispatch(cli: Cli) -> ExitCode {
                 Ok((ttl_secs, owner_pid.as_ref().map(stack::lease::Owner::resolve).transpose()?, timeout, stack::labels::parse_all(labels)?))
             })
             .and_then(|(ttl_secs, owner_pid, timeout, labels)| {
-                let opts = session::UpOptions { reassign_ports: *reassign_ports, no_init: *no_init, reinit: reinit.clone(), from_snapshot: from_snapshot.clone(), labels };
+                let opts = session::UpOptions { reassign_ports: *reassign_ports, no_init: *no_init, reinit: reinit.clone(), from_snapshot: from_snapshot.clone(), labels, ..Default::default() };
                 session::up_with(&ctx, LeaseOptions { ttl_secs, owner_pid, ..LeaseOptions::default() }, timeout, opts)
             })
             .map(|r| {
@@ -961,7 +969,7 @@ fn subcommand() -> String {
 /// `--up`, `--ttl` and `--install` of `exec` and `run`, checked before anything runs.
 fn prepare(up: bool, ttl: Option<&str>, install: bool) -> Result<session::Prepare> {
     let ttl_secs = ttl.map(parse_duration).transpose()?;
-    Ok(session::Prepare { up, ttl_secs, install })
+    Ok(session::Prepare { up, ttl_secs, install, ..Default::default() })
 }
 
 /// `--project[=PATH]`: the project directory (the checkout's own without a path), canonicalized

@@ -31,7 +31,7 @@
 | `stack completions <bash\|zsh\|fish\|elvish\|powershell>` | Print a shell completion script |
 | `stack doctor` | Check the machine, project and declared secrets, then verify installed tools and presets |
 | `stack errors [--markdown]` | List every [error code](errors.md) with its meaning, default hint and whether a retry can succeed |
-| `stack mcp [--profile core] [--allow-host-purge]` | Serve these operations over MCP (stdio); `--profile core` offers only the daily loop; `--allow-host-purge` lets `stack_down` purge checkouts selected by label. See [coding agents](agents.md) |
+| `stack mcp [--profile core] [--scope DIR \| --allow-host-purge]` | Serve over stdio. `--scope DIR` restricts checkout selection and disables fleet and shared snapshot operations. `--profile core` offers the daily loop. `--allow-host-purge` lets an unscoped server purge checkouts selected by label. See [coding agents](agents.md) |
 
 Some flags are accepted and ignored until Stack 0.3.0, where they are removed: `down
 --keep-supervisor` and `--stop-supervisor`, `inspect --all-skills`, `gc --stop-orphans` and `setup

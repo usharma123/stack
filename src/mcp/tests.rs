@@ -8,11 +8,11 @@ fn call(params: &Value, roots: Option<&[PathBuf]>) -> Value {
 }
 
 fn call_in(profile: Profile, policy: Policy, params: &Value, roots: Option<&[PathBuf]>) -> Value {
-    call_at(profile, params, resolve_call(profile, policy, params, roots))
+    call_at(profile, &policy, params, resolve_call(profile, &policy, params, roots))
 }
 
 fn project(name: &str, args: &Value, roots: Option<&[PathBuf]>) -> Result<Option<PathBuf>> {
-    Ok(locate(name, args, roots)?.map(|d| d.root))
+    Ok(locate(name, args, roots, None)?.map(|d| d.root))
 }
 
 #[test]
@@ -45,7 +45,7 @@ fn fits(value: &Value, schema: &Value) -> bool {
 
 #[test]
 fn every_tool_advertises_the_envelope_its_results_follow() {
-    for tool in tools_for(Profile::Full).as_array().unwrap() {
+    for tool in tools_for(Profile::Full, &Policy::default()).as_array().unwrap() {
         assert_eq!(tool["outputSchema"], output_schema(), "{}", tool["name"]);
     }
     // An error result and a success result both fit it.
@@ -75,7 +75,7 @@ fn every_tool_schema_is_closed_and_uses_only_what_validation_checks() {
             other => panic!("unchecked property type {other:?}: {property}"),
         }
     }
-    for tool in tools_for(Profile::Full).as_array().unwrap() {
+    for tool in tools_for(Profile::Full, &Policy::default()).as_array().unwrap() {
         let schema = &tool["inputSchema"];
         assert_eq!(schema["additionalProperties"], false, "{tool}");
         schema["properties"].as_object().unwrap().values().for_each(walk);
@@ -149,7 +149,7 @@ fn the_project_is_an_absolute_dir_or_the_only_root_never_the_cwd() {
     let called = call(&json!({ "name": "stack_inspect", "arguments": { "dir": dir.path() } }), None);
     assert_eq!(called["structuredContent"]["project"], json!(root), "{called}");
     // `dir` is optional in the schema (roots may supply it) but never defaults to the cwd.
-    for tool in tools_for(Profile::Full).as_array().unwrap() {
+    for tool in tools_for(Profile::Full, &Policy::default()).as_array().unwrap() {
         let dir = tool["inputSchema"]["properties"]["dir"]["description"].as_str().unwrap();
         assert!(!dir.contains("cwd") && !dir.contains("default"), "{}: {dir}", tool["name"]);
     }
@@ -219,7 +219,7 @@ fn every_tool_says_what_it_does_and_how_it_behaves() {
         ("stack_status", "stack_restart"),
         ("stack_up", "verify"),
     ]);
-    for tool in tools_for(Profile::Full).as_array().unwrap() {
+    for tool in tools_for(Profile::Full, &Policy::default()).as_array().unwrap() {
         let name = tool["name"].as_str().unwrap();
         let description = tool["description"].as_str().unwrap();
         assert!(description.len() < 400, "{name}: description is {} bytes", description.len());
@@ -241,7 +241,7 @@ fn every_tool_says_what_it_does_and_how_it_behaves() {
         }
     }
     assert!(guidance.is_empty(), "missing tools: {guidance:?}");
-    let annotation = |name: &str, hint: &str| tools_for(Profile::Full).as_array().unwrap().iter().find(|t| t["name"] == name).unwrap()["annotations"][hint].clone();
+    let annotation = |name: &str, hint: &str| tools_for(Profile::Full, &Policy::default()).as_array().unwrap().iter().find(|t| t["name"] == name).unwrap()["annotations"][hint].clone();
     for name in ["stack_inspect", "stack_status", "stack_logs", "stack_skill", "stack_doctor", "stack_ps", "stack_env"] {
         assert_eq!(annotation(name, "readOnlyHint"), true, "{name}");
     }
@@ -271,7 +271,7 @@ fn labels_are_an_object_of_strings_checked_before_anything_runs() {
 #[test]
 fn a_machine_wide_purge_needs_the_servers_consent_and_a_scoped_one_does_not() {
     let by_label = json!({ "labels": { "agent": "claude" }, "purge": true });
-    let allowed = Policy { host_purge: true };
+    let allowed = Policy { host_purge: true, ..Policy::default() };
     for profile in [Profile::Full, Profile::Core] {
         // Refused before anything is located or stopped: no dir, no roots, nothing runs.
         let called = call_in(profile, Policy::default(), &json!({ "name": "stack_down", "arguments": by_label }), None);
@@ -280,7 +280,7 @@ fn a_machine_wide_purge_needs_the_servers_consent_and_a_scoped_one_does_not() {
         assert!(error["hint"].as_str().unwrap().contains("--allow-host-purge"), "{called}");
         assert_eq!(error["retryable"], false, "{called}");
     }
-    let refused = |args: Value| permitted(Policy::default(), "stack_down", &args).is_err();
+    let refused = |args: Value| permitted(&Policy::default(), "stack_down", &args).is_err();
     assert!(refused(by_label.clone()));
     assert!(refused(json!({ "dir": "/w", "labels": { "a": "b" }, "purge": true })), "dir does not scope a label selection");
     // Scoped to one checkout or dir's project, or not purging: as before.
@@ -289,13 +289,13 @@ fn a_machine_wide_purge_needs_the_servers_consent_and_a_scoped_one_does_not() {
     assert!(!refused(json!({ "dir": "/w", "project": true, "labels": { "a": "b" }, "purge": true })));
     assert!(!refused(json!({ "labels": { "a": "b" } })));
     assert!(!refused(json!({ "labels": {}, "purge": true })), "an empty selection selects nothing machine-wide");
-    assert!(permitted(allowed, "stack_down", &by_label).is_ok());
-    assert!(permitted(Policy::default(), "stack_gc", &json!({ "reclaim_data": true })).is_ok(), "gc reclaims only deleted checkouts");
+    assert!(permitted(&allowed, "stack_down", &by_label).is_ok());
+    assert!(permitted(&Policy::default(), "stack_gc", &json!({ "reclaim_data": true })).is_ok(), "gc reclaims only deleted checkouts");
 }
 
 #[test]
 fn fleet_calls_by_label_or_all_need_no_checkout_and_by_project_need_one() {
-    let needs = |name: &str, args: Value| needs_roots(Profile::Full, &json!({ "name": name, "arguments": args }));
+    let needs = |name: &str, args: Value| needs_roots(Profile::Full, &Policy::default(), &json!({ "name": name, "arguments": args }));
     assert!(needs("stack_status", json!({})));
     assert!(!needs("stack_status", json!({ "all": true })));
     assert!(!needs("stack_status", json!({ "labels": { "agent": "claude" } })));
@@ -306,7 +306,7 @@ fn fleet_calls_by_label_or_all_need_no_checkout_and_by_project_need_one() {
     assert!(!needs("stack_ps", json!({})));
     assert!(needs("stack_ps", json!({ "project": true })), "project-scoped ps uses dir or sole root");
     assert!(needs("stack_ps", json!({ "worktrees": true })), "worktree-scoped ps uses dir or sole root");
-    assert!(!needs_roots(Profile::Core, &json!({ "name": "stack_inspect", "arguments": {} })), "excluded core tools never wait for roots");
+    assert!(!needs_roots(Profile::Core, &Policy::default(), &json!({ "name": "stack_inspect", "arguments": {} })), "excluded core tools never wait for roots");
     assert_eq!(project("stack_down", &json!({ "labels": { "a": "b" } }), None).unwrap(), None);
     assert_eq!(project("stack_down", &json!({ "project": true }), None).unwrap_err().code, "usage");
     assert!(validate("stack_status", &json!({ "all": true, "project": true })).unwrap_err().message.contains("cannot be given together"));
@@ -323,7 +323,7 @@ fn fleet_calls_by_label_or_all_need_no_checkout_and_by_project_need_one() {
 
 #[test]
 fn up_and_restart_advertise_their_timeout() {
-    let tools = tools_for(Profile::Full);
+    let tools = tools_for(Profile::Full, &Policy::default());
     for name in ["stack_up", "stack_restart"] {
         let tool = tools.as_array().unwrap().iter().find(|t| t["name"] == name).unwrap();
         assert_eq!(tool["inputSchema"]["properties"]["timeout_secs"]["minimum"], 1, "{tool}");
@@ -332,12 +332,12 @@ fn up_and_restart_advertise_their_timeout() {
 
 /// The names of the tools `profile` lists.
 fn names(profile: Profile) -> Vec<String> {
-    tools_for(profile).as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect()
+    tools_for(profile, &Policy::default()).as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect()
 }
 
 #[test]
 fn exec_and_run_describe_their_deadline_and_session_cleanup() {
-    let tools = tools_for(Profile::Full);
+    let tools = tools_for(Profile::Full, &Policy::default());
     for name in ["stack_exec", "stack_run"] {
         let tool = tools.as_array().unwrap().iter().find(|t| t["name"] == name).unwrap();
         let description = tool["description"].as_str().unwrap();
@@ -353,7 +353,7 @@ fn exec_and_run_describe_their_deadline_and_session_cleanup() {
 
 #[test]
 fn tools_list_stays_small_and_keeps_the_output_schema() {
-    let size = |profile| json!({ "tools": tools_for(profile) }).to_string().len();
+    let size = |profile| json!({ "tools": tools_for(profile, &Policy::default()) }).to_string().len();
     let (full, core) = (size(Profile::Full), size(Profile::Core));
     assert!(full < 26_800, "full tools/list is {full} bytes");
     assert!(core < 10_000, "core tools/list is {core} bytes");
@@ -373,8 +373,8 @@ fn tools_list_stays_small_and_keeps_the_output_schema() {
 fn the_core_profile_offers_the_daily_loop_and_names_the_rest_unknown() {
     assert_eq!(names(Profile::Core), ["stack_up", "stack_restart", "stack_logs", "stack_status", "stack_exec", "stack_run", "stack_down", "stack_ps"]);
     // The same definitions as the full profile, without the output schema.
-    let full = tools_for(Profile::Full);
-    for tool in tools_for(Profile::Core).as_array().unwrap() {
+    let full = tools_for(Profile::Full, &Policy::default());
+    for tool in tools_for(Profile::Core, &Policy::default()).as_array().unwrap() {
         let mut same = full.as_array().unwrap().iter().find(|t| t["name"] == tool["name"]).unwrap().clone();
         same.as_object_mut().unwrap().remove("outputSchema");
         assert_eq!(*tool, same);
@@ -390,7 +390,7 @@ fn the_core_profile_offers_the_daily_loop_and_names_the_rest_unknown() {
     assert!(!unknown["structuredContent"]["error"]["hint"].as_str().unwrap_or_default().contains("--profile"), "{unknown}");
     let relative = call_in(Profile::Core, Policy::default(), &json!({ "name": "stack_status", "arguments": { "dir": "relative" } }), None);
     assert_eq!(relative["structuredContent"]["error"]["code"], "usage", "{relative}");
-    assert!(Profile::Core.instructions().contains("--profile core") && !Profile::Full.instructions().contains("--profile core"));
+    assert!(Profile::Core.instructions(&Policy::default()).contains("--profile core") && !Profile::Full.instructions(&Policy::default()).contains("--profile core"));
 }
 
 #[test]
@@ -442,7 +442,7 @@ fn dir_finds_the_nearest_manifest_up_to_the_worktree_root_except_for_init() {
 #[test]
 fn watching_is_described_as_reporting_never_as_reloading() {
     assert!(INSTRUCTIONS.contains("only makes stack_status, stack_exec and stack_run report changed files"), "{INSTRUCTIONS}");
-    let tools = tools_for(Profile::Full);
+    let tools = tools_for(Profile::Full, &Policy::default());
     let description = |name: &str| {
         tools.as_array().unwrap().iter().find(|t| t["name"] == name).unwrap()["description"].as_str().unwrap().to_string()
     };
@@ -455,7 +455,7 @@ fn watching_is_described_as_reporting_never_as_reloading() {
 /// writes of a compile still happen, and the arguments kept for compatibility do nothing.
 #[test]
 fn arguments_describe_what_they_do_now() {
-    let tools = tools_for(Profile::Full);
+    let tools = tools_for(Profile::Full, &Policy::default());
     let property = |tool: &str, key: &str| {
         tools.as_array().unwrap().iter().find(|t| t["name"] == tool).unwrap()["inputSchema"]["properties"][key]["description"].as_str().unwrap().to_string()
     };

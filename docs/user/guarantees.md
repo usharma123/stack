@@ -307,9 +307,10 @@ report ran even when a probe was denied or inconclusive.
   instances without authenticating anyone.
 - **Bundles and tasks are code you run.** A bundle's tasks, `setup` commands, identity probes
   and service commands run with your privileges. Review a bundle like any other dependency.
-- **MCP roots are not a sandbox.** An agent connected over MCP can act on every checkout Stack
-  has records for on the machine; see [coding agents](agents.md#connect-over-mcp). Deleting
-  service data of checkouts selected machine-wide by labels needs `stack mcp --allow-host-purge`.
+- By default an MCP agent can act on every checkout Stack knows about. Machine-wide label
+  purges need `--allow-host-purge`. [`stack mcp --scope DIR`](agents.md#restrict-checkout-selection)
+  restricts checkout selection, disables fleet and shared snapshot calls and skips startup
+  GC. It cannot confine what commands do once admitted.
 
 Reporting a vulnerability: see [SECURITY.md](../../SECURITY.md).
 

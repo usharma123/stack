@@ -1355,7 +1355,11 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
     }
     let mut steps = Steps::default();
     let mut timings = Timings::new("up");
-    let (reaped, gc_warnings) = gc_pass::before_up(&ctx.state, &mut steps);
+    let (reaped, gc_warnings) = if opts.checkout_only {
+        (Vec::new(), Vec::new())
+    } else {
+        gc_pass::before_up(&ctx.state, &mut steps)
+    };
     timings.mark("gc");
 
     let _guard = project_lock(&ctx.state, &ctx.root).map_err(|e| steps.clone().fail("lock", e, false))?;
