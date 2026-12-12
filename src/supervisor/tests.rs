@@ -1762,6 +1762,26 @@ fn http_probe_accepts_a_reset_ending_a_close_delimited_body_known_difference() {
         for written in (0..BODY).step_by(chunk.len()) {
             conn.write_all(&chunk).unwrap_or_else(|e| panic!("the check stopped reading the body after {written} bytes: {e}"));
         }
+        // On macOS a reset with bytes still queued can leave the peer waiting
+        // for the rest of the body until its deadline. Reset after delivery.
+        #[cfg(target_os = "macos")]
+        {
+            let until = Instant::now() + BOUND;
+            loop {
+                let mut queued: libc::c_int = 0;
+                let mut len = std::mem::size_of_val(&queued) as libc::socklen_t;
+                // SAFETY: SO_NWRITE writes an int, and conn still owns the socket.
+                let rc = unsafe {
+                    libc::getsockopt(conn.as_raw_fd(), libc::SOL_SOCKET, libc::SO_NWRITE, std::ptr::addr_of_mut!(queued).cast(), &mut len)
+                };
+                assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+                if queued == 0 {
+                    break;
+                }
+                assert!(Instant::now() < until, "{queued} bytes still waiting for the probe");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
         let linger = libc::linger { l_onoff: 1, l_linger: 0 };
         // SAFETY: a valid socket and a `linger` of the size given.
         let set = unsafe { libc::setsockopt(conn.as_raw_fd(), libc::SOL_SOCKET, libc::SO_LINGER, (&linger as *const libc::linger).cast(), std::mem::size_of::<libc::linger>() as libc::socklen_t) };
