@@ -8202,9 +8202,21 @@ fn snapshot_recovery_can_restart_dependencies_after_the_copy_used_its_budget() {
         root: dir.join("app").canonicalize().unwrap(), state: dir.join("state"), cache: dir.join("cache"), data: dir.join("data"),
     };
     fixture.ok(&["up"]);
+    let supervisor = fixture.supervisor_dir();
+    let state = || stack::supervisor::read_state(&supervisor).unwrap().unwrap();
+    let names = ["db", "api"];
     for outcome in ["ok", "snapshot_failed", "restore_incomplete"] {
+        let before = state();
+        let running = names.map(|name| {
+            let service = &before.services[name];
+            (name, service.live().unwrap(), service.port)
+        });
         let copy = stack::session::with_stopped(&ctx, &["db".into()], |_, statuses, _| {
             assert!(statuses.iter().all(|s| s.pid.is_none()));
+            for (name, process, port) in &running {
+                assert!(!process.alive(), "{outcome}: {name} still runs at copy time");
+                assert!(!accepts(*port), "{outcome}: {name}'s port is still open at copy time");
+            }
             // Replace the copy's deadline until with_stopped restores its caller's.
             std::mem::forget(stack::process::deadline_scope(Some(Instant::now())));
             match outcome {
@@ -8224,10 +8236,33 @@ fn snapshot_recovery_can_restart_dependencies_after_the_copy_used_its_budget() {
                 }
             }
         }
-        let state = fixture.supervisor_state();
-        for name in ["db", "api"] {
-            let expected = if outcome == "restore_incomplete" { "stopped" } else { "running" };
-            assert_eq!(state["services"][name]["status"], expected, "{outcome}: {state}");
+        if outcome == "restore_incomplete" {
+            let spec = stack::supervisor::read_spec(&supervisor).unwrap().unwrap();
+            for name in names {
+                assert!(!spec.services[name].want, "{name} was requested after an incomplete restore");
+            }
+            // Both processes must be gone at copy time. The supervisor can still be
+            // draining their output after reaping them, before it publishes stopped.
+            wait_until("the supervisor publishes both stops", || {
+                let current = state();
+                let mut pending = false;
+                for name in names {
+                    let service = &current.services[name];
+                    assert!(service.live().is_none(), "{name} restarted: {current:?}");
+                    match service.status.as_str() {
+                        "stopping" => pending = true,
+                        "stopped" => assert!(service.process.is_none() && service.group.is_none(), "{current:?}"),
+                        _ => panic!("{outcome}: {current:?}"),
+                    }
+                }
+                !pending
+            }, || format!(": {:?}", state()));
+        } else {
+            let current = state();
+            for name in names {
+                assert_eq!(current.services[name].status, "running", "{outcome}: {current:?}");
+                assert!(current.services[name].live().is_some(), "{outcome}: {current:?}");
+            }
         }
     }
     fixture.ok(&["down"]);
