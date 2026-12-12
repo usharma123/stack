@@ -411,6 +411,18 @@ fn end(pid: u32) {
     unsafe { libc::kill(pid as i32, libc::SIGKILL) };
 }
 
+/// A child the supervisor must leave alone. Stop it even if an assertion times out,
+/// but only while the PID still belongs to the process we observed.
+struct Survivor(stack::procinfo::Process);
+
+impl Drop for Survivor {
+    fn drop(&mut self) {
+        if let Some(child) = self.0.current() {
+            end(child.pid);
+        }
+    }
+}
+
 // ---- recovery after the supervisor was killed (council item 1) ----------------------------
 
 /// A child that ignores SIGTERM and records its pid in `$OUT/child`. Python, not a platform
@@ -461,20 +473,19 @@ fn recovery_never_signals_a_group_member_it_cannot_show_is_the_checkouts_and_sta
     sup.spec(json!({ "a": sup.service(&format!("env -u STACK_CHECKOUT_TOKEN {STUBBORN} & exec sleep 600")) }), false);
     sup.start();
     sup.until(5, "a runs", |s| s["services"]["a"]["status"] == "running");
-    let child = sup.file_pid("child");
+    let child = Survivor(stack::procinfo::process(sup.file_pid("child")).unwrap());
     let leader = sup.pid("a").unwrap();
     sup.kill_supervisor();
     end(leader);
     assert!(gone_soon(leader));
     let before = sup.state();
     sup.spec(json!({ "a": sup.service("exec sleep 600") }), false);
-    sup.start();
-    thread::sleep(Duration::from_millis(1500));
-    assert!(alive(child), "an unverifiable process was signalled");
+    sup.start_logged();
+    let log = sup.until_logged(10, "nothing was started");
+    sup.until_no_supervisor();
+    assert!(child.0.current().is_some(), "an unverifiable process was signalled");
     assert_eq!(sup.state(), before, "the record is kept as evidence and nothing new started");
-    let log = fs::read_to_string(sup.path().join("supervisor.log")).unwrap_or_default();
-    assert!(log.is_empty() || !log.contains("panicked"), "{log}");
-    end(child);
+    assert!(log.contains("could not be confirmed stopped") && !log.contains("panicked"), "{log}");
 }
 
 // ---- readiness probes (council item 2) ------------------------------------------------------
@@ -673,7 +684,9 @@ fn a_start_asked_of_a_running_service_does_not_restart_it_after_it_dies() {
 #[test]
 fn a_start_asked_while_the_service_is_stopping_starts_it_once_the_stop_completed() {
     let sup = Supervisor::new();
-    let mut a = sup.service(r#"trap '' TERM; echo run >>"$OUT/runs"; exec "$PY" -c 'import time; time.sleep(600)'"#);
+    // Only the first instance must resist TERM. The replacement can stop normally at cleanup.
+    let mut a = sup.service(r#"if [ ! -s "$OUT/runs" ]; then trap '' TERM; fi
+echo run >>"$OUT/runs"; exec "$PY" -c 'import time; time.sleep(600)'"#);
     sup.spec(json!({ "a": a.clone() }), false);
     sup.start();
     sup.until(5, "a runs", |s| s["services"]["a"]["status"] == "running");
@@ -687,11 +700,11 @@ fn a_start_asked_while_the_service_is_stopping_starts_it_once_the_stop_completed
     a["want"] = json!(false);
     sup.spec(json!({ "a": a.clone() }), false);
     sup.until(5, "a stopping", |s| s["services"]["a"]["status"] == "stopping");
-    thread::sleep(Duration::from_secs(1));
     a["want"] = json!(true);
     a["start_seq"] = json!(2);
     sup.spec(json!({ "a": a }), false);
-    sup.until(5, "applied", |s| s["applied"] == 3);
+    let queued = sup.until(5, "applied", |s| s["applied"] == 3);
+    assert_eq!(queued["services"]["a"]["status"], "stopping", "{queued}");
     // It ignores SIGTERM, so the stop ends with the kill after the grace.
     let state = sup.until(20, "a runs again", |s| s["services"]["a"]["status"] == "running" && s["services"]["a"]["process"]["pid"].as_u64() != Some(u64::from(first)));
     assert!(!alive(first), "{state}");
@@ -700,7 +713,9 @@ fn a_start_asked_while_the_service_is_stopping_starts_it_once_the_stop_completed
         assert!(Instant::now() < deadline, "the second run never started");
         thread::sleep(Duration::from_millis(10));
     }
+    let second = sup.pid("a").unwrap();
     sup.shutdown();
+    assert!(!alive(second), "the replacement outlived shutdown");
 }
 
 /// The supervisor's own log stays bounded while one supervisor runs, not only when the next one
@@ -915,12 +930,6 @@ while True:
 
 #[test]
 fn a_detached_descendant_holding_stdout_open_does_not_hang_shutdown() {
-    struct Kill(u32);
-    impl Drop for Kill {
-        fn drop(&mut self) {
-            end(self.0);
-        }
-    }
     let sup = Supervisor::new();
     let script = r#"exec "$PY" -c '
 import os, subprocess, sys, time
@@ -931,7 +940,7 @@ time.sleep(600)
     sup.spec(json!({ "talk": sup.service(script) }), false);
     sup.start();
     sup.until(5, "talk runs", |s| s["services"]["talk"]["status"] == "running");
-    let _escaped = Kill(sup.file_pid("escaped"));
+    let _escaped = Survivor(stack::procinfo::process(sup.file_pid("escaped")).unwrap());
     let started = Instant::now();
     sup.shutdown();
     let took = started.elapsed();
@@ -951,11 +960,11 @@ fn a_supervisor_never_starts_over_a_state_a_newer_stack_wrote() {
     fs::write(sup.path().join("state.json"), &newer).unwrap();
     sup.spec(json!({ "a": sup.service("echo started > \"$OUT/a.ran\"; exec sleep 600") }), false);
     sup.start_logged();
-    thread::sleep(Duration::from_millis(1500));
+    let log = sup.until_logged(10, "nothing was started");
+    sup.until_no_supervisor();
     assert!(!sup.dir.path().join("a.ran").exists(), "a service started");
     assert_eq!(fs::read_to_string(sup.path().join("state.json")).unwrap(), newer, "the record was written over");
-    let log = fs::read_to_string(sup.path().join("supervisor.log")).unwrap();
-    assert!(log.contains("written by a newer Stack") && log.contains("nothing was started"), "{log}");
+    assert!(log.contains("written by a newer Stack"), "{log}");
 }
 
 #[test]
@@ -973,10 +982,9 @@ fn a_supervisor_never_starts_over_a_state_it_may_not_read() {
     fs::set_permissions(&state, fs::Permissions::from_mode(0o000)).unwrap();
     sup.spec(json!({ "a": sup.service("echo started > \"$OUT/a.ran\"; exec sleep 600") }), false);
     sup.start_logged();
-    thread::sleep(Duration::from_millis(1500));
+    sup.until_logged(10, "nothing was started");
+    sup.until_no_supervisor();
     fs::set_permissions(&state, fs::Permissions::from_mode(0o600)).unwrap();
     assert!(!sup.dir.path().join("a.ran").exists(), "a service started");
     assert_eq!(fs::read_to_string(&state).unwrap(), record, "the record was written over");
-    let log = fs::read_to_string(sup.path().join("supervisor.log")).unwrap();
-    assert!(log.contains("nothing was started"), "{log}");
 }
