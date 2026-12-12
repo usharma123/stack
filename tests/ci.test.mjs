@@ -458,6 +458,8 @@ const CHECKOUT_ACTION = 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90
 const SETUP_NODE_ACTION = 'actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1';
 const UPLOAD_ACTION = 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9';
 const DOWNLOAD_ACTION = 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333';
+// Test and debug builds keep line tables only; never set for the release builds.
+const TEST_DEBUG = { CARGO_PROFILE_DEV_DEBUG: 'line-tables-only' };
 const RUST_CACHE = { uses: 'Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0', 'timeout-minutes': 5 };
 const CHECKOUT = { uses: CHECKOUT_ACTION, 'timeout-minutes': 5, with: { 'persist-credentials': false } };
 const SETUP_NODE = { uses: SETUP_NODE_ACTION, 'timeout-minutes': 5, with: { 'node-version': '24.16.0', 'package-manager-cache': false } };
@@ -495,7 +497,7 @@ const REGISTRY = { 'timeout-minutes': 5, if: 'matrix.registry', run: script(
   'fi',
   'echo "STACK_E2E_REGISTRY=localhost:5000" >> "$GITHUB_ENV"',
 ) }; // Start a local OCI registry
-const XFS = { if: "runner.os == 'Linux'", 'timeout-minutes': 10, env: { STACK_TEST_BINARY: '${{ github.workspace }}/dist-bin/stack', STACK_REQUIRE_PGTEMPLATE: '1', STACK_PGTEMPLATE_CLONE: 'reflink' }, run: script(
+const XFS = { if: "runner.os == 'Linux'", 'timeout-minutes': 10, env: { STACK_TEST_BINARY: '${{ github.workspace }}/dist-bin/stack', STACK_REQUIRE_PGTEMPLATE: '1', STACK_PGTEMPLATE_CLONE: 'reflink', CARGO_PROFILE_DEV_DEBUG: 'line-tables-only' }, run: script(
   'if ! command -v mkfs.xfs >/dev/null; then',
   '  sudo apt-get update -qq && sudo apt-get install -yqq xfsprogs',
   'fi',
@@ -523,7 +525,7 @@ const XFS = { if: "runner.os == 'Linux'", 'timeout-minutes': 10, env: { STACK_TE
   '  cargo +1.93.1 test --locked --test data_lifecycle -- snapshot_copies_say_how_they_were_made_and_warn_of_a_full_copy --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/snapshot-reflink.log"',
   "grep -q 'test result: ok. 1 passed' \"$RUNNER_TEMP/snapshot-reflink.log\"",
 ) }; // Postgres template clone and snapshot on XFS with reflink (FICLONE)
-const NAMESPACES = { if: "runner.os == 'Linux'", 'timeout-minutes': 10, env: { STACK_REQUIRE_LINUX_NAMESPACES: '1' }, run: script(
+const NAMESPACES = { if: "runner.os == 'Linux'", 'timeout-minutes': 10, env: { STACK_REQUIRE_LINUX_NAMESPACES: '1', CARGO_PROFILE_DEV_DEBUG: 'line-tables-only' }, run: script(
   'restricted=$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo absent)',
   'echo "kernel $(uname -r); apparmor_restrict_unprivileged_userns=$restricted"',
   'if [ "$restricted" = 1 ]; then sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0; fi',
@@ -531,7 +533,7 @@ const NAMESPACES = { if: "runner.os == 'Linux'", 'timeout-minutes': 10, env: { S
   'cargo +1.93.1 test --locked --lib -- process::tests::linux_pid1_deferred_shutdown_exits_128_plus_signal_with_single_warning --exact --nocapture',
 ) }; // Real bind mounts and PID namespace visibility (Linux namespaces)
 // The steps only Linux legs run; every leg runs every other step of its job.
-const COMPILE_NAMESPACES = { if: "runner.os == 'Linux'", 'timeout-minutes': 10, run: 'cargo +1.93.1 test --locked --no-run --lib --test linux_namespaces' };
+const COMPILE_NAMESPACES = { if: "runner.os == 'Linux'", 'timeout-minutes': 10, env: TEST_DEBUG, run: 'cargo +1.93.1 test --locked --no-run --lib --test linux_namespaces' };
 const LINUX_ONLY = [MUSL, CLIPPY_MUSL, REGISTRY, XFS, NAMESPACES, COMPILE_NAMESPACES];
 // darwin-x64's clippy runs on the darwin-arm64 leg, cross-checking, instead of on the Intel runner.
 const CLIPPY = { if: "matrix.platform != 'darwin-x64'", run: 'cargo +1.93.1 clippy --locked --all-targets -- -D warnings', 'timeout-minutes': 15 };
@@ -544,8 +546,6 @@ const PLATFORM_ONLY = new Map([
   [CLIPPY, platforms.filter(p => p !== 'darwin-x64')],
   [CLIPPY_DARWIN_X64, ['darwin-arm64']],
 ]);
-// The checks job's test builds keep line tables only; never set for the release builds.
-const TEST_DEBUG = { CARGO_PROFILE_DEV_DEBUG: 'line-tables-only' };
 const STEPS = {
   checks: [
     CHECKOUT,
@@ -613,15 +613,15 @@ const STEPS = {
     { 'timeout-minutes': 25, env: { STACK_E2E_RESULTS: '${{ runner.temp }}/evidence/e2e-results.jsonl', STACK_E2E_EVIDENCE: '${{ runner.temp }}/evidence/scenarios' }, run: 'bash tests/e2e/native.sh dist-bin/stack' },
     { if: 'always()', 'timeout-minutes': 1, run: 'cat "$RUNNER_TEMP/evidence/e2e-results.jsonl" || true' },
     RUST, // Install Rust for the packaged-binary tests
-    RUST_CACHE,
-    { 'timeout-minutes': 15, env: { MISE_YES: '1' }, run: script(
+    { ...RUST_CACHE, env: TEST_DEBUG },
+    { 'timeout-minutes': 15, env: { MISE_YES: '1', CARGO_PROFILE_DEV_DEBUG: 'line-tables-only' }, run: script(
       'mise install postgres@17 redis@8',
       'cargo +1.93.1 test --locked --no-run --test worktree_isolation --test pg_template_preset --test data_lifecycle',
     ) }, // Install Postgres 17 and Redis 8 and compile the packaged-binary tests
     COMPILE_NAMESPACES,
-    { 'timeout-minutes': 15, env: { STACK_TEST_BINARY: '${{ github.workspace }}/dist-bin/stack', STACK_REQUIRE_WORKTREE_ISOLATION: '1' }, run: 'cargo +1.93.1 test --locked --test worktree_isolation -- --nocapture' }, // Real multi-worktree isolation against the packaged binary
-    { 'timeout-minutes': 10, env: { STACK_TEST_BINARY: '${{ github.workspace }}/dist-bin/stack', STACK_REQUIRE_PGTEMPLATE: '1', STACK_PGTEMPLATE_CLONE: '${{ matrix.clone }}' }, run: 'cargo +1.93.1 test --locked --test pg_template_preset -- --nocapture' }, // Postgres template clone on the runner's filesystem (${{ matrix.clone }})
-    { 'timeout-minutes': 10, env: { STACK_TEST_BINARY: '${{ github.workspace }}/dist-bin/stack', STACK_SNAPSHOT_CLONE: '${{ matrix.clone }}' }, run: script(
+    { 'timeout-minutes': 15, env: { STACK_TEST_BINARY: '${{ github.workspace }}/dist-bin/stack', STACK_REQUIRE_WORKTREE_ISOLATION: '1', CARGO_PROFILE_DEV_DEBUG: 'line-tables-only' }, run: 'cargo +1.93.1 test --locked --test worktree_isolation -- --nocapture' }, // Real multi-worktree isolation against the packaged binary
+    { 'timeout-minutes': 10, env: { STACK_TEST_BINARY: '${{ github.workspace }}/dist-bin/stack', STACK_REQUIRE_PGTEMPLATE: '1', STACK_PGTEMPLATE_CLONE: '${{ matrix.clone }}', CARGO_PROFILE_DEV_DEBUG: 'line-tables-only' }, run: 'cargo +1.93.1 test --locked --test pg_template_preset -- --nocapture' }, // Postgres template clone on the runner's filesystem (${{ matrix.clone }})
+    { 'timeout-minutes': 10, env: { STACK_TEST_BINARY: '${{ github.workspace }}/dist-bin/stack', STACK_SNAPSHOT_CLONE: '${{ matrix.clone }}', CARGO_PROFILE_DEV_DEBUG: 'line-tables-only' }, run: script(
       'if [ "$RUNNER_OS" = Linux ]; then',
       '  fs=$(findmnt -no FSTYPE -T "${TMPDIR:-/tmp}")',
       '  echo "fixture filesystem: $fs"',
@@ -646,27 +646,36 @@ const STEPS = {
   oci: [
     CHECKOUT,
     RUST,
-    { run: 'cargo +1.93.1 build --locked', 'timeout-minutes': 15 },
+    { ...RUST_CACHE, env: TEST_DEBUG },
+    { run: 'cargo +1.93.1 build --locked', 'timeout-minutes': 15, env: TEST_DEBUG },
     { run: 'bash tests/e2e/ci-oci.sh target/debug/stack', 'timeout-minutes': 10 },
   ],
   formal: [
     CHECKOUT,
-    RUST,
     { 'timeout-minutes': 5, run: script(
       'test -x "$JAVA_HOME_17_X64/bin/java" || { echo "no Java 17 at JAVA_HOME_17_X64=$JAVA_HOME_17_X64" >&2; exit 1; }',
       'echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"',
       '"$JAVA_HOME_17_X64/bin/java" -version',
-      'if ! command -v psql >/dev/null; then',
-      '  sudo apt-get update -qq && sudo apt-get install -yqq postgresql-client',
-      'fi',
-      'psql --version',
-    ) }, // Require Java 17 and psql
+    ) }, // Require Java 17
     { run: 'verification/check.sh "$SKILL"', 'timeout-minutes': 40 },
     { if: 'always()', uses: UPLOAD_ACTION, 'timeout-minutes': 5, with: { name: 'verification-${{ matrix.skill }}', path: script(
       'target/verification/${{ matrix.skill }}.*/',
       '!target/verification/**/*.states',
       '!target/verification/**/*.states/**',
     ), 'if-no-files-found': 'warn', 'retention-days': 14 } },
+  ],
+  'formal-rust': [
+    CHECKOUT,
+    RUST,
+    RUST_CACHE,
+    { 'timeout-minutes': 5, run: script(
+      'if ! command -v psql >/dev/null; then',
+      '  sudo apt-get update -qq && sudo apt-get install -yqq postgresql-client',
+      'fi',
+      'psql --version',
+    ) }, // Require psql
+    { run: 'verification/check.sh', 'timeout-minutes': 30 },
+    { if: 'always()', uses: UPLOAD_ACTION, 'timeout-minutes': 5, with: { name: 'verification-rust', path: 'target/verification/*.*/', 'if-no-files-found': 'warn', 'retention-days': 14 } },
   ],
   package: [
     CHECKOUT,
@@ -713,6 +722,11 @@ const content = step => {
 };
 
 const READ = { contents: 'read' };
+// The Rust regressions' job's environment.
+const FORMAL_RUST_ENV = {
+  CARGO: 'cargo +1.93.1', CARGO_PROFILE_DEV_DEBUG: 'line-tables-only', STACK_REQUIRE_PSQL: '1', VERIFY_SKIP_MODELS: '1',
+  VERIFY_TARGET_DIR: '${{ github.workspace }}/target',
+};
 const NATIVE_ENV = { TARGET: '${{ matrix.target }}', PLATFORM: '${{ matrix.platform }}' };
 const nativeRow = platform => ({ runner: native[platform].runner, platform, target: native[platform].target });
 // Each Services leg's matrix row beyond its runner and platform. The mise builds and checksums
@@ -782,8 +796,12 @@ const PINNED = {
         permissions: READ, name: 'Formal verification (${{ matrix.skill }})',
         strategy: { 'fail-fast': false, matrix: { skill: ['pgtemplate', 'session', 'snapshot', 'endpoints', 'bundles', 'ports-mcp'] } },
         'runs-on': 'ubuntu-24.04', 'timeout-minutes': 50,
-        env: { SKILL: '${{ matrix.skill }}', CARGO: 'cargo +1.93.1', CARGO_BUILD_JOBS: '4', STACK_REQUIRE_PSQL: '1', VERIFY_TLC_JOBS: '4' },
+        env: { SKILL: '${{ matrix.skill }}', VERIFY_SKIP_RUST: '1', VERIFY_TLC_JOBS: '4' },
         steps: STEPS.formal,
+      },
+      'formal-rust': {
+        permissions: READ, name: 'Formal verification (Rust regressions)', 'runs-on': 'ubuntu-24.04', 'timeout-minutes': 40,
+        env: FORMAL_RUST_ENV, steps: STEPS['formal-rust'],
       },
       'services-linux-x64': servicesJob('linux-x64'),
       'services-linux-arm64': servicesJob('linux-arm64'),
@@ -804,7 +822,7 @@ const PINNED = {
       },
       verdict: {
         name: 'Every validation job passed', permissions: {}, if: '${{ !cancelled() }}',
-        needs: ['lint', 'dependencies', 'checks', 'build-linux-x64', 'build-linux-arm64', 'build-darwin-x64', 'build-darwin-arm64', 'oci', 'formal', 'services-linux-x64', 'services-linux-arm64', 'services-darwin-arm64', 'package', 'install-linux', 'install-darwin-x64', 'install-darwin-arm64'],
+        needs: ['lint', 'dependencies', 'checks', 'build-linux-x64', 'build-linux-arm64', 'build-darwin-x64', 'build-darwin-arm64', 'oci', 'formal', 'formal-rust', 'services-linux-x64', 'services-linux-arm64', 'services-darwin-arm64', 'package', 'install-linux', 'install-darwin-x64', 'install-darwin-arm64'],
         'runs-on': 'ubuntu-24.04', 'timeout-minutes': 5, outputs: { verdict: '${{ steps.verdict.outputs.verdict }}' }, steps: STEPS.verdict,
       },
     },
@@ -831,10 +849,13 @@ function pin(actual, expected, where) {
 
 // Each validation job's environment for a matrix leg, evaluated: an additional check on the raw
 // text pinned above.
+// The checkout's path, github.workspace, where an environment reads it.
+const WORKSPACE = '/home/runner/work/stack/stack';
 const JOB_ENV = {
   checks: leg => ({ TARGET: native[leg.platform].target, PLATFORM: leg.platform }),
   build: leg => ({ TARGET: native[leg.platform].target, PLATFORM: leg.platform }),
-  formal: leg => ({ SKILL: leg.skill, CARGO: 'cargo +1.93.1', CARGO_BUILD_JOBS: '4', STACK_REQUIRE_PSQL: '1', VERIFY_TLC_JOBS: '4' }),
+  formal: leg => ({ SKILL: leg.skill, VERIFY_SKIP_RUST: '1', VERIFY_TLC_JOBS: '4' }),
+  'formal-rust': () => ({ ...FORMAL_RUST_ENV, VERIFY_TARGET_DIR: `${WORKSPACE}/target` }),
 };
 
 // Every job of every workflow, with its steps, for the policies that hold everywhere.
@@ -1008,6 +1029,24 @@ test('each Services leg compiles exactly the test targets its later steps run', 
       const cache = job.steps.findIndex(step => step.uses?.startsWith('Swatinem/rust-cache@'));
       assert.ok(cache > job.steps.findIndex(step => step.run === RUST.run), `${name}: the cache is restored after the toolchain is installed`);
       assert.ok(cache < job.steps.findIndex(step => String(step.run).includes(' --no-run ')), `${name}: and before anything compiles`);
+    }
+  }
+});
+
+// rust-cache keys on the CARGO* variables its step sees: the step and every build after it that
+// uses what it restored (tests, a debug build, the verifier's) must see the same debug setting, or
+// the cache is keyed for a build nothing runs and each build compiles with settings the others
+// did not. Clippy emits no debug info, so it is not one of them.
+test('every job that restores rust-cache builds its tests and debug binaries with line tables only', () => {
+  const builds = /cargo \+1\.93\.1 (?:test|build|nextest) |^verification\/check\.sh/m;
+  const cached = Object.entries(validate.jobs).filter(([, job]) => job.steps?.some(step => step.uses?.startsWith('Swatinem/rust-cache@')));
+  assert.deepEqual(cached.map(([name]) => name).toSorted(),
+    ['checks', 'formal-rust', 'oci', 'services-darwin-arm64', 'services-linux-arm64', 'services-linux-x64']);
+  for (const [name, job] of cached) {
+    const using = job.steps.filter(step => step.uses?.startsWith('Swatinem/rust-cache@') || builds.test(String(step.run ?? '')));
+    assert.ok(using.length > 1, `${name}: builds nothing after the cache`);
+    for (const step of using) {
+      assert.equal({ ...job.env, ...step.env }.CARGO_PROFILE_DEV_DEBUG, 'line-tables-only', `${name}: ${label(step)}`);
     }
   }
 });
@@ -1201,7 +1240,7 @@ test('every validation job\'s environment, evaluated per matrix leg (beside its 
     for (const leg of legs(name, job)) {
       if (!expected) { assert.equal(job.env, undefined, `${name}: an environment`); continue; }
       assert.ok(job.env && typeof job.env === 'object', `${name}: env`);
-      const env = Object.fromEntries(Object.entries(job.env).map(([k, v]) => [k, interpolate(v, { matrix: leg })]));
+      const env = Object.fromEntries(Object.entries(job.env).map(([k, v]) => [k, interpolate(v, { matrix: leg, github: { workspace: WORKSPACE } })]));
       assert.deepEqual(env, expected(leg), `${name} (${JSON.stringify(leg)}): environment`);
     }
   }
@@ -1474,7 +1513,23 @@ test('the formal verification jobs run every skill the verifier knows', () => {
     .filter(name => name.startsWith('verify-stack-') && existsSync(`${skillRoot}/${name}/check.sh`))
     .map(name => name.slice('verify-stack-'.length));
   assert.deepEqual(known.sort(), onDisk.sort());
-  const { formal } = validate.jobs;
+  const { formal, 'formal-rust': rust } = validate.jobs;
+  // The models: one leg per skill, checking no Rust test.
   assert.deepEqual(legs('formal', formal).map(leg => leg.skill).sort(), onDisk);
-  assert.equal(formal.env.STACK_REQUIRE_PSQL, '1');
+  assert.equal(formal.env.VERIFY_SKIP_RUST, '1');
+  assert.ok(!('VERIFY_SKIP_MODELS' in formal.env), 'the model legs check their models');
+  assert.deepEqual(formal.steps.filter(step => /verification\/check\.sh/.test(step.run ?? '')).map(step => step.run), ['verification/check.sh "$SKILL"']);
+  // The Rust regressions: every skill the verifier knows (check.sh with no skill runs its list,
+  // `known`, and fails unless each runs its own), with psql required, in one job.
+  assert.equal(rust.strategy, undefined, 'one job, one build');
+  assert.deepEqual(rust.steps.filter(step => /verification\/check\.sh/.test(step.run ?? '')).map(step => step.run), ['verification/check.sh']);
+  assert.equal(rust.env.VERIFY_SKIP_MODELS, '1');
+  assert.ok(!('VERIFY_SKIP_RUST' in rust.env), 'the Rust job runs the Rust tests');
+  assert.equal(rust.env.STACK_REQUIRE_PSQL, '1');
+  for (const skill of onDisk) {
+    const list = readFileSync(`${skillRoot}/verify-stack-${skill}/rust-tests.txt`, 'utf8').split('\n').filter(l => l && !l.startsWith('#'));
+    assert.ok(list.length > 0, `${skill}: its Rust list names no test`);
+  }
+  // The build lands where rust-cache restores to (target/, the workspace default).
+  assert.equal(interpolate(rust.env.VERIFY_TARGET_DIR, { github: { workspace: '/w' } }), '/w/target');
 });

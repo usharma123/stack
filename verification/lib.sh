@@ -64,11 +64,16 @@ verify_evidence() {
 # must be listed, and a table that lists none fails. The last row counts without a trailing
 # newline, and TLC reads its standard input from /dev/null, never from the table. Every config
 # runs even when an earlier one fails. Writes `<config>.log` and a `summary.tsv` to $EVIDENCE.
+# VERIFY_SKIP_MODELS=1 checks no model (and needs no Java), for a run of the Rust tests alone.
 # VERIFY_TLC_JOBS (default 1) runs up to that many configs at once, the largest expected state
 # count first, each still with one worker; results are reported and `summary.tsv` written in
 # table order either way. With more than one job each JVM gets the serial collector and a heap
 # of half the machine's memory divided by the job count (verify_tlc_heap_mb).
 verify_model() {
+  if [ "${VERIFY_SKIP_MODELS:-0}" = 1 ]; then
+    echo "Models skipped (VERIFY_SKIP_MODELS=1)"
+    return 0
+  fi
   local dir=$1 spec=$2 failed=0 checked=0 cfg exit invariant states
   local jobs=${VERIFY_TLC_JOBS:-1}
   case "$jobs" in ''|*[!0-9]*) echo "VERIFY_TLC_JOBS must be a positive integer, not '$jobs'" >&2; return 2 ;; esac
@@ -220,6 +225,9 @@ verify_tlc_stop() {
 # (`module::tests::name`), an integration test as `tests/<crate>.rs <name>`, or a test of the
 # `stack` binary itself as `src/main.rs <name>`; each target is built and run once. Set VERIFY_SKIP_RUST=1 to check only the models; CARGO overrides the
 # command (e.g. CARGO="cargo +1.93.1"), and CARGO_BUILD_JOBS bounds the build as usual.
+# VERIFY_TARGET_DIR moves cargo's target directory (default target/verification/build, apart from
+# the usual target/ so a verification build never invalidates a developer's; CI points it at
+# target/, the directory its build cache restores). Prints `Rust: <n> tests passed`.
 verify_rust() {
   if [ "${VERIFY_SKIP_RUST:-0}" = 1 ]; then
     echo "Rust tests skipped (VERIFY_SKIP_RUST=1)"
@@ -252,7 +260,7 @@ verify_rust() {
       bin) select=(--bin stack) ;;
       *) select=(--test "$target") ;;
     esac
-    (cd "$VERIFY_ROOT" && "${cargo[@]}" test --locked --target-dir "$VERIFY_ROOT/target/verification/build" "${select[@]}" -- --exact "${names[@]}") \
+    (cd "$VERIFY_ROOT" && "${cargo[@]}" test --locked --target-dir "${VERIFY_TARGET_DIR:-$VERIFY_ROOT/target/verification/build}" "${select[@]}" -- --exact "${names[@]}") \
       >>"$EVIDENCE/rust.log" 2>&1 || { tail -40 "$EVIDENCE/rust.log" >&2; return 1; }
   done
   for entry in "$@"; do
@@ -264,9 +272,11 @@ verify_rust() {
 }
 
 # verify_rust with the tests listed in the file $1, one per line (`#` comments and blank lines
-# skipped, the last line counted without a trailing newline). A list that names no test fails.
+# skipped, the last line counted without a trailing newline). A missing list, or one that names no
+# test, fails.
 verify_rust_list() {
   local tests=() test
+  [ -f "$1" ] || { echo "no Rust test list $1" >&2; return 1; }
   while IFS= read -r test || [ -n "$test" ]; do
     case "$test" in ''|'#'*) ;; *) tests+=("$test") ;; esac
   done <"$1"
