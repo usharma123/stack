@@ -81,9 +81,13 @@ pub struct Session {
     pub project: PathBuf,
     /// Hash of stack.lock at start. A different lock means the running services are stale.
     pub lock_digest: String,
-    /// Complete compiled configuration and ports at launch, including project overrides.
+    /// Compiled configuration and primary ports at launch, including project overrides.
     #[serde(default)]
     pub config_digest: String,
+    /// Recorded separately so `up` can tell whether a moved preset port belongs
+    /// to a running service or to one that still needs to start.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub secondary_ports: IndexMap<String, u16>,
     /// Coordinators currently executing against this generation. The next lifecycle command
     /// forgets those that have exited.
     #[serde(default)]
@@ -1347,11 +1351,7 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
             .and_then(|p| p.project_location.clone())
     });
 
-    // `start` can reuse an already-running daemon with an old definition. Stop it first
-    // when changing generations, or when no launch record establishes its configuration.
     let digest = config_digest(&report).to_owned();
-    let restart = previous.as_ref().is_some_and(|s| !same_config(s, &report));
-    let unrecorded = previous.is_none() && !report.stack.services.is_empty();
     // What the supervisor's records say decides what is stopped below (the port check takes a
     // service it does not list for a stray): records that cannot be read (damaged, or a newer
     // Stack's) stop `up` before anything is.
@@ -1360,6 +1360,14 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
             return Err(steps.fail("stop_previous", e, false));
         }
     }
+    // `start` can reuse a daemon with an old definition. A change only to preset ports
+    // of services still to start leaves running prerequisites in place, but still needs
+    // a new launch record before starting anything.
+    let changed_ports = previous.as_ref().filter(|s| s.secondary_ports != report.secondary_ports);
+    let restart = previous.as_ref().is_some_and(|s| !same_digest(s, &report))
+        || changed_ports.is_some_and(|s| running_ports_changed(ctx, s, &report));
+    let changed = restart || changed_ports.is_some();
+    let unrecorded = previous.is_none() && !report.stack.services.is_empty();
     if restart || unrecorded {
         match down_locked(ctx) {
             Err(e) => return Err(steps.fail("stop_previous", e, true)),
@@ -1455,8 +1463,8 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
     if let Some(mut tools) = services {
         // Ownership is recorded before anything starts. If start or verification fails, or the
         // service is later removed from the configuration, `down` still knows what to reconcile.
-        let unverified = restart || previous.as_ref().is_none_or(|p| p.launching);
-        // Retrying an incomplete launch of this same generation stopped nothing, so whatever it
+        let unverified = changed || previous.as_ref().is_none_or(|p| p.launching);
+        // Retrying an incomplete launch without stopping its services means whatever it
         // recorded (a process an interrupted `up` or `restart` observed) may still run. Those
         // identifiers are kept until observations replace them or `down` confirms them gone.
         let carried = previous.as_ref().filter(|p| p.launching && !restart);
@@ -1468,6 +1476,7 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
                 project: ctx.root.clone(),
                 lock_digest: report.lock_digest.clone(),
                 config_digest: digest.clone(),
+                secondary_ports: report.secondary_ports.clone(),
                 active_executions: IndexMap::new(),
                 started_at: stamp,
                 launching: true,
@@ -1562,13 +1571,14 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
     // records stay valid.
     let reused = previous
         .as_ref()
-        .filter(|p| !p.launching && !restart && checks_match(p, &checks))
+        .filter(|p| !p.launching && !changed && checks_match(p, &checks))
         .map(|p| (p.id.clone(), p.started_at));
     let session = Session {
         id: reused.as_ref().map_or_else(|| new_session_id(ctx), |(id, _)| id.clone()),
         project: ctx.root.clone(),
         lock_digest: report.lock_digest.clone(),
         config_digest: digest,
+        secondary_ports: report.secondary_ports.clone(),
         active_executions: IndexMap::new(),
         started_at: reused.map_or(stamp, |(_, started)| started),
         launching: false,
@@ -3288,6 +3298,7 @@ pub struct PurgedData {
 /// A port reserved for one of this checkout's services that a foreign program holds.
 #[derive(Debug, Clone, Serialize)]
 pub struct PortConflict {
+    /// The reservation key: the service name or `<service>.<role>` for a preset's further port.
     pub service: String,
     pub port: u16,
     /// The project pinned this port in `[override.services]`; stack cannot move it.
@@ -3704,8 +3715,7 @@ fn down_stopping(ctx: &Ctx, session: Option<Session>, recovery: Option<&RecordRe
 fn owned_ports(session: Option<&Session>, statuses: &[DaemonStatus]) -> Vec<u16> {
     let mut ports = Vec::new();
     for d in statuses {
-        let supervised = matches!(d.status.as_str(), "running" | "starting") || d.pid.is_some_and(pid_alive);
-        if !supervised {
+        if !supervised(d) {
             continue;
         }
         let recorded = session.and_then(|s| s.services.get(&d.name)).map(|r| r.port).filter(|p| *p != 0);
@@ -3715,6 +3725,10 @@ fn owned_ports(session: Option<&Session>, statuses: &[DaemonStatus]) -> Vec<u16>
         ports.extend(session.services.values().filter(|s| s.pid.is_some_and(pid_alive)).map(|s| s.port));
     }
     ports
+}
+
+fn supervised(d: &DaemonStatus) -> bool {
+    matches!(d.status.as_str(), "running" | "starting") || d.pid.is_some_and(pid_alive)
 }
 
 fn conflict(service: &str, port: u16, pinned: bool) -> PortConflict {
@@ -3730,27 +3744,35 @@ fn pinned_ports(ctx: &Ctx) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Reserved ports of this checkout that something stack does not own is listening on. A
-/// supervisor daemon of the same service, running or starting with that configured port, is
-/// stack's own: this runs after `stop_previous`, so a daemon still running belongs to the
-/// unchanged generation whose recorded, configured and actual ports agree.
+/// Reserved ports with listeners outside the supervisor. `up` checks these after
+/// `stop_previous`, before recording a launch or starting any service.
 fn port_conflicts(report: &Report, statuses: &[DaemonStatus]) -> Vec<PortConflict> {
-    report
-        .ports
-        .iter()
-        .filter(|(name, port)| {
-            let owned = statuses.iter().any(|d| {
-                d.name == **name
-                    && d.port == Some(**port)
-                    && (matches!(d.status.as_str(), "running" | "starting") || d.pid.is_some_and(pid_alive))
-            });
-            !owned && accepting(**port)
-        })
-        .map(|(name, port)| {
-            let pinned = report.stack.services.get(name).is_some_and(|e| e.value.fixed_port().is_some());
-            conflict(name, *port, pinned)
-        })
-        .collect()
+    report.ports.keys().flat_map(|name| service_port_conflicts(report, statuses, name)).collect()
+}
+
+/// The supervisor tracks the service by its primary port. A kept daemon also owns
+/// its preset's listeners. Otherwise each reservation can conflict independently,
+/// and only the primary can be pinned.
+fn service_port_conflicts(report: &Report, statuses: &[DaemonStatus], name: &str) -> Vec<PortConflict> {
+    let mut conflicts = Vec::new();
+    let Some(&port) = report.ports.get(name) else { return conflicts };
+    if statuses.iter().any(|d| d.name == name && d.port == Some(port) && supervised(d)) {
+        return conflicts;
+    }
+    let service = &report.stack.services[name].value;
+    if accepting(port) {
+        conflicts.push(conflict(name, port, service.fixed_port().is_some()));
+    }
+    if let Some(preset) = service.preset.as_deref().and_then(Preset::find) {
+        for (role, _) in preset.roles() {
+            let key = format!("{name}.{role}");
+            let Some(&port) = report.secondary_ports.get(&key) else { continue };
+            if accepting(port) {
+                conflicts.push(conflict(&key, port, false));
+            }
+        }
+    }
+    conflicts
 }
 
 /// What listens on the port reserved for `service` when it is neither a daemon of that service
@@ -3758,18 +3780,12 @@ fn port_conflicts(report: &Report, statuses: &[DaemonStatus]) -> Vec<PortConflic
 /// recorded (see [`stray`]), which `up` stops itself: the program `up` would refuse to start
 /// beside.
 fn foreign_listener(ctx: &Ctx, report: &Report, statuses: &[DaemonStatus], service: &str) -> Option<PortConflict> {
-    let port = *report.ports.get(service)?;
-    let owned = statuses
-        .iter()
-        .any(|d| d.name == service && d.port == Some(port) && (matches!(d.status.as_str(), "running" | "starting") || d.pid.is_some_and(pid_alive)));
-    if owned || !accepting(port) {
-        return None;
-    }
-    if crate::checkout::token(&ctx.root).is_some_and(|token| stray(service, port, &token, &commands::Exempt::load(&ctx.state, Some(&ctx.root))).is_some()) {
-        return None;
-    }
-    let pinned = report.stack.services.get(service).is_some_and(|e| e.value.fixed_port().is_some());
-    Some(conflict(service, port, pinned))
+    service_port_conflicts(report, statuses, service).into_iter().find(|c| {
+        crate::checkout::token(&ctx.root).is_none_or(|token| {
+            let exempt = commands::Exempt::load(&ctx.state, Some(&ctx.root));
+            stray(&c.service, c.port, &token, &exempt).is_none()
+        })
+    })
 }
 
 /// `port_conflict`: which service, which port, who holds it, and what frees this checkout.
@@ -3781,10 +3797,10 @@ fn port_conflict_error(conflicts: Vec<PortConflict>) -> StackError {
             None => format!("{} (port {})", c.service, c.port),
         })
         .collect();
-    let (pinned, assigned): (Vec<&PortConflict>, Vec<&PortConflict>) = conflicts.iter().partition(|c| c.pinned);
+    let pinned: Vec<_> = conflicts.iter().filter(|c| c.pinned).collect();
     let mut hints = Vec::new();
-    if !assigned.is_empty() {
-        hints.push("run `stack up --reassign-ports` to give the conflicting services other ports and carry on (or `stack compile --reassign-ports` to give this checkout all new ports, then `stack up`)".to_string());
+    if pinned.is_empty() {
+        hints.push("run `stack up --reassign-ports` to move only the conflicting ports and carry on (or `stack compile --reassign-ports` to replace all unpinned ports, then `stack up`)".to_string());
     }
     for c in pinned {
         hints.push(format!(
@@ -5896,7 +5912,26 @@ pub fn stale_session(ctx: &Ctx, report: &Report) -> Option<String> {
     })
 }
 
-/// Whether `session` was started from the configuration `report` composes. Tasks are no part
+/// A kept service must still have every port it launched with, even when its
+/// primary is pinned. Older sessions without a record of a preset's further
+/// ports cannot establish that match.
+fn same_config(session: &Session, report: &Report) -> bool {
+    session.secondary_ports == report.secondary_ports && same_digest(session, report)
+}
+
+/// When only preset ports changed, determine whether any live service owns one of them.
+fn running_ports_changed(ctx: &Ctx, session: &Session, report: &Report) -> bool {
+    listing(ctx, report).iter().filter(|d| supervised(d)).any(|d| {
+        let Some(service) = report.stack.services.get(&d.name) else { return true };
+        if d.port != report.ports.get(&d.name).copied() {
+            return true;
+        }
+        let Some(preset) = service.value.preset.as_deref().and_then(Preset::find) else { return false };
+        preset.ports(&d.name, &session.secondary_ports) != preset.ports(&d.name, &report.secondary_ports)
+    })
+}
+
+/// Whether the configuration and primary ports match. Tasks are no part
 /// of it: they change what `stack run` runs, never a service. A session recorded by an earlier
 /// release, whose digest included the tasks, still counts while nothing else changed.
 ///
@@ -5904,7 +5939,7 @@ pub fn stale_session(ctx: &Ctx, report: &Report) -> Option<String> {
 /// added for it) and without who last wrote it, so `stack compile` dropping that pin leaves a
 /// running session current. Records whose digest
 /// was taken over the lock file as it was (before this) are accepted too.
-fn same_config(session: &Session, report: &Report) -> bool {
+fn same_digest(session: &Session, report: &Report) -> bool {
     session.config_digest == config_digest(report)
         || [(true, true), (false, false), (true, false)]
             .into_iter()

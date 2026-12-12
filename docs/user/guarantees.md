@@ -58,10 +58,16 @@ differs.
 - **Conflicts are never silent.** If two layers set the same key differently, `compile` fails
   and lists every conflict. Only `[override.*]` resolves one, and the output says what it
   replaced.
-- **Each checkout gets its own ports.** Ports come from a machine-wide registry (20000-29999,
-  never a service's default) and stay the same across restarts. They stay clear of the ports
-  the system gives outgoing connections, which could otherwise keep a stopped service from
-  starting again; a port an earlier version assigned there is replaced. Bundles cannot pin ports.
+- **Checkouts sharing a state directory get distinct ports.** Stack records assignments in
+  `$STACK_STATE_DIR/ports.json`. A reservation does not hold a socket open. Two checkouts
+  using different state directories can reserve the same port before either starts. If
+  another checkout is listening when [`up`](commands.md#up) checks the port, plain `up`
+  reports `port_conflict` and leaves both the listener and the assignment alone.
+  A program that binds after the check can still cause startup to fail.
+  Stack automatically assigns ports from 20000-29999 and keeps them across restarts.
+  It avoids service defaults and the system's range for outgoing connections, which could
+  keep a stopped service from starting again. It replaces automatic assignments from an
+  earlier version that fall in that range. Bundles cannot pin ports.
   A preset's further ports (the HTTP, monitoring and metrics ports of CockroachDB, NATS and
   SpiceDB) are reserved per checkout the same way, so their readiness checks reach this
   checkout's server.

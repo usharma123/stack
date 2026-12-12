@@ -5479,6 +5479,116 @@ fn a_pinned_port_held_by_another_program_points_at_the_override() {
     assert!(result["error"].get("next").is_none(), "{result}");
 }
 
+fn queue_with_pinned_client() -> (Fixture, u16, u16) {
+    let fixture = Fixture::with_pins("[bundle]\nname='test'\n[services.queue]\npreset='nats'\nversion='2.10.1'\n", &[nats_pin("queue", "2.10.1")]);
+    let (client, monitor) = nats_ports(&json_result(&fixture.ok(&["compile", "--json"])));
+    // Pin just the client. The preset's monitoring port remains automatic.
+    fs::write(
+        fixture.dir.path().join("app/stack.toml"),
+        format!("{}[[use]]\nbundle='path:../bundle'\n[override.services.queue]\npreset='nats'\nversion='2.10.1'\nport={client}\n", sandbox::lock_table()),
+    )
+    .unwrap();
+    assert_eq!(nats_ports(&json_result(&fixture.ok(&["compile", "--json"]))), (client, monitor));
+    (fixture, client, monitor)
+}
+
+#[test]
+fn a_foreign_listener_on_a_preset_port_moves_only_that_reservation_on_request() {
+    let (fixture, client, monitor) = queue_with_pinned_client();
+    let _foreign = std::net::TcpListener::bind(("127.0.0.1", monitor)).unwrap();
+    let out = fixture.command(&["up", "--timeout", "10s", "--json"]).output().unwrap();
+    let refused = json_result(&out);
+    let recorded = fixture.dir.path().join("app/.stack/session.json").exists();
+    if recorded {
+        fixture.ok(&["down"]);
+    }
+    assert!(!out.status.success());
+    assert_eq!(refused["error"]["code"], "port_conflict", "{refused}");
+    let conflict = &refused["error"]["details"][0];
+    assert_eq!(conflict["service"], "queue.monitor");
+    assert_eq!(conflict["port"], monitor);
+    assert_eq!(conflict["pinned"], false);
+    assert!(refused["error"]["hint"].as_str().unwrap().contains("--reassign-ports"));
+    let progress = refused["error"]["details"].as_array().unwrap().last().unwrap();
+    assert_eq!(progress["changed"], false);
+    assert_eq!(progress["steps"].as_array().unwrap().last().unwrap()["step"], "ports");
+    assert!(!recorded);
+    assert_eq!(nats_ports(&json_result(&fixture.ok(&["inspect", "--json"]))), (client, monitor));
+    let status = json_result(&fixture.command(&["status", "--json"]).output().unwrap());
+    assert!(status["data"]["checks"][0]["reason"].as_str().unwrap().contains(&monitor.to_string()), "{status}");
+
+    // A conflict on the pin as well must block the whole move.
+    let pinned = std::net::TcpListener::bind(("127.0.0.1", client)).unwrap();
+    let blocked = json_result(&fixture.command(&["up", "--reassign-ports", "--json"]).output().unwrap());
+    assert_eq!(blocked["error"]["code"], "port_conflict", "{blocked}");
+    assert_eq!(blocked["error"]["details"][0]["pinned"], true);
+    assert_eq!(blocked["error"]["details"][1]["service"], "queue.monitor");
+    assert!(blocked["error"].get("next").is_none());
+    assert!(!blocked["error"]["hint"].as_str().unwrap().contains("--reassign-ports"));
+    assert_eq!(nats_ports(&json_result(&fixture.ok(&["inspect", "--json"]))), (client, monitor));
+    drop(pinned);
+
+    let started = json_result(&fixture.ok(&["up", "--reassign-ports", "--json"]));
+    let (same, moved) = nats_ports(&json_result(&fixture.ok(&["inspect", "--json"])));
+    let env = compiled_env(&fixture);
+    let kept = json_result(&fixture.ok(&["up", "--json"]));
+    fixture.ok(&["down"]);
+    assert_eq!(same, client);
+    assert_ne!(moved, monitor);
+    assert_eq!(started["data"]["reassigned_ports"], json!([{"service": "queue.monitor", "old": monitor, "new": moved}]));
+    assert_eq!(env["NATS_MONITOR_PORT"], moved.to_string());
+    let pid = started["data"]["checks"][0]["pid"].as_u64().unwrap();
+    assert_eq!(kept["data"]["checks"][0]["pid"], pid, "{kept}");
+    assert!(accepts(monitor), "the foreign listener survived startup and shutdown");
+}
+
+#[test]
+fn a_kept_primary_does_not_grant_ownership_of_a_recompiled_preset_port() {
+    let (fixture, client, monitor) = queue_with_pinned_client();
+    fixture.ok(&["up"]);
+    fixture.ok(&["compile", "--reassign-ports"]);
+    let compiled = fixture.ports.compile(&fixture.dir.path().join("state"), || json_result(&fixture.ok(&["compile", "--json"]))["data"].take());
+    let moved = compiled["secondary_ports"]["queue.monitor"].as_u64().unwrap() as u16;
+    assert_eq!(compiled["ports"]["queue"], client);
+    assert_ne!(moved, monitor);
+    let _foreign = std::net::TcpListener::bind(("127.0.0.1", moved)).unwrap();
+    let status = json_result(&fixture.command(&["status", "--json"]).output().unwrap());
+    let result = json_result(&fixture.command(&["up", "--json"]).output().unwrap());
+    fixture.ok(&["down"]);
+    assert_eq!(result["error"]["code"], "port_conflict", "{result}");
+    assert_eq!(result["error"]["details"][0]["port"], moved);
+    assert_eq!(status["data"]["stale"], true, "{status}");
+    assert_eq!(status["data"]["checks"][0]["ready"], false);
+    assert!(status["data"]["checks"][0]["endpoints"].get("NATS_MONITOR_PORT").is_none());
+    assert!(accepts(moved));
+}
+
+#[test]
+fn recovering_a_preset_port_keeps_a_running_prerequisite() {
+    let fixture = Fixture::with_pins(
+        &format!("[bundle]\nname='test'\n[services.web]\nrun='''{LISTEN}'''\n[services.queue]\npreset='nats'\nversion='2.10.1'\ndepends_on=['web']\nsetup='test -f setup-ok'\n"),
+        &[nats_pin("queue", "2.10.1")],
+    );
+    let before = json_result(&fixture.ok(&["compile", "--json"]));
+    let (_, monitor) = nats_ports(&before);
+    // Leave web running while queue has yet to start.
+    let failed = json_result(&fixture.command(&["up", "--json"]).output().unwrap());
+    assert_eq!(failed["error"]["code"], "setup_failed", "{failed}");
+    let web = service_pid(&fixture);
+    let _foreign = std::net::TcpListener::bind(("127.0.0.1", monitor)).unwrap();
+    fs::write(fixture.dir.path().join("app/setup-ok"), "").unwrap();
+    let blocked = json_result(&fixture.command(&["up", "--json"]).output().unwrap());
+    let recovered = json_result(&fixture.command(&["up", "--reassign-ports", "--json"]).output().unwrap());
+    let after = json_result(&fixture.ok(&["inspect", "--json"]));
+    fixture.ok(&["down"]);
+    assert_eq!(blocked["error"]["code"], "port_conflict", "{blocked}");
+    assert_eq!(recovered["ok"], true, "{recovered}");
+    assert_eq!(recovered["data"]["checks"][0]["pid"], web, "{recovered}");
+    assert_eq!(after["data"]["ports"], before["data"]["ports"]);
+    assert_ne!(nats_ports(&after).1, monitor);
+    assert!(accepts(monitor));
+}
+
 #[test]
 fn stacks_own_running_service_on_its_port_is_not_a_conflict() {
     let fixture = Fixture::with_bundle(WEB);

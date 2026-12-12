@@ -1,4 +1,5 @@
-//! Machine-wide port reservations, so independent checkouts never collide.
+//! Checkouts sharing a state directory share a port registry. A reservation holds no
+//! socket, so `up` must still check for listeners, including Stack in another state directory.
 //!
 //! Ports come from a stack-owned range rather than service defaults: a project can never
 //! silently reach some other Postgres that happens to be listening on 5432.
@@ -367,8 +368,8 @@ pub fn lookup(state: &Path, project: &Path) -> Result<IndexMap<String, u16>> {
         .collect())
 }
 
-/// Every reservation on the machine, read without taking the registry lock (writes replace the
-/// file atomically). For reports only: nothing is pruned.
+/// Every reservation in this state directory. Read without taking the registry lock
+/// because writes replace the file atomically. For reports only, so nothing is pruned.
 pub fn all(state: &Path) -> Result<Vec<Reservation>> {
     Ok(read_json::<Registry>(&paths(state).0)?.reservations)
 }
