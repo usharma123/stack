@@ -5,10 +5,9 @@
 //! the provider Stack 0.1.x ran first on PATH, which logs any run; no test may leave a log or
 //! any of that provider's files (see `support/retired.rs`). Artifacts come from a loopback HTTP fixture that counts what it serves.
 
-#[path = "support/retired.rs"]
-mod retired;
-#[path = "support/tree.rs"]
-mod tree;
+#[path = "support/native.rs"]
+mod native;
+use native::{retired, tree, FixturePorts};
 
 /// A variable of the caller's, named with the retired provider's prefix.
 fn caller_mark() -> String {
@@ -113,6 +112,7 @@ fn answer(mut stream: TcpStream, files: &BTreeMap<String, Vec<u8>>, redirects: &
 struct Fixture {
     dir: TempDir,
     server: Server,
+    ports: FixturePorts,
     /// Each tool the stack pins (a verified artifact), with its archive.
     tools: Vec<(String, Vec<u8>)>,
     /// The data directory commands get: tests switch it to start from an empty store.
@@ -145,7 +145,7 @@ impl Fixture {
             .map(|(name, _)| format!("{name} = {{ version = \"1.0.0\", url = \"https://fixture.invalid/{name}-{{version}}-{{os}}-{{arch}}.tar.gz\", bin = [\"bin\"] }}\n"))
             .collect();
         fs::write(work.join("app/stack.toml"), format!("[lock]\nplatforms = [\"{platform}\"]\n\n[tools]\n{declared}\n{rest}")).unwrap();
-        let fixture = Fixture { data: std::cell::RefCell::new(work.join("data")), dir, server, tools };
+        let fixture = Fixture { data: std::cell::RefCell::new(work.join("data")), dir, server, tools, ports: FixturePorts::default() };
         fs::write(fixture.app().join("stack.lock"), fixture.lock(None)).unwrap();
         fixture
     }
@@ -239,8 +239,10 @@ impl Fixture {
     }
 
     fn port(&self, service: &str) -> u16 {
-        let inspect = self.ok(&["--json", "inspect"]);
-        u16::try_from(inspect["data"]["ports"][service].as_u64().expect("port assigned")).unwrap()
+        // Reserve before starting the supervisor. The fake listener can
+        // only bind after the child writes its start marker.
+        let data = self.ports.compile(&self.work().join("state"), || self.ok(&["--json", "compile", "--locked"])["data"].take());
+        u16::try_from(data["ports"][service].as_u64().expect("port assigned")).unwrap()
     }
 
     /// `stack up`, listening on each service's port once it has started; the listeners are the
@@ -800,6 +802,23 @@ fn gc_reads_every_known_checkouts_lock_and_holds_back_when_one_cannot_be_read() 
     let held = planned["data"]["store"]["held_back"].as_str().unwrap_or_default();
     assert!(held.contains("other"), "{planned}");
     f.assert_untouched();
+}
+
+#[test]
+fn native_services_reserve_their_ports_before_waiting_for_the_start_marker() {
+    let f = Fixture::new(&sleeper("web"));
+    // Model a sibling nextest process that has picked a port but has yet
+    // to bind its listener. Both checkouts can see a free TCP port.
+    let other = FixturePorts::default();
+    let assigned = other.compile(&f.work().join("state"), || f.ok(&["--json", "compile"])["data"].take());
+    let occupied = u16::try_from(assigned["ports"]["web"].as_u64().unwrap()).unwrap();
+    let port = f.port("web");
+    assert_ne!(port, occupied);
+    assert_eq!(FixturePorts::default().hold([port]), Err(port));
+    let listeners = f.up(&["web"]);
+    assert_eq!(listeners["web"].local_addr().unwrap().port(), port);
+    drop(listeners);
+    f.ok(&["--json", "down"]);
 }
 
 #[test]
