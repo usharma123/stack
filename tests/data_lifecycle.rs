@@ -761,6 +761,69 @@ fn ino(path: &Path) -> [u64; 2] {
 }
 
 #[test]
+fn intermittent_git_failure_does_not_split_the_snapshot_store() {
+    let f = Fixture::with_presets(STACK);
+    let a = f.repo();
+    f.compile(&a);
+    f.ok(&a, &["up"]);
+    f.ok(&a, &["down"]);
+    let project = f.ok(&a, &["snapshot", "list"])["project"].clone();
+    assert_eq!(project["kind"], "git");
+
+    // Only the identity query fails, only on the selected commands. The
+    // repository and the rest of Git are available throughout.
+    native::write_exe(&f.sandbox.bin().join("git"), r#"#!/bin/sh
+if [ "$FAIL_IDENTITY" = yes ] && [ "$3 $4 $5 $6" = "rev-parse --path-format=absolute --git-common-dir --show-toplevel" ]; then
+  echo failed >> "$REVIEW_FIXTURE/failed-query"
+  exit 128
+fi
+PATH=/usr/bin:/bin exec git "$@"
+"#);
+    let failing = |at: &Path, args: &[&str]| {
+        let out = f.command(at, args).arg("--json").env("FAIL_IDENTITY", "yes").output().unwrap();
+        let response = result(&out);
+        assert_eq!(response["ok"], true, "{args:?}: {response}");
+        response["data"].clone()
+    };
+    let during = failing(&a, &["snapshot", "list"]);
+    let after = f.ok(&a, &["snapshot", "list"]);
+    assert!(f.root.join("failed-query").exists());
+    assert_eq!(during["project"], project);
+    assert_eq!(after["project"], project);
+
+    assert_eq!(failing(&a, &["snapshot", "save", "both"])["project"], project);
+    f.ok(&a, &["snapshot", "save", "spare"]);
+    let listed = f.ok(&a, &["snapshot", "list"]);
+    assert_eq!(listed["snapshots"].as_array().unwrap().len(), 2, "{listed}");
+    assert_eq!(failing(&a, &["snapshot", "list"]), listed);
+    fs::write(f.data_dir(&a).join("applied"), "original").unwrap();
+    assert_eq!(failing(&a, &["snapshot", "restore", "spare"])["project"], project);
+    assert_eq!(f.applied(&a), "migrate\nseed\n");
+
+    let b = f.root.join("wt");
+    git(&a, &["worktree", "add", "-q", b.to_str().unwrap()]);
+    f.compile(&b);
+    assert_eq!(failing(&b, &["snapshot", "list"]), listed);
+    for root in [&a, &b] {
+        let sub = root.join("sub project");
+        fs::create_dir(&sub).unwrap();
+        let distinct = failing(&sub, &["snapshot", "list"]);
+        assert_eq!(distinct, f.ok(&sub, &["snapshot", "list"]));
+        assert_eq!(distinct["project"]["subdir"], "sub project");
+        assert_ne!(distinct["project"]["id"], project["id"]);
+        assert_eq!(distinct["snapshots"], json!([]));
+    }
+    let plain = f.root.join("plain");
+    fs::create_dir(&plain).unwrap();
+    let outside = failing(&plain, &["snapshot", "list"]);
+    assert_eq!(outside["project"]["kind"], "checkout");
+    assert_eq!(outside, f.ok(&plain, &["snapshot", "list"]));
+    failing(&b, &["up", "--from-snapshot", "both"]);
+    assert_eq!(f.applied(&b), "migrate\nseed\n");
+    f.ok(&b, &["down"]);
+}
+
+#[test]
 fn restored_data_resumes_init_where_the_snapshot_stopped() {
     let f = Fixture::with_presets(STACK);
     let a = f.repo();
