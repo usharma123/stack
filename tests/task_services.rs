@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
-use std::net::TcpListener;
+use std::net::{TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::thread;
@@ -55,6 +55,8 @@ struct Fixture {
     project: String,
     /// The `[env]`, as [`Fixture::set_env`] last set it.
     env: RefCell<Vec<(String, String)>>,
+    /// Keep other fixtures off our ports even before startup and after a listener drops.
+    ports: native::FixturePorts,
 }
 
 impl Fixture {
@@ -64,6 +66,13 @@ impl Fixture {
 
     /// [`Fixture::new`], with `tools` pinned in stack.lock and served.
     fn with_tools(bundle: &str, project: &str, tools: Vec<Tool>) -> Self {
+        let fixture = Self::checkout(bundle, project, tools, Default::default());
+        fixture.compile(&fixture.app());
+        fixture
+    }
+
+    /// Prepare the checkout so a test can set up reservations before the first compile.
+    fn checkout(bundle: &str, project: &str, tools: Vec<Tool>, ports: native::FixturePorts) -> Self {
         let project = format!("{}[[use]]\nbundle='path:../bundle'\n{project}", native::lock_table());
         let sandbox = Sandbox::serving(tools);
         let root = sandbox.work().to_path_buf();
@@ -72,12 +81,15 @@ impl Fixture {
         }
         fs::write(root.join("bundle/bundle.toml"), bundle).unwrap();
         fs::write(root.join("app/stack.toml"), &project).unwrap();
-        let fixture = Self { sandbox, root, project, env: RefCell::new(Vec::new()) };
+        let fixture = Self { sandbox, root, project, env: RefCell::new(Vec::new()), ports };
         if !fixture.sandbox.tools().is_empty() {
             fixture.sandbox.write_lock(&fixture.app());
         }
-        fixture.ok(&["compile"]);
         fixture
+    }
+
+    fn compile(&self, dir: &Path) {
+        self.ports.compile(&self.state(), || self.sandbox.ok_at(dir, &["compile", "--json"])["data"].take());
     }
 
     fn app(&self) -> PathBuf {
@@ -112,7 +124,7 @@ impl Fixture {
         let table: String = vars.iter().map(|(k, v)| format!("{k} = {}\n", json!(v))).collect();
         fs::write(self.app().join("stack.toml"), format!("{}\n[env]\n{table}", self.project)).unwrap();
         *self.env.borrow_mut() = vars.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
-        self.ok(&["compile"]);
+        self.compile(&self.app());
     }
 
     /// The URL a service on `port` is reached at, as Stack renders it.
@@ -234,6 +246,30 @@ fn endpoints_fixture_with(project: &str, tools: Vec<Tool>) -> (Fixture, String, 
 }
 
 #[test]
+fn task_fixtures_reserve_unbound_ports_and_report_unrelated_listeners() {
+    let first = Fixture::new(&bundle(), "");
+    let db = first.port("db");
+    let second = Fixture::checkout(&bundle(), "", Vec::new(), Default::default());
+    // Seed the second private registry with the same choice. The project itself
+    // has no pin, so setup can move it before publishing any endpoints.
+    let request = stack::ports::Request { service: "db".into(), fixed: Some(db) };
+    stack::ports::assign(&second.state(), &second.app(), &[request], false).unwrap();
+    second.compile(&second.app());
+    assert_ne!(second.port("db"), db);
+
+    // A real listener with no launch record still gets its own diagnostic.
+    let _listener = TcpListener::bind(("127.0.0.1", db)).unwrap();
+    let run = first.ok(&["run", "none"]);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(stderr.contains("stack: not verified: db ("), "{stderr}");
+    assert!(stderr.contains(&format!("is now listening on its port {db}:")), "{stderr}");
+    assert!(stderr.contains("stack: not verified: api ("), "{stderr}");
+    let run = second.ok(&["run", "none"]);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(stderr.contains("stack: not verified: db, api ("), "{stderr}");
+}
+
+#[test]
 fn a_task_runs_once_the_services_it_requires_verify_and_withholds_the_rest() {
     let (fixture, api, db) = endpoints_fixture("");
 
@@ -321,8 +357,7 @@ fn a_task_that_requires_nothing_withholds_another_checkouts_endpoints() {
     let other = fixture.root.join("other");
     fs::create_dir(&other).unwrap();
     fs::copy(fixture.app().join("stack.toml"), other.join("stack.toml")).unwrap();
-    let out = fixture.command_at(&other, &["compile"]).output().unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    fixture.compile(&other);
     let caller = [("API_URL", api.as_str()), ("DB_URL", db.as_str()), ("STACK_SESSION", session.as_str()), ("STACK_UNVERIFIED", "")];
     let out = fixture.command_at(&other, &["--json", "run", "none"]).envs(caller).output().unwrap();
     let result = json_result(&out);
@@ -383,7 +418,7 @@ fn a_services_list_edited_while_the_run_waits_for_the_lock_decides() {
     let edit = |services: &str| format!("[[use]]\nbundle='path:../bundle'\n[tasks.t]\nrun='touch ran'\n{services}");
     for (services, runs) in [("services = []\n", true), ("services = ['web']\n", false)] {
         fs::write(app.join("stack.toml"), edit(if runs { "" } else { "services = []\n" })).unwrap();
-        fixture.ok(&["compile"]);
+        fixture.compile(&app);
         let _ = fs::remove_file(app.join("ran"));
         let held = stack::state::project_lock(&fixture.state(), &app).unwrap();
         let queued = Queued::start(fixture.command(&["--json", "run", "t"]));
@@ -475,20 +510,39 @@ fn an_unverified_service_keeps_no_endpoint_named_after_it_or_on_any_port_it_owns
     fixture.assert_untouched();
 }
 
-/// A value names a port only as a whole number: `db` on 2416 down does not withhold `api` on
-/// 24167, and a keyword DSN's `port=2416` is withheld with `db`. The two URLs are the ones Stack
-/// renders.
+/// A down `db` withholds its keyword DSN but not `api` on a port with the same
+/// prefix (for example, 2416 and 24167). Both URLs are rendered by Stack.
 #[test]
 fn a_port_is_matched_only_as_a_whole_number() {
-    let (db_port, api_port) = (2416, 24167);
-    let fixture = Fixture::new(
+    // A pinned port cannot be reassigned at compile time. Reserve a free pair
+    // before writing either pin, then keep the same guards through startup.
+    let (db_port, api_port, ports, _pair) = (2416..3000)
+        .find_map(|db| {
+            let api = db * 10 + 7;
+            let ports = native::FixturePorts::default();
+            if ports.hold([db, api]).is_err() {
+                return None;
+            }
+            // Different Cargo output directories have separate fixture locks.
+            // The API number identifies the pair. Hold it on UDP through teardown
+            // so another copy of this test skips the pair without blocking TCP.
+            let pair = UdpSocket::bind(("127.0.0.1", api)).ok()?;
+            let _db = TcpListener::bind(("127.0.0.1", db)).ok()?;
+            let _api = TcpListener::bind(("127.0.0.1", api)).ok()?;
+            Some((db, api, ports, pair))
+        })
+        .expect("an available pair of ports with the same prefix");
+    let fixture = Fixture::checkout(
         "[bundle]\nname='test'\n",
         &format!(
             "[services.db]\nrun='''{}'''\nport={db_port}\n[services.api]\nrun='''{}'''\nport={api_port}\n[tasks.t]\nrun='''{PRINT_ALL}'''\nservices=['api']\n",
             sleeper("db"),
             sleeper("api"),
         ),
+        Vec::new(),
+        ports,
     );
+    fixture.compile(&fixture.app());
     let (api, db) = (fixture.url(api_port), fixture.url(db_port));
     fixture.set_env(&[("OTHER_DSN", format!("host=127.0.0.1 port={db_port} dbname=app"))]);
     let mut listeners = fixture.up(&["db", "api"]);
