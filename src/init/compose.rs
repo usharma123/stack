@@ -77,9 +77,12 @@ impl<'a> Service<'a> {
     fn field(&mut self, text: &'a str) {
         if let Some(value) = text.strip_prefix("image:") {
             self.image = Some(unquote(value));
-        } else if let Some(map) = text.strip_prefix("environment:").and_then(inline_map) {
-            for item in map.split(',') {
-                self.env(item.trim());
+        } else if let Some(value) = text.strip_prefix("environment:") {
+            let value = value.trim();
+            if let Some(items) = inline_map(value).or_else(|| value.strip_prefix('[')?.strip_suffix(']')) {
+                for item in split_outer(items, ',') {
+                    self.env(item.trim());
+                }
             }
         }
     }
@@ -161,6 +164,33 @@ fn inline_map(value: &str) -> Option<&str> {
     value.trim().strip_prefix('{')?.strip_suffix('}')
 }
 
+/// In a single-line Compose entry, separators inside quotes, lists and
+/// nested maps belong to the value, not to the surrounding service.
+fn split_outer(text: &str, separator: char) -> impl Iterator<Item = &str> {
+    let mut quote = None;
+    let mut escaped = false;
+    let mut depth = 0usize;
+    text.split(move |c| {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if q == '"' && c == '\\' {
+                escaped = true;
+            } else if c == q {
+                quote = None;
+            }
+            return false;
+        }
+        match c {
+            '\'' | '"' => quote = Some(c),
+            '[' | '{' => depth += 1,
+            ']' | '}' => depth = depth.saturating_sub(1),
+            _ => return c == separator && depth == 0,
+        }
+        false
+    })
+}
+
 /// Read only direct service fields and their environment entries. In particular,
 /// an image in a label, command or build argument cannot replace the service image.
 fn scan<'a>(text: &'a str, mut emit: impl FnMut(Service<'a>)) {
@@ -170,7 +200,7 @@ fn scan<'a>(text: &'a str, mut emit: impl FnMut(Service<'a>)) {
     let mut in_env = false;
     let mut service = Service::default();
     for raw in text.lines() {
-        let code = raw.split('#').next().unwrap_or_default().trim();
+        let code = split_outer(raw, '#').next().unwrap_or_default().trim();
         if code.is_empty() {
             continue;
         }
@@ -185,11 +215,11 @@ fn scan<'a>(text: &'a str, mut emit: impl FnMut(Service<'a>)) {
                 field_indent = None;
                 in_env = false;
                 if let Some(map) = code.split_once(':').and_then(|(_, value)| inline_map(value)) {
-                    for item in map.split(',') {
+                    for item in split_outer(map, ',') {
                         service.field(item.trim());
                     }
                 }
-            } else if indent == *field_indent.get_or_insert(indent) {
+            } else if indent == *field_indent.get_or_insert(indent) && !(in_env && code.starts_with("- ")) {
                 in_env = code == "environment:";
                 service.field(code);
             } else if in_env {

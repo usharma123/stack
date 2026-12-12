@@ -689,6 +689,30 @@ run = "secret-command"
     }
 
     #[test]
+    fn compose_inline_fields_ignore_commands_and_nested_keys() {
+        let dir = project(&[("compose.yaml", r#"services:
+  db: {image: postgres:17, environment: {POSTGRES_DB: search, POSTGRES_USER: dev}, command: "echo before, image: nats:2, after"}
+  data:
+    image: postgres:17
+    environment: [POSTGRES_DB=analytics, "POSTGRES_PASSWORD=private, POSTGRES_DB=wrong, value"]
+  cache: {image: redis:7, labels: {foo: bar, image: redis-stack:7.4, baz: test}}
+  app: {command: 'echo # test', image: nginx:1.27} # image: nats
+  metrics:
+    environment:
+    - POSTGRES_DB=metrics
+    image: postgres:17
+"#)]);
+        let report = init(dir.path(), &[], &[], true).unwrap();
+        let images: Vec<_> = report.images.iter().map(|d| d.image.as_str()).collect();
+        assert_eq!(images, ["postgres:17", "postgres:17", "redis:7", "nginx:1.27", "postgres:17"]);
+        assert!(report.images[0].unsupported[0].contains("POSTGRES_DB=search"));
+        assert!(report.images[1].unsupported[0].contains("POSTGRES_DB=analytics"));
+        assert!(report.images[2].unsupported.is_empty());
+        assert!(report.images[4].unsupported[0].contains("POSTGRES_DB=metrics"));
+        assert!(!serde_json::to_string(&report).unwrap().contains("private"));
+    }
+
+    #[test]
     fn detect_finds_rust_and_go() {
         let dir = project(&[("Cargo.toml", "[package]\nname = 'x'\n"), ("rust-toolchain.toml", "[toolchain]\nchannel = '1.82.0'\n")]);
         assert_eq!(found(dir.path()), [item("tool", "rust", "1.82.0", "rust-toolchain.toml")]);
