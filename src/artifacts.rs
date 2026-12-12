@@ -18,7 +18,6 @@
 
 use crate::error::{io_error, Result, StackError};
 use crate::lock::Lockfile;
-use crate::provider::mise::CalVer;
 use indexmap::IndexMap;
 use serde::Serialize;
 use serde_json::{json, Value as Json};
@@ -40,9 +39,6 @@ const SIDECAR_KEYS: &[&str] = &["aube", "uv"];
 /// run on. Intel macOS is not among them (Pitchfork publishes no build for it); a tools-only
 /// project lists `macos-x64` (or `"current"`) itself.
 pub const DEFAULT_PLATFORMS: &[&str] = &["macos-arm64", "linux-x64", "linux-arm64"];
-/// The first mise release that reads and writes the lock format stack embeds (`mise.lock` v3).
-pub const LOCK_MISE: CalVer = CalVer(2026, 9, 16);
-
 /// Backends whose dependency graph mise locks in a sidecar stack does not carry. A cold
 /// `mise install --locked` refuses them once the reference is stripped, so they are installed
 /// only through plain `mise install`.
@@ -384,11 +380,28 @@ impl std::fmt::Display for PinKey {
     }
 }
 
-/// Every release `lock` pins, once each (see `scratch::pins`).
+/// Every versioned release `lock` pins with its options, once each: its tools, then its
+/// services' preset tools.
+fn pins(lock: &Lockfile) -> Vec<(String, crate::tool::ToolSpec)> {
+    let mut out = Vec::new();
+    let entries = lock.tools.iter().map(|t| (t.name.as_str(), t)).chain(lock.services.iter().filter_map(|s| Some((s.tool.as_deref()?, s))));
+    for (tool, entry) in entries {
+        if crate::tool::unversioned(&entry.resolved) {
+            continue;
+        }
+        let pin = (tool.to_string(), crate::tool::ToolSpec { version: entry.resolved.clone(), options: entry.options.clone() });
+        if !out.contains(&pin) {
+            out.push(pin);
+        }
+    }
+    out
+}
+
+/// Every release `lock` pins, once each.
 pub fn pin_keys(lock: &Lockfile) -> Vec<PinKey> {
     let mut out: Vec<PinKey> = Vec::new();
-    for pin in crate::provider::scratch::pins(lock) {
-        let key = PinKey { tool: pin.tool, version: pin.spec.version };
+    for (tool, spec) in pins(lock) {
+        let key = PinKey { tool, version: spec.version };
         if !out.contains(&key) {
             out.push(key);
         }
@@ -1316,22 +1329,6 @@ pub fn finish(merged: Table, committed: Option<&Table>, stripped: Vec<PinKey>, p
     embedded
 }
 
-/// Pins are written into a scratch configuration mise loads, and mise renders tool versions and
-/// option strings there as templates. Refuse any that carries template syntax rather than let a
-/// lock query run what it says.
-pub fn check_pins_untemplated(pins: &[crate::provider::scratch::Pin]) -> Result<()> {
-    for pin in pins {
-        let option = pin.spec.options.iter().find(|(_, v)| matches!(v, crate::tool::OptionValue::String(s) if template_syntax(s)));
-        if template_syntax(&pin.tool) || template_syntax(&pin.spec.version) || option.is_some() {
-            let what = option.map_or("its version".to_string(), |(k, _)| format!("option `{k}`"));
-            return Err(StackError::new("invalid_tool", format!("tools.{}: {what} must not contain template syntax (`{{{{`, `{{%` or `{{#`)", pin.tool))
-                .hint("mise evaluates templates in tool versions and option strings; write the literal value")
-                .with_detail(json!({ "tool": pin.tool })));
-        }
-    }
-    Ok(())
-}
-
 /// Tool names whose pins need entries: every one under `--update`, else those with a `missing`
 /// state on a listed platform or a variant mise generates for one (new releases have no entry
 /// yet; a lock written before variants were kept has only the listed key) and `changed` pins
@@ -1356,11 +1353,11 @@ pub fn targets(committed: Option<&Table>, pins: &[PinKey], platforms: &[String],
 /// releases, and releases whose declared options changed. A request that changes but resolves
 /// to the same specification is not a change; locking it again would ask mise the same question.
 pub fn changed_pins(previous: Option<&Lockfile>, new: &Lockfile) -> BTreeSet<PinKey> {
-    let before = previous.filter(|l| !l.is_legacy()).map(crate::provider::scratch::pins).unwrap_or_default();
-    crate::provider::scratch::pins(new)
+    let before = previous.filter(|l| !l.is_legacy()).map(pins).unwrap_or_default();
+    pins(new)
         .into_iter()
         .filter(|pin| !before.contains(pin))
-        .map(|pin| PinKey { tool: pin.tool, version: pin.spec.version })
+        .map(|(tool, spec)| PinKey { tool, version: spec.version })
         .collect()
 }
 

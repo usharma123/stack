@@ -1,5 +1,5 @@
 #![cfg(unix)]
-//! Agent skills on Stack's own runtime (`STACK_RUNTIME=native`): a tool whose lock target names
+//! Agent skills on Stack's own runtime: a tool whose lock target names
 //! a `skills_dir` and carries a `skills` artifact is installed as one store entry, `inspect`
 //! lists its skills from that entry, `stack skill` and MCP `stack_skill` read them, and
 //! `install` and `up` link them into `[skills] dir`. Every command runs with failing provider
@@ -228,7 +228,6 @@ impl Fixture {
             .env("STACK_STATE_DIR", work.join("state"))
             .env("STACK_CACHE_DIR", work.join("cache"))
             .env("STACK_DATA_DIR", work.join("data"))
-            .env("STACK_RUNTIME", "native")
             .env("STACK_TEST_ARTIFACT_ORIGIN", format!("http://127.0.0.1:{}", self.server.port))
             .env("NATIVE_SENTINEL_LOG", work.join("sentinel.log"));
         command

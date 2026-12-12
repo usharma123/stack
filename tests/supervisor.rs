@@ -73,6 +73,13 @@ impl Supervisor {
         assert!(status.success());
     }
 
+    /// [`Self::start`] with `env` set for the supervisor (debug-build test hooks).
+    fn start_with(&self, env: &[(&str, &str)]) {
+        let bin = std::env::var("STACK_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_stack").to_string());
+        let status = Command::new(bin).arg("__supervise").arg(self.path()).env_clear().envs(env.iter().copied()).status().unwrap();
+        assert!(status.success());
+    }
+
     /// [`Self::start`] with its output appended to `supervisor.log`, as Stack starts one.
     fn start_logged(&self) {
         let bin = std::env::var("STACK_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_stack").to_string());
@@ -404,6 +411,141 @@ fn output_is_kept_per_service_with_when_each_line_was_read() {
     lines.sort_by_key(|(_, l)| *l);
     assert_eq!(lines.iter().map(|(_, l)| *l).collect::<Vec<_>>(), ["err", "out"]);
     assert!(lines.iter().all(|(t, _)| *t >= before), "{text}");
+    sup.shutdown();
+}
+
+/// A service that prints why and exits at once has that output in its log by the time the state
+/// records its exit, however slowly the log is written: `stack up` reads the exit, then the
+/// log, to report why the service did not start. The writer is slowed (a debug-build hook) far
+/// past the moment the exit is reaped, so a supervisor that recorded the exit first is caught
+/// every time.
+#[test]
+fn a_services_output_is_in_its_log_before_its_exit_is_recorded() {
+    let sup = Supervisor::new();
+    sup.spec(json!({ "db": sup.service("echo 'the store entry has no bin/initdb' >&2; exit 1") }), false);
+    sup.start_with(&[("STACK_TEST_LOG_WRITE_DELAY_MS", "400")]);
+    let state = sup.until(10, "db's exit is recorded", |s| s["services"]["db"]["exit"].is_string());
+    let log = fs::read_to_string(sup.path().join("logs/db.log")).unwrap_or_default();
+    assert_eq!(state["services"]["db"]["exit"], "exit code 1", "{state}");
+    assert!(log.contains(" the store entry has no bin/initdb\n"), "the exit was recorded before the output was written: {log:?}");
+    sup.shutdown();
+}
+
+/// A helper a service starts in a session of its own, keeping the service's output open (as a
+/// short-lived helper of a real service does) after the service ends; its pid in
+/// `$OUT/helper-<n>`. Python, whose environment macOS shows (see [`STUBBORN`]).
+const HELPER: &str = r#""$PY" -c 'import os,sys,time; os.setsid(); open(os.environ["OUT"]+"/helper-"+sys.argv[1],"w").write(str(os.getpid())); time.sleep(60)'"#;
+
+/// The helpers' pids, ended when dropped.
+struct Helpers(Vec<u32>);
+
+impl Drop for Helpers {
+    fn drop(&mut self) {
+        self.0.iter().for_each(|pid| end(*pid));
+    }
+}
+
+/// Many services whose helpers keep their output open stop within a stop's deadline: during a
+/// shutdown the supervisor waits on no service's output (its log writers are drained, bounded,
+/// before it exits). Waiting a second on each, one after another, kept `down` past its 15s.
+#[test]
+fn helpers_holding_output_open_never_hold_up_a_shutdown() {
+    let sup = Supervisor::new();
+    let services: serde_json::Map<String, Value> = (0..17).map(|i| (format!("s{i}"), sup.service(&format!("{HELPER} {i} & exec sleep 600")))).collect();
+    sup.spec(Value::Object(services), false);
+    sup.start();
+    let _helpers = Helpers((0..17).map(|i| sup.file_pid(&format!("helper-{i}"))).collect());
+    sup.until(10, "every service runs", |s| (0..17).all(|i| s["services"][format!("s{i}")]["status"] == "running"));
+    let asked = Instant::now();
+    sup.shutdown();
+    assert!(asked.elapsed() < Duration::from_secs(5), "the shutdown took {:?}", asked.elapsed());
+}
+
+/// Services that exit on their own together, their helpers keeping the output open, share one
+/// bounded wait for it before their exits are recorded, not one each.
+#[test]
+fn exits_reaped_together_share_one_bounded_wait_for_their_output() {
+    let sup = Supervisor::new();
+    let services: serde_json::Map<String, Value> = (0..6).map(|i| (format!("s{i}"), sup.service(&format!("{HELPER} {i} & sleep 0.5; exit 1")))).collect();
+    sup.spec(Value::Object(services), false);
+    sup.start();
+    let _helpers = Helpers((0..6).map(|i| sup.file_pid(&format!("helper-{i}"))).collect());
+    let started = Instant::now();
+    sup.until(20, "every exit is recorded", |s| (0..6).all(|i| s["services"][format!("s{i}")]["exit"].is_string()));
+    assert!(started.elapsed() < Duration::from_secs(4), "the exits took {:?} to be recorded", started.elapsed());
+    sup.shutdown();
+}
+
+/// The log of `service` holds `text` (its record, a timestamp and a space before it).
+fn logged(sup: &Supervisor, service: &str, text: &str) -> bool {
+    fs::read_to_string(sup.path().join(format!("logs/{service}.log"))).is_ok_and(|log| log.contains(&format!(" {text}\n")))
+}
+
+/// A line a service prints when it is asked to stop, just before it exits, is in its log once
+/// the supervisor has shut down, however slowly the log is written (a debug-build hook): the
+/// stop waits for it (bounded) and the writers are joined before the supervisor exits.
+#[test]
+fn a_line_printed_on_stop_is_logged_before_a_shutdown_ends() {
+    let sup = Supervisor::new();
+    let a = r#"exec "$PY" -c 'import signal, sys; signal.signal(signal.SIGTERM, lambda *_: (print("said-goodbye", flush=True), sys.exit(1))); open(sys.argv[1], "w"); signal.pause()' "$OUT/a-ready""#;
+    sup.spec(json!({ "a": sup.service(a) }), false);
+    sup.start_with(&[("STACK_TEST_LOG_WRITE_DELAY_MS", "700")]);
+    sup.until_file(10, "a-ready", "a handles SIGTERM");
+    sup.shutdown();
+    assert!(logged(&sup, "a", "said-goodbye"), "{:?}", fs::read_to_string(sup.path().join("logs/a.log")));
+}
+
+/// A service that exits on its own while another is being stopped has its output in its log
+/// before its exit is recorded: a stop in progress does not skip that wait.
+#[test]
+fn an_exit_during_another_services_stop_is_recorded_after_its_output() {
+    let sup = Supervisor::new();
+    let a = r#"exec "$PY" -c 'import signal, sys; signal.signal(signal.SIGUSR1, lambda *_: (print("why-a-exited", flush=True), sys.exit(1))); open(sys.argv[1], "w"); signal.pause()' "$OUT/a-ready""#;
+    let b = r#"exec "$PY" -c 'import signal, sys; signal.signal(signal.SIGTERM, signal.SIG_IGN); open(sys.argv[1], "w"); signal.pause()' "$OUT/b-ready""#;
+    sup.spec(json!({ "a": sup.service(a), "b": sup.service(b) }), false);
+    sup.start_with(&[("STACK_TEST_LOG_WRITE_DELAY_MS", "700")]);
+    sup.until_file(10, "a-ready", "a handles SIGUSR1");
+    sup.until_file(10, "b-ready", "b ignores SIGTERM");
+    let state = sup.until(10, "both run", |s| s["services"]["a"]["status"] == "running" && s["services"]["b"]["status"] == "running");
+    let (a_pid, b_pid) = (state["services"]["a"]["process"]["pid"].as_u64().unwrap() as u32, state["services"]["b"]["process"]["pid"].as_u64().unwrap() as u32);
+    let mut stopping_b = sup.service(b);
+    stopping_b["want"] = json!(false);
+    sup.spec(json!({ "a": sup.service(a), "b": stopping_b }), false);
+    sup.until(10, "b is stopping", |s| s["services"]["b"]["status"] == "stopping");
+    unsafe { libc::kill(a_pid as i32, libc::SIGUSR1) };
+    sup.until(10, "a's exit is recorded", |s| s["services"]["a"]["exit"].is_string());
+    let written = logged(&sup, "a", "why-a-exited");
+    end(b_pid);
+    assert!(written, "a's exit was recorded before its output: {:?}", fs::read_to_string(sup.path().join("logs/a.log")));
+    sup.shutdown();
+}
+
+/// Exits reaped together are all reaped before their output is waited for, and then waited for
+/// together: one service whose helper holds its output open does not cost another its wait.
+#[test]
+fn one_held_pipe_does_not_cost_another_exit_its_output() {
+    let sup = Supervisor::new();
+    let a = format!(r#"{HELPER} 0 & exec "$PY" -c 'import signal, sys; signal.signal(signal.SIGUSR1, lambda *_: sys.exit(1)); open(sys.argv[1], "w"); signal.pause()' "$OUT/a-ready""#);
+    // Its own child, in its group, holds its output until the group is killed at the reaping.
+    let b = r#"exec "$PY" -c 'import signal, subprocess, sys; child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"]); signal.signal(signal.SIGUSR1, lambda *_: (print("why-b-exited", end="", flush=True), sys.exit(1))); open(sys.argv[1], "w"); signal.pause()' "$OUT/b-ready""#;
+    sup.spec(json!({ "a": sup.service(&a), "b": sup.service(b) }), false);
+    sup.start_with(&[("STACK_TEST_LOG_WRITE_DELAY_MS", "400")]);
+    sup.until_file(10, "a-ready", "a handles SIGUSR1");
+    sup.until_file(10, "b-ready", "b handles SIGUSR1");
+    let _helpers = Helpers(vec![sup.file_pid("helper-0")]);
+    let state = sup.until(10, "both run", |s| s["services"]["a"]["status"] == "running" && s["services"]["b"]["status"] == "running");
+    let pid = |s: &str| state["services"][s]["process"]["pid"].as_u64().unwrap() as i32;
+    let supervisor = sup.supervisor_pid() as i32;
+    // Both exit while the supervisor is paused, so it reaps them in one pass.
+    unsafe {
+        libc::kill(supervisor, libc::SIGSTOP);
+        libc::kill(pid("a"), libc::SIGUSR1);
+        libc::kill(pid("b"), libc::SIGUSR1);
+    }
+    thread::sleep(Duration::from_millis(200));
+    unsafe { libc::kill(supervisor, libc::SIGCONT) };
+    sup.until(10, "b's exit is recorded", |s| s["services"]["b"]["exit"].is_string());
+    assert!(logged(&sup, "b", "why-b-exited"), "b's exit was recorded before its output: {:?}", fs::read_to_string(sup.path().join("logs/b.log")));
     sup.shutdown();
 }
 

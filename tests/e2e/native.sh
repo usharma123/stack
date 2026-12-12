@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Service and session scenarios on this machine (macOS or Linux) against real mise and Stack's
-# own service supervisor.
+# Service and session scenarios on this machine (macOS or Linux) against Stack's own runtime: the
+# tools and service releases each scenario's stack.lock pins, installed into an isolated store,
+# and Stack's own service supervisor.
 #
 #   tests/e2e/native.sh <path-to-stack-binary> [scenario ...]
 #
-# Needs mise and jq on PATH and port 5432 free. HOME and XDG directories are isolated in a short
+# Needs jq, git, perl and network access (the releases are downloaded), and port 5432 free. HOME and XDG directories are isolated in a short
 # /tmp directory: Postgres' sockets must fit sun_path (104 bytes on macOS).
 # Scenario 5 needs an OCI registry: set STACK_E2E_REGISTRY=host:port, otherwise it is skipped
 # and reported as skipped. Results: one line per scenario on stdout and $STACK_E2E_RESULTS.
@@ -16,7 +17,6 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 binary="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
 shift
-command -v mise >/dev/null || { echo 'mise is not on PATH' >&2; exit 2; }
 command -v jq >/dev/null || { echo 'jq is not on PATH' >&2; exit 2; }
 if (exec 3<>/dev/tcp/127.0.0.1/5432) 2>/dev/null; then
   echo 'port 5432 is in use; scenario 2 starts its own foreign server there' >&2
@@ -26,28 +26,22 @@ work=$(mktemp -d /tmp/se2e.XXXXXX)
 work=$(cd "$work" && pwd -P)
 mkdir -p "$work/bin" "$work/h" "$work/srv" "$work/w" "$work/t"
 ln -s "$binary" "$work/bin/stack"
-# Provider selectors and state overrides outrank HOME/XDG. Never inherit the caller's
-# machine-wide Stack registry, or (for services Stack 0.1.23 and earlier started under it) the
-# caller's Pitchfork, including during EXIT cleanup.
+# Nothing the caller exports reaches Stack but what is named here: a state or data override, or a
+# variable another tool reads, would outrank the isolated HOME and XDG directories. That includes
+# EXIT cleanup.
 for variable in $(compgen -e); do
   case "$variable" in
-    MISE_*|__MISE*|PITCHFORK_*|GIT_*|STACK_STATE_DIR|STACK_CACHE_DIR) unset "$variable" ;;
+    PATH|TERM|LANG|LC_*|USER|LOGNAME|SHELL|TZ|TMPDIR|STACK_E2E_*) ;;
+    SSL_CERT_FILE|SSL_CERT_DIR|http_proxy|https_proxy|no_proxy|HTTP_PROXY|HTTPS_PROXY|NO_PROXY) ;;
+    *) unset "$variable" 2>/dev/null || true ;;
   esac
 done
-export STACK_STATE_DIR="$work/state" STACK_CACHE_DIR="$work/cache" PITCHFORK_STATE_DIR="$work/pf"
-# Stack no longer runs services under Pitchfork; its state stays isolated in case a fixture pins
-# it. Pitchfork registers projects in its config directory; name it rather than rely on HOME.
-export PITCHFORK_CONFIG_DIR="$work/h/.config/pitchfork"
-export MISE_DATA_DIR="$work/mise/data" MISE_CACHE_DIR="$work/mise/cache" \
-  MISE_STATE_DIR="$work/mise/state" MISE_CONFIG_DIR="$work/mise/config"
-export MISE_GLOBAL_CONFIG_FILE="$work/mise/config/config.toml" \
-  MISE_SYSTEM_CONFIG_FILE="$work/mise/config/system.toml" MISE_CEILING_PATHS="$work"
+export STACK_STATE_DIR="$work/state" STACK_CACHE_DIR="$work/cache" STACK_DATA_DIR="$work/data"
 export GIT_CONFIG_GLOBAL="$work/h/.gitconfig"
 export HOME="$work/h" XDG_CONFIG_HOME="$work/h/.config" XDG_CACHE_HOME="$work/h/.cache" \
   XDG_DATA_HOME="$work/h/.local/share" XDG_STATE_HOME="$work/h/.local/state"
 export STACK_E2E_EXAMPLES="$root/examples" STACK_E2E_SRV="$work/srv" STACK_E2E_WORK="$work/w" \
   STACK_E2E_TMP="$work/t" STACK_E2E_BIN="$work/bin" STACK_E2E_ASSERT="$root/tests/e2e/assert.sh"
-export MISE_YES=1
 results=${STACK_E2E_RESULTS:-$work/results.jsonl}
 cleanup_seconds=${STACK_E2E_CLEANUP_SECONDS:-60}
 # bounded OUTPUT COMMAND...: run COMMAND with its output in the file OUTPUT and return its
@@ -84,38 +78,19 @@ bounded() {
 # shellcheck disable=SC2329 # Invoked by the EXIT trap below.
 cleanup() {
   status=$?
-  local supervisor app lookup
+  local app
   # A command that fails is ignored, as before; one that stalls fails the run.
   for app in "$work"/w/*/; do
     [ -f "$app/stack.toml" ] || continue
     bounded "$work/cleanup-down-$(basename "$app").out" "$binary" -C "$app" down --json \
       || if [ $? -eq 124 ]; then status=1; fi
   done
-  supervisor=
-  for app in "$work"/w/*/; do
-    [ -f "$app/stack.toml" ] || continue
-    lookup="$work/cleanup-mise-$(basename "$app")"
-    # shellcheck disable=SC2016 # The child shell receives these paths as positional arguments.
-    if bounded "$lookup.out" bash -c 'cd "$1" && exec mise which pitchfork >"$2"' _ "$app" "$lookup.path"; then
-      supervisor=$(cat "$lookup.path")
-      break
-    elif [ "$?" -eq 124 ]; then
-      status=1
-    fi
-  done
-  # Only a fixture that pins Pitchfork has one to stop. Invoke the isolated binary directly with
-  # its explicit state directory: `mise exec` would evaluate project env again while choosing
-  # the supervisor to stop.
-  case "$supervisor" in
-    "$work"/*)
-      bounded "$work/cleanup-pitchfork.out" env PITCHFORK_STATE_DIR="$work/pf" "$supervisor" supervisor stop \
-        || if [ $? -eq 124 ]; then status=1; fi ;;
-  esac
-  if [ "$status" -eq 0 ] && [ -z "${STACK_E2E_KEEP:-}" ]; then rm -rf "$work"; else echo "work dir kept: $work" >&2; fi
+  # Stack's store keeps its entries read-only.
+  if [ "$status" -eq 0 ] && [ -z "${STACK_E2E_KEEP:-}" ]; then chmod -R u+w "$work"; rm -rf "$work"; else echo "work dir kept: $work" >&2; fi
   exit "$status"
 }
 trap cleanup EXIT
-{ "$binary" --version; mise --version 2>/dev/null | head -1; uname -sm; } >"$work/versions.txt"
+{ "$binary" --version; uname -sm; } >"$work/versions.txt"
 cat "$work/versions.txt"
 scenarios=("$@")
 if [ ${#scenarios[@]} -eq 0 ]; then

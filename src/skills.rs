@@ -24,21 +24,13 @@
 //! not answer, or a pinned release not installed, is no evidence that a skill went away.
 
 use crate::error::{Result, StackError};
-use crate::lock::Lockfile;
 use crate::project::VersionReport;
-use crate::provider::scratch::{self, Pin, ScratchRoot};
-use crate::tool::ToolSpec;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::time::Duration;
 
-/// Each provider query gets this long (less when the command's deadline is nearer).
-pub const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
-/// `mise ls --json` lists every installed release on the machine; more than this is not read.
-const LIST_LIMIT: usize = 4 * 1024 * 1024;
 /// The most `stack_skill` returns: larger entrypoints are `skill_too_large`.
 pub const TEXT_LIMIT: u64 = 64 * 1024;
 /// Where sync records the links it made, inside the skills directory.
@@ -107,167 +99,13 @@ pub struct Discovery {
     pub unsettled: Vec<String>,
 }
 
-/// A pinned release and every report entry that names it.
-struct Target {
-    pin: Option<Pin>,
-    tool: String,
-    version: Option<String>,
-    origin: String,
-    services: Vec<String>,
-    reason: Option<String>,
-    /// No pin yet (as opposed to a request that names no release).
-    unlocked: bool,
-    /// Never queried, but not because the pin names no release: no pin yet, or a templated one.
-    unsettled: bool,
-}
-
-/// Every tool and preset service of the report, matched to the pin stack.lock records for it.
-/// Two entries naming one release (a tool and a service of its preset) are one target, which
-/// counts as the provider's only when every entry is.
-fn targets(lock: &Lockfile, versions: &[VersionReport]) -> Vec<Target> {
-    let mut out: Vec<Target> = Vec::new();
-    for v in versions {
-        let tool = v.tool.clone().unwrap_or_else(|| v.name.clone());
-        let locked = if v.kind == "service" { lock.service(&v.name) } else { lock.tool(&v.name) };
-        let locked = locked.filter(|l| l.requested == v.requested && l.options == v.options);
-        // mise renders versions and option strings as templates when it loads the scratch
-        // config; a pin that carries one is never written there.
-        let templated = locked.is_some_and(|l| {
-            crate::tool::templated(&l.resolved)
-                || l.options.values().any(|o| matches!(o, crate::tool::OptionValue::String(s) if crate::tool::templated(s)))
-        });
-        let pin = locked
-            .filter(|l| !templated && !crate::provider::mise::unversioned(&l.resolved))
-            .map(|l| Pin { tool: tool.clone(), spec: ToolSpec { version: l.resolved.clone(), options: l.options.clone() } });
-        let service = (v.kind == "service").then(|| v.name.clone());
-        if let Some(existing) = out.iter_mut().find(|t| t.pin.is_some() && t.pin == pin) {
-            existing.services.extend(service);
-            if existing.origin == "provider" && v.origin != "provider" {
-                existing.origin = v.origin.clone();
-            }
-            continue;
-        }
-        let reason = match (&pin, locked) {
-            (Some(_), _) => None,
-            (None, Some(_)) if templated => Some("its stack.lock entry contains template syntax, which mise would evaluate".to_string()),
-            (None, Some(l)) => Some(format!("`{}` names no release, so no skill can be matched to one", l.resolved)),
-            (None, None) => Some("stack.lock does not pin a release yet; run `stack compile`".to_string()),
-        };
-        out.push(Target {
-            unlocked: pin.is_none() && locked.is_none(),
-            unsettled: pin.is_none() && (locked.is_none() || templated),
-            version: pin.as_ref().map(|p| p.spec.version.clone()),
-            pin,
-            tool,
-            origin: v.origin.clone(),
-            services: service.into_iter().collect(),
-            reason,
-        });
-    }
-    out
-}
-
-/// Skills of every release stack.lock pins for `versions` (a compile or inspect report).
-/// Never fails: provider trouble makes entries `unavailable` and adds a warning.
-pub fn discover(cache: &Path, lock: &Lockfile, versions: &[VersionReport]) -> Discovery {
-    discover_with(lock, versions, |pins| query(cache, pins))
-}
-
-fn discover_with(
-    lock: &Lockfile,
-    versions: &[VersionReport],
-    query: impl FnOnce(&[Pin]) -> std::result::Result<Answer, String>,
-) -> Discovery {
-    let targets = targets(lock, versions);
-    let pins: Vec<Pin> = scratch::pins(lock)
-        .into_iter()
-        .filter(|p| targets.iter().any(|t| t.pin.as_ref() == Some(p)))
-        .collect();
-    let mut warnings = Vec::new();
-    let unpinned = targets.iter().filter(|t| t.unlocked).count();
-    if unpinned > 0 {
-        warnings.push(format!(
-            "skills_unavailable: stack.lock pins no release for {unpinned} tool(s) yet, so their skills cannot be matched; run `stack compile`"
-        ));
-    }
-    // Nothing pinned, nothing to ask: an unpinned request is never looked up as whatever
-    // release happens to be active.
-    let answer = if pins.is_empty() { Ok(Answer::default()) } else { query(&pins) };
-    let answer = match answer {
-        Ok(a) => Some(a),
-        Err(why) => {
-            warnings.push(format!("skills_unavailable: {why}; every skill is listed as unavailable"));
-            None
-        }
-    };
-    let mut skills = Vec::new();
-    let mut unsettled = Vec::new();
-    for t in targets {
-        // A request naming no release (`system`, `path:`) settles that it has no skill; every
-        // other entry discovery could not answer for might still declare one.
-        let label = t.version.as_ref().map_or_else(|| t.tool.clone(), |v| format!("{}@{v}", t.tool));
-        let answered = t.pin.is_some() && answer.as_ref().is_some_and(|a| a.installed(&t.tool, t.version.as_deref().unwrap_or_default()).is_some());
-        if t.origin != "provider" && (t.unsettled || (t.pin.is_some() && !answered)) {
-            unsettled.push(label);
-        }
-        let base = Skill {
-            tool: t.tool.clone(),
-            version: t.version.clone(),
-            origin: t.origin.clone(),
-            services: t.services.clone(),
-            status: Status::Unavailable,
-            name: None,
-            directory: None,
-            entrypoint: None,
-            reason: t.reason.clone(),
-            install_path: None,
-        };
-        let (Some(pin), Some(answer)) = (&t.pin, &answer) else {
-            if t.pin.is_some() {
-                skills.push(Skill { reason: Some("the provider could not list skills".into()), ..base });
-            } else {
-                skills.push(base);
-            }
-            continue;
-        };
-        let Some(install) = answer.installed(&pin.tool, &pin.spec.version) else {
-            skills.push(Skill { status: Status::NotInstalled, reason: Some("the pinned release is not installed; run `stack install`".into()), ..base });
-            continue;
-        };
-        let rows: Vec<&Row> = answer.skills.iter().filter(|r| r.tool == pin.tool && r.version == pin.spec.version).collect();
-        if rows.is_empty() {
-            skills.push(Skill { status: Status::NoSkill, install_path: Some(install.clone()), ..base });
-            continue;
-        }
-        for row in rows {
-            let mut skill = Skill {
-                name: Some(row.name.clone()),
-                directory: Some(row.path.clone()),
-                entrypoint: Some(row.path.join(ENTRYPOINT)),
-                install_path: Some(install.clone()),
-                ..base.clone()
-            };
-            match contained(install, &row.name, &row.path) {
-                Ok(_) => skill.status = Status::Available,
-                Err(why) => {
-                    skill.status = Status::NoSkill;
-                    skill.reason = Some(why);
-                }
-            }
-            skills.push(skill);
-        }
-    }
-    let (provider_skills, skills) = skills.into_iter().partition(Skill::provider);
-    Discovery { skills, provider_skills, warnings, unsettled }
-}
-
-/// [`discover`] on Stack's own runtime, with no subprocess: each release `lock` pins for
-/// `versions` is looked up in `store` for `host` (this machine when `None`), and an installed
-/// entry's skills are the directories under its target's `skills_dir` that hold a `SKILL.md`,
-/// in name order. A release whose skills cannot be established (no pin yet, no build or no
-/// known build for this machine, a store error, not installed) is unsettled, so sync removes
-/// no link on the strength of this answer; a local pin and an installed entry are settled.
-/// Stack adds no provider tool here, so `provider_skills` is empty.
+/// Skills of every release `lock` pins for `versions` (a compile or inspect report), with no
+/// subprocess: each is looked up in `store` for `host` (this machine when `None`), and an
+/// installed entry's skills are the directories under its target's `skills_dir` that hold a
+/// `SKILL.md`, in name order. A release whose skills cannot be established (no pin yet, no build
+/// or no known build for this machine, a store error, not installed) is unsettled, so sync
+/// removes no link on the strength of this answer; a local pin and an installed entry are
+/// settled. Never fails. `provider_skills` is always empty.
 pub(crate) fn discover_native(
     store: &crate::runtime::store::Store,
     lock: Option<&crate::runtime::lock::Lock>,
@@ -462,82 +300,6 @@ fn contained(install: &Path, name: &str, directory: &Path) -> std::result::Resul
     Ok(entry)
 }
 
-// ---- provider answers ----------------------------------------------------------------------
-
-/// One row of `mise skills ls --json`.
-#[derive(Debug, Clone, Deserialize)]
-struct Row {
-    name: String,
-    tool: String,
-    version: String,
-    path: PathBuf,
-}
-
-/// One release row of `mise ls --json`.
-#[derive(Debug, Clone, Deserialize)]
-struct Release {
-    version: String,
-    #[serde(default)]
-    install_path: Option<PathBuf>,
-    #[serde(default)]
-    installed: bool,
-}
-
-#[derive(Debug, Default)]
-struct Answer {
-    releases: BTreeMap<String, Vec<Release>>,
-    skills: Vec<Row>,
-}
-
-impl Answer {
-    /// The install directory of exactly `tool@version`, when mise says it is installed.
-    fn installed(&self, tool: &str, version: &str) -> Option<&PathBuf> {
-        self.releases
-            .get(tool)?
-            .iter()
-            .find(|r| r.version == version && r.installed)
-            .and_then(|r| r.install_path.as_ref())
-            .filter(|p| p.is_absolute())
-    }
-
-    fn parse(ls: &str, skills: &str) -> std::result::Result<Self, String> {
-        let releases = serde_json::from_str(ls).map_err(|_| "`mise ls --json` printed something stack cannot read".to_string())?;
-        let skills = serde_json::from_str(skills).map_err(|_| "`mise skills ls --json` printed something stack cannot read".to_string())?;
-        Ok(Self { releases, skills })
-    }
-}
-
-/// `mise ls --json` and `mise skills ls --json` in one scratch root naming `pins`, at once,
-/// each bounded by [`QUERY_TIMEOUT`] and the caller's deadline.
-fn query(cache: &Path, pins: &[Pin]) -> std::result::Result<Answer, String> {
-    let root = ScratchRoot::create(cache, "skills").map_err(|e| format!("cannot create a scratch provider root: {}", e.message))?;
-    root.write_tools(pins).map_err(|e| format!("cannot write the scratch provider config: {}", e.message))?;
-    let bound = crate::process::inherit();
-    let run = |args: &[&str], what: &str| -> std::result::Result<String, String> {
-        let _deadline = bound.enter();
-        let mut command = root.command(args);
-        let out = crate::process::capture(&mut command, QUERY_TIMEOUT, LIST_LIMIT).map_err(|e| format!("cannot run mise: {e}"))?;
-        if out.timed_out {
-            return Err(format!("`{what}` did not answer within {}s", crate::process::bounded(QUERY_TIMEOUT).as_secs().max(1)));
-        }
-        if out.stdout_truncated {
-            return Err(format!("`{what}` printed more than {} bytes", LIST_LIMIT));
-        }
-        match out.exit_code {
-            Some(0) => Ok(out.stdout),
-            // Provider text is not forwarded: only what stack can say about the call.
-            Some(code) => Err(format!("`{what}` failed (exit {code}); a mise without the `skills` command cannot list them")),
-            None => Err(format!("`{what}` was ended by a signal")),
-        }
-    };
-    let (ls, skills) = std::thread::scope(|scope| {
-        let skills = scope.spawn(|| run(&["skills", "ls", "--json"], "mise skills ls --json"));
-        let ls = run(&["ls", "--json"], "mise ls --json");
-        (ls, skills.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
-    });
-    Answer::parse(&ls?, &skills?)
-}
-
 // ---- retrieval -----------------------------------------------------------------------------
 
 /// The text of one skill, as `stack_skill` returns it.
@@ -553,10 +315,10 @@ pub struct SkillText {
 }
 
 /// The `SKILL.md` of one available skill of the project at `root`, at the release stack.lock
-/// pins, from the same discovery `inspect` runs on `runtime` (never a provider's skill): what
-/// `stack skill` and MCP `stack_skill` return. `name` may be omitted when the tool has exactly
-/// one. `data` is Stack's data directory, whose store the native runtime reads.
-pub fn pinned_in(root: &Path, cache: &Path, state: &Path, data: &Path, runtime: crate::runtime::Mode, tool: &str, name: Option<&str>) -> Result<SkillText> {
+/// pins, from the same discovery `inspect` runs: what `stack skill` and MCP `stack_skill`
+/// return. `name` may be omitted when the tool has exactly one. `data` is Stack's data
+/// directory, whose store discovery reads.
+pub fn pinned_in(root: &Path, cache: &Path, state: &Path, data: &Path, tool: &str, name: Option<&str>) -> Result<SkillText> {
     let options = crate::project::Options {
         root: root.to_path_buf(),
         mode: crate::project::inspect_mode(root),
@@ -564,10 +326,8 @@ pub fn pinned_in(root: &Path, cache: &Path, state: &Path, data: &Path, runtime: 
         cache: cache.to_path_buf(),
         state: state.to_path_buf(),
         reassign_ports: false,
-        resolver: None,
-        locker: None,
     };
-    let report = crate::project::compile_in(&options, runtime, data)?;
+    let report = crate::project::compile_in(&options, data)?;
     read(&report.discover_skills(cache), tool, name)
 }
 
@@ -1125,134 +885,19 @@ pub fn sync_discovered(root: &Path, dir: &str, discover: impl FnOnce() -> Discov
     sync(root, &dir, &discover())
 }
 
-/// [`sync_discovered`] with the default path's discovery of `lock`'s pins.
-#[cfg(test)]
-fn sync_step(cache: &Path, root: &Path, dir: &str, lock: &Lockfile, versions: &[VersionReport]) -> SyncReport {
-    sync_discovered(root, dir, || discover(cache, lock, versions))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lock::LockedVersion;
-
-    fn locked(name: &str, tool: Option<&str>, resolved: &str) -> LockedVersion {
-        LockedVersion { name: name.into(), tool: tool.map(Into::into), requested: resolved.into(), resolved: resolved.into(), resolved_on: None, options: Default::default() }
-    }
-
-    fn version(kind: &'static str, name: &str, tool: Option<&str>, resolved: Option<&str>, origin: &str) -> VersionReport {
-        VersionReport {
-            kind,
-            name: name.into(),
-            tool: tool.map(Into::into),
-            requested: resolved.unwrap_or("1").into(),
-            options: Default::default(),
-            resolved: resolved.map(Into::into),
-            origin: origin.into(),
-            moved_from: None,
-            backend: None,
-            artifacts: None,
-        }
-    }
-
-    struct Release {
-        _dir: tempfile::TempDir,
-        install: PathBuf,
-    }
-
-    /// A fake install directory with skills `names` under `.mise-packslip/repo/skills/`.
-    fn release(names: &[&str]) -> Release {
-        let dir = tempfile::tempdir().unwrap();
-        let install = dir.path().join("installs/fnox/1.39.0");
-        for name in names {
-            let skill = install.join(".mise-packslip/repo/skills").join(name);
-            std::fs::create_dir_all(&skill).unwrap();
-            std::fs::write(skill.join("SKILL.md"), format!("# {name}\n")).unwrap();
-        }
-        std::fs::create_dir_all(&install).unwrap();
-        let install = install.canonicalize().unwrap();
-        Release { _dir: dir, install }
-    }
-
-    fn answer(rel: &Release, tool: &str, version: &str, names: &[&str]) -> Answer {
-        let mut a = Answer::default();
-        a.releases.insert(tool.into(), vec![super::Release { version: version.into(), install_path: Some(rel.install.clone()), installed: true }]);
-        for n in names {
-            a.skills.push(Row { name: (*n).into(), tool: tool.into(), version: version.into(), path: rel.install.join(".mise-packslip/repo/skills").join(n) });
-        }
-        a
-    }
-
-    #[test]
-    fn several_skills_of_one_release_are_each_available() {
-        let rel = release(&["fnox", "fnox-setup"]);
-        let lock = Lockfile::new(vec![], vec![locked("fnox", None, "1.39.0")], vec![]);
-        let d = discover_with(&lock, &[version("tool", "fnox", None, Some("1.39.0"), "project")], |pins| {
-            assert_eq!(pins.len(), 1);
-            Ok(answer(&rel, "fnox", "1.39.0", &["fnox", "fnox-setup"]))
-        });
-        let names: Vec<_> = d.skills.iter().map(|s| (s.name.clone().unwrap(), s.status)).collect();
-        assert_eq!(names, [("fnox".into(), Status::Available), ("fnox-setup".into(), Status::Available)]);
-        assert!(d.warnings.is_empty());
-        let text = read(&d, "fnox", Some("fnox-setup")).unwrap();
-        assert_eq!(text.text, "# fnox-setup\n");
-    }
-
-    #[test]
-    fn templated_lock_entries_are_never_written_for_mise() {
-        let mut fnox = locked("fnox", None, "1.39.0");
-        fnox.options.insert("identity".into(), crate::tool::OptionValue::String("{{ exec(command='x') }}".into()));
-        let lock = Lockfile::new(vec![], vec![fnox.clone(), locked("jq", None, "1.7.1")], vec![]);
-        let mut v = version("tool", "fnox", None, Some("1.39.0"), "project");
-        v.options = fnox.options.clone();
-        let d = discover_with(&lock, &[v, version("tool", "jq", None, Some("1.7.1"), "project")], |pins| {
-            assert_eq!(pins.iter().map(|p| p.tool.as_str()).collect::<Vec<_>>(), ["jq"]);
-            Ok(Answer::default())
-        });
-        assert_eq!(d.skills[0].status, Status::Unavailable);
-        assert!(d.skills[0].reason.as_deref().unwrap().contains("template"));
-    }
-
-    #[test]
-    fn unpinned_tools_are_never_queried() {
-        let lock = Lockfile::new(vec![], vec![], vec![]);
-        let d = discover_with(&lock, &[version("tool", "fnox", None, None, "project")], |_| panic!("queried"));
-        assert_eq!(d.skills[0].status, Status::Unavailable);
-        assert!(d.warnings[0].starts_with("skills_unavailable: stack.lock pins no release"), "{:?}", d.warnings);
-    }
-
-    #[test]
-    fn skills_outside_the_release_or_with_unsafe_names_are_not_available() {
-        let rel = release(&["ok"]);
-        let elsewhere = tempfile::tempdir().unwrap();
-        std::fs::write(elsewhere.path().join("SKILL.md"), "x").unwrap();
-        let escape = rel.install.join(".mise-packslip/repo/skills/escape");
-        std::os::unix::fs::symlink(elsewhere.path(), &escape).unwrap();
-        let entry_escape = rel.install.join(".mise-packslip/repo/skills/entry");
-        std::fs::create_dir_all(&entry_escape).unwrap();
-        std::os::unix::fs::symlink(elsewhere.path().join("SKILL.md"), entry_escape.join("SKILL.md")).unwrap();
-        let lock = Lockfile::new(vec![], vec![locked("fnox", None, "1.39.0")], vec![]);
-        let d = discover_with(&lock, &[version("tool", "fnox", None, Some("1.39.0"), "project")], |_| {
-            let mut a = answer(&rel, "fnox", "1.39.0", &["ok", "escape", "entry"]);
-            a.skills.push(Row { name: "../x".into(), tool: "fnox".into(), version: "1.39.0".into(), path: rel.install.clone() });
-            Ok(a)
-        });
-        let status: Vec<_> = d.skills.iter().map(|s| (s.name.clone().unwrap(), s.status)).collect();
-        assert_eq!(status[0], ("ok".into(), Status::Available));
-        for s in &d.skills[1..] {
-            assert_eq!(s.status, Status::NoSkill, "{s:?}");
-            assert!(s.reason.is_some());
-        }
-        assert_eq!(read(&d, "fnox", Some("escape")).unwrap_err().code, "skill_not_found");
-    }
 
     #[test]
     fn retrieval_is_bounded_and_rechecked() {
-        let rel = release(&["big"]);
-        let entry = rel.install.join(".mise-packslip/repo/skills/big/SKILL.md");
+        let tmp = tempfile::tempdir().unwrap();
+        let skill = tmp.path().canonicalize().unwrap().join("skills/big");
+        std::fs::create_dir_all(&skill).unwrap();
+        let entry = skill.join(ENTRYPOINT);
         std::fs::write(&entry, vec![b'a'; 65 * 1024]).unwrap();
-        let lock = Lockfile::new(vec![], vec![locked("fnox", None, "1.39.0")], vec![]);
-        let d = discover_with(&lock, &[version("tool", "fnox", None, Some("1.39.0"), "project")], |_| Ok(answer(&rel, "fnox", "1.39.0", &["big"])));
+        let install = tmp.path().canonicalize().unwrap();
+        let d = discovery(vec![Skill { install_path: Some(install), ..available("fnox", "big", &skill, "project") }]);
         assert_eq!(read(&d, "fnox", Some("big")).unwrap_err().code, "skill_too_large");
         std::fs::write(&entry, vec![b'a'; 64 * 1024]).unwrap();
         assert_eq!(read(&d, "fnox", Some("big")).unwrap().bytes, 64 * 1024);
@@ -1559,34 +1204,6 @@ mod tests {
     }
 
     #[test]
-    fn only_releases_discovery_answered_for_are_settled() {
-        let rel = release(&["fnox"]);
-        let lock = Lockfile::new(vec![], vec![locked("fnox", None, "1.39.0"), locked("jq", None, "1.7.1"), locked("pitchfork", None, "2.29.0"), locked("node", None, "system")], vec![]);
-        let versions = [
-            version("tool", "fnox", None, Some("1.39.0"), "project"),
-            version("tool", "jq", None, Some("1.7.1"), "project"),
-            version("tool", "pitchfork", None, Some("2.29.0"), "provider"),
-            version("tool", "node", None, Some("system"), "project"),
-            version("tool", "mbx", None, None, "project"),
-        ];
-        // The provider failed: every queried release is unsettled, but not the provider's, a
-        // request naming no release, or nothing at all.
-        let d = discover_with(&lock, &versions, |_| Err("mise did not answer".into()));
-        assert_eq!(d.unsettled, ["fnox@1.39.0", "jq@1.7.1", "mbx"]);
-        // Answered: an installed release is settled with or without skills; one not installed is not.
-        let d = discover_with(&lock, &versions[..4], |_| {
-            let mut a = answer(&rel, "fnox", "1.39.0", &["fnox"]);
-            a.releases.insert("jq".into(), vec![super::Release { version: "1.7.1".into(), install_path: Some(rel.install.clone()), installed: false }]);
-            Ok(a)
-        });
-        assert_eq!(d.skills.iter().map(|s| s.status).collect::<Vec<_>>(), [Status::Available, Status::NotInstalled, Status::Unavailable]);
-        assert_eq!(d.unsettled, ["jq@1.7.1"]);
-        let d = discover_with(&lock, &versions[..1], |_| Ok(answer(&rel, "fnox", "1.39.0", &[])));
-        assert_eq!(d.skills[0].status, Status::NoSkill);
-        assert!(d.unsettled.is_empty());
-    }
-
-    #[test]
     fn an_unsettled_discovery_removes_nothing_and_keeps_the_record_byte_for_byte() {
         let p = project();
         let dir = Path::new("skills");
@@ -1597,7 +1214,7 @@ mod tests {
         let record = std::fs::read(skills.join(REGISTRY)).unwrap();
         // The provider did not answer: nothing is wanted, and nothing is known to be gone.
         let mut failed = discovery(vec![]);
-        failed.warnings.push("skills_unavailable: mise did not answer; every skill is listed as unavailable".into());
+        failed.warnings.push("skills_unavailable: stack.lock pins no release for 1 tool(s) yet".into());
         failed.unsettled.push("t@1.0.0".into());
         for _ in 0..2 {
             let r = sync(&p.root, dir, &failed);
@@ -1636,16 +1253,31 @@ mod tests {
     fn discovery_warnings_and_invalid_dirs_are_step_warnings() {
         let p = project();
         let mut d = discovery(vec![]);
-        d.warnings.push("skills_unavailable: mise did not answer; every skill is listed as unavailable".into());
+        d.warnings.push("skills_unavailable: stack.lock pins no release for 1 tool(s) yet".into());
         let r = sync(&p.root, Path::new("skills"), &d);
         assert_eq!(r.warnings[0]["code"], "skills_unavailable");
-        let lock = Lockfile::new(vec![], vec![], vec![]);
-        let r = sync_step(&p.root, &p.root, "../out", &lock, &[]);
+        let r = sync_discovered(&p.root, "../out", || panic!("an invalid directory is never discovered for"));
         assert_eq!(r.warnings[0]["code"], "invalid_path");
     }
 
     /// A lock pinning `jq` (built for macOS on arm64 only), `go` (built for Linux only) and
     /// `sh` (the system's), with a service of `jq`'s release.
+    fn version(kind: &'static str, name: &str, tool: Option<&str>, resolved: Option<&str>, origin: &str) -> VersionReport {
+        VersionReport {
+            kind,
+            name: name.into(),
+            tool: tool.map(Into::into),
+            requested: resolved.unwrap_or("1").into(),
+            options: Default::default(),
+            resolved: resolved.map(Into::into),
+            origin: origin.into(),
+            moved_from: None,
+            backend: None,
+            artifacts: None,
+        }
+    }
+
+
     const NATIVE_LOCK: &str = r#"version = 4
 
 [[tool]]

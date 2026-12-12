@@ -71,20 +71,17 @@ test('no run script interpolates an expression; values reach scripts through env
   }
 });
 
-test('the services job installs the mise builds stack setup installs, by the same checksums', () => {
-  const setup = readFileSync('src/setup.rs', 'utf8');
-  const assets = Object.fromEntries([...setup.matchAll(/\("(linux|macos)", "(\w+)"\) => Some\(\("([\w-]+)", "([0-9a-f]{64})"\)\)/g)]
-    .map(([, os, arch, asset, sha]) => [`${os === 'macos' ? 'darwin' : 'linux'}-${arch === 'x86_64' ? 'x64' : 'arm64'}`, { asset, sha }]));
-  assert.equal(Object.keys(assets).length, 4, 'src/setup.rs names four mise builds');
+// The services job proves the packaged binary needs nothing else: the clean-machine smoke runs
+// before anything is installed on the runner, nothing is downloaded but through Stack (and the
+// Rust toolchain), and the real servers the Rust tests use are Stack's own releases.
+test('the services job installs nothing on its runners but through the packaged binary', () => {
   const services = jobs(workflows['validate.yml']).find(j => j.name === 'services').text;
-  assert.match(services, /uses: actions\/setup-node@[0-9a-f]{40}[\s\S]*?node-version: '24\.16\.0'[\s\S]*?node --test tests\/provider-boundary\.test\.mjs/);
-  const rows = [...services.matchAll(/platform: ([\w-]+), mise: ([\w-]+), mise_sha256: ([0-9a-f]{64})/g)];
+  const rows = [...services.matchAll(/^ +- \{ runner: [\w.-]+, platform: ([\w-]+), registry: (true|false), clone: (\w+) \}$/gm)];
   assert.deepEqual(rows.map(r => r[1]).sort(), ['darwin-arm64', 'linux-arm64', 'linux-x64'], 'services platforms');
-  for (const [, platform, mise, sha] of rows) {
-    assert.equal(mise, assets[platform].asset, `${platform}: CI installs ${mise}, stack setup ${assets[platform].asset}`);
-    assert.equal(sha, assets[platform].sha, `${platform}: checksum differs from stack setup's`);
-    if (platform.startsWith('linux-')) assert.match(mise, /-musl$/, `${platform}: the static build`);
-  }
+  assert.doesNotMatch(services, /fetch-verified\.sh|curl [^\n]*-o|apt-get install(?! -yqq xfsprogs)|brew install/, 'a download or install outside Stack');
+  const at = (pattern) => { const i = services.search(pattern); assert.ok(i >= 0, `no ${pattern}`); return i; };
+  assert.ok(at(/bash tests\/e2e\/clean-machine\.sh dist-bin\/stack/) < at(/rustup toolchain install/), 'the smoke runs before the toolchain is installed');
+  assert.ok(at(/scripts\/ci\/service-releases\.sh dist-bin\/stack /) < at(/--test worktree_isolation -- --nocapture/), 'the releases are installed before the tests that use them');
 });
 
 test('the release keeps one ordered queue and promotes only the tested main artifact', () => {

@@ -11,7 +11,6 @@ filled in. `stack errors --json` (MCP: `stack_errors`) returns this table.
 | Code | Meaning | Default hint | Retryable | Next |
 |---|---|---|---|---|
 | `agent_command_failed` | The command that loads or unloads the gc agent failed; the unit file is in place. | Run the command the message shows yourself to see why, then retry `stack setup --gc-agent --enable`. | yes | - |
-| `artifact_lock_failed` | `mise lock` could not run or returned something unreadable; nothing changed. | Check that mise runs (`stack doctor`) and the network is reachable, then retry `stack compile`. | yes | - |
 | `artifact_mismatch` | A download differs from the checksum stack.lock records. | Do not work around it: check upstream, and only if the change is expected run `stack compile --update` and review the diff. | no | - |
 | `artifact_unlocked` | `[lock] artifacts = "required"` but a pin has no checksum for a listed platform. | Drop the platform from `[lock] platforms`, pin another release, or set `artifacts = "best-effort"`, then run `stack compile`. | no | - |
 | `bundle_fixed_port` | A bundle pins a service to a fixed port. | Use `port = "auto"` in the bundle; put fixed ports in the project's `[override.services]`. | no | - |
@@ -34,10 +33,9 @@ filled in. `stack errors --json` (MCP: `stack_errors`) returns this table.
 | `host_purge_disabled` | This MCP server does not delete service data of checkouts selected machine-wide (`stack_down` by `labels` with `purge`); nothing was stopped or removed. | Purge one project instead (`stack_down` with its `dir`, alone or with `project: true`), run `stack down --label K=V --purge` yourself, or start the server as `stack mcp --allow-host-purge`. | no | - |
 | `init_failed` | An init task of a service failed, or its data directory vanished; services are still running. | Read the task's output in details, fix the cause and run `stack up` again; it resumes from the failed task. | yes | `stack up` |
 | `init_invalid` | A service's `init` list names an unknown or repeated task, or one that excludes the service. | Fix the `init` list in stack.toml (details name the service and task), then run `stack compile`. | no | - |
-| `install_failed` | mise could not install a pinned tool or service binary. | Read mise's output in details; fix network or platform support, then run `stack install` again. | yes | - |
-| `invalid_env` | `[env]` sets a variable Stack reserves. | Remove the reserved variable (such as STACK_SESSION or MISE_*) from `[env]`. | no | - |
+| `invalid_env` | `[env]` sets a variable Stack reserves. | Remove the reserved variable (such as STACK_SESSION) from `[env]`. | no | - |
 | `invalid_path` | A configured path is not a directory inside the project. | Use a relative directory inside the project root, such as ".claude/skills". | no | - |
-| `invalid_secret` | A secret name cannot be granted. | Use an upper-case variable name that no service, `[env]` entry or Stack/mise variable uses. | no | - |
+| `invalid_secret` | A secret name cannot be granted. | Use an upper-case variable name that no service, `[env]` entry or Stack variable uses. | no | - |
 | `invalid_service` | A service definition is malformed (its name is not one path component, say), or services collide (a name, an identity variable, or a second Postgres or Redis preset). | Follow the message: set exactly one of `preset` or `run`, name a service without `/` (and not `.` or `..`), rename a colliding service, or keep one service per Postgres or Redis preset. | no | - |
 | `invalid_tool` | A tool option or name is invalid. | Fix the `[tools]` entry the message names, then run `stack compile`. | no | - |
 | `io` | A file or directory could not be read or written. | Check the path and permissions in the message (and free disk space), then retry. | yes | - |
@@ -50,7 +48,7 @@ filled in. `stack errors --json` (MCP: `stack_errors`) returns this table.
 | `manifest_missing` | There is no readable stack.toml in the project directory. | Create a stack.toml in the project directory, or point `-C` (MCP: `dir`) at one that has it. | no | - |
 | `materialize_failed` | A fetched bundle commit could not be extracted. | Retry; if it persists, delete the bundle's entry in Stack's cache directory and run `stack compile`. | yes | - |
 | `missing_path` | A bundle declares a path that is not in the bundle. | Add the directory to the bundle or remove it from `paths` in bundle.toml. | no | - |
-| `mv_data_unmovable` | `stack mv` could not move a service's data directory to the new path's location. | Check that MISE_STATE_DIR is what it was when the services started, then retry `stack mv <old> <new>`. | no | - |
+| `mv_data_unmovable` | `stack mv` could not move a service's data directory to the new path's location. | Fix what the message names (the data must be a plain directory Stack recorded, and its new location free and writable), then retry `stack mv <old> <new>`. | no | - |
 | `mv_nothing_recorded` | Stack has no records for the old path. | Run `stack ps` to list the paths Stack knows; if the checkout is not there, just run `stack up` in the new directory. | no | - |
 | `mv_services_running` | Services recorded for the old path may still be running, so its records cannot move. | Move the directory back, run `stack down` there, move it again and rerun `stack mv <old> <new>`. | no | - |
 | `mv_source_exists` | The old path still exists, so the checkout was not moved. | Move the directory first (`git worktree move` or `mv`), then run `stack mv <old> <new>`. | no | - |
@@ -69,12 +67,9 @@ filled in. `stack errors --json` (MCP: `stack_errors`) returns this table.
 | `port_conflict` | Another program holds a port this checkout reserved. | Run `stack compile --reassign-ports`, then `stack up`; Stack never kills the other program. | no | `stack compile --reassign-ports`, then `stack up` |
 | `ports_exhausted` | No free port is left in Stack's range (40000-49999). | Run `stack gc` and `stack down` in checkouts you no longer use to release their ports, then retry. | no | - |
 | `project_exists` | `stack init` found a stack.toml already there. | Edit it, or run `stack init` in a directory without one. | no | - |
-| `provider_failed` | mise or the supervisor returned an error. | Run `stack doctor`; details carry mise's output. | yes | `stack doctor` |
-| `provider_outdated` | mise is older than this project needs. | Run `mise self-update`, or `stack setup --force` for the release Stack is tested against. | no | - |
-| `provider_unavailable` | mise cannot be found or run. | Run `stack setup` to install mise, or put mise on PATH. | no | `stack setup` |
 | `ref_not_found` | A git bundle's `ref=` names no branch, tag or commit. | Fix the `?ref=` value in the bundle source. | no | - |
 | `ref_required` | An OCI reference has no tag or digest. | Pin a tag or digest, such as oci:ghcr.io/acme/pybase:1.0.0. | no | - |
-| `resolve_failed` | A version request could not be resolved; stack.lock and the provider config were not changed. | Check the version requests the message names exist, and the network, then run `stack compile` again. | yes | - |
+| `resolve_failed` | A version request could not be resolved; stack.lock was not changed. | Check the version requests the message names exist, and the network, then run `stack compile` again. | yes | - |
 | `restore_incomplete` | A snapshot restore of several services could not be finished or undone, or was interrupted; its services are left stopped. | Run the snapshot command again or `stack up`: Stack first finishes or undoes the interrupted restore. Data marked `manual_recovery` must be moved back where details say, then the journal they name removed. | yes | - |
 | `root_unsupported` | PostgreSQL refuses to run as root, and Stack is running as root. | Run Stack as an unprivileged user that owns the checkout (e.g. `su dev -c 'stack up'`); installs and tools-only commands work as root. | no | - |
 | `secret_missing` | fnox does not know a granted secret. | Define the key in fnox.toml for the active profile (FNOX_PROFILE), or remove the grant. | no | - |
@@ -84,8 +79,7 @@ filled in. `stack errors --json` (MCP: `stack_errors`) returns this table.
 | `session_busy` | Commands are still running in the session. | Wait for the running `stack exec`/`stack run` commands to finish, then retry. | yes | - |
 | `session_conflict` | The session record belongs to a checkout at another path (it may have been moved). | Run `stack down` in the original directory, or remove the session record the message names, then `stack up`. | no | - |
 | `session_stale` | The compiled configuration changed since the session started. | Run `stack up` to restart and verify the services with the new configuration. | no | `stack up` |
-| `setup_failed` | mise could not be downloaded or does not run after installation. | Retry `stack setup`, or install mise yourself and put it on PATH. | yes | - |
-| `setup_unsupported` | Stack has no mise build for this platform. | Install mise yourself (see mise's installation docs) and put it on PATH. | no | - |
+| `setup_failed` | A service's `setup` command could not run or failed, so the service was not started. | Read the setup's output in details, fix the command or what it needs, then run `stack up` again. | yes | - |
 | `skill_not_found` | No available skill matches the tool and name. | Run `stack inspect` and pick a tool and skill whose status is `available`. | no | `stack inspect` |
 | `skill_too_large` | The skill is larger than the 64 KiB Stack returns. | Read the skill file directly at the path in details. | no | - |
 | `skill_unreadable` | The skill file could not be read. | Check the path in details; run `stack install` if the tool is not installed, then `stack inspect`. | no | `stack inspect` |
@@ -98,7 +92,6 @@ filled in. `stack errors --json` (MCP: `stack_errors`) returns this table.
 | `source_invalid` | A bundle source or publish target is malformed. | Use a valid source, such as path:../b, git+https://...?ref=v1 or oci:<registry>/<repo>:<tag>. | no | - |
 | `start_failed` | The supervisor could not start a service. | Read the output in details and `stack logs <service>`, fix the cause, then run `stack up` again. | yes | `stack status` |
 | `state_invalid` | A Stack state file is unreadable or corrupt. | For a session record, run `stack down` in that checkout: it stops what the checkout's supervisor recorded and removes the record once that is confirmed. For other state files, delete the file the message names, then retry. | no | - |
-| `stop_failed` | The supervisor could not stop a service. | Retry `stack down`; details carry the supervisor's output. | yes | - |
 | `stop_unconfirmed` | Services did not stop in time, or a command Stack started for the checkout is still running. | Retry `stack down` (or `stack restart`); details list the processes still alive. A detail with kind "command" is a command Stack started and never stops: wait for it or end it first. | yes | - |
 | `store_failed` | Stack could not download, unpack or publish a tool in its store. | Check the error message and network access, then run `stack install` again. | yes | - |
 | `store_refused` | A tool's archive or its lock entry breaks a store rule, so Stack did not install it. | Read the message; fix the entry it names, or pin another release with `stack compile --update`. | no | - |
@@ -110,7 +103,7 @@ filled in. `stack errors --json` (MCP: `stack_errors`) returns this table.
 | `unknown_service` | No service has that name in the composed stack. | Use a service name `stack inspect` lists. | no | `stack inspect` |
 | `unknown_task` | No task has that name in stack.toml. | Use a task name the hint or `stack inspect` lists, or add `[tasks.<name>]` to stack.toml. | no | `stack inspect` |
 | `unknown_tool` | The MCP server has no tool with that name. | Call `tools/list` and use one of the tools it returns. | no | - |
-| `unlocked_service` | A service uses a preset Stack cannot lock. | Use a supported preset (postgres or redis) or a custom `run` service. | no | - |
+| `unlocked_service` | A service uses a preset Stack cannot lock. | Use a supported preset (cockroachdb, nats, postgres, redis or spicedb) or a custom `run` service. | no | - |
 | `unsupported_platform` | `stack setup --gc-agent` knows no user service manager on this platform. | Run `stack gc --watch` under your own supervisor instead. | no | - |
 | `usage` | The arguments are invalid. | Fix the arguments as the message says; `stack --help` (MCP: the tool's inputSchema) lists them. | no | - |
 | `version_unavailable` | Stack does not provide the version a preset service asks for. | Use a version the message lists for that preset, or omit `version`. | no | - |

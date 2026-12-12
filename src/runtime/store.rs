@@ -109,7 +109,8 @@ pub(crate) const MANIFEST: &str = ".stack-manifest";
 pub(crate) const FORMAT: &str = "stack-store-1";
 /// Largest artifact the store downloads.
 pub(crate) const MAX_ARTIFACT: u64 = 4 * 1024 * 1024 * 1024;
-/// How long one artifact's download may take, redirects included.
+/// How long one artifact's download may take, redirects included; the command's own deadline
+/// cuts it shorter (see `fetch::stream_via`).
 pub(crate) const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// Largest receipt written or read. A receipt holds the identity (a few artifacts, their URLs
 /// and include lists) and the manifest's digest: a few KiB. An install whose receipt would be
@@ -162,7 +163,9 @@ const RANDOM_LEN: usize = 8;
 /// and verify checks it, on both.
 #[cfg(target_os = "macos")]
 const LINK_MODE: u32 = 0o755;
+// Nothing sets it here (see `seal_link`); it is what the tests expect a sealed link to have.
 #[cfg(not(target_os = "macos"))]
+#[cfg_attr(not(test), allow(dead_code))]
 const LINK_MODE: u32 = 0o777;
 
 /// What an artifact is to its tool: one type for the store and the lock.
@@ -427,6 +430,7 @@ pub(crate) enum Keep {
 }
 
 /// The key of `req`: a SHA-256 over the store format and the request's [`Identity`].
+#[cfg(test)]
 pub(crate) fn key(req: &Request) -> String {
     key_of(&Identity::of(req))
 }
@@ -475,6 +479,7 @@ impl Store {
     }
 
     /// Downloads with `config` instead (a proxy, or plain HTTP in tests).
+    #[cfg(test)]
     pub(crate) fn with_download_config(mut self, config: ureq::config::Config) -> Store {
         self.download = config;
         self
@@ -501,12 +506,14 @@ impl Store {
     }
 
     /// Unpacks within `limits` instead of [`Limits::default`].
+    #[cfg(test)]
     pub(crate) fn with_limits(mut self, limits: Limits) -> Store {
         self.limits = limits;
         self
     }
 
     /// Where the entry for `req` is, installed or not.
+    #[cfg(test)]
     pub(crate) fn entry_dir(&self, req: &Request) -> Result<PathBuf> {
         Ok(self.plan(req)?.dir)
     }
@@ -909,6 +916,7 @@ impl Store {
     }
 
     /// [`Store::sweep`] in every `<tool>/<version>/` of the store.
+    #[cfg(test)]
     pub(crate) fn sweep_staging(&self) -> Result<usize> {
         let mut swept = 0;
         for tool in self.tools()? {
@@ -980,6 +988,7 @@ impl Store {
     /// path is chmod-ed or followed, then deleted without following any link. Once renamed it is
     /// removed: trash that cannot be deleted is left for a later sweep, not an error. The caller
     /// must hold exclusion over every user of the entry (see the module documentation).
+    #[cfg(test)]
     pub(crate) fn remove(&self, entry: &Listed) -> Result<()> {
         let parent = self.listed_parent(entry)?;
         if !self.real_dirs(&[&entry.tool, &entry.version])? {

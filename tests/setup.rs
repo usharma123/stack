@@ -6,75 +6,87 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 
-fn fake_mise(dir: &Path) {
+/// A failing `mise` and `pitchfork` that log any run, in `dir`.
+fn sentinels(dir: &Path) -> std::path::PathBuf {
     fs::create_dir_all(dir).unwrap();
-    let mise = dir.join("mise");
-    fs::write(&mise, "#!/bin/sh\necho '2026.9.18 fake'\n").unwrap();
-    fs::set_permissions(&mise, fs::Permissions::from_mode(0o755)).unwrap();
+    let log = dir.join("ran.log");
+    for name in ["mise", "pitchfork"] {
+        let path = dir.join(name);
+        fs::write(&path, format!("#!/bin/sh\necho {name} >> '{}'\nexit 87\n", log.display())).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    log
 }
 
-fn stack(data: &Path, path: &str, args: &[&str]) -> Value {
-    let out = Command::new(env!("CARGO_BIN_EXE_stack"))
+fn stack(data: &Path, home: &Path, path: &str, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_stack"))
         .args(args)
+        .env_clear()
         .env("STACK_DATA_DIR", data)
+        .env("STACK_STATE_DIR", data.join("state"))
+        .env("HOME", home)
         .env("PATH", path)
         .output()
-        .unwrap();
+        .unwrap()
+}
+
+fn json(out: &std::process::Output) -> Value {
     serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stdout)))
 }
 
+/// Bare `stack setup`, with or without the `--force` 0.1.x scripts pass (accepted until 0.3.0),
+/// downloads nothing, writes nothing and runs no provider: it says there is nothing to set up.
 #[test]
-fn a_mise_installed_by_setup_is_found_without_being_on_path() {
+fn setup_is_an_informational_no_op_with_or_without_force() {
     let data = tempfile::tempdir().unwrap();
-    fake_mise(&data.path().join("bin"));
-    let out = stack(data.path(), "/usr/bin:/bin", &["setup", "--json"]);
-    assert_eq!(out["data"]["installed"], false, "{out}");
-    assert_eq!(out["data"]["mise"], data.path().join("bin/mise").to_str().unwrap(), "{out}");
+    let home = tempfile::tempdir().unwrap();
+    let bin = data.path().join("sentinels");
+    let log = sentinels(&bin);
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    for args in [&["setup", "--json"][..], &["setup", "--force", "--json"][..]] {
+        let out = stack(data.path(), home.path(), &path, args);
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        let v = json(&out);
+        assert_eq!((v["data"]["runtime"].clone(), v["data"]["installed"].clone()), (Value::from("native"), Value::Bool(false)), "{v}");
+        assert!(v["data"]["detail"].as_str().unwrap().contains("nothing to set up"), "{v}");
+        let text = stack(data.path(), home.path(), &path, &args[..args.len() - 1]);
+        assert!(text.status.success() && String::from_utf8_lossy(&text.stdout).contains("nothing to set up"));
+    }
+    assert!(!log.exists(), "no provider ran: {:?}", fs::read_to_string(&log));
+    // Nothing of 0.1.x's setup is written: no `bin/mise`, no `bin/mise.first`.
+    let written: Vec<_> = fs::read_dir(data.path()).unwrap().map(|e| e.unwrap().file_name()).filter(|n| n != "sentinels").collect();
+    assert!(written.iter().all(|n| n != "bin"), "{written:?}");
 }
 
+/// The GC agent's unit carries no variable of the retired provider or supervisor, whatever the
+/// shell that wrote it had set.
 #[test]
-fn a_mise_the_user_installed_takes_precedence() {
+fn the_gc_agent_unit_passes_no_provider_variables() {
     let data = tempfile::tempdir().unwrap();
-    let user = tempfile::tempdir().unwrap();
-    fake_mise(&data.path().join("bin"));
-    fake_mise(user.path());
-    let out = stack(data.path(), &format!("{}:/usr/bin:/bin", user.path().display()), &["setup", "--json"]);
-    assert_eq!(out["data"]["mise"], user.path().join("mise").to_str().unwrap(), "{out}");
-    assert_eq!(out["data"]["first_on_path"], false, "{out}");
-}
-
-#[test]
-fn a_missing_mise_points_to_setup() {
-    let data = tempfile::tempdir().unwrap();
-    let out = stack(data.path(), "/usr/bin:/bin", &["doctor", "--json"]);
-    let checks = out["error"]["details"].as_array().unwrap();
-    let mise = checks.iter().find(|c| c["name"] == "mise").unwrap();
-    assert_eq!(mise["ok"], false, "{out}");
-    assert!(mise["hint"].as_str().unwrap().contains("stack setup"), "{out}");
-}
-
-#[test]
-fn a_mise_setup_installed_wins_over_a_broken_one_on_path() {
-    let data = tempfile::tempdir().unwrap();
-    let system = tempfile::tempdir().unwrap();
-    fake_mise(&data.path().join("bin"));
-    // What `stack setup` leaves beside a mise it installed (with --force, or in place of a mise
-    // that did not run).
-    fs::write(data.path().join("bin/mise.first"), "").unwrap();
-    let broken = system.path().join("mise");
-    fs::write(&broken, "#!/bin/sh\necho 'broken' >&2\nexit 1\n").unwrap();
-    fs::set_permissions(&broken, fs::Permissions::from_mode(0o755)).unwrap();
-    let path = format!("{}:/usr/bin:/bin", system.path().display());
-    let out = stack(data.path(), &path, &["setup", "--json"]);
-    assert_eq!(out["data"]["mise"], data.path().join("bin/mise").to_str().unwrap(), "{out}");
-    assert_eq!((out["data"]["installed"].clone(), out["data"]["first_on_path"].clone()), (Value::Bool(false), Value::Bool(true)), "{out}");
-    // Doctor, and every command Stack runs, find the same one.
-    let out = stack(data.path(), &path, &["doctor", "--json"]);
-    let checks = out["data"].as_array().or(out["error"]["details"].as_array()).unwrap();
-    let mise = checks.iter().find(|c| c["name"] == "mise").unwrap();
-    assert_eq!(mise["ok"], true, "{out}");
-    assert!(mise["detail"].as_str().unwrap().contains("fake"), "{out}");
-    assert!(checks.iter().all(|c| c["name"] != "mise_daemons"), "services do not run through mise daemons: {out}");
+    let home = tempfile::tempdir().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_stack"))
+        .args(["setup", "--gc-agent", "--print"])
+        .env_clear()
+        .env("STACK_DATA_DIR", data.path())
+        .env("STACK_STATE_DIR", data.path().join("state"))
+        .env("HOME", home.path())
+        .env("PATH", "/usr/bin:/bin")
+        .env("MISE_DATA_DIR", "/m/data")
+        .env("MISE_STATE_DIR", "/m/state")
+        .env("MISE_CACHE_DIR", "/m/cache")
+        .env("PITCHFORK_STATE_DIR", "/p/state")
+        .output()
+        .unwrap();
+    let unit = String::from_utf8_lossy(&out.stdout);
+    if !out.status.success() {
+        // A platform with no user service manager Stack knows.
+        assert!(String::from_utf8_lossy(&out.stderr).contains("unsupported_platform") || unit.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
+        return;
+    }
+    assert!(unit.contains("STACK_STATE_DIR"), "{unit}");
+    for gone in ["MISE_", "PITCHFORK_", "/m/", "/p/state"] {
+        assert!(!unit.contains(gone), "{gone}: {unit}");
+    }
 }
 
 /// A state directory whose name is not UTF-8 (a valid name on Linux, `EILSEQ` on APFS): doctor
@@ -83,7 +95,6 @@ fn a_mise_setup_installed_wins_over_a_broken_one_on_path() {
 fn doctor_reports_a_state_path_that_is_not_utf8() {
     use std::os::unix::ffi::OsStrExt;
     let data = tempfile::tempdir().unwrap();
-    fake_mise(&data.path().join("bin"));
     let state = data.path().join(std::ffi::OsStr::from_bytes(b"st\xffate"));
     for json in [true, false] {
         let out = Command::new(env!("CARGO_BIN_EXE_stack"))

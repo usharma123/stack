@@ -98,6 +98,7 @@ impl<'a> Session<'a> {
     }
 
     /// Requests made so far (repeats are answered from memory and not counted).
+    #[cfg(test)]
     pub(crate) fn requests(&self) -> usize {
         self.requests
     }
@@ -431,6 +432,7 @@ pub(crate) enum Update {
     /// Every pin.
     All,
     /// These tools and services, by name.
+    #[cfg_attr(not(test), allow(dead_code, reason = "no command updates only some pins yet"))]
     Only(BTreeSet<String>),
 }
 

@@ -742,9 +742,9 @@ pub fn select(state: &Path, filter: &FleetFilter, manifest: bool) -> Result<Vec<
 }
 
 /// The context of `target`'s checkout for a fleet command run from `base`: the same state,
-/// cache, runtime and data directory.
+/// cache and data directory.
 fn ctx_for(base: &Ctx, target: &Target) -> Ctx {
-    Ctx { root: target.path.clone(), cache: base.cache.clone(), state: base.state.clone(), runtime: base.runtime, data: base.data.clone() }
+    Ctx { root: target.path.clone(), cache: base.cache.clone(), state: base.state.clone(), data: base.data.clone() }
 }
 
 /// One checkout's `status` in a fleet status.
@@ -1282,6 +1282,11 @@ fn plan_data_moves(
     let mut settled = Vec::new();
     for entry in own {
         let shown = entry.dir.display().to_string();
+        // Data in the old provider's state directory is never moved (or written): refused as
+        // every other writer refuses it, naming where Stack keeps it at the new path.
+        if fs::symlink_metadata(&entry.dir).is_ok() {
+            session::writable_natively_at(state, new, "mv_data_unmovable", &entry.service, &entry.dir, "it was not moved")?;
+        }
         match datadirs::hold(&entry) {
             Found::Gone => {
                 notes.push(format!("{}'s data directory {shown} no longer exists; its record is dropped", entry.service));

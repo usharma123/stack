@@ -1,7 +1,6 @@
 #![cfg(unix)]
 //! Parallel safety and leases: GC that never waits on another checkout, `gc --dry-run`, the
-//! structured lease, and fewer round-trips, on both runtimes: against the fake mise of
-//! tests/fakes, and on Stack's own runtime in a native sandbox.
+//! structured lease, and fewer round-trips, in a native sandbox.
 
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,7 +10,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
-use tempfile::TempDir;
 
 #[path = "support/native.rs"]
 mod native;
@@ -19,8 +17,6 @@ mod native;
 mod python;
 
 use native::{Payload, Runtime, Sandbox, Tool};
-
-const FAKE_MISE: &str = include_str!("fakes/mise.sh");
 
 /// The supervisor as stack reaches it without a project, as in tests/runtime.rs: answers from
 /// files the test controls, and "stops" a daemon by killing the PID it was told it tracks.
@@ -69,17 +65,15 @@ case "$1" in
 esac
 "#;
 
-/// jq 1.8.2 on the native runtime: served from loopback and pinned in the lock.
+/// jq 1.8.2: served from loopback and pinned in the lock.
 fn jq() -> Tool {
     Tool::catalog("jq", "1.8.2", Payload::tar_gz("jq", "#!/bin/sh\n"))
 }
 
-/// `bundle/` and `app/` under one directory: on the default path a temporary directory holding
-/// the fake provider, the fake Pitchfork and the files they answer from; natively a [`Sandbox`],
-/// with the fake Pitchfork only where a legacy session names it (see [`Fixture::pitchfork`]).
+/// `bundle/` and `app/` in a [`Sandbox`], with the fake Pitchfork only where a legacy session
+/// names it (see [`Fixture::pitchfork`]).
 struct Fixture {
-    _dir: Option<TempDir>,
-    sandbox: Option<Sandbox>,
+    sandbox: Sandbox,
     root: PathBuf,
 }
 
@@ -92,72 +86,38 @@ impl Fixture {
         Self::with_tools(runtime, bundle, Vec::new())
     }
 
-    /// [`Fixture::with_bundle`]; natively with `tools` served and pinned in stack.lock before the
-    /// first compile, so it reaches no network.
-    fn with_tools(runtime: Runtime, bundle: &str, tools: Vec<Tool>) -> Self {
-        let (dir, sandbox, root) = match runtime {
-            Runtime::Default => {
-                let dir = tempfile::tempdir().unwrap();
-                let root = dir.path().to_path_buf();
-                (Some(dir), None, root)
-            }
-            Runtime::Native => {
-                let sandbox = Sandbox::serving(tools);
-                let root = sandbox.work().to_path_buf();
-                (None, Some(sandbox), root)
-            }
-        };
+    /// [`Fixture::with_bundle`], with `tools` served and pinned in stack.lock before the first
+    /// compile, so it reaches no network.
+    fn with_tools(_: Runtime, bundle: &str, tools: Vec<Tool>) -> Self {
+        let sandbox = Sandbox::serving(tools);
+        let root = sandbox.work().to_path_buf();
         for name in ["bin", "bundle", "app"] {
             fs::create_dir_all(root.join(name)).unwrap();
         }
         fs::write(root.join("bundle/bundle.toml"), bundle).unwrap();
-        let lock = if sandbox.is_some() { native::lock_table() } else { String::new() };
-        fs::write(root.join("app/stack.toml"), format!("{lock}[[use]]\nbundle='path:../bundle'\n")).unwrap();
-        match &sandbox {
-            Some(sandbox) => {
-                if !sandbox.tools().is_empty() {
-                    sandbox.write_lock(&root.join("app"));
-                }
-                write_exe(&root.join("fake-pitchfork/pitchfork"), PITCHFORK);
-            }
-            None => {
-                fs::write(root.join("daemons.json"), "[]").unwrap();
-                let path = format!("{}:{}", root.join("bin").display(), std::env::var("PATH").unwrap());
-                fs::write(root.join("env.json"), json!({ "PATH": path }).to_string()).unwrap();
-                write_exe(&root.join("bin/mise"), FAKE_MISE);
-                write_exe(&root.join("bin/pitchfork"), PITCHFORK);
-            }
+        fs::write(root.join("app/stack.toml"), format!("{}[[use]]\nbundle='path:../bundle'\n", native::lock_table())).unwrap();
+        if !sandbox.tools().is_empty() {
+            sandbox.write_lock(&root.join("app"));
         }
-        let fixture = Self { _dir: dir, sandbox, root };
+        write_exe(&root.join("fake-pitchfork/pitchfork"), PITCHFORK);
+        let fixture = Self { sandbox, root };
         fixture.ok(&["compile"]);
         fixture
-    }
-
-    fn native(&self) -> bool {
-        self.sandbox.is_some()
     }
 
     fn path(&self, rel: &str) -> PathBuf {
         self.root.join(rel)
     }
 
-    /// The fake Pitchfork a legacy session names: on the default path the one on PATH; natively
-    /// outside `bin`, where the failing sentinel stands for any Pitchfork Stack would look up.
+    /// The fake Pitchfork a legacy session names: outside `bin`, where the failing sentinel
+    /// stands for any Pitchfork Stack would look up.
     fn pitchfork(&self) -> PathBuf {
-        if self.native() {
-            self.path("fake-pitchfork/pitchfork")
-        } else {
-            self.path("bin/pitchfork")
-        }
+        self.path("fake-pitchfork/pitchfork")
     }
 
-    /// What the provider was asked: the fake's log; natively what the failing sentinels logged
-    /// (nothing, unless a provider ran).
+    /// What the failing provider sentinels logged: nothing, unless a provider ran.
     fn provider_calls(&self) -> String {
-        match &self.sandbox {
-            Some(sandbox) => sandbox.sentinel_log(),
-            None => fs::read_to_string(self.path("mise.log")).unwrap_or_default(),
-        }
+        self.sandbox.sentinel_log()
     }
 
     /// Another checkout using the same bundle, compiled.
@@ -174,23 +134,9 @@ impl Fixture {
     }
 
     fn command_at(&self, dir: &Path, args: &[&str]) -> Command {
-        if let Some(sandbox) = &self.sandbox {
-            let mut command = sandbox.command_at(dir, args);
-            // `lsof`, which names a port's listener, is in /usr/sbin on macOS: a caller's PATH
-            // has it, as the default path's (this process's) does.
-            command.env("PATH", format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", sandbox.bin().display())).env("REVIEW_PYTHON", python::python());
-            return command;
-        }
-        let mut command = Command::new(env!("CARGO_BIN_EXE_stack"));
-        command
-            .args(["-C", dir.to_str().unwrap()])
-            .args(args)
-            .env("PATH", format!("{}:{}", self.path("bin").display(), std::env::var("PATH").unwrap()))
-            .env("REVIEW_FIXTURE", &self.root)
-            .env("REVIEW_PYTHON", python::python())
-            .env("STACK_STATE_DIR", self.path("state"))
-            .env("STACK_CACHE_DIR", self.path("cache"))
-            .env("PITCHFORK_STATE_DIR", self.path("pfs"));
+        let mut command = self.sandbox.command_at(dir, args);
+        // `lsof`, which names a port's listener, is in /usr/sbin on macOS: a caller's PATH has it.
+        command.env("PATH", format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", self.sandbox.bin().display())).env("REVIEW_PYTHON", python::python());
         command
     }
 
@@ -252,22 +198,19 @@ impl Fixture {
         (out.status.success(), serde_json::from_slice(&out.stdout).unwrap_or(Value::Null))
     }
 
-    /// The sessions a `gc --json` result reclaimed: natively `data` is `{"reclaimed": [...],
-    /// "store": {...}}`, the store pass beside the sessions; on the default path the list itself.
+    /// The sessions a `gc --json` result reclaimed: `data` is `{"reclaimed": [...], "store":
+    /// {...}}`, the store pass beside the sessions.
     fn reclaimed(&self, result: &Value) -> Value {
-        if !self.native() {
-            return result["data"].clone();
-        }
         assert!(result["data"]["store"].is_object(), "{result}");
         result["data"]["reclaimed"].clone()
     }
 }
 
 impl Drop for Fixture {
-    /// Natively, no provider ran and nothing of the default path's was written.
+    /// No provider ran and nothing of Stack 0.1's provider files was written.
     fn drop(&mut self) {
-        if let Some(sandbox) = self.sandbox.as_ref().filter(|_| !thread::panicking()) {
-            sandbox.assert_untouched();
+        if !thread::panicking() {
+            self.sandbox.assert_untouched();
         }
     }
 }
@@ -291,7 +234,7 @@ both_runtimes! {
     a_gc_problem_is_a_warning_of_up_never_its_failure,
     standalone_gc_never_locks_a_session_that_is_not_a_candidate,
     gc_dry_run_reports_what_would_be_reclaimed_and_changes_nothing,
-    stop_orphans_stops_a_deleted_checkouts_service_only_when_every_recorded_fact_matches,
+    stop_orphans_never_signals_a_retired_supervisors_service_even_when_every_recorded_fact_matches,
     stop_orphans_never_stops_a_service_whose_supervisor_reports_another_pid,
     status_renews_a_lease_and_status_and_up_report_it_structured,
     renew_sets_the_ttl_and_a_session_without_a_lease_says_how_to_give_it_one,
@@ -470,7 +413,8 @@ impl Drop for Detached {
 struct Running {
     service: Detached,
     port: u16,
-    listener: Option<std::net::TcpListener>,
+    /// Holds the service's port while the test runs.
+    _listener: std::net::TcpListener,
 }
 
 impl Fixture {
@@ -496,7 +440,7 @@ impl Fixture {
             fs::write(path, session.to_string()).unwrap();
         }
         let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
-        Running { service, port, listener: Some(listener) }
+        Running { service, port, _listener: listener }
     }
 
     /// What the supervisor says it tracks under the recorded id, and what `stop` kills.
@@ -519,42 +463,30 @@ impl Fixture {
     }
 }
 
-fn stop_orphans_stops_a_deleted_checkouts_service_only_when_every_recorded_fact_matches(runtime: Runtime) {
+/// A deleted checkout's session from Stack 0.1.23, its service alive and every recorded fact
+/// matching it (start time, the pid its Pitchfork tracks, the port): `gc`, with or without
+/// `--stop-orphans` (a no-op since 0.2.0), never asks the retired supervisor, never signals the
+/// service and keeps the record, offering the command to inspect it.
+fn stop_orphans_never_signals_a_retired_supervisors_service_even_when_every_recorded_fact_matches(runtime: Runtime) {
     let fixture = Fixture::with_bundle(runtime, WEB);
-    let mut running = fixture.start_web();
+    let running = fixture.start_web();
     let pid = running.service.0;
     let started = stack::procinfo::process(pid).and_then(|p| p.started_unix_ms()).expect("start time readable");
     fixture.supervisor_tracks(pid, running.port);
-    fs::remove_dir_all(fixture.path("app")).unwrap();
-
-    // Without the flag nothing changes, and the hint names it.
-    let (ok, result) = fixture.gc(&[]);
-    assert!(!ok && result["error"]["code"] == "gc_incomplete", "{result}");
-    assert!(result["error"]["hint"].as_str().unwrap().contains("stack gc --stop-orphans"), "{result}");
-    assert!(running.service.alive());
-
-    for (case, recorded) in [("an hour later", Some(started + 3_600_000)), ("an hour earlier", Some(started - 3_600_000)), ("unrecorded", None)] {
-        fixture.edit_index(|s| s["services"]["web"]["started_at_ms"] = json!(recorded));
-        let (ok, result) = fixture.gc(&["--stop-orphans"]);
-        assert!(!ok && result["error"]["code"] == "gc_incomplete", "{case}: {result}");
-        let error = result["error"]["details"][0]["services"][0]["error"].as_str().unwrap();
-        assert!(error.contains("--stop-orphans") && error.contains("not signalled"), "{case}: {error}");
-        assert!(result["error"]["details"][0]["services"][0]["recovery"]["stop"].is_string(), "{case}: {result}");
-        assert!(running.service.alive(), "{case}: signalled");
-        assert!(!fixture.pitchfork_log().contains(" stop "), "{case}");
-    }
-
     fixture.edit_index(|s| s["services"]["web"]["started_at_ms"] = json!(started));
-    // The service's port closes with it.
-    drop(running.listener.take());
-    let (ok, result) = fixture.gc(&["--stop-orphans"]);
-    assert!(ok, "{result}");
-    let reclaimed = fixture.reclaimed(&result);
-    let outcome = reclaimed[0]["services"][0]["outcome"].as_str().unwrap_or_else(|| panic!("{result}"));
-    assert!(outcome.contains("stopped by --stop-orphans"), "{outcome}");
-    assert!(!running.service.alive(), "the matching service was not stopped");
-    assert!(fixture.index_files().is_empty(), "record kept after a confirmed stop");
-    assert!(fixture.pitchfork_log().lines().any(|l| l.ends_with(&format!("stop -- {WEB_ID}"))), "{}", fixture.pitchfork_log());
+    fs::remove_dir_all(fixture.path("app")).unwrap();
+    for args in [&[][..], &["--stop-orphans"]] {
+        let (ok, result) = fixture.gc(args);
+        assert!(!ok && result["error"]["code"] == "gc_incomplete", "{args:?}: {result}");
+        let service = &result["error"]["details"][0]["services"][0];
+        let error = service["error"].as_str().unwrap_or_else(|| panic!("{args:?}: {result}"));
+        assert!(error.contains("retired supervisor") && error.contains("not signalled"), "{args:?}: {error}");
+        assert_eq!(service["recovery"]["recorded_pid"], pid, "{args:?}: {result}");
+        assert!(service["recovery"]["inspect"].is_string(), "{args:?}: {result}");
+        assert!(running.service.alive(), "{args:?}: signalled");
+        assert!(fixture.pitchfork_log().is_empty(), "{args:?}: the retired supervisor was asked: {}", fixture.pitchfork_log());
+        assert!(!fixture.index_files().is_empty(), "{args:?}: the record was dropped");
+    }
 }
 
 fn stop_orphans_never_stops_a_service_whose_supervisor_reports_another_pid(runtime: Runtime) {
@@ -831,11 +763,8 @@ fn up_reassign_ports_moves_a_port_another_program_holds_and_leaves_the_program_a
 fn a_repeated_up_skips_the_install_only_while_every_pin_is_installed(runtime: Runtime) {
     let fixture = Fixture::with_tools(runtime, "[bundle]\nname='test'\n[tools]\njq='1.8.2'\n", vec![jq()]);
     let step = |up: &Value| up["data"]["steps"].as_array().unwrap().iter().find(|s| s["step"] == "install").cloned().unwrap();
-    // Installs so far: the fake provider's install log; natively the downloads served.
-    let installs = || match &fixture.sandbox {
-        Some(sandbox) => sandbox.served(),
-        None => fs::read_to_string(fixture.path("install.log")).unwrap_or_default().lines().count(),
-    };
+    // Installs so far: the downloads served.
+    let installs = || fixture.sandbox.served();
     let first = fixture.json(&["up", "--json"]);
     assert_eq!(first["ok"], true, "{first}");
     let after_first = installs();
@@ -844,33 +773,22 @@ fn a_repeated_up_skips_the_install_only_while_every_pin_is_installed(runtime: Ru
     assert_eq!(second["ok"], true, "{second}");
     let (first, second) = (step(&first), step(&second));
     assert!(first["detail"]["skipped"].is_null(), "the first up installs: {first}");
-    if fixture.native() {
-        // The native install has no step to skip: it leases what the store already holds, and
-        // `up` reports that routine step without its detail. `stack install` says what it found.
-        assert_eq!(second["status"], "ok", "{second}");
-        let install = json_result(&fixture.ok(&["install", "--json"]));
-        let detail = install["data"]["steps"].as_array().unwrap().iter().find(|s| s["step"] == "install").unwrap()["detail"].clone();
-        assert_eq!(detail["installed"], json!([]), "{install}");
-        assert!(detail["cached"].as_array().unwrap().iter().any(|c| c.as_str().unwrap().contains("jq")), "it names what it covers: {install}");
-    } else {
-        assert_eq!(second["detail"]["skipped"], "every pinned release is already installed", "{second}");
-        let named = [&second["detail"]["locked"], &second["detail"]["plain"]];
-        assert!(named.iter().any(|n| n.as_array().is_some_and(|a| a.contains(&json!("jq")))), "the step still names what it covers: {second}");
-    }
-    assert_eq!(installs(), after_first, "mise install was not run again");
+    // The install has no step to skip: it leases what the store already holds, and `up`
+    // reports that routine step without its detail. `stack install` says what it found.
+    assert_eq!(second["status"], "ok", "{second}");
+    let install = json_result(&fixture.ok(&["install", "--json"]));
+    let detail = install["data"]["steps"].as_array().unwrap().iter().find(|s| s["step"] == "install").unwrap()["detail"].clone();
+    assert_eq!(detail["installed"], json!([]), "{install}");
+    assert!(detail["cached"].as_array().unwrap().iter().any(|c| c.as_str().unwrap().contains("jq")), "it names what it covers: {install}");
+    assert_eq!(installs(), after_first, "nothing was downloaded again");
 
-    // The release removed behind stack's back: the next up installs it again. Natively, its
-    // store entry (sealed read-only, so made writable first).
-    match &fixture.sandbox {
-        Some(sandbox) => {
-            let entries = sandbox.entries("jq", "1.8.2");
-            assert!(!entries.is_empty(), "the first up installed jq into the store");
-            for entry in entries {
-                native::walk(&entry, &mut |_| {});
-                fs::remove_dir_all(&entry).unwrap();
-            }
-        }
-        None => fs::write(fixture.path("installed"), "").unwrap(),
+    // The release's store entry removed behind stack's back (sealed read-only, so made writable
+    // first): the next up installs it again.
+    let entries = fixture.sandbox.entries("jq", "1.8.2");
+    assert!(!entries.is_empty(), "the first up installed jq into the store");
+    for entry in entries {
+        native::walk(&entry, &mut |_| {});
+        fs::remove_dir_all(&entry).unwrap();
     }
     let third = fixture.json(&["up", "--json"]);
     assert_eq!(third["ok"], true, "{third}");
@@ -994,24 +912,3 @@ fn a_command_waits_while_a_lifecycle_command_holds_the_project_and_plans_beside_
     waiter.join().unwrap();
 }
 
-/// Default path only: mise's trust of a generated configuration, deleted with it (the native
-/// runtime generates no configuration for a provider to trust).
-#[test]
-fn exec_asks_mise_to_trust_a_generated_configuration_once_until_it_changes() {
-    let fixture = Fixture::new(Runtime::Default);
-    let trusts = || fs::read_to_string(fixture.path("mise.log")).unwrap_or_default().lines().filter(|l| l.starts_with("trust ")).count();
-    fixture.ok(&["exec", "--", "true"]);
-    let after_first = trusts();
-    assert!(after_first >= 1);
-    fixture.ok(&["exec", "--", "true"]);
-    fixture.ok(&["exec", "--", "true"]);
-    assert_eq!(trusts(), after_first, "an unchanged configuration is not trusted again");
-
-    // A changed configuration is new to mise: it is trusted again, once.
-    fs::write(fixture.path("bundle/bundle.toml"), "[bundle]\nname='test'\n[env]\nCHANGED='1'\n").unwrap();
-    fixture.ok(&["compile"]);
-    let before = trusts();
-    fixture.ok(&["exec", "--", "true"]);
-    fixture.ok(&["exec", "--", "true"]);
-    assert_eq!(trusts(), before + 1);
-}

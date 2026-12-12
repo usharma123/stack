@@ -33,6 +33,7 @@ use std::collections::BTreeMap;
 use version::Spec;
 
 /// The platforms a lock covers unless the project says otherwise.
+#[cfg(test)]
 pub(crate) const DEFAULT_PLATFORMS: [&str; 3] = ["macos-arm64", "linux-x64", "linux-arm64"];
 
 /// Every catalog name, tools then services.

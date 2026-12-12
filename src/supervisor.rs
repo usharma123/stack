@@ -68,36 +68,13 @@ const READY_CMD_TIMEOUT: Duration = Duration::from_secs(5);
 const LOG_ROTATE_BYTES: u64 = 16 * 1024 * 1024;
 /// Bytes of log `stack logs` reads at most.
 pub const LOGS_LIMIT: u64 = 1024 * 1024;
-/// The file the data directory's preset and major version are recorded in. mise's presets
-/// wrote the same file, so data they initialised is recognised, and theirs ours. The default
-/// path still writes it, until the cutover; the native runtime only reads it (see
-/// [`MarkerFile`] and [`read_version_marker`]).
+// Not temporary: read-only data compatibility, kept as long as data directories Stack 0.1.x
+// initialised can be opened (a reader of old on-disk data, as the no-mise gate allows).
+/// The file data directories of Stack 0.1.x (and the presets it took over) record their preset
+/// and major version in: read (see [`read_version_marker`]), never written.
 pub const VERSION_FILE: &str = ".mise-daemon-version";
-/// The file a data directory the native runtime initialises records its preset and major
-/// version in, in place of [`VERSION_FILE`].
+/// The file a fresh data directory records its preset and major version in.
 pub const STACK_VERSION_FILE: &str = ".stack-daemon-version";
-
-/// Which file a preset records a fresh data directory's version in. Existing data is read by
-/// [`read_version_marker`] whichever wrote it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum MarkerFile {
-    /// [`VERSION_FILE`]: the default path, until the cutover.
-    #[default]
-    Legacy,
-    /// [`STACK_VERSION_FILE`]: the native runtime (`STACK_RUNTIME=native`), told by
-    /// [`MARKER_ARG`].
-    Stack,
-}
-
-impl MarkerFile {
-    /// The file's name in the data directory.
-    pub fn name(self) -> &'static str {
-        match self {
-            MarkerFile::Legacy => VERSION_FILE,
-            MarkerFile::Stack => STACK_VERSION_FILE,
-        }
-    }
-}
 
 /// The version recorded in the data directory `dir`, read from [`STACK_VERSION_FILE`] and
 /// [`VERSION_FILE`] (never written here): `None` when neither is there. Both there must agree,
@@ -1775,9 +1752,10 @@ extern "C" fn on_signal(signal: libc::c_int) {
 /// How long the supervisor may run services without publishing their record before it stops
 /// them: nothing may run that no record names.
 const PUBLISH_BOUND: Duration = Duration::from_secs(5);
-/// How long shutdown waits for service log pumps and writers to flush after every service has
-/// exited; bounded so an escaped descendant holding stdout open cannot hang shutdown.
-const LOG_DRAIN_BOUND: Duration = Duration::from_millis(500);
+/// How long shutdown waits, in all, for the service log writers to finish after every service
+/// has exited: comfortably above the slowest single write (the debug-build delay hook tests use),
+/// and bounded so an escaped descendant holding stdout open cannot hang shutdown.
+const LOG_DRAIN_BOUND: Duration = Duration::from_secs(2);
 /// Readiness is checked this often at first, then less often (up to [`READY_INTERVAL_MAX`]) for
 /// a service still not ready after [`READY_PATIENCE`].
 const READY_INTERVAL: Duration = Duration::from_millis(10);
@@ -1824,15 +1802,17 @@ fn take_leases(store: Option<&Path>, targets: &[crate::runtime::store::LeaseTarg
 
 /// Leases `s`'s store entries in `store` ([`take_leases`]), then spawns it: a lease that cannot
 /// be taken starts nothing, and a spawn that fails drops the leases.
-fn launch(name: &str, s: &ServiceSpec, log: LogSender, store: Option<&Path>) -> std::result::Result<(Proc, Vec<crate::runtime::store::Lease>), String> {
+fn launch(name: &str, s: &ServiceSpec, log: LogSender, store: Option<&Path>) -> std::result::Result<(Proc, std::sync::mpsc::Receiver<()>, Vec<crate::runtime::store::Lease>), String> {
     let leases = take_leases(store, &s.store_leases)?;
-    let process = spawn_service(name, s, log).map_err(|e| e.to_string())?;
-    Ok((process, leases))
+    let (process, output) = spawn_service(name, s, log).map_err(|e| e.to_string())?;
+    Ok((process, output, leases))
 }
 
 /// One service process the supervisor runs.
 struct Live {
     process: Proc,
+    /// Told once its log holds all of its output.
+    output: std::sync::mpsc::Receiver<()>,
     status: &'static str,
     port: u16,
     data_dir: Option<PathBuf>,
@@ -1952,6 +1932,8 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
     let mut unpublished: Option<Instant> = None;
     let mut forced = false;
     let mut first = true;
+    // The deadline for the output of what a stop in progress reaps (see the exits below).
+    let mut stop_output_until: Option<Instant> = None;
     loop {
         let woken = drain(wake_read) || first;
         first = false;
@@ -1971,9 +1953,33 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
         // Exits first, so a stop or start below sees them. A leader that exited is killed with
         // its group while it is still unreaped, and only then reaped.
         let exited: Vec<String> = live.iter().filter(|(_, l)| has_exited(l.process.pid)).map(|(n, _)| n.clone()).collect();
-        for name in exited {
-            let l = live.shift_remove(&name).expect("listed");
-            let how = finish(l.process.pid);
+        // A service's output is in its log before its exit is in the state, so whoever reads the
+        // exit reads why with it (why it failed to start, what it said when asked to stop).
+        // Reaping kills its group, so its output is closed unless a process of another session
+        // holds it. Every exit of this pass is reaped first, then all their output is waited for
+        // against one deadline: each whose output ended by then is complete, and one held open
+        // costs the others nothing. While anything is being stopped (a shutdown included) that
+        // deadline is the stop's own, set at its first exit, so a stop is held up by at most
+        // [`OUTPUT_WRITTEN_WAIT`] in all, however many services it stops.
+        let stopping = shutting || live.values().any(|l| l.stopping.is_some());
+        if !stopping {
+            stop_output_until = None;
+        }
+        let reaped: Vec<(String, Live, String)> = exited
+            .into_iter()
+            .map(|name| {
+                let l = live.shift_remove(&name).expect("listed");
+                let how = finish(l.process.pid);
+                (name, l, how)
+            })
+            .collect();
+        if !reaped.is_empty() {
+            let until = if stopping { *stop_output_until.get_or_insert(now + OUTPUT_WRITTEN_WAIT) } else { now + OUTPUT_WRITTEN_WAIT };
+            for (_, l, _) in &reaped {
+                let _ = l.output.recv_timeout(until.saturating_duration_since(Instant::now()));
+            }
+        }
+        for (name, l, how) in reaped {
             let was_stopping = l.stopping.is_some();
             orphan_probes.extend(l.probe.map(|(pid, _)| pid));
             let retries = spec.services.get(&name).map_or(0, |s| s.retries);
@@ -2056,12 +2062,13 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
                 started_seq.insert(name.clone(), s.start_seq);
                 let started_at_ms = now_ms();
                 match launch(name, s, writers.sender(dir, name), store.as_deref()) {
-                    Ok((process, leases)) => {
+                    Ok((process, output, leases)) => {
                         stopped.shift_remove(name);
                         live.insert(
                             name.clone(),
                             Live {
                                 process,
+                                output,
                                 status: if s.ready == Ready::Spawned { "running" } else { "starting" },
                                 port: s.port,
                                 data_dir: s.data_dir.clone(),
@@ -2370,7 +2377,9 @@ fn output_pipe() -> std::io::Result<(fs::File, fs::File)> {
     Ok(unsafe { (fs::File::from_raw_fd(fds[0]), fs::File::from_raw_fd(fds[1])) })
 }
 
-fn spawn_service(name: &str, s: &ServiceSpec, log: LogSender) -> std::io::Result<Proc> {
+/// Spawn `s`, its output pumped to `log`. Returns the process and what is told once the log
+/// holds all of its output (see [`OUTPUT_WRITTEN_WAIT`]).
+fn spawn_service(name: &str, s: &ServiceSpec, log: LogSender) -> std::io::Result<(Proc, std::sync::mpsc::Receiver<()>)> {
     use std::os::unix::process::CommandExt;
     let (program, args) = s.argv.split_first().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no command"))?;
     // Looked up on the service's PATH, not the supervisor's (which is empty).
@@ -2404,8 +2413,9 @@ fn spawn_service(name: &str, s: &ServiceSpec, log: LogSender) -> std::io::Result
     drop(child);
     let process = Proc::observe(pid).unwrap_or(Proc { pid, started: 0, boot: procinfo::boot_id() });
     let _ = name;
-    std::thread::spawn(move || pump(reader, log));
-    Ok(process)
+    let (written, output) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || pump(reader, log, Some(written)));
+    Ok((process, output))
 }
 
 /// Bytes of records one service's log queue holds at most; past it a pump waits (up to
@@ -2418,12 +2428,40 @@ const LOG_RECORD_BYTES: usize = 64 * 1024;
 /// service's own writes block meanwhile (its pipe fills), as they would on a slow terminal.
 const LOG_PUMP_WAIT: Duration = Duration::from_secs(1);
 
-/// One item of a [`LogQueue`]: a record, or how many records were dropped at that point.
+/// One item of a [`LogQueue`]: a record, how many records were dropped at that point, or a
+/// process's end of output, acknowledged once everything queued before it is in the log.
 #[derive(Debug, PartialEq, Eq)]
 enum Queued {
     Record(Vec<u8>),
     Dropped { records: u64, bytes: u64 },
+    Written(Written),
 }
+
+/// Told when the log holds every record a process's output queued (see [`pump`]).
+struct Written(std::sync::mpsc::SyncSender<()>);
+
+impl std::fmt::Debug for Written {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Written")
+    }
+}
+
+/// Any two are alike: a marker carries no record, only whom to tell.
+impl PartialEq for Written {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Written {}
+
+/// How long the supervisor waits, once service processes are reaped, for the log to hold their
+/// output before it records how they ended: once for all reaped together, and once for a whole
+/// stop (see [`supervise`]). A command that
+/// finds the exit recorded then reads the output with it (`stack up`'s report of a service that
+/// exited at once). Bounded, because a process the service started in a session of its own can
+/// keep the output open.
+const OUTPUT_WRITTEN_WAIT: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
 struct QueueState {
@@ -2540,6 +2578,14 @@ impl LogSender {
     fn send(&self, record: Vec<u8>, wait: Duration) -> bool {
         self.0.push(record, wait)
     }
+
+    /// Queue a marker the writer acknowledges through `done` once everything queued before it
+    /// is in the log. Never waits and is never dropped: it holds no bytes.
+    fn written(&self, done: std::sync::mpsc::SyncSender<()>) {
+        let mut state = self.0.lock();
+        state.items.push_back(Queued::Written(Written(done)));
+        self.0.work.notify_one();
+    }
 }
 
 /// One writer per service log, for the supervisor's life: every process of the service (old
@@ -2607,15 +2653,20 @@ impl LogWriters {
 /// read (Unix ms) and a space. A line longer than [`LOG_RECORD_BYTES`] becomes several records,
 /// and output that ends without a newline (the process exited mid-line) is completed with one,
 /// so the log holds only whole records. Ends when every process of the service closed its
-/// output.
-fn pump(reader: fs::File, log: LogSender) {
+/// output; `written` is then told once the log holds all of it.
+fn pump(reader: fs::File, log: LogSender, written: Option<std::sync::mpsc::SyncSender<()>>) {
     let mut reader = std::io::BufReader::with_capacity(LOG_RECORD_BYTES, reader);
     let mut line = Vec::new();
     let mut dropping = false;
     loop {
         line.clear();
         match reader.by_ref().take(LOG_RECORD_BYTES as u64).read_until(b'\n', &mut line) {
-            Ok(0) | Err(_) => return,
+            Ok(0) | Err(_) => {
+                if let Some(done) = written {
+                    log.written(done);
+                }
+                return;
+            }
             Ok(_) => {}
         }
         if line.last() != Some(&b'\n') {
@@ -2728,6 +2779,18 @@ impl LogOut {
 /// lets it), the cut record is kept and its line ended before anything else is written, so the
 /// dropped-output note after it is always a record of its own; that cut record is then the only
 /// one in the log not as it was read.
+/// Debug builds only: `STACK_TEST_LOG_WRITE_DELAY_MS` in the supervisor's environment delays
+/// every record its log writers write, so a test can show what a reader finds while output is
+/// still on its way. Stack never sets it (it starts its supervisor with a cleared environment).
+#[cfg(debug_assertions)]
+fn test_write_delay() {
+    static DELAY: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    let delay = DELAY.get_or_init(|| std::env::var("STACK_TEST_LOG_WRITE_DELAY_MS").ok().and_then(|v| v.parse().ok()).map(Duration::from_millis));
+    if let Some(delay) = delay {
+        std::thread::sleep(*delay);
+    }
+}
+
 fn write_log(queue: &LogQueue, dir: &Path, service: &str) {
     let open = || LogOut::open(dir, service).ok();
     let mut log = open();
@@ -2740,7 +2803,15 @@ fn write_log(queue: &LogQueue, dir: &Path, service: &str) {
                 lost = (lost.0 + records, lost.1 + bytes);
                 continue;
             }
+            Queued::Written(Written(done)) => {
+                // Everything before it was appended above (or counted lost, and noted with the
+                // next record).
+                let _ = done.try_send(());
+                continue;
+            }
         };
+        #[cfg(debug_assertions)]
+        test_write_delay();
         if log.is_none() {
             log = open();
         }
@@ -2845,7 +2916,7 @@ fn default_secondary(role: &str) -> u16 {
     }
 }
 
-const SPICEDB_KEY: &str = "mise-dev-key";
+const SPICEDB_KEY: &str = "stack-dev-key";
 
 /// The further ports a preset listens on besides its own, by role: each is reserved per
 /// checkout, so two checkouts can run the preset at once and a readiness check reaches the
@@ -3065,25 +3136,15 @@ pub fn parse_major(text: &str) -> Option<String> {
 /// What a fresh data directory of `p` records, `<preset>:<major>`, by the version of the server
 /// on PATH; for the redis preset run by Valkey, `redis:valkey-<major>`, so data Redis wrote is
 /// never taken for Valkey's. A server whose version is not exactly the pinned one is an error
-/// (see [`init_data`]). `file`: [`MarkerFile::Stack`] is the native runtime, whose hint names
-/// no provider command.
-fn preset_marker(p: &Preset, pinned: Option<&str>, file: MarkerFile) -> std::result::Result<String, String> {
+/// (see [`init_data`]).
+fn preset_marker(p: &Preset, pinned: Option<&str>) -> std::result::Result<String, String> {
     let (version, valkey) = server_version(p)?;
     if let Some(pinned) = pinned.filter(|v| parse_version(v).as_deref() == Some(*v)) {
         if version != pinned {
-            return Err(match file {
-                MarkerFile::Legacy => {
-                    let tool = crate::provider::mise::preset_tool(p.name).unwrap_or(p.server);
-                    format!(
-                        "the {} this service found is version {version}, but stack.lock pins {pinned}: no install of {tool} {pinned} is on the stack's PATH, so another release was found. Run `stack install` if it is not installed (`mise where {tool}@{pinned}` says), then `stack up`",
-                        p.server
-                    )
-                }
-                MarkerFile::Stack => format!(
-                    "the {} this service found is version {version}, but stack.lock pins {pinned}: the pinned release is not first on the service's PATH, so another release was found. Run `stack install`, then `stack up`",
-                    p.server
-                ),
-            });
+            return Err(format!(
+                "the {} this service found is version {version}, but stack.lock pins {pinned}: the pinned release is not first on the service's PATH, so another release was found. Run `stack install`, then `stack up`",
+                p.server
+            ));
         }
     }
     Ok(marker_for(p.name, &version, valkey))
@@ -3118,9 +3179,10 @@ fn written_by_redis(data_dir: &Path, stored: &str, marker: &str) -> Option<Strin
 /// it is. A server whose version is not exactly the pinned one (the pinned release's install
 /// was not found on the service's PATH, so another release was) initialises and opens nothing.
 /// The version is read from either marker file ([`read_version_marker`]) and a fresh one written
-/// to `file`'s. Redis data refused by Valkey (see [`written_by_redis`]) is left as it is.
-pub fn init_data(p: &Preset, data_dir: &Path, pinned: Option<&str>, templates: Option<&Path>, file: MarkerFile) -> std::result::Result<(), String> {
-    let marker = preset_marker(p, pinned, file)?;
+/// to [`STACK_VERSION_FILE`]. Redis data refused by Valkey (see [`written_by_redis`]) is left as
+/// it is.
+pub fn init_data(p: &Preset, data_dir: &Path, pinned: Option<&str>, templates: Option<&Path>) -> std::result::Result<(), String> {
+    let marker = preset_marker(p, pinned)?;
     let fresh = match fs::read_dir(data_dir) {
         Ok(mut entries) => entries.next().is_none(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
@@ -3140,12 +3202,12 @@ pub fn init_data(p: &Preset, data_dir: &Path, pinned: Option<&str>, templates: O
     if p.name != "postgres" {
         use std::os::unix::fs::DirBuilderExt;
         fs::DirBuilder::new().recursive(true).mode(0o700).create(data_dir).map_err(|e| format!("cannot create {}: {e}", data_dir.display()))?;
-        return fs::write(data_dir.join(file.name()), &marker).map_err(|e| format!("cannot write {}: {e}", data_dir.display()));
+        return fs::write(data_dir.join(STACK_VERSION_FILE), &marker).map_err(|e| format!("cannot write {}: {e}", data_dir.display()));
     }
     let staging = tempfile::Builder::new().prefix(".stack-init-").tempdir_in(parent).map_err(|e| format!("cannot create a directory in {}: {e}", parent.display()))?;
     let target = staging.path().join("data");
     let env = crate::pgtemplate::process_env();
-    for note in crate::pgtemplate::make(templates, &marker, file, &target, &env)? {
+    for note in crate::pgtemplate::make(templates, &marker, &target, &env)? {
         eprintln!("stack: {note}");
     }
     if data_dir.exists() {
@@ -3174,11 +3236,10 @@ pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
     let mut secondary = Secondary::new();
     let mut templates = None;
     let mut warm = None;
-    let mut file = MarkerFile::Legacy;
     let mut bin = None;
     for arg in rest.iter().skip(1) {
+        // TEMPORARY: accepted and ignored until 0.3.0, for a supervisor spec Stack 0.1.x wrote.
         if arg == MARKER_ARG {
-            file = MarkerFile::Stack;
             continue;
         }
         if let Some(dir) = arg.to_str().and_then(|a| a.strip_prefix(BIN_ARG)) {
@@ -3226,10 +3287,10 @@ pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
         },
     };
     if let Some((budget, parent)) = warm {
-        return warm_template(&p, pinned, templates.as_deref(), file, budget, parent);
+        return warm_template(&p, pinned, templates.as_deref(), budget, parent);
     }
     let dir = PathBuf::from(data_dir);
-    if let Err(e) = init_data(&p, &dir, pinned, templates.as_deref(), file) {
+    if let Err(e) = init_data(&p, &dir, pinned, templates.as_deref()) {
         eprintln!("stack: {e}");
         return 1;
     }
@@ -3240,7 +3301,7 @@ pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
 
 /// How `stack __preset` is told where Postgres templates are kept (see [`crate::pgtemplate`]).
 pub const TEMPLATES_ARG: &str = "templates=";
-/// Appended to a preset's argv by the native runtime ([`preset_argv_marked`] with `bin`): the
+/// Appended to a preset's argv ([`preset_argv`] with `bin`): the
 /// absolute `bin` directory of the store entry the service runs, which the preset's programs
 /// are run from and nowhere else (see [`from_entry`]).
 pub const BIN_ARG: &str = "bin=";
@@ -3288,10 +3349,10 @@ fn from_entry(p: Preset, bin: &Path, path: Option<&std::ffi::OsStr>) -> std::res
     let server: &'static str = Box::leak(bin.join(p.server).to_string_lossy().into_owned().into_boxed_str());
     Ok(Preset { server, ..p })
 }
-/// Appended to a preset's argv by the native runtime ([`preset_argv_marked`] with
-/// [`MarkerFile::Stack`]): a fresh data directory records its version in
-/// [`STACK_VERSION_FILE`], and a Postgres template is keyed and built for that file. Removed at
-/// the cutover, when that file is the only one written.
+// TEMPORARY: removed in 0.3.0, once no supervisor spec Stack 0.1.x wrote can still be run.
+/// What Stack 0.1.x appended to a preset's argv on its native runtime, when a fresh data
+/// directory could record its version in either file. [`STACK_VERSION_FILE`] is now the only
+/// one written: the argument is accepted and ignored, and never written.
 pub const MARKER_ARG: &str = "marker=stack";
 /// Appended to a Postgres service's [`preset_argv`] (`stack install`) as `warm=<ms>,<pid>`: a
 /// budget in milliseconds and the pid of the install that runs it. Build the template the
@@ -3327,7 +3388,7 @@ fn parse_warm(value: &str) -> std::result::Result<(Duration, libc::pid_t), Strin
 }
 
 /// `stack __preset postgres ... warm=<ms>,<pid>`: see [`WARM_ARG`].
-fn warm_template(p: &Preset, pinned: Option<&str>, templates: Option<&Path>, file: MarkerFile, budget: Duration, parent: libc::pid_t) -> i32 {
+fn warm_template(p: &Preset, pinned: Option<&str>, templates: Option<&Path>, budget: Duration, parent: libc::pid_t) -> i32 {
     let Some(templates) = templates.filter(|_| p.name == "postgres") else {
         eprintln!("stack: {WARM_ARG} builds a Postgres template and needs {TEMPLATES_ARG}<dir>");
         return 2;
@@ -3352,9 +3413,9 @@ fn warm_template(p: &Preset, pinned: Option<&str>, templates: Option<&Path>, fil
     let env = crate::pgtemplate::process_env();
     // A version probe its deadline or its parent's exit killed is said as stopped, whatever it
     // wrote first: a version it printed before it hung is no reason to go on past the budget.
-    let marker = preset_marker(p, pinned, file);
+    let marker = preset_marker(p, pinned);
     let marker = crate::pgtemplate::stopped().map_or(marker, Err);
-    match marker.and_then(|marker| crate::pgtemplate::warm(templates, &marker, file, &env)) {
+    match marker.and_then(|marker| crate::pgtemplate::warm(templates, &marker, &env)) {
         Ok(warmed) => {
             println!("{}", serde_json::to_string(&warmed).expect("the outcome serializes"));
             0
@@ -3367,16 +3428,9 @@ fn warm_template(p: &Preset, pinned: Option<&str>, templates: Option<&Path>, fil
 }
 
 /// The argv the supervisor runs for a preset service. `templates`: where Stack keeps Postgres
-/// templates, passed to a Postgres service.
-pub fn preset_argv(preset: &str, data_dir: &Path, port: u16, pinned: Option<&str>, secondary: &Secondary, templates: Option<&Path>) -> Result<Vec<String>> {
-    preset_argv_marked(preset, data_dir, port, pinned, secondary, templates, MarkerFile::Legacy, None)
-}
-
-/// [`preset_argv`], recording a fresh data directory's version in `file`'s marker
-/// ([`MARKER_ARG`] for [`MarkerFile::Stack`]), and running the preset's programs from the store
-/// entry directory `bin` only ([`BIN_ARG`]) when given.
-#[allow(clippy::too_many_arguments)]
-pub fn preset_argv_marked(preset: &str, data_dir: &Path, port: u16, pinned: Option<&str>, secondary: &Secondary, templates: Option<&Path>, file: MarkerFile, bin: Option<&Path>) -> Result<Vec<String>> {
+/// templates, passed to a Postgres service; `bin`: the store entry directory the preset's
+/// programs are run from, and only from ([`BIN_ARG`]), when given.
+pub fn preset_argv(preset: &str, data_dir: &Path, port: u16, pinned: Option<&str>, secondary: &Secondary, templates: Option<&Path>, bin: Option<&Path>) -> Result<Vec<String>> {
     let exe = std::env::current_exe().map_err(|e| StackError::new("start_failed", format!("cannot find the stack executable: {e}")))?;
     let mut argv = vec![exe.to_string_lossy().into_owned(), PRESET.into(), preset.into(), data_dir.to_string_lossy().into_owned(), port.to_string()];
     argv.push(pinned.unwrap_or("-").to_string());
@@ -3384,30 +3438,10 @@ pub fn preset_argv_marked(preset: &str, data_dir: &Path, port: u16, pinned: Opti
     if let Some(dir) = templates.filter(|_| preset == "postgres") {
         argv.push(format!("{TEMPLATES_ARG}{}", dir.display()));
     }
-    if file == MarkerFile::Stack {
-        argv.push(MARKER_ARG.into());
-    }
     if let Some(bin) = bin {
         argv.push(format!("{BIN_ARG}{}", bin.display()));
     }
     Ok(argv)
-}
-
-/// `path` (a PATH value) with the directories of `tool`'s pinned `version` first and those of
-/// its other versions left out, so a service runs its own pin's server (and `initdb`) when the
-/// stack installs several releases of one preset. mise installs each release under
-/// `.../installs/<tool>/<version>/`. Unchanged when no directory of the pin is on it.
-pub fn pinned_path(path: &str, tool: &str, version: &str) -> String {
-    let release = |dir: &Path| -> Option<String> {
-        let parts: Vec<&std::ffi::OsStr> = dir.iter().collect();
-        parts.windows(3).find(|w| w[0] == "installs" && w[1] == tool).map(|w| w[2].to_string_lossy().into_owned())
-    };
-    let dirs: Vec<PathBuf> = std::env::split_paths(path).collect();
-    if !dirs.iter().any(|d| release(d).as_deref() == Some(version)) {
-        return path.to_string();
-    }
-    let (mine, rest): (Vec<PathBuf>, Vec<PathBuf>) = dirs.into_iter().filter(|d| release(d).is_none_or(|v| v == version)).partition(|d| release(d).is_some());
-    std::env::join_paths(mine.into_iter().chain(rest)).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| path.to_string())
 }
 
 // ---- data directories ----------------------------------------------------------------------
@@ -4049,15 +4083,6 @@ mod tests {
     }
 
     #[test]
-    fn each_service_runs_its_own_pin_when_several_releases_are_installed() {
-        let path = "/m/installs/postgres/17.6/bin:/m/installs/postgres/18.1/bin:/m/installs/redis/8.2.1/bin:/usr/bin";
-        assert_eq!(pinned_path(path, "postgres", "18.1"), "/m/installs/postgres/18.1/bin:/m/installs/redis/8.2.1/bin:/usr/bin");
-        assert_eq!(pinned_path(path, "postgres", "17.6"), "/m/installs/postgres/17.6/bin:/m/installs/redis/8.2.1/bin:/usr/bin");
-        // A pin with no install on PATH leaves it as it is (the server's version check refuses).
-        assert_eq!(pinned_path(path, "postgres", "16.4"), path);
-    }
-
-    #[test]
     fn a_preset_helper_without_an_execute_bit_is_refused() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
@@ -4111,21 +4136,22 @@ mod tests {
         let p = Preset { name: "nats", server: "placeholder", stop_signal: libc::SIGTERM, keeps_data: true };
         let p = Preset { server: Box::leak(script.to_string_lossy().into_owned().into_boxed_str()), ..p };
         let data = root.path().join("data/nats");
-        let e = init_data(&p, &data, Some("3.0.1"), None, MarkerFile::Legacy).unwrap_err();
-        assert!(e.contains("is version 2.15.3, but stack.lock pins 3.0.1") && e.contains("mise where nats-server@3.0.1"), "{e}");
+        let e = init_data(&p, &data, Some("3.0.1"), None).unwrap_err();
+        assert!(e.contains("is version 2.15.3, but stack.lock pins 3.0.1") && !e.contains("mise"), "{e}");
         // The same major, another release: refused too.
-        let e = init_data(&p, &data, Some("2.15.4"), None, MarkerFile::Legacy).unwrap_err();
+        let e = init_data(&p, &data, Some("2.15.4"), None).unwrap_err();
         assert!(e.contains("is version 2.15.3, but stack.lock pins 2.15.4"), "{e}");
         assert!(!data.exists(), "nothing initialised by the wrong server");
-        init_data(&p, &data, Some("2.15.3"), None, MarkerFile::Legacy).unwrap();
-        assert_eq!(fs::read_to_string(data.join(VERSION_FILE)).unwrap(), "nats:2");
-        init_data(&p, &data, None, None, MarkerFile::Legacy).unwrap();
-        fs::write(data.join(VERSION_FILE), "nats:1").unwrap();
-        let e = init_data(&p, &data, None, None, MarkerFile::Legacy).unwrap_err();
+        init_data(&p, &data, Some("2.15.3"), None).unwrap();
+        assert_eq!(fs::read_to_string(data.join(STACK_VERSION_FILE)).unwrap(), "nats:2");
+        assert!(!data.join(VERSION_FILE).exists(), "the old provider's marker is no longer written");
+        init_data(&p, &data, None, None).unwrap();
+        fs::write(data.join(STACK_VERSION_FILE), "nats:1").unwrap();
+        let e = init_data(&p, &data, None, None).unwrap_err();
         assert!(e.contains("incompatible nats data") && e.contains("stored nats:1, current nats:2"), "{e}");
-        fs::remove_file(data.join(VERSION_FILE)).unwrap();
+        fs::remove_file(data.join(STACK_VERSION_FILE)).unwrap();
         fs::write(data.join("x"), "").unwrap();
-        assert!(init_data(&p, &data, None, None, MarkerFile::Legacy).unwrap_err().contains("not initialized completely"));
+        assert!(init_data(&p, &data, None, None).unwrap_err().contains("not initialized completely"));
     }
 
     /// The preset `name` with a "server" that prints `version_output`, in `dir`.
@@ -4149,7 +4175,7 @@ mod tests {
     }
 
     #[test]
-    fn valkey_marks_redis_data_as_its_own_and_the_native_runtime_writes_only_the_stack_marker() {
+    fn valkey_marks_redis_data_as_its_own_and_only_the_stack_marker_is_written() {
         assert_eq!(marker_for("redis", "8.1.12", true), "redis:valkey-8");
         assert_eq!(marker_for("redis", "8.2.1", false), "redis:8");
         assert_eq!(marker_for("postgres", "17.12", false), "postgres:17");
@@ -4158,22 +4184,20 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let p = fake_server(&root.path().join("bin"), "redis", "redis-server", "Valkey server v=8.1.12 sha=00000000:0 malloc=libc bits=64 build=0");
         let data = root.path().join("data/cache");
-        init_data(&p, &data, Some("8.1.12"), None, MarkerFile::Stack).unwrap();
+        init_data(&p, &data, Some("8.1.12"), None).unwrap();
         assert_eq!(contents(&data), vec![(STACK_VERSION_FILE.to_string(), b"redis:valkey-8".to_vec())], "the stack marker alone");
-        // Opened again by either runtime: the same data.
-        init_data(&p, &data, None, None, MarkerFile::Stack).unwrap();
-        init_data(&p, &data, None, None, MarkerFile::Legacy).unwrap();
+        // Opened again: the same data.
+        init_data(&p, &data, None, None).unwrap();
         assert_eq!(read_version_marker(&data), Ok(Some("redis:valkey-8".into())));
 
-        // A pin the server is not: the native hint names no provider command.
-        let e = init_data(&p, &root.path().join("data/other"), Some("8.1.13"), None, MarkerFile::Stack).unwrap_err();
+        // A pin the server is not: the hint names no provider command.
+        let e = init_data(&p, &root.path().join("data/other"), Some("8.1.13"), None).unwrap_err();
         assert!(e.contains("is version 8.1.12, but stack.lock pins 8.1.13") && e.contains("Run `stack install`, then `stack up`") && !e.contains(" where "), "{e}");
         assert!(!root.path().join("data/other").exists());
 
-        let argv = |file| preset_argv_marked("redis", &data, 6379, Some("8.1.12"), &Secondary::new(), None, file, None).unwrap();
-        assert_eq!(argv(MarkerFile::Stack).last().map(String::as_str), Some(MARKER_ARG));
-        assert!(!argv(MarkerFile::Legacy).iter().any(|a| a.starts_with("marker=")), "the default path's argv is unchanged");
-        assert_eq!(argv(MarkerFile::Legacy), preset_argv("redis", &data, 6379, Some("8.1.12"), &Secondary::new(), None).unwrap());
+        // The argv names no marker: there is one marker file, and 0.1.x's argument is no longer written.
+        let argv = preset_argv("redis", &data, 6379, Some("8.1.12"), &Secondary::new(), None, None).unwrap();
+        assert!(!argv.iter().any(|a| a.starts_with("marker=")), "{argv:?}");
         // Any other marker argument is a usage error, before a data directory is touched.
         let args: Vec<std::ffi::OsString> = ["redis", "/nonexistent/data", "6379", "-", "marker=other"].iter().map(Into::into).collect();
         assert_eq!(main_preset(&args), 2);
@@ -4190,21 +4214,18 @@ mod tests {
             fs::write(data.join(VERSION_FILE), stored).unwrap();
             fs::write(data.join("dump.rdb"), b"REDIS0012").unwrap();
             let before = contents(&data);
-            for file in [MarkerFile::Stack, MarkerFile::Legacy] {
-                let e = init_data(&valkey, &data, Some("8.1.12"), None, file).unwrap_err();
-                assert!(e.contains(&format!("written by Redis {}", &stored[6..])) && e.contains(&format!("stored {stored}")), "{e}");
-                assert!(e.contains("Your data has not been changed") && e.contains("`stack down --purge`, then `stack up`"), "{e}");
-                assert!(e.contains("BGREWRITEAOF") && e.contains("redis:valkey-8"), "the manual conversion, in a sentence: {e}");
-                assert!(!e.contains("migrate-redis"), "{e}");
-                assert_eq!(contents(&data), before, "nothing converted, moved, written or deleted");
-            }
+            let e = init_data(&valkey, &data, Some("8.1.12"), None).unwrap_err();
+            assert!(e.contains(&format!("written by Redis {}", &stored[6..])) && e.contains(&format!("stored {stored}")), "{e}");
+            assert!(e.contains("Your data has not been changed") && e.contains("`stack down --purge`, then `stack up`"), "{e}");
+            assert!(e.contains("BGREWRITEAOF") && e.contains("redis:valkey-8"), "the manual conversion, in a sentence: {e}");
+            assert!(!e.contains("migrate-redis"), "{e}");
+            assert_eq!(contents(&data), before, "nothing converted, moved, written or deleted");
         }
-        // Real Redis on the default path opens its own data as before, and refuses Valkey's.
+        // A real Redis server (not one Stack installs) refuses Valkey's data.
         let redis = fake_server(&root.path().join("redis-bin"), "redis", "redis-server", "Redis server v=8.2.1 sha=00000000:0");
-        init_data(&redis, &root.path().join("data/redis:8"), None, None, MarkerFile::Legacy).unwrap();
         let theirs = root.path().join("data/valkey");
-        init_data(&valkey, &theirs, None, None, MarkerFile::Stack).unwrap();
-        let e = init_data(&redis, &theirs, None, None, MarkerFile::Legacy).unwrap_err();
+        init_data(&valkey, &theirs, None, None).unwrap();
+        let e = init_data(&redis, &theirs, None, None).unwrap_err();
         assert!(e.contains("incompatible redis data") && e.contains("stored redis:valkey-8, current redis:8"), "{e}");
     }
 
@@ -4214,31 +4235,28 @@ mod tests {
         let p = fake_server(&root.path().join("bin"), "nats", "nats-server", "nats-server: v2.15.3");
         let data = root.path().join("data/bus");
         assert_eq!(read_version_marker(&data), Ok(None));
-        // Data the default path initialised: reused by the native runtime as it is.
+        // Data an older Stack initialised under the old provider's marker: reused as it is.
         fs::create_dir_all(&data).unwrap();
         fs::write(data.join(VERSION_FILE), "nats:2\n").unwrap();
-        init_data(&p, &data, None, None, MarkerFile::Stack).unwrap();
+        init_data(&p, &data, None, None).unwrap();
         assert_eq!(contents(&data), vec![(VERSION_FILE.to_string(), b"nats:2\n".to_vec())], "no marker added, the old one untouched");
         // Both, agreeing: read as one.
         fs::write(data.join(STACK_VERSION_FILE), "nats:2").unwrap();
-        init_data(&p, &data, None, None, MarkerFile::Stack).unwrap();
-        init_data(&p, &data, None, None, MarkerFile::Legacy).unwrap();
-        // Disagreeing: refused by either runtime, both kept.
+        init_data(&p, &data, None, None).unwrap();
+        // Disagreeing: refused, both kept.
         fs::write(data.join(STACK_VERSION_FILE), "nats:3").unwrap();
         let before = contents(&data);
-        for file in [MarkerFile::Stack, MarkerFile::Legacy] {
-            let e = init_data(&p, &data, None, None, file).unwrap_err();
-            assert!(e.contains("conflicting version markers") && e.contains("says nats:3") && e.contains("says nats:2"), "{e}");
-        }
+        let e = init_data(&p, &data, None, None).unwrap_err();
+        assert!(e.contains("conflicting version markers") && e.contains("says nats:3") && e.contains("says nats:2"), "{e}");
         assert_eq!(contents(&data), before);
         // The stack marker alone, from an older major: refused as before.
         fs::remove_file(data.join(VERSION_FILE)).unwrap();
-        let e = init_data(&p, &data, None, None, MarkerFile::Stack).unwrap_err();
+        let e = init_data(&p, &data, None, None).unwrap_err();
         assert!(e.contains("stored nats:3, current nats:2"), "{e}");
         // No marker in data that is there: not initialized completely, left alone.
         fs::remove_file(data.join(STACK_VERSION_FILE)).unwrap();
         fs::write(data.join("x"), "").unwrap();
-        assert!(init_data(&p, &data, None, None, MarkerFile::Stack).unwrap_err().contains("not initialized completely"));
+        assert!(init_data(&p, &data, None, None).unwrap_err().contains("not initialized completely"));
         assert_eq!(contents(&data), vec![("x".to_string(), Vec::new())]);
     }
 
@@ -4353,7 +4371,7 @@ mod tests {
         assert!(!started.exists(), "no process was spawned");
 
         // Leased before it runs, held while it runs, released once it is reaped and dropped.
-        let (process, leases) = launch("web", &spec(vec![target.clone()]), writers.sender(&logs, "web"), Some(&store)).unwrap();
+        let (process, _output, leases) = launch("web", &spec(vec![target.clone()]), writers.sender(&logs, "web"), Some(&store)).unwrap();
         assert_eq!(leases.len(), 1);
         assert!(leased(&target), "a collection cannot take the lease while the service runs");
         signal_group(process.pid, libc::SIGKILL);
@@ -4367,9 +4385,8 @@ mod tests {
         drop(leases);
         assert!(released(&target));
 
-        // A spec without leases (the default path) starts as before, and one from an older Stack
-        // reads with none.
-        let (process, leases) = launch("web", &spec(Vec::new()), writers.sender(&logs, "web"), Some(&store)).unwrap();
+        // A spec without leases starts as before, and one from an older Stack reads with none.
+        let (process, _output, leases) = launch("web", &spec(Vec::new()), writers.sender(&logs, "web"), Some(&store)).unwrap();
         assert!(leases.is_empty());
         signal_group(process.pid, libc::SIGKILL);
         while !has_exited(process.pid) {
@@ -4599,12 +4616,41 @@ mod tests {
     }
 
     #[test]
+    fn the_end_of_a_process_output_is_acknowledged_only_once_the_log_holds_it() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("logs")).unwrap();
+        let (reader, mut writer) = output_pipe().unwrap();
+        let q = LogQueue::new(LOG_QUEUE_BYTES);
+        let (written, output) = std::sync::mpsc::sync_channel(1);
+        let pumping = {
+            let s = q.sender();
+            std::thread::spawn(move || pump(reader, s, Some(written)))
+        };
+        writer.write_all(b"why it failed\nlast words").unwrap();
+        drop(writer);
+        pumping.join().unwrap();
+        // Read and queued, but no writer has written it: not acknowledged.
+        assert!(output.recv_timeout(Duration::from_millis(100)).is_err());
+        let log = dir.path().join("logs/web.log");
+        assert!(!log.exists());
+        let writing = {
+            let (q, dir) = (q.clone(), dir.path().to_path_buf());
+            std::thread::spawn(move || write_log(&q, &dir, "web"))
+        };
+        output.recv_timeout(Duration::from_secs(10)).expect("acknowledged once written");
+        let text = fs::read_to_string(&log).unwrap();
+        let bodies: Vec<&str> = text.lines().skip(1).map(|l| l.split_once(' ').unwrap().1).collect();
+        assert_eq!(bodies, ["why it failed", "last words"], "{text}");
+        writing.join().unwrap();
+    }
+
+    #[test]
     fn a_long_line_is_stored_as_bounded_records_and_a_last_partial_line_completed() {
         let (reader, mut writer) = output_pipe().unwrap();
         let q = LogQueue::new(LOG_QUEUE_BYTES);
         let pumping = {
             let s = q.sender();
-            std::thread::spawn(move || pump(reader, s))
+            std::thread::spawn(move || pump(reader, s, None))
         };
         let long = vec![b'a'; LOG_RECORD_BYTES + 10];
         writer.write_all(&long).unwrap();

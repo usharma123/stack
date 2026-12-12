@@ -25,7 +25,7 @@ use crate::hash::sha256_hex;
 use crate::datadirs::{self, Found};
 use crate::init_tasks::{self, DirIdentity, InitState, Marker};
 use crate::project::Report;
-use crate::provider::mise::DaemonStatus;
+use crate::supervisor::DaemonStatus;
 use crate::session::{self, Ctx, UpOptions};
 use crate::state::{now, write_json, FileLock};
 use indexmap::IndexMap;
@@ -1446,6 +1446,14 @@ pub fn recover_restore(state: &Path, root: &Path, stopped: &[String]) -> Result<
         )
         .hint("run `stack down`, then `stack up`"));
     }
+    // Finishing or undoing it writes and removes beside each data directory: never inside the
+    // old provider's state directory, refused as every other writer refuses it.
+    let outcome = format!("the interrupted restore of snapshot '{}' was neither finished nor undone, and nothing was restored", journal.snapshot);
+    for swap in &journal.swaps {
+        for at in [&swap.dir, &swap.target, &swap.fresh, &swap.aside] {
+            session::writable_natively_at(state, root, "snapshot_failed", &swap.service, at, &outcome)?;
+        }
+    }
     if journal.phase == "committed" {
         let kept = commit(state, root, &journal, &[])?;
         return Ok(Some(json!({ "snapshot": journal.snapshot, "interrupted_restore": "completed", "kept": kept })));
@@ -1593,7 +1601,10 @@ fn roll_back(journal: &Journal, path: &Path, cause: StackError, failed: &str) ->
 // ---- operations ---------------------------------------------------------------------------
 
 /// The checkout's locked compile, writing nothing, on the runtime `ctx` selects.
+/// The project as compiled, without writing: refused first, before the lock is read, when the
+/// checkout's session is one under the retired supervisor (see [`session::refuse_retired`]).
 fn compile_readonly(ctx: &Ctx) -> Result<Report> {
+    session::refuse_retired(ctx)?;
     ctx.compile(false)
 }
 
@@ -1995,7 +2006,7 @@ mod tests {
         fn new(names: &[&str], existing: bool) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let base = dir.path().canonicalize().unwrap();
-            let ctx = Ctx { root: base.join("checkout"), cache: base.join("cache"), state: base.join("state"), runtime: crate::runtime::Mode::Default, data: base.join("data") };
+            let ctx = Ctx { root: base.join("checkout"), cache: base.join("cache"), state: base.join("state"), data: base.join("data") };
             fs::create_dir_all(&ctx.root).unwrap();
             let snapshot = base.join("snap");
             for name in names {
