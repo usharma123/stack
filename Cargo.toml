@@ -45,3 +45,8 @@ rustix = { version = "1", features = ["fs"] }
 
 [profile.release]
 strip = true
+
+# macOS can reject a stripped proc-macro dylib with a misaligned LINKEDIT
+# string pool. Keep build tools loadable while still stripping the shipped CLI.
+[profile.release.build-override]
+strip = "none"
