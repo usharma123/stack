@@ -11,6 +11,13 @@ try {
   const cli = path.join(dir, 'bin', 'stack');
   const version = JSON.parse(execFileSync('tar', ['-xOf', tarball, 'package/package.json'], { timeout: 30000, killSignal: 'SIGKILL', encoding: 'utf8' })).version;
   assert.equal(execFileSync(cli, ['--version'], { timeout: 30000, killSignal: 'SIGKILL', encoding: 'utf8' }).trim(), `stack ${version}`);
+  // Exercise the installed symlink and independent native copy without Node on PATH.
+  const standalone = path.join(dir, 'direct copy', 'stack');
+  execFileSync(path.join(dir, 'bin', 'stack-install-native'), [standalone], { timeout: 30000, killSignal: 'SIGKILL' });
+  for (const cmd of [cli, standalone]) {
+    const output = execFileSync(cmd, ['--version'], { env: { PATH: dir, HOME: dir }, timeout: 30000, killSignal: 'SIGKILL', encoding: 'utf8' });
+    assert.equal(output.trim(), `stack ${version}`);
+  }
   assert.match(execFileSync(cli, ['--help'], { timeout: 30000, killSignal: 'SIGKILL', encoding: 'utf8' }), /compile/);
   const project = path.join(dir, 'project with spaces');
   mkdirSync(project);

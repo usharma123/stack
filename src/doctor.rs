@@ -126,13 +126,13 @@ fn written_by(root: &Path) -> Option<String> {
 }
 
 /// Whether `on_path` launches `me`: either the exact same path, or the npm package wrapper
-/// `<pkg>/bin/stack.cjs` launching `<pkg>/binaries/<platform>/stack` in the same package.
+/// `<pkg>/bin/stack` launching `<pkg>/binaries/<platform>/stack` in the same package.
 fn same_install(on_path: &Path, me: Option<&Path>) -> bool {
     let Some(me) = me else { return false };
     if on_path == me {
         return true;
     }
-    if on_path.file_name().and_then(|n| n.to_str()) != Some("stack.cjs") {
+    if !matches!(on_path.file_name().and_then(|n| n.to_str()), Some("stack" | "stack.cjs")) {
         return false;
     }
     let Some(bin_dir) = on_path.parent() else { return false };
@@ -277,13 +277,14 @@ mod tests {
     #[test]
     fn npm_wrapper_matches_its_packaged_binary_only() {
         let pkg = Path::new("/opt/homebrew/lib/node_modules/@ushawarma/stack");
-        let wrapper = pkg.join("bin/stack.cjs");
+        let wrapper = pkg.join("bin/stack");
         let packaged = pkg.join("binaries/darwin-arm64/stack");
         let other = Path::new("/Users/dev/stack/target/release/stack");
         let other_pkg = Path::new("/tmp/other/binaries/darwin-arm64/stack");
 
         assert!(same_install(&packaged, Some(&packaged)));
         assert!(same_install(&wrapper, Some(&packaged)));
+        assert!(same_install(&pkg.join("bin/stack.cjs"), Some(&packaged)));
         assert!(!same_install(&wrapper, Some(other)));
         assert!(!same_install(&wrapper, Some(other_pkg)));
         assert!(!same_install(&wrapper, None));

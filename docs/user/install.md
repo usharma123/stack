@@ -5,10 +5,22 @@ npm install -g @ushawarma/stack
 stack doctor
 ```
 
-The package carries prebuilt binaries for macOS 13+ and Linux (static, any distribution) on
-x64 and arm64, and needs Node.js 22.14+. You also need `git` and `tar` on `PATH` for Git
-bundles. Nothing else: Stack downloads, checks and unpacks every tool and service binary
-itself.
+Use Node.js 22.14+ for the npm install. The package includes native executables for macOS 13+
+and Linux on x64 and arm64. The `stack` launcher uses `sh`, `readlink -f` and `uname` to select
+and run one of them. Each invocation goes straight to that executable without starting Node.
+Git bundles also need `git` and `tar` on `PATH`.
+
+To put a standalone copy on a CI worker or in an agent's private bin directory, run this once
+after installing the package.
+
+```sh
+stack-install-native "$HOME/.local/bin/stack"
+"$HOME/.local/bin/stack" --version
+```
+
+The installer checks the binary against the package's SHA-256 and refuses to overwrite an
+existing path. The copy runs without npm and stays at that version across npm upgrades. For
+an upgrade, install to a new path and switch the worker to it.
 
 Postgres and Redis are the generally available service presets; CockroachDB, NATS and SpiceDB
 are experimental, and services listen on loopback without authentication. See
@@ -22,7 +34,7 @@ read-only before any command can use it. An entry is keyed by everything that sh
 version, platform and the exact artifacts), so two checkouts pinning the same release share one
 entry and different pins never collide. There is no setup step: `stack setup` without
 `--gc-agent` only says so. `stack doctor` checks the machine and, inside a project, that it
-compiles and that a pinned fnox is installed intact.
+compiles, that the detected tool and service requirements match, and that a pinned fnox is installed intact.
 
 ### Platforms for services
 

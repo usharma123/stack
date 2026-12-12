@@ -16,8 +16,9 @@ before giving a command their addresses.
 npm install -g @ushawarma/stack
 ```
 
-Needs Node.js 22.14+, on macOS 13+ or Linux (x64 or arm64), and nothing else to install. The
-Postgres and Redis presets run Stack's own builds for macOS arm64 and Linux x64 or arm64 (glibc
+Install with Node.js 22.14+ on macOS 13+ or Linux (x64 or arm64). Stack runs without Node
+after installation. For a standalone executable, see the [install guide](https://github.com/usharma123/stack/blob/main/docs/user/install.md).
+The Postgres and Redis presets run Stack's own builds for macOS arm64 and Linux x64 or arm64 (glibc
 2.28 or newer). Upgrading from 0.1? See the [0.2.0 release notes](https://github.com/usharma123/stack/blob/main/docs/releases/v0.2.0.md).
 
 ## Quick start

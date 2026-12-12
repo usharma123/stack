@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, copyFileSync, rmSync, readFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, copyFileSync, rmSync, readFileSync, symlinkSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -60,5 +60,47 @@ try {
     const info = JSON.parse(readFileSync(path.join(dir, 'npm', 'build-info.json')));
     assert.deepEqual(Object.keys(info.hashes), platforms);
     assert.equal(info.commit, commit);
+  });
+  const platform = `${process.platform}-${process.arch}`;
+  const binary = path.join(dir, 'npm/binaries', platform, 'stack');
+  const bin = path.join(dir, 'npm/bin');
+  mkdirSync(bin);
+  const install = path.join(bin, 'install-native.cjs');
+  copyFileSync('npm/bin/install-native.cjs', install);
+  await test('direct installation verifies the packaged bytes and never overwrites a destination', () => {
+    const dest = path.join(dir, 'local bin', 'stack');
+    const run = () => spawnSync(process.execPath, [install, dest], fixture);
+    const bytes = readFileSync(binary);
+    writeFileSync(binary, 'corrupt');
+    assert.match(run().stderr, /checksum mismatch/);
+    assert.equal(existsSync(dest), false);
+    writeFileSync(binary, bytes);
+    assert.equal(run().status, 0);
+    assert.deepEqual(readFileSync(dest), bytes);
+    writeFileSync(dest, 'keep');
+    assert.match(run().stderr, /already exists/);
+    assert.equal(readFileSync(dest, 'utf8'), 'keep');
+    rmSync(dest);
+    const missing = path.join(dir, 'missing');
+    symlinkSync(missing, dest);
+    assert.match(run().stderr, /already exists/);
+    assert.equal(existsSync(missing), false);
+  });
+  await test('the npm launcher execs the native process through symlinks without Node on PATH', () => {
+    copyFileSync('npm/bin/stack', path.join(bin, 'stack'));
+    const link = path.join(dir, 'stack with spaces');
+    symlinkSync('npm/bin/stack', link);
+    const alias = path.join(dir, 'another link');
+    symlinkSync(link, alias);
+    const launch = (...args) => spawnSync(alias, args, { ...fixture, env: { PATH: dir } });
+    writeFileSync(binary, '#!/bin/sh\nprintf "%s\\n" "$$" "$@"\nexit 19\n');
+    const args = ['--', 'two words', '', '*', '$(false)'];
+    const result = launch(...args);
+    assert.equal(result.status, 19, result.stderr);
+    assert.deepEqual(result.stdout.split('\n'), [String(result.pid), ...args, '']);
+    writeFileSync(binary, '#!/bin/sh\nkill -TERM "$$"\n');
+    assert.equal(launch().signal, 'SIGTERM');
+    rmSync(binary);
+    assert.match(launch().stderr, /missing executable/);
   });
 } finally { rmSync(dir, { recursive: true, force: true }); }
