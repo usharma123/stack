@@ -116,6 +116,8 @@ It reasons about service processes only. A supervisor signals a probe group whil
 its leader is still waitable. After reaping, it observes the group without sending
 more signals. If observation fails at shutdown, `wait_gone_with` rechecks the
 unconfirmed groups and can return `stop_unconfirmed` even with no service left.
+A confirmed change of boot clears old groups without consulting reused group
+numbers. Missing boot evidence still requires a recheck.
 These cases do not change the model's bounds or expected results.
 
 A known gap, not modeled: dependency readiness. `start_in_order` starts services in waves, checking `prerequisites_ready` before each wave and waiting in `await_readiness` after each wave but the last. `await_readiness` takes a service as ready once `verify_some` checks it and `declared_ready` holds. That is a `ready_cmd` exiting 0 within 5 s (`run_ready_cmd`); else a `ready_port` accepting connections (for any preset since a28fc681); else Postgres and Redis count as ready on their protocol verification alone, with no declared readiness; else, for another preset with neither, the check the supervisor runs for it, which reports the service `starting` until it passes (1fbb88e7). The model has one service and no dependencies (see "outside" above), so it says nothing about the order of starts or what a dependent sees at its start.

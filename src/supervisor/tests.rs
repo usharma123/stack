@@ -69,6 +69,7 @@ fn record(project: &str, token: &str, process: Option<Proc>, supervisor: Option<
     };
     let state = State {
         unconfirmed_probe_groups: Vec::new(),
+        probe_groups_boot: None,
         supervisor,
         applied,
         services: IndexMap::from([("web".to_string(), instance)]),
@@ -136,17 +137,31 @@ fn shutdown_waits_for_a_live_probe_group_member_and_ignores_its_zombie() {
     assert_eq!(leader.wait().unwrap_err().raw_os_error(), Some(libc::ECHILD));
     assert!(!probes.poll(true), "shutdown completed with a live group member");
     let state = State { unconfirmed_probe_groups: probes.groups.clone(), ..State::default() };
+    // After a reboot this number can belong to an unrelated group that has also
+    // lost its leader. A known older boot proves none of its members were ours.
+    let mut earlier: serde_json::Value = serde_json::from_slice(&record_bytes(&state)).unwrap();
+    earlier["probe_groups_boot"] = "an-earlier-boot".into();
+    fs::write(state_path(dir.path()), serde_json::to_vec(&earlier).unwrap()).unwrap();
+    wait_gone(dir.path(), None).unwrap();
+    let cleared: serde_json::Value = serde_json::from_slice(&fs::read(state_path(dir.path())).unwrap()).unwrap();
+    assert!(cleared.get("unconfirmed_probe_groups").is_none() && cleared.get("probe_groups_boot").is_none());
+    assert!(member.try_wait().unwrap().is_none());
+    // Absence of boot evidence is not evidence of a reboot.
     write_state(dir.path(), &state).unwrap();
     assert_eq!(state.unconfirmed_probe_groups, [group]);
     let err = wait_gone(dir.path(), None).unwrap_err();
     assert_eq!(err.code, "stop_unconfirmed");
     assert_eq!(err.details[0]["probe_group"], group);
     assert!(!forget(dir.path()), "the recovery record is still needed");
+    let same_boot = State { probe_groups_boot: procinfo::boot_id(), ..state };
+    write_state(dir.path(), &same_boot).unwrap();
+    assert_eq!(wait_gone(dir.path(), None).unwrap_err().code, "stop_unconfirmed");
     drop(member.stdin.take());
     wait_for_exit(member.id());
     assert!(probes.poll(true) && probes.groups.is_empty(), "an unreaped zombie delayed shutdown");
     wait_gone(dir.path(), None).unwrap();
-    assert!(read_state(dir.path()).unwrap().unwrap().unconfirmed_probe_groups.is_empty(), "a successful recheck left stale group numbers");
+    let cleared = read_state(dir.path()).unwrap().unwrap();
+    assert!(cleared.unconfirmed_probe_groups.is_empty() && cleared.probe_groups_boot.is_none(), "a successful recheck left stale group evidence");
     assert_eq!(member.wait().unwrap().code(), Some(17), "the observer signalled the group after reaping its leader");
 }
 
@@ -1134,6 +1149,7 @@ fn a_listing_reads_only_files_and_start_times() {
     let reused = Proc { pid: me.pid, started: me.started + 1, boot: procinfo::boot_id() };
     let state = State {
         unconfirmed_probe_groups: Vec::new(),
+        probe_groups_boot: None,
         supervisor: Some(live.clone()),
         applied: 1,
         services: [("a".to_string(), instance("running", Some(live.clone()))), ("b".to_string(), instance("running", Some(reused.clone())))].into_iter().collect(),
