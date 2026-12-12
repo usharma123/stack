@@ -88,10 +88,10 @@ impl Call {
         Value::Object(envelope)
     }
 
-    pub fn outcome(&self, result: &crate::error::Result<Value>) -> Value {
+    pub fn outcome(&self, result: crate::error::Result<Value>) -> Value {
         match result {
-            Ok(data) => self.success(data.clone()),
-            Err(e) => self.failure(e),
+            Ok(data) => self.success(data),
+            Err(e) => self.failure(&e),
         }
     }
 }

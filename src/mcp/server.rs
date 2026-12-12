@@ -239,9 +239,12 @@ struct Out(Mutex<Box<dyn Write + Send>>);
 
 impl Out {
     fn send(&self, message: &Value) {
+        // Independent workers can encode in parallel. Only the write and flush
+        // of one complete line need the shared output lock.
+        let mut line = serde_json::to_vec(message).expect("JSON-RPC message serializes");
+        line.push(b'\n');
         let mut out = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        // A client that went away cannot be told; the calls still finish.
-        let _ = super::send(&mut *out, message.clone());
+        let _ = out.write_all(&line).and_then(|()| out.flush());
     }
 }
 
@@ -254,7 +257,9 @@ enum Reply {
 
 impl Reply {
     fn ok(&self, id: &Value, result: Value) {
-        self.send(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
+        let mut response = json!({ "jsonrpc": "2.0", "id": id });
+        response["result"] = result;
+        self.send(response);
     }
 
     fn error(&self, id: &Value, code: i64, message: impl Into<String>) {
@@ -450,7 +455,11 @@ impl Server {
                 }));
             }
             "ping" => reply.ok(&id, json!({})),
-            "tools/list" => reply.ok(&id, json!({ "tools": tools_for(self.profile) })),
+            "tools/list" => {
+                let mut list = json!({});
+                list["tools"] = tools_for(self.profile);
+                reply.ok(&id, list);
+            }
             "resources/list" => reply.ok(&id, json!({ "resources": [{
                 "uri": GUIDE_URI, "name": "guide", "title": "Stack agent guide", "mimeType": "text/markdown",
                 "description": "How a coding agent uses Stack: the tools, the loop, reading results, timeouts and arguments",

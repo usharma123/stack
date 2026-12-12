@@ -10,7 +10,6 @@ use crate::session::{self, LeaseOptions, Require};
 use crate::source::Mode;
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -89,11 +88,6 @@ fn permitted(policy: Policy, name: &str, args: &Value) -> Result<()> {
     Ok(())
 }
 
-fn send(out: &mut impl Write, v: Value) -> std::io::Result<()> {
-    writeln!(out, "{v}")?;
-    out.flush()
-}
-
 fn negotiate(requested: Option<&str>) -> &'static str {
     PROTOCOL_VERSIONS
         .iter()
@@ -148,8 +142,8 @@ fn call_at(profile: Profile, params: &Value, target: Target) -> Value {
             })
         })
         .map_err(|e| with_usage_hint(e, "see this tool's inputSchema in tools/list"));
-    call.dir = resolved.clone();
-    let mut envelope = call.outcome(&outcome);
+    call.dir = resolved;
+    let mut envelope = call.outcome(outcome);
     if profile == Profile::Core {
         if let Some(steps) = envelope.get_mut("error").and_then(|e| e.get_mut("next")).and_then(Value::as_array_mut) {
             for step in steps {
@@ -160,15 +154,19 @@ fn call_at(profile: Profile, params: &Value, target: Target) -> Value {
         }
     }
     // Which checkout the call acted on, so a wrong one shows in every result.
-    if let Some(project) = &resolved {
+    if let Some(project) = &call.dir {
         envelope["project"] = json!(project);
     }
-    let is_error = envelope["ok"] == false;
-    json!({
-        "content": [{ "type": "text", "text": envelope.to_string() }],
-        "structuredContent": envelope,
-        "isError": is_error,
-    })
+    // Both representations are part of the MCP contract. Move large results
+    // directly into the reply instead of serializing them through json! again.
+    let mut reply = json!({
+        "content": [{ "type": "text" }],
+        "structuredContent": null,
+        "isError": envelope["ok"] == false,
+    });
+    reply["content"][0]["text"] = Value::String(envelope.to_string());
+    reply["structuredContent"] = envelope;
+    reply
 }
 
 /// A tool `profile` leaves out is unknown to this server, with a hint saying where it is.
