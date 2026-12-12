@@ -5491,6 +5491,7 @@ fn a_pinned_port_held_by_another_program_points_at_the_override() {
     let hint = result["error"]["hint"].as_str().unwrap();
     assert!(hint.contains("[override.services]") && !hint.contains("--reassign-ports"), "{hint}");
     assert_eq!(result["error"]["details"][0]["pinned"], true);
+    assert!(result["error"].get("next").is_none(), "{result}");
 }
 
 #[test]

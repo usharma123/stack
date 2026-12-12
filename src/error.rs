@@ -54,8 +54,24 @@ impl StackError {
         self.info().is_some_and(|i| i.retryable)
     }
 
+    /// Automatic recovery is possible only if every conflicting port was
+    /// assigned by Stack. A compile-time reservation conflict has no movable rows.
+    pub(crate) fn movable_ports(&self) -> Option<Vec<String>> {
+        let mut names = Vec::new();
+        for detail in self.details.iter().filter(|d| d.get("port").is_some()) {
+            if detail.get("pinned")?.as_bool()? {
+                return None;
+            }
+            names.push(detail.get("service")?.as_str()?.to_owned());
+        }
+        (!names.is_empty()).then_some(names)
+    }
+
     /// The registry's next steps for this code, as commands and MCP tool calls naming `dir`.
     pub fn next(&self, dir: Option<&Path>) -> Vec<serde_json::Value> {
+        if self.code == "port_conflict" && self.movable_ports().is_none() {
+            return Vec::new();
+        }
         self.info().map(|i| i.next.iter().map(|n| n.render(dir)).collect()).unwrap_or_default()
     }
 }
@@ -262,7 +278,7 @@ const INSPECT: Next = Next::op("inspect");
 const INSTALL: Next = Next::op("install");
 const DOCTOR: Next = Next::op("doctor");
 const COMPILE_UPDATE: Next = Next { op: "compile", flags: &["--update"], args: &[("update", true)], tool: true };
-const REASSIGN_PORTS: Next = Next { op: "compile", flags: &["--reassign-ports"], args: &[("reassign_ports", true)], tool: true };
+const REASSIGN_PORTS: Next = Next { op: "up", flags: &["--reassign-ports"], args: &[("reassign_ports", true)], tool: true };
 
 macro_rules! codes {
     ($($code:literal, $retry:literal, [$($next:expr),*], $meaning:literal, $hint:literal;)*) => {
@@ -382,9 +398,9 @@ codes! {
         "Check the network and the registry host name, then retry.";
     "owner_not_found", false, [], "No ancestor process of Stack has the name given to `--owner-pid ancestor:<name>`.",
         "Pick a name from the ancestor chain in details, pass a process ID with `--owner-pid <pid>`, or use `--ttl 30m` instead.";
-    "port_conflict", false, [REASSIGN_PORTS, UP], "Another program holds a port this checkout reserved.",
-        "Run `stack compile --reassign-ports`, then `stack up`; Stack never kills the other program.";
-    "ports_exhausted", false, [], "No free port is left in Stack's range (40000-49999).",
+    "port_conflict", false, [REASSIGN_PORTS], "Another program or checkout holds a port this checkout needs.",
+        "Run `stack up --reassign-ports` for assigned ports. Change or free any pinned port first.";
+    "ports_exhausted", false, [], "No free port is left in Stack's automatic port range.",
         "Run `stack gc` and `stack down` in checkouts you no longer use to release their ports, then retry.";
     "project_exists", false, [], "`stack init` found a stack.toml already there.",
         "Edit it, or run `stack init` in a directory without one.";
@@ -657,12 +673,16 @@ mod tests {
     #[test]
     fn next_steps_name_the_project_directory_for_both_cli_and_mcp() {
         let dir = Path::new("/work/app");
-        let next = StackError::new("port_conflict", "taken").next(Some(dir));
-        assert_eq!(next.len(), 2);
-        assert_eq!(next[0]["command"], serde_json::json!(["stack", "-C", "/work/app", "compile", "--reassign-ports"]));
-        assert_eq!(next[0]["tool"], "stack_compile");
+        let mut conflict = StackError::new("port_conflict", "taken");
+        assert!(conflict.next(Some(dir)).is_empty());
+        conflict.details.push(serde_json::json!({ "service": "web", "port": 23001, "pinned": false }));
+        let next = conflict.next(Some(dir));
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0]["command"], serde_json::json!(["stack", "-C", "/work/app", "up", "--reassign-ports"]));
+        assert_eq!(next[0]["tool"], "stack_up");
         assert_eq!(next[0]["args"], serde_json::json!({ "dir": "/work/app", "reassign_ports": true }));
-        assert_eq!(next[1]["tool"], "stack_up");
+        conflict.details.push(serde_json::json!({ "service": "db", "port": 5432, "pinned": true }));
+        assert!(conflict.next(Some(dir)).is_empty());
         assert!(StackError::new("usage", "bad").next(Some(dir)).is_empty());
     }
 

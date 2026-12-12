@@ -209,12 +209,16 @@ pub(crate) fn compile_checked(opts: &Options, native: &Native, preflight: Prefli
         ignore_warning = crate::ignore::update(&opts.root, project.skills.as_ref().map(|s| s.dir.as_str()));
         (ports, identities)
     } else {
-        let mut identities = crate::identity::lookup(&opts.state, &opts.root)?;
-        identities.retain(|service, _| probed.contains(service));
-        (ports::lookup(&opts.state, &opts.root)?, identities)
+        // The session digest includes map order. Registries record insertion
+        // order, which can differ after a reassignment or manifest edit.
+        let mut reserved = ports::lookup(&opts.state, &opts.root)?;
+        let mut tokens = crate::identity::lookup(&opts.state, &opts.root)?;
+        let ports = stack.services.keys().chain(&wanted_secondary).filter_map(|k| reserved.swap_remove_entry(k)).collect();
+        let identities = probed.iter().filter_map(|k| tokens.swap_remove_entry(k)).collect();
+        (ports, identities)
     };
     let (secondary_ports, ports): (IndexMap<String, u16>, IndexMap<String, u16>) =
-        ports.into_iter().filter(|(k, _)| stack.services.contains_key(k) || wanted_secondary.contains(k)).partition(|(k, _)| wanted_secondary.contains(k));
+        ports.into_iter().partition(|(k, _)| wanted_secondary.contains(k));
 
     if let Some(other) = current.and_then(|p| p.written_by.clone()).filter(|w| *w != crate::lock::writer() && !lock_changed) {
         warnings.push(format!("stack.lock was last written by {other}, and this is {}; check which `stack` your PATH runs (`stack doctor`)", crate::lock::writer()));

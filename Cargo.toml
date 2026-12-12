@@ -33,5 +33,9 @@ url = "2"
 # Bun ships as ZIP. Inflate only, through the flate2 above; 9.8 needs Rust 1.89.
 zip = { version = "~9.7.3", default-features = false, features = ["deflate-flate2"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# Check loopback ports without enabling SO_REUSEADDR.
+rustix = { version = "1", features = ["net"] }
+
 [profile.release]
 strip = true

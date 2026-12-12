@@ -64,8 +64,8 @@ filled in. `stack errors --json` (MCP: `stack_errors`) returns this table.
 | `oci_unauthorized` | The OCI registry refused the credentials (HTTP 401/403). | Set STACK_OCI_USERNAME and STACK_OCI_PASSWORD with STACK_OCI_REGISTRY set to this registry's origin, then retry. | no | - |
 | `oci_unreachable` | The OCI registry could not be reached. | Check the network and the registry host name, then retry. | yes | - |
 | `owner_not_found` | No ancestor process of Stack has the name given to `--owner-pid ancestor:<name>`. | Pick a name from the ancestor chain in details, pass a process ID with `--owner-pid <pid>`, or use `--ttl 30m` instead. | no | - |
-| `port_conflict` | Another program holds a port this checkout reserved. | Run `stack compile --reassign-ports`, then `stack up`; Stack never kills the other program. | no | `stack compile --reassign-ports`, then `stack up` |
-| `ports_exhausted` | No free port is left in Stack's range (40000-49999). | Run `stack gc` and `stack down` in checkouts you no longer use to release their ports, then retry. | no | - |
+| `port_conflict` | Another program or checkout holds a port this checkout needs. | Run `stack up --reassign-ports` for assigned ports. Change or free any pinned port first. | no | `stack up --reassign-ports` |
+| `ports_exhausted` | No free port is left in Stack's automatic port range. | Run `stack gc` and `stack down` in checkouts you no longer use to release their ports, then retry. | no | - |
 | `project_exists` | `stack init` found a stack.toml already there. | Edit it, or run `stack init` in a directory without one. | no | - |
 | `ref_not_found` | A git bundle's `ref=` names no branch, tag or commit. | Fix the `?ref=` value in the bundle source. | no | - |
 | `ref_required` | An OCI reference has no tag or digest. | Pin a tag or digest, such as oci:ghcr.io/acme/pybase:1.0.0. | no | - |

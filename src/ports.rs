@@ -13,6 +13,7 @@ use crate::hash::sha256_hex;
 use crate::state::{read_json, write_json, FileLock};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
+#[cfg(any(test, not(target_os = "macos")))]
 use std::net::TcpListener;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
@@ -410,6 +411,24 @@ pub fn rekey(state: &Path, old: &Path, new: &Path) -> Result<(usize, usize)> {
     Ok((moved, replaced))
 }
 
+// On macOS TcpListener enables SO_REUSEADDR, so its loopback bind can
+// succeed even while another process is listening on 0.0.0.0 at this port.
+#[cfg(target_os = "macos")]
+fn can_listen(port: u16) -> bool {
+    use rustix::io::{fcntl_setfd, FdFlags};
+    use rustix::net::{bind, listen, socket, AddressFamily, SocketType};
+    use std::net::{Ipv4Addr, SocketAddrV4};
+    let Ok(fd) = socket(AddressFamily::INET, SocketType::STREAM, None) else { return false };
+    fcntl_setfd(&fd, FdFlags::CLOEXEC).is_ok()
+        && bind(&fd, &SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)).is_ok()
+        && listen(&fd, 1).is_ok()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn can_listen(port: u16) -> bool {
+    TcpListener::bind(("127.0.0.1", port)).is_ok()
+}
+
 /// A free port for `service` of `project`: in Stack's range, outside `ephemeral`, reserved by
 /// no one, not in `excluded`, and one nothing listens on now.
 fn find_free(reg: &Registry, project: &Path, service: &str, ephemeral: &RangeInclusive<u16>, excluded: &[u16]) -> Result<u16> {
@@ -422,7 +441,7 @@ fn find_free(reg: &Registry, project: &Path, service: &str, ephemeral: &RangeInc
         if ephemeral.contains(&port) || excluded.contains(&port) || reg.reservations.iter().any(|r| r.port == port) {
             continue;
         }
-        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+        if can_listen(port) {
             return Ok(port);
         }
     }
@@ -432,6 +451,12 @@ fn find_free(reg: &Registry, project: &Path, service: &str, ephemeral: &RangeInc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wildcard_listener_already_owns_the_loopback_port() {
+        let listening = TcpListener::bind(("0.0.0.0", 0)).unwrap();
+        assert!(!can_listen(listening.local_addr().unwrap().port()));
+    }
 
     fn requests(services: &[(&str, Option<u16>)]) -> Vec<Request> {
         services.iter().map(|(s, fixed)| Request { service: s.to_string(), fixed: *fixed }).collect()

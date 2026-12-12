@@ -56,6 +56,19 @@ fn linux() -> Host {
 const JQ_ONLY: &str = "[tools]\njq = \"1.8.2\"\n";
 
 #[test]
+fn preview_matches_the_written_order_after_reordering_probed_services() {
+    let service = |name: &str| format!("[services.{name}]\nrun='true'\n[services.{name}.identity]\ncommand='true'\n");
+    let c = Checkout::new(&(service("one") + &service("two")));
+    let fetch = Recorded::load();
+    c.run(Mode::UseLock, true, &fetch, &linux()).unwrap();
+    fs::write(c.root.join("stack.toml"), service("two") + &service("one")).unwrap();
+    let written = c.run(Mode::Frozen, true, &fetch, &linux()).unwrap();
+    let preview = c.run(Mode::Frozen, false, &fetch, &linux()).unwrap();
+    assert!(written.identities.iter().eq(preview.identities.iter()), "token order changed");
+    assert!(written.ports.iter().eq(preview.ports.iter()), "port order changed");
+}
+
+#[test]
 fn node_range_pins_are_checked_even_without_the_network() {
     let c = Checkout::new("[tools]\nnode = '>=20 <25'\npnpm = '10.34.9'\n");
     let fetch = Recorded::load();

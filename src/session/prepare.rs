@@ -56,11 +56,7 @@ fn up_reassigning(ctx: &Ctx, lease: LeaseOptions, opts: UpOptions) -> Result<UpR
         other => return other,
     };
     // Only ports Stack assigned can move; a pinned one keeps the error and its hint.
-    let conflicts: Vec<&Value> = error.details.iter().filter(|d| d.get("service").is_some() && d.get("port").is_some()).collect();
-    if conflicts.is_empty() || conflicts.iter().any(|c| c["pinned"] == true) {
-        return Err(error);
-    }
-    let services: Vec<String> = conflicts.iter().filter_map(|c| c["service"].as_str().map(String::from)).collect();
+    let Some(services) = error.movable_ports() else { return Err(error) };
     let moved = ports::reassign(&ctx.state, &ctx.root, &services)?;
     let mut report = up_within(ctx, lease, &opts)?;
     report.reassigned_ports = moved.into_iter().map(|(service, old, new)| ReassignedPort { service, old, new }).collect();

@@ -679,10 +679,9 @@ fn exec_install_installs_missing_pins_instead_of_failing() {
 
 #[test]
 fn up_reassign_ports_moves_a_port_another_program_holds_and_leaves_the_program_alone() {
-    let fixture = Fixture::with_bundle(WEB);
-    // web listens on whatever port it is assigned when it starts, as a real daemon would.
-    fs::write(fixture.path("bundle/bundle.toml"), listening_web()).unwrap();
-    fixture.ok(&["compile"]);
+    // Moving the first service leaves it last in the registry. Read-only commands
+    // must still see exactly the generation that up recorded.
+    let fixture = Fixture::with_bundle(&format!("{}[services.other]\nrun='''{LISTEN}'''\n", listening_web()));
     let inspect = json_result(&fixture.ok(&["inspect", "--json"]));
     let port = inspect["data"]["ports"]["web"].as_u64().unwrap() as u16;
     let squatter = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
@@ -692,6 +691,9 @@ fn up_reassign_ports_moves_a_port_another_program_holds_and_leaves_the_program_a
     let error = &json_result(&out)["error"];
     assert_eq!(error["code"], "port_conflict", "{error}");
     assert!(error["hint"].as_str().unwrap().contains("stack up --reassign-ports"), "{error}");
+    assert_eq!(error["next"][0]["tool"], "stack_up");
+    assert_eq!(error["next"][0]["args"]["reassign_ports"], true);
+    assert_eq!(error["next"].as_array().unwrap().len(), 1);
 
     let up = json_result(&fixture.ok(&["up", "--json", "--reassign-ports"]));
     let moved = &up["data"]["reassigned_ports"][0];
@@ -704,6 +706,11 @@ fn up_reassign_ports_moves_a_port_another_program_holds_and_leaves_the_program_a
     assert!(squatter.local_addr().is_ok());
     assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
     assert_eq!(json_result(&fixture.ok(&["inspect", "--json"]))["data"]["ports"]["web"], new);
+    let status = json_result(&fixture.ok(&["status", "--json"]));
+    assert_eq!(status["data"]["healthy"], true, "{status}");
+    assert_eq!(status["data"]["checks"][1]["port"], inspect["data"]["ports"]["other"]);
+    let after = fixture.mcp(&[("stack_status", json!({}))]);
+    assert_eq!(after[0]["data"]["healthy"], true, "{}", after[0]);
     // Nothing to move: the flag changes nothing.
     let results = fixture.mcp(&[("stack_up", json!({ "reassign_ports": true }))]);
     assert!(results[0]["data"].get("reassigned_ports").is_none(), "{}", results[0]);

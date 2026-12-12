@@ -152,7 +152,8 @@ A few things that are easy to get wrong:
   under `commands`. See [commands still
   running](commands.md#commands-still-running) for what can and cannot be found.
 - **Port conflicts.** `stack up --reassign-ports` (MCP `reassign_ports`) moves this checkout's
-  conflicting ports and continues; the other program is left alone.
+  conflicting ports and continues. The other program keeps its port. If any conflict
+  involves a pinned port, Stack omits `error.next`. Change the pin or free that port first.
 - **Do not work around `artifact_mismatch`.** It means a download differs from what
   `stack.lock` records. Report it, and run `stack compile --update` only if the change is
   expected upstream.

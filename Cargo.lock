@@ -783,6 +783,7 @@ dependencies = [
  "js-semver",
  "libc",
  "percent-encoding",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
