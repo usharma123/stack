@@ -358,6 +358,40 @@ fn at_stage(stage: Stage, hook: impl FnOnce() + Send + 'static) {
     }));
 }
 
+#[test]
+fn a_deadline_spent_during_admission_starts_no_session() {
+    // The admission hook is process-wide.
+    passes_alone("expired_at_admission");
+}
+
+#[test]
+#[ignore = "run by a_deadline_spent_during_admission_starts_no_session"]
+fn expired_at_admission() {
+    let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
+    let marker = dir.join("late-launch");
+    for captured in [false, true] {
+        let timeout = Duration::from_secs(30);
+        let _deadline = deadline_scope(Some(Instant::now() + timeout));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _hook = on_next_spawn(Box::new(move |pid| tx.send(pid).unwrap()));
+        at_stage(Stage::Admitted, || DEADLINE.with(|at| at.set(Some(Instant::now()))));
+        let mut command = Command::new("touch");
+        command.arg(&marker);
+        let err = if captured {
+            capture_redacted(&mut command, timeout, 1024, None).err().expect("captured command launched")
+        } else {
+            run_with_deadline(&mut command, timeout).unwrap_err()
+        };
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(err.get_ref().is_some_and(|e| e.is::<LaunchExpired>()));
+        assert!(rx.try_recv().is_err());
+        assert!(expired() && !marker.exists() && registry().commands.is_empty());
+    }
+    // A refusal leaves the process able to run the next call.
+    let out = capture_redacted(&mut Command::new("true"), Duration::from_secs(30), 1024, None).unwrap();
+    assert_eq!(out.exit_code, Some(0));
+}
+
 /// Send this process SIGTERM, and wait until stack's handler counted it as arrival `n`.
 fn terminate_self(n: u64) {
     // SAFETY: signals this process alone, which runs no other test.

@@ -1902,6 +1902,9 @@ fn attach_setup_cleanup(detail: &mut Value, out: &crate::process::Captured) {
 }
 
 fn setup_capture_error(name: &str, err: std::io::Error) -> StackError {
+    if err.get_ref().is_some_and(|e| e.is::<crate::process::LaunchExpired>()) {
+        return StackError::new("timed_out", format!("{name}'s setup did not start before the deadline"));
+    }
     let mut error = StackError::new("setup_failed", format!("cannot run {name}'s setup: {err}"));
     if let Some(detail) = crate::process::wait_error_detail(&err) {
         let mut info = json!({});
@@ -4398,7 +4401,7 @@ pub fn plan_within(
 /// `timed_out` for a command whose deadline passed before it was launched.
 pub fn not_started(timeout: Duration, raise: &str) -> StackError {
     StackError::new("timed_out", format!("the command did not start within {}s; nothing ran", timeout.as_secs()))
-        .hint(format!("{raise}: the time counts from the call, including waiting for the project lock, compiling and installing missing pins"))
+        .hint(format!("{raise}: the budget starts with planning, after any queueing and checkout discovery, and includes waiting for the project lock, compiling and installing missing pins"))
 }
 
 /// What [`plan_locked`] prepares: an explicit command with its own grant, or a declared task whose
@@ -6339,7 +6342,7 @@ impl ExecPlan {
 
     /// Start the planned command (run in `root` unless the plan names its own directory) with
     /// `run`, given a command built from the plan and what is left of `timeout` (counted from
-    /// the call, as this thread's deadline counts it). A task's script the kernel calls busy is
+    /// the start of planning, as this thread's deadline counts it). A task's script the kernel calls busy is
     /// started again, with a command built anew (see [`crate::runtime::task::retry_busy`]):
     /// when the time runs out, or the call is cancelled, before it could be, that is
     /// `timed_out` (`cancelled` without a timeout) and nothing ran (`raise` says how to give it
@@ -6352,10 +6355,20 @@ impl ExecPlan {
         mut run: impl FnMut(&mut Command, Option<Duration>) -> std::io::Result<T>,
     ) -> Result<std::io::Result<T>> {
         let budget = timeout.map(crate::process::bounded);
-        if self.task_script.is_none() {
-            return Ok(run(&mut self.command_in(root), budget));
+        let outcome = if budget.is_some_and(|left| left.is_zero()) {
+            None
+        } else if self.task_script.is_some() {
+            crate::runtime::task::retry_busy(budget, |left| run(&mut self.command_in(root), left))
+        } else {
+            Some(run(&mut self.command_in(root), budget))
+        };
+        match outcome {
+            // The deadline passed during admission, or while waiting to retry a busy script.
+            Some(Err(e)) if e.get_ref().is_some_and(|e| e.is::<crate::process::LaunchExpired>()) => {}
+            Some(result) => return Ok(result),
+            None => {}
         }
-        crate::runtime::task::retry_busy(budget, |left| run(&mut self.command_in(root), left)).ok_or_else(|| match timeout {
+        Err(match timeout {
             Some(timeout) => not_started(timeout, raise),
             None => StackError::new("cancelled", "stack was cancelled before the task's script could start; nothing ran"),
         })

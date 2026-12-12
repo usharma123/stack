@@ -496,8 +496,8 @@ fn run(args: &Value, ctx: &Ctx) -> Result<Value> {
     captured(args, ctx, || prepare.task(ctx, task, &extra, true))
 }
 
-/// Plan and run within `timeout_secs` (or `timeout`), which counts from the call: planning (including a
-/// task's install of missing pins) and the command share it.
+/// Planning (including a task's install of missing pins) and the command share `timeout_secs`
+/// or `timeout`. Admission and checkout discovery have already finished.
 fn captured(args: &Value, ctx: &Ctx, plan: impl FnOnce() -> Result<session::ExecPlan>) -> Result<Value> {
     let timeout = timeout_arg(args, Duration::from_secs(DEFAULT_EXEC_TIMEOUT))?;
     let (plan, _deadline) = session::plan_within(Some(timeout), "raise timeout_secs", plan)?;

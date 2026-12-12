@@ -290,13 +290,16 @@ discovery omit this field. For example, this command ran in the API checkout and
 
 ## Timeouts
 
-`exec` and `run` take `--timeout`, counted from the call, so time spent compiling or
-installing comes out of the command's share. A `timed_out` saying "nothing ran" means the
-requested command never started, though preparation (`up: true`, `install: true`) may already
-have run; the plain CLI also checks the deadline just before launch, while `--json` and MCP can
-still launch a command whose deadline was spent just before spawn (the first wait check ends
-it). On the CLI they have no default; over MCP they
-default to 600 seconds (10 minutes), giving an unattended call a default command budget subject to
+`exec` and `run` start the timeout when planning begins. Over MCP this happens after the
+server admits the call and finds the checkout. Queue time and checkout discovery are excluded.
+Waiting for the project lock, compiling and installing all come out of the command's share.
+Stack checks the deadline again immediately before launch on the CLI (including `--json`)
+and over MCP. A `timed_out` saying "nothing ran" means the requested command never started,
+though preparation (`up: true`, `install: true`) may already have run. In that case there
+is no command session to clean up.
+
+On the CLI, `--timeout` has no default. Over MCP the default is
+600 seconds (10 minutes), giving an unattended call a default command budget subject to
 the cooperative teardown limits in [guarantees](guarantees.md). `up` and `restart` default to
 10 minutes everywhere. Over MCP, give either `timeout`, a duration like the CLI's (`"90s"`,
 `"5m"`), or `timeout_secs`, a whole number of seconds, but not both. Timed, `--json` (even

@@ -2086,6 +2086,45 @@ fn gc_fails_when_an_expired_session_cannot_be_stopped() {
     assert!(paths.iter().all(|p| p.exists()), "ownership kept for a retry");
 }
 
+/// Expire the budget after a successful plan, before the shared JSON/MCP runner takes it.
+/// This exercises the gap a zero timeout on the command line cannot reach.
+#[test]
+fn a_captured_command_expiring_after_planning_never_starts_and_releases_its_registration() {
+    let fixture = Fixture::with_bundle("[bundle]\nname='test'\n[tasks.probe]\nrun='''#!/bin/sh\ntouch ran\n'''\n");
+    fixture.ok(&["up"]);
+    let base = fixture.dir.path();
+    let ctx = stack::project::Ctx {
+        root: base.join("app").canonicalize().unwrap(),
+        state: base.join("state"),
+        cache: base.join("cache"),
+        data: base.join("data"),
+    };
+    let index = fixture.session_paths().pop().unwrap();
+    for raise in ["raise --timeout", "raise timeout_secs"] {
+        for task in [false, true] {
+            let mut plan = if task {
+                stack::session::plan_task(&ctx, "probe", &[], true).unwrap()
+            } else {
+                stack::session::plan_exec(&ctx, &["touch".into(), "ran".into()], &stack::session::Require::Nothing).unwrap()
+            };
+            assert_eq!(read_value(&index)["active_executions"].as_object().unwrap().len(), 1);
+            assert_eq!(stack::commands::listed(&ctx.state, &ctx.root).unwrap().0.len(), 1);
+            let expired = stack::process::deadline_scope(Some(Instant::now()));
+            let error = stack::run::run_and_finish(&ctx, &mut plan, Duration::from_secs(12), raise).unwrap_err();
+            drop(expired);
+            assert_eq!(error.code, "timed_out", "{error:?}");
+            assert!(error.message.contains("did not start within 12s; nothing ran"), "{error:?}");
+            assert!(error.hint.as_deref().is_some_and(|h| h.starts_with(raise) && h.contains("planning")), "{error:?}");
+            assert!(error.details.is_empty(), "no started command or cleanup: {error:?}");
+            assert!(!ctx.root.join("ran").exists());
+            assert_eq!(read_value(&index)["active_executions"], json!({}));
+            let (commands, unknown) = stack::commands::listed(&ctx.state, &ctx.root).unwrap();
+            assert!(commands.is_empty() && unknown.is_none());
+        }
+    }
+    fixture.ok(&["down"]);
+}
+
 #[test]
 fn exec_json_reports_the_command_in_one_object_and_keeps_its_exit_code() {
     let fixture = Fixture::new();

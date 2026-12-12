@@ -473,13 +473,12 @@ neither mark, and `[env]` cannot set it.
   reaching another server. `--require <service>` or `--require-all` refuses to run instead
   (`service_unavailable`). Repeat `--require` for several services (`--require postgres
   --require redis`); `--require postgres,redis` names one service called `postgres,redis`.
-- `--timeout` counts from the call: planning, spawn and macOS helper setup all spend the same
-  budget. Without `--json`, the deadline is checked again just before launch: if it has run out
+- `--timeout` starts when planning begins. Planning, spawn and macOS helper setup all spend the same
+  budget. Stack checks the deadline again just before launch, including with `--json` and
+  over MCP. If it has run out
   (including while a warning waited on a blocked stderr), the requested command does not start
   and Stack exits 124 (`timed_out`, "nothing ran"), though preparation such as `--up` or
-  `--install` may already have run. With `--json` (and over MCP) there is no such last check, so
-  a deadline spent just before spawn can still launch the command, which the first wait check
-  then ends. Once launch begins, the synchronous spawn and the macOS helper handshake can finish
+  `--install` may already have run. Once launch begins, the synchronous spawn and the macOS helper handshake can finish
   after the deadline; the first wait check then ends the command, unless it is already seen to
   have exited, in which case its own exit status wins. The command starts in a session of its own with stdin set to `/dev/null` and no
   controlling terminal (opening `/dev/tty` returns `ENXIO`; inherited stdout and stderr can

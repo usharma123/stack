@@ -341,7 +341,11 @@ fn exec_and_run_describe_their_deadline_and_session_cleanup() {
     for name in ["stack_exec", "stack_run"] {
         let tool = tools.as_array().unwrap().iter().find(|t| t["name"] == name).unwrap();
         let description = tool["description"].as_str().unwrap();
-        for said in ["Own session", "timeout excludes time queued behind other calls", "session is swept", "timed_out after start has error.details[0].cleanup", "exec_failed if recorded", "returned result data.cleanup if unconfirmed", "cancelled call gets no reply"] {
+        for said in [
+            "Own session", "timeout starts at planning, after queueing and checkout discovery",
+            "session is swept", "timed_out after start has error.details[0].cleanup", "exec_failed if recorded",
+            "returned result has data.cleanup if unconfirmed", "cancelled call gets no reply",
+        ] {
             assert!(description.contains(said), "{name} omits {said:?}: {description}");
         }
     }
