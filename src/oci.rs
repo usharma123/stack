@@ -474,7 +474,11 @@ impl<C: Connector<()>> Connector<()> for BoundedConnector<C> {
             },
             register_shutdown: details.register_shutdown.clone(),
         };
-        self.0.connect(&bounded, chained)
+        let result = self.0.connect(&bounded, chained);
+        // CONNECT or TLS can finish on a final read that returns late. Once the
+        // chain returns, the next request phase no longer checks the connect limit.
+        remaining_timeout(&bounded)?;
+        result
     }
 }
 
@@ -510,17 +514,15 @@ impl<In: Transport, C: Connector<()>> Connector<In> for BoundedTcpConnector<C> {
         // left, give the current attempt all remaining time. ureq 3.6 caps even
         // its 10 ms minimum socket timeout at the remaining budget.
         //
-        // The later addresses' reserve is a share of the *original* budget, so an earlier address
-        // that overruns its cap (a refusal or timeout that comes back late) takes the shortfall
-        // out of the next address while that address's cap has room above the 10 ms floor; the
-        // addresses after it keep their shares only that far. A larger overrun shrinks later caps
-        // too: a1 back at 900 ms leaves a2 the 10 ms floor and, once a2 stalls, a3 23.3 ms of its
-        // 133.3 ms share. Rebalancing that shortfall was evaluated for #76 and not adopted: it
-        // is zero-sum, so any redistribution times out a later fallback that connects today. With
-        // 4 addresses and 1 s, a1 back at 750 ms leaves a2 50 ms and a3 133 ms; an a3 that needs
-        // 120 ms connects at 920 ms, which spreading the shortfall over a2 and a3 (92 ms each)
-        // would time out. `bounded_tcp_connector_overrun_shortfall_falls_on_the_next_address`
-        // records this behavior.
+        // Protect later fallbacks (#76). Reserve their shares of the original budget
+        // even after a refusal. With four addresses and 30 s, a refusal at 15 s leaves
+        // 9 / 4 / 2 s. Recomputing the reserve from time left gives the last address
+        // only 819 ms and loses a connection that takes 1.5 s.
+        //
+        // A late return costs the next address time first, down to its floor. Only
+        // then does the shortfall reach later addresses. With four addresses and 1 s,
+        // a timeout back at 750 ms leaves about 50 / 133 / 67 ms. Leveling the first
+        // two of those at 92 ms would lose a third address that needs 120 ms.
         const MIN_PER_ADDRESS_TIMEOUT: Duration = Duration::from_millis(10);
         let num_addrs = details.addrs.len();
         let total_weight = 2.0 * (1.0 - 0.5_f64.powi(num_addrs as i32));
@@ -577,7 +579,11 @@ impl<In: Transport, C: Connector<()>> Connector<In> for BoundedTcpConnector<C> {
                 register_shutdown: details.register_shutdown.clone(),
             };
 
-            match self.inner.connect(&attempt, None) {
+            let result = self.inner.connect(&attempt, None);
+            // A socket can succeed or refuse after its timer expires. Accept a
+            // working connection past its share only while the shared budget lasts.
+            remaining_timeout(details)?;
+            match result {
                 Ok(Some(transport)) => return Ok(Some(Either::B(transport))),
                 Ok(None) => continue,
                 Err(ureq::Error::Io(e)) if is_addr_specific_error(&e) => {
@@ -585,7 +591,6 @@ impl<In: Transport, C: Connector<()>> Connector<In> for BoundedTcpConnector<C> {
                     continue;
                 }
                 Err(ureq::Error::Timeout(_)) => {
-                    remaining_timeout(details)?;
                     last_err = Some(ureq::Error::Timeout(ureq::Timeout::Connect));
                     weight /= 2.0;
                 }

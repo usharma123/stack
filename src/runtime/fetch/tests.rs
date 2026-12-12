@@ -4,7 +4,7 @@ use std::io::Read;
 
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// What `stack setup` downloads at most.
+/// Byte limit for the synthetic downloads below.
 const LIMIT: u64 = 256 * 1024 * 1024;
 
 /// Downloads `url` with `config` through the production connector and reads the file back.
@@ -49,18 +49,18 @@ fn download_rejects_unsuccessful_status_codes_before_reading_the_body() {
     assert_eq!(err.to_string(), "http status: 600");
 
     // Unsuccessful 3xx (304) and 4xx (404) fail with their status, and so do the successes
-    // that are not the whole archive: 204 (none of it) and 206 (part of it; Stack sends no
-    // `Range`). Only 200 returns the body.
+    // that do not promise the whole archive (202, 204 and 206). Only 200 returns the body.
     for (status, body, expected_ok) in [
         (304u16, b"".as_slice(), false),
         (404, b"missing".as_slice(), false),
+        (202, b"pending".as_slice(), false),
         (204, b"".as_slice(), false),
         (206, b"partial-archive".as_slice(), false),
         (200, b"archive-bytes".as_slice(), true),
     ] {
         // 204 and 304 have no body (ureq reads none, whatever the headers say, and RFC 9110
         // forbids Content-Length on a 204), so they are sent without a length and prove only
-        // that the status is rejected. The 404 and 206 replies advertise 1 KiB more than they
+        // that the status is rejected. The 404, 202 and 206 replies advertise 1 KiB more than they
         // send before closing: reading their body would fail on EOF, so passing proves the
         // status is checked before the body is read. 200 sends exactly its length.
         let length = match status {
@@ -205,6 +205,43 @@ fn download_stops_after_five_redirects() {
     assert!(matches!(err, Error::Download(_)), "{err:?}");
     assert!(err.to_string().contains("too many redirects"), "{}", err.to_string());
     assert!(!err.to_string().contains("secret-hop"), "{}", err.to_string());
+}
+
+#[test]
+fn a_hop_uses_the_earlier_of_the_request_and_callers_deadlines() {
+    let early = Instant::now() + Duration::from_secs(60);
+    let late = early + Duration::from_secs(60);
+    for (request, caller) in [
+        (Some(early), Some(late)),
+        (Some(late), Some(early)),
+        (Some(early), None),
+        (None, Some(early)),
+    ] {
+        let _scope = crate::process::deadline_scope(caller);
+        let before = Instant::now();
+        let left = hop_timeout(request).unwrap().unwrap();
+        let after = Instant::now();
+        assert!(before + left <= early && early <= after + left, "{request:?}, {caller:?}: {left:?}");
+    }
+    assert_eq!(hop_timeout(None), Ok(None));
+}
+
+#[test]
+fn cancellation_during_a_download_stops_the_next_redirect_hop() {
+    let cancel = crate::process::Cancel::new();
+    let _scope = crate::process::cancellation_scope(Some(cancel.clone()));
+    let fixture = RedirectFixture::spawn(move |n, mut stream, _| {
+        if n == 0 {
+            // Cancel before the redirect reaches the client, with time left on the download.
+            cancel.cancel();
+            let _ = stream.write_all(b"HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        } else {
+            let _ = stream.write_all(&ok(b"too late"));
+        }
+    });
+    let result = download_with(&format!("http://{}/tool", fixture.addr), plain_http());
+    assert_eq!(fixture.served(), 1, "a cancelled call followed the redirect: {result:?}");
+    assert!(matches!(result, Err(Error::Download(ref why)) if why == "timeout: global"), "{result:?}");
 }
 
 #[test]

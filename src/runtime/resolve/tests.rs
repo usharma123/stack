@@ -574,6 +574,28 @@ fn updating_everything_resolves_every_row_again() {
 }
 
 #[test]
+fn live_metadata_probes_share_the_callers_deadline_with_downloads() {
+    use crate::runtime::testutil::{ok, serve};
+
+    // With time left every operation reaches the HTTPS check. Once expired,
+    // even building a plain HTTP request would give the wrong error.
+    let live = Live::default();
+    let fixture = serve(ok(b"artifact"));
+    let url = format!("http://{}/artifact", fixture.addr);
+    let check = |why: &str| {
+        let expected = FetchError::Failed(why.into());
+        assert_eq!(live.get(&url, 1024).unwrap_err(), expected);
+        assert_eq!(live.digest(&url).unwrap_err(), expected);
+        assert_eq!(live.size(&url).unwrap_err(), expected);
+        assert_eq!(live.location(&url).unwrap_err(), expected);
+    };
+    check(crate::runtime::fetch::BAD_REDIRECT);
+    let _expired = crate::process::deadline_scope(Some(std::time::Instant::now()));
+    check("timeout: global");
+    assert_eq!(fixture.served(), 0);
+}
+
+#[test]
 fn only_a_typed_404_status_is_not_found() {
     use crate::runtime::fetch::Error as Fetch;
     assert!(matches!(from_fetch(Fetch::Status(404)), FetchError::NotFound));

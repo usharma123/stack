@@ -594,22 +594,18 @@ impl Live {
     /// A HEAD request, following up to `follow` checked redirects, all within one overall
     /// timeout (as `fetch::stream_via` does for GET); the final response's status and headers.
     fn head(&self, url: &str, follow: u32) -> Result<(u16, ureq::http::HeaderMap, url::Url), FetchError> {
-        use crate::runtime::fetch::{download_err, redirect_target, BAD_REDIRECT, MAX_REDIRECTS};
-        use std::time::{Duration, Instant};
+        use crate::runtime::fetch::{download_err, hop_timeout, redirect_target, BAD_REDIRECT, MAX_REDIRECTS};
+        let deadline = std::time::Instant::now() + self.timeout;
         let agent = self.agent();
-        let deadline = Instant::now() + self.timeout;
         let mut target = url::Url::parse(url).map_err(|_| FetchError::Failed(BAD_REDIRECT.into()))?;
         for hop in 0..=MAX_REDIRECTS {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining == Duration::ZERO {
-                return Err(FetchError::Failed(ureq::Error::Timeout(ureq::Timeout::Global).to_string()));
-            }
+            let remaining = hop_timeout(Some(deadline)).map_err(FetchError::Failed)?;
             let resp = agent
                 .head(target.as_str())
                 .config()
                 .max_redirects(0)
                 .http_status_as_error(false)
-                .timeout_global(Some(remaining))
+                .timeout_global(remaining)
                 .build()
                 .call()
                 .map_err(|e| FetchError::Failed(download_err(e)))?;
