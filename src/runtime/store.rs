@@ -221,7 +221,23 @@ pub(crate) struct Request {
     pub platform: String,
     /// Directories inside the entry that go on `PATH`, relative, in order (`.` is the entry).
     pub bin: Vec<String>,
+    /// The directory inside the entry that holds the tool's agent skills, relative (never `.`).
+    pub skills_dir: Option<String>,
     pub artifacts: Vec<Artifact>,
+}
+
+/// The store request for `pin` (a tool, or a service's tool) built for `target`, one of its
+/// lock targets: the one way a request is made from `stack.lock`, so installing, leasing,
+/// collecting and listing skills all name the same entry.
+pub(crate) fn request_for(pin: &crate::runtime::lock::Pin, target: &crate::runtime::lock::Target) -> Request {
+    Request {
+        tool: pin.tool.clone().unwrap_or_else(|| pin.name.clone()),
+        version: pin.resolved.clone(),
+        platform: target.platform.clone(),
+        bin: target.bin.clone(),
+        skills_dir: target.skills_dir.clone(),
+        artifacts: target.artifacts.iter().map(|a| a.store()).collect(),
+    }
 }
 
 /// A request, normalized: everything an entry's content depends on, artifacts in canonical
@@ -233,6 +249,10 @@ pub(crate) struct Identity {
     pub version: String,
     pub platform: String,
     pub bin: Vec<String>,
+    /// Absent when the request names none, so the identity, key and receipt of an entry without
+    /// skills are what they were before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skills_dir: Option<String>,
     pub artifacts: Vec<Artifact>,
 }
 
@@ -240,7 +260,14 @@ impl Identity {
     pub(crate) fn of(req: &Request) -> Identity {
         let mut artifacts = req.artifacts.clone();
         artifacts.sort();
-        Identity { tool: req.tool.clone(), version: req.version.clone(), platform: req.platform.clone(), bin: req.bin.clone(), artifacts }
+        Identity {
+            tool: req.tool.clone(),
+            version: req.version.clone(),
+            platform: req.platform.clone(),
+            bin: req.bin.clone(),
+            skills_dir: req.skills_dir.clone(),
+            artifacts,
+        }
     }
 }
 
@@ -411,6 +438,8 @@ fn key_of(identity: &Identity) -> String {
 pub(crate) struct Store {
     root: PathBuf,
     download: ureq::config::Config,
+    /// Where every download goes instead of its URL's own origin ([`Store::with_download_origin`]).
+    download_origin: Option<url::Url>,
     limits: Limits,
     /// [`MAX_MANIFEST`], lowered by tests.
     manifest_limit: u64,
@@ -433,6 +462,7 @@ impl Store {
             // the system resolve a link at `store` before `symlink_metadata` saw it.
             root: root.components().collect(),
             download: fetch::config(DOWNLOAD_TIMEOUT).build(),
+            download_origin: None,
             limits: Limits::default(),
             manifest_limit: MAX_MANIFEST,
             #[cfg(test)]
@@ -448,6 +478,26 @@ impl Store {
     pub(crate) fn with_download_config(mut self, config: ureq::config::Config) -> Store {
         self.download = config;
         self
+    }
+
+    /// Downloads every artifact from `origin` (an `http://` loopback origin: debug builds' test
+    /// fixture) in place of the scheme, host and port of its URL, over plain HTTP, with no proxy
+    /// and following no redirect. Only the download changes: requests, identities, keys and
+    /// receipts keep the URL the lock names, so every command finds the same entry.
+    pub(crate) fn with_download_origin(mut self, origin: url::Url) -> Store {
+        self.download = fetch::config(DOWNLOAD_TIMEOUT).https_only(false).proxy(None).max_redirects(0).build();
+        self.download_origin = Some(origin);
+        self
+    }
+
+    /// Where `url` is downloaded from: itself, or the same path at [`Store::with_download_origin`].
+    fn download_url(&self, url: &str) -> String {
+        let Some(origin) = &self.download_origin else { return url.to_string() };
+        let Ok(mut moved) = url::Url::parse(url) else { return url.to_string() };
+        let _ = moved.set_scheme(origin.scheme());
+        let _ = moved.set_host(origin.host_str());
+        let _ = moved.set_port(origin.port());
+        moved.to_string()
     }
 
     /// Unpacks within `limits` instead of [`Limits::default`].
@@ -499,6 +549,9 @@ impl Store {
         }
         if let Some(b) = req.bin.iter().find(|b| !relative_path(b)) {
             return Err(invalid(format!("bin {b:?} is not a relative path inside the entry")));
+        }
+        if let Some(sd) = req.skills_dir.as_deref().filter(|sd| !relative_path(sd) || !Path::new(sd).components().any(|c| matches!(c, std::path::Component::Normal(_)))) {
+            return Err(invalid(format!("skills_dir {sd:?} is not a relative path to a directory inside the entry")));
         }
         let identity = Identity::of(req);
         let key = key_of(&identity);
@@ -596,7 +649,7 @@ impl Store {
             Err(why) => return Err(corrupted(&format!("its receipt {why}"))),
         };
         let identity = receipt.identity;
-        let req = Request { tool: identity.tool, version: identity.version, platform: identity.platform, bin: identity.bin, artifacts: identity.artifacts };
+        let req = Request { tool: identity.tool, version: identity.version, platform: identity.platform, bin: identity.bin, skills_dir: identity.skills_dir, artifacts: identity.artifacts };
         // The entry the receipt's request leads to, as `Store::lease` will plan it (artifacts in
         // canonical order): it must be the one `target` names, by full key and name, before any
         // lease file is opened. A receipt hashed in another order names another entry.
@@ -731,7 +784,7 @@ impl Store {
         let mut extractor = Extractor::new(stage, self.limits);
         for a in &plan.identity.artifacts {
             let expect = fetch::Expect { limit: MAX_ARTIFACT, size: Some(a.size), sha256: Some(&a.sha256) };
-            let (file, _) = fetch::download(&a.url, self.download.clone(), &tmp, &expect).map_err(|e| download_error(req, a, e))?;
+            let (file, _) = fetch::download(&self.download_url(&a.url), self.download.clone(), &tmp, &expect).map_err(|e| download_error(req, a, e))?;
             let unpack = Unpack { format: a.format, strip: a.strip as usize, include: &a.include, name: a.name.as_deref() };
             extractor.add(std::io::BufReader::new(file), &unpack).map_err(|e| unpack_error(req, Some(a), e))?;
         }
@@ -750,6 +803,16 @@ impl Store {
                 let parent = Path::new(b).parent().filter(|p| !p.as_os_str().is_empty()).map_or_else(|| ".".to_string(), |p| p.display().to_string());
                 return Err(refused(format!("bin {b:?} is a file, and a PATH entry must be a directory"))
                     .hint(format!("name the directory that holds it in bin, such as {parent:?}")));
+            }
+        }
+        if let Some(sd) = &req.skills_dir {
+            // `resolve` checked every step: what it reached is no link. An empty path is the
+            // stage itself (`skills -> .`): the entry's root is never its skills directory.
+            let found = archive::resolve(stage, Path::new(sd))
+                .ok()
+                .filter(|found| !found.as_os_str().is_empty() && fs::symlink_metadata(stage.join(found)).is_ok_and(|m| m.is_dir()));
+            if found.is_none() {
+                return Err(refused(format!("skills_dir {sd:?} is not a directory in what its artifacts unpack")));
             }
         }
         seal(stage).map_err(|e| io_error(stage.display(), e))?;
@@ -1318,7 +1381,7 @@ fn unpack_error(req: &Request, a: Option<&Artifact>, e: archive::Error) -> Stack
 }
 
 /// A store path component: letters, digits, `.`, `_`, `+` and `-`, not starting with `.`.
-fn component(name: &str) -> bool {
+pub(crate) fn component(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 128
         && !name.starts_with('.')

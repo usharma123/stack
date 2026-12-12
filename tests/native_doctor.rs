@@ -1,0 +1,438 @@
+#![cfg(unix)]
+//! `stack doctor` and MCP `stack_doctor` on Stack's own runtime (`STACK_RUNTIME=native`): no
+//! provider check, a native compile, and fnox checked in the store. Every command runs with a
+//! failing `mise` (and `pitchfork`) first on PATH, which logs any run; no test may leave a log
+//! or any of the default path's files. Artifacts come from a loopback HTTP fixture. Each case
+//! runs on the CLI and over MCP, which must give the same payload.
+
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::thread;
+use tempfile::TempDir;
+
+/// The tripwire's stand-in for a provider: any run is logged and fails.
+const SENTINEL: &str = "#!/bin/sh\nprintf '%s %s\\n' \"${0##*/}\" \"$*\" >> \"$NATIVE_SENTINEL_LOG\"\necho \"sentinel: ${0##*/} was run\" >&2\nexit 87\n";
+
+/// Files only the default path writes.
+const DEFAULT_PATH_FILES: [&str; 5] = ["mise-version.json", "mise.first", ".mise-daemon-version", "mise.lock", "mise.toml"];
+
+/// What the fake fnox prints that must never reach a report.
+const LEAK: &str = "leak-sentinel";
+
+/// The platform this machine's builds are locked under, and the names the generic artifact
+/// template gives it.
+fn host() -> (String, &'static str, &'static str) {
+    let (os, go_os) = if cfg!(target_os = "macos") { ("macos", "darwin") } else { ("linux", "linux") };
+    let (arch, go_arch) = if cfg!(target_arch = "aarch64") { ("arm64", "arm64") } else { ("x64", "amd64") };
+    (format!("{os}-{arch}"), go_os, go_arch)
+}
+
+/// `bin/fnox` running the fake fnox, packed as `.tar.gz`.
+fn archive() -> Vec<u8> {
+    let script = include_str!("fakes/fnox.sh");
+    let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default()));
+    let mut dir = tar::Header::new_gnu();
+    dir.set_entry_type(tar::EntryType::Directory);
+    dir.set_mode(0o755);
+    dir.set_size(0);
+    tar.append_data(&mut dir, "bin/", std::io::empty()).unwrap();
+    let mut file = tar::Header::new_gnu();
+    file.set_mode(0o755);
+    file.set_size(script.len() as u64);
+    tar.append_data(&mut file, "bin/fnox", script.as_bytes()).unwrap();
+    tar.into_inner().unwrap().finish().unwrap()
+}
+
+/// A loopback HTTP server for a few files.
+fn serve(files: BTreeMap<String, Vec<u8>>) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let _ = answer(stream, &files);
+        }
+    });
+    port
+}
+
+fn answer(mut stream: TcpStream, files: &BTreeMap<String, Vec<u8>>) -> std::io::Result<()> {
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut request = String::new();
+    reader.read_line(&mut request)?;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 || line == "\r\n" {
+            break;
+        }
+    }
+    let wanted = request.split_whitespace().nth(1).unwrap_or_default();
+    if let Some(body) = files.get(wanted) {
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len())?;
+        stream.write_all(body)
+    } else {
+        stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    }
+}
+
+struct Fixture {
+    dir: TempDir,
+    port: u16,
+    /// Commands start in the fixture's top directory with `STACK_DATA_DIR=data`.
+    relative: std::cell::Cell<bool>,
+}
+
+impl Fixture {
+    /// A checkout pinning fnox (a verified artifact running the fake fnox) with a version 4
+    /// lock, and a task declaring `secrets`.
+    fn new(secrets: &[&str]) -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().canonicalize().unwrap();
+        for sub in ["bin", "app", "home", "state", "cache", "data"] {
+            fs::create_dir_all(work.join(sub)).unwrap();
+        }
+        for name in ["mise", "pitchfork"] {
+            write_exe(&work.join("bin").join(name), SENTINEL);
+        }
+        let (platform, go_os, go_arch) = host();
+        let archive = archive();
+        let port = serve([(format!("/fnox-1.0.0-{go_os}-{go_arch}.tar.gz"), archive.clone())].into_iter().collect());
+        let secrets: Vec<String> = secrets.iter().map(|s| format!("'{s}'")).collect();
+        fs::write(
+            work.join("app/stack.toml"),
+            format!(
+                "[lock]\nplatforms = [\"{platform}\"]\n\n[tools]\nfnox = {{ version = \"1.0.0\", url = \"https://fixture.invalid/fnox-{{version}}-{{os}}-{{arch}}.tar.gz\", bin = [\"bin\"] }}\n\n[tasks.deploy]\nrun = 'true'\nservices = []\nsecrets = [{}]\n",
+                secrets.join(", ")
+            ),
+        )
+        .unwrap();
+        let lock = format!(
+            "# Generated by `stack compile`. Commit this file.\nversion = 4\nwritten_by = \"stack 0.0.9\"\n\n[[tool]]\nname = \"fnox\"\nkind = \"artifact\"\nurl = \"https://fixture.invalid/fnox-{{version}}-{{os}}-{{arch}}.tar.gz\"\nstrip = 0\nbin = [\"bin\"]\nrequested = \"1.0.0\"\nresolved = \"1.0.0\"\nplatforms = [\"{platform}\"]\n\n[[tool.target]]\nplatform = \"{platform}\"\nbin = [\"bin\"]\n\n  [[tool.target.artifact]]\n  role = \"main\"\n  url = \"https://fixture.invalid/fnox-1.0.0-{go_os}-{go_arch}.tar.gz\"\n  sha256 = \"{}\"\n  size = {}\n  format = \"tar.gz\"\n  strip = 0\n  checksum = \"computed\"\n",
+            sha256(&archive),
+            archive.len()
+        );
+        fs::write(work.join("app/stack.lock"), lock).unwrap();
+        Fixture { dir, port, relative: std::cell::Cell::new(false) }
+    }
+
+    fn work(&self) -> PathBuf {
+        self.dir.path().canonicalize().unwrap()
+    }
+
+    fn app(&self) -> PathBuf {
+        self.work().join("app")
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let work = self.work();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_stack"));
+        command
+            .env_clear()
+            .args(["-C", self.app().to_str().unwrap()])
+            .args(args)
+            .env("PATH", format!("{}:/usr/bin:/bin", work.join("bin").display()))
+            .env("HOME", work.join("home"))
+            .env("STACK_STATE_DIR", work.join("state"))
+            .env("STACK_CACHE_DIR", work.join("cache"))
+            .env("STACK_DATA_DIR", if self.relative.get() { PathBuf::from("data") } else { work.join("data") })
+            .env("STACK_RUNTIME", "native")
+            .env("STACK_TEST_ARTIFACT_ORIGIN", format!("http://127.0.0.1:{}", self.port))
+            .env("NATIVE_SENTINEL_LOG", work.join("sentinel.log"))
+            .env("REVIEW_FIXTURE", &work);
+        if self.relative.get() {
+            command.current_dir(&work);
+        }
+        command
+    }
+
+    fn ok(&self, args: &[&str]) -> Value {
+        let out = self.command(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {} {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        json_of(&out)
+    }
+
+    /// `stack doctor --json` and `stack_doctor`, which must agree: the checks (`data`, or
+    /// `error` with them as details), and the raw text of both, which must not leak.
+    fn doctor(&self) -> (Value, String) {
+        let out = self.command(&["--json", "doctor"]).output().unwrap();
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        let cli = json_of(&out);
+        assert_eq!(out.status.success(), cli["ok"] == true, "{text}");
+        let (mcp, mcp_text) = self.mcp_doctor();
+        let payload = |v: &Value| if v["ok"] == true { json!({ "data": v["data"] }) } else { json!({ "error": v["error"] }) };
+        assert_eq!(payload(&cli), payload(&mcp), "CLI and MCP disagree");
+        assert!(!text.contains(LEAK) && !mcp_text.contains(LEAK), "fnox's output reached a report: {text} {mcp_text}");
+        assert!(!text.contains("--keys") && !mcp_text.contains("--keys"));
+        (payload(&cli), text)
+    }
+
+    fn mcp_doctor(&self) -> (Value, String) {
+        self.mcp("stack_doctor", json!({}))
+    }
+
+    /// One `stack mcp` call of `name`: its tool envelope, and the server's raw output.
+    fn mcp(&self, name: &str, mut args: Value) -> (Value, String) {
+        args["dir"] = json!(self.app());
+        let mut input = json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}).to_string();
+        input.push('\n');
+        input.push_str(&format!("{}\n", json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}})));
+        let mut child = self.command(&["mcp"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "MCP server failed: {}", String::from_utf8_lossy(&out.stderr));
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        let responses: Vec<Value> = String::from_utf8_lossy(&out.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let result = responses.iter().find(|r| r["id"] == 1).unwrap()["result"]["structuredContent"].clone();
+        (result, text)
+    }
+
+    /// The one fnox store entry.
+    fn entry(&self) -> PathBuf {
+        let dir = self.work().join("data/store/fnox/1.0.0");
+        let entries: Vec<PathBuf> = fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).filter(|p| !p.file_name().unwrap().to_string_lossy().starts_with('.')).collect();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        entries[0].clone()
+    }
+
+    /// Each fnox run, as the fake logs it.
+    fn fnox_runs(&self) -> Vec<String> {
+        fs::read_to_string(self.work().join("fnox.log")).unwrap_or_default().lines().map(String::from).collect()
+    }
+
+    /// No provider ran, and nothing of the default path's was written anywhere in the fixture.
+    fn assert_untouched(&self) {
+        let log = fs::read_to_string(self.work().join("sentinel.log")).unwrap_or_default();
+        assert!(log.is_empty(), "a provider ran: {log}");
+        let mut found = Vec::new();
+        walk(&self.work(), &mut |path| {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let s = path.to_string_lossy();
+            if DEFAULT_PATH_FILES.contains(&name.as_ref())
+                || name.ends_with(".provider-env.json")
+                || (name == "mise" && !path.starts_with(self.work().join("bin")))
+                || s.contains(".stack/provider-config")
+                || s.contains(".config/mise")
+            {
+                found.push(path.to_path_buf());
+            }
+        });
+        assert!(found.is_empty(), "the default path's files: {found:?}");
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        // Store entries are sealed read-only.
+        walk(self.dir.path(), &mut |_| {});
+    }
+}
+
+fn walk(dir: &Path, visit: &mut dyn FnMut(&Path)) {
+    visit(dir);
+    if !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+        return;
+    }
+    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        walk(&entry.path(), visit);
+    }
+}
+
+fn write_exe(path: &Path, script: &str) {
+    fs::write(path, script).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn json_of(out: &Output) -> Value {
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {} {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The checks of a doctor payload, passed or failed.
+fn checks(payload: &Value) -> Vec<Value> {
+    payload["data"].as_array().or_else(|| payload["error"]["details"].as_array()).unwrap_or_else(|| panic!("{payload}")).clone()
+}
+
+fn check(payload: &Value, name: &str) -> Value {
+    checks(payload).into_iter().find(|c| c["name"] == name).unwrap_or_else(|| panic!("no {name} check: {payload}"))
+}
+
+/// The checks every native doctor gives: no provider among them.
+fn assert_native(payload: &Value) {
+    let names: Vec<String> = checks(payload).iter().map(|c| c["name"].as_str().unwrap().to_string()).collect();
+    assert!(!names.iter().any(|n| n == "mise" || n == "mise_release"), "{names:?}");
+    for name in ["git", "tar", "state_dir", "storage", "stack", "project"] {
+        assert!(names.iter().any(|n| n == name), "no {name} check: {names:?}");
+    }
+}
+
+#[test]
+fn without_a_lock_fnox_is_not_locked_yet() {
+    let f = Fixture::new(&["DEPLOY_KEY"]);
+    fs::remove_file(f.app().join("stack.lock")).unwrap();
+    let (payload, text) = f.doctor();
+    assert!(payload["data"].is_array(), "{text}");
+    assert_native(&payload);
+    let fnox = check(&payload, "fnox");
+    assert_eq!(fnox["ok"], true, "{fnox}");
+    assert!(fnox["detail"].as_str().unwrap().contains("is not locked yet"), "{fnox}");
+    let stack = check(&payload, "stack");
+    assert!(!stack["detail"].as_str().unwrap().contains("last written by"), "{stack}");
+    assert!(f.fnox_runs().is_empty());
+    f.assert_untouched();
+}
+
+#[test]
+fn a_pinned_fnox_not_installed_is_reported_without_running_anything() {
+    let f = Fixture::new(&["DEPLOY_KEY"]);
+    let (payload, text) = f.doctor();
+    assert!(payload["data"].is_array(), "{text}");
+    assert_native(&payload);
+    let fnox = check(&payload, "fnox");
+    assert_eq!(fnox["ok"], true, "{fnox}");
+    assert!(fnox["detail"].as_str().unwrap().contains("fnox 1.0.0 is pinned but not installed"), "{fnox}");
+    assert!(f.fnox_runs().is_empty());
+    assert!(!f.work().join("data/store/fnox").exists(), "doctor installs nothing");
+    f.assert_untouched();
+}
+
+#[test]
+fn a_healthy_fnox_is_described_and_never_asked_for_values() {
+    let f = Fixture::new(&["DEPLOY_KEY"]);
+    f.ok(&["--json", "install"]);
+    let (payload, text) = f.doctor();
+    assert!(payload["data"].is_array(), "{text}");
+    assert_native(&payload);
+    let fnox = check(&payload, "fnox");
+    assert_eq!(fnox["ok"], true, "{fnox}");
+    let exe = f.entry().join("bin/fnox");
+    let detail = fnox["detail"].as_str().unwrap();
+    assert!(detail.starts_with(&format!("fnox 1.0.0 at {}; ", exe.display())), "{fnox}");
+    assert!(detail.ends_with("4 key(s) described, 1 declared by tasks and injectable"), "{fnox}");
+    // The version 4 lock's writer is read on the native runtime.
+    let stack = check(&payload, "stack");
+    assert!(stack["detail"].as_str().unwrap().contains("note: stack.lock was last written by stack 0.0.9"), "{stack}");
+    let runs = f.fnox_runs();
+    assert_eq!(runs.len(), 2, "one description on each route: {runs:?}");
+    assert!(runs.iter().all(|r| r.starts_with("--non-interactive --no-daemon env --json --describe|1|")), "{runs:?}");
+    f.assert_untouched();
+}
+
+#[test]
+fn a_declared_key_fnox_cannot_inject_fails_the_check() {
+    let f = Fixture::new(&["DEPLOY_KEY", "HIDDEN"]);
+    f.ok(&["--json", "install"]);
+    let (payload, text) = f.doctor();
+    assert_eq!(payload["error"]["code"], "doctor_failed", "{text}");
+    assert_native(&payload);
+    let fnox = check(&payload, "fnox");
+    assert_eq!(fnox["ok"], false, "{fnox}");
+    assert!(fnox["detail"].as_str().unwrap().contains("stack cannot inject HIDDEN"), "{fnox}");
+    assert_eq!(check(&payload, "project")["ok"], true);
+    f.assert_untouched();
+}
+
+#[test]
+fn a_fnox_configuration_error_fails_the_check_without_its_message() {
+    let f = Fixture::new(&["DEPLOY_KEY"]);
+    f.ok(&["--json", "install"]);
+    fs::write(f.work().join("fnox-describe-mode"), "config").unwrap();
+    let (payload, text) = f.doctor();
+    assert_eq!(payload["error"]["code"], "doctor_failed", "{text}");
+    assert_native(&payload);
+    let fnox = check(&payload, "fnox");
+    assert_eq!(fnox["ok"], false, "{fnox}");
+    assert!(fnox["detail"].as_str().unwrap().contains("failed with a config error"), "{fnox}");
+    assert!(fnox["hint"].as_str().unwrap().contains("fnox env --json --describe"), "{fnox}");
+    f.assert_untouched();
+}
+
+#[test]
+fn a_changed_file_in_the_store_entry_fails_the_check_and_nothing_from_it_runs() {
+    let f = Fixture::new(&["DEPLOY_KEY"]);
+    f.ok(&["--json", "install"]);
+    // The entry's fnox changed after it was sealed, by the user who owns the store.
+    let exe = f.entry().join("bin/fnox");
+    let mode = fs::metadata(&exe).unwrap().permissions().mode();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(&exe, "#!/bin/sh\necho ran >> \"$REVIEW_FIXTURE/changed-ran\"\necho '{\"schema\":1,\"keys\":[],\"dynamic_leases\":[]}'\n").unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(mode)).unwrap();
+    let (payload, text) = f.doctor();
+    assert_eq!(payload["error"]["code"], "doctor_failed", "{text}");
+    assert_native(&payload);
+    let fnox = check(&payload, "fnox");
+    assert_eq!(fnox["ok"], false, "{fnox}");
+    let detail = fnox["detail"].as_str().unwrap();
+    assert!(detail.starts_with("the store entry for fnox 1.0.0 at ") && detail.contains("is not what was installed"), "{fnox}");
+    assert!(fnox["hint"].as_str().unwrap().contains("stack install"), "{fnox}");
+    assert!(!f.work().join("changed-ran").exists(), "the changed fnox ran");
+    assert!(f.fnox_runs().is_empty());
+    f.assert_untouched();
+}
+
+#[test]
+fn a_relative_data_directory_never_runs_another_fnox_at_that_path_in_the_project() {
+    let f = Fixture::new(&["DEPLOY_KEY"]);
+    f.relative.set(true);
+    f.ok(&["--json", "install"]);
+    let entry = f.entry();
+    // The same relative path, read from the project root fnox runs in, holds another fnox.
+    let impostor = f.app().join(entry.strip_prefix(f.work()).unwrap()).join("bin/fnox");
+    fs::create_dir_all(impostor.parent().unwrap()).unwrap();
+    write_exe(
+        &impostor,
+        "#!/bin/sh\necho ran >> \"$REVIEW_FIXTURE/impostor-ran\"\necho '{\"schema\":1,\"keys\":[{\"key\":\"DEPLOY_KEY\",\"kind\":\"secret\",\"as_file\":false,\"injectable\":{\"exec\":true}}],\"dynamic_leases\":[]}'\n",
+    );
+    let (payload, text) = f.doctor();
+    assert!(payload["data"].is_array(), "{text}");
+    let fnox = check(&payload, "fnox");
+    assert!(fnox["detail"].as_str().unwrap().starts_with(&format!("fnox 1.0.0 at {}; ", entry.join("bin/fnox").display())), "{fnox}");
+    assert_eq!(f.fnox_runs().len(), 2, "the store's fnox described on each route");
+    // A command's secrets come from the store's fnox too.
+    let exec = f.ok(&["--json", "exec", "--secret", "DEPLOY_KEY", "--", "sh", "-c", "test -n \"$DEPLOY_KEY\" && echo granted"]);
+    assert!(exec["data"]["stdout"].as_str().unwrap().contains("granted"), "{exec}");
+    assert_eq!(f.fnox_runs().len(), 4, "described and resolved by the store's fnox");
+    assert!(!f.work().join("impostor-ran").exists(), "the project's fnox ran");
+    f.assert_untouched();
+}
+
+#[test]
+fn an_error_kind_stack_does_not_recognise_is_never_echoed() {
+    let f = Fixture::new(&["DEPLOY_KEY"]);
+    f.ok(&["--json", "install"]);
+    fs::write(f.work().join("fnox-describe-mode"), "file").unwrap();
+    fs::write(f.work().join("fnox-describe-exit"), "1").unwrap();
+    for value in ["hunter2", "qwertyuiop"] {
+        fs::write(f.work().join("fnox-describe.json"), format!("{{\"schema\":1,\"error\":{{\"kind\":\"{value}\",\"message\":\"x\"}}}}")).unwrap();
+        let (payload, text) = f.doctor();
+        assert_eq!(payload["error"]["code"], "doctor_failed", "{text}");
+        let fnox = check(&payload, "fnox");
+        assert!(fnox["detail"].as_str().unwrap().contains("failed with an error stack does not recognise"), "{fnox}");
+        assert!(!text.contains(value), "{value} echoed by doctor: {text}");
+        // The secrets of a command and of a task, on the CLI and over MCP.
+        let exec = ["--json", "exec", "--secret", "DEPLOY_KEY", "--", "true"];
+        let run = ["--json", "run", "deploy"];
+        for args in [&exec[..], &run[..]] {
+            let out = f.command(args).output().unwrap();
+            let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert_eq!(json_of(&out)["error"]["code"], "secret_unavailable", "{text}");
+            assert_eq!(json_of(&out)["error"]["details"][0]["kind"], "unknown", "{text}");
+            assert!(!text.contains(value), "{value} echoed by {args:?}: {text}");
+        }
+        for (name, args) in [("stack_exec", json!({ "secrets": ["DEPLOY_KEY"], "command": ["true"] })), ("stack_run", json!({ "task": "deploy" }))] {
+            let (result, text) = f.mcp(name, args);
+            assert_eq!(result["error"]["code"], "secret_unavailable", "{text}");
+            assert!(!text.contains(value), "{value} echoed by {name}: {text}");
+        }
+    }
+    f.assert_untouched();
+}

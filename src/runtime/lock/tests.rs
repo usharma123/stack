@@ -301,9 +301,19 @@ fn the_lock_orders_artifacts_as_the_store_identity_does() {
         version: "1".into(),
         platform: "linux-x64".into(),
         bin: vec![".".into()],
+        skills_dir: None,
         artifacts: artifacts.iter().map(Artifact::store).collect(),
     };
     let by_store = store::Identity::of(&request).artifacts;
     assert_eq!(by_lock.iter().map(Artifact::store).collect::<Vec<_>>(), by_store);
     assert_eq!((by_store[0].format, by_store[0].role, by_store[0].url.as_str()), (Format::Bin, Role::Component, "https://x/a"));
+}
+
+#[test]
+fn a_resolved_release_must_be_a_plain_store_name() {
+    // `resolved` names the release's store directory: a hand-edited lock that makes it a path or
+    // a template is refused when it is read, not later by the store.
+    for bad in ["{{ exec(command='id') }}", "../1.4.5", "1.4/5", ".1.4.5", "1.4.5 ", "1.4.5\\u0007"] {
+        refused(&edited("resolved = \"1.4.5\"", &format!("resolved = \"{bad}\"")), "is not a plain release name");
+    }
 }

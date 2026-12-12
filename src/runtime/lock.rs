@@ -433,6 +433,9 @@ pub(crate) fn validate(lock: &Lock) -> Result<(), Error> {
                 }
             } else if p.requested.is_empty() || p.resolved.is_empty() {
                 return err(format!("{at}: requested and resolved must not be empty"));
+            } else if !crate::runtime::store::component(&p.resolved) {
+                // The release names its store directory.
+                return err(format!("{at}: resolved {:?} is not a plain release name (letters, digits, `.`, `_`, `+`, `-`, not starting with `.`)", p.resolved));
             }
             match (p.kind, &p.path) {
                 (Some(Kind::Path), Some(path)) if !path.is_empty() && !path.chars().any(char::is_control) => {}

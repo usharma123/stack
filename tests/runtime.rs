@@ -55,8 +55,6 @@ enum NotNative {
     /// record, the provider's generated configuration): to be rewritten against Stack's own
     /// state, not deleted.
     Rewrite,
-    /// It runs `doctor`, which still asks the external tool on the native runtime.
-    Doctor,
     /// What it checks of the default path is checked natively by `tests/native_runtime.rs`.
     Covered,
 }
@@ -68,7 +66,6 @@ impl NotNative {
             NotNative::Download => "needs a download fixture this file lacks",
             NotNative::ExternalTool => "tests only the external tool (to be deleted)",
             NotNative::Rewrite => "checks Stack through the fakes' files (to be rewritten)",
-            NotNative::Doctor => "needs the doctor rewrite",
             NotNative::Covered => "covered by tests/native_runtime.rs",
         }
     }
@@ -3278,9 +3275,6 @@ exec sleep 60"#,
 
 #[test]
 fn mcp_sigterm_during_provider_overlap_sweeps_user_command_secondary_worker() {
-    if skip_native(NotNative::Doctor) {
-        return;
-    }
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::process::ExitStatusExt;
@@ -6387,9 +6381,6 @@ fn a_mise_version_that_misses_its_first_deadline_is_asked_again() {
 
 #[test]
 fn doctor_names_another_stack_first_on_path_and_the_release_that_wrote_the_lock() {
-    if skip_native(NotNative::Doctor) {
-        return;
-    }
     let fixture = Fixture::new();
     let check = |fixture: &Fixture| -> Value {
         let out = fixture.command(&["doctor", "--json"]).output().unwrap();
@@ -6418,9 +6409,6 @@ fn doctor_names_another_stack_first_on_path_and_the_release_that_wrote_the_lock(
 
 #[test]
 fn stacks_without_mr_boxington_never_ask_for_the_provider_release() {
-    if skip_native(NotNative::Doctor) {
-        return;
-    }
     let fixture = Fixture::new();
     fs::write(fixture.dir.path().join("mise-version"), "2020.1.1\n").unwrap();
     fixture.ok(&["install", "--json"]);
@@ -7427,9 +7415,6 @@ fn secret_declarations_are_checked_when_the_stack_compiles() {
 
 #[test]
 fn doctor_reports_fnox_from_its_value_free_description_only() {
-    if skip_native(NotNative::Doctor) {
-        return;
-    }
     let fixture = secrets_fixture("[tasks.deploy]\nrun = 'x'\nsecrets = ['DEPLOY_KEY']\n");
     let fnox_check = |envelope: &Value| -> Value {
         let checks = if envelope["ok"] == true { &envelope["data"] } else { &envelope["error"]["details"] };
@@ -7459,7 +7444,12 @@ fn doctor_reports_fnox_from_its_value_free_description_only() {
     assert_eq!(check["ok"], false, "{text}");
     assert!(check["detail"].as_str().unwrap().contains("does not know DEPLOY_KEY"), "{check}");
 
-    installed(&fixture, &[("1.39.0", false)]);
+    // Pinned and not installed: as the provider lists it, or an empty store natively.
+    if native() {
+        fixture.set_data(fixture.dir.path().join("data-empty"));
+    } else {
+        installed(&fixture, &[("1.39.0", false)]);
+    }
     let (envelope, _, _) = json_run(&fixture, &["doctor"]);
     let check = fnox_check(&envelope);
     assert_eq!(check["ok"], true);
@@ -7617,7 +7607,8 @@ fn refused_downloads_and_signers_are_artifact_mismatch_and_other_failures_instal
         let out = fixture.command(&["install", "--json"]).output().unwrap();
         let e = &json_result(&out)["error"];
         assert_eq!(e["code"], "artifact_mismatch", "{e}");
-        let url = format!("{}{}", fixture.server.get().unwrap().origin(), locked.path());
+        // The URL stack.lock records: the store's identity keeps it, whatever origin served it.
+        let url = locked.url();
         assert_eq!(e["details"][0], json!({ "url": url, "tool": "jq", "version": "1.7.1", "sha256": locked.payload.sha256(), "size": locked.payload.size() }), "{e}");
         let message = e["message"].as_str().unwrap();
         assert!(message.contains("differs from stack.lock") && message.contains(&format!("expected {}", locked.payload.sha256())), "{e}");
