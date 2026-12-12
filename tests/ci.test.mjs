@@ -469,12 +469,15 @@ const RUST = { 'timeout-minutes': 5, run: 'rustup toolchain install 1.93.1 --pro
 const RUST_FOR_TARGET = { 'timeout-minutes': 5, run: 'rustup toolchain install 1.93.1 --profile minimal --target "$TARGET"' };
 const PREPARE_CHECKS = { 'timeout-minutes': 5, run: script(
   'set -- toolchain install 1.93.1 --profile minimal --target "$TARGET"',
-  'if [ "$PLATFORM" != darwin-x64 ]; then set -- "$@" --component clippy; fi',
-  'rustup "$@" &',
-  'installer=$!',
-  'result=0',
+  'result=0 installer=',
+  'if [ "$PLATFORM" = darwin-x64 ]; then',
+  '  rustup "$@" || result=$?',
+  'else',
+  '  rustup "$@" --component clippy &',
+  '  installer=$!',
+  'fi',
   'node --test tests/*.test.mjs || result=$?',
-  'wait "$installer" || result=$?',
+  'if [ -n "$installer" ]; then wait "$installer" || result=$?; fi',
   'exit "$result"',
 ) };
 const MUSL = { 'timeout-minutes': 13, if: "runner.os == 'Linux'", run: script(
@@ -1178,7 +1181,7 @@ test('checks run the tests under nextest\'s ci profile: every failure reported, 
   assert.equal(run[0]['timeout-minutes'], 15);
 });
 
-test('checks start rustup alongside the full Node suite and propagate either failure', () => {
+test('only Intel Macs finish installing Rust before Node tests, and either failure fails the step', () => {
   const step = validate.jobs.checks.steps.find(step => step.run?.includes('node --test'));
   assert.deepEqual(content(step), PREPARE_CHECKS);
   const files = readdirSync('tests').filter(f => f.endsWith('.test.mjs')).sort().map(f => `tests/${f}`);
@@ -1186,21 +1189,31 @@ test('checks start rustup alongside the full Node suite and propagate either fai
     const target = native[platform].target;
     // Neither stub can call a real installer or start a nested test suite.
     const result = spawnSync('/bin/bash', ['-ec', `
-      rustup() { echo "rustup $*"; return ${rust}; }
-      node() { [ -n "$!" ] || exit 99; echo "node $*"; return ${node}; }
+      rustup() { echo "rustup $*"; installed=yes; return ${rust}; }
+      node() {
+        if [ "$PLATFORM" = darwin-x64 ]; then
+          [ "$installed" = yes ] || exit 98
+        else
+          [ -n "$!" ] || exit 99
+        fi
+        echo "node $*"
+        return ${node}
+      }
       ${step.run}
     `], { env: { PATH: '/nonexistent', LC_ALL: 'C', PLATFORM: platform, TARGET: target }, encoding: 'utf8' });
-    assert.equal(result.status, rust || node, result.stderr);
+    assert.equal(result.status, platform === 'darwin-x64' ? node || rust : rust || node, result.stderr);
     const clippy = platform === 'darwin-x64' ? '' : ' --component clippy';
     assert.deepEqual(result.stdout.trim().split('\n').sort(), [
       `node --test ${files.join(' ')}`,
       `rustup toolchain install 1.93.1 --profile minimal --target ${target}${clippy}`,
     ]);
   };
-  for (const platform of platforms) run(platform, 0, 0);
-  run('darwin-x64', 7, 0);
-  run('darwin-x64', 0, 9);
-  run('darwin-x64', 7, 9);
+  for (const platform of platforms) {
+    run(platform, 0, 0);
+    run(platform, 7, 0);
+    run(platform, 0, 9);
+    run(platform, 7, 9);
+  }
 });
 
 // Evaluated per leg, so moving a lint between legs cannot drop a target.
