@@ -1723,6 +1723,11 @@ fn classify_waitid_error(err: &io::Error) -> Waitability {
 /// zombie), reserving its PID, primary PGID and SID from reuse.
 #[cfg(unix)]
 fn inspect_waitable_pid(pid: u32) -> Waitability {
+    inspect_waitable_pid_until(pid, None)
+}
+
+#[cfg(unix)]
+fn inspect_waitable_pid_until(pid: u32, deadline: Option<Instant>) -> Waitability {
     loop {
         // SAFETY: waitid only writes the zeroed siginfo; WNOWAIT leaves the child waitable.
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
@@ -1738,7 +1743,7 @@ fn inspect_waitable_pid(pid: u32) -> Waitability {
             return Waitability::Waitable;
         }
         let err = io::Error::last_os_error();
-        if err.kind() != io::ErrorKind::Interrupted {
+        if err.kind() != io::ErrorKind::Interrupted || deadline.is_some_and(|end| Instant::now() >= end) {
             return classify_waitid_error(&err);
         }
     }
@@ -2566,9 +2571,6 @@ fn collect(
 #[cfg(unix)]
 struct Registry {
     commands: Vec<Named>,
-    /// Set once a non-passing signal triggers Stack's default termination action while live
-    /// `passing` user commands are retiring. Closes admissions independently of `HANDLED`.
-    shutting_down: Option<libc::c_int>,
     /// Unconfirmed cleanup diagnostics recorded by retiring user commands while deferred
     /// default-action shutdown is waiting, flushed to stderr before taking the default action.
     shutdown_unconfirmed: Vec<String>,
@@ -2728,14 +2730,11 @@ impl Passed {
 #[cfg(unix)]
 static REGISTRY: std::sync::Mutex<Registry> = std::sync::Mutex::new(Registry {
     commands: Vec::new(),
-    shutting_down: None,
     shutdown_unconfirmed: Vec::new(),
 });
 
-/// Longest deferred default-action shutdown waits for affected `passing` user commands to finish
-/// retiring and sweeping their sessions (covering startup handshake, `CANCEL_GRACE`,
-/// `SESSION_END_LIMIT`, `REAP_LIMIT`, and scheduling margin) before reporting unconfirmed cleanup
-/// on stderr and terminating Stack with the received signal.
+/// One budget for dispatch, the startup handshake, cancellation grace, session sweep,
+/// reap and best-effort diagnostics. Later signals and the exit path share the cutoff.
 #[cfg(unix)]
 const SHUTDOWN_WAIT_LIMIT: Duration = Duration::from_secs(17);
 
@@ -2743,7 +2742,7 @@ const SHUTDOWN_WAIT_LIMIT: Duration = Duration::from_secs(17);
 static SHUTDOWN_LIMIT_OVERRIDE: std::sync::Mutex<Option<Duration>> = std::sync::Mutex::new(None);
 
 /// Optional test hook invoked strictly outside `REGISTRY` right after deferred shutdown claims
-/// `registry.shutting_down` and advances `HANDLED`, before the shutdown wait clock starts.
+/// termination and advances `HANDLED`. The shutdown clock is already running.
 #[cfg(all(unix, test))]
 #[allow(clippy::type_complexity)]
 static SHUTDOWN_WAIT_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> = std::sync::Mutex::new(None);
@@ -2766,9 +2765,7 @@ fn on_shutdown_wait_start() {
 static SHUTDOWN_DIAGNOSTIC_SINK: std::sync::Mutex<Option<std::sync::Arc<dyn Fn(&[u8]) + Send + Sync>>> =
     std::sync::Mutex::new(None);
 
-/// Optional test hook invoked in [`write_shutdown_diagnostics`] after spawning the writer thread
-/// and before starting `done_rx.recv_timeout(budget)`, so tests can establish ordering before the
-/// diagnostic budget clock begins.
+/// Pause after spawning the diagnostic writer, before waiting for completion.
 #[cfg(all(unix, test))]
 #[allow(clippy::type_complexity)]
 static SHUTDOWN_DIAG_BUDGET_GATE: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> = std::sync::Mutex::new(None);
@@ -2811,8 +2808,7 @@ fn shutdown_wait_limit() -> Duration {
     SHUTDOWN_WAIT_LIMIT
 }
 
-/// Portion of [`shutdown_wait_limit`] reserved for best-effort stderr diagnostic flushing so
-/// `wait_deadline + diag_budget <= shutdown_wait_limit`.
+/// Portion of [`shutdown_wait_limit`] reserved for best-effort stderr diagnostics.
 #[cfg(unix)]
 fn shutdown_diagnostic_budget(total: Duration) -> Duration {
     (total / 4)
@@ -2820,7 +2816,7 @@ fn shutdown_diagnostic_budget(total: Duration) -> Duration {
         .max(Duration::from_millis(50).min(total))
 }
 
-/// Test-only seam forcing writer-thread spawn failure in `write_shutdown_diagnostics`.
+/// Test-only seam forcing writer-thread spawn failure in `write_bounded_stderr`.
 #[cfg(all(unix, test))]
 static FORCE_DIAG_SPAWN_FAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -2906,17 +2902,22 @@ pub fn best_effort_stderr_dropped() -> u64 {
     0
 }
 
-/// Best-effort diagnostic write bounded by `budget` independently of the sink (pipe, TTY, or test
-/// hook). Never holds `REGISTRY`. If the bounded writer thread cannot be spawned, the write is
-/// skipped immediately rather than risking a blocking write on `STDERR_FILENO`.
+/// Stable Rust exposes relative timeouts. Resample the monotonic deadline between
+/// short waits so a deschedule between sampling and waiting can add at most one
+/// slice of requested sleep, never another full budget.
 #[cfg(unix)]
-fn write_shutdown_diagnostics(bytes: &[u8], budget: Duration) {
-    write_bounded_stderr(bytes, budget, None);
-}
+const SHUTDOWN_SLICE: Duration = Duration::from_millis(10);
 
+/// Best-effort diagnostic, strictly outside the registry. A writer that cannot
+/// start in time must never fall back to a blocking write on the calling thread.
 #[cfg(unix)]
-fn write_bounded_stderr(bytes: &[u8], budget: Duration, slot: Option<BestEffortWriterSlot>) {
-    if bytes.is_empty() || budget.is_zero() {
+fn write_bounded_stderr(bytes: &[u8], cutoff: Instant, slot: Option<BestEffortWriterSlot>) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let counted = slot.is_some();
+    if bytes.is_empty() || Instant::now() >= cutoff {
+        if counted {
+            BEST_EFFORT_STDERR_DROPPED.fetch_add(1, SeqCst);
+        }
         return;
     }
     #[cfg(test)]
@@ -2925,21 +2926,33 @@ fn write_bounded_stderr(bytes: &[u8], budget: Duration, slot: Option<BestEffortW
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
     let payload = bytes.to_vec();
-    let counted = slot.is_some();
     let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let writer_name = String::from("stack-shutdown-stderr");
     let spawned = {
         #[cfg(test)]
         let force_fail = FORCE_DIAG_SPAWN_FAIL.load(std::sync::atomic::Ordering::SeqCst);
         #[cfg(not(test))]
         let force_fail = false;
+        if Instant::now() >= cutoff {
+            if counted {
+                BEST_EFFORT_STDERR_DROPPED.fetch_add(1, SeqCst);
+            }
+            return;
+        }
         if force_fail {
             drop(slot);
             Err(io::Error::new(io::ErrorKind::WouldBlock, "injected thread spawn failure"))
         } else {
             std::thread::Builder::new()
-                .name("stack-shutdown-stderr".into())
+                .name(writer_name)
                 .spawn(move || {
                     let _slot = slot;
+                    if Instant::now() >= cutoff {
+                        if counted {
+                            BEST_EFFORT_STDERR_DROPPED.fetch_add(1, SeqCst);
+                        }
+                        return;
+                    }
                     #[cfg(test)]
                     if let Some(sink) = test_sink {
                         sink(&payload);
@@ -2954,9 +2967,13 @@ fn write_bounded_stderr(bytes: &[u8], budget: Duration, slot: Option<BestEffortW
     if spawned.is_ok() {
         #[cfg(test)]
         on_shutdown_diag_budget_start();
-        let _ = done_rx.recv_timeout(budget);
+        while let Some(left) = cutoff.checked_duration_since(Instant::now()) {
+            if left.is_zero() || !matches!(done_rx.recv_timeout(left.min(SHUTDOWN_SLICE)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+                break;
+            }
+        }
     } else if counted {
-        BEST_EFFORT_STDERR_DROPPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        BEST_EFFORT_STDERR_DROPPED.fetch_add(1, SeqCst);
     }
 }
 
@@ -2977,36 +2994,64 @@ fn format_shutdown_diagnostic(program: &str, pid: i32, cleanup: &Cleanup, reap_e
     }
 }
 
-/// Route CLI and MCP returns through the single deferred-shutdown owner when deferred shutdown
-/// has claimed process termination, preventing `main` from exiting normally (e.g. code 143)
-/// before shutdown diagnostics are flushed and Stack terminates with the original signal.
-/// Bounds its wait with `shutdown_wait_limit() + 2s` and falls back to [`terminate_for_signal`]
-/// so a failed dispatcher thread can never hang `main`.
+/// The first report starts one clock, even if the exit path sees an in-flight
+/// report before the dispatcher has obtained the registry.
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+struct ShutdownBudget {
+    wait_until: Instant,
+    cutoff: Instant,
+    diagnostic: Duration,
+}
+
+#[cfg(unix)]
+fn shutdown_budget() -> ShutdownBudget {
+    static BUDGET: std::sync::OnceLock<ShutdownBudget> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let total = shutdown_wait_limit();
+        let diagnostic = shutdown_diagnostic_budget(total);
+        let cutoff = Instant::now() + total;
+        ShutdownBudget { wait_until: cutoff - diagnostic, cutoff, diagnostic }
+    })
+}
+
+/// Set under the registry lock before publishing HANDLED. The exit path must
+/// also be able to observe this decision while another thread holds that lock.
+#[cfg(unix)]
+static DEFAULT_SIGNAL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+#[cfg(unix)]
+fn deferred_signal() -> Option<libc::c_int> {
+    Some(DEFAULT_SIGNAL.load(std::sync::atomic::Ordering::SeqCst)).filter(|s| *s != 0)
+}
+
+/// Give the dispatcher the remaining time to settle pending reports and flush
+/// diagnostics. Never take the registry or extend the deadline on the exit path.
 #[cfg(unix)]
 pub fn wait_for_deferred_shutdown() {
     use std::sync::atomic::Ordering::SeqCst;
-    let park_for_shutdown = |signal: libc::c_int| -> ! {
+    let arrival = ARRIVALS.load(SeqCst);
+    if arrival == 0 {
+        return;
+    }
+    let cutoff = shutdown_budget().cutoff;
+    while HANDLED.load(SeqCst) < arrival && deferred_signal().is_none() {
+        let left = cutoff.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            let signal = FIRST_REPORT.load(SeqCst);
+            if signal != 0 {
+                terminate_for_signal(signal);
+            }
+        }
+        std::thread::sleep(SHUTDOWN_SLICE.min(left));
+    }
+    if let Some(signal) = deferred_signal() {
         #[cfg(test)]
         on_enter_deferred_shutdown_wait();
-        let deadline = Instant::now() + shutdown_wait_limit() + Duration::from_secs(2);
-        loop {
-            let Some(rem) = deadline.checked_duration_since(Instant::now()).filter(|r| !r.is_zero()) else {
-                terminate_for_signal(signal);
-            };
-            std::thread::park_timeout(rem);
+        while let Some(left) = cutoff.checked_duration_since(Instant::now()) {
+            std::thread::park_timeout(SHUTDOWN_SLICE.min(left));
         }
-    };
-    let shutting_down = registry().shutting_down;
-    if let Some(signal) = shutting_down {
-        park_for_shutdown(signal);
-    }
-    let arrival = ARRIVALS.load(SeqCst);
-    if arrival > HANDLED.load(SeqCst) {
-        settle(arrival);
-    }
-    let shutting_down = registry().shutting_down;
-    if let Some(signal) = shutting_down {
-        park_for_shutdown(signal);
+        terminate_for_signal(signal);
     }
 }
 
@@ -3015,7 +3060,7 @@ pub fn wait_for_deferred_shutdown() {}
 
 #[cfg(all(unix, test))]
 pub(crate) fn deferred_shutdown_claimed_for_test() -> bool {
-    registry().shutting_down.is_some()
+    deferred_signal().is_some()
 }
 
 /// Write `bytes` best-effort to stderr within `budget`, without holding `REGISTRY` or Rust's
@@ -3032,70 +3077,15 @@ pub fn write_best_effort_stderr(bytes: &[u8], budget: Duration) {
         BEST_EFFORT_STDERR_DROPPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         return;
     };
-    write_bounded_stderr(bytes, budget, Some(slot));
+    // Even an unrepresentable caller budget must not create an unbounded wait.
+    let now = Instant::now();
+    let cutoff = now.checked_add(budget).unwrap_or(now + SHUTDOWN_WAIT_LIMIT);
+    write_bounded_stderr(bytes, cutoff, Some(slot));
 }
 
 #[cfg(not(unix))]
 pub fn write_best_effort_stderr(bytes: &[u8], _budget: Duration) {
     let _ = io::Write::write_all(&mut io::stderr(), bytes);
-}
-
-/// Drain saved unconfirmed diagnostics and list any still-unretired eligible `passing` commands
-/// under an already-held `REGISTRY` lock.
-#[cfg(unix)]
-fn snapshot_shutdown_state(reg: &mut Registry, signal: libc::c_int) -> (Vec<String>, Vec<String>) {
-    let diagnostics: Vec<String> = reg.shutdown_unconfirmed.drain(..).collect();
-    let unretired: Vec<String> = reg
-        .commands
-        .iter()
-        .filter(|c| c.is_live_eligible(signal))
-        .map(|c| {
-            #[cfg(target_os = "macos")]
-            if matches!(c.phase, Phase::Launching { .. }) {
-                return format!("{} (starting)", c.program);
-            }
-            if c.program.is_empty() {
-                format!("pid {}", c.group)
-            } else {
-                format!("{} (pid {})", c.program, c.group)
-            }
-        })
-        .collect();
-    (diagnostics, unretired)
-}
-
-/// Write snapshotted shutdown diagnostics with a bounded budget (strictly outside `REGISTRY`),
-/// and terminate Stack with `signal` (non-returning).
-#[cfg(unix)]
-fn finalize_deferred_shutdown(
-    signal: libc::c_int,
-    diag_budget: Duration,
-    diagnostics: Vec<String>,
-    unretired: Vec<String>,
-    registry_busy: bool,
-) -> ! {
-    let mut buf = Vec::new();
-    for msg in diagnostics {
-        let _ = io::Write::write_fmt(&mut buf, format_args!("stack: {msg}\n"));
-    }
-    if !unretired.is_empty() {
-        let _ = io::Write::write_fmt(
-            &mut buf,
-            format_args!(
-                "stack: shutdown limit elapsed after signal {signal}; cleanup could not be confirmed for running command(s) {}\n",
-                unretired.join(", ")
-            ),
-        );
-    } else if registry_busy {
-        let _ = io::Write::write_fmt(
-            &mut buf,
-            format_args!(
-                "stack: shutdown limit elapsed after signal {signal}; cleanup could not be confirmed (process registry busy)\n"
-            ),
-        );
-    }
-    write_shutdown_diagnostics(&buf, diag_budget);
-    terminate_for_signal(signal);
 }
 
 /// Nonblocking write end of the wakeup pipe notified when a command retires during deferred
@@ -3116,18 +3106,6 @@ fn notify_shutdown_waiter() {
             if rc >= 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
                 break;
             }
-        }
-    }
-}
-
-#[cfg(unix)]
-fn drain_nonblocking_pipe(fd: libc::c_int) {
-    let mut scratch = [0u8; 64];
-    loop {
-        // SAFETY: draining owned nonblocking pipe into local buffer.
-        let n = unsafe { libc::read(fd, scratch.as_mut_ptr().cast(), scratch.len()) };
-        if n <= 0 {
-            break;
         }
     }
 }
@@ -3161,11 +3139,11 @@ fn try_lock_registry_until(deadline: Instant) -> Option<std::sync::MutexGuard<'s
         if let Some(guard) = try_lock_registry() {
             return Some(guard);
         }
-        step = (step * 2).min(Duration::from_millis(10));
+        step = (step * 2).min(SHUTDOWN_SLICE);
     }
 }
 
-/// Signals reported so far: each report carries its number, taken as the handler's first act.
+/// Signals reported so far: each report carries its number, taken before writing it.
 #[cfg(unix)]
 static ARRIVALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -3174,9 +3152,9 @@ static ARRIVALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 #[cfg(unix)]
 static HANDLED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Notified each time [`HANDLED`] moves, for [`settle`].
+/// Fallback for a caller exiting with a report still pending at the cutoff.
 #[cfg(unix)]
-static SETTLED: (std::sync::Mutex<()>, std::sync::Condvar) = (std::sync::Mutex::new(()), std::sync::Condvar::new());
+static FIRST_REPORT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
 /// Held by a test to keep reports read meanwhile from being handled, as a busy machine may
 /// delay the thread that handles them.
@@ -3295,14 +3273,14 @@ static SETTLE_WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 /// this ends. Never called holding the registry's lock, which handling takes.
 #[cfg(unix)]
 fn settle(arrival: u64) {
-    let (lock, moved) = &SETTLED;
-    let mut guard = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     #[cfg(test)]
     if HANDLED.load(std::sync::atomic::Ordering::SeqCst) < arrival {
         SETTLE_WAITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
     while HANDLED.load(std::sync::atomic::Ordering::SeqCst) < arrival {
-        guard = moved.wait(guard).unwrap_or_else(std::sync::PoisonError::into_inner);
+        // This slow path is taken only for a pending signal. The dispatcher
+        // must never need a lock held by a settling thread to make progress.
+        std::thread::sleep(Duration::from_millis(1));
     }
 }
 
@@ -3321,8 +3299,12 @@ const REPORT_SIZE: usize = 16;
 /// report is ever lost.
 #[cfg(unix)]
 extern "C" fn report_signal(signal: libc::c_int) {
-    let arrival = ARRIVALS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-    let fd = WAKE.load(std::sync::atomic::Ordering::SeqCst);
+    // The exit fallback must always know a signal once it sees a pending
+    // arrival, even if the handler is suspended before writing its report.
+    use std::sync::atomic::Ordering::SeqCst;
+    let _ = FIRST_REPORT.compare_exchange(0, signal, SeqCst, SeqCst);
+    let arrival = ARRIVALS.fetch_add(1, SeqCst) + 1;
+    let fd = WAKE.load(SeqCst);
     let mut record = [0u8; REPORT_SIZE];
     record[0] = signal as u8;
     record[8..].copy_from_slice(&arrival.to_ne_bytes());
@@ -3338,8 +3320,6 @@ extern "C" fn report_signal(signal: libc::c_int) {
     }
 }
 
-
-
 #[cfg(target_os = "macos")]
 unsafe fn errno_location() -> *mut libc::c_int {
     libc::__error()
@@ -3350,233 +3330,10 @@ unsafe fn errno_location() -> *mut libc::c_int {
     libc::__errno_location()
 }
 
-/// Start, once, the thread that handles reported signals, and install the handler for each
-/// forwarded signal stack does not ignore (one ignored then stays ignored). A signal is passed
-/// on to every command named before it arrived. When all of them are `run_with_deadline`'s,
-/// stack goes on; otherwise, or when there were none, it takes the default action and ends
-/// stack, as it would have without the handler (stack installs no handlers of its own
-/// besides this one).
 #[cfg(unix)]
-fn forwarder() -> io::Result<()> {
-    static STARTED: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
-    STARTED
-        .get_or_init(|| {
-            let mut fds = [0; 2];
-            // SAFETY: pipe writes two descriptors into the array.
-            if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-                return Err(io::Error::last_os_error().to_string());
-            }
-            let mut wake_fds = [0; 2];
-            // SAFETY: pipe writes two descriptors into the array.
-            if unsafe { libc::pipe(wake_fds.as_mut_ptr()) } != 0 {
-                let err = io::Error::last_os_error().to_string();
-                unsafe {
-                    libc::close(fds[0]);
-                    libc::close(fds[1]);
-                }
-                return Err(err);
-            }
-            for fd in [fds[0], fds[1], wake_fds[0], wake_fds[1]] {
-                // SAFETY: plain fcntl on descriptors this function owns.
-                unsafe {
-                    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-                    libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK);
-                }
-            }
-            let sig_read = fds[0];
-            let wake_read = wake_fds[0];
-            std::thread::Builder::new()
-                .name("stack-signals".into())
-                .spawn(move || {
-                    let mut record = [0u8; REPORT_SIZE];
-                    let mut filled = 0;
-                    // Reports handled beyond the contiguous boundary: they may be read out of
-                    // order, as a handler can be paused between taking its number and writing.
-                    let mut ahead = std::collections::BTreeSet::new();
-                    // Active deferred default-action shutdown owned directly by this loop so
-                    // signal dispatch stays active without requiring a second shutdown thread:
-                    // `(signal, wait_deadline, diag_budget)`.
-                    let mut shutdown: Option<(libc::c_int, Instant, Duration)> = None;
-                    loop {
-                        if let Some((sig, wait_deadline, diag_budget)) = shutdown {
-                            // Never block on `REGISTRY` past `wait_deadline` if another thread
-                            // stalls while holding it.
-                            let Some(mut reg) = try_lock_registry_until(wait_deadline) else {
-                                finalize_deferred_shutdown(sig, diag_budget, Vec::new(), Vec::new(), true);
-                            };
-                            if Instant::now() >= wait_deadline {
-                                let (diagnostics, unretired) = snapshot_shutdown_state(&mut reg, sig);
-                                drop(reg);
-                                finalize_deferred_shutdown(sig, diag_budget, diagnostics, unretired, false);
-                            }
-                            if !reg.commands.iter().any(|c| c.is_live_eligible(sig)) {
-                                let diagnostics: Vec<String> = reg.shutdown_unconfirmed.drain(..).collect();
-                                drop(reg);
-                                finalize_deferred_shutdown(sig, diag_budget, diagnostics, Vec::new(), false);
-                            }
-                            drop(reg);
-                        }
-
-                        let mut pfds = [
-                            libc::pollfd { fd: sig_read, events: libc::POLLIN, revents: 0 },
-                            libc::pollfd { fd: wake_read, events: libc::POLLIN, revents: 0 },
-                        ];
-                        let reaping = reap_one_pending();
-                        let timeout_ms = match shutdown {
-                            None if reaping => 50,
-                            None => -1,
-                            Some((_, wait_deadline, _)) => {
-                                let rem = wait_deadline.saturating_duration_since(Instant::now());
-                                if rem.is_zero() {
-                                    continue;
-                                }
-                                rem.as_millis().min(i32::MAX as u128).max(1) as libc::c_int
-                            }
-                        };
-                        // SAFETY: polling owned pipe descriptors.
-                        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout_ms) };
-                        if rc <= 0 {
-                            continue;
-                        }
-                        if (pfds[1].revents & libc::POLLIN) != 0 {
-                            drain_nonblocking_pipe(wake_read);
-                        }
-                        if (pfds[0].revents & libc::POLLIN) == 0 {
-                            continue;
-                        }
-
-                        // SAFETY: reads into the unfilled rest of a local buffer from a nonblocking pipe.
-                        let n = unsafe { libc::read(sig_read, record[filled..].as_mut_ptr().cast(), REPORT_SIZE - filled) };
-                        if n <= 0 {
-                            continue;
-                        }
-                        filled += n as usize;
-                        if filled < REPORT_SIZE {
-                            continue;
-                        }
-                        filled = 0;
-                        #[cfg(test)]
-                        drop(READER_GATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
-                        let signal = libc::c_int::from(record[0]);
-                        let arrival = u64::from_ne_bytes(record[8..].try_into().expect("eight bytes"));
-                        let mut registry = match shutdown {
-                            Some((shutdown_sig, wait_deadline, diag_budget)) => match try_lock_registry_until(wait_deadline) {
-                                Some(reg) => reg,
-                                None => finalize_deferred_shutdown(shutdown_sig, diag_budget, Vec::new(), Vec::new(), true),
-                            },
-                            None => registry(),
-                        };
-                        let (targets, goes_on) = decide(&mut registry.commands, arrival, signal);
-                        for (group, leader) in &targets {
-                            forward_to_waitable(*group, *leader, signal);
-                        }
-                        // Stack still owes the signal its end once the command is done, also
-                        // when the command was unnamed (it was exiting) before this was read:
-                        // what runs it must not take the command's own exit as the outcome.
-                        let already_shutting_down = registry.shutting_down.is_some();
-                        let has_eligible_live_passing = registry
-                            .commands
-                            .iter()
-                            .any(|c| c.is_live_eligible(signal) && c.received(arrival, signal));
-                        // When this signal ends Stack (`!goes_on`), collect any unconfirmed
-                        // cleanup reports saved on eligible `passing` commands still waiting in
-                        // the registry (including `Phase::Reaped { until }` entries retiring ahead
-                        // of dispatch, even if reports arrive out of order) before
-                        // `forget_settled` can remove them or Stack terminates.
-                        if !goes_on {
-                            let mut pending_diags = Vec::new();
-                            for command in registry.commands.iter_mut() {
-                                if command.passing && command.eligible_for_signal(signal) {
-                                    if let Some((diag, call)) = command.unconfirmed.take() {
-                                        if let Some(call) = call {
-                                            call.mark_shutdown_owned_report();
-                                        }
-                                        pending_diags.push(diag);
-                                    }
-                                }
-                            }
-                            registry.shutdown_unconfirmed.extend(pending_diags);
-                        }
-                        let has_pending_reports = !registry.shutdown_unconfirmed.is_empty();
-                        let defer_default = !goes_on && (has_eligible_live_passing || already_shutting_down || has_pending_reports);
-                        if goes_on || defer_default {
-                            if goes_on || has_eligible_live_passing || has_pending_reports {
-                                let _ = TERMINATION.compare_exchange(
-                                    0,
-                                    signal,
-                                    std::sync::atomic::Ordering::SeqCst,
-                                    std::sync::atomic::Ordering::SeqCst,
-                                );
-                                if !targets.is_empty() {
-                                    PASSED_ON.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                                }
-                            }
-                            let start_shutdown_waiter = defer_default && !already_shutting_down;
-                            if start_shutdown_waiter {
-                                // Close new command admissions independently of `HANDLED`, then
-                                // advance `HANDLED` so retiring/settling commands make progress
-                                // and subsequent signals (e.g. a second SIGTERM) are still read.
-                                registry.shutting_down = Some(signal);
-                            }
-                            ahead.insert(arrival);
-                            let mut boundary = HANDLED.load(std::sync::atomic::Ordering::SeqCst);
-                            while ahead.remove(&(boundary + 1)) {
-                                boundary += 1;
-                            }
-                            HANDLED.store(boundary, std::sync::atomic::Ordering::SeqCst);
-                            forget_settled(&mut registry);
-                            let _waiting = SETTLED.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                            SETTLED.1.notify_all();
-                            drop(_waiting);
-                            drop(registry);
-                            if start_shutdown_waiter {
-                                #[cfg(test)]
-                                on_shutdown_wait_start();
-                                let total = shutdown_wait_limit();
-                                let diag_budget = shutdown_diagnostic_budget(total);
-                                let wait_deadline = Instant::now() + total.saturating_sub(diag_budget);
-                                shutdown = Some((signal, wait_deadline, diag_budget));
-                            }
-                            continue;
-                        }
-                        drop(registry);
-                        terminate_for_signal(signal);
-                    }
-                })
-                .map_err(|e| e.to_string())?;
-            WAKE.store(fds[1], std::sync::atomic::Ordering::SeqCst);
-            SHUTDOWN_WAKE.store(wake_fds[1], std::sync::atomic::Ordering::SeqCst);
-            install_forwarding(report_signal).map(|_| ()).map_err(|e| e.to_string())
-        })
-        .clone()
-        .map_err(io::Error::other)
-}
-
-/// What `signal`, numbered `arrival`, does: the groups to pass it on to (its commands in
-/// [`Phase::Running`] or [`Phase::Settling`], each with whether it is a `leader` signalled
-/// alone), and whether stack goes on, which it does only when the signal had commands and all
-/// of them were `passing`. Each command it is passed on to counts it.
+mod dispatch;
 #[cfg(unix)]
-fn decide(commands: &mut [Named], arrival: u64, signal: libc::c_int) -> (Vec<(i32, bool)>, bool) {
-    let mut targets = Vec::new();
-    let (mut any, mut all_passing) = (false, true);
-    for command in commands.iter_mut().filter(|c| c.received(arrival, signal)) {
-        any = true;
-        all_passing &= command.passing;
-        #[cfg(target_os = "macos")]
-        if let Phase::Launching { pending, .. } = &mut command.phase {
-            if let Some(next) = pending.get_mut(command.forwarded as usize) {
-                *next = signal;
-                command.forwarded += 1;
-            }
-        }
-        if command.forwards() {
-            command.forwarded += 1;
-            targets.push((command.group, command.leader));
-        }
-    }
-    (targets, any && all_passing)
-}
+use dispatch::forwarder;
 
 /// What is told the PID of a spawned command (see [`on_next_spawn`]).
 type SpawnReport = Box<dyn FnOnce(u32)>;
@@ -3675,7 +3432,7 @@ fn spawn_macos_session(command: &mut Command, spawn: impl FnOnce(&mut Command) -
     named.group = group;
     named.phase = Phase::Running;
     for signal in pending.into_iter().filter(|signal| *signal != 0) {
-        forward_to_waitable(group, false, signal);
+        forward_to_waitable(group, false, signal, shutdown_budget().wait_until);
     }
     let passed = Passed {
         group,
@@ -3689,8 +3446,8 @@ fn spawn_macos_session(command: &mut Command, spawn: impl FnOnce(&mut Command) -
 }
 
 #[cfg(unix)]
-fn forward_to_waitable(group: i32, leader: bool, signal: libc::c_int) {
-    if group > 1 && inspect_waitable_pid(group as u32) == Waitability::Waitable {
+fn forward_to_waitable(group: i32, leader: bool, signal: libc::c_int, deadline: Instant) {
+    if group > 1 && inspect_waitable_pid_until(group as u32, Some(deadline)) == Waitability::Waitable {
         // SAFETY: the named leader is still waitable. All callers hold REGISTRY
         // through this check and the signal so it cannot be reaped between them.
         unsafe { libc::kill(if leader { group } else { -group }, signal) };
@@ -3743,7 +3500,7 @@ fn admitted() -> io::Result<(std::sync::MutexGuard<'static, Registry>, u64)> {
         #[cfg(test)]
         stage(Stage::Deciding);
         let registry = registry();
-        if let Some(signal) = registry.shutting_down {
+        if let Some(signal) = deferred_signal() {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 format!("process is shutting down after signal {signal}"),
@@ -3875,7 +3632,7 @@ fn retire(child: &mut OwnedChild, cut_short: bool, kill_group: bool) {
         until = ARRIVALS.load(std::sync::atomic::Ordering::SeqCst);
     }
 
-    let shutting_down = registry.shutting_down.is_some();
+    let shutting_down = deferred_signal().is_some();
     let mut immediate_diagnostic = None;
     if let Some(named) = registry.commands.iter_mut().find(|c| c.group == group && c.phase == Phase::Sweeping) {
         if named.passing && !child.cleanup.confirmed() {
@@ -3896,10 +3653,9 @@ fn retire(child: &mut OwnedChild, cut_short: bool, kill_group: bool) {
     if let Some(diag) = immediate_diagnostic {
         registry.shutdown_unconfirmed.push(diag);
     }
-    let notify_shutdown = registry.shutting_down.is_some();
-    forget_settled(&mut registry);
+    forget_settled(&mut registry, None);
     drop(registry);
-    if notify_shutdown {
+    if shutting_down {
         notify_shutdown_waiter();
     }
     // Shut down any macOS in-session helper strictly outside `REGISTRY`.
@@ -3909,18 +3665,21 @@ fn retire(child: &mut OwnedChild, cut_short: bool, kill_group: bool) {
 
 /// Forget unnamed commands every signal they received was handled for, once reaped.
 #[cfg(unix)]
-fn forget_settled(registry: &mut Registry) {
+fn forget_settled(registry: &mut Registry, deadline: Option<Instant>) {
     let handled = HANDLED.load(std::sync::atomic::Ordering::SeqCst);
-    registry.commands.retain(|c| match c.phase {
-        Phase::Reaped { until } => until > handled,
-        _ => true,
-    });
+    for i in (0..registry.commands.len()).rev() {
+        if deadline.is_some_and(|at| Instant::now() >= at) {
+            break;
+        }
+        if matches!(registry.commands[i].phase, Phase::Reaped { until } if until <= handled) {
+            registry.commands.swap_remove(i);
+        }
+    }
 }
 
 /// The signals `run_with_deadline` and `output` pass on to their command.
 #[cfg(unix)]
 const FORWARDED: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
-
 
 /// The forwarded signals, as a set to block.
 #[cfg(unix)]

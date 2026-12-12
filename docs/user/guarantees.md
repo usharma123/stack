@@ -165,21 +165,20 @@ the lease is kept and `owner_unknown` says
   attempt reaping on inspection errors). When `SIGTERM`/`SIGINT`/`SIGHUP` arrives while an
   eligible user command overlaps one of Stack's own non-passing provider commands (such as
   `stack_doctor` alongside `stack_exec` over MCP), Stack closes new command admissions and defers
-  its default termination action for a cooperative 17-second retirement wait (starting when the
-  dispatcher claims deferred shutdown) until eligible active user commands finish retiring and
-  sweeping their sessions, while keeping signal dispatch active for subsequent signals.
-  Unconfirmed cleanup reports from retiring user commands are preserved through each command's
-  signal-arrival boundary (identified by command name and PID), written best-effort to stderr
-  outside the process registry within a bounded portion of that 17-second limit (skipped
-  immediately if the bounded writer thread cannot start so a blocked stderr pipe cannot hang
-  shutdown), and CLI and MCP return paths yield to the deferred-shutdown owner so Stack terminates
-  with the original signal rather than exiting normally — or exits with `128 + signal` without a
-  stdio flush if raising the default signal returns (for example as Linux PID 1); if the process
-  registry cannot be snapshotted before the cooperative retirement wait expires, Stack attempts a
-  best-effort generic unconfirmed-cleanup warning to stderr instead of per-command details before
-  terminating.
-  Attached
-  terminal commands that do not accept forwarded `SIGINT`/`SIGHUP` never claim deferred shutdown
+  its default termination action while eligible user commands retire and sweep their sessions.
+  Signal dispatch stays active. One cooperative 17-second budget starts when the dispatcher reads
+  the first report or a returning caller first sees it pending, whichever comes first. It covers
+  registry access, forwarding, retirement, the exit path and up to 500 ms for diagnostics.
+  Later signals do not restart the clock. The dispatcher and exit fallback request at most
+  10 ms per timed wait. Scheduling, a system call in progress and one final wait can delay exit.
+
+  Stack preserves unconfirmed cleanup reports through each command's signal-arrival boundary.
+  It attempts to write the command name, PID and details to stderr outside the registry.
+  If the registry stays busy, even on the first signal, Stack attempts a generic warning
+  instead. If time runs out or the writer cannot start, the warning may be missing. Stack
+  terminates with the original signal. If raising it returns (for example as Linux PID 1),
+  Stack exits with `128 + signal` without flushing stdio.
+  Attached terminal commands that do not accept forwarded `SIGINT`/`SIGHUP` never claim deferred shutdown
   for those signals and take Stack's immediate default action. When an explicit MCP
   `notifications/cancelled` discards a call result whose session cleanup was unconfirmed and
   deferred shutdown did not take ownership of that command's report, Stack still sends no JSON-RPC

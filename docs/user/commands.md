@@ -525,10 +525,12 @@ neither mark, and `[env]` cannot set it.
   `error.details[0].cleanup` when the captured command fails after it started (`timed_out`,
   `exec_failed`), and plain CLI writes the diagnostic to stderr best effort. When a signal arrives while an eligible user command
   overlaps one of Stack's own non-passing provider commands (for example over MCP), Stack closes
-  new admissions, defers its default termination action for a cooperative retirement wait (bounded
-  at 17 seconds from when the dispatcher claims shutdown, including a bounded best-effort stderr
-  flush that is skipped if its writer thread cannot start, or a generic unconfirmed-cleanup warning
-  if the process registry cannot be snapshotted before the cutoff), and terminates with that signal — or
+  new admissions and waits for user commands to retire. A cooperative 17-second budget starts
+  at first dispatch or when the exit path first sees a pending signal. It includes registry access
+  and up to 500 ms for best-effort stderr diagnostics. Stack attempts a generic warning if the
+  registry stays busy. The warning can be lost if time runs out or the writer cannot start.
+  Scheduling delays, system calls and a final wait of up to 10 ms can delay exit beyond this
+  budget. Stack terminates with that signal or
   exits `128 + signal` without a stdio flush if raising the default signal returns (for example as
   Linux PID 1). Over MCP, `notifications/cancelled` sweeps the command's session when received
   before the retirement decision closes, produces no JSON-RPC response, and attempts a bounded

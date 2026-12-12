@@ -1,5 +1,7 @@
 use super::*;
 
+mod shutdown;
+
 /// Whether `pid` still runs, as [`ends_soon`] judges it: a process that exited but is not yet
 /// reaped (a zombie, which `kill(pid, 0)` still finds) runs no more, so it does not count on
 /// either Linux or Darwin.
@@ -211,6 +213,10 @@ fn commands_run_at_once_are_each_named_for_forwarding_and_released_once() {
 
 #[test]
 fn a_signal_is_decided_by_the_commands_named_when_it_arrived() {
+    let decide = |commands: &mut [Named], arrival, signal| {
+        let decision = dispatch::decide(commands, arrival, signal, Instant::now() + Duration::from_secs(1)).unwrap();
+        (decision.targets, decision.goes_on)
+    };
     let named = |group, passing, since, phase| Named {
         group,
         program: String::new(),
@@ -1845,7 +1851,7 @@ fn provider_overlap_ignoring_wrapper_second_signal() {
     // wrapper stays alive and in Phase::Running waiting on the 60s grace.
     terminate_self(1);
     wait_for("first SIGTERM handled and provider dead", || {
-        HANDLED.load(SeqCst) >= 1 && !alive(provider_pid) && registry().shutting_down == Some(libc::SIGTERM)
+        HANDLED.load(SeqCst) >= 1 && !alive(provider_pid) && deferred_signal() == Some(libc::SIGTERM)
     });
     assert!(alive(leader_sid as i32), "ignoring session leader {leader_sid} must still be alive after first SIGTERM");
     assert!(alive(moved_pid as i32), "secondary-group worker {moved_pid} must still be alive after first SIGTERM");
@@ -1969,7 +1975,7 @@ fn provider_overlap_ignoring_wrapper_grace_expiry() {
     // advance the test grace clock to 0 with no second signal.
     terminate_self(1);
     wait_for("first SIGTERM handled and provider dead", || {
-        HANDLED.load(SeqCst) >= 1 && !alive(provider_pid) && registry().shutting_down == Some(libc::SIGTERM)
+        HANDLED.load(SeqCst) >= 1 && !alive(provider_pid) && deferred_signal() == Some(libc::SIGTERM)
     });
     assert!(alive(leader_sid as i32), "ignoring session leader {leader_sid} must survive first SIGTERM until grace expires");
     assert!(alive(moved_pid as i32), "secondary-group worker {moved_pid} must survive first SIGTERM until grace expires");
@@ -2501,11 +2507,11 @@ fn deferred_shutdown_stalled_sink_child() {
             "expected overrun diagnostic payload"
         );
         // Prove `REGISTRY` is NOT held while diagnostics are being written: if `forwarder`
-        // held `REGISTRY` across `write_shutdown_diagnostics`, `try_lock()` would fail.
+        // held `REGISTRY` across `write_bounded_stderr`, `try_lock()` would fail.
         let reg = REGISTRY
             .try_lock()
             .expect("REGISTRY must not be held while writing shutdown diagnostics");
-        assert_eq!(reg.shutting_down, Some(libc::SIGTERM));
+        assert_eq!(deferred_signal(), Some(libc::SIGTERM));
         drop(reg);
         std::fs::write(&unlocked_in_sink, "ok\n").unwrap();
         // Now stall far longer than `shutdown_wait_limit()` to prove the shutdown waiter
@@ -2663,7 +2669,7 @@ fn deferred_shutdown_workers_finish_ahead_of_reporter() {
     let flushed_file = dir.join("diagnostic_flushed");
     let early_exit_file = dir.join("exited_early_143");
 
-    // Hold both the diagnostic sink AND the start of its writer budget until the main thread
+    // Hold both the diagnostic sink and the dispatcher until the main thread
     // has joined BOTH workers and acknowledged entering `wait_for_deferred_shutdown()`.
     let (sink_release_tx, sink_release_rx) = std::sync::mpsc::channel();
     let (budget_start_tx, budget_start_rx) = std::sync::mpsc::channel();
@@ -2740,7 +2746,7 @@ fn deferred_shutdown_workers_finish_ahead_of_reporter() {
     cancel.cancel();
     entered_rx.recv_timeout(Duration::from_secs(10)).expect("user command reached Sweeping");
     terminate_self(1);
-    wait_for("deferred shutdown to claim shutting_down", || registry().shutting_down == Some(libc::SIGTERM));
+    wait_for("dispatcher to claim deferred shutdown", || deferred_signal() == Some(libc::SIGTERM));
 
     // Force unconfirmed cleanup on the retiring user command, then let both workers finish
     // completely while the shutdown reporter is still held in the diagnostic sink.
@@ -2802,7 +2808,7 @@ fn deferred_shutdown_exit_waiter_releases_registry_child() {
     let entered_wait_file = dir.join("entered_exit_wait");
     let registry_state_file = dir.join("registry_state");
 
-    // Pause the dispatcher right after it claims `registry.shutting_down` and drops `REGISTRY`
+    // Pause the dispatcher right after it claims termination and drops `REGISTRY`
     // (before it enters the shutdown loop's registry snapshot), and release it only after main
     // has entered `wait_for_deferred_shutdown()`'s park.
     let (release_disp_tx, release_disp_rx) = std::sync::mpsc::channel();
@@ -2873,7 +2879,7 @@ fn deferred_shutdown_exit_waiter_releases_registry_child() {
     cancel.cancel();
     entered_rx.recv_timeout(Duration::from_secs(10)).expect("user command reached Sweeping");
     terminate_self(1);
-    wait_for("deferred shutdown to claim shutting_down", || registry().shutting_down == Some(libc::SIGTERM));
+    wait_for("dispatcher to claim deferred shutdown", || deferred_signal() == Some(libc::SIGTERM));
 
     // Force unconfirmed cleanup on the retiring user command, then let both workers finish
     // while the dispatcher is still paused before its shutdown snapshot.
@@ -2932,8 +2938,7 @@ fn best_effort_stderr_caps_writers_child() {
         }
     }));
 
-    // First call starts the single writer and returns after its short budget while writer #1
-    // remains stalled in the sink.
+    // The first caller returns while its writer remains stalled in the sink.
     let (budget_ready_tx, budget_ready_rx) = std::sync::mpsc::channel();
     let wait_started = std::thread::spawn(move || {
         first_entered_rx
@@ -2944,9 +2949,9 @@ fn best_effort_stderr_caps_writers_child() {
     *SHUTDOWN_DIAG_BUDGET_GATE.lock().unwrap() = Some(Box::new(move || {
         budget_ready_rx
             .recv_timeout(Duration::from_secs(10))
-            .expect("first writer did not enter sink before budget started");
+            .expect("first writer did not enter sink before the dispatcher waited");
     }));
-    write_best_effort_stderr(b"first warning\n", Duration::from_millis(50));
+    write_best_effort_stderr(b"first warning\n", Duration::from_millis(500));
     wait_started.join().unwrap();
     assert_eq!(calls.load(SeqCst), 1, "first writer must have started");
 
@@ -2986,11 +2991,11 @@ fn deferred_shutdown_limit_overrun() {
     forwarder().unwrap();
     *SHUTDOWN_LIMIT_OVERRIDE.lock().unwrap() = Some(Duration::from_millis(300));
     let rejected_file = dir.join("admission_rejected");
-    // Gate the 300ms shutdown clock until the admission-rejection check has run and written
-    // its proof file, eliminating any scheduling race on slow runners.
-    let (start_clock_tx, start_clock_rx) = std::sync::mpsc::channel();
+    // Hold the dispatcher until the admission-rejection check has run. The
+    // time spent here is part of the same shutdown allowance.
+    let (release_dispatch_tx, release_dispatch_rx) = std::sync::mpsc::channel();
     *SHUTDOWN_WAIT_HOOK.lock().unwrap() = Some(Box::new(move || {
-        start_clock_rx
+        release_dispatch_rx
             .recv_timeout(Duration::from_secs(30))
             .expect("SHUTDOWN_WAIT_HOOK watchdog expired before admission check completed");
     }));
@@ -2998,13 +3003,13 @@ fn deferred_shutdown_limit_overrun() {
 
     terminate_self(1);
     wait_for("forwarder to advance HANDLED during deferred shutdown", || HANDLED.load(SeqCst) >= 1);
-    // Even though HANDLED advanced, admissions MUST be closed independently via shutting_down.
+    // Even though HANDLED advanced, admissions MUST be closed independently by the deferred signal.
     let err = capture_redacted(&mut Command::new("true"), Duration::from_secs(5), 1024, None).err().unwrap();
     assert_eq!(err.kind(), io::ErrorKind::Interrupted, "unexpected error: {err}");
     std::fs::write(&rejected_file, "rejected\n").unwrap();
-    start_clock_tx
+    release_dispatch_tx
         .send(())
-        .expect("SHUTDOWN_WAIT_HOOK exited before test released shutdown clock");
+        .expect("SHUTDOWN_WAIT_HOOK exited before test released dispatcher");
     std::thread::sleep(Duration::from_secs(10));
     panic!("still running after shutdown limit elapsed");
 }
