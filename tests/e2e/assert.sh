@@ -3,9 +3,11 @@
 # runner (tests/e2e/native.sh) overrides them for macOS and Linux hosts.
 set -Eeuo pipefail
 : "${STACK_E2E_EXAMPLES:=/examples}" "${STACK_E2E_SRV:=/srv}" "${STACK_E2E_WORK:=$HOME}" "${STACK_E2E_TMP:=/tmp}"
-# Used by the scenarios that source this file.
+# Used by the scenarios. Resolve the HTTP fixture beside the scenario before it changes
+# directory. Docker runs the pair from /tmp.
 # shellcheck disable=SC2034
-EX=$STACK_E2E_EXAMPLES SRV=$STACK_E2E_SRV W=$STACK_E2E_WORK T=$STACK_E2E_TMP
+EX=$STACK_E2E_EXAMPLES SRV=$STACK_E2E_SRV W=$STACK_E2E_WORK T=$STACK_E2E_TMP \
+  E2E_HTTP="$(cd "$(dirname "$0")" && pwd)/loopback_http.py"
 export PATH="${STACK_E2E_BIN:-/opt/stack}:$PATH"
 # A parent hook can point even git init at the parent's repository.
 git_vars=$(git rev-parse --local-env-vars)

@@ -15,17 +15,18 @@ mkport() {
   mkdir -p "$1"
   cd "$1" || exit 1
   git init -q
+  cp "$E2E_HTTP" .
   cat >stack.toml <<EOF
 [tools]
 python = "3.13"
 
 [services.web]
-run = "exec python3 -m http.server \$PORT --bind 127.0.0.1"
+run = "exec python3 loopback_http.py \$PORT"
 ready_cmd = "curl -fsS http://127.0.0.1:\$PORT/ >/dev/null"
 ${2:-}
 
 [services.api]
-run = "exec python3 -m http.server \$PORT --bind 127.0.0.1"
+run = "exec python3 loopback_http.py \$PORT"
 ready_cmd = "curl -fsS http://127.0.0.1:\$PORT/ >/dev/null"
 ${3:-}
 EOF

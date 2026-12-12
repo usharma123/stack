@@ -101,10 +101,14 @@ def data(record):
     return ((record.get('json') or {}).get('data')) or {}
 
 
+def web_project(tasks=''):
+    return {'stack.toml': '[services.web]\nrun = "exec python3 loopback_http.py $PORT"\n' + tasks,
+            'loopback_http.py': (arms.HERE.parent / 'tests/e2e/loopback_http.py').read_text()}
+
+
 @check('P1-1: `stack run` gives custom services the proxy URL instead of the verified loopback URL')
 def run_exec_url_parity(rt):
-    app = rt.project('urlparity', {'stack.toml': '[services.web]\nrun = "exec python3 -m http.server $PORT --bind 127.0.0.1"\n\n'
-                                                 '[tasks.url]\nrun = "printf %s \\"$WEB_URL\\""\nservices = ["web"]\n'})
+    app = rt.project('urlparity', web_project('\n[tasks.url]\nrun = "printf %s \\"$WEB_URL\\""\nservices = ["web"]\n'))
     for step in ['compile', 'up']:
         if rt.stack(step, app, step, *(['--ttl', '20m'] if step == 'up' else []))['exit_code']:
             return {'error': f'{step} failed'}
@@ -208,7 +212,7 @@ def removed_checkout_reclaim(rt):
 
 @check('L5: `stack down` in a fresh checkout that never ran `up` fails instead of reporting nothing to stop')
 def down_before_up(rt):
-    files = {'stack.toml': '[services.web]\nrun = "exec python3 -m http.server $PORT --bind 127.0.0.1"\n'}
+    files = web_project()
     app = rt.project('fresh', files)
     if rt.stack('compile', app, 'compile')['exit_code']:
         return {'error': 'compile failed'}

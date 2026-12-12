@@ -4814,8 +4814,23 @@ fn a_service_depending_on_a_preset_with_its_own_readiness_check_starts_once_it_i
     let ports = nats_ports(&json_result(&fixture.ok(&["compile", "--json"])));
     let sick = fixture.dir.path().join("nats-unhealthy");
     fs::write(&sick, "").unwrap();
+    // The fake may time a lookup in the background once the monitor listens. A lookup
+    // on the startup path would otherwise take the whole readiness budget on some Macs.
+    fs::write(fixture.dir.path().join("sitecustomize.py"), r#"
+import os, socket, threading
+from pathlib import Path
+root = Path(os.environ["REVIEW_FIXTURE"])
+def lookup(host):
+    if threading.current_thread() is threading.main_thread() or not (root / "nats-monitor-listening").exists():
+        raise AssertionError("reverse DNS during startup: " + host)
+    (root / "nats-background-lookup").touch()
+    return host
+socket.getfqdn = lookup
+"#).unwrap();
     let spawned = Instant::now();
-    let up = fixture.command(&["up", "--timeout", "30s", "--json"]).stdout(Stdio::piped()).spawn().unwrap();
+    let up = fixture.command(&["up", "--timeout", "30s", "--json"])
+        .env("PYTHONPATH", fixture.dir.path())
+        .stdout(Stdio::piped()).spawn().unwrap();
     // Its check answered 503 and it is still starting: api is not started.
     // queue's (pid, status) each time it changed, for a failure to show.
     let timeline = std::cell::RefCell::new(Vec::<String>::new());
@@ -4828,10 +4843,12 @@ fn a_service_depending_on_a_preset_with_its_own_readiness_check_starts_once_it_i
         }
     };
     wait_until(
-        "queue's check failed while it was starting",
+        "queue's check failed while it was starting and the lookup ran in the background",
         || {
             observe();
-            fixture.dir.path().join("nats-503-served").exists() && supervised_status(&fixture, "queue").as_deref() == Some("starting")
+            fixture.dir.path().join("nats-503-served").exists()
+                && fixture.dir.path().join("nats-background-lookup").exists()
+                && supervised_status(&fixture, "queue").as_deref() == Some("starting")
         },
         || nats_diagnostics(&fixture, ports, spawned, &timeline.borrow()),
     );

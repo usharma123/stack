@@ -9,12 +9,13 @@ source "${STACK_E2E_ASSERT:-/tmp/stack-e2e-assert.sh}"
 mkdir -p "$W/appR"
 cd "$W/appR" || exit 1
 git init -q
+cp "$E2E_HTTP" .
 cat >stack.toml <<EOF
 [[use]]
 bundle = "path:$EX/bundles/pybase"
 
 [services.api]
-run = "exec python3 -m http.server \$PORT --bind 127.0.0.1"
+run = "exec python3 loopback_http.py \$PORT"
 ready_cmd = "curl -fsS http://127.0.0.1:\$PORT/ >/dev/null"
 
 [tasks.url]
@@ -81,7 +82,7 @@ stack down >/dev/null
 
 echo "A service process of this checkout that nothing recorded is stopped by up, not called foreign"
 # Launch directly (not via `stack exec`, whose command mark intentionally exempts commands).
-STACK_CHECKOUT_TOKEN="$token" "$py_bin" -m http.server "$port" --bind 127.0.0.1 >/dev/null 2>&1 &
+STACK_CHECKOUT_TOKEN="$token" "$py_bin" loopback_http.py "$port" >/dev/null 2>&1 &
 stray=$!
 trap 'kill -9 "$stray" 2>/dev/null || true' EXIT
 for _ in $(seq 50); do (exec 3<>/dev/tcp/127.0.0.1/"$port") 2>/dev/null && break; sleep 0.1; done
@@ -100,16 +101,17 @@ echo "A service waiting for one declared after it still starts, though each star
 mkdir -p "$W/appT"
 cd "$W/appT" || exit 1
 git init -q
+cp "$E2E_HTTP" .
 cat >stack.toml <<'TOML'
 [tools]
 python = "3.13"
 
 [services.first]
-run = "while [ ! -e second-up ]; do sleep 0.2; done; exec python3 -m http.server $PORT --bind 127.0.0.1"
+run = "while [ ! -e second-up ]; do sleep 0.2; done; exec python3 loopback_http.py $PORT"
 ready_cmd = "curl -fsS http://127.0.0.1:$PORT/ >/dev/null"
 
 [services.second]
-run = "touch second-up && exec python3 -m http.server $PORT --bind 127.0.0.1"
+run = "touch second-up && exec python3 loopback_http.py $PORT"
 ready_cmd = "curl -fsS http://127.0.0.1:$PORT/ >/dev/null"
 TOML
 stack compile >/dev/null

@@ -72,6 +72,58 @@ function e2eFixture(stackScript) {
   return { dir, env };
 }
 
+test('the loopback HTTP fixtures serve requests without reverse DNS', async () => {
+  // Let each scenario write its real service command, then stop at compile before any downloads.
+  const { dir, env } = e2eFixture('exit 42');
+  try {
+    // Inject only into the service process. Port zero avoids a port race. Handle one queued
+    // request on the real listening socket in place of the infinite loop.
+    writeFileSync(path.join(dir, 'sitecustomize.py'), `
+import http.client, os, socket, socketserver
+def forbidden(host):
+    raise AssertionError("reverse DNS for " + host)
+socket.getfqdn = socket.gethostbyaddr = forbidden
+def serve_one(server):
+    host, port = server.socket.getsockname()
+    if host != "127.0.0.1" or (server.server_name, server.server_port) != (host, port):
+        raise AssertionError("wrong bound address")
+    client = http.client.HTTPConnection(host, port, timeout=5)
+    client.request("GET", os.environ["TEST_URL"])
+    server.handle_request()
+    response = client.getresponse()
+    if response.status != 200:
+        raise AssertionError(response.status)
+    print(response.read().decode())
+socketserver.BaseServer.serve_forever = serve_one
+`);
+    for (const [scenario, manifest, url, expected] of [
+      ['8-identity-probe', 'webid-probe-override/bundle.toml', '/identity', 'stack-test'],
+      ['11-field-regressions', 'appR/stack.toml', '/sample.txt', 'fixture'],
+      ['13-port-isolation', 'portP1/stack.toml', '/sample.txt', 'fixture'],
+      ['14-run-logs-cursor', 'appQ/stack.toml', '/say/again/2', 'again\nagain\nok'],
+    ]) {
+      const made = await run('bash', [`tests/e2e/${scenario}.sh`], {
+        env: { ...env, STACK_E2E_EXAMPLES: path.resolve('examples') }, timeout: 30000,
+      });
+      assert.equal(made.status, 42, made.stderr);
+      const file = path.join(env.STACK_E2E_WORK, manifest);
+      const cwd = path.dirname(file);
+      const service = readFileSync(file, 'utf8').match(/^run = "([^"]+)"$/m);
+      assert.ok(service, `missing service command in ${manifest}`);
+      const command = service[1].replace('{{bundle_dir}}', '.');
+      if (url === '/sample.txt') writeFileSync(path.join(cwd, 'sample.txt'), 'fixture');
+      const probe = await run('sh', ['-c', command], {
+        cwd, env: { PATH: env.PATH, PYTHONPATH: dir, PORT: '0', STACK_IDENTITY_WEB: 'stack-test', TEST_URL: url }, timeout: 15000,
+      });
+      assert.equal(probe.status, 0, `${scenario}: ${probe.stderr}`);
+      assert.equal(probe.stdout.replace(/^Serving HTTP .*\n/, ''), expected + '\n', scenario);
+      if (manifest.endsWith('bundle.toml')) assert.ok(!existsSync(path.join(cwd, '__pycache__')), 'server changed its locked bundle');
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('a not_ready timeout without a completed probe cannot pass the identity scenario', async () => {
   // Both warm starts, status and exec give the expected answers. Only the refused up
   // omits the probe, and its error alone cannot distinguish that from a real refusal.
