@@ -78,6 +78,39 @@ function e2eFixture(stackScript) {
   return { dir, env };
 }
 
+test('a not_ready timeout without a completed probe cannot pass the identity scenario', async () => {
+  // Both warm starts, status and exec give the expected answers. Only the refused up
+  // omits the probe, and its error alone cannot distinguish that from a real refusal.
+  const { dir, env } = e2eFixture(`case "$1" in
+    compile) echo '{"data":{"ports":{"web":21111}}}' ;;
+    up)
+      if [[ "$2" == --timeout ]]; then
+        echo '{"ok":false,"error":{"code":"timed_out","details":[{"cause":{"code":"not_ready","details":[{"service":"web"}]}}]}}'
+        exit 1
+      fi
+      echo '{"ok":true,"data":{"checks":[{"ready":true,"identity":"instance","service":"web","port":22222}]}}' ;;
+    status|exec)
+      if [[ "$PWD" == */appF ]]; then echo stack-test; exit 0; fi
+      reason="identity probe reached a different instance (reported 'stack-test')"
+      if [[ "$1" == status ]]; then
+        jq -n --arg reason "$reason" '{ok:true,data:{healthy:false,checks:[{service:"web",ready:false,reason_code:"wrong_instance",reason:$reason}]}}'
+      else
+        jq -n --arg reason "$reason" '{ok:false,error:{code:"service_unavailable",details:[{service:"web",reason:$reason}]}}'
+      fi
+      exit 1 ;;
+    *) exit 99 ;;
+  esac`);
+  try {
+    const result = await run('bash', ['tests/e2e/8-identity-probe.sh'], {
+      env: { ...env, STACK_E2E_EXAMPLES: path.resolve('examples') },
+    });
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /up never completed an identity probe/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // Whether a process with this PID exists.
 function exists(pid) { try { process.kill(pid, 0); return true; } catch { return false; } }
 
