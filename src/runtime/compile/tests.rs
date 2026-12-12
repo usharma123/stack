@@ -407,6 +407,20 @@ fn compile_reports_independent_release_failures_from_one_catalog_snapshot() {
 }
 
 #[test]
+fn malformed_tool_requests_are_reported_together_before_fetching_a_valid_sibling() {
+    let c = Checkout::new("[tools]\npython='3.13'\nnode='nightly'\ncustom='path:'\npostgres='17.1.2'\n");
+    let offline = Recorded::offline();
+    for mode in [Mode::UseLock, Mode::Update] {
+        let error = c.run(mode, true, &offline, &linux()).unwrap_err();
+        assert!(offline.log.borrow().is_empty(), "{error:?}");
+        assert_eq!(error.code, "resolve_failed");
+        let tools: Vec<_> = error.details.iter().map(|d| d["tool"].as_str().unwrap()).collect();
+        assert_eq!(tools, ["node", "custom", "postgres"]);
+        assert!(!c.root.join(LOCK_FILE).exists());
+    }
+}
+
+#[test]
 fn a_transport_failure_stops_catalog_requests() {
     let c = Checkout::new("[tools]\npython='3.13'\nnode='24'\n");
     let offline = Recorded::offline();

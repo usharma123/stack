@@ -495,11 +495,7 @@ fn check_preset_version(name: &str, preset: &str, tool: &str, version: &str, ori
             .hint(format!("use a version the {preset} preset accepts, as the message says, or omit version"))
             .with_detail(json!({ "service": name, "origin": origin, "preset": preset, "requested": version }))
     };
-    let spec = catalog::version::Spec::parse(version).map_err(refused)?;
-    match catalog::find(tool) {
-        Some(recipe @ catalog::Recipe::Postgres) => catalog::binaries::check_request(recipe, &spec).map_err(refused),
-        _ => Ok(()),
-    }
+    catalog::find(tool).expect("a preset has a catalog recipe").check_request(version).map_err(refused)
 }
 
 /// Keep single errors intact. For several invalid entries, report each fix with

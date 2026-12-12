@@ -64,7 +64,7 @@ impl ToolSpec {
     pub fn parse(name: &str, value: &toml::Value, origin: &str) -> Result<Self> {
         let invalid = |why: String| {
             StackError::new("invalid_tool", format!("tools.{name} in {origin}: {why}"))
-                .hint(accepted(name))
+                .hint(format!("tools.{name} accepts a catalog version, a verified artifact, `system` or `path:<dir>`"))
                 .with_detail(serde_json::json!({ "tool": name, "origin": origin }))
         };
         let table = match value {
@@ -178,7 +178,7 @@ const ALLOWED: &[Allowed] = &[
 
 /// Completes "option `<key>` ..." for a signer option on a tool 0.1.x could not have installed
 /// through its signed-release backend.
-const SIGNER_ONLY: &str = "applies only to tools installed through mise's packslip backend (`packslip:<host>/<owner>/<repo>`, or a registry name whose backend is packslip)";
+const SIGNER_ONLY: &str = "was specific to the retired packslip backend in Stack 0.1.x";
 
 /// The Rust toolchain, by its plain or `core:` name.
 fn is_rust(name: &str) -> bool {
@@ -219,27 +219,6 @@ fn minisign_key(value: &str) -> Option<&'static str> {
     let ok = value.len() == 56 && value.starts_with("RW") && value.bytes().all(base64);
     (!ok).then_some("must be the literal minisign public key line (56 base64 characters starting `RW`), not a path or a whole .pub file")
 }
-
-/// What `tools.<name>` accepts, for hints.
-pub fn accepted(name: &str) -> String {
-    let options: Vec<String> = ALLOWED
-        .iter()
-        .filter(|a| (a.eligible)(name))
-        .map(|a| format!("`{}` ({})", a.key, a.kind.name()))
-        .collect();
-    if options.is_empty() {
-        format!("tools.{name} accepts a version string or {{ version = \"...\" }}; no options are supported for this tool")
-    } else {
-        let note = if is_registry_name(name) {
-            "; the packslip options only where mise's registry installs it through packslip"
-        } else {
-            ""
-        };
-        format!("tools.{name} accepts a version string or {{ version = \"...\" }} with {}{note}", options.join(", "))
-    }
-}
-
-// ---- the native runtime ----
 
 /// The keys of a generic verified artifact, `tools.<name> = { version, github | url, asset,
 /// strip, bin }`, taken out of the request by [`take_artifact`] before [`ToolSpec::parse`].
@@ -313,7 +292,7 @@ pub(crate) fn check_native(name: &str, spec: &ToolSpec, origin: &str, artifact: 
             .hint(catalog_hint())
             .with_detail(detail()));
     }
-    let version = spec.version.trim();
+    let version = spec.version.as_str();
     let retired = RETIRED_SELECTORS.iter().find(|p| version.starts_with(**p)).map(|p| p.to_string()).or_else(|| {
         let (head, _) = version.split_once(':')?;
         head.strip_prefix("sub-").filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).map(|_| format!("{head}:"))
@@ -328,10 +307,22 @@ pub(crate) fn check_native(name: &str, spec: &ToolSpec, origin: &str, artifact: 
             .hint(format!("remove `{key}` from tools.{name}"))
             .with_detail(detail()));
     }
-    if version == "system" || version.starts_with("path:") || artifact || crate::runtime::catalog::find(name).is_some() {
+    if artifact || version == "system" {
         return Ok(());
     }
-    Err(StackError::new("tool_unsupported", format!("tools.{name} ({origin}) is not in Stack's catalog and declares no verified artifact")).hint(catalog_hint()).with_detail(detail()))
+    let invalid = |why: String| {
+        StackError::new("resolve_failed", format!("tools.{name} ({origin}) = {version:?}: {why}"))
+            .hint(format!("correct tools.{name} and run `stack compile` again"))
+            .with_detail(detail())
+    };
+    if let Some(path) = version.strip_prefix("path:") {
+        return if path.is_empty() { Err(invalid("path: names no directory".into())) } else { Ok(()) };
+    }
+    let Some(recipe) = crate::runtime::catalog::find(name) else {
+        return Err(StackError::new("tool_unsupported", format!("tools.{name} ({origin}) is not in Stack's catalog and declares no verified artifact"))
+            .hint(catalog_hint()).with_detail(detail()));
+    };
+    recipe.check_request(version).map_err(invalid)
 }
 
 #[cfg(test)]
@@ -431,10 +422,15 @@ mod tests {
             assert!(e.message.starts_with(&format!("tools.{name} in project: ")), "{}", e.message);
             assert!(e.hint.as_deref().unwrap().starts_with(&format!("tools.{name} accepts")), "{e:?}");
         }
-        assert!(accepted("rust").contains("`mr_boxington` (boolean)"));
-        assert!(accepted("github:jdx/fnox").contains("no options"));
-        assert!(accepted("fnox").contains("`identity` (string)") && !accepted("fnox").contains("mr_boxington"));
-        assert!(accepted("packslip:x.dev/a/b").contains("`pubkey` (string)"));
+        for name in ["rust", "fnox", "custom"] {
+            let hint = parse(name, "1").unwrap_err().hint.unwrap();
+            for supported in ["version", "verified artifact", "system", "path:<dir>"] {
+                assert!(hint.contains(supported), "{hint}");
+            }
+            for retired in [CACHE_WRAPPER_OPTION, "pubkey", "identity", "issuer"] {
+                assert!(!hint.contains(retired), "{hint}");
+            }
+        }
     }
 
     #[test]

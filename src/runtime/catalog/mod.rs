@@ -312,6 +312,14 @@ impl Recipe {
         out
     }
 
+    /// Check requests before resolving any sibling that could need the network.
+    pub(crate) fn check_request(self, version: &str) -> Result<(), String> {
+        match self {
+            Recipe::Postgres | Recipe::Valkey => binaries::check_request(self, &Spec::parse(version)?),
+            _ => Spec::validate(version),
+        }
+    }
+
     /// The exact release `spec` means now.
     pub(crate) fn release(self, spec: &Spec, s: &mut Session) -> Result<Release, Error> {
         match self {

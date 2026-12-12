@@ -19,15 +19,24 @@ pub(crate) enum Spec {
 }
 
 impl Spec {
-    pub(crate) fn parse(text: &str) -> Result<Spec, String> {
+    /// Check the spelling without building a selector on the locked path.
+    pub(super) fn validate(text: &str) -> Result<(), String> {
         if text == "latest" {
-            return Ok(Spec::Latest);
+            return Ok(());
         }
         if text.is_empty() || text.contains(':') || !text.starts_with(|c: char| c.is_ascii_digit()) {
             return Err(format!("{text:?} is not a version: write an exact version, a prefix such as 3.13, or latest"));
         }
         if !text.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+' | '_')) {
             return Err(format!("{text:?} is not a version"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn parse(text: &str) -> Result<Spec, String> {
+        Self::validate(text)?;
+        if text == "latest" {
+            return Ok(Spec::Latest);
         }
         match numeric(text) {
             Some(parts) => Ok(Spec::Numeric { parts, text: text.to_string() }),
