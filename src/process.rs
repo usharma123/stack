@@ -679,10 +679,18 @@ const REAP_LIMIT: Duration = Duration::from_secs(1);
 #[cfg(target_os = "macos")]
 const HELPER_STARTUP_LIMIT: Duration = Duration::from_secs(2);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Teardown {
+    Active,
+    /// The handle is still ours, but another teardown could kill an intentionally surviving group.
+    ReapOnly,
+    Done,
+}
+
 struct OwnedChild {
     pid: u32,
     child: Option<Child>,
-    terminated: bool,
+    teardown: Teardown,
     /// Set once the child has been reaped.
     status: Option<std::process::ExitStatus>,
     /// The child leads a session of its own (see [`own_session`]) and has not ended by itself:
@@ -708,7 +716,7 @@ impl OwnedChild {
         Self {
             pid: child.id(),
             child: Some(child),
-            terminated: false,
+            teardown: Teardown::Active,
             status: None,
             session: false,
             waitable: true,
@@ -732,7 +740,7 @@ impl OwnedChild {
         Self {
             pid,
             child: Some(child),
-            terminated: false,
+            teardown: Teardown::Active,
             status: None,
             session: true,
             waitable: true,
@@ -815,7 +823,7 @@ impl OwnedChild {
     /// waitable) and to the child itself, without sweeping secondary groups or reaping.
     #[cfg(unix)]
     fn kill_primary_group(&mut self) {
-        if self.terminated {
+        if self.teardown != Teardown::Active {
             return;
         }
         match self.confirm_waitable() {
@@ -838,7 +846,7 @@ impl OwnedChild {
     /// Send SIGKILL to the leader child alone (for a command sharing stack's own process group).
     #[cfg(unix)]
     fn kill_leader_only(&mut self) {
-        if self.terminated || self.confirm_waitable() != Waitability::Waitable {
+        if self.teardown != Teardown::Active || self.confirm_waitable() != Waitability::Waitable {
             return;
         }
         if let Some(child) = self.child.as_mut() {
@@ -850,7 +858,7 @@ impl OwnedChild {
     /// direct child remains waitable (not yet reaped).
     #[cfg(unix)]
     fn sweep_session(&mut self) {
-        if self.terminated || !self.session {
+        if self.teardown != Teardown::Active || !self.session {
             return;
         }
         self.cleanup_ran = true;
@@ -881,29 +889,29 @@ impl OwnedChild {
     }
 
     fn try_reap_with(&mut self, wait: impl FnOnce(&mut Child) -> io::Result<Option<std::process::ExitStatus>>) -> bool {
-        if self.terminated {
+        if self.teardown == Teardown::Done {
             return true;
         }
         if !self.waitable {
-            self.terminated = true;
+            self.teardown = Teardown::Done;
             return true;
         }
         let Some(child) = self.child.as_mut() else {
-            self.terminated = true;
+            self.teardown = Teardown::Done;
             return true;
         };
         match wait(child) {
             Ok(Some(status)) => {
                 self.status = Some(status);
                 self.reap_error = None;
-                self.terminated = true;
+                self.teardown = Teardown::Done;
                 true
             }
             Ok(None) => false,
             Err(e) => {
                 self.record_reap_error(&e);
                 if !self.waitable {
-                    self.terminated = true;
+                    self.teardown = Teardown::Done;
                     true
                 } else {
                     false
@@ -937,7 +945,7 @@ impl OwnedChild {
     /// [`try_reap`](Self::try_reap).
     #[cfg(unix)]
     fn wait_exited_unreaped(&mut self, limit: Duration) {
-        if self.terminated || !self.waitable {
+        if self.teardown != Teardown::Active || !self.waitable {
             return;
         }
         #[cfg(test)]
@@ -965,25 +973,31 @@ impl OwnedChild {
         }
     }
 
-    /// Hand an unstopped direct child off to a detached background reaper outside `REGISTRY` so
-    /// a child stuck in a kernel wait or denied signal never blocks the registry or leaks a
-    /// zombie, and never reports confirmed cleanup.
-    fn handoff_reaper(&mut self) {
-        if self.terminated {
+    /// Start the receiver before taking the handle. A failed handoff leaves a reap to
+    /// retry, never a reason to signal the group or repeat a session sweep.
+    fn handoff_reaper(&mut self, reaper: io::Result<std::sync::mpsc::Sender<Child>>) {
+        if self.teardown == Teardown::Done {
             return;
         }
-        self.terminated = true;
-        if let Some(mut child) = self.child.take() {
-            if self.cleanup.confirmed() {
-                self.cleanup_ran = true;
-                self.cleanup = Cleanup::StillRunning {
-                    pids: vec![self.pid],
-                    reason: "leader process was last observed running when teardown wait expired".into(),
-                };
+        if self.cleanup.confirmed() {
+            self.cleanup_ran = true;
+            self.cleanup = Cleanup::StillRunning {
+                pids: vec![self.pid],
+                reason: "leader process was last observed running when teardown wait expired".into(),
+            };
+        }
+        self.teardown = Teardown::ReapOnly;
+        match reaper {
+            Err(e) => self.reap_error = Some(format!("cannot start background reaper ({e})")),
+            Ok(send) => {
+                let child = self.child.take().expect("an unreaped leader");
+                if let Err(e) = send.send(child) {
+                    self.child = Some(e.0);
+                    self.reap_error = Some("background reaper disconnected".into());
+                } else {
+                    self.teardown = Teardown::Done;
+                }
             }
-            let _ = std::thread::Builder::new().name("child-reaper".into()).spawn(move || {
-                let _ = child.wait();
-            });
         }
     }
 
@@ -1000,14 +1014,14 @@ impl OwnedChild {
                 return;
             }
         }
-        self.handoff_reaper();
+        self.handoff_reaper(start_reaper());
     }
 
     /// Kill the child's process group, then reap the child. Callers observe exit with
     /// `exited`, which does not reap: until this `wait`, the child's PID (and so its group
     /// and session ID) cannot be reused, and the group signal cannot reach an unrelated process.
     fn terminate(&mut self) {
-        if self.terminated {
+        if self.teardown != Teardown::Active {
             return;
         }
         #[cfg(unix)]
@@ -2140,10 +2154,68 @@ fn exited(child: &Child) -> io::Result<bool> {
     exited_pid(child.id())
 }
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_REAPER_SPAWN: Cell<bool> = const { Cell::new(false) };
+}
+
+/// A new reaper consumes exactly one child. Dropping the sender without submitting one
+/// (the child exited meanwhile) also ends the thread.
+fn start_reaper() -> io::Result<std::sync::mpsc::Sender<Child>> {
+    #[cfg(test)]
+    if FAIL_REAPER_SPAWN.with(Cell::get) {
+        return Err(io::Error::other("forced reaper spawn failure"));
+    }
+    let (send, receive) = std::sync::mpsc::channel::<Child>();
+    std::thread::Builder::new().name("child-reaper".into()).spawn(move || {
+        if let Ok(mut child) = receive.recv() {
+            let _ = child.wait();
+        }
+    })?;
+    Ok(send)
+}
+
 impl Drop for OwnedChild {
     fn drop(&mut self) {
         self.terminate();
+        #[cfg(unix)]
+        if self.teardown == Teardown::ReapOnly && !self.try_reap() {
+            queue_for_reap(self.child.take().expect("still waitable"));
+        }
     }
+}
+
+/// Only populated when a background reaper failed. Poll one owned child per turn, so a
+/// stuck child cannot block signals or other reaps. This path never sends signals.
+#[cfg(unix)]
+static REAP_QUEUE: std::sync::Mutex<VecDeque<Child>> = std::sync::Mutex::new(VecDeque::new());
+
+#[cfg(unix)]
+fn queue_for_reap(mut child: Child) {
+    // Match Child::wait: a reader must be able to see EOF before it exits.
+    drop(child.stdin.take());
+    REAP_QUEUE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push_back(child);
+    // Supervised launches already have a dispatcher. It can reap without
+    // starting another thread, even under sustained resource exhaustion.
+    notify_shutdown_waiter();
+}
+
+#[cfg(unix)]
+fn reap_one_pending() -> bool {
+    let mut queue = match REAP_QUEUE.try_lock() {
+        Ok(queue) => queue,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return true,
+    };
+    if let Some(child) = queue.pop_front() {
+        // SAFETY: the queue owns this unreaped child exclusively. Use a single
+        // nonblocking waitpid so EINTR also returns control to the dispatcher.
+        let rc = unsafe { libc::waitpid(child.id() as libc::pid_t, std::ptr::null_mut(), libc::WNOHANG) };
+        if rc == 0 || (rc < 0 && io::Error::last_os_error().raw_os_error() != Some(libc::ECHILD)) {
+            queue.push_back(child);
+        }
+    }
+    !queue.is_empty()
 }
 
 /// Ends a wait for a child the moment it exits, rather than at the next timer tick: a thread
@@ -3033,8 +3105,15 @@ fn notify_shutdown_waiter() {
     let fd = SHUTDOWN_WAKE.load(std::sync::atomic::Ordering::SeqCst);
     if fd >= 0 {
         let byte = 1u8;
-        // SAFETY: single-byte nonblocking wakeup write to owned pipe fd.
-        let _ = unsafe { libc::write(fd, std::ptr::addr_of!(byte).cast(), 1) };
+        // A full pipe already has a wakeup pending. An interrupted write may
+        // be the only notification of an otherwise idle reaper queue.
+        loop {
+            // SAFETY: single-byte nonblocking wakeup write to owned pipe fd.
+            let rc = unsafe { libc::write(fd, std::ptr::addr_of!(byte).cast(), 1) };
+            if rc >= 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                break;
+            }
+        }
     }
 }
 
@@ -3339,22 +3418,24 @@ fn forwarder() -> io::Result<()> {
                             libc::pollfd { fd: sig_read, events: libc::POLLIN, revents: 0 },
                             libc::pollfd { fd: wake_read, events: libc::POLLIN, revents: 0 },
                         ];
-                        let (nfds, timeout_ms) = match shutdown {
-                            None => (1, -1),
+                        let reaping = reap_one_pending();
+                        let timeout_ms = match shutdown {
+                            None if reaping => 50,
+                            None => -1,
                             Some((_, wait_deadline, _)) => {
                                 let rem = wait_deadline.saturating_duration_since(Instant::now());
                                 if rem.is_zero() {
                                     continue;
                                 }
-                                (2, rem.as_millis().min(i32::MAX as u128).max(1) as libc::c_int)
+                                rem.as_millis().min(i32::MAX as u128).max(1) as libc::c_int
                             }
                         };
                         // SAFETY: polling owned pipe descriptors.
-                        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms) };
+                        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout_ms) };
                         if rc <= 0 {
                             continue;
                         }
-                        if nfds == 2 && (pfds[1].revents & libc::POLLIN) != 0 {
+                        if (pfds[1].revents & libc::POLLIN) != 0 {
                             drain_nonblocking_pipe(wake_read);
                         }
                         if (pfds[0].revents & libc::POLLIN) == 0 {
@@ -3734,7 +3815,11 @@ fn retire(child: &mut OwnedChild, cut_short: bool, kill_group: bool) {
         child.wait_exited_unreaped(REAP_LIMIT);
         registry = self::registry();
         if !child.try_reap() {
-            child.handoff_reaper();
+            // This entry stays in Sweeping and the PID remains pinned until handoff.
+            drop(registry);
+            let reaper = start_reaper();
+            registry = self::registry();
+            child.handoff_reaper(reaper);
         }
         until = ARRIVALS.load(std::sync::atomic::Ordering::SeqCst);
     } else if sweep_session || cut_short || was_signalled || !child.cleanup.confirmed() {
@@ -4093,20 +4178,42 @@ pub fn run_detached(command: &mut Command, wait: Duration) -> io::Result<Option<
             Ok(())
         });
     }
+    // Detached commands have no dispatcher fallback. Reserve the receiver before launch.
+    let reaper = start_reaper()?;
     let mut child = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
     let mut watch = ExitWatch::new(child.id());
     let start = Instant::now();
     loop {
-        if let Some(status) = child.try_wait()? {
-            return Ok(Some(status));
-        }
-        if start.elapsed() >= wait || cancelled() {
-            // Reaped in the background so it never lingers as a zombie of a long-lived server.
-            std::thread::spawn(move || child.wait());
-            return Ok(None);
-        }
-        watch.wait(EXIT_CHECK_INTERVAL);
+        let result = match child.try_wait() {
+            Ok(Some(status)) => return Ok(Some(status)),
+            Ok(None) if start.elapsed() >= wait || cancelled() => Ok(None),
+            Ok(None) => {
+                watch.wait(EXIT_CHECK_INTERVAL);
+                continue;
+            }
+            Err(e) if e.raw_os_error() == Some(libc::ECHILD) => return Err(e),
+            Err(e) => Err(e),
+        };
+        handoff_detached(reaper, child)?;
+        return result;
     }
+}
+
+#[cfg(unix)]
+fn handoff_detached(reaper: std::sync::mpsc::Sender<Child>, child: Child) -> io::Result<()> {
+    let Err(disconnected) = reaper.send(child) else { return Ok(()) };
+    // The reserved receiver normally waits for exactly this send. Retain
+    // ownership even on unexpected disconnect. A detached-only caller need
+    // not have a dispatcher and should not acquire signal handlers here.
+    queue_for_reap(disconnected.0);
+    if SHUTDOWN_WAKE.load(std::sync::atomic::Ordering::SeqCst) < 0 {
+        std::thread::Builder::new().name("detached-reaper".into()).spawn(|| {
+            while reap_one_pending() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        })?;
+    }
+    Err(io::Error::other("background reaper disconnected"))
 }
 
 #[cfg(not(unix))]

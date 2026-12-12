@@ -3071,6 +3071,108 @@ fn reap_wait_outside_registry() {
     );
 }
 
+/// The handle must survive a failed spawn or send, and a caller can reap it later.
+#[test]
+fn failed_reaper_submission_retains_the_live_child() {
+    use std::os::unix::process::CommandExt;
+    let mut child = Command::new("sh")
+        .args(["-c", "read line; exit 0"])
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let release = child.stdin.take().unwrap();
+    let mut owner = OwnedChild::new(child);
+    owner.handoff_reaper(Err(io::Error::other("no threads")));
+    assert_eq!(owner.teardown, Teardown::ReapOnly);
+    assert!(owner.child.is_some());
+    assert!(matches!(owner.cleanup, Cleanup::StillRunning { ref pids, .. } if pids == &[owner.pid]));
+    let err = wrap_wait_error(io::Error::other("wait failed"), &owner);
+    assert!(err.to_string().contains("cannot start background reaper (no threads)"), "{err}");
+    let (send, receive) = std::sync::mpsc::channel();
+    drop(receive);
+    owner.handoff_reaper(Ok(send));
+    assert_eq!(owner.teardown, Teardown::ReapOnly);
+    assert!(owner.child.is_some());
+    assert_eq!(owner.reap_error.as_deref(), Some("background reaper disconnected"));
+    assert!(!owner.try_reap());
+    drop(release);
+    wait_for("the child to exit voluntarily", || owner.try_reap());
+    assert!(owner.status.is_some_and(|status| status.success()));
+    assert_eq!(owner.teardown, Teardown::Done);
+}
+
+/// Fail every attempt to start a reaper in an isolated process. Neither an unreaped live
+/// child nor an already exited command may trigger another group kill on drop.
+#[test]
+fn a_failed_reaper_handoff_never_repeats_teardown() {
+    passes_alone("failed_reaper_handoff");
+}
+
+#[test]
+#[ignore = "run by a_failed_reaper_handoff_never_repeats_teardown"]
+fn failed_reaper_handoff() {
+    use std::os::unix::process::CommandExt;
+    let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
+    // Even a disconnected receiver for a detached command must leave its
+    // child with a waiter, without changing signal handling.
+    let (send, receive) = std::sync::mpsc::channel();
+    drop(receive);
+    let child = Command::new("cat").stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+    let pid = child.id();
+    assert!(handoff_detached(send, child).is_err());
+    wait_for("the detached fallback to reap", || inspect_waitable_pid(pid) == Waitability::Lost);
+    assert_eq!(SHUTDOWN_WAKE.load(std::sync::atomic::Ordering::SeqCst), -1);
+
+    forwarder().unwrap();
+    FAIL_REAPER_SPAWN.with(|f| f.set(true));
+
+    let unstarted = dir.join("unstarted");
+    let result = run_detached(Command::new("touch").arg(&unstarted), Duration::ZERO);
+    assert!(result.is_err() && !unstarted.exists(), "detached launch without a reaper");
+
+    let base = dir.join("started");
+    let gate = Gate::open(&base);
+    TEST_REAP_ERRORS.lock().unwrap().extend([libc::EINVAL, libc::EINVAL]);
+    let err = run_attached(Command::new("sh").args(["-c", LEAVES, "sh"]).arg(&base)).unwrap_err();
+    let detail = wait_error_detail(&err).expect("a wait error");
+    assert!(detail.reap_error.as_deref().is_some_and(|e| e.contains("cannot start background reaper")), "{detail:?}");
+    assert!(matches!(detail.cleanup, Some(Cleanup::Unverifiable { .. })), "lost the earlier failure: {detail:?}");
+    assert!(TEST_REAP_ERRORS.lock().unwrap().is_empty());
+    assert!(gate.running());
+    gate.finish(pid_in(&base).unwrap());
+
+    // Drop a live child too. The existing dispatcher must eventually collect its
+    // exit status without needing either another command or another signal.
+    let base = dir.join("live");
+    let gate = Gate::new(&base);
+    let child = Command::new("sh").args(["-c", STARTS, "sh"]).arg(&base).process_group(0).spawn().unwrap();
+    let pid = child.id();
+    let mut owner = OwnedChild::new(child);
+    wait_for("the command to start", || pid_in(&base) == Some(pid as i32));
+    owner.handoff_reaper(start_reaper());
+    drop(owner);
+    assert!(is_waitable_pid(pid));
+    gate.finish(pid as i32);
+    wait_for("the dispatcher to reap the voluntarily exited child", || inspect_waitable_pid(pid) == Waitability::Lost);
+
+    // Child::wait closes a piped stdin. Its fallback must do the same or it
+    // could keep a reader waiting forever while polling for its exit.
+    let marker = dir.join("eof");
+    let child = Command::new("sh")
+        .args(["-c", "read line || echo done > \"$1\"", "sh"])
+        .arg(&marker)
+        .stdin(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let mut owner = OwnedChild::new(child);
+    owner.handoff_reaper(start_reaper());
+    drop(owner);
+    wait_for("stdin EOF and a voluntary exit", || marker.exists() && inspect_waitable_pid(pid) == Waitability::Lost);
+}
+
 #[test]
 fn sigchld_disposition_check_fails_closed_on_auto_reap_and_syscall_error() {
     assert!(sigchld_disposition_allows_wait(0, libc::SIG_DFL, 0).is_ok());
@@ -4081,7 +4183,7 @@ fn end_session_with_distinguishes_confirmed_unverifiable_still_running_and_fork_
     let mut owned3 = OwnedChild::new(child3);
     let reaped = owned3.try_reap_with(|_| Err(io::Error::from_raw_os_error(libc::EINVAL)));
     assert!(!reaped, "non-ECHILD reap error must return false so retry/handoff runs");
-    assert!(!owned3.terminated, "non-ECHILD reap error must not mark child terminated");
+    assert!(owned3.teardown == Teardown::Active, "non-ECHILD reap error must not mark child terminated");
     assert!(owned3.child.is_some(), "non-ECHILD reap error must keep child handle owned");
     assert!(owned3.reap_error.is_some(), "reap error must be retained");
     assert!(matches!(owned3.cleanup, Cleanup::Unverifiable { ref pids, .. } if pids == &[owned3.pid]));

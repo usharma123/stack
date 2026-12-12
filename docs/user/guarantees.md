@@ -204,7 +204,9 @@ the lease is kept and `owner_unknown` says
   can overrun without a known maximum); leader reaping waits up to one second outside the process
   registry before handing an unstopped leader to a background reaper thread and reporting
   `still_running` (last observed) only if cleanup was otherwise confirmed (any earlier
-  `unverifiable` status is retained); on macOS, the two-second helper startup limit bounds the
+  `unverifiable` status is retained). If the reaper cannot start, Stack reports the failure
+  and keeps the child for a nonblocking reap. The signal dispatcher collects any remaining
+  exit status without signalling the group again. On macOS, the two-second helper startup limit bounds the
   post-spawn handshake after `spawn()` returns (pre-exec setup runs during spawn under the
   registry lock), and the 500 ms helper shutdown limit bounds waiting for EOF on the helper's
   acknowledgement pipe rather than waiting for helper process exit. Timed and captured commands
