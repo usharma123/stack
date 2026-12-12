@@ -17,9 +17,18 @@ use std::sync::{LazyLock, Mutex};
 /// writers not wait, std's `write_all` fails there too, and waiting would hold a timed command
 /// past its deadline for a reader that may never come. No write is repeated after an error, so
 /// nothing can follow a reported failure; at most a prefix was written before it.
-pub fn write_fd(fd: RawFd, mut bytes: &[u8]) -> io::Result<()> {
+pub fn write_fd(fd: RawFd, bytes: &[u8]) -> io::Result<()> {
+    write_all(bytes, |part| write_some(fd, part))
+}
+
+/// No global StderrLock. A stalled diagnostic must not hold up the shutdown writer.
+pub(crate) fn write_stderr_direct(bytes: &[u8]) {
+    let _ = write_all(bytes, |part| write_text(libc::STDERR_FILENO, part));
+}
+
+fn write_all(mut bytes: &[u8], write: impl Fn(&[u8]) -> io::Result<usize>) -> io::Result<()> {
     while !bytes.is_empty() {
-        let written = write_some(fd, bytes)?;
+        let written = write(bytes)?;
         bytes = &bytes[written..];
     }
     Ok(())
@@ -47,6 +56,20 @@ fn write_some(fd: RawFd, bytes: &[u8]) -> io::Result<usize> {
     }
 }
 
+/// A diagnostic or a large fragment passed through by LineWriter may exceed the
+/// datagram limit. EMSGSIZE sent no bytes, so a smaller piece is safe for text.
+/// Never split a structured reply after its descriptor has refused it.
+fn write_text(fd: RawFd, mut offered: &[u8]) -> io::Result<usize> {
+    loop {
+        match write_some(fd, offered) {
+            Err(e) if e.raw_os_error() == Some(libc::EMSGSIZE) && offered.len() > 1 => {
+                offered = &offered[..offered.len() / 2];
+            }
+            result => return result,
+        }
+    }
+}
+
 struct Raw {
     fd: RawFd,
     failure: Option<io::Error>,
@@ -69,24 +92,12 @@ impl Write for Raw {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         // The latch sits below LineWriter. Even a flush on drop cannot resubmit a prefix.
         self.check()?;
-        let mut offered = buf;
-        loop {
-            match write_some(self.fd, offered) {
-                Ok(n) => return Ok(n),
-                // LineWriter passes a large fragment straight through. A datagram too large to
-                // send delivered no bytes, so it is safe to offer a smaller piece of this text.
-                Err(e) if e.raw_os_error() == Some(libc::EMSGSIZE) && offered.len() > 1 => {
-                    offered = &offered[..offered.len() / 2];
-                }
-                Err(e) => {
-                    self.failure = Some(copy_error(&e));
-                    if e.kind() != io::ErrorKind::BrokenPipe {
-                        crate::diagnostic!("error[io]: cannot write to stdout: {e}");
-                    }
-                    return Err(e);
-                }
+        write_text(self.fd, buf).inspect_err(|e| {
+            self.failure = Some(copy_error(e));
+            if e.kind() != io::ErrorKind::BrokenPipe {
+                crate::diagnostic!("error[io]: cannot write to stdout: {e}");
             }
-        }
+        })
     }
 
     fn flush(&mut self) -> io::Result<()> {

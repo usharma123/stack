@@ -2480,7 +2480,9 @@ fn set_nonblocking(fd: &impl std::os::fd::AsRawFd, on: bool) {
     // SAFETY: fcntl on a descriptor this test owns.
     unsafe {
         let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
-        libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, if on { flags | libc::O_NONBLOCK } else { flags & !libc::O_NONBLOCK });
+        assert_ne!(flags, -1);
+        let wanted = if on { flags | libc::O_NONBLOCK } else { flags & !libc::O_NONBLOCK };
+        assert_eq!(libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, wanted), 0);
     }
 }
 
@@ -2585,9 +2587,9 @@ fn a_deadline_spent_blocked_on_stderr_before_launch_starts_nothing() {
     // a full command timeout from then, within stderr's independent two-second allowance.
     let session = fixture.dir.path().join("app/.stack/session.json");
     let until = Instant::now() + Duration::from_secs(20);
-    while !fs::read(&session).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .is_some_and(|v| v["active_executions"].as_object().is_some_and(|a| !a.is_empty()))
-    {
+    let registered = || fs::read(&session).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .is_some_and(|v| v["active_executions"].as_object().is_some_and(|a| !a.is_empty()));
+    while !registered() {
         if child.try_wait().unwrap().is_some() || Instant::now() >= until {
             let _ = child.kill();
             let _ = child.wait();
@@ -2613,7 +2615,8 @@ fn a_full_stderr_nobody_reads_does_not_hold_a_commands_exit_or_change_fd_flags()
         (&["exec", "--timeout", "1s", "--", "sleep", "30"][..], 124),
         (&["run", "missing"], 70),
         (&["--no-such-flag"], 2), // clap's own diagnostic
-        (&["exec", "--up", "--timeout", "15s", "--", "sh", "-c", "exit 7"], 7),
+        (&["exec", "--up", "--timeout", "15s", "--", python::python().to_str().unwrap(), "-I", "-c",
+            "import os,sys; sys.exit(7 if os.get_blocking(2) else 8)"], 7),
         (&["--json", "exec", "--", "sh", "-c", "exit 9"], 9), // result delivery also fails
     ] {
         let (reader, mut writer) = std::io::pipe().unwrap();

@@ -63,7 +63,7 @@ fn dispatch(write: impl FnOnce() + Send + 'static) {
 
 pub(crate) fn bytes(bytes: Vec<u8>) {
     if !bytes.is_empty() {
-        dispatch(move || crate::process::write_stderr_direct(&bytes));
+        dispatch(move || crate::out::write_stderr_direct(&bytes));
     }
 }
 

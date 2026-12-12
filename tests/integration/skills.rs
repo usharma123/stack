@@ -321,8 +321,9 @@ fn long_skill_text_and_its_final_unterminated_fragment_reach_datagram_stdout() {
     let text = format!("# fnox\n{}\nlast fragment", "λ".repeat(24_000));
     fs::write(&entry, &text).unwrap();
     let args = ["skill", "fnox"];
-    assert!(f.ok(&args).stdout == text.as_bytes());
-    crate::cli_dx::assert_datagrams(f.command(&args), text.as_bytes());
+    let expected = f.ok(&args);
+    assert!(expected.stdout == text.as_bytes());
+    crate::cli_dx::assert_datagrams(f.command(&args), crate::cli_dx::Stream::Stdout, expected);
 }
 
 #[test]

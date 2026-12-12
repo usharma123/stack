@@ -234,9 +234,23 @@ fn lifecycle_progress_stays_off_pipes() {
 
 const TWO: &str = "[bundle]\nname='test'\n[services.web]\nrun='true'\n[services.worker]\nrun='true'\n";
 
+pub(super) enum Stream {
+    Stdout,
+    Stderr,
+}
+
 /// Receive the same text as on a pipe, with a send buffer too small for a single
-/// write of the whole script, log line or skill. Drain through the child's exit.
-pub(super) fn assert_datagrams(mut command: Command, expected: &[u8]) {
+/// write of the whole message. Drain through the child's exit and check both streams.
+pub(super) fn assert_datagrams(command: Command, stream: Stream, expected: Output) {
+    let output = datagram_output(command, stream);
+    assert_eq!(output.status, expected.status);
+    assert_eq!(output.stdout.len(), expected.stdout.len());
+    assert_eq!(output.stderr.len(), expected.stderr.len());
+    assert!(output.stdout == expected.stdout, "stdout differed from pipe output");
+    assert!(output.stderr == expected.stderr, "stderr differed from pipe output");
+}
+
+fn datagram_output(mut command: Command, stream: Stream) -> Output {
     use std::os::fd::{AsRawFd, OwnedFd};
     use std::os::unix::net::UnixDatagram;
     use std::time::{Duration, Instant};
@@ -248,7 +262,11 @@ pub(super) fn assert_datagrams(mut command: Command, expected: &[u8]) {
         assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
     }
     reader.set_nonblocking(true).unwrap();
-    let mut child = command.stdout(OwnedFd::from(writer)).stderr(Stdio::piped()).spawn().unwrap();
+    match stream {
+        Stream::Stdout => command.stdout(OwnedFd::from(writer)).stderr(Stdio::piped()),
+        Stream::Stderr => command.stderr(OwnedFd::from(writer)).stdout(Stdio::piped()),
+    };
+    let mut child = command.spawn().unwrap();
     drop(command);
     let start = Instant::now();
     let mut received = Vec::new();
@@ -256,7 +274,7 @@ pub(super) fn assert_datagrams(mut command: Command, expected: &[u8]) {
     loop {
         let exited = child.try_wait().unwrap().is_some();
         while let Ok(n) = reader.recv(&mut packet) {
-            if n == 0 || received.len() + n > expected.len() {
+            if n == 0 || received.len() + n > packet.len() {
                 let _ = child.kill();
                 let _ = child.wait();
                 panic!("unexpected {n}-byte datagram after {} bytes", received.len());
@@ -273,10 +291,24 @@ pub(super) fn assert_datagrams(mut command: Command, expected: &[u8]) {
         }
         std::thread::sleep(Duration::from_millis(2));
     }
-    let output = child.wait_with_output().unwrap();
-    assert!(output.status.success(), "{:?}: {}", output.status, String::from_utf8_lossy(&output.stderr));
-    assert_eq!(received.len(), expected.len());
-    assert!(received == expected, "datagram contents differed from pipe output");
+    let mut output = child.wait_with_output().unwrap();
+    match stream {
+        Stream::Stdout => output.stdout = received,
+        Stream::Stderr => output.stderr = received,
+    }
+    output
+}
+
+#[test]
+fn an_oversized_json_reply_is_never_split_after_a_datagram_refusal() {
+    let fixture = Fixture::new(TWO);
+    let args = ["--json", "exec", "--", "sh", "-c", "printf '%48000s' x"];
+    assert!(fixture.ok(&args).stdout.len() > 48_000);
+    let output = datagram_output(fixture.command_in(&fixture.app(), &args), Stream::Stdout);
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(70), "{said}");
+    assert!(output.stdout.is_empty(), "{} bytes written after refusal", output.stdout.len());
+    assert_eq!(said.matches("cannot write the JSON result to stdout").count(), 1, "{said}");
 }
 
 #[test]
@@ -313,9 +345,24 @@ fn completions_and_long_log_lines_reach_a_datagram_socket_whole() {
     let fixture = Fixture::new(TWO);
     fixture.logs("web", &"x".repeat(48_000));
     for args in [["completions", "bash"], ["logs", "web"]] {
-        let expected = fixture.ok(&args).stdout;
-        assert!(expected.len() > 32_000);
-        assert_datagrams(fixture.command_in(&fixture.app(), &args), &expected);
+        let expected = fixture.ok(&args);
+        assert!(expected.stdout.len() > 32_000);
+        assert_datagrams(fixture.command_in(&fixture.app(), &args), Stream::Stdout, expected);
+    }
+}
+
+#[test]
+fn joining_a_diagnostic_line_cannot_lose_it_on_datagram_stderr() {
+    let fixture = Fixture::new(TWO);
+    // A message that fits by itself but exceeds the send buffer with its prefix on
+    // macOS, then one that also exceeds the larger effective send buffer on Linux.
+    for size in [15_979, 48_000] {
+        let name = "x".repeat(size);
+        let command = || fixture.command_in(&fixture.app(), &["logs", &name]);
+        let expected = command().output().unwrap();
+        assert_eq!(expected.status.code(), Some(70));
+        assert!(String::from_utf8_lossy(&expected.stderr).contains(&name));
+        assert_datagrams(command(), Stream::Stderr, expected);
     }
 }
 

@@ -2780,13 +2780,6 @@ fn terminate_for_signal(signal: libc::c_int) -> ! {
     }
 }
 
-/// Write `bytes` directly to `STDERR_FILENO` without acquiring Rust's global `StderrLock` so a
-/// blocked `eprintln!` on another thread cannot stall shutdown diagnostics.
-#[cfg(unix)]
-pub(crate) fn write_stderr_direct(bytes: &[u8]) {
-    let _ = crate::out::write_fd(libc::STDERR_FILENO, bytes);
-}
-
 /// Maximum concurrent best-effort stderr writer threads for explicit MCP cancellation warnings.
 /// Kept at 1 so an unread stderr pipe cannot accumulate blocked threads across repeated
 /// cancellations; additional warnings while that writer is occupied are dropped and counted.
@@ -2878,7 +2871,7 @@ fn write_bounded_stderr(bytes: &[u8], budget: Duration, slot: Option<BestEffortW
                         let _ = done_tx.send(());
                         return;
                     }
-                    write_stderr_direct(&payload);
+                    crate::out::write_stderr_direct(&payload);
                     let _ = done_tx.send(());
                 })
         }
