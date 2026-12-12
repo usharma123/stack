@@ -454,8 +454,8 @@ codes! {
         "Read the output in details and `stack logs <service>`, fix the cause, then run `stack up` again.";
     "state_invalid", false, [], "A Stack state file is unreadable or corrupt.",
         "For a session record, run `stack down` in that checkout: it stops what the checkout's supervisor recorded and removes the record once that is confirmed. For other state files, delete the file the message names, then retry.";
-    "stop_unconfirmed", true, [], "Services did not stop in time, or a command Stack started for the checkout is still running.",
-        "Retry `stack down` (or `stack restart`); details list the processes still alive. A detail with kind \"command\" is a command Stack started and never stops: wait for it or end it first.";
+    "stop_unconfirmed", true, [], "Stack could not confirm that services or readiness probes stopped, or a command Stack started for the checkout is still running.",
+        "Retry `stack down` (or `stack restart`). For a `probe_group` detail, retry when the process table is readable. For kind \"command\", wait for the command to finish or end it yourself. Stack never stops those commands.";
     "store_failed", true, [], "Stack could not download, unpack or publish a tool in its store.",
         "Check the error message and network access, then run `stack install` again.";
     "store_refused", false, [], "A tool's archive or its lock entry breaks a store rule, so Stack did not install it.",

@@ -279,6 +279,9 @@ pub struct State {
     pub applied: u64,
     #[serde(default)]
     pub services: IndexMap<String, Instance>,
+    /// Probe groups that could not be confirmed empty on shutdown. Only observed, never signalled.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unconfirmed_probe_groups: Vec<u32>,
     /// The checkout this record is of, as the spec it acted on named it (path and token), so a
     /// read of this one file says whose processes it names (see [`shutdown_accounted`]).
     /// Absent in records Stack 0.1.23's supervisor wrote, which are then no evidence.
@@ -618,8 +621,13 @@ fn failed(code: &'static str, message: String, dir: &Path) -> StackError {
 /// `stop_unconfirmed` for what recovery could not show stopped: nothing new is started while it
 /// may run.
 fn unconfirmed(left: Vec<serde_json::Value>) -> StackError {
+    let hint = if left.iter().any(|item| item.get("probe_group").is_some()) {
+        "let the probe finish exiting and retry `stack down` with a readable process table. Do not signal a probe group yourself because its number may have been reused"
+    } else {
+        "Stack signals only processes it can show are this checkout's (its token, started after the service, in this boot); stop the listed pids yourself if they are, then retry"
+    };
     StackError::new("stop_unconfirmed", "processes a stopped supervisor left could not be confirmed stopped, so nothing new was started")
-        .hint("Stack signals only processes it can show are this checkout's (its token, started after the service, in this boot); stop the listed pids yourself if they are, then retry")
+        .hint(hint)
         .details(left)
 }
 
@@ -768,7 +776,7 @@ pub(crate) fn apply_published(Published { dir, spec, state }: Published<'_>) -> 
         }
         if spec.shutdown {
             // Nothing to start: record that the dead supervisor's services are gone.
-            let done = State { supervisor: None, applied: spec.revision, services: settled(&state.services), project: spec.project.clone(), token: spec.token.clone() };
+            let done = State { supervisor: None, applied: spec.revision, services: settled(&state.services), project: spec.project.clone(), token: spec.token.clone(), unconfirmed_probe_groups: Vec::new() };
             replace_state(dir, &done)?;
             return Ok(done);
         }
@@ -796,7 +804,7 @@ pub(crate) fn apply_published(Published { dir, spec, state }: Published<'_>) -> 
                 return Err(unconfirmed(left));
             }
             if spec.shutdown {
-                let done = State { supervisor: None, applied: spec.revision, services: settled(&now.services), project: spec.project.clone(), token: spec.token.clone() };
+                let done = State { supervisor: None, applied: spec.revision, services: settled(&now.services), project: spec.project.clone(), token: spec.token.clone(), unconfirmed_probe_groups: Vec::new() };
                 replace_state(dir, &done)?;
                 return Ok(done);
             }
@@ -1015,7 +1023,7 @@ fn settle_dead(dir: &Path, expected: &Expected, state: &State, revision: u64) ->
     if !left.is_empty() {
         return Err(unconfirmed(left));
     }
-    let done = State { supervisor: None, applied: revision, services: settled(&state.services), ..state.clone() };
+    let done = State { supervisor: None, applied: revision, services: settled(&state.services), unconfirmed_probe_groups: Vec::new(), ..state.clone() };
     publish_state_checked(dir, expected, &done)
 }
 
@@ -1172,7 +1180,10 @@ fn wait_gone_with(dir: &Path, names: Option<&[String]>, accounted: Option<&Expec
         let gone = !alive(&state);
         let supervisor = names.is_none() && !gone;
         let exiting = names.is_none() && gone && lock_held(dir) != Lock::Free;
-        if left.is_empty() && !supervisor && !exiting {
+        // Recovery also rechecks any groups the supervisor could not verify, and clears
+        // their numbers from the record only once it can show them gone.
+        let pending_probes = names.is_none() && !state.unconfirmed_probe_groups.is_empty();
+        if left.is_empty() && !supervisor && !exiting && !pending_probes {
             return Ok(());
         }
         if gone && !exiting {
@@ -1186,7 +1197,7 @@ fn wait_gone_with(dir: &Path, names: Option<&[String]>, accounted: Option<&Expec
                 return Err(unconfirmed(survivors));
             }
             if names.is_none() {
-                let settled_state = State { supervisor: None, applied: state.applied, services: settled(&state.services), ..state.clone() };
+                let settled_state = State { supervisor: None, applied: state.applied, services: settled(&state.services), unconfirmed_probe_groups: Vec::new(), ..state.clone() };
                 match accounted {
                     Some(expected) => publish_state_checked(dir, expected, &settled_state)?,
                     None => replace_state(dir, &settled_state)?,
@@ -1266,7 +1277,7 @@ fn owned(p: &procinfo::Process, token: Option<&str>, started_at_ms: u64, exempt:
 /// group of that number has members). A descendant that left its group and dropped the token
 /// is not found.
 fn scan(state: &State, token: Option<&str>, exempt: &crate::commands::Exempt) -> (Vec<crate::stopping::Stray>, Vec<procinfo::Process>, Vec<serde_json::Value>) {
-    let (mut strays, mut others, mut unverified) = (Vec::new(), Vec::<procinfo::Process>::new(), Vec::new());
+    let (mut strays, mut others, mut unverified) = (Vec::new(), Vec::<procinfo::Process>::new(), state.unresolved_probes());
     let mut earliest: Option<u64> = None;
     let mut any = false;
     for (name, i) in &state.services {
@@ -2012,6 +2023,7 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
     let mut started_seq: IndexMap<String, u64> = IndexMap::new();
     // Readiness probes of services that stopped or exited, killed with their groups until reaped.
     let mut orphan_probes: Vec<u32> = Vec::new();
+    let mut probe_groups = ProbeGroups::default();
     let mut writers = LogWriters::default();
     let mut applied = previous.applied;
     let mut stamp = spec_stamp(dir);
@@ -2094,7 +2106,7 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
         // Probes nobody waits for any more: their groups are killed while they are unreaped.
         orphan_probes.retain(|pid| {
             if has_exited(*pid) {
-                finish(*pid);
+                probe_groups.finish(*pid);
                 return false;
             }
             signal_group(*pid, libc::SIGKILL);
@@ -2209,14 +2221,13 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
                     }
                 }
                 Ready::Command { command } => match l.probe {
-                    Some((pid, until)) if has_exited(pid) => {
+                    Some((pid, _)) if has_exited(pid) => {
                         l.probe = None;
-                        if finish_status(pid) == Some(0) {
+                        if probe_groups.finish(pid) == Some(0) {
                             l.status = "running";
                         } else {
                             l.checked(now);
                         }
-                        let _ = until;
                     }
                     Some((pid, until)) if now >= until => {
                         signal_group(pid, libc::SIGKILL);
@@ -2234,7 +2245,8 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
             }
         }
         applied = applied.max(spec.revision);
-        let done = shutting && live.is_empty() && orphan_probes.is_empty();
+        let stopping_probes = shutting && live.is_empty() && orphan_probes.is_empty();
+        let done = probe_groups.poll(stopping_probes);
         if done {
             writers.drain(LOG_DRAIN_BOUND);
         }
@@ -2258,7 +2270,14 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
         // Manifest order, as commands list them.
         let order: Vec<&String> = spec.services.keys().collect();
         services.sort_by_key(|name, _| order.iter().position(|n| *n == name).unwrap_or(usize::MAX));
-        let state = State { supervisor: if done { None } else { me.clone() }, applied, services, project: spec.project.clone(), token: spec.token.clone() };
+        let state = State {
+            supervisor: if done { None } else { me.clone() },
+            applied,
+            services,
+            project: spec.project.clone(),
+            token: spec.token.clone(),
+            unconfirmed_probe_groups: if stopping_probes { probe_groups.groups.clone() } else { Vec::new() },
+        };
         if last_written.as_ref() != Some(&state) {
             match write_state(dir, &state) {
                 Ok(()) => {
@@ -2281,6 +2300,7 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
         if done {
             return match unpublished {
                 Some(_) => Err(std::io::Error::other(format!("could not write {}", state_path(dir).display()))),
+                None if probe_groups.unavailable_since.is_some() => Err(std::io::Error::other("could not confirm readiness probe shutdown")),
                 None => Ok(()),
             };
         }
@@ -2302,7 +2322,7 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
         for t in retry_at.values() {
             due = due.min(at(*t));
         }
-        if !orphan_probes.is_empty() {
+        if !orphan_probes.is_empty() || stopping_probes {
             due = due.min(Duration::from_millis(10));
         }
         if unpublished.is_some() {
@@ -2347,7 +2367,7 @@ fn wait(fd: i32, timeout_ms: i32) {
 
 /// Whether child `pid` has exited, without reaping it (`WNOWAIT`): until it is reaped its pid,
 /// and so its group's number, cannot be handed to another process. A pid that is not a child
-/// any more (never expected: only [`finish`] reaps) counts as exited too.
+/// any more (never expected: only [`finish`] and [`ProbeGroups::finish`] reap) counts as exited too.
 fn has_exited(pid: u32) -> bool {
     !matches!(child_state(pid), ChildState::Running)
 }
@@ -2395,16 +2415,91 @@ fn finish(pid: u32) -> String {
     }
 }
 
-/// [`finish`], as an exit code (`None` for anything but a normal exit).
-fn finish_status(pid: u32) -> Option<i32> {
-    if !matches!(child_state(pid), ChildState::Exited) {
-        return None;
+/// A killed probe's group may outlive its leader. Signal only while the leader is still
+/// our unreaped child. After reaping, only observe the group, never signal it again.
+#[derive(Default)]
+struct ProbeGroups {
+    groups: Vec<u32>,
+    unavailable_since: Option<Instant>,
+}
+
+impl ProbeGroups {
+    /// Kill what the probe left and reap its leader. Keep its exit code for readiness.
+    fn finish(&mut self, pid: u32) -> Option<i32> {
+        self.finish_with(pid, signal_group)
     }
-    signal_group(pid, libc::SIGKILL);
-    let mut status = 0;
-    // SAFETY: waitpid on a child of this process that has exited.
-    let r = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, 0) };
-    (r > 0 && libc::WIFEXITED(status)).then(|| libc::WEXITSTATUS(status))
+
+    fn finish_with(&mut self, pid: u32, signal: impl FnOnce(u32, i32)) -> Option<i32> {
+        if !matches!(child_state(pid), ChildState::Exited) {
+            return None;
+        }
+        signal(pid, libc::SIGKILL);
+        let mut status = 0;
+        loop {
+            // SAFETY: waitpid on an exited child of this supervisor.
+            if unsafe { libc::waitpid(pid as libc::pid_t, &mut status, 0) } > 0 {
+                break;
+            }
+            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                return None;
+            }
+        }
+        self.groups.push(pid);
+        libc::WIFEXITED(status).then(|| libc::WEXITSTATUS(status))
+    }
+
+    /// Check all groups once per pass. Keep handling commands and service exits while a
+    /// member lives. If the table is unavailable at shutdown, allow one shared, bounded
+    /// retry window, then report the groups for the waiting command to verify independently.
+    fn poll(&mut self, stopping: bool) -> bool {
+        let result = check_probe_groups(&mut self.groups);
+        self.can_exit(stopping, result, Instant::now())
+    }
+
+    fn can_exit(&mut self, stopping: bool, result: std::result::Result<(), String>, now: Instant) -> bool {
+        const VERIFY_WAIT: Duration = Duration::from_secs(1);
+        if let (true, Err(why)) = (stopping, result) {
+            let since = self.unavailable_since.get_or_insert(now);
+            if now.duration_since(*since) >= VERIFY_WAIT {
+                eprintln!("stack supervisor: cannot confirm readiness probe groups {:?} stopped: {why}", self.groups);
+                return true;
+            }
+            return false;
+        }
+        self.unavailable_since = None;
+        stopping && self.groups.is_empty()
+    }
+}
+
+/// A missing group needs no process table. A new process at its reaped leader's PID
+/// means the original group ceased to exist too. Signal zero delivers no signal.
+fn check_probe_groups(groups: &mut Vec<u32>) -> std::result::Result<(), String> {
+    groups.retain(|&group| {
+        let Ok(pid) = libc::pid_t::try_from(group) else { return true };
+        if pid <= 1 {
+            return true;
+        }
+        // SAFETY: signal zero only asks the kernel about existence and permissions.
+        unsafe {
+            if libc::kill(-pid, 0) != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                return false;
+            }
+            libc::kill(pid, 0) != 0
+        }
+    });
+    if groups.is_empty() { Ok(()) } else { procinfo::retain_probe_groups(groups) }
+}
+
+impl State {
+    /// Recheck a supervisor's inconclusive shutdown without acting on stored group numbers.
+    fn unresolved_probes(&self) -> Vec<serde_json::Value> {
+        if self.unconfirmed_probe_groups.is_empty() {
+            return Vec::new();
+        }
+        let mut groups = self.unconfirmed_probe_groups.clone();
+        let reason = check_probe_groups(&mut groups).err().unwrap_or_else(|| "a readiness probe group is still running".into());
+        groups.into_iter().map(|group| serde_json::json!({ "probe_group": group, "reason": reason })).collect()
+    }
 }
 
 /// Signal the process group `leader` leads. Only called while the leader is an unreaped child
