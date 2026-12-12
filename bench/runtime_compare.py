@@ -464,14 +464,21 @@ class Runner:
         if str(app) in self.h.upped:
             self.invoke(app, env, ['down'], 'cleanup')
 
-    def phases(self):
-        """Run `measure`, then stop whatever is still up and remove every root."""
+    def phases(self, result):
+        """Record one pass. A different server version invalidates the entire arm."""
         try:
             self.measure()
+        except arms.ServicePinMismatch as error:
+            result.update(status='invalid', reason=str(error))
+            return
         finally:
             self.h.down_all()
             writable_rmtree(self.base)
-        return {'steps': self.steps, 'invocations': self.invocations, 'problems': self.problems}
+        sample = {'steps': self.steps, 'invocations': self.invocations, 'problems': self.problems}
+        if self.shims:
+            result['counted'] = sample
+        else:
+            result['iterations'].append(sample)
 
     def measure(self):
         """Every measured step, in order, each phase in a fresh root.
@@ -645,8 +652,9 @@ def table(results):
         lines.append(f'\n{name}')
         summaries = {arm: {(r['step'], r['temp']): r for r in summarize(arms_result[arm]) or []} for arm in ARMS}
         for arm in ARMS:
-            if arms_result[arm].get('status') == 'skipped':
-                lines.append(f'  {arm}: skipped: {arms_result[arm]["reason"]}')
+            status = arms_result[arm]['status']
+            if status != 'ran':
+                lines.append(f'  {arm}: {status}: {arms_result[arm]["reason"]}')
         keys = []
         for arm in ARMS:
             keys += [k for k in summaries[arm] if k not in keys]
@@ -722,11 +730,12 @@ def main(argv=None):
             origin = origins[scenario.name] = Origin(scenario.artifacts) if scenario.artifacts and runnable else None
             order[scenario.name] = []
             for i in range(args.repeat):
+                runnable = [arm for arm in runnable if results[scenario.name][arm]['status'] == 'ran']
                 arms_now = runnable if i % 2 == 0 else runnable[::-1]
                 order[scenario.name].append(arms_now)
                 for arm in arms_now:
                     print(f'{scenario.name} / {arm} / iteration {i + 1} ...', file=sys.stderr, flush=True)
-                    results[scenario.name][arm]['iterations'].append(RUNNERS[arm](harness, scenario, origin, f'it{i}').phases())
+                    RUNNERS[arm](harness, scenario, origin, f'it{i}').phases(results[scenario.name][arm])
         if args.count_processes:
             shim_dir, log = out / 'work' / 'shims', out / 'work' / 'shims.log'
             make_shims(shim_dir, log, os.environ.get('PATH', ''))
@@ -734,8 +743,8 @@ def main(argv=None):
                 for arm in ARMS:
                     if results[scenario.name][arm]['status'] == 'ran':
                         print(f'{scenario.name} / {arm} / counting ...', file=sys.stderr, flush=True)
-                        results[scenario.name][arm]['counted'] = RUNNERS[arm](harness, scenario, origins[scenario.name], 'count',
-                                                                              shims=(shim_dir, log)).phases()
+                        runner = RUNNERS[arm](harness, scenario, origins[scenario.name], 'count', shims=(shim_dir, log))
+                        runner.phases(results[scenario.name][arm])
     finally:
         harness.down_all()
         for origin in origins.values():
@@ -769,7 +778,9 @@ def main(argv=None):
     failed = []
     for name, by_arm in results.items():
         for arm, result in by_arm.items():
-            if result.get('status') != 'ran':
+            if result['status'] == 'invalid':
+                failed.append(f'{name}/{arm}')
+            if result['status'] != 'ran':
                 continue
             passes = result['iterations'] + ([result['counted']] if result.get('counted') else [])
             if any(p['problems'] or not all(s['valid'] for s in p['steps']) for p in passes):

@@ -85,6 +85,10 @@ def preset_toml(name):
     return f'[services.{name}]\npreset = "{name}"\nversion = "{version}"\n'
 
 
+class ServicePinMismatch(ValueError):
+    """The resolved server differs from the one named in the comparison."""
+
+
 def check_service_pins(workspace, services):
     if not services:
         return
@@ -92,7 +96,7 @@ def check_service_pins(workspace, services):
     versions = {row['name']: row.get('resolved') for row in lock.get('service', [])}
     for name in services:
         if versions.get(name) != PINS[name]:
-            raise ValueError(f'{name}: expected {PINS[name]}, stack.lock resolved {versions.get(name)}')
+            raise ServicePinMismatch(f'{name}: expected {PINS[name]}, stack.lock resolved {versions.get(name)}')
 
 
 def stack_toml(project):

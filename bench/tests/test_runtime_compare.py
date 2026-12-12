@@ -364,6 +364,19 @@ class EndToEndWithAFake(FakeRun):
         for scenario in ('services-only', 'artifact-small'):
             self.assertGreaterEqual(self.rows(report, scenario, 'stack')[('exec', 'warm')]['processes'], 1, scenario)
 
+    def test_a_missing_service_pin_rejects_only_that_scenario(self):
+        # The fake accepts compile without writing a lock.
+        code, report = self.main('--network', '--scenario', 'bench-ledger', '--scenario', 'services-only',
+                                 '--arm', 'stack', '--repeat', '2', '--count-processes')
+        self.assertEqual(code, 1)
+        rejected = report['summary']['bench-ledger']['stack']
+        self.assertEqual(rejected['status'], 'invalid')
+        self.assertIn('stack.lock', rejected['reason'])
+        ledger = [c['args'] for c in self.calls() if 'bench-ledger-' in c['dir']]
+        self.assertEqual(ledger, ['compile'])
+        rows = report['summary']['services-only']['stack']
+        self.assertTrue(rows and all(r['ok'] and r['samples'] == 2 for r in rows))
+
     def test_failed_samples_feed_no_aggregate(self):
         """Review finding 4: the second `env` call (iteration 1's timed sample) fails after 1 s."""
         code, report = self.main('--scenario', 'services-only', '--arm', 'stack', '--repeat', '2',
