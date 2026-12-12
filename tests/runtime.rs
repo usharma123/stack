@@ -3018,6 +3018,14 @@ fn sigterm_to_the_mcp_server_stops_a_running_command_answers_and_ends_the_server
     drop(input);
 }
 
+struct ReleaseOnDrop(std::path::PathBuf);
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        let _ = fs::write(&self.0, "go\n");
+    }
+}
+
 #[test]
 fn sigterm_to_timed_json_or_mcp_exec_sweeps_a_secondary_group_worker() {
     require_perl();
@@ -3045,22 +3053,9 @@ exec sleep 60"#,
             left.display(),
         )
     };
-    struct ReleaseFilesOnDrop(Vec<std::path::PathBuf>);
-    impl Drop for ReleaseFilesOnDrop {
-        fn drop(&mut self) {
-            for path in &self.0 {
-                let _ = fs::write(path, "go\n");
-            }
-        }
-    }
-    let _release_guard = ReleaseFilesOnDrop(vec![
-        dir.join("check-plain"),
-        dir.join("release-left-plain"),
-        dir.join("check-json"),
-        dir.join("release-left-json"),
-        dir.join("check-mcp"),
-        dir.join("release-left-mcp"),
-    ]);
+    let _release_guards = ["plain", "json", "mcp"].map(|tag| {
+        [ReleaseOnDrop(dir.join(format!("check-{tag}"))), ReleaseOnDrop(dir.join(format!("release-left-{tag}")))]
+    });
     let wait_triple = |path: &Path| -> (u32, u32, u32) {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
@@ -3107,6 +3102,7 @@ exec sleep 60"#,
         assert_eq!(status.code(), Some(143), "{tag}: {status:?}");
         assert!(moved_gone, "{tag}: secondary-group worker {moved} survived forwarded SIGTERM");
         assert!(left_alive, "{tag}: setsid worker {left} was killed");
+        assert!(gone_soon(left), "{tag}: detached worker {left} missed the release");
         assert!(!dir.join(format!("done-{tag}")).exists(), "{tag}: secondary-group worker finished its work");
         if tag == "json" {
             let mut stdout = String::new();
@@ -3137,6 +3133,7 @@ exec sleep 60"#,
     assert_eq!(status.code(), Some(143), "mcp: {status:?}");
     assert!(moved_gone, "mcp: secondary-group worker {moved} survived forwarded SIGTERM");
     assert!(left_alive, "mcp: setsid worker {left} was killed");
+    assert!(gone_soon(left), "mcp: detached worker {left} missed the release");
     assert!(!dir.join("done-mcp").exists(), "mcp: secondary-group worker finished its work");
     let mut stdout = String::new();
     std::io::Read::read_to_string(server.stdout.as_mut().unwrap(), &mut stdout).unwrap();
@@ -3171,12 +3168,6 @@ fn mcp_sigterm_during_provider_overlap_sweeps_user_command_secondary_worker() {
     let moved_file = dir.join("moved");
     let release_file = dir.join("release");
     let marker_file = dir.join("marker");
-    struct ReleaseOnDrop(std::path::PathBuf);
-    impl Drop for ReleaseOnDrop {
-        fn drop(&mut self) {
-            let _ = fs::write(&self.0, "go\n");
-        }
-    }
     let _release_guard = ReleaseOnDrop(release_file.clone());
     fs::write(
         &fake_stack,
@@ -3339,12 +3330,6 @@ fn attached_tty_exec_takes_immediate_default_action_on_sighup_and_sigint() {
     for (label, sig) in [("sighup", libc::SIGHUP), ("sigint", libc::SIGINT)] {
         let ready = dir.join(format!("ready-{label}"));
         let release = dir.join(format!("release-{label}"));
-        struct ReleaseOnDrop(std::path::PathBuf);
-        impl Drop for ReleaseOnDrop {
-            fn drop(&mut self) {
-                let _ = fs::write(&self.0, "go\n");
-            }
-        }
         let _release_guard = ReleaseOnDrop(release.clone());
 
         // Open a real POSIX PTY pair (works on macOS, Linux glibc, and Linux musl without -lutil).

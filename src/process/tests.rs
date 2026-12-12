@@ -826,6 +826,15 @@ fn a_detached_command_still_running_is_left_alone() {
     assert_eq!(quick.and_then(|s| s.code()), Some(4));
 }
 
+// A released worker must also exit before its TempDir drops, or it can miss the file.
+struct ReleaseOnDrop(std::path::PathBuf);
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::write(&self.0, "go\n");
+    }
+}
+
 /// Starts two gated workers (each polling `$1/release` with a 60s outer watchdog so survivors
 /// exit on gate release without PID-based teardown signals): one moved to a secondary process
 /// group of its own (as a task runner may move a task) and ignoring SIGTERM, and one detached in a
@@ -901,40 +910,30 @@ fn deadline_run_with_a_slow_spawn() {
 
 #[test]
 fn a_users_command_cut_short_ends_what_moved_to_another_group_but_not_what_left_its_session() {
-    struct ReleaseOnDrop(std::path::PathBuf);
-    impl Drop for ReleaseOnDrop {
-        fn drop(&mut self) {
-            let _ = std::fs::write(&self.0, "go\n");
-        }
-    }
     let mut sentinel = Sentinel::start();
     for deadline_run in [false, true] {
         let start = Instant::now();
         let (dir, timed_out, moved, left) = scatter(deadline_run, "wait", Duration::from_secs(2));
-        let _release = ReleaseOnDrop(dir.path().join("release"));
+        let release = ReleaseOnDrop(dir.path().join("release"));
         assert!(timed_out && start.elapsed() < Duration::from_secs(8), "deadline_run={deadline_run}");
         assert!(ends_soon(moved), "deadline_run={deadline_run}: {moved} moved to another group and survived");
         let detached = alive(left as i32);
-        let _ = std::fs::write(dir.path().join("release"), "go\n");
+        drop(release);
         assert!(detached, "deadline_run={deadline_run}: {left} left the session and was killed");
+        assert!(ends_soon(left), "detached worker {left} missed the release");
     }
     assert!(sentinel.alive(), "an unrelated process was signalled");
 }
 
 #[test]
 fn a_users_command_that_ends_in_time_leaves_what_moved_to_another_group() {
-    struct ReleaseOnDrop(std::path::PathBuf);
-    impl Drop for ReleaseOnDrop {
-        fn drop(&mut self) {
-            let _ = std::fs::write(&self.0, "go\n");
-        }
-    }
     for deadline_run in [false, true] {
         let (dir, timed_out, moved, left) = scatter(deadline_run, "exit 0", Duration::from_secs(30));
-        let _release = ReleaseOnDrop(dir.path().join("release"));
+        let release = ReleaseOnDrop(dir.path().join("release"));
         let kept = alive(moved as i32) && alive(left as i32);
-        let _ = std::fs::write(dir.path().join("release"), "go\n");
+        drop(release);
         assert!(!timed_out && kept, "deadline_run={deadline_run}");
+        assert!(ends_soon(left) && ends_soon(moved), "workers missed the release");
     }
 }
 
@@ -1111,14 +1110,7 @@ fn forwarded_sigterm_sweeps_secondary_group(deadline_run: bool) {
     let mut sentinel = Sentinel::start();
     let moved_file = dir.join("moved");
     let left_file = dir.join("left");
-    let release_file = dir.join("release");
-    struct ReleaseOnDrop(std::path::PathBuf);
-    impl Drop for ReleaseOnDrop {
-        fn drop(&mut self) {
-            let _ = std::fs::write(&self.0, "go\n");
-        }
-    }
-    let _release_guard = ReleaseOnDrop(release_file.clone());
+    let release = ReleaseOnDrop(dir.join("release"));
     let dir_arg = dir.clone();
     let script = format!("{SCATTERS}\nexec sleep 60");
     let runner = std::thread::spawn(move || {
@@ -1149,7 +1141,8 @@ fn forwarded_sigterm_sweeps_secondary_group(deadline_run: bool) {
     // Check disappearance and survival while both workers remain gated (no PID-based SIGKILL).
     let moved_gone = ends_soon(moved);
     let detached_kept = alive(left as i32);
-    let _ = std::fs::write(&release_file, "go\n");
+    drop(release);
+    assert!(ends_soon(left), "detached worker {left} missed the release");
     assert!(!timed_out, "deadline_run={deadline_run}: should not report timed_out");
     assert_eq!(code, Some(128 + libc::SIGTERM), "deadline_run={deadline_run}: wrapper SIGTERM status lost");
     assert_eq!(passed_on(), Some(libc::SIGTERM));
@@ -1197,12 +1190,6 @@ fn second_signal_during_settling() {
     forwarder().unwrap();
     let moved_file = dir.join("moved");
     let release_file = dir.join("release");
-    struct ReleaseOnDrop(std::path::PathBuf);
-    impl Drop for ReleaseOnDrop {
-        fn drop(&mut self) {
-            let _ = std::fs::write(&self.0, "go\n");
-        }
-    }
     let _release_guard = ReleaseOnDrop(release_file.clone());
     let go = dir.join("go");
     fifo(&go);
@@ -1279,12 +1266,6 @@ fn second_signal_during_settling() {
 fn a_provider_signal_waits_for_an_active_sweep_before_ending_stack() {
     let dir = tempfile::tempdir().unwrap();
     let release = dir.path().join("release");
-    struct ReleaseOnDrop(std::path::PathBuf);
-    impl Drop for ReleaseOnDrop {
-        fn drop(&mut self) {
-            let _ = std::fs::write(&self.0, "go\n");
-        }
-    }
     let _release_guard = ReleaseOnDrop(release);
     let run = run_alone("provider_signal_waits_for_active_sweep", dir.path());
     let shown = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
@@ -1381,12 +1362,6 @@ fn a_provider_signal_while_user_command_is_running_sweeps_secondary_group_before
     let dir = tempfile::tempdir().unwrap();
     let release = dir.path().join("release");
     let marker = dir.path().join("marker");
-    struct ReleaseOnDrop(std::path::PathBuf);
-    impl Drop for ReleaseOnDrop {
-        fn drop(&mut self) {
-            let _ = std::fs::write(&self.0, "go\n");
-        }
-    }
     let _release_guard = ReleaseOnDrop(release.clone());
     let run = run_alone("provider_signal_while_user_command_running", dir.path());
     let shown = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
@@ -1480,12 +1455,6 @@ fn a_second_signal_during_provider_overlap_releases_ignoring_wrapper_before_grac
     let dir = tempfile::tempdir().unwrap();
     let release = dir.path().join("release");
     let marker = dir.path().join("marker");
-    struct ReleaseOnDrop(std::path::PathBuf);
-    impl Drop for ReleaseOnDrop {
-        fn drop(&mut self) {
-            let _ = std::fs::write(&self.0, "go\n");
-        }
-    }
     let _release_guard = ReleaseOnDrop(release.clone());
     let start = Instant::now();
     let run = run_alone("provider_overlap_ignoring_wrapper_second_signal", dir.path());
@@ -1612,12 +1581,6 @@ fn grace_expiry_during_provider_overlap_sweeps_ignoring_wrapper_and_secondary_wo
     let dir = tempfile::tempdir().unwrap();
     let release = dir.path().join("release");
     let marker = dir.path().join("marker");
-    struct ReleaseOnDrop(std::path::PathBuf);
-    impl Drop for ReleaseOnDrop {
-        fn drop(&mut self) {
-            let _ = std::fs::write(&self.0, "go\n");
-        }
-    }
     let _release_guard = ReleaseOnDrop(release.clone());
     let run = run_alone("provider_overlap_ignoring_wrapper_grace_expiry", dir.path());
     let shown = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
@@ -1742,12 +1705,6 @@ fn provider_overlap_ignoring_wrapper_grace_expiry() {
 fn deferred_shutdown_closes_admissions_and_reports_limit_overrun_on_stderr() {
     let dir = tempfile::tempdir().unwrap();
     let release = dir.path().join("release");
-    struct ReleaseOnDrop(std::path::PathBuf);
-    impl Drop for ReleaseOnDrop {
-        fn drop(&mut self) {
-            let _ = std::fs::write(&self.0, "go\n");
-        }
-    }
     let _release_guard = ReleaseOnDrop(release);
     let run = run_alone("deferred_shutdown_limit_overrun", dir.path());
     let shown = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
@@ -1771,12 +1728,6 @@ fn deferred_shutdown_bounds_full_stderr_pipe_without_blocking() {
 
     let dir = tempfile::tempdir().unwrap();
     let release = dir.path().join("release");
-    struct ReleaseOnDrop(std::path::PathBuf);
-    impl Drop for ReleaseOnDrop {
-        fn drop(&mut self) {
-            let _ = std::fs::write(&self.0, "go\n");
-        }
-    }
     let _release_guard = ReleaseOnDrop(release.clone());
 
     // Create a real blocking pipe and fill its kernel buffer completely before spawning the
@@ -1914,12 +1865,6 @@ fn deferred_shutdown_stalled_stderr_child() {
 fn deferred_shutdown_releases_registry_and_bounds_stalled_diagnostic_sink() {
     let dir = tempfile::tempdir().unwrap();
     let release = dir.path().join("release");
-    struct ReleaseOnDrop(std::path::PathBuf);
-    impl Drop for ReleaseOnDrop {
-        fn drop(&mut self) {
-            let _ = std::fs::write(&self.0, "go\n");
-        }
-    }
     let _release_guard = ReleaseOnDrop(release);
     let run = run_alone("deferred_shutdown_stalled_sink_child", dir.path());
     let shown = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
@@ -1937,12 +1882,6 @@ fn deferred_shutdown_releases_registry_and_bounds_stalled_diagnostic_sink() {
 fn deferred_shutdown_skips_stderr_write_when_writer_thread_cannot_spawn() {
     let dir = tempfile::tempdir().unwrap();
     let release = dir.path().join("release");
-    struct ReleaseOnDrop(std::path::PathBuf);
-    impl Drop for ReleaseOnDrop {
-        fn drop(&mut self) {
-            let _ = std::fs::write(&self.0, "go\n");
-        }
-    }
     let _release_guard = ReleaseOnDrop(release);
     let run = run_alone("deferred_shutdown_spawn_fail_child", dir.path());
     let shown = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
@@ -2026,12 +1965,6 @@ fn deferred_shutdown_exits_128_plus_signal_once_when_default_raise_returns() {
     use std::os::unix::process::ExitStatusExt;
     let dir = tempfile::tempdir().unwrap();
     let release = dir.path().join("release");
-    struct ReleaseOnDrop(std::path::PathBuf);
-    impl Drop for ReleaseOnDrop {
-        fn drop(&mut self) {
-            let _ = std::fs::write(&self.0, "go\n");
-        }
-    }
     let _release_guard = ReleaseOnDrop(release);
     let name = format!("{}::deferred_shutdown_non_terminating_raise_child", module_path!().split_once("::").unwrap().1);
     let mut child = Command::new(std::env::current_exe().unwrap())
@@ -2152,12 +2085,6 @@ fn linux_pid1_deferred_shutdown_exits_128_plus_signal_with_single_warning() {
         use std::os::unix::process::ExitStatusExt;
         let dir = tempfile::tempdir().unwrap();
         let release = dir.path().join("release");
-        struct ReleaseOnDrop(std::path::PathBuf);
-        impl Drop for ReleaseOnDrop {
-            fn drop(&mut self) {
-                let _ = std::fs::write(&self.0, "go\n");
-            }
-        }
         let _release_guard = ReleaseOnDrop(release);
         // Output goes to scratch files, not pipes: the launcher's descendants inherit it, and
         // a stalled one must not hold a read open past the wait below. The inner launcher's
@@ -2453,12 +2380,6 @@ fn deferred_shutdown_stalled_sink_child() {
 fn deferred_shutdown_preserves_unconfirmed_report_when_dispatch_delayed_past_reap() {
     let dir = tempfile::tempdir().unwrap();
     let release = dir.path().join("release");
-    struct ReleaseOnDrop(std::path::PathBuf);
-    impl Drop for ReleaseOnDrop {
-        fn drop(&mut self) {
-            let _ = std::fs::write(&self.0, "go\n");
-        }
-    }
     let _release_guard = ReleaseOnDrop(release);
     let run = run_alone("deferred_shutdown_delayed_dispatch_past_reap", dir.path());
     let shown = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
@@ -2565,12 +2486,6 @@ fn deferred_shutdown_delayed_dispatch_past_reap() {
 fn deferred_shutdown_prevents_normal_exit_before_diagnostics_and_signal_termination() {
     let dir = tempfile::tempdir().unwrap();
     let release = dir.path().join("release");
-    struct ReleaseOnDrop(std::path::PathBuf);
-    impl Drop for ReleaseOnDrop {
-        fn drop(&mut self) {
-            let _ = std::fs::write(&self.0, "go\n");
-        }
-    }
     let _release_guard = ReleaseOnDrop(release);
     let run = run_alone("deferred_shutdown_workers_finish_ahead_of_reporter", dir.path());
     let shown = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
@@ -2709,12 +2624,6 @@ fn deferred_shutdown_workers_finish_ahead_of_reporter() {
 fn deferred_shutdown_exit_waiter_releases_registry_before_parking() {
     let dir = tempfile::tempdir().unwrap();
     let release = dir.path().join("release");
-    struct ReleaseOnDrop(std::path::PathBuf);
-    impl Drop for ReleaseOnDrop {
-        fn drop(&mut self) {
-            let _ = std::fs::write(&self.0, "go\n");
-        }
-    }
     let _release_guard = ReleaseOnDrop(release);
     let run = run_alone("deferred_shutdown_exit_waiter_releases_registry_child", dir.path());
     let shown = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
@@ -3017,12 +2926,6 @@ fn cancel_racing_wrapper_exit() {
     let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
     let moved_file = dir.join("moved");
     let release_file = dir.join("release");
-    struct ReleaseOnDrop(std::path::PathBuf);
-    impl Drop for ReleaseOnDrop {
-        fn drop(&mut self) {
-            let _ = std::fs::write(&self.0, "go\n");
-        }
-    }
     let _release_guard = ReleaseOnDrop(release_file.clone());
     let cancel = Cancel::new();
     let cancel_at_reg = cancel.clone();
@@ -3173,12 +3076,6 @@ fn reap_wait_outside_registry() {
     // `wait_exited_unreaped` outside `REGISTRY`!
     let dir = tempfile::tempdir().unwrap();
     let release = dir.path().join("release");
-    struct ReleaseOnDrop(std::path::PathBuf);
-    impl Drop for ReleaseOnDrop {
-        fn drop(&mut self) {
-            let _ = std::fs::write(&self.0, "go\n");
-        }
-    }
     let _release_guard = ReleaseOnDrop(release.clone());
     let mut cmd = Command::new("sh");
     cmd.args([
@@ -3278,12 +3175,6 @@ fn forwarder_after_lost_waitability() {
     forwarder().unwrap();
     let pid_file = dir.join("sleeper");
     let release = dir.join("release");
-    struct ReleaseOnDrop(std::path::PathBuf);
-    impl Drop for ReleaseOnDrop {
-        fn drop(&mut self) {
-            let _ = std::fs::write(&self.0, "go\n");
-        }
-    }
     let _release_guard = ReleaseOnDrop(release.clone());
     let gate = READER_GATE.lock().unwrap();
     let mut command = Command::new("sh");
@@ -3337,12 +3228,6 @@ fn lost_waitability_skips_numeric_group_and_session_signalling() {
     let dir = tempfile::tempdir().unwrap();
     let pid_file = dir.path().join("sleeper");
     let release = dir.path().join("release");
-    struct ReleaseOnDrop(std::path::PathBuf);
-    impl Drop for ReleaseOnDrop {
-        fn drop(&mut self) {
-            let _ = std::fs::write(&self.0, "go\n");
-        }
-    }
     let _release_guard = ReleaseOnDrop(release.clone());
     let mut command = Command::new("sh");
     command
@@ -4181,12 +4066,6 @@ fn linux_sigchld_auto_reap_echild() {
     let go = dir.join("go");
     fifo(&go);
     let release = dir.join("release");
-    struct ReleaseOnDrop(std::path::PathBuf);
-    impl Drop for ReleaseOnDrop {
-        fn drop(&mut self) {
-            let _ = std::fs::write(&self.0, "go\n");
-        }
-    }
     let _release_guard = ReleaseOnDrop(release.clone());
     let mut command = Command::new("sh");
     command
@@ -4377,12 +4256,6 @@ fn linux_zombie_leader_live_sibling_outer() {
     let ready_tmp = dir.join("ready.tmp");
     let release = dir.join("release");
     let marker = dir.join("marker");
-    struct ReleaseOnDrop(std::path::PathBuf);
-    impl Drop for ReleaseOnDrop {
-        fn drop(&mut self) {
-            let _ = std::fs::write(&self.0, "go\n");
-        }
-    }
     let _release_guard = ReleaseOnDrop(release.clone());
     let exe = std::env::current_exe().unwrap();
     let cancel = Cancel::new();
