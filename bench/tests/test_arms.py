@@ -9,7 +9,6 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-import tomllib
 import unittest
 from unittest import mock
 
@@ -112,10 +111,7 @@ class PrepareTest(unittest.TestCase):
             self.assertEqual((workspace / '.gitignore').read_text(), arms.GITIGNORE)
             self.assertEqual(json.loads((root / 'prepare-compile.json').read_text())[0]['exit_code'], 0)
 
-    def test_stack_pins_the_releases_its_presets_run(self):
-        manifest = tomllib.loads(arms.stack_toml('ledger'))
-        self.assertEqual(manifest['services']['postgres'], {'preset': 'postgres', 'version': '17.12'})
-        self.assertEqual(manifest['services']['redis'], {'preset': 'redis', 'version': '8'})
+    def test_rejects_a_different_release_on_the_same_preset_line(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             lock = (HERE.parent / 'examples/app/stack.lock').read_text()

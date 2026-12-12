@@ -9,6 +9,7 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 from types import SimpleNamespace
 import unittest
 
@@ -168,14 +169,16 @@ class InvokeTest(unittest.TestCase):
 class ArmsTest(unittest.TestCase):
     def test_arms_pin_identical_tool_versions(self):
         for project, spec in arms.PROJECTS.items():
-            stack, existing = arms.stack_toml(project), existing_arm.tool_config(spec, arms.PINS)
+            stack = tomllib.loads(arms.stack_toml(project))
+            existing = tomllib.loads(existing_arm.tool_config(spec, arms.PINS))
             for tool in spec['tools']:
-                self.assertIn(f'{tool} = "{arms.PINS[tool]}"', stack)
-                self.assertIn(f'{tool} = "{arms.PINS[tool]}"', existing)
+                self.assertEqual(stack['tools'][tool], arms.PINS[tool])
+                self.assertEqual(existing['tools'][tool], arms.PINS[tool])
             for service in spec['services']:
                 backend, version = existing_arm.SERVICE_BACKENDS[service]
-                self.assertIn(f'version = "{arms.PINS[service]}"', stack)
-                self.assertIn(f'"{backend}" = "{version}"', existing)
+                requested = '8' if service == 'redis' else arms.PINS[service]
+                self.assertEqual(stack['services'][service], {'preset': service, 'version': requested})
+                self.assertEqual(existing['tools'][backend], version)
         # PostgreSQL is the same release in both arms; redis cannot be (see existing/arm.py).
         self.assertEqual(existing_arm.SERVICE_BACKENDS['postgres'][1], arms.PINS['postgres'])
 
