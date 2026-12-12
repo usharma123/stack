@@ -348,7 +348,9 @@ try again.
 The server reads requests while a call runs, so `ping`, `tools/list` and calls on other
 checkouts are answered meanwhile. Calls on the same checkout run one at a time, in the order
 they arrived. The server resolves `dir` when it queues the call. Changing a symlink in `dir`
-after that leaves the call assigned to the original checkout path.
+after that leaves the call assigned to the original checkout path. If a preceding
+`stack_init` is creating a nearer manifest, the call waits for it and stays in that
+project even if initialization fails. It cannot fall through to the parent's services.
 
 Up to 16 calls run at once. Another 256 can wait without holding a thread. When the queue
 fills, new calls get JSON-RPC error `-32000` (`data.retryable: true`). Retry once some finish.

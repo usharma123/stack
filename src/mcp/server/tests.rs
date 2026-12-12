@@ -622,6 +622,46 @@ fn cancelled_call_later_shutdown_child() {
     crate::process::wait_for_deferred_shutdown();
 }
 
+#[test]
+fn a_pipelined_call_waits_for_init_instead_of_running_in_the_parent_project() {
+    for valid in [true, false] {
+        pipelined_init(valid);
+    }
+}
+
+fn pipelined_init(valid: bool) {
+    let tmp = tempfile::tempdir().unwrap();
+    let parent = tmp.path().canonicalize().unwrap();
+    let child = parent.join("nested");
+    std::fs::create_dir_all(child.join("src")).unwrap();
+    std::fs::write(parent.join("stack.toml"), "[tools]\n").unwrap();
+
+    let gate = Arc::new(Gate::default());
+    let wait = gate.caller();
+    let session = Session::start(Arc::new(move |params, target| {
+        if params["name"] == "stack_init" {
+            wait(params, Ok(None));
+        }
+        call(params, target)
+    }));
+    let services = if valid { vec![] } else { vec!["no-such-preset"] };
+    session.send(tool_call(1, "stack_init", json!({"dir": child, "services": services})));
+    gate.running(1);
+    session.send(tool_call(2, "stack_inspect", json!({"dir": child.join("src")})));
+    session.send(json!({"jsonrpc":"2.0", "id":3, "method":"ping"}));
+    let first = session.recv();
+    gate.open();
+    let mut replies = session.close();
+    replies.push(first);
+    let result = |id: u64| &replies.iter().find(|r| r["id"] == id).unwrap()["result"]["structuredContent"];
+    assert_eq!(result(1)["ok"], valid, "{replies:?}");
+    assert_eq!(result(2)["project"], json!(child), "{replies:?}");
+    assert_eq!(result(2)["ok"], valid, "{replies:?}");
+    if !valid {
+        assert_eq!(result(2)["error"]["code"], "manifest_missing");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn a_queued_call_stays_with_the_checkout_it_waited_for_when_an_alias_moves() {
@@ -1031,7 +1071,7 @@ fn a_batch_across_checkouts_with_a_cancelled_waiting_call_is_answered_once_in_or
     gate.running(3);
     // Work-conserving: a worker is free, and every waiting call waits for its own checkout.
     assert_eq!((server.running, server.waiting.len()), (3, 3));
-    assert!(server.running < MAX_RUNNING && server.waiting.iter().all(|w| w.project().is_some_and(|p| server.busy.contains(p))));
+    assert!(server.running < MAX_RUNNING && server.waiting.iter().all(|w| w.project().is_some_and(|p| server.busy.contains_key(p))));
     server.line(&json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": 4 } }).to_string());
     assert_eq!(server.waiting.iter().map(|w| w.message["id"].as_u64().unwrap()).collect::<Vec<_>>(), [3, 5]);
     assert!(output.try_recv().is_err(), "nothing answered while every call is held");

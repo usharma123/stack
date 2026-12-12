@@ -28,7 +28,7 @@ use crate::process::Cancel;
 use serde_json::{json, Value};
 #[cfg(test)]
 use std::collections::BTreeSet;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -332,8 +332,8 @@ struct Server {
     inflight: Arc<Mutex<HashMap<String, Cancel>>>,
     /// Calls accepted and not started, in arrival order: see [`Server::admit`].
     waiting: VecDeque<Waiting>,
-    /// Checkouts with a call running; the next call on one starts when that one ends.
-    busy: HashSet<PathBuf>,
+    /// Checkouts with a call running, and whether it is creating their manifest.
+    busy: HashMap<PathBuf, bool>,
     /// Calls running, at most [`MAX_RUNNING`].
     running: usize,
     workers: Vec<JoinHandle<()>>,
@@ -368,7 +368,7 @@ impl Server {
             deferred: VecDeque::new(),
             inflight: Arc::default(),
             waiting: VecDeque::new(),
-            busy: HashSet::new(),
+            busy: HashMap::new(),
             running: 0,
             workers: Vec::new(),
             log_level: DEFAULT_LOG_LEVEL,
@@ -611,15 +611,32 @@ impl Server {
         }
     }
 
-    /// Take a call in line. Its checkout and the roots it sees are fixed now, on the reading
-    /// thread, so calls on one checkout keep their arrival order and a later roots change does
-    /// not move a call already accepted.
-    fn accept(&mut self, message: Value, reply: Reply) {
+    /// A call below an unfinished init waits for that project. A failed or
+    /// cancelled init must not send the call to an enclosing project's services.
+    fn target(&self, params: &Value) -> Target {
         let roots = match &self.roots {
             Roots::Known(roots) => Some(roots.as_slice()),
             Roots::Unsupported | Roots::Pending { .. } => None,
         };
-        let target = resolve_call(self.profile, self.policy, &message["params"], roots);
+        let Some(mut d) = resolve_call(self.profile, self.policy, params, roots)? else { return Ok(None) };
+        if d.from != d.stop {
+            let running = self.busy.iter().filter_map(|(path, init)| init.then_some(path));
+            let queued = self.waiting.iter().filter(|w| w.message["params"]["name"] == "stack_init").filter_map(Waiting::project);
+            for path in running.chain(queued) {
+                if path.starts_with(&d.stop) && d.from.starts_with(path) {
+                    d.found &= d.root == *path;
+                    d.root.clone_from(path);
+                    d.stop.clone_from(path);
+                }
+            }
+        }
+        Ok(Some(d))
+    }
+
+    /// Fix the checkout on the reading thread so a later change of roots or
+    /// symlink cannot move a call out of the queue it joined.
+    fn accept(&mut self, message: Value, reply: Reply) {
+        let target = self.target(&message["params"]);
         self.waiting.push_back(Waiting { message, reply, target });
         self.admit();
     }
@@ -638,7 +655,7 @@ impl Server {
         }
         let mut at = 0;
         while at < self.waiting.len() && self.running < MAX_RUNNING {
-            if self.waiting[at].project().is_some_and(|p| self.busy.contains(p)) {
+            if self.waiting[at].project().is_some_and(|p| self.busy.contains_key(p)) {
                 at += 1;
                 continue;
             }
@@ -678,7 +695,7 @@ impl Server {
         self.inflight.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key.clone(), cancel.clone());
         self.running += 1;
         if let Some(project) = &project {
-            self.busy.insert(project.clone());
+            self.busy.insert(project.clone(), message["params"]["name"] == "stack_init");
         }
         let params = message["params"].take();
         let (out, caller, inflight, signalled) = (self.out.clone(), self.caller.clone(), self.inflight.clone(), self.signalled.clone());
