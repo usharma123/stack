@@ -23,6 +23,12 @@ tight-deadline = { max-threads = 4 }
 # Matched by test name alone, with any module prefix, so a test keeps its group if its binary
 # is merged into another. tests/ci.test.mjs checks that every name still names a test.
 
+# These waits otherwise finish after almost every other test. Start them while other slots
+# can run short tests. Nextest still applies the lease test's group and thread count below.
+[[profile.ci.overrides]]
+filter = 'test(/(^|::)(supervisor_failure_preserves_ownership_instead_of_confirming_cleanup|watch_mode_reclaims_an_expired_lease_without_another_up_but_not_a_renewed_one)$/)'
+priority = 1
+
 # Unit tests bounding a run, a lock wait or a connect budget (src/oci, src/pgtemplate, src/process,
 # src/session, src/git, src/secrets).
 [[profile.ci.overrides]]
