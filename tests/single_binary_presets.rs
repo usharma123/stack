@@ -20,7 +20,7 @@ const MAIL: &str = "[services.mail]\npreset='mailpit'\n";
 /// working directory, and missing loopback or safety flags. The SMTP port is open before
 /// the first /readyz fails. The UI can later go away with SMTP still running.
 const MAILPIT: &str = r#"
-import http.server, os, socket, sys, threading
+import os, sys
 from pathlib import Path
 exe, *args = sys.argv[1:]
 assert not any(k.upper().startswith("MP_") for k in os.environ)
@@ -28,6 +28,9 @@ assert not Path("checkout").exists()
 if args == ["version", "--no-release-check"]:
     print(exe + " v1.35.0 compiled with go1.27.5 on test")
     sys.exit(0)
+import http.server, socket, threading
+sys.path.insert(0, os.environ["NATIVE_WORK"])
+from loopback_http import HTTPServer
 def flag(name):
     return args[args.index(name) + 1]
 def listener(name):
@@ -60,7 +63,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             Path("ready").touch()
             self.send_response(200)
             self.end_headers()
-with http.server.HTTPServer(listener("--listen"), Handler) as httpd:
+with HTTPServer(listener("--listen"), Handler) as httpd:
     httpd.timeout = 0.1
     while not Path("close-ui").exists():
         httpd.handle_request()
@@ -68,13 +71,17 @@ Path("closed").touch()
 threading.Event().wait()
 "#;
 
-fn mailpit(service: &str) -> Tool {
+fn mailpit_sandbox() -> Sandbox {
     let script = format!("#!/bin/sh\nexec '{}' - \"$0\" \"$@\" <<'PY'\n{MAILPIT}\nPY\n", python::python().display());
     let release = Payload { format: Format::TarGz, bytes: native::tar_gz(&[("mailpit", &script)]), bin: vec![".".into()], name: None };
     let os = if cfg!(target_os = "macos") { "darwin" } else { "linux" };
     let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "amd64" };
-    Tool::service(service, "mailpit", "1.35.0", release)
-        .published(&format!("https://github.com/axllent/mailpit/releases/download/v1.35.0/mailpit-{os}-{arch}.tar.gz"), 0)
+    let tool = Tool::service("mail", "mailpit", "1.35.0", release)
+        .published(&format!("https://github.com/axllent/mailpit/releases/download/v1.35.0/mailpit-{os}-{arch}.tar.gz"), 0);
+    let s = Sandbox::serving(vec![tool]);
+    // Neither HTTP listener should wait for reverse DNS before it can answer on loopback.
+    fs::write(s.work().join("loopback_http.py"), include_str!("e2e/loopback_http.py")).unwrap();
+    s
 }
 
 fn compile(s: &Sandbox, dir: &Path, manifest: &str, ports: &FixturePorts) -> Value {
@@ -91,7 +98,7 @@ fn status(s: &Sandbox, dir: &Path) -> Value {
 
 #[test]
 fn mailpit_is_ready_on_its_own_http_port_and_loses_its_endpoints_if_the_ui_closes() {
-    let s = Sandbox::serving(vec![mailpit("mail")]);
+    let s = mailpit_sandbox();
     let dir = s.work().join("checkout 9.8.7 compiled with test");
     let ports = FixturePorts::default();
     let plan = compile(&s, &dir, &format!("[env]\nMP_DATABASE='project.db'\n{MAIL}"), &ports);
@@ -103,7 +110,7 @@ fn mailpit_is_ready_on_its_own_http_port_and_loses_its_endpoints_if_the_ui_close
     fs::write(s.work().join("home/.curlrc"), "proxy = http://127.0.0.1:1\n").unwrap();
     // The CLI starts outside the checkout. Its supervisor starts in / and the
     // server in the data directory. All three must use the very same state.
-    let out = s.command_at(&dir, &["--json", "up", "--timeout", "20s"])
+    let out = s.command_at(&dir, &["--json", "up"])
         .current_dir(s.work()).env("STACK_STATE_DIR", "./state")
         .env("MP_SMTP_RELAY_ALL", "true").env("mp_pop3_bind_addr", "127.0.0.1:1")
         .env("http_proxy", "http://127.0.0.1:1").output().unwrap();
@@ -150,11 +157,11 @@ fn mailpit_is_ready_on_its_own_http_port_and_loses_its_endpoints_if_the_ui_close
 
 #[test]
 fn a_custom_service_named_mailpit_cannot_withhold_a_running_inbox() {
-    let s = Sandbox::serving(vec![mailpit("mail")]);
+    let s = mailpit_sandbox();
     let dir = s.work().join("app");
     let ports = FixturePorts::default();
     let manifest = format!(r#"[services.mailpit]
-run = 'echo "$STACK_IDENTITY_MAILPIT" > "$NATIVE_WORK/proof"; exec "{}" -m http.server "$PORT" --bind 127.0.0.1'
+run = 'echo "$STACK_IDENTITY_MAILPIT" > "$NATIVE_WORK/proof"; exec "{}" "$NATIVE_WORK/loopback_http.py" "$PORT"'
 [services.mailpit.identity]
 command = 'cat "$NATIVE_WORK/proof"'
 {MAIL}"#, python::python().display());
@@ -174,7 +181,7 @@ command = 'cat "$NATIVE_WORK/proof"'
 
 #[test]
 fn a_wrong_instance_fails_the_probe_and_preserves_an_independent_relay_and_ui() {
-    let s = Sandbox::serving(vec![mailpit("mail")]);
+    let s = mailpit_sandbox();
     let dir = s.work().join("app");
     let ports = FixturePorts::default();
     let plan = compile(&s, &dir, MAIL, &ports);
