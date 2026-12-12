@@ -17,11 +17,9 @@
 #   STACK_E2E_STATE_DIR  the shared Stack state directory, instead of one in the work directory;
 #   STACK_E2E_WORK_DIR   an existing work directory to use instead of a new one, left in place
 #                        (the caller removes it once neither shard can need it);
-#   STACK_E2E_GATE       a directory both shards coordinate through, and STACK_E2E_GATE_ROLE:
-#                        `lead` runs each scenario named in STACK_E2E_EXCLUSIVE only while the
-#                        `follow` shard is between scenarios or finished, and `follow` starts a
-#                        scenario only while the lead runs none of those. Port 5432 is then
-#                        checked only by the shard that runs scenario 2.
+#   STACK_E2E_GATE       the directory where native-shards.sh marks the `follow` shard done.
+#   STACK_E2E_GATE_ROLE  the `lead` shard waits for that mark before STACK_E2E_EXCLUSIVE.
+#                        Only the shard running scenario 2 checks port 5432.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 binary="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
@@ -112,39 +110,11 @@ bounded() {
   done
   wait "$pid"
 }
-# The gate (see the top of this file). The lead marks `hold`, then waits for `idle` (the
-# follower is between scenarios) or `done`; the follower removes `idle`, then starts a scenario
-# only if it finds no `hold`, else marks `idle` and waits for `hold` to go. Each looks for the
-# other's mark only after changing its own, so they never both go ahead.
-gate_enter() {
-  case "$gate_role" in
-    lead)
-      case " ${STACK_E2E_EXCLUSIVE:-} " in *" $1 "*) ;; *) return 0 ;; esac
-      : >"$gate/hold"
-      if [ ! -e "$gate/idle" ] && [ ! -e "$gate/done" ]; then echo "=== $1: waiting for the other shard to pause"; fi
-      until [ -e "$gate/idle" ] || [ -e "$gate/done" ]; do sleep 0.1; done ;;
-    follow)
-      while :; do
-        rm -f "$gate/idle"
-        [ -e "$gate/hold" ] || break
-        : >"$gate/idle"
-        echo "=== $1: paused while the other shard runs a scenario alone"
-        while [ -e "$gate/hold" ]; do sleep 0.1; done
-      done ;;
-  esac
-}
-gate_leave() {
-  if [ "$gate_role" = lead ]; then rm -f "$gate/hold"; fi
-}
 # shellcheck disable=SC2329 # Invoked by the EXIT trap below.
 cleanup() {
   status=$?
   local supervisor app lookup
   # From here this shard starts no scenario.
-  case "$gate_role" in
-    lead) rm -f "$gate/hold" ;;
-    follow) : >"$gate/done" ;;
-  esac
   # A command that fails is ignored, as before; one that stalls fails the run.
   for app in "$work"/w/*/; do
     [ -f "$app/stack.toml" ] || continue
@@ -185,11 +155,13 @@ for name in "${scenarios[@]}"; do
     printf '{"scenario":"%s","result":"skipped","reason":"no OCI registry"}\n' "$name" >>"$results"
     continue
   fi
-  gate_enter "$name"
+  if [[ "$gate_role" == lead && " ${STACK_E2E_EXCLUSIVE:-} " == *" $name "* && ! -e "$gate/done" ]]; then
+    echo "=== $name: waiting for the other shard to finish"
+    until [ -e "$gate/done" ]; do sleep 0.1; done
+  fi
   echo "=== $name"
   start=$(date +%s)
   if bash "$root/tests/e2e/$name.sh"; then result=passed; else result=failed; failed=1; fi
-  gate_leave
   printf '{"scenario":"%s","result":"%s","seconds":%s}\n' "$name" "$result" "$(( $(date +%s) - start ))" >>"$results"
   if [ -n "${STACK_E2E_EVIDENCE:-}" ]; then
     mkdir -p "$STACK_E2E_EVIDENCE/$name"

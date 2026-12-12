@@ -573,8 +573,8 @@ for (const [fault, says] of Object.entries(faults)) {
 // The shard lists, as tests/e2e/native-shards.sh names them.
 const shardsScript = readFileSync('tests/e2e/native-shards.sh', 'utf8');
 const listed = name => shardsScript.match(new RegExp(`^${name}=\\(([^)]*)\\)`, 'm'))[1].split(/\s+/).filter(Boolean);
-const SHARD_A = listed('shard_a_names');
 const EXCLUSIVE = listed('exclusive');
+const SHARD_A = [...listed('parallel_a'), ...EXCLUSIVE];
 const SHARD_B = ['8-fixture-b', '10-fixture-b', '12-fixture-b', '14-fixture-b'];
 
 // A scratch copy of the native runners whose scenario files are fixtures: each logs to
@@ -669,6 +669,9 @@ test('native shards run at once on one Stack state, each in its own work directo
     const at = spans(events, [...SHARD_A.filter(n => n !== '5-oci'), ...SHARD_B]);
     const begins = names => events.filter(e => e.event === 'begin' && names.includes(e.name));
     const [a, b] = [begins(SHARD_A), begins(SHARD_B)];
+    assert.deepEqual(a.map(e => e.name), SHARD_A.filter(n => n !== '5-oci'));
+    assert.deepEqual(EXCLUSIVE, ['13-port-isolation', '3-leases', '7-deleted-project']);
+    assert.deepEqual(a.slice(-EXCLUSIVE.length).map(e => e.name), EXCLUSIVE);
     assert.equal(new Set([...a, ...b].map(e => e.state)).size, 1, 'the shards did not share one Stack state directory');
     for (const key of ['work', 'home']) {
       const [ours, theirs] = [new Set(a.map(e => e[key])), new Set(b.map(e => e[key]))];
@@ -676,7 +679,7 @@ test('native shards run at once on one Stack state, each in its own work directo
     }
     assert.ok(a.some(x => b.some(y => overlap(at[x.name], at[y.name]))), 'the shards never ran at the same time');
     for (const name of EXCLUSIVE) {
-      for (const other of SHARD_B) assert.ok(!overlap(at[name], at[other]), `${other} ran while ${name} did`);
+      for (const other of SHARD_B) assert.ok(at[other][1] <= at[name][0], `${name} ran before ${other} ended`);
     }
     // Every line of output is a shard's, and each shard reported its result.
     for (const line of result.stdout.split('\n').filter(Boolean)) assert.match(line, /^(\[A\] |\[B\] |shard A: exit 0; shard B: exit 0$)/);
@@ -705,6 +708,23 @@ test('native shards keep the work directory of a shard that ended until the othe
     const at = spans(f.events(), [...SHARD_B, '7-deleted-project']);
     assert.ok(SHARD_B.every(name => at[name][1] < at['7-deleted-project'][0]), 'shard B had not ended when A\'s last scenario ran');
     assert.ok(!existsSync(`${f.env.FIXTURE_LOG}.gone`), `removed while the other shard ran: ${existsSync(`${f.env.FIXTURE_LOG}.gone`) && readFileSync(`${f.env.FIXTURE_LOG}.gone`, 'utf8')}`);
+  } finally {
+    f.remove(output);
+  }
+});
+
+test('native shards finish the exclusive scenarios even if B exits before installing its cleanup trap', async () => {
+  const f = shardFixture();
+  let output = '';
+  try {
+    const native = path.join(f.tree, 'tests/e2e/native.sh');
+    writeFileSync(native, '[ "$STACK_E2E_GATE_ROLE" != follow ] || exit 17\n' + readFileSync(native, 'utf8'));
+    const result = await runShards(f);
+    output = result.stdout + result.stderr;
+    assert.equal(result.status, 1, output);
+    assert.match(result.stdout, /^shard A: exit 0; shard B: exit 17$/m);
+    spans(f.events(), EXCLUSIVE);
+    for (const name of SHARD_B) assert.ok(result.stderr.includes(`${name}: no result`), output);
   } finally {
     f.remove(output);
   }

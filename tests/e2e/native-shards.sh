@@ -9,13 +9,10 @@
 # directory, and with it the one port registry Stack locks, is shared; so is STACK_E2E_EVIDENCE,
 # one directory per scenario as native.sh writes it.
 #
-# Shard A is named below: every scenario that runs `stack gc`, deletes or moves a checkout Stack
-# has records of, or counts what Stack reclaims machine-wide. Shard B is every other scenario
-# file, so a new scenario lands in B unless it is added to A. Every `stack up` first reclaims any
-# session, of any checkout, whose lease expired or whose checkout is gone: the scenarios that
-# expect to be the ones to reclaim theirs (EXCLUSIVE) run only while shard B is between
-# scenarios (see native.sh's gate). Neither shard's work directory is removed before both end,
-# so a checkout of one never looks deleted to the other.
+# Shard A runs the scenarios below in order. Shard B runs all other scenario files, including
+# new ones, in glob order. Any `stack up` can reclaim an expired lease or deleted checkout
+# anywhere on the machine. Run the scenarios that check what gets reclaimed last, once B has
+# finished. Keep both work directories until then so neither shard appears to delete a checkout.
 #
 # Both shards run to the end whatever the other does; their output is shown prefixed `[A]` or
 # `[B]`. Their results are then appended to $STACK_E2E_RESULTS (by default a file in the shared
@@ -30,9 +27,12 @@ binary=$1
 native=$root/tests/e2e/native.sh
 command -v jq >/dev/null || { echo 'jq is not on PATH' >&2; exit 2; }
 command -v perl >/dev/null || { echo 'perl is not on PATH' >&2; exit 2; }
-shard_a_names=(1-independent-checkouts 2-wrong-instance 3-leases 4-mcp 5-oci 6-configuration-generation
-  7-deleted-project 11-field-regressions 13-port-isolation)
-exclusive=(3-leases 7-deleted-project 13-port-isolation)
+# Scenario 1 creates appA and appB. Scenario 2 stops appA before 4 and 5 use it. Scenario 14
+# uses its own checkout and balances the two shards before the exclusive scenarios.
+parallel_a=(1-independent-checkouts 11-field-regressions 14-run-logs-cursor 2-wrong-instance
+  4-mcp 5-oci 6-configuration-generation)
+exclusive=(13-port-isolation 3-leases 7-deleted-project)
+shard_a=("${parallel_a[@]}" "${exclusive[@]}")
 
 # member WORD WORD...: whether the first word is one of the others.
 member() {
@@ -46,16 +46,12 @@ member() {
 }
 all=()
 for t in "$root"/tests/e2e/[0-9]*-*.sh; do all+=("$(basename "$t" .sh)"); done
-for name in "${shard_a_names[@]}"; do
+for name in "${shard_a[@]}"; do
   member "$name" ${all[@]+"${all[@]}"} || { echo "shard A's $name is not a scenario file" >&2; exit 2; }
 done
-for name in "${exclusive[@]}"; do
-  member "$name" "${shard_a_names[@]}" || { echo "exclusive scenario $name is not in shard A" >&2; exit 2; }
-done
-# Each shard keeps native.sh's own order: scenarios 2-7 use what scenario 1 makes.
-shard_a=() shard_b=()
+shard_b=()
 for name in "${all[@]}"; do
-  if member "$name" "${shard_a_names[@]}"; then shard_a+=("$name"); else shard_b+=("$name"); fi
+  member "$name" "${shard_a[@]}" || shard_b+=("$name")
 done
 [ ${#shard_b[@]} -gt 0 ] || { echo 'shard B is empty' >&2; exit 2; }
 
@@ -123,14 +119,11 @@ start A lead "$work_a" "${shard_a[@]}"
 a_pid=$started a_printer=$printer
 start B follow "$work_b" "${shard_b[@]}"
 b_pid=$started b_printer=$printer
-# Until both end. A shard that ended without its own cleanup (killed) must not hold the other.
-a_ended=false b_ended=false
-while :; do
-  if [ "$a_ended" = false ] && ! running "$a_pid"; then a_ended=true; rm -f "$top/gate/hold"; fi
-  if [ "$b_ended" = false ] && ! running "$b_pid"; then b_ended=true; : >"$top/gate/done"; fi
-  if [ "$a_ended" = true ] && [ "$b_ended" = true ]; then break; fi
-  sleep 0.2
-done
+# Release A even if B exited before setting up its cleanup trap. A signal can interrupt
+# wait, so check that each process has ended before collecting its status.
+while running "$b_pid"; do sleep 0.2; done
+: >"$top/gate/done"
+while running "$a_pid"; do sleep 0.2; done
 a_status=0 b_status=0
 wait "$a_pid" || a_status=$?
 wait "$b_pid" || b_status=$?
