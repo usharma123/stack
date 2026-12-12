@@ -1,5 +1,6 @@
 use super::*;
 use flate2::read::GzDecoder;
+use std::sync::atomic::AtomicBool;
 
 #[test]
 fn parses_references() {
@@ -1394,6 +1395,34 @@ fn non_success_status_codes_including_above_599_fail_all_registry_paths() {
     assert_eq!(err.code, "oci_auth_untrusted", "{err:?}");
 }
 
+/// Use the real connector and refuse a plaintext answer on an HTTPS connection.
+/// A missing rustls provider would panic here before sending a ClientHello.
+#[test]
+fn registries_and_artifact_downloads_initiate_tls() {
+    use crate::runtime::fetch;
+    use std::io::Write;
+
+    let hellos = Arc::new(AtomicUsize::new(0));
+    let received = hellos.clone();
+    let server = Loopback::serve(move |mut stream, _| {
+        let mut header = [0u8; 6];
+        if stream.read_exact(&mut header).is_ok() && matches!(header, [22, 3, _, _, _, 1]) {
+            received.fetch_add(1, Ordering::SeqCst);
+        }
+        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+    });
+    let url = format!("https://{server}/artifact");
+    let timeout = Duration::from_secs(10);
+    let client = Client::default();
+    assert!(client.agent.get(&url).config().timeout_global(Some(timeout)).build().call().is_err());
+    let dir = tempfile::tempdir().unwrap();
+    let config = fetch::config(timeout).proxy(None).build();
+    let download = fetch::download(&url, config, dir.path(), &fetch::Expect::limit(1024));
+    assert!(matches!(download, Err(fetch::Error::Download(_))), "{download:?}");
+    drop(server);
+    assert_eq!(hellos.load(Ordering::SeqCst), 2);
+}
+
 #[test]
 fn expired_budget_after_dns_starts_no_tcp_connect() {
     use ureq::unversioned::resolver::Resolver as UreqResolver;
@@ -1623,9 +1652,14 @@ fn bounded_tcp_connector_rejects_exhausted_budgets_and_caps_each_address_by_rema
     assert_eq!(seen[1], (a2, UreqDuration::from_millis(80)));
 }
 
-/// Inner connector modeling locked ureq 3.5.2's single-address `TcpConnector::try_connect_with`
-/// socket timeout policy: zero becomes 1 s (`not_zero`), and any positive cap is truncated to
-/// whole milliseconds and clamped up to `MIN_PER_ADDRESS_TIMEOUT` (10 ms).
+/// Single-address socket budget in ureq 3.6. The 10 ms minimum never
+/// increases the time left, even on the last attempt.
+fn socket_budget(cap: Duration) -> Duration {
+    Duration::from_millis((cap.as_secs_f64() * 1000.0) as u64)
+        .max(Duration::from_millis(10))
+        .min(cap)
+}
+
 #[derive(Debug)]
 struct CappedConnector {
     clock: Arc<std::sync::Mutex<UreqInstant>>,
@@ -1651,12 +1685,7 @@ impl Connector<()> for CappedConnector {
         let (needed, outcome) = self.outcomes.lock().unwrap().pop_front().unwrap();
         let mut now = self.clock.lock().unwrap();
         if let UreqDuration::Exact(cap) = details.timeout.after {
-            let effective = if cap.is_zero() {
-                Duration::from_secs(1)
-            } else {
-                Duration::from_millis((cap.as_secs_f64() * 1000.0) as u64)
-                    .max(Duration::from_millis(10))
-            };
+            let effective = socket_budget(cap);
             if needed > effective {
                 *now = *now + UreqDuration::from(effective);
                 return Err(ureq::Error::Timeout(ureq::Timeout::Connect));
@@ -1776,7 +1805,7 @@ fn bounded_tcp_connector_preserves_address_fallback_shares_within_budget() {
 
     // 3. A non-final address cannot consume the entire remaining budget and starve a viable
     // third address: after a 50 ms refusal, a2 (needing 55 ms) is capped to leave >= 10 ms
-    // (ureq's socket floor) for a3, which connects within the 100 ms budget.
+    // (the allocator's floor) for a3, which connects within the 100 ms budget.
     let (res, seen, elapsed) = run(
         &[a1, a2, a3],
         Duration::from_millis(100),
@@ -1790,7 +1819,7 @@ fn bounded_tcp_connector_preserves_address_fallback_shares_within_budget() {
     assert_eq!(seen.len(), 3, "all three addresses should be tried: {seen:?}");
     assert_eq!(seen[2].0, a3);
     assert!(*seen[1].1 <= Duration::from_millis(40), "a2 starved a3: {:?}", seen[1].1);
-    assert!(*seen[2].1 >= Duration::from_millis(10), "a3 reserve below ureq 10 ms floor: {:?}", seen[2].1);
+    assert!(*seen[2].1 >= Duration::from_millis(10), "a3 reserve below the 10 ms floor: {:?}", seen[2].1);
     assert!(elapsed <= Duration::from_millis(100), "overran budget: {elapsed:?}");
 
     // 4. If all three addresses fail/stall, the third is still attempted and the overall
@@ -1827,7 +1856,7 @@ fn bounded_tcp_connector_preserves_address_fallback_shares_within_budget() {
     assert!(elapsed <= Duration::from_secs(30), "overran 30 s budget: {elapsed:?}");
 
     // 6. Five addresses with 100 ms budget: even when a1 refuses at 30 ms and a2..a4 stall,
-    // reserving at least ureq's 10 ms floor per remaining address lets a5 connect in 5 ms.
+    // reserving at least a 10 ms slot per remaining address lets a5 connect in 5 ms.
     let (res, seen, elapsed) = run(
         &[a1, a2, a3, a4, a5],
         Duration::from_millis(100),
@@ -1847,7 +1876,7 @@ fn bounded_tcp_connector_preserves_address_fallback_shares_within_budget() {
     assert!(elapsed <= Duration::from_millis(100), "overran budget: {elapsed:?}");
 
     // 7. Full ureq resolver capacity (16 addresses) with a 100 ms budget where every attempt
-    // stalls: ureq's 10 ms socket floor funds at most 10 stalled attempts, so the allocator
+    // stalls: the 10 ms allocation funds at most 10 stalled attempts, so the allocator
     // gives each of the first 10 addresses 10 ms, exhausts the 100 ms budget, and stops
     // without trying the remaining 6 unfunded addresses.
     let sixteen: Vec<SocketAddr> = (0..16u16)
@@ -1909,10 +1938,8 @@ fn bounded_tcp_connector_preserves_address_fallback_shares_within_budget() {
     assert_eq!(seen, vec![(a1, UreqDuration::from_millis(15))]);
     assert_eq!(elapsed, Duration::from_millis(15));
 
-    // 11. Documented sub-10 ms positive-remainder tradeoff: after a1 refuses at 10 ms of a
-    // 15 ms budget leaving 5 ms, a2 is still attempted with that 5 ms remainder so a fast peer
-    // connects within the 15 ms budget; if a2 stalls, ureq's 10 ms floor extends that final
-    // socket wait to 20 ms before remaining_timeout returns Timeout(Global).
+    // 11. After a refusal leaves only 5 ms, a fast peer can still connect.
+    // A stalled one gets the same 5 ms, without rounding up to 10 ms.
     let (res, seen, elapsed) = run(
         &[a1, a2],
         Duration::from_millis(15),
@@ -1935,7 +1962,7 @@ fn bounded_tcp_connector_preserves_address_fallback_shares_within_budget() {
     );
     assert!(matches!(res, Err(ureq::Error::Timeout(ureq::Timeout::Global))), "{res:?}");
     assert_eq!(seen[1], (a2, UreqDuration::from_millis(5)));
-    assert_eq!(elapsed, Duration::from_millis(20));
+    assert_eq!(elapsed, Duration::from_millis(15));
 }
 
 /// Records, rather than endorses, how an overrun is absorbed (see the comment in
@@ -1947,9 +1974,8 @@ fn bounded_tcp_connector_overrun_shortfall_falls_on_the_next_address() {
     use std::collections::VecDeque;
     use ureq::unversioned::resolver::Resolver as UreqResolver;
 
-    /// a1 takes `first` whatever its cap and times out; later attempts wait as ureq 3.5.2's
-    /// socket connect does (cap converted with `(secs * 1000.0) as u64`, at least 10 ms),
-    /// connecting if they need no more than that (`needs`, from a2 on; absent = stall).
+    /// a1 takes `first` whatever its cap and times out. Later addresses connect
+    /// if their `needs` fit in the socket budget (absent = stall).
     #[derive(Debug)]
     struct LateFirst {
         first: Duration,
@@ -1972,7 +1998,7 @@ fn bounded_tcp_connector_overrun_shortfall_falls_on_the_next_address() {
             let waits = if caps.len() == 1 {
                 self.first
             } else {
-                Duration::from_millis((cap.as_secs_f64() * 1000.0) as u64).max(Duration::from_millis(10))
+                socket_budget(cap)
             };
             let needed = if caps.len() == 1 {
                 Duration::MAX
