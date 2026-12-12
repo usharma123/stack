@@ -383,7 +383,7 @@ fn independent_state_directories_refuse_to_take_over_a_published_port() {
     waiting.ok(&a, &["down"]);
 }
 
-/// How snapshot `save` and `restore` copied the data, and the warning a full copy gets.
+/// How snapshot `save` and `restore` copied the data, and the warning a plain copy gets.
 /// `STACK_SNAPSHOT_TEST_DIR` puts the fixture (state, data and store) on the filesystem under
 /// test; `STACK_SNAPSHOT_CLONE` names the path the copies must take (`clonefile` on APFS,
 /// `reflink` on XFS with reflink=1 or Btrfs, `copy` elsewhere). Without it, any path passes,
@@ -409,7 +409,7 @@ fn snapshot_copies_say_how_they_were_made_and_warn_of_a_full_copy() {
         if how == "copy" {
             assert_eq!(warnings.len(), 1, "{data}");
             let w = warnings[0].as_str().unwrap();
-            assert!(w.starts_with("db: copied ") && w.contains(" bytes in full"), "{w}");
+            assert!(w.starts_with("db: copied ") && w.contains(" bytes (their logical size)"), "{w}");
         } else {
             assert!(["clonefile", "reflink"].contains(&how), "{data}");
             assert!(data.get("warnings").is_none(), "a clone is not warned of: {data}");
@@ -471,9 +471,9 @@ fn snapshots_seed_a_worktree_without_running_init() {
     let up = f.ok(&b, &["up", "--from-snapshot", "base"]);
     let restore = up["steps"].as_array().unwrap().iter().find(|s| s["step"] == "restore_snapshot").unwrap();
     assert_eq!(restore["detail"]["restored"][0]["service"], "db", "{up}");
-    // A full copy is warned of among up's warnings, a clone not.
-    let copied_in_full = |v: &Value| v["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().is_some_and(|w| w.starts_with("db: copied "))));
-    assert_eq!(copied_in_full(&up), restore["detail"]["restored"][0]["copy"] == "copy", "{up}");
+    // A plain copy adds a warning to up.
+    let copy_warning = |v: &Value| v["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().is_some_and(|w| w.starts_with("db: copied "))));
+    assert_eq!(copy_warning(&up), restore["detail"]["restored"][0]["copy"] == "copy", "{up}");
     assert_eq!(up["init"]["db"]["status"], "done", "{up}");
     assert_eq!(f.tasks_log(), log, "no init task ran in the restored worktree");
     assert_eq!(f.applied(&b), "migrate\nseed\n");
@@ -493,7 +493,7 @@ fn snapshots_seed_a_worktree_without_running_init() {
     let again = f.ok(&b, &["up", "--from-snapshot", "base"]);
     let restore = again["steps"].as_array().unwrap().iter().find(|s| s["step"] == "restore_snapshot").unwrap();
     assert_eq!(restore["detail"]["skipped"][0]["reason"], "data directory exists", "{again}");
-    assert!(!copied_in_full(&again), "nothing copied, nothing warned of: {again}");
+    assert!(!copy_warning(&again), "nothing copied, nothing warned of: {again}");
 
     // Restoring explicitly replaces the data of a running checkout and restarts it.
     f.ok(&b, &["up", "--reinit", "db"]);

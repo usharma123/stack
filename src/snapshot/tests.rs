@@ -29,7 +29,7 @@ fn copies_drop_run_files_keep_modes_and_carry_no_server_path() {
 }
 
 #[test]
-fn a_full_copy_says_how_many_bytes_it_wrote_and_a_clone_says_nothing() {
+fn a_copy_reports_logical_bytes_and_a_clone_says_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("data");
     write(&src.join("PG_VERSION"), "17\n");
@@ -44,12 +44,12 @@ fn a_full_copy_says_how_many_bytes_it_wrote_and_a_clone_says_nothing() {
     }
     #[cfg(target_os = "macos")]
     assert_eq!(copied.how, "clonefile", "APFS clones");
-    assert_eq!(full_copy_warning("db", copied).is_some(), copied.how == "copy");
+    assert_eq!(copy_warning("db", copied).is_some(), copied.how == "copy");
 
-    let warning = full_copy_warning("db", Copied { how: "copy", bytes: 7 }).unwrap();
-    assert!(warning.starts_with("db: copied files of 7 bytes in full (their logical size)") && warning.contains("stack doctor"), "{warning}");
-    assert_eq!(full_copy_warning("db", Copied { how: "reflink", bytes: 0 }), None);
-    assert_eq!(full_copy_warning("db", Copied { how: "clonefile", bytes: 0 }), None);
+    let warning = copy_warning("db", Copied { how: "copy", bytes: 7 }).unwrap();
+    assert!(warning.starts_with("db: copied files of 7 bytes (their logical size)") && warning.contains("stack doctor"), "{warning}");
+    assert_eq!(copy_warning("db", Copied { how: "reflink", bytes: 0 }), None);
+    assert_eq!(copy_warning("db", Copied { how: "clonefile", bytes: 0 }), None);
 }
 
 #[test]
@@ -76,7 +76,7 @@ fn each_fallback_reports_a_clone_only_when_every_file_is_one() {
     let full = Copied { how: "copy", bytes: 7 };
     assert_eq!(copy("copy", &[Step::TreeClone, Step::FileClone]), full);
     assert_eq!(copy("loop", &[Step::TreeClone, Step::FileClone, Step::KernelCopy]), full);
-    assert!(full_copy_warning("db", full).unwrap().starts_with("db: copied files of 7 bytes in full"));
+    assert!(copy_warning("db", full).unwrap().starts_with("db: copied files of 7 bytes (their logical size)"));
     // An empty tree shares nothing, and is not called a clone.
     let empty = dir.path().join("empty");
     fs::create_dir(&empty).unwrap();
@@ -93,8 +93,29 @@ fn a_copied_restore_warns_with_its_bytes() {
     let how = restored[0]["copy"].as_str().unwrap();
     assert_eq!(warnings.len(), usize::from(how == "copy"), "{restored:?} {warnings:?}");
     if how == "copy" {
-        assert!(warnings[0].starts_with("db: copied ") && warnings[0].contains(" bytes in full"), "{warnings:?}");
+        assert!(warnings[0].starts_with("db: copied ") && warnings[0].contains(" bytes (their logical size)"), "{warnings:?}");
     }
+}
+
+#[test]
+fn a_sparse_restore_warns_once_with_the_logical_size_of_all_copied_files() {
+    use crate::cow::Step;
+    use std::os::unix::fs::FileExt;
+    let r = Restore::new(&["db"], true);
+    let len = (20 << 20) + 5;
+    let sparse = r.snapshot.join("data/db/sparse");
+    fs::File::create(&sparse).unwrap().write_all_at(b"hello", len - 5).unwrap();
+    let bytes = len + b"new-db".len() as u64;
+    let snap = SnapService { preset: "postgres".into(), version: "17.1".into(), major: "17".into(), files: 2, bytes, init: InitState::Done, init_digest: Some("d1".into()), init_resume: None, marker: None };
+    let mut warnings = Vec::new();
+    let _denied = crate::cow::deny(&[Step::TreeClone, Step::FileClone]);
+    let restored = restore_services(&r.ctx, "base", &r.snapshot, &r.plan(&snap), &mut warnings).unwrap();
+    assert_eq!(restored[0]["copy"], "copy");
+    assert_eq!(r.contents(), ["new-db"]);
+    assert!(fs::read(&sparse).unwrap() == fs::read(r.target("db").join("sparse")).unwrap());
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].starts_with(&format!("db: copied files of {bytes} bytes (their logical size)")), "{warnings:?}");
+    assert!(!warnings[0].contains("in full"), "{warnings:?}");
 }
 
 #[test]

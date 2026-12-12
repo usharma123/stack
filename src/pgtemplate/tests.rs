@@ -582,6 +582,27 @@ fn plain_copies_must_match_every_chunk_and_the_original_length() {
     assert_eq!(check().unwrap_err().kind(), std::io::ErrorKind::InvalidData, "both shorter than the length at copy time");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_sparse_template_copy_is_verified_through_the_last_byte_of_a_trailing_hole() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("template");
+    let wal = "pg_wal/000000010000000000000001";
+    fs::create_dir_all(src.join("pg_wal")).unwrap();
+    fs::write(src.join(wal), b"header").unwrap();
+    let len = (2 << 20) + 1;
+    fs::File::options().write(true).open(src.join(wal)).unwrap().set_len(len).unwrap();
+    let _copy = crate::cow::deny(&[crate::cow::Step::FileClone]);
+    let dst = tmp.path().join("good");
+    assert_eq!(clone_tree(&src, &dst).unwrap(), "copy");
+    assert_eq!(fs::metadata(dst.join(wal)).unwrap().len(), len);
+    DAMAGE_WAL_COPY.set(true);
+    let err = clone_tree(&src, &tmp.path().join("bad")).unwrap_err();
+    assert!(!DAMAGE_WAL_COPY.get());
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("copied bytes differ"), "{err}");
+}
+
 #[test]
 fn only_the_builder_can_clone_a_coarse_template_before_settle() {
     let newest = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
