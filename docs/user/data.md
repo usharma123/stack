@@ -235,9 +235,32 @@ The MCP tools are `stack_snapshot_save`, `stack_snapshot_restore`, `stack_snapsh
   name never hides, or has removed, a valid generation set aside; a read or rename that fails
   is reported, with what was set aside kept. A staging directory whose owning process still
   runs is never removed.
+- **Checking the stored copy.** As it counts files and bytes, `save` records the staged
+  files and directories in a separate `manifest.json`. Each service's entries are sorted by
+  raw relative path bytes. Paths are UTF-8 strings or, for other byte sequences, objects
+  with a `hex` field. The service directory itself is `.`. Each entry records its kind, size,
+  permission and special mode bits, and modification time to the nanosecond.
+  `meta.json` stays at format 1 and includes `manifest_digest`, the SHA-256 of the exact
+  manifest bytes. `snapshot list` reads only the summary metadata.
+
+  Both `snapshot restore` and `up --from-snapshot` check the digest and the stored trees
+  before copying anything, including services that `up` would skip. A missing, changed or
+  linked manifest, a mismatch in the stored data, or an unsupported format fails with
+  `snapshot_invalid`. No service data is restored. Older format-1 snapshots without a
+  digest still restore without this check.
+
+  This catches accidental changes without reading database files for checksums. An edit
+  that keeps the same size, mode and modification time can go undetected, and someone
+  who can rewrite the metadata can replace the digest. Moving the store to a filesystem
+  with coarser timestamps can invalidate a snapshot. Stack compares times in the store
+  only, since a Linux restore can change them on the new copy.
 - **Compatibility.** A snapshot records each service's preset and the exact release
   `stack.lock` pinned. Restoring into a different preset or major version fails with
   `snapshot_incompatible` before anything stops.
+
+  Stack 0.1.27 can list, copy and remove an indexed snapshot. It recognises only the
+  older service version marker, so it cannot restart a service whose restored data has
+  only `.stack-daemon-version`. Use Stack 0.2 to start that data.
 - **Init: restored data replays what its source would have.** A snapshot records the init state
   of each service's data when it was saved, and a restore gives the restored data that state,
   never more:
@@ -259,8 +282,9 @@ The MCP tools are `stack_snapshot_save`, `stack_snapshot_restore`, `stack_snapsh
 `stack up --from-snapshot <name>` restores each snapshotted service whose data directory does
 not exist yet, before the service first starts, and then starts and verifies as usual. A
 service that already has data keeps it (the `restore_snapshot` step lists it under `skipped`),
-so the same command can run every time a checkout is created. A missing or incompatible
-snapshot fails before anything starts (`snapshot_not_found`, `snapshot_incompatible`).
+so the same command can run every time a checkout is created. A missing, incompatible or
+damaged snapshot fails before anything starts (`snapshot_not_found`, `snapshot_incompatible`
+or `snapshot_invalid`).
 
 ### Which checkouts share snapshots
 
@@ -384,6 +408,7 @@ those regions. If the comparison fails, Stack discards the copy and runs
 | `snapshot_not_found` | No snapshot of that name for this project; the hint lists the ones there are |
 | `snapshot_exists` | `save` to a name in use; pick another, `rm` it, or `--force` |
 | `snapshot_incompatible` | The snapshot's preset or major version differs from this checkout's |
+| `snapshot_invalid` | Stack cannot read the snapshot's metadata, its format is unsupported, or its manifest or stored data failed verification |
 | `snapshot_unsupported` | A service that is not a postgres or redis preset, or data holding links or special files |
 | `snapshot_failed` | The supervisor reports no data directory, Stack has no record of it for this checkout, it is not the recorded directory or lacks this checkout's marker, or a service has no data yet (run `stack up`); or a restore failed and every service was put back (details list each as `unchanged` or `rolled_back`) |
 | `restore_incomplete` | A restore could not put every service back, could not be recorded, or was interrupted and cannot be undone; details list each service (`manual_recovery` with `old_data`), its services stay stopped, and `up` and `restart` refuse until it is resolved |

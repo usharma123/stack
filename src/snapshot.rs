@@ -20,7 +20,7 @@
 //! restore replaces the directory with one rename (an exchange where the platform has one),
 //! never by copying into it.
 
-use crate::error::{io_error, Result, StackError};
+use crate::error::{io_error, shown_archive_display, shown_archive_text, Result, StackError};
 use crate::hash::sha256_hex;
 use crate::datadirs::{self, Found};
 use crate::init_tasks::{self, DirIdentity, InitState, Marker};
@@ -34,6 +34,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
+
+mod manifest;
 
 /// Presets whose data directory Stack can copy, and whose instance check is the directory.
 const SUPPORTED: &[&str] = &["postgres", "redis"];
@@ -144,8 +146,8 @@ fn store_lock(state: &Path, project: &ProjectId) -> Result<FileLock> {
 // ---- the store's generations ----------------------------------------------------------------
 //
 // A snapshot is the directory `<store>/<name>` holding `meta.json` (written last, so its presence
-// means the data beside it is complete) and `data/`. Every write happens under the store lock
-// in a staging directory of the store, then is published by renames:
+// means the data beside it is complete), `manifest.json` (new saves) and `data/`. Every write
+// happens under the store lock in a staging directory of the store, then is published by renames:
 //
 // - `.tmp-<name>-<pid>-<ns>`: a snapshot being built by `save`;
 // - `.old-<name>-<pid>-<ns>`: a published generation set aside by `save --force` where the
@@ -156,7 +158,7 @@ fn store_lock(state: &Path, project: &ProjectId) -> Result<FileLock> {
 // (`renameatx_np(RENAME_SWAP)`, `renameat2(RENAME_EXCHANGE)`), so the name always holds a
 // complete snapshot. Without an exchange it renames the published one aside first: a crash
 // between the two renames leaves the name empty and the old generation in `.old-*`. Readers
-// that take no lock (`list`, the checks before an operation) then read that old generation
+// that take no lock (such as `list`) then read that old generation
 // in place, and the next operation under the lock moves it back ([`recover_store`]) before it
 // removes any staging directory. A save that is not interrupted moves the published one aside,
 // publishes the new one and removes the old one between any two reads of a reader that takes
@@ -194,6 +196,11 @@ impl Staging {
     }
 }
 
+fn open_generation(dir: &Path) -> std::io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC).open(dir)
+}
+
 /// `meta.json` of the snapshot directory `dir`, with that directory held open: `Some` when it
 /// parses and names `name`, `None` when there is none or it is not a generation of `name`
 /// (metadata that does not parse, or describes another snapshot, or a link where the directory
@@ -206,11 +213,10 @@ impl Staging {
 fn meta_at(dir: &Path, name: &str) -> Result<Option<(Meta, fs::File)>> {
     use std::io::{ErrorKind, Read};
     use std::os::fd::{AsRawFd, FromRawFd};
-    use std::os::unix::fs::OpenOptionsExt;
     let quiet = |e: &std::io::Error| {
         matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::IsADirectory | ErrorKind::InvalidData) || e.raw_os_error() == Some(libc::ELOOP)
     };
-    let held = match fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC).open(dir) {
+    let held = match open_generation(dir) {
         Ok(held) => held,
         Err(e) if quiet(&e) => return Ok(None),
         Err(e) => return Err(io_error(dir.display(), e)),
@@ -475,6 +481,19 @@ pub struct Meta {
     /// The checkout it was saved from.
     pub source: PathBuf,
     pub services: IndexMap<String, SnapService>,
+    /// SHA-256 of the exact manifest.json bytes. Absent in older snapshots.
+    #[serde(default, deserialize_with = "manifest::deserialize_digest", skip_serializing_if = "Option::is_none")]
+    pub manifest_digest: Option<String>,
+}
+
+impl Meta {
+    fn check_format(&self) -> Result<()> {
+        if self.format != 1 {
+            return Err(StackError::new("snapshot_invalid", format!("snapshot '{}' has unsupported format {}", self.name, self.format))
+                .hint("use a version of Stack that supports this snapshot format"));
+        }
+        Ok(())
+    }
 }
 
 /// One generation of a snapshot, as read: where it is, its metadata (read through the directory
@@ -490,21 +509,23 @@ struct Generation {
     dir: PathBuf,
     meta: Meta,
     identity: [u64; 2],
-    _held: fs::File,
+    held: std::os::fd::OwnedFd,
 }
 
 impl Generation {
     fn new((dir, meta, held): Located) -> Result<Generation> {
         use std::os::unix::fs::MetadataExt;
+        meta.check_format()?;
         let st = held.metadata().map_err(|e| io_error(dir.display(), e))?;
-        Ok(Generation { identity: [st.dev(), st.ino()], dir, meta, _held: held })
+        Ok(Generation { identity: [st.dev(), st.ino()], dir, meta, held: held.into() })
     }
 
     /// The same generation: the very directory, which no other can be while `self` holds it
     /// open (and so saved at the same time, of the same services). Put back from where an
     /// interrupted `save --force` set it aside counts, a new save does not.
     fn same(&self, other: &Generation) -> bool {
-        self.identity == other.identity && self.meta.created_at == other.meta.created_at && self.meta.services.keys().eq(other.meta.services.keys())
+        self.identity == other.identity && self.meta.created_at == other.meta.created_at
+            && self.meta.manifest_digest == other.meta.manifest_digest && self.meta.services.keys().eq(other.meta.services.keys())
     }
 }
 
@@ -519,9 +540,9 @@ fn read_generation(state: &Path, project: &ProjectId, name: &str) -> Result<Gene
     let invalid = |why: String| StackError::new("snapshot_invalid", format!("{}: {why}", path.display())).hint(format!("remove it with `stack snapshot rm {name}`"));
     match fs::read_to_string(&path) {
         Ok(text) => {
-            let meta: Meta = serde_json::from_str(&text).map_err(|e| invalid(e.to_string()))?;
+            let meta: Meta = serde_json::from_str(&text).map_err(|e| invalid(shown_archive_display(&e)))?;
             if meta.name != name {
-                return Err(invalid(format!("it describes snapshot '{}'", meta.name)));
+                return Err(invalid(format!("it describes snapshot '{}'", shown_archive_text(&meta.name))));
             }
             // Published since the lookup: read again, through the directory held.
             match meta_at(&dir, name)? {
@@ -534,9 +555,14 @@ fn read_generation(state: &Path, project: &ProjectId, name: &str) -> Result<Gene
     }
 }
 
-/// The metadata of `name`'s snapshot (see [`read_generation`]).
-fn read_meta(state: &Path, project: &ProjectId, name: &str) -> Result<Meta> {
-    read_generation(state, project, name).map(|g| g.meta)
+/// Reject a damaged snapshot before stopping services or installing anything.
+/// Drop the store lock here: an operation must never wait for a checkout lock
+/// with the store locked. Check again under the copy's lock.
+fn preflight(state: &Path, project: &ProjectId, name: &str) -> Result<Generation> {
+    let _store = store_lock(state, project)?;
+    let generation = read_generation(state, project, name)?;
+    manifest::verify(&generation)?;
+    Ok(generation)
 }
 
 fn not_found(state: &Path, project: &ProjectId, name: &str) -> StackError {
@@ -759,8 +785,7 @@ struct Tally {
 
 /// Every entry under `dir` must be a directory or a regular file: a symbolic link (such as a
 /// Postgres tablespace in `pg_tblspc`) would point outside it, and is refused.
-fn check_tree(dir: &Path) -> Result<Tally> {
-    let mut tally = Tally::default();
+fn check_tree(dir: &Path) -> Result<()> {
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
         for entry in fs::read_dir(&d).map_err(|e| io_error(d.display(), e))? {
@@ -769,10 +794,7 @@ fn check_tree(dir: &Path) -> Result<Tally> {
             let meta = fs::symlink_metadata(&path).map_err(|e| io_error(path.display(), e))?;
             if meta.is_dir() {
                 stack.push(path);
-            } else if meta.is_file() {
-                tally.files += 1;
-                tally.bytes += meta.len();
-            } else {
+            } else if !meta.is_file() {
                 return Err(StackError::new(
                     "snapshot_unsupported",
                     format!("{} is not a regular file or directory (a symbolic link, socket or device); Stack copies only self-contained data directories", path.display()),
@@ -781,7 +803,7 @@ fn check_tree(dir: &Path) -> Result<Tally> {
             }
         }
     }
-    Ok(tally)
+    Ok(())
 }
 
 /// How [`copy_tree`] copied a directory.
@@ -884,14 +906,15 @@ fn mount_point(held: &datadirs::Held) -> std::io::Result<Option<String>> {
 fn one_mount(tree: Tree) -> Result<()> {
     match tree.nested_mount() {
         Ok(None) => Ok(()),
-        Ok(Some(n)) => Err(mounted_in(tree, &n)),
+        Ok(Some(n)) => Err(mounted_in(tree.root(), &n)),
         Err(e) => Err(io_error(format!("checking {} for mounts inside it", tree.path().display()), e)),
     }
 }
 
-/// The refusal of `tree` for the mount `n` in it.
-fn mounted_in(tree: Tree, n: &datadirs::Nested) -> StackError {
-    StackError::new("snapshot_unsupported", format!("{} is a mount point ({}); Stack copies only data directories on one filesystem", tree.root().join(&n.at).display(), n.differs))
+/// The refusal of a tree for the mount `n` in it.
+fn mounted_in(root: &Path, n: &datadirs::Nested) -> StackError {
+    let path = root.join(shown_archive_display(&n.at.display()));
+    StackError::new("snapshot_unsupported", format!("{} is a mount point ({}); Stack copies only data directories on one filesystem", path.display(), n.differs))
         .hint("unmount what is mounted inside the data directory, or use the service's own dump and restore tools")
 }
 
@@ -906,7 +929,7 @@ fn copy_one_mount(tree: Tree, dst: &Path) -> Result<Copied> {
         Err(e) => {
             remove_tree(dst);
             return Err(match tree.nested_mount() {
-                Ok(Some(n)) => mounted_in(tree, &n),
+                Ok(Some(n)) => mounted_in(tree.root(), &n),
                 _ => e,
             });
         }
@@ -1065,8 +1088,18 @@ fn unique(parent: &Path, prefix: &str) -> PathBuf {
     parent.join(format!("{prefix}-{}-{nanos}", std::process::id()))
 }
 
+/// A mount that refused the metadata walk must also stop cleanup, including
+/// when a later operation retries a stale staging directory. Resolve only the
+/// parent (the configured state directory can itself be reached through links).
 fn remove_tree(path: &Path) {
-    let _ = fs::remove_dir_all(path);
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else { return };
+    let Ok(parent) = fs::canonicalize(parent) else { return };
+    let path = parent.join(name);
+    if let Some(identity) = dir_at(&path) {
+        discard(&path, identity);
+    } else if path.is_symlink() {
+        let _ = fs::remove_file(path);
+    }
 }
 
 /// Exchange two existing paths in one step (see [`datadirs::exchange`]).
@@ -1687,16 +1720,24 @@ pub fn save(ctx: &Ctx, name: &str, named: &[String], force: bool) -> Result<Snap
         fs::create_dir(tmp.join("data")).map_err(|e| io_error(tmp.display(), e))?;
         let built = (|| -> Result<(Meta, Vec<Value>)> {
             let markers = init_tasks::read_markers(&ctx.state, &ctx.root)?;
-            let mut meta = Meta { name: name.to_string(), format: 1, project: project.id.clone(), created_at: now(), source: ctx.root.clone(), services: IndexMap::new() };
-            let mut copied = Vec::new();
             // Every service's data directory is checked before any is copied.
             let dirs = services.iter().map(|service| data_dir(ctx, statuses, service)).collect::<Result<Vec<_>>>()?;
             sources_on_one_mount(&services, &dirs)?;
+            let mut copies = Vec::new();
             for (service, data) in services.iter().zip(&dirs) {
                 let held = data.held.as_ref().expect("checked to exist");
                 let copy = copy_one_mount(Tree::Held(&data.location, held), &tmp.join("data").join(service))?;
                 warnings.extend(copy_warning(service, copy));
-                let tally = check_tree(&tmp.join("data").join(service))?;
+                copies.push(copy);
+            }
+            let (digest, tallies) = manifest::save(&tmp, &services)?;
+            let mut meta = Meta {
+                name: name.to_string(), format: 1, project: project.id.clone(), created_at: now(), source: ctx.root.clone(),
+                services: IndexMap::new(), manifest_digest: Some(digest),
+            };
+            let mut copied = Vec::new();
+            for ((service, data), copy) in services.iter().zip(&dirs).zip(copies) {
+                let tally = tallies[service];
                 let dir = &data.dir;
                 let dir_str = dir.to_string_lossy().into_owned();
                 let marker = markers.get(service);
@@ -1750,13 +1791,12 @@ pub fn save(ctx: &Ctx, name: &str, named: &[String], force: bool) -> Result<Snap
 pub fn restore(ctx: &Ctx, name: &str) -> Result<SnapshotReport> {
     valid_name(name)?;
     let project = project_id(&ctx.root);
-    let chosen = read_generation(&ctx.state, &project, name)?;
+    let chosen = preflight(&ctx.state, &project, name)?;
     compatible(&chosen.meta, &compile_readonly(ctx)?)?;
     let services: Vec<String> = chosen.meta.services.keys().cloned().collect();
     let _run = init_tasks::run_lock(&ctx.state, &ctx.root)?;
     let mut warnings = Vec::new();
     let stopped = session::with_stopped(ctx, &services, |report, statuses, confirmed| {
-        let interrupted = recover_restore(&ctx.state, &ctx.root, confirmed)?;
         let _store = store_lock(&ctx.state, &project)?;
         recover_store(&store(&ctx.state, &project))?;
         // Read again under the lock: it may have been replaced or removed meanwhile, by a
@@ -1765,6 +1805,9 @@ pub fn restore(ctx: &Ctx, name: &str) -> Result<SnapshotReport> {
         let now = read_generation(&ctx.state, &project, name)?;
         check_same(&chosen, &now, confirmed)?;
         compatible(&now.meta, report)?;
+        manifest::verify(&now)?;
+        // Even undoing a previous restore can move checkout data.
+        let interrupted = recover_restore(&ctx.state, &ctx.root, confirmed)?;
         // Every directory is checked, and held, before any is replaced.
         let plan: Vec<(String, SnapService, DataDir)> =
             now.meta.services.iter().map(|(service, snap)| Ok((service.clone(), snap.clone(), restore_target(ctx, statuses, service)?))).collect::<Result<_>>()?;
@@ -1793,8 +1836,7 @@ fn check_same(chosen: &Generation, now: &Generation, confirmed: &[String]) -> Re
     Ok(())
 }
 
-/// `up --from-snapshot`: refused before anything starts when the snapshot is missing or does
-/// not fit this checkout's services.
+/// `up --from-snapshot`: refuse a missing, damaged or incompatible snapshot before installing.
 pub fn check_up(ctx: &Ctx, report: &Report, options: &UpOptions) -> Result<()> {
     let Some(name) = options.from_snapshot.as_deref() else { return Ok(()) };
     valid_name(name)?;
@@ -1802,7 +1844,25 @@ pub fn check_up(ctx: &Ctx, report: &Report, options: &UpOptions) -> Result<()> {
         return Err(StackError::new("snapshot_unsupported", "this project defines no services to restore"));
     }
     let project = project_id(&ctx.root);
-    compatible(&read_meta(&ctx.state, &project, name)?, report)
+    compatible(&preflight(&ctx.state, &project, name)?.meta, report)
+}
+
+/// A verified generation, kept under the store lock from before `up` claims
+/// any data (which can move an earlier checkout's data aside) through the copy.
+pub(crate) struct Seed {
+    _store: FileLock,
+    generation: Generation,
+}
+
+pub(crate) fn prepare_seed(ctx: &Ctx, report: &Report, name: &str) -> Result<Seed> {
+    valid_name(name)?;
+    let project = project_id(&ctx.root);
+    let _store = store_lock(&ctx.state, &project)?;
+    recover_store(&store(&ctx.state, &project))?;
+    let generation = read_generation(&ctx.state, &project, name)?;
+    compatible(&generation.meta, report)?;
+    manifest::verify(&generation)?;
+    Ok(Seed { _store, generation })
 }
 
 /// `up --from-snapshot`, under `up`'s project lock and before the first start: restore each
@@ -1810,11 +1870,12 @@ pub fn check_up(ctx: &Ctx, report: &Report, options: &UpOptions) -> Result<()> {
 /// data keeps it (reported as skipped), so the same `up` can run on every checkout creation.
 /// With the result, a warning for each service that needed a plain copy.
 pub fn restore_before_start(ctx: &Ctx, report: &Report, statuses: &[DaemonStatus], name: &str) -> Result<(Value, Vec<String>)> {
-    let project = project_id(&ctx.root);
-    let _store = store_lock(&ctx.state, &project)?;
-    recover_store(&store(&ctx.state, &project))?;
-    let Generation { dir: snapshot, meta, .. } = read_generation(&ctx.state, &project, name)?;
-    compatible(&meta, report)?;
+    restore_seed(ctx, statuses, prepare_seed(ctx, report, name)?)
+}
+
+pub(crate) fn restore_seed(ctx: &Ctx, statuses: &[DaemonStatus], seed: Seed) -> Result<(Value, Vec<String>)> {
+    let meta = &seed.generation.meta;
+    let name = &meta.name;
     let unresolved = crate::supervisor::unresolved(&crate::supervisor::dir(&ctx.state, &ctx.root));
     if !unresolved.is_empty() {
         return Err(StackError::new("stop_unconfirmed", "processes of this checkout's services may still run; nothing was restored")
@@ -1837,7 +1898,7 @@ pub fn restore_before_start(ctx: &Ctx, report: &Report, statuses: &[DaemonStatus
         plan.push((service.clone(), snap.clone(), data));
     }
     let mut warnings = Vec::new();
-    let restored = restore_services(ctx, name, &snapshot, &plan, &mut warnings)?;
+    let restored = restore_services(ctx, name, &seed.generation.dir, &plan, &mut warnings)?;
     Ok((json!({ "snapshot": name, "restored": restored, "skipped": skipped }), warnings))
 }
 
@@ -1868,6 +1929,7 @@ pub fn list(ctx: &Ctx) -> Result<ListReport> {
     let mut snapshots = Vec::new();
     for name in names(&ctx.state, &project) {
         if let Some((_, meta, _)) = lookup(&store(&ctx.state, &project), &name)? {
+            meta.check_format()?;
             snapshots.push(meta);
         }
     }

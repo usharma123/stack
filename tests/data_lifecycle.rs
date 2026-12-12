@@ -752,6 +752,15 @@ impl Fixture {
         let store = self.root.join("state/snapshots");
         fs::read_dir(&store).unwrap().flatten().map(|e| e.path()).find(|p| p.is_dir()).unwrap().join(name)
     }
+
+    /// A format-1 snapshot from before the index was introduced.
+    fn without_manifest(&self, name: &str) {
+        let dir = self.snapshot_dir(name);
+        let mut meta: Value = serde_json::from_slice(&fs::read(dir.join("meta.json")).unwrap()).unwrap();
+        assert!(meta.as_object_mut().unwrap().remove("manifest_digest").is_some());
+        fs::write(dir.join("meta.json"), meta.to_string()).unwrap();
+        fs::remove_file(dir.join("manifest.json")).unwrap();
+    }
 }
 
 fn ino(path: &Path) -> [u64; 2] {
@@ -824,6 +833,178 @@ PATH=/usr/bin:/bin exec git "$@"
 }
 
 #[test]
+fn a_changed_snapshot_is_refused_before_stopping_claiming_or_restoring_any_service() {
+    let f = Fixture::with_presets(&two_services());
+    let a = f.repo();
+    f.compile(&a);
+    f.ok(&a, &["up"]);
+    fs::write(f.data_of(&a, "cache").join("example"), "saved").unwrap();
+    f.ok(&a, &["snapshot", "save", "both"]);
+    let session = f.ok(&a, &["status"])["session"]["services"].clone();
+    let ids = || [ino(&f.data_of(&a, "db")), ino(&f.data_of(&a, "cache"))];
+    let before = ids();
+    fs::write(f.data_dir(&a).join("applied"), "checkout only").unwrap();
+    fs::write(f.snapshot_dir("both").join("data/cache/example"), "damaged").unwrap();
+
+    let restore = f.json(&a, &["snapshot", "restore", "both"]);
+    // Existing data would normally be skipped. The entire snapshot is still checked.
+    let skipped = f.json(&a, &["up", "--from-snapshot", "both"]);
+    let after = f.ok(&a, &["status"]);
+    f.ok(&a, &["down"]);
+
+    let b = f.root.join("wt");
+    git(&a, &["worktree", "add", "-q", b.to_str().unwrap()]);
+    f.compile(&b);
+    let up = f.json(&b, &["up", "--from-snapshot", "both"]);
+    for response in [&restore, &skipped, &up] {
+        assert_eq!(response["error"]["code"], "snapshot_invalid", "{response}");
+        let message = response["error"]["message"].as_str().unwrap();
+        assert!(message.contains("cache") && message.contains("example") && message.contains("size"), "{response}");
+    }
+    assert_eq!(ids(), before);
+    assert_eq!(f.applied(&a), "checkout only");
+    assert_eq!(after["healthy"], true, "{after}");
+    for service in ["db", "cache"] {
+        let pid = &session[service]["pid"];
+        assert!(pid.is_number(), "{session}");
+        assert_eq!(&after["session"]["services"][service]["pid"], pid, "{after}");
+        assert!(!f.data_of(&b, service).exists());
+        assert!(!f.data_of(&b, service).with_file_name(format!("{service}.stack-checkout")).exists());
+    }
+    assert!(!f.journal(&a).exists() && !f.journal(&b).exists());
+}
+
+#[test]
+fn a_snapshot_changed_after_preflight_cannot_recover_or_restart_on_a_pending_swap() {
+    use std::time::{Duration, Instant};
+    let f = Fixture::with_presets(STACK);
+    let a = f.repo();
+    f.compile(&a);
+    f.ok(&a, &["up"]);
+    f.ok(&a, &["snapshot", "save", "base"]);
+    let target = f.data_dir(&a).canonicalize().unwrap();
+    let before = ino(&target);
+    let fresh = target.with_file_name(".db.stack-restore-99-1");
+    fs::create_dir(&fresh).unwrap();
+    let journal = json!({
+        "snapshot": "previous", "phase": "swapping", "token": "t", "markers": {},
+        "swaps": [{ "service": "db", "dir": f.data_dir(&a), "target": target, "fresh": fresh,
+            "aside": target.with_file_name(".db.stack-old-99-1"), "old": before, "new": ino(&fresh) }],
+    }).to_string();
+    fs::write(f.journal(&a), &journal).unwrap();
+
+    // After preflight, the restore takes the gate and waits for our shared
+    // project lock. Change the snapshot between its two checks without a race.
+    let state = f.sandbox.state();
+    let project = stack::state::project_lock_shared(&state, &a, false).unwrap();
+    let gate = state.join("projects").join(format!("{}.gate.lock", stack::state::project_key(&a)));
+    let mut child = f.command(&a, &["--json", "snapshot", "restore", "base"])
+        .stdout(std::process::Stdio::piped()).spawn().unwrap();
+    let until = Instant::now() + Duration::from_secs(30);
+    let queued = loop {
+        if stack::state::FileLock::try_acquire(&gate).unwrap().is_none() {
+            break true;
+        }
+        if child.try_wait().unwrap().is_some() || Instant::now() >= until {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    fs::write(f.snapshot_dir("base").join("data/db/applied"), "damage").unwrap();
+    drop(project);
+    let refused = result(&child.wait_with_output().unwrap());
+    assert!(queued, "restore did not reach its project lock: {refused}");
+    assert_eq!(refused["error"]["code"], "snapshot_invalid", "{refused}");
+    let details = refused["error"]["details"].as_array().unwrap();
+    assert!(details.iter().any(|step| step["left_stopped"] == json!(["db"])), "{refused}");
+    assert_eq!(ino(&target), before);
+    assert_eq!(fs::read_to_string(f.journal(&a)).unwrap(), journal);
+    assert!(fresh.exists());
+    assert_ne!(f.ok(&a, &["status"])["healthy"], true, "no restart on a pending swap");
+    f.ok(&a, &["up"]);
+    assert!(!fresh.exists() && !f.journal(&a).exists());
+    assert_eq!(f.applied(&a), "migrate\nseed\n");
+    f.ok(&a, &["down"]);
+}
+
+#[test]
+fn both_restore_paths_accept_unindexed_snapshots_and_refuse_future_formats() {
+    let f = Fixture::with_presets(STACK);
+    let a = f.repo();
+    f.compile(&a);
+    f.ok(&a, &["up"]);
+    let saved = f.ok(&a, &["snapshot", "save", "base"]);
+    f.ok(&a, &["down", "--purge"]);
+    let dir = f.snapshot_dir("base");
+    let bytes = fs::read(dir.join("manifest.json")).unwrap();
+    let digest = format!("sha256:{}", stack::hash::sha256_hex(&bytes));
+    assert_eq!(saved["meta"]["manifest_digest"], digest);
+    assert_eq!(saved["meta"]["format"], 1);
+    // Listing reads only meta.json and never includes the entries.
+    fs::rename(dir.join("manifest.json"), dir.join("aside")).unwrap();
+    let listed = f.ok(&a, &["snapshot", "list"]);
+    assert_eq!(listed["snapshots"][0], saved["meta"]);
+    assert!(!listed.to_string().contains("applied"));
+    assert_eq!(f.json(&a, &["up", "--from-snapshot", "base"])["error"]["code"], "snapshot_invalid");
+    fs::rename(dir.join("aside"), dir.join("manifest.json")).unwrap();
+
+    f.without_manifest("base");
+    let meta = dir.join("meta.json");
+    let old = fs::read(&meta).unwrap();
+    let mut future: Value = serde_json::from_slice(&old).unwrap();
+    future["format"] = json!(2);
+    fs::write(&meta, future.to_string()).unwrap();
+    for args in [&["snapshot", "restore", "base"][..], &["up", "--from-snapshot", "base"], &["snapshot", "list"]] {
+        let refused = f.json(&a, args);
+        assert_eq!(refused["error"]["code"], "snapshot_invalid", "{refused}");
+        assert!(refused["error"]["message"].as_str().unwrap().contains("format 2"), "{refused}");
+        assert!(!f.data_dir(&a).exists() && !f.journal(&a).exists());
+    }
+    fs::write(&meta, old).unwrap();
+    f.ok(&a, &["up", "--from-snapshot", "base"]);
+    assert_eq!(f.applied(&a), "migrate\nseed\n");
+    fs::write(f.data_dir(&a).join("applied"), "new").unwrap();
+    f.ok(&a, &["snapshot", "restore", "base"]);
+    assert_eq!(f.applied(&a), "migrate\nseed\n");
+    f.ok(&a, &["down"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn snapshot_paths_round_trip_non_utf8_bytes_without_aliasing_text_names() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let f = Fixture::with_presets(STACK);
+    let a = f.repo();
+    f.compile(&a);
+    f.ok(&a, &["up"]);
+    let names = [b"hex:ff".as_slice(), "\u{fffd}".as_bytes(), b"\xfe", b"\xff"];
+    let data = f.data_dir(&a);
+    for name in names {
+        fs::write(data.join(OsStr::from_bytes(name)), name).unwrap();
+    }
+    f.ok(&a, &["snapshot", "save", "base"]);
+    let dir = f.snapshot_dir("base");
+    let manifest: Value = serde_json::from_slice(&fs::read(dir.join("manifest.json")).unwrap()).unwrap();
+    let entries = manifest["services"]["db"].as_array().unwrap();
+    let paths: Vec<_> = entries.iter().map(|e| e["path"].clone()).collect();
+    assert!(paths.contains(&json!("hex:ff")));
+    assert!(paths.ends_with(&[json!("\u{fffd}"), json!({"hex": "fe"}), json!({"hex": "ff"})]), "{paths:?}");
+    for name in names {
+        fs::remove_file(data.join(OsStr::from_bytes(name))).unwrap();
+    }
+    f.ok(&a, &["snapshot", "restore", "base"]);
+    for name in names {
+        assert_eq!(fs::read(data.join(OsStr::from_bytes(name))).unwrap(), name);
+    }
+    fs::write(dir.join("data/db").join(OsStr::from_bytes(b"\xfe")), "changed").unwrap();
+    let refused = f.json(&a, &["snapshot", "restore", "base"]);
+    assert_eq!(refused["error"]["code"], "snapshot_invalid", "{refused}");
+    assert!(refused["error"]["message"].as_str().unwrap().contains("hex:fe"), "{refused}");
+    f.ok(&a, &["down"]);
+}
+
+#[test]
 fn restored_data_resumes_init_where_the_snapshot_stopped() {
     let f = Fixture::with_presets(STACK);
     let a = f.repo();
@@ -873,8 +1054,13 @@ fn a_restore_of_several_services_changes_all_or_none() {
     }
     let before = [ino(&f.data_of(&a, "db")), ino(&f.data_of(&a, "cache"))];
 
-    // The second service's copy fails: the first is not replaced either.
+    // A missing service is caught by the index. Without an index the second
+    // service's copy fails as before: the first is not replaced either.
     fs::remove_dir_all(f.snapshot_dir("both").join("data/cache")).unwrap();
+    let invalid = f.json(&a, &["snapshot", "restore", "both"]);
+    assert_eq!(invalid["error"]["code"], "snapshot_invalid", "{invalid}");
+    assert_eq!([ino(&f.data_of(&a, "db")), ino(&f.data_of(&a, "cache"))], before);
+    f.without_manifest("both");
     let failed = f.json(&a, &["snapshot", "restore", "both"]);
     let error = &failed["error"];
     assert_eq!(error["code"], "snapshot_failed", "{failed}");
@@ -906,6 +1092,8 @@ fn up_finishes_or_refuses_a_restore_that_was_interrupted() {
     let a = f.repo();
     f.compile(&a);
     f.ok(&a, &["up"]);
+    f.ok(&a, &["snapshot", "save", "broken"]);
+    fs::remove_file(f.snapshot_dir("broken").join("manifest.json")).unwrap();
     f.ok(&a, &["down"]);
     let log = f.tasks_log();
 
@@ -925,6 +1113,15 @@ fn up_finishes_or_refuses_a_restore_that_was_interrupted() {
     });
     fs::create_dir_all(f.journal(&a).parent().unwrap()).unwrap();
     fs::write(f.journal(&a), journal.to_string()).unwrap();
+
+    // A refused snapshot must not even roll back the earlier interrupted swap.
+    for args in [["snapshot", "restore", "broken"], ["up", "--from-snapshot", "broken"]] {
+        let refused = f.json(&a, &args);
+        assert_eq!(refused["error"]["code"], "snapshot_invalid", "{refused}");
+        assert_eq!(ino(&fresh), old);
+        assert_eq!(f.applied(&a), "restored\n");
+        assert_eq!(fs::read_to_string(f.journal(&a)).unwrap(), journal.to_string());
+    }
 
     let up = f.ok(&a, &["up"]);
     let step = up["steps"].as_array().unwrap().iter().find(|s| s["step"] == "recover_restore").unwrap_or_else(|| panic!("{up}"));

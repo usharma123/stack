@@ -442,8 +442,8 @@ codes! {
         "Run `stack up` once so the service is configured and check free disk space, then retry the snapshot command.";
     "snapshot_incompatible", false, [], "The snapshot holds a different service kind or major version than this checkout pins.",
         "Restore it in a checkout that pins the same version, or save a new snapshot with `stack snapshot save <name>`.";
-    "snapshot_invalid", false, [], "A snapshot's metadata cannot be read.",
-        "Remove it with `stack snapshot rm <name>` and save it again.";
+    "snapshot_invalid", false, [], "A snapshot's metadata is unreadable or unsupported, or its stored data no longer matches its manifest.",
+        "Use a compatible version of Stack or save a new snapshot from known-good data.";
     "snapshot_not_found", false, [], "This project has no snapshot of that name.",
         "Run `stack snapshot list` to see the names, or save one with `stack snapshot save <name>`.";
     "snapshot_unsupported", false, [], "The service or its data directory cannot be snapshotted (only postgres and redis data in real directories on one filesystem, with no mount inside).",
