@@ -995,14 +995,26 @@ for (const [what, [hook, reported]] of Object.entries(forged)) {
   });
 }
 
-test('native shards, sent TERM, stop both shards and wait for them before exiting', async () => {
+async function stopShards(lateWriter) {
   const f = shardFixture();
-  let stderr = '';
+  let stdout = '', stderr = '';
+  let shards, drained;
   try {
-    const shards = spawn('bash', [path.join(f.tree, 'tests/e2e/native-shards.sh'), f.binary],
-      { env: { ...f.env, STACK_E2E_FIXTURE_SECONDS: '60', STACK_E2E_FIXTURE_B_SECONDS: '60' }, stdio: ['ignore', 'ignore', 'pipe'] });
+    if (lateWriter) {
+      // Force the fork race: TERM has already reached this scenario's group
+      // when the new child inherits the FIFO. It has the default TERM action.
+      for (const name of SHARD_B) {
+        const scenario = path.join(f.tree, 'tests/e2e', `${name}.sh`);
+        const late = `trap 'sleep 60 & echo "$!" >"$STACK_E2E_FIXTURE_LOG.child"; echo late-writer; exit 143' TERM`;
+        writeFileSync(scenario, late + '\n' + readFileSync(scenario, 'utf8'));
+      }
+    }
+    shards = spawn('bash', [path.join(f.tree, 'tests/e2e/native-shards.sh'), f.binary],
+      { env: { ...f.env, STACK_E2E_FIXTURE_SECONDS: '60', STACK_E2E_FIXTURE_B_SECONDS: '60' }, stdio: ['ignore', 'pipe', 'pipe'] });
+    shards.stdout.on('data', chunk => { stdout += chunk; });
     shards.stderr.on('data', chunk => { stderr += chunk; });
     const ended = new Promise(resolve => shards.on('exit', (code, signal) => resolve({ code, signal })));
+    drained = new Promise(resolve => shards.on('close', resolve));
     const running = () => f.events().filter(e => e.event === 'begin');
     for (const deadline = Date.now() + 20000; running().length < 2; await new Promise(r => setTimeout(r, 50))) {
       assert.ok(Date.now() < deadline, 'both shards never started a scenario');
@@ -1014,12 +1026,20 @@ test('native shards, sent TERM, stop both shards and wait for them before exitin
     assert.equal(code, 1, `${signal} ${stderr}`);
     assert.ok(Date.now() - started < 15000, 'the stopped run outlived its grace');
     for (const pid of pids) assert.ok(!exists(pid), `scenario ${pid} outlived the run`);
+    if (lateWriter) assert.ok(allGone(`${f.env.STACK_E2E_FIXTURE_LOG}.child`), 'late FIFO writer outlived the run');
+    await drained;
+    if (lateWriter) assert.match(stdout, /^\[B\] late-writer$/m);
     assert.match(stderr, /native-shards: stopped by TERM/);
     assert.match(stderr, /kept: shared state and results/);
   } finally {
+    if (shards?.exitCode === null && shards.signalCode === null) shards.kill('SIGTERM');
+    await drained;
     f.remove(stderr);
   }
-});
+}
+
+test('native shards, sent TERM, stop both shards and wait for them before exiting', () => stopShards(false));
+test('native shards, sent TERM, drain a FIFO writer forked after the group signal', () => stopShards(true));
 
 describe('harness', { concurrency: 4 }, () => {
   for (const args of tests) nodeTest(...args);
