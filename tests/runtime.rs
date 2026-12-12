@@ -2387,15 +2387,19 @@ fn take(reader: &mut std::io::PipeReader, into: &mut Vec<u8>) -> bool {
     }
 }
 
-/// Wait for `child` for at most `limit`, taking what it writes to `stderr` (non-blocking) so it
+/// Wait for `child` for at most `limit`, optionally taking what it writes to `stderr` (non-blocking) so it
 /// is never held by it. Past the limit the child is killed and reaped, and the test fails.
-fn exit_within(mut child: std::process::Child, stderr: &mut std::io::PipeReader, limit: Duration) -> (std::process::ExitStatus, Vec<u8>) {
+fn exit_within(mut child: std::process::Child, mut stderr: Option<&mut std::io::PipeReader>, limit: Duration) -> (std::process::ExitStatus, Vec<u8>) {
     let started = Instant::now();
     let mut said = Vec::new();
     loop {
-        take(stderr, &mut said);
+        if let Some(reader) = stderr.as_deref_mut() {
+            take(reader, &mut said);
+        }
         if let Some(status) = child.try_wait().unwrap() {
-            take(stderr, &mut said);
+            if let Some(reader) = stderr {
+                take(reader, &mut said);
+            }
             return (status, said);
         }
         if started.elapsed() > limit {
@@ -2453,7 +2457,7 @@ fn nothing_follows_a_json_result_that_failed_once_stdout_recovers() {
     take(&mut out_reader, &mut before);
     let before = before.split_off((filled - free).min(before.len()));
     // Then let Stack say what it has to and exit.
-    let (status, said) = exit_within(child, &mut err_reader, Duration::from_secs(60));
+    let (status, said) = exit_within(child, Some(&mut err_reader), Duration::from_secs(60));
     let said = String::from_utf8_lossy(&said[err_filled.min(said.len())..]).into_owned();
     let mut after = Vec::new();
     assert!(take(&mut out_reader, &mut after), "stdout is still open after Stack exited");
@@ -2544,7 +2548,7 @@ fn a_json_gc_watch_stops_when_its_reader_is_gone() {
     let mut command = fixture.command(&["--json", "gc", "--watch", "--interval", "1h", "--max-passes", "2"]);
     let child = command.stdin(Stdio::null()).stdout(writer).stderr(err_writer).spawn().unwrap();
     drop(command);
-    let (status, said) = exit_within(child, &mut err_reader, Duration::from_secs(60));
+    let (status, said) = exit_within(child, Some(&mut err_reader), Duration::from_secs(60));
     let said = String::from_utf8_lossy(&said);
     assert_eq!(status.code(), Some(70), "{said}");
     assert!(said.contains("cannot write the JSON result to stdout") && !said.contains("panicked"), "{said}");
@@ -2552,40 +2556,76 @@ fn a_json_gc_watch_stops_when_its_reader_is_gone() {
 
 #[test]
 fn a_deadline_spent_blocked_on_stderr_before_launch_starts_nothing() {
-    use std::io::{Read, Write};
-    use std::os::fd::AsRawFd;
     let fixture = Fixture::new();
     let marker = fixture.dir.path().join("ran");
-    // A stderr pipe already full: Stack's pre-run note blocks until it is drained.
     let (mut reader, mut writer) = std::io::pipe().unwrap();
-    // SAFETY: fcntl on a descriptor this test owns.
-    let flags = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_GETFL) };
-    unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) };
-    let mut filled = 0;
-    while let Ok(n) = writer.write(&[b'x'; 4096]) {
-        filled += n;
-    }
-    unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETFL, flags) };
-    let script = format!("touch {}", marker.display());
+    let filled = fill(&mut writer);
+    set_nonblocking(&writer, false);
+    set_nonblocking(&reader, true);
     let mut child = fixture
-        .command(&["exec", "--up", "--timeout", "4s", "--", "sh", "-c", &script])
+        .command(&["exec", "--up", "--timeout", "1s", "--", "touch"])
+        .arg(&marker)
+        .env_remove("STACK_TIMINGS")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(writer)
         .spawn()
         .unwrap();
-    // Planning (an `up` with no services) has 4 s to reach the blocked note; drained after 5 s.
-    thread::sleep(Duration::from_secs(5));
-    assert!(child.try_wait().unwrap().is_none(), "Stack did not block on its full stderr");
-    let mut prefill = vec![0; filled];
-    reader.read_exact(&mut prefill).unwrap();
-    let mut said = String::new();
-    reader.read_to_string(&mut said).unwrap();
-    let status = child.wait().unwrap();
+
+    // Registration is inside the budget, after --up. Leave the pre-launch note blocked for
+    // a full command timeout from then, within stderr's independent two-second allowance.
+    let session = fixture.dir.path().join("app/.stack/session.json");
+    let until = Instant::now() + Duration::from_secs(20);
+    while !fs::read(&session).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .is_some_and(|v| v["active_executions"].as_object().is_some_and(|a| !a.is_empty()))
+    {
+        if child.try_wait().unwrap().is_some() || Instant::now() >= until {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("no execution registered before the pre-launch note");
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    thread::sleep(Duration::from_millis(1100));
+    let (status, bytes) = exit_within(child, Some(&mut reader), Duration::from_secs(10));
+    let said = String::from_utf8_lossy(&bytes[filled..]);
     assert!(said.contains("ran `stack up` first"), "planning did not finish before the block: {said}");
     assert_eq!(status.code(), Some(124), "{said}");
-    assert!(said.contains("did not start within 4s; nothing ran"), "{said}");
+    assert!(said.contains("did not start within 1s; nothing ran"), "{said}");
     assert!(!marker.exists(), "the command ran after its deadline");
+    assert_eq!(read_value(&session)["active_executions"], json!({}));
+}
+
+#[test]
+fn a_full_stderr_nobody_reads_does_not_hold_a_commands_exit_or_change_fd_flags() {
+    use std::os::fd::AsRawFd;
+    let fixture = Fixture::new();
+    for (args, code) in [
+        (&["exec", "--timeout", "1s", "--", "sleep", "30"][..], 124),
+        (&["run", "missing"], 70),
+        (&["--no-such-flag"], 2), // clap's own diagnostic
+        (&["exec", "--up", "--timeout", "15s", "--", "sh", "-c", "exit 7"], 7),
+        (&["--json", "exec", "--", "sh", "-c", "exit 9"], 9), // result delivery also fails
+    ] {
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let filled = fill(&mut writer);
+        set_nonblocking(&writer, false);
+        // Keep the same open file description as Stack and its command.
+        // SAFETY: F_GETFL only inspects a live file descriptor.
+        let flags = || unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_GETFL) };
+        let original = flags();
+        assert!(original >= 0 && original & libc::O_NONBLOCK == 0);
+        let mut command = fixture.command(args);
+        if code == 7 {
+            command.env("STACK_TIMINGS", "1"); // many diagnostics, one wait budget
+        }
+        let stdout = if code == 9 { Stdio::from(fs::File::open("/dev/null").unwrap()) } else { Stdio::null() };
+        let child = command.stdin(Stdio::null()).stdout(stdout).stderr(writer.try_clone().unwrap()).spawn().unwrap();
+        let (status, _) = exit_within(child, None, Duration::from_secs(10));
+        assert_eq!(status.code(), Some(code), "{args:?}: {status:?}");
+        assert_eq!(flags(), original, "{args:?}: changed inherited flags");
+        assert_eq!(unread(&reader), filled, "{args:?}: the pipe stayed full");
+    }
 }
 
 #[test]

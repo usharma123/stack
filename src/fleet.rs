@@ -899,13 +899,13 @@ pub fn print_fleet_logs(r: &FleetLogsReport) -> std::io::Result<()> {
     for c in &r.checkouts {
         let name = c.checkout.name();
         if let Some(e) = &c.error {
-            eprintln!("# {} [{name}]: error[{}]: {}", c.checkout.path.display(), e.code, e.message);
+            crate::diagnostic!("# {} [{name}]: error[{}]: {}", c.checkout.path.display(), e.code, e.message);
         }
         let services: Vec<(&str, &[String])> = match &c.logs {
             Some(crate::logs::Logs::One(l)) => vec![(l.service.as_str(), l.lines.as_slice())],
             Some(crate::logs::Logs::Many(m)) => {
                 for (service, e) in &m.errors {
-                    eprintln!("# {} [{name}:{service}]: error[{}]: {}", c.checkout.path.display(), e.code, e.message);
+                    crate::diagnostic!("# {} [{name}:{service}]: error[{}]: {}", c.checkout.path.display(), e.code, e.message);
                 }
                 m.services.iter().map(|(s, l)| (s.as_str(), l.lines.as_slice())).collect()
             }

@@ -6,6 +6,7 @@ pub mod compose;
 pub mod contract;
 pub mod cow;
 pub mod datadirs;
+pub mod diagnostics;
 pub mod discover;
 pub mod doctor;
 pub mod duration;

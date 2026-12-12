@@ -2,6 +2,7 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use serde::Serialize;
 use serde_json::json;
 use stack::error::{Result, StackError};
+use stack::diagnostics::note;
 use stack::manifest::read_bundle;
 use stack::duration::parse_duration;
 use stack::{mcp, run};
@@ -561,11 +562,11 @@ fn main() -> ExitCode {
                     let replacement = image.replacement.as_ref().map(|name| format!(" ({name})")).unwrap_or_default();
                     println!("{} {} -> {proposal}{replacement}", image.source, image.image);
                     for missing in &image.unsupported {
-                        eprintln!("warning: {}: {missing}", image.image);
+                        stack::diagnostic!("warning: {}: {missing}", image.image);
                     }
                 }
                 for warning in &r.warnings {
-                    eprintln!("warning: {warning}");
+                    stack::diagnostic!("warning: {warning}");
                 }
                 println!("wrote {}", r.path.display());
                 println!("next: {}", r.next.join(", then "));
@@ -577,7 +578,7 @@ fn main() -> ExitCode {
         Cmd::Inspect { all_skills } => ctx.inspect(*all_skills).map(|r| report(cli.json, &r)),
         Cmd::Skill { tool, name } => stack::skills::pinned(&ctx, tool, name.as_deref()).map(|skill| {
             emit(cli.json, &skill, || {
-                eprintln!("# {} {} skill {} ({})", skill.tool, skill.version, skill.name, skill.entrypoint.display());
+                stack::diagnostic!("# {} {} skill {} ({})", skill.tool, skill.version, skill.name, skill.entrypoint.display());
                 print!("{}", skill.text);
             })
         }),
@@ -608,7 +609,7 @@ fn main() -> ExitCode {
                     }
                     println!("session {}", r.session.id);
                     for w in &r.warnings {
-                        eprintln!("warning: {w}");
+                        stack::diagnostic!("warning: {w}");
                     }
                 })
             }),
@@ -638,7 +639,7 @@ fn main() -> ExitCode {
                 }
                 println!("installed; nothing started");
                 for w in &r.warnings {
-                    eprintln!("warning: {w}");
+                    stack::diagnostic!("warning: {w}");
                 }
             })
         }),
@@ -769,8 +770,7 @@ fn main() -> ExitCode {
                 }
                 println!("stopped {} service(s); confirmed", r.stopped.len());
                 for w in &r.warnings {
-                    // Not `eprintln!`: a closed stderr must not abort a stop that is already done.
-                    let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("warning: {w}\n"));
+                    stack::diagnostic!("warning: {w}");
                 }
                 for record in &r.removed_unreadable {
                     println!("removed unreadable session record {}", record.display());
@@ -851,7 +851,7 @@ fn main() -> ExitCode {
         Cmd::Env { shell } => stack::shell::plan(&ctx).map(|r| {
             emit(cli.json, &r, || {
                 for w in &r.withheld {
-                    eprintln!("stack: not verified: {} ({}); withheld: {}", w.service, w.reason.as_deref().unwrap_or("unknown"),
+                    stack::diagnostic!("stack: not verified: {} ({}); withheld: {}", w.service, w.reason.as_deref().unwrap_or("unknown"),
                         if w.vars.is_empty() { "nothing".to_string() } else { w.vars.join(", ") });
                 }
                 print!("{}", stack::shell::render(&r, shell.unwrap_or_else(stack::shell::default_shell)));
@@ -959,7 +959,7 @@ fn logs(ctx: &Ctx, as_json: bool, mut q: stack::logs::Query, since: Option<&str>
         stack::logs::Logs::One(r) => emit(as_json, &r, || {
             // On stderr, so the lines themselves stay pipeable.
             if let (Some(at), false) = (r.started_at, r.since_start) {
-                eprintln!("# current {} process started {}s ago; --since-start shows only its output",
+                stack::diagnostic!("# current {} process started {}s ago; --since-start shows only its output",
                     r.service, stack::state::now().saturating_sub(at));
             }
             let _ = stack::logs::print_lines(&r.service, None, &r.lines);
@@ -967,7 +967,7 @@ fn logs(ctx: &Ctx, as_json: bool, mut q: stack::logs::Query, since: Option<&str>
         stack::logs::Logs::Many(m) => emit(as_json, &m, || {
             let width = m.services.keys().chain(m.errors.keys()).map(String::len).max().unwrap_or(0);
             for (name, e) in &m.errors {
-                eprintln!("# {name}: error[{}]: {}", e.code, e.message);
+                stack::diagnostic!("# {name}: error[{}]: {}", e.code, e.message);
             }
             for (name, r) in &m.services {
                 let _ = stack::logs::print_lines(name, Some(width), &r.lines);
@@ -1015,7 +1015,7 @@ fn snapshot(ctx: &Ctx, as_json: bool, action: &SnapshotCmd) -> Result<ExitCode> 
             println!("restarted and verified {}", r.restarted.join(", "));
         }
         for w in &r.warnings {
-            eprintln!("warning: {w}");
+            stack::diagnostic!("warning: {w}");
         }
     };
     match action {
@@ -1077,7 +1077,7 @@ fn print_gc_plan(plan: &session::GcDryRun) {
         println!("{}: Postgres template, {} MB, a pass would try to remove it: {}", t.dir.display(), t.bytes / 1_000_000, t.reason);
     }
     for w in &plan.warnings {
-        eprintln!("warning: {w}");
+        stack::diagnostic!("warning: {w}");
     }
     let store_said = plan.store.as_ref().is_some_and(print_store_gc);
     if plan.would_reclaim.is_empty() && plan.deleted_checkouts.is_empty() && plan.unreadable.is_empty() && plan.unavailable.is_empty() && plan.templates.is_empty() && !store_said {
@@ -1096,7 +1096,7 @@ fn print_store_gc(store: &session::StoreGc) -> bool {
         println!("store: nothing removed: {why}");
     }
     for w in &store.warnings {
-        eprintln!("warning: store: {w}");
+        stack::diagnostic!("warning: store: {w}");
     }
     !store.removed.is_empty() || store.held_back.is_some()
 }
@@ -1254,7 +1254,7 @@ fn report(as_json: bool, r: &Report) -> ExitCode {
             }
         }
         for w in &r.warnings {
-            eprintln!("warning: {w}");
+            stack::diagnostic!("warning: {w}");
         }
         if r.written {
             println!("wrote {}", r.output.display());
@@ -1279,12 +1279,6 @@ fn run_command(
     } else {
         exec(ctx, plan, timeout)
     }
-}
-
-/// `eprintln!` that cannot panic. A closed or failing stderr must not turn the exit status of a
-/// command that ran (124 on timeout, its own code otherwise) into a panic's 101.
-fn note(line: std::fmt::Arguments) {
-    let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("{line}\n"));
 }
 
 /// Write all of `bytes` to `fd` with `write(2)` itself: no buffer that could deliver them later,
@@ -1470,11 +1464,8 @@ fn publish(bundle: &Path, target: &str, force: bool) -> Result<serde_json::Value
 /// Argument errors honour `--json` too; help and version output are not errors.
 fn usage_error(e: clap::Error) -> ExitCode {
     use clap::error::ErrorKind;
-    if matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand) {
-        e.exit();
-    }
-    if !json_requested() {
-        e.exit();
+    if matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand) || !json_requested() {
+        return stack::diagnostics::usage(e);
     }
     let (message, hint) = usage_text(&e.render().to_string());
     fail(true, StackError::new("usage", message).hint(hint))
