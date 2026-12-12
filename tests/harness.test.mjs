@@ -263,6 +263,30 @@ test('cleanup signals a recorded PID only while the same process holds it', asyn
   }
 });
 
+test('cleanup checks identity before both signals and never revisits a PID it saw exit', async () => {
+  const { dir, env } = e2eFixture('exit 0');
+  try {
+    // The PID names cannot identify real processes. One was stale to begin with, one
+    // disappears and one changes hands while the last process ignores TERM.
+    const result = await probeIn(env, `
+      started() {
+        echo "$1" >>"$T/inspected"
+        if [[ "$1" == reused && -e "$T/ticks" ]]; then echo new; else echo old; fi
+      }
+      kill() {
+        if [[ "$1" == -0 ]]; then [[ "$2" != gone ]]; else echo "$*"; fi
+      }
+      sleep() { echo "$1" >>"$T/ticks"; }
+      halt stale earlier gone old reused old stubborn old`);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, '-TERM gone\n-TERM reused\n-TERM stubborn\n-KILL stubborn\n');
+    assert.equal(readFileSync(path.join(env.STACK_E2E_TMP, 'ticks'), 'utf8'), '0.1\n'.repeat(20));
+    assert.equal(readFileSync(path.join(env.STACK_E2E_TMP, 'inspected'), 'utf8'), 'stale\ngone\nreused\nstubborn\nreused\nstubborn\n');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // Run CALL (STALLED naming a client that ignores TERM) in a scenario shell, send TERM once the
 // client runs, to the shell alone or to its process group as a terminal or CI cancel does, and
 // return how the shell ended, how long after the signal, and whether the client is gone.

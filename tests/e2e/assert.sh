@@ -74,14 +74,21 @@ alive() { [[ -n "$2" && "$(started "$1")" == "$2" ]]; }
 # halt PID WHEN...: send TERM to each process still alive, then KILL to any still alive two
 # seconds later.
 halt() {
-  local args=("$@") i tenths running
-  for ((i = 0; i < ${#args[@]}; i += 2)); do
-    if alive "${args[i]}" "${args[i + 1]}"; then kill -TERM "${args[i]}" 2>/dev/null || true; fi
+  local args=() i tenths running
+  while (($#)); do
+    if alive "$1" "$2"; then
+      kill -TERM "$1" 2>/dev/null || true
+      args+=("$1" "$2")
+    fi
+    shift 2
   done
+  # Poll with the shell builtin. Forget a process as soon as it disappears. A PID can
+  # change hands during the grace period, so check its start time again before KILL.
   for ((tenths = 0; tenths < 20; tenths++)); do
     running=0
     for ((i = 0; i < ${#args[@]}; i += 2)); do
-      if alive "${args[i]}" "${args[i + 1]}"; then running=1; fi
+      [[ -n "${args[i + 1]}" ]] || continue
+      if kill -0 "${args[i]}" 2>/dev/null; then running=1; else args[i + 1]=''; fi
     done
     ((running)) || return 0
     sleep 0.1
