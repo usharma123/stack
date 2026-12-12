@@ -3,7 +3,7 @@
 Fixture: Python 3.13 + uv + Postgres 17 + Redis, with 3 pytest tests that hit both services.
 Sandbox: Ubuntu 24.04 container (aarch64), non-root `agent` user with sudo, no systemd, no init.
 Every command runs in a fresh subprocess with stdin closed, the way an agent runs it.
-Harness: `harness/*.sh`, configs: `configs/*`, raw results: `results/*.tsv`, logs: `results/logs/`.
+Harness: `harness/*.sh` and `archive/legacy-eval-20261005/harness/mise.sh`, configs: `configs/*` and `archive/legacy-eval-20261005/configs/mise/`, raw results: `archive/legacy-eval-20261005/results/*.tsv`, logs: `archive/legacy-eval-20261005/results/logs/`.
 
 Versions: Flox 1.17.0 · devbox 0.18.4 · devenv 2.3.1 (2.4.0 was out; not tested) · mise 2026.9.18
 
@@ -75,7 +75,7 @@ Bundle: Python/uv + Postgres + Redis + connection wiring + a setup step that loa
 + an internal CLI. Second bundle (obs) adds jq and sets `LOG_LEVEL` (deliberate conflict). Third: a custom
 internal service. Consumed by two independent git repos (not worktrees). mise bundles served from a local
 smart-HTTP git server; Flox bundles as local environment directories. Nothing published externally.
-Bundle files: `bundles/`. FloxHub remote includes and `flox publish` were not tested (need an account and
+Bundle files: `archive/legacy-eval-20261005/bundles/`. FloxHub remote includes and `flox publish` were not tested (need an account and
 would publish externally).
 
 | Requirement | mise | Flox |

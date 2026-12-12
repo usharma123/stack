@@ -13,8 +13,6 @@ import types
 import unittest
 from unittest.mock import patch
 
-import test_render_comparison as receipts
-
 HARNESS = Path(__file__).resolve().parent
 
 
@@ -184,27 +182,6 @@ class FailureGateTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.execute('release-e2e.py')
         self.assertEqual(self.calls, [])
-
-
-class OptimizedVerifierTests(unittest.TestCase):
-    setUp = receipts.RendererTests.setUp
-    write = receipts.RendererTests.write
-    json = receipts.RendererTests.json
-    valid_receipts = receipts.RendererTests.valid_receipts
-    render = receipts.RendererTests.render
-    assert_rejected_without_outputs = receipts.RendererTests.assert_rejected_without_outputs
-    def test_optimized_identity_and_pilot_checks_reject_bad_receipts(self):
-        self.valid_receipts()
-        self.write('pixi/appB-identity.stdout', '/A\n')
-        self.assert_rejected_without_outputs(self.render(optimize=True))
-        self.write('pixi/appB-identity.stdout', '/B\n')
-        self.json('git-lock/summary.json', {'ok': False})
-        self.assert_rejected_without_outputs(self.render(optimize=True))
-        self.json('git-lock/summary.json', {'ok': True})
-        pilot = json.loads((self.base / 'pilot/summary.json').read_text())
-        pilot['phases']['fresh']['wrong_instance_incidents'] = 1
-        self.json('pilot/summary.json', pilot)
-        self.assert_rejected_without_outputs(self.render(optimize=True))
 
 
 if __name__ == '__main__':

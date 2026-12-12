@@ -10,8 +10,10 @@ Usage:
   python3 eval/harness/pilot.py --stack target/release/stack [--projects 3] [--rounds 2]
       [--phases fresh,cached] [--out eval/results/pilot-<run id>]
 
-Needs mise and jq-free Python 3.9+. HOME/XDG are isolated in a short /tmp directory, so the
-fresh phase downloads every tool; the cached phase reuses those installs in new projects.
+Needs Python 3.9+ (no jq). Stack 0.1.x also needs mise on PATH; without it, metadata records
+mise_version as null and the Pitchfork supervisor stop is skipped. HOME/XDG are isolated in a
+short /tmp directory, so the fresh phase downloads every tool; the cached phase reuses those
+installs in new projects.
 Raw events and logs go to a NEW output directory; existing results are never touched.
 """
 import argparse
@@ -33,6 +35,9 @@ import time
 import uuid
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+# `mise run seed` becomes `stack run seed` with the native runtime (post-cutover), not before: a
+# nested `stack run` re-verifies every service under its own grant, adding a failure condition to
+# the measured task.
 TASK = "set -e; uv sync -q; uv run pytest -q; mise run seed; acme"
 
 
@@ -62,6 +67,9 @@ def isolated_env(work, inherited=None):
                XDG_CACHE_HOME=str(home / ".cache"), XDG_DATA_HOME=str(home / ".local/share"),
                XDG_STATE_HOME=str(home / ".local/state"), STACK_STATE_DIR=str(home / ".local/state/stack"),
                STACK_CACHE_DIR=str(home / ".cache/stack"), PITCHFORK_STATE_DIR=str(work / "pf"),
+               # STACK_DATA_DIR is isolated with the native runtime (post-cutover), not before: on
+               # Stack 0.1.x, $STACK_DATA_DIR/bin holds the managed mise and its mise.first marker,
+               # so redirecting it would change which mise Stack runs.
                # Pitchfork registers projects in its config directory; name it rather than rely on HOME.
                PITCHFORK_CONFIG_DIR=str(home / ".config/pitchfork"),
                MISE_DATA_DIR=str(home / ".local/share/mise"), MISE_CACHE_DIR=str(home / ".cache/mise"),
@@ -70,6 +78,66 @@ def isolated_env(work, inherited=None):
                MISE_SYSTEM_CONFIG_FILE=str(home / ".config/mise/system.toml"),
                MISE_CEILING_PATHS=str(work), MISE_YES="1", NO_COLOR="1")
     return env
+
+
+def tool_version(name, env):
+    """First line of `<name> --version` on the env's PATH, or None when it is absent or fails."""
+    path = shutil.which(name, path=env.get("PATH"))
+    if path is None:
+        return None
+    try:
+        p = subprocess.run([path, "--version"], capture_output=True, text=True, env=env, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if p.returncode != 0 or not p.stdout.strip():
+        return None
+    return p.stdout.splitlines()[0]
+
+
+def stop_supervisor(run, apps):
+    """Stop the Pitchfork supervisor Stack 0.1.x started in the isolated work directory.
+
+    Returns what happened. Only a missing mise binary is a silent skip: there is no supervisor
+    of this run's to stop. Every other failure is recorded as a cleanup error event: a lookup
+    that cannot run, times out or exits non-zero (pitchfork not installed included), a
+    supervisor outside the work directory, or a stop that cannot run, times out or exits
+    non-zero. Events do not change the run's result or exit status.
+    """
+    if not apps:
+        return "no projects"
+    try:
+        # Looked up as the child sees PATH from the project directory, as Stack runs it.
+        found = subprocess.run(["mise", "which", "pitchfork"], cwd=apps[0], env=run.env,
+                               capture_output=True, text=True, timeout=60)
+    except FileNotFoundError:
+        return "skipped: mise not found"
+    except (OSError, subprocess.SubprocessError) as e:
+        run.event(step="cleanup", error=f"mise which pitchfork failed: {e}")
+        return "lookup failed"
+    if found.returncode != 0:
+        first = (found.stderr.strip().splitlines() or [""])[0]
+        run.event(step="cleanup", error=f"mise which pitchfork exited {found.returncode}: {first}")
+        return "lookup failed"
+    if not found.stdout.strip():
+        run.event(step="cleanup", error="mise which pitchfork printed no path")
+        return "lookup failed"
+    supervisor = pathlib.Path(found.stdout.strip()).resolve()
+    try:
+        supervisor.relative_to(run.work)
+    except ValueError:
+        run.event(step="cleanup", error="refused supervisor binary outside isolated work directory")
+        return "refused"
+    try:
+        stopped = subprocess.run([str(supervisor), "supervisor", "stop"],
+                                 env=dict(run.env, PITCHFORK_STATE_DIR=str(run.work / "pf")),
+                                 capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as e:
+        run.event(step="cleanup", error=f"supervisor stop failed: {e}")
+        return "stop failed"
+    if stopped.returncode != 0:
+        run.event(step="cleanup", error=f"supervisor stop failed: exit {stopped.returncode}")
+        return "stop failed"
+    return "stopped"
 
 
 class Run:
@@ -138,7 +206,7 @@ def metadata(run):
         "stack_binary_sha256": hashlib.sha256(binary).hexdigest(),
         "source_commit": cmd("git", "rev-parse", "HEAD", cwd=ROOT),
         "source_dirty": bool(cmd("git", "status", "--porcelain", "--untracked-files=no", cwd=ROOT)),
-        "mise_version": cmd("mise", "--version").splitlines()[0] if cmd("mise", "--version") else None,
+        "mise_version": tool_version("mise", run.env),
         "platform": {"system": platform.system(), "release": platform.release(), "machine": platform.machine(),
                      "python": platform.python_version(), "cpus": os.cpu_count()},
         "isolated_home": str(run.home),
@@ -295,20 +363,7 @@ def main():
     finally:
         for app in (run.work.glob("*/p*")):
             subprocess.run([run.stack, "-C", str(app), "down", "--json"], env=run.env, capture_output=True, timeout=120)
-        apps = sorted(run.work.glob("*/p*"))
-        if apps:
-            found = subprocess.run(["mise", "which", "pitchfork"], cwd=apps[0], env=run.env,
-                                   capture_output=True, text=True, timeout=60)
-            if found.returncode == 0 and found.stdout.strip():
-                supervisor = pathlib.Path(found.stdout.strip()).resolve()
-                try:
-                    supervisor.relative_to(run.work)
-                except ValueError:
-                    run.event(step="cleanup", error="refused supervisor binary outside isolated work directory")
-                else:
-                    subprocess.run([str(supervisor), "supervisor", "stop"],
-                                   env=dict(run.env, PITCHFORK_STATE_DIR=str(run.work / "pf")),
-                                   capture_output=True, timeout=60)
+        stop_supervisor(run, sorted(run.work.glob("*/p*")))
         run.events.close()
 
     phases = {}
