@@ -2212,7 +2212,7 @@ fn a_closed_stderr_does_not_change_a_timed_commands_exit_status() {
 }
 
 /// Run `args` with stdout `out`, returning the exit status and what Stack said on stderr.
-fn json_result_into(fixture: &Fixture, args: &[&str], out: Stdio, pre: Option<fn() -> std::io::Result<()>>) -> (std::process::ExitStatus, String) {
+fn run_into(fixture: &Fixture, args: &[&str], out: Stdio, pre: Option<fn() -> std::io::Result<()>>) -> (std::process::ExitStatus, String) {
     use std::os::unix::process::CommandExt;
     let mut command = fixture.command(args);
     command.stdin(Stdio::null()).stdout(out).stderr(Stdio::piped());
@@ -2226,28 +2226,158 @@ fn json_result_into(fixture: &Fixture, args: &[&str], out: Stdio, pre: Option<fn
     (run.status, said)
 }
 
+fn gone_pipe() -> Stdio {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    writer.into()
+}
+
+fn read_only() -> Stdio {
+    fs::File::open("/dev/null").unwrap().into()
+}
+
+#[test]
+fn text_output_stdout_cannot_take_never_panics() {
+    let fixture = Fixture::new();
+    for args in [
+        &["hook", "direnv"][..], &["completions", "bash"], &["completions", "fish"], &["errors"],
+        &["errors", "--markdown"], &["--json", "errors", "--markdown"], &["ps"], &["status"],
+        &["inspect"], &["snapshot", "list"], &["setup", "--gc-agent", "--print"],
+    ] {
+        let healthy = fixture.ok(args);
+        assert!(!healthy.stdout.is_empty(), "{args:?}");
+        // A reader that stopped early (head, grep -q) is normal.
+        let (status, gone) = run_into(&fixture, args, gone_pipe(), None);
+        assert_eq!(status.code(), Some(0), "{args:?}: {gone}");
+        assert_eq!(gone.as_bytes(), healthy.stderr, "{args:?}");
+        // EBADF is hidden by std's stdout. The text was the whole result.
+        let (status, said) = run_into(&fixture, args, read_only(), None);
+        assert_eq!(status.code(), Some(70), "{args:?}: {said}");
+        assert_eq!(said.matches("error[io]: cannot write to stdout").count(), 1, "{args:?}: {said}");
+    }
+    // Nonblocking backpressure is also a delivery error.
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    let filled = fill(&mut writer);
+    let (status, said) = run_into(&fixture, &["errors"], writer.into(), None);
+    assert_eq!(status.code(), Some(70), "{said}");
+    assert_eq!(said.matches("error[io]: cannot write to stdout").count(), 1);
+    assert_eq!(unread(&reader), filled);
+
+    // Once work was done, losing its summary cannot undo it or change its status.
+    for args in [&["up"][..], &["down"]] {
+        let (status, said) = run_into(&fixture, args, read_only(), None);
+        assert_eq!(status.code(), Some(0), "{args:?}: {said}");
+        assert_eq!(said.matches("error[io]: cannot write to stdout").count(), 1, "{args:?}: {said}");
+        assert_eq!(fixture.index_files(), usize::from(args[0] == "up"));
+    }
+}
+
+#[test]
+fn env_with_a_closed_combined_output_keeps_its_status() {
+    let fixture = Fixture::with_bundle(WEB);
+    let healthy = fixture.ok(&["env"]);
+    assert!(String::from_utf8_lossy(&healthy.stderr).contains("not verified"));
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let status = fixture.command(&["env"]).stdout(writer.try_clone().unwrap()).stderr(writer).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+}
+
+#[test]
+fn clap_output_keeps_clap_colour_choice() {
+    let fixture = Fixture::new();
+    for (force, no_color, styled) in [(None, None, false), (Some("1"), None, true), (Some("0"), None, true), (Some("1"), Some("1"), false)] {
+        for (args, on_stderr) in [(&["--help"][..], false), (&["help", "exec"], false), (&["no-such-command"], true)] {
+            let mut command = fixture.command(args);
+            for name in ["NO_COLOR", "CLICOLOR", "CLICOLOR_FORCE"] {
+                command.env_remove(name);
+            }
+            if let Some(force) = force {
+                command.env("CLICOLOR_FORCE", force);
+            }
+            if let Some(no_color) = no_color {
+                command.env("NO_COLOR", no_color);
+            }
+            let out = command.output().unwrap();
+            let (text, empty) = if on_stderr { (&out.stderr, &out.stdout) } else { (&out.stdout, &out.stderr) };
+            assert_eq!(out.status.code(), Some(if on_stderr { 2 } else { 0 }));
+            assert!(!text.is_empty() && empty.is_empty(), "{args:?}");
+            assert_eq!(text.contains(&0x1b), styled, "force={force:?}, no_color={no_color:?}, {args:?}");
+        }
+    }
+    for args in [&["--help"][..], &["help", "exec"], &["--version"]] {
+        let (status, said) = run_into(&fixture, args, gone_pipe(), None);
+        assert!(status.success() && said.is_empty(), "{args:?}: {said}");
+    }
+}
+
+fn expire_fixture_lease(fixture: &Fixture) {
+    fixture.ok(&["up", "--ttl", "1s"]);
+    let mut session = fixture.session();
+    session["lease"]["renewed_at"] = json!(0);
+    for path in fixture.session_paths() {
+        fs::write(path, session.to_string()).unwrap();
+    }
+}
+
+#[test]
+fn gc_dry_run_warnings_reach_stderr_after_stdout_stops() {
+    let fixture = Fixture::new();
+    expire_fixture_lease(&fixture);
+    let ports = fixture.dir.path().join("state/ports.json");
+    fs::write(&ports, "{not json").unwrap();
+    let healthy = fixture.ok(&["gc", "--dry-run"]);
+    assert!(String::from_utf8_lossy(&healthy.stdout).contains("would stop"));
+    assert!(String::from_utf8_lossy(&healthy.stderr).contains("warning:"));
+    let (status, said) = run_into(&fixture, &["gc", "--dry-run"], gone_pipe(), None);
+    assert_eq!(status.code(), Some(0), "{said}");
+    assert_eq!(said.as_bytes(), healthy.stderr);
+}
+
+#[test]
+fn a_lost_text_summary_does_not_stop_gc_watch_after_one_pass() {
+    let fixture = Fixture::new();
+    expire_fixture_lease(&fixture);
+    let index = index_record(&fixture);
+    let expired = fs::read(&index).unwrap();
+    let (mut reader, writer) = std::io::pipe().unwrap();
+    set_nonblocking(&reader, true);
+    let child = fixture.command(&["gc", "--watch", "--interval", "1s", "--max-passes", "2"])
+        .env_remove("STACK_TIMINGS").stdout(read_only()).stderr(writer).spawn().unwrap();
+    // Install a new candidate only after the first pass has removed the old one and its
+    // summary has failed. The second pass must run without a second write or diagnostic.
+    let mut said = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !take(&mut reader, &mut said) && !said.contains(&b'\n') && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    let removed = !index.exists() && !said.is_empty();
+    let restored = fs::write(&index, expired);
+    let (status, rest) = exit_within(child, Some(&mut reader), Duration::from_secs(15));
+    said.extend(rest);
+    let said = String::from_utf8_lossy(&said);
+    assert!(removed, "the first pass did not run: {said}");
+    restored.unwrap();
+    assert_eq!(status.code(), Some(0), "{said}");
+    assert_eq!(said.matches("error[io]: cannot write to stdout").count(), 1, "{said}");
+    assert!(!index.exists(), "the second pass left a reclaimable session");
+}
+
 #[test]
 fn an_unwritable_json_result_is_never_reported_as_success() {
-    use std::io::Write;
-    use std::os::fd::AsRawFd;
     let fixture = Fixture::new();
-    let closed = || {
-        let (reader, writer) = std::io::pipe().unwrap();
-        drop(reader);
-        Stdio::from(writer)
-    };
     // A call that otherwise succeeded exits 70 and says why on stderr.
     for args in [&["--json", "errors"][..], &["--json", "exec", "--", "true"]] {
-        let (status, said) = json_result_into(&fixture, args, closed(), None);
+        let (status, said) = run_into(&fixture, args, gone_pipe(), None);
         assert_eq!(status.code(), Some(70), "{args:?}: {said}");
         assert!(said.contains("cannot write the JSON result to stdout"), "{args:?}: {said}");
     }
     // A call that already failed keeps its own code: the command's, or the timeout's.
-    let (status, said) = json_result_into(&fixture, &["--json", "exec", "--", "sh", "-c", "exit 7"], closed(), None);
+    let (status, said) = run_into(&fixture, &["--json", "exec", "--", "sh", "-c", "exit 7"], gone_pipe(), None);
     assert_eq!(status.code(), Some(7), "{said}");
-    let (status, said) = json_result_into(&fixture, &["--json", "exec", "--timeout", "1s", "--", "sleep", "5"], closed(), None);
+    let (status, said) = run_into(&fixture, &["--json", "exec", "--timeout", "1s", "--", "sleep", "5"], gone_pipe(), None);
     assert_eq!(status.code(), Some(124), "{said}");
-    let (status, said) = json_result_into(&fixture, &["--json", "exec", "--timeout", "0s", "--", "true"], closed(), None);
+    let (status, said) = run_into(&fixture, &["--json", "exec", "--timeout", "0s", "--", "true"], gone_pipe(), None);
     assert_eq!(status.code(), Some(124), "{said}");
 
     // A file that takes only part of the result: a short write, not success.
@@ -2268,17 +2398,15 @@ fn an_unwritable_json_result_is_never_reported_as_success() {
         }
         Ok(())
     };
-    let (status, said) = json_result_into(&fixture, &["--json", "errors"], Stdio::from(fs::File::create(&file).unwrap()), Some(limited));
+    let (status, said) = run_into(&fixture, &["--json", "errors"], Stdio::from(fs::File::create(&file).unwrap()), Some(limited));
     assert_eq!(status.code(), Some(70), "{said}");
     assert!(said.contains("cannot write the JSON result to stdout"), "{said}");
     assert_eq!(fs::metadata(&file).unwrap().len(), 64, "the fragment the limit let through");
 
     // A full pipe that will not wait for its reader (non-blocking): nothing written, not success.
     let (_reader, mut writer) = std::io::pipe().unwrap();
-    // SAFETY: fcntl on a descriptor this test owns.
-    unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETFL, libc::fcntl(writer.as_raw_fd(), libc::F_GETFL) | libc::O_NONBLOCK) };
-    while writer.write(&[b'x'; 4096]).is_ok() {}
-    let (status, said) = json_result_into(&fixture, &["--json", "exec", "--", "true"], Stdio::from(writer), None);
+    fill(&mut writer);
+    let (status, said) = run_into(&fixture, &["--json", "exec", "--", "true"], Stdio::from(writer), None);
     assert_eq!(status.code(), Some(70), "{said}");
     assert!(said.contains("cannot write the JSON result to stdout"), "{said}");
 }
@@ -2329,7 +2457,7 @@ fn a_json_result_stdout_cannot_take_is_never_reported_as_success_by_any_command(
         let (code, result) = one_json_object(&fixture, &args);
         assert_eq!((code, &result["ok"]), (Some(0), &json!(true)), "{args:?}: {result}");
         // Open, but for reading only: every write fails with EBADF, which std's stdout hides.
-        let (status, said) = json_result_into(&fixture, &args, Stdio::from(fs::File::open(&sentinel).unwrap()), None);
+        let (status, said) = run_into(&fixture, &args, Stdio::from(fs::File::open(&sentinel).unwrap()), None);
         assert_eq!(status.code(), Some(70), "{args:?}: {said}");
         assert!(said.contains("cannot write the JSON result to stdout"), "{args:?}: {said}");
         assert_eq!(fs::read_to_string(&sentinel).unwrap(), "sentinel\n", "{args:?}");
@@ -2337,7 +2465,7 @@ fn a_json_result_stdout_cannot_take_is_never_reported_as_success_by_any_command(
     // A call that failed anyway keeps its own code.
     for (command, code) in [(&["exec", "--", "sh", "-c", "exit 7"][..], 7), (&["exec", "--timeout", "0s", "--", "true"], 124), (&["run", "missing"], 70), (&["status", "--nope"], 2)] {
         let args = [&["--json"][..], command].concat();
-        let (status, said) = json_result_into(&fixture, &args, Stdio::from(fs::File::open(&sentinel).unwrap()), None);
+        let (status, said) = run_into(&fixture, &args, Stdio::from(fs::File::open(&sentinel).unwrap()), None);
         assert_eq!(status.code(), Some(code), "{args:?}: {said}");
         assert!(said.contains("cannot write the JSON result to stdout"), "{args:?}: {said}");
     }

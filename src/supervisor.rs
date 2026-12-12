@@ -3546,8 +3546,9 @@ fn warm_template(p: &Server, pinned: Option<&str>, templates: Option<&Path>, bud
     let marker = crate::pgtemplate::stopped().map_or(marker, Err);
     match marker.and_then(|marker| crate::pgtemplate::warm(templates, &marker, &env)) {
         Ok(warmed) => {
-            println!("{}", serde_json::to_string(&warmed).expect("the outcome serializes"));
-            0
+            // This is a private one-line reply to the installer, never human output.
+            let line = serde_json::to_string(&warmed).expect("the outcome serializes") + "\n";
+            i32::from(crate::out::write_fd(libc::STDOUT_FILENO, line.as_bytes()).is_err())
         }
         Err(e) => {
             crate::diagnostic!("stack: {e}");

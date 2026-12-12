@@ -307,15 +307,15 @@ pub fn fetch(ctx: &Ctx, q: &Query) -> Result<Logs> {
 /// Lines for people, prefixed with the service when several are shown. Fails when stdout
 /// does, such as a pipe whose reader is gone.
 pub fn print_lines(service: &str, width: Option<usize>, lines: &[String]) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut out = std::io::stdout().lock();
-    for line in lines {
-        match width {
-            Some(w) => writeln!(out, "{service:<w$} | {line}")?,
-            None => writeln!(out, "{line}")?,
+    crate::out::with_stdout(|out| {
+        for line in lines {
+            match width {
+                Some(w) => writeln!(out, "{service:<w$} | {line}")?,
+                None => writeln!(out, "{line}")?,
+            }
         }
-    }
-    out.flush()
+        out.flush()
+    })
 }
 
 /// Lines of `cur` written after the ones `prev` ended with. Both are windows of one output, and
@@ -349,8 +349,11 @@ pub fn follow(ctx: &Ctx, q: &Query, interval: Duration) -> Result<()> {
     // Where each service's log was read to.
     let mut pos: IndexMap<String, LogPos> = IndexMap::new();
     let mut from = crate::state::now();
-    for name in &names {
-        let report = match session::logs_since(ctx, name, MAX_LINES, q.since_start, q.since()) {
+    for (index, name) in names.iter().enumerate() {
+        // Validate the whole selection on the first compile. If stdout then fails, stop
+        // immediately without opening the remaining services' logs.
+        let check = if index == 0 { &names[1..] } else { &[] };
+        let report = match session::logs_since_checked(ctx, name, MAX_LINES, q.since_start, q.since(), check) {
             Ok(r) => Some(r),
             Err(e) if e.code == "logs_failed" && names.len() > 1 => {
                 crate::diagnostic!("# {name}: {}", e.message);

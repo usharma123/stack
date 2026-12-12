@@ -3241,6 +3241,11 @@ pub fn service_names(ctx: &Ctx) -> Result<Vec<String>> {
 /// recorded start on, at the precision of the supervisor's timestamps; with `since` (Unix
 /// seconds), only output written at or after it.
 pub fn logs_since(ctx: &Ctx, service: &str, tail: usize, since_start: bool, since: Option<u64>) -> Result<LogsReport> {
+    logs_since_checked(ctx, service, tail, since_start, since, &[])
+}
+
+/// Validate additional service names against this same manifest before reading the log.
+pub(crate) fn logs_since_checked(ctx: &Ctx, service: &str, tail: usize, since_start: bool, since: Option<u64>, check: &[String]) -> Result<LogsReport> {
     let (session, started_ms) = {
         let _guard = project_lock(&ctx.state, &ctx.root)?;
         let session = load(ctx)?;
@@ -3252,8 +3257,10 @@ pub fn logs_since(ctx: &Ctx, service: &str, tail: usize, since_start: bool, sinc
         return Err(retired_supervisor(ctx, session));
     }
     let report = ctx.compile_locked(false)?;
-    if !report.stack.services.contains_key(service) {
-        return Err(unknown_service(&report, service));
+    for name in std::iter::once(service).chain(check.iter().map(String::as_str)) {
+        if !report.stack.services.contains_key(name) {
+            return Err(unknown_service(&report, name));
+        }
     }
     let started_at = started_ms.map(|ms| ms / 1000);
     let dir = supervisor_dir(ctx);

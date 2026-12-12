@@ -234,6 +234,131 @@ fn lifecycle_progress_stays_off_pipes() {
 
 const TWO: &str = "[bundle]\nname='test'\n[services.web]\nrun='true'\n[services.worker]\nrun='true'\n";
 
+/// Receive the same text as on a pipe, with a send buffer too small for a single
+/// write of the whole script, log line or skill. Drain through the child's exit.
+pub(super) fn assert_datagrams(mut command: Command, expected: &[u8]) {
+    use std::os::fd::{AsRawFd, OwnedFd};
+    use std::os::unix::net::UnixDatagram;
+    use std::time::{Duration, Instant};
+
+    let (reader, writer) = UnixDatagram::pair().unwrap();
+    for (socket, option, size) in [(&writer, libc::SO_SNDBUF, 16_000i32), (&reader, libc::SO_RCVBUF, 1 << 20)] {
+        // SAFETY: the option takes a single int and both sockets belong to this test.
+        let rc = unsafe { libc::setsockopt(socket.as_raw_fd(), libc::SOL_SOCKET, option, std::ptr::addr_of!(size).cast(), size_of_val(&size) as _) };
+        assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+    }
+    reader.set_nonblocking(true).unwrap();
+    let mut child = command.stdout(OwnedFd::from(writer)).stderr(Stdio::piped()).spawn().unwrap();
+    drop(command);
+    let start = Instant::now();
+    let mut received = Vec::new();
+    let mut packet = vec![0; 128 * 1024];
+    loop {
+        let exited = child.try_wait().unwrap().is_some();
+        while let Ok(n) = reader.recv(&mut packet) {
+            if n == 0 || received.len() + n > expected.len() {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("unexpected {n}-byte datagram after {} bytes", received.len());
+            }
+            received.extend_from_slice(&packet[..n]);
+        }
+        if exited {
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(15) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("sender stalled after {} bytes", received.len());
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{:?}: {}", output.status, String::from_utf8_lossy(&output.stderr));
+    assert_eq!(received.len(), expected.len());
+    assert!(received == expected, "datagram contents differed from pipe output");
+}
+
+#[test]
+fn fleet_logs_return_the_first_real_write_error_and_keep_later_diagnostics() {
+    let fixture = Fixture::new(TWO);
+    fixture.logs("web", "one\ntwo\n");
+    let output = fixture.sandbox.command_of(std::env::current_exe().unwrap(), &[
+        "--exact", "cli_dx::print_fleet_logs_child", "--ignored", "--test-threads=1", "--nocapture",
+    ]).env("STACK_TEST_FLEET_OUTPUT", fixture.app()).stdout(fs::File::open("/dev/null").unwrap()).output().unwrap();
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{said}");
+    assert_eq!(said.matches("error[io]").count(), 1, "{said}");
+    assert!(said.contains("later diagnostic"), "{said}");
+}
+
+#[test]
+#[ignore = "run by fleet_logs_return_the_first_real_write_error_and_keep_later_diagnostics with isolated stdout"]
+fn print_fleet_logs_child() {
+    use stack::fleet::{print_fleet_logs, FleetLogsEntry, FleetLogsReport, Target};
+    let Some(path) = std::env::var_os("STACK_TEST_FLEET_OUTPUT").map(PathBuf::from) else { return };
+    let ctx = stack::project::Ctx::new(path.clone());
+    let query = stack::logs::Query { services: vec!["web".into()], tail: 10, ..Default::default() };
+    let logs = stack::logs::fetch(&ctx, &query).unwrap();
+    let checkout = Target { path, branch: None, labels: Default::default(), session_id: None };
+    let report = FleetLogsReport { checkouts: vec![
+        FleetLogsEntry { checkout: checkout.clone(), logs: Some(logs), error: None },
+        FleetLogsEntry { checkout, logs: None, error: Some(stack::error::StackError::new("logs_failed", "later diagnostic")) },
+    ] };
+    assert_eq!(print_fleet_logs(&report).unwrap_err().raw_os_error(), Some(libc::EBADF));
+}
+
+#[test]
+fn completions_and_long_log_lines_reach_a_datagram_socket_whole() {
+    let fixture = Fixture::new(TWO);
+    fixture.logs("web", &"x".repeat(48_000));
+    for args in [["completions", "bash"], ["logs", "web"]] {
+        let expected = fixture.ok(&args).stdout;
+        assert!(expected.len() > 32_000);
+        assert_datagrams(fixture.command_in(&fixture.app(), &args), &expected);
+    }
+}
+
+#[test]
+fn follow_checks_all_names_but_reads_no_more_logs_after_losing_stdout() {
+    use std::time::{Duration, Instant};
+
+    let fixture = Fixture::new(TWO);
+    fixture.logs("web", "one\n");
+    // Reading worker's absent log would warn. An unknown name must still be rejected.
+    for name in ["worker", "nope"] {
+        for closed in [true, false] {
+            let out = if closed {
+                let (reader, writer) = std::io::pipe().unwrap();
+                drop(reader);
+                Stdio::from(writer)
+            } else {
+                Stdio::from(fs::File::open("/dev/null").unwrap())
+            };
+            let mut child = fixture.command_in(&fixture.app(), &["logs", "--follow", "web", name])
+                .stdout(out).stderr(Stdio::piped()).spawn().unwrap();
+            let start = Instant::now();
+            while child.try_wait().unwrap().is_none() {
+                if start.elapsed() > Duration::from_secs(10) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("logs --follow continued past a failed write");
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let output = child.wait_with_output().unwrap();
+            let said = String::from_utf8_lossy(&output.stderr);
+            let unknown = name == "nope";
+            assert_eq!(output.status.code(), Some(if unknown || !closed { 70 } else { 0 }), "{said}");
+            assert_eq!(said.contains("error[unknown_service]"), unknown, "{said}");
+            assert!(!said.contains("# worker:"), "{said}");
+            if !unknown {
+                assert_eq!(said.matches("error[io]").count(), usize::from(!closed), "{said}");
+            }
+        }
+    }
+}
+
 #[test]
 fn logs_of_every_service_are_prefixed_filtered_and_split_per_service() {
     let fixture = Fixture::new(TWO);

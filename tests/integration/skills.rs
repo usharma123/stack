@@ -314,6 +314,18 @@ fn mcp_lists_and_returns_skills_but_never_the_providers() {
 }
 
 #[test]
+fn long_skill_text_and_its_final_unterminated_fragment_reach_datagram_stdout() {
+    let f = Fixture::on(PROJECT);
+    let entry = f.skill("fnox", "1.39.0", "fnox").join("SKILL.md");
+    f.unseal(&entry);
+    let text = format!("# fnox\n{}\nlast fragment", "λ".repeat(24_000));
+    fs::write(&entry, &text).unwrap();
+    let args = ["skill", "fnox"];
+    assert!(f.ok(&args).stdout == text.as_bytes());
+    crate::cli_dx::assert_datagrams(f.command(&args), text.as_bytes());
+}
+
+#[test]
 fn the_cli_prints_the_same_skill_stack_skill_returns() {
     let f = Fixture::on(PROJECT);
     let out = f.ok(&["skill", "mbx", "--name", "mbx-advanced"]);
