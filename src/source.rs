@@ -64,7 +64,7 @@ impl Source {
             for pair in query.split('&').filter(|p| !p.is_empty()) {
                 let (key, raw) = pair.split_once('=').unwrap_or((pair, ""));
                 // Decoded once, after splitting, so `%26` and `%3D` can name a literal `&` or `=`.
-                let value = String::from_utf8(crate::session::percent_decode(raw)).map_err(|_| {
+                let value = percent_encoding::percent_decode_str(raw).decode_utf8().map_err(|_| {
                     StackError::new("source_invalid", format!("'{spec}': {key} is not valid UTF-8 once decoded"))
                 })?;
                 let slot = match key {
@@ -78,7 +78,7 @@ impl Source {
                         .hint("git sources accept only ?ref=<ref> and &dir=<subdirectory>"));
                     }
                 };
-                if slot.replace(value).is_some() {
+                if slot.replace(value.into_owned()).is_some() {
                     return Err(StackError::new(
                         "source_invalid",
                         format!("'{spec}' sets '{key}' more than once"),
@@ -436,6 +436,15 @@ mod tests {
             assert_eq!(git(spec).unwrap_err().code, "source_invalid", "{spec}");
         }
         assert_eq!(git("git+https://h/r?dir=x").unwrap_err().code, "ref_required");
+    }
+
+    #[test]
+    fn a_plus_is_not_a_hex_digit_in_a_git_reference_escape() {
+        let Source::Git { reference, dir, .. } = git("git+https://h/r?ref=feat%+1&dir=src/%+f").unwrap() else {
+            panic!("not git");
+        };
+        assert_eq!(reference, "feat%+1");
+        assert_eq!(dir.unwrap(), PathBuf::from("src/%+f"));
     }
 
     #[test]

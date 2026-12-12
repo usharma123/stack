@@ -775,6 +775,7 @@ dependencies = [
  "fs2",
  "indexmap",
  "libc",
+ "percent-encoding",
  "serde",
  "serde_json",
  "sha2",

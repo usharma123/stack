@@ -197,6 +197,9 @@ fn only_urls_the_client_would_connect_to_exactly_are_read() {
         "postgresql://postgres@127.0.0.1:1,127.0.0.1:2/postgres",
         "postgresql://postgres@%2Ftmp/postgres",      // a socket directory
         "postgresql://postgres@127.0.0.1:5432/post%zzgres",
+        "postgresql://postgres@127.0.0.1:5432/post%+1gres",
+        "postgresql://postgres@127.0.0.1:5432/post%",
+        "postgresql://us@er@127.0.0.1:5432/postgres",
         "host=127.0.0.1 port=5432 user=postgres",     // a keyword string
         "postgresql://unverified.stack.invalid:5432/postgres",
         "postgresql://postgres@::1:5432/postgres",    // IPv6 without brackets: psql refuses it
