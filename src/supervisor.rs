@@ -118,14 +118,14 @@ fn exempt_for(dir: &Path) -> crate::commands::Exempt {
 /// change older readers would misread: an added field with a default is not one (every reader
 /// ignores unknown fields), unless ignoring it would do harm, as with [`LEASES_SCHEMA_VERSION`].
 /// Each record is written with the lowest version that reads it right ([`Versioned`]).
-pub const SCHEMA_VERSION: u64 = PROBE_GROUPS_SCHEMA_VERSION;
+pub const SCHEMA_VERSION: u64 = GRANTS_SCHEMA_VERSION;
+
+/// A version 3 supervisor checks probe groups but would launch a service without its grant.
+const GRANTS_SCHEMA_VERSION: u64 = 4;
 
 /// Stack 0.2.0 would ignore unresolved probe groups and overwrite the record
 /// with a confirmed shutdown. Require a new reader until the recheck succeeds.
 const PROBE_GROUPS_SCHEMA_VERSION: u64 = 3;
-
-/// Older supervisors must never start a service while ignoring its required secret grant.
-const GRANTS_SCHEMA_VERSION: u64 = 3;
 
 /// The version of a spec whose services carry store leases ([`ServiceSpec::store_leases`]): a
 /// supervisor of version 1 would ignore them and run the services unleased, so it must refuse

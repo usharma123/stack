@@ -614,7 +614,7 @@ disk references, unused for 14 days, whose lease and lock it can take without wa
   supervisor starts over a `state.json` it may not read only when a directory is in its place;
   any other read error stops it before anything starts. Both records carry
   `schema_version`. Plain records use 1. A spec with store leases needs 2. Service
-  grants require a version 3 spec so older supervisors cannot launch without a grant.
+  grants require a version 4 spec so older supervisors cannot launch without a grant.
   A state with unconfirmed readiness probe groups needs 3 so an older reader cannot
   discard those groups and report a successful shutdown. Clearing the groups restores
   the ordinary state version. Stack reads an unversioned record from 0.1.24 or earlier

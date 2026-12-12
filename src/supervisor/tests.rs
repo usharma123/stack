@@ -330,9 +330,10 @@ fn a_service_grant_requires_a_supervisor_that_understands_it() {
     spec.services["web"].secrets = vec!["API_KEY".into()];
     let bytes = record_bytes(&spec);
     let grant: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(grant["schema_version"], 3);
+    assert_eq!(grant["schema_version"], 4);
     let path = spec_path(dir.path());
-    assert_eq!(check_schema_upto(&path, &grant, 2).unwrap_err().code, "state_invalid");
+    // Version 3 checks unresolved probe groups but ignores service grants.
+    assert_eq!(check_schema_upto(&path, &grant, 3).unwrap_err().code, "state_invalid");
     assert_eq!(parse_record::<Spec>(&path, &bytes).unwrap(), spec);
     let mut command = std::process::Command::new("true");
     let err = grants::receive(&spec.services["web"], &mut command).unwrap_err();

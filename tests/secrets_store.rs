@@ -1435,7 +1435,7 @@ fn a_kept_service_uses_no_new_socket_and_a_dead_supervisor_needs_a_fresh_grant()
     let dir = supervisor::dir(&f.state, &app);
     let spec_bytes = fs::read(dir.join("spec.json")).unwrap();
     let spec: Value = serde_json::from_slice(&spec_bytes).unwrap();
-    assert_eq!(spec["schema_version"], 3);
+    assert_eq!(spec["schema_version"], 4);
     let api = &spec["services"]["api"];
     assert_eq!(api["secrets"], json!(["API_KEY"]));
     assert!(api["env"].get("API_KEY").is_none());
