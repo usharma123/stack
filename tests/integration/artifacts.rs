@@ -10,8 +10,7 @@ use std::path::PathBuf;
 use tempfile::TempDir;
 use toml::{Table, Value};
 
-#[path = "support/native.rs"]
-mod native;
+use crate::native;
 
 struct Sandbox {
     tmp: TempDir,

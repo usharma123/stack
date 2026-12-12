@@ -11,10 +11,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use native::{Runtime, Sandbox};
+use native::Sandbox;
 
-#[path = "support/native.rs"]
-mod native;
+use crate::native;
 
 /// A project using fnox, mbx and jq, with a postgres service, and an `[env]` template that
 /// [`Fixture::write_project`] leaves out (`[env]` is literal text and refuses one).
@@ -71,7 +70,7 @@ impl Fixture {
     /// The sandbox's lock, with each release that ships skills naming its `skills_dir`,
     /// compiled and installed (`[skills]` left out, so nothing is linked yet), then `project` as
     /// it is written; the `db` release is removed again, so one pinned release is not installed.
-    fn on(_: Runtime, project: &str) -> Self {
+    fn on(project: &str) -> Self {
         let sandbox = Sandbox::serving(native_tools());
         let root = sandbox.work().to_path_buf();
         fs::create_dir(root.join("app")).unwrap();
@@ -180,8 +179,9 @@ const EXPECTED: [&str; 5] = [
     "postgres@17.11 not_installed -",
 ];
 
-fn inspect_lists_the_skills_of_exactly_the_locked_releases(runtime: Runtime) {
-    let f = Fixture::on(runtime, PROJECT);
+#[test]
+fn inspect_lists_the_skills_of_exactly_the_locked_releases() {
+    let f = Fixture::on(PROJECT);
     let v = f.json(&["inspect"]);
     let data = &v["data"];
     assert_eq!(statuses(&data["skills"]), EXPECTED, "{data}");
@@ -206,8 +206,9 @@ fn inspect_lists_the_skills_of_exactly_the_locked_releases(runtime: Runtime) {
     assert_eq!(statuses(&f.json(&["compile"])["data"]["skills"]), EXPECTED);
 }
 
-fn an_unlocked_checkout_never_asks_about_whatever_release_is_active(runtime: Runtime) {
-    let f = Fixture::on(runtime, PROJECT);
+#[test]
+fn an_unlocked_checkout_never_asks_about_whatever_release_is_active() {
+    let f = Fixture::on(PROJECT);
     fs::remove_file(f.path("app/stack.lock")).unwrap();
     let v = f.json(&["inspect"]);
     let skills = v["data"]["skills"].as_array().unwrap();
@@ -254,8 +255,9 @@ impl Drop for Mcp {
     }
 }
 
-fn mcp_lists_and_returns_skills_but_never_the_providers(runtime: Runtime) {
-    let f = Fixture::on(runtime, PROJECT);
+#[test]
+fn mcp_lists_and_returns_skills_but_never_the_providers() {
+    let f = Fixture::on(PROJECT);
     let mut mcp = Mcp::start(&f);
     let init = mcp.request("initialize", json!({ "protocolVersion": "2025-06-18" }));
     assert!(init["result"]["instructions"].as_str().unwrap().contains(
@@ -310,8 +312,9 @@ fn mcp_lists_and_returns_skills_but_never_the_providers(runtime: Runtime) {
     assert_eq!(r["error"]["code"], "skill_not_found", "an entrypoint gone before discovery: {r}");
 }
 
-fn the_cli_prints_the_same_skill_stack_skill_returns(runtime: Runtime) {
-    let f = Fixture::on(runtime, PROJECT);
+#[test]
+fn the_cli_prints_the_same_skill_stack_skill_returns() {
+    let f = Fixture::on(PROJECT);
     let out = f.ok(&["skill", "mbx", "--name", "mbx-advanced"]);
     assert_eq!(String::from_utf8_lossy(&out.stdout), "# mbx-advanced 1.22.0\nDocumentation only. SENTINEL-DOC\n");
     assert!(String::from_utf8_lossy(&out.stderr).starts_with("# mbx 1.22.0 skill mbx-advanced ("), "{}", String::from_utf8_lossy(&out.stderr));
@@ -339,8 +342,9 @@ fn step<'a>(report: &'a Value, name: &str) -> &'a Value {
     report["data"]["steps"].as_array().unwrap_or_else(|| panic!("no steps: {report}")).iter().find(|s| s["step"] == name).unwrap_or_else(|| panic!("no {name} step: {report}"))
 }
 
-fn install_links_available_skills_into_the_configured_directory(runtime: Runtime) {
-    let f = Fixture::on(runtime, SYNC_PROJECT);
+#[test]
+fn install_links_available_skills_into_the_configured_directory() {
+    let f = Fixture::on(SYNC_PROJECT);
     let v = f.json(&["install"]);
     let skills = step(&v, "skills");
     assert_eq!(skills["status"], "ok", "{v}");
@@ -362,8 +366,9 @@ fn install_links_available_skills_into_the_configured_directory(runtime: Runtime
     assert!(dir.join("mbx").is_dir());
 }
 
-fn skill_links_and_their_registry_are_excluded_from_git_but_a_users_own_skills_are_not(runtime: Runtime) {
-    let f = Fixture::on(runtime, SYNC_PROJECT);
+#[test]
+fn skill_links_and_their_registry_are_excluded_from_git_but_a_users_own_skills_are_not() {
+    let f = Fixture::on(SYNC_PROJECT);
     let git = |args: &[&str]| {
         let out = Command::new("git").arg("-C").arg(f.path("app")).args(args).output().unwrap();
         assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
@@ -405,8 +410,9 @@ fn untracked_in(dir: &Path, under: &str) -> Vec<String> {
     git_in(dir, &["status", "--porcelain", "--untracked-files=all"]).lines().filter_map(|l| l.strip_prefix("?? ")).filter(|p| p.starts_with(under)).map(String::from).collect()
 }
 
-fn a_link_made_in_one_checkout_never_hides_the_same_path_in_another(runtime: Runtime) {
-    let f = Fixture::on(runtime, SYNC_PROJECT);
+#[test]
+fn a_link_made_in_one_checkout_never_hides_the_same_path_in_another() {
+    let f = Fixture::on(SYNC_PROJECT);
     let app = f.path("app");
     git_in(&app, &["init", "-q"]);
     // An earlier release's block in the shared exclude, naming this link for checkout A.
@@ -437,7 +443,7 @@ fn a_link_made_in_one_checkout_never_hides_the_same_path_in_another(runtime: Run
 
 #[test]
 fn a_skills_dir_linked_into_another_checkout_leaves_that_checkouts_files_alone() {
-    let f = Fixture::on(Runtime::Native, SYNC_PROJECT);
+    let f = Fixture::on(SYNC_PROJECT);
     let app = f.path("app");
     git_in(&app, &["init", "-q"]);
     f.json(&["install"]);
@@ -458,8 +464,9 @@ fn a_skills_dir_linked_into_another_checkout_leaves_that_checkouts_files_alone()
     assert_eq!(untracked_in(&app, ".claude/"), Vec::<String>::new());
 }
 
-fn an_unreadable_skills_registry_keeps_stacks_ignore_file_as_it_is(runtime: Runtime) {
-    let f = Fixture::on(runtime, SYNC_PROJECT);
+#[test]
+fn an_unreadable_skills_registry_keeps_stacks_ignore_file_as_it_is() {
+    let f = Fixture::on(SYNC_PROJECT);
     let app = f.path("app");
     git_in(&app, &["init", "-q"]);
     f.json(&["install"]);
@@ -482,8 +489,9 @@ fn an_unreadable_skills_registry_keeps_stacks_ignore_file_as_it_is(runtime: Runt
     }
 }
 
-fn a_compile_stops_ignoring_a_generated_link_the_user_replaced(runtime: Runtime) {
-    let f = Fixture::on(runtime, SYNC_PROJECT);
+#[test]
+fn a_compile_stops_ignoring_a_generated_link_the_user_replaced() {
+    let f = Fixture::on(SYNC_PROJECT);
     let app = f.path("app");
     git_in(&app, &["init", "-q"]);
     f.json(&["install"]);
@@ -512,9 +520,10 @@ fn a_compile_stops_ignoring_a_generated_link_the_user_replaced(runtime: Runtime)
     assert!(!ignore.contains("/fnox"), "{ignore}");
 }
 
-fn a_skills_dir_written_with_dot_or_doubled_separators_is_ignored_where_the_links_are(runtime: Runtime) {
+#[test]
+fn a_skills_dir_written_with_dot_or_doubled_separators_is_ignored_where_the_links_are() {
     for dir in ["./.claude/skills", ".claude//skills/", "./.claude/./skills"] {
-        let f = Fixture::on(runtime, &SYNC_PROJECT.replace("dir = \".claude/skills\"", &format!("dir = {dir:?}")));
+        let f = Fixture::on(&SYNC_PROJECT.replace("dir = \".claude/skills\"", &format!("dir = {dir:?}")));
         let app = f.path("app");
         git_in(&app, &["init", "-q"]);
         f.json(&["install"]);
@@ -523,11 +532,12 @@ fn a_skills_dir_written_with_dot_or_doubled_separators_is_ignored_where_the_link
     }
 }
 
-fn skills_are_never_linked_into_stack_or_git_under_another_spelling(runtime: Runtime) {
+#[test]
+fn skills_are_never_linked_into_stack_or_git_under_another_spelling() {
     for (alias, reserved) in [(".Stack", ".stack"), (".GIT", ".git")] {
         // Whether the reserved directory came first or not.
         for existing in [false, true] {
-            let f = Fixture::on(runtime, &SYNC_PROJECT.replace("dir = \".claude/skills\"", &format!("dir = \"{alias}/skills\"")));
+            let f = Fixture::on(&SYNC_PROJECT.replace("dir = \".claude/skills\"", &format!("dir = \"{alias}/skills\"")));
             let app = f.path("app");
             fs::create_dir(app.join("Probe")).unwrap();
             let ignores_case = app.join("probe").exists();
@@ -552,9 +562,10 @@ fn skills_are_never_linked_into_stack_or_git_under_another_spelling(runtime: Run
     }
 }
 
-fn up_succeeds_with_a_warning_when_skills_cannot_be_linked(runtime: Runtime) {
+#[test]
+fn up_succeeds_with_a_warning_when_skills_cannot_be_linked() {
     let project = "[tools]\nfnox = \"1.39\"\n\n[skills]\ndir = \"agents/skills\"\n";
-    let f = Fixture::on(runtime, project);
+    let f = Fixture::on(project);
     // A malformed ownership record: nothing linked, nothing removed, the record untouched.
     fs::create_dir_all(f.path("app/agents/skills")).unwrap();
     fs::write(f.path("app/agents/skills/.stack-skills.json"), "{ not json").unwrap();
@@ -573,8 +584,9 @@ fn up_succeeds_with_a_warning_when_skills_cannot_be_linked(runtime: Runtime) {
     assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
 }
 
-fn skills_dir_is_project_only_and_must_stay_inside_the_project(runtime: Runtime) {
-    let f = Fixture::on(runtime, "[tools]\njq = \"1.7.1\"\n");
+#[test]
+fn skills_dir_is_project_only_and_must_stay_inside_the_project() {
+    let f = Fixture::on("[tools]\njq = \"1.7.1\"\n");
     for bad in ["/tmp/skills", "../skills", "a/../../b", ".stack/skills"] {
         f.write_project(&f.path("app"), &format!("[tools]\njq = \"1.7.1\"\n[skills]\ndir = {bad:?}\n"));
         let v = f.json(&["compile"]);
@@ -595,7 +607,7 @@ fn names(list: &Value) -> Vec<&str> {
 #[test]
 fn repeated_installs_keep_stacks_links_until_discovery_settles_then_prune() {
     let project = "[tools]\nfnox = \"1.39\"\nmbx = \"1.22.0\"\n\n[skills]\ndir = \".claude/skills\"\n";
-    let f = Fixture::on(Runtime::Native, project);
+    let f = Fixture::on(project);
     let v = f.json(&["install"]);
     assert_eq!(names(&step(&v, "skills")["detail"]["linked"]), ["fnox", "mbx", "mbx-advanced"], "{v}");
     let dir = f.path("app/.claude/skills");
@@ -624,20 +636,4 @@ fn repeated_installs_keep_stacks_links_until_discovery_settles_then_prune() {
     assert_eq!(links().keys().collect::<Vec<_>>(), ["fnox"]);
     let registry: Value = serde_json::from_slice(&fs::read(dir.join(".stack-skills.json")).unwrap()).unwrap();
     assert_eq!(registry["links"].as_object().unwrap().keys().collect::<Vec<_>>(), ["fnox"]);
-}
-
-both_runtimes! {
-    inspect_lists_the_skills_of_exactly_the_locked_releases,
-    an_unlocked_checkout_never_asks_about_whatever_release_is_active,
-    mcp_lists_and_returns_skills_but_never_the_providers,
-    the_cli_prints_the_same_skill_stack_skill_returns,
-    install_links_available_skills_into_the_configured_directory,
-    skill_links_and_their_registry_are_excluded_from_git_but_a_users_own_skills_are_not,
-    a_link_made_in_one_checkout_never_hides_the_same_path_in_another,
-    an_unreadable_skills_registry_keeps_stacks_ignore_file_as_it_is,
-    a_compile_stops_ignoring_a_generated_link_the_user_replaced,
-    a_skills_dir_written_with_dot_or_doubled_separators_is_ignored_where_the_links_are,
-    skills_are_never_linked_into_stack_or_git_under_another_spelling,
-    up_succeeds_with_a_warning_when_skills_cannot_be_linked,
-    skills_dir_is_project_only_and_must_stay_inside_the_project,
 }

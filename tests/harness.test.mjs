@@ -1,12 +1,23 @@
-import { test } from 'node:test';
+import { describe, test as nodeTest } from 'node:test';
 import assert from 'node:assert/strict';
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
+import { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { run } from './support/run.mjs';
 
 // Stack's own state overrides, which an isolated run must never inherit.
 const overrides = ['STACK_STATE_DIR', 'STACK_CACHE_DIR'];
+
+// Most of these tests wait on grace periods and stalled children rather than compute, and each
+// keeps its own scratch directories and processes, so they are declared here and run four at a
+// time at the end of the file.
+const tests = [];
+const test = (...args) => tests.push(args);
+// A test that asserts a bound of 10 seconds or less on its own elapsed time runs after the
+// others, one at a time, so a busy runner cannot spend its bound for it.
+const alone = [];
+test.alone = (...args) => alone.push(args);
 
 test('pilot discards inherited Stack state and isolates HOME', () => {
   execFileSync('python3', ['-c', `
@@ -21,7 +32,7 @@ for key in ${JSON.stringify(overrides)}:
 `]);
 });
 
-test('native runner passes Stack only the variables it names, before any Stack invocation', () => {
+test('native runner passes Stack only the variables it names, before any Stack invocation', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'stack-harness-'));
   let work;
   try {
@@ -31,7 +42,7 @@ test('native runner passes Stack only the variables it names, before any Stack i
     // Capture only test-related paths, never credentials from the inherited environment.
     writeFileSync(path.join(dir, 'stack'), `#!/usr/bin/env python3\nimport os,json\njson.dump({k:os.environ.get(k) for k in ${JSON.stringify(keys)}},open(${JSON.stringify(capture)},'w'))\nprint('stack fixture')\n`, { mode: 0o755 });
     writeFileSync(path.join(dir, 'jq'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
-    const result = spawnSync('bash', ['tests/e2e/native.sh', path.join(dir, 'stack'), '__isolation_probe_missing'], {
+    const result = await run('bash', ['tests/e2e/native.sh', path.join(dir, 'stack'), '__isolation_probe_missing'], {
       encoding: 'utf8', env: { ...process.env, ...Object.fromEntries([...isolated, 'CALLER_TOOL_STATE_DIR'].map(k => [k, '/sentinel'])),
         LANG: 'C', STACK_E2E_KEEP_THIS: 'kept', PATH: `${dir}:${process.env.PATH}` }
     });
@@ -78,7 +89,7 @@ const stalledClient = (file) => `bash -c 'trap "" TERM; echo $$ $(ps -o lstart= 
 
 // Run BODY in bash after sourcing assert.sh, with a `diagnose` that prints DIAGNOSIS.
 function probeIn(env, body) {
-  return spawnSync('bash', ['-c', `source "$STACK_E2E_ASSERT"; diagnose() { echo DIAGNOSIS; }; ${body}`],
+  return run('bash', ['-c', `source "$STACK_E2E_ASSERT"; diagnose() { echo DIAGNOSIS; }; ${body}`],
     { encoding: 'utf8', env, timeout: 30000 });
 }
 
@@ -90,37 +101,37 @@ async function appeared(file, ms = 10000) {
   throw new Error(`${file} never appeared`);
 }
 
-test('within and eventually stop a stalled client, show the diagnosis and fail within their bound', () => {
+test.alone('within and eventually stop a stalled client, show the diagnosis and fail within their bound', async () => {
   const { dir, env } = e2eFixture('exit 0');
   try {
     const pids = path.join(dir, 'stalled.pids');
     const stalled = stalledClient(pids);
     const probe = (body) => probeIn(env, body);
     const started = Date.now();
-    let result = probe(`within 1 ${stalled} </dev/null; echo unreachable`);
+    let result = await probe(`within 1 ${stalled} </dev/null; echo unreachable`);
     assert.equal(result.status, 1, result.stderr);
     assert.match(result.stderr, /DIAGNOSIS[\s\S]*FAIL: still running after 1s, stopped: bash -c/);
     assert.doesNotMatch(result.stdout, /unreachable/);
     assert.ok(Date.now() - started < 10000, 'within outlived its bound');
     assert.ok(allGone(pids), 'the stalled client survived');
 
-    result = probe(`eventually 1 'the file appeared' test -e ${path.join(dir, 'never')}`);
+    result = await probe(`eventually 1 'the file appeared' test -e ${path.join(dir, 'never')}`);
     assert.equal(result.status, 1);
     assert.match(result.stderr, /DIAGNOSIS[\s\S]*FAIL: the file appeared \(not within 1s\)/);
 
     // Within its bound a command keeps its input, output and status.
-    result = probe(`out=$(echo in | within 5 cat); [[ $out == in ]] || exit 9; within 5 sh -c 'exit 3' || echo "status $?"`);
+    result = await probe(`out=$(echo in | within 5 cat); [[ $out == in ]] || exit 9; within 5 sh -c 'exit 3' || echo "status $?"`);
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stdout, 'status 3\n');
 
     // A refusal run under `within` is checked quietly: no ERR-trap report from its failing return.
-    result = probe(`expect_error usage within 5 sh -c 'echo "{\\"ok\\":false,\\"error\\":{\\"code\\":\\"usage\\"}}"; exit 2'`);
+    result = await probe(`expect_error usage within 5 sh -c 'echo "{\\"ok\\":false,\\"error\\":{\\"code\\":\\"usage\\"}}"; exit 2'`);
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stderr, '');
 
     // Whatever way a scenario ends, what it tracked is stopped, and its exit status kept.
     const tracked = path.join(dir, 'tracked.pids');
-    result = probe(`${stalledClient(tracked)} & track $!; track_pids ${tracked}; sleep 0.5; exit 7`);
+    result = await probe(`${stalledClient(tracked)} & track $!; track_pids ${tracked}; sleep 0.5; exit 7`);
     assert.equal(result.status, 7);
     assert.ok(allGone(tracked), 'a tracked process outlived the scenario');
   } finally {
@@ -128,12 +139,12 @@ test('within and eventually stop a stalled client, show the diagnosis and fail w
   }
 });
 
-test('scenario 15 stops an MCP server that never finishes after its input ends, and reports it', () => {
+test('scenario 15 stops an MCP server that never finishes after its input ends, and reports it', async () => {
   // compile and install succeed; mcp ignores its input's end and TERM.
   const { dir, env } = e2eFixture(`case "$1" in mcp) trap '' TERM; echo $$ >>"$STACK_E2E_TMP/fake.pids"; while :; do sleep 0.2; done ;; esac`);
   try {
     const started = Date.now();
-    const result = spawnSync('bash', ['tests/e2e/15-mcp-eof.sh'], { encoding: 'utf8', env: { ...env, STACK_E2E_MCP_SECONDS: '2' }, timeout: 60000 });
+    const result = await run('bash', ['tests/e2e/15-mcp-eof.sh'], { encoding: 'utf8', env: { ...env, STACK_E2E_MCP_SECONDS: '2' }, timeout: 60000 });
     assert.equal(result.status, 1, result.stderr);
     assert.match(result.stderr, /--- .*mcp-order[\s\S]*FAIL: still running after 2s, stopped: stack mcp/);
     assert.ok(Date.now() - started < 30000, 'the scenario outlived its bound');
@@ -143,7 +154,7 @@ test('scenario 15 stops an MCP server that never finishes after its input ends, 
   }
 });
 
-test('scenario 14 stops a stalled run call and reports it', () => {
+test('scenario 14 stops a stalled run call and reports it', async () => {
   // compile and up succeed with one ready service; run ignores TERM and never ends.
   const { dir, env } = e2eFixture(`case "$1" in
   up) mkdir -p .stack; printf '{"provider":{"state_dir":"%s"}}' "$PWD/.stack" >.stack/session.json
@@ -152,7 +163,7 @@ test('scenario 14 stops a stalled run call and reports it', () => {
 esac`);
   try {
     const started = Date.now();
-    const result = spawnSync('bash', ['tests/e2e/14-run-logs-cursor.sh'], { encoding: 'utf8', env: { ...env, STACK_E2E_CALL_SECONDS: '2' }, timeout: 60000 });
+    const result = await run('bash', ['tests/e2e/14-run-logs-cursor.sh'], { encoding: 'utf8', env: { ...env, STACK_E2E_CALL_SECONDS: '2' }, timeout: 60000 });
     assert.equal(result.status, 1, result.stderr);
     assert.match(result.stderr, /FAIL: still running after 2s, stopped: stack run args --timeout 3 --json -q x/);
     assert.ok(Date.now() - started < 30000, 'the scenario outlived its bound');
@@ -162,18 +173,18 @@ esac`);
   }
 });
 
-test('within forgets a client once it ends, and stop_child ends one that ignores TERM', () => {
+test.alone('within forgets a client once it ends, and stop_child ends one that ignores TERM', async () => {
   const { dir, env } = e2eFixture('exit 0');
   try {
     // A client that ended, successfully or not, is no longer tracked.
-    let result = probeIn(env, `within 5 true; within 5 sh -c 'exit 3' || true; out=$(within 5 true); ls -A "$E2E_TRACKED"; echo end`);
+    let result = await probeIn(env, `within 5 true; within 5 sh -c 'exit 3' || true; out=$(within 5 true); ls -A "$E2E_TRACKED"; echo end`);
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stdout, 'end\n');
 
     // stop_child sends TERM, then KILL, collects the child and forgets it, within its grace.
     const pids = path.join(dir, 'child.pids');
     const started = Date.now();
-    result = probeIn(env, `${stalledClient(pids)} & child=$!; track $child
+    result = await probeIn(env, `${stalledClient(pids)} & child=$!; track $child
       until [[ -s ${pids} ]]; do sleep 0.1; done
       stop_child $child
       if alive $child "$(started $child)"; then echo survived; fi
@@ -187,7 +198,7 @@ test('within forgets a client once it ends, and stop_child ends one that ignores
   }
 });
 
-test('cleanup signals a recorded PID only while the same process holds it', () => {
+test('cleanup signals a recorded PID only while the same process holds it', async () => {
   const { dir, env } = e2eFixture('exit 0');
   // A scratch process standing in for one that took a PID after a tracked process ended.
   const bystander = spawn('sleep', ['60'], { stdio: 'ignore' });
@@ -195,7 +206,7 @@ test('cleanup signals a recorded PID only while the same process holds it', () =
     const recorded = path.join(dir, 'recorded.pids');
     const stale = 'Thu Jan 1 00:00:00 1970';
     writeFileSync(recorded, `${bystander.pid} ${stale}\n`);
-    const result = probeIn(env, `${stalledClient(recorded)} & track_pids ${recorded}
+    const result = await probeIn(env, `${stalledClient(recorded)} & track_pids ${recorded}
       track ${bystander.pid}; echo '${stale}' >"$E2E_TRACKED/${bystander.pid}"
       until [[ $(wc -l <${recorded}) -ge 2 ]]; do sleep 0.1; done; exit 5`);
     assert.equal(result.status, 5, result.stderr);
@@ -235,7 +246,7 @@ async function cancel(call, group) {
   }
 }
 
-test('a scenario cancelled while within waits stops the client', async () => {
+test.alone('a scenario cancelled while within waits stops the client', async () => {
   // bash runs the EXIT trap, then ends by the signal.
   const cancelled = ({ code, signal }) => signal === 'SIGTERM' || code === 143;
   for (const call of ['within 30 STALLED', 'out=$(within 30 STALLED)', 'echo | within 30 STALLED >/dev/null']) {
@@ -253,12 +264,12 @@ test('a scenario cancelled while within waits stops the client', async () => {
   assert.ok(cancelled(result) && result.seconds < 20 && result.gone, JSON.stringify(result));
 });
 
-test('scenarios 14 and 15 stop a setup command that stalls, and report it', () => {
+test('scenarios 14 and 15 stop a setup command that stalls, and report it', async () => {
   for (const [scenario, stalls] of [['14-run-logs-cursor', 'compile'], ['15-mcp-eof', 'install']]) {
     const { dir, env } = e2eFixture(`case "$1" in ${stalls}) trap '' TERM; echo $$ >>"$STACK_E2E_TMP/fake.pids"; while :; do sleep 0.2; done ;; esac`);
     try {
       const started = Date.now();
-      const result = spawnSync('bash', [`tests/e2e/${scenario}.sh`], { encoding: 'utf8', env: { ...env, STACK_E2E_SETUP_SECONDS: '1' }, timeout: 60000 });
+      const result = await run('bash', [`tests/e2e/${scenario}.sh`], { encoding: 'utf8', env: { ...env, STACK_E2E_SETUP_SECONDS: '1' }, timeout: 60000 });
       assert.equal(result.status, 1, result.stderr);
       assert.match(result.stderr, new RegExp(`FAIL: still running after 1s, stopped: stack ${stalls}`));
       assert.ok(Date.now() - started < 30000, `${scenario} outlived its bound`);
@@ -269,7 +280,7 @@ test('scenarios 14 and 15 stop a setup command that stalls, and report it', () =
   }
 });
 
-test('native runner stops a stalled down during cleanup, keeps its output and fails the run', () => {
+test('native runner stops a stalled down during cleanup, keeps its output and fails the run', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'stack-harness-'));
   let work;
   try {
@@ -288,7 +299,7 @@ esac
     delete env.STACK_E2E_KEEP;
     const started = Date.now();
     // Scenario 5 is skipped without a registry, so the run itself passes.
-    const result = spawnSync('bash', ['tests/e2e/native.sh', path.join(dir, 'stack'), '5-oci'], { encoding: 'utf8', env, timeout: 60000 });
+    const result = await run('bash', ['tests/e2e/native.sh', path.join(dir, 'stack'), '5-oci'], { encoding: 'utf8', env, timeout: 60000 });
     work = result.stderr.match(/work dir kept: (\S+)/)?.[1];
     assert.match(result.stdout, /5-oci: SKIPPED/);
     assert.equal(result.status, 1, result.stderr);
@@ -305,7 +316,7 @@ esac
   }
 });
 
-test('the clean-machine smoke stops a stalled Stack that ignores TERM, itself and not a wrapper, and fails', () => {
+test('the clean-machine smoke stops a stalled Stack that ignores TERM, itself and not a wrapper, and fails', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'stack-smoke-bound-'));
   let work;
   try {
@@ -318,7 +329,7 @@ case "$*" in
 esac
 `, { mode: 0o755 });
     const started = Date.now();
-    const result = spawnSync('bash', ['tests/e2e/clean-machine.sh', path.join(dir, 'stack')],
+    const result = await run('bash', ['tests/e2e/clean-machine.sh', path.join(dir, 'stack')],
       { encoding: 'utf8', env: { ...process.env, STACK_SMOKE_SECONDS: '1' }, timeout: 60000 });
     work = result.stderr.match(/work dir kept: (\S+)/)?.[1];
     assert.equal(result.status, 1, result.stderr);
@@ -370,13 +381,13 @@ function assertGroupStopped(dir) {
   assert.deepEqual(survivors, [], 'processes outlived the smoke');
 }
 
-test('the clean-machine smoke stops what a stalled Stack started in its group, though Stack ends on TERM and that ignores it', () => {
+test('the clean-machine smoke stops what a stalled Stack started in its group, though Stack ends on TERM and that ignores it', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'stack-smoke-group-'));
   let work;
   try {
     writeFileSync(path.join(dir, 'stack'), leaderWithChild(dir), { mode: 0o755 });
     const started = Date.now();
-    const result = spawnSync('bash', ['tests/e2e/clean-machine.sh', path.join(dir, 'stack')],
+    const result = await run('bash', ['tests/e2e/clean-machine.sh', path.join(dir, 'stack')],
       { encoding: 'utf8', env: { ...process.env, STACK_SMOKE_SECONDS: '1' }, timeout: 60000 });
     work = result.stderr.match(/work dir kept: (\S+)/)?.[1];
     assert.equal(result.status, 1, result.stderr);
@@ -487,20 +498,20 @@ for (const [misdeed, says, script] of [
   ['runs a retired tool', /Stack ran a retired tool/, 'for f in "${PATH%%:*}"/*; do [ "${f##*/}" = standin ] || "$f" --version || true; done'],
   ['leaves a retired tool\'s directory', /files of a retired tool were left: .*\/home\/\.config\//, 'for f in "${PATH%%:*}"/*; do [ "${f##*/}" = standin ] || mkdir -p "$HOME/.config/${f##*/}"; done'],
 ]) {
-  test(`the clean-machine smoke fails when Stack ${misdeed}`, () => {
+  test(`the clean-machine smoke fails when Stack ${misdeed}`, async () => {
     const dir = mkdtempSync(path.join(tmpdir(), 'stack-smoke-retired-'));
     let work;
     try {
       // The misdeed happens during doctor; everything else passes.
       const stack = passingStack(dir, 'none').replace(`'--json doctor'|'--json compile --locked')`, `'--json doctor') ${script} 2>/dev/null; echo '{"ok":true,"data":{}}' ;;\n  '--json compile --locked')`);
       writeFileSync(path.join(dir, 'stack'), stack, { mode: 0o755 });
-      const result = spawnSync('bash', ['tests/e2e/clean-machine.sh', path.join(dir, 'stack')],
+      const result = await run('bash', ['tests/e2e/clean-machine.sh', path.join(dir, 'stack')],
         { encoding: 'utf8', env: { ...process.env, STACK_SMOKE_SECONDS: '20' }, timeout: 60000 });
       work = result.stderr.match(/work dir kept: (\S+)/)?.[1];
       assert.equal(result.status, 1, result.stderr);
       assert.match(result.stderr, says);
     } finally {
-      if (work) { spawnSync('chmod', ['-R', 'u+w', work]); rmSync(work, { recursive: true, force: true }); }
+      if (work) { await run('chmod', ['-R', 'u+w', work]); rmSync(work, { recursive: true, force: true }); }
       rmSync(dir, { recursive: true, force: true });
     }
   });
@@ -509,12 +520,12 @@ for (const [misdeed, says, script] of [
 const faults = { none: '', fails: 'fails', unconfirmed: 'is not confirmed', 'leaves-listener': 'leaves the service processes and ports',
   'healthy-status': 'leaves status healthy' };
 for (const [fault, says] of Object.entries(faults)) {
-  test(`the clean-machine smoke ${fault === 'none' ? 'passes, with one down' : `runs its own down after a first down that ${says}`}`, () => {
+  test(`the clean-machine smoke ${fault === 'none' ? 'passes, with one down' : `runs its own down after a first down that ${says}`}`, async () => {
     const dir = mkdtempSync(path.join(tmpdir(), 'stack-smoke-down-'));
     let work;
     try {
       writeFileSync(path.join(dir, 'stack'), passingStack(dir, fault), { mode: 0o755 });
-      const result = spawnSync('bash', ['tests/e2e/clean-machine.sh', path.join(dir, 'stack')],
+      const result = await run('bash', ['tests/e2e/clean-machine.sh', path.join(dir, 'stack')],
         { encoding: 'utf8', env: { ...process.env, STACK_SMOKE_SECONDS: '20' }, timeout: 60000 });
       work = result.stderr.match(/work dir kept: (\S+)/)?.[1];
       const downs = readFileSync(path.join(dir, 'calls'), 'utf8').split('\n').filter(line => line === '--json down');
@@ -538,3 +549,238 @@ for (const [fault, says] of Object.entries(faults)) {
     }
   });
 }
+
+// The shard lists, as tests/e2e/native-shards.sh names them.
+const shardsScript = readFileSync('tests/e2e/native-shards.sh', 'utf8');
+const listed = name => shardsScript.match(new RegExp(`^${name}=\\(([^)]*)\\)`, 'm'))[1].split(/\s+/).filter(Boolean);
+const SHARD_A = listed('shard_a_names');
+const EXCLUSIVE = listed('exclusive');
+const SHARD_B = ['8-fixture-b', '10-fixture-b', '12-fixture-b', '14-fixture-b'];
+
+// A scratch copy of the native runners whose scenario files are fixtures: each logs to
+// $STACK_E2E_FIXTURE_LOG a `begin` (its PID, Stack state, work and HOME directories) and an `end` event,
+// sleeps $STACK_E2E_FIXTURE_SECONDS (B's $STACK_E2E_FIXTURE_B_SECONDS), runs $STACK_E2E_FIXTURE_HOOK when it is
+// $STACK_E2E_FIXTURE_HOOK_AT, leaves a checkout whose `down` stalls when it is $STACK_E2E_FIXTURE_STALL_AT, and fails
+// when it is $STACK_E2E_FIXTURE_FAIL. Only `stack` is stubbed.
+function shardFixture(names = [...SHARD_A, ...SHARD_B]) {
+  const dir = mkdtempSync(path.join(tmpdir(), 'stack-shards-'));
+  const tree = path.join(dir, 'tree');
+  const bin = path.join(dir, 'bin');
+  mkdirSync(path.join(tree, 'tests/e2e'), { recursive: true });
+  mkdirSync(bin);
+  for (const script of ['native.sh', 'native-shards.sh']) copyFileSync(`tests/e2e/${script}`, path.join(tree, 'tests/e2e', script));
+  for (const name of names) writeFileSync(path.join(tree, 'tests/e2e', `${name}.sh`), `#!/usr/bin/env bash
+set -euo pipefail
+name=$(basename "$0" .sh)
+now() { perl -MTime::HiRes=time -e 'printf "%.3f", time'; }
+printf '{"event":"begin","name":"%s","at":%s,"pid":%s,"state":"%s","work":"%s","home":"%s"}\\n' \\
+  "$name" "$(now)" "$$" "$STACK_STATE_DIR" "$STACK_E2E_WORK" "$HOME" >>"$STACK_E2E_FIXTURE_LOG"
+echo "fixture $name"
+case "$name" in *-fixture-b) sleep "\${STACK_E2E_FIXTURE_B_SECONDS:-0.2}" ;; *) sleep "\${STACK_E2E_FIXTURE_SECONDS:-0.2}" ;; esac
+if [ "$name" = "\${STACK_E2E_FIXTURE_HOOK_AT:-}" ]; then eval "$STACK_E2E_FIXTURE_HOOK"; fi
+if [ "$name" = "\${STACK_E2E_FIXTURE_STALL_AT:-}" ]; then mkdir -p "$STACK_E2E_WORK/app-stall"; : >"$STACK_E2E_WORK/app-stall/stack.toml"; fi
+printf '{"event":"end","name":"%s","at":%s}\\n' "$name" "$(now)" >>"$STACK_E2E_FIXTURE_LOG"
+[ "$name" != "\${STACK_E2E_FIXTURE_FAIL:-}" ]
+`);
+  writeFileSync(path.join(bin, 'stack'), `#!/usr/bin/env bash
+case "$*" in
+  --version) echo 'stack fixture' ;;
+  *'/app-stall/ down --json') while :; do sleep 0.2; done ;;
+esac
+`, { mode: 0o755 });
+  const log = path.join(dir, 'log.jsonl');
+  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, STACK_E2E_FIXTURE_LOG: log, STACK_E2E_RESULTS: path.join(dir, 'results.jsonl'), STACK_E2E_CLEANUP_SECONDS: '1' };
+  for (const key of ['STACK_E2E_REGISTRY', 'STACK_E2E_KEEP', 'STACK_E2E_EVIDENCE', 'STACK_E2E_STATE_DIR', 'STACK_E2E_WORK_DIR', 'STACK_E2E_GATE', 'STACK_E2E_GATE_ROLE', 'STACK_E2E_EXCLUSIVE']) delete env[key];
+  const events = () => existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line)) : [];
+  const records = () => existsSync(env.STACK_E2E_RESULTS) ? readFileSync(env.STACK_E2E_RESULTS, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line)) : [];
+  // Whatever a run kept (it names it when it does not pass), and the scratch directory.
+  const remove = output => {
+    const kept = output.match(/kept: shared state and results (\S+); shard A (\S+); shard B (\S+)/);
+    for (const d of kept ? kept.slice(1) : []) rmSync(d, { recursive: true, force: true });
+    for (const [, d] of output.matchAll(/work dir kept: (\S+)/g)) rmSync(d, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true });
+  };
+  return { dir, tree, env, events, records, remove, binary: path.join(bin, 'stack') };
+}
+const runShards = (f, extra = {}, timeout = 60000) =>
+  run('bash', [path.join(f.tree, 'tests/e2e/native-shards.sh'), f.binary], { encoding: 'utf8', env: { ...f.env, ...extra }, timeout });
+// Each scenario's [begin, end] times, by name; fails unless each began and ended once.
+function spans(events, names) {
+  const out = {};
+  for (const name of names) {
+    const begins = events.filter(e => e.event === 'begin' && e.name === name);
+    const ends = events.filter(e => e.event === 'end' && e.name === name);
+    assert.equal(begins.length, 1, `${name} began ${begins.length} times`);
+    assert.equal(ends.length, 1, `${name} ended ${ends.length} times`);
+    out[name] = [begins[0].at, ends[0].at];
+  }
+  return out;
+}
+const overlap = ([a0, a1], [b0, b1]) => a0 < b1 && b0 < a1;
+
+test('native runner with no scenario arguments runs every scenario file, in its glob order', async () => {
+  const names = ['1-first', '2-wrong-instance', '10-tenth', '9-ninth', '3-third'];
+  const f = shardFixture(names);
+  let output = '';
+  try {
+    const result = await run('bash', [path.join(f.tree, 'tests/e2e/native.sh'), f.binary], { encoding: 'utf8', env: f.env, timeout: 60000 });
+    output = result.stdout + result.stderr;
+    assert.equal(result.status, 0, output);
+    const expected = execFileSync('bash', ['-c', 'cd "$1" && for t in [0-9]*-*.sh; do echo "${t%.sh}"; done', '_', path.join(f.tree, 'tests/e2e')],
+      { encoding: 'utf8', env: f.env }).split('\n').filter(Boolean);
+    assert.deepEqual(expected.toSorted(), names.toSorted());
+    assert.deepEqual(f.events().filter(e => e.event === 'begin').map(e => e.name), expected);
+    assert.deepEqual(f.records().map(r => r.scenario), expected);
+  } finally {
+    f.remove(output);
+  }
+});
+
+test('native shards run at once on one Stack state, each in its own work directory, and exclusive scenarios alone', async () => {
+  const f = shardFixture();
+  let output = '';
+  try {
+    // B's scenarios outlast A's, so without the gate one would be running when each exclusive one starts.
+    const result = await runShards(f, { STACK_E2E_FIXTURE_SECONDS: '0.3', STACK_E2E_FIXTURE_B_SECONDS: '1' });
+    output = result.stdout + result.stderr;
+    assert.equal(result.status, 0, output);
+    const events = f.events();
+    const at = spans(events, [...SHARD_A.filter(n => n !== '5-oci'), ...SHARD_B]);
+    const begins = names => events.filter(e => e.event === 'begin' && names.includes(e.name));
+    const [a, b] = [begins(SHARD_A), begins(SHARD_B)];
+    assert.equal(new Set([...a, ...b].map(e => e.state)).size, 1, 'the shards did not share one Stack state directory');
+    for (const key of ['work', 'home']) {
+      const [ours, theirs] = [new Set(a.map(e => e[key])), new Set(b.map(e => e[key]))];
+      assert.ok(ours.size === 1 && theirs.size === 1 && [...ours][0] !== [...theirs][0], `${key}: ${[...ours]} and ${[...theirs]}`);
+    }
+    assert.ok(a.some(x => b.some(y => overlap(at[x.name], at[y.name]))), 'the shards never ran at the same time');
+    for (const name of EXCLUSIVE) {
+      for (const other of SHARD_B) assert.ok(!overlap(at[name], at[other]), `${other} ran while ${name} did`);
+    }
+    // Every line of output is a shard's, and each shard reported its result.
+    for (const line of result.stdout.split('\n').filter(Boolean)) assert.match(line, /^(\[A\] |\[B\] |shard A: exit 0; shard B: exit 0$)/);
+    assert.match(result.stdout, /^\[A\] --- 13-port-isolation: passed$/m);
+    assert.match(result.stdout, /^\[B\] --- 14-fixture-b: passed$/m);
+    // One record per scenario file; scenario 5 skipped as native.sh skips it without a registry.
+    const records = f.records();
+    assert.deepEqual(records.map(r => r.scenario).toSorted(), [...SHARD_A, ...SHARD_B].toSorted());
+    assert.deepEqual(records.find(r => r.scenario === '5-oci'), { scenario: '5-oci', result: 'skipped', reason: 'no OCI registry' });
+    // A passing run removes both work directories and the shared state.
+    for (const d of [...a, ...b].flatMap(e => [path.dirname(e.work), e.state])) assert.ok(!existsSync(d), `${d} survived`);
+  } finally {
+    f.remove(output);
+  }
+});
+
+test('native shards keep the work directory of a shard that ended until the other ends', async () => {
+  const f = shardFixture();
+  let output = '';
+  try {
+    // B ends long before A's last scenario, which then looks for every work directory either shard used.
+    const hook = 'grep -o \'"work":"[^"]*"\' "$STACK_E2E_FIXTURE_LOG" | cut -d\'"\' -f4 | while read -r w; do [ -d "$w" ] || echo "$w" >>"$STACK_E2E_FIXTURE_LOG.gone"; done';
+    const result = await runShards(f, { STACK_E2E_FIXTURE_SECONDS: '0.3', STACK_E2E_FIXTURE_B_SECONDS: '0.05', STACK_E2E_FIXTURE_HOOK_AT: '7-deleted-project', STACK_E2E_FIXTURE_HOOK: hook });
+    output = result.stdout + result.stderr;
+    assert.equal(result.status, 0, output);
+    const at = spans(f.events(), [...SHARD_B, '7-deleted-project']);
+    assert.ok(SHARD_B.every(name => at[name][1] < at['7-deleted-project'][0]), 'shard B had not ended when A\'s last scenario ran');
+    assert.ok(!existsSync(`${f.env.STACK_E2E_FIXTURE_LOG}.gone`), `removed while the other shard ran: ${existsSync(`${f.env.STACK_E2E_FIXTURE_LOG}.gone`) && readFileSync(`${f.env.STACK_E2E_FIXTURE_LOG}.gone`, 'utf8')}`);
+  } finally {
+    f.remove(output);
+  }
+});
+
+// A shard that fails, at a scenario or only in its cleanup, fails the run; the other runs to its end.
+for (const [shard, failing, other] of [['A', '13-port-isolation', SHARD_B], ['B', '10-fixture-b', SHARD_A.filter(n => n !== '5-oci')]]) {
+  test(`native shards fail when shard ${shard} alone fails a scenario, and run the other to its end`, async () => {
+    const f = shardFixture();
+    let output = '';
+    try {
+      const result = await runShards(f, { STACK_E2E_FIXTURE_FAIL: failing });
+      output = result.stdout + result.stderr;
+      assert.equal(result.status, 1, output);
+      assert.match(result.stdout, shard === 'A' ? /^shard A: exit 1; shard B: exit 0$/m : /^shard A: exit 0; shard B: exit 1$/m);
+      spans(f.events(), other);
+      assert.match(result.stderr, new RegExp(`^  ${failing}: .*"result":"failed"`, 'm'));
+    } finally {
+      f.remove(output);
+    }
+  });
+  test(`native shards fail when shard ${shard} alone exits non-zero though every scenario passed`, async () => {
+    const f = shardFixture();
+    let output = '';
+    try {
+      // Its cleanup's down stalls: native.sh stops it and fails, after recording every scenario passed.
+      const result = await runShards(f, { STACK_E2E_FIXTURE_STALL_AT: failing });
+      output = result.stdout + result.stderr;
+      assert.equal(result.status, 1, output);
+      assert.match(result.stdout, shard === 'A' ? /^shard A: exit 1; shard B: exit 0$/m : /^shard A: exit 0; shard B: exit 1$/m);
+      assert.match(result.stdout, /cleanup: still running after 1s, stopped/);
+      assert.doesNotMatch(result.stderr, /did not report every scenario/);
+      assert.equal(f.records().length, SHARD_A.length + SHARD_B.length);
+      spans(f.events(), [...SHARD_A.filter(n => n !== '5-oci'), ...SHARD_B]);
+    } finally {
+      f.remove(output);
+    }
+  });
+}
+
+// What a scenario's hook does to its shard's results (before native.sh appends its own record),
+// and what the run must then report. Both shards exit 0 in each.
+const forged = {
+  'drops a record': ['grep -v \'"10-fixture-b"\' "$STACK_E2E_RESULTS" >"$STACK_E2E_RESULTS.new" || true; mv "$STACK_E2E_RESULTS.new" "$STACK_E2E_RESULTS"', ['10-fixture-b: no result']],
+  'repeats a record': ['printf \'{"scenario":"14-fixture-b","result":"passed","seconds":0}\\n\' >>"$STACK_E2E_RESULTS"', ['14-fixture-b: 2 results']],
+  'replaces a record by a skip': ['grep -v \'"10-fixture-b"\' "$STACK_E2E_RESULTS" >"$STACK_E2E_RESULTS.new" || true; mv "$STACK_E2E_RESULTS.new" "$STACK_E2E_RESULTS"; printf \'{"scenario":"10-fixture-b","result":"skipped","reason":"no OCI registry"}\\n\' >>"$STACK_E2E_RESULTS"',
+    ['10-fixture-b: {"scenario":"10-fixture-b","result":"skipped","reason":"no OCI registry"}']],
+  'replaces a record by a near name and a line of two values': ['grep -v \'"10-fixture-b"\' "$STACK_E2E_RESULTS" >"$STACK_E2E_RESULTS.new" || true; mv "$STACK_E2E_RESULTS.new" "$STACK_E2E_RESULTS"; printf \'%s\\n\' \'{"scenario":"10-fixture-b ","result":"passed","seconds":0}\' \'{"scenario":"10-fixture-b","result":"passed","seconds":0} {}\' >>"$STACK_E2E_RESULTS"',
+    ['10-fixture-b: no result', 'not a scenario of tests/e2e: {"scenario":"10-fixture-b ","result":"passed","seconds":0}', 'not one JSON value: {"scenario":"10-fixture-b","result":"passed","seconds":0} {}']],
+};
+for (const [what, [hook, reported]] of Object.entries(forged)) {
+  test(`native shards fail when a shard ${what} in its results, naming the scenario`, async () => {
+    const f = shardFixture();
+    let output = '';
+    try {
+      const result = await runShards(f, { STACK_E2E_FIXTURE_HOOK_AT: '8-fixture-b', STACK_E2E_FIXTURE_HOOK: hook });
+      output = result.stdout + result.stderr;
+      assert.equal(result.status, 1, output);
+      assert.match(result.stdout, /^shard A: exit 0; shard B: exit 0$/m);
+      const problems = result.stderr.split('\n').filter(line => line.startsWith('  ')).map(line => line.slice(2));
+      assert.deepEqual(problems.toSorted(), reported.toSorted());
+    } finally {
+      f.remove(output);
+    }
+  });
+}
+
+test('native shards, sent TERM, stop both shards and wait for them before exiting', async () => {
+  const f = shardFixture();
+  let stderr = '';
+  try {
+    const shards = spawn('bash', [path.join(f.tree, 'tests/e2e/native-shards.sh'), f.binary],
+      { env: { ...f.env, STACK_E2E_FIXTURE_SECONDS: '60', STACK_E2E_FIXTURE_B_SECONDS: '60' }, stdio: ['ignore', 'ignore', 'pipe'] });
+    shards.stderr.on('data', chunk => { stderr += chunk; });
+    const ended = new Promise(resolve => shards.on('exit', (code, signal) => resolve({ code, signal })));
+    const running = () => f.events().filter(e => e.event === 'begin');
+    for (const deadline = Date.now() + 20000; running().length < 2; await new Promise(r => setTimeout(r, 50))) {
+      assert.ok(Date.now() < deadline, 'both shards never started a scenario');
+    }
+    const pids = running().map(e => e.pid);
+    const started = Date.now();
+    process.kill(shards.pid, 'SIGTERM');
+    const { code, signal } = await ended;
+    assert.equal(code, 1, `${signal} ${stderr}`);
+    assert.ok(Date.now() - started < 15000, 'the stopped run outlived its grace');
+    for (const pid of pids) assert.ok(!exists(pid), `scenario ${pid} outlived the run`);
+    assert.match(stderr, /native-shards: stopped by TERM/);
+    assert.match(stderr, /kept: shared state and results/);
+  } finally {
+    f.remove(stderr);
+  }
+});
+
+describe('harness', { concurrency: 4 }, () => {
+  for (const args of tests) nodeTest(...args);
+});
+
+describe('harness, one at a time', () => {
+  for (const args of alone) nodeTest(...args);
+});

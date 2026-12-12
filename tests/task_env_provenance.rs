@@ -13,7 +13,7 @@ use std::path::PathBuf;
 #[path = "support/native.rs"]
 mod native;
 
-use native::{Runtime, Sandbox};
+use native::Sandbox;
 
 const MANIFEST: &str = r#"[[use]]
 bundle = 'path:../bundle'
@@ -57,7 +57,7 @@ struct Driver {
 }
 
 impl Driver {
-    fn new(_: Runtime) -> Driver {
+    fn new() -> Driver {
         let sandbox = Sandbox::new();
         Driver { work: sandbox.work().to_path_buf(), sandbox }
     }
@@ -86,14 +86,9 @@ fn lines(output: &Value) -> Vec<String> {
     output["data"]["stdout"].as_str().unwrap().lines().map(String::from).collect()
 }
 
-both_runtimes! {
-    a_task_sees_the_env_values_planning_read_from_the_project_configuration,
-    template_syntax_in_a_task_body_is_a_compile_error_with_a_migration_message,
-    explicit_env_values_keep_their_precedence_over_a_tools_environment_in_a_task,
-}
-
-fn a_task_sees_the_env_values_planning_read_from_the_project_configuration(runtime: Runtime) {
-    let driver = Driver::new(runtime);
+#[test]
+fn a_task_sees_the_env_values_planning_read_from_the_project_configuration() {
+    let driver = Driver::new();
     let work = driver.work.clone();
     for sub in ["app", "bundle/bin", "home", "state", "cache"] {
         fs::create_dir_all(work.join(sub)).unwrap();
@@ -138,8 +133,9 @@ fn a_task_sees_the_env_values_planning_read_from_the_project_configuration(runti
 /// A body written for Stack 0.1's provider's templates is refused when the project compiles, with what to
 /// write instead; a bundle's `{{bundle_dir}}`, which Stack expands, is not. No provider is
 /// asked: the body is checked when the stack is composed.
-fn template_syntax_in_a_task_body_is_a_compile_error_with_a_migration_message(runtime: Runtime) {
-    let driver = Driver::new(runtime);
+#[test]
+fn template_syntax_in_a_task_body_is_a_compile_error_with_a_migration_message() {
+    let driver = Driver::new();
     let work = driver.work.clone();
     for sub in ["app", "bundle", "home", "state", "cache"] {
         fs::create_dir_all(work.join(sub)).unwrap();
@@ -172,8 +168,9 @@ fn template_syntax_in_a_task_body_is_a_compile_error_with_a_migration_message(ru
 
 const TOOL_SHOW: &str = r#"printf 'java=%s\ngo=%s\ndollar=%s\n' "$JAVA_HOME" "$GOROOT" "$DOLLAR"; cat "$JAVA_HOME/marker.txt" "$GOROOT/marker.txt""#;
 
-fn explicit_env_values_keep_their_precedence_over_a_tools_environment_in_a_task(runtime: Runtime) {
-    let driver = Driver::new(runtime);
+#[test]
+fn explicit_env_values_keep_their_precedence_over_a_tools_environment_in_a_task() {
+    let driver = Driver::new();
     let work = driver.work.clone();
     for sub in ["app", "home", "state", "cache"] {
         fs::create_dir_all(work.join(sub)).unwrap();

@@ -2,8 +2,7 @@
 //! x64 platform (`runtime::catalog::tests::bun_is_a_zip_with_a_baseline_build_next_to_each_x64_platform`),
 //! and dropping a platform drops its variants with it.
 
-#[path = "support/native.rs"]
-mod native;
+use crate::native;
 
 fn project(tools: &str, platforms: &str) -> String {
     format!("[tools]\n{tools}\n[lock]\nplatforms = [{platforms}]\n")

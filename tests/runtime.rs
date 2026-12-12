@@ -1524,10 +1524,19 @@ fn an_up_that_restarts_a_dead_service_of_a_verified_launch_records_only_the_proc
     assert!(!out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
     assert_eq!(recorded("after the failed up"), (false, first), "no launch record, and the dead process still named");
 
-    // Serving now, the new process is still not the launch's: withheld.
+    // Serving now, the new process is still not the launch's: withheld. The service records
+    // its pid just before it listens, so wait for the port before judging the reason.
     let second = tracked();
     assert_ne!(second, first);
-    let status = json_result(&fixture.command(&["status", "--json"]).output().unwrap());
+    let mut status = Value::Null;
+    wait_until(
+        "the restarted service listens",
+        || {
+            status = json_result(&fixture.command(&["status", "--json"]).output().unwrap());
+            status["data"]["checks"][0]["reason_code"] != "port_closed"
+        },
+        String::new,
+    );
     assert_eq!(status["data"]["checks"][0]["ready"], false, "{status}");
     assert_eq!(status["data"]["checks"][0]["reason_code"], "process_changed", "{status}");
 
@@ -6983,19 +6992,19 @@ fn a_stalled_cold_install_is_cut_short_by_the_runs_timeout_and_the_next_call_run
         let start = Instant::now();
         let error = match route {
             "cli" => {
-                let out = output_within(&mut stalled(&["--json", "run", "--timeout", "1s", "q"]), None, dir, route, Duration::from_secs(20));
+                let out = output_within(&mut stalled(&["--json", "run", "--timeout", "2s", "q"]), None, dir, route, Duration::from_secs(20));
                 assert_eq!(out.status.code(), Some(124), "{route}: {}", String::from_utf8_lossy(&out.stdout));
                 json_result(&out)["error"].clone()
             }
             "terminal" => {
-                let out = output_within(&mut stalled(&["run", "--timeout", "1s", "q"]), None, dir, route, Duration::from_secs(20));
+                let out = output_within(&mut stalled(&["run", "--timeout", "2s", "q"]), None, dir, route, Duration::from_secs(20));
                 assert_eq!(out.status.code(), Some(124), "{route}: {}", String::from_utf8_lossy(&out.stderr));
                 assert!(String::from_utf8_lossy(&out.stderr).contains("timed_out"), "{route}");
                 json!({ "code": "timed_out", "details": [{ "cause": {} }] })
             }
             _ => {
                 // The same server answers the next call once the stalled one gave up.
-                let results = fixture.mcp_with(stalled(&["mcp"]), &[("stack_run", json!({ "task": "q", "timeout_secs": 1 })), ("stack_status", json!({}))]);
+                let results = fixture.mcp_with(stalled(&["mcp"]), &[("stack_run", json!({ "task": "q", "timeout_secs": 2 })), ("stack_status", json!({}))]);
                 assert_eq!(results[1]["structuredContent"]["ok"], true, "{route}: {}", results[1]);
                 results[0]["structuredContent"]["error"].clone()
             }
@@ -7844,12 +7853,17 @@ fn each_preset_service_runs_its_own_pinned_release() {
         fs::write(fixture.dir.path().join("env.json"), json!({ "PATH": path }).to_string()).unwrap();
         // Which release started is the question, not whether this fixture's environment
         // lets it verify.
-        let mut up = fixture.command(&["up", "--timeout", "10s"]);
+        let mut up = fixture.command(&["up", "--timeout", "6s"]);
         up.env("PATH", &path);
 
         let _ = up.output().unwrap();
         let port = assigned_port(&fixture, "pg");
-        let ran = fs::read_to_string(fixture.dir.path().join(format!("postgres-{port}.version"))).unwrap_or_default();
+        let record = fixture.dir.path().join(format!("postgres-{port}.version"));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !record.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let ran = fs::read_to_string(&record).unwrap_or_default();
         assert_eq!(ran.trim(), pinned, "ran {other}, which PATH lists first");
         fixture.ok(&["down"]);
     }
@@ -8056,6 +8070,17 @@ fn an_unreadable_session_record_stops_every_command_but_down_which_recovers_it()
     assert!(!index.exists());
     let status = json_result(&fixture.command(&["status", "--json"]).output().unwrap());
     assert_eq!((status["ok"].clone(), status["data"]["session"].clone()), (json!(true), json!(null)), "{status}");
+}
+
+/// `down` recovering an unreadable record confirms only once the supervisor process itself has
+/// exited, not as soon as its record says it is gone.
+#[test]
+fn down_recovering_an_unreadable_record_returns_once_the_supervisor_has_exited() {
+    let (fixture, _index) = unreadable_with_service();
+    let supervisor = supervisor_pid(&fixture);
+    let down = json_result(&fixture.ok(&["--json", "down"]));
+    assert_eq!(down["data"]["confirmed"], true, "{down}");
+    assert!(!pid_alive(supervisor), "down returned while the supervisor {supervisor} still ran");
 }
 
 #[test]

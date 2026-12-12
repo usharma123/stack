@@ -11,10 +11,8 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
-#[path = "support/native.rs"]
-mod native;
+use crate::native;
 
-use native::Runtime;
 
 /// A project in a directory of its own, run with every state, cache and config location inside
 /// it and no provider on PATH.
@@ -23,7 +21,7 @@ struct Project {
 }
 
 impl Project {
-    fn new(_: Runtime, manifest: &str, lock: Option<&str>) -> Self {
+    fn new(manifest: &str, lock: Option<&str>) -> Self {
         let dir = tempfile::Builder::new().prefix("stack-deadline-").tempdir().unwrap();
         let app = dir.path().join("app");
         fs::create_dir_all(&app).unwrap();
@@ -107,14 +105,9 @@ fn json_result(out: &Output) -> Value {
     serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stdout)))
 }
 
-both_runtimes! {
-    a_timeout_too_long_to_track_is_refused_before_any_work,
-    a_registry_host_the_resolver_never_answers_cannot_hold_up_past_its_timeout,
-    mcp_up_against_a_registry_host_the_resolver_never_answers_ends_at_its_timeout,
-}
-
-fn a_timeout_too_long_to_track_is_refused_before_any_work(runtime: Runtime) {
-    let project = Project::new(runtime, "", None);
+#[test]
+fn a_timeout_too_long_to_track_is_refused_before_any_work() {
+    let project = Project::new("", None);
     let max = u64::MAX.to_string();
     for args in [&["up", "--timeout", &format!("{max}s")][..], &["restart", "--timeout", &max]] {
         let out = project.command(&[&["--json"][..], args].concat()).output().unwrap();
@@ -198,10 +191,9 @@ fn with_stalled_resolver(project: &Project, mut command: Command) -> Command {
     command
 }
 
-fn stalled_registry_project(runtime: Runtime) -> Project {
+fn stalled_registry_project() -> Project {
     let source = format!("oci:{STALLED_HOST}/team:latest");
     Project::new(
-        runtime,
         &format!("[[use]]\nbundle = \"{source}\"\n"),
         Some(&format!(
             "version = 4\n[[bundle]]\nsource = \"{source}\"\nname = \"team\"\ndigest = \"sha256:{}\"\ncontent_hash = \"sha256:{}\"\n",
@@ -215,8 +207,9 @@ fn lookups(project: &Project) -> usize {
     fs::read_to_string(project.path("lookups")).map_or(0, |s| s.lines().count())
 }
 
-fn a_registry_host_the_resolver_never_answers_cannot_hold_up_past_its_timeout(runtime: Runtime) {
-    let project = stalled_registry_project(runtime);
+#[test]
+fn a_registry_host_the_resolver_never_answers_cannot_hold_up_past_its_timeout() {
+    let project = stalled_registry_project();
     // Built first: compiling the stalling resolver is no part of what is timed.
     let mut command = with_stalled_resolver(&project, project.command(&["--json", "up", "--timeout", "1s"]));
     // Output goes to files and the wait is bounded, so a `stack` that never ended is killed,
@@ -252,8 +245,9 @@ fn a_registry_host_the_resolver_never_answers_cannot_hold_up_past_its_timeout(ru
     assert_eq!(error["details"][1]["changed"], false, "{error}");
 }
 
-fn mcp_up_against_a_registry_host_the_resolver_never_answers_ends_at_its_timeout(runtime: Runtime) {
-    let project = stalled_registry_project(runtime);
+#[test]
+fn mcp_up_against_a_registry_host_the_resolver_never_answers_ends_at_its_timeout() {
+    let project = stalled_registry_project();
     let command = with_stalled_resolver(&project, project.command(&["mcp"]));
     let (results, took) = project.mcp(command, &[("stack_up", json!({ "timeout_secs": 1 })), ("stack_gc", json!({}))]);
     assert_eq!(lookups(&project), 1, "registry host lookups");

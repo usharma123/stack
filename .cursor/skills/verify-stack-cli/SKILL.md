@@ -5,11 +5,13 @@ description: Build and drive the real Stack CLI and stdio MCP against isolated l
 
 ## Launch
 
-From the repo root, run `.cursor/skills/verify-stack-cli/drive.sh 3-leases` for the lease journey. The runner builds the locked debug binary, runs the doctor checks, and drives the native suite with isolated Stack state (its own store, state and cache directories). The original four scenarios (`1-independent-checkouts`, `2-wrong-instance`, `3-leases`, `4-mcp`) run in order through the selected one: earlier scenarios create the checkouts and leave the service state required by later scenarios. The Pass 2 scenarios (`13-port-isolation`, `14-run-logs-cursor`, `15-mcp-eof`) use checkouts of their own and run after `1-independent-checkouts` only; `drive.sh pass2` runs all three. CI (`tests/e2e/native.sh` with no scenario, and `tests/e2e/run.sh` in Docker) runs every numbered scenario, so the new ones there too; scenario 5 (OCI) is skipped without `STACK_E2E_REGISTRY`. Each CLI call is a separate process. Readiness comes from the scenario's `stack up --json` and subsequent verified execution or service checks. Scenarios 14 and 15 bound every client call and every wait with `within` and `eventually` from `tests/e2e/assert.sh`, and stop what they started in the background on exit (`track`, `track_pids`); `tests/harness.test.mjs` drives both against a `stack` that stalls to check that they fail in time, say what stalled and leave nothing running.
+From the repository root, run `.cursor/skills/verify-stack-cli/drive.sh 3-leases` to exercise session leases. The driver builds the locked debug binary and calls `tests/e2e/native.sh` with a disposable home, store, state and cache. Each CLI invocation is a fresh process.
+
+Scenarios 1 through 4 run in sequence up to the one requested. The others run after scenario 1, which sets up the Git sources and installs the shared tools. Use `drive.sh pass2` for scenarios 13 through 15 together. The [feature map](features/README.md) lists the commands and how to run the separate registry scenario.
 
 ## Doctor
 
-Check the binary version and tool paths in `doctor.log`. See `source.log` for the base commit and any working-tree changes. The native harness also checks that jq is on PATH and checks for a listener on localhost port 5432 before starting. Use a host with the fixture port available. Run native scenarios serially on one host. Each fresh fixture starts with an empty store and needs network access to install the locked tools and service binaries.
+Check `doctor.log` for the binary version, jq path and requested scenario. `source.log` records the commit and working tree. A missing jq stops the driver before it launches the fixture. Leave localhost port 5432 free and run one driver at a time. The fixture needs network access to fetch locked releases.
 
 ## Drive
 

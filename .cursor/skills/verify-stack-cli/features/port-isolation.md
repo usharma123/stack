@@ -1,6 +1,6 @@
 # Port isolation
 
-Keep every checkout on ports of its own, stable until it asks for new ones, whatever other checkouts do.
+Check that concurrent checkouts keep distinct reservations. An OS ephemeral range change or a new pin can force reassignment.
 
 ## Sub-features
 

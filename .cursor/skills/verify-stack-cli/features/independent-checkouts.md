@@ -14,7 +14,7 @@ Compile, start, run a declared task, and connect using exported endpoints.
 
 Use the prerequisites in [the skill](../SKILL.md). Run `.cursor/skills/verify-stack-cli/drive.sh 1-independent-checkouts`.
 
-Both checkouts run their task, use distinct ports and PostgreSQL data directories, and report the locked server version.
+Both checkouts run their task, use distinct ports and PostgreSQL data directories, and report the locked PostgreSQL version.
 
 ## Gotchas
 

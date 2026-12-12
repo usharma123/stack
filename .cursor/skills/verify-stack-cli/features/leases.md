@@ -14,7 +14,7 @@ Expire and renew TTLs, reap expired sessions, and tie service lifetime to an own
 
 Use the prerequisites in [the skill](../SKILL.md). Run `.cursor/skills/verify-stack-cli/drive.sh 3-leases`.
 
-JSON reports lease and reap outcomes, and process checks confirm stopped services exit.
+An active `exec` keeps PostgreSQL available through idle expiry. A dead owner makes the session unhealthy. Check the recorded PIDs after `gc` and `gc --watch` reclaim expired sessions.
 
 ## Gotchas
 

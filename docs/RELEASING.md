@@ -45,17 +45,25 @@ builds the artifact that releases promote and does the following:
 Actions are pinned to commit SHAs. CI checks the SHA-256 of the downloaded linters, cargo-deny
 and TLC jar. Dependabot proposes action and Cargo updates a week after their
 release. Builds use Cargo.lock and no
-shared caches. Packaging starts as soon as native builds pass; independent checks still
-block the final `CI passed` result. The four-runner install matrix tests the uploaded
+shared caches. Each platform's release build is a job of its own: packaging starts as soon
+as the four builds pass, and each platform's service tests as soon as its own does, while the
+tests and Clippy on each platform and the other checks run beside them and still block the
+final `CI passed` result. At most four macOS jobs of one run are in progress at once. The four-runner install matrix tests the uploaded
 tarball; packaging does not repeat its Linux smoke test. Every runner job and step
 has a timeout. Script subprocesses have hard kill deadlines: 30 seconds for local
 checks, 60 seconds for each GitHub API command, and three minutes for npm install
 or publish. Workflows default to no token permissions; jobs grant only the reads
 they need, with OIDC limited to publication; `tests/ci.test.mjs` keeps these policies,
 and no `run:` script interpolates an expression. Checkouts never persist credentials.
-PR runs can cancel older runs; releases cannot cancel an active
-publication. Release runs queue instead of replacing pending releases. Set the
-`CI passed` job as a required branch protection check.
+A newer run of a pull request replaces its older one, and a newer dispatch on a branch replaces
+an older dispatch on that branch (branch names compared ignoring case), never a pull request's
+run. Each main push, dispatch on `main` (or a case variant of it) and tag dispatch runs in a
+concurrency group of its own, so no other CI run cancels or replaces it; releases cannot cancel
+an active publication. Release runs queue instead of replacing pending
+releases. Set the `CI passed` job as a required branch protection check. It requires every job
+in `validate.yml` to succeed, through that workflow's verdict job: a job skipped by a condition
+counts as a failure, though GitHub would count it towards a successful workflow. A cancelled
+(superseded) run records `CI passed` as cancelled, never as a pass.
 The Docker-based `tests/e2e/run.sh` remains an additional manual check.
 
 ## npm account setup

@@ -12,7 +12,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use native::{Runtime, Sandbox};
+use native::Sandbox;
 
 #[path = "support/native.rs"]
 mod native;
@@ -67,18 +67,18 @@ fn result(out: &Output) -> Value {
 
 impl Fixture {
     /// A Git repository at `repo/` whose committed stack.toml is `stack`, in a [`Sandbox`].
-    fn on(_: Runtime, stack: &str) -> Self {
+    fn on(stack: &str) -> Self {
         Self::finish(Sandbox::new(), stack)
     }
 
     /// [`Fixture::on`] whose presets run: the sandbox serves PostgreSQL 17.11 and Valkey 8.1.12
     /// (the stand-in servers) and the committed stack.lock pins them.
-    fn with_presets(runtime: Runtime, stack: &str) -> Self {
-        Self::with_presets_in(runtime, stack, None)
+    fn with_presets(stack: &str) -> Self {
+        Self::with_presets_in(stack, None)
     }
 
     /// [`Fixture::with_presets`], everything (state, data, snapshots) under `parent` when given.
-    fn with_presets_in(_: Runtime, stack: &str, parent: Option<&Path>) -> Self {
+    fn with_presets_in(stack: &str, parent: Option<&Path>) -> Self {
         Self::finish(Sandbox::serving_in(preset_releases(), parent), stack)
     }
 
@@ -175,8 +175,9 @@ impl Fixture {
     }
 }
 
-fn init_runs_once_per_data_directory_and_resumes_after_a_failure(runtime: Runtime) {
-    let f = Fixture::with_presets(runtime, STACK);
+#[test]
+fn init_runs_once_per_data_directory_and_resumes_after_a_failure() {
+    let f = Fixture::with_presets(STACK);
     let a = f.repo();
     f.ok(&a, &["compile"]);
     f.env_for(&a, Some("A"));
@@ -248,13 +249,14 @@ fn init_runs_once_per_data_directory_and_resumes_after_a_failure(runtime: Runtim
 /// test; `STACK_SNAPSHOT_CLONE` names the path the copies must take (`clonefile` on APFS,
 /// `reflink` on XFS with reflink=1 or Btrfs, `copy` elsewhere). Without it, any path passes,
 /// provided a `copy` is warned of and a clone is not.
-fn snapshot_copies_say_how_they_were_made_and_warn_of_a_full_copy(runtime: Runtime) {
+#[test]
+fn snapshot_copies_say_how_they_were_made_and_warn_of_a_full_copy() {
     let parent = std::env::var_os("STACK_SNAPSHOT_TEST_DIR").filter(|v| !v.is_empty()).map(PathBuf::from);
     let expected = std::env::var("STACK_SNAPSHOT_CLONE").ok().filter(|v| !v.is_empty());
     if let Some(e) = &expected {
         assert!(["clonefile", "reflink", "copy"].contains(&e.as_str()), "STACK_SNAPSHOT_CLONE={e} names no copy path");
     }
-    let f = Fixture::with_presets_in(runtime, STACK, parent.as_deref());
+    let f = Fixture::with_presets_in(STACK, parent.as_deref());
     let a = f.repo();
     f.ok(&a, &["compile"]);
     f.env_for(&a, Some("A"));
@@ -290,8 +292,9 @@ fn snapshot_copies_say_how_they_were_made_and_warn_of_a_full_copy(runtime: Runti
     f.ok(&a, &["down"]);
 }
 
-fn snapshots_seed_a_worktree_without_running_init(runtime: Runtime) {
-    let f = Fixture::with_presets(runtime, STACK);
+#[test]
+fn snapshots_seed_a_worktree_without_running_init() {
+    let f = Fixture::with_presets(STACK);
     let a = f.repo();
     f.ok(&a, &["compile"]);
     f.env_for(&a, Some("A"));
@@ -389,8 +392,9 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-fn snapshots_refuse_another_major_version_and_unsupported_services(runtime: Runtime) {
-    let f = Fixture::with_presets(runtime, STACK);
+#[test]
+fn snapshots_refuse_another_major_version_and_unsupported_services() {
+    let f = Fixture::with_presets(STACK);
     let a = f.repo();
     f.ok(&a, &["compile"]);
     f.env_for(&a, Some("A"));
@@ -419,8 +423,9 @@ fn snapshots_refuse_another_major_version_and_unsupported_services(runtime: Runt
     assert_eq!(up["error"]["code"], "snapshot_incompatible", "{up}");
 }
 
-fn init_lists_are_validated_composed_and_shown_with_their_origin(runtime: Runtime) {
-    let f = Fixture::with_presets(runtime, "[services.db]\npreset = 'postgres'\ninit = ['nope']\n");
+#[test]
+fn init_lists_are_validated_composed_and_shown_with_their_origin() {
+    let f = Fixture::with_presets("[services.db]\npreset = 'postgres'\ninit = ['nope']\n");
     f.write_stack(&f.repo(), "[services.db]\npreset = 'postgres'\ninit = ['nope']\n", &[("db", "latest")]);
     let e = f.json(&f.repo(), &["inspect"]);
     assert_eq!(e["error"]["code"], "init_invalid", "{e}");
@@ -471,24 +476,10 @@ fn init_lists_are_validated_composed_and_shown_with_their_origin(runtime: Runtim
     assert_eq!(f.json(&f.repo(), &["inspect"])["error"]["code"], "init_invalid");
 }
 
-both_runtimes! {
-    a_service_without_a_data_directory_runs_init_once_per_checkout,
-    mcp_exposes_snapshots_and_init_options,
-    init_runs_once_per_data_directory_and_resumes_after_a_failure,
-    snapshot_copies_say_how_they_were_made_and_warn_of_a_full_copy,
-    snapshots_seed_a_worktree_without_running_init,
-    snapshots_refuse_another_major_version_and_unsupported_services,
-    init_lists_are_validated_composed_and_shown_with_their_origin,
-    restored_data_resumes_init_where_the_snapshot_stopped,
-    a_restore_of_several_services_changes_all_or_none,
-    up_finishes_or_refuses_a_restore_that_was_interrupted,
-    an_interrupted_restore_is_finished_only_with_every_service_it_covers_stopped,
-    a_committed_restore_whose_copy_vanished_is_never_recorded,
-}
-
-fn a_service_without_a_data_directory_runs_init_once_per_checkout(runtime: Runtime) {
+#[test]
+fn a_service_without_a_data_directory_runs_init_once_per_checkout() {
     let listen = r#"exec "$REVIEW_PYTHON" -c 'import os,socket,time; s=socket.socket(); s.bind(("127.0.0.1", int(os.environ["PORT"]))); s.listen(); time.sleep(600)'"#;
-    let f = Fixture::on(runtime, &format!("[services.web]\nrun = '''{listen}'''\ninit = ['setup']\n[tasks.setup]\nrun = 'echo setup >> \"$REVIEW_FIXTURE/tasks.log\"'\n"));
+    let f = Fixture::on(&format!("[services.web]\nrun = '''{listen}'''\ninit = ['setup']\n[tasks.setup]\nrun = 'echo setup >> \"$REVIEW_FIXTURE/tasks.log\"'\n"));
     let a = f.repo();
     f.ok(&a, &["compile"]);
     assert_eq!(f.ok(&a, &["up"])["init"]["web"]["ran"], json!(["setup"]));
@@ -504,8 +495,9 @@ fn a_service_without_a_data_directory_runs_init_once_per_checkout(runtime: Runti
     f.assert_untouched();
 }
 
-fn mcp_exposes_snapshots_and_init_options(runtime: Runtime) {
-    let f = Fixture::on(runtime, STACK);
+#[test]
+fn mcp_exposes_snapshots_and_init_options() {
+    let f = Fixture::on(STACK);
     let repo = f.repo();
     // A second checkout with no presets and no tools, compiled through the same session.
     let plain = f.root.join("plain");
@@ -604,8 +596,9 @@ fn ino(path: &Path) -> [u64; 2] {
     [m.dev(), m.ino()]
 }
 
-fn restored_data_resumes_init_where_the_snapshot_stopped(runtime: Runtime) {
-    let f = Fixture::with_presets(runtime, STACK);
+#[test]
+fn restored_data_resumes_init_where_the_snapshot_stopped() {
+    let f = Fixture::with_presets(STACK);
     let a = f.repo();
     f.ok(&a, &["compile"]);
     f.env_for(&a, Some("A"));
@@ -641,8 +634,9 @@ fn restored_data_resumes_init_where_the_snapshot_stopped(runtime: Runtime) {
     f.ok(&b, &["down"]);
 }
 
-fn a_restore_of_several_services_changes_all_or_none(runtime: Runtime) {
-    let f = Fixture::with_presets(runtime, &two_services());
+#[test]
+fn a_restore_of_several_services_changes_all_or_none() {
+    let f = Fixture::with_presets(&two_services());
     let a = f.repo();
     f.ok(&a, &["compile"]);
     f.env_for(&a, Some("A"));
@@ -682,8 +676,9 @@ fn a_restore_of_several_services_changes_all_or_none(runtime: Runtime) {
     f.ok(&a, &["down"]);
 }
 
-fn up_finishes_or_refuses_a_restore_that_was_interrupted(runtime: Runtime) {
-    let f = Fixture::with_presets(runtime, &two_services());
+#[test]
+fn up_finishes_or_refuses_a_restore_that_was_interrupted() {
+    let f = Fixture::with_presets(&two_services());
     let a = f.repo();
     f.ok(&a, &["compile"]);
     f.env_for(&a, Some("A"));
@@ -747,8 +742,9 @@ fn up_finishes_or_refuses_a_restore_that_was_interrupted(runtime: Runtime) {
     f.ok(&a, &["down"]);
 }
 
-fn an_interrupted_restore_is_finished_only_with_every_service_it_covers_stopped(runtime: Runtime) {
-    let f = Fixture::with_presets(runtime, &two_services());
+#[test]
+fn an_interrupted_restore_is_finished_only_with_every_service_it_covers_stopped() {
+    let f = Fixture::with_presets(&two_services());
     let a = f.repo();
     f.ok(&a, &["compile"]);
     f.env_for(&a, Some("A"));
@@ -810,8 +806,9 @@ fn an_interrupted_restore_is_finished_only_with_every_service_it_covers_stopped(
     assert!(!fresh.exists() && !f.journal("A").exists());
 }
 
-fn a_committed_restore_whose_copy_vanished_is_never_recorded(runtime: Runtime) {
-    let f = Fixture::with_presets(runtime, STACK);
+#[test]
+fn a_committed_restore_whose_copy_vanished_is_never_recorded() {
+    let f = Fixture::with_presets(STACK);
     let a = f.repo();
     f.ok(&a, &["compile"]);
     f.env_for(&a, Some("A"));

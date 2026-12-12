@@ -13,7 +13,7 @@ use std::time::Duration;
 #[path = "support/native.rs"]
 mod native;
 
-use native::{Payload, Runtime, Sandbox, Tool};
+use native::{Payload, Sandbox, Tool};
 
 const FAKE_FNOX: &str = include_str!("fakes/fnox.sh");
 const SENTINELS: &[&str] = &["leak-sentinel-deploy-0001", "leak-sentinel-sentry-0002", "leak-sentinel-dependency-0003"];
@@ -56,11 +56,8 @@ fn run(ctx: &Ctx, plan: &session::ExecPlan) -> String {
     result["stdout"].as_str().unwrap().to_string()
 }
 
-both_runtimes! {
-    a_saved_task_plan_runs_its_planned_definition_and_grant_after_a_later_compile,
-}
-
-fn a_saved_task_plan_runs_its_planned_definition_and_grant_after_a_later_compile(_: Runtime) {
+#[test]
+fn a_saved_task_plan_runs_its_planned_definition_and_grant_after_a_later_compile() {
     let sandbox = Sandbox::serving(vec![fnox_tool()]);
     let fixture = sandbox.work().to_path_buf();
     // The store downloads fnox from the sandbox, and a provider would only reach the failing

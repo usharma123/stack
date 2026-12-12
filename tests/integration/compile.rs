@@ -12,8 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::TempDir;
 
-#[path = "support/native.rs"]
-mod native;
+use crate::native;
 
 /// The releases each tool has published, as [`release`] picks from them.
 const RELEASES: &[(&str, &[&str])] = &[

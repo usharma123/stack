@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 #[path = "support/native.rs"]
 mod native;
 
-use native::{Payload, Runtime, Sandbox, Tool};
+use native::{Payload, Sandbox, Tool};
 
 /// fnox, pinned and served (see the secret grant test).
 const FAKE_FNOX: &str = include_str!("fakes/fnox.sh");
@@ -58,12 +58,12 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new(runtime: Runtime, bundle: &str, project: &str) -> Self {
-        Self::with_tools(runtime, bundle, project, Vec::new())
+    fn new(bundle: &str, project: &str) -> Self {
+        Self::with_tools(bundle, project, Vec::new())
     }
 
     /// [`Fixture::new`], with `tools` pinned in stack.lock and served.
-    fn with_tools(_: Runtime, bundle: &str, project: &str, tools: Vec<Tool>) -> Self {
+    fn with_tools(bundle: &str, project: &str, tools: Vec<Tool>) -> Self {
         let project = format!("{}[[use]]\nbundle='path:../bundle'\n{project}", native::lock_table());
         let sandbox = Sandbox::serving(tools);
         let root = sandbox.work().to_path_buf();
@@ -223,28 +223,19 @@ fn services_of(error: &Value) -> Vec<&str> {
 }
 
 /// A fixture of [`bundle`], and the URLs Stack renders for both services.
-fn endpoints_fixture(runtime: Runtime, project: &str) -> (Fixture, String, String) {
-    endpoints_fixture_with(runtime, project, Vec::new())
+fn endpoints_fixture(project: &str) -> (Fixture, String, String) {
+    endpoints_fixture_with(project, Vec::new())
 }
 
-fn endpoints_fixture_with(runtime: Runtime, project: &str, tools: Vec<Tool>) -> (Fixture, String, String) {
-    let fixture = Fixture::with_tools(runtime, &bundle(), project, tools);
+fn endpoints_fixture_with(project: &str, tools: Vec<Tool>) -> (Fixture, String, String) {
+    let fixture = Fixture::with_tools(&bundle(), project, tools);
     let (api, db) = (fixture.url(fixture.port("api")), fixture.url(fixture.port("db")));
     (fixture, api, db)
 }
 
-both_runtimes! {
-    a_task_runs_once_the_services_it_requires_verify_and_withholds_the_rest,
-    a_task_refused_for_a_required_service_installs_no_pin_and_no_ref_tool,
-    a_task_that_requires_nothing_withholds_another_checkouts_endpoints,
-    a_services_list_edited_while_the_run_waits_for_the_lock_decides,
-    an_unverified_service_keeps_no_endpoint_named_after_it_or_on_any_port_it_owns,
-    a_port_is_matched_only_as_a_whole_number,
-    a_secret_grant_never_replaces_a_withheld_endpoint_of_an_unrequired_service,
-}
-
-fn a_task_runs_once_the_services_it_requires_verify_and_withholds_the_rest(runtime: Runtime) {
-    let (fixture, api, db) = endpoints_fixture(runtime, "");
+#[test]
+fn a_task_runs_once_the_services_it_requires_verify_and_withholds_the_rest() {
+    let (fixture, api, db) = endpoints_fixture("");
 
     // Nothing started. A task that requires nothing runs, every endpoint withheld; on the
     // terminal it is told which, as `stack exec` tells it.
@@ -293,13 +284,14 @@ fn a_task_runs_once_the_services_it_requires_verify_and_withholds_the_rest(runti
 
 /// The project pins a catalog release and an artifact tool, both served by the sandbox: a
 /// refused task downloads neither.
-fn a_task_refused_for_a_required_service_installs_no_pin_and_no_ref_tool(runtime: Runtime) {
+#[test]
+fn a_task_refused_for_a_required_service_installs_no_pin_and_no_ref_tool() {
     let tools = vec![
         Tool::catalog("jq", "1.7.1", Payload::tar_gz("jq", "#!/bin/sh\necho jq\n")),
         Tool::artifact("demo", "1.0.0", Payload::zip("demo", "#!/bin/sh\necho demo\n")),
     ];
     let project = format!("[tools]\n{}{}", tools[0].declaration(), tools[1].declaration());
-    let (fixture, _, _) = endpoints_fixture_with(runtime, &project, tools);
+    let (fixture, _, _) = endpoints_fixture_with(&project, tools);
     let sandbox = &fixture.sandbox;
     for task in ["every", "api", "db"] {
         fixture.refused_everywhere(task);
@@ -317,8 +309,9 @@ fn a_task_refused_for_a_required_service_installs_no_pin_and_no_ref_tool(runtime
 /// A checkout with no session of its own, run from a shell that loaded another checkout's
 /// environment: a task that requires nothing gets none of the other checkout's endpoints or
 /// session.
-fn a_task_that_requires_nothing_withholds_another_checkouts_endpoints(runtime: Runtime) {
-    let (fixture, api, db) = endpoints_fixture(runtime, "");
+#[test]
+fn a_task_that_requires_nothing_withholds_another_checkouts_endpoints() {
+    let (fixture, api, db) = endpoints_fixture("");
     let _listeners = fixture.up(&["db", "api"]);
     let env = json_result(&fixture.ok(&["env", "--json"]));
     let loaded = &env["data"]["env"];
@@ -383,8 +376,9 @@ impl Drop for Queued {
 
 /// The requirement is read from the compile that plans the task, under the project lock: a
 /// `services` list edited while the run waits for that lock decides.
-fn a_services_list_edited_while_the_run_waits_for_the_lock_decides(runtime: Runtime) {
-    let fixture = Fixture::new(runtime, &format!("[bundle]\nname='test'\n[services.web]\nrun='''{}'''\n", sleeper("web")), "[tasks.t]\nrun='touch ran'\n");
+#[test]
+fn a_services_list_edited_while_the_run_waits_for_the_lock_decides() {
+    let fixture = Fixture::new(&format!("[bundle]\nname='test'\n[services.web]\nrun='''{}'''\n", sleeper("web")), "[tasks.t]\nrun='touch ran'\n");
     let app = fixture.app().canonicalize().unwrap();
     let edit = |services: &str| format!("[[use]]\nbundle='path:../bundle'\n[tasks.t]\nrun='touch ran'\n{services}");
     for (services, runs) in [("services = []\n", true), ("services = ['web']\n", false)] {
@@ -411,7 +405,8 @@ fn a_services_list_edited_while_the_run_waits_for_the_lock_decides(runtime: Runt
 /// require: fnox's removal of the Postgres variables is refused and reported, and the grant
 /// still reaches the task. fnox and the `db` service's PostgreSQL are pinned and served (the
 /// server never starts: the task requires no service).
-fn a_secret_grant_never_replaces_a_withheld_endpoint_of_an_unrequired_service(runtime: Runtime) {
+#[test]
+fn a_secret_grant_never_replaces_a_withheld_endpoint_of_an_unrequired_service() {
     let root_project = "[tools]\nfnox = \"1.39.0\"\n[services.db]\npreset = 'postgres'\nversion = '17'\n\
                         [tasks.t]\nrun = 'env | sort'\nservices = []\nsecrets = ['DEPLOY_KEY']\n";
     let top = format!("postgresql-17.11-{}", native::platform());
@@ -422,7 +417,7 @@ fn a_secret_grant_never_replaces_a_withheld_endpoint_of_an_unrequired_service(ru
             .requested("17")
             .published(&format!("https://github.com/usharma123/stack-binaries/releases/download/postgres-17.11/{top}.tar.gz"), 1),
     ];
-    let fixture = Fixture::with_tools(runtime, "[bundle]\nname='test'\n", root_project, tools);
+    let fixture = Fixture::with_tools("[bundle]\nname='test'\n", root_project, tools);
     fixture.ok(&["install"]);
 
     let caller = [("DATABASE_URL", "postgresql://u@127.0.0.1:5432/db")];
@@ -454,10 +449,10 @@ const PRINT_ALL: &str = r#"env | grep -E '^(NATS_|API_|DB_|OTHER_|STACK_UNVERIFI
 /// port (NATS monitoring), and a name the renderer spells with `_` for `.` (`api.v2` gets
 /// `API_V2_URL`) even when the project points that variable at another port. The NATS variables
 /// are the ones Stack renders, and the preset's tool is pinned and served.
-fn an_unverified_service_keeps_no_endpoint_named_after_it_or_on_any_port_it_owns(runtime: Runtime) {
+#[test]
+fn an_unverified_service_keeps_no_endpoint_named_after_it_or_on_any_port_it_owns() {
     let nats = vec![Tool::service("bus", "nats-server", "2.11.0", Payload::tar_gz("nats-server", "#!/bin/sh\nexec sleep 600\n"))];
     let fixture = Fixture::with_tools(
-        runtime,
         &format!("[bundle]\nname='test'\n[services.bus]\npreset='nats'\n[services.'api.v2']\nrun='''{}'''\n[tasks.t]\nrun='''{PRINT_ALL}'''\nservices=[]\n", sleeper("api")),
         "",
         nats,
@@ -483,10 +478,10 @@ fn an_unverified_service_keeps_no_endpoint_named_after_it_or_on_any_port_it_owns
 /// A value names a port only as a whole number: `db` on 2416 down does not withhold `api` on
 /// 24167, and a keyword DSN's `port=2416` is withheld with `db`. The two URLs are the ones Stack
 /// renders.
-fn a_port_is_matched_only_as_a_whole_number(runtime: Runtime) {
+#[test]
+fn a_port_is_matched_only_as_a_whole_number() {
     let (db_port, api_port) = (2416, 24167);
     let fixture = Fixture::new(
-        runtime,
         "[bundle]\nname='test'\n",
         &format!(
             "[services.db]\nrun='''{}'''\nport={db_port}\n[services.api]\nrun='''{}'''\nport={api_port}\n[tasks.t]\nrun='''{PRINT_ALL}'''\nservices=['api']\n",

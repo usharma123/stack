@@ -1,61 +1,13 @@
-//! A sandbox for running the `stack` binary on Stack's own runtime (the only one since 0.2.0),
-//! shared by the integration tests.
+//! Isolated CLI and MCP fixtures. Each sandbox has its own HOME, store, state,
+//! cache and loopback artifact server. A sentinel fails if Stack starts a retired tool.
 //!
-//! Include it with `#[path = "support/native.rs"] mod native;` (the name `native` is what
-//! [`both_runtimes!`] expects).
+//! Pin releases with [`Sandbox::write_lock`] before compiling. Resolution uses the
+//! network, while a debug build fetches locked artifacts from the fixture. Include
+//! [`lock_table`] for platforms outside the default set.
 //!
-//! # What it gives a test
-//!
-//! - [`Sandbox`]: a temporary directory with `bin/` (first on `PATH`, holding a failing sentinel
-//!   for each of `retired::PROGRAMS` that logs any run), `home/`, `state/`, `cache/` and `data/`, and a loopback
-//!   HTTP server serving the [`Tool`]s it was made with. [`Sandbox::command_at`] runs the CLI with
-//!   a cleared environment and `STACK_TEST_ARTIFACT_ORIGIN` pointing at
-//!   that server; [`Sandbox::mcp`] runs one `stack mcp` session the same way.
-//! - [`Tool`]: one pinned release built on the fly from a [`Payload`] (`tar.gz`, `zip` or a raw
-//!   executable), with its sha256 and size. A tool is a catalog tool (`jq = "1.7.1"` in
-//!   `stack.toml`), an artifact tool (declared with a `url` template, see
-//!   [`Tool::declaration`]) or a preset service's tool (`[[service]]` in the lock).
-//! - [`Sandbox::lock`] / [`Sandbox::write_lock`]: a version 4 `stack.lock` pinning every tool
-//!   for this machine (every default platform is listed; only this machine's has a build). Run
-//!   `stack compile` on it to add what the lock also records (bundles): that compile keeps the
-//!   pins, so it reaches no network. A stack with no catalog, artifact or preset tool needs no
-//!   hand-written lock: `stack compile` writes one offline.
-//! - [`Sandbox::assert_untouched`]: none of `retired::PROGRAMS` ran, and none of the files only
-//!   the provider Stack 0.1.x ran wrote (see `retired::is_retired_file`) exist anywhere in the
-//!   sandbox. Call it at the end of every native scenario. That includes 0.1.x's data version
-//!   marker: the supervisor writes `.stack-daemon-version` for presets instead, so a test that
-//!   trips on it has found a preset writing the old file.
-//! - [`Runtime`] and [`both_runtimes!`]: a scenario written as `fn scenario(runtime: Runtime)`
-//!   and listed in `both_runtimes! { scenario }` runs as the test `native_runtime::scenario`.
-//!
-//! # Writing a test
-//!
-//! - Commands go through [`Sandbox::command_at`] (or [`Sandbox::mcp`]), tools a test needs are
-//!   [`Tool`]s pinned by [`Sandbox::write_lock`], and every scenario ends with
-//!   [`Sandbox::assert_untouched`].
-//! - Artifact tests need a debug build: only a debug build reads `STACK_TEST_ARTIFACT_ORIGIN`,
-//!   and a release build fetches the lock's own `https://fixture.invalid/...` URLs.
-//! - A host outside `stack::runtime::policy::DEFAULT_PLATFORMS` (macOS x64, musl Linux) needs
-//!   `[lock] platforms` listing it: prepend [`lock_table`] to the native `stack.toml`.
-//!
-//! Examples: `tests/task_services.rs` (rendered endpoints, tools pinned for a refused task, a
-//! preset's tool pinned with [`Tool::service`]) and `tests/data_lifecycle.rs` (a Git checkout).
-//! `tests/native_presets.rs` runs the `postgres` and `redis` presets from stand-in servers it
-//! packs as their releases are published ([`Tool::published`]).
-//!
-//! # Not available natively yet
-//!
-//! - A working preset server: a preset compiles against a lock that pins its tool
-//!   ([`Tool::service`]; a `postgres` or `redis` row names its `usharma123/stack-binaries`
-//!   asset, see [`Tool::published`]), but nothing here serves a server that runs. A test that
-//!   needs one packs it itself, as `tests/native_presets.rs` does for PostgreSQL and Valkey.
-//! - Skills (`stack skills`, `[skills]`).
-//! - Tool requests only 0.1.x took: a `<backend>:` tool name (`npm:x`), a `ref:` or `prefix:`
-//!   version, tool options. A native stack pins catalog tools (the name must be in Stack's
-//!   catalog), artifact tools, `system` or `path:<dir>`.
-//! - Templates in `[env]` (`{{ config_source }}`): native `[env]` is literal text.
-//! - Resolution: native compile resolves a new catalog release over the network, and no test may
-//!   reach it, so every catalog tool a test uses must be pinned by [`Sandbox::write_lock`].
+//! [`Tool::service`] pins a preset. See `tests/native_presets.rs` for stand-in
+//! servers packaged with the published layout. [`Sandbox::assert_untouched`]
+//! checks for calls and files from the old runtime.
 #![allow(dead_code)]
 
 #[path = "retired.rs"]
@@ -75,27 +27,8 @@ use std::sync::Arc;
 use std::thread;
 use tempfile::TempDir;
 
-/// The runtime a scenario runs on: Stack's own, the only one since 0.2.0.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Runtime {
-    Native,
-}
-
-/// `both_runtimes! { a, b }` runs each scenario `fn a(runtime: Runtime)` as the test
-/// `native_runtime::a`. The including file names this module `native`.
-#[macro_export]
-macro_rules! both_runtimes {
-    ($($name:ident),* $(,)?) => {
-        mod native_runtime {
-            $(#[test] fn $name() { super::$name(super::native::Runtime::Native) })*
-        }
-    };
-}
-
 /// The stand-in for a retired program: any run is logged and fails.
 const SENTINEL: &str = "#!/bin/sh\nprintf '%s %s\\n' \"${0##*/}\" \"$*\" >> \"$NATIVE_SENTINEL_LOG\"\necho \"sentinel: ${0##*/} was run\" >&2\nexit 87\n";
-
-
 
 /// The platforms a stack locks when it lists none (`stack::runtime::policy::DEFAULT_PLATFORMS`).
 pub fn default_platforms() -> &'static [&'static str] {

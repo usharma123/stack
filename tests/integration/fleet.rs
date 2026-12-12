@@ -8,12 +8,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-#[path = "support/native.rs"]
-mod native;
-#[path = "support/python.rs"]
-mod python;
+use crate::native;
+use crate::python;
 
-use native::{Runtime, Sandbox};
+use native::Sandbox;
 
 /// A service that listens on its port, says so, and waits.
 const LISTEN: &str = r#"exec "$REVIEW_PYTHON" -c 'import os,socket,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", int(os.environ["PORT"]))); s.listen(); print("web listening", flush=True); time.sleep(600)'"#;
@@ -28,7 +26,7 @@ impl Fixture {
     /// `repo` (branch main) and its worktree `wt` (branch feature), each a checkout of the
     /// bundle's one service, compiled; `extra`, a third worktree with a stack.toml that nothing
     /// was ever run in.
-    fn new(_: Runtime) -> Self {
+    fn new() -> Self {
         let sandbox = Sandbox::new();
         let root = sandbox.work().to_path_buf();
         for name in ["bin", "bundle", "repo"] {
@@ -145,13 +143,9 @@ fn row<'a>(report: &'a Value, path: &Path) -> &'a Value {
     report["checkouts"].as_array().unwrap().iter().find(|c| Path::new(c["path"].as_str().unwrap()) == path).unwrap_or_else(|| panic!("{path:?} in {report}"))
 }
 
-both_runtimes! {
-    labels_are_checked_recorded_merged_and_kept_by_up,
-    ps_status_logs_and_down_act_on_a_projects_worktrees_or_a_label,
-}
-
-fn labels_are_checked_recorded_merged_and_kept_by_up(runtime: Runtime) {
-    let fixture = Fixture::new(runtime);
+#[test]
+fn labels_are_checked_recorded_merged_and_kept_by_up() {
+    let fixture = Fixture::new();
     let repo = fixture.path("repo");
     let repo_dir = repo.to_str().unwrap();
 
@@ -190,8 +184,9 @@ fn labels_are_checked_recorded_merged_and_kept_by_up(runtime: Runtime) {
     assert!(up["session"].get("labels").is_none(), "{up}");
 }
 
-fn ps_status_logs_and_down_act_on_a_projects_worktrees_or_a_label(runtime: Runtime) {
-    let fixture = Fixture::new(runtime);
+#[test]
+fn ps_status_logs_and_down_act_on_a_projects_worktrees_or_a_label() {
+    let fixture = Fixture::new();
     let (repo, wt, extra) = (fixture.path("repo"), fixture.path("wt"), fixture.path("extra"));
     let (repo_dir, wt_dir) = (repo.to_str().unwrap(), wt.to_str().unwrap());
     fixture.ok(&["-C", repo_dir, "up", "--label", "agent=claude", "--label", "task=api"]);

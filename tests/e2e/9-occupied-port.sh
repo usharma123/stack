@@ -91,9 +91,7 @@ stack status --json >"$T/status-appI.json" || fail 'status of a checkout never s
 assert_json '.ok and .passed and (.data.started == false) and (.data.healthy == false) and .data.session == null and all(.data.checks[]; .ready == false)' "$T/status-appI.json"
 stack exec -- bash -c 'command -v psql >/dev/null && command -v redis-server >/dev/null' || fail 'installed tools are not on PATH in exec'
 
-echo 'Redis with a hanging preset readiness command still starts and verifies'
-# The supervisor races the preset's `redis-cli ... ping` with its TCP check. Once TCP
-# succeeds, stack verifies instance identity through the real client before recording a session.
+echo 'A bundle with a hanging redis-cli ping shim still starts and verifies'
 mkdir -p "$W/hang-bundle/bin" "$W/appJ"
 cat >"$W/hang-bundle/bin/redis-cli" <<'S'
 #!/bin/sh

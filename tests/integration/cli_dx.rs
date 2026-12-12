@@ -6,10 +6,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-#[path = "support/native.rs"]
-mod native;
+use crate::native;
 
-use native::{Runtime, Sandbox};
+use native::Sandbox;
 
 /// `bundle/` and `app/` (its own Git worktree) in a [`Sandbox`].
 struct Fixture {
@@ -18,7 +17,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new(_: Runtime, bundle: &str) -> Self {
+    fn new(bundle: &str) -> Self {
         let sandbox = Sandbox::new();
         let root = sandbox.work().to_path_buf();
         for name in ["bin", "bundle", "app/src/deep"] {
@@ -117,29 +116,9 @@ fn stdout(out: &Output) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-both_runtimes! {
-    a_subdirectory_finds_its_project_and_exec_runs_where_it_was_called,
-    without_a_manifest_the_error_says_where_it_looked_and_points_at_init,
-    init_from_a_subdirectory_of_a_project_refuses_to_write_a_second_one,
-    mcp_dir_finds_its_project_like_the_cli_and_never_uses_the_servers_own,
-    lifecycle_progress_stays_off_pipes,
-    logs_of_every_service_are_prefixed_filtered_and_split_per_service,
-    mcp_logs_of_every_service_filtered,
-    a_log_cursor_returns_each_line_once_with_its_time_and_says_what_it_missed,
-    a_service_with_no_log_yet_stays_in_a_cursor_of_several,
-    mcp_logs_read_from_a_cursor_across_services,
-    follow_prints_new_lines_until_interrupted,
-    env_withholds_exactly_what_exec_withholds,
-    the_direnv_hook_prints_without_a_project,
-    completions_print_without_a_project,
-    the_gc_agent_is_written_printed_and_removed_under_home_without_loading_anything,
-    a_talkative_agent_loader_never_writes_into_the_json_result,
-    mcp_init_writes_a_project_in_dir_and_never_replaces_one,
-    init_detect_adds_what_the_checkout_suggests_on_the_cli_and_over_mcp,
-}
-
-fn a_subdirectory_finds_its_project_and_exec_runs_where_it_was_called(runtime: Runtime) {
-    let fixture = Fixture::new(runtime, "[bundle]\nname='test'\n");
+#[test]
+fn a_subdirectory_finds_its_project_and_exec_runs_where_it_was_called() {
+    let fixture = Fixture::new("[bundle]\nname='test'\n");
     let deep = fixture.app().join("src/deep");
     let inspect = json_result(&fixture.ok_in(&deep, &["inspect", "--json"]));
     assert_eq!(inspect["ok"], true, "{inspect}");
@@ -153,8 +132,9 @@ fn a_subdirectory_finds_its_project_and_exec_runs_where_it_was_called(runtime: R
     assert_eq!(stdout(&out), format!("{}\n", fixture.app().display()));
 }
 
-fn without_a_manifest_the_error_says_where_it_looked_and_points_at_init(runtime: Runtime) {
-    let fixture = Fixture::new(runtime, "[bundle]\nname='test'\n");
+#[test]
+fn without_a_manifest_the_error_says_where_it_looked_and_points_at_init() {
+    let fixture = Fixture::new("[bundle]\nname='test'\n");
     fs::remove_file(fixture.app().join("stack.toml")).unwrap();
     let deep = fixture.app().join("src/deep");
     let out = fixture.command_in(&deep, &["inspect", "--json"]).output().unwrap();
@@ -174,16 +154,18 @@ fn without_a_manifest_the_error_says_where_it_looked_and_points_at_init(runtime:
     assert!(!error["message"].as_str().unwrap().contains("up to"), "{error}");
 }
 
-fn init_from_a_subdirectory_of_a_project_refuses_to_write_a_second_one(runtime: Runtime) {
-    let fixture = Fixture::new(runtime, "[bundle]\nname='test'\n");
+#[test]
+fn init_from_a_subdirectory_of_a_project_refuses_to_write_a_second_one() {
+    let fixture = Fixture::new("[bundle]\nname='test'\n");
     let deep = fixture.app().join("src/deep");
     let out = fixture.command_in(&deep, &["init", "--json"]).output().unwrap();
     assert_eq!(json_result(&out)["error"]["code"], "project_exists");
     assert!(!deep.join("stack.toml").exists());
 }
 
-fn mcp_dir_finds_its_project_like_the_cli_and_never_uses_the_servers_own(runtime: Runtime) {
-    let fixture = Fixture::new(runtime, "[bundle]\nname='test'\n");
+#[test]
+fn mcp_dir_finds_its_project_like_the_cli_and_never_uses_the_servers_own() {
+    let fixture = Fixture::new("[bundle]\nname='test'\n");
     let app = fixture.app();
     let deep = app.join("src/deep");
     fixture.ok(&["compile"]);
@@ -221,8 +203,9 @@ fn mcp_dir_finds_its_project_like_the_cli_and_never_uses_the_servers_own(runtime
     assert!(replies[0]["error"]["message"].as_str().unwrap().contains(&format!("up to {}", app.display())), "{}", replies[0]);
 }
 
-fn lifecycle_progress_stays_off_pipes(runtime: Runtime) {
-    let fixture = Fixture::new(runtime, "[bundle]\nname='test'\n");
+#[test]
+fn lifecycle_progress_stays_off_pipes() {
+    let fixture = Fixture::new("[bundle]\nname='test'\n");
     for args in [&["install"][..], &["compile"], &["--quiet", "install"], &["-q", "compile"]] {
         let out = fixture.ok(args);
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -232,8 +215,9 @@ fn lifecycle_progress_stays_off_pipes(runtime: Runtime) {
 
 const TWO: &str = "[bundle]\nname='test'\n[services.web]\nrun='true'\n[services.worker]\nrun='true'\n";
 
-fn logs_of_every_service_are_prefixed_filtered_and_split_per_service(runtime: Runtime) {
-    let fixture = Fixture::new(runtime, TWO);
+#[test]
+fn logs_of_every_service_are_prefixed_filtered_and_split_per_service() {
+    let fixture = Fixture::new(TWO);
     fixture.logs("web", "web up\nGET / 200\nGET /x 500 Error\n");
     fixture.logs("worker", "worker up\nerror: retrying\n");
     let out = fixture.ok(&["logs"]);
@@ -257,8 +241,9 @@ fn logs_of_every_service_are_prefixed_filtered_and_split_per_service(runtime: Ru
     assert_eq!(out.status.code(), Some(2), "-i needs --grep");
 }
 
-fn mcp_logs_of_every_service_filtered(runtime: Runtime) {
-    let fixture = Fixture::new(runtime, TWO);
+#[test]
+fn mcp_logs_of_every_service_filtered() {
+    let fixture = Fixture::new(TWO);
     fixture.logs("web", "a\nboom\n");
     fixture.logs("worker", "b\n");
     let app = fixture.app();
@@ -282,8 +267,9 @@ impl Fixture {
     }
 }
 
-fn a_log_cursor_returns_each_line_once_with_its_time_and_says_what_it_missed(runtime: Runtime) {
-    let fixture = Fixture::new(runtime, TWO);
+#[test]
+fn a_log_cursor_returns_each_line_once_with_its_time_and_says_what_it_missed() {
+    let fixture = Fixture::new(TWO);
     let log = fixture.log_file("web");
     fs::create_dir_all(log.parent().unwrap()).unwrap();
     // The current writer starts every new log with its own generation, even on a reused inode.
@@ -350,8 +336,9 @@ fn a_log_cursor_returns_each_line_once_with_its_time_and_says_what_it_missed(run
     assert_eq!(json_result(&out)["error"]["code"], "usage");
 }
 
-fn a_service_with_no_log_yet_stays_in_a_cursor_of_several(runtime: Runtime) {
-    let fixture = Fixture::new(runtime, TWO);
+#[test]
+fn a_service_with_no_log_yet_stays_in_a_cursor_of_several() {
+    let fixture = Fixture::new(TWO);
     fixture.logs("web", "w1\n");
     let begun = fixture.logs_json(&["--cursor", ""]);
     assert_eq!(begun["services"]["web"]["lines"], json!(["w1"]), "{begun}");
@@ -368,8 +355,9 @@ fn a_service_with_no_log_yet_stays_in_a_cursor_of_several(runtime: Runtime) {
     assert_eq!((last["services"]["web"]["lines"].clone(), last["services"]["worker"]["lines"].clone()), (json!([]), json!([])), "{last}");
 }
 
-fn mcp_logs_read_from_a_cursor_across_services(runtime: Runtime) {
-    let fixture = Fixture::new(runtime, TWO);
+#[test]
+fn mcp_logs_read_from_a_cursor_across_services() {
+    let fixture = Fixture::new(TWO);
     fixture.logs("web", "w1\n");
     fixture.logs("worker", "k1\n");
     let app = fixture.app();
@@ -392,8 +380,9 @@ fn mcp_logs_read_from_a_cursor_across_services(runtime: Runtime) {
     assert_eq!(next[3]["error"]["code"], "usage", "{}", next[3]);
 }
 
-fn follow_prints_new_lines_until_interrupted(runtime: Runtime) {
-    let fixture = Fixture::new(runtime, TWO);
+#[test]
+fn follow_prints_new_lines_until_interrupted() {
+    let fixture = Fixture::new(TWO);
     fixture.logs("web", "one\n");
     fixture.logs("worker", "");
     let child = fixture.command_in(&fixture.app(), &["logs", "web", "--follow"]).stdout(Stdio::piped()).spawn().unwrap();
@@ -415,8 +404,9 @@ fn follow_prints_new_lines_until_interrupted(runtime: Runtime) {
     assert_eq!(json_result(&out)["error"]["code"], "usage");
 }
 
-fn env_withholds_exactly_what_exec_withholds(runtime: Runtime) {
-    let fixture = Fixture::new(runtime, TWO);
+#[test]
+fn env_withholds_exactly_what_exec_withholds() {
+    let fixture = Fixture::new(TWO);
     // Stack renders WEB_URL and WEB_PORT itself.
     fs::write(fixture.app().join("stack.toml"), "[[use]]\nbundle='path:../bundle'\n[env]\nPLAIN = \"it's\"\n").unwrap();
     fixture.ok(&["compile"]);
@@ -451,15 +441,17 @@ fn env_withholds_exactly_what_exec_withholds(runtime: Runtime) {
     assert_eq!(replies[0]["data"]["env"]["WEB_URL"], data["env"]["WEB_URL"], "{}", replies[0]);
 }
 
-fn the_direnv_hook_prints_without_a_project(runtime: Runtime) {
-    let fixture = Fixture::new(runtime, "[bundle]\nname='test'\n");
+#[test]
+fn the_direnv_hook_prints_without_a_project() {
+    let fixture = Fixture::new("[bundle]\nname='test'\n");
     let elsewhere = fixture.root().join("bin");
     let hook = stdout(&fixture.ok_in(&elsewhere, &["hook", "direnv"]));
     assert!(hook.contains("eval \"$(stack env --shell bash)\"") && hook.contains("watch_file stack.toml stack.lock .stack/session.json"), "{hook}");
 }
 
-fn completions_print_without_a_project(runtime: Runtime) {
-    let fixture = Fixture::new(runtime, "[bundle]\nname='test'\n");
+#[test]
+fn completions_print_without_a_project() {
+    let fixture = Fixture::new("[bundle]\nname='test'\n");
     let elsewhere = fixture.root().join("bin");
     for shell in ["bash", "zsh", "fish"] {
         let script = stdout(&fixture.ok_in(&elsewhere, &["completions", shell]));
@@ -467,8 +459,9 @@ fn completions_print_without_a_project(runtime: Runtime) {
     }
 }
 
-fn the_gc_agent_is_written_printed_and_removed_under_home_without_loading_anything(runtime: Runtime) {
-    let fixture = Fixture::new(runtime, "[bundle]\nname='test'\n");
+#[test]
+fn the_gc_agent_is_written_printed_and_removed_under_home_without_loading_anything() {
+    let fixture = Fixture::new("[bundle]\nname='test'\n");
     // A HOME of the test's own: nothing is written to, or loaded into, this machine's.
     let home = tempfile::tempdir().unwrap();
     let run = |args: &[&str]| {
@@ -502,9 +495,10 @@ fn the_gc_agent_is_written_printed_and_removed_under_home_without_loading_anythi
     assert_eq!(error["error"]["code"], "usage", "--print needs --gc-agent: {error}");
 }
 
-fn a_talkative_agent_loader_never_writes_into_the_json_result(runtime: Runtime) {
+#[test]
+fn a_talkative_agent_loader_never_writes_into_the_json_result() {
     use std::os::unix::fs::PermissionsExt;
-    let fixture = Fixture::new(runtime, "[bundle]\nname='test'\n");
+    let fixture = Fixture::new("[bundle]\nname='test'\n");
     let home = tempfile::tempdir().unwrap();
     // Stand-ins found first on PATH: they load nothing, and say so on stdout. With `LOADED` they
     // leave that marker instead of warning on stderr (which that case closes).
@@ -557,8 +551,9 @@ fn a_talkative_agent_loader_never_writes_into_the_json_result(runtime: Runtime) 
     assert!(String::from_utf8_lossy(&out.stdout).contains("loader says:"), "{}", String::from_utf8_lossy(&out.stdout));
 }
 
-fn mcp_init_writes_a_project_in_dir_and_never_replaces_one(runtime: Runtime) {
-    let fixture = Fixture::new(runtime, "[bundle]\nname='test'\n");
+#[test]
+fn mcp_init_writes_a_project_in_dir_and_never_replaces_one() {
+    let fixture = Fixture::new("[bundle]\nname='test'\n");
     fs::create_dir(fixture.root().join("fresh")).unwrap();
     let fresh = fixture.root().join("fresh").canonicalize().unwrap();
     let calls = [
@@ -575,8 +570,9 @@ fn mcp_init_writes_a_project_in_dir_and_never_replaces_one(runtime: Runtime) {
     assert_eq!(replies[2]["error"]["code"], "usage", "{}", replies[2]);
 }
 
-fn init_detect_adds_what_the_checkout_suggests_on_the_cli_and_over_mcp(runtime: Runtime) {
-    let fixture = Fixture::new(runtime, "[bundle]\nname='test'\n");
+#[test]
+fn init_detect_adds_what_the_checkout_suggests_on_the_cli_and_over_mcp() {
+    let fixture = Fixture::new("[bundle]\nname='test'\n");
     let make = |name: &str| {
         let dir = fixture.root().join(name);
         fs::create_dir(&dir).unwrap();

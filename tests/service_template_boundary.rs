@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 #[path = "support/native.rs"]
 mod native;
 
-use native::{Payload, Runtime, Sandbox, Tool};
+use native::{Payload, Sandbox, Tool};
 
 /// Every place a service can be declared, as `(stack.toml, bundle.toml)`; `@V@` is the version.
 const DECLARATIONS: [(&str, &str, Option<&str>); 3] = [
@@ -52,7 +52,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new(_: Runtime, project: &str, bundle: Option<&str>, pins: Vec<Tool>) -> Self {
+    fn new(project: &str, bundle: Option<&str>, pins: Vec<Tool>) -> Self {
         let sandbox = Sandbox::serving(pins);
         let root = sandbox.work().to_path_buf();
         let f = Self { sandbox, root };
@@ -137,17 +137,13 @@ fn files(dir: &Path) -> BTreeMap<PathBuf, String> {
 
 const DELIMITERS: [&str; 3] = ["{{", "{%", "{#"];
 
-both_runtimes! {
-    templated_service_versions_are_refused_before_anything_runs_or_is_written,
-    templated_pins_in_an_edited_lock_are_never_evaluated,
-}
-
-fn templated_service_versions_are_refused_before_anything_runs_or_is_written(runtime: Runtime) {
+#[test]
+fn templated_service_versions_are_refused_before_anything_runs_or_is_written() {
     for (origin, project, bundle) in DECLARATIONS {
         for open in DELIMITERS {
             // Locked commands need a stack.lock, so the project first compiles at a literal
             // version and then changes to the templated one.
-            let f = Fixture::new(runtime, &project.replace("@V@", "17"), bundle.map(|b| b.replace("@V@", "17")).as_deref(), vec![postgres_17()]);
+            let f = Fixture::new(&project.replace("@V@", "17"), bundle.map(|b| b.replace("@V@", "17")).as_deref(), vec![postgres_17()]);
             assert_eq!(f.json(&["compile"])["ok"], true);
             let payload = f.payload(open);
             assert!(stack::tool::templated(&payload), "{payload}");
@@ -180,12 +176,13 @@ fn templated_service_versions_are_refused_before_anything_runs_or_is_written(run
 
 /// A stack.lock edited by hand is the other way a templated version could arrive: the
 /// manifest is literal and the pin is not. No command evaluates it.
-fn templated_pins_in_an_edited_lock_are_never_evaluated(runtime: Runtime) {
+#[test]
+fn templated_pins_in_an_edited_lock_are_never_evaluated() {
     let project = "[tools]\njq = \"1.7\"\n\n[services.db]\npreset = \"postgres\"\nversion = \"17\"\n";
     // The lock pins Stack's 17.12 build.
     for (pinned, quoted) in [("17.12", "\"17.12\""), ("1.7.1", "\"1.7.1\"")] {
         for open in DELIMITERS {
-            let f = Fixture::new(runtime, project, None, vec![jq_1_7(), postgres_17()]);
+            let f = Fixture::new(project, None, vec![jq_1_7(), postgres_17()]);
             let v = f.json(&["compile"]);
             assert_eq!(v["ok"], true, "{v}");
             f.assert_never_evaluated("literal compile");
@@ -206,4 +203,3 @@ fn templated_pins_in_an_edited_lock_are_never_evaluated(runtime: Runtime) {
         }
     }
 }
-
