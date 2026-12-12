@@ -57,7 +57,7 @@ fn has_tools(dir: &Path) -> bool {
 
 /// One Postgres `bin` directory per installed major (the newest release of each): from
 /// `STACK_TEST_PG_BIN` alone when set, else Stack's store (see
-/// [`crate::runtime::testutil::store_bins`]), else the first on PATH. Empty skips the
+/// [`crate::runtime::testutil::store_bins`]), else the first on PATH with a verified layout and a supported install tree. Empty skips the
 /// real-Postgres tests, which say so.
 fn pg_bins() -> Vec<PathBuf> {
     if let Some(dir) = std::env::var_os("STACK_TEST_PG_BIN").map(PathBuf::from).filter(|d| has_tools(d)) {
@@ -73,7 +73,12 @@ fn pg_bins() -> Vec<PathBuf> {
     }
     let mut bins: Vec<PathBuf> = by_major.into_values().map(|(_, b)| b.canonicalize().unwrap()).collect();
     if bins.is_empty() {
-        bins.extend(std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).find(|d| has_tools(d))).map(|d| d.canonicalize().unwrap()));
+        // An unrelated system Postgres can run initdb but cannot exercise cloning.
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        bins.extend(std::env::split_paths(&path).filter(|d| has_tools(d)).filter_map(|d| d.canonicalize().ok()).find(|d| {
+            let version = major(d);
+            LAYOUTS.iter().any(|l| l.major == version) && d.parent().is_some_and(|root| install_snapshot(root).is_ok())
+        }));
     }
     bins
 }
@@ -82,7 +87,7 @@ macro_rules! pg_or_skip {
     () => {{
         let bins = pg_bins();
         if bins.is_empty() {
-            eprintln!("skipping: no Postgres with initdb, psql, pg_controldata, pg_checksums and pg_waldump in Stack's store or on PATH");
+            eprintln!("skipping: no template-compatible Postgres in Stack's store or on PATH");
             return;
         }
         bins
@@ -612,11 +617,15 @@ fn a_template_is_keyed_by_what_initdb_reads() {
     changed("a link's target rewritten outside the install");
     let other_dir = tmp.path().join("linked-dir");
     fs::create_dir_all(&other_dir).unwrap();
+    // On ext4 both creates can land in the same clock tick without changing
+    // the directory size. Give the directory a distinct initial mtime.
+    fs::File::open(&other_dir).unwrap().set_modified(SystemTime::UNIX_EPOCH).unwrap();
     std::os::unix::fs::symlink(&other_dir, install.join("share/extension/dir")).unwrap();
     changed("a linked directory added");
     fs::write(other_dir.join("f"), "x").unwrap();
     changed("an entry added in a linked directory");
-    fs::remove_file(bin.join("postgres")).unwrap();
+    // Keep the old inode allocated so the replacement has its own identity.
+    fs::rename(bin.join("postgres"), tmp.path().join("old-postgres")).unwrap();
     fs::write(bin.join("postgres"), "#!/bin/sh\nexit 0\n").unwrap();
     fs::set_permissions(bin.join("postgres"), fs::Permissions::from_mode(0o755)).unwrap();
     changed("the server replaced");

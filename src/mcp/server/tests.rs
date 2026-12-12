@@ -1,4 +1,5 @@
 use super::*;
+use crate::mcp::tests::checkout;
 use std::io::Read;
 
 fn call(params: &Value, target: Target) -> Value {
@@ -214,7 +215,7 @@ fn ping_is_answered_while_a_call_runs() {
 
 #[test]
 fn calls_on_one_checkout_take_turns_and_others_run_alongside() {
-    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (a, b) = (checkout(), checkout());
     let (a, b) = (a.path().canonicalize().unwrap(), b.path().canonicalize().unwrap());
     let log: Arc<Mutex<Vec<(String, Instant, Instant)>>> = Arc::default();
     let session = Session::start(sleeper(Arc::clone(&log)));
@@ -1075,7 +1076,7 @@ fn calls_waiting_for_a_worker_are_answered_after_input_ends() {
 /// arrival order and is answered once, the batch together, exactly once.
 #[test]
 fn a_batch_across_checkouts_with_a_cancelled_waiting_call_is_answered_once_in_order_after_input_ends() {
-    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (a, b) = (checkout(), checkout());
     let (a, b) = (a.path().canonicalize().unwrap(), b.path().canonicalize().unwrap());
     let gate = Arc::new(Gate::default());
     let order: Arc<Mutex<Vec<u64>>> = Arc::default();
@@ -1126,7 +1127,7 @@ fn a_batch_across_checkouts_with_a_cancelled_waiting_call_is_answered_once_in_or
 
 #[test]
 fn a_busy_checkout_holds_only_its_own_calls_and_keeps_their_order() {
-    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (a, b) = (checkout(), checkout());
     let log: Arc<Mutex<Vec<(String, Instant, Instant)>>> = Arc::default();
     let session = Session::start(sleeper(Arc::clone(&log)));
     // Many calls on `a` wait for one another without taking a worker each, so `b` still runs.
@@ -1169,7 +1170,7 @@ fn progress_reports_each_step_before_the_response() {
 
 #[test]
 fn a_call_without_dir_uses_the_clients_only_root() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = checkout();
     let root = dir.path().canonicalize().unwrap();
     let session = Session::start(Arc::new(call));
     session.send(initialize("2025-06-18", json!({ "roots": { "listChanged": true } })));

@@ -109,9 +109,16 @@ fn misspelled_arguments_suggest_the_accepted_name() {
     assert_eq!(closest("environment", &known), None);
 }
 
+/// Keep discovery inside this checkout even when TMPDIR is in a Stack project.
+pub(super) fn checkout() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
+    dir
+}
+
 #[test]
 fn the_project_is_an_absolute_dir_or_the_only_root_never_the_cwd() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = checkout();
     let root = dir.path().canonicalize().unwrap();
     assert_eq!(project("stack_status", &json!({ "dir": dir.path() }), None).unwrap(), Some(root.clone()));
     let only = [dir.path().to_path_buf()];
