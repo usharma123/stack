@@ -24,7 +24,7 @@ python3 eval/harness/pilot.py --stack target/release/stack --projects 3 --rounds
 - HOME, XDG and Stack's state, data and cache directories are isolated under a short
   `/tmp/spl.*` directory, and inherited Stack overrides are dropped. `fresh` starts with an
   empty store and no downloads; `cached` reuses that HOME, and so its store, with new project
-  checkouts.
+  checkouts. With `--phases cached` alone, the pilot primes the store with `stack install`.
 - Each round runs every project concurrently. A worker starts the stack with `--owner-pid` of a
   stand-in runner process, runs the bundled task (`uv sync`, `pytest`, `stack run seed`, the
   bundled `acme` CLI), checks over the app's own `DATABASE_URL`/`REDIS_URL` which Postgres data
@@ -32,23 +32,19 @@ python3 eval/harness/pilot.py --stack target/release/stack --projects 3 --rounds
 - Controlled failures, assigned deterministically: `service_kill` SIGKILLs a project's Postgres
   and requires the next `exec --require-all` to refuse, then recovers with `up`;
   `runner_death` kills the runner without `down` and requires `stack gc` alone to reclaim
-  exactly that project's services.
-- Output: a new `eval/results/pilot-<run id>/` with `metadata.json` (stack version, binary
-  hash, source commit and dirtiness, platform), `events.jsonl` (every command,
-  exit code, latency), `logs/` (full output of each command) and `summary.json` (per phase:
-  tasks attempted/succeeded, wrong-instance incidents, orphaned service processes, controlled
-  failures injected/handled, latency distributions). The exit code is nonzero if any task
-  failed, any wrong instance was reached, any process was orphaned, or a failure was mishandled.
+  exactly that project's services. A recovered project must pass `exec --require-all`.
+  Select one failure or pass `--failures ''` for a single project and round.
+- Each run writes metadata, per-command events and logs, and a summary under
+  `eval/results/pilot-<run id>/`. The pilot exits with a failure if a task, identity probe,
+  verified execution, recovery or shutdown fails, or if it finds a wrong instance or a
+  surviving process. It retains the workspace if cleanup cannot confirm shutdown.
+- After each round the pilot checks recorded service PIDs and scans the isolated run directory
+  for processes, even after a failed start. A process that detached with no recorded PID or
+  visible connection to the directory can escape observation. Older runs checked fewer
+  failure paths.
 
-Only reviewed `summary.json` and run metadata should be committed. Full command logs and
-event streams remain local and are ignored by Git. Preserve failed or invalid runs locally;
-when publishing summaries, explain any harness correction alongside the valid rerun.
-
-Review round 1 found measurement gaps in the current runner: orphan counts cover PIDs from
-successful up/recovery responses, failed starts can default to zero, and failed identity or
-recovery checks do not always fail the run. The recorded successful run had no unexpected
-command failures, so its task counts remain observations; zero orphans is not a general
-guarantee. Strengthen these checks before using the runner as an acceptance gate.
+Commit only reviewed summaries and metadata. Keep full logs, event streams and invalid runs
+local. If a harness correction affects the results, explain it when publishing a rerun.
 
 ## Real-agent protocol (superseded by [bench/AGENTDX-PROTOCOL.md](../bench/AGENTDX-PROTOCOL.md))
 

@@ -11,8 +11,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 from time import perf_counter_ns
 
-from paired import distribution, host_lock, sha
-from pilot import isolated_env
+from stack_host import distribution, host_lock, sha, isolated_env
 
 
 MANIFEST = """[tools]
@@ -191,7 +190,7 @@ def main():
             raise RuntimeError('a measured executable changed')
     summary = {case: {key: distribution(r['elapsed_ns'] / 1e6 for r in rows if r['arm'] == key and r['case'] == case)
                       for key in binaries} for case in sorted({r['case'] for r in rows})}
-    sources = {name: sha(Path(__file__).with_name(name)) for name in (Path(__file__).name, 'paired.py', 'pilot.py')}
+    sources = {name: sha(Path(__file__).with_name(name)) for name in (Path(__file__).name, 'stack_host.py')}
     result = dict(platform=platform.platform(), args=vars(args), hashes=hashes, sources=sources,
                   summary=summary, samples=rows)
     (args.out / 'results.json').write_text(json.dumps(result, default=str, indent=2) + '\n')

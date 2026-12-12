@@ -12,8 +12,7 @@ import subprocess
 import tempfile
 import time
 
-from paired import distribution, host_lock, sha
-from pilot import isolated_env, remove_workdir
+from stack_host import distribution, host_lock, sha, isolated_env, remove_workdir
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -110,8 +109,7 @@ class Benchmark:
                 directory = self.work / case / variant
                 app = directory / 'app'
                 app.mkdir(parents=True)
-                env = isolated_env(directory, inherited={k: v for k, v in os.environ.items()
-                                    if not k.startswith(('STACK_', 'PG', 'REDIS_'))})
+                env = isolated_env(directory)
                 Path(env['HOME']).mkdir(parents=True)
                 manifest = '[tools]\nuv = "0.12.23"\n'
                 if case == 'verified':
@@ -265,7 +263,7 @@ def main():
                     'platform': platform.platform(), 'python': platform.python_version(), 'cpus': os.cpu_count(),
                     'work': str(work), 'baseline_build_info': info,
                     'hashes': {key: sha(getattr(args, key)) for key in ('baseline', 'candidate')},
-                    'harness_sha256': sha(__file__), 'paired_sha256': sha(ROOT / 'eval/harness/paired.py'), 'isolation_helper_sha256': sha(ROOT / 'eval/harness/pilot.py'),
+                    'harness_sha256': sha(__file__), 'isolation_helper_sha256': sha(ROOT / 'eval/harness/stack_host.py'),
                     'timing': 'perf_counter_ns, host process launch through child exit; setup excluded',
                     'percentiles': 'nearest-rank; successes only, failures reported separately'}
         (out / 'metadata.json').write_text(json.dumps(metadata, indent=2) + '\n')
