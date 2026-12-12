@@ -30,5 +30,9 @@ security boundary between users or processes on one machine:
 - MCP roots and `dir` choose the checkout a call acts on; they are not a sandbox. Purging
   checkouts selected machine-wide by labels over MCP needs `stack mcp --allow-host-purge`.
 
+The read-only `security` row in [stack doctor](docs/user/commands.md#doctor-and-setup)
+reports host capabilities. It never gates the command. A successful report does not mean
+Stack applies an OS sandbox.
+
 The full model, with what each guarantee covers on which platform, is in
 [docs/user/guarantees.md](docs/user/guarantees.md#security-model).

@@ -1234,6 +1234,22 @@ written by another release. `stack.lock` records that release as `written_by`; i
 of what the lock pins, so it never makes the lock outdated, and `compile` changes it only when
 it rewrites the lock anyway (and otherwise warns when it differs).
 
+The advisory `security` check observes Linux pidfds, the Landlock ABI, seccomp and user
+namespaces, or the deprecated Seatbelt launcher on macOS. The check writes no files, runs
+no subprocess, opens no network connection and creates no namespace or filter. It never
+fails `doctor`. Its `ok: true` means the report ran. Stack applies no OS containment
+(`stack_enforcing: false`).
+
+In `--json`, each capability includes a `reason`, kernel or OS `support`, observed host
+`policy` for this process and an overall `status`. A successful query is `available`, an
+absent or denied feature is `unavailable`, an inconclusive probe is `unknown`, and one for
+another OS is `not_applicable`. A positive namespace quota cannot establish permission to
+create one. Finding `/usr/bin/sandbox-exec` does not establish permission to use it. Both
+leave policy unknown. `enforcement` records `external` for an observed outer seccomp filter
+or strict mode, `none` when no enforcement is observed or the feature is a process handle,
+`unknown` when it cannot be determined, or `not_applicable`. Availability alone says
+nothing about whether a checkout or service is protected.
+
 The advisory `storage` check never fails. It checks whether this project's snapshot
 store supports copy-on-write clones. Before the first `snapshot save`, it checks the
 nearest existing parent of the store within `$STACK_STATE_DIR`, including the state

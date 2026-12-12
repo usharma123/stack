@@ -289,6 +289,10 @@ the lease is kept and `owner_unknown` says
 
 Stack isolates checkouts from each other's mistakes, not users or processes from each other.
 
+The [doctor security report](commands.md#doctor-and-setup) observes OS support, policy and
+enforcement separately. It makes no changes to host policy. Its `ok` field confirms the
+report ran even when a probe was denied or inconclusive.
+
 - **Loopback is trusted.** Services listen on `127.0.0.1` without authentication: Postgres
   with `trust` authentication, Redis without a password, CockroachDB `--insecure`, SpiceDB with
   a well-known development key. Mailpit accepts any or no SMTP credentials in plaintext.
