@@ -289,6 +289,10 @@ pub struct State {
     /// Probe groups that could not be confirmed empty on shutdown. Only observed, never signalled.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unconfirmed_probe_groups: Vec<u32>,
+    /// Once the supervisor has exited, its own process record can no longer identify
+    /// the boot in which these group numbers were observed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_groups_boot: Option<String>,
     /// The checkout this record is of, as the spec it acted on named it (path and token), so a
     /// read of this one file says whose processes it names (see [`shutdown_accounted`]).
     /// Absent in records Stack 0.1.23's supervisor wrote, which are then no evidence.
@@ -783,7 +787,7 @@ pub(crate) fn apply_published(Published { dir, spec, state }: Published<'_>) -> 
         }
         if spec.shutdown {
             // Nothing to start: record that the dead supervisor's services are gone.
-            let done = State { supervisor: None, applied: spec.revision, services: settled(&state.services), project: spec.project.clone(), token: spec.token.clone(), unconfirmed_probe_groups: Vec::new() };
+            let done = State { supervisor: None, applied: spec.revision, services: settled(&state.services), project: spec.project.clone(), token: spec.token.clone(), unconfirmed_probe_groups: Vec::new(), probe_groups_boot: None };
             replace_state(dir, &done)?;
             return Ok(done);
         }
@@ -811,7 +815,7 @@ pub(crate) fn apply_published(Published { dir, spec, state }: Published<'_>) -> 
                 return Err(unconfirmed(left));
             }
             if spec.shutdown {
-                let done = State { supervisor: None, applied: spec.revision, services: settled(&now.services), project: spec.project.clone(), token: spec.token.clone(), unconfirmed_probe_groups: Vec::new() };
+                let done = State { supervisor: None, applied: spec.revision, services: settled(&now.services), project: spec.project.clone(), token: spec.token.clone(), unconfirmed_probe_groups: Vec::new(), probe_groups_boot: None };
                 replace_state(dir, &done)?;
                 return Ok(done);
             }
@@ -1030,7 +1034,7 @@ fn settle_dead(dir: &Path, expected: &Expected, state: &State, revision: u64) ->
     if !left.is_empty() {
         return Err(unconfirmed(left));
     }
-    let done = State { supervisor: None, applied: revision, services: settled(&state.services), unconfirmed_probe_groups: Vec::new(), ..state.clone() };
+    let done = State { supervisor: None, applied: revision, services: settled(&state.services), unconfirmed_probe_groups: Vec::new(), probe_groups_boot: None, ..state.clone() };
     publish_state_checked(dir, expected, &done)
 }
 
@@ -1204,7 +1208,7 @@ fn wait_gone_with(dir: &Path, names: Option<&[String]>, accounted: Option<&Expec
                 return Err(unconfirmed(survivors));
             }
             if names.is_none() {
-                let settled_state = State { supervisor: None, applied: state.applied, services: settled(&state.services), unconfirmed_probe_groups: Vec::new(), ..state.clone() };
+                let settled_state = State { supervisor: None, applied: state.applied, services: settled(&state.services), unconfirmed_probe_groups: Vec::new(), probe_groups_boot: None, ..state.clone() };
                 match accounted {
                     Some(expected) => publish_state_checked(dir, expected, &settled_state)?,
                     None => replace_state(dir, &settled_state)?,
@@ -2284,6 +2288,7 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
             project: spec.project.clone(),
             token: spec.token.clone(),
             unconfirmed_probe_groups: if stopping_probes { probe_groups.groups.clone() } else { Vec::new() },
+            probe_groups_boot: if stopping_probes && !probe_groups.groups.is_empty() { procinfo::boot_id() } else { None },
         };
         if last_written.as_ref() != Some(&state) {
             match write_state(dir, &state) {
@@ -2502,6 +2507,13 @@ impl State {
     fn unresolved_probes(&self) -> Vec<serde_json::Value> {
         if self.unconfirmed_probe_groups.is_empty() {
             return Vec::new();
+        }
+        // A reboot proves the entire old group is gone. Without both boot IDs,
+        // keep checking the process table before confirming shutdown.
+        if let (Some(recorded), Some(current)) = (&self.probe_groups_boot, procinfo::boot_id()) {
+            if !recorded.is_empty() && *recorded != current {
+                return Vec::new();
+            }
         }
         let mut groups = self.unconfirmed_probe_groups.clone();
         let reason = check_probe_groups(&mut groups).err().unwrap_or_else(|| "a readiness probe group is still running".into());
