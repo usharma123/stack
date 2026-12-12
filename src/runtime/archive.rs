@@ -246,6 +246,22 @@ impl Extractor {
         }
     }
 
+    /// Supply a missing link between existing parts of a merged toolchain. Only
+    /// write in a directory this extractor made, and check the link again at finish.
+    pub(crate) fn link_if_missing(&mut self, name: &Path, target: &Path) -> Result<(), Error> {
+        let name = relative(name).ok_or_else(|| Error::Refused("invalid toolchain link path".into()))?;
+        let Some(dir) = name.parent().filter(|d| self.dirs.contains(*d)) else { return Ok(()) };
+        if fs::symlink_metadata(self.root.join(&name)).is_ok() {
+            return Ok(());
+        }
+        let Ok(file) = resolve(&self.root, &dir.join(target)) else { return Ok(()) };
+        if fs::symlink_metadata(self.root.join(file))?.is_file() {
+            self.count_entry()?;
+            self.make_symlink(&name, target)?;
+        }
+        Ok(())
+    }
+
     /// Checks every symbolic link in the tree now that everything is unpacked: each must resolve,
     /// step by step through any other links, to an entry inside the tree without climbing above
     /// it on the way ([`resolve`]). Returns what was unpacked.

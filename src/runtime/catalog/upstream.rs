@@ -175,10 +175,10 @@ pub(super) fn go_plan(release: &Release, p: Platform) -> Result<Planned, Error> 
 // ---- rust ----
 
 const RUST_DIST: &str = "https://static.rust-lang.org/dist";
-/// What a merged rustc + cargo + rust-std tree keeps of each component (after strip 2): all
+/// What a merged Rust toolchain keeps of each component (after strip 2): all
 /// but `manifest.in`, which every component has and which would collide.
 const RUST_INCLUDE: [&str; 5] = ["bin", "etc", "lib", "libexec", "share"];
-const RUST_COMPONENTS: [&str; 3] = ["rustc", "cargo", "rust-std"];
+const RUST_COMPONENTS: [&str; 5] = ["rustc", "cargo", "rust-std", "rustfmt-preview", "clippy-preview"];
 
 /// Whether `url` is `https://static.rust-lang.org/dist/<YYYY-MM-DD>/<file>` exactly: parsed,
 /// with no user, port, query or fragment, and the real last path segment equal to `file`.
@@ -232,14 +232,16 @@ pub(super) fn rust_plan(release: &Release, p: Platform) -> Result<Planned, Error
     let mut downloads = Vec::new();
     for component in RUST_COMPONENTS {
         let target = manifest.get("pkg").and_then(|p| p.get(component)).and_then(|c| c.get("target")).and_then(|t| t.get(triple));
-        let Some(target) = target else {
+        let Some(target) = target.filter(|t| t.get("available").and_then(|a| a.as_bool()) == Some(true)) else {
+            // The two developer tools are optional on older releases and niche targets.
+            if component.ends_with("-preview") {
+                continue;
+            }
             return Ok(Planned::Unsupported(format!("rust {} has no {component} for {triple}", release.version)));
         };
-        if target.get("available").and_then(|a| a.as_bool()) != Some(true) {
-            return Ok(Planned::Unsupported(format!("rust {} has no {component} for {triple}", release.version)));
-        }
         let url = target.get("url").and_then(|u| u.as_str()).unwrap_or_default();
-        let file = format!("{component}-{}-{triple}.tar.gz", release.version);
+        let name = component.strip_suffix("-preview").unwrap_or(component);
+        let file = format!("{name}-{}-{triple}.tar.gz", release.version);
         if !rust_dist_url(url, &file) {
             return Err(Error::upstream(&url_of, format!("{component} for {triple} has an unexpected url {url:?}")));
         }

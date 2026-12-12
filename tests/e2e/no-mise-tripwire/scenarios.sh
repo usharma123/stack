@@ -138,6 +138,37 @@ scenario_compile_install() {
   expect '.data.steps[] | select(.step == "install") | .detail.installed == []' install-again
 }
 
+scenario_rust_release() {
+  step 'format, lint and run a stripped build with the installed Rust toolchain'
+  project '[tools]
+rust = "1.93.1"'
+  mkdir src
+  cat >Cargo.toml <<'TOML'
+[package]
+name = "smoke"
+version = "0.1.0"
+edition = "2021"
+
+[profile.release]
+strip = "symbols"
+TOML
+  printf '%s\n' 'fn main() {' '    println!("ready");' '}' >src/main.rs
+  ok install install
+  ok root exec -- rustc --print sysroot
+  local rust tool
+  rust=$(jq -r .data.stdout "$out/root.json")
+  in_store "$rust" || fail "rustc outside the store: $rust"
+  for tool in cargo cargo-fmt rustfmt cargo-clippy clippy-driver; do
+    [ -x "$rust/bin/$tool" ] || fail "toolchain has no $tool"
+  done
+  ok fmt exec -- cargo fmt --check
+  ok lint exec -- cargo clippy --offline --all-targets -- -D warnings
+  ok build exec -- env RUSTFLAGS=-Dwarnings cargo build --offline --release
+  expect '(.data.stderr | test("warning:|libLLVM") | not)' build
+  ok run exec -- ./target/release/smoke
+  expect '.data.stdout == "ready\n"' run
+}
+
 scenario_preset_postgres() {
   project "$POSTGRES"
   up up
@@ -419,7 +450,7 @@ $REDIS"
 }
 
 case "$id" in
-  compile-install|preset-postgres|preset-redis|preset-cockroachdb|preset-nats|preset-spicedb|exec-run-cli|exec-run-mcp|secrets-fnox|skills|restart|snapshot-restore|down|digest-refusal|concurrent-worktrees)
+  compile-install|rust-release|preset-postgres|preset-redis|preset-cockroachdb|preset-nats|preset-spicedb|exec-run-cli|exec-run-mcp|secrets-fnox|skills|restart|snapshot-restore|down|digest-refusal|concurrent-worktrees)
     "scenario_$(printf '%s' "$id" | tr - _)"
     echo "--- $id: passed" ;;
   *) echo "scenarios.sh: no scenario $id" >&2; exit 2 ;;

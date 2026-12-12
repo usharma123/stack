@@ -5,6 +5,7 @@
 # run.sh --check refuses a row that is pending, names a missing script or one that lacks the id.
 id	script	needs	covers
 compile-install	scenarios.sh	network	stack compile, compile --locked and stack install of examples/app (python, uv, jq, postgres, valkey) from an empty store, the lock and checkout unchanged, every tool run from the store
+rust-release	scenarios.sh	network	cargo fmt, Clippy and a stripped release build from the installed Rust toolchain
 preset-postgres	scenarios.sh	network	up, a query over DATABASE_URL, down for the postgres preset
 preset-redis	scenarios.sh	network	up, PING over REDIS_URL, down for the redis preset (Valkey)
 preset-cockroachdb	scenarios.sh	network	up, a query over COCKROACH_URL, down for the cockroachdb preset

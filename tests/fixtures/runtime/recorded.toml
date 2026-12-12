@@ -72,12 +72,18 @@
 "https://static.rust-lang.org/dist/2026-02-12/cargo-1.93.1-aarch64-apple-darwin.tar.gz" = 12491733
 "https://static.rust-lang.org/dist/2026-02-12/cargo-1.93.1-aarch64-unknown-linux-gnu.tar.gz" = 15054122
 "https://static.rust-lang.org/dist/2026-02-12/cargo-1.93.1-x86_64-unknown-linux-gnu.tar.gz" = 15118308
+"https://static.rust-lang.org/dist/2026-02-12/clippy-1.93.1-aarch64-apple-darwin.tar.gz" = 4602278
+"https://static.rust-lang.org/dist/2026-02-12/clippy-1.93.1-aarch64-unknown-linux-gnu.tar.gz" = 5713127
+"https://static.rust-lang.org/dist/2026-02-12/clippy-1.93.1-x86_64-unknown-linux-gnu.tar.gz" = 6958285
 "https://static.rust-lang.org/dist/2026-02-12/rust-std-1.93.1-aarch64-apple-darwin.tar.gz" = 46415350
 "https://static.rust-lang.org/dist/2026-02-12/rust-std-1.93.1-aarch64-unknown-linux-gnu.tar.gz" = 50810024
 "https://static.rust-lang.org/dist/2026-02-12/rust-std-1.93.1-x86_64-unknown-linux-gnu.tar.gz" = 52807215
 "https://static.rust-lang.org/dist/2026-02-12/rustc-1.93.1-aarch64-apple-darwin.tar.gz" = 111322650
 "https://static.rust-lang.org/dist/2026-02-12/rustc-1.93.1-aarch64-unknown-linux-gnu.tar.gz" = 100277448
 "https://static.rust-lang.org/dist/2026-02-12/rustc-1.93.1-x86_64-unknown-linux-gnu.tar.gz" = 132141754
+"https://static.rust-lang.org/dist/2026-02-12/rustfmt-1.93.1-aarch64-apple-darwin.tar.gz" = 2250223
+"https://static.rust-lang.org/dist/2026-02-12/rustfmt-1.93.1-aarch64-unknown-linux-gnu.tar.gz" = 2933779
+"https://static.rust-lang.org/dist/2026-02-12/rustfmt-1.93.1-x86_64-unknown-linux-gnu.tar.gz" = 3047484
 
 [location]
 "https://github.com/astral-sh/uv/releases/latest" = "https://github.com/astral-sh/uv/releases/tag/0.13.13"

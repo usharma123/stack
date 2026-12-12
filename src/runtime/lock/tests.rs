@@ -30,7 +30,8 @@ fn rendering_sorts_pins_targets_artifacts_and_env_but_keeps_bin_order() {
     rust.platforms.reverse();
     assert_eq!(render(&lock).unwrap(), canonical, "artifacts unpack into one tree: their order means nothing");
     let urls: Vec<&str> = canonical.lines().filter(|l| l.contains("1.93.1-aarch64-apple-darwin")).collect();
-    assert!(urls[0].contains("/cargo-") && urls[1].contains("/rust-std-") && urls[2].contains("/rustc-"), "{urls:?}");
+    let components: Vec<_> = urls.iter().map(|url| url.rsplit('/').next().unwrap().split("-1.93.1-").next().unwrap()).collect();
+    assert_eq!(components, ["cargo", "clippy", "rust-std", "rustc", "rustfmt"]);
     let rust = lock.tools.iter_mut().find(|p| p.name == "rust").unwrap();
     rust.targets[0].bin = vec!["bin".into(), "libexec".into()];
     let first = render(&lock).unwrap();

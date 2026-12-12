@@ -87,6 +87,7 @@
 
 use crate::error::{io_error, Result, StackError};
 use crate::runtime::archive::{self, Extractor, Format, Limits, Unpack};
+use crate::runtime::catalog::{Os, Platform};
 use crate::runtime::fetch;
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
@@ -800,6 +801,14 @@ impl Store {
             let (file, _) = fetch::download(&self.download_url(&a.url), self.download.clone(), &tmp, &expect).map_err(|e| download_error(req, a, e))?;
             let unpack = Unpack { format: a.format, strip: a.strip as usize, include: &a.include, name: a.name.as_deref() };
             extractor.add(std::io::BufReader::new(file), &unpack).map_err(|e| unpack_error(req, Some(a), e))?;
+        }
+        // Apple's rust-objcopy loads libLLVM next to the target libraries. The
+        // compiler ships it at the top level. Keep one copy inside the sealed entry.
+        if req.tool == "rust" && req.artifacts.iter().all(|a| a.role == Role::Component) {
+            if let Ok(platform @ Platform { os: Os::Macos, .. }) = Platform::parse(&req.platform) {
+                let name = format!("lib/rustlib/{}/lib/libLLVM.dylib", platform.triple());
+                extractor.link_if_missing(Path::new(&name), Path::new("../../../libLLVM.dylib")).map_err(|e| unpack_error(req, None, e))?;
+            }
         }
         extractor.finish().map_err(|e| unpack_error(req, None, e))?;
         for name in [RECEIPT, MANIFEST] {

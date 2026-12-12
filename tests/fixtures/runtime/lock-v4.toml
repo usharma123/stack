@@ -365,6 +365,16 @@ env = { CARGO_HOME = "{state}" }
 
   [[tool.target.artifact]]
   role = "component"
+  url = "https://static.rust-lang.org/dist/2026-02-12/clippy-1.93.1-aarch64-unknown-linux-gnu.tar.gz"
+  sha256 = "8b3e0797e89c59066550cda9a7121273491e7e8832d1678a19acc6f137e146b2"
+  size = 5713127
+  format = "tar.gz"
+  strip = 2
+  include = ["bin", "etc", "lib", "libexec", "share"]
+  checksum = "upstream"
+
+  [[tool.target.artifact]]
+  role = "component"
   url = "https://static.rust-lang.org/dist/2026-02-12/rust-std-1.93.1-aarch64-unknown-linux-gnu.tar.gz"
   sha256 = "b90b066ea8edd7b3f815fcfe4b89b5c9000b886d9b935ca03e29c28ea20cfc81"
   size = 50810024
@@ -383,6 +393,16 @@ env = { CARGO_HOME = "{state}" }
   include = ["bin", "etc", "lib", "libexec", "share"]
   checksum = "upstream"
 
+  [[tool.target.artifact]]
+  role = "component"
+  url = "https://static.rust-lang.org/dist/2026-02-12/rustfmt-1.93.1-aarch64-unknown-linux-gnu.tar.gz"
+  sha256 = "33629bf7992bc9254d6dd34e10c5b9f4cdba3ddc43b5be85fd222a494057dce7"
+  size = 2933779
+  format = "tar.gz"
+  strip = 2
+  include = ["bin", "etc", "lib", "libexec", "share"]
+  checksum = "upstream"
+
 [[tool.target]]
 platform = "linux-x64"
 bin = ["bin"]
@@ -393,6 +413,16 @@ env = { CARGO_HOME = "{state}" }
   url = "https://static.rust-lang.org/dist/2026-02-12/cargo-1.93.1-x86_64-unknown-linux-gnu.tar.gz"
   sha256 = "fa557d44676e9d662f50ce19d8619519413fd821fc809503538d53a002c5a765"
   size = 15118308
+  format = "tar.gz"
+  strip = 2
+  include = ["bin", "etc", "lib", "libexec", "share"]
+  checksum = "upstream"
+
+  [[tool.target.artifact]]
+  role = "component"
+  url = "https://static.rust-lang.org/dist/2026-02-12/clippy-1.93.1-x86_64-unknown-linux-gnu.tar.gz"
+  sha256 = "699d32ab441148737cca5cc804f8461e601ea332648134393d82a2becc0e06a4"
+  size = 6958285
   format = "tar.gz"
   strip = 2
   include = ["bin", "etc", "lib", "libexec", "share"]
@@ -418,6 +448,16 @@ env = { CARGO_HOME = "{state}" }
   include = ["bin", "etc", "lib", "libexec", "share"]
   checksum = "upstream"
 
+  [[tool.target.artifact]]
+  role = "component"
+  url = "https://static.rust-lang.org/dist/2026-02-12/rustfmt-1.93.1-x86_64-unknown-linux-gnu.tar.gz"
+  sha256 = "2ff22891aaf68428ee4a9270cdbc0dc4e4516495dded22f96f4d7eab2a937e86"
+  size = 3047484
+  format = "tar.gz"
+  strip = 2
+  include = ["bin", "etc", "lib", "libexec", "share"]
+  checksum = "upstream"
+
 [[tool.target]]
 platform = "macos-arm64"
 bin = ["bin"]
@@ -428,6 +468,16 @@ env = { CARGO_HOME = "{state}" }
   url = "https://static.rust-lang.org/dist/2026-02-12/cargo-1.93.1-aarch64-apple-darwin.tar.gz"
   sha256 = "b07c2a11c826014254d64cf118ac98fa338fbbc4ae17a5166e34b9f99ed528e6"
   size = 12491733
+  format = "tar.gz"
+  strip = 2
+  include = ["bin", "etc", "lib", "libexec", "share"]
+  checksum = "upstream"
+
+  [[tool.target.artifact]]
+  role = "component"
+  url = "https://static.rust-lang.org/dist/2026-02-12/clippy-1.93.1-aarch64-apple-darwin.tar.gz"
+  sha256 = "f25b59429af07bba29c031ae5feab61f16a189e2713548918924d0728b274a11"
+  size = 4602278
   format = "tar.gz"
   strip = 2
   include = ["bin", "etc", "lib", "libexec", "share"]
@@ -448,6 +498,16 @@ env = { CARGO_HOME = "{state}" }
   url = "https://static.rust-lang.org/dist/2026-02-12/rustc-1.93.1-aarch64-apple-darwin.tar.gz"
   sha256 = "3c9d8480d8f3fca5163327a1455b260ecd321821dba4ba968d60e373906271d4"
   size = 111322650
+  format = "tar.gz"
+  strip = 2
+  include = ["bin", "etc", "lib", "libexec", "share"]
+  checksum = "upstream"
+
+  [[tool.target.artifact]]
+  role = "component"
+  url = "https://static.rust-lang.org/dist/2026-02-12/rustfmt-1.93.1-aarch64-apple-darwin.tar.gz"
+  sha256 = "acdd20562a0fb375e0f0f20c5d359cb53e99d1d9090b822a9a9d84e7d35e2a30"
+  size = 2250223
   format = "tar.gz"
   strip = 2
   include = ["bin", "etc", "lib", "libexec", "share"]

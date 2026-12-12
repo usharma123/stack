@@ -1538,6 +1538,37 @@ fn archive_of(entries: &[ArchiveEntry]) -> Vec<u8> {
 }
 
 #[test]
+fn macos_rust_exposes_the_bundled_llvm_to_objcopy_before_sealing() {
+    let root = tempfile::tempdir().unwrap();
+    let local = "lib/rustlib/aarch64-apple-darwin/lib/libLLVM.dylib";
+    for bundled in [false, true] {
+        let mut files: Vec<ArchiveEntry<'_>> = vec![
+            ("bin/rustc", Some(b"rustc"), None),
+            ("lib/libLLVM.dylib", Some(b"llvm"), None),
+            ("lib/rustlib/aarch64-apple-darwin/lib/libstd.rlib", Some(b"std"), None),
+        ];
+        if bundled {
+            files.push((local, Some(b"existing"), None));
+        }
+        let body = archive_of(&files);
+        let server = serve(ok(&body));
+        let part = Artifact { role: Role::Component, strip: 0, ..artifact(format!("http://{}/rustc.tar.gz", server.addr), &body) };
+        let req = Request { tool: "rust".into(), ..lock_row(vec![part]) };
+        let store = store(root.path());
+        let entry = store.install(&req, Check::Verify).unwrap();
+        let library = entry.dir.join(local);
+        if bundled {
+            assert_eq!(fs::read(library).unwrap(), b"existing");
+        } else {
+            assert!(library.is_symlink());
+            assert_eq!(library.canonicalize().unwrap(), entry.dir.join("lib/libLLVM.dylib").canonicalize().unwrap());
+        }
+        assert_eq!(store.install(&req, Check::Verify).unwrap(), entry);
+    }
+    cleanup(root);
+}
+
+#[test]
 fn artifacts_of_one_entry_share_directories_only_whatever_their_order() {
     let root = tempfile::tempdir().unwrap();
     let rustc = archive_of(&[("bin/rustc", Some(b"rustc"), None), ("lib/librustc.so", Some(b"so"), None)]);

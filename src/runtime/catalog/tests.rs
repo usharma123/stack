@@ -146,14 +146,14 @@ fn go_comes_from_go_dev_with_its_digest_and_size_and_sets_goroot() {
 }
 
 #[test]
-fn rust_merges_three_components_without_rustup_and_sets_cargo_home() {
+fn rust_merges_the_compiler_cargo_std_and_developer_tools_without_rustup() {
     let p = tool("rust", "1.93.1");
     for (platform, triple) in [("macos-arm64", "aarch64-apple-darwin"), ("linux-x64", "x86_64-unknown-linux-gnu"), ("linux-arm64", "aarch64-unknown-linux-gnu")] {
         let t = target(&p, platform);
         assert_eq!(t.bin, ["bin"]);
         assert_eq!(t.env.get("CARGO_HOME").map(String::as_str), Some("{state}"));
         let urls: Vec<&str> = t.artifacts.iter().map(|a| a.url.as_str()).collect();
-        let want: Vec<String> = ["rustc", "cargo", "rust-std"].iter().map(|c| format!("https://static.rust-lang.org/dist/2026-02-12/{c}-1.93.1-{triple}.tar.gz")).collect();
+        let want: Vec<String> = ["rustc", "cargo", "rust-std", "rustfmt", "clippy"].iter().map(|c| format!("https://static.rust-lang.org/dist/2026-02-12/{c}-1.93.1-{triple}.tar.gz")).collect();
         assert_eq!(urls, want);
         for a in &t.artifacts {
             assert_eq!((a.role, a.format, a.strip, a.checksum), (Role::Component, Format::TarGz, 2, Checksum::Upstream));

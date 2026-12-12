@@ -99,3 +99,32 @@ hash = "0b6ce0a22f7b536650a0349be0e2282aa9bcbd5090203254760c78265466fdc6"
 xz_url = "https://static.rust-lang.org/dist/2026-02-12/rustc-1.93.1-x86_64-unknown-linux-gnu.tar.xz"
 xz_hash = "b9db2636f5a101c4cdaf46a26f8a0c8e4b5767ecdb02ae9c7ccc3ead577732bc"
 
+[pkg.rustfmt-preview.target.aarch64-apple-darwin]
+available = true
+url = "https://static.rust-lang.org/dist/2026-02-12/rustfmt-1.93.1-aarch64-apple-darwin.tar.gz"
+hash = "acdd20562a0fb375e0f0f20c5d359cb53e99d1d9090b822a9a9d84e7d35e2a30"
+
+[pkg.rustfmt-preview.target.aarch64-unknown-linux-gnu]
+available = true
+url = "https://static.rust-lang.org/dist/2026-02-12/rustfmt-1.93.1-aarch64-unknown-linux-gnu.tar.gz"
+hash = "33629bf7992bc9254d6dd34e10c5b9f4cdba3ddc43b5be85fd222a494057dce7"
+
+[pkg.rustfmt-preview.target.x86_64-unknown-linux-gnu]
+available = true
+url = "https://static.rust-lang.org/dist/2026-02-12/rustfmt-1.93.1-x86_64-unknown-linux-gnu.tar.gz"
+hash = "2ff22891aaf68428ee4a9270cdbc0dc4e4516495dded22f96f4d7eab2a937e86"
+
+[pkg.clippy-preview.target.aarch64-apple-darwin]
+available = true
+url = "https://static.rust-lang.org/dist/2026-02-12/clippy-1.93.1-aarch64-apple-darwin.tar.gz"
+hash = "f25b59429af07bba29c031ae5feab61f16a189e2713548918924d0728b274a11"
+
+[pkg.clippy-preview.target.aarch64-unknown-linux-gnu]
+available = true
+url = "https://static.rust-lang.org/dist/2026-02-12/clippy-1.93.1-aarch64-unknown-linux-gnu.tar.gz"
+hash = "8b3e0797e89c59066550cda9a7121273491e7e8832d1678a19acc6f137e146b2"
+
+[pkg.clippy-preview.target.x86_64-unknown-linux-gnu]
+available = true
+url = "https://static.rust-lang.org/dist/2026-02-12/clippy-1.93.1-x86_64-unknown-linux-gnu.tar.gz"
+hash = "699d32ab441148737cca5cc804f8461e601ea332648134393d82a2becc0e06a4"
