@@ -77,6 +77,36 @@ pub struct Report {
     pub first_on_path: bool,
 }
 
+/// What bare `stack setup` did, on either runtime.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum Outcome {
+    Default(Report),
+    Native(NativeReport),
+}
+
+/// Bare `stack setup` on the native runtime: nothing to download or put on `PATH`.
+#[derive(Debug, Serialize)]
+pub struct NativeReport {
+    pub runtime: &'static str,
+    pub installed: bool,
+    pub detail: &'static str,
+}
+
+/// Bare `stack setup` (without `--gc-agent`) on the runtime `mode` names. The native runtime
+/// installs tools into its store as commands need them, so there it is an informational no-op,
+/// `force` or not: nothing is downloaded and nothing is written.
+pub fn run_in(mode: crate::runtime::Mode, force: bool) -> Result<Outcome> {
+    match mode {
+        crate::runtime::Mode::Default => run(force).map(Outcome::Default),
+        crate::runtime::Mode::Native => Ok(Outcome::Native(NativeReport {
+            runtime: "native",
+            installed: false,
+            detail: "Stack installs tools into its own store when a command needs them; there is nothing to set up",
+        })),
+    }
+}
+
 /// Leaves a working mise alone unless `force`; otherwise installs the pinned release.
 pub fn run(force: bool) -> Result<Report> {
     if !force {
@@ -218,6 +248,16 @@ fn install(archive: Verified, dir: &Path) -> Result<PathBuf> {
 mod tests {
     use super::*;
     use crate::runtime::testutil::{ok, plain_http, OneShotFixture};
+
+    #[test]
+    fn native_setup_is_an_informational_no_op_even_when_forced() {
+        // No data directory is consulted: a native run neither downloads nor writes anything.
+        for force in [false, true] {
+            let Outcome::Native(r) = run_in(crate::runtime::Mode::Native, force).unwrap() else { panic!("native outcome") };
+            assert_eq!((r.runtime, r.installed), ("native", false));
+            assert_eq!(serde_json::to_value(&r).unwrap()["runtime"], "native");
+        }
+    }
 
     fn archive(path: &str, body: &[u8]) -> Vec<u8> {
         let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()));
