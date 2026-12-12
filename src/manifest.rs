@@ -108,7 +108,7 @@ impl IdentityProbe {
     pub fn timeout_secs(&self) -> u64 {
         self.timeout
             .as_deref()
-            .and_then(|t| crate::mcp::parse_duration(t).ok())
+            .and_then(|t| crate::duration::parse_duration(t).ok())
             .unwrap_or(IDENTITY_TIMEOUT_DEFAULT)
     }
 }
@@ -137,11 +137,12 @@ pub struct Task {
     pub run: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    /// Services the task uses, checked to name services the stack defines (`unknown_service`
-    /// otherwise). Not a narrower requirement: `stack run` waits for every service to verify,
-    /// whatever this lists.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub services: Vec<String>,
+    /// Services that must verify before `stack run` starts the task, each checked to name a
+    /// service the stack defines (`unknown_service` otherwise). Omitted, every service must
+    /// verify; `[]`, none need to. A listed service's `depends_on` is not added. A service the
+    /// task does not require runs it either way, its endpoints withheld while it is unverified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub services: Option<Vec<String>>,
     /// Names of fnox secrets the task is granted (never values). Resolved by stack when the
     /// task runs; see `secrets.rs`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -197,7 +198,7 @@ impl ProjectManifest {
                 .hint("write a positive duration such as \"30m\", \"2h\" or \"90s\", as `--ttl` takes")
                 .with_detail(serde_json::json!({ "file": PROJECT_FILE, "key": "session.default_ttl", "value": text }))
         };
-        match crate::mcp::parse_duration(text) {
+        match crate::duration::parse_duration(text) {
             Ok(0) => Err(invalid("a session would expire as soon as it started".into())),
             Ok(secs) => Ok(Some(secs)),
             Err(e) => Err(invalid(e.message)),
@@ -213,11 +214,11 @@ pub struct SkillsConfig {
     pub dir: String,
 }
 
-/// `[lock]` as written; see `artifacts::Policy` for defaults and validation.
+/// `[lock]` as written; see `runtime::policy::Policy` for defaults and validation.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LockSettings {
-    /// mise platform names (`macos-arm64`, `linux-x64`), or `current`.
+    /// Platform names (`macos-arm64`, `linux-x64`), or `current`.
     #[serde(default)]
     pub platforms: Option<Vec<String>>,
     /// `best-effort` (default) or `required`.
@@ -266,16 +267,15 @@ impl Service {
                 format!("service '{name}' in {origin} must set exactly one of `preset` or `run`"),
             ));
         }
-        // A preset service's version becomes a `[tools]` version mise renders as a template
-        // wherever it loads the config (resolution and locking included), so it must be literal
-        // like any tool request. The preset is a name, rendered beside it.
+        // A preset service's version is a version request, literal like any tool's (see
+        // `tool::TEMPLATE`); the preset is a name.
         for (field, value) in [("version", &self.version), ("preset", &self.preset)] {
             if value.as_deref().is_some_and(crate::tool::templated) {
                 return Err(StackError::new(
                     "invalid_service",
                     format!("service '{name}' in {origin}: `{field}` must not contain template syntax (`{{{{`, `{{%` or `{{#`)"),
                 )
-                .hint("mise evaluates templates in tool versions; write the literal version request")
+                .hint("Stack does not evaluate templates in versions; write the literal version request")
                 .with_detail(serde_json::json!({ "service": name, "origin": origin, "field": field })));
             }
         }
@@ -293,7 +293,7 @@ impl Service {
                 ));
             }
             if let Some(t) = &probe.timeout {
-                let secs = crate::mcp::parse_duration(t).map_err(|e| {
+                let secs = crate::duration::parse_duration(t).map_err(|e| {
                     StackError::new("invalid_service", format!("service '{name}' in {origin}: identity timeout: {}", e.message))
                 })?;
                 if !(1..=IDENTITY_TIMEOUT_MAX).contains(&secs) {
@@ -454,16 +454,6 @@ fn error_offset(e: &toml::de::Error) -> Option<usize> {
 /// "duplicate key"): the location says which.
 pub(crate) fn error_line_column(text: &str, e: &toml::de::Error) -> Option<(usize, usize)> {
     error_offset(e).map(|offset| line_column(text, offset))
-}
-
-/// A TOML error's message, after its line and column when it has them, for a sentence about
-/// a file: `line 3, column 1: duplicate key`.
-pub(crate) fn located_message(text: &str, e: &toml::de::Error) -> String {
-    let message = e.message().trim();
-    match error_line_column(text, e) {
-        Some((line, column)) => format!("line {line}, column {column}: {message}"),
-        None => message.to_string(),
-    }
 }
 
 impl ParseFailure {
@@ -822,13 +812,12 @@ mod tests {
     fn toml_1_1_syntax_reads_in_projects_and_bundles() {
         // Multi-line inline tables with a trailing comma, and the `\e` and `\xHH` escapes. A
         // file that uses them cannot be read by Stack 0.1.27 or older.
-        let tables = "[tools]\nrust = {\n  version = \"1.93\",\n  mr_boxington = true,\n}\n[env]\nESC = \"\\e[0m\"\nHEX = \"\\x41\\x7f\"\n";
+        let tables = "[tools]\nrust = {\n  version = \"1.93\",\n  strip = 1,\n}\n[env]\nESC = \"\\e[0m\"\nHEX = \"\\x41\\x7f\"\n";
         let project: ProjectManifest = parse(tables).unwrap();
         let bundle: BundleManifest = parse_untrusted(&format!("[bundle]\nname = 'b'\n{tables}")).unwrap();
         for (tools, env) in [(&project.tools, &project.env), (&bundle.tools, &bundle.env)] {
-            let rust = crate::tool::ToolSpec::parse("rust", &tools["rust"], "stack.toml").unwrap();
-            assert_eq!(rust.version, "1.93");
-            assert_eq!(rust.options.get("mr_boxington"), Some(&crate::tool::OptionValue::Bool(true)));
+            assert_eq!(tools["rust"]["version"].as_str(), Some("1.93"));
+            assert_eq!(tools["rust"]["strip"].as_integer(), Some(1));
             assert_eq!(env["ESC"], "\u{1b}[0m");
             assert_eq!(env["HEX"], "A\u{7f}");
         }
@@ -1009,5 +998,19 @@ mod tests {
         assert_eq!(e.details[0]["line"], 1);
         assert_eq!(e.details[0]["column"], 3);
         assert_eq!(e.details[0]["source"], "path:../b");
+    }
+
+    #[test]
+    fn a_task_tells_omitted_services_from_none() {
+        let tasks = |text: &str| parse::<ProjectManifest>(text).unwrap().tasks;
+        let t = tasks("[tasks.a]\nrun = 'x'\n[tasks.b]\nrun = 'x'\nservices = []\n[tasks.c]\nrun = 'x'\nservices = ['pg']\n");
+        assert_eq!(t["a"].services, None);
+        assert_eq!(t["b"].services, Some(vec![]));
+        assert_eq!(t["c"].services, Some(vec!["pg".to_string()]));
+        // Omitted stays omitted in `inspect` and `compile` output; `[]` is shown as written.
+        assert!(serde_json::to_value(&t["a"]).unwrap().get("services").is_none());
+        assert_eq!(serde_json::to_value(&t["b"]).unwrap()["services"], serde_json::json!([]));
+        assert_eq!(serde_json::to_value(&t["c"]).unwrap()["services"], serde_json::json!(["pg"]));
+        assert_ne!(t["a"], t["b"], "omitted and [] are different definitions");
     }
 }

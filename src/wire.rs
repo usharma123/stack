@@ -119,7 +119,7 @@ fn postgres_target(url: &str) -> Option<PostgresTarget> {
         return None;
     }
     let (authority, database) = rest.split_once('/')?;
-    let (user, hostport) = authority.rsplit_once('@')?;
+    let (user, hostport) = authority.split_once('@')?;
     if user.contains(':') {
         return None;
     }
@@ -157,22 +157,14 @@ fn socket_addr(hostport: &str) -> Option<SocketAddr> {
     Some(SocketAddr::new(ip, port))
 }
 
-/// Percent-decoding of a URL component, as UTF-8.
+/// libpq rejects incomplete and non-hex escapes. Defer to the client on those URLs.
 fn decode(text: &str) -> Option<String> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
-            out.push(u8::from_str_radix(hex, 16).ok()?);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
+    for escaped in text.split('%').skip(1) {
+        if !escaped.as_bytes().get(..2)?.iter().all(u8::is_ascii_hexdigit) {
+            return None;
         }
     }
-    String::from_utf8(out).ok()
+    percent_encoding::percent_decode_str(text).decode_utf8().ok().map(|s| s.into_owned())
 }
 
 // ---- connection ----------------------------------------------------------------------------

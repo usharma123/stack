@@ -16,23 +16,26 @@ binary,_=released_binary(base)
 rows=[]
 with tempfile.TemporaryDirectory(prefix='scontract-',dir='/tmp') as work:
     w=Path(work)
-    env={k:v for k,v in os.environ.items() if not k.startswith(('MISE_','__MISE','PITCHFORK_','STACK_'))}
+    env={k:v for k,v in os.environ.items() if not k.startswith('STACK_')}
     env.update(PATH=str(host_tools(base))+os.pathsep+os.environ['PATH'],HOME=str(w/'home'),
-               STACK_CACHE_DIR=str(w/'cache'),STACK_STATE_DIR=str(w/'state'))
+               STACK_CACHE_DIR=str(w/'cache'),STACK_STATE_DIR=str(w/'state'),STACK_DATA_DIR=str(w/'data'))
     (w/'home').mkdir()
     def check(name,args,code):
         p=subprocess.run([str(binary),'-C',str(w),'--json']+args,env=env,capture_output=True,text=True,timeout=90)
         (out/(name+'.stdout')).write_text(p.stdout)
         (out/(name+'.stderr')).write_text(p.stderr)
         body=json.loads(p.stdout)
-        if not isinstance(body, dict) or p.returncode==0 or body.get('ok') is not False or not isinstance(body.get('error'), dict) or body['error'].get('code')!=code:
+        status = 2 if code == 'usage' else 70
+        if (p.returncode != status or not p.stdout.endswith('\n') or not isinstance(body, dict)
+                or body.get('ok') is not False or body.get('passed') is not False
+                or not isinstance(body.get('error'), dict) or body['error'].get('code') != code):
             raise SystemExit(f'{name}: unexpected result {p.returncode} {p.stdout!r} {p.stderr!r}')
         rows.append({'case':name,'exit_code':p.returncode,'error_code':body['error']['code'],'single_json_object':True})
     check('invalid-subcommand',['not-a-command'],'usage')
     (w/'stack.toml').write_text('[tools]\nnode = "99.0.0"\n')
     check('impossible-version',['compile'],'resolve_failed')
     (w/'stack.toml').write_text('[tools]\ndefinitely-not-a-pkg-zz = "latest"\n')
-    check('unknown-tool',['compile'],'resolve_failed')
+    check('unknown-tool',['compile'],'tool_unsupported')
     for name,value in [('a','one'),('b','two')]:
         (w/name).mkdir()
         (w/name/'bundle.toml').write_text(f'[bundle]\nname = "{name}"\n[env]\nVALUE = "{value}"\n')

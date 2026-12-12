@@ -19,7 +19,7 @@ cd "$root"
 
 CARGO_DENY_VERSION=0.20.2
 # Move forward in the pull request that takes a new advisory into account (see deny.toml).
-ADVISORY_DB_COMMIT=35cac1c5054654c38bccc4e77818412dd03f1f3d
+ADVISORY_DB_COMMIT=9af89d8dc6de67777f9d58b78106c8add835ea2b
 ADVISORY_DB_URL=https://github.com/rustsec/advisory-db
 # Where cargo-deny 0.20.2 keeps the database of that URL under its db-path.
 ADVISORY_DB_DIR=advisory-db-3157b0e258782691
@@ -52,6 +52,9 @@ grep -q '^db-path = ' deny.toml || { echo 'deny.toml has no db-path line to repl
 sed "s|^db-path = .*|db-path = \"$dbs\"|" deny.toml >"$work/deny.toml"
 db="$dbs/$ADVISORY_DB_DIR"
 
+# A parent hook can point even git init at the parent's repository.
+git_vars=$(git rev-parse --local-env-vars)
+while IFS= read -r git_var; do unset "$git_var"; done <<<"$git_vars"
 if [ "$mode" = pinned ]; then
   if [ "$(git -C "$db" rev-parse HEAD 2>/dev/null)" != "$ADVISORY_DB_COMMIT" ]; then
     rm -rf "$db"

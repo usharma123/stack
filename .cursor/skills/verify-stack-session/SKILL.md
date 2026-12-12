@@ -17,27 +17,27 @@ One checkout with one service, seen by every Stack command that acts on it and b
 | `EveryProcessRecorded` | Every live service process is named by the supervisor record on disk, which Stack never writes over or forgets while it cannot read it. | An orphan nobody can find or stop. |
 | `ConfirmedMeansStopped` | A down or gc that says everything stopped is right. | A "confirmed" down leaves services holding ports and data. |
 | `DataRemovedOnlyWhenStopped` | Data is never removed while a service process runs. | A live database's files are deleted under it. |
-| `NoRemovalAcrossMount` | Nothing another mount holds is removed. | A mounted volume's contents are deleted. |
-| `MountSeenAtPreflightKeepsData` | A removal whose preflight ran with a mount in the data removes nothing. | Data is half removed and then refused. |
+| `NoRemovalAcrossMount` | Removal does not cross a mount into other data. | A mounted volume loses files. |
+| `MountSeenAtPreflightKeepsData` | A mount detected on either the data directory or an entry inside it during preflight keeps all the data. | A refusal comes after files were lost. |
 
 ## Action table (src/ at the sync commit)
 
 | Model action | Rust |
 |---|---|
 | `UpBegin` | `session::up_within` under `project_lock`: `supervisor::readable` before `stop_previous`, ports from the compile, `checkout::location` or the previous session's location (adoption) |
-| `UpRecord` | `up_within` saving the `launching: true` record (`record_launch`) before any start |
+| `UpRecord` | `up_within` saving a new `launching: true` record (`record_launch`) before any start, when `unverified`: a restart, no previous record, a previous record still `launching`, or another configuration (`src/session.rs` about 1440). Over a completed launch of the same configuration there is no new `launching: true` record, and the branches differ: through another provider the previous record is saved again naming it, still `launching: false`; otherwise nothing is saved. A running dependent of a service about to start again is stopped first (`stop_dependents`) and so started again too, and a fully settled session (a verified launch of this configuration, one dependency wave, the same provider, every service running with a live process) skips `start_in_order` (28ffb43). The model's `UpRecord` always marks the session launching, so it does not describe these branches. `verify-stack-endpoints` models their effect on the launch record and the recorded processes in its `UpBegin`, not the branches themselves: it has no provider, dependency graph or `start_in_order`. These branches are outside this model's coverage and were not checked against its invariants |
 | `Start` | `start_in_order` → `supervisor::start` → `apply`: strict reads of spec and state, then with no live supervisor `recover` (`scan`: recorded pid+start+boot, then the token by `owned`), refusing (`unconfirmed`) while anything is left, then `spawn`. The supervisor itself refuses to start over a state it cannot read |
 | `Verify` | `verify_launch`, then the final `save_with` of `launching: false` |
 | `RestartBegin`, `RestartStop`, `RestartRecord` | `session::restart_within`: `stop_and_wait` → `supervisor::stop` + `wait_gone` (strict reads), then the `launching` save, then `Start`/`Verify` |
-| `DownBegin`, `DownWait`, `DownConfirm` | `down_inner` → `down_unforgetting` → `down_stopping`: `supervisor::shutdown` (strict `read_spec`/`read_state`, `apply`, `wait_gone_with`), strays by port and carriers of `checkout::TOKEN_VAR`, then `remove_if_exists` of both records. With `--purge`, `purge_locked` |
+| `DownBegin`, `DownWait`, `DownConfirm` | `down_inner` → `down_unforgetting` → `down_stopping`: `supervisor::shutdown` (strict `read_spec`/`read_state`, `apply` under `APPLY_TIMEOUT`, then `wait_gone_with` under its own deadline, `STOP_WAIT` capped by the command's; every look strict). The wait is done once no recorded service process is live, the record shows no live supervisor, and a probe of the supervisor's lifetime lock `dir/lock` (`lock_held`, which takes a shared non-blocking lock) finds it free: no lock file, or the shared lock taken. The supervisor holds that lock until its process is torn down. A probe that finds it held (`EWOULDBLOCK`) or cannot tell (a path that is not a regular file, any other open error, any lock error but `EINTR`, which is retried) never confirms; at the deadline either is `stop_unconfirmed`. `shutdown_accounted` on the recovery route waits the same way. Then strays by port and carriers of `checkout::TOKEN_VAR`, then `remove_if_exists` of both records. With `--purge`, `purge_locked` |
 | `GcBegin` | `gc_pass::gc_with` → `readable_session`, `checkout_state` (`checkout::presence_with`), `candidate`, `gc_locked` re-judging under `project_lock`; `Lease::expired` → `lease::owner_state_with`. The fault `RefreshAdoptsMountPoint` changes `checkout::Refresh::observe_with` |
 | `GcGone` | `reclaim_gone`: `supervisor::shutdown`, then `reconcile_gone` (`state_lossy`, then `supervisor::unresolved`), then removing the index |
 | `GcExpire` | `gc_locked` → `down_locked` |
 | `GcDeleted` | `reclaim_deleted`: `ports::release_gone`, `datadirs::refresh_checkouts`, `Entry::checkout_gone` under `project_lock` |
 | `RmDone` | the end of `purge_locked` (`ports::release`), or `reclaim_deleted`'s `supervisor::orphaned_dirs` → `shutdown` + `supervisor::forget` |
 | `RmCheck` | `reclaim_data_with`: `datadirs::hold`, the marker, `service_stopped` (`state_lossy` + `unresolved`), `procinfo::carrying` |
-| `RmPreflight` | `datadirs::Held::remove_within`: the directory's own mount check, then `walk(Walk::Check)` (every entry's mount via `Boundary::mount`/`entry_mount`, a failed listing refusing) |
-| `RmRemove` | `walk(Walk::Remove)`: each entry checked again before `unlinkat` |
+| `RmPreflight` | `datadirs::Held::remove_within` compares the held root with its parent. `walk(Walk::Check)` checks each child by name, checks opened directories by descriptor, then checks every directory again by name after listing it (`NamedDir::mount`). A failed lookup, open or listing stops the check. |
+| `RmRemove` | `walk(Walk::Remove)` repeats the checks before descending. A mount covering the root keeps its contents. A mount inside stops removal there. Earlier entries may be gone. |
 | `Status` | `lease::LeaseSummary::at` → `Lease::owner_state` |
 | `OwnerExits`, `ReusePid`, `Reboot`, `CommandKilled`, `ServiceDies`, `SupervisorDies`, `RecordUnreadable`, `Unmount`, `Remount`, `Delete`, `Replace`, `MountInside` | the machine |
 
@@ -52,9 +52,10 @@ One checkout with one service, seen by every Stack command that acts on it and b
 
 ## Atomicity assumptions and what is outside
 
-- One action is one step of the code, including the following. The supervisor spawns a process and records it in one step (the token scan covers the gap in the code). An entry's mount check and its `unlinkat` form one step, because unlinking a mount point fails with EBUSY. A strict read of `state.json` together with what is decided from it is one step.
+- The model treats each pass over the data as one step. Mounts can appear between the two passes. Inside a pass, a rename or mount can still cover a directory after its last name check. Removal through the held descriptor can then affect already covered files in the original directory. It cannot enter the new mount. A mounted file cannot be unlinked (`EBUSY`).
+- The supervisor spawn and record are one step (the token scan covers the gap). A strict read of `state.json` and the decision from it are one step.
 - Every service process either is recorded by pid, start time and boot, or carries the checkout token. A process that is neither, and whose environment cannot be read, is never seen by Stack. That is a stated limit of the code (`TOOLS_ONLY_CHECKED`), not modeled.
-- Outside the model: TTL expiry, which is policy and can stop a live owner's session by design. Also outside: unreadable session records (`recover_unreadable`, covered by `tests/runtime.rs`), legacy Pitchfork sessions, the session's own pid list, `active_executions`, multiple services and dependencies, labels and fleet selection, `stack mv`, ports beyond reserved or released, identities, `pgtemplate`, legacy records with no device at all, and the snapshot journal (see `verify-stack-snapshot`).
+- Outside the model: TTL expiry, which is policy and can stop a live owner's session by design. Also outside: unreadable session records (`recover_unreadable`, covered by `tests/runtime.rs`), sessions from Stack 0.1.23 and earlier, the session's own pid list, `active_executions`, multiple services and dependencies, labels and fleet selection, `stack mv`, ports beyond reserved or released, identities, `pgtemplate`, legacy records with no device at all, and the snapshot journal (see `verify-stack-snapshot`). Also outside: `stop_unconfirmed` with only the supervisor left (no service process live, but its lifetime lock still held, or its state unknown, at the deadline), from `DownWait`, `GcGone`, `GcExpire` (through `down_locked`) and the orphan-directory `ForgetSupervisor` alike. The code can return that; the stop-failure branches of the model's `DownWait`, `GcGone` and `GcExpire` require `found # {}`, `Found` holds service processes only, and `ForgetSupervisor` has no stop-failure branch. `ConfirmedMeansStopped` is about the service set (`running`): it does not show that the supervisor process exited.
 
 ## Faults (historical bugs) and expected results
 
@@ -83,10 +84,10 @@ One checkout with one service, seen by every Stack command that acts on it and b
 - `a_deleted_checkouts_session_is_kept_while_its_supervisor_record_cannot_be_read` for `GcGone`.
 - `a_data_record_*` and `reclaimed_data_holding_a_mount_is_kept_with_its_record` for `RmCheck`.
 - `supervisor::tests::*` for strict reads in `apply`, `wait_gone`, `forget` and `unresolved`.
-- `datadirs::tests::*` for `RmPreflight` and `RmRemove`.
+- `datadirs::tests::*` and `mounts::tests::*` for `RmPreflight` and `RmRemove`, including replacement or a mount over an open directory, incomplete listings, mounted files, and agreement between mount IDs read by name and by descriptor.
 - `a_process_found_only_by_the_last_rescan_is_still_stopped` for `DownWait`.
 
-The CLI-level tests `a_supervisor_record_of_a_newer_stack_is_refused_and_left_as_it_is` (`tests/runtime.rs`), for `UpBegin`, `DownBegin` and `RestartBegin`, and `a_supervisor_never_starts_over_a_state_a_newer_stack_wrote` (`tests/supervisor.rs`), for `Start`, also cover these transitions but are not run by this script.
+The CLI-level tests `a_supervisor_record_of_a_newer_stack_is_refused_and_left_as_it_is` (`tests/runtime.rs`), for `UpBegin`, `DownBegin` and `RestartBegin`, and `a_supervisor_never_starts_over_a_state_a_newer_stack_wrote` (`tests/integration/supervisor.rs`), for `Start`, also cover these transitions but are not run by this script.
 
 ## Reading a result
 
@@ -94,6 +95,29 @@ A counterexample is a real bug only if each step can happen in the code. Replay 
 
 ## Coverage record
 
-Covered files: `src/session.rs` (`up_within`, `restart_within`, `down_*`, `gc_locked`, `reclaim_gone`, `reconcile_gone`, `reclaim_deleted`, `purge_locked`, `reclaim_data_with`, `service_stopped`, `checkout_state`), `src/session/gc_pass.rs`, `src/lease.rs`, `src/checkout.rs`, `src/supervisor.rs` (record reads, `shutdown`, `wait_gone_with`, `recover`, `scan`, `unresolved`, `forget`, `orphaned_dirs`), `src/datadirs.rs` (`hold`, `Held::remove_within`, `walk`), `src/ports.rs` (`release_gone`).
+Covered files: `src/session.rs` (`up_within`, `restart_within`, `down_*`, `gc_locked`, `reclaim_gone`, `reconcile_gone`, `reclaim_deleted`, `purge_locked`, `reclaim_data_with`, `service_stopped`, `checkout_state`), `src/session/gc_pass.rs`, `src/lease.rs`, `src/checkout.rs`, `src/supervisor.rs` (record reads, `shutdown`, `wait_gone_with`, `recover`, `scan`, `unresolved`, `forget`, `orphaned_dirs`), `src/datadirs.rs` (`hold`, `Held::remove_within`, `NamedDir::mount`, `walk`), `src/mounts.rs`, `src/ports.rs` (`release_gone`).
 
-The model was confirmed against these files at `e32c089`. Commit `8e92201` added only tests. If any covered function changes, recheck the action table, the bounds, `expected.tsv` and the Rust list. Move the sync commit forward only after confirming that the model describes the new code and rerunning the check. Use `/maintain-formal-verification-skill` to reconcile intervening changes. If a config is intended to change, update its row in `expected.tsv` and say why in the commit.
+The last full comparison was at `e32c089`. The removal rows above reflect the current code.
+`Detected` covers a mounted file, child directory or root at preflight. The second name
+check also covers a mount placed over a held root between the two passes. The Rust tests
+inject changes during the listing of a held root and child. The model does not represent
+changes inside a pass, the `UpRecord` branches identified above, or lease handoff.
+
+Data walks compare Linux mount IDs (including overlay files with different device numbers
+on one mount) and real filesystem IDs on macOS (`ATTR_CMNEXT_REALFSID`). The macOS test
+compares the system and Data volumes of an APFS volume group. They can share a device
+number. An error obtaining an ID on either platform stops removal. Checkout presence
+uses a separate record. Its device-only assumptions still apply where indicated above.
+
+A known gap, not modeled: dependency readiness. `start_in_order` starts services in waves, checking `prerequisites_ready` before each wave and waiting in `await_readiness` after each wave but the last. `await_readiness` takes a service as ready once `verify_some` checks it and `declared_ready` holds. That is a `ready_cmd` exiting 0 within 5 s (`run_ready_cmd`); else a `ready_port` accepting connections (for any preset since a28fc681); else Postgres and Redis count as ready on their protocol verification alone, with no declared readiness; else, for another preset with neither, the check the supervisor runs for it, which reports the service `starting` until it passes (1fbb88e7). The model has one service and no dependencies (see "outside" above), so it says nothing about the order of starts or what a dependent sees at its start.
+
+`up_within` checks the service environment before stopping a previous generation.
+`restart_within` and `with_stopped` require installed releases before stopping a live
+service. These early failures leave the old session and processes alone. The CLI holds
+the same leases through startup and refreshes local paths after setup and before each dependent wave.
+Lease handoff to the supervisor is outside the model. The native preset regressions
+check the process IDs after failed preflight and the lease during restart.
+
+For native presets, `up_within` holds leases on installed tools through `start_in_order`. Before recovery and data claiming, it refuses to start when the only data is in the previous runtime’s directory. This refusal leaves the launch record unchanged.
+
+If any covered function changes, recheck the action table, the bounds, `expected.tsv` and the Rust list. Move the sync commit forward only after confirming that the model describes the new code and rerunning the check. Use `/maintain-formal-verification-skill` to reconcile intervening changes. If a config is intended to change, update its row in `expected.tsv` and say why in the commit.

@@ -1,8 +1,8 @@
 # Coding agents
 
-Stack gives each checkout its own services, so agents working in parallel worktrees never
-share a database or fight over a port. Agents can drive it two ways: the CLI with `--json`, or
-`stack mcp`, a stdio MCP server with the same operations and the same results.
+Give each agent a Git worktree. Stack shares installed releases across worktrees and
+keeps service processes, ports and data separate. Use the CLI with `--json` or run
+`stack mcp` to get the same operations and results over stdio.
 
 ## Connect over MCP
 
@@ -13,9 +13,8 @@ codex mcp add stack -- stack mcp      # Codex
 
 Any other MCP client: launch the command `stack` with the argument `mcp`.
 
-**Pass `dir` on every call.** One registered server is shared by every agent on the machine,
-whatever checkout it works in, so the server never acts on its own working directory. Each tool
-takes `dir`, an absolute path. It may be left out only when the client
+**Pass an absolute `dir` on every project call.** One server can handle several worktrees.
+It never uses its own working directory as the project. You can omit `dir` when the client
 supports MCP roots and exposes exactly one: the server asks for `roots/list` after
 `initialize` (and again on `notifications/roots/list_changed`) and uses that root. Otherwise a
 call without `dir`, or with a relative one, fails with a `usage` error, and a `dir` that does
@@ -45,7 +44,7 @@ its project (`project: true`), is unaffected, as is the CLI's `stack down --labe
 |---|---|
 | `stack_status` | Checks every service now and renews the lease. Start here |
 | `stack_up` | Compiles if needed, installs, starts and verifies services |
-| `stack_run` | Runs a `[tasks.<name>]` once every service checks out |
+| `stack_run` | Runs a `[tasks.<name>]` once the services it declares check out |
 | `stack_exec` | Runs any other command (an argv list) with the stack's tools and env |
 | `stack_restart` | Restarts services after you edit code they loaded |
 | `stack_logs` | Shows recent output of one service, or of every service; `grep`, `ignore_case` and `since` filter it; `cursor` (from a previous result, `""` to begin) returns only newer output, each line once with `timestamps` |
@@ -65,6 +64,10 @@ argument whose name does not say it all, and the standard MCP annotations: a `ti
 `stack_errors` and `stack_snapshot_list`, `destructiveHint` for `stack_down`, `stack_gc`, `stack_snapshot_restore`
 and `stack_snapshot_rm`, and `idempotentHint` for those that are
 safe to repeat (`stack_up`, `stack_down`, `stack_compile` and `stack_install` among them).
+
+With `stack_init` and `detect: true`, read `data.warnings` and `data.images` as well as
+`data.detected`. An image can suggest a preset and still list unsupported features. Check
+`stack_doctor` after compiling and resolve version or service conflicts before running tests.
 
 Definitions are kept short, since a client may put every one in its model's context; what a
 result means is said once, in the server's instructions and on this page, not in every tool.
@@ -87,6 +90,10 @@ accepted only in 2025-03-26, the one revision that has them.
 
 ## The loop
 
+Start with a current `stack.lock`. If you just created the project or changed its tool
+requests, run `stack compile` first (`stack_compile` in the full profile). `--up` installs
+missing releases from the lock. It never updates the lock for you.
+
 ```sh
 stack up --ttl 30m --timeout 5m          # start and verify; safe to repeat
 stack run test                           # a task from stack.toml
@@ -97,8 +104,11 @@ stack down                               # before you finish or remove the check
 ```
 
 To save a round-trip, `stack exec --up -- <command>` and `stack run --up <task>` start the
-stack first when it needs it (no session, a stale or expired one, or a service that does not
-verify), and `stack exec --install` installs missing pinned tools instead of failing with
+stack if the session is missing, stale or expired, a service fails verification, or init is
+pending or failed. If another command is still initializing this checkout, a `session_busy`
+response means you can retry once it finishes. After `stack up --no-init`, omit `--up`
+to keep skipping init.
+`stack exec --install` installs missing pinned tools instead of failing with
 `tools_not_installed`. Over MCP these are `up`, `ttl` and `install` on `stack_exec` and
 `stack_run`; what ran is listed under `prepared`. A session `--up` starts without a lease to
 keep gets the project's `[session] default_ttl`, else a 30-minute TTL, so a one-shot call never
@@ -142,7 +152,8 @@ A few things that are easy to get wrong:
   under `commands`. See [commands still
   running](commands.md#commands-still-running) for what can and cannot be found.
 - **Port conflicts.** `stack up --reassign-ports` (MCP `reassign_ports`) moves this checkout's
-  conflicting ports and continues; the other program is left alone.
+  conflicting ports and continues. The other program keeps its port. If any conflict
+  involves a pinned port, Stack omits `error.next`. Change the pin or free that port first.
 - **Do not work around `artifact_mismatch`.** It means a download differs from what
   `stack.lock` records. Report it, and run `stack compile --update` only if the change is
   expected upstream.
@@ -150,8 +161,9 @@ A few things that are easy to get wrong:
   `stack logs --grep error -i` searches every service's output at once.
 - **The CLI and MCP `dir` find the project from a subdirectory**, up to the Git worktree root.
   `exec` (and `stack_exec`) runs your command in the directory you called it from. Pass `-C`
-  to be explicit; `-C` is never searched upward. `init` (and `stack_init`) writes in exactly
-  the directory given.
+  to select an exact directory. To start a nested project, use `stack -C <dir> init`
+  or `stack_init` with `dir`. Plain `stack init` finds an existing parent project and
+  refuses to create a second manifest.
 
 ## Reading results
 
@@ -214,11 +226,16 @@ Every envelope also answers the first check itself: **`passed`** is false when `
 in a started checkout, so `envelope["passed"]` is the same test without the table. Beside it, `command` names the
 operation (MCP tool names without `stack_`), `stack_version` the Stack release that answered,
 `schema` the version of these shapes (currently `1`, raised only on an incompatible change)
-and `duration_ms` how long the call took:
+and `duration_ms` how long the call took.
+
+**Check `project` before using a result.** Once Stack resolves a checkout, both success
+and error responses name its absolute path. Even when `exec` runs in a subdirectory,
+`project` is the root. CLI fleet selections, machine-wide commands and errors before
+discovery omit this field. For example, this command ran in the API checkout and exited 3.
 
 ```json
-{"ok": true, "passed": false, "command": "exec", "stack_version": "0.1.22", "schema": 1,
- "duration_ms": 412, "data": {"exit_code": 3, "signal": null, "stdout": "...", "stderr": "..."}}
+{"ok": true, "passed": false, "command": "exec", "stack_version": "0.2.0", "schema": 1,
+ "project": "/work/api", "duration_ms": 412, "data": {"exit_code": 3, "signal": null, "stdout": "...", "stderr": "..."}}
 ```
 
 - A command that exits 7 gives `ok: true` and `data.exit_code: 7`, and the CLI exits 7 too.
@@ -290,12 +307,12 @@ and `cleanup` status (`confirmed`, `unverifiable`, or `still_running`) in
 diagnostic to stderr best effort, and a closed stderr does not change exit 124); when cleanup
 cannot be confirmed, the error says so instead of confirming session cleanup.
 
-Outgoing HTTP connections (OCI registry requests and `stack setup` downloads) are bounded
+Outgoing HTTP connections (OCI registry requests, and downloads of tools into Stack's store) are bounded
 separately from the command timeout above: they share the remaining deadline of the operation
 that makes them across resolved addresses, except that each started TCP connect attempt uses at
 least a 10 ms socket timeout, so a tight budget may stop after fewer addresses or overrun a
 sub-10 ms remainder by up to 10 ms (plus scheduling latency). A network timeout fails that
-operation with its own error (such as `oci_unreachable` or `setup_failed`); exit 124 and
+operation with its own error (such as `oci_unreachable`, or `store_failed` for a tool download); exit 124 and
 `timed_out` are reserved for the enclosing call's deadline.
 
 A runner that cancels Stack with SIGTERM (or SIGINT, SIGHUP, unless inherited as ignored)
@@ -312,18 +329,20 @@ if the wrapper exits promptly on the first signal (while leaving processes that 
 returned result (the command ended after the signal) carries `data.cleanup`, while a captured
 command that fails after it started (`timed_out`, or `exec_failed` after spawn) carries it in
 `error.details[0].cleanup`; plain CLI writes it to stderr best effort.
-Untimed plain no-TTY runs forward to and clean
-up their original process group. With `--json` the result is still printed (`exit_code: null`
-and `signal` for a command the signal ended). When only user commands are running and the MCP
-output transport stays writable, `stack mcp` does the same, answers those calls, starts nothing
-more, and exits `128 + signal`; if a non-passing provider command (such as `stack_doctor`)
-overlaps a running user command when the signal arrives, Stack closes new admissions, defers its
-default termination for a cooperative retirement wait (bounded at 17 seconds from when the
-dispatcher claims shutdown, including a bounded best-effort stderr flush for any unconfirmed
-cleanup reports that is skipped if its writer thread cannot start, or a generic unconfirmed-cleanup
-warning if the process registry cannot be snapshotted before the cutoff), and terminates with that
-signal — or exits `128 + signal` without a stdio flush if raising the default signal returns (for
-example as Linux PID 1) — without waiting to emit MCP replies. MCP `notifications/cancelled`
+Untimed plain runs without a terminal forward the signal to the original process group
+and clean it up. With `--json`, Stack still prints the result (`exit_code: null` and
+`signal` when a signal ended the command).
+
+If only user commands are active and MCP output stays writable, `stack mcp` answers those
+calls, starts no more and exits with `128 + signal`. If a Stack helper such as a Git check
+in `stack_doctor` is also running, the server stops admitting calls and waits up to 17
+seconds from shutdown dispatch for user commands to clean up. That budget includes a
+best-effort stderr warning about unconfirmed cleanup. Stack skips the warning if it cannot
+start the writer and uses a generic warning if the process registry is unavailable. It then
+terminates with the signal without waiting for MCP replies. If raising the signal returns
+(for example, as Linux PID 1), it exits with `128 + signal` without flushing stdio.
+
+MCP `notifications/cancelled`
 sweeps the command's session when received before the retirement decision closes, has no JSON-RPC
 response, and attempts a bounded best-effort stderr warning if cleanup was unconfirmed and
 deferred signal shutdown did not take ownership of that command's report (at most one
@@ -343,24 +362,28 @@ try again.
 
 ## Long calls over MCP
 
-The server reads requests while a call runs, so `ping`, `tools/list` and calls on other
-checkouts are answered meanwhile. Calls on the same checkout run one at a time, in the order
-they arrived. At most 16 calls run at once; others wait their turn without holding a thread, and
-once 256 calls are waiting a new `tools/call` is refused at once with JSON-RPC error `-32000`
-(`data.retryable: true`): retry it once some finish. When the client closes the server's input,
-every call it already accepted still runs and is answered before the server exits. When only user
-commands are named and the transport stays writable, a signal that ends the server (one passed on
-to a call's command) lets the calls running finish and be answered before exiting `128 + signal`;
-calls still waiting then never start and are not answered,
-and a batch they were in still gets its other responses. If a non-passing provider command
-overlaps a running user command when the signal arrives, deferred shutdown sweeps active user
-commands and can terminate the transport before replies are written (see
-[Timeouts](#timeouts)). A call counts as running once its tool is about to be called and
-no such signal has been seen: one given a thread just before the signal is dropped the same way. One message (or batch) is one line of at most 4 MiB: a longer
-line is skipped unread and answered with JSON-RPC error `-32600` (`id: null`,
-`data.limit`), and the session goes on as before. At most 16 lines read wait to be handled;
-past that the server stops reading until it catches up, so a client writing faster than that
-blocks rather than growing the server.
+One server runs calls for different checkouts concurrently. Calls for the same checkout
+run in arrival order. If two agents need to work independently, give them different
+worktrees. Separate clients and CLI processes coordinate through Stack's filesystem locks.
+The server can answer `ping` and `tools/list` while calls run.
+
+Stack resolves `dir` when it queues a call. Changing a symlink in `dir` later leaves
+the call assigned to the original checkout path. If a preceding
+`stack_init` is creating a nearer manifest, the call waits for it and stays in that
+project even if initialization fails or is cancelled. It cannot fall through to the
+parent's services.
+
+Up to 16 calls run at once. Another 256 can wait without holding a thread. When the queue
+fills, new calls get JSON-RPC error `-32000` (`data.retryable: true`). Retry once some finish.
+
+When the client closes input, the server finishes and answers accepted calls before exiting.
+A shutdown signal drops calls that are still waiting, including a worker that sees the signal
+before invoking its tool. A batch still gets its other responses. See [Timeouts](#timeouts)
+for running calls and the limits on replies during shutdown.
+
+Each message or batch fits on one line of up to 4 MiB. A longer line gets JSON-RPC error
+`-32600` (`id: null`, `data.limit`) and the session continues. The server pauses reading
+when 16 lines are waiting to be handled, so a faster writer may block.
 
 - **Cancelling.** `notifications/cancelled` for a running call stops it the way its timeout
   would: its commands are killed with their process groups (and session for `stack_exec` /
@@ -390,7 +413,8 @@ refused, not split. `null` counts as omitted.
 
 `stack_exec` takes `secrets: ["KEY"]` to grant named fnox secrets to one command. A name that
 is not an upper-case variable name is `invalid_secret`, as `--secret` reports it on the CLI. `stack_run`
-grants the task's declared `secrets`. Granted values show up as `[redacted:KEY]` in captured
+grants the task's declared `secrets`, and requires the services its `services` list declares
+(every service when it is omitted, none for `[]`); it takes no `require` of its own. Granted values show up as `[redacted:KEY]` in captured
 output. A grant controls what Stack injects. It does not limit what the command can read on
 its own. See [secrets](secrets.md).
 

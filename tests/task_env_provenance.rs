@@ -1,17 +1,19 @@
 #![cfg(unix)]
-//! A task's `[env]` values with real mise: `stack run` runs mise against a copy of the
-//! generated configuration, and a value evaluated against the configuration that declares it
-//! (`{{config_source}}`) must be the one planning read from the project's own file. An
-//! explicit value keeps its precedence over the one a tool sets (`JAVA_HOME`, `GOROOT`).
-//!
-//! Opt-in, since it needs a real provider: `STACK_TEST_MISE=/path/to/mise cargo test --test
-//! task_env_provenance`. Without it the test reports itself skipped and passes.
+//! A task's `[env]` values: `stack run` runs the task body itself, with the environment planning
+//! read from the project's own configuration, so the value any command gets is the one the task
+//! gets. `[env]` is literal text (only `{{project_root}}` and `{{bundle_dir}}` are expanded) and
+//! Stack 0.1's provider's templates are refused. An explicit value keeps its precedence over the one a tool sets
+//! (`GOROOT`). Task bodies are no longer templates: one written for that provider's is refused.
 
 use serde_json::Value;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
-use std::process::Command;
+use std::path::PathBuf;
+
+#[path = "support/native.rs"]
+mod native;
+
+use native::Sandbox;
 
 const MANIFEST: &str = r#"[[use]]
 bundle = 'path:../bundle'
@@ -22,40 +24,62 @@ CHAINED = '{{ env.SOURCE_ASSET }}'
 BRACES = '{% raw %}{{ not_a_template }}{% endraw %}'
 [tasks.probe]
 run = '''
-printf 'source=%s\nroot=%s\nchained=%s\nbraces=%s\ntemplate=%s\n' "$SOURCE_ASSET" "$ROOT_ASSET" "$CHAINED" "$BRACES" '{{ env.SOURCE_ASSET }}'
-cat "$SOURCE_ASSET" "{{ env.CHAINED }}"
+printf 'source=%s\nroot=%s\nchained=%s\nbraces=%s\n' "$SOURCE_ASSET" "$ROOT_ASSET" "$CHAINED" "$BRACES"
+cat "$SOURCE_ASSET" "$CHAINED"
+hello
+'''
+"#;
+
+/// [`MANIFEST`] as Stack takes it: literal values, with `{{project_root}}`
+/// expanded. `CHAINED` names another variable and stays that text, so the task reads the asset
+/// through `ROOT_ASSET` instead.
+const NATIVE_MANIFEST: &str = r#"[[use]]
+bundle = 'path:../bundle'
+[env]
+SOURCE_ASSET = '{{project_root}}/message.txt'
+ROOT_ASSET = '{{project_root}}/message.txt'
+CHAINED = '$SOURCE_ASSET'
+BRACES = '{ not_a_template }'
+[tasks.probe]
+run = '''
+printf 'source=%s\nroot=%s\nchained=%s\nbraces=%s\n' "$SOURCE_ASSET" "$ROOT_ASSET" "$CHAINED" "$BRACES"
+cat "$SOURCE_ASSET" "$ROOT_ASSET"
 hello
 '''
 "#;
 
 const SHOW: &str = r#"printf 'source=%s\nroot=%s\nchained=%s\nbraces=%s\n' "$SOURCE_ASSET" "$ROOT_ASSET" "$CHAINED" "$BRACES""#;
 
-fn stack(work: &Path, mise: &Path, args: &[&str]) -> (i32, Value) {
-    let dir = |name: &str| work.join(name).to_string_lossy().into_owned();
-    // A `mise` wrapper (see `observe`) comes first when the test installs one.
-    let path = format!("{}:{}:/usr/bin:/bin:/usr/sbin:/sbin", dir("observer"), mise.parent().unwrap().display());
-    let out = Command::new(env!("CARGO_BIN_EXE_stack"))
-        .args(["-C", &dir("app"), "--json"])
-        .args(args)
-        .env_clear()
-        .envs([
-            ("HOME", dir("home")),
-            ("PATH", path),
-            ("STACK_STATE_DIR", dir("state")),
-            ("STACK_CACHE_DIR", dir("cache")),
-            ("MISE_DATA_DIR", dir("mise/data")),
-            ("MISE_CACHE_DIR", dir("mise/cache")),
-            ("MISE_STATE_DIR", dir("mise/state")),
-            ("XDG_CONFIG_HOME", dir("home/.config")),
-            ("XDG_STATE_HOME", dir("home/.local/state")),
-            ("NO_COLOR", "1".into()),
-        ])
-        .current_dir(work)
-        .output()
-        .unwrap();
-    let json = serde_json::from_slice(&out.stdout)
-        .unwrap_or_else(|e| panic!("{e}: {}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)));
-    (out.status.code().unwrap_or(-1), json)
+/// Where a scenario's `stack` runs: a [`Sandbox`], whose `work` holds `app/` and what it uses.
+struct Driver {
+    work: PathBuf,
+    sandbox: Sandbox,
+}
+
+impl Driver {
+    fn new() -> Driver {
+        let sandbox = Sandbox::new();
+        Driver { work: sandbox.work().to_path_buf(), sandbox }
+    }
+
+    fn at(&self, name: &str) -> String {
+        self.work.join(name).display().to_string()
+    }
+
+    /// `stack --json <args>` in `app`: its exit code and result.
+    fn stack(&self, args: &[&str]) -> (i32, Value) {
+        let work = &self.work;
+        let out = self.sandbox.command_at(&work.join("app"), &[&["--json"][..], args].concat()).current_dir(work).output().unwrap();
+        let json = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("{e}: {}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)));
+        (out.status.code().unwrap_or(-1), json)
+    }
+
+    /// No task went through a provider: no provider ran at all and nothing of Stack 0.1's
+    /// provider files was written.
+    fn assert_no_task_through_a_provider(&self) {
+        self.sandbox.assert_untouched();
+    }
 }
 
 fn lines(output: &Value) -> Vec<String> {
@@ -64,14 +88,9 @@ fn lines(output: &Value) -> Vec<String> {
 
 #[test]
 fn a_task_sees_the_env_values_planning_read_from_the_project_configuration() {
-    let Some(mise) = std::env::var_os("STACK_TEST_MISE") else {
-        eprintln!("skipped: set STACK_TEST_MISE to a real mise binary");
-        return;
-    };
-    let mise = Path::new(&mise).canonicalize().unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let work = dir.path().canonicalize().unwrap();
-    for sub in ["app", "bundle/bin", "home", "state", "cache", "mise/data", "mise/cache", "mise/state"] {
+    let driver = Driver::new();
+    let work = driver.work.clone();
+    for sub in ["app", "bundle/bin", "home", "state", "cache"] {
         fs::create_dir_all(work.join(sub)).unwrap();
     }
     fs::write(work.join("bundle/bundle.toml"), "[bundle]\nname = 'probe'\n[paths]\nbin = ['bin']\n").unwrap();
@@ -80,81 +99,92 @@ fn a_task_sees_the_env_values_planning_read_from_the_project_configuration() {
     fs::set_permissions(&hello, fs::Permissions::from_mode(0o755)).unwrap();
     fs::write(work.join("app/message.txt"), "harmless-project-message\n").unwrap();
     fs::write(work.join("app/stack.toml"), MANIFEST).unwrap();
+    // The provider's templates are not evaluated: the manifest written for them is refused.
+    let (code, refused) = driver.stack(&["compile"]);
+    assert_ne!(code, 0, "{refused}");
+    assert_eq!(refused["error"]["code"], "manifest_invalid", "{refused}");
+    assert!(refused["error"]["message"].as_str().unwrap().contains("[env] values are literal text"), "{refused}");
+    fs::write(work.join("app/stack.toml"), NATIVE_MANIFEST).unwrap();
 
-    let (code, compiled) = stack(&work, &mise, &["compile"]);
+    let (code, compiled) = driver.stack(&["compile"]);
     assert_eq!(code, 0, "{compiled}");
     // What planning reads from the project's own configuration, as any command receives it.
-    let (code, planned) = stack(&work, &mise, &["exec", "--", "sh", "-c", SHOW]);
+    let (code, planned) = driver.stack(&["exec", "--", "sh", "-c", SHOW]);
     assert_eq!((code, &planned["data"]["exit_code"]), (0, &Value::from(0)), "{planned}");
     let planned = lines(&planned);
-    let generated = work.join("app/.config/mise/conf.d/stack.toml");
-    let asset = format!("{}/../../../message.txt", generated.parent().unwrap().display());
-    assert_eq!(
-        planned,
-        [
-            format!("source={asset}"),
-            format!("root={}/app/message.txt", work.display()),
-            format!("chained={asset}"),
-            "braces={{ not_a_template }}".to_string(),
-        ]
-    );
+    let asset = format!("{}/app/message.txt", work.display());
+    let expected = [format!("source={asset}"), format!("root={asset}"), "chained=$SOURCE_ASSET".to_string(), "braces={ not_a_template }".to_string()];
+    assert_eq!(planned, expected);
 
-    let (code, ran) = stack(&work, &mise, &["run", "probe"]);
+    let (code, ran) = driver.stack(&["run", "probe"]);
     assert_eq!((code, &ran["data"]["exit_code"]), (0, &Value::from(0)), "{ran}");
     let ran = lines(&ran);
-    // The same values in the task's shell and in its `{{env.X}}` templates; the asset is read
-    // twice from the project, and the bundle's `_.path` entry still puts `hello` on PATH.
+    // The same values in the task's shell; the asset is read twice from the project, and the
+    // bundle's `paths.bin` still puts `hello` on PATH.
     assert_eq!(ran[..4], planned[..], "{ran:?}");
     assert_eq!(
         ran[4..],
-        [
-            format!("template={asset}"),
-            "harmless-project-message".to_string(),
-            "harmless-project-message".to_string(),
-            "hello-from-bundle-path".to_string(),
-        ],
+        ["harmless-project-message".to_string(), "harmless-project-message".to_string(), "hello-from-bundle-path".to_string()],
         "{ran:?}"
     );
-    let copies: Vec<_> = fs::read_dir(work.join("cache/task-config")).unwrap().collect();
-    assert!(copies.is_empty(), "{copies:?}");
+    driver.assert_no_task_through_a_provider();
 }
 
-/// Install a `mise` that keeps a copy of the configuration each `mise run` is given in
-/// `<work>/seen/`, then runs the real one offline (the tools are local directories).
-fn observe(work: &Path, mise: &Path) {
-    fs::create_dir_all(work.join("observer")).unwrap();
-    fs::create_dir_all(work.join("seen")).unwrap();
-    let wrapper = work.join("observer/mise");
-    let script = format!(
-        "#!/bin/sh\nif [ \"$1\" = run ] && [ -n \"$MISE_GLOBAL_CONFIG_FILE\" ]; then cp \"$MISE_GLOBAL_CONFIG_FILE\" \"{seen}/$$.toml\"; fi\nMISE_OFFLINE=1 exec \"{mise}\" \"$@\"\n",
-        seen = work.join("seen").display(),
-        mise = mise.display(),
-    );
-    fs::write(&wrapper, script).unwrap();
-    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+/// A body written for Stack 0.1's provider's templates is refused when the project compiles, with what to
+/// write instead; a bundle's `{{bundle_dir}}`, which Stack expands, is not. No provider is
+/// asked: the body is checked when the stack is composed.
+#[test]
+fn template_syntax_in_a_task_body_is_a_compile_error_with_a_migration_message() {
+    let driver = Driver::new();
+    let work = driver.work.clone();
+    for sub in ["app", "bundle", "home", "state", "cache"] {
+        fs::create_dir_all(work.join(sub)).unwrap();
+    }
+    for (origin, bundle, project) in [
+        ("project", "", "[tasks.probe]\nrun = \"echo '{{ env.SOURCE_ASSET }}'\"\n"),
+        ("project", "", "[tasks.probe]\nrun = \"{% if true %}echo hi{% endif %}\"\n"),
+        ("project", "", "[tasks.probe]\nrun = \"echo {# a comment #}\"\n"),
+        ("project", "", "[tasks.probe]\nrun = \"ls {{bundle_dir}}\"\n"),
+        ("override", "", "[tasks.probe]\nrun = 'x'\n[override.tasks.probe]\nrun = \"echo {{ config_root }}\"\n"),
+        ("bundle:probe", "[tasks.probe]\nrun = \"echo {{ env.HOME }}\"\n", ""),
+    ] {
+        fs::write(work.join("bundle/bundle.toml"), format!("[bundle]\nname = 'probe'\n{bundle}")).unwrap();
+        fs::write(work.join("app/stack.toml"), format!("[[use]]\nbundle = 'path:../bundle'\n{project}")).unwrap();
+        let (code, refused) = driver.stack(&["compile"]);
+        assert_ne!(code, 0, "{refused}");
+        assert_eq!(refused["error"]["code"], "manifest_invalid", "{refused}");
+        let message = refused["error"]["message"].as_str().unwrap();
+        assert!(message.contains(&format!("tasks.probe ({origin}) contains template syntax")), "{message}");
+        assert!(message.contains("task bodies are no longer templates"), "{message}");
+        assert!(refused["error"]["hint"].as_str().unwrap().contains("shell `$VAR` expansion"), "{refused}");
+    }
+    // Stack's own `{{bundle_dir}}` in a bundle task passes the check, and the project compiles.
+    fs::write(work.join("bundle/bundle.toml"), "[bundle]\nname = 'probe'\n[tasks.probe]\nrun = 'ls {{bundle_dir}}'\n").unwrap();
+    fs::write(work.join("app/stack.toml"), "[[use]]\nbundle = 'path:../bundle'\n").unwrap();
+    let (_, compiled) = driver.stack(&["compile"]);
+    assert_eq!(compiled["ok"], true, "{compiled}");
+    driver.assert_no_task_through_a_provider();
 }
 
 const TOOL_SHOW: &str = r#"printf 'java=%s\ngo=%s\ndollar=%s\n' "$JAVA_HOME" "$GOROOT" "$DOLLAR"; cat "$JAVA_HOME/marker.txt" "$GOROOT/marker.txt""#;
 
 #[test]
 fn explicit_env_values_keep_their_precedence_over_a_tools_environment_in_a_task() {
-    let Some(mise) = std::env::var_os("STACK_TEST_MISE") else {
-        eprintln!("skipped: set STACK_TEST_MISE to a real mise binary");
-        return;
-    };
-    let mise = Path::new(&mise).canonicalize().unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let work = dir.path().canonicalize().unwrap();
-    for sub in ["app", "home", "state", "cache", "mise/data", "mise/cache", "mise/state"] {
+    let driver = Driver::new();
+    let work = driver.work.clone();
+    for sub in ["app", "home", "state", "cache"] {
         fs::create_dir_all(work.join(sub)).unwrap();
     }
-    // Two local tool directories mise's Java and Go backends export as JAVA_HOME and GOROOT,
-    // and the explicit directories `[env]` names instead; each holds a marker naming itself.
+    // Two local tool directories (a `path:` tool exports only Go's GOROOT), and the explicit
+    // directories `[env]` names instead; each holds a marker naming itself.
     for name in ["java-install", "go-install", "explicit-java", "explicit-go"] {
         fs::create_dir_all(work.join(name).join("bin")).unwrap();
         fs::write(work.join(name).join("marker.txt"), format!("{name}\n")).unwrap();
     }
-    let at = |name: &str| work.join(name).display().to_string();
+    let at = |name: &str| driver.at(name);
+    // A value is literal, so it is written out as it is meant (with no `{{`, which `[env]`
+    // refuses).
+    let (dollar, shown) = ("'cost $HOME { env.HOME }'", "dollar=cost $HOME { env.HOME }");
     let manifest = format!(
         r#"[tools]
 java = "path:{java}"
@@ -162,11 +192,10 @@ go = "path:{go}"
 [env]
 JAVA_HOME = "{explicit_java}"
 GOROOT = "{explicit_go}"
-DOLLAR = 'cost $$HOME {{% raw %}}{{{{ env.HOME }}}}{{% endraw %}}'
+DOLLAR = {dollar}
 [tasks.probe]
 run = """
 {show}
-printf 'template-java=%s\ntemplate-go=%s\n' '{{{{ env.JAVA_HOME }}}}' '{{{{ env.GOROOT }}}}'
 """
 "#,
         java = at("java-install"),
@@ -175,49 +204,33 @@ printf 'template-java=%s\ntemplate-go=%s\n' '{{{{ env.JAVA_HOME }}}}' '{{{{ env.
         explicit_go = at("explicit-go"),
         show = TOOL_SHOW,
     );
+    // Without the explicit values, the Go tool's own GOROOT is what a command gets: the explicit
+    // one below has something to win over.
+    let unset: String = manifest.lines().filter(|l| !l.starts_with("JAVA_HOME") && !l.starts_with("GOROOT")).map(|l| format!("{l}\n")).collect();
+    fs::write(work.join("app/stack.toml"), unset).unwrap();
+    let (code, compiled) = driver.stack(&["compile"]);
+    assert_eq!(code, 0, "{compiled}");
+    let (_, env) = driver.stack(&["env"]);
+    assert_eq!(env["data"]["env"]["GOROOT"], at("go-install"), "{env}");
     fs::write(work.join("app/stack.toml"), manifest).unwrap();
-    observe(&work, &mise);
 
-    let (code, compiled) = stack(&work, &mise, &["compile"]);
+    let (code, compiled) = driver.stack(&["compile"]);
     assert_eq!(code, 0, "{compiled}");
     let planned_lines = [
         format!("java={}", at("explicit-java")),
         format!("go={}", at("explicit-go")),
-        "dollar=cost $HOME {{ env.HOME }}".to_string(),
+        shown.to_string(),
         "explicit-java".to_string(),
         "explicit-go".to_string(),
     ];
-    let (code, planned) = stack(&work, &mise, &["exec", "--", "sh", "-c", TOOL_SHOW]);
+    let (code, planned) = driver.stack(&["exec", "--", "sh", "-c", TOOL_SHOW]);
     assert_eq!((code, &planned["data"]["exit_code"]), (0, &Value::from(0)), "{planned}");
     assert_eq!(lines(&planned), planned_lines);
-    let templates = [format!("template-java={}", at("explicit-java")), format!("template-go={}", at("explicit-go"))];
-    let expected: Vec<String> = planned_lines.iter().chain(&templates).cloned().collect();
 
-    // Control: mise running the task from the project's own configuration.
-    let control = ["exec", "--", "mise", "run", "--skip-deps", "--no-timings", "probe", "--"];
-    let (code, original) = stack(&work, &mise, &control);
-    assert_eq!((code, &original["data"]["exit_code"]), (0, &Value::from(0)), "{original}");
-    assert_eq!(lines(&original), expected, "{original}");
-
-    let (code, ran) = stack(&work, &mise, &["run", "probe"]);
+    // The task gets the same values: the explicit ones, not the tool's, and `DOLLAR` as
+    // evaluated once.
+    let (code, ran) = driver.stack(&["run", "probe"]);
     assert_eq!((code, &ran["data"]["exit_code"]), (0, &Value::from(0)), "{ran}");
-    assert_eq!(lines(&ran), expected, "{ran}");
-
-    // The copy `mise run` read declares an evaluated value by name only, and keeps a literal
-    // exactly as compile wrote it in the project's own file; a literal keeps its precedence
-    // over the tool's environment, as the run above shows.
-    let seen: Vec<String> = fs::read_dir(work.join("seen"))
-        .unwrap()
-        .map(|e| fs::read_to_string(e.unwrap().path()).unwrap())
-        .filter(|config| config.contains("Copied by stack"))
-        .collect();
-    assert_eq!(seen.len(), 1, "{seen:?}");
-    assert!(!seen[0].contains("cost"), "an evaluated value written into the copy: {}", seen[0]);
-    assert!(seen[0].contains(r#"DOLLAR = '{{ env["DOLLAR"]"#), "{}", seen[0]);
-    let generated = fs::read_to_string(work.join("app/.config/mise/conf.d/stack.toml")).unwrap();
-    for literal in [format!("JAVA_HOME = \"{}\"", at("explicit-java")), format!("GOROOT = \"{}\"", at("explicit-go"))] {
-        assert!(generated.contains(&literal) && seen[0].contains(&literal), "{literal}: {}", seen[0]);
-    }
-    let copies: Vec<_> = fs::read_dir(work.join("cache/task-config")).unwrap().collect();
-    assert!(copies.is_empty(), "{copies:?}");
+    assert_eq!(lines(&ran), planned_lines, "{ran}");
+    driver.assert_no_task_through_a_provider();
 }

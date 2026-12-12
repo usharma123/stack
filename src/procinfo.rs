@@ -791,7 +791,15 @@ mod imp {
     }
 
     pub fn process(pid: u32) -> Option<Process> {
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // After fork, QEMU user mode can give the child its parent's start
+        // time in its own process stat. Read the thread-group leader's stat
+        // for ourselves so another process sees the same start tick.
+        let path = if pid == std::process::id() {
+            format!("/proc/self/task/{pid}/stat")
+        } else {
+            format!("/proc/{pid}/stat")
+        };
+        let stat = std::fs::read_to_string(path).ok()?;
         super::parse_linux_stat_process(pid, &stat)
     }
 
@@ -1137,6 +1145,17 @@ mod tests {
         let started = started.expect("start time readable");
         // Linux rounds the boot time down to the second.
         assert!(started + 1500 >= before && started <= now(), "{started} vs {before}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_process_and_an_outside_observer_agree_on_its_start_tick() {
+        let pid = std::process::id();
+        let me = process(pid).unwrap();
+        let observer = std::process::Command::new("cat").arg(format!("/proc/{pid}/stat")).output().unwrap();
+        assert!(observer.status.success());
+        let stat = String::from_utf8(observer.stdout).unwrap();
+        assert_eq!(me.started, parse_linux_stat_process(pid, &stat).unwrap().started);
     }
 
     #[test]

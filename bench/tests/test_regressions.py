@@ -1,6 +1,6 @@
 """Offline checks of the regression runner's verdicts and exit status.
 
-Checks and runtimes are mocked: no Stack binary, tool or service runs here.
+No Stack binary, tool or service runs here.
 """
 import json
 from pathlib import Path
@@ -25,6 +25,49 @@ class FakeRuntime:
 
     def close(self):
         return {'ok': FakeRuntime.clean, 'left': [] if FakeRuntime.clean else [{'pid': 999}]}
+
+
+class RuntimeCleanup(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(dir='/tmp')
+        self.addCleanup(temp.cleanup)
+        self.cache = Path(temp.name)
+        self.rt = regressions.Runtime(sys.executable, self.cache, {}, cache=self.cache)
+        self.addCleanup(arms.writable_rmtree, self.rt.root)
+
+    def test_close_removes_a_sealed_runtime_without_changing_its_shared_cache(self):
+        cached = self.cache / 'tool'
+        cached.write_text('keep')
+        cached.chmod(0o444)
+        entry = self.rt.root / 'store'
+        entry.mkdir()
+        (entry / 'bin').hardlink_to(cached)
+        (entry / 'link').symlink_to(self.cache)
+        entry.chmod(0o555)
+        with mock.patch.object(arms, 'owned_processes', return_value=[]):
+            receipt = self.rt.close()
+        self.assertTrue(receipt['ok'], receipt)
+        self.assertFalse(self.rt.root.exists())
+        self.assertEqual(cached.read_text(), 'keep')
+        self.assertEqual(cached.stat().st_mode & 0o777, 0o444)
+        self.assertEqual(self.cache.stat().st_mode & 0o777, 0o700)
+
+    def test_deletion_failure_invalidates_the_check_and_names_the_error(self):
+        with mock.patch.object(arms, 'owned_processes', return_value=[]), \
+                mock.patch('shutil.rmtree', side_effect=PermissionError('cannot remove root')):
+            receipt = self.rt.close()
+        self.assertFalse(receipt['ok'], receipt)
+        verdict, reason = regressions.verdict({'control': CONTROL, 'passed': True, 'cleanup': [receipt]})
+        self.assertEqual(verdict, 'invalid')
+        self.assertIn('cannot remove root', reason)
+
+    def test_cleanup_keeps_the_root_if_an_owned_process_survives(self):
+        with mock.patch.object(arms, 'owned_processes', return_value=[{'pid': 1}]), \
+                mock.patch.object(arms, 'reclaim', return_value=[]), \
+                mock.patch('time.monotonic', side_effect=[0, 16]):
+            receipt = self.rt.close()
+        self.assertFalse(receipt['ok'])
+        self.assertTrue(self.rt.root.exists())
 
 
 class RegressionExitTest(unittest.TestCase):

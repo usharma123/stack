@@ -56,32 +56,29 @@ fn has_tools(dir: &Path) -> bool {
 }
 
 /// One Postgres `bin` directory per installed major (the newest release of each): from
-/// `STACK_TEST_PG_BIN` alone when set, else mise's installs, else the first on PATH. Empty
-/// skips the real-Postgres tests, which say so.
+/// `STACK_TEST_PG_BIN` alone when set, else Stack's store (see
+/// [`crate::runtime::testutil::store_bins`]), else the first on PATH with a verified layout and a supported install tree. Empty skips the
+/// real-Postgres tests, which say so.
 fn pg_bins() -> Vec<PathBuf> {
     if let Some(dir) = std::env::var_os("STACK_TEST_PG_BIN").map(PathBuf::from).filter(|d| has_tools(d)) {
         return vec![dir.canonicalize().unwrap()];
     }
     let mut by_major: std::collections::BTreeMap<u32, (Vec<u32>, PathBuf)> = Default::default();
-    let data = std::env::var_os("MISE_DATA_DIR").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share/mise")));
-    if let Some(entries) = data.and_then(|d| fs::read_dir(d.join("installs").join("postgres")).ok()) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let parts: Option<Vec<u32>> = name.split('.').map(|p| p.parse().ok()).collect();
-            let Some(parts) = parts.filter(|p| p.len() >= 2) else { continue };
-            let bin = entry.path().join("bin");
-            if !has_tools(&bin) {
-                continue;
-            }
-            let slot = by_major.entry(parts[0]).or_insert_with(|| (Vec::new(), bin.clone()));
-            if parts > slot.0 {
-                *slot = (parts, bin);
-            }
+    let tools = ["initdb", "postgres", "psql", "pg_controldata", "pg_checksums", "pg_waldump"];
+    for (parts, bin) in crate::runtime::testutil::store_bins(&crate::runtime::data_dir(), "postgres", &tools).into_iter().filter(|(p, _)| p.len() >= 2) {
+        let slot = by_major.entry(parts[0]).or_insert_with(|| (Vec::new(), bin.clone()));
+        if parts > slot.0 {
+            *slot = (parts, bin);
         }
     }
     let mut bins: Vec<PathBuf> = by_major.into_values().map(|(_, b)| b.canonicalize().unwrap()).collect();
     if bins.is_empty() {
-        bins.extend(std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).find(|d| has_tools(d))).map(|d| d.canonicalize().unwrap()));
+        // An unrelated system Postgres can run initdb but cannot exercise cloning.
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        bins.extend(std::env::split_paths(&path).filter(|d| has_tools(d)).filter_map(|d| d.canonicalize().ok()).find(|d| {
+            let version = major(d);
+            LAYOUTS.iter().any(|l| l.major == version) && d.parent().is_some_and(|root| install_snapshot(root).is_ok())
+        }));
     }
     bins
 }
@@ -90,7 +87,7 @@ macro_rules! pg_or_skip {
     () => {{
         let bins = pg_bins();
         if bins.is_empty() {
-            eprintln!("skipping: no Postgres with initdb, psql, pg_controldata, pg_checksums and pg_waldump in mise's installs or on PATH");
+            eprintln!("skipping: no template-compatible Postgres in Stack's store or on PATH");
             return;
         }
         bins
@@ -240,7 +237,7 @@ fn a_clone_is_a_fresh_cluster_of_its_own_on_every_installed_major() {
         run_initdb(&bin.join("initdb"), &fresh).unwrap();
         write_marker(&fresh, &marker(&bin)).unwrap();
         assert_eq!(listing(&second), listing(&fresh), "{}: same entries, modes and sizes as initdb's", bin.display());
-        for file in ["postgresql.conf", "postgresql.auto.conf", "pg_hba.conf", "pg_ident.conf", "PG_VERSION", crate::supervisor::VERSION_FILE] {
+        for file in ["postgresql.conf", "postgresql.auto.conf", "pg_hba.conf", "pg_ident.conf", "PG_VERSION", crate::supervisor::STACK_VERSION_FILE] {
             assert_eq!(fs::read(second.join(file)).unwrap(), fs::read(fresh.join(file)).unwrap(), "{file}");
         }
         assert_eq!(fs::metadata(&second).unwrap().mode() & 0o777, 0o700);
@@ -620,11 +617,15 @@ fn a_template_is_keyed_by_what_initdb_reads() {
     changed("a link's target rewritten outside the install");
     let other_dir = tmp.path().join("linked-dir");
     fs::create_dir_all(&other_dir).unwrap();
+    // On ext4 both creates can land in the same clock tick without changing
+    // the directory size. Give the directory a distinct initial mtime.
+    fs::File::open(&other_dir).unwrap().set_modified(SystemTime::UNIX_EPOCH).unwrap();
     std::os::unix::fs::symlink(&other_dir, install.join("share/extension/dir")).unwrap();
     changed("a linked directory added");
     fs::write(other_dir.join("f"), "x").unwrap();
     changed("an entry added in a linked directory");
-    fs::remove_file(bin.join("postgres")).unwrap();
+    // Keep the old inode allocated so the replacement has its own identity.
+    fs::rename(bin.join("postgres"), tmp.path().join("old-postgres")).unwrap();
     fs::write(bin.join("postgres"), "#!/bin/sh\nexit 0\n").unwrap();
     fs::set_permissions(bin.join("postgres"), fs::Permissions::from_mode(0o755)).unwrap();
     changed("the server replaced");
@@ -700,7 +701,7 @@ fn only_a_build_like_any_other_is_kept_and_a_failed_one_retries_at_the_data_dire
     let notes = made.unwrap();
     assert!(notes[0].contains("not kept as a template") && notes[0].contains("max_connections = 25"), "{notes:?}");
     assert_eq!(fs::read_to_string(target.join("postgresql.conf")).unwrap(), "max_connections = 25\nshared_buffers = 128MB\n");
-    assert_eq!(fs::read_to_string(target.join(crate::supervisor::VERSION_FILE)).unwrap(), "postgres:17");
+    assert_eq!(fs::read_to_string(target.join(crate::supervisor::STACK_VERSION_FILE)).unwrap(), "postgres:17");
     assert!(dirs_in(&root).is_empty(), "nothing kept, nothing left: {:?}", dirs_in(&root));
 
     // A build whose identity cannot be edited is never used: see
@@ -715,7 +716,7 @@ fn only_a_build_like_any_other_is_kept_and_a_failed_one_retries_at_the_data_dire
     let (made, root, target) = run("full", DEFAULT_CONF, &LAYOUTS[0], true, false);
     let notes = made.unwrap();
     assert!(notes[0].contains("the template's initdb failed") && notes[0].contains("running initdb for this data directory"), "{notes:?}");
-    assert!(target.join("global/pg_control").exists() && target.join(crate::supervisor::VERSION_FILE).exists());
+    assert!(target.join("global/pg_control").exists() && target.join(crate::supervisor::STACK_VERSION_FILE).exists());
     assert!(dirs_in(&root).is_empty(), "the failed build was discarded: {:?}", dirs_in(&root));
 
     // Both fail: both reported.
@@ -780,7 +781,7 @@ fn a_build_the_identity_edit_refuses_is_neither_the_data_directory_nor_a_templat
         for file in ["global/pg_control", "pg_wal/000000010000000000000001", "postgresql.conf"] {
             assert_eq!(fs::read(target.join(file)).unwrap(), fs::read(good.join(file)).unwrap(), "{how}: {file}");
         }
-        assert_eq!(fs::read_to_string(target.join(crate::supervisor::VERSION_FILE)).unwrap(), "postgres:18");
+        assert_eq!(fs::read_to_string(target.join(crate::supervisor::STACK_VERSION_FILE)).unwrap(), "postgres:18");
         assert!(dirs_in(&root).is_empty(), "{how}: nothing published, no build left: {:?}", dirs_in(&root));
         // And the next start tries again, with the same result.
         let again = base.join("staging/again");
@@ -1364,7 +1365,7 @@ fn existing_postgres_data_is_never_touched() {
     let script = tmp.path().join("postgres");
     fs::write(&script, "#!/bin/sh\necho 'postgres (PostgreSQL) 17.12'\n").unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-    let p = crate::supervisor::Preset { name: "postgres", server: Box::leak(script.to_string_lossy().into_owned().into_boxed_str()), stop_signal: libc::SIGINT, keeps_data: true };
+    let p = crate::supervisor::Server { preset: crate::runtime::preset::Preset::Postgres, binary: script };
     let root = tmp.path().join("templates");
     let data = tmp.path().join("data");
     fs::create_dir_all(&data).unwrap();
@@ -1471,7 +1472,7 @@ fn warm_builds_the_template_a_first_start_then_clones() {
     assert_eq!(warm(&root, &marker(&bin), &env_for(&bin)), Ok(Warmed::Cached { dir: dir.clone() }));
     let note = make(&root, &bin, &tmp.path().join("data")).unwrap();
     assert!(note.starts_with(&format!("initialised from the template in {} (", dir.display())) && !note.contains("built now"), "{note}");
-    assert_eq!(fs::read_to_string(tmp.path().join("data").join(crate::supervisor::VERSION_FILE)).unwrap(), marker(&bin));
+    assert_eq!(fs::read_to_string(tmp.path().join("data").join(crate::supervisor::STACK_VERSION_FILE)).unwrap(), marker(&bin));
 }
 
 #[test]
@@ -1517,4 +1518,39 @@ fn warm_does_not_wait_for_a_build_another_holds_the_lock_for() {
     }
     assert!(started.elapsed() < Duration::from_secs(1), "no wait for the lock");
     assert_eq!(dirs_in(&root), Vec::<String>::new(), "nothing built");
+}
+
+#[test]
+fn the_recipe_names_stacks_own_marker_and_a_fresh_cluster_has_only_that_marker() {
+    let _settled = Settled::new();
+    let tmp = tempfile::tempdir().unwrap();
+    // An initdb that makes the directory it is given, as `initdb -D <dir> ...` does.
+    let bin = fake_install(&tmp.path().join("install"), "#!/bin/sh\nmkdir -p \"$2\"\n");
+    let env = path_env(&bin);
+    let recipe = Recipe::new(&bin.join("initdb"), &env).unwrap();
+    // The key text 0.1.24-0.1.28 gave native clusters, so their templates stay valid.
+    assert!(recipe.text.ends_with(&format!("marker_file={}\n", crate::supervisor::STACK_VERSION_FILE)), "{}", recipe.text);
+
+    // Made by initdb (no template): the marker is Stack's, and the old provider's name is
+    // no longer written.
+    let target = tmp.path().join("data");
+    assert_eq!(super::make(None, "postgres:17", &target, &env).unwrap(), Vec::<String>::new());
+    assert_eq!(fs::read_to_string(target.join(crate::supervisor::STACK_VERSION_FILE)).unwrap(), "postgres:17");
+    assert!(!target.join(crate::supervisor::VERSION_FILE).exists());
+}
+
+#[test]
+fn a_template_holds_only_stacks_own_marker() {
+    let bin = pg_or_skip!().remove(0);
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("templates");
+    let target = tmp.path().join("native");
+    let notes = super::make(Some(&root), &marker(&bin), &target, &env_for(&bin)).unwrap();
+    assert!(notes[0].contains("built now"), "{notes:?}");
+    let key = Recipe::new(&bin.join("initdb"), &env_for(&bin)).unwrap().key;
+    for data in [root.join(&key).join("data"), target.clone()] {
+        assert_eq!(fs::read_to_string(data.join(crate::supervisor::STACK_VERSION_FILE)).unwrap(), marker(&bin), "{}", data.display());
+        assert!(!data.join(crate::supervisor::VERSION_FILE).exists(), "{}", data.display());
+    }
+    assert_eq!(dirs_in(&root), [key]);
 }

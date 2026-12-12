@@ -1,70 +1,132 @@
 #![cfg(unix)]
 //! The README's claim, as one test: several worktrees of one repository, each with its own real
-//! Postgres and Redis (the presets, through the real mise on PATH and the releases already in its
-//! installs; skipped when there is no mise or no such release), started at once, never see each
-//! other's data, ports or services, and stop completely at once.
+//! Postgres and Redis, started at once, never see each other's data, ports or services, and stop
+//! completely at once.
+//!
+//! The real releases, Postgres 17 and Valkey 8 (which the `redis` preset runs), are found as
+//! `support/releases.rs` says, under `STACK_TEST_RELEASES` (skipped when there is no such
+//! release, unless `STACK_REQUIRE_WORKTREE_ISOLATION` is set); nothing is run to find them. They
+//! are packed as `usharma123/stack-binaries` publishes its releases, served from loopback and
+//! pinned in each checkout's version 4 `stack.lock`, so Stack installs them into its own store.
+//!
+//! The commands are this build's: only a debug build reads `STACK_TEST_ARTIFACT_ORIGIN`, the
+//! loopback origin the releases are served from.
 
 use serde_json::Value;
-use std::ffi::OsString;
 use std::io::{Read, Seek};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+#[path = "support/native.rs"]
+mod native;
+
 const WORKTREES: usize = 5;
 
 const MANIFEST: &str = "[services.postgres]\npreset = 'postgres'\nversion = '17'\n\n[services.redis]\npreset = 'redis'\nversion = '8'\n";
 
-/// mise's data directory, as mise finds it from the variables `var` gives: a nonempty
-/// `MISE_DATA_DIR`, else a nonempty `XDG_DATA_HOME`'s `mise`, else `~/.local/share/mise`.
-fn mise_data_dir(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
-    let set = |name: &str| var(name).filter(|v| !v.is_empty());
-    set("MISE_DATA_DIR")
-        .map(PathBuf::from)
-        .or_else(|| set("XDG_DATA_HOME").map(|d| PathBuf::from(d).join("mise")))
-        .or_else(|| set("HOME").map(|h| PathBuf::from(h).join(".local/share/mise")))
-}
+#[path = "support/releases.rs"]
+mod releases;
 
-#[test]
-fn mise_data_dir_is_found_as_mise_finds_it() {
-    let from = |vars: &[(&str, &str)]| {
-        let vars: Vec<(String, OsString)> = vars.iter().map(|(k, v)| (k.to_string(), OsString::from(v))).collect();
-        mise_data_dir(|name| vars.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone()))
-    };
-    assert_eq!(from(&[("MISE_DATA_DIR", "/m"), ("XDG_DATA_HOME", "/x"), ("HOME", "/h")]), Some(PathBuf::from("/m")));
-    assert_eq!(from(&[("MISE_DATA_DIR", ""), ("XDG_DATA_HOME", "/x"), ("HOME", "/h")]), Some(PathBuf::from("/x/mise")));
-    assert_eq!(from(&[("MISE_DATA_DIR", ""), ("XDG_DATA_HOME", ""), ("HOME", "/h")]), Some(PathBuf::from("/h/.local/share/mise")));
-    assert_eq!(from(&[("HOME", "")]), None);
-}
-
-/// mise's installs directory, when mise is on PATH and it holds a Postgres 17 and a Redis 8.
+/// The directory holding a Postgres 17 and a Valkey 8 (see the module documentation).
 fn installs() -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).map(|d| d.join("mise")).find(|m| m.is_file())?;
-    let installs = mise_data_dir(|name| std::env::var_os(name))?.join("installs");
-    let has = |tool: &str, major: &str, bin: &str| {
-        std::fs::read_dir(installs.join(tool)).into_iter().flatten().flatten().any(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            (name == major || name.starts_with(&format!("{major}."))) && e.path().join("bin").join(bin).is_file()
-        })
-    };
-    (has("postgres", "17", "postgres") && has("postgres", "17", "psql") && has("redis", "8", "redis-server") && has("redis", "8", "redis-cli")).then_some(installs)
+    let installs = releases::root_here()?;
+    (release(&installs, "postgres", 17, PG_BINS).is_some() && release(&installs, "valkey", 8, VALKEY_BINS).is_some()).then_some(installs)
+}
+
+const PG_BINS: &[&str] = &["postgres", "psql"];
+const VALKEY_BINS: &[&str] = &["valkey-server", "valkey-cli"];
+
+/// The newest release of `tool` at `major` in `installs` with every one of `bins` in its `bin`:
+/// its version and directory.
+fn release(installs: &Path, tool: &str, major: u64, bins: &[&str]) -> Option<(String, PathBuf)> {
+    releases::newest(installs, tool, major, bins)
+}
+
+/// `dir`'s `subdirs` as a `.tar.gz` under `top/`, links kept as links.
+fn pack(dir: &Path, top: &str, subdirs: &[&str]) -> Vec<u8> {
+    let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()));
+    tar.follow_symlinks(false);
+    for sub in subdirs.iter().filter(|s| dir.join(s).is_dir()) {
+        tar.append_dir_all(format!("{top}/{sub}"), dir.join(sub)).unwrap();
+    }
+    tar.into_inner().unwrap().finish().unwrap()
+}
+
+/// The real Postgres 17 and Valkey 8 in `installs` as the `postgres` and
+/// `redis` services' releases (see the module documentation), packed once per test process.
+fn releases(installs: &Path) -> &'static [native::Tool] {
+    static RELEASES: std::sync::OnceLock<Vec<native::Tool>> = std::sync::OnceLock::new();
+    RELEASES.get_or_init(|| {
+        let platform = native::platform();
+        let at = "https://github.com/usharma123/stack-binaries/releases/download";
+        let (pg, pg_dir) = release(installs, "postgres", 17, PG_BINS).unwrap();
+        let top = format!("postgresql-{pg}-{platform}");
+        let payload = native::Payload { format: native::Format::TarGz, bytes: pack(&pg_dir, &top, &["bin", "lib", "share"]), bin: vec!["bin".into()], name: None };
+        let postgres = native::Tool::service("postgres", "postgres", &pg, payload).requested("17").published(&format!("{at}/postgres-{pg}/{top}.tar.gz"), 1);
+        let (valkey, valkey_dir) = release(installs, "valkey", 8, VALKEY_BINS).unwrap();
+        let top = format!("valkey-{valkey}-{platform}");
+        let payload = native::Payload { format: native::Format::TarGz, bytes: pack(&valkey_dir, &top, &["bin", "lib", "share"]), bin: vec!["bin".into()], name: None };
+        let valkey = native::Tool::service("redis", "valkey", &valkey, payload).requested("8").published(&format!("{at}/valkey-{valkey}/{top}.tar.gz"), 1);
+        vec![postgres, valkey]
+    })
+}
+
+/// Where downloads come from, the lock each checkout starts with, and the data directory (the
+/// store) commands get.
+struct Native {
+    server: native::ArtifactServer,
+    lock: String,
+    data: PathBuf,
 }
 
 struct Fleet {
     dir: tempfile::TempDir,
     worktrees: Vec<PathBuf>,
+    native: Native,
+    ports: native::FixturePorts,
+}
+
+impl Fleet {
+    /// A fleet in `dir` with no worktrees yet, serving the releases in `installs` that
+    /// `services` (of `postgres` and `redis`) run.
+    fn new(dir: tempfile::TempDir, installs: &Path, services: &[&str]) -> Fleet {
+        let tools: Vec<native::Tool> = releases(installs).iter().filter(|t| services.contains(&t.row())).cloned().collect();
+        let lock = native::Sandbox::serving(tools.clone()).lock();
+        let data = dir.path().join("data");
+        let native = Native { server: native::ArtifactServer::start(tools.iter().map(|t| (t.path(), t.payload.bytes.clone())).collect()), lock, data };
+        Fleet { dir, worktrees: Vec::new(), native, ports: Default::default() }
+    }
+
+    /// Give commands `other`'s store from now on.
+    fn share_store(&mut self, other: &Fleet) {
+        self.native.data = other.native.data.clone();
+    }
+
+    /// Write the checkout at `dir`'s stack.toml (`manifest`, with `[lock] platforms` naming this
+    /// machine when the defaults do not) and its lock pinning the served releases, so its first
+    /// compile reaches no network.
+    fn checkout(&self, dir: &Path, manifest: &str) {
+        std::fs::write(dir.join("stack.toml"), format!("{}{manifest}", native::lock_table())).unwrap();
+        std::fs::write(dir.join("stack.lock"), &self.native.lock).unwrap();
+    }
+
+    /// What a `stack` command needs: a data directory of the fleet's own (the store) and the
+    /// loopback origin of the releases.
+    fn runtime_env<'a>(&self, command: &'a mut Command) -> &'a mut Command {
+        command.env("STACK_DATA_DIR", &self.native.data).env("STACK_TEST_ARTIFACT_ORIGIN", self.native.server.origin())
+    }
 }
 
 fn stack_bin() -> PathBuf {
-    std::env::var_os("STACK_TEST_BINARY").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_stack")))
+    PathBuf::from(env!("CARGO_BIN_EXE_stack"))
 }
 
 fn require_installs() -> Option<PathBuf> {
     let found = installs();
     if found.is_none() && std::env::var_os("STACK_REQUIRE_WORKTREE_ISOLATION").is_some() {
-        panic!("STACK_REQUIRE_WORKTREE_ISOLATION is set, but mise with Postgres 17 and Redis 8 was not found");
+        panic!("STACK_REQUIRE_WORKTREE_ISOLATION is set, but STACK_TEST_RELEASES holds no Postgres 17 and Valkey 8");
     }
     found
 }
@@ -78,7 +140,9 @@ impl Fleet {
     fn stack_with(&self, dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
         let mut stdout = tempfile::tempfile().unwrap();
         let mut stderr = tempfile::tempfile().unwrap();
-        let mut child = Command::new(stack_bin())
+        let mut command = Command::new(stack_bin());
+        self.runtime_env(&mut command);
+        let mut child = command
             .args(["-C", dir.to_str().unwrap()])
             .args(args)
             .envs(env.iter().copied())
@@ -125,7 +189,8 @@ impl Fleet {
 
     /// `--json <args>` in `dir`, which must succeed; its `data`.
     fn ok(&self, dir: &Path, args: &[&str]) -> Value {
-        self.ok_with(dir, args, &[])
+        let run = |args: &[&str]| self.ok_with(dir, args, &[]);
+        if args.starts_with(&["compile"]) { self.ports.compile(args, run) } else { run(args) }
     }
 
     /// [`Fleet::ok`] with `env` set over this process's environment.
@@ -159,11 +224,12 @@ impl Drop for Fleet {
         for w in &self.worktrees {
             let _ = self.stack(w, &["down"]);
         }
+        native::tree::unseal(self.dir.path());
     }
 }
 
 fn git(dir: &Path, args: &[&str]) {
-    let out = Command::new("git").args(args).current_dir(dir).env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
+    let out = stack::git::command().args(args).current_dir(dir).env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
     assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
 }
 
@@ -178,16 +244,16 @@ const READ: &str = r#"printf '%s|%s|%s\n' "$(psql "$DATABASE_URL" -X -Atc "selec
 
 #[test]
 fn worktrees_started_together_never_touch_each_others_services_or_data() {
-    let Some(_installs) = require_installs() else {
-        eprintln!("skipping: no mise on PATH with Postgres 17 and Redis 8 installed");
+    let Some(installs) = require_installs() else {
+        eprintln!("skipping: STACK_TEST_RELEASES holds no Postgres 17 and Valkey 8");
         return;
     };
     let started = Instant::now();
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().canonicalize().unwrap().join("repo");
     std::fs::create_dir(&repo).unwrap();
-    std::fs::write(repo.join("stack.toml"), MANIFEST).unwrap();
-    let mut fleet = Fleet { dir, worktrees: Vec::new() };
+    let mut fleet = Fleet::new(dir, &installs, &["postgres", "redis"]);
+    fleet.checkout(&repo, MANIFEST);
     git(&repo, &["init", "-q", "-b", "main"]);
     fleet.ok(&repo, &["compile"]);
     git(&repo, &["add", "stack.toml", "stack.lock"]);
@@ -202,6 +268,18 @@ fn worktrees_started_together_never_touch_each_others_services_or_data() {
 
     // Started together, each writes its own marker using only the environment Stack gives it.
     fleet.each(&["up", "--timeout", "2m"]);
+    // This is the very first install. Only one worktree should pay for initdb.
+    let mut built = 0;
+    let mut identifiers = std::collections::HashSet::new();
+    for w in &fleet.worktrees {
+        let lines = stack_lines(&fleet, w);
+        let source = lines.iter().find(|l| l.starts_with("stack: initialised from the template in "))
+            .unwrap_or_else(|| panic!("{} did not clone the shared template: {lines:?}", w.display()));
+        built += usize::from(source.contains("(built now, "));
+        let id = fleet.exec(w, r#"psql "$DATABASE_URL" -X -Atc "select system_identifier from pg_control_system()""#);
+        assert!(identifiers.insert(id.parse::<u64>().unwrap()), "worktrees share a database identifier");
+    }
+    assert_eq!(built, 1);
     std::thread::scope(|s| {
         for (i, w) in fleet.worktrees.iter().enumerate() {
             let fleet = &fleet;
@@ -278,15 +356,15 @@ fn worktrees_started_together_never_touch_each_others_services_or_data() {
 /// counts as such a command. Once it ends, `down --purge` confirms and removes the data.
 #[test]
 fn a_running_command_keeps_down_purge_from_removing_data_while_services_stop() {
-    if require_installs().is_none() {
-        eprintln!("skipping: no mise on PATH with Postgres 17 and Redis 8 installed");
+    let Some(installs) = require_installs() else {
+        eprintln!("skipping: STACK_TEST_RELEASES holds no Postgres 17 and Valkey 8");
         return;
-    }
+    };
     let dir = tempfile::tempdir().unwrap();
     let app = dir.path().canonicalize().unwrap().join("app");
     std::fs::create_dir(&app).unwrap();
-    std::fs::write(app.join("stack.toml"), MANIFEST).unwrap();
-    let mut fleet = Fleet { dir, worktrees: Vec::new() };
+    let mut fleet = Fleet::new(dir, &installs, &["postgres", "redis"]);
+    fleet.checkout(&app, MANIFEST);
     git(&app, &["init", "-q", "-b", "main"]);
     fleet.ok(&app, &["compile"]);
     fleet.worktrees.push(app.clone());
@@ -309,7 +387,9 @@ fn a_running_command_keeps_down_purge_from_removing_data_while_services_stop() {
 
     // A command started with `stack exec` still running.
     let (pids, ports, data) = up(&fleet);
-    let mut exec = Command::new(stack_bin())
+    let mut exec = Command::new(stack_bin());
+    let mut exec = fleet
+        .runtime_env(&mut exec)
         .args(["-C", app.to_str().unwrap(), "exec", "--", "/bin/sleep", "60"])
         .env("STACK_STATE_DIR", fleet.dir.path().join("state"))
         .env("STACK_CACHE_DIR", fleet.dir.path().join("cache"))
@@ -363,14 +443,19 @@ const AMBIENT: &[(&str, &str)] = &[("LC_ALL", "C"), ("LANG", "C"), ("TZ", "UTC")
 /// The cluster settings `initdb` chose, as the server reports them.
 const SETTINGS: &str = r#"psql "$DATABASE_URL" -X -Atc "select current_setting('server_encoding'), current_setting('TimeZone'), datcollate, datctype from pg_database where datname = current_database()""#;
 
-/// A fleet of one fresh checkout of `manifest`, compiled, with state of its own.
-fn one_checkout(manifest: &str) -> (Fleet, PathBuf) {
+/// A fleet of one fresh checkout of `manifest` (whose one service is `postgres`), compiled,
+/// with state of its own, and the store of `store` when given.
+fn one_checkout(installs: &Path, manifest: &str, store: Option<&Fleet>) -> (Fleet, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().canonicalize().unwrap().join("repo");
     std::fs::create_dir(&repo).unwrap();
-    std::fs::write(repo.join("stack.toml"), manifest).unwrap();
+    let mut fleet = Fleet::new(dir, installs, &["postgres"]);
+    if let Some(store) = store {
+        fleet.share_store(store);
+    }
+    fleet.checkout(&repo, manifest);
     git(&repo, &["init", "-q", "-b", "main"]);
-    let fleet = Fleet { dir, worktrees: vec![repo.clone()] };
+    fleet.worktrees.push(repo.clone());
     fleet.ok(&repo, &["compile"]);
     (fleet, repo)
 }
@@ -388,11 +473,11 @@ fn stack_lines(fleet: &Fleet, repo: &Path) -> Vec<String> {
 /// kept, install still succeeds, with a warning.
 #[test]
 fn install_builds_the_postgres_template_the_first_up_clones() {
-    if require_installs().is_none() {
-        eprintln!("skipping: no mise on PATH with Postgres 17 and Redis 8 installed");
+    let Some(installs) = require_installs() else {
+        eprintln!("skipping: STACK_TEST_RELEASES holds no Postgres 17 and Valkey 8");
         return;
-    }
-    let (fleet, repo) = one_checkout(PG_ENV_MANIFEST);
+    };
+    let (fleet, repo) = one_checkout(&installs, PG_ENV_MANIFEST, None);
     let template = |data: &Value| data["steps"].as_array().unwrap().iter().find(|s| s["step"] == "install").unwrap()["detail"]["postgres_template"]["postgres"].clone();
 
     let first = fleet.ok_with(&repo, &["install"], AMBIENT);
@@ -414,8 +499,8 @@ fn install_builds_the_postgres_template_the_first_up_clones() {
     assert_eq!(fleet.ok(&repo, &["down"])["confirmed"], true);
 
     // A cold start, with state of its own: it builds the template, under the same key, and
-    // its cluster has the same settings.
-    let (cold, cold_repo) = one_checkout(PG_ENV_MANIFEST);
+    // its cluster has the same settings. Both checkouts share the sealed release.
+    let (cold, cold_repo) = one_checkout(&installs, PG_ENV_MANIFEST, Some(&fleet));
     cold.ok(&cold_repo, &["up", "--timeout", "2m"]);
     let lines = stack_lines(&cold, &cold_repo);
     let cold_built = cold.dir.path().join("state/templates/postgres").join(built.file_name().unwrap());

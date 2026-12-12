@@ -13,8 +13,6 @@ import types
 import unittest
 from unittest.mock import patch
 
-import test_render_comparison as receipts
-
 HARNESS = Path(__file__).resolve().parent
 
 
@@ -60,14 +58,23 @@ class FailureGateTests(unittest.TestCase):
                 code = result.returncode
             if script == 'release-contract.py':
                 name = frame.f_locals['name']
-                expected = frame.f_locals['code']
-                code, body = contract if contract else (2 if name == 'invalid-subcommand' else 1, {'ok': False, 'error': {'code': expected}})
-                stdout = json.dumps(body)
+                status, error = {
+                    'invalid-subcommand': (2, 'usage'),
+                    'impossible-version': (70, 'resolve_failed'),
+                    'unknown-tool': (70, 'tool_unsupported'),
+                    'conflicting-bundles': (70, 'conflict'),
+                }[name]
+                code, body = contract or (status, {'ok': False, 'passed': False, 'error': {'code': error}})
+                stdout = json.dumps(body) + '\n'
             if kwargs.get('text') and isinstance(stdout, bytes):
                 stdout = stdout.decode()
             return subprocess.CompletedProcess(command, code, stdout, '' if kwargs.get('text') else b'')
 
         def output(command, **kwargs):
+            if script == 'stack-lock.py' and '--json' in command:
+                (Path(kwargs['cwd']) / 'stack.lock').touch()
+                pin = {'commit': 'unchanged', 'content_hash': 'unchanged'}
+                return json.dumps({'ok': True, 'passed': True, 'data': {'bundles': [pin]}})
             return 'current\n' if command[0] == 'git' else 'offline\n'
 
         real_run = subprocess.run
@@ -126,12 +133,12 @@ class FailureGateTests(unittest.TestCase):
         metadata = json.loads((self.base / 'stack/metadata.json').read_text())
         self.assertTrue(metadata['valid'])
         self.assertEqual(len([x for x in self.calls if x.startswith('exec-required-')]), 15)
-        self.execute('current-benchmark.py', tool='mise', fail='B-after-A-stop')
-        metadata = json.loads((self.base / 'mise/metadata.json').read_text())
+        self.execute('current-benchmark.py', tool='flox-configured', fail='B-after-A-stop')
+        metadata = json.loads((self.base / 'flox-configured/metadata.json').read_text())
         self.assertTrue(metadata['completed'])
         self.assertFalse(metadata['valid'])
         self.assertEqual(metadata['failed_steps'], ['B-after-A-stop'])
-        self.assertTrue((self.base / 'mise/B-after-A-stop.stdout').exists())
+        self.assertTrue((self.base / 'flox-configured/B-after-A-stop.stdout').exists())
 
     def test_each_critical_step_failure_invalidates_metadata(self):
         import shutil
@@ -153,10 +160,10 @@ class FailureGateTests(unittest.TestCase):
 
     def test_bad_contract_is_rejected_with_raw_output_under_optimization(self):
         import shutil
-        for result in [(0, {'ok': False, 'error': {'code': 'usage'}}),
-                       (2, {'ok': True, 'error': {'code': 'usage'}}),
-                       (2, {'ok': False, 'error': {'code': 'wrong'}}),
-                       (2, {'ok': 0, 'error': {'code': 'usage'}})]:
+        usage = {'ok': False, 'passed': False, 'error': {'code': 'usage'}}
+        for result in [(0, usage), (70, usage), (2, dict(usage, ok=True)),
+                       (2, dict(usage, passed=True)), (2, dict(usage, error={'code': 'wrong'})),
+                       (2, dict(usage, ok=0))]:
             with self.subTest(result=result):
                 with self.assertRaises(SystemExit):
                     self.execute('release-contract.py', contract=result)
@@ -169,6 +176,14 @@ class FailureGateTests(unittest.TestCase):
         rows = json.loads((self.base / 'contract/summary.json').read_text())
         self.assertEqual(rows[0]['exit_code'], 2)
         self.assertEqual(rows[0]['error_code'], 'usage')
+        self.assertEqual(rows[2]['error_code'], 'tool_unsupported')
+
+    def test_unmoved_tag_cannot_pass_the_update_check_under_optimization(self):
+        results = self.base / 'git-lock'
+        with self.assertRaisesRegex(SystemExit, 'update'):
+            self.execute('stack-lock.py', tool=str(results))
+        self.assertTrue((results / 'updated.json').exists())
+        self.assertFalse((results / 'summary.json').exists())
 
     def test_e2e_and_native_wrong_commit_stop_before_workloads(self):
         self.info['commit'] = 'wrong'
@@ -184,27 +199,6 @@ class FailureGateTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.execute('release-e2e.py')
         self.assertEqual(self.calls, [])
-
-
-class OptimizedVerifierTests(unittest.TestCase):
-    setUp = receipts.RendererTests.setUp
-    write = receipts.RendererTests.write
-    json = receipts.RendererTests.json
-    valid_receipts = receipts.RendererTests.valid_receipts
-    render = receipts.RendererTests.render
-    assert_rejected_without_outputs = receipts.RendererTests.assert_rejected_without_outputs
-    def test_optimized_identity_and_pilot_checks_reject_bad_receipts(self):
-        self.valid_receipts()
-        self.write('pixi/appB-identity.stdout', '/A\n')
-        self.assert_rejected_without_outputs(self.render(optimize=True))
-        self.write('pixi/appB-identity.stdout', '/B\n')
-        self.json('git-lock/summary.json', {'ok': False})
-        self.assert_rejected_without_outputs(self.render(optimize=True))
-        self.json('git-lock/summary.json', {'ok': True})
-        pilot = json.loads((self.base / 'pilot/summary.json').read_text())
-        pilot['phases']['fresh']['wrong_instance_incidents'] = 1
-        self.json('pilot/summary.json', pilot)
-        self.assert_rejected_without_outputs(self.render(optimize=True))
 
 
 if __name__ == '__main__':

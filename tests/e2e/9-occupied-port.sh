@@ -51,8 +51,8 @@ stack logs postgres --tail 20 --json >"$T/logs-appH.json"
 assert_json '.ok and (.data.lines | length > 0) and .data.truncated == false' "$T/logs-appH.json"
 
 echo 'A generation change whose new port is taken: the old services stop, the squatter is a conflict'
-# While the services run on `moved`, reassign again; mise now reports the daemons with their
-# new configured ports although they still listen on the old ones. Squat the new Postgres port.
+# While the services run on `moved`, reassign again: the configuration now names new ports
+# although the services still listen on the old ones. Squat the new Postgres port.
 stack compile --reassign-ports --json >"$T/reassign2-appH.json"
 next=$(jq -r '.data.ports.postgres' "$T/reassign2-appH.json")
 [[ "$next" != "$moved" ]] || fail 'second reassign kept the port'
@@ -91,9 +91,7 @@ stack status --json >"$T/status-appI.json" || fail 'status of a checkout never s
 assert_json '.ok and .passed and (.data.started == false) and (.data.healthy == false) and .data.session == null and all(.data.checks[]; .ready == false)' "$T/status-appI.json"
 stack exec -- bash -c 'command -v psql >/dev/null && command -v redis-server >/dev/null' || fail 'installed tools are not on PATH in exec'
 
-echo 'Redis with a hanging preset readiness command still starts and verifies'
-# The supervisor races the preset's `redis-cli ... ping` with its TCP check. Once TCP
-# succeeds, stack verifies instance identity through the real client before recording a session.
+echo 'A bundle with a hanging redis-cli ping shim still starts and verifies'
 mkdir -p "$W/hang-bundle/bin" "$W/appJ"
 cat >"$W/hang-bundle/bin/redis-cli" <<'S'
 #!/bin/sh

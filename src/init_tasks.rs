@@ -32,7 +32,8 @@ use crate::compose::{Composed, Entry};
 use crate::error::{Result, StackError};
 use crate::hash::sha256_hex;
 use crate::manifest::Service;
-use crate::session::{self, Ctx, UpOptions};
+use crate::project::Ctx;
+use crate::session::{self, UpOptions};
 use crate::state::{now, project_key, read_json, write_json, FileLock};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
@@ -94,7 +95,8 @@ pub fn validate(stack: &Composed) -> Result<()> {
                     detail,
                 ));
             };
-            if !def.value.services.is_empty() && !def.value.services.contains(service) {
+            // Omitted, the task requires every service, this one included.
+            if def.value.services.as_ref().is_some_and(|services| !services.contains(service)) {
                 return Err(invalid(
                     format!(
                         "task '{task}' ({}) is an init task of service '{service}' but its `services` list does not include it",
@@ -432,6 +434,10 @@ pub fn run(ctx: &Ctx, report: &mut session::UpReport, stack: &Composed, options:
                 .hint("run `stack status`; the service may have been reset while `up` ran");
             return Err(progress(report, "init", e, None));
         }
+        // A forced rerun invalidates the previous completion before any task can change data.
+        if forced && marker.is_some() {
+            set_marker(&ctx.state, &ctx.root, service, None).map_err(|e| progress(report, "init", e, None))?;
+        }
         for task in list.iter().skip(completed.len()) {
             let started = Instant::now();
             match run_task(ctx, task) {
@@ -494,7 +500,7 @@ fn run_task(ctx: &Ctx, task: &str) -> std::result::Result<Value, Box<(StackError
         Box::new((StackError::new("init_failed", message).hint(retry_hint(task)).with_detail(json!({ "cause": e })), None))
     };
     let mut plan = session::plan_task(ctx, task, &[], true).map_err(failed)?;
-    let result = crate::mcp::run_and_finish(ctx, &mut plan, remaining.max(Duration::from_secs(1))).map_err(failed)?;
+    let result = crate::run::run_and_finish(ctx, &mut plan, remaining.max(Duration::from_secs(1)), "raise `stack up --timeout`").map_err(failed)?;
     if result["timed_out"] == true {
         return Err(Box::new((StackError::new("timed_out", format!("init task '{task}' did not finish before `up`'s deadline")), Some(result))));
     }

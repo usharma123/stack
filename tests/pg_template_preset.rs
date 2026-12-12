@@ -1,10 +1,10 @@
-//! `stack __preset postgres` with a template directory, against real Postgres (each installed
-//! major in mise's installs; skipped when there is none, unless `STACK_REQUIRE_PGTEMPLATE` is
-//! set): a new data directory is cloned from a template, and one whose template directory cannot
-//! be used is initialised by `initdb`, the reason in the service's log either way.
+//! `stack __preset postgres` with a template directory, against real Postgres (the newest release
+//! of each major under `STACK_TEST_RELEASES`, see `support/releases.rs`; skipped when there is
+//! none, unless `STACK_REQUIRE_PGTEMPLATE` is set): a new data directory is cloned from a
+//! template, and one whose template directory cannot be used is initialised by `initdb`, the
+//! reason in the service's log either way.
 //!
-//! mise's installs are found where mise keeps them: a nonempty `MISE_DATA_DIR`, else a nonempty
-//! `XDG_DATA_HOME`'s `mise`, else `~/.local/share/mise`. With `STACK_REQUIRE_PGTEMPLATE` set,
+//! With `STACK_REQUIRE_PGTEMPLATE` set,
 //! every selected Postgres must have its own `psql` beside it (an executable reporting that
 //! release) before any cluster starts; without it, a release lacking one is still tested, its
 //! servers' identifiers and data not queried, and says so.
@@ -18,56 +18,31 @@
 //! - `STACK_PGTEMPLATE_DIR` puts the templates and data directories on the filesystem under test.
 //! - `STACK_TEST_BINARY` runs a packaged binary in place of this build's.
 //!
+//! Each `stack __preset` runs as Stack's supervisor starts it: told to run the preset's programs
+//! from the release's own `bin` and nowhere else (`bin=<dir>`); a fresh data directory records its
+//! version in `.stack-daemon-version`.
+//!
 //! Each clone must be its own cluster: a system identifier unlike the template's and the other
 //! clone's, which the running server reports, and data written in one never seen in another.
 
-use std::ffi::OsString;
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// mise's data directory, as mise finds it from the variables `var` gives: a nonempty
-/// `MISE_DATA_DIR`, else a nonempty `XDG_DATA_HOME`'s `mise`, else `~/.local/share/mise`.
-fn mise_data_dir(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
-    let set = |name: &str| var(name).filter(|v| !v.is_empty());
-    set("MISE_DATA_DIR")
-        .map(PathBuf::from)
-        .or_else(|| set("XDG_DATA_HOME").map(|d| PathBuf::from(d).join("mise")))
-        .or_else(|| set("HOME").map(|h| PathBuf::from(h).join(".local/share/mise")))
-}
+#[path = "support/releases.rs"]
+mod releases;
 
-#[test]
-fn mise_data_dir_is_found_as_mise_finds_it() {
-    let from = |vars: &[(&str, &str)]| {
-        let vars: Vec<(String, OsString)> = vars.iter().map(|(k, v)| (k.to_string(), OsString::from(v))).collect();
-        mise_data_dir(|name| vars.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone()))
-    };
-    assert_eq!(from(&[("MISE_DATA_DIR", "/m"), ("XDG_DATA_HOME", "/x"), ("HOME", "/h")]), Some(PathBuf::from("/m")));
-    assert_eq!(from(&[("MISE_DATA_DIR", ""), ("XDG_DATA_HOME", "/x"), ("HOME", "/h")]), Some(PathBuf::from("/x/mise")));
-    assert_eq!(from(&[("MISE_DATA_DIR", ""), ("XDG_DATA_HOME", ""), ("HOME", "/h")]), Some(PathBuf::from("/h/.local/share/mise")));
-    assert_eq!(from(&[("HOME", "")]), None);
-}
-
-/// The newest release's `bin` of each installed major under mise's data directory `data`.
-fn pg_bins(data: &Path) -> Vec<(String, PathBuf)> {
-    let Ok(entries) = std::fs::read_dir(data.join("installs/postgres")) else { return Vec::new() };
-    let mut by_major: std::collections::BTreeMap<u32, (Vec<u32>, String, PathBuf)> = Default::default();
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let parts: Option<Vec<u32>> = name.split('.').map(|p| p.parse().ok()).collect();
-        let Some(parts) = parts.filter(|p| p.len() >= 2) else { continue };
-        let bin = entry.path().join("bin");
-        if !(bin.join("initdb").is_file() && bin.join("postgres").is_file()) {
-            continue;
-        }
-        let slot = by_major.entry(parts[0]).or_insert_with(|| (Vec::new(), String::new(), PathBuf::new()));
-        if parts > slot.0 {
-            *slot = (parts, name, bin);
+/// The newest release's `bin` of each major of Postgres under `root`.
+fn pg_bins(root: &Path) -> Vec<(String, PathBuf)> {
+    let mut by_major: std::collections::BTreeMap<u64, (String, PathBuf)> = Default::default();
+    for (parts, version, dir) in releases::releases(root, "postgres", &["initdb", "postgres"]) {
+        if parts.len() >= 2 {
+            by_major.insert(parts[0], (version, dir.join("bin")));
         }
     }
-    by_major.into_values().map(|(_, version, bin)| (version, bin)).collect()
+    by_major.into_values().collect()
 }
 
 /// Why `bin` holds no `psql` of `version` (an executable file whose `--version` reports that
@@ -90,6 +65,17 @@ fn psql_mismatch(bin: &Path, version: &str) -> Option<String> {
         .then(|| format!("{} --version reported {:?} ({}), not {version}", psql.display(), text.trim(), out.status))
 }
 
+/// What Stack's supervisor appends to a preset's arguments for a release whose programs are in
+/// `bin` (`stack::supervisor::preset_argv`).
+fn runtime_args(bin: &Path) -> Vec<String> {
+    vec![format!("{}{}", stack::supervisor::BIN_ARG, bin.display())]
+}
+
+/// The file a fresh data directory records its version in.
+fn marker_file() -> &'static str {
+    ".stack-daemon-version"
+}
+
 fn stack_bin() -> PathBuf {
     std::env::var_os("STACK_TEST_BINARY").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_stack")))
 }
@@ -100,6 +86,7 @@ fn run_preset(bin: &Path, version: &str, data: &Path, templates: &Path, log: &Pa
     let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let mut child = Command::new(stack_bin())
         .args(["__preset", "postgres", data.to_str().unwrap(), &port.to_string(), version, &format!("templates={}", templates.display())])
+        .args(runtime_args(bin))
         .env_clear()
         .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
         .env("LC_ALL", "C.UTF-8")
@@ -283,11 +270,11 @@ fn the_preset_clones_a_template_and_falls_back_to_initdb_when_it_cannot() {
         }
     }
     let required = std::env::var_os("STACK_REQUIRE_PGTEMPLATE").is_some();
-    let data = mise_data_dir(|name| std::env::var_os(name));
-    let bins = data.as_deref().map(pg_bins).unwrap_or_default();
+    let root = releases::root_here();
+    let bins = root.as_deref().map(pg_bins).unwrap_or_default();
     if bins.is_empty() {
-        assert!(!required, "STACK_REQUIRE_PGTEMPLATE is set, but mise's installs (under {data:?}) hold no Postgres");
-        eprintln!("skipping: no Postgres in mise's installs (under {data:?})");
+        assert!(!required, "STACK_REQUIRE_PGTEMPLATE is set, but no Postgres release is under STACK_TEST_RELEASES ({root:?})");
+        eprintln!("skipping: no Postgres release under STACK_TEST_RELEASES ({root:?})");
         return;
     }
     // Every selected release's psql, checked before any cluster starts.
@@ -375,7 +362,7 @@ fn the_preset_clones_a_template_and_falls_back_to_initdb_when_it_cannot() {
         assert!(log.contains("running initdb for this data directory: cannot create"), "{version}: {log}");
         assert!(cloned(&log).is_none(), "{version}: {log}");
         for d in ["a", "b", "c"] {
-            assert_eq!(std::fs::read_to_string(tmp.path().join(d).join("postgres/.mise-daemon-version")).unwrap(), format!("postgres:{}", version.split('.').next().unwrap()));
+            assert_eq!(std::fs::read_to_string(tmp.path().join(d).join("postgres").join(marker_file())).unwrap(), format!("postgres:{}", version.split('.').next().unwrap()));
         }
     }
 }
@@ -415,6 +402,7 @@ fn warm_command(bin: &Path, data: &Path, templates: &Path) -> Command {
     let mut command = Command::new(stack_bin());
     command
         .args(["__preset", "postgres", data.to_str().unwrap(), "5432", "-", &format!("templates={}", templates.display())])
+        .args(runtime_args(bin))
         .current_dir(data.with_file_name("cwd"))
         .env_clear()
         .env("PATH", format!("{}:/usr/bin:/bin", bin.display()));

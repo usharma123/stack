@@ -2,7 +2,8 @@
 
 A task or command can be granted named secrets from the project's
 [fnox](https://github.com/jdx/fnox) configuration. Stack resolves only the granted names,
-through the fnox release `stack.lock` pins, after services verify, and keeps the values out of
+through the fnox release `stack.lock` pins (installed in Stack's store from fnox's own GitHub
+release, like any catalog tool), after services verify, and keeps the values out of
 everything it writes. With `--json` and over MCP, granted values are replaced in the captured
 output.
 
@@ -53,8 +54,8 @@ Checked when the stack compiles and, for `--secret`, before any provider call. E
 
 - A name matches `[A-Z_][A-Z0-9_]*` and is listed once.
 - The stack must list `fnox` in its `[tools]` at a release. Stack adds nothing implicitly.
-- A grant may not name a variable stack controls: `PATH`; anything starting `STACK_`, `MISE_`,
-  `__MISE` or `PG`; a key of `[env]`; `UV_PYTHON` and `UV_PYTHON_PREFERENCE` when Python is
+- A grant may not name a variable stack controls: `PATH`; anything starting `STACK_` or `PG`;
+  a key of `[env]`; `UV_PYTHON` and `UV_PYTHON_PREFERENCE` when Python is
   pinned; and every endpoint variable of every service
   (`DATABASE_URL`, `REDIS_URL`, and `<NAME>_HOST`, `<NAME>_PORT`, `<NAME>_URL`).
 
@@ -126,8 +127,9 @@ For file secrets, leases, interactive logins or a whole profile, `stack exec -- 
 
 ## doctor
 
-When the stack lists `fnox`, `stack doctor` reports whether the pinned release is locked and
-installed and checks, without resolving any value, that every declared name is known and
+When the stack lists `fnox`, `stack doctor` reports whether the pinned release is locked, has a
+build for this machine and is installed in the store, verifies that store entry against its
+manifest, and checks, without resolving any value, that every declared name is known and
 injectable.
 
 [All docs](../README.md)

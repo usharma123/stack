@@ -197,6 +197,9 @@ fn only_urls_the_client_would_connect_to_exactly_are_read() {
         "postgresql://postgres@127.0.0.1:1,127.0.0.1:2/postgres",
         "postgresql://postgres@%2Ftmp/postgres",      // a socket directory
         "postgresql://postgres@127.0.0.1:5432/post%zzgres",
+        "postgresql://postgres@127.0.0.1:5432/post%+1gres",
+        "postgresql://postgres@127.0.0.1:5432/post%",
+        "postgresql://us@er@127.0.0.1:5432/postgres",
         "host=127.0.0.1 port=5432 user=postgres",     // a keyword string
         "postgresql://unverified.stack.invalid:5432/postgres",
         "postgresql://postgres@::1:5432/postgres",    // IPv6 without brackets: psql refuses it
@@ -362,18 +365,15 @@ fn every_redis_failure_fails_closed() {
 
 // ---- real servers -------------------------------------------------------------------------
 
-/// A directory holding `bins`, from PATH or from mise's installs of `tool` (newest name last).
-fn find_bin_dir(tool: &str, bins: &[&str]) -> Option<PathBuf> {
+/// A directory holding `bins`, from PATH or from Stack's store's newest release of one of
+/// `tools` (see [`crate::runtime::testutil::store_bins`]).
+fn find_bin_dir(tools: &[&str], bins: &[&str]) -> Option<PathBuf> {
     let has = |dir: &Path| bins.iter().all(|b| dir.join(b).is_file());
     if let Some(dir) = std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).find(|d| has(d))) {
         return Some(dir);
     }
-    let data = std::env::var_os("MISE_DATA_DIR")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share/mise")))?;
-    let mut dirs: Vec<PathBuf> = std::fs::read_dir(data.join("installs").join(tool)).ok()?.filter_map(|e| Some(e.ok()?.path().join("bin"))).filter(|d| has(d)).collect();
-    dirs.sort();
-    dirs.pop()
+    let data = crate::runtime::data_dir();
+    tools.iter().find_map(|tool| crate::runtime::testutil::store_bins(&data, tool, bins).pop().map(|(_, bin)| bin))
 }
 
 fn free_port() -> u16 {
@@ -410,8 +410,8 @@ fn wait_for(port: u16) {
 
 #[test]
 fn a_real_postgres_answers_its_data_directory_as_psql_does() {
-    let Some(bin) = find_bin_dir("postgres", &["initdb", "postgres", "psql"]) else {
-        eprintln!("skipping: no postgres, initdb and psql on PATH or in mise's installs");
+    let Some(bin) = find_bin_dir(&["postgres"], &["initdb", "postgres", "psql"]) else {
+        eprintln!("skipping: no postgres, initdb and psql on PATH or in Stack's store");
         return;
     };
     let dir = tempfile::tempdir().unwrap();
@@ -464,8 +464,8 @@ fn a_real_postgres_answers_its_data_directory_as_psql_does() {
 
 #[test]
 fn a_real_postgres_that_wants_a_password_is_left_to_psql() {
-    let Some(bin) = find_bin_dir("postgres", &["initdb", "postgres"]) else {
-        eprintln!("skipping: no postgres and initdb on PATH or in mise's installs");
+    let Some(bin) = find_bin_dir(&["postgres"], &["initdb", "postgres"]) else {
+        eprintln!("skipping: no postgres and initdb on PATH or in Stack's store");
         return;
     };
     let dir = tempfile::tempdir().unwrap();
@@ -500,8 +500,8 @@ fn a_real_postgres_that_wants_a_password_is_left_to_psql() {
 
 #[test]
 fn a_real_redis_answers_its_directory_as_redis_cli_does() {
-    let Some(bin) = find_bin_dir("redis", &["redis-server", "redis-cli"]) else {
-        eprintln!("skipping: no redis-server and redis-cli on PATH or in mise's installs");
+    let Some(bin) = find_bin_dir(&["valkey", "redis"], &["redis-server", "redis-cli"]) else {
+        eprintln!("skipping: no redis-server and redis-cli on PATH or in Stack's store");
         return;
     };
     let dir = tempfile::tempdir().unwrap();
@@ -593,8 +593,8 @@ fn the_startup_asks_for_no_client_encoding_and_text_that_is_not_utf8_goes_to_psq
 
 #[test]
 fn a_real_latin1_cluster_under_a_non_ascii_path_answers_as_psql_prints_it() {
-    let Some(bin) = find_bin_dir("postgres", &["initdb", "postgres", "psql"]) else {
-        eprintln!("skipping: no postgres, initdb and psql on PATH or in mise's installs");
+    let Some(bin) = find_bin_dir(&["postgres"], &["initdb", "postgres", "psql"]) else {
+        eprintln!("skipping: no postgres, initdb and psql on PATH or in Stack's store");
         return;
     };
     let dir = tempfile::tempdir().unwrap();

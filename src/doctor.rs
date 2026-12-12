@@ -1,7 +1,7 @@
-//! `stack doctor`: check the providers stack relies on before the first `up` fails on them.
+//! `stack doctor`: check what Stack relies on before the first `up` fails on it.
 
 use crate::error::{Result, StackError};
-use crate::project::{self, Options};
+use crate::project::Ctx;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -18,36 +18,25 @@ pub struct Check {
     pub storage: Option<Storage>,
 }
 
-/// Every check, or `doctor_failed` listing them all when any fails.
-pub fn run(root: &Path, cache: &Path, state: &Path) -> Result<Vec<Check>> {
-    // Services run under Stack's own supervisor, not `mise daemons`: nothing about mise's
-    // daemon support is checked.
+/// Return all checks, also on failure so callers can report every issue at once.
+pub fn run(ctx: &Ctx) -> Result<Vec<Check>> {
+    let Ctx { root, cache, state, .. } = ctx;
     let mut checks = vec![
-        tool("mise", "mise", &["--version"], crate::setup::MISE_INSTALL_HINT),
         tool("git", "git", &["--version"], "install git; it fetches git+ bundles"),
         tool("tar", "tar", &["--version"], "install tar; it extracts git bundles"),
+        writable(state),
+        storage(root, state),
+        stack_release(root),
     ];
-    checks.push(writable(state));
-    checks.push(storage(root, state));
-    checks.push(stack_release(root));
     if root.join(crate::manifest::PROJECT_FILE).exists() {
-        let compiled = project::compile(&Options {
-            root: root.to_path_buf(),
-            mode: project::inspect_mode(root),
-            write: false,
-            cache: cache.to_path_buf(),
-            state: state.to_path_buf(),
-            reassign_ports: false,
-            resolver: None,
-            locker: None,
-        });
+        let compiled = ctx.preview();
         if let Ok(r) = &compiled {
-            if let Some(check) = provider_release(root, &project::install_requirements(r)) {
-                checks.push(check);
+            for detail in crate::init::conflicts(root, r) {
+                checks.push(Check { name: "compatibility", ok: false, detail, hint: None, storage: None });
             }
-            let fnox = r.versions.iter().find(|v| v.kind == "tool" && v.name == crate::secrets::FNOX).and_then(|v| v.resolved.as_deref());
-            if let Some(f) = crate::secrets::doctor(root, cache, &r.stack, fnox) {
-                let hint = (!f.ok).then_some("run `fnox env --json --describe` in the project to see fnox's own message; stack never shows it");
+            let store = crate::runtime::store::Store::open(r.store.clone());
+            if let Some(f) = crate::secrets::doctor_native(root, cache, &r.stack, r.native_lock.as_ref(), &r.host, &store) {
+                let hint = (!f.ok).then(|| f.hint.unwrap_or("run `fnox env --json --describe` in the project to see fnox's own message; stack never shows it"));
                 checks.push(Check { name: "fnox", ok: f.ok, detail: f.detail, hint, storage: None });
             }
         }
@@ -96,18 +85,6 @@ fn tool(name: &'static str, program: &str, args: &[&str], hint: &'static str) ->
     }
 }
 
-/// Whether mise is new enough for what this project's configuration asks (`mr_boxington`).
-/// Nothing to check when the configuration needs nothing beyond any stack.
-fn provider_release(root: &Path, requirements: &[crate::provider::mise::Requirement]) -> Option<Check> {
-    use crate::provider::mise;
-    let version = match mise::require(root, requirements) {
-        Ok(version) => version?,
-        Err(e) => return Some(Check { name: "mise_release", ok: false, detail: e.message, hint: Some("upgrade mise (`mise self-update`)"), storage: None }),
-    };
-    let needs: Vec<String> = requirements.iter().map(|r| format!("{} ({})", r.minimum, r.reason)).collect();
-    Some(Check { name: "mise_release", ok: true, detail: format!("mise {version}; needs {}", needs.join(", ")), hint: None, storage: None })
-}
-
 /// This Stack's release and binary, and anything that disagrees with it: another `stack` first
 /// on PATH (which agents, hooks and `stack mcp` registrations run), or a stack.lock another
 /// release last wrote. A notice, not a failure: running a build by its path is legitimate.
@@ -129,10 +106,8 @@ fn stack_release(root: &Path) -> Check {
         Some(_) => {}
         None => notes.push("warning: no `stack` on PATH; hooks and MCP clients that run `stack` will not find this one".into()),
     }
-    if let Ok(Some(lock)) = crate::lock::read(root) {
-        if let Some(other) = lock.written_by.filter(|w| *w != crate::lock::writer()) {
-            notes.push(format!("note: stack.lock was last written by {other}"));
-        }
+    if let Some(other) = written_by(root).filter(|w| *w != crate::lock::writer()) {
+        notes.push(format!("note: stack.lock was last written by {other}"));
     }
     let warned = notes.iter().any(|n| n.starts_with("warning:") || n.starts_with("note:"));
     Check {
@@ -144,14 +119,23 @@ fn stack_release(root: &Path) -> Check {
     }
 }
 
+/// The release that last wrote stack.lock, whatever the lock's version (Stack's own runtime
+/// reads version 4 and earlier ones alike): `written_by` as a string, if the file is TOML text
+/// that has one.
+fn written_by(root: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(root.join(crate::lock::LOCK_FILE)).ok()?;
+    let table: toml::Table = toml::from_str(&text).ok()?;
+    table.get("written_by")?.as_str().map(str::to_string)
+}
+
 /// Whether `on_path` launches `me`: either the exact same path, or the npm package wrapper
-/// `<pkg>/bin/stack.cjs` launching `<pkg>/binaries/<platform>/stack` in the same package.
+/// `<pkg>/bin/stack` launching `<pkg>/binaries/<platform>/stack` in the same package.
 fn same_install(on_path: &Path, me: Option<&Path>) -> bool {
     let Some(me) = me else { return false };
     if on_path == me {
         return true;
     }
-    if on_path.file_name().and_then(|n| n.to_str()) != Some("stack.cjs") {
+    if !matches!(on_path.file_name().and_then(|n| n.to_str()), Some("stack" | "stack.cjs")) {
         return false;
     }
     let Some(bin_dir) = on_path.parent() else { return false };
@@ -279,15 +263,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_lock_writer_is_read_whatever_the_lock_version() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(written_by(dir.path()), None, "no lock");
+        let lock = dir.path().join(crate::lock::LOCK_FILE);
+        for version in [3, 4, 99] {
+            std::fs::write(&lock, format!("version = {version}\nwritten_by = \"stack 0.0.9\"\n")).unwrap();
+            assert_eq!(written_by(dir.path()).as_deref(), Some("stack 0.0.9"), "version {version}");
+        }
+        std::fs::write(&lock, "version = 4\n").unwrap();
+        assert_eq!(written_by(dir.path()), None, "no writer");
+        std::fs::write(&lock, "version = 4\nwritten_by = 9\nthis is not toml").unwrap();
+        assert_eq!(written_by(dir.path()), None, "not TOML");
+    }
+
+    #[test]
     fn npm_wrapper_matches_its_packaged_binary_only() {
         let pkg = Path::new("/opt/homebrew/lib/node_modules/@ushawarma/stack");
-        let wrapper = pkg.join("bin/stack.cjs");
+        let wrapper = pkg.join("bin/stack");
         let packaged = pkg.join("binaries/darwin-arm64/stack");
         let other = Path::new("/Users/dev/stack/target/release/stack");
         let other_pkg = Path::new("/tmp/other/binaries/darwin-arm64/stack");
 
         assert!(same_install(&packaged, Some(&packaged)));
         assert!(same_install(&wrapper, Some(&packaged)));
+        assert!(same_install(&pkg.join("bin/stack.cjs"), Some(&packaged)));
         assert!(!same_install(&wrapper, Some(other)));
         assert!(!same_install(&wrapper, Some(other_pkg)));
         assert!(!same_install(&wrapper, None));
@@ -402,7 +402,8 @@ mod tests {
         for c in [writable(&state), storage(dir.path(), &state)] {
             serde_json::to_value(&c).unwrap_or_else(|e| panic!("{}: {e}", c.name));
         }
-        match run(dir.path(), &dir.path().join("cache"), &state) {
+        let ctx = Ctx { root: dir.path().to_owned(), cache: dir.path().join("cache"), state, data: dir.path().join("data") };
+        match run(&ctx) {
             Ok(checks) => assert!(checks.iter().all(|c| serde_json::to_value(c).is_ok())),
             Err(e) => assert_eq!(e.code, "doctor_failed", "{e}"),
         }

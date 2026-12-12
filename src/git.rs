@@ -7,13 +7,27 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn git(dir: Option<&Path>, args: &[&str]) -> Result<String> {
+/// Run Git against the selected checkout or mirror. Hooks export repository paths that
+/// override even `git -C`. Keep transport settings, including inline credential helpers.
+pub fn command() -> Command {
     let mut cmd = Command::new("git");
+    for name in [
+        "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_INDEX_FILE",
+        "GIT_PREFIX", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_QUARANTINE_PATH",
+        "GIT_GRAFT_FILE", "GIT_SHALLOW_FILE", "GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE", "GIT_NAMESPACE",
+    ] {
+        cmd.env_remove(name);
+    }
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    cmd
+}
+
+fn git(dir: Option<&Path>, args: &[&str]) -> Result<String> {
+    let mut cmd = command();
     if let Some(dir) = dir {
         cmd.arg("-C").arg(dir);
     }
-    // Never block on a credential prompt: agents can't answer it.
-    cmd.args(args).env("GIT_TERMINAL_PROMPT", "0");
+    cmd.args(args);
     // Bounded by the caller's deadline, as when `up` fetches a locked bundle.
     let out = crate::process::output(&mut cmd)
         .map_err(|e| StackError::new("git_unavailable", format!("cannot run git: {e}")))?;
@@ -161,7 +175,7 @@ mod tests {
         fs::create_dir(&repo).unwrap();
         fs::write(repo.join("bundle.toml"), "[bundle]\nname = 'b'\n").unwrap();
         for args in [&["init", "-q"][..], &["add", "-A"], &["commit", "-q", "-m", "v1"]] {
-            let out = Command::new("git")
+            let out = command()
                 .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
                 .args(args)
                 .current_dir(&repo)

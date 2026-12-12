@@ -2,24 +2,24 @@
 
 # Stack
 
-Stack gives every checkout of a project its own pinned tools and its own running services:
-Postgres, Redis, or anything you can start from a command. Each checkout gets its own ports
-and data, and Stack checks every service before a command runs. Run five agents in five
-worktrees and none of them will touch another's database.
+Stack runs a project's tools and services in each Git worktree. Two agents can run the
+same test suite at once, each with its own Postgres database, ports and service processes.
 
-Define the stack once in `stack.toml`, or share it as a bundle from Git, a local path or an
-OCI registry. Stack installs tools with [mise](https://mise.jdx.dev) and runs services
-itself: each checkout gets a small supervisor of its own, so checkouts never wait on each other.
+Define the project in `stack.toml` or share a bundle through Git, a local path or an OCI
+registry. Stack downloads pinned releases into a verified store shared across checkouts.
+Each checkout gets its own supervisor. Stack checks which services belong to the checkout
+before giving a command their addresses.
 
 ## Installation
 
 ```sh
 npm install -g @ushawarma/stack
-stack setup
 ```
 
-Needs Node.js 22.14+, on macOS 13+ or Linux (x64 or arm64). `stack setup` uses the mise on your
-`PATH`, or downloads the release Stack is tested against.
+Install with Node.js 22.14+ on macOS 13+ or Linux (x64 or arm64). Stack runs without Node
+after installation. For a standalone executable, see the [install guide](https://github.com/usharma123/stack/blob/main/docs/user/install.md).
+The Postgres and Redis presets run Stack's own builds for macOS arm64 and Linux x64 or arm64 (glibc
+2.28 or newer). Upgrading from 0.1? See the [0.2.0 release notes](https://github.com/usharma123/stack/blob/main/docs/releases/v0.2.0.md).
 
 ## Quick start
 
@@ -50,17 +50,26 @@ environment (`DATABASE_URL`, `REDIS_URL`, `<NAME>_PORT`), so nothing hardcodes a
 
 ## For coding agents
 
-Run `stack mcp` to start a stdio MCP server with the same operations, or pass `--json` to a
-command that returns a result for one structured result with a stable error `code` and `hint`: one line on stdout,
-read together with the exit code ([reading results](docs/user/agents.md#reading-results);
-`gc --watch` prints a line per pass). If a service is down
-or belongs to another checkout, Stack withholds its address (or, with `--require`, refuses to
-run) rather than let the command reach the wrong server. See the [agent guide](https://github.com/usharma123/stack/blob/main/docs/user/agents.md).
+Give each agent a worktree with the committed `stack.toml` and `stack.lock`. One call
+starts the stack if needed and runs the test task.
+
+```sh
+stack run --up --timeout 5m --json test
+```
+
+Put Stack's flags before the task name. Check the exit code and the
+[JSON result](docs/user/agents.md#reading-results). `project` identifies the worktree.
+The task runs only if its required services pass verification.
+
+For MCP clients, start `stack mcp --profile core` and pass the worktree's absolute path
+as `dir` on every project call. Use `stack mcp` for the full set of tools, including compile and
+snapshots. See the [agent guide](https://github.com/usharma123/stack/blob/main/docs/user/agents.md).
 
 ## Some notes
 
 Stack is early. Expect rough edges, and pin a version in CI. Postgres and Redis are the generally
-available service presets; CockroachDB, NATS and SpiceDB are experimental. Services listen on
+available service presets (the `redis` preset runs Valkey 8, a Redis-compatible server);
+CockroachDB, NATS and SpiceDB are experimental. Services listen on
 loopback without authentication: Stack keeps checkouts apart, not local users (see
 [SECURITY.md](https://github.com/usharma123/stack/blob/main/SECURITY.md)).
 

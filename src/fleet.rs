@@ -17,7 +17,8 @@ use crate::labels::{self, Labels};
 use crate::lease::LeaseSummary;
 use crate::manifest::{self, ProjectManifest};
 use crate::ports;
-use crate::session::{self, Ctx, DownReport, Session, StatusReport};
+use crate::project::Ctx;
+use crate::session::{self, DownReport, Session, StatusReport};
 use crate::state::{now, pid_alive, project_key, project_lock, write_json, FileLock};
 use indexmap::IndexMap;
 use serde::Serialize;
@@ -472,8 +473,8 @@ fn endpoint(manifest: Option<&ProjectManifest>, name: &str, data_dir: Option<&st
     let preset = match defined {
         Some(s) => s.preset.clone(),
         None => data_dir
-            .and_then(|d| fs::read_to_string(Path::new(d).join(crate::supervisor::VERSION_FILE)).ok())
-            .and_then(|text| text.trim().split(':').next().map(String::from))
+            .and_then(|d| crate::supervisor::read_version_marker(Path::new(d)).ok().flatten())
+            .and_then(|text| text.split(':').next().map(String::from))
             .filter(|p| !p.is_empty()),
     };
     match preset {
@@ -482,12 +483,8 @@ fn endpoint(manifest: Option<&ProjectManifest>, name: &str, data_dir: Option<&st
     }
 }
 
-/// A preset's connection URL on `port`, as the preset exports it (its `*_URL`, else its
-/// `*_ENDPOINT`); `None` for a preset Stack does not know.
 fn preset_endpoint(preset: &str, port: u16) -> Option<String> {
-    let exports = crate::supervisor::preset_exports(preset, port, &crate::supervisor::Secondary::new());
-    let by_suffix = |suffix: &str| exports.iter().find(|(k, _)| k.ends_with(suffix)).map(|(_, v)| v.clone());
-    by_suffix("_URL").or_else(|| by_suffix("_ENDPOINT"))
+    Some(crate::runtime::preset::Preset::find(preset)?.endpoint(port).1)
 }
 
 /// The session index: each readable record. A file another command removes between listing and
@@ -741,8 +738,10 @@ pub fn select(state: &Path, filter: &FleetFilter, manifest: bool) -> Result<Vec<
     Ok(out)
 }
 
-fn ctx_for(state: &Path, cache: &Path, target: &Target) -> Ctx {
-    Ctx { root: target.path.clone(), cache: cache.to_path_buf(), state: state.to_path_buf() }
+/// The context of `target`'s checkout for a fleet command run from `base`: the same state,
+/// cache and data directory.
+fn ctx_for(base: &Ctx, target: &Target) -> Ctx {
+    Ctx { root: target.path.clone(), cache: base.cache.clone(), state: base.state.clone(), data: base.data.clone() }
 }
 
 /// One checkout's `status` in a fleet status.
@@ -773,10 +772,10 @@ pub struct FleetStatusReport {
 }
 
 /// `status` of every checkout `filter` selects, one after another (each under its own lock).
-pub fn status(state: &Path, cache: &Path, filter: &FleetFilter) -> Result<FleetStatusReport> {
+pub fn status(base: &Ctx, filter: &FleetFilter) -> Result<FleetStatusReport> {
     let mut checkouts = Vec::new();
-    for target in select(state, filter, true)? {
-        let (status, error) = match session::status_readonly(&ctx_for(state, cache, &target)) {
+    for target in select(&base.state, filter, true)? {
+        let (status, error) = match session::status_readonly(&ctx_for(base, &target)) {
             Ok(r) => (Some(r), None),
             Err(e) => (None, Some(e)),
         };
@@ -813,10 +812,10 @@ pub struct FleetLogsReport {
 
 /// What `q` selects of every checkout `filter` selects. A service name `q` gives that a checkout
 /// does not define is that checkout's error, not the whole call's.
-pub fn logs(state: &Path, cache: &Path, filter: &FleetFilter, q: &crate::logs::Query) -> Result<FleetLogsReport> {
+pub fn logs(base: &Ctx, filter: &FleetFilter, q: &crate::logs::Query) -> Result<FleetLogsReport> {
     let mut checkouts = Vec::new();
-    for target in select(state, filter, true)? {
-        let (logs, error) = match crate::logs::fetch(&ctx_for(state, cache, &target), q) {
+    for target in select(&base.state, filter, true)? {
+        let (logs, error) = match crate::logs::fetch(&ctx_for(base, &target), q) {
             Ok(l) => (Some(l), None),
             Err(e) => (None, Some(e)),
         };
@@ -849,11 +848,11 @@ pub struct FleetDownReport {
 
 /// `down` of every checkout `filter` selects, one after another; one that fails does not keep
 /// the others from stopping.
-pub fn down(state: &Path, cache: &Path, filter: &FleetFilter, stop_supervisor: bool, purge: bool) -> Result<FleetDownReport> {
+pub fn down(base: &Ctx, filter: &FleetFilter, stop_supervisor: bool, purge: bool) -> Result<FleetDownReport> {
     let mut checkouts = Vec::new();
-    for target in select(state, filter, false)? {
+    for target in select(&base.state, filter, false)? {
         let (down, error) = match session::down_matching(
-            &ctx_for(state, cache, &target),
+            &ctx_for(base, &target),
             stop_supervisor,
             purge,
             &filter.labels,
@@ -1153,7 +1152,7 @@ pub fn mv(state: &Path, base: &Path, old: &Path, new: &Path) -> Result<MvReport>
     let moved: Vec<(PathBuf, PathBuf)> =
         done.iter().flat_map(|(e, to)| e.location.iter().chain([&e.dir]).map(move |from| (from.clone(), to.clone()))).collect();
     crate::init_tasks::rekey(state, &old, &new, &moved);
-    // Data that came from where mise's presets kept it for an older Stack leaves mise's own
+    // Data that came from where the old presets kept it for Stack 0.1.x leaves that tool's own
     // small record of the old path behind; nothing of Stack's stays at the old path.
     if let Some((from, _)) = done.iter().find(|(e, _)| e.dir.components().any(|c| c.as_os_str() == "daemons")) {
         let record = from.dir.parent().and_then(Path::parent).map(|p| p.display().to_string()).unwrap_or_default();
@@ -1220,7 +1219,7 @@ fn still_running(session: Option<&Session>, own: &[datadirs::Entry], token: Opti
             }
             if let Some(provider) = &session.provider {
                 let id = record.provider_id.clone().unwrap_or_else(|| name.clone());
-                let supervisor = datadirs::Supervisor { pitchfork: provider.pitchfork.clone(), state_dir: provider.state_dir.clone(), id };
+                let supervisor = datadirs::Supervisor { retired_binary: provider.retired_binary.clone(), state_dir: provider.state_dir.clone(), id };
                 reasons.extend(stopped(&supervisor).map(|why| format!("{name}: {why}")));
             }
         }
@@ -1280,6 +1279,11 @@ fn plan_data_moves(
     let mut settled = Vec::new();
     for entry in own {
         let shown = entry.dir.display().to_string();
+        // Data in the old provider's state directory is never moved (or written): refused as
+        // every other writer refuses it, naming where Stack keeps it at the new path.
+        if fs::symlink_metadata(&entry.dir).is_ok() {
+            session::writable_natively_at(state, new, "mv_data_unmovable", &entry.service, &entry.dir, "it was not moved")?;
+        }
         match datadirs::hold(&entry) {
             Found::Gone => {
                 notes.push(format!("{}'s data directory {shown} no longer exists; its record is dropped", entry.service));
@@ -1440,7 +1444,7 @@ mod tests {
     }
 
     fn git(at: &Path, args: &[&str]) -> String {
-        let out = std::process::Command::new("git")
+        let out = crate::git::command()
             .arg("-C")
             .arg(at)
             .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "init.defaultBranch=main"])

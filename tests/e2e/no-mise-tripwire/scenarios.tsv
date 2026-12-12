@@ -1,0 +1,22 @@
+# Scenarios run through harness.sh (run.sh runs them all), each driving $STACK_BIN from
+# $TRIPWIRE_PROJECT with an empty store. Tab-separated: id, script (in this directory, run as
+# `bash <script> <id>`), needs (`network` when it downloads the releases stack.lock pins, so it
+# runs in CI's services job with `run.sh --network`; `none` otherwise) and what it covers.
+# run.sh --check refuses a row that is pending, names a missing script or one that lacks the id.
+id	script	needs	covers
+compile-install	scenarios.sh	network	stack compile, compile --locked and stack install of examples/app (python, uv, jq, postgres, valkey) from an empty store, the lock and checkout unchanged, every tool run from the store
+rust-release	scenarios.sh	network	cargo fmt, Clippy and a stripped release build from the installed Rust toolchain
+preset-postgres	scenarios.sh	network	up, a query over DATABASE_URL, down for the postgres preset
+preset-redis	scenarios.sh	network	up, PING over REDIS_URL, down for the redis preset (Valkey)
+preset-cockroachdb	scenarios.sh	network	up, a query over COCKROACH_URL, down for the cockroachdb preset
+preset-nats	scenarios.sh	network	up, native HTTP readiness, the monitoring endpoint, down for the nats preset
+preset-spicedb	scenarios.sh	network	up, native HTTP readiness, the health endpoint, down for the spicedb preset
+exec-run-cli	scenarios.sh	network	stack exec and stack run from the CLI, plain and --json, jq on PATH from the store
+exec-run-mcp	scenarios.sh	network	stack_install, stack_exec and stack_run through stack mcp, jq from the store
+secrets-fnox	scenarios.sh	network	fnox secret grants and redaction, CLI and MCP, with fnox from the store and nothing written to disk
+skills	scenarios.sh	network	skill discovery from the store and [skills] links; with no shipped skill tree yet, discovery answers and links nothing
+restart	scenarios.sh	network	stack restart of a running postgres service: a new process, data kept
+snapshot-restore	scenarios.sh	network	stack snapshot save, list and restore of a postgres database
+down	scenarios.sh	network	stack down stops postgres and redis: confirmed, ports closed, no store process left, status reports no session
+digest-refusal	scenarios.sh	network	a mismatched lock digest and a tampered store entry are refused with artifact_mismatch before anything is installed or run
+concurrent-worktrees	scenarios.sh	network	two worktrees of one repo starting postgres and redis at once: isolated ports and data, one store extraction per release

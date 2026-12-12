@@ -58,10 +58,12 @@ expect_error port_conflict stack compile --json
 (cd "$W/portP1" && stack compile --json >"$T/ports-p1-after-pin.json")
 [[ "$(ports_of "$T/ports-p1-after-pin.json")" == "$(ports_of "$T/ports-p1.json")" ]] || fail 'the pin moved the other checkout'
 
-echo "A pin on the port the checkout's own earlier service would get compiles; that service goes elsewhere"
+echo "A pin on the port the checkout's own earlier service was assigned compiles; that service goes elsewhere"
 mkport "$W/portP4"
-STACK_STATE_DIR="$T/scratch-state" stack compile --json >"$T/ports-p4-scratch.json"
-would=$(port_of "$T/ports-p4-scratch.json" web)
+# Assigned from the same registry the pinned compile reads: never a port another checkout,
+# running or stopped, still reserves.
+stack compile --json >"$T/ports-p4-assigned.json"
+would=$(port_of "$T/ports-p4-assigned.json" web)
 mkport "$W/portP4" "" "port = $would"
 stack compile --json >"$T/ports-p4.json" || fail "own pin refused: $(cat "$T/ports-p4.json")"
 [[ "$(port_of "$T/ports-p4.json" api)" == "$would" && "$(port_of "$T/ports-p4.json" web)" != "$would" ]] || fail "own pin: $(ports_of "$T/ports-p4.json")"
@@ -124,4 +126,4 @@ assert_dead $(recorded_pids "$T/up-portP1.json")
 echo "gc reclaims the deleted checkout's records, and nothing of a checkout still there"
 # Later scenarios (3-leases) expect a machine-wide gc to find nothing of this one.
 stack gc --json >"$T/gc-ports.json"
-assert_json '.ok and (.data | length == 1) and (.data[0].project | endswith("/portP2")) and .data[0].reason == "project directory deleted"' "$T/gc-ports.json"
+assert_json '.ok and (.data.reclaimed | length == 1) and (.data.reclaimed[0].project | endswith("/portP2")) and .data.reclaimed[0].reason == "project directory deleted"' "$T/gc-ports.json"

@@ -1,6 +1,6 @@
 [package]
 name = "stack"
-version = "0.1.28"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.88"
 description = "Reusable, agent-safe development stacks"
@@ -19,7 +19,9 @@ clap_complete = "4"
 flate2 = "1"
 fs2 = "0.4"
 indexmap = { version = "2", features = ["serde"] }
+js-semver = "1.0.2"
 libc = "0.2"
+percent-encoding = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.11"
@@ -28,6 +30,12 @@ tempfile = { version = "3", default-features = false }
 toml = { version = "1.2", features = ["preserve_order"] }
 ureq = "~3.5.2"
 url = "2"
+# Bun ships as ZIP. Inflate only, through the flate2 above; 9.8 needs Rust 1.89.
+zip = { version = "~9.7.3", default-features = false, features = ["deflate-flate2"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Check loopback ports without enabling SO_REUSEADDR.
+rustix = { version = "1", features = ["net"] }
 
 [profile.release]
 strip = true

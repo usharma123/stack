@@ -1,7 +1,13 @@
 //! `stack init`: a starting `stack.toml`, so a new project need not be written from the docs.
 
-use crate::error::{io_error, Result, StackError};
+mod compose;
+mod package;
+
+pub use compose::Image;
+
+use crate::error::{io_error, shown_archive_text, Result, StackError};
 use crate::manifest::PROJECT_FILE;
+use crate::runtime::preset::Preset;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use toml::{Table, Value};
@@ -18,6 +24,10 @@ pub struct InitReport {
     /// listed).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub detected: Vec<DetectedItem>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<Image>,
 }
 
 /// A tool or preset service `--detect` found, and the file that suggested it.
@@ -32,9 +42,6 @@ pub struct DetectedItem {
     /// The file, relative to the project directory.
     pub source: String,
 }
-
-/// Presets `--service` accepts, as `NAME`, `NAME=PRESET` or either with `@VERSION`.
-const PRESETS: &[&str] = &["postgres", "redis", "cockroachdb", "nats", "spicedb"];
 
 /// Write `root/stack.toml` with `tools` (`NAME` or `NAME=VERSION`, `latest` when no version is
 /// given) and preset `services` (`NAME[=PRESET][@VERSION]`). The file is parsed back as a
@@ -55,23 +62,20 @@ pub fn init(root: &Path, tools: &[String], services: &[String], detect: bool) ->
     if path.symlink_metadata().is_ok() {
         return Err(exists());
     }
-    let detected: Vec<DetectedItem> = if detect {
+    let mut found = if detect { scan(root) } else { Found::default() };
+    if detect {
         let named_tools: Vec<&str> = tools.iter().map(|t| t.split_once('=').map_or(t.as_str(), |(n, _)| n).trim()).collect();
         let named_services: Vec<&str> = services.iter().map(|s| service_name(s)).collect();
         let named_presets: Vec<&str> = services.iter().map(|s| service_preset(s)).collect();
-        self::detect(root)
-            .into_iter()
-            .filter(|d| {
-                if d.kind == "tool" {
-                    !named_tools.contains(&d.name.as_str())
-                } else {
-                    !named_services.contains(&d.name.as_str()) && !named_presets.contains(&d.name.as_str())
-                }
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
+        found.items.retain(|d| {
+            if d.kind == "tool" {
+                !named_tools.contains(&d.name.as_str())
+            } else {
+                !named_services.contains(&d.name.as_str()) && !named_presets.contains(&d.name.as_str())
+            }
+        });
+    }
+    let detected = found.items;
     let detected_tools = detected.iter().filter(|d| d.kind == "tool").map(|d| format!("{}={}", d.name, d.value));
     let tools: Vec<String> = tools.iter().cloned().chain(detected_tools).collect();
     // A detected service is named after its preset, so its value is already a `--service` spec.
@@ -96,8 +100,8 @@ pub fn init(root: &Path, tools: &[String], services: &[String], detect: bool) ->
         };
         let (name, preset) = named.split_once('=').unwrap_or((named, named));
         let (name, preset) = (name.trim(), preset.trim());
-        if !PRESETS.contains(&preset) {
-            return Err(usage("--service", spec, format!("presets are {}; write a service with its own `run` in stack.toml", PRESETS.join(", "))));
+        if Preset::find(preset).is_none() {
+            return Err(usage("--service", spec, format!("presets are {}; write a service with its own `run` in stack.toml", Preset::names())));
         }
         if name.is_empty() || version.is_some_and(str::is_empty) {
             return Err(usage("--service", spec, "needs a name, and a version after `@` when one is given".into()));
@@ -157,6 +161,8 @@ pub fn init(root: &Path, tools: &[String], services: &[String], detect: bool) ->
         services: service_table.keys().cloned().collect(),
         next: vec!["stack compile", "stack up --ttl 30m", "stack exec -- <command>", "stack down"],
         detected,
+        warnings: found.warnings,
+        images: found.images,
     })
 }
 
@@ -237,15 +243,19 @@ impl Tree {
 /// What detection found so far: one entry per kind and name, the first found kept unless it
 /// names no version and a later one does.
 #[derive(Default)]
-struct Found(Vec<DetectedItem>);
+struct Found {
+    items: Vec<DetectedItem>,
+    images: Vec<Image>,
+    warnings: Vec<String>,
+}
 
 impl Found {
     fn add(&mut self, kind: &'static str, name: &str, value: Option<String>, source: &str) {
         let versioned = value.is_some();
         let value = value.unwrap_or_else(|| if kind == "tool" { "latest".into() } else { name.into() });
         let item = DetectedItem { kind, name: name.into(), value, source: source.into() };
-        match self.0.iter_mut().find(|d| d.kind == kind && d.name == name) {
-            None => self.0.push(item),
+        match self.items.iter_mut().find(|d| d.kind == kind && d.name == name) {
+            None => self.items.push(item),
             Some(existing) if versioned && !existing_versioned(existing) => *existing = item,
             Some(_) => {}
         }
@@ -253,6 +263,38 @@ impl Found {
 
     fn tool(&mut self, name: &str, version: Option<String>, source: &str) {
         self.add("tool", name, version, source);
+    }
+
+    fn manager_tool(&mut self, key: &str, version: Option<&str>, file: &str) {
+        if let (Some(name), Some(version)) = (tool_name(key), version.and_then(pin)) {
+            if crate::runtime::catalog::find(&name).is_some_and(|r| !r.is_service() && r.check_request(&version).is_ok()) {
+                self.tool(&name, Some(version), file);
+                return;
+            }
+        }
+        self.warnings.push(format!("{file} tool {} was skipped. Import a supported pin, verified artifact or local path explicitly.", shown_archive_text(key)));
+    }
+
+    fn mise(&mut self, doc: &Table, file: &str) {
+        if let Some(tools) = doc.get("tools").and_then(Value::as_table) {
+            for (name, value) in tools {
+                let version = match value {
+                    Value::String(v) => Some(v.as_str()),
+                    Value::Array(a) => a.first().and_then(Value::as_str),
+                    Value::Table(t) => t.get("version").and_then(Value::as_str),
+                    _ => None,
+                };
+                self.manager_tool(name, version, file);
+                if value.as_array().is_some_and(|a| a.len() > 1) || value.as_table().is_some_and(|t| t.len() > 1) {
+                    self.warnings.push(format!("{file} tool {} can import only one version. Additional versions and options were skipped.", shown_archive_text(name)));
+                }
+            }
+        }
+        for (section, value) in doc.iter().filter(|(k, _)| k.as_str() != "tools") {
+            let keys = value.as_table().map(|table| table.keys().take(12).map(|k| shown_archive_text(k)).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+            let names = if keys.is_empty() { String::new() } else { format!(" ({keys})") };
+            self.warnings.push(format!("{file} [{}]{names} was skipped. Only tool versions are imported.", shown_archive_text(section)));
+        }
     }
 
     fn service(&mut self, preset: &str, version: Option<String>, source: &str) {
@@ -269,16 +311,35 @@ fn existing_versioned(d: &DetectedItem) -> bool {
 /// images of a Compose file, and the URLs of an example `.env`. Each file is read at most
 /// [`READ_LIMIT`] bytes, and only when it is inside `root` (a link out of it is ignored).
 pub fn detect(root: &Path) -> Vec<DetectedItem> {
-    let Some(tree) = Tree::new(root) else { return Vec::new() };
+    scan(root).items
+}
+
+/// Compare project requirements with resolved pins only on explicit diagnostic
+/// commands. A frozen lifecycle command doesn't need to read adoption inputs.
+pub(crate) fn conflicts(root: &Path, report: &crate::project::Report) -> Vec<String> {
+    let mut issues = Vec::new();
+    if let Some(tree) = Tree::new(root) {
+        package::conflicts(&tree, report, &mut issues);
+        compose::conflicts(&tree, report, &mut issues);
+    }
+    issues
+}
+
+fn scan(root: &Path) -> Found {
     let mut found = Found::default();
+    let Some(tree) = Tree::new(root) else { return found };
 
     // Dedicated version files first: they say exactly what the project runs.
     if let Some(v) = tree.read(".python-version").and_then(|t| first_line(&t).and_then(clean_version)) {
         found.tool("python", Some(v), ".python-version");
     }
     for file in [".nvmrc", ".node-version"] {
-        if let Some(v) = tree.read(file).and_then(|t| first_line(&t).map(|l| l.trim_start_matches('v').to_string())).and_then(|l| clean_version(&l)) {
-            found.tool("node", Some(v), file);
+        if let Some(text) = tree.read(file) {
+            if let Some(version) = first_line(&text).and_then(|v| clean_version(v.strip_prefix('v').unwrap_or(v))) {
+                found.tool("node", Some(version), file);
+            } else {
+                found.warnings.push(format!("{file} has no numeric Node version. Check the detected version or set tools.node explicitly."));
+            }
         }
     }
     if let Some(v) = tree.toml("rust-toolchain.toml").and_then(|t| t.get("toolchain")?.get("channel")?.as_str().and_then(clean_version)) {
@@ -292,26 +353,20 @@ pub fn detect(root: &Path) -> Vec<DetectedItem> {
     }
 
     // Pins of other version managers. A preset's server is a service in Stack, not a tool.
-    if let Some(tools) = tree.toml(".mise.toml").or_else(|| tree.toml("mise.toml")).and_then(|t| t.get("tools")?.as_table().cloned()) {
-        let source = if tree.has(".mise.toml") { ".mise.toml" } else { "mise.toml" };
-        for (name, value) in &tools {
-            let version = match value {
-                Value::String(v) => Some(v.as_str()),
-                Value::Array(a) => a.first().and_then(Value::as_str),
-                Value::Table(t) => t.get("version").and_then(Value::as_str),
-                _ => None,
-            };
-            if let (Some(name), Some(version)) = (tool_name(name).filter(|n| !PRESETS.contains(&n.as_str())), version.and_then(pin)) {
-                found.tool(&name, Some(version), source);
-            }
+    if let Some(file) = [".mise.toml", "mise.toml"].into_iter().find(|f| tree.has(f)) {
+        match tree.toml(file) {
+            Some(doc) => found.mise(&doc, file),
+            None => found.warnings.push(format!("{file} could not be read as TOML within 256 KiB. No settings were imported.")),
         }
     }
     if let Some(text) = tree.read(".tool-versions") {
         for line in text.lines().map(|l| l.split('#').next().unwrap_or_default()) {
             let mut words = line.split_whitespace();
-            let name = words.next().and_then(tool_name).filter(|n| !PRESETS.contains(&n.as_str()));
-            if let (Some(name), Some(version)) = (name, words.next().and_then(pin)) {
-                found.tool(&name, Some(version), ".tool-versions");
+            if let Some(name) = words.next() {
+                found.manager_tool(name, words.next(), ".tool-versions");
+                if words.next().is_some() {
+                    found.warnings.push(format!(".tool-versions tool {} can import only one version. Additional versions were skipped.", shown_archive_text(name)));
+                }
             }
         }
     }
@@ -333,9 +388,7 @@ pub fn detect(root: &Path) -> Vec<DetectedItem> {
     if tree.has("uv.lock") {
         found.tool("uv", None, "uv.lock");
     }
-    if tree.has("package.json") {
-        found.tool("node", None, "package.json");
-    }
+    package::detect(&tree, &mut found);
     if tree.has("pnpm-lock.yaml") {
         found.tool("pnpm", None, "pnpm-lock.yaml");
     }
@@ -349,11 +402,12 @@ pub fn detect(root: &Path) -> Vec<DetectedItem> {
     }
 
     // Services: images under top-level `services:` in Compose files, then URLs in .env examples.
-    for file in ["compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml"] {
-        let Some(text) = tree.read(file) else { continue };
-        for (preset, version) in compose_service_images(&text) {
-            found.service(preset, version, file);
+    for image in compose::images(&tree) {
+        if let Some(spec) = &image.proposed {
+            let preset = service_preset(spec);
+            found.service(preset, spec.split_once('@').map(|(_, version)| version.to_string()), image.source);
         }
+        found.images.push(image);
     }
     for file in [".env.example", ".env.sample"] {
         let Some(text) = tree.read(file) else { continue };
@@ -361,7 +415,7 @@ pub fn detect(root: &Path) -> Vec<DetectedItem> {
             found.service(preset, None, file);
         }
     }
-    found.0
+    found
 }
 
 /// The first line that is neither blank nor a comment, trimmed.
@@ -405,7 +459,7 @@ fn tool_name(name: &str) -> Option<String> {
     })
 }
 
-/// A plain version pin (`3.12`, `20`, `latest`, `1.22.3`, `stable`); not `system`, a path or a
+/// A plain version pin (`3.12`, `20`, `latest`, `1.22.3`); not `system`, a path or a
 /// template.
 fn pin(version: &str) -> Option<String> {
     let plain = !version.is_empty()
@@ -415,81 +469,6 @@ fn pin(version: &str) -> Option<String> {
     plain.then(|| version.to_string())
 }
 
-/// Scan Compose YAML for `image:` values inside the top-level `services:` block, ignoring
-/// extension blocks (`x-*`), other top-level sections, and indented block scalar strings.
-fn compose_service_images(text: &str) -> Vec<(&'static str, Option<String>)> {
-    let mut out = Vec::new();
-    let mut in_services = false;
-    let mut block_scalar_indent: Option<usize> = None;
-    for raw in text.lines() {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let indent = raw.bytes().take_while(|b| *b == b' ' || *b == b'\t').count();
-        if let Some(base) = block_scalar_indent {
-            if indent > base {
-                continue;
-            }
-            block_scalar_indent = None;
-        }
-        if indent == 0 {
-            in_services = trimmed == "services:" || trimmed.starts_with("services:#") || trimmed.starts_with("services: #");
-            continue;
-        }
-        if !in_services {
-            continue;
-        }
-        let code = trimmed.split('#').next().unwrap_or("").trim_end();
-        if code.ends_with('|') || code.ends_with("|-") || code.ends_with("|+") || code.ends_with('>') || code.ends_with(">-") || code.ends_with(">+") {
-            block_scalar_indent = Some(indent);
-            continue;
-        }
-        if let Some(hit) = compose_image(trimmed) {
-            out.push(hit);
-        } else if let Some(brace_start) = code.find('{') {
-            if let Some(brace_end) = code[brace_start + 1..].find('}') {
-                for item in code[brace_start + 1..brace_start + 1 + brace_end].split(',') {
-                    if let Some(hit) = compose_image(item) {
-                        out.push(hit);
-                    }
-                }
-            }
-        }
-    }
-    out
-}
-
-/// The preset a Compose `image:` line runs, and its major version when the tag starts with one.
-fn compose_image(line: &str) -> Option<(&'static str, Option<String>)> {
-    let image = line.trim().trim_start_matches("- ").strip_prefix("image:")?;
-    let image = image.split('#').next()?.trim().trim_matches(|c| c == '"' || c == '\'');
-    if image.is_empty() || image.contains('$') {
-        return None;
-    }
-    let image = image.split('@').next()?;
-    let last = image.rsplit('/').next()?;
-    let (repo, tag) = last.split_once(':').unwrap_or((last, ""));
-    let repo = repo.to_ascii_lowercase();
-    let preset = match repo.as_str() {
-        "postgres" | "postgresql" | "postgis" | "pgvector" => "postgres",
-        "redis" | "redis-stack" | "redis-stack-server" | "valkey" => "redis",
-        "cockroach" | "cockroachdb" => "cockroachdb",
-        "nats" => "nats",
-        "spicedb" => "spicedb",
-        _ => return None,
-    };
-    // Valkey's versions are not Redis's: the preset is right, the number would not be.
-    if repo == "valkey" {
-        return Some((preset, None));
-    }
-    let tag = tag.trim_start_matches("pg").trim_start_matches('v');
-    let major: String = tag.chars().take_while(char::is_ascii_digit).collect();
-    let numeric = !major.is_empty() && major.len() <= 4 && !tag[major.len()..].starts_with(|c: char| c.is_ascii_alphanumeric());
-    Some((preset, numeric.then_some(major)))
-}
-
-/// The preset an example environment's `DATABASE_URL`, `REDIS_URL` or `NATS_URL` points at.
 fn env_url_preset(line: &str) -> Option<&'static str> {
     let line = line.trim();
     let line = line.strip_prefix("export ").unwrap_or(line);
@@ -616,6 +595,124 @@ mod tests {
     }
 
     #[test]
+    fn package_json_keeps_node_ranges_and_exact_package_managers() {
+        let package = r#"{"engines":{"node":">=20 <23"},"packageManager":"pnpm@9.15.9+sha512.abc"}"#;
+        let dir = project(&[("package.json", package), ("pnpm-lock.yaml", "")]);
+        assert_eq!(found(dir.path()), [item("tool", "node", ">=20 <23", "package.json"), item("tool", "pnpm", "9.15.9", "package.json")]);
+        let dir = project(&[("package.json", package), (".node-version", "20.19.0"), (".mise.toml", "[tools]\npnpm='10'")]);
+        assert_eq!(found(dir.path()), [item("tool", "node", "20.19.0", ".node-version"), item("tool", "pnpm", "10", ".mise.toml")]);
+        let dir = project(&[("package.json", r#"{"engines":{"node":"path:/tmp"},"packageManager":"yarn@4.2.1"}"#)]);
+        let report = init(dir.path(), &[], &[], true).unwrap();
+        assert_eq!(report.detected[0].value, "latest");
+        assert_eq!(report.warnings.len(), 2);
+    }
+
+    #[test]
+    fn mise_discloses_skipped_sections_without_copying_environment_or_task_bodies() {
+        let dir = project(&[(".mise.toml", r#"
+[tools]
+node = "22"
+"npm:typescript" = "5.8.3"
+[env]
+APP_MODE = "private-value"
+[tasks.test]
+run = "secret-command"
+"#)]);
+        let report = init(dir.path(), &[], &[], true).unwrap();
+        assert_eq!(report.tools, ["node"]);
+        let shown = report.warnings.join(" ");
+        for name in ["npm:typescript", "[env]", "APP_MODE", "[tasks]", "test"] {
+            assert!(shown.contains(name), "{shown}");
+        }
+        assert!(!shown.contains("private-value") && !shown.contains("secret-command"));
+    }
+
+    #[test]
+    fn compose_images_disclose_what_each_proposed_preset_cannot_supply() {
+        let dir = project(&[("compose.yaml", r#"services:
+  db:
+    environment:
+      - POSTGRES_DB=search
+      - POSTGRES_PASSWORD=private-value
+    image: pgvector/pgvector:pg17
+  cache:
+    image: redis:7.4.7-alpine
+  s3: { image: minio/minio:latest }
+  other:
+    command: |-
+      image: nats:2
+    image: postgis/postgis:16-3.5
+"#)]);
+        let r = init(dir.path(), &[], &[], true).unwrap();
+        assert_eq!(r.images.len(), 4);
+        let image = |i: usize| r.images[i].unsupported.join(" ");
+        assert_eq!(r.images[0].proposed.as_deref(), Some("postgres@17"));
+        assert!(image(0).contains("vector") && image(0).contains("POSTGRES_DB=search"));
+        assert!(image(1).contains("HEXPIRE") && image(1).contains("Valkey"));
+        assert_eq!(r.images[2].image, "minio/minio:latest");
+        assert!(r.images[2].proposed.is_none());
+        assert!(image(3).contains("PostGIS") && image(3).contains("PostgreSQL 16"));
+        assert!(!serde_json::to_string(&r).unwrap().contains("private-value"));
+    }
+
+    #[test]
+    fn compose_uses_only_literal_images_and_environment_of_the_service() {
+        let dir = project(&[("compose.yaml", r#"services:
+  db:
+    labels:
+      image: ignored
+      POSTGRES_DB: unrelated
+    image: postgres:17
+    build:
+      args:
+        image: pgvector/pgvector:pg17
+  cache:
+    image: redis:7
+  app:
+    image: user:password@registry.invalid/app
+  private:
+    image: ${IMAGE:-private-value}
+  example:
+    image: postgres:17
+    environment: { POSTGRES_DB: app }
+"#)]);
+        let r = init(dir.path(), &[], &[], true).unwrap();
+        assert_eq!(r.images.len(), 5);
+        assert!(r.images[0].unsupported.is_empty());
+        assert_eq!(r.images[0].image, "postgres:17");
+        assert!(r.images[1].replacement.as_deref().unwrap().starts_with("Valkey"));
+        assert!(r.images[1].unsupported.is_empty());
+        assert!(r.images[2].proposed.is_none() && r.images[3].proposed.is_none());
+        assert!(r.images[4].unsupported[0].contains("POSTGRES_DB=app"));
+        let shown = serde_json::to_string(&r).unwrap();
+        assert!(!shown.contains("password") && !shown.contains("private-value"));
+    }
+
+    #[test]
+    fn compose_inline_fields_ignore_commands_and_nested_keys() {
+        let dir = project(&[("compose.yaml", r#"services:
+  db: {image: postgres:17, environment: {POSTGRES_DB: search, POSTGRES_USER: dev}, command: "echo before, image: nats:2, after"}
+  data:
+    image: postgres:17
+    environment: [POSTGRES_DB=analytics, "POSTGRES_PASSWORD=fixture-password-741, POSTGRES_DB=wrong, value"]
+  cache: {image: redis:7, labels: {foo: bar, image: redis-stack:7.4, baz: test}}
+  app: {command: 'echo # test', image: nginx:1.27} # image: nats
+  metrics:
+    environment:
+    - POSTGRES_DB=metrics
+    image: postgres:17
+"#)]);
+        let report = init(dir.path(), &[], &[], true).unwrap();
+        let images: Vec<_> = report.images.iter().map(|d| d.image.as_str()).collect();
+        assert_eq!(images, ["postgres:17", "postgres:17", "redis:7", "nginx:1.27", "postgres:17"]);
+        assert!(report.images[0].unsupported[0].contains("POSTGRES_DB=search"));
+        assert!(report.images[1].unsupported[0].contains("POSTGRES_DB=analytics"));
+        assert!(report.images[2].unsupported.is_empty());
+        assert!(report.images[4].unsupported[0].contains("POSTGRES_DB=metrics"));
+        assert!(!serde_json::to_string(&report).unwrap().contains("fixture-password-741"));
+    }
+
+    #[test]
     fn detect_finds_rust_and_go() {
         let dir = project(&[("Cargo.toml", "[package]\nname = 'x'\n"), ("rust-toolchain.toml", "[toolchain]\nchannel = '1.82.0'\n")]);
         assert_eq!(found(dir.path()), [item("tool", "rust", "1.82.0", "rust-toolchain.toml")]);
@@ -641,6 +738,17 @@ mod tests {
                 item("tool", "go", "1.23.1", ".tool-versions"),
             ]
         );
+    }
+
+    #[test]
+    fn detect_writes_only_redis_majors_the_redis_preset_accepts() {
+        for (image, value) in [("redis:7", "redis@7"), ("redis:8.0.2-alpine", "redis@8"), ("redis-stack:7.2.0-v0", "redis@7"), ("redis:6", "redis"), ("redis:6.2.14", "redis"), ("redis:9", "redis"), ("bitnami/redis:5.0", "redis")] {
+            let dir = project(&[("compose.yaml", &format!("services:\n  cache:\n    image: {image}\n"))]);
+            assert_eq!(found(dir.path()), [item("service", "redis", value, "compose.yaml")], "{image}");
+        }
+        // Other presets keep their major.
+        let dir = project(&[("compose.yaml", "services:\n  db:\n    image: postgres:16\n")]);
+        assert_eq!(found(dir.path()), [item("service", "postgres", "postgres@16", "compose.yaml")]);
     }
 
     #[test]

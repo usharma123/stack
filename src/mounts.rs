@@ -1,17 +1,17 @@
 //! Which mount a file is on, as the kernel says for an open descriptor or a name in one.
 //!
-//! A filesystem's device number tells two filesystems apart, but not a bind mount from the
-//! directory it is mounted on when both are of the same filesystem (Linux): only the kernel's id
-//! of the mount does. Linux gives it through `statx` (5.8; `STATX_MNT_ID_UNIQUE`, an id never
-//! reused within a boot, from 6.8), else through `/proc/self/fdinfo` (3.15). Other platforms
-//! have no bind mounts: every mount there has its own device, and no id is needed (`None`).
+//! A bind mount can share a device number with its parent. Linux gives the mount ID
+//! through `statx` (5.8; `STATX_MNT_ID_UNIQUE`, an id never
+//! reused within a boot, from 6.8), else through `/proc/self/fdinfo` (3.15). On macOS,
+//! members of an APFS volume group can share a device and a virtual filesystem ID.
+//! Data walks compare their real filesystem IDs. Checkout records use Linux mount
+//! namespace evidence only on systems with bind mounts.
 
 use std::ffi::CStr;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 
-/// Whether mounts on this platform can share a device (Linux bind mounts), so that only a mount
-/// id tells them apart.
+/// Whether checkout records need Linux mount namespace and bind-mount evidence.
 pub const BINDS: bool = cfg!(target_os = "linux");
 
 /// The kernel's ids of the mount an object is on: the reusable one, and the one never reused
@@ -22,8 +22,7 @@ pub struct Ids {
     pub unique: Option<u64>,
 }
 
-/// The mount the open `fd` is on: `Ok(None)` where mounts have no ids ([`BINDS`] false), an
-/// error where they do and none can be read.
+/// The mount the open `fd` is on. A failed lookup on Linux or macOS is an error.
 pub fn of(fd: &OwnedFd) -> io::Result<Option<Ids>> {
     imp::ids(fd.as_raw_fd(), c"")
 }
@@ -38,14 +37,16 @@ pub fn at(dir: &OwnedFd, name: &CStr) -> io::Result<Option<Ids>> {
 /// The mount of what `path` resolves to (links followed, as `stat` follows them), from a
 /// descriptor opened on it (Linux `O_PATH`, which needs no permission on the object itself).
 pub fn of_path(path: &std::path::Path) -> io::Result<Option<Ids>> {
-    if !BINDS {
+    if !cfg!(any(target_os = "linux", target_os = "macos")) {
         return Ok(None);
     }
     let path = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()))
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a NUL in a path"))?;
     #[cfg(target_os = "linux")]
     let flags = libc::O_PATH | libc::O_CLOEXEC;
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    let flags = libc::O_EVTONLY | libc::O_CLOEXEC;
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let flags = libc::O_RDONLY | libc::O_CLOEXEC;
     // SAFETY: open with a NUL-terminated path; the descriptor returned is owned here.
     let fd = unsafe { libc::open(path.as_ptr(), flags) };
@@ -135,6 +136,44 @@ mod imp {
     use std::ffi::CStr;
     use std::io;
 
+    #[cfg(target_os = "macos")]
+    pub fn ids(dir: libc::c_int, name: &CStr) -> io::Result<Option<Ids>> {
+        // ATTR_CMN_FSID can return the same virtual id as st_dev for two volumes.
+        // REALFSID returns the two words of fsid_t after the result length.
+        let mut attrs = libc::attrlist {
+            bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+            reserved: 0,
+            commonattr: 0,
+            volattr: 0,
+            dirattr: 0,
+            fileattr: 0,
+            forkattr: libc::ATTR_CMNEXT_REALFSID,
+        };
+        let mut result = [0u32; 3];
+        let size = std::mem::size_of_val(&result);
+        let flags = libc::FSOPT_NOFOLLOW | libc::FSOPT_ATTR_CMN_EXTENDED;
+        let attrs = std::ptr::addr_of_mut!(attrs).cast();
+        let buf = result.as_mut_ptr().cast();
+        // SAFETY: the borrowed descriptor stays open, the optional name is NUL
+        // terminated, and the two writable buffers live through the call.
+        let rc = unsafe {
+            if name.is_empty() {
+                libc::fgetattrlist(dir, attrs, buf, size, flags)
+            } else {
+                libc::getattrlistat(dir, name.as_ptr(), attrs, buf, size, flags.into())
+            }
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if result[0] as usize != size {
+            return Err(io::Error::other("the kernel did not return a complete filesystem id"));
+        }
+        let id = u64::from(result[1]) << 32 | u64::from(result[2]);
+        Ok(Some(Ids { id, unique: None }))
+    }
+
+    #[cfg(not(target_os = "macos"))]
     pub fn ids(_: libc::c_int, _: &CStr) -> io::Result<Option<Ids>> {
         Ok(None)
     }
@@ -147,6 +186,20 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn apfs_volume_group_members_have_distinct_mounts_even_with_one_device_number() {
+        let data = std::path::Path::new("/System/Volumes/Data");
+        if !data.is_dir() {
+            return;
+        }
+        let root: OwnedFd = std::fs::File::open("/").unwrap().into();
+        let volumes: OwnedFd = std::fs::File::open(data.parent().unwrap()).unwrap().into();
+        let volume: OwnedFd = std::fs::File::open(data).unwrap().into();
+        assert_ne!(of(&root).unwrap(), of(&volume).unwrap());
+        assert_eq!(at(&volumes, c"Data").unwrap(), of(&volume).unwrap());
+    }
 
     /// Two directories of one filesystem in one temporary directory are on one mount; a missing
     /// entry is an error, not an answer.
@@ -162,14 +215,13 @@ mod tests {
             assert_eq!(at(&dir, name).unwrap(), own, "{name:?}");
         }
         assert_eq!(of_path(&tmp.path().join("a")).unwrap(), own);
-        assert!(of_path(&tmp.path().join("l")).is_err() || !BINDS, "a dangling link resolves to nothing");
-        if BINDS {
-            assert!(own.is_some(), "Linux tells mounts apart");
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
+            assert!(of_path(&tmp.path().join("l")).is_err(), "a dangling link resolves to nothing");
+            assert!(own.is_some());
             assert!(at(&dir, c"missing").is_err());
-            assert!(namespace().is_some());
         } else {
             assert_eq!(own, None);
-            assert_eq!(namespace(), None);
         }
+        assert_eq!(namespace().is_some(), BINDS);
     }
 }

@@ -14,8 +14,12 @@ differs.
   an [identity probe](identity-probes.md)), are not covered by snapshots, and run in development
   modes: CockroachDB `--insecure`, SpiceDB with a fixed development preshared key and an
   in-memory datastore (its data does not survive a restart). Their arguments, readiness checks
-  and variables may change in any release. NATS's and SpiceDB's readiness checks run `curl`,
-  which must be on `PATH`.
+  and variables may change in any release. NATS's and SpiceDB's readiness checks are an HTTP
+  request Stack makes itself, so they need no `curl`: each passes once Stack has read, within
+  five seconds, a response from the server's health endpoint on loopback with a success status
+  (below 400; a redirect is not followed) and its body to the end, with no proxy used. A
+  response Stack cannot read, such as one with an oversized header or a body it cannot
+  decode, does not pass.
 - **Services of your own** (`run = ...`) are checked for liveness only unless they declare an
   identity probe, and labelled that way.
 - **Platforms.** macOS 13+ and Linux on x64 and arm64; Windows is not supported. Where a
@@ -35,16 +39,22 @@ differs.
 - **Versions are exact.** Every tool and preset service is locked to an exact release
   (`3.13` → `3.13.16`), so a fresh machine installs the same versions after upstream releases
   more. `up`, `exec` and `status` refuse a missing or stale pin, and `exec` refuses to run
-  when a pinned release is not installed rather than use whatever `PATH` holds. Stack keeps
-  what mise last answered about a checkout's environment and uses it only while the mise
-  binary, the environment, the generated configuration and lock and every pinned release's
-  install directory are unchanged; installing, removing or reinstalling a release, a new pin
-  or a mise upgrade asks mise again.
-- **Downloads are checksummed.** On every platform `[lock] platforms` lists, a download must
-  match the checksum in `stack.lock` (and the signer, for packslip tools), or the install fails
-  with `artifact_mismatch`. Not covered: platforms or backends mise cannot lock, npm and Python
-  dependency graphs, and releases already installed. `artifacts = "required"` turns any gap
-  into an error. See [artifact checksums](commands.md#artifact-checksums).
+  when a pinned release is not installed rather than use whatever `PATH` holds. A command's
+  environment is composed afresh each time from `stack.toml`, `stack.lock` and the store
+  entries they name; nothing about it is cached.
+- **Downloads are checksummed.** Every artifact Stack downloads must match the size and
+  SHA-256 in `stack.lock` before a byte of it is unpacked, or the install fails with
+  `artifact_mismatch`; a platform with no recorded build cannot be installed at all. Not
+  covered: `system` and `path:` tools, which name no release, and what a tool downloads itself
+  once it runs (npm or Python packages, for example). `artifacts = "required"` makes a missing
+  build on any listed platform an error at compile time. See [artifact
+  checksums](commands.md#artifact-checksums).
+- **Installed tools are read-only.** Each store entry is sealed before it appears (directories
+  and executables `0o555`, other files `0o444`) and carries a manifest of every file. A command
+  runs only from a sealed entry, and an entry is never changed in place: one found unsealed is
+  refused, and `stack doctor` (for fnox) and an install over an existing entry compare it with
+  its manifest. `stack gc` removes an entry no checkout's lock references once it has gone
+  unused for 14 days.
 - **Conflicts are never silent.** If two layers set the same key differently, `compile` fails
   and lists every conflict. Only `[override.*]` resolves one, and the output says what it
   replaced.
@@ -60,9 +70,11 @@ differs.
   `REDIS_URL`, to be this checkout's server. Other services can add an [identity
   probe](identity-probes.md); without one they are checked for liveness only, and labelled
   that way. The address of a service that fails is replaced with `unverified.stack.invalid`, so
-  an app that falls back to `localhost` fails loudly. `--require` refuses to run instead.
+  an app that falls back to `localhost` fails loudly. `--require` refuses to run instead, as
+  `run` does for the services a task's `services` list requires (every service when it is
+  omitted).
   `stack env` applies the same rules, but only when it runs: a shell or direnv that loaded it
-  keeps those values afterwards. mise's own activation does no verification at all.
+  keeps those values afterwards.
 - **Configuration changes need a fresh start.** A session records a fingerprint of the
   compiled configuration services see (everything but `[tasks]`) and ports. After a change,
   services count as unverified until `stack up` restarts them. Adding or editing a task needs
@@ -88,12 +100,9 @@ the lease is kept and `owner_unknown` says
   [gc](commands.md#gc)). For a deleted
   checkout, `gc` stops what Stack's supervisor recorded for it, each process only while its pid
   and process start time still match the record, and drops the record once they are gone.
-  Services an older Stack started under Pitchfork are never stopped by name by default, because
-  Pitchfork cannot check and stop a process in one step: `gc` drops their record once they are
-  confirmed stopped, and otherwise reports `gc_incomplete` with commands to inspect and stop
-  them. With `--stop-orphans` it stops such a service only when its supervisor id, pid, port and
-  process start time all still match the record; the race that leaves is documented under
-  [stopping orphans](commands.md#stopping-orphans).
+  Services Stack 0.1.23 or earlier started under its retired supervisor are never stopped: that
+  supervisor is not asked, and `gc` reports `gc_incomplete` with commands to inspect and stop
+  them yourself.
 - **Stack stops only what it can show is the checkout's.** A process is the checkout's when
   Stack's supervisor started it and it is still the process recorded (pid, process start time
   and boot), when it is in the process group of a recorded service whose leader is still the
@@ -101,7 +110,9 @@ the lease is kept and `owner_unknown` says
   earlier than its service did. A process Stack cannot show is the checkout's is never
   signalled; if one may still be running, `down` reports `stop_unconfirmed` and no service is
   started and no data restored or reset while it lives. A descendant that left its service's
-  process group and dropped the token from its environment is not found. Each signal is bound
+  process group and dropped the token from its environment is not found. Neither, by `down` or
+  `gc`, is one that left its process group and then runs a macOS system binary (`/bin/sleep`,
+  say), because macOS shows nobody the environment of its own binaries. Each signal is bound
   to the process just checked. On Linux it goes through a pidfd opened before the check, so it
   reaches that process or none; a kernel without pidfds (before 5.3) gets no signal and the
   stop is `stop_unconfirmed`. macOS has no such handle: the check and the signal are separate
@@ -117,8 +128,8 @@ the lease is kept and `owner_unknown` says
   wrapper exits promptly on the first signal), or the grace after a forwarded signal ends, Stack
   kills the command's primary process group while the direct child stays waitable and then sweeps
   visible live processes and thread groups still in that session, whatever secondary process
-  group they moved to, before returning; when a `mise run` task moves to a secondary group, Stack
-  sweeps that group as part of the session and reports whether cleanup was confirmed. Stack never
+  group they moved to, before returning; when a task, or anything it starts, moves to a secondary
+  group, Stack sweeps that group as part of the session and reports whether cleanup was confirmed. Stack never
   sends a numeric group signal to an unpinned secondary process group: on Linux each secondary
   process is signalled individually through a `pidfd` opened before its identity and session
   are rechecked, after verifying `/proc` matches this exact PID namespace (`/proc/self/stat`
@@ -228,9 +239,9 @@ the lease is kept and `owner_unknown` says
   inherits the old inode on a filesystem without creation times.
 - **Data is removed only where Stack recorded it.** `down --purge` and `gc --reclaim-data`
   remove only the data directory `up` recorded, reached with no link followed, as that same
-  directory, its marker naming the checkout, and never across a mount: data that is a mount
-  point or holds one, a bind mount of the same filesystem included, is kept and reported (see
-  [gc](commands.md#gc)).
+  directory, its marker naming the checkout. A mount found during preflight keeps the whole
+  directory. A mount found during deletion stops the walk. Avoid mounting over or moving
+  directories during cleanup. [gc](commands.md#gc) explains what can already be gone.
 - **Secrets go only where granted.** A command receives exactly the fnox secrets it was
   granted. Values never enter `stack.lock`, generated config, session records or logs, and
   are redacted from output captured with `--json` or MCP. Terminal output is not redacted, and
@@ -271,12 +282,12 @@ Stack isolates checkouts from each other's mistakes, not users or processes from
 
 Reporting a vulnerability: see [SECURITY.md](../../SECURITY.md).
 
-## mise configuration
+## Environment
 
-Stack runs mise against its own generated configuration only. Project, parent and global mise
-aliases cannot change what a locked release means, and `stack exec` carries that boundary into
-nested mise commands. Put application variables and tasks in `stack.toml` or a bundle.
-`MISE_*` variables in `[env]` are rejected, and so are `STACK_SESSION` and `STACK_COMMAND_MARK`, which Stack sets itself.
-Running `mise` directly, outside `stack exec`, follows mise's normal rules.
+Stack composes every command's environment itself: the store entries' `bin` directories and the
+variables their tools need, `[env]`, and the services' connection variables. No other tool's
+configuration in the project, a parent directory or your home changes what a locked release
+means. Put application variables and tasks in `stack.toml` or a bundle. `STACK_SESSION` and
+`STACK_COMMAND_MARK` in `[env]` are rejected, since Stack sets them itself.
 
 [All docs](../README.md)

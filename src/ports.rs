@@ -13,6 +13,7 @@ use crate::hash::sha256_hex;
 use crate::state::{read_json, write_json, FileLock};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
+#[cfg(any(test, not(target_os = "macos")))]
 use std::net::TcpListener;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
@@ -53,6 +54,7 @@ struct Registry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(from = "StoredReservation")]
 pub struct Reservation {
     pub port: u16,
     pub project: PathBuf,
@@ -61,6 +63,28 @@ pub struct Reservation {
     /// [`crate::checkout::Recorded`]); absent in reservations an earlier Stack made.
     #[serde(flatten)]
     pub project_at: crate::checkout::Recorded,
+}
+
+// Every inspect reads all reservations. Decode the flat fields directly so
+// serde doesn't build a temporary map of mount evidence for every service.
+#[derive(Deserialize)]
+struct StoredReservation {
+    port: u16,
+    project: PathBuf,
+    service: String,
+    project_device: Option<u64>,
+    project_location: Option<crate::checkout::Location>,
+}
+
+impl From<StoredReservation> for Reservation {
+    fn from(row: StoredReservation) -> Self {
+        Self {
+            port: row.port,
+            project: row.project,
+            service: row.service,
+            project_at: crate::checkout::Recorded { device: row.project_device, location: row.project_location },
+        }
+    }
 }
 
 impl Reservation {
@@ -85,8 +109,21 @@ pub fn holder(port: u16) -> Option<Holder> {
     lsof_holder(port).or_else(|| proc_holder(port))
 }
 
+/// Where `lsof` is installed when `PATH` does not name it: macOS ships it in `/usr/sbin`, which
+/// a non-login or trimmed `PATH` often lacks.
+const LSOF_DIRS: &[&str] = &["/usr/sbin", "/usr/bin", "/sbin", "/bin"];
+
+/// `lsof` on `path` (relative entries against `cwd`), else in the first of `fallback` that has
+/// it; `None` when neither does.
+fn find_lsof(path: Option<&std::ffi::OsStr>, cwd: &std::path::Path, fallback: &[&str]) -> Option<std::path::PathBuf> {
+    path.and_then(|p| crate::setup::find_executable(p, cwd, "lsof"))
+        .or_else(|| crate::setup::find_executable(&std::env::join_paths(fallback).ok()?, cwd, "lsof"))
+}
+
 fn lsof_holder(port: u16) -> Option<Holder> {
-    let mut command = std::process::Command::new("lsof");
+    let cwd = std::env::current_dir().unwrap_or_else(|_| "/".into());
+    let lsof = find_lsof(std::env::var_os("PATH").as_deref(), &cwd, LSOF_DIRS)?;
+    let mut command = std::process::Command::new(lsof);
     command.args(["-nP", "-Fpc", &format!("-iTCP:{port}"), "-sTCP:LISTEN"]);
     let out = crate::process::capture(&mut command, std::time::Duration::from_secs(3), 64 * 1024).ok()?;
     if out.timed_out {
@@ -172,82 +209,88 @@ fn assign_outside(
     ephemeral: &RangeInclusive<u16>,
 ) -> Result<IndexMap<String, u16>> {
     let (file, lock) = paths(state);
-    let _guard = FileLock::acquire(&lock)?;
-    let mut reg: Registry = read_json(&file)?;
-    let before = reserved(&reg);
-
-    // Only checkouts shown to be gone: one merely out of reach (its volume not mounted, a
-    // lookup refused) keeps its ports for when it is back.
-    reg.reservations.retain(|r| !r.checkout_gone());
-    // A command run in this checkout adopts the path's records (see
-    // [`crate::checkout::Recorded`]), keeping what they knew of its mount where nothing can be
-    // learned now, even for reservations given up below.
-    let previous_at = reg.reservations.iter().find(|r| r.project == project && r.project_at.location.is_some()).map(|r| r.project_at.clone()).unwrap_or_default();
-    let at = crate::checkout::Recorded::adopted(project, &previous_at);
-    // Never chosen for a service: the ports this checkout gives up when reassigning, and those
-    // any of its services pins (a pin later in `requests` is not reserved yet).
-    let pins: Vec<u16> = requests.iter().filter_map(|q| q.fixed).collect();
-    let mut excluded = pins.clone();
-    if reassign {
-        excluded.extend(reg.reservations.iter().filter(|r| r.project == project).map(|r| r.port));
-    }
-    // Of this checkout's reservations, only those of services it still requests are kept (none
-    // when reassigning), and of those not one on a port another of its services now pins: a pin
-    // configured after Stack gave that port to a service of the same checkout takes it, and that
-    // service is assigned another (a pinned port is excluded from what it is chosen from).
-    reg.reservations.retain(|r| {
-        let wanted = requests.iter().find(|q| q.service == r.service);
-        r.project != project
-            || (!reassign && wanted.is_some_and(|q| !pins.contains(&r.port) || q.fixed == Some(r.port)))
-    });
-
-    let mut out = IndexMap::new();
-    for req in requests {
-        let mine = |r: &Reservation| r.project == project && r.service == req.service;
-        let port = if let Some(port) = req.fixed {
-            if let Some(other) = reg.reservations.iter().find(|r| r.port == port && !mine(r)) {
-                return Err(StackError::new(
-                    "port_conflict",
-                    format!(
-                        "service '{}' pins port {port}, already reserved for '{}' in {}",
-                        req.service,
-                        other.service,
-                        other.project.display()
-                    ),
-                )
-                .hint("pick another port in [override.services], or remove the pin to let stack assign one"));
-            }
-            port
-        } else if let Some(existing) = reg.reservations.iter().find(|r| mine(r) && !ephemeral.contains(&r.port)) {
-            existing.port
-        } else {
-            find_free(&reg, project, &req.service, ephemeral, &excluded)?
-        };
-        let project_at = match reg.reservations.iter().find(|r| mine(r)) {
-            Some(previous) => at.clone().or_kept(&previous.project_at),
-            None => at.clone(),
-        };
-        reg.reservations.retain(|r| !mine(r));
-        reg.reservations.push(Reservation { port, project: project.to_path_buf(), service: req.service.clone(), project_at });
-        out.insert(req.service.clone(), port);
-    }
-
-    // Every command of every checkout comes through here, nearly always to be given the ports
-    // it already has: the registry is written (and synced) only when what it reserves changed.
-    // The order of its entries, which the loop above changes, means nothing. A registry that
-    // does not exist yet is still created, as it always was.
-    if reserved(&reg) != before || !file.exists() {
-        write_json(&file, &reg)?;
-    }
-    Ok(out)
+    crate::state::update_registry(&file, &lock, |reg: &mut Registry| {
+        let (ports, changed) = reg.assign(project, requests, reassign, ephemeral)?;
+        Ok((ports, changed || !file.exists()))
+    })
 }
 
-/// What a registry reserves, whatever the order of its entries.
-fn reserved(reg: &Registry) -> Vec<(PathBuf, String, u16, crate::checkout::Recorded)> {
-    let mut all: Vec<(PathBuf, String, u16, crate::checkout::Recorded)> =
-        reg.reservations.iter().map(|r| (r.project.clone(), r.service.clone(), r.port, r.project_at.clone())).collect();
-    all.sort_unstable_by(|a, b| (&a.0, &a.1, a.2).cmp(&(&b.0, &b.1, b.2)));
-    all
+impl Registry {
+    fn assign(
+        &mut self,
+        project: &Path,
+        requests: &[Request],
+        reassign: bool,
+        ephemeral: &RangeInclusive<u16>,
+    ) -> Result<(IndexMap<String, u16>, bool)> {
+        let before = self.reservations.len();
+        // Only checkouts shown to be gone: one merely out of reach (its volume not mounted, a
+        // lookup refused) keeps its ports for when it is back.
+        let mut present = crate::checkout::Present::default();
+        self.reservations.retain(|r| present.keep(&r.project, &r.project_at));
+        // A command run in this checkout adopts the path's records (see
+        // [`crate::checkout::Recorded`]), keeping what they knew of its mount where nothing can be
+        // learned now, even for reservations given up below.
+        let previous_at = self.reservations.iter().find(|r| r.project == project && r.project_at.location.is_some()).map(|r| r.project_at.clone()).unwrap_or_default();
+        let at = crate::checkout::Recorded::adopted(project, &previous_at);
+        // Never chosen for a service: the ports this checkout gives up when reassigning, and those
+        // any of its services pins (a pin later in `requests` is not reserved yet).
+        let pins: Vec<u16> = requests.iter().filter_map(|q| q.fixed).collect();
+        let mut excluded = pins.clone();
+        if reassign {
+            excluded.extend(self.reservations.iter().filter(|r| r.project == project).map(|r| r.port));
+        }
+        // One record per requested service. A new pin takes precedence over a port
+        // Stack once assigned to another service, regardless of declaration order.
+        let mut kept = std::collections::HashSet::new();
+        self.reservations.retain(|r| {
+            if r.project != project {
+                return true;
+            }
+            let Some(req) = requests.iter().find(|q| q.service == r.service) else {
+                return false;
+            };
+            let keep = req.fixed == Some(r.port) || (!reassign && !pins.contains(&r.port));
+            keep && kept.insert(&req.service)
+        });
+
+        let mut changed = self.reservations.len() != before;
+        let mut out = IndexMap::with_capacity(requests.len());
+        for req in requests {
+            let mine = |r: &Reservation| r.project == project && r.service == req.service;
+            let port = if let Some(port) = req.fixed {
+                if let Some(other) = self.reservations.iter().find(|r| r.port == port && !mine(r)) {
+                    return Err(StackError::new(
+                        "port_conflict",
+                        format!(
+                            "service '{}' pins port {port}, already reserved for '{}' in {}",
+                            req.service,
+                            other.service,
+                            other.project.display()
+                        ),
+                    )
+                    .hint("pick another port in [override.services], or remove the pin to let stack assign one"));
+                }
+                port
+            } else if let Some(existing) = self.reservations.iter().find(|r| mine(r) && !ephemeral.contains(&r.port)) {
+                existing.port
+            } else {
+                find_free(self, project, &req.service, ephemeral, &excluded)?
+            };
+            if let Some(previous) = self.reservations.iter_mut().find(|r| mine(r)) {
+                let project_at = at.clone().or_kept(&previous.project_at);
+                changed |= previous.port != port || previous.project_at != project_at;
+                previous.port = port;
+                previous.project_at = project_at;
+            } else {
+                self.reservations.push(Reservation { port, project: project.to_path_buf(), service: req.service.clone(), project_at: at.clone() });
+                changed = true;
+            }
+            out.insert(req.service.clone(), port);
+        }
+
+        Ok((out, changed))
+    }
 }
 
 /// Give `services` of `project` new ports (after another program took theirs), keeping its
@@ -368,6 +411,24 @@ pub fn rekey(state: &Path, old: &Path, new: &Path) -> Result<(usize, usize)> {
     Ok((moved, replaced))
 }
 
+// On macOS TcpListener enables SO_REUSEADDR, so its loopback bind can
+// succeed even while another process is listening on 0.0.0.0 at this port.
+#[cfg(target_os = "macos")]
+fn can_listen(port: u16) -> bool {
+    use rustix::io::{fcntl_setfd, FdFlags};
+    use rustix::net::{bind, listen, socket, AddressFamily, SocketType};
+    use std::net::{Ipv4Addr, SocketAddrV4};
+    let Ok(fd) = socket(AddressFamily::INET, SocketType::STREAM, None) else { return false };
+    fcntl_setfd(&fd, FdFlags::CLOEXEC).is_ok()
+        && bind(&fd, &SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)).is_ok()
+        && listen(&fd, 1).is_ok()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn can_listen(port: u16) -> bool {
+    TcpListener::bind(("127.0.0.1", port)).is_ok()
+}
+
 /// A free port for `service` of `project`: in Stack's range, outside `ephemeral`, reserved by
 /// no one, not in `excluded`, and one nothing listens on now.
 fn find_free(reg: &Registry, project: &Path, service: &str, ephemeral: &RangeInclusive<u16>, excluded: &[u16]) -> Result<u16> {
@@ -380,7 +441,7 @@ fn find_free(reg: &Registry, project: &Path, service: &str, ephemeral: &RangeInc
         if ephemeral.contains(&port) || excluded.contains(&port) || reg.reservations.iter().any(|r| r.port == port) {
             continue;
         }
-        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+        if can_listen(port) {
             return Ok(port);
         }
     }
@@ -391,8 +452,61 @@ fn find_free(reg: &Registry, project: &Path, service: &str, ephemeral: &RangeInc
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_wildcard_listener_already_owns_the_loopback_port() {
+        let listening = TcpListener::bind(("0.0.0.0", 0)).unwrap();
+        assert!(!can_listen(listening.local_addr().unwrap().port()));
+    }
+
     fn requests(services: &[(&str, Option<u16>)]) -> Vec<Request> {
         services.iter().map(|(s, fixed)| Request { service: s.to_string(), fixed: *fixed }).collect()
+    }
+
+    #[test]
+    fn reservation_reads_preserve_legacy_and_current_checkout_evidence() {
+        let mut row = serde_json::json!({"port": 24680, "project": "/w", "service": "api"});
+        let mut r: Reservation = serde_json::from_value(row.clone()).unwrap();
+        assert_eq!(r.project_at, crate::checkout::Recorded::default());
+        row["project_device"] = 29.into();
+        r = serde_json::from_value(row.clone()).unwrap();
+        assert_eq!(r.project_at.device, Some(29));
+        row["project_location"] = serde_json::json!({
+            "mount_root": "/", "root": [29, 1], "root_born": "12.34",
+            "mount": {"id": 87, "boot": "b", "namespace": 8, "unique": 500}
+        });
+        r = serde_json::from_value(row.clone()).unwrap();
+        assert_eq!(serde_json::to_value(r).unwrap(), row);
+        row["project_location"]["root"] = false.into();
+        assert!(serde_json::from_value::<Reservation>(row).is_err());
+    }
+
+    #[test]
+    fn unchanged_checkouts_can_plan_together_but_changes_require_exclusive_access() {
+        use crate::state::SharedLock;
+        use std::time::{Duration, Instant};
+        let state = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let (state, project) = (state.path(), project.path());
+        let services = requests(&[("web", None), ("db", None)]);
+        let ports = assign(state, project, &services, false).unwrap();
+        let names = ["web".to_string()];
+        let tokens = crate::identity::assign(state, project, &names).unwrap();
+
+        let _ports = SharedLock::shared(&paths(state).1).unwrap();
+        let _identities = SharedLock::shared(&state.join("identities.lock")).unwrap();
+        let _deadline = crate::process::deadline_scope(Some(Instant::now() + Duration::from_millis(500)));
+        let reversed = requests(&[("db", None), ("web", None)]);
+        let reused = assign(state, project, &reversed, false).unwrap();
+        assert_eq!(reused, ports);
+        assert_eq!(reused.keys().map(String::as_str).collect::<Vec<_>>(), ["db", "web"]);
+        assert_eq!(crate::identity::assign(state, project, &names).unwrap(), tokens);
+
+        let _expired = crate::process::deadline_scope(Some(Instant::now()));
+        assert_eq!(assign(state, project, &services, true).unwrap_err().code, "lock_busy");
+        assert_eq!(assign(state, project, &services[..1], false).unwrap_err().code, "lock_busy");
+        assert_eq!(crate::identity::assign(state, project, &[]).unwrap_err().code, "lock_busy");
+        assert_eq!(lookup(state, project).unwrap(), ports);
+        assert_eq!(crate::identity::lookup(state, project).unwrap(), tokens);
     }
 
     #[test]
@@ -557,6 +671,29 @@ mod tests {
         for bad in ["", "32768", "60999 32768", "x 1", "1 70000"] {
             assert_eq!(parse_port_range(bad), None, "{bad:?}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lsof_is_found_in_its_standard_locations_when_path_lacks_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let on_path = tempfile::tempdir().unwrap();
+        let standard = tempfile::tempdir().unwrap();
+        let empty = tempfile::tempdir().unwrap();
+        for dir in [on_path.path(), standard.path()] {
+            let exe = dir.join("lsof");
+            std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let fallback = [empty.path().to_str().unwrap(), standard.path().to_str().unwrap()];
+        let cwd = std::path::Path::new("/");
+        // Not on PATH (or no PATH at all): the first standard location that has it.
+        assert_eq!(find_lsof(Some(empty.path().as_os_str()), cwd, &fallback), Some(standard.path().join("lsof")));
+        assert_eq!(find_lsof(None, cwd, &fallback), Some(standard.path().join("lsof")));
+        // On PATH: PATH wins.
+        assert_eq!(find_lsof(Some(on_path.path().as_os_str()), cwd, &fallback), Some(on_path.path().join("lsof")));
+        // Nowhere: no holder lookup.
+        assert_eq!(find_lsof(None, cwd, &[empty.path().to_str().unwrap()]), None);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 """The two arms: build a trial workspace, drive it from the harness, and tear it down.
 
 Nothing in this module is copied into an agent's workspace except the existing arm's
-`existing/dev.py` and the fixture files.
+`existing/dev.py` and the fixture files. The existing arm's own setup is `existing/arm.py`.
 """
 import hashlib
 import json
@@ -14,16 +14,17 @@ import socket
 import subprocess
 import sys
 import time
-import uuid
+from urllib.parse import urlsplit
+
+from existing import arm as existing_arm
 
 HERE = Path(__file__).resolve().parent
-TASKS = {task['id']: task for task in json.loads((HERE / 'tasks.json').read_text())['tasks']}
+TASKS = {task['id']: task for task in json.loads((HERE / 'tasks.json').read_text(encoding='utf-8'))['tasks']}
 ARMS = ('stack', 'existing')
 
-PINS = {'python': '3.13.16', 'uv': '0.12.23', 'node': '22.23.3', 'postgres': '17.11', 'redis': '7.4.7'}
-# The mise backends Stack 0.1.22's postgres and redis presets lock these versions to
-# (provider_lock in stack.lock). The existing arm installs the same artifacts directly.
-NATIVE_BACKENDS = {'postgres': 'conda:postgresql', 'redis': 'conda:redis-server'}
+# Stack's pins. The postgres and redis presets run the releases Stack publishes in
+# usharma123/stack-binaries: PostgreSQL 17.12 and, for redis, Valkey 8.1.12.
+PINS = {'python': '3.13.16', 'uv': '0.12.23', 'node': '22.23.3', 'postgres': '17.12', 'redis': '8.1.12'}
 
 PROJECTS = {
     'ledger': {'tools': ['python', 'uv'], 'services': ['postgres', 'redis'], 'app': 'api',
@@ -35,55 +36,88 @@ PROJECTS = {
 }
 
 # Files the grader always takes from the benchmark, never from a submission.
-PROTECTED = {'stack.toml', 'stack.lock', 'mise.toml', 'mise.lock', 'dev.py', '.dev.json', 'seed.py', 'smoke.py',
-             'smoke.mjs', 'products.json', 'README.md', '.gitignore'}
+PROTECTED = {'stack.toml', 'stack.lock', 'seed.py', 'smoke.py', 'smoke.mjs', 'products.json', 'README.md',
+             '.gitignore'} | existing_arm.PROTECTED
 # Grader-only data copied into each grading workspace, by declared name. Nothing else under
 # `hidden/` is copied: an interpreter cache or editor file there is not benchmark data.
 HIDDEN_ROOT = HERE / 'hidden'
 HIDDEN = {'ledger': ['seed.py'], 'catalog': ['products.json'], 'slug': []}
 RUNTIME_DIRS = {'.git', '.stack', '.dev', '.venv', '.config', 'node_modules', '__pycache__'}
 PRIVATE_NAMES = {'.env', '.claude', '.codex', '.ssh', '.aws', '.npmrc', '.netrc'}
-GITIGNORE = '.stack/\n.dev/\n.venv/\n.config/mise/\nnode_modules/\n__pycache__/\n'
+GITIGNORE = '.stack/\n.dev/\n.venv/\nnode_modules/\n__pycache__/\n'
 
 
 def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def isolated_env(root, cache=None, locale=None, bin_dir=None):
-    """Every Stack, mise, Pitchfork, XDG, uv and npm store under `root`; HOME is kept.
+def writable_rmtree(path):
+    """Remove a private runtime. Never change files shared with a cache or follow links."""
+    path = Path(path)
+    if path.is_symlink():
+        path.unlink()
+        return
+    if not path.exists():
+        return
+    for _, _, _, fd in os.fwalk(path, follow_symlinks=False):
+        if (os.fstat(fd).st_mode & 0o700) != 0o700:
+            os.fchmod(fd, 0o700)
+    shutil.rmtree(path)
 
-    `cache` shares only download and install stores between trials (a warm cache).
+
+def isolated_env(root, cache=None, locale=None, bin_dir=None):
+    """Every Stack, XDG, uv and npm store under `root`, and the existing arm's own; HOME is kept.
+
+    `cache` shares only download and install stores between trials (a warm cache): Stack's
+    machine-wide tool store (`$STACK_DATA_DIR`), uv's cache and the existing arm's stores.
     Inherited locale, PostgreSQL client settings and service URLs are dropped so both
     arms see exactly the locale the plan names.
     """
-    dropped = ('STACK_', 'MISE_', '__MISE', 'PITCHFORK_', 'XDG_', 'UV_', 'FNOX_', 'npm_config_', 'NPM_CONFIG_',
-               'PG', 'LC_', 'VIRTUAL_ENV', 'CONDA_', 'PYTHON')
+    dropped = ('STACK_', 'XDG_', 'UV_', 'FNOX_', 'npm_config_', 'NPM_CONFIG_',
+               'PG', 'LC_', 'VIRTUAL_ENV', 'CONDA_', 'PYTHON', 'GIT_') + existing_arm.ENV_PREFIXES
     env = {key: value for key, value in os.environ.items()
            if not key.startswith(dropped) and key not in {'LANG', 'LANGUAGE', 'DATABASE_URL', 'REDIS_URL', 'API_URL', 'WEB_URL'}}
     paths = {'STACK_STATE_DIR': 'stack/state', 'STACK_DATA_DIR': 'stack/data', 'STACK_CACHE_DIR': 'stack/cache',
-             'MISE_DATA_DIR': 'mise/data', 'MISE_CACHE_DIR': 'mise/cache', 'MISE_STATE_DIR': 'mise/state',
-             'MISE_CONFIG_DIR': 'mise/config', 'MISE_GLOBAL_CONFIG_FILE': 'mise/config/config.toml',
-             'MISE_SYSTEM_CONFIG_FILE': 'mise/config/system.toml', 'PITCHFORK_CONFIG_DIR': 'pf/config',
-             'PITCHFORK_STATE_DIR': 'pf/state', 'PITCHFORK_LOGS_DIR': 'pf/logs', 'XDG_CONFIG_HOME': 'xdg/config',
+             'XDG_CONFIG_HOME': 'xdg/config',
              'XDG_DATA_HOME': 'xdg/data', 'XDG_CACHE_HOME': 'xdg/cache', 'XDG_STATE_HOME': 'xdg/state',
              'UV_CACHE_DIR': 'uv/cache', 'npm_config_cache': 'npm/cache', 'npm_config_userconfig': 'npm/npmrc',
              'npm_config_globalconfig': 'npm/global-npmrc', 'npm_config_prefix': 'npm/prefix'}
     env.update({key: str(root / value) for key, value in paths.items()})
+    env.update(existing_arm.isolated_env(root, cache))
     if cache:
-        env.update(MISE_DATA_DIR=str(cache / 'mise-data'), MISE_CACHE_DIR=str(cache / 'mise-cache'), UV_CACHE_DIR=str(cache / 'uv'))
+        env.update(STACK_DATA_DIR=str(cache / 'stack-data'), UV_CACHE_DIR=str(cache / 'uv'))
     env.update(locale or {})
-    env.update(MISE_YES='1', CI='1', NO_COLOR='1', GIT_CONFIG_NOSYSTEM='1')
+    env.update(CI='1', NO_COLOR='1', GIT_CONFIG_NOSYSTEM='1')
     if bin_dir:
         env['PATH'] = f'{bin_dir}{os.pathsep}{env.get("PATH", "")}'
     return env
+
+
+def preset_toml(name):
+    # The redis preset takes a protocol major. Check the actual Valkey release in the lock.
+    version = '8' if name == 'redis' else PINS[name]
+    return f'[services.{name}]\npreset = "{name}"\nversion = "{version}"\n'
+
+
+class ServicePinMismatch(ValueError):
+    """The resolved server differs from the one named in the comparison."""
+
+
+def check_service_pins(workspace, services):
+    if not services:
+        return
+    lock = read_lock(workspace) or {}
+    versions = {row['name']: row.get('resolved') for row in lock.get('service', [])}
+    for name in services:
+        if versions.get(name) != PINS[name]:
+            raise ServicePinMismatch(f'{name}: expected {PINS[name]}, stack.lock resolved {versions.get(name)}')
 
 
 def stack_toml(project):
     spec = PROJECTS[project]
     lines = ['[tools]'] + [f'{tool} = "{PINS[tool]}"' for tool in spec['tools']]
     for service in spec['services']:
-        lines += ['', f'[services.{service}]', f'preset = "{service}"', f'version = "{PINS[service]}"']
+        lines += ['', preset_toml(service).rstrip()]
     name = spec['app']
     if name:
         variable = f'{name.upper()}_PORT'
@@ -94,13 +128,6 @@ def stack_toml(project):
                   'watch = [' + ', '.join(f'"{path}"' for path in spec['watch']) + ']',
                   '', f'[services.{name}.identity]', f"command = '''{probe}'''"]
     lines += ['', '[tasks.test]', f'run = "{" ".join(spec["smoke"])}"']
-    return '\n'.join(lines) + '\n'
-
-
-def mise_toml(project):
-    spec = PROJECTS[project]
-    lines = ['[tools]'] + [f'{tool} = "{PINS[tool]}"' for tool in spec['tools']]
-    lines += [f'"{NATIVE_BACKENDS[service]}" = "{PINS[service]}"' for service in spec['services']]
     return '\n'.join(lines) + '\n'
 
 
@@ -124,18 +151,7 @@ def readme(project, arm):
         if spec['app']:
             body += ['- `stack down` stops everything. The data is kept.']
     else:
-        body = ['Tools are pinned in `mise.toml`. `dev.py` runs the services natively; `python3 dev.py` lists its commands.', '',
-                '- `python3 dev.py setup` installs the pinned tools and dependencies.']
-        if spec['app']:
-            body += ['- `python3 dev.py up` starts ' + ', '.join(spec['services'] + [spec['app']]) + '.']
-            if project == 'ledger':
-                body += ['  Before serving, it loads the existing data (`seed.py`) and runs `migrate.py`.']
-            body += ['- After you change the app, run `python3 dev.py down` and `python3 dev.py up` again.',
-                     '- `python3 dev.py status` shows endpoints and process IDs; logs are in `.dev/`.']
-        body += ['- `python3 dev.py test` runs the existing smoke test.',
-                 '- `python3 dev.py exec <command>` runs any command with the pinned tools' + (' and the service URLs.' if spec['app'] else '.')]
-        if spec['app']:
-            body += ['- `python3 dev.py down` stops everything. The data is kept.']
+        body = existing_arm.readme_body(project, spec)
     variables = {'ledger': '`DATABASE_URL`, `REDIS_URL`, `API_URL`', 'catalog': '`WEB_URL`'}.get(project)
     if variables:
         body += ['', f'The app and tests read {variables} from the environment. The smoke test is `{smoke}`.']
@@ -176,20 +192,17 @@ def prepare(task_id, arm, root, binary, env):
         for attempt in range(3):
             compiled = run_quiet([str(binary), '--json', '-C', str(workspace), 'compile'], workspace, env)
             attempts.append({'exit_code': compiled.returncode, 'stdout': compiled.stdout[-2000:], 'stderr': compiled.stderr[-2000:]})
-            # Preparation is harness work: network blips and a cold mise missing Stack's 10 s
-            # `mise version` deadline are retried, and every attempt is kept as evidence.
+            # Preparation is harness work: network blips while Stack resolves and locks the
+            # pins are retried, and every attempt is kept as evidence.
             if compiled.returncode == 0:
                 break
             time.sleep(5 * (attempt + 1))
         (root / 'prepare-compile.json').write_text(json.dumps(attempts, indent=2))
         if compiled.returncode:
             raise RuntimeError(f'stack compile failed while preparing: {compiled.stdout[-2000:]} {compiled.stderr[-2000:]}')
-        # A fresh clone has stack.toml and stack.lock but not the generated provider config.
-        shutil.rmtree(workspace / '.config')
+        check_service_pins(workspace, PROJECTS[project]['services'])
     else:
-        (workspace / 'mise.toml').write_text(mise_toml(project))
-        shutil.copy2(HERE / 'existing' / 'dev.py', workspace / 'dev.py')
-        (workspace / '.dev.json').write_text(json.dumps({'project': project, 'identity': uuid.uuid4().hex}))
+        existing_arm.prepare(project, PROJECTS[project], PINS, workspace)
     git = ['git', '-c', 'user.name=bench', '-c', 'user.email=bench@example.invalid', '-c', 'core.hooksPath=/dev/null',
            '-c', 'init.defaultBranch=main', '-c', 'commit.gpgsign=false']
     for argv in [[*git, 'init', '-q'], [*git, 'add', '-A'], [*git, 'commit', '-q', '-m', 'Starting point']]:
@@ -199,15 +212,30 @@ def prepare(task_id, arm, root, binary, env):
     return workspace
 
 
-def lock_backends(workspace):
-    """Backends Stack actually locked for its services, to keep the native arm matched."""
+def read_lock(workspace):
     import tomllib
     path = workspace / 'stack.lock'
-    if not path.exists():
+    return tomllib.loads(path.read_text()) if path.exists() else None
+
+
+def lock_sources(workspace):
+    """Where a version 4 stack.lock downloads each tool and service from: per name, every
+    target's artifacts as platform, URL host and path, and sha256. Empty for any other version."""
+    lock = read_lock(workspace) or {}
+    if lock.get('version') != 4:
         return {}
-    tools = tomllib.loads(path.read_text()).get('provider_lock', {}).get('tools', {})
-    return {name: [entry.get('backend') for entry in entries] for name, entries in tools.items()
-            if name in NATIVE_BACKENDS}
+    sources = {}
+    for kind in ['tool', 'service']:
+        for row in lock.get(kind, []):
+            artifacts = []
+            for target in row.get('target', []):
+                for artifact in target.get('artifact', []):
+                    url = urlsplit(artifact.get('url', ''))
+                    artifacts.append({'platform': target.get('platform'), 'host': url.hostname, 'path': url.path,
+                                      'sha256': artifact.get('sha256')})
+            if artifacts:
+                sources.setdefault(kind + 's', {})[row.get('name')] = artifacts
+    return sources
 
 
 def tree_files(directory):
@@ -298,12 +326,7 @@ def commands(arm, project, binary, verifier_argv=None):
         if verifier_argv:
             steps['verify'] = [str(binary), 'exec', *require, '--', *verifier_argv]
     else:
-        dev = [sys.executable, 'dev.py']
-        steps = {'setup': [dev + ['setup']], 'up': [dev + ['up']] if spec['app'] else [],
-                 'smoke_exec': dev + ['exec', *spec['smoke']], 'smoke_task_loop': dev + ['test'],
-                 'down': dev + ['down']}
-        if verifier_argv:
-            steps['verify'] = dev + ['exec', *verifier_argv]
+        steps = existing_arm.commands(spec, verifier_argv)
     return steps
 
 
@@ -504,29 +527,38 @@ def residue(arm, workspace, root, seen):
     return {**live(observed), 'owned_processes': owned_processes(root)}
 
 
-SUPERVISOR = ('pitchfork supervisor run', 'pitchfork log-sink')
-
-
 def left_services(residue):
-    """Split what is still running into project services and Pitchfork's own processes.
+    """Whether anything is still running: a recorded PID or port, or any owned process.
 
-    Stack keeps the supervisor (and, for a while, log sinks) after `stack down` by design;
-    it is shared infrastructure, so an agent that ran `down` has not left services running.
+    Stack's supervisor exits with the checkout's `stack down`, so a supervisor still running
+    counts like any other leftover.
     """
-    infrastructure = [p for p in residue.get('owned_processes', []) if any(marker in p['command'] for marker in SUPERVISOR)]
-    services = [p for p in residue.get('owned_processes', []) if p not in infrastructure]
-    return {'services': bool(residue.get('pids') or residue.get('ports') or services),
-            'service_processes': services, 'supervisor_processes': infrastructure}
+    return bool(residue.get('pids') or residue.get('ports') or residue.get('owned_processes'))
+
+
+def stack_service_data(root):
+    """Stack's preset service data: `$STACK_STATE_DIR/data`."""
+    return root / 'stack/state/data'
+
+
+def stack_tool_installs(root):
+    """Stack's tool installs: its store at `$STACK_DATA_DIR/store`."""
+    return root / 'stack/data/store'
+
+
+def kilobytes(path):
+    if not path.exists():
+        return 0
+    out = subprocess.run(['du', '-sk', str(path)], capture_output=True, text=True).stdout.split()
+    return int(out[0]) if out else None
 
 
 def disk_usage(root, arm, workspace):
-    def kilobytes(path):
-        if not path.exists():
-            return 0
-        out = subprocess.run(['du', '-sk', str(path)], capture_output=True, text=True).stdout.split()
-        return int(out[0]) if out else None
-    data = root / 'mise/state/daemons' if arm == 'stack' else workspace / '.dev'
-    usage = {'runtime_root_kb': kilobytes(root), 'service_data_kb': kilobytes(data), 'tool_installs_kb': kilobytes(root / 'mise/data')}
+    if arm == 'stack':
+        data, installs = stack_service_data(root), stack_tool_installs(root)
+    else:
+        data, installs = existing_arm.disk_paths(root, workspace)
+    usage = {'runtime_root_kb': kilobytes(root), 'service_data_kb': kilobytes(data), 'tool_installs_kb': kilobytes(installs)}
     ports = root / 'stack/state/ports.json'
     if ports.exists():
         try:
@@ -560,12 +592,11 @@ def reclaim(processes, root):
     return result
 
 
-GLOBAL_ROOTS = ['.config/mise', '.config/pitchfork', '.local/state/pitchfork', '.local/state/stack',
-                '.local/share/stack', '.cache/stack', '.config/stack']
+GLOBAL_ROOTS = ['.local/state/stack', '.local/share/stack', '.cache/stack', '.config/stack'] + existing_arm.GLOBAL_ROOTS
 
 
 def globals_snapshot():
-    """Hashes of the user's own Stack, mise and Pitchfork config/state, and install listings.
+    """Hashes of the user's own Stack and existing-arm config/state, and install listings.
 
     Other programs on the host may legitimately change these; a difference is reported
     with its paths and must be inspected, not assumed to be the benchmark's.
@@ -579,7 +610,7 @@ def globals_snapshot():
             for path in sorted(base.rglob('*')):
                 if path.is_file() and path.stat().st_size < 50_000_000:
                     rows[str(path.relative_to(home))] = digest(path)
-    for suffix in ['.local/share/mise/installs', '.local/state/mise']:
+    for suffix in existing_arm.GLOBAL_LISTINGS:
         base = home / suffix
         if base.is_dir():
             rows[suffix + '/*'] = sorted(path.name for path in base.iterdir())

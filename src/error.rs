@@ -54,8 +54,24 @@ impl StackError {
         self.info().is_some_and(|i| i.retryable)
     }
 
+    /// Automatic recovery is possible only if every conflicting port was
+    /// assigned by Stack. A compile-time reservation conflict has no movable rows.
+    pub(crate) fn movable_ports(&self) -> Option<Vec<String>> {
+        let mut names = Vec::new();
+        for detail in self.details.iter().filter(|d| d.get("port").is_some()) {
+            if detail.get("pinned")?.as_bool()? {
+                return None;
+            }
+            names.push(detail.get("service")?.as_str()?.to_owned());
+        }
+        (!names.is_empty()).then_some(names)
+    }
+
     /// The registry's next steps for this code, as commands and MCP tool calls naming `dir`.
     pub fn next(&self, dir: Option<&Path>) -> Vec<serde_json::Value> {
+        if self.code == "port_conflict" && self.movable_ports().is_none() {
+            return Vec::new();
+        }
         self.info().map(|i| i.next.iter().map(|n| n.render(dir)).collect()).unwrap_or_default()
     }
 }
@@ -193,6 +209,14 @@ pub fn io_error(context: impl fmt::Display, err: std::io::Error) -> StackError {
     StackError::new("io", format!("{context}: {err}"))
 }
 
+/// Every `usage` error says where to look, even one raised without a hint of its own.
+pub fn with_usage_hint(e: StackError, help: &str) -> StackError {
+    if e.code == "usage" && e.hint.is_none() {
+        return e.hint(help.to_string());
+    }
+    e
+}
+
 // ---- registry ------------------------------------------------------------------------------
 
 /// One error code: what it means, what to do about it, and whether retrying can help.
@@ -253,9 +277,8 @@ const COMPILE: Next = Next::op("compile");
 const INSPECT: Next = Next::op("inspect");
 const INSTALL: Next = Next::op("install");
 const DOCTOR: Next = Next::op("doctor");
-const SETUP: Next = Next { op: "setup", flags: &[], args: &[], tool: false };
 const COMPILE_UPDATE: Next = Next { op: "compile", flags: &["--update"], args: &[("update", true)], tool: true };
-const REASSIGN_PORTS: Next = Next { op: "compile", flags: &["--reassign-ports"], args: &[("reassign_ports", true)], tool: true };
+const REASSIGN_PORTS: Next = Next { op: "up", flags: &["--reassign-ports"], args: &[("reassign_ports", true)], tool: true };
 
 macro_rules! codes {
     ($($code:literal, $retry:literal, [$($next:expr),*], $meaning:literal, $hint:literal;)*) => {
@@ -269,8 +292,6 @@ macro_rules! codes {
 codes! {
     "agent_command_failed", true, [], "The command that loads or unloads the gc agent failed; the unit file is in place.",
         "Run the command the message shows yourself to see why, then retry `stack setup --gc-agent --enable`.";
-    "artifact_lock_failed", true, [], "`mise lock` could not run or returned something unreadable; nothing changed.",
-        "Check that mise runs (`stack doctor`) and the network is reachable, then retry `stack compile`.";
     "artifact_mismatch", false, [], "A download differs from the checksum stack.lock records.",
         "Do not work around it: check upstream, and only if the change is expected run `stack compile --update` and review the diff.";
     "artifact_unlocked", false, [], "`[lock] artifacts = \"required\"` but a pin has no checksum for a listed platform.",
@@ -315,14 +336,12 @@ codes! {
         "Read the task's output in details, fix the cause and run `stack up` again; it resumes from the failed task.";
     "init_invalid", false, [], "A service's `init` list names an unknown or repeated task, or one that excludes the service.",
         "Fix the `init` list in stack.toml (details name the service and task), then run `stack compile`.";
-    "install_failed", true, [], "mise could not install a pinned tool or service binary.",
-        "Read mise's output in details; fix network or platform support, then run `stack install` again.";
     "invalid_env", false, [], "`[env]` sets a variable Stack reserves.",
-        "Remove the reserved variable (such as STACK_SESSION or MISE_*) from `[env]`.";
+        "Remove the reserved variable (such as STACK_SESSION) from `[env]`.";
     "invalid_path", false, [], "A configured path is not a directory inside the project.",
         "Use a relative directory inside the project root, such as \".claude/skills\".";
     "invalid_secret", false, [], "A secret name cannot be granted.",
-        "Use an upper-case variable name that no service, `[env]` entry or Stack/mise variable uses.";
+        "Use an upper-case variable name that no service, `[env]` entry or Stack variable uses.";
     "invalid_service", false, [], "A service definition is malformed (its name is not one path component, say), or services collide (a name, an identity variable, or a second Postgres or Redis preset).",
         "Follow the message: set exactly one of `preset` or `run`, name a service without `/` (and not `.` or `..`), rename a colliding service, or keep one service per Postgres or Redis preset.";
     "invalid_tool", false, [], "A tool option or name is invalid.",
@@ -348,7 +367,7 @@ codes! {
     "missing_path", false, [], "A bundle declares a path that is not in the bundle.",
         "Add the directory to the bundle or remove it from `paths` in bundle.toml.";
     "mv_data_unmovable", false, [], "`stack mv` could not move a service's data directory to the new path's location.",
-        "Check that MISE_STATE_DIR is what it was when the services started, then retry `stack mv <old> <new>`.";
+        "Fix what the message names (the data must be a plain directory Stack recorded, and its new location free and writable), then retry `stack mv <old> <new>`.";
     "mv_nothing_recorded", false, [], "Stack has no records for the old path.",
         "Run `stack ps` to list the paths Stack knows; if the checkout is not there, just run `stack up` in the new directory.";
     "mv_services_running", false, [], "Services recorded for the old path may still be running, so its records cannot move.",
@@ -379,23 +398,17 @@ codes! {
         "Check the network and the registry host name, then retry.";
     "owner_not_found", false, [], "No ancestor process of Stack has the name given to `--owner-pid ancestor:<name>`.",
         "Pick a name from the ancestor chain in details, pass a process ID with `--owner-pid <pid>`, or use `--ttl 30m` instead.";
-    "port_conflict", false, [REASSIGN_PORTS, UP], "Another program holds a port this checkout reserved.",
-        "Run `stack compile --reassign-ports`, then `stack up`; Stack never kills the other program.";
-    "ports_exhausted", false, [], "No free port is left in Stack's range (40000-49999).",
+    "port_conflict", false, [REASSIGN_PORTS], "Another program or checkout holds a port this checkout needs.",
+        "Run `stack up --reassign-ports` for assigned ports. Change or free any pinned port first.";
+    "ports_exhausted", false, [], "No free port is left in Stack's automatic port range.",
         "Run `stack gc` and `stack down` in checkouts you no longer use to release their ports, then retry.";
     "project_exists", false, [], "`stack init` found a stack.toml already there.",
         "Edit it, or run `stack init` in a directory without one.";
-    "provider_failed", true, [DOCTOR], "mise or the supervisor returned an error.",
-        "Run `stack doctor`; details carry mise's output.";
-    "provider_outdated", false, [], "mise is older than this project needs.",
-        "Run `mise self-update`, or `stack setup --force` for the release Stack is tested against.";
-    "provider_unavailable", false, [SETUP], "mise cannot be found or run.",
-        "Run `stack setup` to install mise, or put mise on PATH.";
     "ref_not_found", false, [], "A git bundle's `ref=` names no branch, tag or commit.",
         "Fix the `?ref=` value in the bundle source.";
     "ref_required", false, [], "An OCI reference has no tag or digest.",
         "Pin a tag or digest, such as oci:ghcr.io/acme/pybase:1.0.0.";
-    "resolve_failed", true, [], "A version request could not be resolved; stack.lock and the provider config were not changed.",
+    "resolve_failed", true, [], "A version request could not be resolved; stack.lock was not changed.",
         "Check the version requests the message names exist, and the network, then run `stack compile` again.";
     "restore_incomplete", true, [], "A snapshot restore of several services could not be finished or undone, or was interrupted; its services are left stopped.",
         "Run the snapshot command again or `stack up`: Stack first finishes or undoes the interrupted restore. Data marked `manual_recovery` must be moved back where details say, then the journal they name removed.";
@@ -415,10 +428,8 @@ codes! {
         "Run `stack down` in the original directory, or remove the session record the message names, then `stack up`.";
     "session_stale", false, [UP], "The compiled configuration changed since the session started.",
         "Run `stack up` to restart and verify the services with the new configuration.";
-    "setup_failed", true, [], "mise could not be downloaded or does not run after installation.",
-        "Retry `stack setup`, or install mise yourself and put it on PATH.";
-    "setup_unsupported", false, [], "Stack has no mise build for this platform.",
-        "Install mise yourself (see mise's installation docs) and put it on PATH.";
+    "setup_failed", true, [], "A service's `setup` command could not run or failed, so the service was not started.",
+        "Read the setup's output in details, fix the command or what it needs, then run `stack up` again.";
     "skill_not_found", false, [INSPECT], "No available skill matches the tool and name.",
         "Run `stack inspect` and pick a tool and skill whose status is `available`.";
     "skill_too_large", false, [], "The skill is larger than the 64 KiB Stack returns.",
@@ -443,16 +454,20 @@ codes! {
         "Read the output in details and `stack logs <service>`, fix the cause, then run `stack up` again.";
     "state_invalid", false, [], "A Stack state file is unreadable or corrupt.",
         "For a session record, run `stack down` in that checkout: it stops what the checkout's supervisor recorded and removes the record once that is confirmed. For other state files, delete the file the message names, then retry.";
-    "stop_failed", true, [], "The supervisor could not stop a service.",
-        "Retry `stack down`; details carry the supervisor's output.";
     "stop_unconfirmed", true, [], "Services did not stop in time, or a command Stack started for the checkout is still running.",
         "Retry `stack down` (or `stack restart`); details list the processes still alive. A detail with kind \"command\" is a command Stack started and never stops: wait for it or end it first.";
+    "store_failed", true, [], "Stack could not download, unpack or publish a tool in its store.",
+        "Check the error message and network access, then run `stack install` again.";
+    "store_refused", false, [], "A tool's archive or its lock entry breaks a store rule, so Stack did not install it.",
+        "Read the message; fix the entry it names, or pin another release with `stack compile --update`.";
     "tag_exists", false, [], "The OCI tag already points to different content.",
         "Publish a new tag, or pass --force to move this one.";
     "tar_unavailable", false, [DOCTOR], "tar is not installed or cannot run.",
         "Install tar (git bundle sources need it), then retry; `stack doctor` checks it.";
     "timed_out", true, [STATUS], "The call did not finish within its deadline.",
         "Raise the timeout if the work needs longer; for `up`/`restart` check `stack status` first, since services may still be starting; for captured `exec`/`run` timeouts after command start, check `details[0].cleanup` if cleanup was not confirmed.";
+    "tool_unsupported", false, [], "Stack's own runtime cannot install a tool the stack names.",
+        "Use a tool in Stack's catalog, declare a verified artifact with `github` or `url`, or use `system` or `path:<dir>`.";
     "tools_not_installed", false, [INSTALL], "A pinned tool release is not installed on this machine.",
         "Run `stack install`, then retry.";
     "unknown_service", false, [INSPECT], "No service has that name in the composed stack.",
@@ -462,11 +477,13 @@ codes! {
     "unknown_tool", false, [], "The MCP server has no tool with that name.",
         "Call `tools/list` and use one of the tools it returns.";
     "unlocked_service", false, [], "A service uses a preset Stack cannot lock.",
-        "Use a supported preset (postgres or redis) or a custom `run` service.";
+        "Use a supported preset (cockroachdb, nats, postgres, redis or spicedb) or a custom `run` service.";
     "unsupported_platform", false, [], "`stack setup --gc-agent` knows no user service manager on this platform.",
         "Run `stack gc --watch` under your own supervisor instead.";
     "usage", false, [], "The arguments are invalid.",
         "Fix the arguments as the message says; `stack --help` (MCP: the tool's inputSchema) lists them.";
+    "version_unavailable", false, [], "Stack does not provide the version a preset service asks for.",
+        "Use a version the message lists for that preset, or omit `version`.";
 }
 
 /// The registry entry for `code`.
@@ -656,14 +673,16 @@ mod tests {
     #[test]
     fn next_steps_name_the_project_directory_for_both_cli_and_mcp() {
         let dir = Path::new("/work/app");
-        let next = StackError::new("port_conflict", "taken").next(Some(dir));
-        assert_eq!(next.len(), 2);
-        assert_eq!(next[0]["command"], serde_json::json!(["stack", "-C", "/work/app", "compile", "--reassign-ports"]));
-        assert_eq!(next[0]["tool"], "stack_compile");
+        let mut conflict = StackError::new("port_conflict", "taken");
+        assert!(conflict.next(Some(dir)).is_empty());
+        conflict.details.push(serde_json::json!({ "service": "web", "port": 23001, "pinned": false }));
+        let next = conflict.next(Some(dir));
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0]["command"], serde_json::json!(["stack", "-C", "/work/app", "up", "--reassign-ports"]));
+        assert_eq!(next[0]["tool"], "stack_up");
         assert_eq!(next[0]["args"], serde_json::json!({ "dir": "/work/app", "reassign_ports": true }));
-        assert_eq!(next[1]["tool"], "stack_up");
-        let setup = StackError::new("provider_unavailable", "no mise").next(Some(dir));
-        assert!(setup[0]["tool"].is_null(), "setup has no MCP tool");
+        conflict.details.push(serde_json::json!({ "service": "db", "port": 5432, "pinned": true }));
+        assert!(conflict.next(Some(dir)).is_empty());
         assert!(StackError::new("usage", "bad").next(Some(dir)).is_empty());
     }
 

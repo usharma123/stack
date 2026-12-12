@@ -1,0 +1,20 @@
+# Ordinary words that contain the gate's pattern. A matched token (the match widened to the
+# letters and digits around it, split at camelCase steps) that equals one of these, ignoring
+# case, is not a finding; any other occurrence on the same line still is. One lower-case word
+# per line; each must match the pattern. Add a word only when it is ordinary English.
+chemise
+chemises
+compromise
+compromised
+compromises
+demise
+demised
+premise
+premised
+premises
+promise
+promised
+promises
+surmise
+surmised
+surmises

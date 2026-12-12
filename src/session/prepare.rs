@@ -1,17 +1,18 @@
-//! Fewer round-trips: `up --reassign-ports`, and what `exec` and `run` do before planning
-//! (`--up`, `--install`), which the caller would otherwise run and retry after an error.
+//! Startup options and the lifecycle steps a command may request while planning.
 
 use super::{
-    install, startup_deadline, startup_timed_out, status, up, up_within, Ctx, ExecPlan, LeaseOptions, StatusReport, UpReport,
+    install, native, startup_deadline, startup_timed_out, up, up_within, Check, Ctx, ExecPlan, Grant, LeaseOptions, Report, Require, Session, Target, Timings, UpReport,
     DEFAULT_PREPARED_TTL, DEFAULT_STARTUP_TIMEOUT,
 };
 #[cfg(test)]
 use super::Lease;
 use crate::error::{Result, StackError};
+use crate::init_tasks::InitState;
 use crate::ports;
-use crate::provider::scratch;
+use indexmap::IndexMap;
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::ops::ControlFlow;
 use std::time::Duration;
 
 /// Options of `up` that are not about the lease.
@@ -55,11 +56,7 @@ fn up_reassigning(ctx: &Ctx, lease: LeaseOptions, opts: UpOptions) -> Result<UpR
         other => return other,
     };
     // Only ports Stack assigned can move; a pinned one keeps the error and its hint.
-    let conflicts: Vec<&Value> = error.details.iter().filter(|d| d.get("service").is_some() && d.get("port").is_some()).collect();
-    if conflicts.is_empty() || conflicts.iter().any(|c| c["pinned"] == true) {
-        return Err(error);
-    }
-    let services: Vec<String> = conflicts.iter().filter_map(|c| c["service"].as_str().map(String::from)).collect();
+    let Some(services) = error.movable_ports() else { return Err(error) };
     let moved = ports::reassign(&ctx.state, &ctx.root, &services)?;
     let mut report = up_within(ctx, lease, &opts)?;
     report.reassigned_ports = moved.into_iter().map(|(service, old, new)| ReassignedPort { service, old, new }).collect();
@@ -80,7 +77,7 @@ fn failed_step(error: &StackError) -> Option<&str> {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Prepare {
     /// `--up`: start the stack first when there is no session, or it is stale, expired,
-    /// incomplete or unhealthy.
+    /// incomplete, unhealthy or still needs initialization.
     pub up: bool,
     /// `--ttl` with `--up`: the lease of a session `up` records. Without it a session that has
     /// no lease gets `[session] default_ttl`, else 30 minutes.
@@ -89,36 +86,125 @@ pub struct Prepare {
     pub install: bool,
 }
 
-/// Run what `prepare` asks, then `plan`. What ran is attached to the plan as `prepared`.
-pub fn plan_prepared(ctx: &Ctx, prepare: Prepare, plan: impl FnOnce() -> Result<ExecPlan>) -> Result<ExecPlan> {
-    let mut prepared = Vec::new();
-    if prepare.up {
-        prepared.extend(up_if_needed(ctx, prepare.ttl_secs)?);
-    }
-    if prepare.install {
-        prepared.extend(install_if_missing(ctx)?);
-    }
-    let mut plan = plan()?;
-    plan.prepared = prepared;
-    Ok(plan)
+/// These changes need an exclusive lock of their own. Drop the plan first,
+/// then start over with the new session and store contents.
+pub(super) enum Step {
+    Up(String),
+    Install(Vec<String>),
 }
 
-/// Why `up` should run before a command, judged from a live `status`, if it should.
-pub fn needs_up(report: &StatusReport) -> Option<String> {
-    let Some(session) = &report.session else { return Some("no session for this checkout".into()) };
+/// Checks are valid only for this environment and the releases it leases.
+pub(super) struct Environment<'a> {
+    pub env: IndexMap<String, String>,
+    pub checks: Vec<Check>,
+    pub releases: native::Releases<'a>,
+}
+
+impl Prepare {
+    pub fn exec(self, ctx: &Ctx, cmd: &[String], require: &Require, grant: &Grant) -> Result<ExecPlan> {
+        self.plan(ctx, Target::Command { cmd, require, grant, register: true })
+    }
+
+    pub fn task(self, ctx: &Ctx, name: &str, args: &[String], captured: bool) -> Result<ExecPlan> {
+        self.plan(ctx, Target::Task { name, args, captured })
+    }
+
+    pub(super) fn plan(mut self, ctx: &Ctx, target: Target<'_>) -> Result<ExecPlan> {
+        let mut prepared = Vec::new();
+        let mut started = false;
+        loop {
+            match super::plan_locked(ctx, target, self)? {
+                ControlFlow::Continue(mut plan) => {
+                    plan.prepared = prepared;
+                    return Ok(plan);
+                }
+                ControlFlow::Break(Step::Up(reason)) => {
+                    if started {
+                        return Err(StackError::new("service_unavailable", format!("stack is not ready after startup: {reason}"))
+                            .hint("run `stack status` to check the session before retrying"));
+                    }
+                    prepared.push(start(ctx, self.ttl_secs, &reason)?);
+                    started = true;
+                }
+                ControlFlow::Break(Step::Install(missing)) => {
+                    let installed = install(ctx)?;
+                    prepared.push(json!({ "step": "install", "missing": missing, "warnings": installed.warnings }));
+                    self.install = false;
+                }
+            }
+        }
+    }
+
+    /// A ready session needs one verification pass under the planning lock. If
+    /// startup or installation changes the environment, check it again before use.
+    pub(super) fn environment<'a>(
+        self,
+        ctx: &'a Ctx,
+        report: &'a Report,
+        session: Option<&Session>,
+        target: Target<'_>,
+        required: &[&String],
+        timings: &mut Timings,
+    ) -> Result<ControlFlow<Step, Environment<'a>>> {
+        if self.up {
+            if let Some(reason) = session_needs_up(session, report) {
+                return Ok(ControlFlow::Break(Step::Up(reason)));
+            }
+        }
+        let mut releases = native::Releases::lookup(ctx, report, native::Trust::Lookup)?;
+        if self.install {
+            let missing = releases.missing();
+            if !missing.is_empty() {
+                return Ok(ControlFlow::Break(Step::Install(missing)));
+            }
+        }
+        let command = matches!(target, Target::Command { .. });
+        // A plain exec needs every pin now. With --up a failed service check
+        // can instead lead to startup, which installs missing pins first.
+        if command && !self.up {
+            releases.require_command_tools()?;
+        }
+        loop {
+            let (env, checks) = releases.check(session, timings)?;
+            if self.up {
+                if let Some(reason) = services_need_up(ctx, report, &checks) {
+                    return Ok(ControlFlow::Break(Step::Up(reason)));
+                }
+                if command {
+                    releases.require_command_tools()?;
+                }
+            }
+            if let Some(e) = super::unavailable_error(&checks, required) {
+                return Err(e);
+            }
+            // A task with unavailable requirements installs nothing. Under its
+            // exclusive lock the first install fills every remaining row.
+            if command || releases.install_missing(native::Trust::Lookup)?.is_empty() {
+                return Ok(ControlFlow::Continue(Environment { env, checks, releases }));
+            }
+            timings.mark("install");
+        }
+    }
+}
+
+fn session_needs_up(session: Option<&Session>, report: &Report) -> Option<String> {
+    let Some(session) = session else { return Some("no session for this checkout".into()) };
     if session.launching {
         return Some("the last start did not finish verifying".into());
     }
-    if report.stale {
+    if !super::same_config(session, report) {
         return Some("the configuration changed since the services started".into());
     }
-    if let Some(why) = report.lease.expired_reason.as_ref() {
-        return Some(why.clone());
+    session.lease.as_ref()?.expired(super::now())
+}
+
+fn services_need_up(ctx: &Ctx, report: &Report, checks: &[Check]) -> Option<String> {
+    for (service, state) in super::init_states(ctx, report, checks) {
+        if matches!(state, InitState::Pending | InitState::Failed) {
+            return Some(format!("initialization is {state} for {service}"));
+        }
     }
-    report
-        .checks
-        .iter()
-        .find(|c| !c.ready)
+    checks.iter().find(|c| !c.ready)
         .map(|c| format!("{} is not verified: {}", c.service, c.reason.as_deref().unwrap_or("unknown")))
 }
 
@@ -138,40 +224,21 @@ fn prepared_lease(ttl_secs: Option<u64>) -> LeaseOptions {
     }
 }
 
-/// `--up`: `status`, then `up` when it would fix what status found. The session's lease is
-/// kept (a TTL, or an owner still alive, read under `up`'s project lock so a concurrent
-/// `renew` or `up` is never overwritten) unless `ttl_secs` gives a new one; a session without
-/// one gets a default TTL (see [`prepared_lease`]). Startup gets what is left of the caller's
-/// deadline, at most `up`'s default.
-fn up_if_needed(ctx: &Ctx, ttl_secs: Option<u64>) -> Result<Option<Value>> {
-    let report = status(ctx)?;
-    let Some(reason) = needs_up(&report) else { return Ok(None) };
+/// Startup uses the time left on the command's deadline, at most the default.
+fn start(ctx: &Ctx, ttl_secs: Option<u64>, reason: &str) -> Result<Value> {
     let lease = prepared_lease(ttl_secs);
     let timeout = crate::process::remaining().map_or(DEFAULT_STARTUP_TIMEOUT, |r| r.min(DEFAULT_STARTUP_TIMEOUT));
     if timeout.is_zero() {
         return Err(StackError::new("timed_out", "no time is left to start the stack"));
     }
     let started = up(ctx, lease, timeout)?;
-    Ok(Some(json!({
+    Ok(json!({
         "step": "up",
         "reason": reason,
         "session": started.session.id,
         "lease": crate::lease::LeaseSummary::of(started.session.lease.as_ref()),
         "warnings": started.warnings,
-    })))
-}
-
-/// `--install`: `stack install` when a pinned release is not installed, else nothing.
-fn install_if_missing(ctx: &Ctx) -> Result<Option<Value>> {
-    let report = ctx.compile(false)?;
-    let pins = report.lock.as_ref().map(scratch::pins).unwrap_or_default();
-    let missing = scratch::not_installed(&ctx.cache, &pins)?;
-    if missing.is_empty() {
-        return Ok(None);
-    }
-    let names: Vec<String> = missing.iter().map(|p| format!("{}@{}", p.tool, p.spec.version)).collect();
-    let installed = install(ctx)?;
-    Ok(Some(json!({ "step": "install", "missing": names, "warnings": installed.warnings })))
+    }))
 }
 
 #[cfg(test)]

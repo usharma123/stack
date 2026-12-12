@@ -40,6 +40,7 @@
 
 use crate::error::{io_error, Result, StackError};
 use crate::procinfo;
+use crate::runtime::preset::{Preset, Secondary, SPICEDB_KEY};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -52,6 +53,9 @@ pub const SUPERVISE: &str = "__supervise";
 /// The hidden argument that initialises a preset's data and runs its server:
 /// `stack __preset <preset> <data dir> <port> [<pinned version>] [<role>=<port>...] [templates=<dir>]`.
 pub const PRESET: &str = "__preset";
+/// The hidden argument that runs a preset's HTTP readiness check: `stack __http-probe <port>
+/// <path>` (see [`main_http_probe`]).
+pub const HTTP_PROBE: &str = "__http-probe";
 
 /// How long a service may take to stop after its stop signal before its group is killed.
 pub const STOP_GRACE: Duration = Duration::from_secs(10);
@@ -65,9 +69,32 @@ const READY_CMD_TIMEOUT: Duration = Duration::from_secs(5);
 const LOG_ROTATE_BYTES: u64 = 16 * 1024 * 1024;
 /// Bytes of log `stack logs` reads at most.
 pub const LOGS_LIMIT: u64 = 1024 * 1024;
-/// The file the data directory's preset and major version are recorded in. mise's presets
-/// wrote the same file, so data they initialised is recognised, and theirs ours.
+// Not temporary: read-only data compatibility, kept as long as data directories Stack 0.1.x
+// initialised can be opened (a reader of old on-disk data).
+/// The file data directories of Stack 0.1.x (and the presets it took over) record their preset
+/// and major version in: read (see [`read_version_marker`]), never written.
 pub const VERSION_FILE: &str = ".mise-daemon-version";
+/// The file a fresh data directory records its preset and major version in.
+pub const STACK_VERSION_FILE: &str = ".stack-daemon-version";
+
+/// The version recorded in the data directory `dir`, read from [`STACK_VERSION_FILE`] and
+/// [`VERSION_FILE`] (never written here): `None` when neither is there. Both there must agree,
+/// or the data is refused: which one a server would trust cannot be told.
+pub fn read_version_marker(dir: &Path) -> std::result::Result<Option<String>, String> {
+    let read = |name: &str| match fs::read_to_string(dir.join(name)) {
+        Ok(text) => Ok(Some(text.trim().to_string())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("cannot read {}: {e}", dir.join(name).display())),
+    };
+    match (read(STACK_VERSION_FILE)?, read(VERSION_FILE)?) {
+        (Some(stack), Some(legacy)) if stack != legacy => Err(format!(
+            "conflicting version markers in {} ({STACK_VERSION_FILE} says {stack}, {VERSION_FILE} says {legacy}); inspect the data, then remove the one that is wrong",
+            dir.display()
+        )),
+        (Some(stack), _) => Ok(Some(stack)),
+        (None, legacy) => Ok(legacy),
+    }
+}
 
 /// The supervisor directory of the checkout at `root` in the Stack state `state`.
 pub fn dir(state: &Path, root: &Path) -> PathBuf {
@@ -82,11 +109,38 @@ fn exempt_for(dir: &Path) -> crate::commands::Exempt {
     crate::commands::Exempt::load(state, project.as_deref())
 }
 
-/// The layout of `spec.json` and `state.json` this Stack writes, as their `schema_version`.
-/// Records without one (Stack 0.1.24 and earlier) have this layout too; a record of a higher
-/// version is refused (see [`check_schema`]). Raise it only for a change older readers would
-/// misread: an added field with a default is not one (every reader ignores unknown fields).
-pub const SCHEMA_VERSION: u64 = 1;
+/// The highest layout of `spec.json` and `state.json` this Stack reads, as their
+/// `schema_version`; a record of a higher version is refused (see [`check_schema`]). Records
+/// without one (Stack 0.1.24 and earlier) have the layout of version 1. Raise it only for a
+/// change older readers would misread: an added field with a default is not one (every reader
+/// ignores unknown fields), unless ignoring it would do harm, as with [`LEASES_SCHEMA_VERSION`].
+/// Each record is written with the lowest version that reads it right ([`Versioned`]).
+pub const SCHEMA_VERSION: u64 = LEASES_SCHEMA_VERSION;
+
+/// The version of a spec whose services carry store leases ([`ServiceSpec::store_leases`]): a
+/// supervisor of version 1 would ignore them and run the services unleased, so it must refuse
+/// the spec (and never acknowledge it) instead. Every other record stays at version 1, written
+/// byte for byte as before.
+const LEASES_SCHEMA_VERSION: u64 = 2;
+
+/// The `schema_version` a record is written with.
+trait Versioned {
+    fn schema_version(&self) -> u64 {
+        1
+    }
+}
+
+impl Versioned for State {}
+
+impl Versioned for Spec {
+    fn schema_version(&self) -> u64 {
+        if self.services.values().any(|s| !s.store_leases.is_empty()) {
+            LEASES_SCHEMA_VERSION
+        } else {
+            1
+        }
+    }
+}
 
 fn spec_path(dir: &Path) -> PathBuf {
     dir.join("spec.json")
@@ -195,6 +249,11 @@ pub struct ServiceSpec {
     /// is started again only when this rose since it was started (or on a retry).
     #[serde(default)]
     pub start_seq: u64,
+    /// The store entries the service runs from: the supervisor leases each before starting it
+    /// and holds the leases until it has exited, so `stack gc` never removes one while it runs
+    /// (see [`crate::runtime::store::Store::lease_entry`]). Empty on the default path.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) store_leases: Vec<crate::runtime::store::LeaseTarget>,
 }
 
 /// When a started service counts as running.
@@ -301,8 +360,8 @@ impl Instance {
 /// One supervised service as commands see it: what Stack's checks and records are made from.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct DaemonStatus {
-    /// The supervisor's id for the service, where it has one (Pitchfork's qualified id for a
-    /// session an older Stack started; none for Stack's own supervisor).
+    /// The supervisor's id for the service, where it has one (the retired supervisor's qualified
+    /// id for a session an older Stack started; none for Stack's own supervisor).
     #[serde(default)]
     pub id: Option<String>,
     pub name: String,
@@ -339,10 +398,16 @@ fn unsupported(path: &Path, version: u64) -> StackError {
 /// Whether this Stack reads a record of `value`'s `schema_version`: none (written before it
 /// existed) or one up to [`SCHEMA_VERSION`].
 fn check_schema(path: &Path, value: &serde_json::Value) -> Result<()> {
+    check_schema_upto(path, value, SCHEMA_VERSION)
+}
+
+/// [`check_schema`] for a reader of versions up to `highest`: this Stack's is
+/// [`SCHEMA_VERSION`], an older release's lower.
+fn check_schema_upto(path: &Path, value: &serde_json::Value, highest: u64) -> Result<()> {
     let Some(version) = value.get("schema_version") else { return Ok(()) };
     match version.as_u64() {
-        Some(1..=SCHEMA_VERSION) => Ok(()),
-        Some(n) if n > SCHEMA_VERSION => Err(unsupported(path, n)),
+        Some(n) if (1..=highest).contains(&n) => Ok(()),
+        Some(n) if n > highest => Err(unsupported(path, n)),
         _ => Err(invalid(path, format!("schema_version must be a positive integer, not {version}"))),
     }
 }
@@ -357,10 +422,10 @@ fn parse_record<T: serde::de::DeserializeOwned>(path: &Path, bytes: &[u8]) -> Re
     serde_json::from_value(value).map_err(|e| invalid(path, e))
 }
 
-/// `record` as written: its fields after `schema_version` ([`SCHEMA_VERSION`]).
-fn record_bytes<T: Serialize>(record: &T) -> Vec<u8> {
+/// `record` as written: its fields after its `schema_version` ([`Versioned`]).
+fn record_bytes<T: Serialize + Versioned>(record: &T) -> Vec<u8> {
     let mut map = serde_json::Map::new();
-    map.insert("schema_version".into(), SCHEMA_VERSION.into());
+    map.insert("schema_version".into(), record.schema_version().into());
     if let serde_json::Value::Object(fields) = serde_json::to_value(record).expect("record serializes") {
         map.extend(fields.into_iter().filter(|(k, _)| k != "schema_version"));
     }
@@ -632,6 +697,7 @@ fn spawn(dir: &Path) -> Result<()> {
         .arg(SUPERVISE)
         .arg(dir)
         .env_clear()
+        .envs(store_root().map(|root| (STORE_VAR, root)))
         .current_dir("/")
         .stdin(std::process::Stdio::null())
         .stdout(log.try_clone().map_err(|e| io_error(dir.display(), e))?)
@@ -999,8 +1065,50 @@ pub fn shutdown(dir: &Path) -> Result<()> {
     wait_gone(dir, None)
 }
 
+/// What a probe of a supervisor directory's lifetime lock establishes (see [`lock_held`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lock {
+    /// A supervisor process holds it: it still runs.
+    Held,
+    /// No lock file, or a shared lock on it was taken: no supervisor process holds it.
+    Free,
+    /// Neither could be shown (the path is not a regular file, or opening or locking it
+    /// failed otherwise). Never taken for the supervisor being gone.
+    Unknown,
+}
+
+/// Probe `dir`'s lifetime lock: [`supervise`] takes `dir/lock` exclusively for life and the
+/// kernel releases it only when that process is torn down, whatever its record says. The probe
+/// takes a shared lock, non-blocking, on a read-only descriptor opened as [`open_regular`] opens
+/// one (never blocking on a FIFO, never following a link), and releases it at once by closing
+/// the descriptor; a supervisor starting meanwhile retries its exclusive lock for two seconds
+/// (see [`supervise`]), so a probe normally only delays it.
+fn lock_held(dir: &Path) -> Lock {
+    use std::os::fd::AsRawFd;
+    let lock = match open_regular(&dir.join("lock")) {
+        Ok(Some((lock, _))) => lock,
+        Ok(None) => return Lock::Free,
+        Err(_) => return Lock::Unknown,
+    };
+    loop {
+        // SAFETY: flock on a descriptor this function owns; closing it releases what it took.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
+            return Lock::Free;
+        }
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::EWOULDBLOCK) => return Lock::Held,
+            _ => return Lock::Unknown,
+        }
+    }
+}
+
 /// Wait until the named services' processes (every one's, and the supervisor, with `None`)
-/// are gone. What a supervisor that died meanwhile left is stopped here.
+/// are gone. What a supervisor that died meanwhile left is stopped here. With `None`, the
+/// supervisor is gone once its record says so and a probe of its lifetime lock shows it free
+/// ([`lock_held`]): it records itself gone before it exits, and a lock held, or one whose
+/// state is unknown, never confirms. Past the deadline that is `stop_unconfirmed`, naming the
+/// last supervisor pid a look saw during this wait, or `null` when none did.
 fn wait_gone(dir: &Path, names: Option<&[String]>) -> Result<()> {
     wait_gone_with(dir, names, None)
 }
@@ -1010,6 +1118,9 @@ fn wait_gone(dir: &Path, names: Option<&[String]>) -> Result<()> {
 fn wait_gone_with(dir: &Path, names: Option<&[String]>, accounted: Option<&Expected>) -> Result<()> {
     let deadline = Instant::now() + crate::process::bounded(STOP_WAIT);
     let mut pause = Duration::from_millis(2);
+    // The last supervisor pid a look of this wait found (none from before it), named if the
+    // supervisor outlives the deadline.
+    let mut last_supervisor = None;
     loop {
         seam("wait_poll");
         // One that cannot be read is no evidence that anything stopped.
@@ -1023,11 +1134,16 @@ fn wait_gone_with(dir: &Path, names: Option<&[String]>, accounted: Option<&Expec
             .filter(|(n, _)| names.is_none_or(|names| names.contains(n)))
             .filter_map(|(n, i)| i.live().map(|p| serde_json::json!({ "service": n, "pid": p.pid })))
             .collect();
-        let supervisor = names.is_none() && alive(&state);
-        if left.is_empty() && !supervisor {
+        last_supervisor = state.supervisor.as_ref().map(|p| p.pid).or(last_supervisor);
+        // One look at the supervisor per poll decides everything below: a second could see it
+        // gone where the first saw it alive, and recover without any probe of the lock.
+        let gone = !alive(&state);
+        let supervisor = names.is_none() && !gone;
+        let exiting = names.is_none() && gone && lock_held(dir) != Lock::Free;
+        if left.is_empty() && !supervisor && !exiting {
             return Ok(());
         }
-        if !alive(&state) {
+        if gone && !exiting {
             // Recovering: the expected token, never what the spec says now.
             let token = match accounted {
                 Some(expected) => Some(expected.token.to_string()),
@@ -1048,8 +1164,8 @@ fn wait_gone_with(dir: &Path, names: Option<&[String]>, accounted: Option<&Expec
         }
         if Instant::now() >= deadline {
             let mut details = left;
-            if supervisor {
-                details.push(serde_json::json!({ "supervisor": state.supervisor.as_ref().map(|p| p.pid) }));
+            if supervisor || exiting {
+                details.push(serde_json::json!({ "supervisor": last_supervisor }));
             }
             return Err(StackError::new("stop_unconfirmed", "services did not stop")
                 .hint("retry `stack down`; stopping is safe to repeat")
@@ -1687,18 +1803,67 @@ extern "C" fn on_signal(signal: libc::c_int) {
 /// How long the supervisor may run services without publishing their record before it stops
 /// them: nothing may run that no record names.
 const PUBLISH_BOUND: Duration = Duration::from_secs(5);
-/// How long shutdown waits for service log pumps and writers to flush after every service has
-/// exited; bounded so an escaped descendant holding stdout open cannot hang shutdown.
-const LOG_DRAIN_BOUND: Duration = Duration::from_millis(500);
+/// How long shutdown waits, in all, for the service log writers to finish after every service
+/// has exited: comfortably above the slowest single write (the debug-build delay hook tests use),
+/// and bounded so an escaped descendant holding stdout open cannot hang shutdown.
+const LOG_DRAIN_BOUND: Duration = Duration::from_secs(2);
 /// Readiness is checked this often at first, then less often (up to [`READY_INTERVAL_MAX`]) for
 /// a service still not ready after [`READY_PATIENCE`].
 const READY_INTERVAL: Duration = Duration::from_millis(10);
 const READY_INTERVAL_MAX: Duration = Duration::from_secs(1);
 const READY_PATIENCE: Duration = Duration::from_secs(2);
 
+/// How the command starting a supervisor tells it where Stack's store is: an absolute path, set
+/// once in its otherwise empty environment ([`spawn`]). Leases are taken only in that store.
+const STORE_VAR: &str = "STACK_SUPERVISOR_STORE";
+
+/// Stack's store as this command finds it, absolute, for the supervisor it starts.
+fn store_root() -> Option<PathBuf> {
+    std::path::absolute(crate::runtime::data_dir().join("store")).ok()
+}
+
+/// The store a supervisor was told of at its start ([`STORE_VAR`]): only an absolute path.
+fn told_store(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    value.map(PathBuf::from).filter(|p| p.is_absolute())
+}
+
+/// Leases on every store entry `targets` names, all in `store` (this supervisor's store, as it
+/// was told at its start), for a service about to start; why not, naming the entry, when one
+/// cannot be taken (the leases already taken are dropped). A target naming another store, or a
+/// relative path, is refused before anything is opened: the spec does not choose the store.
+fn take_leases(store: Option<&Path>, targets: &[crate::runtime::store::LeaseTarget]) -> std::result::Result<Vec<crate::runtime::store::Lease>, String> {
+    targets
+        .iter()
+        .map(|t| {
+            let entry = format!("{}/{}/{} in {}", t.tool, t.version, t.name, t.store.display());
+            let Some(root) = store else {
+                return Err(format!("its store entry {entry} cannot be leased: this supervisor was not told where Stack's store is; run `stack down`, then `stack up`"));
+            };
+            if !t.store.is_absolute() || t.store.components().collect::<PathBuf>() != root.components().collect::<PathBuf>() {
+                return Err(format!("its store entry {entry} names a store that is not this supervisor's ({}); run `stack down`, then `stack up`", root.display()));
+            }
+            match crate::runtime::store::Store::open(root.to_path_buf()).lease_entry(t) {
+                Ok(Some(lease)) => Ok(lease),
+                Ok(None) => Err(format!("its store entry {entry} is not installed; run `stack install`, then `stack up`")),
+                Err(e) => Err(format!("its store entry {entry} cannot be leased: {}; run `stack install`, then `stack up`", e.message)),
+            }
+        })
+        .collect()
+}
+
+/// Leases `s`'s store entries in `store` ([`take_leases`]), then spawns it: a lease that cannot
+/// be taken starts nothing, and a spawn that fails drops the leases.
+fn launch(name: &str, s: &ServiceSpec, log: LogSender, store: Option<&Path>) -> std::result::Result<(Proc, std::sync::mpsc::Receiver<()>, Vec<crate::runtime::store::Lease>), String> {
+    let leases = take_leases(store, &s.store_leases)?;
+    let (process, output) = spawn_service(name, s, log).map_err(|e| e.to_string())?;
+    Ok((process, output, leases))
+}
+
 /// One service process the supervisor runs.
 struct Live {
     process: Proc,
+    /// Told once its log holds all of its output.
+    output: std::sync::mpsc::Receiver<()>,
     status: &'static str,
     port: u16,
     data_dir: Option<PathBuf>,
@@ -1716,6 +1881,10 @@ struct Live {
     /// When readiness is next checked, and how long after that the one after.
     next_check: Instant,
     interval: Duration,
+    /// Its leases on the store entries it runs from ([`ServiceSpec::store_leases`]), released
+    /// when it is reaped and this is dropped.
+    #[allow(dead_code, reason = "held, never read: dropping them releases the leases")]
+    leases: Vec<crate::runtime::store::Lease>,
 }
 
 impl Live {
@@ -1773,6 +1942,11 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
+    // Held until the kernel tears this process down, never dropped on a return from here:
+    // commands take the lock's release as this process having exited (see [`lock_held`]), and
+    // after this function returns `main_supervise` and `main` still have to.
+    let _ = std::os::fd::IntoRawFd::into_raw_fd(lock);
+    let store = told_store(std::env::var_os(STORE_VAR));
     let (wake_read, wake_write) = wake_pipe()?;
     WAKE.store(wake_write, std::sync::atomic::Ordering::SeqCst);
     // SAFETY: plain signal disposition changes at startup, before any thread exists.
@@ -1813,6 +1987,8 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
     let mut unpublished: Option<Instant> = None;
     let mut forced = false;
     let mut first = true;
+    // The deadline for the output of what a stop in progress reaps (see the exits below).
+    let mut stop_output_until: Option<Instant> = None;
     loop {
         let woken = drain(wake_read) || first;
         first = false;
@@ -1832,9 +2008,33 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
         // Exits first, so a stop or start below sees them. A leader that exited is killed with
         // its group while it is still unreaped, and only then reaped.
         let exited: Vec<String> = live.iter().filter(|(_, l)| has_exited(l.process.pid)).map(|(n, _)| n.clone()).collect();
-        for name in exited {
-            let l = live.shift_remove(&name).expect("listed");
-            let how = finish(l.process.pid);
+        // A service's output is in its log before its exit is in the state, so whoever reads the
+        // exit reads why with it (why it failed to start, what it said when asked to stop).
+        // Reaping kills its group, so its output is closed unless a process of another session
+        // holds it. Every exit of this pass is reaped first, then all their output is waited for
+        // against one deadline: each whose output ended by then is complete, and one held open
+        // costs the others nothing. While anything is being stopped (a shutdown included) that
+        // deadline is the stop's own, set at its first exit, so a stop is held up by at most
+        // [`OUTPUT_WRITTEN_WAIT`] in all, however many services it stops.
+        let stopping = shutting || live.values().any(|l| l.stopping.is_some());
+        if !stopping {
+            stop_output_until = None;
+        }
+        let reaped: Vec<(String, Live, String)> = exited
+            .into_iter()
+            .map(|name| {
+                let l = live.shift_remove(&name).expect("listed");
+                let how = finish(l.process.pid);
+                (name, l, how)
+            })
+            .collect();
+        if !reaped.is_empty() {
+            let until = if stopping { *stop_output_until.get_or_insert(now + OUTPUT_WRITTEN_WAIT) } else { now + OUTPUT_WRITTEN_WAIT };
+            for (_, l, _) in &reaped {
+                let _ = l.output.recv_timeout(until.saturating_duration_since(Instant::now()));
+            }
+        }
+        for (name, l, how) in reaped {
             let was_stopping = l.stopping.is_some();
             orphan_probes.extend(l.probe.map(|(pid, _)| pid));
             let retries = spec.services.get(&name).map_or(0, |s| s.retries);
@@ -1916,13 +2116,14 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
                 };
                 started_seq.insert(name.clone(), s.start_seq);
                 let started_at_ms = now_ms();
-                match spawn_service(name, s, writers.sender(dir, name)) {
-                    Ok(process) => {
+                match launch(name, s, writers.sender(dir, name), store.as_deref()) {
+                    Ok((process, output, leases)) => {
                         stopped.shift_remove(name);
                         live.insert(
                             name.clone(),
                             Live {
                                 process,
+                                output,
                                 status: if s.ready == Ready::Spawned { "running" } else { "starting" },
                                 port: s.port,
                                 data_dir: s.data_dir.clone(),
@@ -1937,6 +2138,7 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
                                 probe: None,
                                 next_check: now,
                                 interval: READY_INTERVAL,
+                                leases,
                             },
                         );
                     }
@@ -2230,7 +2432,9 @@ fn output_pipe() -> std::io::Result<(fs::File, fs::File)> {
     Ok(unsafe { (fs::File::from_raw_fd(fds[0]), fs::File::from_raw_fd(fds[1])) })
 }
 
-fn spawn_service(name: &str, s: &ServiceSpec, log: LogSender) -> std::io::Result<Proc> {
+/// Spawn `s`, its output pumped to `log`. Returns the process and what is told once the log
+/// holds all of its output (see [`OUTPUT_WRITTEN_WAIT`]).
+fn spawn_service(name: &str, s: &ServiceSpec, log: LogSender) -> std::io::Result<(Proc, std::sync::mpsc::Receiver<()>)> {
     use std::os::unix::process::CommandExt;
     let (program, args) = s.argv.split_first().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no command"))?;
     // Looked up on the service's PATH, not the supervisor's (which is empty).
@@ -2264,8 +2468,9 @@ fn spawn_service(name: &str, s: &ServiceSpec, log: LogSender) -> std::io::Result
     drop(child);
     let process = Proc::observe(pid).unwrap_or(Proc { pid, started: 0, boot: procinfo::boot_id() });
     let _ = name;
-    std::thread::spawn(move || pump(reader, log));
-    Ok(process)
+    let (written, output) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || pump(reader, log, Some(written)));
+    Ok((process, output))
 }
 
 /// Bytes of records one service's log queue holds at most; past it a pump waits (up to
@@ -2278,12 +2483,40 @@ const LOG_RECORD_BYTES: usize = 64 * 1024;
 /// service's own writes block meanwhile (its pipe fills), as they would on a slow terminal.
 const LOG_PUMP_WAIT: Duration = Duration::from_secs(1);
 
-/// One item of a [`LogQueue`]: a record, or how many records were dropped at that point.
+/// One item of a [`LogQueue`]: a record, how many records were dropped at that point, or a
+/// process's end of output, acknowledged once everything queued before it is in the log.
 #[derive(Debug, PartialEq, Eq)]
 enum Queued {
     Record(Vec<u8>),
     Dropped { records: u64, bytes: u64 },
+    Written(Written),
 }
+
+/// Told when the log holds every record a process's output queued (see [`pump`]).
+struct Written(std::sync::mpsc::SyncSender<()>);
+
+impl std::fmt::Debug for Written {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Written")
+    }
+}
+
+/// Any two are alike: a marker carries no record, only whom to tell.
+impl PartialEq for Written {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Written {}
+
+/// How long the supervisor waits, once service processes are reaped, for the log to hold their
+/// output before it records how they ended: once for all reaped together, and once for a whole
+/// stop (see [`supervise`]). A command that
+/// finds the exit recorded then reads the output with it (`stack up`'s report of a service that
+/// exited at once). Bounded, because a process the service started in a session of its own can
+/// keep the output open.
+const OUTPUT_WRITTEN_WAIT: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
 struct QueueState {
@@ -2400,6 +2633,14 @@ impl LogSender {
     fn send(&self, record: Vec<u8>, wait: Duration) -> bool {
         self.0.push(record, wait)
     }
+
+    /// Queue a marker the writer acknowledges through `done` once everything queued before it
+    /// is in the log. Never waits and is never dropped: it holds no bytes.
+    fn written(&self, done: std::sync::mpsc::SyncSender<()>) {
+        let mut state = self.0.lock();
+        state.items.push_back(Queued::Written(Written(done)));
+        self.0.work.notify_one();
+    }
 }
 
 /// One writer per service log, for the supervisor's life: every process of the service (old
@@ -2467,15 +2708,20 @@ impl LogWriters {
 /// read (Unix ms) and a space. A line longer than [`LOG_RECORD_BYTES`] becomes several records,
 /// and output that ends without a newline (the process exited mid-line) is completed with one,
 /// so the log holds only whole records. Ends when every process of the service closed its
-/// output.
-fn pump(reader: fs::File, log: LogSender) {
+/// output; `written` is then told once the log holds all of it.
+fn pump(reader: fs::File, log: LogSender, written: Option<std::sync::mpsc::SyncSender<()>>) {
     let mut reader = std::io::BufReader::with_capacity(LOG_RECORD_BYTES, reader);
     let mut line = Vec::new();
     let mut dropping = false;
     loop {
         line.clear();
         match reader.by_ref().take(LOG_RECORD_BYTES as u64).read_until(b'\n', &mut line) {
-            Ok(0) | Err(_) => return,
+            Ok(0) | Err(_) => {
+                if let Some(done) = written {
+                    log.written(done);
+                }
+                return;
+            }
             Ok(_) => {}
         }
         if line.last() != Some(&b'\n') {
@@ -2588,6 +2834,18 @@ impl LogOut {
 /// lets it), the cut record is kept and its line ended before anything else is written, so the
 /// dropped-output note after it is always a record of its own; that cut record is then the only
 /// one in the log not as it was read.
+/// Debug builds only: `STACK_TEST_LOG_WRITE_DELAY_MS` in the supervisor's environment delays
+/// every record its log writers write, so a test can show what a reader finds while output is
+/// still on its way. Stack never sets it (it starts its supervisor with a cleared environment).
+#[cfg(debug_assertions)]
+fn test_write_delay() {
+    static DELAY: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    let delay = DELAY.get_or_init(|| std::env::var("STACK_TEST_LOG_WRITE_DELAY_MS").ok().and_then(|v| v.parse().ok()).map(Duration::from_millis));
+    if let Some(delay) = delay {
+        std::thread::sleep(*delay);
+    }
+}
+
 fn write_log(queue: &LogQueue, dir: &Path, service: &str) {
     let open = || LogOut::open(dir, service).ok();
     let mut log = open();
@@ -2600,7 +2858,15 @@ fn write_log(queue: &LogQueue, dir: &Path, service: &str) {
                 lost = (lost.0 + records, lost.1 + bytes);
                 continue;
             }
+            Queued::Written(Written(done)) => {
+                // Everything before it was appended above (or counted lost, and noted with the
+                // next record).
+                let _ = done.try_send(());
+                continue;
+            }
         };
+        #[cfg(debug_assertions)]
+        test_write_delay();
         if log.is_none() {
             log = open();
         }
@@ -2663,133 +2929,115 @@ fn spawn_probe(command: &str, env: &IndexMap<String, String>, cwd: &Path) -> std
 
 // ---- presets -------------------------------------------------------------------------------
 
-/// What Stack runs for each service preset (as mise 2026.10.3's presets did, so data they
-/// initialised keeps working): the server, its readiness check, the signal that stops it, and
-/// whether it keeps data.
-pub struct Preset {
-    pub name: &'static str,
-    /// Its server binary, found on the service's PATH.
-    pub server: &'static str,
-    pub stop_signal: i32,
-    pub keeps_data: bool,
-}
-
-pub fn preset(name: &str) -> Option<Preset> {
-    let (server, stop_signal, keeps_data) = match name {
-        "postgres" => ("postgres", libc::SIGINT, true),
-        "redis" => ("redis-server", libc::SIGTERM, true),
-        "cockroachdb" => ("cockroach", libc::SIGTERM, true),
-        "nats" => ("nats-server", libc::SIGTERM, true),
-        "spicedb" => ("spicedb", libc::SIGTERM, true),
-        _ => return None,
-    };
-    let name = match name {
-        "postgres" => "postgres",
-        "redis" => "redis",
-        "cockroachdb" => "cockroachdb",
-        "nats" => "nats",
-        _ => "spicedb",
-    };
-    Some(Preset { name, server, stop_signal, keeps_data })
-}
-
-/// The ports mise's presets fixed besides the service's own, by role, which Stack now reserves
-/// per checkout (as `<service>.<role>`, see [`secondary_roles`]); these are only the defaults
-/// for a service whose reservation is missing.
-fn default_secondary(role: &str) -> u16 {
-    match role {
-        "http" => 8080,
-        "monitor" => 8222,
-        "spicedb_http" => 8443,
-        _ => 9090,
-    }
-}
-
-const SPICEDB_KEY: &str = "mise-dev-key";
-
-/// The further ports a preset listens on besides its own, by role: each is reserved per
-/// checkout, so two checkouts can run the preset at once and a readiness check reaches the
-/// checkout's own server.
-pub fn secondary_roles(preset: &str) -> &'static [&'static str] {
-    match preset {
-        "cockroachdb" => &["http"],
-        "nats" => &["monitor"],
-        "spicedb" => &["http", "metrics"],
-        _ => &[],
-    }
-}
-
-/// A preset service's further ports, by role.
-pub type Secondary = IndexMap<String, u16>;
-
-fn role(secondary: &Secondary, preset: &str, role: &str) -> u16 {
-    secondary.get(role).copied().unwrap_or_else(|| default_secondary(if preset == "spicedb" && role == "http" { "spicedb_http" } else { role }))
-}
-
-/// The connection variables a preset exports for its ports, as mise's presets did. A project's
-/// own `[env]` value for one of them wins.
-pub fn preset_exports(preset: &str, port: u16, secondary: &Secondary) -> Vec<(&'static str, String)> {
-    let r = |name: &str| role(secondary, preset, name);
-    match preset {
-        "postgres" => vec![
-            ("DATABASE_URL", format!("postgresql://postgres@127.0.0.1:{port}/postgres")),
-            ("PGDATABASE", "postgres".into()),
-            ("PGHOST", "127.0.0.1".into()),
-            ("PGPORT", port.to_string()),
-            ("PGUSER", "postgres".into()),
-        ],
-        "redis" => vec![("REDIS_URL", format!("redis://127.0.0.1:{port}"))],
-        "cockroachdb" => vec![
-            ("COCKROACH_HOST", format!("127.0.0.1:{port}")),
-            ("COCKROACH_URL", format!("postgresql://root@127.0.0.1:{port}/defaultdb?sslmode=disable")),
-            ("CRDB_HTTP_PORT", r("http").to_string()),
-        ],
-        "nats" => vec![
-            ("NATS_URL", format!("nats://127.0.0.1:{port}")),
-            ("NATS_MONITOR_PORT", r("monitor").to_string()),
-            ("NATS_MONITORING_URL", format!("http://127.0.0.1:{}", r("monitor"))),
-        ],
-        "spicedb" => vec![
-            ("SPICEDB_ENDPOINT", format!("127.0.0.1:{port}")),
-            ("SPICEDB_HTTP_PORT", r("http").to_string()),
-            ("SPICEDB_METRICS_PORT", r("metrics").to_string()),
-            ("SPICEDB_PRESHARED_KEY", SPICEDB_KEY.into()),
-        ],
-        _ => Vec::new(),
-    }
-}
-
 /// How the supervisor tells a preset's server is ready. Postgres and Redis: their port, since
-/// Stack then verifies each through its protocol; the others: the check mise's presets ran,
-/// against this checkout's own ports.
-pub fn preset_ready(preset: &str, port: u16, secondary: &Secondary) -> Ready {
-    let r = |name: &str| role(secondary, preset, name);
-    match preset {
-        "cockroachdb" => Ready::Command { command: format!("cockroach sql --insecure --host=127.0.0.1:{port} -e 'SELECT 1'") },
-        "nats" => Ready::Command { command: format!("curl -fsS http://127.0.0.1:{}/healthz", r("monitor")) },
-        "spicedb" => Ready::Command { command: format!("curl -fsS http://127.0.0.1:{}/healthz", r("http")) },
-        _ => Ready::Port { port },
+/// Stack then verifies each through its protocol; the others: the check the 0.1.x presets ran,
+/// against this checkout's own ports. NATS's and SpiceDB's `curl -fsS` of their health
+/// endpoint is this executable's [`HTTP_PROBE`] mode, so no `curl` is needed; it stays a
+/// command run as a probe, so the spec keeps its layout and the check its bound.
+pub(crate) fn preset_ready(preset: Preset, port: u16, secondary: &Secondary) -> Result<Ready> {
+    let r = |name: &str| preset.port(secondary, name);
+    let healthz = |port: u16| -> Result<Ready> {
+        let exe = std::env::current_exe().map_err(|e| StackError::new("start_failed", format!("cannot find the stack executable: {e}")))?;
+        Ok(Ready::Command { command: http_probe_command(&exe, port, "/healthz") })
+    };
+    Ok(match preset {
+        Preset::CockroachDb => Ready::Command { command: format!("cockroach sql --insecure --host=127.0.0.1:{port} -e 'SELECT 1'") },
+        Preset::Nats => healthz(r("monitor"))?,
+        Preset::SpiceDb => healthz(r("http"))?,
+        Preset::Postgres | Preset::Redis => Ready::Port { port },
+    })
+}
+
+/// The `sh -c` command that runs `exe`'s [`HTTP_PROBE`] mode for `port` and `path`.
+fn http_probe_command(exe: &Path, port: u16, path: &str) -> String {
+    format!("'{}' {HTTP_PROBE} {port} {path}", exe.to_string_lossy().replace('\'', r"'\''"))
+}
+
+/// Whether `GET http://127.0.0.1:<port><path>` answers within `timeout` with a status below 400
+/// (a redirect is an answer, never followed, as `curl -fsS` without `-L`) and a body that ended,
+/// read to its end as ureq frames it and dropped (memory stays bounded; time is bounded by
+/// `timeout`). Loopback only, no proxy whatever the environment names, and no compression asked
+/// for. It replaces `curl -fsS` of that URL but is not the same check: ureq 3.5 reads the
+/// response, and where ureq gives up or accepts, so does this (a response head over ureq's
+/// size limit fails, for one, where curl took it). These are the known body-handling
+/// differences, accepted, each pinned by a test whose name ends in `_known_difference`; the list
+/// is not a complete account of how the two differ:
+///
+/// - a body labelled `Content-Encoding: gzip` unasked, complete but not gzip, fails here and
+///   passed curl: ureq decodes such a body whatever was asked, and has no setting to stop it;
+/// - a chunked body that closes after its final `0` chunk line but before the blank line that
+///   ends it passes here and failed curl (exit 18): ureq takes the chunk terminator as complete;
+/// - a body framed by the connection's close that ends in a reset passes here and failed curl
+///   (exit 56): ureq takes a reset for the close.
+fn http_ready(port: u16, path: &str, timeout: Duration) -> std::result::Result<(), String> {
+    if !path.starts_with('/') {
+        return Err(format!("{path:?} is not an absolute path"));
+    }
+    let url = format!("http://127.0.0.1:{port}{path}");
+    let timed_out = || format!("{url}: no complete answer within {}ms", timeout.as_millis());
+    // As for registry requests (see `oci::Client`): no proxy, no redirects, statuses read here.
+    let config = ureq::Agent::config_builder()
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .proxy(None)
+        .accept_encoding(ureq::config::AutoHeaderValue::None)
+        .timeout_global(Some(timeout))
+        .build();
+    let agent = ureq::Agent::new_with_config(config);
+    let response = agent.get(&url).call().map_err(|e| match e {
+        ureq::Error::Timeout(_) => timed_out(),
+        e => format!("{url}: {e}"),
+    })?;
+    let status = response.status().as_u16();
+    if status >= 400 {
+        return Err(format!("{url}: the server answered HTTP {status}"));
+    }
+    std::io::copy(&mut response.into_body().into_reader(), &mut std::io::sink()).map_err(|e| match e.get_ref().and_then(|e| e.downcast_ref::<ureq::Error>()) {
+        Some(ureq::Error::Timeout(_)) => timed_out(),
+        _ => format!("{url}: {e}"),
+    })?;
+    Ok(())
+}
+
+/// `stack __http-probe <port> <path>`: exits 0 when [`http_ready`] passes, else 1 with why on
+/// stderr (2 for a usage error).
+pub fn main_http_probe(args: &[std::ffi::OsString]) -> i32 {
+    let [port, path] = args else {
+        eprintln!("usage: stack {HTTP_PROBE} <port> <path>");
+        return 2;
+    };
+    let (Some(port), Some(path)) = (port.to_str().and_then(|p| p.parse::<u16>().ok()), path.to_str()) else {
+        eprintln!("usage: stack {HTTP_PROBE} <port> <path>");
+        return 2;
+    };
+    // The bound the supervisor gives the check (it kills the probe then), as curl had.
+    match http_ready(port, path, READY_CMD_TIMEOUT) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("stack: {e}");
+            1
+        }
     }
 }
 
-/// The server's arguments for `data_dir` and its ports, as mise's presets ran it.
-fn server_args(preset: &str, data_dir: &str, port: u16, secondary: &Secondary) -> Vec<String> {
+/// The server's arguments for `data_dir` and its ports, as the 0.1.x presets ran it.
+fn server_args(preset: Preset, data_dir: &str, port: u16, secondary: &Secondary) -> Vec<String> {
     let s = |v: &[&str]| v.iter().map(|a| a.to_string()).collect::<Vec<_>>();
-    let r = |name: &str| role(secondary, preset, name);
+    let r = |name: &str| preset.port(secondary, name);
     let port_s = port.to_string();
     match preset {
         // `-k ""`: no Unix socket, only TCP on loopback.
-        "postgres" => s(&["-D", data_dir, "-p", &port_s, "-h", "127.0.0.1", "-k", ""]),
-        "redis" => s(&["--bind", "127.0.0.1", "--port", &port_s, "--dir", data_dir, "--appendonly", "yes"]),
-        "cockroachdb" => vec![
+        Preset::Postgres => s(&["-D", data_dir, "-p", &port_s, "-h", "127.0.0.1", "-k", ""]),
+        Preset::Redis => s(&["--bind", "127.0.0.1", "--port", &port_s, "--dir", data_dir, "--appendonly", "yes"]),
+        Preset::CockroachDb => vec![
             "start-single-node".into(),
             "--insecure".into(),
             format!("--store={data_dir}"),
             format!("--listen-addr=127.0.0.1:{port}"),
             format!("--http-addr=127.0.0.1:{}", r("http")),
         ],
-        "nats" => s(&["--addr", "127.0.0.1", "--port", &port_s, "--http_port", &r("monitor").to_string(), "--jetstream", "--store_dir", data_dir]),
-        _ => vec![
+        Preset::Nats => s(&["--addr", "127.0.0.1", "--port", &port_s, "--http_port", &r("monitor").to_string(), "--jetstream", "--store_dir", data_dir]),
+        Preset::SpiceDb => vec![
             "serve".into(),
             "--grpc-addr".into(),
             format!("127.0.0.1:{port}"),
@@ -2806,19 +3054,32 @@ fn server_args(preset: &str, data_dir: &str, port: u16, secondary: &Secondary) -
     }
 }
 
+/// The executable selected for a preset in this process.
+pub(crate) struct Server {
+    pub preset: Preset,
+    pub binary: PathBuf,
+}
+
 /// The version of the preset's server first on PATH, from its version output
-/// (`postgres (PostgreSQL) 17.12`, `Redis server v=8.10.3`, `Build Tag: v25.4.20`,
-/// `nats-server: v2.15.3`, `spicedb v1.57.1`).
-fn server_version(p: &Preset) -> std::result::Result<String, String> {
-    let args: &[&str] = match p.name {
-        "cockroachdb" | "spicedb" => &["version"],
+/// (`postgres (PostgreSQL) 17.12`, `Redis server v=8.10.3`, `Valkey server v=8.1.12`,
+/// `Build Tag: v25.4.20`, `nats-server: v2.15.3`, `spicedb v1.57.1`), and whether that output
+/// names Valkey (the redis preset's server in the native runtime).
+fn server_version(p: &Server) -> std::result::Result<(String, bool), String> {
+    let args: &[&str] = match p.preset {
+        Preset::CockroachDb | Preset::SpiceDb => &["version"],
         _ => &["--version"],
     };
     // Bounded by this thread's deadline and cancellation, which only a warm has (see `WARM_ARG`).
-    let out = crate::process::output(std::process::Command::new(p.server).args(args))
-        .map_err(|e| format!("cannot run {}: {e}", p.server))?;
+    let out = crate::process::output(std::process::Command::new(&p.binary).args(args))
+        .map_err(|e| format!("cannot run {}: {e}", p.binary.display()))?;
     let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
-    parse_version(&text).ok_or_else(|| format!("cannot read a version from `{} {}`: {:?}", p.server, args.join(" "), text.trim()))
+    let version = parse_version(&text).ok_or_else(|| format!("cannot read a version from `{} {}`: {:?}", p.binary.display(), args.join(" "), text.trim()))?;
+    Ok((version, is_valkey(&text)))
+}
+
+/// Whether a server's version output is Valkey's (`Valkey server v=8.1.12 sha=...`).
+fn is_valkey(text: &str) -> bool {
+    text.contains("Valkey server")
 }
 
 /// The first dotted version number in `text` (`17.12`, `8.10.3`), without a leading `v`.
@@ -2838,30 +3099,54 @@ pub fn parse_major(text: &str) -> Option<String> {
 }
 
 /// What a fresh data directory of `p` records, `<preset>:<major>`, by the version of the server
-/// on PATH. A server whose version is not exactly the pinned one is an error (see [`init_data`]).
-fn preset_marker(p: &Preset, pinned: Option<&str>) -> std::result::Result<String, String> {
-    let version = server_version(p)?;
+/// on PATH; for the redis preset run by Valkey, `redis:valkey-<major>`, so data Redis wrote is
+/// never taken for Valkey's. A server whose version is not exactly the pinned one is an error
+/// (see [`init_data`]).
+fn preset_marker(p: &Server, pinned: Option<&str>) -> std::result::Result<String, String> {
+    let (version, valkey) = server_version(p)?;
     if let Some(pinned) = pinned.filter(|v| parse_version(v).as_deref() == Some(*v)) {
         if version != pinned {
-            let tool = crate::provider::mise::preset_tool(p.name).unwrap_or(p.server);
             return Err(format!(
-                "the {} this service found is version {version}, but stack.lock pins {pinned}: no install of {tool} {pinned} is on the stack's PATH, so another release was found. Run `stack install` if it is not installed (`mise where {tool}@{pinned}` says), then `stack up`",
-                p.server
+                "the {} this service found is version {version}, but stack.lock pins {pinned}: the pinned release is not first on the service's PATH, so another release was found. Run `stack install`, then `stack up`",
+                p.binary.display()
             ));
         }
     }
-    let major = version.split('.').next().unwrap_or_default();
-    Ok(format!("{}:{major}", p.name))
+    Ok(marker_for(p.preset.name(), &version, valkey))
 }
 
-/// Make `data_dir` hold `p`'s data for the server on PATH, as mise's presets did: a fresh
+/// The marker of preset `name`'s data for a server of `version` (Valkey's when `valkey`).
+fn marker_for(name: &str, version: &str, valkey: bool) -> String {
+    let major = version.split('.').next().unwrap_or_default();
+    if name == "redis" && valkey {
+        format!("redis:valkey-{major}")
+    } else {
+        format!("{name}:{major}")
+    }
+}
+
+/// Why `stored`, the marker of existing data, is data Redis wrote that the Valkey whose marker is
+/// `marker` must not open, with what to do about it; `None` for anything else.
+fn written_by_redis(data_dir: &Path, stored: &str, marker: &str) -> Option<String> {
+    let redis_major = stored.strip_prefix("redis:").filter(|m| !m.is_empty() && m.bytes().all(|b| b.is_ascii_digit()))?;
+    let valkey_major = marker.strip_prefix("redis:valkey-")?;
+    Some(format!(
+        "the redis data in {dir} was written by Redis {redis_major} (stored {stored}). The redis preset now runs Valkey {valkey_major}, which cannot read data files written by Redis 7.4 and later, so it was not started. Your data has not been changed. If it is disposable (a cache, test data), reset it: run `stack down --purge`, then `stack up`. To keep it, convert it by hand: start the Redis release that wrote it on this directory, run `CONFIG SET aof-use-rdb-preamble no` and then `BGREWRITEAOF` so its append-only file holds plain commands, stop it, and replace {stored} with {marker} in the version marker in {dir} (hash-field expiry and vector sets cannot be converted)",
+        dir = data_dir.display()
+    ))
+}
+
+/// Make `data_dir` hold `p`'s data for the server on PATH, as the 0.1.x presets did: a fresh
 /// directory is initialised (Postgres: a copy of the template for this server and environment
 /// under `templates`, see [`crate::pgtemplate`], else `initdb -U postgres --auth=trust`, into a
 /// sibling directory renamed into place, so a failed one leaves nothing half made) and records
 /// the preset and major version; existing data must record the same, or it is refused, kept as
 /// it is. A server whose version is not exactly the pinned one (the pinned release's install
 /// was not found on the service's PATH, so another release was) initialises and opens nothing.
-pub fn init_data(p: &Preset, data_dir: &Path, pinned: Option<&str>, templates: Option<&Path>) -> std::result::Result<(), String> {
+/// The version is read from either marker file ([`read_version_marker`]) and a fresh one written
+/// to [`STACK_VERSION_FILE`]. Redis data refused by Valkey (see [`written_by_redis`]) is left as
+/// it is.
+pub(crate) fn init_data(p: &Server, data_dir: &Path, pinned: Option<&str>, templates: Option<&Path>) -> std::result::Result<(), String> {
     let marker = preset_marker(p, pinned)?;
     let fresh = match fs::read_dir(data_dir) {
         Ok(mut entries) => entries.next().is_none(),
@@ -2869,23 +3154,20 @@ pub fn init_data(p: &Preset, data_dir: &Path, pinned: Option<&str>, templates: O
         Err(e) => return Err(format!("cannot read {}: {e}", data_dir.display())),
     };
     if !fresh {
-        return match fs::read_to_string(data_dir.join(VERSION_FILE)) {
-            Ok(stored) if stored.trim() == marker => Ok(()),
-            Ok(stored) => Err(format!(
-                "incompatible {} data in {} (stored {}, current {marker}); migrate or reset it explicitly",
-                p.name,
-                data_dir.display(),
-                stored.trim()
-            )),
-            Err(_) => Err(format!("data in {} was not initialized completely; inspect it and migrate or reset it explicitly", data_dir.display())),
+        return match read_version_marker(data_dir)? {
+            Some(stored) if stored == marker => Ok(()),
+            Some(stored) => Err(written_by_redis(data_dir, &stored, &marker).unwrap_or_else(|| {
+                format!("incompatible {} data in {} (stored {stored}, current {marker}); migrate or reset it explicitly", p.preset.name(), data_dir.display())
+            })),
+            None => Err(format!("data in {} was not initialized completely; inspect it and migrate or reset it explicitly", data_dir.display())),
         };
     }
     let parent = data_dir.parent().ok_or_else(|| format!("{} has no parent directory", data_dir.display()))?;
     fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
-    if p.name != "postgres" {
+    if p.preset != Preset::Postgres {
         use std::os::unix::fs::DirBuilderExt;
         fs::DirBuilder::new().recursive(true).mode(0o700).create(data_dir).map_err(|e| format!("cannot create {}: {e}", data_dir.display()))?;
-        return fs::write(data_dir.join(VERSION_FILE), &marker).map_err(|e| format!("cannot write {}: {e}", data_dir.display()));
+        return fs::write(data_dir.join(STACK_VERSION_FILE), &marker).map_err(|e| format!("cannot write {}: {e}", data_dir.display()));
     }
     let staging = tempfile::Builder::new().prefix(".stack-init-").tempdir_in(parent).map_err(|e| format!("cannot create a directory in {}: {e}", parent.display()))?;
     let target = staging.path().join("data");
@@ -2906,7 +3188,7 @@ pub fn init_data(p: &Preset, data_dir: &Path, pinned: Option<&str>, templates: O
 pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
     use std::os::unix::process::CommandExt;
     let usage = || {
-        eprintln!("usage: stack {PRESET} <preset> <data dir> <port> [<pinned version>|-] [<role>=<port>...] [{TEMPLATES_ARG}<dir>] [{WARM_ARG}<ms>,<parent pid>]");
+        eprintln!("usage: stack {PRESET} <preset> <data dir> <port> [<pinned version>|-] [<role>=<port>...] [{TEMPLATES_ARG}<dir>] [{MARKER_ARG}] [{BIN_ARG}<dir>] [{WARM_ARG}<ms>,<parent pid>]");
         2
     };
     let [preset_name, data_dir, port, rest @ ..] = args else { return usage() };
@@ -2919,7 +3201,16 @@ pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
     let mut secondary = Secondary::new();
     let mut templates = None;
     let mut warm = None;
+    let mut bin = None;
     for arg in rest.iter().skip(1) {
+        // TEMPORARY: accepted and ignored until 0.3.0, for a supervisor spec Stack 0.1.x wrote.
+        if arg == MARKER_ARG {
+            continue;
+        }
+        if let Some(dir) = arg.to_str().and_then(|a| a.strip_prefix(BIN_ARG)) {
+            bin = Some(PathBuf::from(dir));
+            continue;
+        }
         if let Some(dir) = arg.to_str().and_then(|a| a.strip_prefix(TEMPLATES_ARG)) {
             templates = Some(PathBuf::from(dir));
             continue;
@@ -2942,7 +3233,7 @@ pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
         let Ok(port) = port.parse::<u16>() else { return usage() };
         secondary.insert(role.to_string(), port);
     }
-    let Some(p) = preset_name.to_str().and_then(preset) else {
+    let Some(preset) = preset_name.to_str().and_then(Preset::find) else {
         eprintln!("stack: unknown preset {preset_name:?}");
         return 2;
     };
@@ -2950,6 +3241,17 @@ pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
         eprintln!("stack: invalid port {port:?}");
         return 2;
     };
+    let binary = match bin.as_deref() {
+        None => PathBuf::from(preset.server()),
+        Some(bin) => match from_entry(preset, bin, std::env::var_os("PATH").as_deref()) {
+            Ok(path) => path,
+            Err(e) => {
+                eprintln!("stack: {e}");
+                return 1;
+            }
+        },
+    };
+    let p = Server { preset, binary };
     if let Some((budget, parent)) = warm {
         return warm_template(&p, pinned, templates.as_deref(), budget, parent);
     }
@@ -2958,13 +3260,56 @@ pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
         eprintln!("stack: {e}");
         return 1;
     }
-    let err = std::process::Command::new(p.server).args(server_args(p.name, &dir.to_string_lossy(), port, &secondary)).exec();
-    eprintln!("stack: cannot run {}: {err}", p.server);
+    let err = std::process::Command::new(&p.binary).args(server_args(p.preset, &dir.to_string_lossy(), port, &secondary)).exec();
+    eprintln!("stack: cannot run {}: {err}", p.binary.display());
     127
 }
 
 /// How `stack __preset` is told where Postgres templates are kept (see [`crate::pgtemplate`]).
 pub const TEMPLATES_ARG: &str = "templates=";
+/// Appended to a preset's argv ([`preset_argv`] with `bin`): the
+/// absolute `bin` directory of the store entry the service runs, which the preset's programs
+/// are run from and nowhere else (see [`from_entry`]).
+pub const BIN_ARG: &str = "bin=";
+
+/// `bin` must contain the server and its helpers, and lead the service's PATH so a
+/// missing program cannot fall through to a different installation.
+fn from_entry(preset: Preset, bin: &Path, path: Option<&std::ffi::OsStr>) -> std::result::Result<PathBuf, String> {
+    if !bin.is_absolute() {
+        return Err(format!("{BIN_ARG}{} is not an absolute directory", bin.display()));
+    }
+    let helper = (preset == Preset::Postgres).then_some("initdb");
+    for program in std::iter::once(preset.server()).chain(helper) {
+        let file = bin.join(program);
+        if !fs::metadata(&file).is_ok_and(|m| m.is_file()) {
+            return Err(format!(
+                "the store entry {} has no bin/{program}, which the {} preset runs, so the service was not started; run `stack install` (an entry that still lacks it is not a build Stack can run)",
+                bin.parent().unwrap_or(bin).display(),
+                preset.name()
+            ));
+        }
+        // A file without an execute bit is not found by a lookup on `path`, which would go on
+        // to the next directory: refuse it here, so another install's program is never run.
+        if !crate::hash::is_executable(&file) {
+            return Err(format!(
+                "bin/{program} in the store entry {} is not executable, so the {} preset cannot run it and the service was not started; run `stack install` (an entry that still has it so is not a build Stack can run)",
+                bin.parent().unwrap_or(bin).display(),
+                preset.name()
+            ));
+        }
+    }
+    let first = path.and_then(|path| std::env::split_paths(path).next());
+    if first.as_deref() != Some(bin) {
+        return Err(format!("the service's PATH does not start with {}, the store entry it runs; run `stack up` again", bin.display()));
+    }
+    Ok(bin.join(preset.server()))
+}
+
+// TEMPORARY: removed in 0.3.0, once no supervisor spec Stack 0.1.x wrote can still be run.
+/// What Stack 0.1.x appended to a preset's argv on its native runtime, when a fresh data
+/// directory could record its version in either file. [`STACK_VERSION_FILE`] is now the only
+/// one written: the argument is accepted and ignored, and never written.
+pub const MARKER_ARG: &str = "marker=stack";
 /// Appended to a Postgres service's [`preset_argv`] (`stack install`) as `warm=<ms>,<pid>`: a
 /// budget in milliseconds and the pid of the install that runs it. Build the template the
 /// service's first start would clone, in the environment and working directory it starts with,
@@ -2999,8 +3344,8 @@ fn parse_warm(value: &str) -> std::result::Result<(Duration, libc::pid_t), Strin
 }
 
 /// `stack __preset postgres ... warm=<ms>,<pid>`: see [`WARM_ARG`].
-fn warm_template(p: &Preset, pinned: Option<&str>, templates: Option<&Path>, budget: Duration, parent: libc::pid_t) -> i32 {
-    let Some(templates) = templates.filter(|_| p.name == "postgres") else {
+fn warm_template(p: &Server, pinned: Option<&str>, templates: Option<&Path>, budget: Duration, parent: libc::pid_t) -> i32 {
+    let Some(templates) = templates.filter(|_| p.preset == Preset::Postgres) else {
         eprintln!("stack: {WARM_ARG} builds a Postgres template and needs {TEMPLATES_ARG}<dir>");
         return 2;
     };
@@ -3039,8 +3384,9 @@ fn warm_template(p: &Preset, pinned: Option<&str>, templates: Option<&Path>, bud
 }
 
 /// The argv the supervisor runs for a preset service. `templates`: where Stack keeps Postgres
-/// templates, passed to a Postgres service.
-pub fn preset_argv(preset: &str, data_dir: &Path, port: u16, pinned: Option<&str>, secondary: &Secondary, templates: Option<&Path>) -> Result<Vec<String>> {
+/// templates, passed to a Postgres service; `bin`: the store entry directory the preset's
+/// programs are run from, and only from ([`BIN_ARG`]), when given.
+pub fn preset_argv(preset: &str, data_dir: &Path, port: u16, pinned: Option<&str>, secondary: &Secondary, templates: Option<&Path>, bin: Option<&Path>) -> Result<Vec<String>> {
     let exe = std::env::current_exe().map_err(|e| StackError::new("start_failed", format!("cannot find the stack executable: {e}")))?;
     let mut argv = vec![exe.to_string_lossy().into_owned(), PRESET.into(), preset.into(), data_dir.to_string_lossy().into_owned(), port.to_string()];
     argv.push(pinned.unwrap_or("-").to_string());
@@ -3048,37 +3394,23 @@ pub fn preset_argv(preset: &str, data_dir: &Path, port: u16, pinned: Option<&str
     if let Some(dir) = templates.filter(|_| preset == "postgres") {
         argv.push(format!("{TEMPLATES_ARG}{}", dir.display()));
     }
-    Ok(argv)
-}
-
-/// `path` (a PATH value) with the directories of `tool`'s pinned `version` first and those of
-/// its other versions left out, so a service runs its own pin's server (and `initdb`) when the
-/// stack installs several releases of one preset. mise installs each release under
-/// `.../installs/<tool>/<version>/`. Unchanged when no directory of the pin is on it.
-pub fn pinned_path(path: &str, tool: &str, version: &str) -> String {
-    let release = |dir: &Path| -> Option<String> {
-        let parts: Vec<&std::ffi::OsStr> = dir.iter().collect();
-        parts.windows(3).find(|w| w[0] == "installs" && w[1] == tool).map(|w| w[2].to_string_lossy().into_owned())
-    };
-    let dirs: Vec<PathBuf> = std::env::split_paths(path).collect();
-    if !dirs.iter().any(|d| release(d).as_deref() == Some(version)) {
-        return path.to_string();
+    if let Some(bin) = bin {
+        argv.push(format!("{BIN_ARG}{}", bin.display()));
     }
-    let (mine, rest): (Vec<PathBuf>, Vec<PathBuf>) = dirs.into_iter().filter(|d| release(d).is_none_or(|v| v == version)).partition(|d| release(d).is_some());
-    std::env::join_paths(mine.into_iter().chain(rest)).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| path.to_string())
+    Ok(argv)
 }
 
 // ---- data directories ----------------------------------------------------------------------
 
 /// Where a preset service of the checkout at `root` keeps its data when nothing recorded one:
-/// `<state>/data/<checkout key>/<service>`, keyed by the path as mise's were, so a checkout
+/// `<state>/data/<checkout key>/<service>`, keyed by the path as 0.1.x's were, so a checkout
 /// recreated at a path finds (and moves aside) its predecessor's data.
 pub fn new_data_dir(state: &Path, root: &Path, service: &str) -> PathBuf {
     state.join("data").join(crate::state::project_key(root)).join(service)
 }
 
 /// mise's state directory, as mise finds it.
-fn mise_state_dir() -> Option<PathBuf> {
+pub(crate) fn mise_state_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("MISE_STATE_DIR").filter(|d| !d.is_empty()) {
         return Some(PathBuf::from(dir));
     }
@@ -3107,1263 +3439,4 @@ pub fn legacy_data_dir(root: &Path, service: &str) -> Option<PathBuf> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::cell::RefCell;
-    use std::os::unix::process::CommandExt;
-
-    #[test]
-    fn a_warm_argument_in_the_pin_slot_is_refused_however_it_is_encoded() {
-        use std::ffi::OsString;
-        use std::os::unix::ffi::OsStringExt;
-        for first in [OsString::from("warm=60000,4242"), OsString::from_vec(b"warm=\xff".to_vec())] {
-            let args = [OsString::from("postgres"), OsString::from("/nonexistent/data"), OsString::from("5432"), first];
-            assert_eq!(main_preset(&args), 2, "usage, before any probe or data directory");
-        }
-        assert!(!Path::new("/nonexistent/data").exists());
-    }
-
-    #[test]
-    fn a_warm_argument_needs_a_bounded_budget_and_a_parent() {
-        assert_eq!(parse_warm("60000,4242"), Ok((Duration::from_secs(60), 4242)));
-        assert_eq!(parse_warm("600000,4242").map(|w| w.0), Ok(WARM_MAX));
-        // An install that is its namespace's init.
-        assert_eq!(parse_warm("60000,1"), Ok((Duration::from_secs(60), 1)));
-        for bad in ["", "60000", "x,4242", "-1,4242", "0,4242", "600001,4242", "18446744073709551616,4242", "60000,", "60000,0", "60000,-5", "60000,x"] {
-            assert!(parse_warm(bad).is_err(), "{bad:?} is refused");
-        }
-    }
-
-    type SeamHook = Box<dyn FnMut(&str)>;
-
-    thread_local! {
-        /// Run at each named point of a recovering shutdown (see `seam`).
-        static EVIDENCE_SEAM: RefCell<Option<SeamHook>> = RefCell::new(None);
-    }
-
-    pub(super) fn at_evidence_seam(at: &'static str) {
-        EVIDENCE_SEAM.with(|seam| {
-            if let Some(hook) = seam.borrow_mut().as_mut() {
-                hook(at);
-            }
-        });
-    }
-
-    /// A spec and state of the checkout at `project` with `token`: `web` asked to run, its
-    /// process (if any) and the supervisor's as given, and the state naming its checkout.
-    fn record(project: &str, token: &str, process: Option<Proc>, supervisor: Option<Proc>, applied: u64) -> (Spec, State) {
-        let service = ServiceSpec {
-            argv: vec!["true".into()],
-            env: IndexMap::new(),
-            cwd: PathBuf::from("/"),
-            port: 20001,
-            ready: Ready::Spawned,
-            stop_signal: libc::SIGTERM,
-            data_dir: None,
-            retries: 0,
-            want: true,
-            start_seq: 1,
-        };
-        let spec = Spec { revision: applied.max(1), shutdown: false, project: Some(project.into()), project_at: Default::default(), token: Some(token.into()), services: IndexMap::from([("web".to_string(), service)]) };
-        let instance = Instance {
-            status: if process.is_some() { "running" } else { "stopped" }.into(),
-            group: process.as_ref().map(|p| p.pid),
-            process,
-            port: 20001,
-            data_dir: None,
-            stop_signal: libc::SIGTERM,
-            started_at_ms: 0,
-            exit: None,
-            restarts: 0,
-        };
-        let state = State {
-            supervisor,
-            applied,
-            services: IndexMap::from([("web".to_string(), instance)]),
-            project: Some(project.into()),
-            token: Some(token.into()),
-        };
-        (spec, state)
-    }
-
-    fn write(dir: &Path, (spec, state): &(Spec, State)) {
-        fs::write(spec_path(dir), serde_json::to_vec(spec).unwrap()).unwrap();
-        fs::write(state_path(dir), serde_json::to_vec(state).unwrap()).unwrap();
-    }
-
-    fn files(dir: &Path) -> (Vec<u8>, Vec<u8>) {
-        (fs::read(spec_path(dir)).unwrap(), fs::read(state_path(dir)).unwrap())
-    }
-
-    /// A child in a process group of its own: `sleep`, or one that ignores SIGHUP.
-    fn child(ignore_hup: bool) -> std::process::Child {
-        let script = if ignore_hup { "trap '' HUP; exec sleep 30" } else { "exec sleep 30" };
-        let child = std::process::Command::new("sh").args(["-c", script]).process_group(0).spawn().unwrap();
-        std::thread::sleep(Duration::from_millis(50));
-        child
-    }
-
-    fn stop(mut child: std::process::Child) -> bool {
-        let alive = child.try_wait().unwrap().is_none();
-        let _ = child.kill();
-        let _ = child.wait();
-        alive
-    }
-
-    fn mine() -> (Vec<String>, PathBuf) {
-        (vec!["web".to_string()], PathBuf::from("/checkouts/mine"))
-    }
-
-    /// Run a recovering shutdown of `/checkouts/mine` with `at` swapping in `foreign`.
-    fn recover_swapping(dir: &Path, at: &'static str, foreign: (Spec, State)) -> Result<()> {
-        let target = dir.to_path_buf();
-        let mut foreign = Some(foreign);
-        EVIDENCE_SEAM.with(|seam| {
-            *seam.borrow_mut() = Some(Box::new(move |point| {
-                if point == at {
-                    if let Some(foreign) = foreign.take() {
-                        write(&target, &foreign);
-                    }
-                }
-            }))
-        });
-        let (asked, project) = mine();
-        let result = shutdown_accounted(dir, &Expected { project: &project, token: "mine-token", asked: &asked });
-        EVIDENCE_SEAM.with(|seam| *seam.borrow_mut() = None);
-        result
-    }
-
-    fn refused(result: Result<()>, at: &str) {
-        let e = result.expect_err(at);
-        assert_eq!(e.code, "state_invalid", "{at}: {e:?}");
-        assert!(e.message.contains("not this checkout's") || e.message.contains("does not name this checkout") || e.message.contains("was replaced"), "{at}: {e:?}");
-    }
-
-    #[test]
-    fn records_are_written_versioned_and_unversioned_ones_read_as_before() {
-        let dir = tempfile::tempdir().unwrap();
-        let (spec, state) = record("/checkouts/mine", "mine-token", None, None, 3);
-        // Unversioned, as Stack 0.1.24 and its supervisors (still running after an upgrade) write.
-        write(dir.path(), &(spec.clone(), state.clone()));
-        assert_eq!(read_spec(dir.path()).unwrap(), Some(spec.clone()));
-        assert_eq!(read_state(dir.path()).unwrap(), Some(state.clone()));
-        assert_eq!(read_spec_identified(dir.path()).unwrap().0, spec);
-        // What this Stack writes says its version first, and reads back as it was.
-        write_state(dir.path(), &state).unwrap();
-        let written: serde_json::Value = serde_json::from_slice(&fs::read(state_path(dir.path())).unwrap()).unwrap();
-        assert_eq!(written.as_object().unwrap().keys().next().map(String::as_str), Some("schema_version"));
-        assert_eq!(written["schema_version"], SCHEMA_VERSION);
-        assert_eq!(read_state(dir.path()).unwrap(), Some(state.clone()));
-        let bytes = record_bytes(&spec);
-        assert_eq!(parse_record::<Spec>(&spec_path(dir.path()), &bytes).unwrap(), spec);
-        // A field this Stack does not know, at its version, is ignored, as a reader of an older
-        // release ignores `schema_version` and any field added since.
-        let mut extra: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        extra["added_later"] = serde_json::json!({ "x": 1 });
-        assert_eq!(parse_record::<Spec>(&spec_path(dir.path()), extra.to_string().as_bytes()).unwrap(), spec);
-    }
-
-    #[test]
-    fn a_record_of_a_newer_schema_is_refused_and_nothing_is_written_over_it_or_forgotten() {
-        let dir = tempfile::tempdir().unwrap();
-        let (spec, state) = record("/checkouts/mine", "mine-token", None, None, 3);
-        let newer = |bytes: Vec<u8>| {
-            let mut v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            v["schema_version"] = serde_json::json!(SCHEMA_VERSION + 1);
-            serde_json::to_vec(&v).unwrap()
-        };
-        let (spec_bytes, state_bytes) = (newer(record_bytes(&spec)), newer(record_bytes(&state)));
-        fs::write(spec_path(dir.path()), &spec_bytes).unwrap();
-        fs::write(state_path(dir.path()), record_bytes(&state)).unwrap();
-        let e = read_spec(dir.path()).unwrap_err();
-        assert_eq!(e.code, "state_invalid");
-        assert!(e.message.contains("written by a newer Stack") && e.message.contains(&format!("schema_version {}", SCHEMA_VERSION + 1)), "{e:?}");
-        assert!(read_spec_identified(dir.path()).is_err());
-        // A change is refused before anything is written; nothing is forgotten either.
-        assert_eq!(apply(dir.path(), |s| s.shutdown = true).unwrap_err().code, "state_invalid");
-        assert_eq!(fs::read(spec_path(dir.path())).unwrap(), spec_bytes);
-        assert!(!forget(dir.path()) && dir.path().exists());
-
-        // The same for a newer state: never read as "nothing runs".
-        fs::write(spec_path(dir.path()), record_bytes(&spec)).unwrap();
-        fs::write(state_path(dir.path()), &state_bytes).unwrap();
-        assert_eq!(read_state(dir.path()).unwrap_err().code, "state_invalid");
-        assert_eq!(apply(dir.path(), |s| s.shutdown = true).unwrap_err().code, "state_invalid");
-        assert_eq!(super::stop(dir.path(), &["web".to_string()]).unwrap_err().code, "state_invalid");
-        assert_eq!(fs::read(state_path(dir.path())).unwrap(), state_bytes);
-        let unresolved = unresolved(dir.path());
-        assert!(unresolved.len() == 1 && unresolved[0]["reason"].as_str().unwrap().contains("newer Stack"), "{unresolved:?}");
-        assert!(!forget(dir.path()) && dir.path().exists());
-
-        // A version that is no version at all is refused too.
-        for bad in [serde_json::json!(0), serde_json::json!("1"), serde_json::json!(-1), serde_json::json!(1.5)] {
-            let mut v: serde_json::Value = serde_json::from_slice(&record_bytes(&state)).unwrap();
-            v["schema_version"] = bad.clone();
-            let e = parse_record::<State>(&state_path(dir.path()), v.to_string().as_bytes()).unwrap_err();
-            assert!(e.code == "state_invalid" && e.message.contains("schema_version must be a positive integer"), "{bad}: {e:?}");
-        }
-        assert_eq!(parse_record::<State>(&state_path(dir.path()), b"[]").unwrap_err().code, "state_invalid");
-    }
-
-    #[test]
-    fn a_recovering_shutdown_never_acts_on_a_record_swapped_in_after_its_spec_check() {
-        // Swapped in after the spec was checked and before the state is read: the other
-        // checkout's live supervisor must not be signalled, nor its files touched.
-        for point in ["evidence", "after_spec_check"] {
-            let dir = tempfile::tempdir().unwrap();
-            write(dir.path(), &record("/checkouts/mine", "mine-token", None, None, 1));
-            let theirs = child(false);
-            let foreign = record("/checkouts/theirs", "their-token", None, Proc::observe(theirs.id()), 1);
-            let result = recover_swapping(dir.path(), point, foreign.clone());
-            let after = files(dir.path());
-            refused(result, point);
-            assert!(stop(theirs), "{point}: the other checkout's supervisor was signalled");
-            write(tempfile::tempdir().unwrap().path(), &foreign);
-            assert_eq!(after, (serde_json::to_vec(&foreign.0).unwrap(), serde_json::to_vec(&foreign.1).unwrap()), "{point}: its files changed");
-        }
-    }
-
-    #[test]
-    fn a_recovering_shutdown_never_writes_over_a_record_swapped_in_while_it_waits_for_the_acknowledgement() {
-        // This checkout's supervisor is alive (it ignores the SIGHUP, so it never acknowledges);
-        // while it is waited for, another checkout's record is put in place: a dead supervisor,
-        // no services running and an older revision, which a settle would overwrite.
-        let dir = tempfile::tempdir().unwrap();
-        let ours = child(true);
-        write(dir.path(), &record("/checkouts/mine", "mine-token", None, Proc::observe(ours.id()), 1));
-        let foreign = record("/checkouts/theirs", "their-token", None, None, 1);
-        let result = recover_swapping(dir.path(), "ack_poll", foreign.clone());
-        let after = files(dir.path());
-        stop(ours);
-        refused(result, "ack_poll");
-        assert_eq!(after, (serde_json::to_vec(&foreign.0).unwrap(), serde_json::to_vec(&foreign.1).unwrap()), "its files changed");
-    }
-
-    #[test]
-    fn a_recovering_shutdown_never_signals_another_checkouts_process_found_while_waiting() {
-        let dir = tempfile::tempdir().unwrap();
-        write(dir.path(), &record("/checkouts/mine", "mine-token", Some(Proc { pid: 1, started: 1, boot: Some("an-earlier-boot".into()) }), None, 1));
-        let theirs = child(false);
-        let foreign = record("/checkouts/theirs", "their-token", Proc::observe(theirs.id()), None, 1);
-        let result = recover_swapping(dir.path(), "wait_poll", foreign.clone());
-        let after = files(dir.path());
-        refused(result, "wait_poll");
-        assert!(stop(theirs), "the other checkout's process was signalled");
-        assert_eq!(after, (serde_json::to_vec(&foreign.0).unwrap(), serde_json::to_vec(&foreign.1).unwrap()));
-    }
-
-    /// Replace `path` (a new file, by rename) with `bytes`, mode 0644.
-    fn replace(path: &Path, bytes: &[u8]) {
-        use std::os::unix::fs::PermissionsExt;
-        let fresh = path.with_extension("foreign");
-        fs::write(&fresh, bytes).unwrap();
-        fs::set_permissions(&fresh, fs::Permissions::from_mode(0o644)).unwrap();
-        fs::rename(&fresh, path).unwrap();
-    }
-
-    fn mode(path: &Path) -> u32 {
-        use std::os::unix::fs::PermissionsExt;
-        fs::metadata(path).unwrap().permissions().mode() & 0o777
-    }
-
-    /// A recovering shutdown whose `point` replaces the file at `path` (`spec.json` or
-    /// `state.json`) with another checkout's while the write is staged.
-    fn replaced_while_staging(point: &'static str, path_of: fn(&Path) -> PathBuf, foreign: Vec<u8>) {
-        let dir = tempfile::tempdir().unwrap();
-        // A dead supervisor and a service from an earlier boot: the state write is reached too.
-        write(dir.path(), &record("/checkouts/mine", "mine-token", Some(Proc { pid: 1, started: 1, boot: Some("an-earlier-boot".into()) }), None, 1));
-        let path = path_of(dir.path());
-        let (target, bytes) = (path.clone(), foreign.clone());
-        EVIDENCE_SEAM.with(|seam| *seam.borrow_mut() = Some(Box::new(move |at| if at == point { replace(&target, &bytes) })));
-        let (asked, project) = mine();
-        let result = shutdown_accounted(dir.path(), &Expected { project: &project, token: "mine-token", asked: &asked });
-        EVIDENCE_SEAM.with(|seam| *seam.borrow_mut() = None);
-        refused(result, point);
-        assert_eq!(fs::read(&path).unwrap(), foreign, "{point}: the replacement was overwritten");
-        assert_eq!(mode(&path), 0o644, "{point}: the replacement's mode was changed");
-        // Nothing staged is left behind as a record.
-        assert!(fs::read_dir(dir.path()).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".tmp")));
-    }
-
-    #[test]
-    fn a_destination_replaced_while_the_write_is_staged_is_never_overwritten() {
-        let (spec, state) = record("/checkouts/theirs", "their-token", None, None, 1);
-        replaced_while_staging("spec_staged", spec_path, serde_json::to_vec(&spec).unwrap());
-        replaced_while_staging("state_staged", state_path, serde_json::to_vec(&state).unwrap());
-    }
-
-    #[test]
-    fn a_state_without_the_checkouts_identity_is_no_evidence() {
-        // What Stack 0.1.23's supervisor wrote: everything but the identity.
-        let dir = tempfile::tempdir().unwrap();
-        let (spec, mut state) = record("/checkouts/mine", "mine-token", None, None, 1);
-        state.project = None;
-        state.token = None;
-        write(dir.path(), &(spec, state));
-        let before = files(dir.path());
-        let (asked, project) = mine();
-        let e = shutdown_accounted(dir.path(), &Expected { project: &project, token: "mine-token", asked: &asked }).unwrap_err();
-        assert!(e.code == "state_invalid" && e.message.contains("does not name this checkout"), "{e:?}");
-        assert_eq!(files(dir.path()), before, "a refused recovery wrote");
-    }
-
-    #[test]
-    fn a_recovering_shutdown_of_this_checkouts_record_settles_it() {
-        let dir = tempfile::tempdir().unwrap();
-        write(dir.path(), &record("/checkouts/mine", "mine-token", Some(Proc { pid: 1, started: 1, boot: Some("an-earlier-boot".into()) }), None, 1));
-        let (asked, project) = mine();
-        shutdown_accounted(dir.path(), &Expected { project: &project, token: "mine-token", asked: &asked }).unwrap();
-        let state = read_state(dir.path()).unwrap().unwrap();
-        assert_eq!((state.project.as_deref(), state.token.as_deref()), (Some(Path::new("/checkouts/mine")), Some("mine-token")));
-        assert!(state.services["web"].process.is_none() && read_spec(dir.path()).unwrap().unwrap().shutdown);
-    }
-
-    /// Run `f` with `action` done the `nth` (from 1) time the seam `at` is reached.
-    fn at_seam<T>(at: &'static str, nth: usize, action: impl FnOnce() + 'static, f: impl FnOnce() -> T) -> T {
-        let mut action = Some(action);
-        let mut seen = 0;
-        EVIDENCE_SEAM.with(|seam| {
-            *seam.borrow_mut() = Some(Box::new(move |point| {
-                if point == at {
-                    seen += 1;
-                    if seen == nth {
-                        if let Some(action) = action.take() {
-                            action();
-                        }
-                    }
-                }
-            }))
-        });
-        let result = f();
-        EVIDENCE_SEAM.with(|seam| *seam.borrow_mut() = None);
-        result
-    }
-
-    /// What is at a record path, as a test puts it there and finds it after.
-    #[derive(Debug, Clone, PartialEq)]
-    enum Bad {
-        /// A regular file holding these bytes.
-        Bytes(Vec<u8>),
-        Dir,
-        Fifo,
-        /// A symbolic link to a copy of the record that was there: readable, were it followed.
-        Link,
-        /// The record that was there, mode 000.
-        Hidden,
-    }
-
-    /// Ways a record stops being one this Stack can read, with the code a read of it gives:
-    /// damaged, a newer Stack's, not a regular file, or one this user may not read (not shown
-    /// as root, who reads it whatever its mode).
-    fn unreadable() -> Vec<(&'static str, Bad, &'static str)> {
-        let mut all = vec![
-            ("damaged", Bad::Bytes(b"{\"applied\": ".to_vec()), "state_invalid"),
-            ("newer", Bad::Bytes(serde_json::json!({ "schema_version": SCHEMA_VERSION + 1, "applied": 99 }).to_string().into_bytes()), "state_invalid"),
-            ("a directory", Bad::Dir, "state_invalid"),
-            ("a FIFO", Bad::Fifo, "state_invalid"),
-            ("a link to a readable record", Bad::Link, "state_invalid"),
-        ];
-        // SAFETY: geteuid has no preconditions.
-        if unsafe { libc::geteuid() } != 0 {
-            all.push(("unreadable", Bad::Hidden, "io"));
-        }
-        all
-    }
-
-    /// Remove whatever is at `path`, if anything.
-    fn clear(path: &Path) {
-        match fs::symlink_metadata(path) {
-            Ok(meta) if meta.is_dir() => fs::remove_dir(path).unwrap(),
-            Ok(_) => fs::remove_file(path).unwrap(),
-            Err(_) => {}
-        }
-    }
-
-    /// Put `bad` where `path` (a record) is.
-    fn spoil(path: &Path, bad: &Bad) {
-        use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::fs::PermissionsExt;
-        match bad {
-            Bad::Bytes(bytes) => replace(path, bytes),
-            Bad::Dir => {
-                clear(path);
-                fs::create_dir(path).unwrap();
-            }
-            Bad::Fifo => {
-                clear(path);
-                let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
-                // SAFETY: mkfifo with a NUL-terminated path.
-                assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0, "{}", std::io::Error::last_os_error());
-            }
-            Bad::Link => {
-                let target = path.with_extension("elsewhere");
-                fs::copy(path, &target).unwrap();
-                clear(path);
-                std::os::unix::fs::symlink(&target, path).unwrap();
-            }
-            Bad::Hidden => {
-                let fresh = path.with_extension("hidden");
-                fs::copy(path, &fresh).unwrap();
-                fs::set_permissions(&fresh, fs::Permissions::from_mode(0o000)).unwrap();
-                fs::rename(&fresh, path).unwrap();
-            }
-        }
-    }
-
-    /// What is at `path`, found without following a link or opening a FIFO.
-    fn found(path: &Path) -> Bad {
-        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-        let meta = fs::symlink_metadata(path).unwrap();
-        match meta.file_type() {
-            t if t.is_dir() => Bad::Dir,
-            t if t.is_fifo() => Bad::Fifo,
-            t if t.is_symlink() => Bad::Link,
-            _ if meta.permissions().mode() & 0o777 == 0 => Bad::Hidden,
-            _ => Bad::Bytes(fs::read(path).unwrap()),
-        }
-    }
-
-    #[test]
-    fn a_state_that_becomes_unreadable_while_a_change_is_applied_is_never_taken_for_a_dead_supervisor() {
-        for (kind, bad, code) in unreadable() {
-            // A live supervisor that never acknowledges (it ignores the SIGHUP), so the change is
-            // waited for; the state goes bad on the second look.
-            let dir = tempfile::tempdir().unwrap();
-            let supervisor = child(true);
-            write(dir.path(), &record("/checkouts/mine", "mine-token", None, Proc::observe(supervisor.id()), 1));
-            let path = state_path(dir.path());
-            let (target, spoiled) = (path.clone(), bad.clone());
-            let result = at_seam("apply_poll", 2, move || spoil(&target, &spoiled), || apply(dir.path(), |s| s.shutdown = true));
-            let after = found(&path);
-            assert!(stop(supervisor), "{kind}: the supervisor did not outlive the wait");
-            let e = result.expect_err(kind);
-            assert_eq!(e.code, code, "{kind}: {e:?}");
-            assert_eq!(after, bad, "{kind}: the record was settled over");
-        }
-    }
-
-    #[test]
-    fn an_unversioned_state_acknowledging_a_change_is_read_as_before_while_it_is_waited_for() {
-        // As a supervisor of Stack 0.1.24, still running after an upgrade, acknowledges.
-        let dir = tempfile::tempdir().unwrap();
-        let supervisor = child(true);
-        let live = Proc::observe(supervisor.id());
-        write(dir.path(), &record("/checkouts/mine", "mine-token", None, live.clone(), 1));
-        let target = dir.path().to_path_buf();
-        let acknowledged = move || {
-            let mut state = record("/checkouts/mine", "mine-token", None, live, 2).1;
-            state.services.clear();
-            replace(&state_path(&target), &serde_json::to_vec(&state).unwrap());
-        };
-        let state = at_seam("apply_poll", 2, acknowledged, || apply(dir.path(), |s| s.services.clear()));
-        stop(supervisor);
-        assert_eq!(state.unwrap().applied, 2);
-    }
-
-    #[test]
-    fn a_state_that_becomes_unreadable_while_services_are_waited_for_is_no_evidence_they_stopped() {
-        for names in [Some(vec!["web".to_string()]), None] {
-            for (kind, bad, code) in unreadable() {
-                // A service still running under a live supervisor: the wait goes on until the
-                // state goes bad on its second look.
-                let dir = tempfile::tempdir().unwrap();
-                let (supervisor, service) = (child(true), child(false));
-                write(dir.path(), &record("/checkouts/mine", "mine-token", Proc::observe(service.id()), Proc::observe(supervisor.id()), 1));
-                let path = state_path(dir.path());
-                let (target, spoiled) = (path.clone(), bad.clone());
-                let result = at_seam("wait_poll", 2, move || spoil(&target, &spoiled), || wait_gone(dir.path(), names.as_deref()));
-                let after = found(&path);
-                assert!(stop(service) && stop(supervisor), "{kind}: a process was signalled");
-                let e = result.expect_err(kind);
-                assert_eq!(e.code, code, "{kind} ({names:?}): {e:?}");
-                assert_eq!(after, bad, "{kind}: the record was settled over");
-            }
-        }
-    }
-
-    #[test]
-    fn a_dead_supervisors_state_that_becomes_unreadable_before_it_is_settled_is_kept() {
-        for (kind, bad, code) in unreadable() {
-            // The supervisor is gone and left a service running: it is stopped, and the record
-            // goes bad just before it would be settled.
-            let dir = tempfile::tempdir().unwrap();
-            let service = child(false);
-            write(dir.path(), &record("/checkouts/mine", "mine-token", Proc::observe(service.id()), None, 1));
-            let path = state_path(dir.path());
-            let (target, spoiled) = (path.clone(), bad.clone());
-            let result = at_seam("state_replace", 1, move || spoil(&target, &spoiled), || wait_gone(dir.path(), None));
-            stop(service);
-            assert_eq!(result.expect_err(kind).code, code, "{kind}");
-            assert_eq!(found(&path), bad, "{kind}: the record was settled over");
-        }
-    }
-
-    #[test]
-    fn what_may_run_is_unresolved_while_the_spec_naming_its_token_cannot_be_read() {
-        let dir = tempfile::tempdir().unwrap();
-        write(dir.path(), &record("/checkouts/mine", "mine-token", None, None, 1));
-        assert!(unresolved(dir.path()).is_empty());
-        for (kind, bad, _) in unreadable() {
-            spoil(&spec_path(dir.path()), &bad);
-            let left = unresolved(dir.path());
-            assert!(left.len() == 1 && left[0]["record"] == serde_json::json!(spec_path(dir.path())), "{kind}: {left:?}");
-            assert!(!forget(dir.path()), "{kind}: forgotten");
-            assert_eq!(found(&spec_path(dir.path())), bad, "{kind}: the record changed");
-            clear(&spec_path(dir.path()));
-            write(dir.path(), &record("/checkouts/mine", "mine-token", None, None, 1));
-        }
-    }
-
-    /// Every record in `dir` other than the two, the copies [`spoil`] made aside: a staged
-    /// write left behind, or one published under another name.
-    fn strays(dir: &Path) -> Vec<String> {
-        fs::read_dir(dir)
-            .unwrap()
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| !["spec.json", "state.json", "spec.elsewhere", "state.elsewhere"].contains(&n.as_str()))
-            .collect()
-    }
-
-    #[test]
-    fn a_record_that_is_not_one_this_stack_can_read_is_refused_before_anything_is_written() {
-        for path_of in [spec_path as fn(&Path) -> PathBuf, state_path] {
-            for (kind, bad, code) in unreadable() {
-                let dir = tempfile::tempdir().unwrap();
-                write(dir.path(), &record("/checkouts/mine", "mine-token", None, None, 1));
-                let path = path_of(dir.path());
-                spoil(&path, &bad);
-                let other = if path == spec_path(dir.path()) { state_path(dir.path()) } else { spec_path(dir.path()) };
-                let other_before = found(&other);
-                let read = if path == spec_path(dir.path()) { read_spec(dir.path()).map(drop) } else { read_state(dir.path()).map(drop) };
-                assert_eq!(read.unwrap_err().code, code, "{kind}");
-                assert_eq!(readable(dir.path()).unwrap_err().code, code, "{kind}");
-                // A change is refused before its spec is written, a recovering shutdown before
-                // anything is signalled or written, and nothing is forgotten.
-                assert_eq!(apply(dir.path(), |s| s.shutdown = true).unwrap_err().code, code, "{kind}");
-                let (asked, project) = mine();
-                assert!(shutdown_accounted(dir.path(), &Expected { project: &project, token: "mine-token", asked: &asked }).is_err(), "{kind}");
-                assert!(!forget(dir.path()), "{kind}: forgotten");
-                assert_eq!(found(&path), bad, "{kind}: the record changed");
-                assert_eq!(found(&other), other_before, "{kind}: the other record changed");
-                assert_eq!(strays(dir.path()), Vec::<String>::new(), "{kind}: something was written");
-            }
-        }
-    }
-
-    #[test]
-    fn a_missing_record_is_nothing_and_a_regular_one_is_read() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(read_spec(dir.path()).unwrap().is_none() && read_state(dir.path()).unwrap().is_none());
-        readable(dir.path()).unwrap();
-        let (spec, state) = record("/checkouts/mine", "mine-token", None, None, 1);
-        write(dir.path(), &(spec.clone(), state.clone()));
-        assert_eq!(read_state(dir.path()).unwrap(), Some(state));
-        assert_eq!(read_spec(dir.path()).unwrap().map(|s| s.revision), Some(spec.revision));
-        assert!(read_spec_identified(dir.path()).is_ok());
-    }
-
-    #[test]
-    fn versions_are_read_by_their_major_component() {
-        assert_eq!(parse_major("postgres (PostgreSQL) 17.12").as_deref(), Some("17"));
-        assert_eq!(parse_major("Redis server v=8.10.3 sha=00000000:0 malloc=libc").as_deref(), Some("8"));
-        assert_eq!(parse_major("Build Tag:        v25.4.20\nBuild Time: 2026/11/03").as_deref(), Some("25"));
-        assert_eq!(parse_major("nats-server: v2.15.3").as_deref(), Some("2"));
-        assert_eq!(parse_major("spicedb v1.57.1").as_deref(), Some("1"));
-        assert_eq!(parse_major("no version here"), None);
-        assert_eq!(parse_version("postgres (PostgreSQL) 17.12").as_deref(), Some("17.12"));
-        assert_eq!(parse_version("Redis server v=8.10.3 sha=00000000:0").as_deref(), Some("8.10.3"));
-    }
-
-    #[test]
-    fn each_service_runs_its_own_pin_when_several_releases_are_installed() {
-        let path = "/m/installs/postgres/17.6/bin:/m/installs/postgres/18.1/bin:/m/installs/redis/8.2.1/bin:/usr/bin";
-        assert_eq!(pinned_path(path, "postgres", "18.1"), "/m/installs/postgres/18.1/bin:/m/installs/redis/8.2.1/bin:/usr/bin");
-        assert_eq!(pinned_path(path, "postgres", "17.6"), "/m/installs/postgres/17.6/bin:/m/installs/redis/8.2.1/bin:/usr/bin");
-        // A pin with no install on PATH leaves it as it is (the server's version check refuses).
-        assert_eq!(pinned_path(path, "postgres", "16.4"), path);
-    }
-
-    #[test]
-    fn presets_export_what_mise_exported() {
-        let none = Secondary::new();
-        let pg: IndexMap<_, _> = preset_exports("postgres", 25085, &none).into_iter().collect();
-        assert_eq!(pg["DATABASE_URL"], "postgresql://postgres@127.0.0.1:25085/postgres");
-        assert_eq!((pg["PGHOST"].as_str(), pg["PGPORT"].as_str(), pg["PGUSER"].as_str()), ("127.0.0.1", "25085", "postgres"));
-        assert_eq!(preset_exports("redis", 25282, &none), vec![("REDIS_URL", "redis://127.0.0.1:25282".to_string())]);
-        assert!(preset_exports("custom", 1, &none).is_empty());
-        assert_eq!(preset_ready("redis", 9, &none), Ready::Port { port: 9 });
-        assert!(matches!(preset_ready("nats", 9, &none), Ready::Command { .. }));
-        assert_eq!(server_args("postgres", "/d", 5, &none), vec!["-D", "/d", "-p", "5", "-h", "127.0.0.1", "-k", ""]);
-        // The further ports are the checkout's own.
-        let own: Secondary = [("monitor".to_string(), 21001), ("http".to_string(), 21002), ("metrics".to_string(), 21003)].into_iter().collect();
-        assert_eq!(preset_ready("nats", 9, &own), Ready::Command { command: "curl -fsS http://127.0.0.1:21001/healthz".into() });
-        assert!(server_args("nats", "/d", 9, &own).contains(&"21001".to_string()));
-        let spice = server_args("spicedb", "/d", 9, &own);
-        assert!(spice.contains(&"127.0.0.1:21002".to_string()) && spice.contains(&"127.0.0.1:21003".to_string()), "{spice:?}");
-        assert!(server_args("cockroachdb", "/d", 9, &own).contains(&"--http-addr=127.0.0.1:21002".to_string()));
-        assert!(preset_exports("nats", 9, &own).contains(&("NATS_MONITORING_URL", "http://127.0.0.1:21001".to_string())));
-    }
-
-    #[test]
-    fn existing_data_is_kept_only_for_the_same_major_version() {
-        let root = tempfile::tempdir().unwrap();
-        // A preset whose "server" is a script printing a version.
-        let bin = root.path().join("bin");
-        fs::create_dir_all(&bin).unwrap();
-        let script = bin.join("nats-server");
-        fs::write(&script, "#!/bin/sh\necho 'nats-server: v2.15.3'\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-        let p = Preset { name: "nats", server: "placeholder", stop_signal: libc::SIGTERM, keeps_data: true };
-        let p = Preset { server: Box::leak(script.to_string_lossy().into_owned().into_boxed_str()), ..p };
-        let data = root.path().join("data/nats");
-        let e = init_data(&p, &data, Some("3.0.1"), None).unwrap_err();
-        assert!(e.contains("is version 2.15.3, but stack.lock pins 3.0.1") && e.contains("mise where nats-server@3.0.1"), "{e}");
-        // The same major, another release: refused too.
-        let e = init_data(&p, &data, Some("2.15.4"), None).unwrap_err();
-        assert!(e.contains("is version 2.15.3, but stack.lock pins 2.15.4"), "{e}");
-        assert!(!data.exists(), "nothing initialised by the wrong server");
-        init_data(&p, &data, Some("2.15.3"), None).unwrap();
-        assert_eq!(fs::read_to_string(data.join(VERSION_FILE)).unwrap(), "nats:2");
-        init_data(&p, &data, None, None).unwrap();
-        fs::write(data.join(VERSION_FILE), "nats:1").unwrap();
-        let e = init_data(&p, &data, None, None).unwrap_err();
-        assert!(e.contains("incompatible nats data") && e.contains("stored nats:1, current nats:2"), "{e}");
-        fs::remove_file(data.join(VERSION_FILE)).unwrap();
-        fs::write(data.join("x"), "").unwrap();
-        assert!(init_data(&p, &data, None, None).unwrap_err().contains("not initialized completely"));
-    }
-
-    #[test]
-    fn a_listing_reads_only_files_and_start_times() {
-        let dir = tempfile::tempdir().unwrap();
-        let me = procinfo::process(std::process::id()).unwrap();
-        let instance = |status: &str, process: Option<Proc>| Instance {
-            status: status.into(),
-            process,
-            group: None,
-            port: 20001,
-            data_dir: None,
-            stop_signal: libc::SIGTERM,
-            started_at_ms: 0,
-            exit: None,
-            restarts: 0,
-        };
-        let live = Proc { pid: me.pid, started: me.started, boot: procinfo::boot_id() };
-        let reused = Proc { pid: me.pid, started: me.started + 1, boot: procinfo::boot_id() };
-        let state = State {
-            supervisor: Some(live.clone()),
-            applied: 1,
-            services: [("a".to_string(), instance("running", Some(live.clone()))), ("b".to_string(), instance("running", Some(reused.clone())))].into_iter().collect(),
-            project: None,
-            token: None,
-        };
-        write_state(dir.path(), &state).unwrap();
-        let listed = daemons(dir.path(), &[("c".into(), 20003, None)]);
-        assert_eq!((listed[0].status.as_str(), listed[0].pid), ("running", Some(me.pid)));
-        assert_eq!((listed[1].status.as_str(), listed[1].pid), ("failed", None), "a reused pid is not the service");
-        assert_eq!((listed[2].name.as_str(), listed[2].status.as_str()), ("c", "available"));
-        // Without a live supervisor, a live service is an orphan.
-        write_state(dir.path(), &State { supervisor: Some(reused), ..state.clone() }).unwrap();
-        assert_eq!(daemons(dir.path(), &[])[0].status, "orphaned");
-        // A record written with this boot's id, as another command reads it, names the process.
-        #[cfg(target_os = "macos")]
-        {
-            let out = std::process::Command::new("/usr/sbin/sysctl").args(["-n", "kern.bootsessionuuid"]).output().unwrap();
-            let same = Proc { boot: Some(String::from_utf8(out.stdout).unwrap().trim().to_string()), ..live.clone() };
-            assert!(same.alive(), "{same:?}");
-        }
-        // A record from another boot, or one without a boot, names nothing.
-        for boot in [Some("another-boot".to_string()), None] {
-            let elsewhere = Proc { boot, ..live.clone() };
-            assert!(!elsewhere.alive());
-            let state = State { supervisor: Some(elsewhere.clone()), applied: 1, services: [("a".to_string(), instance("running", Some(elsewhere)))].into_iter().collect(), project: None, token: None };
-            write_state(dir.path(), &state).unwrap();
-            assert_eq!((daemons(dir.path(), &[])[0].status.as_str(), daemons(dir.path(), &[])[0].pid), ("stopped", None));
-            assert!(unresolved(dir.path()).is_empty(), "nothing of another boot is a candidate");
-        }
-    }
-
-    #[test]
-    fn logs_keep_the_last_lines_since_a_second() {
-        let dir = tempfile::tempdir().unwrap();
-        fs::create_dir_all(dir.path().join("logs")).unwrap();
-        fs::write(log_path(dir.path(), "db"), "100 one\n200 two\n300 three\nstray\n").unwrap();
-        assert_eq!(logs(dir.path(), "db", 2, None).unwrap(), (vec!["three".to_string(), "stray".to_string()], false));
-        assert_eq!(logs(dir.path(), "db", 10, Some(200)).unwrap().0, vec!["two", "three"]);
-        assert!(logs(dir.path(), "none", 10, None).unwrap().0.is_empty());
-    }
-
-    /// `count` records from `first`, each `<1000 + n> rec-<nn>\n` (12 bytes), stamped apart.
-    fn numbered(first: u64, count: u64) -> String {
-        (first..first + count).map(|n| format!("{} rec-{n:02}\n", 1000 + n)).collect()
-    }
-
-    fn stamped(records: &[Record]) -> Vec<(u64, String)> {
-        records.iter().map(|r| (r.at_ms, r.line.clone())).collect()
-    }
-
-    fn expect(range: std::ops::Range<u64>) -> Vec<(u64, String)> {
-        range.map(|n| (1000 + n, format!("rec-{n:02}"))).collect()
-    }
-
-    #[test]
-    fn a_tail_window_beginning_at_a_record_keeps_it_and_drops_only_a_record_it_cuts() {
-        let dir = tempfile::tempdir().unwrap();
-        fs::create_dir_all(dir.path().join("logs")).unwrap();
-        let path = log_path(dir.path(), "db");
-        // One file of records 0..5 (60 bytes).
-        fs::write(&path, numbered(0, 5)).unwrap();
-        let cursor = Some(at(dir.path(), "db", false, 60));
-        // A window of 36 bytes begins exactly at record 2: it is kept whole.
-        let (records, truncated, pos) = tail_within(dir.path(), "db", 10, None, 36).unwrap();
-        assert_eq!(stamped(&records), expect(2..5));
-        assert!(truncated);
-        assert_eq!(pos, cursor);
-        // One of 30 begins inside record 2: only that part is dropped.
-        let (records, truncated, pos) = tail_within(dir.path(), "db", 10, None, 30).unwrap();
-        assert_eq!(stamped(&records), expect(3..5));
-        assert!(truncated);
-        assert_eq!(pos, cursor);
-        // The whole file: nothing cut.
-        assert_eq!(tail_within(dir.path(), "db", 10, None, 60).unwrap().0, records_of(0..5));
-        assert_eq!(tail_within(dir.path(), "db", 10, None, 61).unwrap(), (records_of(0..5), false, cursor));
-
-        // Rotated: records 0..5 in the older file, 5..7 (24 bytes) in the current one.
-        fs::rename(&path, older_log(&path)).unwrap();
-        fs::write(&path, numbered(5, 2)).unwrap();
-        let cursor = Some(at(dir.path(), "db", false, 24));
-        // The current file whole, then 36 bytes of the older one, beginning at its record 2.
-        let (records, truncated, pos) = tail_within(dir.path(), "db", 10, None, 24 + 36).unwrap();
-        assert_eq!(stamped(&records), expect(2..7));
-        assert!(truncated);
-        assert_eq!(pos, cursor);
-        // 30 bytes of the older one, beginning inside its record 2.
-        let (records, truncated, pos) = tail_within(dir.path(), "db", 10, None, 24 + 30).unwrap();
-        assert_eq!(stamped(&records), expect(3..7));
-        assert!(truncated);
-        assert_eq!(pos, cursor);
-        // A window of the current file alone, beginning at its record 6 or inside its record 5.
-        assert_eq!(stamped(&tail_within(dir.path(), "db", 10, None, 12).unwrap().0), expect(6..7));
-        assert_eq!(stamped(&tail_within(dir.path(), "db", 10, None, 18).unwrap().0), expect(6..7));
-        // A record still being written in the current file is left for the next read, and the
-        // window is measured from the end of what is there.
-        append(&path, "1007 rec-07 still bei");
-        let (records, _, pos) = tail_within(dir.path(), "db", 10, None, 21 + 24 + 36).unwrap();
-        assert_eq!(stamped(&records), expect(2..7));
-        assert_eq!(pos, cursor);
-        // `since` and `tail` apply to the records the window kept.
-        let (records, truncated, _) = tail_within(dir.path(), "db", 2, Some(1003), 21 + 24 + 36).unwrap();
-        assert_eq!(stamped(&records), expect(5..7));
-        assert!(!truncated, "more records than asked were kept: none of what was left unread is missing");
-    }
-
-    fn records_of(range: std::ops::Range<u64>) -> Vec<Record> {
-        expect(range).into_iter().map(|(at_ms, line)| Record { at_ms, line }).collect()
-    }
-
-    fn items(q: &LogQueue) -> Vec<Queued> {
-        let mut out = Vec::new();
-        let mut state = q.lock();
-        while let Some(item) = state.items.pop_front() {
-            out.push(item);
-        }
-        state.bytes = 0;
-        out
-    }
-
-    #[test]
-    fn a_log_queue_holds_bounded_bytes_and_counts_what_it_drops() {
-        let q = LogQueue::new(10);
-        let s = q.sender();
-        assert!(s.send(b"aaaaaa".to_vec(), Duration::ZERO));
-        // No room: dropped at once (the supervisor's own lines never wait), and counted.
-        assert!(!s.send(b"bbbbbb".to_vec(), Duration::ZERO));
-        assert!(s.send(b"ccc".to_vec(), Duration::ZERO), "a record that fits is taken");
-        assert!(!s.send(b"dd".to_vec(), Duration::ZERO));
-        assert!(!s.send(b"eee".to_vec(), Duration::ZERO), "consecutive drops are one marker");
-        assert!(s.send(b"f".to_vec(), Duration::ZERO));
-        assert_eq!(q.lock().bytes, 10, "never more than the capacity");
-        assert_eq!(
-            items(&q),
-            [
-                Queued::Record(b"aaaaaa".to_vec()),
-                Queued::Dropped { records: 1, bytes: 6 },
-                Queued::Record(b"ccc".to_vec()),
-                Queued::Dropped { records: 2, bytes: 5 },
-                Queued::Record(b"f".to_vec()),
-            ]
-        );
-        // The writer's end: once every sender is gone and nothing is left.
-        let other = s.clone();
-        drop(s);
-        assert!(other.send(b"g".to_vec(), Duration::ZERO));
-        drop(other);
-        assert_eq!(q.pop(), Some(Queued::Record(b"g".to_vec())));
-        assert_eq!(q.pop(), None);
-    }
-
-    #[test]
-    fn a_waiting_pump_gets_room_as_the_writer_drains() {
-        let q = LogQueue::new(10);
-        let s = q.sender();
-        assert!(s.send(vec![b'x'; 8], Duration::ZERO));
-        let waiting = {
-            let s = s.clone();
-            std::thread::spawn(move || s.send(vec![b'y'; 8], Duration::from_secs(30)))
-        };
-        // The pump waits (backpressure) rather than dropping while the writer catches up.
-        while q.room_waiters() == 0 {
-            std::thread::yield_now();
-        }
-        assert_eq!(q.pop(), Some(Queued::Record(vec![b'x'; 8])));
-        assert!(waiting.join().unwrap(), "taken once there was room");
-        assert_eq!(q.pop(), Some(Queued::Record(vec![b'y'; 8])));
-        // Past its wait it drops instead, so a stalled writer never stalls the pump for longer.
-        assert!(s.send(vec![b'z'; 8], Duration::ZERO));
-        let started = Instant::now();
-        assert!(!s.send(vec![b'w'; 8], Duration::from_millis(50)));
-        assert!(started.elapsed() >= Duration::from_millis(50));
-    }
-
-    #[test]
-    fn the_writer_notes_dropped_output_in_the_log() {
-        let dir = tempfile::tempdir().unwrap();
-        fs::create_dir(dir.path().join("logs")).unwrap();
-        let path = log_path(dir.path(), "svc");
-        let q = LogQueue::new(32);
-        let s = q.sender();
-        assert!(s.send(b"1 first\n".to_vec(), Duration::ZERO));
-        assert!(s.send(b"1 ................\n".to_vec(), Duration::ZERO));
-        assert!(!s.send(b"2 lost one\n".to_vec(), Duration::ZERO));
-        drop(s);
-        write_log(&q, dir.path(), "svc");
-        let text = fs::read_to_string(&path).unwrap();
-        // A file the writer made begins with its header, then the records.
-        assert!(header_generation(text.as_bytes()).is_some(), "{text}");
-        let lines: Vec<&str> = text.lines().skip(1).collect();
-        assert_eq!(lines[0], "1 first");
-        assert!(lines[2].ends_with(" [stack] 1 line(s) of output (11 bytes) dropped: the log writer fell behind"), "{text}");
-        assert!(lines[2].split(' ').next().unwrap().parse::<u64>().is_ok(), "the note is a stamped record: {text}");
-    }
-
-    #[test]
-    fn a_long_line_is_stored_as_bounded_records_and_a_last_partial_line_completed() {
-        let (reader, mut writer) = output_pipe().unwrap();
-        let q = LogQueue::new(LOG_QUEUE_BYTES);
-        let pumping = {
-            let s = q.sender();
-            std::thread::spawn(move || pump(reader, s))
-        };
-        let long = vec![b'a'; LOG_RECORD_BYTES + 10];
-        writer.write_all(&long).unwrap();
-        writer.write_all(b"\nend without newline").unwrap();
-        drop(writer);
-        pumping.join().unwrap();
-        let records: Vec<Vec<u8>> = std::iter::from_fn(|| q.pop()).map(|i| match i {
-            Queued::Record(r) => r,
-            other => panic!("{other:?}"),
-        }).collect();
-        assert_eq!(records.len(), 3, "the long line in two records, then the partial one");
-        assert!(records.iter().all(|r| r.len() <= LOG_RECORD_BYTES + 20 && r.ends_with(b"\n")));
-        let body = |r: &[u8]| r.splitn(2, |b| *b == b' ').nth(1).unwrap().to_vec();
-        assert_eq!(body(&records[0]).len(), LOG_RECORD_BYTES + 1);
-        assert_eq!(body(&records[1]), b"aaaaaaaaaa\n");
-        assert_eq!(body(&records[2]), b"end without newline\n");
-    }
-
-    /// The position `offset` in `service`'s current (or, `older`, rotated) log, as a read gives it.
-    fn at(dir: &Path, service: &str, older: bool, offset: u64) -> LogPos {
-        open_log(dir, service, older).unwrap().unwrap().pos(offset).unwrap()
-    }
-
-    fn older_log(path: &Path) -> PathBuf {
-        let mut older = path.as_os_str().to_owned();
-        older.push(".1");
-        PathBuf::from(older)
-    }
-
-    fn append(path: &Path, text: &str) {
-        let mut f = fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
-        f.write_all(text.as_bytes()).unwrap();
-    }
-
-    fn lines(read: &LogRead) -> Vec<(u64, &str)> {
-        read.records.iter().map(|r| (r.at_ms, r.line.as_str())).collect()
-    }
-
-    #[test]
-    fn a_record_the_rest_of_a_rotated_reads_budget_cannot_hold_is_left_whole_for_the_next_read() {
-        let dir = tempfile::tempdir().unwrap();
-        fs::create_dir_all(dir.path().join("logs")).unwrap();
-        let path = log_path(dir.path(), "db");
-        append(&path, "100 a\n");
-        let pos = tail(dir.path(), "db", 10, None).unwrap().2.unwrap();
-        // Rotated, with a record and a repeat of it in the new file, each 15 bytes: the 16 a read
-        // allows hold one of them, but not what the rest of the old file leaves of it.
-        append(&path, "200 bb\n");
-        fs::rename(&path, older_log(&path)).unwrap();
-        append(&path, "300 cccccccccc\n300 cccccccccc\n");
-        let first = read_after(dir.path(), "db", pos, 100, 16).unwrap();
-        assert_eq!((lines(&first), first.more, first.gap), (vec![(200, "bb")], true, None));
-        let second = read_after(dir.path(), "db", first.pos.unwrap(), 100, 16).unwrap();
-        assert_eq!((lines(&second), second.more), (vec![(300, "cccccccccc")], true));
-        let third = read_after(dir.path(), "db", second.pos.unwrap(), 100, 16).unwrap();
-        assert_eq!((lines(&third), third.more), (vec![(300, "cccccccccc")], false));
-        // A record longer than any read allows is still taken cut, rather than never.
-        let long = read_after(dir.path(), "db", first.pos.unwrap(), 100, 8).unwrap();
-        assert_eq!(lines(&long), [(300, "cccc")]);
-    }
-
-    #[test]
-    fn a_log_is_read_and_written_only_as_a_file_of_the_checkouts_own_log_directory() {
-        use std::os::unix::fs::symlink;
-        let dir = tempfile::tempdir().unwrap();
-        let logs = dir.path().join("logs");
-        fs::create_dir_all(&logs).unwrap();
-        let elsewhere = tempfile::tempdir().unwrap();
-        let outside = elsewhere.path().join("other.log");
-        fs::write(&outside, "1 dummy line of another checkout\n").unwrap();
-        let pos = LogPos { dev: 0, ino: 0, offset: 0, gen: None, check: None };
-        let refused = |service: &str, why: &str| {
-            let e = tail(dir.path(), service, 10, None).expect_err(service);
-            assert!(e.to_string().contains(why), "{service}: {e}");
-            let e = read_after(dir.path(), service, pos, 10, LOGS_LIMIT).expect_err(service);
-            assert!(e.to_string().contains(why), "{service}: {e}");
-        };
-        // A name that is no service's (a path out of the directory) opens nothing.
-        fs::write(dir.path().join("spec.log"), "1 dummy\n").unwrap();
-        for name in ["../spec", "a/b", "..", "", "nul\0"] {
-            assert_eq!(tail(dir.path(), name, 10, None).unwrap_err().kind(), std::io::ErrorKind::InvalidInput, "{name:?}");
-            assert_eq!(read_after(dir.path(), name, pos, 10, LOGS_LIMIT).unwrap_err().kind(), std::io::ErrorKind::InvalidInput, "{name:?}");
-        }
-        // A link in a log's place, current or rotated, is not followed, for reading or writing.
-        symlink(&outside, logs.join("web.log")).unwrap();
-        refused("web", "symbolic link");
-        let q = LogQueue::new(1024);
-        let s = q.sender();
-        assert!(s.send(b"2 a dummy record\n".to_vec(), Duration::ZERO));
-        drop(s);
-        write_log(&q, dir.path(), "web");
-        assert_eq!(fs::read_to_string(&outside).unwrap(), "1 dummy line of another checkout\n", "written through the link");
-        fs::remove_file(logs.join("web.log")).unwrap();
-        symlink(&outside, logs.join("web.log.1")).unwrap();
-        refused("web", "symbolic link");
-        fs::remove_file(logs.join("web.log.1")).unwrap();
-        // Nor is a link in the log directory's place.
-        let moved = dir.path().join("logs-elsewhere");
-        fs::rename(&logs, &moved).unwrap();
-        fs::write(elsewhere.path().join("web.log"), "1 dummy\n").unwrap();
-        symlink(elsewhere.path(), &logs).unwrap();
-        refused("web", "symbolic link");
-        fs::remove_file(&logs).unwrap();
-        fs::rename(&moved, &logs).unwrap();
-        // A FIFO in a log's place is refused at once, never waited on.
-        let fifo = std::ffi::CString::new(logs.join("pipe.log").into_os_string().into_encoded_bytes()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
-        refused("pipe", "not a regular file");
-        // Ordinary names read as before; no log yet is no output, not an error.
-        for name in ["api.v2", "My Service", "...", "web"] {
-            append(&log_path(dir.path(), name), "5 dummy\n");
-            let (records, _, at) = tail(dir.path(), name, 10, None).unwrap();
-            assert_eq!(records, [Record { at_ms: 5, line: "dummy".into() }], "{name}");
-            assert!(read_after(dir.path(), name, at.unwrap(), 10, LOGS_LIMIT).unwrap().records.is_empty());
-        }
-        assert!(tail(dir.path(), "quiet", 10, None).unwrap().2.is_none());
-        fs::remove_dir_all(&logs).unwrap();
-        assert!(tail(dir.path(), "web", 10, None).unwrap().2.is_none());
-    }
-
-    #[test]
-    fn a_record_left_cut_in_the_log_is_ended_before_the_note_of_what_was_dropped() {
-        // What a crash, or a failed write the filesystem would not cut back, leaves: a record
-        // without its newline. The writer ends that line before anything else.
-        let dir = tempfile::tempdir().unwrap();
-        fs::create_dir(dir.path().join("logs")).unwrap();
-        let path = log_path(dir.path(), "svc");
-        fs::write(&path, "1 first\n2 cut sho").unwrap();
-        let q = LogQueue::new(8);
-        let s = q.sender();
-        assert!(s.send(b"3 kept\n".to_vec(), Duration::ZERO));
-        assert!(!s.send(b"4 dropped\n".to_vec(), Duration::ZERO));
-        drop(s);
-        // The record that was kept is written; the one dropped after it is noted at the end.
-        write_log(&q, dir.path(), "svc");
-        let text = fs::read_to_string(&path).unwrap();
-        let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines[..3], ["1 first", "2 cut sho", "3 kept"], "{text}");
-        assert!(lines[3].ends_with(" [stack] 1 line(s) of output (10 bytes) dropped: the log writer fell behind"), "{text}");
-        assert!(text.ends_with('\n') && lines.len() == 4, "{text}");
-        let (records, _, _) = tail(dir.path(), "svc", 10, None).unwrap();
-        assert!(records[3].at_ms > 0 && records[3].line.starts_with("[stack] "), "the note is a record of its own: {records:?}");
-
-        // A write that fails with nothing written leaves the file as it was: no line is ended
-        // that was not cut.
-        let mut out = LogOut::open(dir.path(), "svc").unwrap();
-        assert!(!out.cut);
-        out.file = fs::File::open(&path).unwrap();
-        assert!(out.append(b"5 never\n").is_err());
-        assert_eq!(fs::read_to_string(&path).unwrap(), text);
-        let mut again = LogOut::open(dir.path(), "svc").unwrap();
-        again.append(b"6 after\n").unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), format!("{text}6 after\n"));
-    }
-
-    #[test]
-    fn a_cursor_returns_each_record_once_with_its_stamp_repeats_included() {
-        let dir = tempfile::tempdir().unwrap();
-        fs::create_dir_all(dir.path().join("logs")).unwrap();
-        let path = log_path(dir.path(), "db");
-        append(&path, "100 same\n200 same\n300 part");
-        // A tail leaves a record still being written for the next read.
-        let (records, _, pos) = tail(dir.path(), "db", 10, None).unwrap();
-        assert_eq!(records.iter().map(|r| (r.at_ms, r.line.as_str())).collect::<Vec<_>>(), [(100, "same"), (200, "same")]);
-        let pos = pos.unwrap();
-        assert_eq!(pos.offset, 18);
-        let read = read_after(dir.path(), "db", pos, 100, LOGS_LIMIT).unwrap();
-        assert!(read.records.is_empty() && read.pos == Some(pos) && read.gap.is_none() && !read.more);
-        append(&path, "ial\n400 same\nunstamped\n");
-        let read = read_after(dir.path(), "db", pos, 100, LOGS_LIMIT).unwrap();
-        assert_eq!(lines(&read), [(300, "partial"), (400, "same"), (0, "unstamped")]);
-        // Nothing new: nothing read again.
-        let again = read_after(dir.path(), "db", read.pos.unwrap(), 100, LOGS_LIMIT).unwrap();
-        assert!(again.records.is_empty() && again.pos == read.pos);
-        // Limits: a record count and a byte count, each resumed from where it stopped.
-        append(&path, "500 a\n600 b\n700 c\n");
-        let first = read_after(dir.path(), "db", read.pos.unwrap(), 2, LOGS_LIMIT).unwrap();
-        assert_eq!((lines(&first), first.more), (vec![(500, "a"), (600, "b")], true));
-        let rest = read_after(dir.path(), "db", first.pos.unwrap(), 2, LOGS_LIMIT).unwrap();
-        assert_eq!((lines(&rest), rest.more), (vec![(700, "c")], false));
-        let bytes = read_after(dir.path(), "db", read.pos.unwrap(), 100, 8).unwrap();
-        assert_eq!((lines(&bytes), bytes.more), (vec![(500, "a")], true));
-    }
-
-    #[test]
-    fn a_read_says_more_only_while_whole_records_are_left_never_for_one_still_being_written() {
-        let dir = tempfile::tempdir().unwrap();
-        fs::create_dir_all(dir.path().join("logs")).unwrap();
-        let path = log_path(dir.path(), "db");
-        append(&path, "100 a\n200 b\n300 par");
-        let start = log_start(dir.path(), "db").unwrap().unwrap();
-        // Stopped by the record limit with only a record still being written after it.
-        let read = read_after(dir.path(), "db", start, 2, LOGS_LIMIT).unwrap();
-        assert_eq!((lines(&read), read.more), (vec![(100, "a"), (200, "b")], false));
-        // Stopped by the byte limit, likewise; and with a whole record left, more.
-        let read = read_after(dir.path(), "db", start, 100, 12).unwrap();
-        assert_eq!((lines(&read), read.more), (vec![(100, "a"), (200, "b")], false));
-        let read = read_after(dir.path(), "db", start, 1, LOGS_LIMIT).unwrap();
-        assert_eq!((lines(&read), read.more), (vec![(100, "a")], true));
-        // A limit of no records says more only for a whole one.
-        let end = read_after(dir.path(), "db", start, 2, LOGS_LIMIT).unwrap().pos.unwrap();
-        assert!(!read_after(dir.path(), "db", end, 0, LOGS_LIMIT).unwrap().more);
-        // The rotated file read to its end at the limit: more only if the newer file holds a
-        // whole record.
-        fs::rename(&path, older_log(&path)).unwrap();
-        append(&path, "400 c");
-        let read = read_after(dir.path(), "db", end, 1, LOGS_LIMIT).unwrap();
-        assert_eq!((lines(&read), read.more), (vec![(300, "par")], false));
-        append(&path, "\n");
-        let read = read_after(dir.path(), "db", end, 1, LOGS_LIMIT).unwrap();
-        assert_eq!((lines(&read), read.more), (vec![(300, "par")], true));
-        let rest = read_after(dir.path(), "db", read.pos.unwrap(), 1, LOGS_LIMIT).unwrap();
-        assert_eq!((lines(&rest), rest.more), (vec![(400, "c")], false));
-    }
-
-    /// `service`'s log rotated twice since a cursor was taken at the end of its file `A`: once as
-    /// the writer does (`A` becomes the rotated file, `B` the current one), then again with the
-    /// new current file recycling `A`'s inode, as ext4 may once `A` is replaced: `B` is rotated
-    /// and `A`'s inode holds `text`, under the header of generation `gen` (none: an older
-    /// writer's file).
-    fn rotate_twice_recycling(dir: &Path, service: &str, b: &str, gen: Option<u128>, text: &str) {
-        let path = log_path(dir, service);
-        let (older, spare) = (older_log(&path), dir.join("spare"));
-        fs::rename(&path, &older).unwrap();
-        fs::write(&path, b).unwrap();
-        // `A`, replaced by the second rotation, kept open by its inode alone ...
-        fs::rename(&older, &spare).unwrap();
-        fs::rename(&path, &older).unwrap();
-        // ... and reused for the new current file.
-        let mut file = fs::OpenOptions::new().write(true).truncate(true).open(&spare).unwrap();
-        file.write_all(&gen.map(log_header).unwrap_or_default()).unwrap();
-        file.write_all(text.as_bytes()).unwrap();
-        fs::rename(&spare, &path).unwrap();
-    }
-
-    #[test]
-    fn a_cursor_two_rotations_behind_is_never_taken_for_a_new_file_on_its_recycled_inode() {
-        use std::os::unix::fs::MetadataExt;
-        let a = "100 a1\n200 a2\n";
-        // The new file on `A`'s inode: as long as `A` was when the cursor was taken, longer, or
-        // holding the very records `A` did; and shorter.
-        let equal = "400 c1\n500 c2\n";
-        let grown = "400 c1\n500 c2\n600 c3\n";
-        let shorter = "4 c\n";
-        let b = |gen: Option<u128>| format!("{}300 b\n", gen.map(|g| String::from_utf8(log_header(g)).unwrap()).unwrap_or_default());
-        let records = |text: &str| -> Vec<(u64, String)> { text.lines().map(Record::parse).map(|r| (r.at_ms, r.line)).collect() };
-        let got = |read: &LogRead| -> Vec<(u64, String)> { read.records.iter().map(|r| (r.at_ms, r.line.clone())).collect() };
-        // Files Stack's writer made (each with its header): whatever the new file holds, the
-        // cursor's file is gone, and every file kept is read from its start.
-        for (case, text) in [("equal", equal), ("grown", grown), ("the same records", a), ("shorter", shorter)] {
-            let dir = tempfile::tempdir().unwrap();
-            fs::create_dir_all(dir.path().join("logs")).unwrap();
-            let path = log_path(dir.path(), "db");
-            fs::write(&path, [log_header(1), a.as_bytes().to_vec()].concat()).unwrap();
-            let pos = tail(dir.path(), "db", 10, None).unwrap().2.unwrap();
-            assert_eq!((pos.gen, pos.offset), (Some(1), (HEADER_LEN + a.len()) as u64));
-            rotate_twice_recycling(dir.path(), "db", &b(Some(2)), Some(3), text);
-            assert_eq!((fs::metadata(&path).unwrap().dev(), fs::metadata(&path).unwrap().ino()), (pos.dev, pos.ino), "{case}: the inode was recycled");
-            let read = read_after(dir.path(), "db", pos, 100, LOGS_LIMIT).unwrap();
-            assert_eq!((got(&read), read.gap), ([records("300 b\n"), records(text)].concat(), Some(Gap::Rotated)), "{case}");
-            // And the cursor it gave reads on from there.
-            append(&path, "700 next\n");
-            let next = read_after(dir.path(), "db", read.pos.unwrap(), 100, LOGS_LIMIT).unwrap();
-            assert_eq!((got(&next), next.gap), (records("700 next\n"), None), "{case}");
-        }
-        // Files an older writer made (no header): another record before the cursor's offset shows
-        // another file. Within what headerless files can show: the same record there is taken
-        // for the cursor's file, and a file shorter than the cursor for it cut.
-        for (case, text, expected, gap) in [
-            ("equal", equal, [records("300 b\n"), records(equal)].concat(), Some(Gap::Rotated)),
-            ("grown", grown, [records("300 b\n"), records(grown)].concat(), Some(Gap::Rotated)),
-            ("the same records", a, Vec::new(), None),
-            ("shorter", shorter, records(shorter), Some(Gap::Truncated)),
-        ] {
-            let dir = tempfile::tempdir().unwrap();
-            fs::create_dir_all(dir.path().join("logs")).unwrap();
-            let path = log_path(dir.path(), "db");
-            fs::write(&path, a).unwrap();
-            let pos = tail(dir.path(), "db", 10, None).unwrap().2.unwrap();
-            assert_eq!((pos.gen, pos.offset), (None, a.len() as u64));
-            rotate_twice_recycling(dir.path(), "db", &b(None), None, text);
-            assert_eq!(fs::metadata(&path).unwrap().ino(), pos.ino, "{case}: the inode was recycled");
-            let read = read_after(dir.path(), "db", pos, 100, LOGS_LIMIT).unwrap();
-            assert_eq!((got(&read), read.gap), (expected, gap), "{case}, without headers");
-        }
-    }
-
-    #[test]
-    fn a_cursor_an_older_stack_gave_or_one_in_a_file_cut_by_hand_rereads_rather_than_skips() {
-        let dir = tempfile::tempdir().unwrap();
-        fs::create_dir_all(dir.path().join("logs")).unwrap();
-        let path = log_path(dir.path(), "db");
-        fs::write(&path, [log_header(7), b"100 a\n200 b\n".to_vec()].concat()).unwrap();
-        let pos = tail(dir.path(), "db", 10, None).unwrap().2.unwrap();
-        // A `v1` cursor names the file by device and inode alone: never trusted, the oldest file
-        // kept is read again from its start, said as a gap.
-        let v1 = LogPos { gen: None, check: None, ..pos };
-        let read = read_after(dir.path(), "db", v1, 100, LOGS_LIMIT).unwrap();
-        assert_eq!((lines(&read), read.gap), (vec![(100, "a"), (200, "b")], Some(Gap::Rotated)));
-        assert_eq!(read.pos, Some(pos), "the cursor it gives is a checked one");
-        fs::rename(&path, older_log(&path)).unwrap();
-        fs::write(&path, [log_header(8), b"300 c\n".to_vec()].concat()).unwrap();
-        let read = read_after(dir.path(), "db", v1, 100, LOGS_LIMIT).unwrap();
-        assert_eq!((lines(&read), read.gap), (vec![(100, "a"), (200, "b"), (300, "c")], Some(Gap::Rotated)));
-        let at_c = read.pos.unwrap();
-        // Cut by hand below the cursor, its header kept, and written past the cursor again:
-        // another record before the cursor's offset, so it is read again from its start.
-        fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(HEADER_LEN as u64).unwrap();
-        append(&path, "4 xxxxxxx\n5 y\n");
-        let read = read_after(dir.path(), "db", at_c, 100, LOGS_LIMIT).unwrap();
-        assert_eq!((lines(&read), read.gap), (vec![(4, "xxxxxxx"), (5, "y")], Some(Gap::Truncated)));
-        // Cut to nothing (its header gone) and written again by the writer that has it open.
-        let at_y = read.pos.unwrap();
-        fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(0).unwrap();
-        append(&path, "6 zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\n");
-        let read = read_after(dir.path(), "db", at_y, 100, LOGS_LIMIT).unwrap();
-        assert_eq!((lines(&read), read.gap), (vec![(6, "z".repeat(61).as_str())], Some(Gap::Truncated)));
-        // From there, the headerless file is read on by its records.
-        append(&path, "7 w\n");
-        let read = read_after(dir.path(), "db", read.pos.unwrap(), 100, LOGS_LIMIT).unwrap();
-        assert_eq!((lines(&read), read.gap), (vec![(7, "w")], None));
-    }
-
-    #[test]
-    fn the_writer_heads_every_file_it_makes_with_a_generation_of_its_own() {
-        let dir = tempfile::tempdir().unwrap();
-        fs::create_dir(dir.path().join("logs")).unwrap();
-        let path = log_path(dir.path(), "svc");
-        let generation = |path: &Path| header_generation(&fs::read(path).unwrap());
-        // What a crash between making a file and renaming it into place leaves is replaced.
-        fs::write(dir.path().join("logs/svc.log.new"), "junk").unwrap();
-        let mut out = LogOut::open(dir.path(), "svc").unwrap();
-        let first = generation(&path).expect("a header");
-        assert!(!dir.path().join("logs/svc.log.new").exists());
-        assert_eq!((out.len, out.cut), (HEADER_LEN as u64, false));
-        out.append(b"1 a\n").unwrap();
-        let out = out.rotate(dir.path(), "svc").unwrap();
-        let second = generation(&path).expect("a header");
-        assert_eq!(generation(&older_log(&path)), Some(first));
-        assert_ne!(first, second);
-        drop(out);
-        // Opened again (a restart): the file is kept, header and all.
-        let mut again = LogOut::open(dir.path(), "svc").unwrap();
-        again.append(b"2 b\n").unwrap();
-        assert_eq!(generation(&path), Some(second));
-        // An empty file in its place (cut by hand, or an older writer's) is given one.
-        fs::write(&path, "").unwrap();
-        LogOut::open(dir.path(), "svc").unwrap();
-        assert!(generation(&path).is_some_and(|g| g != second));
-        // Readers never see a header as a record, at the start of a window or of a read.
-        fs::write(&path, [log_header(9), b"3 c\n4 d\n".to_vec()].concat()).unwrap();
-        let (records, truncated, pos) = tail(dir.path(), "svc", 10, None).unwrap();
-        assert_eq!(records.iter().map(|r| r.line.as_str()).collect::<Vec<_>>(), ["a", "c", "d"]);
-        assert!(!truncated);
-        let start = log_start(dir.path(), "svc").unwrap().unwrap();
-        assert_eq!((start.gen, start.offset), (Some(first), HEADER_LEN as u64));
-        let read = read_after(dir.path(), "svc", start, 100, LOGS_LIMIT).unwrap();
-        assert_eq!((lines(&read), read.gap, read.pos), (vec![(1, "a"), (3, "c"), (4, "d")], None, pos));
-        for limit in [4, HEADER_LEN as u64 + 4, HEADER_LEN as u64 + 8] {
-            let (records, _, _) = tail_within(dir.path(), "svc", 10, None, limit).unwrap();
-            assert!(records.iter().all(|r| r.at_ms > 0), "{limit}: {records:?}");
-        }
-    }
-
-    #[test]
-    fn a_cursor_follows_a_rotation_and_reports_what_it_could_not_return() {
-        let dir = tempfile::tempdir().unwrap();
-        fs::create_dir_all(dir.path().join("logs")).unwrap();
-        let path = log_path(dir.path(), "db");
-        let older = older_log(&path);
-        append(&path, "100 a\n");
-        let (_, _, pos) = tail(dir.path(), "db", 10, None).unwrap();
-        let pos = pos.unwrap();
-        // Rotated once: the rest of the old file, then the new one.
-        append(&path, "200 b\n");
-        fs::rename(&path, &older).unwrap();
-        append(&path, "300 c\n");
-        let read = read_after(dir.path(), "db", pos, 100, LOGS_LIMIT).unwrap();
-        assert_eq!((lines(&read), read.gap), (vec![(200, "b"), (300, "c")], None));
-        let at_c = read.pos.unwrap();
-        // A limit inside the rotated file resumes in it.
-        let one = read_after(dir.path(), "db", pos, 1, LOGS_LIMIT).unwrap();
-        assert_eq!((lines(&one), one.more), (vec![(200, "b")], true));
-        let next = read_after(dir.path(), "db", one.pos.unwrap(), 1, LOGS_LIMIT).unwrap();
-        assert_eq!(lines(&next), [(300, "c")]);
-        // Rotated twice since: what was between is gone, and said so.
-        fs::rename(&path, &older).unwrap();
-        append(&path, "400 d\n");
-        fs::rename(&path, &older).unwrap();
-        append(&path, "500 e\n");
-        let read = read_after(dir.path(), "db", pos, 100, LOGS_LIMIT).unwrap();
-        assert_eq!((lines(&read), read.gap), (vec![(400, "d"), (500, "e")], Some(Gap::Rotated)));
-        // A rotated file cut mid-record (a crash) gives that record as it is.
-        let cursor = read.pos.unwrap();
-        append(&path, "600 cut");
-        fs::rename(&path, &older).unwrap();
-        append(&path, "700 f\n");
-        let read = read_after(dir.path(), "db", cursor, 100, LOGS_LIMIT).unwrap();
-        assert_eq!((lines(&read), read.gap), (vec![(600, "cut"), (700, "f")], None));
-        // Truncated under the cursor: read again from its start.
-        let cursor = read.pos.unwrap();
-        fs::OpenOptions::new().write(true).truncate(true).open(&path).unwrap();
-        append(&path, "8 g\n");
-        let read = read_after(dir.path(), "db", cursor, 100, LOGS_LIMIT).unwrap();
-        assert_eq!((lines(&read), read.gap), (vec![(8, "g")], Some(Gap::Truncated)));
-        // No log at all: nothing, and the cursor kept.
-        fs::remove_file(&path).unwrap();
-        fs::remove_file(&older).unwrap();
-        let read = read_after(dir.path(), "db", at_c, 100, LOGS_LIMIT).unwrap();
-        assert!(read.records.is_empty() && read.pos == Some(at_c) && read.gap.is_none());
-    }
-}
+mod tests;

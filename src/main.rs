@@ -3,17 +3,17 @@ use serde::Serialize;
 use serde_json::json;
 use stack::error::{Result, StackError};
 use stack::manifest::read_bundle;
-use stack::mcp::{self, parse_duration};
+use stack::duration::parse_duration;
+use stack::{mcp, run};
 use stack::oci::{self, Reference};
-use stack::project::{self, default_cache_dir, Options, Report};
+use stack::project::{Ctx, Report};
 use stack::compose::LoadedBundle;
 use stack::contract::{self, Call};
 use stack::secrets::Grant;
-use stack::session::{self, Ctx, LeaseOptions, Require};
+use stack::session::{self, LeaseOptions, Require};
 use stack::source::Mode;
-use stack::state::default_state_dir;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 use std::time::Duration;
 
 #[derive(Parser)]
@@ -50,7 +50,7 @@ enum Cmd {
         #[arg(long)]
         detect: bool,
     },
-    /// Resolve bundles, write stack.lock and the generated provider config
+    /// Resolve bundles and versions, write stack.lock and assign ports
     Compile {
         /// Re-resolve every bundle ref (tags and branches may move)
         #[arg(long)]
@@ -64,9 +64,8 @@ enum Cmd {
     },
     /// Show the composed stack without writing anything
     Inspect {
-        /// Also list skills of provider tools (Pitchfork, which a lock written by Stack 0.1.23 or
-        /// earlier may still pin), under `provider_skills`. For people: an agent should not drive
-        /// a supervisor directly
+        /// Accepted and ignored: Stack pins no provider tools whose skills it would list
+        /// (TEMPORARY: removed in 0.3.0)
         #[arg(long)]
         all_skills: bool,
     },
@@ -194,7 +193,7 @@ enum Cmd {
         /// fnox itself to read ungranted secrets, which are not redacted
         #[arg(long = "secret", value_name = "KEY")]
         secret: Vec<String>,
-        /// Run `stack up` first when there is no session, or it is stale, expired or unhealthy
+        /// Run `stack up` for missing, stale, expired or unhealthy sessions and pending or failed init
         #[arg(long)]
         up: bool,
         /// With --up: the lease of a session `up` records (default: keep the current lease; a
@@ -207,7 +206,8 @@ enum Cmd {
         #[arg(trailing_var_arg = true, required = true)]
         cmd: Vec<String>,
     },
-    /// Run a task from stack.toml once every service verifies, granted the secrets it declares
+    /// Run a task from stack.toml once the services it declares verify, granted the secrets it
+    /// declares
     ///
     /// Stack's options go before the task name; every argument after it is the task's
     #[command(override_usage = "stack run [OPTIONS] <TASK> [--] [ARGS]...")]
@@ -216,7 +216,7 @@ enum Cmd {
         /// call: planning, including installing missing pins, is included. Default: no limit
         #[arg(long, value_name = "DURATION")]
         timeout: Option<String>,
-        /// Run `stack up` first when there is no session, or it is stale, expired or unhealthy
+        /// Run `stack up` for missing, stale, expired or unhealthy sessions and pending or failed init
         #[arg(long)]
         up: bool,
         /// With --up: the lease of a session `up` records (default: keep the current lease; a
@@ -230,15 +230,13 @@ enum Cmd {
         task: Vec<String>,
     },
     /// Stop services; succeeds only once their processes are gone. Stack's supervisor for the
-    /// checkout exits with them (for services an older Stack started under Pitchfork, its
-    /// supervisor is stopped if Stack started it and nothing else uses it)
+    /// checkout exits with them
     Down {
-        /// Leave a Pitchfork supervisor an older Stack started running (Stack's own supervisor
-        /// always exits with the checkout's services)
+        /// Accepted and ignored: Stack's supervisor always exits with the checkout's services
+        /// (TEMPORARY: removed in 0.3.0)
         #[arg(long, conflicts_with = "stop_supervisor")]
         keep_supervisor: bool,
-        /// Stop the supervisor as above: what `down` does unless told to keep it (accepted for
-        /// scripts written when this was not the default)
+        /// Accepted and ignored: what `down` always does (TEMPORARY: removed in 0.3.0)
         #[arg(long)]
         stop_supervisor: bool,
         /// Then remove the service data `up` recorded for this checkout, where it is safe to,
@@ -282,8 +280,8 @@ enum Cmd {
         /// and change nothing
         #[arg(long, conflicts_with_all = ["watch", "stop_orphans"])]
         dry_run: bool,
-        /// Also stop a deleted checkout's service when its supervisor id, pid, port and process
-        /// start time all still match the record (see `stack gc` in the docs for the remaining race)
+        /// Accepted and ignored: Stack's supervisor exits with a deleted checkout's services, so
+        /// there are no orphans to stop (TEMPORARY: removed in 0.3.0)
         #[arg(long)]
         stop_orphans: bool,
     },
@@ -325,12 +323,12 @@ enum Cmd {
         #[arg(long)]
         force: bool,
     },
-    /// Download mise into stack's data directory unless one is already on PATH
+    /// Stack needs no setup; with --gc-agent, set up the background garbage collector
     Setup {
-        /// Install stack's pinned mise even when another mise is on PATH
+        /// Accepted and ignored (TEMPORARY: removed in 0.3.0)
         #[arg(long, conflicts_with = "gc_agent")]
         force: bool,
-        /// Instead of mise: write a launchd agent (macOS) or systemd user unit (Linux) running
+        /// Write a launchd agent (macOS) or systemd user unit (Linux) running
         /// `stack gc --watch`, and print the command that loads it. Loads nothing unless --enable
         #[arg(long)]
         gc_agent: bool,
@@ -361,7 +359,7 @@ enum Cmd {
         #[arg(value_enum)]
         shell: clap_complete::Shell,
     },
-    /// Check that mise, git and tar are usable and the project compiles
+    /// Check git, tar, the state directory, and that the project compiles and its pinned fnox is intact
     Doctor,
     /// List every error code with its meaning, default hint and whether a retry can succeed
     Errors {
@@ -388,6 +386,24 @@ enum Cmd {
         #[command(subcommand)]
         action: SnapshotCmd,
     },
+}
+
+impl Cmd {
+    /// A fleet selector can use the caller's directory to find a repository,
+    /// but the result does not describe that checkout alone.
+    fn single_checkout(&self) -> bool {
+        match self {
+            Self::Status { all: true, .. } | Self::Ps { .. } | Self::Mv { .. } | Self::Gc { .. }
+            | Self::Setup { .. } | Self::Publish { .. } | Self::Mcp { .. } | Self::Errors { .. }
+            | Self::Hook { .. } | Self::Completions { .. } => false,
+            Self::Status { project, labels, .. } | Self::Down { project, labels, .. }
+            | Self::Logs { project, labels, .. } => project.is_none() && labels.is_empty(),
+            Self::Init { .. } | Self::Compile { .. } | Self::Inspect { .. } | Self::Skill { .. }
+            | Self::Install | Self::Up { .. } | Self::Restart { .. } | Self::Exec { .. }
+            | Self::Run { .. } | Self::Renew { .. } | Self::Env { .. } | Self::Doctor
+            | Self::Snapshot { .. } => true,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -452,14 +468,16 @@ fn before_separator(words: &[String]) -> &[String] {
 }
 
 fn main() -> ExitCode {
-    // Stack's own supervisor and preset runner: hidden modes of this binary, dispatched before
-    // anything else runs (the supervisor forks, which needs a process with one thread).
+    // Stack's own supervisor, preset runner and preset HTTP probe: hidden modes of this binary,
+    // dispatched before anything else runs (the supervisor forks, which needs a process with one
+    // thread).
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     match args.get(1).and_then(|a| a.to_str()) {
         Some(stack::supervisor::SUPERVISE) if args.len() == 3 => {
             return ExitCode::from(stack::supervisor::main_supervise(std::path::Path::new(&args[2])) as u8);
         }
         Some(stack::supervisor::PRESET) => return ExitCode::from(stack::supervisor::main_preset(&args[2..]).clamp(0, 255) as u8),
+        Some(stack::supervisor::HTTP_PROBE) => return ExitCode::from(stack::supervisor::main_http_probe(&args[2..]).clamp(0, 255) as u8),
         _ => {}
     }
     update_call(|_| {});
@@ -469,7 +487,6 @@ fn main() -> ExitCode {
             StackError::new("exec_failed", format!("cannot establish waitable SIGCHLD disposition: {e}")),
         );
     }
-    stack::setup::use_managed_tools();
     let words: Vec<String> = args.iter().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     if let Some(e) = project_spelling(&words) {
         return fail(json_requested(), e);
@@ -527,18 +544,11 @@ fn main() -> ExitCode {
     let child_dir = discovery.as_ref().map(|d| d.from.clone()).filter(|from| *from != root);
     // Steps as they start and end, for people at a terminal only.
     let _progress = (!cli.json && !cli.quiet).then(stack::progress::Terminal::if_tty).flatten().map(stack::progress::observe);
-    update_call(|c| c.dir = Some(root.clone()));
-    let ctx = Ctx { root: root.clone(), cache: default_cache_dir(), state: default_state_dir() };
-    let opts = |mode, write, reassign_ports| Options {
-        root: root.clone(),
-        mode,
-        write,
-        cache: ctx.cache.clone(),
-        state: ctx.state.clone(),
-        reassign_ports,
-        resolver: None,
-        locker: None,
-    };
+    let single_checkout = cli.cmd.single_checkout();
+    if single_checkout {
+        update_call(|c| c.dir = Some(root.clone()));
+    }
+    let ctx = Ctx::new(root.clone());
 
     let result: Result<ExitCode> = match &cli.cmd {
         Cmd::Init { tools, services, detect } => stack::init::init(&root, tools, services, *detect).map(|r| {
@@ -546,31 +556,26 @@ fn main() -> ExitCode {
                 for d in &r.detected {
                     println!("detected {} {} = {} ({})", d.kind, d.name, d.value, d.source);
                 }
+                for image in &r.images {
+                    let proposal = image.proposed.as_ref().map(|spec| format!("suggested {spec}")).unwrap_or_else(|| "skipped".into());
+                    let replacement = image.replacement.as_ref().map(|name| format!(" ({name})")).unwrap_or_default();
+                    println!("{} {} -> {proposal}{replacement}", image.source, image.image);
+                    for missing in &image.unsupported {
+                        eprintln!("warning: {}: {missing}", image.image);
+                    }
+                }
+                for warning in &r.warnings {
+                    eprintln!("warning: {warning}");
+                }
                 println!("wrote {}", r.path.display());
                 println!("next: {}", r.next.join(", then "));
             })
         }),
-        Cmd::Compile { update, locked, reassign_ports } => {
-            let mode = if *update { Mode::Update } else if *locked { Mode::Frozen } else { Mode::UseLock };
-            stack::progress::started("compile");
-            let compiled = project::compile(&opts(mode, true, *reassign_ports));
-            stack::progress::notify(stack::progress::Event {
-                step: "compile",
-                phase: if compiled.is_ok() { stack::progress::Phase::Ok } else { stack::progress::Phase::Failed },
-                code: compiled.as_ref().err().map(|e| e.code),
-                detail: None,
-            });
-            compiled.map(|mut r| {
-                r.attach_skills(&ctx.cache, false);
-                report(cli.json, &r)
-            })
-        }
-        Cmd::Inspect { all_skills } => project::compile(&opts(project::inspect_mode(&root), false, false)).map(|mut r| {
-            r.warnings.extend(session::stale_session(&ctx, &r));
-            r.attach_skills(&ctx.cache, *all_skills);
-            report(cli.json, &r)
-        }),
-        Cmd::Skill { tool, name } => stack::skills::pinned(&root, &ctx.cache, &ctx.state, tool, name.as_deref()).map(|skill| {
+        Cmd::Compile { update, locked, reassign_ports } => ctx
+            .compile(Mode::for_compile(*update, *locked), *reassign_ports)
+            .map(|r| report(cli.json, &r)),
+        Cmd::Inspect { all_skills } => ctx.inspect(*all_skills).map(|r| report(cli.json, &r)),
+        Cmd::Skill { tool, name } => stack::skills::pinned(&ctx, tool, name.as_deref()).map(|skill| {
             emit(cli.json, &skill, || {
                 eprintln!("# {} {} skill {} ({})", skill.tool, skill.version, skill.name, skill.entrypoint.display());
                 print!("{}", skill.text);
@@ -615,7 +620,7 @@ fn main() -> ExitCode {
                 if let Some(detail) = r.steps.iter().find(|s| s["step"] == "install").map(|s| &s["detail"]) {
                     let names = |key: &str| detail[key].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(" ")).unwrap_or_default();
                     // A line for each kind of install that ran; an empty one says nothing.
-                    for (label, key) in [("checked (mise install --locked)", "locked"), ("unchecked (mise install)", "plain")] {
+                    for (label, key) in [("installed (store)", "installed"), ("cached (store)", "cached")] {
                         let names = names(key);
                         if !names.is_empty() {
                             println!("{label}: {names}");
@@ -665,8 +670,8 @@ fn main() -> ExitCode {
                     println!("session {}", r.session.id);
                 })
             }),
-        Cmd::Status { project, all, labels } if project.is_some() || *all || !labels.is_empty() => fleet_filter(&root, project.as_ref(), labels, *all)
-            .and_then(|fleet| stack::fleet::status(&ctx.state, &ctx.cache, &fleet))
+        Cmd::Status { project, all, labels } if !single_checkout => fleet_filter(&root, project.as_ref(), labels, *all)
+            .and_then(|fleet| stack::fleet::status(&ctx, &fleet))
             .map(|r| {
                 let code = emit(cli.json, &r, || stack::fleet::print_fleet_status(&r));
                 if r.passed { code } else { ExitCode::from(contract::exit::UNHEALTHY) }
@@ -738,11 +743,9 @@ fn main() -> ExitCode {
             };
             prepare(*up, ttl.as_deref(), *install).and_then(|prepare| {
                 run_command(&ctx, cli.json, timeout.as_deref(), |captured| {
-                    session::plan_prepared(&ctx, prepare, || {
-                        session::plan_exec_with(&ctx, cmd, &req, &Grant { keys: secret.clone(), captured }).map(|mut plan| {
-                            plan.dir = child_dir.clone();
-                            plan
-                        })
+                    prepare.exec(&ctx, cmd, &req, &Grant { keys: secret.clone(), captured }).map(|mut plan| {
+                        plan.dir = child_dir.clone();
+                        plan
                     })
                 })
             })
@@ -750,11 +753,11 @@ fn main() -> ExitCode {
         Cmd::Run { task, timeout, up, ttl } => prepare(*up, ttl.as_deref(), false).and_then(|prepare| {
             let (task, args) = task_and_args(task);
             run_command(&ctx, cli.json, timeout.as_deref(), |captured| {
-                session::plan_prepared(&ctx, prepare, || session::plan_task(&ctx, task, args, captured))
+                prepare.task(&ctx, task, args, captured)
             })
         }),
-        Cmd::Down { keep_supervisor, purge, project, labels, .. } if project.is_some() || !labels.is_empty() => fleet_filter(&root, project.as_ref(), labels, false)
-            .and_then(|fleet| stack::fleet::down(&ctx.state, &ctx.cache, &fleet, !*keep_supervisor, *purge))
+        Cmd::Down { keep_supervisor, purge, project, labels, .. } if !single_checkout => fleet_filter(&root, project.as_ref(), labels, false)
+            .and_then(|fleet| stack::fleet::down(&ctx, &fleet, !*keep_supervisor, *purge))
             .map(|r| {
                 let code = emit(cli.json, &r, || stack::fleet::print_fleet_down(&r));
                 if r.failed == 0 { code } else { ExitCode::from(contract::exit::UNHEALTHY) }
@@ -813,9 +816,15 @@ fn main() -> ExitCode {
         Cmd::Gc { watch: true, interval, max_passes, reclaim_data, stop_orphans, .. } => {
             gc_watch(&ctx.state, cli.json, interval.as_deref(), *max_passes, *reclaim_data, *stop_orphans)
         }
-        Cmd::Gc { dry_run: true, reclaim_data, .. } => session::gc_plan(&ctx.state, *reclaim_data).map(|r| emit(cli.json, &r, || print_gc_plan(&r))),
-        Cmd::Gc { reclaim_data, stop_orphans, .. } => session::gc_checked(&ctx.state, *reclaim_data, *stop_orphans).map(|r| {
-            emit(cli.json, &r, || print_gc(&r))
+        Cmd::Gc { dry_run: true, reclaim_data, .. } => session::gc_plan_in(&ctx.state, &ctx.data, *reclaim_data).map(|r| emit(cli.json, &r, || print_gc_plan(&r))),
+        Cmd::Gc { reclaim_data, stop_orphans, .. } => session::gc_checked_in(&ctx.state, &ctx.data, *reclaim_data, *stop_orphans).map(|r| {
+            emit(cli.json, &r, || {
+                print_gc_entries(&r.entries);
+                let store_said = r.store.as_ref().is_some_and(print_store_gc);
+                if r.entries.is_empty() && !store_said {
+                    println!("nothing to reclaim");
+                }
+            })
         }),
         Cmd::Ps { no_size, project, state, labels, worktrees } => stack::labels::parse_all(labels)
             .and_then(|labels| {
@@ -837,13 +846,7 @@ fn main() -> ExitCode {
             emit(cli.json, &r, || println!("published {}\nuse: bundle = \"{}\"", r["digest"], r["pinned"].as_str().unwrap_or_default()))
         }),
         Cmd::Setup { gc_agent: true, print, remove, enable, .. } => gc_agent(cli.json, *print, *remove, *enable),
-        Cmd::Setup { force, .. } => stack::setup::run(*force).map(|r| {
-            emit(cli.json, &r, || {
-                let how = if r.installed { "installed" } else { "already available" };
-                println!("mise {} {how} at {}", r.version, r.mise.display());
-                println!("ready; run `stack doctor` to check the rest");
-            })
-        }),
+        Cmd::Setup { force, .. } => stack::setup::run(*force).map(|r| emit(cli.json, &r, || println!("{}", r.detail))),
         Cmd::Env { shell } if cli.json && shell.is_some() => Err(stack::shell::json_conflict()),
         Cmd::Env { shell } => stack::shell::plan(&ctx).map(|r| {
             emit(cli.json, &r, || {
@@ -855,7 +858,7 @@ fn main() -> ExitCode {
             })
         }),
         Cmd::Hook { .. } | Cmd::Completions { .. } => unreachable!("handled above"),
-        Cmd::Doctor => stack::doctor::run(&root, &ctx.cache, &ctx.state).map(|checks| {
+        Cmd::Doctor => stack::doctor::run(&ctx).map(|checks| {
             emit(cli.json, &checks, || {
                 for c in &checks {
                     println!("ok    {:<13} {}", c.name, c.detail);
@@ -884,7 +887,7 @@ fn main() -> ExitCode {
         // Like an argument error clap rejects: the same code, a hint, and exit 2.
         Err(e) if e.code == "usage" => {
             let help = format!("run `stack {} --help` for usage", subcommand());
-            fail(cli.json, mcp::with_usage_hint(e, &help))
+            fail(cli.json, stack::error::with_usage_hint(e, &help))
         }
         Err(e) => fail(cli.json, e),
     }
@@ -940,7 +943,7 @@ fn owner_arg(value: &str) -> std::result::Result<stack::lease::Owner, String> {
 fn logs(ctx: &Ctx, as_json: bool, mut q: stack::logs::Query, since: Option<&str>, follow: bool, fleet: &stack::fleet::FleetFilter) -> Result<ExitCode> {
     q.since_secs = since.map(parse_duration).transpose()?;
     if fleet.active() {
-        let r = stack::fleet::logs(&ctx.state, &ctx.cache, fleet, &q)?;
+        let r = stack::fleet::logs(ctx, fleet, &q)?;
         return Ok(emit(as_json, &r, || {
             let _ = stack::fleet::print_fleet_logs(&r);
         }));
@@ -1076,12 +1079,36 @@ fn print_gc_plan(plan: &session::GcDryRun) {
     for w in &plan.warnings {
         eprintln!("warning: {w}");
     }
-    if plan.would_reclaim.is_empty() && plan.deleted_checkouts.is_empty() && plan.unreadable.is_empty() && plan.unavailable.is_empty() && plan.templates.is_empty() {
+    let store_said = plan.store.as_ref().is_some_and(print_store_gc);
+    if plan.would_reclaim.is_empty() && plan.deleted_checkouts.is_empty() && plan.unreadable.is_empty() && plan.unavailable.is_empty() && plan.templates.is_empty() && !store_said {
         println!("nothing to reclaim");
     }
 }
 
+/// Prints what `stack gc` did with Stack's store (or would do); whether it printed a line on
+/// stdout.
+fn print_store_gc(store: &session::StoreGc) -> bool {
+    let verb = if store.dry_run { "would remove" } else { "removed" };
+    for entry in &store.removed {
+        println!("store: {verb} {entry}");
+    }
+    if let Some(why) = &store.held_back {
+        println!("store: nothing removed: {why}");
+    }
+    for w in &store.warnings {
+        eprintln!("warning: store: {w}");
+    }
+    !store.removed.is_empty() || store.held_back.is_some()
+}
+
 fn print_gc(entries: &[session::GcEntry]) {
+    print_gc_entries(entries);
+    if entries.is_empty() {
+        println!("nothing to reclaim");
+    }
+}
+
+fn print_gc_entries(entries: &[session::GcEntry]) {
     for e in entries {
         let outcome = if e.left_alone {
             "left alone"
@@ -1099,9 +1126,6 @@ fn print_gc(entries: &[session::GcEntry]) {
                 println!("  {}: {outcome}", service.service);
             }
         }
-    }
-    if entries.is_empty() {
-        println!("nothing to reclaim");
     }
 }
 
@@ -1199,13 +1223,6 @@ fn report(as_json: bool, r: &Report) -> ExitCode {
             let resolved = v.resolved.as_deref().unwrap_or("(not locked yet)");
             let moved = v.moved_from.as_deref().map(|m| format!("  (moved from {m})")).unwrap_or_default();
             println!("{} {} {} -> {resolved}{moved}", v.kind, v.name, v.requested);
-            if let Some(artifacts) = &v.artifacts {
-                let states: Vec<String> = artifacts
-                    .iter()
-                    .map(|(platform, a)| format!("{platform} {}{}", a.state.name(), a.change.map(|c| format!(" ({c})")).unwrap_or_default()))
-                    .collect();
-                println!("  artifacts: {}", states.join(", "));
-            }
         }
         // Custom services have no release to resolve; list them too.
         for (name, entry) in &s.services {
@@ -1240,7 +1257,7 @@ fn report(as_json: bool, r: &Report) -> ExitCode {
             eprintln!("warning: {w}");
         }
         if r.written {
-            println!("wrote {}{}", r.output.display(), if r.lock_changed { " and stack.lock" } else { "" });
+            println!("wrote {}", r.output.display());
         }
     })
 }
@@ -1375,12 +1392,7 @@ fn exec(ctx: &Ctx, plan: session::ExecPlan, timeout: Option<Duration>) -> Result
     for warning in &plan.secret_warnings {
         note(format_args!("stack: {warning}"));
     }
-    let mut command = Command::new(&plan.program);
-    for var in &plan.removed {
-        command.env_remove(var);
-    }
-    command.args(&plan.args).envs(&plan.env).current_dir(plan.dir.as_deref().unwrap_or(&ctx.root));
-    let start_error = |e: std::io::Error| mcp::exec_failed(&plan.program, "start", e);
+    let start_error = |e: std::io::Error| run::exec_failed(&plan.program, "start", e);
     // A warning above can block on stderr past the deadline: launch nothing then.
     if let Some(timeout) = timeout.filter(|_| stack::process::expired()) {
         return Err(session::not_started(timeout, "raise --timeout"));
@@ -1390,14 +1402,16 @@ fn exec(ctx: &Ctx, plan: session::ExecPlan, timeout: Option<Duration>) -> Result
         None => {
             // Like a shell: a command ended by a signal reports 128 + its number.
             use std::os::unix::process::ExitStatusExt;
-            let status = stack::process::run_attached(&mut command).map_err(start_error)?;
+            let status = plan.start(&ctx.root, None, "raise --timeout", |command, _| stack::process::run_attached(command))?.map_err(start_error)?;
             status.code().or_else(|| status.signal().map(|s| 128 + s))
         }
         Some(timeout) => {
             // What planning left of the timeout, spent from before the spawn.
-            let run = stack::process::run_with_deadline(&mut command, stack::process::bounded(timeout)).map_err(start_error)?;
+            let run = plan
+                .start(&ctx.root, Some(timeout), "raise --timeout", |command, left| stack::process::run_with_deadline(command, left.unwrap_or_default()))?
+                .map_err(start_error)?;
             if run.timed_out {
-                note(format_args!("stack: {}", mcp::timed_out_message(timeout, &run.cleanup)));
+                note(format_args!("stack: {}", run::timed_out_message(timeout, &run.cleanup)));
                 if let Some(reap_err) = &run.reap_error {
                     if !run.cleanup.unconfirmed_summary().is_some_and(|s| s.contains(reap_err)) {
                         note(format_args!("stack: child reap failed ({reap_err})"));
@@ -1406,7 +1420,7 @@ fn exec(ctx: &Ctx, plan: session::ExecPlan, timeout: Option<Duration>) -> Result
                 return Ok(ExitCode::from(contract::exit::TIMED_OUT));
             }
             if !run.cleanup.confirmed() {
-                note(format_args!("stack: {}", mcp::unconfirmed_cleanup_message(&run.cleanup)));
+                note(format_args!("stack: {}", run::unconfirmed_cleanup_message(&run.cleanup)));
             }
             run.exit_code
         }
@@ -1419,9 +1433,9 @@ fn exec(ctx: &Ctx, plan: session::ExecPlan, timeout: Option<Duration>) -> Result
 fn exec_json(ctx: &Ctx, mut plan: session::ExecPlan, timeout: Option<Duration>) -> Result<ExitCode> {
     // Large enough to mean "no limit" without overflowing deadline arithmetic.
     let timeout = timeout.unwrap_or(Duration::from_secs(365 * 24 * 3600));
-    let result = mcp::run_and_finish(ctx, &mut plan, timeout)?;
+    let result = run::run_and_finish(ctx, &mut plan, timeout, "raise --timeout")?;
     if result["timed_out"] == true {
-        result_line(&call().failure(&mcp::timed_out(timeout, result, "raise --timeout")));
+        result_line(&call().failure(&run::timed_out(timeout, result, "raise --timeout")));
         return Ok(ExitCode::from(contract::exit::TIMED_OUT));
     }
     // Like a shell: a command ended by a signal reports 128 + its number.

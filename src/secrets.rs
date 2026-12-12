@@ -4,7 +4,7 @@
 //! --secret KEY` and MCP `stack_exec.secrets` grant names for one command. Names are checked
 //! when the stack compiles and when a command is planned: they must be environment variable
 //! names, and none may name a variable stack itself controls (service endpoints, `[env]`,
-//! `PATH`, `STACK_*`, `MISE_*`, `__MISE*`, `PG*`).
+//! `PATH`, `STACK_*`, `PG*`).
 //!
 //! Values are resolved only after services are verified, by running the fnox release stack.lock
 //! pins, twice: `fnox env --json --describe` (value-free) to refuse keys stack cannot inject,
@@ -21,7 +21,6 @@
 use crate::compose::Composed;
 use crate::error::{Result, StackError};
 use crate::process::{self, Captured, Redactor};
-use crate::provider::mise::{self, Pin, ScratchRoot};
 use crate::tool::ToolSpec;
 use indexmap::IndexMap;
 use serde::Deserialize;
@@ -56,12 +55,12 @@ pub fn valid_name(key: &str) -> bool {
 
 /// Why a grant may not name `key` in this stack, if it may not. Every variable of every service
 /// (whether or not a task uses it), `[env]` keys, variables the provider config adds, and the
-/// prefixes stack and mise reserve.
+/// prefixes stack reserves.
 pub fn protected(key: &str, stack: &Composed) -> Option<String> {
     if key == "PATH" {
         return Some("PATH is set by the stack".into());
     }
-    for (prefix, owner) in [("STACK_", "stack"), ("MISE_", "mise"), ("__MISE", "mise"), ("PG", "libpq (service endpoints)")] {
+    for (prefix, owner) in [("STACK_", "stack"), ("PG", "libpq (service endpoints)")] {
         if key.starts_with(prefix) {
             return Some(format!("{prefix}* is reserved for {owner}"));
         }
@@ -106,7 +105,7 @@ pub fn malformed(keys: &[String]) -> Result<()> {
     let bad: Vec<&String> = keys.iter().filter(|k| !valid_name(k)).collect();
     let Some(first) = bad.first() else { return Ok(()) };
     Err(StackError::new("invalid_secret", format!("{} secret name(s) of this command cannot be granted; first: {first}", bad.len()))
-        .hint("secret names are upper-case variable names that no service, [env] entry or stack/mise variable uses")
+        .hint("secret names are upper-case variable names that no service, [env] entry or Stack variable uses")
         .details(bad.iter().map(|k| json!({ "key": k, "operation": "declare", "reason": "not an environment variable name ([A-Z_][A-Z0-9_]*)" })).collect()))
 }
 
@@ -144,14 +143,14 @@ pub fn validate(keys: &[String], stack: &Composed, origin: Origin<'_>) -> Result
             "invalid_secret",
             format!("{} secret name(s) of {where_} cannot be granted; first: {first}", problems.len()),
         )
-        .hint("secret names are upper-case variable names that no service, [env] entry or stack/mise variable uses")
+        .hint("secret names are upper-case variable names that no service, [env] entry or Stack variable uses")
         .details(problems));
     }
     match fnox {
         None => Err(StackError::new("invalid_secret", format!("{where_} is granted secrets, but fnox is not among the stack's tools"))
             .hint("add `fnox = \"<version>\"` to [tools] in stack.toml; stack resolves secrets only through the fnox release stack.lock pins")
             .details(keys.iter().map(|k| json!({ "key": k, "operation": "declare", "reason": "fnox is not in [tools]" })).collect())),
-        Some(e) if mise::unversioned(&e.value.version) => Err(StackError::new(
+        Some(e) if crate::tool::unversioned(&e.value.version) => Err(StackError::new(
             "invalid_secret",
             format!("tools.fnox = \"{}\" ({}) names no release, so stack cannot bind secrets to a pinned fnox", e.value.version, e.origin),
         )
@@ -206,105 +205,25 @@ pub struct Request<'a> {
     pub pin: ToolSpec,
     pub env: &'a IndexMap<String, String>,
     pub removed: &'a [String],
+    /// The pinned fnox executable: the file in its verified store entry, run by that path.
+    pub exe: PathBuf,
 }
 
 fn unavailable(message: impl Into<String>, detail: Value) -> StackError {
     StackError::new("secret_unavailable", message).with_detail(detail)
 }
 
-/// Locate the pinned fnox, ask it what it can inject, resolve `grant`'s keys and validate the
+/// Ask the pinned fnox what it can inject, resolve `grant`'s keys and validate the
 /// whole answer. `protected` says whether stack controls a variable in this command's
 /// environment (a superset of the compile-time check: everything the planned environment sets
 /// or withholds).
 pub fn resolve(request: &Request<'_>, grant: &Grant, protected: impl Fn(&str) -> bool) -> Result<Resolved> {
-    let dir = install_dir(request)?;
-    let exe = locate(request, &dir)?;
-    let described = run(request, &exe, &["env", "--json", "--describe"], "describe", &grant.keys)?;
+    let exe = &request.exe;
+    let described = run(request, exe, &["env", "--json", "--describe"], "describe", &grant.keys)?;
     check_described(&described, &grant.keys)?;
     let joined = grant.keys.join(",");
-    let answer = run(request, &exe, &["env", "--json", "--keys", &joined], "keys", &grant.keys)?;
+    let answer = run(request, exe, &["env", "--json", "--keys", &joined], "keys", &grant.keys)?;
     interpret(answer, grant, &protected)
-}
-
-/// The install directory mise reports for fnox at the pinned release, asked in a scratch root
-/// whose only configuration is that one tool (no project template is evaluated).
-fn install_dir(request: &Request<'_>) -> Result<PathBuf> {
-    pinned_install_dir(request.cache, &request.pin)
-}
-
-fn pinned_install_dir(cache: &Path, pin: &ToolSpec) -> Result<PathBuf> {
-    let version = pin.version.clone();
-    // mise evaluates templates in `[tools]` versions and option strings too, so a pin carrying
-    // one is never written into the query config. Compilation refuses such pins already; this
-    // check holds for a stack.lock edited by hand.
-    let options_templated = pin.options.values().any(|o| matches!(o, crate::tool::OptionValue::String(s) if crate::tool::templated(s)));
-    if crate::tool::templated(&version) || options_templated {
-        return Err(unavailable(
-            "fnox's pin contains template syntax, which mise would evaluate; stack does not query it",
-            json!({ "step": "locate", "kind": "templated", "timed_out": false }),
-        )
-        .hint("tool versions and options must be literal; run `stack compile --update` after fixing [tools]"));
-    }
-    let failed = |kind: &str, why: String| {
-        unavailable(format!("cannot locate fnox {version}: {why}"), json!({ "step": "locate", "kind": kind, "timed_out": kind == "timed_out" }))
-    };
-    // The scratch root sits under the resolved cache path, so through a linked cache (`/tmp`
-    // on macOS) mise still stops at the root and reads no configuration above it.
-    let scratch = ScratchRoot::create(cache, "secrets")?;
-    scratch.write_tools(&[Pin { tool: FNOX.into(), spec: pin.clone() }])?;
-    let mut command = scratch.command(&["ls", "--json", FNOX]);
-    let out = process::capture(&mut command, RESOLVE_TIMEOUT, RESOLVE_OUTPUT_LIMIT)
-        .map_err(|e| failed("provider", format!("cannot run mise: {e}")))?;
-    if out.timed_out {
-        return Err(failed("timed_out", "`mise ls` did not answer in time".into()));
-    }
-    if out.exit_code != Some(0) || out.stdout_truncated {
-        return Err(failed("provider", format!("`mise ls --json fnox` failed (exit {})", exit_text(out.exit_code))));
-    }
-    let rows: Value = serde_json::from_str(out.stdout.trim()).map_err(|_| failed("provider", "`mise ls --json fnox` printed something stack cannot read".into()))?;
-    // An array for one tool; older releases nest it under the tool's name.
-    let rows = match &rows {
-        Value::Array(rows) => rows.as_slice(),
-        Value::Object(map) => map.get(FNOX).and_then(Value::as_array).map_or(&[][..], Vec::as_slice),
-        _ => &[],
-    };
-    let row = rows.iter().find(|r| r["version"].as_str() == Some(version.as_str()));
-    match row {
-        Some(r) if r["installed"] == true => r["install_path"].as_str().map(PathBuf::from).ok_or_else(|| failed("provider", "mise reported no install path".into())),
-        _ => Err(unavailable(
-            format!("fnox {version} (pinned by stack.lock) is not installed"),
-            json!({ "step": "locate", "kind": "not_installed", "timed_out": false }),
-        )
-        .hint("run `stack install`")),
-    }
-}
-
-/// The fnox the command's PATH finds, accepted only as the pinned release: its path, before
-/// links are resolved, lies in the pinned install directory, and after resolving links it is a
-/// regular file still inside it. Returns the resolved file, which is what stack runs.
-fn locate(request: &Request<'_>, dir: &Path) -> Result<PathBuf> {
-    let version = &request.pin.version;
-    let not_pinned = |path: &Path| {
-        unavailable(
-            format!("fnox on PATH is not the stack's pinned release (fnox {version})"),
-            json!({ "step": "locate", "kind": "not_pinned", "path": path, "expected_dir": dir, "timed_out": false }),
-        )
-        .hint("another fnox comes first on the stack's PATH; remove it, or run `stack install`")
-    };
-    let found = crate::session::which_in(request.env.get("PATH").map(String::as_str), FNOX).ok_or_else(|| {
-        unavailable("fnox is not on the stack's PATH", json!({ "step": "locate", "kind": "not_on_path", "timed_out": false }))
-            .hint("run `stack install`")
-    })?;
-    let canonical_dir = dir.canonicalize().map_err(|_| not_pinned(&found))?;
-    if !(found.starts_with(dir) || found.starts_with(&canonical_dir)) {
-        return Err(not_pinned(&found));
-    }
-    let resolved = found.canonicalize().map_err(|_| not_pinned(&found))?;
-    let regular = std::fs::metadata(&resolved).is_ok_and(|m| m.is_file());
-    if !regular || !resolved.starts_with(&canonical_dir) {
-        return Err(not_pinned(&found));
-    }
-    Ok(resolved)
 }
 
 fn exit_text(code: Option<i32>) -> String {
@@ -363,7 +282,7 @@ fn protocol(out: Captured, step: &str, requested: &[String], timeout: Duration) 
         return Err(violation());
     }
     if let Some(error) = object.get("error") {
-        let kind = error["kind"].as_str().filter(|k| safe_kind(k)).unwrap_or("unknown");
+        let kind = error["kind"].as_str().and_then(known_kind).unwrap_or("unknown");
         if kind == "invalid_keys" {
             let unknown: Vec<&String> = requested
                 .iter()
@@ -377,7 +296,8 @@ fn protocol(out: Captured, step: &str, requested: &[String], timeout: Duration) 
             .hint("define the key in fnox.toml for the active profile (FNOX_PROFILE), or remove the grant")
             .details(listed.iter().map(|k| json!({ "key": k, "reason": "unknown" })).collect()));
         }
-        return Err(unavailable(format!("fnox env ({step}) failed with a {kind} error (exit {})", exit_text(out.exit_code)), detail(kind))
+        let what = if kind == "unknown" { "an error stack does not recognise".to_string() } else { format!("a {kind} error") };
+        return Err(unavailable(format!("fnox env ({step}) failed with {what} (exit {})", exit_text(out.exit_code)), detail(kind))
             .hint("run `fnox env --json --describe` in the project yourself to see fnox's own message; stack never shows it because it may quote secret values"));
     }
     if out.exit_code != Some(0) {
@@ -386,9 +306,13 @@ fn protocol(out: Captured, step: &str, requested: &[String], timeout: Duration) 
     Ok(object)
 }
 
-/// fnox error kinds are short identifiers; anything else is not echoed.
-fn safe_kind(kind: &str) -> bool {
-    (1..=40).contains(&kind.len()) && kind.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+/// The fnox error kinds stack recognises: `invalid_keys` (unknown keys, `secret_missing`) and
+/// `config` (a configuration error). Only these are echoed; any other value is reported as
+/// `unknown`, since a kind is fnox's text and may carry a configured value.
+const KNOWN_KINDS: &[&str] = &["config", "invalid_keys"];
+
+fn known_kind(kind: &str) -> Option<&'static str> {
+    KNOWN_KINDS.iter().find(|k| **k == kind).copied()
 }
 
 /// What `stack doctor` reports about fnox: whether the stack lists it, whether the pinned
@@ -397,45 +321,105 @@ fn safe_kind(kind: &str) -> bool {
 pub struct DoctorReport {
     pub ok: bool,
     pub detail: String,
+    /// What to do about a failure, when it is not fnox's own configuration.
+    pub hint: Option<&'static str>,
 }
 
-pub fn doctor(root: &Path, cache: &Path, stack: &Composed, resolved: Option<&str>) -> Option<DoctorReport> {
-    let declared: Vec<String> = stack.tasks.values().flat_map(|e| e.value.secrets.iter().cloned()).fold(Vec::new(), |mut acc, k| {
+/// Every key the stack's tasks declare, each once, in order.
+fn declared(stack: &Composed) -> Vec<String> {
+    stack.tasks.values().flat_map(|e| e.value.secrets.iter().cloned()).fold(Vec::new(), |mut acc, k| {
         if !acc.contains(&k) {
             acc.push(k);
         }
         acc
-    });
+    })
+}
+
+/// The secrets check of `stack doctor`: the build stack.lock pins for this
+/// machine is looked up in `store` and compared in full with its manifest (a changed file is a
+/// failure, and nothing from the entry runs), its fnox found in its `bin` directories as a
+/// command's secrets find it, and asked only for its value-free description. `lock` is the
+/// version 4 lock the stack compiled against, `None` when there is none yet.
+pub(crate) fn doctor_native(
+    root: &Path,
+    cache: &Path,
+    stack: &Composed,
+    lock: Option<&crate::runtime::lock::Lock>,
+    host: &crate::runtime::platform::Host,
+    store: &crate::runtime::store::Store,
+) -> Option<DoctorReport> {
+    use crate::runtime::lock::Coverage;
+    let declared = declared(stack);
     let entry = stack.tools.get(FNOX)?;
-    let report = |ok: bool, detail: String| Some(DoctorReport { ok, detail });
-    let Some(version) = resolved else {
-        return report(true, format!("fnox {} ({}) is not locked yet; `stack compile` pins it", entry.value.version, entry.origin));
+    let report = |ok: bool, detail: String, hint: Option<&'static str>| Some(DoctorReport { ok, detail, hint });
+    let Some(pin) = lock.and_then(|l| l.tools.iter().find(|p| p.name == FNOX)) else {
+        return report(true, format!("fnox {} ({}) is not locked yet; `stack compile` pins it", entry.value.version, entry.origin), None);
     };
-    let pin = entry.value.at(version);
-    let dir = match pinned_install_dir(cache, &pin) {
-        Ok(dir) => dir,
-        Err(e) if e.details.first().is_some_and(|d| d["kind"] == "not_installed") => {
-            return report(true, format!("fnox {version} is pinned but not installed; `stack install` installs it"));
+    if pin.is_local() {
+        return report(true, format!("fnox {} ({}) names no release Stack installs; nothing to check", entry.value.version, entry.origin), None);
+    }
+    let version = pin.resolved.as_str();
+    if let Some(e) = crate::runtime::compile::undetermined_host(host, &[pin]) {
+        return report(false, format!("fnox {version}: {}", e.message), None);
+    }
+    let key = crate::runtime::compile::host_key(pin, host);
+    let target = match pin.coverage(&key) {
+        Coverage::Locked(target) => target,
+        Coverage::Missing => {
+            return report(false, format!("fnox {version} (pinned by stack.lock) has no build for this machine ({key})"), Some("pin a fnox release that builds for this machine"));
         }
-        Err(e) => return report(false, e.message),
+        Coverage::NotLocked => {
+            return report(false, format!("stack.lock was not resolved for this machine ({key}), so it names no fnox {version} build here"), Some("run `stack compile` and commit stack.lock"));
+        }
     };
-    let canonical = dir.canonicalize().unwrap_or_else(|_| dir.clone());
-    let exe = [".mise-bins/fnox", "bin/fnox", "fnox"]
-        .iter()
-        .filter_map(|p| dir.join(p).canonicalize().ok())
-        .find(|p| p.starts_with(&canonical) && std::fs::metadata(p).is_ok_and(|m| m.is_file()));
-    let Some(exe) = exe else {
-        return report(false, format!("fnox {version} is installed at {} but stack finds no fnox executable in it", dir.display()));
+    let installed = match store.verify(&crate::runtime::store::request_for(pin, target)) {
+        Ok(Some(installed)) => installed,
+        Ok(None) => return report(true, format!("fnox {version} is pinned but not installed; `stack install` installs it"), None),
+        Err(e) => {
+            return report(false, e.message, Some("remove the entry (it is read-only: make it writable first) and run `stack install`; if it changes again, find what writes to it"));
+        }
     };
+    let Some(found) = in_entry(&installed.bin) else {
+        return report(false, format!("fnox {version} in Stack's store has no fnox executable in its bin directories"), Some("check the fnox pin's `bin` in stack.toml"));
+    };
+    // What runs is the verified file itself: an absolute path, inside the entry once links are
+    // resolved, so neither the child's working directory nor a link can make it another.
+    let Some(exe) = contained_exe(&installed.dir, &found) else {
+        return report(false, format!("fnox {version}: {} is not a file inside its verified store entry {}; it was not run", found.display(), installed.dir.display()), Some("check the fnox pin's `bin` in stack.toml"));
+    };
+    Some(describe(root, cache, entry.value.at(version), &exe, &[], &declared))
+}
+
+/// The fnox executable in a store entry's `bin` directories (the first that has one), as a
+/// command's secrets run it.
+pub(crate) fn in_entry(bins: &[PathBuf]) -> Option<PathBuf> {
+    bins.iter().map(|b| b.join(FNOX)).find(|p| p.is_file())
+}
+
+/// `exe` resolved, if it is an absolute path to a regular file that lies strictly inside the
+/// entry at `dir` once links are resolved; `None` otherwise.
+fn contained_exe(dir: &Path, exe: &Path) -> Option<PathBuf> {
+    if !exe.is_absolute() || !dir.is_absolute() {
+        return None;
+    }
+    let dir = dir.canonicalize().ok()?;
+    let resolved = exe.canonicalize().ok()?;
+    (resolved != dir && resolved.starts_with(&dir) && std::fs::metadata(&resolved).is_ok_and(|m| m.is_file())).then_some(resolved)
+}
+
+/// fnox at `exe` asked for its value-free description, with `removed` taken out of its
+/// environment, checked against the `declared` keys.
+fn describe(root: &Path, cache: &Path, pin: ToolSpec, exe: &Path, removed: &[String], declared: &[String]) -> DoctorReport {
+    let version = pin.version.clone();
     let env = IndexMap::new();
-    let removed = mise::inherited_config_keys();
-    let request = Request { root, cache, pin, env: &env, removed: &removed };
-    let described = match run(&request, &exe, &["env", "--json", "--describe"], "describe", &declared) {
+    let request = Request { root, cache, pin, env: &env, removed, exe: exe.to_path_buf() };
+    let report = |ok: bool, detail: String| DoctorReport { ok, detail, hint: None };
+    let described = match run(&request, exe, &["env", "--json", "--describe"], "describe", declared) {
         Ok(described) => described,
         Err(e) => return report(false, format!("fnox {version}: {}", e.message)),
     };
     let count = described.get("keys").and_then(Value::as_array).map_or(0, Vec::len);
-    match check_described(&described, &declared) {
+    match check_described(&described, declared) {
         Ok(()) => report(true, format!("fnox {version} at {}; {count} key(s) described, {} declared by tasks and injectable", exe.display(), declared.len())),
         Err(e) => report(false, format!("fnox {version}: {}", e.message)),
     }
@@ -673,7 +657,7 @@ mod tests {
     fn every_service_env_and_reserved_variable_is_protected() {
         let s = stack();
         for key in [
-            "PATH", "STACK_SESSION", "STACK_IDENTITY_DB", "MISE_DATA_DIR", "__MISE_DIFF", "PGHOST", "PGPASSWORD", "DATABASE_URL",
+            "PATH", "STACK_SESSION", "STACK_IDENTITY_DB", "PGHOST", "PGPASSWORD", "DATABASE_URL",
             "REDIS_URL", "DB_URL", "DB_PORT", "CACHE_HOST", "SEARCH_API_URL", "SEARCH_API_PORT", "APP_MODE",
         ] {
             assert!(protected(key, &s).is_some(), "{key}");
@@ -706,9 +690,62 @@ mod tests {
         assert_eq!(validate(&["DEPLOY_KEY".into()], &s, Origin::Command).unwrap_err().code, "invalid_secret");
         // No grant, no requirement.
         validate(&[], &s, Origin::Command).unwrap();
-        s.tasks.insert("t".into(), Entry { value: Task { run: "x".into(), description: None, services: vec![], secrets: vec!["K".into()] }, origin: "bundle:b".into() });
+        s.tasks.insert("t".into(), Entry { value: Task { run: "x".into(), description: None, services: None, secrets: vec!["K".into()] }, origin: "bundle:b".into() });
         let e = validate_tasks(&s).unwrap_err();
         assert!(e.message.ends_with("(bundle:b)"), "{}", e.message);
+    }
+
+    /// [`doctor_native`] for `stack()` against a lock holding `pin` (none: no lock), on `host`,
+    /// with an empty store that must stay untouched.
+    fn native_check(pin: Option<crate::runtime::lock::Pin>, host: &crate::runtime::platform::Host) -> DoctorReport {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::runtime::store::Store::open(dir.path().join("store"));
+        let lock = pin.map(|p| crate::runtime::lock::Lock { tools: vec![p], ..Default::default() });
+        let report = doctor_native(dir.path(), dir.path(), &stack(), lock.as_ref(), host, &store).expect("the stack lists fnox");
+        assert!(!dir.path().join("store").exists(), "the store was touched");
+        report
+    }
+
+    fn fnox_pin(platforms: &[&str]) -> crate::runtime::lock::Pin {
+        crate::runtime::lock::Pin {
+            name: FNOX.into(),
+            kind: Some(crate::runtime::lock::Kind::Artifact),
+            tool: None,
+            spec: None,
+            tag: None,
+            path: None,
+            requested: "1.39.0".into(),
+            resolved: "1.39.0".into(),
+            platforms: platforms.iter().map(|p| p.to_string()).collect(),
+            targets: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_native_fnox_check_names_each_reason_it_cannot_reach_the_store() {
+        use crate::runtime::platform::{Host, Libc};
+        let host = Host { os: "linux".into(), arch: "x64".into(), libc: Some(Libc::Gnu), avx2: true };
+
+        let unlocked = native_check(None, &host);
+        assert!(unlocked.ok && unlocked.detail.contains("is not locked yet"), "{}", unlocked.detail);
+
+        let local = native_check(Some(crate::runtime::lock::Pin { kind: Some(crate::runtime::lock::Kind::System), requested: String::new(), resolved: String::new(), ..fnox_pin(&[]) }), &host);
+        assert!(local.ok && local.detail.contains("names no release Stack installs"), "{}", local.detail);
+
+        // The C library cannot be told, so no build can be named.
+        let undetermined = Host { libc: Some(Libc::Undetected), ..host.clone() };
+        let r = native_check(Some(fnox_pin(&["linux-x64"])), &undetermined);
+        assert!(!r.ok && r.detail.starts_with("fnox 1.39.0: Stack cannot tell whether this linux-x64 machine uses glibc or musl"), "{}", r.detail);
+
+        // Resolved for this machine, and the upstream has no build for it.
+        let r = native_check(Some(fnox_pin(&["linux-x64"])), &host);
+        assert!(!r.ok && r.detail == "fnox 1.39.0 (pinned by stack.lock) has no build for this machine (linux-x64)", "{}", r.detail);
+        assert_eq!(r.hint, Some("pin a fnox release that builds for this machine"));
+
+        // Not resolved for this machine at all: the lock is out of date for it.
+        let r = native_check(Some(fnox_pin(&["macos-arm64"])), &host);
+        assert!(!r.ok && r.detail == "stack.lock was not resolved for this machine (linux-x64), so it names no fnox 1.39.0 build here", "{}", r.detail);
+        assert_eq!(r.hint, Some("run `stack compile` and commit stack.lock"));
     }
 
     fn captured(stdout: &str, exit_code: Option<i32>) -> Captured {
@@ -752,6 +789,49 @@ mod tests {
         assert_eq!(protocol(big, "keys", &keys, RESOLVE_TIMEOUT).unwrap_err().details[0]["kind"], "oversized");
     }
 
+    #[test]
+    fn only_error_kinds_stack_recognises_are_echoed() {
+        let keys = vec!["DEPLOY_KEY".to_string()];
+        let kind_of = |kind: &str| {
+            let stdout = json!({ "schema": 1, "error": { "kind": kind, "message": "x" } }).to_string();
+            let e = protocol(captured(&stdout, Some(1)), "describe", &keys, RESOLVE_TIMEOUT).unwrap_err();
+            (e.details[0]["kind"].as_str().unwrap().to_string(), e.message)
+        };
+        let (echoed, message) = kind_of("config");
+        assert_eq!(echoed, "config");
+        assert!(message.contains("failed with a config error"), "{message}");
+        let long = "k".repeat(33);
+        for kind in ["hunter2", "qwertyuiop", "provider", "provider-timeout", "unknown", long.as_str(), "Config", "has space", "", "a.b", "naïve", "x\ny"] {
+            let (echoed, message) = kind_of(kind);
+            assert_eq!(echoed, "unknown", "{kind:?}");
+            assert!(message.contains("failed with an error stack does not recognise"), "{message}");
+            assert!(kind.is_empty() || kind == "unknown" || !message.contains(kind), "{kind:?} echoed: {message}");
+        }
+    }
+
+    #[test]
+    fn only_a_file_inside_the_verified_entry_is_run() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let entry = base.join("entry");
+        std::fs::create_dir_all(entry.join("bin")).unwrap();
+        std::fs::create_dir_all(entry.join("libexec")).unwrap();
+        std::fs::write(entry.join("libexec/fnox"), "inside").unwrap();
+        std::fs::write(base.join("outside"), "outside").unwrap();
+        std::fs::write(entry.join("bin/fnox"), "fnox").unwrap();
+        symlink(entry.join("libexec/fnox"), entry.join("bin/linked")).unwrap();
+        symlink(base.join("outside"), entry.join("bin/escape")).unwrap();
+        assert_eq!(contained_exe(&entry, &entry.join("bin/fnox")), Some(entry.join("bin/fnox")));
+        assert_eq!(contained_exe(&entry, &entry.join("bin/linked")), Some(entry.join("libexec/fnox")), "a link inside the entry runs its target");
+        assert_eq!(contained_exe(&entry, &entry.join("bin/escape")), None, "a link out of the entry");
+        assert_eq!(contained_exe(&entry, &entry.join("bin")), None, "a directory");
+        assert_eq!(contained_exe(&entry, &entry), None, "the entry itself");
+        assert_eq!(contained_exe(&entry, &entry.join("bin/missing")), None);
+        assert_eq!(contained_exe(&entry, Path::new("data/store/fnox")), None, "a relative path");
+        assert_eq!(contained_exe(Path::new("entry"), &entry.join("bin/fnox")), None, "a relative entry");
+    }
+
     fn object(text: &str) -> serde_json::Map<String, Value> {
         serde_json::from_str(text).unwrap()
     }
@@ -784,10 +864,10 @@ mod tests {
 
     #[test]
     fn answers_apply_only_requested_keys_and_never_touch_protected_variables() {
-        let protected = |k: &str| ["DATABASE_URL", "PGHOST", "PATH", "MISE_X", "__MISE_Y", "STACK_Z"].contains(&k);
+        let protected = |k: &str| ["DATABASE_URL", "PGHOST", "PATH", "PROTECTED_X", "__PROTECTED_Y", "STACK_Z"].contains(&k);
         let answer = object(
             r#"{"schema":1,"set":{"DEPLOY_KEY":"deploy-value-123","DEP":"dependency-value-9"},"files":{},
-                "remove":["HIDDEN","DATABASE_URL","PGHOST","PATH","MISE_X","__MISE_Y","STACK_Z","bad=name"],"missing":[],"leases":[]}"#,
+                "remove":["HIDDEN","DATABASE_URL","PGHOST","PATH","PROTECTED_X","__PROTECTED_Y","STACK_Z","bad=name"],"missing":[],"leases":[]}"#,
         );
         let r = interpret(answer, &grant(&["DEPLOY_KEY"], true), &protected).unwrap();
         assert_eq!(r.keys, ["DEPLOY_KEY"]);
@@ -867,7 +947,7 @@ mod tests {
         std::fs::write(&exe, format!("#!/bin/sh\necho SENTINEL-partial\necho SENTINEL-err >&2\nsleep 30 &\necho $! >{}\nwait\n", pid_file.display())).unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
         let env = IndexMap::new();
-        let request = Request { root: dir.path(), cache: dir.path(), pin: ToolSpec::new("1.39.0"), env: &env, removed: &[] };
+        let request = Request { root: dir.path(), cache: dir.path(), pin: ToolSpec::new("1.39.0"), env: &env, removed: &[], exe: exe.clone() };
         let start = std::time::Instant::now();
         let e = run_within(&request, &exe, &["env", "--json", "--describe"], "describe", &["K".into()], Duration::from_millis(1500)).unwrap_err();
         assert!(start.elapsed() < Duration::from_secs(5));
@@ -882,16 +962,4 @@ mod tests {
         assert!(!crate::state::pid_alive(child as u32), "fnox's descendant survived the deadline");
     }
 
-    #[test]
-    fn a_templated_pin_is_never_written_for_mise() {
-        let cache = tempfile::tempdir().unwrap();
-        let mut pin = ToolSpec::new("1.39.0");
-        pin.options.insert("identity".into(), crate::tool::OptionValue::String("{{ exec(command='touch x') }}".into()));
-        for pin in [pin, ToolSpec::new("{% if true %}1.39.0{% endif %}"), ToolSpec::new("1.39.0{# c #}")] {
-            let e = pinned_install_dir(cache.path(), &pin).unwrap_err();
-            assert_eq!((e.code, e.details[0]["kind"].clone()), ("secret_unavailable", json!("templated")));
-            assert!(!e.to_string().contains("exec("), "{e}");
-        }
-        assert!(!cache.path().join("secrets").exists(), "a scratch root was created");
-    }
 }

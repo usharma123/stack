@@ -13,6 +13,8 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 pub const BUNDLE_DIR_VAR: &str = "{{bundle_dir}}";
+/// The checkout's root in a native `[env]` value.
+pub const PROJECT_ROOT_VAR: &str = "{{project_root}}";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Entry<T> {
@@ -236,7 +238,7 @@ pub fn compose(bundles: &[LoadedBundle], project: &ProjectManifest) -> Result<Co
         .details(details));
     }
 
-    validate_task_services(&out)?;
+    validate_tasks(&out)?;
     validate_service_dependencies(&out)?;
     crate::init_tasks::validate(&out)?;
     validate_tool_options(&out)?;
@@ -250,18 +252,19 @@ fn tool_specs(tools: &IndexMap<String, toml::Value>, origin: &str) -> Result<Ind
     tools.iter().map(|(name, value)| Ok((name.clone(), ToolSpec::parse(name, value, origin)?))).collect()
 }
 
-/// Options that only take effect together with another tool. mise ignores `mr_boxington`
-/// unless Mr Boxington is among the active tools, and the user asked for caching.
+/// The 0.1.x build-cache option ([`tool::CACHE_WRAPPER_OPTION`]) took effect only with Mr
+/// Boxington among the tools; a stack that sets it without is refused for that reason, as it was
+/// before `check_native` refused the option itself.
 fn validate_tool_options(out: &Composed) -> Result<()> {
-    let has_mbx = out.tools.keys().any(|name| tool::is_mr_boxington(name));
-    if let Some((name, e)) = out.tools.iter().find(|(_, e)| e.value.mr_boxington()) {
+    let has_mbx = out.tools.keys().any(|name| tool::is_cache_wrapper(name));
+    if let Some((name, e)) = out.tools.iter().find(|(_, e)| e.value.wraps_cargo()) {
         if !has_mbx {
             return Err(StackError::new(
                 "invalid_tool",
-                format!("tools.{name} ({}) sets mr_boxington, but no layer adds Mr Boxington; mise requires mr-boxington in the active tools", e.origin),
+                format!("tools.{name} ({}) sets {}, but no layer adds Mr Boxington, which that option needs", e.origin, tool::CACHE_WRAPPER_OPTION),
             )
-            .hint("add `mbx = \"<version>\"` to [tools], or use the rust-mbx bundle")
-            .with_detail(json!({ "tool": name, "origin": e.origin, "option": tool::MR_BOXINGTON })));
+            .hint(format!("remove `{}` from tools.{name}: Stack's own runtime does not support it", tool::CACHE_WRAPPER_OPTION))
+            .with_detail(json!({ "tool": name, "origin": e.origin, "option": tool::CACHE_WRAPPER_OPTION })));
         }
     }
     Ok(())
@@ -370,14 +373,46 @@ fn validate_service_dependencies(out: &Composed) -> Result<()> {
     Ok(())
 }
 
-fn validate_task_services(out: &Composed) -> Result<()> {
+/// `[env]` as the native runtime uses it: literal text. `{{project_root}}` becomes `root`
+/// (`{{bundle_dir}}` was expanded when each bundle was loaded), and any other `{{`, `{%` or
+/// `{#` is refused, as in task bodies: nothing evaluates templates any more, and a value that
+/// was one must not reach a command with a different meaning. `$` is passed through as is.
+pub(crate) fn literal_env(out: &mut Composed, root: &Path) -> Result<()> {
+    let root = root.to_string_lossy();
+    for (name, e) in out.env.iter_mut() {
+        // Checked before expanding, so that a root spelled with braces is not refused.
+        let rest = e.value.replace(PROJECT_ROOT_VAR, "");
+        if let Some(syntax) = ["{{", "{%", "{#"].into_iter().find(|s| rest.contains(s)) {
+            return Err(StackError::new(
+                "manifest_invalid",
+                format!("env.{name} ({}) contains template syntax `{syntax}`; [env] values are literal text, and only {BUNDLE_DIR_VAR} and {PROJECT_ROOT_VAR} are expanded", e.origin),
+            )
+            .hint(format!("write the value out in full; for a literal pair such as `{{{{`, there is no escape: move the value into a task, which may split it across shell quotes ({})", crate::runtime::task::LITERAL_ALTERNATIVE))
+            .with_detail(json!({ "env": name, "origin": e.origin, "syntax": syntax })));
+        }
+        e.value = e.value.replace(PROJECT_ROOT_VAR, &root);
+    }
+    Ok(())
+}
+
+/// Each task names services that exist, and its body holds no template syntax (see
+/// [`crate::runtime::task::check_body`]): checked on the composed stack, so a bundle's
+/// `{{bundle_dir}}`, expanded when the bundle was loaded, is not refused.
+fn validate_tasks(out: &Composed) -> Result<()> {
     for (name, task) in &out.tasks {
-        for service in &task.value.services {
+        crate::runtime::task::check_body(name, &task.origin, &task.value.run)?;
+        for service in task.value.services.iter().flatten() {
             if !out.services.contains_key(service) {
+                let known: Vec<&str> = out.services.keys().map(String::as_str).collect();
                 return Err(StackError::new(
                     "unknown_service",
                     format!("task '{name}' ({}) requires service '{service}', which no layer defines", task.origin),
-                ));
+                )
+                .hint(if known.is_empty() {
+                    "this stack defines no services; use services = [] if this task needs none".to_string()
+                } else {
+                    format!("services: {}", known.join(", "))
+                }));
             }
         }
     }
@@ -513,5 +548,25 @@ mod tests {
         symlink(&outside, bundle.join("bin")).unwrap();
         let err = compose(&[loaded], &ProjectManifest::default()).unwrap_err();
         assert_eq!(err.code, "bundle_invalid", "{}", err.message);
+    }
+
+    #[test]
+    fn native_env_values_are_literal_with_the_project_root_expanded() {
+        let env = |pairs: &[(&str, &str)]| {
+            let mut out = Composed::default();
+            for (k, v) in pairs {
+                out.env.insert(k.to_string(), Entry { value: v.to_string(), origin: "project".into() });
+            }
+            out
+        };
+        let mut ok = env(&[("DATA", "{{project_root}}/data"), ("SHELLISH", "$HOME/${X}/{single}")]);
+        literal_env(&mut ok, Path::new("/w/{{odd}}")).unwrap();
+        assert_eq!(ok.env["DATA"].value, "/w/{{odd}}/data");
+        assert_eq!(ok.env["SHELLISH"].value, "$HOME/${X}/{single}");
+        for (value, syntax) in [("{{ config_root }}/x", "{{"), ("{% if a %}b{% endif %}", "{%"), ("a{#b#}", "{#"), ("{{project_root}}{{x}}", "{{")] {
+            let e = literal_env(&mut env(&[("V", value)]), Path::new("/w")).unwrap_err();
+            assert_eq!(e.code, "manifest_invalid", "{value}");
+            assert!(e.message.starts_with("env.V (project) contains template syntax") && e.message.contains(syntax), "{}", e.message);
+        }
     }
 }

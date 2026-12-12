@@ -79,40 +79,56 @@ impl Backoff {
     }
 }
 
-impl FileLock {
-    pub fn acquire(path: &Path) -> Result<Self> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| io_error(parent.display(), e))?;
-        }
-        // Keep the inode: unlinking a lock file lets other processes lock a different inode.
-        // The kernel releases this lock even if its holder crashes.
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
-            .map_err(|e| io_error(path.display(), e))?;
+pub(crate) enum LockMode {
+    Shared,
+    Exclusive,
+}
+
+impl LockMode {
+    /// Lock the caller's open file so a store lock keeps its validated descriptor.
+    /// Only calls with a deadline or a cancellation handle need to poll.
+    pub(crate) fn acquire(self, file: &File, path: &Path) -> Result<()> {
         if !crate::process::interruptible() {
-            file.lock_exclusive().map_err(|e| io_error(path.display(), e))?;
-            return Ok(Self { _file: file, _gate: None });
+            return match self {
+                Self::Shared => FileExt::lock_shared(file),
+                Self::Exclusive => file.lock_exclusive(),
+            }.map_err(|e| io_error(path.display(), e));
         }
-        // Under a deadline (or in a call that may be cancelled), wait for another holder only as
-        // long as it allows.
         let mut backoff = Backoff::new();
         loop {
-            match file.try_lock_exclusive() {
-                Ok(()) => return Ok(Self { _file: file, _gate: None }),
+            let attempt = match self {
+                Self::Shared => FileExt::try_lock_shared(file),
+                Self::Exclusive => file.try_lock_exclusive(),
+            };
+            match attempt {
+                Ok(()) => return Ok(()),
                 Err(e) if e.raw_os_error() != fs2::lock_contended_error().raw_os_error() => {
                     return Err(io_error(path.display(), e))
                 }
-                Err(_) if crate::process::expired() => {
-                    return Err(StackError::new("lock_busy", format!("{} is still locked by another stack command", path.display()))
-                        .hint("another `stack up`, `restart` or `down` may be running for this project; retry when it finishes"))
-                }
                 Err(_) => backoff.wait(crate::process::bounded(Backoff::LONGEST)),
             }
+            if crate::process::expired() {
+                return Err(StackError::new("lock_busy", format!("{} is still locked by another stack command", path.display()))
+                    .hint("retry when the other Stack command finishes"));
+            }
         }
+    }
+}
+
+fn project_busy(e: StackError) -> StackError {
+    if e.code == "lock_busy" {
+        e.hint("another `stack up`, `restart` or `down` may be running for this project; retry when it finishes")
+    } else {
+        e
+    }
+}
+
+impl FileLock {
+    pub fn acquire(path: &Path) -> Result<Self> {
+        // Keep the inode: unlinking a lock file lets other processes lock a different inode.
+        let file = open_lock(path)?;
+        LockMode::Exclusive.acquire(&file, path).map_err(project_busy)?;
+        Ok(Self { _file: file, _gate: None })
     }
 
     /// Take the lock only if nobody holds it: `None` while another process does.
@@ -126,7 +142,6 @@ impl FileLock {
     }
 }
 
-/// A lock that many holders may share, and one holder may take alone (see [`SharedLock`]).
 fn open_lock(path: &Path) -> Result<File> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| io_error(parent.display(), e))?;
@@ -152,26 +167,11 @@ pub struct SharedLock {
 impl SharedLock {
     /// Share the lock, waiting for an exclusive holder as long as the caller's deadline allows.
     pub fn shared(path: &Path) -> Result<Self> {
-        let mut file = open_lock(path)?;
-        let mut backoff = Backoff::new();
         loop {
-            let locked = if !crate::process::interruptible() {
-                FileExt::lock_shared(&file).map(|()| true)
-            } else {
-                FileExt::try_lock_shared(&file).map(|()| true).or_else(|e| match e.raw_os_error() {
-                    code if code == fs2::lock_contended_error().raw_os_error() => Ok(false),
-                    _ => Err(e),
-                })
-            };
-            match locked {
-                Ok(true) if still_at(&file, path) => return Ok(Self { file, path: path.to_path_buf() }),
-                Ok(true) => file = open_lock(path)?,
-                Ok(false) if crate::process::expired() => {
-                    return Err(StackError::new("lock_busy", format!("{} is still locked by another stack command", path.display()))
-                        .hint("another checkout's `stack down` may be stopping this supervisor; retry when it finishes"))
-                }
-                Ok(false) => backoff.wait(crate::process::bounded(Backoff::LONGEST)),
-                Err(e) => return Err(io_error(path.display(), e)),
+            let file = open_lock(path)?;
+            LockMode::Shared.acquire(&file, path)?;
+            if still_at(&file, path) {
+                return Ok(Self { file, path: path.to_path_buf() });
             }
         }
     }
@@ -237,16 +237,10 @@ pub fn project_lock(state: &Path, root: &Path) -> Result<FileLock> {
 /// there behind a command waiting to change the project); a finishing command does not, so it
 /// is never held up by one that is only waiting.
 pub fn project_lock_shared(state: &Path, root: &Path, through_gate: bool) -> Result<SharedLock> {
-    let busy = |e: StackError| {
-        if e.code != "lock_busy" {
-            return e;
-        }
-        StackError::new("lock_busy", e.message).hint("another `stack up`, `restart` or `down` may be running for this project; retry when it finishes")
-    };
     if through_gate {
-        drop(SharedLock::shared(&project_file(state, root, "gate")).map_err(busy)?);
+        drop(SharedLock::shared(&project_file(state, root, "gate")).map_err(project_busy)?);
     }
-    SharedLock::shared(&project_lock_path(state, root)).map_err(busy)
+    SharedLock::shared(&project_lock_path(state, root)).map_err(project_busy)
 }
 
 /// Held briefly by a sharer of the project lock around each of its writes (the compiled
@@ -270,14 +264,59 @@ fn project_lock_path(state: &Path, root: &Path) -> PathBuf {
 }
 
 pub fn read_json<T: DeserializeOwned + Default>(path: &Path) -> Result<T> {
-    match fs::read_to_string(path) {
-        Ok(text) => serde_json::from_str(&text).map_err(|e| {
-            StackError::new("state_invalid", format!("{}: {e}", path.display()))
-                .hint("delete the file to reset it")
-        }),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
-        Err(e) => Err(io_error(path.display(), e)),
+    read_snapshot(path).map(|(value, _)| value)
+}
+
+fn read_snapshot<T: DeserializeOwned + Default>(path: &Path) -> Result<(T, Option<File>)> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((T::default(), None)),
+        Err(e) => return Err(io_error(path.display(), e)),
+    };
+    let text = std::io::read_to_string(&file).map_err(|e| io_error(path.display(), e))?;
+    let value = serde_json::from_str(&text).map_err(|e| {
+        StackError::new("state_invalid", format!("{}: {e}", path.display()))
+            .hint("delete the file to reset it")
+    })?;
+    Ok((value, Some(file)))
+}
+
+/// Plan against a private copy. Writers always replan under the exclusive lock
+/// and replace the file atomically. On Unix the open file pins its inode, so an
+/// unchanged plan can detect replacement without holding up a writer.
+pub(crate) fn update_registry<T, R>(
+    file: &Path,
+    lock: &Path,
+    plan: impl Fn(&mut T) -> Result<(R, bool)>,
+) -> Result<R>
+where
+    T: DeserializeOwned + Default + Serialize,
+{
+    // One retry lets a batch of readers follow a write without queuing them
+    // all for the exclusive lock. Under repeated changes, take the lock.
+    for _ in 0..2 {
+        #[cfg(not(unix))]
+        let _reader = SharedLock::shared(lock)?;
+        let (mut current, snapshot) = read_snapshot(file)?;
+        let planned = plan(&mut current);
+        if matches!(planned, Ok((_, true))) {
+            break;
+        }
+        let fresh = match snapshot {
+            Some(ref opened) => still_at(opened, file),
+            None => matches!(file.try_exists(), Ok(false)),
+        };
+        if fresh {
+            return planned.map(|(result, _)| result);
+        }
     }
+    let _writer = FileLock::acquire(lock)?;
+    let mut current = read_json(file)?;
+    let (result, changed) = plan(&mut current)?;
+    if changed {
+        write_json(file, &current)?;
+    }
+    Ok(result)
 }
 
 /// Atomic write: temp file then rename.
@@ -379,6 +418,75 @@ mod tests {
         let shown = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
         assert!(!run.timed_out, "{name} did not finish within 60s\n{shown}");
         assert!(run.exit_code == Some(0) && run.stdout.contains("1 passed"), "{shown}");
+    }
+
+    #[test]
+    fn a_slow_registry_reader_allows_a_writer_and_retries_the_replaced_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("registry.json");
+        let lock = dir.path().join("registry.lock");
+        let write = || {
+            let _deadline = crate::process::deadline_scope(Some(std::time::Instant::now()));
+            update_registry(&file, &lock, |value: &mut u32| {
+                *value += 1;
+                Ok(((), true))
+            }).unwrap();
+        };
+
+        // First create the missing file, then replace it. Both an error and
+        // a successful assignment can become stale while the reader plans.
+        for initial in [0, 1] {
+            let read = update_registry(&file, &lock, |value: &mut u32| {
+                if *value == initial {
+                    std::thread::scope(|scope| scope.spawn(write).join().unwrap());
+                    if initial == 0 {
+                        return Err(StackError::new("conflict", "stale error"));
+                    }
+                }
+                Ok((*value, false))
+            });
+            assert_eq!(read.unwrap(), initial + 1);
+        }
+    }
+
+    #[test]
+    fn registry_writers_replan_after_reading_the_same_snapshot() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("registry.json");
+        let lock = dir.path().join("registry.lock");
+        write_json(&file, &Vec::<u8>::new()).unwrap();
+        std::thread::scope(|scope| {
+            let (ready, planned) = mpsc::channel();
+            let mut writers = Vec::new();
+            for id in [1, 2] {
+                let (resume, wait) = mpsc::channel();
+                writers.push(resume);
+                let (file, lock, ready) = (&file, &lock, ready.clone());
+                scope.spawn(move || {
+                    let first = std::cell::Cell::new(true);
+                    update_registry(file, lock, |values: &mut Vec<u8>| {
+                        if first.replace(false) {
+                            assert!(values.is_empty());
+                            ready.send(id).unwrap();
+                            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                        }
+                        values.push(id);
+                        Ok(((), true))
+                    }).unwrap();
+                });
+            }
+            for _ in &writers {
+                planned.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            for writer in writers {
+                writer.send(()).unwrap();
+            }
+        });
+        let mut both: Vec<u8> = read_json(&file).unwrap();
+        both.sort_unstable();
+        assert_eq!(both, [1, 2]);
     }
 
     #[test]

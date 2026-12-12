@@ -1,8 +1,7 @@
 //! Which directory a checkout is, beyond its path.
 //!
 //! Agents delete worktrees and create new ones at the same path all the time, and everything
-//! keyed by path alone (mise's daemon state, so each preset's data) would pass from one to the
-//! next. A checkout's token is derived from its path together with the directory's device,
+//! keyed by path alone (a preset's data directory, say) would pass from one to the next. A checkout's token is derived from its path together with the directory's device,
 //! inode and, where the filesystem records one, creation time: the same directory always has
 //! the same token, across restarts and without any state of its own, and a directory recreated
 //! at that path has another. Filesystems without creation times can reuse an inode, so there a
@@ -173,6 +172,28 @@ pub struct MountInstance {
 /// Stack drops what it keeps for a checkout.
 pub fn gone(path: &Path, recorded: &Recorded) -> bool {
     presence(path, recorded) == Presence::Absent
+}
+
+/// During one registry plan a present checkout keeps all its services. Only
+/// positive observations can be shared: two missing paths with the same
+/// spelling can have different evidence of which volume they were on.
+#[derive(Default)]
+pub(crate) struct Present(std::collections::HashSet<PathBuf>);
+
+impl Present {
+    pub fn keep(&mut self, path: &Path, at: &Recorded) -> bool {
+        if self.0.contains(path) {
+            return true;
+        }
+        match presence(path, at) {
+            Presence::Present => {
+                self.0.insert(path.to_owned());
+                true
+            }
+            Presence::Unknown(_) => true,
+            Presence::Absent => false,
+        }
+    }
 }
 
 /// The device of the filesystem the directory at `root` is on now (see [`Recorded`]).
@@ -857,6 +878,26 @@ mod tests {
         assert_eq!(Recorded::default().or_kept(&full), full);
         assert_eq!(full.clone().or_kept(&Recorded::default()), full);
         assert_eq!(Recorded { device: Some(VOLUME), location: None }.or_kept(&full), Recorded { device: Some(VOLUME), location: None });
+    }
+
+    #[test]
+    fn a_registry_pass_shares_presence_but_never_evidence_of_deletion() {
+        let root = tempfile::tempdir().unwrap();
+        let wt = root.path().join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let known = Recorded::of(&wt);
+        let unknown = Recorded::default();
+        let mut first = Present::default();
+        assert!(first.keep(&wt, &known));
+        std::fs::remove_dir(&wt).unwrap();
+        assert!(first.keep(&wt, &known));
+
+        let mut next = Present::default();
+        assert!(next.keep(&wt, &unknown));
+        assert!(!next.keep(&wt, &known));
+        assert!(next.keep(&wt, &unknown));
+        std::fs::create_dir(&wt).unwrap();
+        assert!(next.keep(&wt, &known));
     }
 
     /// The same decisions on the disk: a refused lookup, a recorded mount that is not the one

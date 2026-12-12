@@ -6,8 +6,8 @@
 //! Only what Git itself writes is understood: a `.git` directory, or a `.git` file holding
 //! `gitdir: <path>` (a linked worktree or a submodule), whose Git directory may name the common
 //! directory in `commondir`; `HEAD` holding `ref: <ref>` or an object name; refs as loose files
-//! or in `packed-refs`. Anything else (a reftable repository, `GIT_DIR` set in the environment)
-//! reads as unknown, never as something wrong.
+//! or in `packed-refs`. Other layouts (such as reftable) read as unknown. Like
+//! [`crate::git::command`], this follows the checkout even when a hook exports `GIT_DIR`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -165,8 +165,8 @@ pub struct Worktree {
 /// (one process for the whole repository). Empty outside Git, when git fails, or if output was
 /// truncated.
 pub fn worktrees(dir: &Path) -> Vec<Worktree> {
-    let mut command = std::process::Command::new("git");
-    command.arg("-C").arg(dir).args(["worktree", "list", "--porcelain", "-z"]).env("GIT_TERMINAL_PROMPT", "0");
+    let mut command = crate::git::command();
+    command.arg("-C").arg(dir).args(["worktree", "list", "--porcelain", "-z"]);
     let Ok(out) = crate::process::capture(&mut command, std::time::Duration::from_secs(10), 1024 * 1024) else { return Vec::new() };
     if out.exit_code != Some(0) || out.timed_out || out.stdout_truncated {
         return Vec::new();
@@ -195,7 +195,7 @@ mod tests {
     use super::*;
 
     fn git(at: &Path, args: &[&str]) -> String {
-        let out = std::process::Command::new("git")
+        let out = crate::git::command()
             .arg("-C")
             .arg(at)
             .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "init.defaultBranch=main"])
