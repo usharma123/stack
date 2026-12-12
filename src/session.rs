@@ -418,12 +418,12 @@ fn verify_some(
             Ok(identity) => {
                 check.ready = true;
                 check.identity = Some(identity);
-                check.endpoints = port.map(|port| endpoints::verified(name, service, port, env)).unwrap_or_default();
+                check.endpoints = port.map(|port| endpoints::verified(name, service, port, &report.secondary_ports, env)).unwrap_or_default();
             }
             Err((code, reason)) => {
                 check.reason = Some(reason);
                 check.reason_code = Some(code);
-                check.withheld = binding_vars(name, service, port, &secondary_ports(report, name, service), env, &inherited);
+                check.withheld = binding_vars(name, service, port, &report.secondary_ports, env, &inherited);
             }
         }
         check
@@ -693,15 +693,6 @@ pub fn which_in(path: Option<&str>, bin: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// A preset service's further ports, by role, as the compile reserved them (`<service>.<role>`).
-fn secondary_ports(report: &Report, name: &str, service: &Service) -> supervisor::Secondary {
-    let roles = service.preset.as_deref().map(supervisor::secondary_roles).unwrap_or_default();
-    roles
-        .iter()
-        .filter_map(|role| Some((role.to_string(), *report.secondary_ports.get(&format!("{name}.{role}"))?)))
-        .collect()
-}
-
 /// The caller's environment, which commands inherit beneath the provider's. Used only to find
 /// and poison connection variables; commands inherit the raw values of everything else. Unix
 /// allows any bytes, so this must not panic like `std::env::vars`: a key that is not Unicode
@@ -969,7 +960,7 @@ fn service_specs(ctx: &Ctx, report: &Report, tools: &native::ServiceEnv) -> Resu
                 // the stack installs.
                 let path = tools.preset_path(name, service_env.get("PATH").map_or("", String::as_str))?;
                 service_env.insert("PATH".into(), path);
-                let secondary = secondary_ports(report, name, service);
+                let secondary = crate::runtime::env::secondary_ports(name, preset.name, &report.secondary_ports);
                 let ready = match declared {
                     Some(ready) => ready,
                     None => supervisor::preset_ready(preset.name, port, &secondary)?,
@@ -5956,7 +5947,7 @@ fn verify_session(
                 &check.service,
                 service,
                 check.port,
-                &secondary_ports(report, &check.service, service),
+                &report.secondary_ports,
                 env,
                 &inherited_env(),
             );

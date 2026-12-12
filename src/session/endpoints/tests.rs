@@ -3,10 +3,10 @@ use super::*;
 #[test]
 fn a_port_is_mentioned_only_as_a_whole_number() {
     for value in ["2412", ":2412", "http://h:2412/", "host=h port=2412", "a,2412,b", "x2412"] {
-        assert!(mentions_port(value, 2412), "{value}");
+        assert!(mentions_port(value, "2412"), "{value}");
     }
     for value in ["24123", "http://h:24123/", "12412", "port=24120", ""] {
-        assert!(!mentions_port(value, 2412), "{value}");
+        assert!(!mentions_port(value, "2412"), "{value}");
     }
 }
 
@@ -262,16 +262,19 @@ fn endpoints_list_a_verified_services_own_addresses_as_commands_get_them() {
     let preset = |p: &str| Service { preset: Some(p.into()), ..Service::default() };
     // The provider's environment, as compile renders it, beside unrelated variables.
     let mut env: IndexMap<String, String> = IndexMap::new();
-    for (name, svc, port, ports) in [
-        ("postgres", Some("postgres"), 41000, vec![]),
-        ("cache", Some("redis"), 41001, vec![]),
-        ("crdb", Some("cockroachdb"), 41002, vec![("crdb.http", 41012)]),
-        ("nats", Some("nats"), 41003, vec![("nats.monitor", 41013)]),
-        ("authz", Some("spicedb"), 41004, vec![("authz.http", 41014), ("authz.metrics", 41024)]),
-        ("api-gw", None, 41005, vec![]),
+    let ports = IndexMap::from([
+        ("crdb.http".into(), 41012), ("nats.monitor".into(), 41013),
+        ("authz.http".into(), 41014), ("authz.metrics".into(), 41024),
+    ]);
+    for (name, svc, port) in [
+        ("postgres", Some("postgres"), 41000),
+        ("cache", Some("redis"), 41001),
+        ("crdb", Some("cockroachdb"), 41002),
+        ("nats", Some("nats"), 41003),
+        ("authz", Some("spicedb"), 41004),
+        ("api-gw", None, 41005),
     ] {
-        let ports: IndexMap<String, u16> = ports.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
-        env.extend(crate::runtime::env::service_urls(name, svc, port, &ports));
+        env.extend(service_urls(name, svc, port, &ports));
     }
     env.insert("PATH".into(), "/usr/bin".into());
     env.insert("API_TOKEN".into(), "hunter2-hunter2".into());
@@ -280,7 +283,7 @@ fn endpoints_list_a_verified_services_own_addresses_as_commands_get_them() {
     let owned = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
 
     assert_eq!(
-        pairs(verified("postgres", &preset("postgres"), 41000, &env)),
+        pairs(verified("postgres", &preset("postgres"), 41000, &ports, &env)),
         owned(&[
             ("DATABASE_URL", "postgresql://postgres@127.0.0.1:41000/postgres"),
             ("PGDATABASE", "postgres"),
@@ -289,19 +292,19 @@ fn endpoints_list_a_verified_services_own_addresses_as_commands_get_them() {
             ("PGUSER", "postgres"),
         ])
     );
-    assert_eq!(pairs(verified("cache", &preset("redis"), 41001, &env)), owned(&[("REDIS_URL", "redis://127.0.0.1:41001")]));
-    let crdb = verified("crdb", &preset("cockroachdb"), 41002, &env);
+    assert_eq!(pairs(verified("cache", &preset("redis"), 41001, &ports, &env)), owned(&[("REDIS_URL", "redis://127.0.0.1:41001")]));
+    let crdb = verified("crdb", &preset("cockroachdb"), 41002, &ports, &env);
     assert_eq!(crdb["COCKROACH_URL"], "postgresql://root@127.0.0.1:41002/defaultdb?sslmode=disable");
     assert_eq!(crdb["CRDB_HTTP_PORT"], "41012");
-    let nats = verified("nats", &preset("nats"), 41003, &env);
+    let nats = verified("nats", &preset("nats"), 41003, &ports, &env);
     assert_eq!((nats["NATS_URL"].as_str(), nats["NATS_MONITOR_PORT"].as_str()), ("nats://127.0.0.1:41003", "41013"));
     // SpiceDB's preshared key is a credential, not an address: never listed.
-    let spicedb = verified("authz", &preset("spicedb"), 41004, &env);
+    let spicedb = verified("authz", &preset("spicedb"), 41004, &ports, &env);
     assert_eq!(spicedb.keys().collect::<Vec<_>>(), ["SPICEDB_ENDPOINT", "SPICEDB_HTTP_PORT", "SPICEDB_METRICS_PORT"]);
     assert!(!spicedb.values().any(|v| v.contains("-dev-key")), "{spicedb:?}");
     let custom = Service { run: Some("serve".into()), ..Service::default() };
     assert_eq!(
-        pairs(verified("api-gw", &custom, 41005, &env)),
+        pairs(verified("api-gw", &custom, 41005, &ports, &env)),
         owned(&[("API_GW_PORT", "41005"), ("API_GW_URL", "http://127.0.0.1:41005")])
     );
 
@@ -309,14 +312,14 @@ fn endpoints_list_a_verified_services_own_addresses_as_commands_get_them() {
     // variable commands do not get is not listed.
     env.insert("DATABASE_URL".into(), "postgresql://app:s3cret@127.0.0.1:41000/app?sslmode=disable".into());
     env.shift_remove("PGUSER");
-    let pg = verified("postgres", &preset("postgres"), 41000, &env);
+    let pg = verified("postgres", &preset("postgres"), 41000, &ports, &env);
     assert_eq!(pg["DATABASE_URL"], "postgresql://app:***@127.0.0.1:41000/app?sslmode=disable");
     assert!(!pg.contains_key("PGUSER") && !pg.contains_key("PGPASSWORD"), "{pg:?}");
     assert!(!pg.values().any(|v| v.contains("s3cret") || v.contains("sekret")), "{pg:?}");
 }
 
 #[test]
-fn url_passwords_are_masked_and_nothing_else_changes() {
+fn reports_redact_credentials_and_omit_malformed_addresses() {
     for (key, value, masked) in [
         ("DATABASE_URL", "postgresql://u:p@h:5432/db", Some("postgresql://u:***@h:5432/db")),
         ("REDIS_URL", "redis://:pw@127.0.0.1:6379", Some("redis://:***@127.0.0.1:6379")),
@@ -328,10 +331,12 @@ fn url_passwords_are_masked_and_nothing_else_changes() {
         ("API_URL", "http://127.0.0.1:8080/a:b@c", Some("http://127.0.0.1:8080/a:b@c")),
         ("SPICEDB_ENDPOINT", "127.0.0.1:50051", Some("127.0.0.1:50051")),
         ("API_PORT", "41000", Some("41000")),
+        ("API_URL", "http://127.0.0.1:8080/#token=secret", Some("http://127.0.0.1:8080")),
+        ("PGPORT", "postgresql://127.0.0.1:5432/db", None),
         ("DATABASE_URL", "postgresql://[::bad", None),
         ("DATABASE_URL", "host=127.0.0.1 password='unterminated", None),
     ] {
-        assert_eq!(sanitize_endpoint(key, value).as_deref(), masked, "{key}={value}");
+        assert_eq!(sanitize_endpoint(key, value, None).as_deref(), masked, "{key}={value}");
     }
 }
 
@@ -398,4 +403,45 @@ fn binding_vars_cover_preset_and_port_references() {
     let set = map(&[("STRASSE_HOST", "127.0.0.1"), ("STRA_E_HOST", "127.0.0.1")]);
     let vars = binding_vars("straße", &service, None, &Default::default(), &set, &IndexMap::new());
     assert_eq!(vars, ["STRA_E_HOST", "STRASSE_HOST"]);
+}
+
+#[test]
+fn a_substring_or_an_unrelated_companion_cannot_claim_another_services_address() {
+    let service = Service { preset: Some("postgres".into()), ..Service::default() };
+    let mut env = IndexMap::from([
+        ("PGHOST".into(), "127.0.0.1".into()),
+        ("PGUSER".into(), "postgres".into()),
+        ("PGDATABASE".into(), "postgres".into()),
+        ("PGPORT".into(), "41001".into()),
+    ]);
+    for url in [
+        "postgresql://app@127.0.0.1:41001/db",
+        "postgresql://app@127.0.0.1:5432/db?label=port=4100",
+        "postgresql://app@127.0.0.1:4100/db?port=41001",
+        "host=127.0.0.1 port=41001 dbname=app",
+        "host=127.0.0.1 port=4100 port=41001",
+    ] {
+        env.insert("DATABASE_URL".into(), url.into());
+        let reported = verified("db", &service, 4100, &IndexMap::new(), &env);
+        assert!(reported.is_empty(), "{url} gave {reported:?}");
+    }
+    env.insert("DATABASE_URL".into(), "host=127.0.0.1 port=4100 user=app password=hidden".into());
+    let reported = verified("db", &service, 4100, &IndexMap::new(), &env);
+    assert_eq!(reported["DATABASE_URL"], "host=127.0.0.1 port=4100 user=app password=***");
+    assert!(!reported.contains_key("PGPORT"));
+}
+
+#[test]
+fn services_of_one_preset_report_only_their_own_reserved_ports() {
+    let service = Service { preset: Some("nats".into()), ..Service::default() };
+    let ports = IndexMap::from([("bus.monitor".into(), 42000), ("queue.monitor".into(), 42001)]);
+    let mut env: IndexMap<_, _> = service_urls("bus", Some("nats"), 41000, &ports).into_iter().collect();
+    env.extend(service_urls("queue", Some("nats"), 41001, &ports));
+    let reported = verified("bus", &service, 41000, &ports, &env);
+    assert!(reported.is_empty(), "{reported:?}");
+    let queue = verified("queue", &service, 41001, &ports, &env);
+    assert_eq!(queue.get("NATS_MONITORING_URL").map(String::as_str), Some("http://127.0.0.1:42001"));
+    env.insert("NATS_MONITOR_PORT".into(), "42000".into());
+    let queue = verified("queue", &service, 41001, &ports, &env);
+    assert!(!queue.contains_key("NATS_MONITOR_PORT"));
 }

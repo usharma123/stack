@@ -359,9 +359,9 @@ with the values they get (in `up`'s and `restart`'s checks too): Postgres's `DAT
 `COCKROACH_URL`, `COCKROACH_HOST` and `CRDB_HTTP_PORT`; NATS's `NATS_URL`, `NATS_MONITOR_PORT`
 and `NATS_MONITORING_URL`; SpiceDB's `SPICEDB_ENDPOINT`, `SPICEDB_HTTP_PORT` and
 `SPICEDB_METRICS_PORT`; and `<NAME>_URL` and `<NAME>_PORT` of a service of your own. A project's
-`[env]` value for one of them is what is listed. Only addresses appear: SpiceDB's preshared key
-is left out, and a password inside a URL is shown as `***`. A service that does not verify has
-no `endpoints`; what it would have had is under `withheld`.
+`[env]` override appears only when the address names the port reserved for that variable.
+Stack omits SpiceDB's preshared key and URL fragments and masks passwords with `***`.
+A service that fails verification lists its variables under `withheld` and has no `endpoints`.
 
 Without `--json`, `up`, `restart` and `status` print a verified service's endpoints under its
 line, the same masked values: its URLs, or every variable when it has none. A service without an

@@ -1,18 +1,17 @@
 //! Connection variables exposed by a verified service or withheld from a command.
 
 use crate::manifest::Service;
-use crate::supervisor;
+use crate::runtime::env::{secondary_ports, service_urls};
 use indexmap::IndexMap;
 use percent_encoding::{percent_decode_str, percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-/// Whether `value` names `port`: its digits appear in it as a whole number, with no digit
+/// Whether `value` contains `digits` as a whole port number, with no digit
 /// directly before or after them (`:2412/`, `port=2412`, `2412`, never `:24123`).
-fn mentions_port(value: &str, port: u16) -> bool {
-    let digits = port.to_string();
+fn mentions_port(value: &str, digits: &str) -> bool {
     let bytes = value.as_bytes();
-    value.match_indices(&digits).any(|(at, _)| {
+    value.match_indices(digits).any(|(at, _)| {
         let before = at.checked_sub(1).map(|i| bytes[i]);
         let after = bytes.get(at + digits.len()).copied();
         !before.is_some_and(|b| b.is_ascii_digit()) && !after.is_some_and(|b| b.is_ascii_digit())
@@ -27,11 +26,12 @@ pub(super) fn binding_vars(
     name: &str,
     service: &Service,
     port: Option<u16>,
-    secondary: &supervisor::Secondary,
+    reservations: &IndexMap<String, u16>,
     env: &IndexMap<String, String>,
     inherited: &IndexMap<String, String>,
 ) -> Vec<String> {
-    let mut vars: Vec<String> = match service.preset.as_deref() {
+    let preset = service.preset.as_deref();
+    let mut vars: Vec<String> = match preset {
         Some("postgres") => [
             "DATABASE_URL",
             "PGHOST",
@@ -47,13 +47,11 @@ pub(super) fn binding_vars(
         Some("redis") => vec!["REDIS_URL".into()],
         _ => Vec::new(),
     };
-    // The names the renderer gives this service; they do not depend on the port's value.
-    let reserved: IndexMap<String, u16> = secondary.iter().map(|(role, p)| (format!("{name}.{role}"), *p)).collect();
-    let rendered = crate::runtime::env::service_urls(name, service.preset.as_deref(), port.unwrap_or(0), &reserved);
+    let rendered = service_urls(name, preset, port.unwrap_or(0), reservations);
     vars.extend(rendered.into_iter().map(|(k, _)| k));
     // `<NAME>_URL`, `<NAME>_PORT` as a service without a preset gets them, preset or not, and
     // `<NAME>_HOST` with the same spelling.
-    for (key, _) in crate::runtime::env::service_urls(name, None, 0, &IndexMap::new()) {
+    for (key, _) in service_urls(name, None, 0, reservations) {
         if let Some(base) = key.strip_suffix("_URL") {
             vars.push(format!("{base}_HOST"));
         }
@@ -63,13 +61,14 @@ pub(super) fn binding_vars(
     // name such as `straße` (`STRASSE_HOST` here, `STRA_E_HOST` rendered); both stay withheld.
     let folded = name.to_uppercase().replace('-', "_");
     vars.extend(["HOST", "PORT", "URL"].map(|suffix| format!("{folded}_{suffix}")));
-    let owned: Vec<u16> = port.into_iter().chain(secondary.values().copied()).collect();
-    vars.extend(env.iter().filter(|(_, v)| owned.iter().any(|p| mentions_port(v, *p))).map(|(k, _)| k.clone()));
+    let secondary = preset.map(|p| secondary_ports(name, p, reservations)).unwrap_or_default();
+    let owned: Vec<_> = port.iter().chain(secondary.values()).map(u16::to_string).collect();
+    vars.extend(env.iter().filter(|(_, v)| owned.iter().any(|p| mentions_port(v, p))).map(|(k, _)| k.clone()));
     let mut out: Vec<String> = Vec::new();
     for v in vars {
         // libpq falls back to its default host when PGHOST is unset, so it is always poisoned.
         let set = env.contains_key(&v) || inherited.contains_key(&v);
-        if (set || (v == "PGHOST" && service.preset.as_deref() == Some("postgres")))
+        if (set || (v == "PGHOST" && preset == Some("postgres")))
             && !out.contains(&v)
         {
             out.push(v);
@@ -78,43 +77,41 @@ pub(super) fn binding_vars(
     out
 }
 
-/// The connection variables of a verified service, as `env` (the provider's environment, which
-/// commands get) holds them: its preset's (`DATABASE_URL`, `PGHOST`, `PGPORT`, `PGUSER`,
-/// `PGDATABASE`; `REDIS_URL`; `NATS_URL`, ...) or `<NAME>_URL` and `<NAME>_PORT` of a service
-/// without one, the names Stack renders for it (see [`crate::runtime::env::service_urls`]). Only addresses:
-/// a variable that names a key, token, secret or password is left out (SpiceDB's preshared
-/// key), and a password inside a URL is masked.
-pub(super) fn verified(name: &str, service: &Service, port: u16, env: &IndexMap<String, String>) -> BTreeMap<String, String> {
-    let rendered = crate::runtime::env::service_urls(name, service.preset.as_deref(), port, &IndexMap::new());
-    let port_str = port.to_string();
-    let colon_port = format!(":{port}");
-    // Confirm that at least one port-bearing variable in `env` actually points at this service's
-    // port (prevents a second service of the same preset, or an overridden env var pointing
-    // elsewhere, from attributing another instance's address to this service).
-    let primary_matches = rendered.iter().any(|(key, expected)| {
-        env.get(key).is_some_and(|val| {
-            val == expected || val == &port_str || val.contains(&colon_port) || val.contains(&format!("port={port}"))
-        })
-    });
-    rendered
+/// Compare each exported address with the reservation for that particular variable. Two
+/// services can share a preset and export the same keys. Only the winning values are in env.
+pub(super) fn verified(
+    name: &str,
+    service: &Service,
+    port: u16,
+    reservations: &IndexMap<String, u16>,
+    env: &IndexMap<String, String>,
+) -> BTreeMap<String, String> {
+    service_urls(name, service.preset.as_deref(), port, reservations)
         .into_iter()
         .filter(|(key, _)| !is_sensitive_key(key))
         .filter_map(|(key, expected)| {
             let actual = env.get(&key)?;
-            let matches_port = actual == &expected
-                || actual == &port_str
-                || actual.contains(&colon_port)
-                || actual.contains(&format!("port={port}"));
-            let companion_var = matches!(
-                key.as_str(),
-                "PGHOST" | "PGUSER" | "PGDATABASE" | "CRDB_HTTP_PORT" | "NATS_MONITOR_PORT" | "SPICEDB_HTTP_PORT" | "SPICEDB_METRICS_PORT"
-            );
-            if !(matches_port || companion_var && primary_matches) {
+            let companion = matches!(key.as_str(), "PGHOST" | "PGUSER" | "PGDATABASE");
+            if companion && env.get("PGPORT")?.parse::<u16>().ok()? != port {
                 return None;
             }
-            Some((key.clone(), sanitize_endpoint(&key, actual)?))
+            // The renderer only emits local addresses, port numbers and fixed postgres
+            // defaults. Only overrides need parsing and credential redaction.
+            if actual == &expected {
+                return Some((key, expected));
+            }
+            let reserved = if companion { None } else { Some(address_port(&expected)?) };
+            let masked = sanitize_endpoint(&key, actual, reserved)?;
+            Some((key, masked))
         })
         .collect()
+}
+
+fn address_port(value: &str) -> Option<u16> {
+    if value.contains("://") {
+        return url::Url::parse(value).ok()?.port_or_known_default();
+    }
+    value.rsplit(':').next()?.parse().ok()
 }
 
 fn is_sensitive_key(key: &str) -> bool {
@@ -127,26 +124,41 @@ fn is_sensitive_key(key: &str) -> bool {
 /// Sanitize an endpoint value for structured reports. Parses URLs via `url::Url` (masking
 /// passwords, query credentials, and username-only tokens on non-SQL schemes) and libpq keyword
 /// DSNs; omits values that cannot be safely parsed so credentials never leak.
-fn sanitize_endpoint(key: &str, value: &str) -> Option<String> {
+fn sanitize_endpoint(key: &str, value: &str, reserved: Option<u16>) -> Option<String> {
     let value = value.trim();
     if value.is_empty() || value.chars().any(char::is_control) {
         return None;
     }
-    if value.contains("://") {
-        return sanitize_url(value);
-    }
     if key.ends_with("_PORT") || key == "PGPORT" {
-        return value.bytes().all(|b| b.is_ascii_digit()).then(|| value.to_string());
+        let port = value.parse::<u16>().ok()?;
+        return (reserved.is_none_or(|p| p == port) && value.bytes().all(|b| b.is_ascii_digit())).then(|| value.to_string());
+    }
+    if value.contains("://") {
+        return sanitize_url(value, reserved);
     }
     if value.contains('=') {
-        return sanitize_kv_dsn(value);
+        return sanitize_kv_dsn(value, reserved);
+    }
+    if reserved.is_some() && address_port(value) != reserved {
+        return None;
     }
     // Plain host, host:port, user, or database name: never accept whitespace or `@`.
     (!value.contains(char::is_whitespace) && !value.contains('@')).then(|| value.to_string())
 }
 
-fn sanitize_url(value: &str) -> Option<String> {
+fn sanitize_url(value: &str, reserved: Option<u16>) -> Option<String> {
     let mut parsed = url::Url::parse(value).ok()?;
+    if reserved.is_some() && parsed.port_or_known_default() != reserved {
+        return None;
+    }
+    // These parameters can redirect libpq after the authority has been parsed.
+    if matches!(parsed.scheme(), "postgres" | "postgresql") && parsed.query_pairs().any(|(k, _)| {
+        matches!(k.as_ref(), "host" | "hostaddr" | "service" | "port")
+    }) {
+        return None;
+    }
+    // Fragments can contain bearer tokens and never select a service.
+    parsed.set_fragment(None);
     let keep_bare_user = matches!(parsed.scheme(), "postgres" | "postgresql" | "cockroachdb" | "mysql");
     if parsed.password().is_some() {
         let _ = parsed.set_password(Some("***"));
@@ -179,9 +191,10 @@ fn sanitize_url(value: &str) -> Option<String> {
 
 /// Sanitize a libpq-style `key=value` DSN using `libpq_keywords`; masks sensitive keys and
 /// omits values that cannot be parsed cleanly.
-fn sanitize_kv_dsn(value: &str) -> Option<String> {
+fn sanitize_kv_dsn(value: &str, reserved: Option<u16>) -> Option<String> {
     let pairs = libpq_keywords(value)?;
-    if pairs.is_empty() {
+    let port = pairs.iter().rev().find(|(k, _)| k == "port").and_then(|(_, v)| v.parse().ok());
+    if pairs.is_empty() || (reserved.is_some() && port != reserved) {
         return None;
     }
     let out: Vec<String> = pairs
