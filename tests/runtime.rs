@@ -45,20 +45,30 @@ fn lock_of(tools: &[sandbox::Tool]) -> String {
     sandbox::Sandbox::serving(tools.to_vec()).lock()
 }
 
+fn hold_ports(ports: impl Iterator<Item = u16>) -> Option<Vec<stack::state::FileLock>> {
+    let locks = std::env::current_exe().unwrap().with_file_name("stack-fixture-ports");
+    ports.map(|port| stack::state::FileLock::try_acquire(&locks.join(port.to_string())).unwrap()).collect()
+}
+
+#[test]
+fn fixture_ports_cannot_overlap_before_the_services_bind() {
+    let fixture = Fixture::with_pins("[bundle]\nname='test'\n[services.queue]\npreset='nats'\nversion='2.10.1'\n", &[nats_pin("queue", "2.10.1")]);
+    let (client, monitor) = nats_ports(&json_result(&fixture.ok(&["compile", "--json"])));
+    for port in [client, monitor] {
+        assert!(hold_ports(std::iter::once(port)).is_none());
+    }
+}
+
 struct Fixture {
     dir: TempDir,
-    /// On the native runtime, where downloads come from (`STACK_TEST_ARTIFACT_ORIGIN`): a
-    /// loopback server of pinned tools, for a test that installs one ([`Fixture::serve`]).
     server: std::sync::OnceLock<sandbox::ArtifactServer>,
-    /// On the native runtime, the proxy every command is given: a loopback server that answers
-    /// nothing it is asked. Any connection to it is a command reaching for the network.
-    trap: Option<sandbox::ArtifactServer>,
-    /// On the native runtime, the data directory commands get (the store is its `store/`).
+    /// A proxy that counts any attempt to reach the network.
+    trap: sandbox::ArtifactServer,
+    ports: Vec<stack::state::FileLock>,
     data: std::sync::Mutex<std::path::PathBuf>,
 }
 
 impl Drop for Fixture {
-    /// On the native runtime, no provider ran and nothing reached for the network.
     fn drop(&mut self) {
         if thread::panicking() {
             return;
@@ -69,8 +79,7 @@ impl Drop for Fixture {
             Err(e) => panic!("the sentinel log cannot be read: {e}"),
         };
         assert!(log.is_empty(), "a provider ran on the native runtime: {}", String::from_utf8_lossy(&log));
-        let reached = self.trap.as_ref().map_or(0, sandbox::ArtifactServer::served);
-        assert_eq!(reached, 0, "a command reached for the network through the proxy");
+        assert_eq!(self.trap.served(), 0, "a command reached for the network through the proxy");
     }
 }
 
@@ -79,19 +88,30 @@ impl Fixture {
         Self::with_bundle("[bundle]\nname='test'\n")
     }
 
-    /// [`Fixture::with_bundle`]; on the native runtime with `pins` served from loopback and
-    /// pinned in a version 4 lock before the bundle is first compiled, so compile reaches no
-    /// network.
-    fn with_pins(bundle: &str, pins: &[sandbox::Tool]) -> Self {
-        let fixture = Self::new();
-        fs::write(fixture.dir.path().join("bundle/bundle.toml"), bundle).unwrap();
-        fs::write(fixture.dir.path().join("app/stack.toml"), format!("[[use]]\nbundle='path:../bundle'\n{}", sandbox::lock_table())).unwrap();
-        lock_tools(&fixture, pins);
-        fixture.ok(&["compile"]);
-        fixture
+    fn with_bundle(bundle: &str) -> Self {
+        Self::with_pins(bundle, &[])
     }
 
-    fn with_bundle(bundle: &str) -> Self {
+    fn with_pins(bundle: &str, pins: &[sandbox::Tool]) -> Self {
+        // Independent state directories share the host's TCP ports. Hold the assigned
+        // ports across the gap between compile and bind, including secondary ports.
+        // On contention a new checkout gets a new allocation before the test starts.
+        for _ in 0..8 {
+            let mut fixture = Self::checkout(bundle);
+            if !pins.is_empty() {
+                lock_tools(&fixture, pins);
+            }
+            fixture.ok(&["compile"]);
+            let reservations = stack::ports::all(&fixture.dir.path().join("state")).unwrap();
+            if let Some(guards) = hold_ports(reservations.iter().map(|r| r.port)) {
+                fixture.ports = guards;
+                return fixture;
+            }
+        }
+        panic!("could not reserve a disjoint set of fixture ports")
+    }
+
+    fn checkout(bundle: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         for name in ["bin", "bundle", "app"] {
             fs::create_dir(dir.path().join(name)).unwrap();
@@ -99,17 +119,6 @@ impl Fixture {
         fs::write(dir.path().join("bundle/bundle.toml"), bundle).unwrap();
         // Naming this machine when the default platforms do not, for a bundle that pins.
         fs::write(dir.path().join("app/stack.toml"), format!("{}[[use]]\nbundle='path:../bundle'\n", sandbox::lock_table())).unwrap();
-        fs::write(dir.path().join("daemons.json"), "[]").unwrap();
-        let path = format!(
-            "{}:{}",
-            dir.path().join("bin").display(),
-            std::env::var("PATH").unwrap()
-        );
-        fs::write(
-            dir.path().join("env.json"),
-            json!({"PATH":path}).to_string(),
-        )
-        .unwrap();
         let log = dir.path().canonicalize().unwrap().join("sentinel.log");
         for name in sandbox::retired::PROGRAMS {
             let path = dir.path().join("bin").join(name);
@@ -117,10 +126,8 @@ impl Fixture {
             fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
         }
         let data = std::sync::Mutex::new(dir.path().join("data"));
-        let trap = Some(sandbox::ArtifactServer::start(Default::default()));
-        let fixture = Self { dir, server: Default::default(), trap, data };
-        fixture.ok(&["compile"]);
-        fixture
+        let trap = sandbox::ArtifactServer::start(Default::default());
+        Self { dir, server: Default::default(), trap, data, ports: Vec::new() }
     }
 
     fn command(&self, args: &[&str]) -> Command {
@@ -148,13 +155,10 @@ impl Fixture {
             // Where Stack 0.1.x's presets kept data, which Stack still reads (see `legacy_data`).
             .env(sandbox::retired::STATE_DIR_VAR, self.dir.path().join("old-state"));
         command.env("STACK_DATA_DIR", &*self.data.lock().unwrap());
-        if let Some(trap) = &self.trap {
-            for proxy in ["ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
-                command.env(proxy, trap.origin());
-            }
-            // Only the fixture's own loopback servers are reached directly.
-            command.env("NO_PROXY", "127.0.0.1").env("no_proxy", "127.0.0.1");
+        for proxy in ["ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
+            command.env(proxy, self.trap.origin());
         }
+        command.env("NO_PROXY", "127.0.0.1").env("no_proxy", "127.0.0.1");
         if let Some(server) = self.server.get() {
             command.env("STACK_TEST_ARTIFACT_ORIGIN", server.origin());
         }
@@ -162,7 +166,7 @@ impl Fixture {
         command
     }
 
-    /// On the native runtime, serve `tools` from loopback for the rest of the test.
+    /// Serve `tools` from loopback for the rest of the test.
     fn serve(&self, tools: &[sandbox::Tool]) {
         let files = tools.iter().map(|t| (t.path(), t.payload.bytes.clone())).collect();
         assert!(self.server.set(sandbox::ArtifactServer::start(files)).is_ok(), "already serving");
@@ -223,7 +227,6 @@ fn init_writes_a_project_that_compiles_and_never_replaces_one() {
     let result = json_result(&out);
     assert!(out.status.success(), "{result}");
     assert_eq!((result["data"]["tools"].clone(), result["data"]["services"].clone()), (json!(["jq"]), json!(["db"])), "{result}");
-    // On the native runtime what it asked for is pinned first: compile then reaches no network.
     let pins = [
         sandbox::Tool::catalog("jq", "1.7.1", sandbox::Payload::tar_gz("jq", "#!/bin/sh\n")),
         sandbox::Tool::service("db", "postgres", "17.11", sandbox::Payload::tar_gz("postgres", "#!/bin/sh\n")).requested("17"),
@@ -1620,9 +1623,7 @@ fn non_unicode_caller_variables_are_inherited_raw_or_withheld_without_crashing()
     // and unrelated ones still pass through untouched.
     let fixture = Fixture::with_pins("[bundle]\nname='test'\n[services.postgres]\npreset='postgres'\n", &[postgres_pin("postgres")]);
     fixture.ok(&["install"]);
-    // The URL withheld is the one commands would get: on the default path the caller's (this
-    // fake provider renders none), on the native runtime the one Stack renders for the preset,
-    // which wins over the caller's as a provider's would.
+    // The preset's URL takes precedence over the caller's.
     let withheld_url = format!("postgresql://postgres@{UNVERIFIED}:{}/", assigned_port(&fixture, "postgres"));
     let check_withheld = |context: &str| {
         let seen = dumped(&fixture);
@@ -1742,9 +1743,7 @@ fn libpq_never_reaches_a_listener_through_a_withheld_postgres_endpoint() {
         eprintln!("skipping: psql is not on PATH");
         return;
     };
-    // On the native runtime the release's own `psql` comes first on a command's PATH. The
-    // stand-in's is not libpq, so the release is served without it and the machine's `psql`
-    // (libpq, as the published release's is) is the one asked.
+    // Omit the fake psql so the command uses the host's real libpq.
     let fixture = Fixture::with_pins("[bundle]\nname='test'\n[services.postgres]\npreset='postgres'\n", &[postgres_release_pin("postgres", "17.12", "latest", &["bin/psql"])]);
     let listeners = Listeners::start();
     fixture.ok(&["install"]);
@@ -1997,8 +1996,7 @@ fn mcp_rejects_owner_pids_outside_the_supported_range_before_lifecycle_work() {
             .get("lease")
             .is_none());
     }
-    // On the native runtime there is no provider to reach: the session it recorded shows it.
-    assert!(fixture.dir.path().join("app/.stack/session.json").exists(), "a valid stack_up must reach the provider");
+    assert!(fixture.dir.path().join("app/.stack/session.json").exists(), "a valid stack_up must create a session");
 
     for bad in ["0", "2147483648", "4294967296"] {
         let out = fixture
@@ -2751,7 +2749,6 @@ fn a_moved_checkouts_only_record_is_kept_and_named() {
     }
     let moved = fixture.dir.path().join("moved");
     fs::rename(fixture.dir.path().join("app"), &moved).unwrap();
-    fs::write(fixture.dir.path().join("daemons.json"), "[]").unwrap();
     for command in [&["status", "--json"][..], &["down", "--json"]] {
         let result = json_result(&fixture.command_at(&moved, command).output().unwrap());
         assert_eq!(result["error"]["code"], "session_conflict", "{command:?}: {result}");
@@ -3399,7 +3396,6 @@ fn down_before_any_up_in_a_checkout_without_its_generated_configuration_confirms
     let fixture = Fixture::with_bundle(WEB);
     let app = fixture.dir.path().join("app");
     // A fresh clone: stack.toml and stack.lock, its ports reserved, no generated configuration
-    // (the native runtime generates none).
     let out = fixture.command(&["--json", "down"]).output().unwrap();
     let result = json_result(&out);
     assert!(out.status.success(), "{result}");
@@ -3789,7 +3785,6 @@ impl Fixture {
     }
 
     /// What the supervisor says it tracks under the recorded id, and what `stop` kills. On the
-    /// native runtime, Stack's own supervisor's state: `web` running as `pid` on `port`, its
     /// supervisor gone.
     fn supervisor_tracks(&self, pid: u32, port: u16) {
         let started = stack::procinfo::process(pid).unwrap().started;
@@ -3820,11 +3815,7 @@ impl Fixture {
         self.ok(&["compile"]);
     }
 
-    /// Make the bundle's `web` a Postgres preset served by the stand-ins of
-    /// `support/servers.rs` (installed in `bin/`), and compile again; its port is kept.
-    /// On the native runtime the server is PostgreSQL 17.12's release, packed from the same
-    /// stand-ins, served and pinned (see [`postgres_release_pin`]); Stack renders its
-    /// `DATABASE_URL` itself.
+    /// Switch web to a pinned PostgreSQL release while keeping its port.
     fn postgres_web(&self) -> u16 {
         lock_tools(self, &[postgres_release_pin("web", "17.12", "17", &[])]);
 
@@ -4415,7 +4406,6 @@ fn a_declared_readiness_check_holds_the_start_until_it_passes() {
     // A check that cannot run at all (no `sh` on the stack's PATH) never passes, and the
     // report says why it did not run, rather than nothing.
     fs::write(fixture.dir.path().join("app/ready"), "").unwrap();
-    let env = fs::read(fixture.dir.path().join("env.json")).unwrap();
     let no_shell = fixture.dir.path().join("no-shell");
     fs::create_dir(&no_shell).unwrap();
     fixture.set_env(&[("PATH", no_shell.display().to_string())]);
@@ -4424,7 +4414,6 @@ fn a_declared_readiness_check_holds_the_start_until_it_passes() {
     assert_eq!(result["error"]["code"], "timed_out", "{result}");
     let hint = result["error"]["hint"].as_str().unwrap();
     assert!(hint.starts_with("web's ready_cmd could not be run (cannot run it through sh"), "{hint}");
-    fs::write(fixture.dir.path().join("env.json"), env).unwrap();
     fixture.set_env(&[]);
 
     fixture.ok(&["down"]);
@@ -4989,17 +4978,14 @@ fn restarting_a_dependent_alone_first_checks_what_it_depends_on_and_changes_noth
     assert!(error.to_string().contains("ready_cmd"), "{error}");
     // The same while db's ready_cmd cannot run at all (no `sh` on the stack's PATH): a check
     // that answered nothing does not say db is ready, and why it did not run is reported.
-    let env = fs::read(dir.join("env.json")).unwrap();
     let no_shell = dir.join("no-shell");
     fs::create_dir(&no_shell).unwrap();
-    // On the native runtime the stack's PATH is the caller's (an `[env]` PATH would change the
-    // configuration the services were started from): `restart` is run with that one.
+    // Change only the caller's PATH so the running service configuration stays current.
     *caller_path.borrow_mut() = Some(no_shell.clone());
 
     let error = refused("db's ready_cmd cannot run");
     assert!(error["message"].as_str().unwrap().contains("could not be run"), "{error}");
     assert!(error.to_string().contains("cannot run it through sh"), "{error}");
-    fs::write(dir.join("env.json"), env).unwrap();
     *caller_path.borrow_mut() = None;
     fs::write(app.join("db-ready"), "").unwrap();
     // db's process gone.
@@ -5330,10 +5316,6 @@ fn a_service_process_the_supervisor_lost_is_stopped_by_up_and_down_never_called_
     assert!(pid_alive(lost.wrapper) && pid_alive(lost.listener), "a foreign process was signalled");
 }
 
-/// After `compile --reassign-ports` while `web` still runs on `old`. Stack's supervisor reports
-/// where a service really listens, so a generation change needs no stand-in for an active port.
-fn report_generation_change(_fixture: &Fixture, _old: u16, _new: u16) {}
-
 #[test]
 fn a_foreign_listener_on_the_new_port_of_a_changed_generation_is_a_conflict_after_the_old_stops() {
     let fixture = Fixture::with_bundle(WEB);
@@ -5345,7 +5327,6 @@ fn a_foreign_listener_on_the_new_port_of_a_changed_generation_is_a_conflict_afte
     fixture.ok(&["compile", "--reassign-ports"]);
     let new = assigned_port(&fixture, "web");
     let _squatter = std::net::TcpListener::bind(("127.0.0.1", new)).unwrap();
-    report_generation_change(&fixture, old, new);
 
     let started = Instant::now();
     let out = fixture.command(&["up", "--json"]).output().unwrap();
@@ -5370,7 +5351,6 @@ fn down_during_a_changed_generation_stops_the_old_service_and_reports_the_new_po
     fixture.ok(&["compile", "--reassign-ports"]);
     let new = assigned_port(&fixture, "web");
     let _squatter = std::net::TcpListener::bind(("127.0.0.1", new)).unwrap();
-    report_generation_change(&fixture, old, new);
 
     let started = Instant::now();
     let down = json_result(&fixture.ok(&["down", "--json"]));
@@ -5900,21 +5880,14 @@ fn write_exe(path: &Path, script: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-/// stack.toml's `[tools]` pinning fnox 1.39.0: on the native runtime the loopback artifact of
-/// [`secrets_fixture`], on the platform its lock lists.
 fn fnox_tools() -> String {
     format!("{}[tools]\n{}", sandbox::lock_table(), fnox_tool().declaration())
 }
 
-/// On the native runtime, serve [`FAKE_FNOX`] as fnox 1.39.0 and write the version 4 lock
-/// pinning it. Compile resolves an artifact at its real address, so the lock is written as
-/// compile would; compile then keeps its pin.
 fn lock_fnox(fixture: &Fixture) {
     lock_tools(fixture, &[fnox_tool()]);
 }
 
-/// On the native runtime, serve `tools` and write the version 4 lock pinning them (see
-/// [`lock_fnox`]).
 fn lock_tools(fixture: &Fixture, tools: &[sandbox::Tool]) {
     fixture.serve(tools);
     fs::write(fixture.dir.path().join("app/stack.lock"), lock_of(tools)).unwrap();
@@ -5932,9 +5905,6 @@ fn nats_pin(service: &str, version: &str) -> sandbox::Tool {
 /// Where `usharma123/stack-binaries` publishes the preset servers' releases.
 const STACK_BINARIES: &str = "https://github.com/usharma123/stack-binaries/releases/download";
 
-/// PostgreSQL 17.12, the release `postgres` preset service `service` runs on the native runtime
-/// when it names no version: the stand-ins of `support/servers.rs` packed as `stack-binaries`
-/// publishes it, for [`Fixture::with_pins`].
 fn postgres_pin(service: &str) -> sandbox::Tool {
     postgres_release_pin(service, "17.12", "latest", &[])
 }
@@ -5948,8 +5918,6 @@ fn postgres_release_pin(service: &str, version: &str, requested: &str, missing: 
     sandbox::Tool::service(service, "postgres", version, payload).requested(requested).published(&url, 1)
 }
 
-/// Valkey 8.1.12, the release `redis` preset service `service` runs on the native runtime (see
-/// [`postgres_pin`]).
 fn valkey_pin(service: &str) -> sandbox::Tool {
     let platform = sandbox::platform();
     let payload = sandbox::Payload { format: sandbox::Format::TarGz, bytes: servers::valkey_archive("8.1.12", &platform, python::python()), bin: vec!["bin".into()], name: None };
@@ -6024,9 +5992,25 @@ fn fnox_log(fixture: &Fixture) -> Vec<String> {
 }
 
 #[test]
+fn a_secret_provider_cannot_remove_the_postgres_presets_unverified_endpoints() {
+    let fnox = fnox_tool();
+    let bundle = format!("[bundle]\nname='test'\n[tools]\n{}[services.db]\npreset='postgres'\n", fnox.declaration());
+    let fixture = Fixture::with_pins(&bundle, &[fnox, postgres_pin("db")]);
+    fixture.ok(&["install"]);
+    let result = json_result(&fixture.ok(&["exec", "--json", "--secret", "DEPLOY_KEY", "--", "sh", "-c", r#"printf '%s\n' "$PGHOST" "$DATABASE_URL""#]));
+    assert_no_leak(&result.to_string(), "database grant");
+    let data = &result["data"];
+    let stdout = data["stdout"].as_str().unwrap();
+    let port = assigned_port(&fixture, "db");
+    assert!(stdout.starts_with(&format!("{UNVERIFIED}\npostgresql://postgres@{UNVERIFIED}:{port}/")), "{stdout}");
+    for name in ["PGHOST", "DATABASE_URL"] {
+        let warning = json!(format!("fnox asked to remove {name}; kept"));
+        assert!(data["warnings"].as_array().unwrap().contains(&warning), "{result}");
+    }
+}
+
+#[test]
 fn a_grant_reaches_only_its_command_and_is_redacted_from_captured_output() {
-    // On the native runtime without the Postgres service: composing it needs its release
-    // pinned, which the fixture cannot do offline. What only it decides is checked by default.
     let fixture = secrets_fixture("");
     let script = r#"printf '%s\n' "$DEPLOY_KEY"; printf 'x%sy\n' "$DEPLOY_KEY" >&2; env | sort"#;
     let mut command = fixture.command(&["--json", "exec", "--secret", "DEPLOY_KEY", "--", "sh", "-c", script]);
@@ -6047,12 +6031,9 @@ fn a_grant_reaches_only_its_command_and_is_redacted_from_captured_output() {
     // Protected variables keep what stack decided (withheld, poisoned, set) and are reported.
     assert!(stdout.contains("\nPATH=") && stdout.contains("\nSTACK_PROJECT="), "{stdout}");
     let warnings: Vec<&str> = data["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap()).collect();
-    for name in ["PGHOST", "DATABASE_URL", "PATH", "STACK_PROJECT"] {
-        if name == "DATABASE_URL" {
-            // Protected only for the Postgres service: without it fnox's removal applies.
-            assert!(!stdout.contains("\nDATABASE_URL=") && !warnings.iter().any(|w| w.contains("DATABASE_URL")), "{stdout} {warnings:?}");
-            continue;
-        }
+    // Without a Postgres service, fnox may remove DATABASE_URL.
+    assert!(!stdout.contains("\nDATABASE_URL=") && !warnings.iter().any(|w| w.contains("DATABASE_URL")), "{stdout} {warnings:?}");
+    for name in ["PGHOST", "PATH", "STACK_PROJECT"] {
         assert!(warnings.contains(&format!("fnox asked to remove {name}; kept").as_str()), "{name}: {warnings:?}");
     }
     // Describe first, then only the granted keys; never interactive; in the project.
@@ -6061,8 +6042,6 @@ fn a_grant_reaches_only_its_command_and_is_redacted_from_captured_output() {
     assert_eq!(log.len(), 2, "{log:?}");
     assert_eq!(log[0], format!("--non-interactive --no-daemon env --json --describe|1|{}", app.display()));
     assert_eq!(log[1], format!("--non-interactive --no-daemon env --json --keys DEPLOY_KEY|1|{}", app.display()));
-    // The release was located in a scratch root that names fnox and nothing else, now gone.
-    // (The native runtime leases fnox from the store: there is nothing to locate.)
 
     // A timed-out capture is redacted too, on the CLI and over MCP.
     let (envelope, text, out) = json_run(&fixture, &["exec", "--timeout", "1s", "--secret", "DEPLOY_KEY", "--", "sh", "-c", r#"echo "$DEPLOY_KEY"; sleep 5"#]);
@@ -6254,8 +6233,7 @@ fn a_task_edited_while_its_run_waits_for_the_lock_runs_with_its_new_definition_a
 fn a_task_installs_its_missing_pinned_fnox_before_resolving_its_secrets() {
     let fixture = Fixture::new();
     let root = fixture.dir.path();
-    // On the native runtime: pinned in stack.lock, not yet in the store. Each route gets a
-    // data directory of its own, so each starts cold.
+    // Give each route an empty store so each has to install the locked release.
     let in_store = |route: &str| root.join(format!("data-{route}/store/fnox/1.39.0"));
     lock_fnox(&fixture);
 
@@ -6291,7 +6269,6 @@ fn a_task_deleted_or_ungranted_while_its_run_waits_is_refused_or_runs_without_se
     let granted = format!("{head}[tasks.showenv]\nrun = 'echo ran=old-definition; env | sort'\nsecrets = ['DEPLOY_KEY']\n[tasks.plain]\nrun = 'true'\n");
     let fixture = secrets_fixture("");
     let app = fixture.dir.path().join("app");
-    // What a compile writes: on the native runtime only stack.lock.
     let generated = app.join("stack.lock");
     for mcp in [false, true] {
         let context = if mcp { "MCP" } else { "CLI" };
@@ -6668,7 +6645,6 @@ fn secret_declarations_are_checked_when_the_stack_compiles() {
         fs::write(app.join("stack.toml"), format!("[[use]]\nbundle='path:../bundle'\n{stack}")).unwrap();
         json_run(&fixture, &["compile"]).0
     };
-    // The fixture's pin (on the native runtime its loopback artifact, which its lock keeps).
     let fnox = fnox_tools();
     let fnox = fnox.as_str();
     // A bundle may declare names; the project provides fnox.
@@ -6734,7 +6710,7 @@ fn doctor_reports_fnox_from_its_value_free_description_only() {
     assert_eq!(check["ok"], false, "{text}");
     assert!(check["detail"].as_str().unwrap().contains("does not know DEPLOY_KEY"), "{check}");
 
-    // Pinned and not installed: as the provider lists it, or an empty store natively.
+    // Pinned in the lock, missing from the store.
     fixture.set_data(fixture.dir.path().join("data-empty"));
 
     let (envelope, _, _) = json_run(&fixture, &["doctor"]);
@@ -6799,8 +6775,6 @@ fn served_jq() -> sandbox::Tool {
     sandbox::Tool::artifact("jq", "1.7.1", sandbox::Payload::tar_gz("jq", "#!/bin/sh\necho jq-1.7.1\n"))
 }
 
-/// On the native runtime, a bundle of [`served_jq`] and `rest`, served and pinned in a version
-/// 4 lock and compiled; nothing is installed yet.
 fn served_jq_fixture(rest: &str) -> Fixture {
     let jq = served_jq();
     Fixture::with_pins(&format!("[bundle]\nname='test'\n[tools]\n{}{rest}", jq.declaration()), &[jq])
@@ -7847,20 +7821,15 @@ fn a_snapshot_is_never_restored_under_a_server_a_dead_supervisor_left_running() 
     assert!(!pid_alive(server));
 }
 
-/// Council item 8: a preset service runs its own pinned release, of any major, whatever release
-/// PATH offers first. (A stack has one Postgres service: a second is `invalid_service`.)
 #[test]
 fn each_preset_service_runs_its_own_pinned_release() {
     for (pinned, other) in [("18.1", "17.6"), ("17.6", "17.11")] {
         let bundle = format!("[bundle]\nname='test'\n[services.pg]\npreset='postgres'\nversion='{pinned}'\n");
-        // On the native runtime the pinned release is served and locked; the other is only on
-        // the caller's PATH, first.
         let fixture = Fixture::with_pins(&bundle, &[postgres_release_pin("pg", pinned, pinned, &[])]);
         let bin = fixture.dir.path().join("bin");
         servers::install(&bin);
         let (dp, dother) = (servers::postgres_release(fixture.dir.path(), &bin, pinned), servers::postgres_release(fixture.dir.path(), &bin, other));
         let path = format!("{}:{}:{}:{}", dother.display(), dp.display(), bin.display(), std::env::var("PATH").unwrap());
-        fs::write(fixture.dir.path().join("env.json"), json!({ "PATH": path }).to_string()).unwrap();
         // Which release started is the question, not whether this fixture's environment
         // lets it verify.
         let mut up = fixture.command(&["up", "--timeout", "6s"]);
@@ -7894,7 +7863,6 @@ fn two_checkouts_run_a_preset_with_further_ports_at_once() {
     fixture.ok(&["compile"]);
     assert!(fixture.command_at(&other, &["compile"]).output().unwrap().status.success());
     let monitor = |dir: &Path| -> String {
-        // No provider config: the monitor port as compile reserved it.
         let compiled = json_result(&fixture.command_at(dir, &["compile", "--json"]).output().unwrap());
         format!("NATS_MONITOR_PORT = {}", nats_ports(&compiled).1)
     };
@@ -8301,7 +8269,6 @@ fn an_unreadable_record_names_its_checkout_where_another_record_does() {
 
 #[test]
 fn a_tools_only_checkouts_unreadable_record_is_cleared_by_down_and_listed_by_ps() {
-    // On the native runtime a `system` pin: a fresh release pin would be resolved upstream.
     let fixture = Fixture::with_bundle("[bundle]\nname='test'\n[tools]\njq='system'\n");
     fixture.ok(&["up"]);
     let index = index_record(&fixture);
@@ -8323,7 +8290,6 @@ fn a_tools_only_checkouts_unreadable_record_is_cleared_by_down_and_listed_by_ps(
 #[cfg(target_os = "macos")]
 #[test]
 fn clearing_a_tools_only_record_says_what_was_checked_and_never_signals_an_unseen_token_carrier() {
-    // On the native runtime a `system` pin: a fresh release pin would be resolved upstream.
     let fixture = Fixture::with_bundle("[bundle]\nname='test'\n[tools]\njq='system'\n");
     fixture.ok(&["up"]);
     let app = fixture.dir.path().join("app").canonicalize().unwrap();
