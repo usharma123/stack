@@ -83,9 +83,14 @@ class WorkerTests(unittest.TestCase):
             self.assertFalse(pilot.kill_postgres(self.app, dict(pid=8324, data_dir='/elsewhere')))
             send.assert_not_called()
 
+    def test_gc_confirms_the_runner_from_the_native_reclaimed_entries(self):
+        self.run.stack_json.side_effect = [(0, {'ok': True}, 5), (0, {'ok': True, 'data': {
+            'store': {'removed': [], 'kept': 5}, 'reclaimed': [{'project': str(self.app), 'stopped': True}]}}, 5)]
+        self.assertTrue(pilot.passed(self.sample('runner_death')))
+
     def test_garbage_collecting_another_checkout_fails_the_trial(self):
-        self.run.stack_json.side_effect = [(0, {'ok': True}, 5), (0, {'ok': True, 'data': [
-            {'project': str(self.app), 'stopped': True}, {'project': str(self.app / 'other'), 'stopped': True}]}, 5)]
+        self.run.stack_json.side_effect = [(0, {'ok': True}, 5), (0, {'ok': True, 'data': {'reclaimed': [
+            {'project': str(self.app), 'stopped': True}, {'project': str(self.app / 'other'), 'stopped': True}]}}, 5)]
         self.assertFalse(pilot.passed(self.sample('runner_death')))
 
     def test_a_clean_worker_passes(self):

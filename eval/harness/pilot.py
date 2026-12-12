@@ -214,7 +214,8 @@ def worker(run, phase, rnd, index, app, failure):
             runner.kill()
             runner.wait()
             code, gc, _ = run.stack_json(ctx, "gc-after-runner-death", ["gc"], app)
-            stopped = [pathlib.Path(e["project"]).resolve() for e in gc.get("data", []) if e["stopped"]]
+            reclaimed = gc.get("data", {}).get("reclaimed", [])
+            stopped = [pathlib.Path(e["project"]).resolve() for e in reclaimed if e["stopped"]]
             ok = not code and bool(gc.get("ok")) and stopped == [app.resolve()]
             result["failure_handled"] = result["stopped"] = ok
             result["notes"].append("runner_death: reclaimed by gc" if ok else f"runner_death: gc result {gc}")
