@@ -95,7 +95,7 @@ fn run(signals: OwnedFd, wakeups: OwnedFd) -> ! {
         filled = 0;
         let signal = libc::c_int::from(record[0]);
         let arrival = u64::from_ne_bytes(record[8..].try_into().expect("eight bytes"));
-        let owner = shutdown.unwrap_or_else(|| Shutdown { signal, budget: shutdown_budget() });
+        let owner = shutdown.unwrap_or_else(|| Shutdown { signal, budget: shutdown_budget(), action: Action::Default });
         #[cfg(test)]
         drop(READER_GATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         shutdown = owner.dispatch(signal, arrival, &mut ahead);
@@ -106,6 +106,16 @@ fn run(signals: OwnedFd, wakeups: OwnedFd) -> ! {
 struct Shutdown {
     signal: libc::c_int,
     budget: ShutdownBudget,
+    action: Action,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Action {
+    /// Terminate by signal as soon as eligible user commands retire.
+    Default,
+    /// MCP with only user commands. Let the server return normally if it can
+    /// finish its replies. Otherwise exit without flushing blocked streams.
+    DrainReplies,
 }
 
 type Guard = MutexGuard<'static, Registry>;
@@ -124,6 +134,9 @@ impl Shutdown {
     }
 
     fn check_retirement(self) {
+        if self.action == Action::DrainReplies && Instant::now() < self.budget.wait_until {
+            return;
+        }
         let reg = self.registry();
         for command in &reg.commands {
             if command.is_live_eligible(self.signal) {
@@ -170,7 +183,7 @@ impl Shutdown {
         let owes_user = decision.goes_on || decision.live_user || !reg.shutdown_unconfirmed.is_empty();
         if !owes_user && !deferred {
             drop(reg);
-            terminate_for_signal(signal);
+            self.terminate();
         }
         if owes_user {
             let _ = TERMINATION.compare_exchange(0, signal, SeqCst, SeqCst);
@@ -199,7 +212,24 @@ impl Shutdown {
         if claim {
             on_shutdown_wait_start();
         }
-        (claim || deferred).then_some(self)
+        if claim {
+            Some(Self { signal, action: Action::Default, ..self })
+        } else if deferred {
+            Some(self)
+        } else if MCP_SERVER.load(SeqCst) {
+            Some(Self { action: Action::DrainReplies, ..self })
+        } else {
+            None
+        }
+    }
+
+    fn terminate(self) -> ! {
+        match self.action {
+            Action::Default => terminate_for_signal(self.signal),
+            // SAFETY: the normal return path may be stuck in stdio. _exit
+            // performs no flushing or locking, and retains the first signal.
+            Action::DrainReplies => unsafe { libc::_exit(128 + self.signal) },
+        }
     }
 
     /// Snapshot while holding the registry, then format and write outside it.
@@ -243,10 +273,15 @@ impl Shutdown {
                 let _ = writeln!(buf, "stack: shutdown limit elapsed after signal {signal}; cleanup could not be confirmed (process registry busy)");
             } else if !running.is_empty() {
                 let _ = writeln!(buf, "stack: shutdown limit elapsed after signal {signal}; cleanup could not be confirmed for running command(s) {}", running.join(", "));
+            } else if self.action == Action::DrainReplies {
+                let _ = writeln!(
+                    buf,
+                    "stack: shutdown limit elapsed after signal {signal}; abandoning pending MCP work or replies"
+                );
             }
             write_bounded_stderr(&buf, cutoff, None);
         }
-        terminate_for_signal(signal);
+        self.terminate();
     }
 }
 

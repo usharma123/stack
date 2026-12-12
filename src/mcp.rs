@@ -16,6 +16,9 @@ use std::time::Duration;
 mod schema;
 mod server;
 
+#[cfg(all(test, unix))]
+pub(crate) use server::serve as serve_for_test;
+
 use schema::{definition, tools_for, validate};
 
 /// Newest first; the first is offered when the client asks for one not listed.

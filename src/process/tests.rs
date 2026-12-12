@@ -1,5 +1,6 @@
 use super::*;
 
+mod mcp;
 mod shutdown;
 
 /// Whether `pid` still runs, as [`ends_soon`] judges it: a process that exited but is not yet
@@ -2284,9 +2285,12 @@ fn linux_pid1_deferred_shutdown_exits_128_plus_signal_with_single_warning() {
         eprintln!("SKIPPING linux_pid1_deferred_shutdown_exits_128_plus_signal_with_single_warning: Linux-only PID namespace test");
     }
     #[cfg(target_os = "linux")]
-    {
+    for cold in [false, true] {
         use std::os::unix::process::ExitStatusExt;
         let dir = tempfile::tempdir().unwrap();
+        if cold {
+            std::fs::write(dir.path().join("cold_mcp"), b"").unwrap();
+        }
         let release = dir.path().join("release");
         let _release_guard = ReleaseOnDrop(release);
         // Output goes to scratch files, not pipes: the launcher's descendants inherit it, and
@@ -2336,6 +2340,11 @@ fn linux_pid1_deferred_shutdown_exits_128_plus_signal_with_single_warning() {
             dir.path().join("ran_as_pid1").exists(),
             "child did not verify getpid() == 1\nstderr:\n{stderr}"
         );
+        if cold {
+            assert!(dir.path().join("ping").exists(), "PID 1 did not answer the initial MCP ping");
+            assert!(!stderr.contains("shutdown limit elapsed"), "{stderr}");
+            continue;
+        }
         assert_eq!(
             stderr.matches("shutdown limit elapsed").count(),
             1,
@@ -2441,6 +2450,9 @@ fn linux_pid1_deferred_shutdown_child() {
     let pid = unsafe { libc::getpid() };
     assert_eq!(pid, 1, "expected to run as real PID 1 in PID namespace, got {pid}");
     std::fs::write(dir.join("ran_as_pid1"), "1\n").unwrap();
+    if dir.join("cold_mcp").exists() {
+        return mcp::idle_server(&dir, false);
+    }
     forwarder().unwrap();
     *SHUTDOWN_LIMIT_OVERRIDE.lock().unwrap() = Some(Duration::from_millis(300));
     let moved_file = dir.join("moved");

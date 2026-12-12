@@ -3330,6 +3330,20 @@ unsafe fn errno_location() -> *mut libc::c_int {
     libc::__errno_location()
 }
 
+/// The stdio server can be blocked on its output lock or in a write even
+/// after every supervised child has retired. The dispatcher owns its timeout.
+#[cfg(unix)]
+static MCP_SERVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Start before reading the first frame. Linux namespace init ignores a
+/// default-action SIGTERM, so even an idle server needs a real handler.
+#[cfg(unix)]
+pub(crate) fn start_mcp_shutdown() -> io::Result<()> {
+    forwarder()?;
+    MCP_SERVER.store(true, std::sync::atomic::Ordering::SeqCst);
+    Ok(())
+}
+
 #[cfg(unix)]
 mod dispatch;
 #[cfg(unix)]
@@ -3500,7 +3514,8 @@ fn admitted() -> io::Result<(std::sync::MutexGuard<'static, Registry>, u64)> {
         #[cfg(test)]
         stage(Stage::Deciding);
         let registry = registry();
-        if let Some(signal) = deferred_signal() {
+        let stopping = deferred_signal().or_else(|| passed_on().filter(|_| MCP_SERVER.load(std::sync::atomic::Ordering::SeqCst)));
+        if let Some(signal) = stopping {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 format!("process is shutting down after signal {signal}"),

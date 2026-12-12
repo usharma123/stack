@@ -344,14 +344,23 @@ Untimed plain runs without a terminal forward the signal to the original process
 and clean it up. With `--json`, Stack still prints the result (`exit_code: null` and
 `signal` when a signal ended the command).
 
-If only user commands are active and MCP output stays writable, `stack mcp` answers those
-calls, starts no more and exits with `128 + signal`. If a Stack helper such as a Git check
-in `stack_doctor` is also running, the server stops admitting calls and waits up to 17
-seconds from shutdown dispatch for user commands to clean up. That budget includes a
-best-effort stderr warning about unconfirmed cleanup. Stack skips the warning if it cannot
-start the writer and uses a generic warning if the process registry is unavailable. It then
-terminates with the signal without waiting for MCP replies. If raising the signal returns
-(for example, as Linux PID 1), it exits with `128 + signal` without flushing stdio.
+`stack mcp` installs signal handling before reading its first request. Even an idle
+server running as Linux PID 1 can receive SIGTERM after startup. Signals inherited as
+ignored stay ignored.
+
+If only user commands are active, the server starts no more commands, gives running
+calls time to finish their replies and exits with `128 + signal`. The server shares a
+cooperative 17-second shutdown budget across command cleanup and replies. If the
+client stops reading, the server can exit with incomplete or missing replies.
+If a Stack helper such as a Git check in `stack_doctor` is also running, the server waits
+for user commands to clean up and terminates with the signal without waiting for replies.
+If raising the signal returns (for example as Linux PID 1), Stack exits with `128 + signal`
+without flushing stdio.
+
+The clock starts at first signal dispatch or when the exit path first sees a pending
+signal. Later signals do not extend it. Up to 500 ms of the budget is reserved for
+best-effort stderr diagnostics. Stack attempts a generic warning if the registry stays
+busy. The warning may be missing if time runs out or the writer cannot start.
 
 MCP `notifications/cancelled`
 sweeps the command's session when received before the retirement decision closes, has no JSON-RPC
@@ -391,10 +400,11 @@ parent's services.
 Up to 16 calls run at once. Another 256 can wait without holding a thread. When the queue
 fills, new calls get JSON-RPC error `-32000` (`data.retryable: true`). Retry once some finish.
 
-When the client closes input, the server finishes and answers accepted calls before exiting.
+Closing input lets accepted calls finish without an overall shutdown deadline.
+Cancelled calls receive no reply.
 A shutdown signal drops calls that are still waiting, including a worker that sees the signal
-before invoking its tool. A batch still gets its other responses. See [Timeouts](#timeouts)
-for running calls and the limits on replies during shutdown.
+before invoking its tool. The server tries to return the other responses in a batch.
+See [Timeouts](#timeouts) for the limits on replies during shutdown.
 
 Each message or batch fits on one line of up to 4 MiB. A longer line gets JSON-RPC error
 `-32600` (`id: null`, `data.limit`) and the session continues. The server pauses reading
