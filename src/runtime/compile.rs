@@ -487,7 +487,7 @@ fn check_preset_version(name: &str, preset: Preset, version: &str, origin: &str)
             .hint(format!("use a version the {preset} preset accepts, as the message says, or omit version"))
             .with_detail(json!({ "service": name, "origin": origin, "preset": preset, "requested": version }))
     };
-    preset.recipe().check_request(version).map_err(refused)
+    preset.recipe().check_service_version(version, None).map_err(refused)
 }
 
 /// Keep single errors intact. For several invalid entries, report each fix with
@@ -526,6 +526,12 @@ fn requests(stack: &Composed, mut artifacts: BTreeMap<String, ArtifactSpec>, mod
     }
     for (name, e) in &stack.services {
         let Some(preset) = e.value.preset.as_deref() else { continue };
+        if preset == "pgvector" {
+            errors.push(StackError::new("unlocked_service", format!("services.{name} ({}): pgvector is a PostgreSQL extension and cannot run as a standalone service", e.origin))
+                .hint(crate::runtime::preset::PGVECTOR_HINT)
+                .with_detail(json!({ "service": name, "origin": e.origin, "preset": preset })));
+            continue;
+        }
         let Some(preset) = Preset::find(preset) else {
             if mode == Mode::Frozen {
                 errors.push(StackError::new("unlocked_service", format!("services.{name} uses unsupported preset {preset:?}; locked mode cannot establish its tool or version"))

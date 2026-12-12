@@ -9,17 +9,14 @@ differs.
   Stack's supervisor on loopback, verified before every command to be this checkout's own server
   (over the app's `DATABASE_URL` or `REDIS_URL`, by the data directory it reports), and covered
   by init tasks, snapshots and `down --purge`.
-- **Experimental presets: CockroachDB, NATS and SpiceDB.** They are locked, started and given
-  their extra ports like the others, but are checked for liveness only (unless the project adds
-  an [identity probe](identity-probes.md)), are not covered by snapshots, and run in development
-  modes: CockroachDB `--insecure`, SpiceDB with a fixed development preshared key and an
-  in-memory datastore (its data does not survive a restart). Their arguments, readiness checks
-  and variables may change in any release. NATS's and SpiceDB's readiness checks are an HTTP
-  request Stack makes itself, so they need no `curl`: each passes once Stack has read, within
-  five seconds, a response from the server's health endpoint on loopback with a success status
-  (below 400; a redirect is not followed) and its body to the end, with no proxy used. A
-  response Stack cannot read, such as one with an oversized header or a body it cannot
-  decode, does not pass.
+- **Experimental presets** include CockroachDB, Mailpit, Meilisearch, NATS, Qdrant, SpiceDB
+  and Temporal. Stack locks and starts them, reserves their [application ports](commands.md#endpoints)
+  and checks liveness. Instance verification requires an [identity probe](identity-probes.md).
+  Snapshots exclude them. Their arguments, readiness checks and variables may change in any
+  release. SpiceDB's in-memory datastore does not survive a restart.
+  For HTTP readiness Stack sends a direct loopback request without `curl`, proxies or redirects.
+  The response must have a status below 400 and Stack must finish reading its body within five
+  seconds. A response it cannot read, such as one with an oversized header, fails the check.
 - **Services of your own** (`run = ...`) are checked for liveness only unless they declare an
   identity probe, and labelled that way.
 - **Platforms.** macOS 13+ and Linux on x64 and arm64; Windows is not supported. Where a
@@ -68,9 +65,8 @@ differs.
   It avoids service defaults and the system's range for outgoing connections, which could
   keep a stopped service from starting again. It replaces automatic assignments from an
   earlier version that fall in that range. Bundles cannot pin ports.
-  A preset's further ports (the HTTP, monitoring and metrics ports of CockroachDB, NATS and
-  SpiceDB) are reserved per checkout the same way, so their readiness checks reach this
-  checkout's server.
+  Stack reserves additional HTTP, gRPC, UI, monitoring and metrics ports per checkout the
+  same way. Temporal also allocates ephemeral loopback ports for its internal services.
 - **A command never reaches the wrong instance.** Before every `exec` and `run`, each service is
   checked live. Postgres and Redis are confirmed, over the app's own `DATABASE_URL` and
   `REDIS_URL`, to be this checkout's server. Other services can add an [identity
@@ -295,7 +291,9 @@ Stack isolates checkouts from each other's mistakes, not users or processes from
 
 - **Loopback is trusted.** Services listen on `127.0.0.1` without authentication: Postgres
   with `trust` authentication, Redis without a password, CockroachDB `--insecure`, SpiceDB with
-  a well-known development key. Any process on the machine, of any user, can connect to them.
+  a well-known development key. Mailpit accepts any or no SMTP credentials in plaintext.
+  Meilisearch, Qdrant and Temporal allow unauthenticated access. Any process on the machine,
+  of any user, can connect to them.
   Do not put data in them that other local users must not read or change, and do not run
   Stack on a host shared with users you do not trust.
 - **Your user is the boundary.** Stack, its supervisors, its services and `stack mcp` run as

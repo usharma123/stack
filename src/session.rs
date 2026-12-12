@@ -24,7 +24,7 @@ mod native;
 mod prepare;
 use crate::commands;
 pub use crate::commands::RunningCommand;
-use endpoints::{binding_vars, poison};
+use endpoints::{poison, Bindings};
 pub use endpoints::UNVERIFIED_HOST;
 pub use prepare::{up_with, Prepare, ReassignedPort, UpOptions};
 pub(crate) use gc_pass::readable_session;
@@ -308,16 +308,17 @@ impl Check {
         self.port.map_or_else(|| "-".to_string(), |p| p.to_string())
     }
 
-    /// The addresses a verified service gives commands, for people, as `NAME=value` (already
-    /// redacted: see [`endpoints`]): its URLs, or every variable when it has none. Nothing for a
-    /// service that is not verified: its connection variables are withheld, not shown.
+    /// Show verified URLs and addresses as redacted `NAME=value` pairs. If there
+    /// are none, show all verified endpoint variables.
     pub fn endpoint_lines(&self) -> Vec<String> {
         if !self.ready {
             return Vec::new();
         }
-        let urls: Vec<String> = self.endpoints.iter().filter(|(k, _)| k.ends_with("_URL")).map(|(k, v)| format!("{k}={v}")).collect();
-        if !urls.is_empty() {
-            return urls;
+        let addresses: Vec<String> = self.endpoints.iter()
+            .filter(|(k, _)| k.ends_with("_URL") || k.ends_with("_ADDRESS"))
+            .map(|(k, v)| format!("{k}={v}")).collect();
+        if !addresses.is_empty() {
+            return addresses;
         }
         self.endpoints.iter().map(|(k, v)| format!("{k}={v}")).collect()
     }
@@ -395,6 +396,7 @@ fn verify_some(
     only: Option<&[String]>,
 ) -> Vec<Check> {
     let inherited = inherited_env();
+    let bindings = Bindings::new(report);
     let check = |&(name, service): &(&String, &Service)| {
         let port = report.ports.get(name).copied();
         let status = statuses.iter().find(|d| d.name == *name);
@@ -414,9 +416,8 @@ fn verify_some(
             data_dir: status.and_then(|s| s.data_dir.clone()),
             provider_id: status.and_then(|s| s.id.clone()),
         };
-        let token = report.identities.get(name).map(String::as_str);
         let started = Instant::now();
-        let verified = verify_one_in(root, supervisor.map(|dir| (dir, name.as_str())), service, port, status, env, token);
+        let verified = verify_service(root, supervisor, report, name, status, env);
         if timings.enabled() {
             timings.record(&format!("verify.{name}"), started.elapsed());
         }
@@ -429,7 +430,7 @@ fn verify_some(
             Err((code, reason)) => {
                 check.reason = Some(reason);
                 check.reason_code = Some(code);
-                check.withheld = binding_vars(name, service, port, &report.secondary_ports, env, &inherited);
+                check.withheld = bindings.withheld(name, service, env, &inherited);
             }
         }
         check
@@ -477,6 +478,33 @@ fn concurrently<T: Sync, R: Send>(items: &[T], limit: usize, f: impl Fn(&T) -> R
     });
     done.sort_unstable_by_key(|&(i, _)| i);
     done.into_iter().map(|(_, r)| r).collect()
+}
+
+/// A live SMTP socket alone cannot tell us whether the inbox is reachable. Check each
+/// additional listener before advertising the service to commands or its dependents.
+fn verify_service(
+    root: &Path,
+    supervisor: Option<&Path>,
+    report: &Report,
+    name: &str,
+    status: Option<&DaemonStatus>,
+    env: &IndexMap<String, String>,
+) -> std::result::Result<Identity, (ReasonCode, String)> {
+    let service = &report.stack.services[name].value;
+    let token = report.identities.get(name).map(String::as_str);
+    let port = report.ports.get(name).copied();
+    let identity = verify_one_in(root, supervisor.map(|dir| (dir, name)), service, port, status, env, token)?;
+    if let Some(preset) = service.preset.as_deref().and_then(Preset::find).filter(|p| p.requires_secondary_ports()) {
+        for (role, _) in preset.roles() {
+            let key = format!("{name}.{role}");
+            let port = report.secondary_ports.get(&key)
+                .ok_or_else(|| (ReasonCode::NoPort, format!("no port assigned for {key}; run `stack compile`")))?;
+            let addr = SocketAddr::from(([127, 0, 0, 1], *port));
+            TcpStream::connect_timeout(&addr, Duration::from_millis(500))
+                .map_err(|_| (ReasonCode::PortClosed, format!("{key} port {port} is not accepting connections")))?;
+        }
+    }
+    Ok(identity)
 }
 
 #[cfg(test)]
@@ -2072,9 +2100,8 @@ fn prerequisites_ready(ctx: &Ctx, report: &Report, env: &IndexMap<String, String
     for name in &outside {
         let Some(entry) = report.stack.services.get(name) else { continue };
         let status = statuses.iter().find(|d| d.name == *name);
-        let token = report.identities.get(name).map(String::as_str);
         let own = native_supervisor(ctx);
-        let reason = match (verify_one_in(&ctx.root, own.as_deref().map(|dir| (dir, name.as_str())), &entry.value, report.ports.get(name).copied(), status, env, token), &entry.value.ready_cmd) {
+        let reason = match (verify_service(&ctx.root, own.as_deref(), report, name, status, env), &entry.value.ready_cmd) {
             (Err((_, reason)), _) => Some((reason, None)),
             // A declared ready_cmd runs once, kept with what it answered when it fails. One that
             // cannot be run says nothing of readiness, so it does not pass either.
@@ -3124,7 +3151,7 @@ fn probe_postgres(spec: &supervisor::ServiceSpec, bin: &Path, pinned: Option<&st
     }
     let server = supervisor::Server { preset: Preset::Postgres, binary };
     let mut probe = spec.command(&server.binary);
-    capture_warm(WarmJob::Probe, probe.arg(server.version_arg()), WARM_TIMEOUT, |ran| {
+    capture_warm(WarmJob::Probe, probe.args(server.version_args()), WARM_TIMEOUT, |ran| {
         let failed = |why: String| {
             let said = warm_stderr(&ran.stderr);
             let how = format!("the Postgres version probe {why}");
@@ -6141,6 +6168,7 @@ fn verify_session(
     timings: &Timings,
 ) -> Vec<Check> {
     let mut checks = verify_all(&ctx.root, native_supervisor(ctx).as_deref(), report, env, statuses, timings);
+    let mut bindings = None;
     let reason = match session {
         None => Some((ReasonCode::NotLaunched, NO_LAUNCH_RECORD)),
         Some(s) if s.launching => Some((
@@ -6174,14 +6202,8 @@ fn verify_session(
             check.reason = Some(reason);
             check.reason_code = Some(code);
             let service = &report.stack.services[&check.service].value;
-            check.withheld = binding_vars(
-                &check.service,
-                service,
-                check.port,
-                &report.secondary_ports,
-                env,
-                &inherited_env(),
-            );
+            let (bindings, inherited) = bindings.get_or_insert_with(|| (Bindings::new(report), inherited_env()));
+            check.withheld = bindings.withheld(&check.service, service, env, inherited);
         }
         // A service that is not running leaves its port to whoever takes it. Said here, where
         // the reader is deciding what to do, rather than only when `stack up` is refused.

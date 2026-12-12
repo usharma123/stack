@@ -100,6 +100,9 @@ pub fn init(root: &Path, tools: &[String], services: &[String], detect: bool) ->
         };
         let (name, preset) = named.split_once('=').unwrap_or((named, named));
         let (name, preset) = (name.trim(), preset.trim());
+        if preset == "pgvector" {
+            return Err(usage("--service", spec, crate::runtime::preset::PGVECTOR_HINT.into()));
+        }
         if Preset::find(preset).is_none() {
             return Err(usage("--service", spec, format!("presets are {}; write a service with its own `run` in stack.toml", Preset::names())));
         }
@@ -474,10 +477,14 @@ fn env_url_preset(line: &str) -> Option<&'static str> {
     let line = line.strip_prefix("export ").unwrap_or(line);
     let (key, value) = line.split_once('=')?;
     let value = value.trim().trim_matches(|c| c == '"' || c == '\'').to_ascii_lowercase();
+    let http = value.starts_with("http://") || value.starts_with("https://");
     match key.trim() {
         "DATABASE_URL" if value.starts_with("postgres://") || value.starts_with("postgresql://") => Some("postgres"),
         "REDIS_URL" if value.starts_with("redis://") || value.starts_with("rediss://") => Some("redis"),
         "NATS_URL" if value.starts_with("nats://") => Some("nats"),
+        "MAILPIT_URL" if http => Some("mailpit"),
+        "MEILI_URL" if http => Some("meilisearch"),
+        "QDRANT_URL" if http => Some("qdrant"),
         _ => None,
     }
 }
@@ -749,6 +756,36 @@ run = "secret-command"
         // Other presets keep their major.
         let dir = project(&[("compose.yaml", "services:\n  db:\n    image: postgres:16\n")]);
         assert_eq!(found(dir.path()), [item("service", "postgres", "postgres@16", "compose.yaml")]);
+    }
+
+    #[test]
+    fn detect_distinguishes_server_images_and_client_urls_from_generic_mail_and_workflow_settings() {
+        let dir = project(&[("compose.yml", "services:\n  mail: {image: axllent/mailpit:v1.35.0}\n  search: {image: getmeili/meilisearch:v1.60.1}\n  vec: {image: qdrant/qdrant:v1.20.3}\n  workers: {image: temporalio/auto-setup:1.30}\n")]);
+        let report = init(dir.path(), &[], &[], true).unwrap();
+        assert_eq!(report.services, ["mailpit", "meilisearch", "qdrant"]);
+        assert!(report.images[..3].iter().all(|i| i.proposed.as_deref().unwrap().ends_with("@1")));
+        assert!(report.images[3].proposed.is_none(), "server and CLI tags differ");
+        let env = "SMTP_URL=smtp://relay.example\nTEMPORAL_ADDRESS=example.org:7233\n";
+        let dir = project(&[(".env.example", env)]);
+        assert!(found(dir.path()).is_empty());
+        let dir = project(&[(".env.sample", "MAILPIT_URL=http://localhost:8025\nMEILI_URL=http://localhost:7700\nQDRANT_URL=http://localhost:6333\n")]);
+        let report = init(dir.path(), &[], &["jobs=temporal@1.10.2".into()], true).unwrap();
+        assert_eq!(report.services, ["jobs", "mailpit", "meilisearch", "qdrant"]);
+    }
+
+    #[test]
+    fn pgvector_tags_name_the_postgres_major_separately_from_the_extension() {
+        for (tag, expected) in [("0.8.1-pg17-bookworm", "postgres@17"), ("pg18-trixie", "postgres@18"), ("0.8.1", "postgres")] {
+            let dir = project(&[("compose.yml", &format!("services:\n  db: {{image: pgvector/pgvector:{tag}}}\n"))]);
+            let report = init(dir.path(), &[], &[], true).unwrap();
+            assert_eq!(report.images[0].proposed.as_deref(), Some(expected));
+            assert_eq!(report.images[0].unsupported, [crate::runtime::preset::PGVECTOR_HINT]);
+            assert_eq!(report.detected[0].value, expected);
+        }
+        let dir = project(&[]);
+        let e = init(dir.path(), &[], &["db=pgvector@17".into()], false).unwrap_err();
+        assert!(e.message.contains("custom service") && e.message.contains("CREATE EXTENSION vector"), "{e}");
+        assert!(!dir.path().join(PROJECT_FILE).exists());
     }
 
     #[test]

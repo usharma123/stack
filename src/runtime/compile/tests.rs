@@ -894,3 +894,50 @@ fn a_preset_version_is_checked_alike_by_every_mode() {
     }
     assert!(offline.log.borrow().is_empty());
 }
+
+#[test]
+fn an_aliased_postgres_with_setup_still_lacks_pgvector() {
+    let c = Checkout::new("[services.db]\npreset = 'postgres'\nversion = '17'\nsetup = 'true'\n");
+    fs::write(c.root.join("compose.yaml"), "services:\n  db: {image: pgvector/pgvector:0.8.1-pg17, environment: {POSTGRES_DB: test}}\n").unwrap();
+    let report = c.run(Mode::UseLock, true, &Recorded::load(), &linux()).unwrap();
+    let issues = crate::init::conflicts(&c.root, &report);
+    assert_eq!(issues.len(), 1, "{issues:?}");
+    assert!(issues[0].contains("services.db") && issues[0].contains("lacks the pgvector extension"));
+    let c = Checkout::new("[services.db]\npreset = 'pgvector'\n");
+    let e = c.run(Mode::UseLock, true, &Recorded::offline(), &linux()).unwrap_err();
+    assert_eq!(e.code, "unlocked_service");
+    assert!(e.effective_hint().unwrap().contains("custom service"));
+    assert!(!c.root.join(LOCK_FILE).exists());
+}
+
+#[test]
+fn mailpit_rejects_unsupported_requests_and_pins_before_any_download() {
+    let offline = Recorded::offline();
+    for version in ["1.26", "1.27.5", "v1.27.5", "1.27.5-rc.1"] {
+        let c = Checkout::new(&format!("[tools]\njq = '1.8.2'\n[services.inbox]\npreset = 'mailpit'\nversion = '{version}'\n"));
+        c.write_lock("version = 4\n");
+        for mode in [Mode::UseLock, Mode::Update, Mode::Frozen] {
+            let e = c.run(mode, false, &offline, &linux()).unwrap_err();
+            assert_eq!(e.code, "version_unavailable", "{e:?}");
+            assert!(e.message.contains("services.inbox") && e.message.contains("1.27.6"), "{e}");
+        }
+    }
+
+    let c = Checkout::new("[services.inbox]\npreset = 'mailpit'\n");
+    let fresh = Recorded::load();
+    c.run(Mode::UseLock, true, &fresh, &linux()).unwrap();
+    let lock = c.lock();
+    c.run(Mode::Frozen, false, &offline, &linux()).unwrap();
+    for version in ["1.27.5", "v1.27.5", "1.27.5-rc.1", "1.28"] {
+        let old = format!("version = 3\n[[service]]\nname = 'inbox'\ntool = 'mailpit'\nrequested = 'latest'\nresolved = '{version}'\n");
+        for stale in [lock.replace("1.35.0", version), old] {
+            c.write_lock(&stale);
+            let e = c.run(Mode::UseLock, true, &offline, &linux()).unwrap_err();
+            assert!(e.message.contains("1.27.6") && e.effective_hint().unwrap().contains("stack compile --update"), "{e:?}");
+            assert_eq!(c.lock(), stale);
+            c.run(Mode::Update, true, &fresh, &linux()).unwrap();
+            assert_eq!(c.lock(), lock);
+        }
+    }
+    assert!(offline.log.borrow().is_empty());
+}

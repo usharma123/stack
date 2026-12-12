@@ -390,7 +390,7 @@ fn every_name_finds_its_recipe() {
     }
     assert_eq!(find("redis"), None, "the redis preset runs valkey");
     let services: Vec<&str> = NAMES.iter().copied().filter(|n| find(n).unwrap().is_service()).collect();
-    assert_eq!(services, ["cockroach", "nats-server", "postgres", "spicedb", "valkey"]);
+    assert_eq!(services, ["cockroach", "mailpit", "meilisearch", "nats-server", "postgres", "qdrant", "spicedb", "temporal", "valkey"]);
 }
 
 // ---- stack-binaries: postgres and valkey ----
@@ -527,5 +527,64 @@ fn only_tags_of_a_release_shape_count_and_other_requests_are_refused_unasked() {
         let e = binaries(Wanted::service("s", tool, requested), &["linux-x64"], &offline).unwrap_err();
         assert!(matches!(&e, crate::runtime::resolve::Error::Version { .. }), "{tool} {requested}: {e:?}");
         assert!(offline.log.borrow().is_empty(), "{tool} {requested}: {:?}", offline.log.borrow());
+    }
+}
+
+#[test]
+fn single_binary_services_lock_each_release_asset_and_its_digest_source() {
+    let fetch = Recorded::load();
+    let mut session = Session::new(&fetch);
+    let mut platforms = defaults();
+    platforms.extend(["macos-x64".into(), "linux-x64-musl".into(), "linux-arm64-musl".into()]);
+    for (recipe, version, sample, checksum) in [
+        (Recipe::Mailpit, "1.35.0", "mailpit-linux-amd64.tar.gz", Checksum::Computed),
+        (Recipe::Meilisearch, "1.60.1", "meilisearch-linux-amd64", Checksum::Computed),
+        (Recipe::Qdrant, "1.20.3", "qdrant-x86_64-unknown-linux-musl.tar.gz", Checksum::Computed),
+        (Recipe::Temporal, "1.10.2", "temporal_cli_1.10.2_linux_amd64.tar.gz", Checksum::Upstream),
+    ] {
+        let out = resolve(&mut session, &Wanted::service("svc", recipe.name(), "latest"), &platforms).unwrap();
+        let mut pin = out.pin;
+        assert_eq!(pin.resolved, version);
+        check_pin(&pin).unwrap();
+        let raw = recipe == Recipe::Meilisearch;
+        assert_eq!(out.unsupported.len(), if raw { 2 } else { 0 });
+        for key in &platforms {
+            if raw && key.ends_with("-musl") {
+                assert!(pin.target(key).is_none());
+                continue;
+            }
+            let a = main_artifact(&pin, key, &["."]);
+            assert_eq!((a.strip, a.checksum), (0, checksum));
+            assert_eq!(a.format, if raw { Format::Bin } else { Format::TarGz });
+            assert_eq!(a.name.as_deref(), raw.then_some("meilisearch"));
+            assert!(a.size > 0 && a.sha256.len() == 64);
+            if key == "linux-x64" {
+                assert!(a.url.ends_with(&format!("/v{version}/{sample}")), "{}", a.url);
+            }
+        }
+        pin.targets[0].artifacts[0].url = "https://example.invalid/another-release".into();
+        assert!(check_pin(&pin).is_err());
+    }
+    assert!(!fetch.asked("api.github.com"));
+}
+
+#[test]
+fn only_supported_releases_answer_service_requests() {
+    for (recipe, first, too_old) in [
+        (Recipe::Mailpit, "1.27.6", "1.27.5"),
+        (Recipe::Meilisearch, "1.0.0", "0.30.1"),
+        (Recipe::Qdrant, "1.8.0", "1.7.4"),
+        (Recipe::Temporal, "1.8.0", "1.7.2"),
+    ] {
+        for request in ["latest", "1", first.rsplit_once('.').unwrap().0, first] {
+            recipe.check_service_version(request, None).unwrap();
+            recipe.check_service_version(request, Some(first)).unwrap();
+        }
+        for invalid in [too_old, "v1.27.5", "1.27.6-rc.1", "2.1.0+meta", "2.3.4.5", "01.30.0", "0"] {
+            assert!(recipe.check_service_version(invalid, None).is_err(), "{recipe:?} {invalid}");
+            assert!(recipe.check_service_version("latest", Some(invalid)).is_err(), "{recipe:?} {invalid}");
+        }
+        assert!(recipe.check_service_version("latest", Some("1.28")).is_err());
+        assert!(recipe.check_service_version("2", Some(first)).is_err());
     }
 }

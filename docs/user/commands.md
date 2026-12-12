@@ -145,8 +145,8 @@ stack init --tool python=3.13 --tool uv --service postgres@17 --service cache=re
 | `rust-toolchain.toml` (a numeric `channel`), `rust-toolchain`, `Cargo.toml` | `rust` |
 | `go.mod` | `go`, at its `go` directive |
 | `.mise.toml` (or `mise.toml`) `[tools]`, `.tool-versions` | each plain pin (not `system`, a template or a backend such as `npm:`) |
-| `compose.yaml`, `compose.yml`, `docker-compose.yaml`, `docker-compose.yml` | a preset service for each `image:` of Postgres (and pgvector, PostGIS), Redis (and Valkey), CockroachDB, NATS or SpiceDB, at the image tag's major version when it starts with one |
-| `.env.example`, `.env.sample` | `postgres`, `redis` or `nats` for a `DATABASE_URL`, `REDIS_URL` or `NATS_URL` with that scheme |
+| `compose.yaml`, `compose.yml`, `docker-compose.yaml`, `docker-compose.yml` | a preset service for each `image:` of Postgres (and pgvector, PostGIS), Redis (and Valkey), CockroachDB, Mailpit, Meilisearch, NATS, Qdrant or SpiceDB, at the image tag's major version when it starts with one |
+| `.env.example`, `.env.sample` | `postgres`, `redis` or `nats` for a `DATABASE_URL`, `REDIS_URL` or `NATS_URL` with that scheme. HTTP(S) values of `MAILPIT_URL`, `MEILI_URL` or `QDRANT_URL` suggest their corresponding presets |
 
 A version file wins over a manifest, and a found version over none. `--tool` and `--service`
 win over a detected entry of the same name, which is then not listed. Detection only reads
@@ -164,7 +164,11 @@ image even if you override it. Detection reads simple service entries, without e
 variables, following includes or importing containers. Check these common differences.
 
 - The PostgreSQL preset uses the `postgres` database. It does not import `POSTGRES_DB`
-  or include pgvector or PostGIS. Keep a custom service if you need those extensions.
+  or include pgvector or PostGIS. For `pgvector/pgvector:0.8.1-pg17` the proposal is plain
+  `postgres@17`. If you need vector support, keep a custom service with a PostgreSQL build
+  that ships pgvector. Only then can `CREATE EXTENSION vector` enable it in a database.
+- Choose `--service temporal` explicitly. Stack pins the Temporal CLI, whose version differs
+  from a Temporal server image tag. A generic `SMTP_URL` alone never selects Mailpit.
 - A requested PostgreSQL major must have a published build. Stack keeps the requested major
   and fails compilation if it cannot supply it. Check the available majors before changing it.
 - The `redis` preset uses Valkey 8.1.x. Redis Stack modules and Redis 7.4 field expiry
@@ -397,20 +401,33 @@ stale or did not finish starting. The result carries a [`lease`](#leases) object
 
 ### Endpoints
 
-A service that verifies lists, under `endpoints`, the connection variables commands get for it,
-with the values they get (in `up`'s and `restart`'s checks too): Postgres's `DATABASE_URL`,
-`PGHOST`, `PGPORT`, `PGUSER` and `PGDATABASE`; Redis's `REDIS_URL`; CockroachDB's
-`COCKROACH_URL`, `COCKROACH_HOST` and `CRDB_HTTP_PORT`; NATS's `NATS_URL`, `NATS_MONITOR_PORT`
-and `NATS_MONITORING_URL`; SpiceDB's `SPICEDB_ENDPOINT`, `SPICEDB_HTTP_PORT` and
-`SPICEDB_METRICS_PORT`; and `<NAME>_URL` and `<NAME>_PORT` of a service of your own. A project's
-`[env]` override appears only when the address names the port reserved for that variable.
+A verified service lists the connection variables commands receive under `endpoints` in
+`status`, `up` and `restart`.
+
+| Service | Connection variables |
+|---|---|
+| Postgres | `DATABASE_URL`, `PGHOST`, `PGPORT`, `PGUSER`, `PGDATABASE` |
+| Redis | `REDIS_URL` |
+| CockroachDB | `COCKROACH_URL`, `COCKROACH_HOST`, `CRDB_HTTP_PORT` |
+| Mailpit | `SMTP_URL`, `SMTP_HOST`, `SMTP_PORT` for sending mail. `MAILPIT_URL` and `MAILPIT_HTTP_PORT` for the UI and API |
+| Meilisearch | `MEILI_URL`, `MEILI_HTTP_ADDR` (`host:port`), `MEILI_PORT` |
+| NATS | `NATS_URL`, `NATS_MONITOR_PORT`, `NATS_MONITORING_URL` |
+| Qdrant | `QDRANT_URL`, `QDRANT_PORT` for HTTP and `QDRANT_GRPC_PORT` for gRPC |
+| SpiceDB | `SPICEDB_ENDPOINT`, `SPICEDB_HTTP_PORT`, `SPICEDB_METRICS_PORT` |
+| Temporal | `TEMPORAL_ADDRESS` (`host:port` for gRPC), `TEMPORAL_HTTP_URL`, `TEMPORAL_HTTP_PORT`, `TEMPORAL_UI_URL`, `TEMPORAL_UI_PORT`, `TEMPORAL_METRICS_PORT` |
+| Custom | `<NAME>_URL`, `<NAME>_PORT` |
+
+A project's `[env]` override appears only when it selects the local listener reserved for
+that variable. Stack matches `SMTP_HOST` and `SMTP_PORT` together, independently of `SMTP_URL`.
+An explicit external SMTP relay or web UI stays available when Mailpit stops. A local URL
+that selects Mailpit's port is withheld even when the port has leading zeros.
 Stack omits SpiceDB's preshared key and URL fragments and masks passwords with `***`.
 A service that fails verification lists its variables under `withheld` and has no `endpoints`.
 
-Without `--json`, `up`, `restart` and `status` print a verified service's endpoints under its
-line, the same masked values: its URLs, or every variable when it has none. A service without an
-assigned port shows `port -`. A service that does not verify shows its reason and the variables
-withheld from commands, never an address.
+Without `--json`, `up`, `restart` and `status` show each verified service's URLs and addresses
+(including `TEMPORAL_ADDRESS`), with the same masking. Services with no such variables show
+every endpoint. A service without an assigned port shows `port -`. A service that fails
+verification shows its reason and the variables withheld from commands.
 
 ### Reason codes
 
@@ -1264,6 +1281,11 @@ bytes, or the install fails naming the tool. Stack checks the size and digest of
 before it unpacks a byte, then seals the unpacked entry in its store read-only. The checksum is
 the one the upstream publishes where it publishes one (`checksum = "upstream"`); otherwise
 Stack hashes the download itself when it locks (`checksum = "computed"`).
+
+Temporal publishes `checksums.txt`. Mailpit, Meilisearch and Qdrant lack separate checksum
+files, so the first compile and `compile --update` download each listed platform's build
+to hash it. Meilisearch 1.60.1 alone totals about 1 GB for the three default platforms.
+For local-only use, `platforms = ["current"]` limits the download to this machine's build.
 
 ```toml
 # stack.toml, project only (a bundle cannot set it)

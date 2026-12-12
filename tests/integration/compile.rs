@@ -1146,7 +1146,10 @@ fn options_outside_the_allowlist_are_invalid_tool_naming_the_layer() {
 #[test]
 fn service_names_colliding_with_preset_secondary_ports_are_rejected() {
     let sb = Sandbox::new();
-    for (preset, role) in [("cockroachdb", "http"), ("nats", "monitor"), ("spicedb", "http"), ("spicedb", "metrics")] {
+    for (preset, role) in [
+        ("cockroachdb", "http"), ("mailpit", "http"), ("nats", "monitor"), ("qdrant", "grpc"),
+        ("spicedb", "http"), ("spicedb", "metrics"), ("temporal", "http"), ("temporal", "ui"), ("temporal", "metrics"),
+    ] {
         let root = sb.project(&format!(
             "[services.db]\npreset = \"{preset}\"\n[services.\"db.{role}\"]\nrun = \"true\"\n"
         ));

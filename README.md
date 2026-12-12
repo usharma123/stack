@@ -68,10 +68,10 @@ snapshots. See the [agent guide](https://github.com/usharma123/stack/blob/main/d
 ## Some notes
 
 Stack is early. Expect rough edges, and pin a version in CI. Postgres and Redis are the generally
-available service presets (the `redis` preset runs Valkey 8, a Redis-compatible server);
-CockroachDB, NATS and SpiceDB are experimental. Services listen on
-loopback without authentication: Stack keeps checkouts apart, not local users (see
-[SECURITY.md](https://github.com/usharma123/stack/blob/main/SECURITY.md)).
+available service presets (the `redis` preset runs Valkey 8, a Redis-compatible server).
+CockroachDB, Mailpit, Meilisearch, NATS, Qdrant, SpiceDB and Temporal are
+[experimental presets](https://github.com/usharma123/stack/blob/main/docs/user/bundles.md#services). Services trust local connections.
+Any local user can access them (see [SECURITY.md](https://github.com/usharma123/stack/blob/main/SECURITY.md)).
 
 Bundles are code you run: review them like any other dependency. Sessions with a `--ttl` are
 cleaned up by `stack gc` or the next `stack up`. Nothing runs in the background unless you ask:

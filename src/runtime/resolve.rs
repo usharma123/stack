@@ -342,6 +342,9 @@ enum Source {
 /// Resolves `platforms` and adds them, with their targets where there are builds, to the
 /// `listed` platforms and `targets` already pinned.
 fn complete(s: &mut Session, wanted: &Wanted, source: Source, platforms: &[String], mut listed: Vec<String>, mut targets: Vec<Target>) -> Result<Resolved, Error> {
+    if let (Some(_), Source::Catalog(recipe, release)) = (&wanted.service, &source) {
+        recipe.check_service_version(&wanted.requested, Some(&release.version)).map_err(Error::Invalid)?;
+    }
     let mut unsupported = Vec::new();
     for platform in platforms {
         let planned = match &source {

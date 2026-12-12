@@ -463,6 +463,31 @@ fn requests_outside_the_catalog_or_with_retired_selectors_are_refused() {
 }
 
 #[test]
+fn a_tool_named_mailpit_can_still_select_an_older_release_by_prefix() {
+    let mut fetch = Recorded::offline().body(
+        "https://github.com/axllent/mailpit.git/info/refs?service=git-upload-pack",
+        "003f0000000000000000000000000000000000000000 refs/tags/v1.2.3\n",
+    );
+    let url = "https://github.com/axllent/mailpit/releases/download/v1.2.3/mailpit-linux-amd64.tar.gz";
+    fetch.digest.insert(url.into(), ("a".repeat(64), 123));
+    Recipe::Mailpit.check_request("1.2").unwrap();
+    let r = resolve(&mut Session::new(&fetch), &Wanted::tool("mailpit", "1.2"), &["linux-x64".into()]).unwrap();
+    assert_eq!(r.pin.resolved, "1.2.3");
+    crate::runtime::catalog::check_pin(&r.pin).unwrap();
+
+    let repo = "https://github.com/example/mailpit";
+    let mut fetch = Recorded::offline().body(
+        &format!("{repo}.git/info/refs?service=git-upload-pack"),
+        "003f0000000000000000000000000000000000000000 refs/tags/v1.2\n",
+    );
+    fetch.digest.insert(format!("{repo}/releases/download/v1.2/tool.tar.gz"), ("b".repeat(64), 123));
+    let artifact = ArtifactSpec { github: Some("example/mailpit".into()), asset: Some("tool.tar.gz".into()), ..Default::default() };
+    let r = resolve(&mut Session::new(&fetch), &Wanted::artifact("mailpit", "1.2", artifact), &["linux-x64".into()]).unwrap();
+    assert_eq!(r.pin.resolved, "1.2");
+    crate::runtime::catalog::check_pin(&r.pin).unwrap();
+}
+
+#[test]
 fn a_generic_artifact_resolves_through_the_same_path() {
     let spec = ArtifactSpec {
         github: Some("axllent/mailpit".into()),
@@ -516,8 +541,8 @@ fn a_generic_artifact_resolves_through_the_same_path() {
 }
 
 /// Resolves every catalog entry against the real network on the default platforms. Run by hand
-/// (`cargo test --lib -- --ignored live_resolve`): it downloads what has no published checksum
-/// (pnpm, fnox's skills), a few hundred MiB.
+/// (`cargo test --lib -- --ignored live_resolve`). Hashing the downloads without a checksum
+/// file transfers over a gigabyte, mostly Meilisearch.
 #[test]
 #[ignore = "reaches the network"]
 fn live_resolve_every_catalog_entry() {
