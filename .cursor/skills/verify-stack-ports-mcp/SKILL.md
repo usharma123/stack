@@ -52,11 +52,11 @@ The Rust regressions exercise both the overlap of unchanged reads and a pair of 
 | Model action | Rust |
 |---|---|
 | `SendCall`, `SendBatch`, `SendCancel`, `Close` with `Room` | the client writing a line; `read_frames` takes `Credit` (at most `MAX_PENDING_FRAMES` lines read and not handled) before reading each, then `Event::End` after the last |
-| `HandleLine` (call) | `Server::line` → `message` → `request("tools/call")`: refused with `BUSY` (-32000, retryable) when `waiting.len() + deferred.len() >= MAX_WAITING`, else `accept` (checkout fixed now: `project_key`) and `admit` |
+| `HandleLine` (call) | `Server::line` → `message` → `request("tools/call")`: refused with `BUSY` (-32000, retryable) when `waiting.len() + deferred.len() >= MAX_WAITING`, else `accept` → `resolve_call` fixes the checkout in `Waiting.target`, then `admit` uses its root |
 | `HandleLine` (batch) | `Server::batch`: a `Batch` owing one hold, then each item `expect`ed and dispatched in order (`ping` answered at once), then the hold released (`skip`); sent once nothing is owed and a response is in (`Batch::add`) |
 | `HandleLine` (cancel) | `notifications/cancelled` → `Server::cancel`: an in-flight call's `Cancel` fires; a waiting one is removed and `skip`ped |
 | `Admit` / `Scan` | `Server::admit`: once `stopping()`, `drop_waiting`; else oldest first while `running < MAX_RUNNING`, passing over a call whose checkout is `busy` (it keeps its place); `start` gives a worker (`running += 1`, `busy.insert`) |
-| `Admission(i)` | the worker's admission point in `start`: the tool runs only if `!cancel.is_cancelled() && !signalled()`; else no response, the batch owed nothing, `Ended` sends `Done` |
+| `Admission(i)` | the worker in `start` passes the accepted target to `call_at` only if `!cancel.is_cancelled() && !signalled()`; else no response, the batch owed nothing, `Ended` sends `Done` |
 | `ToolEnd(i)` | the tool returns: `reply.ok`, or `reply.skip` when its `Cancel` fired (if the discarded result reports an unconfirmed session cleanup, first attempting one bounded best-effort stderr warning, unless deferred shutdown owns that report; nothing goes to the client); `Ended` sends `Done` |
 | `Done(i)` | `Event::Done` → `Server::done` (`running -= 1`, `busy.remove`) → `admit`; also in `finish` |
 | `HandleEnd` | `Event::End` → the loop breaks → `finish`: while `running > 0`, handle `Done` (admitting waiting calls as workers free) |
@@ -131,6 +131,10 @@ Each registry plan starts with an empty set of present checkouts. After observin
 a path, the plan keeps all its reservations for that pass. It never shares evidence
 of absence between records. The exclusive retry starts over. A checkout deleted
 after the observation can keep its ports until the next pass, as before.
+
+The checkout in a model call is fixed at acceptance. The queue and worker now use
+the same discovery result. A Rust test retargets a symlink after acceptance and
+before admission. The model does not describe filesystem changes within a checkout.
 
 ## Reading a result
 

@@ -312,18 +312,20 @@ if the wrapper exits promptly on the first signal (while leaving processes that 
 returned result (the command ended after the signal) carries `data.cleanup`, while a captured
 command that fails after it started (`timed_out`, or `exec_failed` after spawn) carries it in
 `error.details[0].cleanup`; plain CLI writes it to stderr best effort.
-Untimed plain no-TTY runs forward to and clean
-up their original process group. With `--json` the result is still printed (`exit_code: null`
-and `signal` for a command the signal ended). When only user commands are running and the MCP
-output transport stays writable, `stack mcp` does the same, answers those calls, starts nothing
-more, and exits `128 + signal`; if a non-passing provider command (such as `stack_doctor`)
-overlaps a running user command when the signal arrives, Stack closes new admissions, defers its
-default termination for a cooperative retirement wait (bounded at 17 seconds from when the
-dispatcher claims shutdown, including a bounded best-effort stderr flush for any unconfirmed
-cleanup reports that is skipped if its writer thread cannot start, or a generic unconfirmed-cleanup
-warning if the process registry cannot be snapshotted before the cutoff), and terminates with that
-signal — or exits `128 + signal` without a stdio flush if raising the default signal returns (for
-example as Linux PID 1) — without waiting to emit MCP replies. MCP `notifications/cancelled`
+Untimed plain runs without a terminal forward the signal to the original process group
+and clean it up. With `--json`, Stack still prints the result (`exit_code: null` and
+`signal` when a signal ended the command).
+
+If only user commands are active and MCP output stays writable, `stack mcp` answers those
+calls, starts no more and exits with `128 + signal`. If a Stack helper such as a Git check
+in `stack_doctor` is also running, the server stops admitting calls and waits up to 17
+seconds from shutdown dispatch for user commands to clean up. That budget includes a
+best-effort stderr warning about unconfirmed cleanup. Stack skips the warning if it cannot
+start the writer and uses a generic warning if the process registry is unavailable. It then
+terminates with the signal without waiting for MCP replies. If raising the signal returns
+(for example, as Linux PID 1), it exits with `128 + signal` without flushing stdio.
+
+MCP `notifications/cancelled`
 sweeps the command's session when received before the retirement decision closes, has no JSON-RPC
 response, and attempts a bounded best-effort stderr warning if cleanup was unconfirmed and
 deferred signal shutdown did not take ownership of that command's report (at most one
@@ -345,22 +347,20 @@ try again.
 
 The server reads requests while a call runs, so `ping`, `tools/list` and calls on other
 checkouts are answered meanwhile. Calls on the same checkout run one at a time, in the order
-they arrived. At most 16 calls run at once; others wait their turn without holding a thread, and
-once 256 calls are waiting a new `tools/call` is refused at once with JSON-RPC error `-32000`
-(`data.retryable: true`): retry it once some finish. When the client closes the server's input,
-every call it already accepted still runs and is answered before the server exits. When only user
-commands are named and the transport stays writable, a signal that ends the server (one passed on
-to a call's command) lets the calls running finish and be answered before exiting `128 + signal`;
-calls still waiting then never start and are not answered,
-and a batch they were in still gets its other responses. If a non-passing provider command
-overlaps a running user command when the signal arrives, deferred shutdown sweeps active user
-commands and can terminate the transport before replies are written (see
-[Timeouts](#timeouts)). A call counts as running once its tool is about to be called and
-no such signal has been seen: one given a thread just before the signal is dropped the same way. One message (or batch) is one line of at most 4 MiB: a longer
-line is skipped unread and answered with JSON-RPC error `-32600` (`id: null`,
-`data.limit`), and the session goes on as before. At most 16 lines read wait to be handled;
-past that the server stops reading until it catches up, so a client writing faster than that
-blocks rather than growing the server.
+they arrived. The server resolves `dir` when it queues the call. Changing a symlink in `dir`
+after that leaves the call assigned to the original checkout path.
+
+Up to 16 calls run at once. Another 256 can wait without holding a thread. When the queue
+fills, new calls get JSON-RPC error `-32000` (`data.retryable: true`). Retry once some finish.
+
+When the client closes input, the server finishes and answers accepted calls before exiting.
+A shutdown signal drops calls that are still waiting, including a worker that sees the signal
+before invoking its tool. A batch still gets its other responses. See [Timeouts](#timeouts)
+for running calls and the limits on replies during shutdown.
+
+Each message or batch fits on one line of up to 4 MiB. A longer line gets JSON-RPC error
+`-32600` (`id: null`, `data.limit`) and the session continues. The server pauses reading
+when 16 lines are waiting to be handled, so a faster writer may block.
 
 - **Cancelling.** `notifications/cancelled` for a running call stops it the way its timeout
   would: its commands are killed with their process groups (and session for `stack_exec` /

@@ -12,6 +12,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 mod server;
@@ -22,7 +23,14 @@ const DEFAULT_EXEC_TIMEOUT: u64 = 600;
 
 /// What the server tells a client about using its tools, once, at initialization. The
 /// envelope's meaning lives here and in `stack://guide`, not in every tool's `outputSchema`.
-const INSTRUCTIONS: &str = "Pass `dir`, the absolute path of the checkout you work in, to every tool (it may be omitted only when this client exposes exactly one root; the server's own working directory is never used). A `dir` below the checkout also works: the nearest stack.toml at or above it, up to the Git worktree root, is used, and every result names that checkout as `project`; stack_init alone writes stack.toml in exactly `dir`. Use stack_up before work that needs services, stack_run for the project's tasks (such as tests) and stack_exec for other commands (unverified service endpoints are withheld), stack_restart after editing code a running service loaded, stack_status to diagnose, and stack_down when finished. On stack_status, stack_logs and stack_down, `project: true`, `labels` or `all: true` act across multiple checkouts (e.g. every worktree of dir's repository, not just dir). Nothing reloads services for you: a service's `watch` list only makes stack_status, stack_exec and stack_run report changed files, and stack_up leaves a running service with unchanged configuration as it is, so call stack_restart after such edits (changed: true restarts just the services whose watched files changed). Every result is the `--json` envelope: `ok` says whether Stack did what was asked; `passed` is also false when stack_exec or stack_run exited non-zero and when stack_status finds a started checkout unhealthy; on failure `error` carries `code`, `message`, `hint`, `retryable` (whether the same call can succeed unchanged), `next` (the operations that fix it) and `details`. Tools in this stack may ship agent skills; `stack_inspect` lists them under `skills` and `stack_skill` returns one. The resource stack://guide is the full agent guide.";
+const INSTRUCTIONS: &str = "Pass the absolute checkout path as `dir`. Omit it only for a single client root or a machine-wide call. \
+    Stack searches upward for stack.toml up to the Git worktree root. Check `project` in the result. \
+    Use stack_up for services, stack_run for tasks, stack_exec for other commands, stack_status to diagnose and stack_down to finish. \
+    Unverified service endpoints are withheld. A `watch` list only makes stack_status, stack_exec and stack_run report changed files. \
+    Nothing reloads automatically. Use stack_restart with `changed: true` to restart affected services. \
+    Use `project: true` or `labels` on stack_status, stack_logs and stack_down to select multiple checkouts. \
+    Results match --json. Check `ok` for tool success and `passed` for command exit or service health. \
+    Errors include `code`, `message`, `hint`, `retryable` (can retry unchanged), `next` (fixes) and `details`. See stack://guide.";
 
 /// Which tools a server offers: `full` (every tool, the default) or `core`, the daily loop
 /// only, for clients that pay for every tool definition in their context.
@@ -41,15 +49,12 @@ impl Profile {
         self == Profile::Full || CORE.contains(&tool)
     }
 
-    /// [`INSTRUCTIONS`], and under `core` which tools are left out.
     fn instructions(self) -> String {
-        match self {
-            Profile::Full => INSTRUCTIONS.to_string(),
-            Profile::Core => format!(
-                "{INSTRUCTIONS} This server runs `--profile core` and offers only {}; the other tools need the default `stack mcp --profile full`.",
-                CORE.join(", ")
-            ),
-        }
+        let extra = match self {
+            Profile::Full => "stack_init writes stack.toml in exactly `dir`. Tools can ship agent skills. Find them under `skills` in `stack_inspect` and read one with `stack_skill`.",
+            Profile::Core => "This server uses `--profile core`. Use `stack mcp --profile full` for setup and maintenance tools.",
+        };
+        format!("{INSTRUCTIONS} {extra}")
     }
 }
 
@@ -194,22 +199,20 @@ const REQUIRES: &[(&str, &str, &str)] = &[("stack_exec", "ttl", "up"), ("stack_r
 
 /// Check a call's arguments against the tool's advertised `inputSchema` before anything else
 /// happens: no project is opened, no provider asked, nothing written. Unknown names, wrong
-/// types and out-of-range numbers are `usage` errors; an argument given as `null` counts as
-/// omitted. Returns the arguments as an object (`{}` when the call gave none).
-fn validate(name: &str, args: &Value) -> Result<serde_json::Map<String, Value>> {
-    let tools = tools();
-    let Some(tool) = tools.as_array().into_iter().flatten().find(|t| t["name"] == name) else {
+/// types and out-of-range numbers are `usage` errors. Null counts as omitted.
+fn validate(name: &str, args: &Value) -> Result<()> {
+    let Some(tool) = definition(name) else {
         return Err(StackError::new("unknown_tool", format!("no tool named '{name}'")));
     };
     let schema = &tool["inputSchema"];
     let usage = |message: String| StackError::new("usage", format!("{name}: {message}"));
     let args = match args {
-        Value::Null => serde_json::Map::new(),
-        Value::Object(map) => map.clone(),
+        Value::Null => &serde_json::Map::new(),
+        Value::Object(map) => map,
         other => return Err(usage(format!("arguments must be an object, not {other}"))),
     };
     let properties = schema["properties"].as_object().expect("tool schemas list their properties");
-    for (key, value) in &args {
+    for (key, value) in args {
         let Some(property) = properties.get(key) else {
             let known: Vec<&str> = properties.keys().map(String::as_str).collect();
             let hint = match closest(key, &known) {
@@ -265,7 +268,7 @@ fn validate(name: &str, args: &Value) -> Result<serde_json::Map<String, Value>> 
             return Err(usage(format!("`{a}` needs `{b}: true`")));
         }
     }
-    Ok(args)
+    Ok(())
 }
 
 /// Why `value` does not fit `property` (one schema of a tool's `properties`), if it does not.
@@ -381,24 +384,23 @@ fn output_schema() -> Value {
     })
 }
 
-/// Every tool, each with its `inputSchema` and the [`output_schema`] its results follow.
-fn tools() -> Value {
-    tools_for(Profile::Full)
+// Validation and tools/list use the same immutable schemas. Only clients listing
+// the full profile need an output schema attached to each tool.
+static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(tool_definitions);
+
+fn definition(name: &str) -> Option<&'static Value> {
+    TOOLS.iter().find(|t| t["name"] == name)
 }
 
-/// The tools `profile` offers, as `tools/list` lists them. `core` leaves out the
-/// [`output_schema`], which would be most of its size: its results are the same envelope.
 fn tools_for(profile: Profile) -> Value {
-    let mut tools = tool_definitions();
-    if let Some(all) = tools.as_array_mut() {
-        all.retain(|t| profile.offers(t["name"].as_str().unwrap_or_default()));
-        if profile == Profile::Full {
-            for tool in all {
-                tool["outputSchema"] = output_schema();
-            }
+    let mut tools: Vec<_> = TOOLS.iter().filter(|t| profile.offers(t["name"].as_str().unwrap())).cloned().collect();
+    if profile == Profile::Full {
+        let schema = output_schema();
+        for tool in &mut tools {
+            tool["outputSchema"] = schema.clone();
         }
     }
-    tools
+    Value::Array(tools)
 }
 
 /// A tool's `title` and behaviour hints, as MCP clients show and use them. `destructive` only
@@ -426,7 +428,7 @@ fn prepare_schemas(props: &mut Value) {
     props["ttl"] = json!({ "type": "string", "description": "With up: its lease, e.g. \"30m\"" });
 }
 
-fn tool_definitions() -> Value {
+fn tool_definitions() -> Vec<Value> {
     let mut exec = json!({
         "command": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "argv (no shell); use [\"sh\",\"-c\",...] for shell" },
         "require": { "type": "array", "items": { "type": "string" }, "description": "Required services" },
@@ -444,7 +446,7 @@ fn tool_definitions() -> Value {
         "timeout": duration_schema("Duration")
     });
     prepare_schemas(&mut run);
-    json!([
+    vec![
         tool("stack_inspect", annotations("Inspect stack", true, None, true, false),
             "Show tools, env, services, tasks, ports and `skills`. Use it to inspect a checkout.",
             schema(json!({ "all_skills": { "type": "boolean", "description": "Accepted and ignored since 0.2.0; removed in 0.3.0" } }), &[])),
@@ -562,12 +564,12 @@ fn tool_definitions() -> Value {
                 "to": { "type": "string" }
             }), &["from", "to"], "Base for relative from/to")),
         tool("stack_doctor", annotations("Check setup", true, None, true, false),
-            "Check providers and project compile. Use it on setup errors.",
+            "Check project settings, tools and storage. Use it to diagnose setup failures.",
             schema(json!({}), &[])),
         tool("stack_errors", annotations("List error codes", true, None, true, false),
             "List error codes and fixes. Use it to inspect a code.",
             dir_schema(json!({}), &[], REPORTED_DIR)),
-    ])
+    ]
 }
 
 /// Run one `tools/call` with every tool offered. `roots` are the client's MCP roots: `None`
@@ -577,20 +579,33 @@ fn call(params: &Value, roots: Option<&[PathBuf]>) -> Value {
     call_in(Profile::Full, Policy::default(), params, roots)
 }
 
-/// Run one `tools/call` on a server offering `profile`'s tools under `policy`.
+#[cfg(test)]
 fn call_in(profile: Profile, policy: Policy, params: &Value, roots: Option<&[PathBuf]>) -> Value {
+    call_at(profile, params, resolve_call(profile, policy, params, roots))
+}
+
+type Target = Result<Option<Discovery>>;
+
+/// Resolve once, before the call joins its checkout's queue. A bad call keeps
+/// its error and can be answered without waiting for a checkout.
+fn resolve_call(profile: Profile, policy: Policy, params: &Value, roots: Option<&[PathBuf]>) -> Target {
+    let name = params["name"].as_str().unwrap_or_default();
+    let args = &params["arguments"];
+    offered(profile, name)?;
+    validate(name, args)?;
+    permitted(policy, name, args)?;
+    locate(name, args, roots)
+}
+
+fn call_at(profile: Profile, params: &Value, target: Target) -> Value {
     let name = params["name"].as_str().unwrap_or_default();
     let mut call = crate::contract::Call::new(name.strip_prefix("stack_").unwrap_or(name));
     let mut resolved = None;
-    let outcome = offered(profile, name)
-        .and_then(|()| validate(name, &params["arguments"]))
-        .and_then(|args| {
-            let args = Value::Object(args);
-            permitted(policy, name, &args)?;
-            let found = locate(name, &args, roots)?;
+    let outcome = target
+        .and_then(|found| {
             resolved = found.as_ref().map(|d| d.root.clone());
-            let here = found.as_ref().map(|d| d.from.clone()).filter(|from| Some(from) != resolved.as_ref());
-            dispatch(name, &args, &ctx(resolved.as_deref()), here).map_err(|e| match &found {
+            let here = found.as_ref().filter(|d| d.from != d.root).map(|d| d.from.clone());
+            dispatch(name, &params["arguments"], &ctx(resolved.as_deref()), here).map_err(|e| match &found {
                 Some(d) => explain(profile, d, e),
                 None => e,
             })
@@ -622,7 +637,7 @@ fn call_in(profile: Profile, policy: Policy, params: &Value, roots: Option<&[Pat
 /// A tool `profile` leaves out is unknown to this server, with a hint saying where it is.
 fn offered(profile: Profile, name: &str) -> Result<()> {
     // A name no profile has is left to `validate`, which names it unknown as a full server does.
-    if profile.offers(name) || !tools().as_array().into_iter().flatten().any(|t| t["name"] == name) {
+    if profile.offers(name) || definition(name).is_none() {
         return Ok(());
     }
     Err(StackError::new("unknown_tool", format!("no tool named '{name}' in this server's --profile core"))
@@ -643,7 +658,7 @@ fn explain(profile: Profile, found: &Discovery, mut e: StackError) -> StackError
     e
 }
 
-/// The checkout a call acts on: see [`locate`].
+#[cfg(test)]
 fn project(name: &str, args: &Value, roots: Option<&[PathBuf]>) -> Result<Option<PathBuf>> {
     Ok(locate(name, args, roots)?.map(|d| d.root))
 }
@@ -700,18 +715,8 @@ fn locate(name: &str, args: &Value, roots: Option<&[PathBuf]>) -> Result<Option<
 /// tools or arguments that fail validation need nothing; the call reports them immediately.
 fn needs_roots(profile: Profile, params: &Value) -> bool {
     let name = params["name"].as_str().unwrap_or_default();
-    if !profile.offers(name) {
-        return false;
-    }
-    validate(name, &params["arguments"]).is_ok_and(|args| args.get("dir").is_none_or(Value::is_null) && !machine_wide(name, &Value::Object(args)))
-}
-
-/// The checkout a call will act on, for running calls on one checkout one at a time; `None`
-/// when it acts on none or will fail before acting.
-fn project_key(params: &Value, roots: Option<&[PathBuf]>) -> Option<PathBuf> {
-    let name = params["name"].as_str().unwrap_or_default();
-    let args = Value::Object(validate(name, &params["arguments"]).ok()?);
-    project(name, &args, roots).ok().flatten()
+    let args = &params["arguments"];
+    profile.offers(name) && args["dir"].is_null() && !machine_wide(name, args) && validate(name, args).is_ok()
 }
 
 fn ctx(project: Option<&Path>) -> Ctx {
@@ -1081,7 +1086,7 @@ mod tests {
 
     #[test]
     fn every_tool_advertises_the_envelope_its_results_follow() {
-        for tool in tools().as_array().unwrap() {
+        for tool in tools_for(Profile::Full).as_array().unwrap() {
             assert_eq!(tool["outputSchema"], output_schema(), "{}", tool["name"]);
         }
         // An error result and a success result both fit it.
@@ -1111,7 +1116,7 @@ mod tests {
                 other => panic!("unchecked property type {other:?}: {property}"),
             }
         }
-        for tool in tools().as_array().unwrap() {
+        for tool in tools_for(Profile::Full).as_array().unwrap() {
             let schema = &tool["inputSchema"];
             assert_eq!(schema["additionalProperties"], false, "{tool}");
             schema["properties"].as_object().unwrap().values().for_each(walk);
@@ -1125,7 +1130,7 @@ mod tests {
             assert_eq!(e.code, "usage", "{args}");
             assert!(e.message.contains("arguments must be an object"), "{}", e.message);
         }
-        assert!(validate("stack_status", &Value::Null).unwrap().is_empty(), "no arguments is none");
+        validate("stack_status", &Value::Null).unwrap();
         let e = validate("stack_status", &json!({ "dir": 5 })).unwrap_err();
         assert!(e.message.contains("`dir` must be a string"), "{}", e.message);
         // An unknown tool is named as such, whatever its arguments, before any directory is read.
@@ -1178,7 +1183,7 @@ mod tests {
         let called = call(&json!({ "name": "stack_inspect", "arguments": { "dir": dir.path() } }), None);
         assert_eq!(called["structuredContent"]["project"], json!(root), "{called}");
         // `dir` is optional in the schema (roots may supply it) but never defaults to the cwd.
-        for tool in tools().as_array().unwrap() {
+        for tool in tools_for(Profile::Full).as_array().unwrap() {
             let dir = tool["inputSchema"]["properties"]["dir"]["description"].as_str().unwrap();
             assert!(!dir.contains("cwd") && !dir.contains("default"), "{}: {dir}", tool["name"]);
         }
@@ -1222,7 +1227,7 @@ mod tests {
 
     #[test]
     fn every_tool_says_what_it_does_and_how_it_behaves() {
-        for tool in tools().as_array().unwrap() {
+        for tool in tools_for(Profile::Full).as_array().unwrap() {
             let name = tool["name"].as_str().unwrap();
             let description = tool["description"].as_str().unwrap();
             assert!(description.len() < 400, "{name}: description is {} bytes", description.len());
@@ -1242,7 +1247,7 @@ mod tests {
                 assert!(property["description"].as_str().map_or(0, str::len) <= 80, "{name}.{key}: one short line");
             }
         }
-        let annotation = |name: &str, hint: &str| tools().as_array().unwrap().iter().find(|t| t["name"] == name).unwrap()["annotations"][hint].clone();
+        let annotation = |name: &str, hint: &str| tools_for(Profile::Full).as_array().unwrap().iter().find(|t| t["name"] == name).unwrap()["annotations"][hint].clone();
         for name in ["stack_inspect", "stack_status", "stack_logs", "stack_skill", "stack_doctor", "stack_ps", "stack_env"] {
             assert_eq!(annotation(name, "readOnlyHint"), true, "{name}");
         }
@@ -1324,7 +1329,7 @@ mod tests {
 
     #[test]
     fn up_and_restart_advertise_their_timeout() {
-        let tools = tools();
+        let tools = tools_for(Profile::Full);
         for name in ["stack_up", "stack_restart"] {
             let tool = tools.as_array().unwrap().iter().find(|t| t["name"] == name).unwrap();
             assert_eq!(tool["inputSchema"]["properties"]["timeout_secs"]["minimum"], 1, "{tool}");
@@ -1448,7 +1453,7 @@ mod tests {
     #[test]
     fn watching_is_described_as_reporting_never_as_reloading() {
         assert!(INSTRUCTIONS.contains("only makes stack_status, stack_exec and stack_run report changed files"), "{INSTRUCTIONS}");
-        let tools = tools();
+        let tools = tools_for(Profile::Full);
         let description = |name: &str| {
             tools.as_array().unwrap().iter().find(|t| t["name"] == name).unwrap()["description"].as_str().unwrap().to_string()
         };
@@ -1461,7 +1466,7 @@ mod tests {
     /// writes of a compile still happen, and the arguments kept for compatibility do nothing.
     #[test]
     fn arguments_describe_what_they_do_now() {
-        let tools = tools();
+        let tools = tools_for(Profile::Full);
         let property = |tool: &str, key: &str| {
             tools.as_array().unwrap().iter().find(|t| t["name"] == tool).unwrap()["inputSchema"]["properties"][key]["description"].as_str().unwrap().to_string()
         };

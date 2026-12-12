@@ -1,6 +1,10 @@
 use super::*;
 use std::io::Read;
 
+fn call(params: &Value, target: Target) -> Value {
+    call_at(Profile::Full, params, target)
+}
+
 /// Input fed line by line from a test, ending when the sender is dropped.
 struct Feed {
     lines: mpsc::Receiver<String>,
@@ -58,7 +62,7 @@ impl Session {
         let (input, lines) = mpsc::channel();
         let (messages, output) = mpsc::channel();
         let feed = std::io::BufReader::new(Feed { lines, pending: Vec::new() });
-        let server = std::thread::spawn(move || serve_with(feed, Sink { buffer: Vec::new(), messages }, caller, profile));
+        let server = std::thread::spawn(move || serve_with(feed, Sink { buffer: Vec::new(), messages }, caller, profile, Policy::default()));
         Session { input: Some(input), output, server: Some(server) }
     }
 
@@ -101,7 +105,7 @@ fn initialize(version: &str, capabilities: Value) -> Value {
 
 /// A caller that sleeps for `ms` (beside the arguments), or until cancelled, recording when it ran.
 fn sleeper(log: Arc<Mutex<Vec<(String, Instant, Instant)>>>) -> Caller {
-    Arc::new(move |params: &Value, _: Option<&[PathBuf]>| {
+    Arc::new(move |params: &Value, _: Target| {
         let start = Instant::now();
         // Outside `arguments`, which are checked against the tool's schema.
         let ms = params["ms"].as_u64().unwrap_or(0);
@@ -231,7 +235,7 @@ fn calls_on_one_checkout_take_turns_and_others_run_alongside() {
 fn a_cancelled_call_stops_its_command_and_gets_no_response() {
     // The caller runs a command that would sleep for a minute, through the same deadline
     // machinery the lifecycle uses.
-    let caller: Caller = Arc::new(|_: &Value, _: Option<&[PathBuf]>| {
+    let caller: Caller = Arc::new(|_: &Value, _: Target| {
         let start = Instant::now();
         let ran = crate::process::output(std::process::Command::new("sleep").arg("60"));
         json!({ "elapsed_ms": start.elapsed().as_millis() as u64, "success": ran.is_ok_and(|o| o.status.success()) })
@@ -259,7 +263,7 @@ fn a_cancelled_call_with_unconfirmed_cleanup_warns_without_replying() {
     let warnings_sink = Arc::clone(&warnings);
     let (entered_tx, entered_rx) = mpsc::channel();
     let entered_tx = Mutex::new(entered_tx);
-    let caller: Caller = Arc::new(move |params: &Value, _: Option<&[PathBuf]>| {
+    let caller: Caller = Arc::new(move |params: &Value, _: Target| {
         let mode = params["arguments"]["mode"].as_str().unwrap_or("unverifiable");
         let _ = entered_tx.lock().unwrap().send(mode.to_string());
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -317,7 +321,7 @@ fn a_cancelled_call_with_unconfirmed_cleanup_warns_without_replying() {
             Ok(())
         }
     }
-    let mut server = Server::new(Arc::new(Out(Mutex::new(Box::new(SharedBuf(Arc::clone(&written)))))), caller, events, Profile::Full);
+    let mut server = Server::new(Arc::new(Out(Mutex::new(Box::new(SharedBuf(Arc::clone(&written)))))), caller, events, Profile::Full, Policy::default());
     server.on_cancelled_warning = Some(Arc::new(move |line: &str| {
         warnings_sink.lock().unwrap().push(line.to_string());
     }));
@@ -460,7 +464,7 @@ fn cancelled_call_later_shutdown_child() {
     let shutdown_claimed_rx = Mutex::new(shutdown_claimed_rx);
 
     let command_args = [launched.clone(), hold.clone(), ended.clone()];
-    let caller: Caller = Arc::new(move |_params: &Value, _: Option<&[PathBuf]>| {
+    let caller: Caller = Arc::new(move |_params: &Value, _: Target| {
         // Run a real command under this call's cancellation scope, so it retires and is
         // forgotten via `forget_settled` before any signal arrives. The process that names
         // itself leader is the one that then waits, which is when the test cancels it,
@@ -533,7 +537,7 @@ fn cancelled_call_later_shutdown_child() {
             Ok(())
         }
     }
-    let mut server = Server::new(Arc::new(Out(Mutex::new(Box::new(SharedBuf(Arc::clone(&written)))))), caller, events, Profile::Full);
+    let mut server = Server::new(Arc::new(Out(Mutex::new(Box::new(SharedBuf(Arc::clone(&written)))))), caller, events, Profile::Full, Policy::default());
     let warnings_path = warnings_file.clone();
     server.on_cancelled_warning = Some(Arc::new(move |line: &str| {
         let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&warnings_path).unwrap();
@@ -618,6 +622,40 @@ fn cancelled_call_later_shutdown_child() {
     crate::process::wait_for_deferred_shutdown();
 }
 
+#[cfg(unix)]
+#[test]
+fn a_queued_call_stays_with_the_checkout_it_waited_for_when_an_alias_moves() {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (first, second, alias) = (root.join("first"), root.join("second"), root.join("current"));
+    for dir in [&first, &second] {
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::write(dir.join("stack.toml"), "").unwrap();
+    }
+    symlink(&first, &alias).unwrap();
+
+    let gate = Arc::new(Gate::default());
+    let wait = gate.caller();
+    let session = Session::start(Arc::new(move |params, target| {
+        if params["name"] == "stack_status" { wait(params, target) } else { call(params, target) }
+    }));
+    session.send(tool_call(1, "stack_status", json!({"dir": first})));
+    gate.running(1);
+    session.send(tool_call(2, "stack_inspect", json!({"dir": alias})));
+    // Ping bypasses the waiting queue and confirms the loop accepted the inspect.
+    session.send(json!({"jsonrpc":"2.0", "id":3, "method":"ping"}));
+    let ping = session.recv();
+    std::fs::remove_file(&alias).unwrap();
+    symlink(&second, &alias).unwrap();
+    gate.open();
+    assert_eq!(ping["id"], 3, "{ping}");
+    let responses = session.close();
+    let reply = responses.iter().find(|r| r["id"] == 2).unwrap();
+    assert_eq!(reply["result"]["structuredContent"]["ok"], true, "{reply}");
+    assert_eq!(reply["result"]["structuredContent"]["project"], json!(first));
+}
+
 #[test]
 fn a_call_cancelled_while_waiting_its_turn_never_runs() {
     let dir = tempfile::tempdir().unwrap();
@@ -643,7 +681,7 @@ struct Gate {
 impl Gate {
     fn caller(self: &Arc<Self>) -> Caller {
         let gate = Arc::clone(self);
-        Arc::new(move |params: &Value, _: Option<&[PathBuf]>| {
+        Arc::new(move |params: &Value, _: Target| {
             let mut state = gate.state.lock().unwrap();
             state.1 += 1;
             state.2 = state.2.max(state.1);
@@ -689,7 +727,7 @@ fn calls_past_the_worker_bound_wait_without_a_thread_and_past_the_waiting_bound_
     let (events, received) = mpsc::channel();
     let (messages, output) = mpsc::channel();
     let out = Arc::new(Out(Mutex::new(Box::new(Sink { buffer: Vec::new(), messages }))));
-    let mut server = Server::new(out, gate.caller(), events, Profile::Full);
+    let mut server = Server::new(out, gate.caller(), events, Profile::Full, Policy::default());
     let total = (MAX_RUNNING + MAX_WAITING + 1) as u64;
     for id in 1..=total {
         server.line(&anywhere(id));
@@ -721,7 +759,7 @@ fn signalled_server(caller: Caller) -> (Server, mpsc::Receiver<Event>, mpsc::Rec
     let (events, received) = mpsc::channel();
     let (messages, output) = mpsc::channel();
     let out = Arc::new(Out(Mutex::new(Box::new(Sink { buffer: Vec::new(), messages }))));
-    let mut server = Server::new(out, caller, events, Profile::Full);
+    let mut server = Server::new(out, caller, events, Profile::Full, Policy::default());
     let signal = Arc::new(std::sync::atomic::AtomicBool::new(false));
     server.signalled = {
         let signal = Arc::clone(&signal);
@@ -921,7 +959,7 @@ fn input_that_ends_at_once_or_mid_line_still_has_every_accepted_call_answered() 
     let (messages, output) = mpsc::channel();
     let server = {
         let caller = gate.caller();
-        std::thread::spawn(move || serve_signalled(std::io::Cursor::new(input.into_bytes()), Sink { buffer: Vec::new(), messages }, caller, Profile::Full, Arc::new(|| false)))
+        std::thread::spawn(move || serve_signalled(std::io::Cursor::new(input.into_bytes()), Sink { buffer: Vec::new(), messages }, caller, Profile::Full, Policy::default(), Arc::new(|| false)))
     };
     gate.running(MAX_RUNNING);
     gate.open();
@@ -932,7 +970,7 @@ fn input_that_ends_at_once_or_mid_line_still_has_every_accepted_call_answered() 
     assert_eq!(gate.counts(), (MAX_RUNNING, total as usize));
     // A line past the bound that input ends in is refused as well.
     let (messages, output) = mpsc::channel();
-    serve_signalled(std::io::Cursor::new("y".repeat(MAX_FRAME + 1).into_bytes()), Sink { buffer: Vec::new(), messages }, Arc::new(call), Profile::Full, Arc::new(|| false)).unwrap();
+    serve_signalled(std::io::Cursor::new("y".repeat(MAX_FRAME + 1).into_bytes()), Sink { buffer: Vec::new(), messages }, Arc::new(call), Profile::Full, Policy::default(), Arc::new(|| false)).unwrap();
     assert_eq!(output.try_iter().map(|m| m["error"]["code"].clone()).collect::<Vec<_>>(), [json!(-32600)]);
 }
 
@@ -972,15 +1010,15 @@ fn a_batch_across_checkouts_with_a_cancelled_waiting_call_is_answered_once_in_or
     let order: Arc<Mutex<Vec<u64>>> = Arc::default();
     let caller: Caller = {
         let (inner, order) = (gate.caller(), Arc::clone(&order));
-        Arc::new(move |params: &Value, roots: Option<&[PathBuf]>| {
+        Arc::new(move |params: &Value, target| {
             order.lock().unwrap().push(params["n"].as_u64().unwrap_or(0));
-            inner(params, roots)
+            inner(params, target)
         })
     };
     let (events, received) = mpsc::channel();
     let (messages, output) = mpsc::channel();
     let out = Arc::new(Out(Mutex::new(Box::new(Sink { buffer: Vec::new(), messages }))));
-    let mut server = Server::new(out, caller, events, Profile::Full);
+    let mut server = Server::new(out, caller, events, Profile::Full, Policy::default());
     server.line(&initialize(BATCH_VERSION, json!({})).to_string());
     assert_eq!(output.recv().unwrap()["id"], 0);
     // A call on a checkout, tagged beside its arguments (outside the tool's schema) so the
@@ -993,7 +1031,7 @@ fn a_batch_across_checkouts_with_a_cancelled_waiting_call_is_answered_once_in_or
     gate.running(3);
     // Work-conserving: a worker is free, and every waiting call waits for its own checkout.
     assert_eq!((server.running, server.waiting.len()), (3, 3));
-    assert!(server.running < MAX_RUNNING && server.waiting.iter().all(|w| w.project.as_ref().is_some_and(|p| server.busy.contains(p))));
+    assert!(server.running < MAX_RUNNING && server.waiting.iter().all(|w| w.project().is_some_and(|p| server.busy.contains(p))));
     server.line(&json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": 4 } }).to_string());
     assert_eq!(server.waiting.iter().map(|w| w.message["id"].as_u64().unwrap()).collect::<Vec<_>>(), [3, 5]);
     assert!(output.try_recv().is_err(), "nothing answered while every call is held");
@@ -1036,7 +1074,7 @@ fn a_busy_checkout_holds_only_its_own_calls_and_keeps_their_order() {
 
 #[test]
 fn progress_reports_each_step_before_the_response() {
-    let caller: Caller = Arc::new(|_: &Value, _: Option<&[PathBuf]>| {
+    let caller: Caller = Arc::new(|_: &Value, _: Target| {
         crate::progress::notify(crate::progress::Event { step: "gc", phase: crate::progress::Phase::Ok, code: None, detail: None });
         crate::progress::started("install");
         crate::progress::notify(crate::progress::Event { step: "install", phase: crate::progress::Phase::Ok, code: None, detail: None });
@@ -1119,10 +1157,13 @@ fn without_roots_a_call_must_name_its_checkout() {
 
 #[test]
 fn the_core_profile_lists_and_answers_only_its_tools() {
-    let session = Session::start_with(Arc::new(|params: &Value, roots: Option<&[PathBuf]>| call_in(Profile::Core, Policy::default(), params, roots)), Profile::Core);
+    let session = Session::start_with(Arc::new(|params: &Value, target| call_at(Profile::Core, params, target)), Profile::Core);
     session.send(initialize("2025-06-18", json!({})));
     let instructions = session.recv()["result"]["instructions"].as_str().unwrap().to_string();
     assert!(instructions.contains("--profile core"), "{instructions}");
+    for name in ["stack_init", "stack_skill", "stack_inspect"] {
+        assert!(!instructions.contains(name), "core suggests {name}: {instructions}");
+    }
     session.send(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }));
     let listed = session.recv();
     let names: Vec<&str> = listed["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();

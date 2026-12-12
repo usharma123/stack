@@ -23,9 +23,7 @@
 //! `notifications/roots/list_changed`) and holds calls that need the answer until it arrives,
 //! or [`ROOTS_WAIT`] passes. It never falls back to its own working directory.
 
-#[cfg(test)]
-use super::call;
-use super::{call_in, needs_roots, negotiate, project_key, tools_for, Policy, Profile};
+use super::{call_at, needs_roots, negotiate, resolve_call, tools_for, Policy, Profile, Target};
 use crate::process::Cancel;
 use serde_json::{json, Value};
 #[cfg(test)]
@@ -73,8 +71,8 @@ const LEVELS: [&str; 8] = ["debug", "info", "notice", "warning", "error", "criti
 /// The level `notifications/message` starts at, until the client sets one: `warning`.
 const DEFAULT_LOG_LEVEL: usize = 3;
 
-/// Runs one `tools/call`: its params and the client's roots (`None` when it offers none).
-pub(super) type Caller = Arc<dyn Fn(&Value, Option<&[PathBuf]>) -> Value + Send + Sync>;
+/// Run a call with the checkout (or error) determined when it entered the queue.
+type Caller = Arc<dyn Fn(&Value, Target) -> Value + Send + Sync>;
 
 /// What the loop waits for.
 enum Event {
@@ -90,24 +88,24 @@ enum Event {
 /// Serve `profile`'s tools until `input` ends, then let calls in flight finish and answer them.
 /// `tools/list` lists only the tools `profile` offers, and `tools/call` refuses the others.
 pub fn serve(input: impl BufRead + Send + 'static, output: impl Write + Send + 'static, profile: Profile, policy: Policy) -> std::io::Result<()> {
-    serve_with(input, output, Arc::new(move |params: &Value, roots: Option<&[PathBuf]>| call_in(profile, policy, params, roots)), profile)
+    serve_with(input, output, Arc::new(move |params, target| call_at(profile, params, target)), profile, policy)
 }
 
-pub(super) fn serve_with(input: impl BufRead + Send + 'static, output: impl Write + Send + 'static, caller: Caller, profile: Profile) -> std::io::Result<()> {
-    serve_signalled(input, output, caller, profile, Arc::new(|| crate::process::passed_on().is_some()))
+fn serve_with(input: impl BufRead + Send + 'static, output: impl Write + Send + 'static, caller: Caller, profile: Profile, policy: Policy) -> std::io::Result<()> {
+    serve_signalled(input, output, caller, profile, policy, Arc::new(|| crate::process::passed_on().is_some()))
 }
 
 /// Whether a signal that would have ended the server came (see the loop).
 type Signalled = Arc<dyn Fn() -> bool + Send + Sync>;
 
-fn serve_signalled(input: impl BufRead + Send + 'static, output: impl Write + Send + 'static, caller: Caller, profile: Profile, signalled: Signalled) -> std::io::Result<()> {
+fn serve_signalled(input: impl BufRead + Send + 'static, output: impl Write + Send + 'static, caller: Caller, profile: Profile, policy: Policy, signalled: Signalled) -> std::io::Result<()> {
     let (events, received) = mpsc::channel();
     let credit = Arc::new(Credit::default());
     {
         let (events, credit) = (events.clone(), credit.clone());
         std::thread::spawn(move || read_frames(input, &events, &credit));
     }
-    let mut server = Server::new(Arc::new(Out(Mutex::new(Box::new(output)))), caller, events, profile);
+    let mut server = Server::new(Arc::new(Out(Mutex::new(Box::new(output)))), caller, events, profile, policy);
     server.signalled = signalled;
     let result = loop {
         // A signal that would have ended the server was passed on to the command a call ran
@@ -317,6 +315,7 @@ struct Server {
     events: mpsc::Sender<Event>,
     /// The tools `tools/list` lists.
     profile: Profile,
+    policy: Policy,
     /// The protocol revision `initialize` settled on.
     version: &'static str,
     client_roots: bool,
@@ -350,12 +349,13 @@ struct Server {
 }
 
 impl Server {
-    fn new(out: Arc<Out>, caller: Caller, events: mpsc::Sender<Event>, profile: Profile) -> Self {
+    fn new(out: Arc<Out>, caller: Caller, events: mpsc::Sender<Event>, profile: Profile, policy: Policy) -> Self {
         Server {
             out,
             caller,
             events,
             profile,
+            policy,
             version: super::PROTOCOL_VERSIONS[0],
             client_roots: false,
             roots: Roots::Unsupported,
@@ -566,13 +566,6 @@ impl Server {
         }
     }
 
-    fn roots_snapshot(&self) -> Option<Vec<PathBuf>> {
-        match &self.roots {
-            Roots::Known(roots) => Some(roots.clone()),
-            Roots::Unsupported | Roots::Pending { .. } => None,
-        }
-    }
-
     /// Stop the call `request` names: one in flight ends as at its deadline, one still held
     /// for roots is dropped. Neither is answered.
     fn cancel(&mut self, request: &Value) {
@@ -613,9 +606,12 @@ impl Server {
     /// thread, so calls on one checkout keep their arrival order and a later roots change does
     /// not move a call already accepted.
     fn accept(&mut self, message: Value, reply: Reply) {
-        let roots = self.roots_snapshot();
-        let project = project_key(&message["params"], roots.as_deref());
-        self.waiting.push_back(Waiting { message, reply, project, roots });
+        let roots = match &self.roots {
+            Roots::Known(roots) => Some(roots.as_slice()),
+            Roots::Unsupported | Roots::Pending { .. } => None,
+        };
+        let target = resolve_call(self.profile, self.policy, &message["params"], roots);
+        self.waiting.push_back(Waiting { message, reply, target });
         self.admit();
     }
 
@@ -633,7 +629,7 @@ impl Server {
         }
         let mut at = 0;
         while at < self.waiting.len() && self.running < MAX_RUNNING {
-            if self.waiting[at].project.as_ref().is_some_and(|p| self.busy.contains(p)) {
+            if self.waiting[at].project().is_some_and(|p| self.busy.contains(p)) {
                 at += 1;
                 continue;
             }
@@ -665,7 +661,8 @@ impl Server {
     /// see [`crate::process::passed_on`]): the check and the tool's first step are not one
     /// atomic step, and nothing here makes them one.
     fn start(&mut self, call: Waiting) {
-        let Waiting { message, reply, project, roots } = call;
+        let project = call.project().cloned();
+        let Waiting { mut message, reply, target } = call;
         let id = message["id"].clone();
         let key = id.to_string();
         let cancel = Cancel::new();
@@ -674,13 +671,13 @@ impl Server {
         if let Some(project) = &project {
             self.busy.insert(project.clone());
         }
-        let params = message["params"].clone();
+        let params = message["params"].take();
         let (out, caller, inflight, signalled) = (self.out.clone(), self.caller.clone(), self.inflight.clone(), self.signalled.clone());
         #[cfg(test)]
         let before_admission = self.before_admission.clone();
         #[cfg(test)]
         let on_cancelled_warning = self.on_cancelled_warning.clone();
-        let ended = Ended { events: self.events.clone(), project: project.clone() };
+        let ended = Ended { events: self.events.clone(), project };
         self.workers.retain(|w| !w.is_finished());
         let failed_reply = reply.clone();
         let spawned = std::thread::Builder::new().name("stack-mcp-call".into()).spawn(move || {
@@ -698,7 +695,7 @@ impl Server {
                 let outcome = {
                     let _cancel = crate::process::cancellation_scope(Some(cancel.clone()));
                     let _progress = crate::progress::scope(progress.as_ref().map(Progress::sink));
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| caller(&params, roots.as_deref())))
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| caller(&params, target)))
                 };
                 // The heartbeat stops before the response: no progress follows it.
                 drop(progress);
@@ -773,9 +770,13 @@ impl Server {
 struct Waiting {
     message: Value,
     reply: Reply,
-    /// The checkout it acts on; `None` when it acts on none or will fail before acting.
-    project: Option<PathBuf>,
-    roots: Option<Vec<PathBuf>>,
+    target: Target,
+}
+
+impl Waiting {
+    fn project(&self) -> Option<&PathBuf> {
+        self.target.as_ref().ok()?.as_ref().map(|d| &d.root)
+    }
 }
 
 /// Says a call ended when dropped, also on a panic outside the caller.

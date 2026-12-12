@@ -260,9 +260,10 @@ fn mcp_lists_and_returns_skills_but_never_the_providers() {
     let f = Fixture::on(PROJECT);
     let mut mcp = Mcp::start(&f);
     let init = mcp.request("initialize", json!({ "protocolVersion": "2025-06-18" }));
-    assert!(init["result"]["instructions"].as_str().unwrap().contains(
-        "Tools in this stack may ship agent skills; `stack_inspect` lists them under `skills` and `stack_skill` returns one."
-    ));
+    let instructions = init["result"]["instructions"].as_str().unwrap();
+    for term in ["agent skills", "`stack_inspect`", "`skills`", "`stack_skill`"] {
+        assert!(instructions.contains(term), "missing {term} in {instructions}");
+    }
     let tools = mcp.request("tools/list", json!({}));
     let skill_tool = tools["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "stack_skill").unwrap().clone();
     assert_eq!(skill_tool["inputSchema"]["required"], json!(["tool"]));
