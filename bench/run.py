@@ -253,7 +253,8 @@ def teardown(arm, workspace, root, env, binary, out, label, seen=None):
         confirmed = ((last_json(stdout_of(down, out)) or {}).get('data') or {}).get('confirmed')
         result['down_confirmed'] = confirmed
         down_ok = down_ok and confirmed is True
-        if (root / 'pf/state').is_dir() and any((root / 'pf/state').iterdir()):
+        # Only Stack 0.1.x leaves a supervisor to stop; its exit code is recorded, never gating.
+        if arms.pitchfork_state(root):
             stop = invoke([str(binary), 'exec', '--', 'pitchfork', 'supervisor', 'stop'], workspace, env, 60, out / f'{label}-supervisor-stop')
             result['steps']['supervisor_stop'] = stop['exit_code']
             if uncertain_command(stop):
@@ -316,6 +317,9 @@ def grade(task_id, arm, binary, out, label, submission, cache, locale, startup_c
         workspace = arms.prepare(task_id, arm, root, binary, env)
         if arm == 'stack':
             result['lock_backends'] = arms.lock_backends(workspace)
+            sources = arms.lock_sources(workspace)
+            if sources:
+                result['lock_sources'] = sources
         result['hidden_files'] = arms.copy_hidden(project, workspace)
         before_overlay = arms.tree_files(workspace)
         if expected_submission is not None and arms.tree_files(submission) != expected_submission:
