@@ -189,8 +189,8 @@ impl Fleet {
 
     /// `--json <args>` in `dir`, which must succeed; its `data`.
     fn ok(&self, dir: &Path, args: &[&str]) -> Value {
-        let run = |args: &[&str]| self.ok_with(dir, args, |_| {});
-        if args.starts_with(&["compile"]) { self.ports.compile(args, run) } else { run(args) }
+        let run = || self.ok_with(dir, args, |_| {});
+        if args.starts_with(&["compile"]) { self.ports.compile(&self.dir.path().join("state"), run) } else { run() }
     }
 
     /// [`Fleet::ok`] with a command-specific environment.

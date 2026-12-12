@@ -77,7 +77,7 @@ fn fixture_ports_cannot_overlap_before_the_services_bind() {
     let fixture = Fixture::with_pins("[bundle]\nname='test'\n[services.queue]\npreset='nats'\nversion='2.10.1'\n", &[nats_pin("queue", "2.10.1")]);
     let (client, monitor) = nats_ports(&json_result(&fixture.ok(&["compile", "--json"])));
     for port in [client, monitor] {
-        assert!(!sandbox::FixturePorts::default().hold([port]));
+        assert_eq!(sandbox::FixturePorts::default().hold([port]), Err(port));
     }
 }
 
@@ -120,7 +120,7 @@ impl Fixture {
         if !pins.is_empty() {
             lock_tools(&fixture, pins);
         }
-        fixture.ports.compile(&["compile", "--json"], |args| json_result(&fixture.ok(args))["data"].take());
+        fixture.ports.compile(&fixture.dir.path().join("state"), || json_result(&fixture.ok(&["compile", "--json"]))["data"].take());
         fixture
     }
 

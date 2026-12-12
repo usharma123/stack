@@ -160,7 +160,7 @@ impl Fixture {
         fs::create_dir_all(dir).unwrap();
         fs::write(dir.join("stack.toml"), format!("{}{stack_toml}", native::lock_table())).unwrap();
         self.sandbox.write_lock(dir);
-        self.ports.compile(&["--json", "compile"], |args| self.sandbox.ok_at(dir, args)["data"].take());
+        self.ports.compile(&self.sandbox.state(), || self.sandbox.ok_at(dir, &["--json", "compile"])["data"].take());
     }
 
     fn run(&self, args: &[&str]) -> Output {
