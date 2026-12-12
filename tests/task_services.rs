@@ -5,18 +5,22 @@
 //! unverified. A task refused for a required service installs nothing first.
 
 use serde_json::{json, Value};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::net::TcpListener;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
+#[path = "support/native.rs"]
+mod native;
 #[path = "support/python.rs"]
 mod python;
+
+use native::{write_exe, Payload, Runtime, Sandbox, Tool};
 
 /// The provider as Stack drives it: answers from files a test writes under `$REVIEW_FIXTURE`.
 const FAKE_PROVIDER: &str = include_str!("fakes/mise.sh");
@@ -48,29 +52,77 @@ fn bundle() -> String {
 
 const PRINT: &str = r#"for v in API_URL DB_URL STACK_UNVERIFIED STACK_SESSION; do eval "printf '%s=%s\n' $v \"\${$v-ABSENT}\""; done"#;
 
+/// Each scenario's checkout, on either runtime: `bundle/` and `app/` under one directory. On
+/// the default path that directory holds the fake provider and the files it answers from; on the
+/// native path it is a [`Sandbox`], and the provider's environment (`env.json`) is the project's
+/// `[env]` together with the endpoints Stack renders for each service.
 struct Fixture {
-    dir: TempDir,
+    runtime: Runtime,
+    /// The default path's directory, removed with the fixture.
+    _dir: Option<TempDir>,
+    /// The native path's sandbox.
+    sandbox: Option<Sandbox>,
+    root: PathBuf,
+    /// The native path's `stack.toml` before its `[env]`.
+    project: String,
+    /// The native path's `[env]`, as [`Fixture::set_env`] last set it.
+    env: RefCell<Vec<(String, String)>>,
 }
 
 impl Fixture {
-    fn new(bundle: &str, project: &str) -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        for name in ["bin", "bundle", "app"] {
-            fs::create_dir(dir.path().join(name)).unwrap();
+    fn new(runtime: Runtime, bundle: &str, project: &str) -> Self {
+        Self::with_tools(runtime, bundle, project, Vec::new())
+    }
+
+    /// [`Fixture::new`]; natively, with `tools` pinned in stack.lock and served.
+    fn with_tools(runtime: Runtime, bundle: &str, project: &str, tools: Vec<Tool>) -> Self {
+        let project = format!("[[use]]\nbundle='path:../bundle'\n{project}");
+        let (dir, sandbox, root, project) = match runtime {
+            Runtime::Default => {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path().to_path_buf();
+                fs::create_dir(root.join("bin")).unwrap();
+                fs::write(root.join("daemons.json"), "[]").unwrap();
+                let path = format!("{}:{}", root.join("bin").display(), std::env::var("PATH").unwrap());
+                fs::write(root.join("env.json"), json!({ "PATH": path }).to_string()).unwrap();
+                write_exe(&root.join("bin/mise"), FAKE_PROVIDER);
+                (Some(dir), None, root, project)
+            }
+            Runtime::Native => {
+                let sandbox = Sandbox::serving(tools);
+                let root = sandbox.work().to_path_buf();
+                (None, Some(sandbox), root, format!("{}{project}", native::lock_table()))
+            }
+        };
+        for name in ["bundle", "app"] {
+            fs::create_dir(root.join(name)).unwrap();
         }
-        fs::write(dir.path().join("bundle/bundle.toml"), bundle).unwrap();
-        fs::write(dir.path().join("app/stack.toml"), format!("[[use]]\nbundle='path:../bundle'\n{project}")).unwrap();
-        fs::write(dir.path().join("daemons.json"), "[]").unwrap();
-        let path = format!("{}:{}", dir.path().join("bin").display(), std::env::var("PATH").unwrap());
-        fs::write(dir.path().join("env.json"), json!({ "PATH": path }).to_string()).unwrap();
-        write_exe(&dir.path().join("bin/mise"), FAKE_PROVIDER);
-        let fixture = Self { dir };
+        fs::write(root.join("bundle/bundle.toml"), bundle).unwrap();
+        fs::write(root.join("app/stack.toml"), &project).unwrap();
+        let fixture = Self { runtime, _dir: dir, sandbox, root, project, env: RefCell::new(Vec::new()) };
+        if let Some(sandbox) = &fixture.sandbox {
+            if !sandbox.tools().is_empty() {
+                sandbox.write_lock(&fixture.app());
+            }
+        }
         fixture.ok(&["compile"]);
         fixture
     }
 
+    fn native(&self) -> bool {
+        self.runtime.is_native()
+    }
+
+    fn sandbox(&self) -> &Sandbox {
+        self.sandbox.as_ref().expect("the native path")
+    }
+
     fn app(&self) -> PathBuf {
-        self.dir.path().join("app")
+        self.root.join("app")
+    }
+
+    fn state(&self) -> PathBuf {
+        self.root.join("state")
     }
 
     fn command(&self, args: &[&str]) -> Command {
@@ -78,15 +130,18 @@ impl Fixture {
     }
 
     fn command_at(&self, dir: &Path, args: &[&str]) -> Command {
+        if let Some(sandbox) = &self.sandbox {
+            return sandbox.command_at(dir, args);
+        }
         let mut command = Command::new(env!("CARGO_BIN_EXE_stack"));
         command
             .args(["-C", dir.to_str().unwrap()])
             .args(args)
-            .env("PATH", format!("{}:{}", self.dir.path().join("bin").display(), std::env::var("PATH").unwrap()))
-            .env("REVIEW_FIXTURE", self.dir.path())
+            .env("PATH", format!("{}:{}", self.root.join("bin").display(), std::env::var("PATH").unwrap()))
+            .env("REVIEW_FIXTURE", &self.root)
             .env("REVIEW_PYTHON", python::python())
-            .env("STACK_STATE_DIR", self.dir.path().join("state"))
-            .env("STACK_CACHE_DIR", self.dir.path().join("cache"))
+            .env("STACK_STATE_DIR", self.state())
+            .env("STACK_CACHE_DIR", self.root.join("cache"))
             .env_remove("STACK_SESSION")
             .env_remove("STACK_UNVERIFIED");
         command
@@ -103,14 +158,33 @@ impl Fixture {
         u16::try_from(inspect["data"]["ports"][service].as_u64().expect("port assigned")).unwrap()
     }
 
-    /// What the provider's environment holds besides PATH (the fake answers from `env.json`).
+    /// What the provider's environment holds besides PATH: on the default path the fake
+    /// answers from `env.json`; natively, the project's `[env]` holds it (compiled again).
     fn set_env(&self, vars: &[(&str, String)]) {
-        let mut env: serde_json::Map<String, Value> = serde_json::from_slice(&fs::read(self.dir.path().join("env.json")).unwrap()).unwrap();
+        if self.native() {
+            let table: String = vars.iter().map(|(k, v)| format!("{k} = {}\n", json!(v))).collect();
+            fs::write(self.app().join("stack.toml"), format!("{}\n[env]\n{table}", self.project)).unwrap();
+            *self.env.borrow_mut() = vars.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
+            self.ok(&["compile"]);
+            return;
+        }
+        let mut env: serde_json::Map<String, Value> = serde_json::from_slice(&fs::read(self.root.join("env.json")).unwrap()).unwrap();
         env.retain(|k, _| k == "PATH");
         for (k, v) in vars {
             env.insert(k.to_string(), json!(v));
         }
-        fs::write(self.dir.path().join("env.json"), Value::Object(env).to_string()).unwrap();
+        fs::write(self.root.join("env.json"), Value::Object(env).to_string()).unwrap();
+    }
+
+    /// The URL a service on `port` is reached at, as this runtime's provider environment spells
+    /// it: the default path's tests give the fake `http://127.0.0.1:<port>/`; Stack renders
+    /// `http://127.0.0.1:<port>`.
+    fn url(&self, port: u16) -> String {
+        if self.native() {
+            format!("http://127.0.0.1:{port}")
+        } else {
+            format!("http://127.0.0.1:{port}/")
+        }
     }
 
     /// `stack up`, listening on each service's port once it has started (a port taken before
@@ -118,13 +192,18 @@ impl Fixture {
     /// service unverified.
     fn up(&self, services: &[&str]) -> BTreeMap<String, TcpListener> {
         let ports: Vec<(String, u16)> = services.iter().map(|s| (s.to_string(), self.port(s))).collect();
-        let up = self.command(&["up", "--json"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let mut up = self.command(&["up", "--json"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         let mut listeners = BTreeMap::new();
         let deadline = Instant::now() + Duration::from_secs(60);
         while listeners.len() < ports.len() {
+            // `up` failing (a port conflict, say) fails the test at once, with its error.
+            if up.try_wait().unwrap().is_some_and(|status| !status.success()) {
+                let out = up.wait_with_output().unwrap();
+                panic!("stack up failed: {} {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            }
             assert!(Instant::now() < deadline, "services never started: {listeners:?}");
             for (service, port) in &ports {
-                if !listeners.contains_key(service) && self.dir.path().join(format!("started-{service}")).exists() {
+                if !listeners.contains_key(service) && self.root.join(format!("started-{service}")).exists() {
                     listeners.insert(service.clone(), TcpListener::bind(("127.0.0.1", *port)).unwrap());
                 }
             }
@@ -136,7 +215,7 @@ impl Fixture {
     }
 
     fn provider_log(&self) -> String {
-        fs::read_to_string(self.dir.path().join("mise.log")).unwrap_or_default()
+        fs::read_to_string(self.root.join("mise.log")).unwrap_or_default()
     }
 
     /// Installer calls made since the provider log was `before` bytes long.
@@ -146,27 +225,16 @@ impl Fixture {
 
     /// One `stack mcp` session; each call's tool envelope, in order.
     fn mcp(&self, calls: &[(&str, Value)], caller: &[(&str, &str)]) -> Vec<Value> {
-        let mut input = json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}).to_string();
-        input.push('\n');
-        for (i, (name, args)) in calls.iter().enumerate() {
-            let mut args = args.clone();
-            args["dir"] = json!(self.app());
-            input.push_str(&format!("{}\n", json!({"jsonrpc":"2.0","id":i + 1,"method":"tools/call","params":{"name":name,"arguments":args}})));
+        let mut command = self.command(&["mcp"]);
+        command.envs(caller.iter().copied());
+        native::mcp_session(command, &self.app(), calls)
+    }
+
+    /// Natively, nothing of the default path's ran or was written.
+    fn assert_untouched(&self) {
+        if let Some(sandbox) = &self.sandbox {
+            sandbox.assert_untouched();
         }
-        let mut child = self
-            .command(&["mcp"])
-            .envs(caller.iter().copied())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        use std::io::Write;
-        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
-        let out = child.wait_with_output().unwrap();
-        assert!(out.status.success(), "MCP server failed: {}", String::from_utf8_lossy(&out.stderr));
-        let responses: Vec<Value> = String::from_utf8_lossy(&out.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-        (1..=calls.len()).map(|id| responses.iter().find(|r| r["id"] == id).unwrap()["result"]["structuredContent"].clone()).collect()
     }
 
     /// `stack run <task>` three ways (plain CLI, CLI `--json`, MCP `stack_run`), each with the
@@ -209,12 +277,6 @@ impl Drop for Fixture {
     }
 }
 
-fn write_exe(path: &Path, script: &str) {
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, script).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-}
-
 fn json_result(out: &Output) -> Value {
     serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {} {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
 }
@@ -223,22 +285,47 @@ fn printed(stdout: &str) -> BTreeMap<String, String> {
     stdout.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect()
 }
 
+/// `url` withheld: its host replaced, and written back as a parsed URL is (an empty path is
+/// `/`), so a rendered `http://127.0.0.1:<port>` is withheld as `http://<unverified>:<port>/`.
+fn poisoned(url: &str) -> String {
+    let withheld = url.replace("127.0.0.1", UNVERIFIED);
+    if withheld.matches('/').count() == 2 {
+        format!("{withheld}/")
+    } else {
+        withheld
+    }
+}
+
 fn services_of(error: &Value) -> Vec<&str> {
     error["details"].as_array().unwrap().iter().map(|d| d["service"].as_str().unwrap()).collect()
 }
 
-/// A fixture of [`bundle`] whose provider environment carries both services' URLs.
-fn endpoints_fixture(project: &str) -> (Fixture, String, String) {
-    let fixture = Fixture::new(&bundle(), project);
-    let (api, db) = (format!("http://127.0.0.1:{}/", fixture.port("api")), format!("http://127.0.0.1:{}/", fixture.port("db")));
-    fixture.set_env(&[("API_URL", api.clone()), ("DB_URL", db.clone())]);
+/// A fixture of [`bundle`] whose provider environment carries both services' URLs (natively,
+/// the URLs Stack renders for them).
+fn endpoints_fixture(runtime: Runtime, project: &str) -> (Fixture, String, String) {
+    endpoints_fixture_with(runtime, project, Vec::new())
+}
+
+fn endpoints_fixture_with(runtime: Runtime, project: &str, tools: Vec<Tool>) -> (Fixture, String, String) {
+    let fixture = Fixture::with_tools(runtime, &bundle(), project, tools);
+    let (api, db) = (fixture.url(fixture.port("api")), fixture.url(fixture.port("db")));
+    if !fixture.native() {
+        fixture.set_env(&[("API_URL", api.clone()), ("DB_URL", db.clone())]);
+    }
     (fixture, api, db)
 }
 
-#[test]
-fn a_task_runs_once_the_services_it_requires_verify_and_withholds_the_rest() {
-    let (fixture, api, db) = endpoints_fixture("");
-    let poisoned = |url: &str| url.replace("127.0.0.1", UNVERIFIED);
+both_runtimes! {
+    a_task_runs_once_the_services_it_requires_verify_and_withholds_the_rest,
+    a_task_refused_for_a_required_service_installs_no_pin_and_no_ref_tool,
+    a_task_that_requires_nothing_withholds_another_checkouts_endpoints,
+    a_services_list_edited_while_the_run_waits_for_the_lock_decides,
+    an_unverified_service_keeps_no_endpoint_named_after_it_or_on_any_port_it_owns,
+    a_port_is_matched_only_as_a_whole_number,
+}
+
+fn a_task_runs_once_the_services_it_requires_verify_and_withholds_the_rest(runtime: Runtime) {
+    let (fixture, api, db) = endpoints_fixture(runtime, "");
 
     // Nothing started. A task that requires nothing runs, every endpoint withheld; on the
     // terminal it is told which, as `stack exec` tells it.
@@ -282,12 +369,35 @@ fn a_task_runs_once_the_services_it_requires_verify_and_withholds_the_rest() {
             assert_eq!(services_of(&error), ["db"], "{task}: only the required service that is down: {error}");
         }
     }
+    fixture.assert_untouched();
 }
 
-#[test]
-fn a_task_refused_for_a_required_service_installs_no_pin_and_no_ref_tool() {
-    let (fixture, _, _) = endpoints_fixture("[tools]\njq = '1.7.1'\nreftool = 'ref:main'\n");
-    let dir = fixture.dir.path();
+/// Natively the project pins a catalog release and an artifact tool (a `ref:` tool is the
+/// provider's alone), both served by the sandbox: a refused task downloads neither.
+fn a_task_refused_for_a_required_service_installs_no_pin_and_no_ref_tool(runtime: Runtime) {
+    if runtime.is_native() {
+        let tools = vec![
+            Tool::catalog("jq", "1.7.1", Payload::tar_gz("jq", "#!/bin/sh\necho jq\n")),
+            Tool::artifact("demo", "1.0.0", Payload::zip("demo", "#!/bin/sh\necho demo\n")),
+        ];
+        let project = format!("[tools]\n{}{}", tools[0].declaration(), tools[1].declaration());
+        let (fixture, _, _) = endpoints_fixture_with(runtime, &project, tools);
+        let sandbox = fixture.sandbox();
+        for task in ["every", "api", "db"] {
+            fixture.refused_everywhere(task);
+            assert_eq!(sandbox.served(), 0, "{task}: nothing is downloaded");
+            assert!(sandbox.entries("jq", "1.7.1").is_empty() && sandbox.entries("demo", "1.0.0").is_empty(), "{task}: nothing is installed");
+        }
+        // A task that requires nothing installs both before it runs.
+        let out = fixture.command(&["--json", "run", "none"]).output().unwrap();
+        assert_eq!(json_result(&out)["data"]["exit_code"], 0, "{}", json_result(&out));
+        assert_eq!(sandbox.served(), 2);
+        assert_eq!((sandbox.entries("jq", "1.7.1").len(), sandbox.entries("demo", "1.0.0").len()), (1, 1));
+        fixture.assert_untouched();
+        return;
+    }
+    let (fixture, _, _) = endpoints_fixture(runtime, "[tools]\njq = '1.7.1'\nreftool = 'ref:main'\n");
+    let dir = fixture.root.as_path();
     for task in ["every", "api", "db"] {
         let before = fixture.provider_log().len();
         fixture.refused_everywhere(task);
@@ -308,16 +418,15 @@ fn a_task_refused_for_a_required_service_installs_no_pin_and_no_ref_tool() {
 /// A checkout with no session of its own, run from a shell that loaded another checkout's
 /// environment: a task that requires nothing gets none of the other checkout's endpoints or
 /// session.
-#[test]
-fn a_task_that_requires_nothing_withholds_another_checkouts_endpoints() {
-    let (fixture, api, db) = endpoints_fixture("");
+fn a_task_that_requires_nothing_withholds_another_checkouts_endpoints(runtime: Runtime) {
+    let (fixture, api, db) = endpoints_fixture(runtime, "");
     let _listeners = fixture.up(&["db", "api"]);
     let env = json_result(&fixture.ok(&["env", "--json"]));
     let loaded = &env["data"]["env"];
     let session = loaded["STACK_SESSION"].as_str().expect("a session").to_string();
     assert_eq!((loaded["API_URL"].as_str(), loaded["DB_URL"].as_str()), (Some(api.as_str()), Some(db.as_str())));
 
-    let other = fixture.dir.path().join("other");
+    let other = fixture.root.join("other");
     fs::create_dir(&other).unwrap();
     fs::copy(fixture.app().join("stack.toml"), other.join("stack.toml")).unwrap();
     let out = fixture.command_at(&other, &["compile"]).output().unwrap();
@@ -333,6 +442,7 @@ fn a_task_that_requires_nothing_withholds_another_checkouts_endpoints() {
     }
     assert_eq!(seen["STACK_SESSION"], "ABSENT", "{seen:?}");
     assert_eq!(seen["STACK_UNVERIFIED"], "db,api", "{seen:?}");
+    fixture.assert_untouched();
 }
 
 /// A `stack run` started while another command holds the project lock; killed if the test
@@ -374,16 +484,15 @@ impl Drop for Queued {
 
 /// The requirement is read from the compile that plans the task, under the project lock: a
 /// `services` list edited while the run waits for that lock decides.
-#[test]
-fn a_services_list_edited_while_the_run_waits_for_the_lock_decides() {
-    let fixture = Fixture::new(&format!("[bundle]\nname='test'\n[services.web]\nrun='''{}'''\n", sleeper("web")), "[tasks.t]\nrun='touch ran'\n");
+fn a_services_list_edited_while_the_run_waits_for_the_lock_decides(runtime: Runtime) {
+    let fixture = Fixture::new(runtime, &format!("[bundle]\nname='test'\n[services.web]\nrun='''{}'''\n", sleeper("web")), "[tasks.t]\nrun='touch ran'\n");
     let app = fixture.app().canonicalize().unwrap();
     let edit = |services: &str| format!("[[use]]\nbundle='path:../bundle'\n[tasks.t]\nrun='touch ran'\n{services}");
     for (services, runs) in [("services = []\n", true), ("services = ['web']\n", false)] {
         fs::write(app.join("stack.toml"), edit(if runs { "" } else { "services = []\n" })).unwrap();
         fixture.ok(&["compile"]);
         let _ = fs::remove_file(app.join("ran"));
-        let held = stack::state::project_lock(&fixture.dir.path().join("state"), &app).unwrap();
+        let held = stack::state::project_lock(&fixture.state(), &app).unwrap();
         let queued = Queued::start(fixture.command(&["--json", "run", "t"]));
         fs::write(app.join("stack.toml"), edit(services)).unwrap();
         drop(held);
@@ -396,17 +505,21 @@ fn a_services_list_edited_while_the_run_waits_for_the_lock_decides() {
             assert!(!app.join("ran").exists(), "{services}");
         }
     }
+    fixture.assert_untouched();
 }
 
 /// A task's secret grant cannot replace the withheld endpoint of a service it does not
 /// require: fnox's removal of the Postgres variables is refused and reported, and the grant
 /// still reaches the task.
+///
+/// Default path only: native compile refuses the `postgres` preset (`tool_unsupported`), and
+/// fnox's removal of the Postgres variables is what this scenario is about.
 #[test]
 fn a_secret_grant_never_replaces_a_withheld_endpoint_of_an_unrequired_service() {
     let root_project = "[tools]\nfnox = \"1.39.0\"\n[services.db]\npreset = 'postgres'\nversion = '17'\n\
                         [tasks.t]\nrun = 'env | sort'\nservices = []\nsecrets = ['DEPLOY_KEY']\n";
-    let fixture = Fixture::new("[bundle]\nname='test'\n", root_project);
-    let root = fixture.dir.path();
+    let fixture = Fixture::new(Runtime::Default, "[bundle]\nname='test'\n", root_project);
+    let root = fixture.root.as_path();
     let install = root.join("installs/fnox/1.39.0");
     write_exe(&install.join("bin/fnox"), FAKE_FNOX);
     let rows = json!([{ "version": "1.39.0", "install_path": install, "installed": true, "active": true }]);
@@ -439,23 +552,29 @@ const PRINT_ALL: &str = r#"env | grep -E '^(NATS_|API_|DB_|OTHER_|STACK_UNVERIFI
 
 /// Every variable the renderer gives an unverified service is withheld: a preset's further
 /// port (NATS monitoring), and a name the renderer spells with `_` for `.` (`api.v2` gets
-/// `API_V2_URL`) even when the project points that variable at another port.
-#[test]
-fn an_unverified_service_keeps_no_endpoint_named_after_it_or_on_any_port_it_owns() {
-    let fixture = Fixture::new(
+/// `API_V2_URL`) even when the project points that variable at another port. Natively the NATS
+/// variables are the ones Stack renders, and the preset's tool is pinned and served.
+fn an_unverified_service_keeps_no_endpoint_named_after_it_or_on_any_port_it_owns(runtime: Runtime) {
+    let nats = vec![Tool::service("bus", "nats-server", "2.11.0", Payload::tar_gz("nats-server", "#!/bin/sh\nexec sleep 600\n"))];
+    let fixture = Fixture::with_tools(
+        runtime,
         &format!("[bundle]\nname='test'\n[services.bus]\npreset='nats'\n[services.'api.v2']\nrun='''{}'''\n[tasks.t]\nrun='''{PRINT_ALL}'''\nservices=[]\n", sleeper("api")),
         "",
+        nats,
     );
     let inspect = json_result(&fixture.ok(&["inspect", "--json"]));
     let bus = inspect["data"]["ports"]["bus"].as_u64().unwrap();
     let monitor = inspect["data"]["secondary_ports"]["bus.monitor"].as_u64().unwrap_or_else(|| panic!("{inspect}"));
-    fixture.set_env(&[
-        ("NATS_URL", format!("nats://127.0.0.1:{bus}")),
-        ("NATS_MONITOR_PORT", monitor.to_string()),
-        ("NATS_MONITORING_URL", format!("http://127.0.0.1:{monitor}")),
-        // A project override to a port that is not the service's.
-        ("API_V2_URL", "http://127.0.0.1:29999/".to_string()),
-    ]);
+    // A project override to a port that is not the service's.
+    let mut env = vec![("API_V2_URL", "http://127.0.0.1:29999/".to_string())];
+    if !fixture.native() {
+        env.extend([
+            ("NATS_URL", format!("nats://127.0.0.1:{bus}")),
+            ("NATS_MONITOR_PORT", monitor.to_string()),
+            ("NATS_MONITORING_URL", format!("http://127.0.0.1:{monitor}")),
+        ]);
+    }
+    fixture.set_env(&env);
     let cli = json_result(&fixture.command(&["--json", "run", "t"]).output().unwrap());
     let mcp = fixture.mcp(&[("stack_run", json!({ "task": "t" }))], &[]).remove(0);
     for (route, result) in [("cli", &cli), ("mcp", &mcp)] {
@@ -466,30 +585,35 @@ fn an_unverified_service_keeps_no_endpoint_named_after_it_or_on_any_port_it_owns
         assert!(!seen.contains_key("NATS_MONITOR_PORT"), "{route}: a port is removed: {seen:?}");
         assert_eq!(seen["API_V2_URL"], format!("http://{UNVERIFIED}:29999/"), "{route}: {seen:?}");
     }
+    fixture.assert_untouched();
 }
 
 /// A value names a port only as a whole number: `db` on 2412 down does not withhold `api` on
-/// 24123, and a keyword DSN's `port=2412` is withheld with `db`.
-#[test]
-fn a_port_is_matched_only_as_a_whole_number() {
+/// 24123, and a keyword DSN's `port=2412` is withheld with `db`. Natively the two URLs are the
+/// ones Stack renders, and the ports are 2416 and 24167: the two variants run at once.
+fn a_port_is_matched_only_as_a_whole_number(runtime: Runtime) {
+    let (db_port, api_port) = if runtime.is_native() { (2416, 24167) } else { (2412, 24123) };
     let fixture = Fixture::new(
+        runtime,
         "[bundle]\nname='test'\n",
         &format!(
-            "[services.db]\nrun='''{}'''\nport=2412\n[services.api]\nrun='''{}'''\nport=24123\n[tasks.t]\nrun='''{PRINT_ALL}'''\nservices=['api']\n",
+            "[services.db]\nrun='''{}'''\nport={db_port}\n[services.api]\nrun='''{}'''\nport={api_port}\n[tasks.t]\nrun='''{PRINT_ALL}'''\nservices=['api']\n",
             sleeper("db"),
             sleeper("api"),
         ),
     );
-    fixture.set_env(&[
-        ("API_URL", "http://127.0.0.1:24123/".to_string()),
-        ("DB_URL", "http://127.0.0.1:2412/".to_string()),
-        ("OTHER_DSN", "host=127.0.0.1 port=2412 dbname=app".to_string()),
-    ]);
+    let (api, db) = (fixture.url(api_port), fixture.url(db_port));
+    let mut env = vec![("OTHER_DSN", format!("host=127.0.0.1 port={db_port} dbname=app"))];
+    if !fixture.native() {
+        env.extend([("API_URL", api.clone()), ("DB_URL", db.clone())]);
+    }
+    fixture.set_env(&env);
     let mut listeners = fixture.up(&["db", "api"]);
     drop(listeners.remove("db"));
     let (seen, _) = fixture.run_everywhere("t", &[]);
-    assert_eq!(seen["API_URL"], "http://127.0.0.1:24123/", "{seen:?}");
-    assert_eq!(seen["DB_URL"], format!("http://{UNVERIFIED}:2412/"), "{seen:?}");
+    assert_eq!(seen["API_URL"], api, "{seen:?}");
+    assert_eq!(seen["DB_URL"], poisoned(&db), "{seen:?}");
     assert!(seen.get("OTHER_DSN").is_none_or(|v| !v.contains("127.0.0.1")), "{seen:?}");
     assert_eq!(seen["STACK_UNVERIFIED"], "db");
+    fixture.assert_untouched();
 }
