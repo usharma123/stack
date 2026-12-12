@@ -1,0 +1,20 @@
+# Scenarios the cutover PR must run through harness.sh, each as a script that drives $STACK_BIN
+# from $TRIPWIRE_PROJECT. Tab-separated: id, status, what it covers. Status is pending until the
+# scenario exists and passes on macOS and Linux; then it is the script path, relative to this
+# directory. Today's Stack needs mise, so none can pass yet.
+id	status	covers
+compile-install	pending	stack compile, compile --locked and a frozen stack install of examples/app from an empty store
+preset-postgres	pending	up, a query over DATABASE_URL, down for the postgres preset
+preset-redis	pending	up, PING over REDIS_URL, down for the redis preset
+preset-cockroachdb	pending	up, a query, down for the cockroachdb preset
+preset-nats	pending	up, native HTTP readiness, down for the nats preset
+preset-spicedb	pending	up, native HTTP readiness, down for the spicedb preset
+exec-run-cli	pending	stack exec and stack run from the CLI, tools on PATH from the store
+exec-run-mcp	pending	the same exec and run through stack mcp tool calls
+secrets-fnox	pending	fnox secret grants and redaction, CLI and MCP, with fnox from the store
+skills	pending	stack skill discovery and links from store skill trees
+restart	pending	stack restart of a running preset service, data kept
+snapshot-restore	pending	stack snapshot and restore of a postgres database
+down	pending	stack down stops every service, ports closed, no process left
+digest-refusal	pending	a corrupted store tree or mismatched lock digest is refused with artifact_mismatch before anything runs
+concurrent-worktrees	pending	two worktrees of one repo installing and running at once, isolated ports, one store extraction
