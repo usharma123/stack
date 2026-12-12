@@ -1703,71 +1703,7 @@ mod tests {
         assert!(Cli::try_parse_from(["stack", "run", "--timeout", "5m"]).is_err());
         assert!(Cli::try_parse_from(["stack", "run", "--nope", "test"]).is_err());
     }
-
-    #[test]
-    fn the_result_writer_reports_what_the_descriptor_refuses_and_never_writes_after_it() {
-        use std::io::{Read, Write};
-        use std::os::fd::AsRawFd;
-        // A descriptor open for reading only: std's stdout would call this written.
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("result");
-        std::fs::write(&path, "kept\n").unwrap();
-        let read_only = std::fs::File::open(&path).unwrap();
-        let e = write_fd(read_only.as_raw_fd(), b"{}\n").unwrap_err();
-        assert_eq!(e.raw_os_error(), Some(libc::EBADF), "{e}");
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "kept\n");
-
-        // A pipe that takes everything, across as many writes as it needs.
-        let (mut reader, writer) = std::io::pipe().unwrap();
-        let line = vec![b'r'; 200_000];
-        let read = std::thread::spawn(move || {
-            let mut got = Vec::new();
-            reader.read_to_end(&mut got).unwrap();
-            got
-        });
-        write_fd(writer.as_raw_fd(), &line).unwrap();
-        drop(writer);
-        assert_eq!(read.join().unwrap(), line);
-
-        // A non-blocking pipe with room for part of the line: the part, then the error, and no
-        // more once the reader makes room again.
-        let (mut reader, mut writer) = std::io::pipe().unwrap();
-        // SAFETY: fcntl on descriptors this test owns.
-        unsafe {
-            for fd in [reader.as_raw_fd(), writer.as_raw_fd()] {
-                libc::fcntl(fd, libc::F_SETFL, libc::fcntl(fd, libc::F_GETFL) | libc::O_NONBLOCK);
-            }
-        }
-        let mut filled = 0;
-        while let Ok(n) = writer.write(&[b'x'; 4096]) {
-            filled += n;
-        }
-        let mut freed = [0; 4096];
-        reader.read_exact(&mut freed).unwrap();
-        let e = write_fd(writer.as_raw_fd(), &vec![b'r'; filled]).unwrap_err();
-        assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock, "{e}");
-        let mut rest = Vec::new();
-        // Non-blocking, so the read ends at the end of what was written.
-        let _ = reader.read_to_end(&mut rest);
-        let written = rest.iter().filter(|b| **b == b'r').count();
-        assert!(written > 0 && written < filled, "{written} of {filled}");
-        assert_eq!(rest.len(), filled - 4096 + written);
-
-        // A result that fails the same way is the last thing written: with the pipe emptied
-        // and its writer still open, the next result is refused and nothing arrives.
-        while writer.write(&[b'x'; 4096]).is_ok() {}
-        assert!(!result_line_to(writer.as_raw_fd(), &json!({"first": true})));
-        let _ = reader.read_to_end(&mut Vec::new());
-        assert!(!result_line_to(writer.as_raw_fd(), &json!({"second": true})));
-        let mut later = Vec::new();
-        let _ = reader.read_to_end(&mut later);
-        assert!(later.is_empty(), "{}", String::from_utf8_lossy(&later));
-        drop(writer);
-
-        // A closed reader.
-        let (reader, writer) = std::io::pipe().unwrap();
-        drop(reader);
-        let e = write_fd(writer.as_raw_fd(), b"{}\n").unwrap_err();
-        assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "{e}");
-    }
 }
+
+#[cfg(test)]
+mod result_tests;
