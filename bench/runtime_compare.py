@@ -42,6 +42,7 @@ import time
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import arms  # noqa: E402
+from arms import writable_rmtree  # noqa: E402
 from existing import arm as existing_arm  # noqa: E402
 
 ARMS = ('stack', 'existing')
@@ -283,27 +284,6 @@ def read_process_log(text):
 
 
 # ---- running one arm ----
-
-def writable_rmtree(path):
-    """Store entries are sealed read-only: open directories up, then remove. Symbolic links are
-    never followed, neither to change a mode nor to remove."""
-    path = Path(path)
-    if path.is_symlink():
-        path.unlink()
-        return
-    if not path.exists():
-        return
-    for directory, dirs, _ in os.walk(path, followlinks=False):
-        for name in dirs:
-            child = os.path.join(directory, name)
-            if os.path.islink(child):
-                continue
-            try:
-                os.chmod(child, 0o755)
-            except OSError:
-                pass
-    shutil.rmtree(path, ignore_errors=True)
-
 
 class Harness:
     """What one harness run shares: the binary, its options, the order of every invocation, the

@@ -240,11 +240,17 @@ PID is never adopted as the old process.
 `reproduced` means the defect is present. Either verdict needs the check's control to pass
 and its cleanup to be clean; otherwise the check is `invalid` and says why. Every control
 states what it shows. `down-before-up`'s control is a sibling checkout of the same project
-that runs `up` and then a confirmed `down`. The exit status is:
+that runs `up` and then a confirmed `down`.
 
-- 0 when every check is fixed,
-- 1 when the run is valid and at least one defect reproduced,
-- 2 when any check is invalid or the user's global Stack state (or the existing arm's) changed.
+The runner keeps the reports under `--out`. Once no owned process remains, it removes the
+check's temporary runtime, leaving a shared `--cache-root` intact. A surviving process or
+a failure to remove the runtime invalidates the check.
+
+| Exit code | Result |
+| --- | --- |
+| 0 | Every check is fixed. |
+| 1 | The run is valid and at least one defect reproduced. |
+| 2 | A check is invalid or the run detected a change in either arm's global state. |
 
 ## Runtime comparison
 

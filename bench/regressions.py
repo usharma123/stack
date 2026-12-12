@@ -10,8 +10,7 @@ the point of keeping them.
 Every check gets a verdict:
   fixed       Stack behaves as documented; the control passed and cleanup was clean
   reproduced  the defect is present; the control passed and cleanup was clean
-  invalid     the control failed, the check errored, or owned processes outlived cleanup:
-              the harness or environment is at fault, and the product result is unknown
+  invalid     the control failed, the check raised an error or cleanup was incomplete
 The exit status is 0 when every check is fixed, 1 when the run is valid and at least one
 defect reproduced, and 2 when any check is invalid or the user's global Stack state (or the
 existing arm's, see `arms.GLOBAL_ROOTS`) changed during the run.
@@ -88,8 +87,13 @@ class Runtime:
         if left:
             result['reclaimed_by_harness'] = arms.reclaim(left, self.root)
             result['after_reclaim'] = arms.owned_processes(self.root)
-        # Clean means nothing owned is left; a failing `down` is the check's finding, not a leak.
-        result['ok'] = not left
+        # A failed `down` can be the finding under test. Keep the root if a process survived.
+        if not left:
+            try:
+                arms.writable_rmtree(self.root)
+            except OSError as error:
+                result['cleanup_error'] = str(error)
+        result['ok'] = not left and 'cleanup_error' not in result
         return result
 
 
@@ -317,8 +321,9 @@ def verdict(entry):
             return 'invalid', 'a control marked not applicable needs a reason'
     elif control.get('passed') is not True:
         return 'invalid', f'control failed: {control.get("what")}'
-    if not all(cleanup.get('ok') is True for cleanup in entry.get('cleanup') or [{}]):
-        return 'invalid', 'owned processes outlived cleanup'
+    for cleanup in entry.get('cleanup') or [{}]:
+        if cleanup.get('ok') is not True:
+            return 'invalid', cleanup.get('cleanup_error', 'owned processes outlived cleanup')
     return ('fixed' if entry.get('passed') is True else 'reproduced'), None
 
 

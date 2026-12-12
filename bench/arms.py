@@ -51,6 +51,20 @@ def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def writable_rmtree(path):
+    """Remove a private runtime. Never change files shared with a cache or follow links."""
+    path = Path(path)
+    if path.is_symlink():
+        path.unlink()
+        return
+    if not path.exists():
+        return
+    for _, _, _, fd in os.fwalk(path, follow_symlinks=False):
+        if (os.fstat(fd).st_mode & 0o700) != 0o700:
+            os.fchmod(fd, 0o700)
+    shutil.rmtree(path)
+
+
 def isolated_env(root, cache=None, locale=None, bin_dir=None):
     """Every Stack, XDG, uv and npm store under `root`, and the existing arm's own; HOME is kept.
 
