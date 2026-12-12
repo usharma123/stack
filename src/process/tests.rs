@@ -3446,6 +3446,37 @@ mod session_refusal {
     }
 
     #[test]
+    fn only_a_complete_rescan_can_drop_absent_pids_at_expiry() {
+        let expired = "processes were last observed running in the command's session after 2s";
+        for (second, expected) in [
+            (complete(vec![primary(201)]), after_refusal(expired, vec![201])),
+            (complete(vec![primary(202)]), after_refusal(expired, vec![202])),
+            (incomplete(vec![primary(201)]), after_refusal(INCOMPLETE, vec![201, 555, 301])),
+        ] {
+            let base = Instant::now();
+            let clock = Cell::new(base);
+            let mut scans = [complete(vec![primary(201), secondary(301)]), second].into_iter();
+            let mut signals = Vec::new();
+            let outcome = end_session_with_clock(
+                None, SESSION_END_LIMIT, || clock.get(), || Waitability::Waitable,
+                |deadline| {
+                    let scan = scans.next().expect("unexpected rescan");
+                    if scans.len() == 0 {
+                        clock.set(deadline);
+                    }
+                    Ok(scan)
+                },
+                |m, _| {
+                    signals.push(m.pid);
+                    refuse_primary(m)
+                },
+            );
+            assert_eq!(signals, [201, 301]);
+            assert_eq!(outcome, expected);
+        }
+    }
+
+    #[test]
     fn complete_scan_resolves_an_absent_group_before_the_budget_check() {
         // The original member may have disappeared or moved to another group.
         for remaining in [vec![301], vec![201, 302]] {

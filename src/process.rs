@@ -1797,10 +1797,15 @@ fn end_session_with_clock(
             .filter(|m| !helper.is_some_and(|h| h.same(m)))
             .collect();
 
-        // Absence resolves the refusal before any budget exit, even if secondary
-        // members remain. A partial scan cannot establish that the group is gone.
-        if scan.incomplete.is_none() && refused.as_ref().is_some_and(|r| !members.iter().any(|m| m.group == r.group)) {
-            refused = None;
+        // A complete scan supersedes the previous PID list even when the budget
+        // expires before the next signal. A partial scan cannot establish absence.
+        if let (Some(r), None) = (&mut refused, &scan.incomplete) {
+            if members.iter().any(|m| m.group == r.group) {
+                r.pids.clear();
+                r.pids.extend(members.iter().map(|m| m.pid));
+            } else {
+                refused = None;
+            }
         }
         if members.is_empty() {
             if let Some(reason) = scan.incomplete {
