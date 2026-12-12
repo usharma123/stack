@@ -7,7 +7,8 @@
 //! bytes; `--follow` polls that way.
 
 use crate::error::{Result, StackError};
-use crate::session::{self, Ctx, LogsReport};
+use crate::project::Ctx;
+use crate::session::{self, LogsReport};
 use crate::supervisor::{self, LogPos};
 use indexmap::IndexMap;
 use serde::Serialize;

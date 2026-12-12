@@ -3,15 +3,15 @@ use serde::Serialize;
 use serde_json::json;
 use stack::error::{Result, StackError};
 use stack::manifest::read_bundle;
-use stack::mcp::{self, parse_duration};
+use stack::duration::parse_duration;
+use stack::{mcp, run};
 use stack::oci::{self, Reference};
-use stack::project::{self, default_cache_dir, Options, Report};
+use stack::project::{Ctx, Report};
 use stack::compose::LoadedBundle;
 use stack::contract::{self, Call};
 use stack::secrets::Grant;
-use stack::session::{self, Ctx, LeaseOptions, Require};
+use stack::session::{self, LeaseOptions, Require};
 use stack::source::Mode;
-use stack::state::default_state_dir;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -527,15 +527,7 @@ fn main() -> ExitCode {
     // Steps as they start and end, for people at a terminal only.
     let _progress = (!cli.json && !cli.quiet).then(stack::progress::Terminal::if_tty).flatten().map(stack::progress::observe);
     update_call(|c| c.dir = Some(root.clone()));
-    let ctx = Ctx { root: root.clone(), cache: default_cache_dir(), state: default_state_dir(), data: std::path::absolute(stack::runtime::data_dir()).unwrap_or_else(|_| stack::runtime::data_dir()) };
-    let opts = |mode, write, reassign_ports| Options {
-        root: root.clone(),
-        mode,
-        write,
-        cache: ctx.cache.clone(),
-        state: ctx.state.clone(),
-        reassign_ports,
-    };
+    let ctx = Ctx::new(root.clone());
 
     let result: Result<ExitCode> = match &cli.cmd {
         Cmd::Init { tools, services, detect } => stack::init::init(&root, tools, services, *detect).map(|r| {
@@ -547,27 +539,11 @@ fn main() -> ExitCode {
                 println!("next: {}", r.next.join(", then "));
             })
         }),
-        Cmd::Compile { update, locked, reassign_ports } => {
-            let mode = if *update { Mode::Update } else if *locked { Mode::Frozen } else { Mode::UseLock };
-            stack::progress::started("compile");
-            let compiled = project::compile_in(&opts(mode, true, *reassign_ports), &ctx.data);
-            stack::progress::notify(stack::progress::Event {
-                step: "compile",
-                phase: if compiled.is_ok() { stack::progress::Phase::Ok } else { stack::progress::Phase::Failed },
-                code: compiled.as_ref().err().map(|e| e.code),
-                detail: None,
-            });
-            compiled.map(|mut r| {
-                r.attach_skills(&ctx.cache, false);
-                report(cli.json, &r)
-            })
-        }
-        Cmd::Inspect { all_skills } => project::compile_in(&opts(project::inspect_mode(&root), false, false), &ctx.data).map(|mut r| {
-            r.warnings.extend(session::stale_session(&ctx, &r));
-            r.attach_skills(&ctx.cache, *all_skills);
-            report(cli.json, &r)
-        }),
-        Cmd::Skill { tool, name } => stack::skills::pinned_in(&root, &ctx.cache, &ctx.state, &ctx.data, tool, name.as_deref()).map(|skill| {
+        Cmd::Compile { update, locked, reassign_ports } => ctx
+            .compile(Mode::for_compile(*update, *locked), *reassign_ports)
+            .map(|r| report(cli.json, &r)),
+        Cmd::Inspect { all_skills } => ctx.inspect(*all_skills).map(|r| report(cli.json, &r)),
+        Cmd::Skill { tool, name } => stack::skills::pinned(&ctx, tool, name.as_deref()).map(|skill| {
             emit(cli.json, &skill, || {
                 eprintln!("# {} {} skill {} ({})", skill.tool, skill.version, skill.name, skill.entrypoint.display());
                 print!("{}", skill.text);
@@ -852,7 +828,7 @@ fn main() -> ExitCode {
             })
         }),
         Cmd::Hook { .. } | Cmd::Completions { .. } => unreachable!("handled above"),
-        Cmd::Doctor => stack::doctor::run_in(&root, &ctx.cache, &ctx.state, &ctx.data).map(|checks| {
+        Cmd::Doctor => stack::doctor::run(&ctx).map(|checks| {
             emit(cli.json, &checks, || {
                 for c in &checks {
                     println!("ok    {:<13} {}", c.name, c.detail);
@@ -881,7 +857,7 @@ fn main() -> ExitCode {
         // Like an argument error clap rejects: the same code, a hint, and exit 2.
         Err(e) if e.code == "usage" => {
             let help = format!("run `stack {} --help` for usage", subcommand());
-            fail(cli.json, mcp::with_usage_hint(e, &help))
+            fail(cli.json, stack::error::with_usage_hint(e, &help))
         }
         Err(e) => fail(cli.json, e),
     }
@@ -1386,7 +1362,7 @@ fn exec(ctx: &Ctx, plan: session::ExecPlan, timeout: Option<Duration>) -> Result
     for warning in &plan.secret_warnings {
         note(format_args!("stack: {warning}"));
     }
-    let start_error = |e: std::io::Error| mcp::exec_failed(&plan.program, "start", e);
+    let start_error = |e: std::io::Error| run::exec_failed(&plan.program, "start", e);
     // A warning above can block on stderr past the deadline: launch nothing then.
     if let Some(timeout) = timeout.filter(|_| stack::process::expired()) {
         return Err(session::not_started(timeout, "raise --timeout"));
@@ -1405,7 +1381,7 @@ fn exec(ctx: &Ctx, plan: session::ExecPlan, timeout: Option<Duration>) -> Result
                 .start(&ctx.root, Some(timeout), "raise --timeout", |command, left| stack::process::run_with_deadline(command, left.unwrap_or_default()))?
                 .map_err(start_error)?;
             if run.timed_out {
-                note(format_args!("stack: {}", mcp::timed_out_message(timeout, &run.cleanup)));
+                note(format_args!("stack: {}", run::timed_out_message(timeout, &run.cleanup)));
                 if let Some(reap_err) = &run.reap_error {
                     if !run.cleanup.unconfirmed_summary().is_some_and(|s| s.contains(reap_err)) {
                         note(format_args!("stack: child reap failed ({reap_err})"));
@@ -1414,7 +1390,7 @@ fn exec(ctx: &Ctx, plan: session::ExecPlan, timeout: Option<Duration>) -> Result
                 return Ok(ExitCode::from(contract::exit::TIMED_OUT));
             }
             if !run.cleanup.confirmed() {
-                note(format_args!("stack: {}", mcp::unconfirmed_cleanup_message(&run.cleanup)));
+                note(format_args!("stack: {}", run::unconfirmed_cleanup_message(&run.cleanup)));
             }
             run.exit_code
         }
@@ -1427,9 +1403,9 @@ fn exec(ctx: &Ctx, plan: session::ExecPlan, timeout: Option<Duration>) -> Result
 fn exec_json(ctx: &Ctx, mut plan: session::ExecPlan, timeout: Option<Duration>) -> Result<ExitCode> {
     // Large enough to mean "no limit" without overflowing deadline arithmetic.
     let timeout = timeout.unwrap_or(Duration::from_secs(365 * 24 * 3600));
-    let result = mcp::run_and_finish(ctx, &mut plan, timeout, "raise --timeout")?;
+    let result = run::run_and_finish(ctx, &mut plan, timeout, "raise --timeout")?;
     if result["timed_out"] == true {
-        result_line(&call().failure(&mcp::timed_out(timeout, result, "raise --timeout")));
+        result_line(&call().failure(&run::timed_out(timeout, result, "raise --timeout")));
         return Ok(ExitCode::from(contract::exit::TIMED_OUT));
     }
     // Like a shell: a command ended by a signal reports 128 + its number.

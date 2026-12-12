@@ -4,7 +4,8 @@
 //! `exec`, the result is a snapshot: a shell keeps it after the service stops verifying.
 
 use crate::error::{Result, StackError};
-use crate::session::{self, Ctx};
+use crate::project::Ctx;
+use crate::session;
 use indexmap::IndexMap;
 use serde::Serialize;
 

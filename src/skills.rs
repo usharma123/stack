@@ -94,7 +94,7 @@ pub struct Discovery {
 }
 
 /// Skills of every release `lock` pins for `versions` (a compile or inspect report), with no
-/// subprocess: each is looked up in `store` for `host` (this machine when `None`), and an
+/// subprocess: each is looked up in `store` for the target host, and an
 /// installed entry's skills are the directories under its target's `skills_dir` that hold a
 /// `SKILL.md`, in name order. A release whose skills cannot be established (no pin yet, no build
 /// or no known build for this machine, a store error, not installed) is unsettled, so sync
@@ -103,10 +103,9 @@ pub struct Discovery {
 pub(crate) fn discover_native(
     store: &crate::runtime::store::Store,
     lock: Option<&crate::runtime::lock::Lock>,
-    host: Option<&crate::runtime::platform::Host>,
+    host: &crate::runtime::platform::Host,
     versions: &[VersionReport],
 ) -> Discovery {
-    let host = host.cloned().unwrap_or_else(crate::runtime::platform::Host::current);
     let mut found = Discovery::default();
     // One row per store entry: a tool and a service of its preset naming one entry (the same
     // request) are one, credited to the project when any of them is. Distinct entries of one
@@ -145,7 +144,7 @@ pub(crate) fn discover_native(
             found.skills.push(Skill { status: Status::NoSkill, reason: Some(format!("`{}` names no release, so no skill can be matched to one", v.requested)), ..base(None) });
             continue;
         }
-        let target = if host.undetermined().is_some() { None } else { pin.target(&crate::runtime::compile::host_key(pin, &host)) };
+        let target = if host.undetermined().is_some() { None } else { pin.target(&crate::runtime::compile::host_key(pin, host)) };
         let key = match target {
             Some(target) => Key::Entry(crate::runtime::store::request_for(pin, target)),
             None => Key::Release(tool.clone(), pin.resolved.clone()),
@@ -308,21 +307,9 @@ pub struct SkillText {
     pub text: String,
 }
 
-/// The `SKILL.md` of one available skill of the project at `root`, at the release stack.lock
-/// pins, from the same discovery `inspect` runs: what `stack skill` and MCP `stack_skill`
-/// return. `name` may be omitted when the tool has exactly one. `data` is Stack's data
-/// directory, whose store discovery reads.
-pub fn pinned_in(root: &Path, cache: &Path, state: &Path, data: &Path, tool: &str, name: Option<&str>) -> Result<SkillText> {
-    let options = crate::project::Options {
-        root: root.to_path_buf(),
-        mode: crate::project::inspect_mode(root),
-        write: false,
-        cache: cache.to_path_buf(),
-        state: state.to_path_buf(),
-        reassign_ports: false,
-    };
-    let report = crate::project::compile_in(&options, data)?;
-    read(&report.discover_skills(cache), tool, name)
+/// Read a pinned skill using the same discovery as inspect.
+pub fn pinned(ctx: &crate::project::Ctx, tool: &str, name: Option<&str>) -> Result<SkillText> {
+    read(&ctx.preview()?.discover_skills(), tool, name)
 }
 
 /// The `SKILL.md` of an available, non-provider skill that discovery enumerated.
@@ -1337,7 +1324,7 @@ skills_dir = "skills"
             VersionReport { requested: "system".into(), ..version("tool", "sh", None, Some("system"), "project") },
             version("tool", "uv", None, None, "project"),
         ];
-        let d = discover_native(&store, Some(&lock), Some(&mac), &versions);
+        let d = discover_native(&store, Some(&lock), &mac, &versions);
         let rows: Vec<(&str, Option<&str>, Status)> = d.skills.iter().map(|s| (s.tool.as_str(), s.version.as_deref(), s.status)).collect();
         assert_eq!(
             rows,
@@ -1358,12 +1345,12 @@ skills_dir = "skills"
         assert!(!dir.path().join("store").exists(), "discovery writes nothing");
 
         // No lock: nothing is pinned yet.
-        let d = discover_native(&store, None, Some(&mac), &versions[1..2]);
+        let d = discover_native(&store, None, &mac, &versions[1..2]);
         assert_eq!((d.skills[0].status, d.unsettled.clone()), (Status::Unavailable, vec!["jq".to_string()]));
 
         // A Linux machine whose C library cannot be told names no build.
         let unknown = crate::runtime::platform::Host { os: "linux".into(), arch: "x64".into(), libc: Some(crate::runtime::platform::Libc::Undetected), avx2: true };
-        let d = discover_native(&store, Some(&lock), Some(&unknown), &versions[1..2]);
+        let d = discover_native(&store, Some(&lock), &unknown, &versions[1..2]);
         assert_eq!((d.skills[0].status, d.unsettled.clone()), (Status::Unavailable, vec!["jq@1.8.1".to_string()]));
         assert_eq!(d.warnings.len(), 1, "{:?}", d.warnings);
     }
@@ -1379,7 +1366,7 @@ skills_dir = "skills"
         let lock = crate::runtime::lock::parse(&text).unwrap();
         let mac = crate::runtime::platform::Host { os: "macos".into(), arch: "arm64".into(), libc: None, avx2: false };
         let versions = [version("tool", "jq", None, Some("1.8.1"), "provider"), version("service", "cache", Some("jq"), Some("1.8.1"), "bundle:base")];
-        let d = discover_native(&store, Some(&lock), Some(&mac), &versions);
+        let d = discover_native(&store, Some(&lock), &mac, &versions);
         let rows: Vec<(&str, Vec<String>, &str, Status)> = d.skills.iter().map(|s| (s.tool.as_str(), s.services.clone(), s.origin.as_str(), s.status)).collect();
         assert_eq!(
             rows,
@@ -1389,7 +1376,7 @@ skills_dir = "skills"
         assert_eq!(d.unsettled, ["jq@1.8.1", "jq@1.8.1"], "each entry's own status is kept");
         // The same entry named by both is still one row.
         let lock = crate::runtime::lock::parse(NATIVE_LOCK).unwrap();
-        assert_eq!(discover_native(&store, Some(&lock), Some(&mac), &versions).skills.len(), 1);
+        assert_eq!(discover_native(&store, Some(&lock), &mac, &versions).skills.len(), 1);
     }
 
     #[test]

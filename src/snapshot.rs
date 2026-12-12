@@ -26,7 +26,8 @@ use crate::datadirs::{self, Found};
 use crate::init_tasks::{self, DirIdentity, InitState, Marker};
 use crate::project::Report;
 use crate::supervisor::DaemonStatus;
-use crate::session::{self, Ctx, UpOptions};
+use crate::project::Ctx;
+use crate::session::{self, UpOptions};
 use crate::state::{now, write_json, FileLock};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
@@ -1605,7 +1606,7 @@ fn roll_back(journal: &Journal, path: &Path, cause: StackError, failed: &str) ->
 /// checkout's session is one under the retired supervisor (see [`session::refuse_retired`]).
 fn compile_readonly(ctx: &Ctx) -> Result<Report> {
     session::refuse_retired(ctx)?;
-    ctx.compile(false)
+    ctx.compile_locked(false)
 }
 
 #[derive(Debug, Serialize)]

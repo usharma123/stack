@@ -500,7 +500,7 @@ fn cancelled_call_later_shutdown_child() {
                 }
                 Ok(data)
             }
-            Err(e) => Err(crate::mcp::exec_failed(std::path::Path::new("perl"), "execute", e)),
+            Err(e) => Err(crate::run::exec_failed(std::path::Path::new("perl"), "execute", e)),
         };
         let envelope = crate::contract::Call::new("exec").outcome(&result);
         let warns = crate::mcp::cancelled_unconfirmed_warning("stack_exec", &envelope).is_some();

@@ -229,8 +229,8 @@ pub(crate) fn compile_checked(opts: &Options, native: &Native, preflight: Prefli
     let native_lock = if opts.write || opts.mode == Mode::Frozen { new_lock } else { current.cloned() };
     Ok(Report {
         native_lock,
-        store: Some(native.data.join("store")),
-        host: Some(host.clone()),
+        store: native.data.join("store"),
+        host: host.clone(),
         artifact_policy: policy,
         bundles: reports,
         warnings,

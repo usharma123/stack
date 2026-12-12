@@ -27,6 +27,13 @@ pub enum Mode {
     Frozen,
 }
 
+impl Mode {
+    /// The CLI and MCP validate that the two flags are mutually exclusive.
+    pub fn for_compile(update: bool, locked: bool) -> Self {
+        if update { Self::Update } else if locked { Self::Frozen } else { Self::UseLock }
+    }
+}
+
 #[derive(Debug)]
 pub struct Fetched {
     pub dir: PathBuf,

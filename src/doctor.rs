@@ -1,7 +1,7 @@
 //! `stack doctor`: check what Stack relies on before the first `up` fails on it.
 
 use crate::error::{Result, StackError};
-use crate::project::{self, Options};
+use crate::project::Ctx;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -18,10 +18,9 @@ pub struct Check {
     pub storage: Option<Storage>,
 }
 
-/// Every check, or `doctor_failed` listing them all when any fails; `data` is Stack's data
-/// directory (the store's parent). The project is compiled read-only against `stack.lock`
-/// version 4, and fnox is checked in the store.
-pub fn run_in(root: &Path, cache: &Path, state: &Path, data: &Path) -> Result<Vec<Check>> {
+/// Return all checks, also on failure so callers can report every issue at once.
+pub fn run(ctx: &Ctx) -> Result<Vec<Check>> {
+    let Ctx { root, cache, state, .. } = ctx;
     let mut checks = vec![
         tool("git", "git", &["--version"], "install git; it fetches git+ bundles"),
         tool("tar", "tar", &["--version"], "install tar; it extracts git bundles"),
@@ -30,22 +29,10 @@ pub fn run_in(root: &Path, cache: &Path, state: &Path, data: &Path) -> Result<Ve
         stack_release(root),
     ];
     if root.join(crate::manifest::PROJECT_FILE).exists() {
-        let compiled = project::compile_in(
-            &Options {
-                root: root.to_path_buf(),
-                mode: project::inspect_mode(root),
-                write: false,
-                cache: cache.to_path_buf(),
-                state: state.to_path_buf(),
-                reassign_ports: false,
-            },
-            data,
-        );
+        let compiled = ctx.preview();
         if let Ok(r) = &compiled {
-            let host = r.host.clone().unwrap_or_else(crate::runtime::platform::Host::current);
-            let ctx = crate::session::Ctx { root: root.to_path_buf(), cache: cache.to_path_buf(), state: state.to_path_buf(), data: data.to_path_buf() };
-            let store = crate::session::native_store(&ctx);
-            if let Some(f) = crate::secrets::doctor_native(root, cache, &r.stack, r.native_lock.as_ref(), &host, &store) {
+            let store = crate::runtime::store::Store::open(r.store.clone());
+            if let Some(f) = crate::secrets::doctor_native(root, cache, &r.stack, r.native_lock.as_ref(), &r.host, &store) {
                 let hint = (!f.ok).then(|| f.hint.unwrap_or("run `fnox env --json --describe` in the project to see fnox's own message; stack never shows it"));
                 checks.push(Check { name: "fnox", ok: f.ok, detail: f.detail, hint, storage: None });
             }
@@ -411,7 +398,8 @@ mod tests {
         for c in [writable(&state), storage(dir.path(), &state)] {
             serde_json::to_value(&c).unwrap_or_else(|e| panic!("{}: {e}", c.name));
         }
-        match run_in(dir.path(), &dir.path().join("cache"), &state, &dir.path().join("data")) {
+        let ctx = Ctx { root: dir.path().to_owned(), cache: dir.path().join("cache"), state, data: dir.path().join("data") };
+        match run(&ctx) {
             Ok(checks) => assert!(checks.iter().all(|c| serde_json::to_value(c).is_ok())),
             Err(e) => assert_eq!(e.code, "doctor_failed", "{e}"),
         }

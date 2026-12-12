@@ -440,7 +440,7 @@ fn verified_artifacts_compose_like_the_rest_of_the_request() {
 fn skill_discovery_starts_no_subprocess_and_reads_the_store() {
     let c = Checkout::new("[tools]\njq = \"1.8.2\"\ngit = \"system\"\n");
     let r = c.run(Mode::UseLock, true, &Recorded::load(), &linux()).unwrap();
-    let found = r.discover_skills(&c.base.join("cache"));
+    let found = r.discover_skills();
     let statuses: Vec<(&str, crate::skills::Status)> = found.skills.iter().map(|s| (s.tool.as_str(), s.status)).collect();
     assert_eq!(statuses, [("jq", crate::skills::Status::NotInstalled), ("git", crate::skills::Status::NoSkill)]);
     assert_eq!(found.skills[0].version.as_deref(), Some("1.8.2"));
@@ -540,7 +540,7 @@ fn a_verified_artifact_named_like_a_catalog_tool_uses_the_machine_platform() {
     // An x64 machine without AVX2: Bun's catalog builds would be `linux-x64-baseline`.
     let old_cpu = Host { avx2: false, ..linux() };
     let r = c.run(project::inspect_mode(&c.root), false, &Recorded::offline(), &old_cpu).unwrap();
-    let found = r.discover_skills(&c.base.join("cache"));
+    let found = r.discover_skills();
     assert_eq!(found.skills[0].status, crate::skills::Status::NotInstalled, "{:?}", found.skills[0]);
 }
 

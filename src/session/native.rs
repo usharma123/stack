@@ -18,7 +18,6 @@ use crate::error::{io_error, Result, StackError};
 use crate::project::Report;
 use crate::runtime::env::{self, Located};
 use crate::runtime::lock::{Coverage, Lock, Pin, Target};
-use crate::runtime::platform::Host;
 use crate::runtime::store::{self, Entry, Lease, Store};
 pub(super) use crate::runtime::store::Check as Trust;
 use crate::timing::Timings;
@@ -28,14 +27,6 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-
-/// The locked compile of a session command (`mode` frozen), checked by `preflight` before
-/// anything is written. The caller holds the project lock when `write` is set.
-pub(super) fn compile(ctx: &Ctx, write: bool, preflight: crate::runtime::compile::Preflight) -> Result<Report> {
-    let live = crate::runtime::resolve::Live::default();
-    let native = crate::runtime::compile::Native { fetch: &live, host: Host::current(), data: ctx.data.clone() };
-    crate::runtime::compile::compile_checked(&ctx.options(write), &native, preflight)
-}
 
 /// The store this checkout's commands use.
 pub(crate) fn store(ctx: &Ctx) -> Store {
@@ -96,7 +87,7 @@ fn lock(report: &Report) -> Result<&Lock> {
 /// lock's order: tools, then preset services.
 pub(super) fn needed(report: &Report) -> Result<Vec<Needed>> {
     let lock = lock(report)?;
-    let host = report.host.clone().unwrap_or_else(Host::current);
+    let host = &report.host;
     let pins: Vec<(&Pin, bool)> = lock
         .tools
         .iter()
@@ -108,14 +99,14 @@ pub(super) fn needed(report: &Report) -> Result<Vec<Needed>> {
     if pins.is_empty() {
         return Ok(Vec::new());
     }
-    if let Some(e) = crate::runtime::compile::undetermined_host(&host, &pins.iter().map(|(p, _)| *p).collect::<Vec<_>>()) {
+    if let Some(e) = crate::runtime::compile::undetermined_host(host, &pins.iter().map(|(p, _)| *p).collect::<Vec<_>>()) {
         return Err(e);
     }
     let mut out = Vec::new();
     let mut misses = Vec::new();
     let mut unresolved = Vec::new();
     for (pin, service) in pins {
-        let key = crate::runtime::compile::host_key(pin, &host);
+        let key = crate::runtime::compile::host_key(pin, host);
         match pin.coverage(&key) {
             Coverage::Locked(target) => out.push(Needed { name: pin.name.clone(), service, request: request(pin, target), target: target.clone() }),
             Coverage::Missing => misses.push(json!({ "name": pin.name, "version": pin.resolved, "platform": key, "state": "missing" })),

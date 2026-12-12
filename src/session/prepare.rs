@@ -162,7 +162,7 @@ fn up_if_needed(ctx: &Ctx, ttl_secs: Option<u64>) -> Result<Option<Value>> {
 
 /// `--install`: `stack install` when a pinned release is not installed, else nothing.
 fn install_if_missing(ctx: &Ctx) -> Result<Option<Value>> {
-    let report = ctx.compile(false)?;
+    let report = ctx.compile_locked(false)?;
     let names: Vec<String> = super::native::any_missing(ctx, &report)?;
     if names.is_empty() {
         return Ok(None);

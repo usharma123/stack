@@ -502,7 +502,17 @@ fn project_overrides_change_the_session_generation_even_when_bundle_pins_do_not(
     assert!(!out.status.success());
     let status: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(status["data"]["stale"], true);
+    let inspect = || {
+        let cli = json_result(&fixture.ok(&["inspect", "--json"]));
+        let mcp = fixture.mcp(&[("stack_inspect", json!({}))], &[]);
+        assert_eq!(mcp[0]["structuredContent"]["data"], cli["data"]);
+        cli["data"]["warnings"].as_array().is_some_and(|warnings| {
+            warnings.iter().any(|w| w.as_str().is_some_and(|s| s.contains("different configuration")))
+        })
+    };
+    assert!(inspect(), "both surfaces should warn before the restart");
     fixture.ok(&["up"]);
+    assert!(!inspect(), "the restarted session now matches");
     let out = fixture.ok(&["status", "--json"]);
     assert_eq!(
         serde_json::from_slice::<Value>(&out.stdout).unwrap()["data"]["stale"],
@@ -908,11 +918,11 @@ fn a_command_that_cannot_start_and_cannot_be_recorded_says_so_with_its_error() {
 fn cannot_start_cannot_record_holder() {
     let Some(app) = std::env::var_os("CANNOT_RECORD_APP").map(std::path::PathBuf::from) else { return };
     let var = |name: &str| std::env::var_os(name).unwrap_or_else(|| panic!("{name} is not set"));
-    let ctx = stack::session::Ctx { root: app.clone(), state: var("STACK_STATE_DIR").into(), cache: var("STACK_CACHE_DIR").into(), data: stack::runtime::data_dir() };
+    let ctx = stack::project::Ctx { root: app.clone(), state: var("STACK_STATE_DIR").into(), cache: var("STACK_CACHE_DIR").into(), data: stack::runtime::data_dir() };
     let command = [var("CANNOT_RECORD_COMMAND").into_string().unwrap()];
     let mut plan = stack::session::plan_exec(&ctx, &command, &stack::session::Require::Nothing).unwrap();
     let lock = stack::state::project_lock(&ctx.state, &ctx.root).unwrap();
-    let error = stack::mcp::run_and_finish(&ctx, &mut plan, Duration::from_secs(30), "raise timeout_secs").unwrap_err();
+    let error = stack::run::run_and_finish(&ctx, &mut plan, Duration::from_secs(30), "raise timeout_secs").unwrap_err();
     drop(lock);
     let stack = std::env::var("STACK_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_stack").to_string());
     // Bounded well inside the wait the test gives this process, which so never leaves it behind.

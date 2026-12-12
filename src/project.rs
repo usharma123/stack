@@ -12,10 +12,75 @@ use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// One checkout and its machine directories, shared by the CLI and MCP.
+pub struct Ctx {
+    pub root: PathBuf,
+    pub cache: PathBuf,
+    pub state: PathBuf,
+    pub data: PathBuf,
+}
+
+impl Ctx {
+    pub fn new(root: PathBuf) -> Self {
+        Self { root, cache: default_cache_dir(), state: crate::state::default_state_dir(), data: crate::runtime::data_dir() }
+    }
+
+    fn options(&self, mode: Mode, write: bool, reassign_ports: bool) -> Options {
+        Options {
+            root: self.root.clone(),
+            cache: self.cache.clone(),
+            state: self.state.clone(),
+            mode,
+            write,
+            reassign_ports,
+        }
+    }
+
+    /// Compile a project, including the skills in the resulting report.
+    pub fn compile(&self, mode: Mode, reassign_ports: bool) -> Result<Report> {
+        use crate::progress::{self, Event, Phase};
+        progress::started("compile");
+        let result = compile_in(&self.options(mode, true, reassign_ports), &self.data);
+        progress::notify(Event {
+            step: "compile",
+            phase: if result.is_ok() { Phase::Ok } else { Phase::Failed },
+            code: result.as_ref().err().map(|e| e.code),
+            detail: None,
+        });
+        let mut report = result?;
+        report.attach_skills(false);
+        Ok(report)
+    }
+
+    /// Read-only composition for inspect, doctor and skill retrieval.
+    pub(crate) fn preview(&self) -> Result<Report> {
+        compile_in(&self.options(inspect_mode(&self.root), false, false), &self.data)
+    }
+
+    pub fn inspect(&self, all_skills: bool) -> Result<Report> {
+        let mut report = self.preview()?;
+        report.warnings.extend(crate::session::stale_session(self, &report));
+        report.attach_skills(all_skills);
+        Ok(report)
+    }
+
+    /// Lifecycle commands must use the existing lock. The caller holds the project
+    /// lock for any writes, including port reservations.
+    pub(crate) fn compile_locked(&self, write: bool) -> Result<Report> {
+        self.compile_locked_with(write, &|_, _| Ok(()))
+    }
+
+    pub(crate) fn compile_locked_with(&self, write: bool, preflight: crate::runtime::compile::Preflight) -> Result<Report> {
+        let live = crate::runtime::resolve::Live::default();
+        let native = crate::runtime::compile::Native { fetch: &live, host: crate::runtime::platform::Host::current(), data: self.data.clone() };
+        crate::runtime::compile::compile_checked(&self.options(Mode::Frozen, write, false), &native, preflight)
+    }
+}
+
 pub struct Options {
     pub root: PathBuf,
     pub mode: Mode,
-    /// Write stack.lock and the provider config. `false` for `stack inspect`.
+    /// Persist the lock and checkout reservations. Inspection is read-only.
     pub write: bool,
     pub cache: PathBuf,
     /// Machine-wide state (port reservations, session index).
@@ -104,29 +169,27 @@ pub struct Report {
     /// writes).
     #[serde(skip)]
     pub(crate) native_lock: Option<crate::runtime::lock::Lock>,
-    /// The native runtime's store, where skill discovery looks; `None` on the default path.
+    /// Store used for skill discovery.
     #[serde(skip)]
-    pub(crate) store: Option<PathBuf>,
+    pub(crate) store: PathBuf,
     /// The machine the native runtime compiled for.
     #[serde(skip)]
-    pub(crate) host: Option<crate::runtime::platform::Host>,
+    pub(crate) host: crate::runtime::platform::Host,
 }
 
 impl Report {
     /// Discover skills from the committed or newly written pins. A fresh checkout has none.
-    pub fn discover_skills(&self, _cache: &Path) -> crate::skills::Discovery {
-        match &self.store {
-            Some(store) => self.discover_native_skills(store),
-            None => crate::skills::Discovery::default(),
-        }
+    pub(crate) fn discover_skills(&self) -> crate::skills::Discovery {
+        let store = crate::runtime::store::Store::open(self.store.clone());
+        crate::skills::discover_native(&store, self.native_lock.as_ref(), &self.host, &self.versions)
     }
 
     // TEMPORARY: `all` (`inspect --all-skills`) is accepted until 0.3.0; Stack adds no tool of
     // its own, so `provider_skills` is always empty.
     /// Add the skills of the releases this report pins. `all` also lists `provider_skills`,
     /// which is empty.
-    pub fn attach_skills(&mut self, cache: &Path, all: bool) {
-        let found = self.discover_skills(cache);
+    fn attach_skills(&mut self, all: bool) {
+        let found = self.discover_skills();
         self.warnings.extend(found.warnings);
         self.skills = Some(found.skills);
         if all {
@@ -134,12 +197,6 @@ impl Report {
         }
     }
 
-    /// [`Report::discover_skills`] on the native runtime, with no subprocess: see
-    /// [`crate::skills::discover_native`].
-    fn discover_native_skills(&self, store: &Path) -> crate::skills::Discovery {
-        let store = crate::runtime::store::Store::open(store.to_path_buf());
-        crate::skills::discover_native(&store, self.native_lock.as_ref(), self.host.as_ref(), &self.versions)
-    }
 }
 
 /// `stack inspect` previews a project that has no lock yet; once locked it reports drift.

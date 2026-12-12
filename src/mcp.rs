@@ -1,12 +1,13 @@
 //! MCP server over stdio. Tools return the same `{ok, data | error}` envelope as `--json`.
 
 use crate::discover::Discovery;
-use crate::error::{Result, StackError};
-use crate::project::{self, default_cache_dir, Options};
+use crate::duration::parse_duration;
+use crate::error::{with_usage_hint, Result, StackError};
+use crate::run::{run_and_finish, timed_out};
+use crate::project::Ctx;
 use crate::secrets::Grant;
-use crate::session::{self, Ctx, LeaseOptions, Require};
+use crate::session::{self, LeaseOptions, Require};
 use crate::source::Mode;
-use crate::state::default_state_dir;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::io::Write;
@@ -14,11 +15,6 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 mod server;
-
-// Shared with the CLI and other modules, which live outside MCP; `mcp::` paths still name them.
-pub use crate::duration::parse_duration;
-pub use crate::error::with_usage_hint;
-pub use crate::run::{exec_failed, run_and_finish, run_captured, timed_out, timed_out_message, unconfirmed_cleanup_message};
 
 /// Newest first; the first is offered when the client asks for one not listed.
 const PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -720,12 +716,7 @@ fn project_key(params: &Value, roots: Option<&[PathBuf]>) -> Option<PathBuf> {
 
 fn ctx(project: Option<&Path>) -> Ctx {
     // A machine-wide tool given no checkout reads only the state directory.
-    Ctx {
-        root: project.map(Path::to_path_buf).unwrap_or_default(),
-        cache: default_cache_dir(),
-        state: default_state_dir(),
-        data: std::path::absolute(crate::runtime::data_dir()).unwrap_or_else(|_| crate::runtime::data_dir()),
-    }
+    Ctx::new(project.map(Path::to_path_buf).unwrap_or_default())
 }
 
 fn to_value<T: Serialize>(v: T) -> Value {
@@ -735,42 +726,16 @@ fn to_value<T: Serialize>(v: T) -> Value {
 /// `here` is the directory a call named below its checkout's root, where `stack_exec` runs its
 /// command, as the CLI's `exec` runs where it was called from.
 fn dispatch(name: &str, args: &Value, ctx: &Ctx, here: Option<PathBuf>) -> Result<Value> {
-    let compile = |mode, write, reassign_ports| {
-        project::compile_in(
-            &Options {
-                root: ctx.root.clone(),
-                mode,
-                write,
-                cache: ctx.cache.clone(),
-                state: ctx.state.clone(),
-                reassign_ports,
-            },
-            &ctx.data,
-        )
-    };
     match name {
-        "stack_inspect" => compile(project::inspect_mode(&ctx.root), false, false).map(|mut r| {
-            r.attach_skills(&ctx.cache, args["all_skills"] == true);
-            to_value(r)
-        }),
+        "stack_inspect" => ctx.inspect(args["all_skills"] == true).map(to_value),
         "stack_skill" => skill(args, ctx).map(to_value),
         "stack_init" => {
             let strings = |key: &str| -> Vec<String> { args[key].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect() };
             crate::init::init(&ctx.root, &strings("tools"), &strings("services"), args["detect"] == true).map(to_value)
         }
-        "stack_compile" => {
-            let mode = if args["update"] == true {
-                Mode::Update
-            } else if args["locked"] == true {
-                Mode::Frozen
-            } else {
-                Mode::UseLock
-            };
-            compile(mode, true, args["reassign_ports"] == true).map(|mut r| {
-                r.attach_skills(&ctx.cache, false);
-                to_value(r)
-            })
-        }
+        "stack_compile" => ctx
+            .compile(Mode::for_compile(args["update"] == true, args["locked"] == true), args["reassign_ports"] == true)
+            .map(to_value),
         "stack_up" => {
             let ttl_secs = args["ttl"].as_str().map(parse_duration).transpose()?;
             // Validated before any lifecycle work; null means omitted.
@@ -901,7 +866,7 @@ fn dispatch(name: &str, args: &Value, ctx: &Ctx, here: Option<PathBuf>) -> Resul
             };
             crate::fleet::mv(&ctx.state, &ctx.root, path("from")?, path("to")?).map(to_value)
         }
-        "stack_doctor" => crate::doctor::run_in(&ctx.root, &ctx.cache, &ctx.state, &ctx.data).map(to_value),
+        "stack_doctor" => crate::doctor::run(ctx).map(to_value),
         "stack_errors" => Ok(crate::error::registry_json()),
         "stack_exec" => exec(args, ctx, here),
         "stack_run" => run(args, ctx),
@@ -932,7 +897,7 @@ fn skill(args: &Value, ctx: &Ctx) -> Result<crate::skills::SkillText> {
         Value::Null => None,
         v => Some(v.as_str().filter(|s| !s.is_empty()).ok_or_else(|| StackError::new("usage", "name must not be empty"))?),
     };
-    crate::skills::pinned_in(&ctx.root, &ctx.cache, &ctx.state, &ctx.data, tool, name)
+    crate::skills::pinned(ctx, tool, name)
 }
 
 /// `timeout_secs` (whole seconds, at least 1) or `timeout` (a duration string, at least 1s) of
@@ -1508,157 +1473,6 @@ mod tests {
         for (tool, key) in [("stack_inspect", "all_skills"), ("stack_down", "stop_supervisor"), ("stack_gc", "stop_orphans")] {
             assert_eq!(property(tool, key), "Accepted and ignored since 0.2.0; removed in 0.3.0", "{tool}.{key}");
         }
-    }
-
-    #[test]
-    fn timed_out_never_claims_killed_when_cleanup_is_unconfirmed() {
-        let timeout = Duration::from_secs(5);
-        let confirmed = timed_out(
-            timeout,
-            json!({ "timed_out": true, "cleanup": crate::process::Cleanup::Confirmed.json() }),
-            "raise --timeout",
-        );
-        assert_eq!(confirmed.code, "timed_out");
-        assert!(confirmed.message.contains("session cleanup confirmed"), "{}", confirmed.message);
-        assert_eq!(confirmed.details[0]["cleanup"]["status"], "confirmed");
-
-        let unverifiable = timed_out(
-            timeout,
-            json!({
-                "timed_out": true,
-                "cleanup": crate::process::Cleanup::Unverifiable {
-                    reason: "pidfd_open refused (EPERM)".into(),
-                    pids: vec![4242],
-                }.json()
-            }),
-            "raise timeout_secs",
-        );
-        assert_eq!(unverifiable.code, "timed_out");
-        assert!(!unverifiable.message.contains("was killed"), "{}", unverifiable.message);
-        assert!(unverifiable.message.contains("cleanup could not be confirmed"), "{}", unverifiable.message);
-        assert!(unverifiable.message.contains("4242"), "{}", unverifiable.message);
-        assert_eq!(unverifiable.details[0]["cleanup"]["status"], "unverifiable");
-        assert_eq!(unverifiable.details[0]["cleanup"]["pids"], json!([4242]));
-
-        let still_running = timed_out(
-            timeout,
-            json!({
-                "timed_out": true,
-                "cleanup": crate::process::Cleanup::StillRunning {
-                    pids: vec![7777],
-                    reason: "processes remained in the command's session after 2s".into(),
-                }.json()
-            }),
-            "raise --timeout",
-        );
-        assert_eq!(still_running.code, "timed_out");
-        assert!(!still_running.message.contains("was killed"), "{}", still_running.message);
-        assert!(still_running.message.contains("7777"), "{}", still_running.message);
-        assert_eq!(still_running.details[0]["cleanup"]["status"], "still_running");
-        assert_eq!(still_running.details[0]["cleanup"]["pids"], json!([7777]));
-
-        // Missing or unrecognized cleanup status fails closed to Unverifiable (never claims killed)
-        // AND normalizes the structured detail alongside the prose.
-        let missing = timed_out(timeout, json!({ "timed_out": true }), "raise --timeout");
-        assert_eq!(missing.code, "timed_out");
-        assert!(!missing.message.contains("was killed"), "{}", missing.message);
-        assert!(missing.message.contains("cleanup could not be confirmed"), "{}", missing.message);
-        assert_eq!(missing.details[0]["cleanup"]["status"], "unverifiable", "{:?}", missing.details);
-
-        let unknown = timed_out(
-            timeout,
-            json!({ "timed_out": true, "cleanup": { "status": "mystery" } }),
-            "raise --timeout",
-        );
-        assert_eq!(unknown.code, "timed_out");
-        assert!(!unknown.message.contains("was killed"), "{}", unknown.message);
-        assert!(unknown.message.contains("unrecognized cleanup status"), "{}", unknown.message);
-        assert_eq!(unknown.details[0]["cleanup"]["status"], "unverifiable", "{:?}", unknown.details);
-
-        // Wait-error teardown surfacing retains `exec_failed` code, uses post-spawn wording,
-        // attaches cleanup + exit status + reap_error, and omits cleanup when no sweep ran.
-        let wait_io = std::io::Error::other(crate::process::WaitError {
-            source: std::io::Error::other("wait failed"),
-            cleanup: Some(crate::process::Cleanup::Unverifiable {
-                reason: "leader process is no longer waitable".into(),
-                pids: vec![5555],
-            }),
-            exit_code: None,
-            signal: Some(15),
-            reap_error: Some("Invalid argument (os error 22)".into()),
-        });
-        let surfaced = exec_failed(std::path::Path::new("/bin/sh"), "start", wait_io);
-        assert_eq!(surfaced.code, "exec_failed");
-        assert!(surfaced.message.contains("failed after starting"), "{}", surfaced.message);
-        assert!(!surfaced.message.contains("cannot start"), "{}", surfaced.message);
-        assert!(surfaced.message.contains("cleanup could not be confirmed"), "{}", surfaced.message);
-        assert_eq!(surfaced.details.len(), 1, "{:?}", surfaced.details);
-        assert_eq!(surfaced.details[0]["cleanup"]["status"], "unverifiable");
-        assert_eq!(surfaced.details[0]["cleanup"]["pids"], json!([5555]));
-        assert_eq!(surfaced.details[0]["signal"], json!(15));
-        assert_eq!(surfaced.details[0]["reap_error"], json!("Invalid argument (os error 22)"));
-
-        // Post-retirement pipe error with skipped sweep omits `cleanup` instead of claiming Confirmed.
-        let skipped_sweep_io = std::io::Error::other(crate::process::WaitError {
-            source: std::io::Error::other("pipe read failed"),
-            cleanup: None,
-            exit_code: Some(0),
-            signal: None,
-            reap_error: None,
-        });
-        let skipped = exec_failed(std::path::Path::new("/bin/sh"), "execute", skipped_sweep_io);
-        assert_eq!(skipped.code, "exec_failed");
-        assert!(skipped.message.contains("failed after starting"), "{}", skipped.message);
-        assert_eq!(skipped.details[0].get("cleanup"), None, "{:?}", skipped.details);
-        assert_eq!(skipped.details[0]["exit_code"], json!(0));
-
-        // Pre-spawn failure keeps the "cannot <verb>" wording and no WaitError detail.
-        let launch_err = exec_failed(std::path::Path::new("/bin/missing"), "start", std::io::Error::from_raw_os_error(libc::ENOENT));
-        assert_eq!(launch_err.code, "exec_failed");
-        assert!(launch_err.message.starts_with("cannot start /bin/missing:"), "{}", launch_err.message);
-        assert!(launch_err.details.is_empty());
-
-        // Post-spawn wait failure without extra detail fields still uses post-spawn wording
-        // without emitting an empty detail object.
-        let bare_wait = std::io::Error::other(crate::process::WaitError {
-            source: std::io::Error::other("waitid failed"),
-            cleanup: None,
-            exit_code: None,
-            signal: None,
-            reap_error: None,
-        });
-        let bare_err = exec_failed(std::path::Path::new("/bin/sh"), "start", bare_wait);
-        assert_eq!(bare_err.code, "exec_failed");
-        assert!(bare_err.message.contains("failed after starting"), "{}", bare_err.message);
-        assert!(bare_err.details.is_empty(), "{:?}", bare_err.details);
-
-        // Timed-out result carrying both an earlier unconfirmed cleanup and a reap_error keeps both.
-        let timed_with_reap = timed_out(
-            timeout,
-            json!({
-                "timed_out": true,
-                "cleanup": crate::process::Cleanup::StillRunning {
-                    pids: vec![7777],
-                    reason: "processes were last observed running in the command's session after 2s".into(),
-                }.json(),
-                "reap_error": "Invalid argument (os error 22)",
-            }),
-            "raise --timeout",
-        );
-        assert_eq!(timed_with_reap.code, "timed_out");
-        assert_eq!(timed_with_reap.details[0]["cleanup"]["status"], "still_running");
-        assert_eq!(timed_with_reap.details[0]["reap_error"], json!("Invalid argument (os error 22)"));
-
-        // Plain CLI diagnostic uses the same helper and never says "was killed" when unconfirmed.
-        let plain_unverifiable = timed_out_message(
-            timeout,
-            &crate::process::Cleanup::Unverifiable {
-                reason: "/proc does not match this process's PID namespace".into(),
-                pids: Vec::new(),
-            },
-        );
-        assert!(!plain_unverifiable.contains("was killed"), "{plain_unverifiable}");
-        assert!(plain_unverifiable.contains("cleanup could not be confirmed"), "{plain_unverifiable}");
     }
 
     #[cfg(unix)]

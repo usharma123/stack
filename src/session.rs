@@ -10,10 +10,9 @@ use crate::hash::sha256_hex;
 use crate::compose::{Composed, Entry};
 use crate::manifest::{Service, Task};
 use crate::ports;
-use crate::project::{self, Options, Report};
+use crate::project::{self, Ctx, Report};
 use crate::supervisor::{self, DaemonStatus};
 use crate::secrets::{self, Grant};
-use crate::source::Mode;
 use crate::state::{now, pid_alive, project_key, project_lock, read_json, write_json};
 use crate::timing::Timings;
 use crate::lease::LeaseSummary;
@@ -26,7 +25,6 @@ pub use crate::commands::RunningCommand;
 pub use prepare::{needs_up, plan_prepared, up_with, Prepare, ReassignedPort, UpOptions};
 pub(crate) use gc_pass::readable_session;
 pub use native::StoreGc;
-pub(crate) use native::store as native_store;
 pub use gc_pass::{gc_plan, gc_with, DeletedPlan, GcDryRun, GcOptions, GcPass, GcPlanned, GcSkipped, PlannedData, PlannedPort, PlannedService};
 use crate::tool::ToolSpec;
 use indexmap::IndexMap;
@@ -51,37 +49,10 @@ const RECORD_GRACE: Duration = Duration::from_secs(10);
 /// without a deadline, before leaving a completion record for the next lifecycle command.
 const RELEASE_GRACE: Duration = Duration::from_secs(1);
 
-pub struct Ctx {
-    pub root: PathBuf,
-    pub cache: PathBuf,
-    pub state: PathBuf,
-    /// Stack's data directory (see [`crate::runtime::data_dir`]); the native store is its
-    /// `store`.
-    pub data: PathBuf,
-}
-
 impl Ctx {
-    /// The options of a locked compile (`mode` frozen) of this checkout.
-    fn options(&self, write: bool) -> Options {
-        Options {
-            root: self.root.clone(),
-            mode: Mode::Frozen,
-            write,
-            cache: self.cache.clone(),
-            state: self.state.clone(),
-            reassign_ports: false,
-        }
-    }
-
-    /// The locked compile every lifecycle command starts from: `stack.lock` version 4, refused
-    /// with `lock_outdated` when it is older or does not match.
-    pub(crate) fn compile(&self, write: bool) -> Result<Report> {
-        native::compile(self, write, &|_, _| Ok(()))
-    }
-
     /// The locked, writing compile of `install` and `up`; its failure is the `compile` step's.
     fn compile_to_install(&self) -> std::result::Result<Report, (&'static str, StackError)> {
-        self.compile(true).map_err(|e| ("compile", e))
+        self.compile_locked(true).map_err(|e| ("compile", e))
     }
 
     fn session_file(&self) -> PathBuf {
@@ -1269,7 +1240,7 @@ impl Steps {
     fn skills(&mut self, ctx: &Ctx, report: &Report) -> Vec<String> {
         let Some(dir) = report.skills_dir.as_deref() else { return Vec::new() };
         // On either runtime: the discovery `inspect` runs, then the same sync.
-        let sync = crate::skills::sync_discovered(&ctx.root, dir, || report.discover_skills(&ctx.cache));
+        let sync = crate::skills::sync_discovered(&ctx.root, dir, || report.discover_skills());
         let mut warnings: Vec<String> = sync
             .warnings
             .iter()
@@ -2734,7 +2705,7 @@ fn restart_within(ctx: &Ctx, services: &[String], changed_only: bool) -> Result<
     // Data a snapshot restore left to finish or undo is never started on or rebound here: that
     // is for `up` or the snapshot command, which confirm every service it touched stopped.
     crate::snapshot::refuse_pending(&ctx.state, &ctx.root, "restart")?;
-    let report = ctx.compile(true)?;
+    let report = ctx.compile_locked(true)?;
     refuse_root(&report)?;
     if session.launching {
         return Err(StackError::new("session_stale", "the last start or restart of this session did not finish verifying")
@@ -2895,7 +2866,7 @@ pub fn with_stopped(
     if let Some(session) = session.as_ref().filter(|s| legacy_provider(Some(s)).is_some()) {
         return Err(retired_supervisor(ctx, session));
     }
-    let report = ctx.compile(true)?;
+    let report = ctx.compile_locked(true)?;
     for name in names {
         if !report.stack.services.contains_key(name) {
             return Err(unknown_service(&report, name));
@@ -3301,7 +3272,7 @@ pub struct LogsReport {
 
 /// Every service the project defines, in order.
 pub fn service_names(ctx: &Ctx) -> Result<Vec<String>> {
-    Ok(ctx.compile(false)?.stack.services.keys().cloned().collect())
+    Ok(ctx.compile_locked(false)?.stack.services.keys().cloned().collect())
 }
 
 /// The last `tail` lines of a service's output, as the supervisor stored them. Bounded in
@@ -3319,7 +3290,7 @@ pub fn logs_since(ctx: &Ctx, service: &str, tail: usize, since_start: bool, sinc
     if let Some(session) = session.as_ref().filter(|s| legacy_provider(Some(s)).is_some()) {
         return Err(retired_supervisor(ctx, session));
     }
-    let report = ctx.compile(false)?;
+    let report = ctx.compile_locked(false)?;
     if !report.stack.services.contains_key(service) {
         return Err(unknown_service(&report, service));
     }
@@ -3932,7 +3903,7 @@ fn conflict(service: &str, port: u16, pinned: bool) -> PortConflict {
 /// configuration means no pins: the hint then names `--reassign-ports`, which such a project
 /// would reject anyway.
 fn pinned_ports(ctx: &Ctx) -> Vec<String> {
-    ctx.compile(false)
+    ctx.compile_locked(false)
         .map(|r| r.stack.services.iter().filter(|(_, e)| e.value.fixed_port().is_some()).map(|(n, _)| n.clone()).collect())
         .unwrap_or_default()
 }
@@ -4143,7 +4114,7 @@ fn status_with(ctx: &Ctx, renew: bool) -> Result<StatusReport> {
     if let Some(session) = session.as_ref().filter(|s| legacy_provider(Some(s)).is_some()) {
         return Err(retired_supervisor(ctx, session));
     }
-    let report = ctx.compile(false).map_err(|e| older_lock_with_session(e, session.as_ref()))?;
+    let report = ctx.compile_locked(false).map_err(|e| older_lock_with_session(e, session.as_ref()))?;
     let checks = if report.stack.services.is_empty() {
         Vec::new()
     } else if !has_compiled_output(ctx, &report, session.is_some())? {
@@ -4301,7 +4272,7 @@ fn has_compiled_output(ctx: &Ctx, report: &Report, launched: bool) -> Result<boo
     if !launched {
         return Ok(false);
     }
-    ctx.compile(true)?;
+    ctx.compile_locked(true)?;
     Ok(true)
 }
 
@@ -4796,9 +4767,9 @@ fn plan(ctx: &Ctx, target: Target<'_>) -> Result<ExecPlan> {
     timings.mark("lock");
     let mut session = load(ctx)?;
     let report = match target {
-        Target::Command { .. } => ctx.compile(true)?,
+        Target::Command { .. } => ctx.compile_locked(true)?,
         // An unknown task is refused before the compile writes anything.
-        Target::Task { name, .. } => native::compile(ctx, true, &|stack, _| declared_task(stack, name).map(drop))?,
+        Target::Task { name, .. } => ctx.compile_locked_with(true, &|stack, _| declared_task(stack, name).map(drop))?,
     };
     timings.mark("compile");
     let task_require;
@@ -6800,8 +6771,8 @@ mod tests {
                 artifact_policy: Default::default(),
                 default_ttl_secs: None,
                 native_lock: None,
-                store: None,
-                host: None,
+                store: ctx.data.join("store"),
+                host: crate::runtime::platform::Host::current(),
             }
         };
         // What 0.1.22 serialized for `services = []` is what an omitted list serializes as now.
