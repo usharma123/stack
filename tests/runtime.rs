@@ -8248,10 +8248,15 @@ fn each_preset_service_runs_its_own_pinned_release() {
         let path = format!("{}:{}:{}:{}", dother.display(), dp.display(), bin.display(), std::env::var("PATH").unwrap());
         fs::write(fixture.dir.path().join("env.json"), json!({ "PATH": path }).to_string()).unwrap();
         // Which release started is the question, not whether this fixture's environment
-        // lets it verify.
-        let _ = fixture.command(&["up", "--timeout", "10s"]).output().unwrap();
+        // lets it verify (it never does), so the start need only last until the server launched.
+        let _ = fixture.command(&["up", "--timeout", "6s"]).output().unwrap();
         let port = assigned_port(&fixture, "pg");
-        let ran = fs::read_to_string(fixture.dir.path().join(format!("postgres-{port}.version"))).unwrap_or_default();
+        let record = fixture.dir.path().join(format!("postgres-{port}.version"));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !record.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let ran = fs::read_to_string(&record).unwrap_or_default();
         assert_eq!(ran.trim(), pinned, "ran {other}, which PATH lists first");
         fixture.ok(&["down"]);
     }

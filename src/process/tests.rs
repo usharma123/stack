@@ -560,17 +560,24 @@ fn signal_before_watching(name: &str) {
 
 /// A user's command is passed SIGTERM, and that is fully handled, once it is named but before
 /// its run watches it. It ignores the signal. With no second signal, its group must still be
-/// killed once [`CANCEL_GRACE`] passes: not at the run's own deadline, and not never.
+/// killed once the cancel grace passes: not at the run's own deadline, and not never. The
+/// grace is shortened to 2 s (this runs in a process of its own), still far from the 40 s
+/// deadline and the 30 s bound.
 fn watched_after_a_signal(how: Watched) {
     use std::os::unix::process::ExitStatusExt;
     use std::sync::atomic::Ordering::SeqCst;
     let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
+    let grace = Duration::from_secs(2);
+    *CANCEL_GRACE_OVERRIDE.lock().unwrap() = Some(grace);
     forwarder().unwrap();
     let mut sentinel = Sentinel::start();
     let started = dir.join("started");
     let file = started.clone();
+    let signalled = std::sync::Arc::new(std::sync::Mutex::new(None::<Instant>));
+    let at = signalled.clone();
     at_stage(Stage::Registered, move || {
         wait_for("the command to start", || file.exists());
+        *at.lock().unwrap() = Some(Instant::now());
         terminate_self(1);
         wait_for("the signal to be passed on", || HANDLED.load(SeqCst) >= 1);
     });
@@ -589,8 +596,10 @@ fn watched_after_a_signal(how: Watched) {
         Watched::Attached => (run_attached(&mut command).unwrap().signal(), false),
     };
     let took = start.elapsed();
+    // From the signal, not from the start: a slow start must not stand in for the grace.
+    let waited = signalled.lock().unwrap().expect("the signal was sent").elapsed();
     assert!(!timed_out && took < Duration::from_secs(30), "the grace never started: ended after {took:?}, timed out {timed_out}");
-    assert!(took >= CANCEL_GRACE, "killed after {took:?}, before the grace passed");
+    assert!(waited >= grace, "killed {waited:?} after the signal, before the grace passed");
     assert_eq!(signal, Some(libc::SIGKILL), "the command was killed with its group");
     assert_eq!((ARRIVALS.load(SeqCst), passed_on()), (1, Some(libc::SIGTERM)), "one signal, owed");
     let child = pid_in(&started).unwrap();
