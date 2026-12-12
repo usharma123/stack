@@ -14,8 +14,14 @@
 
 #[cfg_attr(not(test), allow(dead_code, reason = "the store is its other caller, and nothing calls the store until the native install path lands"))]
 pub(crate) mod archive;
+#[cfg_attr(not(test), allow(dead_code, reason = "nothing outside the runtime resolves tools until native compile lands"))]
+pub(crate) mod catalog;
 pub mod fetch;
+#[cfg_attr(not(test), allow(dead_code, reason = "nothing outside the runtime reads or writes a version 4 lock until native compile lands"))]
+pub(crate) mod lock;
 pub mod platform;
+#[cfg_attr(not(test), allow(dead_code, reason = "nothing outside the runtime resolves tools until native compile lands"))]
+pub(crate) mod resolve;
 #[cfg_attr(not(test), allow(dead_code, reason = "nothing calls the store until the native install path lands"))]
 pub(crate) mod store;
 pub mod task;

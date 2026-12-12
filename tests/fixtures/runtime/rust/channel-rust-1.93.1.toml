@@ -1,0 +1,101 @@
+manifest-version = "2"
+[pkg.cargo]
+version = "0.94.0 (083ac5135 2025-12-15)"
+git_commit_hash = "01f6ddf7588f42ae2d7eb0a2f21d44e8e96674cf"
+
+[pkg.cargo.target.aarch64-apple-darwin]
+available = true
+url = "https://static.rust-lang.org/dist/2026-02-12/cargo-1.93.1-aarch64-apple-darwin.tar.gz"
+hash = "b07c2a11c826014254d64cf118ac98fa338fbbc4ae17a5166e34b9f99ed528e6"
+xz_url = "https://static.rust-lang.org/dist/2026-02-12/cargo-1.93.1-aarch64-apple-darwin.tar.xz"
+xz_hash = "ecd50b093656061366c5af1184af10d883f21bddb482a9c2142fe860c0f671b2"
+
+[pkg.cargo.target.aarch64-unknown-linux-gnu]
+available = true
+url = "https://static.rust-lang.org/dist/2026-02-12/cargo-1.93.1-aarch64-unknown-linux-gnu.tar.gz"
+hash = "a89113723cc00971044daf7c932cfa95a81e93e04fe8e02b120ff29ebd3fa0d9"
+xz_url = "https://static.rust-lang.org/dist/2026-02-12/cargo-1.93.1-aarch64-unknown-linux-gnu.tar.xz"
+xz_hash = "0788df66f965bff56643661d30d42a52bf77423185a8081ef81aebc2ba7d6f05"
+
+[pkg.cargo.target.x86_64-pc-windows-msvc]
+available = true
+url = "https://static.rust-lang.org/dist/2026-02-12/cargo-1.93.1-x86_64-pc-windows-msvc.tar.gz"
+hash = "77fa9df88ad59a64e30cc05c42f3602bc59fe2cd02afc4fa4ab1e136dd0ff083"
+xz_url = "https://static.rust-lang.org/dist/2026-02-12/cargo-1.93.1-x86_64-pc-windows-msvc.tar.xz"
+xz_hash = "c692d568c988f7ea7788a22a6b8eea13d6ed6e767788e13adc9ac006b1bf83cb"
+
+[pkg.cargo.target.x86_64-unknown-linux-gnu]
+available = true
+url = "https://static.rust-lang.org/dist/2026-02-12/cargo-1.93.1-x86_64-unknown-linux-gnu.tar.gz"
+hash = "fa557d44676e9d662f50ce19d8619519413fd821fc809503538d53a002c5a765"
+xz_url = "https://static.rust-lang.org/dist/2026-02-12/cargo-1.93.1-x86_64-unknown-linux-gnu.tar.xz"
+xz_hash = "dbf12e8fd2a245a6bdd9f6c8df267cb2c25b0c56866ee91d8321337df0a00ddb"
+
+[pkg.rust]
+version = "1.93.1 (01f6ddf75 2026-02-11)"
+git_commit_hash = "01f6ddf7588f42ae2d7eb0a2f21d44e8e96674cf"
+
+[pkg.rust-std]
+version = "1.93.1 (01f6ddf75 2026-02-11)"
+git_commit_hash = "01f6ddf7588f42ae2d7eb0a2f21d44e8e96674cf"
+
+[pkg.rust-std.target.aarch64-apple-darwin]
+available = true
+url = "https://static.rust-lang.org/dist/2026-02-12/rust-std-1.93.1-aarch64-apple-darwin.tar.gz"
+hash = "2659f903559c5d1deecae7f901e122c157ba2f507e8e1a757cfba2f95736596d"
+xz_url = "https://static.rust-lang.org/dist/2026-02-12/rust-std-1.93.1-aarch64-apple-darwin.tar.xz"
+xz_hash = "dd278e6eb993ddffb190442ca11ed1e118c1edaf04114910e3c8c652f6423f65"
+
+[pkg.rust-std.target.aarch64-unknown-linux-gnu]
+available = true
+url = "https://static.rust-lang.org/dist/2026-02-12/rust-std-1.93.1-aarch64-unknown-linux-gnu.tar.gz"
+hash = "b90b066ea8edd7b3f815fcfe4b89b5c9000b886d9b935ca03e29c28ea20cfc81"
+xz_url = "https://static.rust-lang.org/dist/2026-02-12/rust-std-1.93.1-aarch64-unknown-linux-gnu.tar.xz"
+xz_hash = "56f2cd66ad7167dd6924ff095063ffddfe731812a1909b9200bb0ee21982fc47"
+
+[pkg.rust-std.target.x86_64-pc-windows-msvc]
+available = true
+url = "https://static.rust-lang.org/dist/2026-02-12/rust-std-1.93.1-x86_64-pc-windows-msvc.tar.gz"
+hash = "d536e3a1ee5ab1767cf0a54107746eddb1b23ff441acdbe64e770a9ce361a398"
+xz_url = "https://static.rust-lang.org/dist/2026-02-12/rust-std-1.93.1-x86_64-pc-windows-msvc.tar.xz"
+xz_hash = "44033314fb62651a71d527b77c2f4cc0e89120d5cb64090a852ec841f0850f92"
+
+[pkg.rust-std.target.x86_64-unknown-linux-gnu]
+available = true
+url = "https://static.rust-lang.org/dist/2026-02-12/rust-std-1.93.1-x86_64-unknown-linux-gnu.tar.gz"
+hash = "9a51712a090d150bcaf00f9d6a26950d60702c324020c691caa55c3b8dacce73"
+xz_url = "https://static.rust-lang.org/dist/2026-02-12/rust-std-1.93.1-x86_64-unknown-linux-gnu.tar.xz"
+xz_hash = "82c4e41268f1741e4eb68796aeb6ca5042406ae858dd56144155c4ef8d87d8b6"
+
+[pkg.rustc]
+version = "1.93.1 (01f6ddf75 2026-02-11)"
+git_commit_hash = "01f6ddf7588f42ae2d7eb0a2f21d44e8e96674cf"
+
+[pkg.rustc.target.aarch64-apple-darwin]
+available = true
+url = "https://static.rust-lang.org/dist/2026-02-12/rustc-1.93.1-aarch64-apple-darwin.tar.gz"
+hash = "3c9d8480d8f3fca5163327a1455b260ecd321821dba4ba968d60e373906271d4"
+xz_url = "https://static.rust-lang.org/dist/2026-02-12/rustc-1.93.1-aarch64-apple-darwin.tar.xz"
+xz_hash = "d103a0ee04c121b30cf061c7ad1456daaebd7ff0a7ea5fdb64acf92d86cb25fd"
+
+[pkg.rustc.target.aarch64-unknown-linux-gnu]
+available = true
+url = "https://static.rust-lang.org/dist/2026-02-12/rustc-1.93.1-aarch64-unknown-linux-gnu.tar.gz"
+hash = "9a4d637a9a35889e24093097c0751d9f308aefdf8c311fffd4611952a1639088"
+xz_url = "https://static.rust-lang.org/dist/2026-02-12/rustc-1.93.1-aarch64-unknown-linux-gnu.tar.xz"
+xz_hash = "7c48ea79360f88145866ebee8dfe1c8971f008c69efe41d69c03ac72ad7ee0a7"
+
+[pkg.rustc.target.x86_64-pc-windows-msvc]
+available = true
+url = "https://static.rust-lang.org/dist/2026-02-12/rustc-1.93.1-x86_64-pc-windows-msvc.tar.gz"
+hash = "14c091c965a567aded9d73766f8e9fe3f0d06abadcb105574c8c281ea6c89da2"
+xz_url = "https://static.rust-lang.org/dist/2026-02-12/rustc-1.93.1-x86_64-pc-windows-msvc.tar.xz"
+xz_hash = "15b3bf2a6896e70f1366aa10da369e5b2bdc4fea18e4e4246e6988391f81b4c2"
+
+[pkg.rustc.target.x86_64-unknown-linux-gnu]
+available = true
+url = "https://static.rust-lang.org/dist/2026-02-12/rustc-1.93.1-x86_64-unknown-linux-gnu.tar.gz"
+hash = "0b6ce0a22f7b536650a0349be0e2282aa9bcbd5090203254760c78265466fdc6"
+xz_url = "https://static.rust-lang.org/dist/2026-02-12/rustc-1.93.1-x86_64-unknown-linux-gnu.tar.xz"
+xz_hash = "b9db2636f5a101c4cdaf46a26f8a0c8e4b5767ecdb02ae9c7ccc3ead577732bc"
+
