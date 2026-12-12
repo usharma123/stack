@@ -44,11 +44,20 @@ class WorkerTests(unittest.TestCase):
             step.removeprefix('identity-'), {}).get('data_dir', ''), 5)
         self.run.stack_json.return_value = (0, {'ok': True, 'data': {'confirmed': True}}, 10)
 
-    def sample(self, failure=None):
+    def exercise(self, *failures):
+        apps = [self.app]
+        for i in range(1, len(failures)):
+            app = self.app / f'p{i}'
+            (app / '.stack').mkdir(parents=True)
+            (app / '.stack/session.json').write_text(json.dumps({'services': self.services}))
+            apps.append(app)
+        plan = {(0, i): fault for i, fault in enumerate(failures)}
         with patch.object(pilot, 'alive', return_value=False), patch.object(pilot.time, 'sleep'), \
-             patch.object(pilot.subprocess, 'Popen') as runner:
-            runner.return_value.pid = 31000
-            return pilot.worker(self.run, 'fresh', 0, 0, self.app, failure)
+             patch.object(pilot.subprocess, 'Popen', side_effect=lambda *_: Mock(pid=31000, poll=Mock(return_value=None))):
+            return pilot.run_round(self.run, 'fresh', 0, apps, plan)
+
+    def sample(self, failure=None):
+        return self.exercise(failure)[0]
 
     def test_failed_probe_and_missing_exec_samples_fail_an_otherwise_successful_task(self):
         self.run.sh.side_effect = [(0, '', 1), (1, '', 2), (0, str(self.app / 'redis'), 3), (1, '', 4)]
@@ -92,6 +101,31 @@ class WorkerTests(unittest.TestCase):
         self.run.stack_json.side_effect = [(0, {'ok': True}, 5), (0, {'ok': True, 'data': {'reclaimed': [
             {'project': str(self.app), 'stopped': True}, {'project': str(self.app / 'other'), 'stopped': True}]}}, 5)]
         self.assertFalse(pilot.passed(self.sample('runner_death')))
+
+    def test_one_gc_confirms_both_dead_runners_after_other_workers_recover(self):
+        steps = []
+
+        def stack_json(ctx, step, *_):
+            steps.append(step)
+            if step == 'after-service-kill':
+                return 1, {'error': {'code': 'service_unavailable'}}, 3
+            if step == 'gc-after-runner-death':
+                reclaimed = [{'project': str(app), 'stopped': True} for app in (self.app / 'p1', self.app)]
+                return 0, {'ok': True, 'data': {'reclaimed': reclaimed}}, 3
+            return 0, {'ok': True, 'data': {'confirmed': True}}, 3
+
+        self.run.stack_json.side_effect = stack_json
+        with patch.object(pilot, 'kill_postgres', return_value=True):
+            results = self.exercise('runner_death', 'runner_death', 'service_kill')
+        self.assertEqual(steps.count('gc-after-runner-death'), 1)
+        self.assertLess(steps.index('recover-up'), steps.index('gc-after-runner-death'))
+        self.assertLess(steps.index('gc-after-runner-death'), steps.index('down'))
+        self.assertTrue(all(map(pilot.passed, results)), results)
+
+    def test_a_duplicate_gc_row_cannot_stand_in_for_a_missing_checkout(self):
+        entry = {'project': str(self.app), 'stopped': True}
+        self.run.stack_json.return_value = (0, {'ok': True, 'data': {'reclaimed': [entry, entry]}}, 3)
+        self.assertFalse(any(map(pilot.passed, self.exercise('runner_death', 'runner_death'))))
 
     def test_a_clean_worker_passes(self):
         self.assertTrue(pilot.passed(self.sample()))

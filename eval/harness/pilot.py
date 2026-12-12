@@ -18,6 +18,9 @@ Raw events and logs go to a NEW output directory; existing results are never tou
 """
 import argparse
 import concurrent.futures
+from contextlib import ExitStack
+from dataclasses import dataclass
+from typing import Optional
 import json
 import os
 import pathlib
@@ -154,86 +157,126 @@ def passed(result):
             and (not result["failure"] or result.get("failure_handled", False)))
 
 
-def worker(run, phase, rnd, index, app, failure):
-    ctx = {"phase": phase, "round": rnd, "project": f"p{index}"}
+@dataclass
+class Trial:
+    ctx: dict
+    app: pathlib.Path
+    runner: subprocess.Popen
+    result: dict
+    pids: Optional[set] = None
+
+
+def worker(run, ctx, app, failure, runner):
     result = {**ctx, "failure": failure, "task_ok": False, "wrong_instance": 0, "orphans": 0,
               "exec_ms": [], "probe_failures": 0, "exec_failures": 0, "stopped": False, "notes": []}
-    runner = subprocess.Popen(["sleep", "3600"])  # stands in for a long-lived agent runner
-    try:
-        code, up, result["up_ms"] = run.stack_json(ctx, "up", ["up", "--owner-pid", str(runner.pid)], app)
-        if code or not up.get("ok"):
-            result["notes"].append(f"up failed: {up.get('error', {}).get('code')}")
-            return result
-        # The record every release writes; `up` reports only part of it.
-        session = json.loads((pathlib.Path(app) / ".stack/session.json").read_text())
-        pids = {s["pid"] for s in session["services"].values() if s.get("pid")}
-        code, _, result["task_ms"] = run.sh(ctx, "task", [run.stack, "exec", "--require-all", "--", "bash", "-c", task_command(run.stack)], app)
-        result["task_ok"] = code == 0
-        # Which instances did the app's own settings reach?
-        expect = {name: s.get("data_dir") for name, s in session["services"].items()}
-        probes = {
-            "postgres": 'psql "$DATABASE_URL" -Atc "show data_directory"',
-            "redis": 'redis-cli -u "$REDIS_URL" --no-auth-warning config get dir | tail -n 1',
-        }
-        for name, probe in probes.items():
-            code, out, _ = run.sh(ctx, f"identity-{name}", [run.stack, "exec", "--require", name, "--", "bash", "-c", probe], app)
-            reached = out.strip()
-            if code or not reached or not expect.get(name):
-                result["probe_failures"] += 1
-                result["notes"].append(f"{name} identity unavailable (exit {code})")
-            elif os.path.realpath(reached) != os.path.realpath(expect[name]):
-                result["wrong_instance"] += 1
-                result["notes"].append(f"{name} reached {reached!r}, expected {expect.get(name)!r}")
-        for i in range(run.args.exec_samples):
-            code, _, ms = run.sh(ctx, f"exec-{i}", [run.stack, "exec", "--require-all", "--", "true"], app)
-            if code == 0:
-                result["exec_ms"].append(ms)
-            else:
-                result["exec_failures"] += 1
-
-        if failure == "service_kill":
-            # A service dies under the project: commands must refuse, never fall through.
-            if kill_postgres(run.work, session["services"]["postgres"]):
-                time.sleep(0.5)
-                code, refused, _ = run.stack_json(ctx, "after-service-kill", ["exec", "--require-all", "--", "true"], app)
-                rejected = code != 0 and refused.get("error", {}).get("code") == "service_unavailable"
-                code, up2, _ = run.stack_json(ctx, "recover-up", ["up", "--owner-pid", str(runner.pid)], app)
-                result["recovered"] = code == 0 and bool(up2.get("ok"))
-                if result["recovered"]:
-                    services = json.loads((app / ".stack/session.json").read_text())["services"]
-                    pids.update(s["pid"] for s in services.values() if s.get("pid"))
-                    code, _, _ = run.sh(ctx, "recovered-exec", [run.stack, "exec", "--require-all", "--", "true"], app)
-                    result["recovered"] = code == 0
-                result["failure_handled"] = rejected and result["recovered"]
-                result["notes"].append(f"service_kill refused={rejected} recovered={result['recovered']}")
-            else:
-                result["failure_handled"] = False
-                result["notes"].append("could not confirm the test server's identity before fault injection")
-        if failure == "runner_death":
-            # The agent runner dies without `down`: GC alone must reclaim exactly its services.
-            runner.kill()
-            runner.wait()
-            code, gc, _ = run.stack_json(ctx, "gc-after-runner-death", ["gc"], app)
-            reclaimed = gc.get("data", {}).get("reclaimed", [])
-            stopped = [pathlib.Path(e["project"]).resolve() for e in reclaimed if e["stopped"]]
-            ok = not code and bool(gc.get("ok")) and stopped == [app.resolve()]
-            result["failure_handled"] = result["stopped"] = ok
-            result["notes"].append("runner_death: reclaimed by gc" if ok else f"runner_death: gc result {gc}")
+    code, up, result["up_ms"] = run.stack_json(ctx, "up", ["up", "--owner-pid", str(runner.pid)], app)
+    if code or not up.get("ok"):
+        result["notes"].append(f"up failed: {up.get('error', {}).get('code')}")
+        return Trial(ctx, app, runner, result)
+    # The record every release writes; `up` reports only part of it.
+    session = json.loads((pathlib.Path(app) / ".stack/session.json").read_text())
+    pids = {s["pid"] for s in session["services"].values() if s.get("pid")}
+    code, _, result["task_ms"] = run.sh(ctx, "task", [run.stack, "exec", "--require-all", "--", "bash", "-c", task_command(run.stack)], app)
+    result["task_ok"] = code == 0
+    # Which instances did the app's own settings reach?
+    expect = {name: s.get("data_dir") for name, s in session["services"].items()}
+    probes = {
+        "postgres": 'psql "$DATABASE_URL" -Atc "show data_directory"',
+        "redis": 'redis-cli -u "$REDIS_URL" --no-auth-warning config get dir | tail -n 1',
+    }
+    for name, probe in probes.items():
+        code, out, _ = run.sh(ctx, f"identity-{name}", [run.stack, "exec", "--require", name, "--", "bash", "-c", probe], app)
+        reached = out.strip()
+        if code or not reached or not expect.get(name):
+            result["probe_failures"] += 1
+            result["notes"].append(f"{name} identity unavailable (exit {code})")
+        elif os.path.realpath(reached) != os.path.realpath(expect[name]):
+            result["wrong_instance"] += 1
+            result["notes"].append(f"{name} reached {reached!r}, expected {expect.get(name)!r}")
+    for i in range(run.args.exec_samples):
+        code, _, ms = run.sh(ctx, f"exec-{i}", [run.stack, "exec", "--require-all", "--", "true"], app)
+        if code == 0:
+            result["exec_ms"].append(ms)
         else:
-            code, down, _ = run.stack_json(ctx, "down", ["down"], app)
-            result["stopped"] = code == 0 and bool(down.get("ok") and down["data"]["confirmed"])
-            if not result["stopped"]:
-                result["notes"].append(f"down failed: {down.get('error', {}).get('code')}")
+            result["exec_failures"] += 1
+
+    if failure == "service_kill":
+        # A service dies under the project: commands must refuse, never fall through.
+        if kill_postgres(run.work, session["services"]["postgres"]):
+            time.sleep(0.5)
+            code, refused, _ = run.stack_json(ctx, "after-service-kill", ["exec", "--require-all", "--", "true"], app)
+            rejected = code != 0 and refused.get("error", {}).get("code") == "service_unavailable"
+            code, up2, _ = run.stack_json(ctx, "recover-up", ["up", "--owner-pid", str(runner.pid)], app)
+            result["recovered"] = code == 0 and bool(up2.get("ok"))
+            if result["recovered"]:
+                services = json.loads((app / ".stack/session.json").read_text())["services"]
+                pids.update(s["pid"] for s in services.values() if s.get("pid"))
+                code, _, _ = run.sh(ctx, "recovered-exec", [run.stack, "exec", "--require-all", "--", "true"], app)
+                result["recovered"] = code == 0
+            result["failure_handled"] = rejected and result["recovered"]
+            result["notes"].append(f"service_kill refused={rejected} recovered={result['recovered']}")
+        else:
+            result["failure_handled"] = False
+            result["notes"].append("could not confirm the test server's identity before fault injection")
+    return Trial(ctx, app, runner, result, pids)
+
+
+def stop_runner(runner):
+    if runner.poll() is None:
+        runner.kill()
+        runner.wait()
+
+
+def reclaim_runners(run, phase, rnd, victims):
+    """One gc covers the whole shared state. No up can race it to a dead runner."""
+    for trial in victims:
+        stop_runner(trial.runner)
+    ctx = {"phase": phase, "round": rnd, "project": "all"}
+    code, gc, _ = run.stack_json(ctx, "gc-after-runner-death", ["gc"], victims[0].app)
+    reclaimed = gc.get("data", {}).get("reclaimed", [])
+    stopped = sorted(pathlib.Path(e["project"]).resolve() for e in reclaimed if e["stopped"])
+    expected = sorted(trial.app.resolve() for trial in victims)
+    ok = not code and bool(gc.get("ok")) and stopped == expected and len(stopped) == len(reclaimed)
+    for trial in victims:
+        trial.result["failure_handled"] = trial.result["stopped"] = ok
+        trial.result["notes"].append("runner_death: reclaimed by gc" if ok else f"runner_death: gc result {gc}")
+
+
+def down(run, trial):
+    result = trial.result
+    code, reply, _ = run.stack_json(trial.ctx, "down", ["down"], trial.app)
+    result["stopped"] = code == 0 and bool(reply.get("ok") and reply["data"]["confirmed"])
+    if not result["stopped"]:
+        result["notes"].append(f"down failed: {reply.get('error', {}).get('code')}")
+
+
+def run_round(run, phase, rnd, apps, plan):
+    with ExitStack() as owners, concurrent.futures.ThreadPoolExecutor(max_workers=len(apps)) as pool:
+        jobs = []
+        for i, app in enumerate(apps):
+            ctx = {"phase": phase, "round": rnd, "project": f"p{i}"}
+            runner = subprocess.Popen(["sleep", "3600"])
+            owners.callback(stop_runner, runner)
+            jobs.append(pool.submit(worker, run, ctx, app, plan.get((rnd, i)), runner))
+
+        # An up (including recovery) can collect expired sessions. Finish them
+        # all before killing any owner, keeping the other checkouts live for gc.
+        trials = [job.result() for job in jobs]
+        started = [t for t in trials if t.pids is not None]
+        victims = [t for t in started if t.result["failure"] == "runner_death"]
+        if victims:
+            reclaim_runners(run, phase, rnd, victims)
+        stops = [pool.submit(down, run, t) for t in started if t.result["failure"] != "runner_death"]
+        for stop in stops:
+            stop.result()
+
         time.sleep(0.5)
-        survivors = [p for p in pids if alive(p)]
-        result["orphans"] = len(survivors)
-        if survivors:
-            result["notes"].append(f"surviving service pids: {survivors}")
-        return result
-    finally:
-        if runner.poll() is None:
-            runner.kill()
-            runner.wait()
+        for trial in started:
+            survivors = [p for p in trial.pids if alive(p)]
+            trial.result["orphans"] = len(survivors)
+            if survivors:
+                trial.result["notes"].append(f"surviving service pids: {survivors}")
+        return [t.result for t in trials]
 
 
 def pct(values, q):
@@ -316,10 +359,7 @@ def main():
                 apps.append(app)
             for rnd in range(args.rounds):
                 started = time.monotonic()
-                with concurrent.futures.ThreadPoolExecutor(max_workers=args.projects) as pool:
-                    futures = [pool.submit(worker, run, phase, rnd, i, apps[i], plan.get((rnd, i)))
-                               for i in range(args.projects)]
-                    round_results = [f.result() for f in futures]
+                round_results = run_round(run, phase, rnd, apps, plan)
                 wall = round((time.monotonic() - started) * 1000, 1)
                 # Scan the whole isolated run once all workers have stopped. This also
                 # catches processes from a failed start with no readable session record.

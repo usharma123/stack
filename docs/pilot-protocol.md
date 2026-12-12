@@ -29,10 +29,11 @@ python3 eval/harness/pilot.py --stack target/release/stack --projects 3 --rounds
   stand-in runner process, runs the bundled task (`uv sync`, `pytest`, `stack run seed`, the
   bundled `acme` CLI), checks over the app's own `DATABASE_URL`/`REDIS_URL` which Postgres data
   directory and Redis directory it reached, samples verified `exec` latency, then stops.
-- Controlled failures, assigned deterministically: `service_kill` SIGKILLs a project's Postgres
-  and requires the next `exec --require-all` to refuse, then recovers with `up`;
-  `runner_death` kills the runner without `down` and requires `stack gc` alone to reclaim
-  exactly that project's services. A recovered project must pass `exec --require-all`.
+- The pilot assigns failures deterministically. `service_kill` sends SIGKILL to the project's
+  Postgres. The next `exec --require-all` must refuse, then succeed after `up` restores the service.
+  Once every worker has finished its task and any recovery, the pilot kills the owners
+  marked `runner_death` without calling `down`. A single `stack gc` must reclaim exactly those
+  projects while the other owners are alive. The remaining workers then run `down` in parallel.
   Select one failure or pass `--failures ''` for a single project and round.
 - Each run writes metadata, per-command events and logs, and a summary under
   `eval/results/pilot-<run id>/`. The pilot exits with a failure if a task, identity probe,
