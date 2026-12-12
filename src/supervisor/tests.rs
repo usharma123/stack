@@ -916,7 +916,7 @@ fn single_binary_presets_recognize_their_own_versions_before_touching_data() {
         assert_eq!(preset_marker(&server, Some(version)).unwrap(), marker_for(preset.name(), version, false));
         assert_eq!(server_release(preset, "some other binary 1.35.0"), None);
         assert!(init_data(&server, &data, Some("1.99.0"), None).unwrap_err().contains("stack.lock pins 1.99.0"));
-        fs::write(&server.binary, format!("#!/bin/sh\necho '{output}'\nexit 3\n")).unwrap();
+        write_probe_script(&server.binary, &format!("#!/bin/sh\necho '{output}'\nexit 3\n"));
         assert!(init_data(&server, &data, Some(version), None).unwrap_err().contains("version probe failed"));
         assert!(!data.exists());
     }
