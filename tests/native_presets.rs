@@ -140,6 +140,7 @@ fn valkey(service: &str, version: &str, requested: &str) -> Tool {
 /// with `stack_toml` and the sandbox's lock, compiled.
 struct Fixture {
     sandbox: Sandbox,
+    ports: native::FixturePorts,
     repo: PathBuf,
 }
 
@@ -149,7 +150,7 @@ impl Fixture {
         fs::create_dir_all(sandbox.work().join("servers")).unwrap();
         servers::install(&sandbox.work().join("servers"));
         fs::copy(sandbox.work().join("servers/listener.py"), sandbox.work().join("listener.py")).unwrap();
-        let fixture = Fixture { repo: sandbox.work().join("repo"), sandbox };
+        let fixture = Fixture { repo: sandbox.work().join("repo"), sandbox, ports: Default::default() };
         fixture.checkout(&fixture.repo, stack_toml);
         fixture
     }
@@ -159,7 +160,7 @@ impl Fixture {
         fs::create_dir_all(dir).unwrap();
         fs::write(dir.join("stack.toml"), format!("{}{stack_toml}", native::lock_table())).unwrap();
         self.sandbox.write_lock(dir);
-        self.sandbox.ok_at(dir, &["--json", "compile"]);
+        self.ports.compile(&["--json", "compile"], |args| self.sandbox.ok_at(dir, args)["data"].take());
     }
 
     fn run(&self, args: &[&str]) -> Output {

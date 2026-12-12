@@ -45,17 +45,12 @@ fn lock_of(tools: &[sandbox::Tool]) -> String {
     sandbox::Sandbox::serving(tools.to_vec()).lock()
 }
 
-fn hold_ports(ports: impl Iterator<Item = u16>) -> Option<Vec<stack::state::FileLock>> {
-    let locks = std::env::current_exe().unwrap().with_file_name("stack-fixture-ports");
-    ports.map(|port| stack::state::FileLock::try_acquire(&locks.join(port.to_string())).unwrap()).collect()
-}
-
 #[test]
 fn fixture_ports_cannot_overlap_before_the_services_bind() {
     let fixture = Fixture::with_pins("[bundle]\nname='test'\n[services.queue]\npreset='nats'\nversion='2.10.1'\n", &[nats_pin("queue", "2.10.1")]);
     let (client, monitor) = nats_ports(&json_result(&fixture.ok(&["compile", "--json"])));
     for port in [client, monitor] {
-        assert!(hold_ports(std::iter::once(port)).is_none());
+        assert!(!sandbox::FixturePorts::default().hold([port]));
     }
 }
 
@@ -64,7 +59,7 @@ struct Fixture {
     server: std::sync::OnceLock<sandbox::ArtifactServer>,
     /// A proxy that counts any attempt to reach the network.
     trap: sandbox::ArtifactServer,
-    ports: Vec<stack::state::FileLock>,
+    ports: sandbox::FixturePorts,
     data: std::sync::Mutex<std::path::PathBuf>,
 }
 
@@ -93,22 +88,12 @@ impl Fixture {
     }
 
     fn with_pins(bundle: &str, pins: &[sandbox::Tool]) -> Self {
-        // Independent state directories share the host's TCP ports. Hold the assigned
-        // ports across the gap between compile and bind, including secondary ports.
-        // On contention a new checkout gets a new allocation before the test starts.
-        for _ in 0..8 {
-            let mut fixture = Self::checkout(bundle);
-            if !pins.is_empty() {
-                lock_tools(&fixture, pins);
-            }
-            fixture.ok(&["compile"]);
-            let reservations = stack::ports::all(&fixture.dir.path().join("state")).unwrap();
-            if let Some(guards) = hold_ports(reservations.iter().map(|r| r.port)) {
-                fixture.ports = guards;
-                return fixture;
-            }
+        let fixture = Self::checkout(bundle);
+        if !pins.is_empty() {
+            lock_tools(&fixture, pins);
         }
-        panic!("could not reserve a disjoint set of fixture ports")
+        fixture.ports.compile(&["compile", "--json"], |args| json_result(&fixture.ok(args))["data"].take());
+        fixture
     }
 
     fn checkout(bundle: &str) -> Self {
@@ -127,7 +112,7 @@ impl Fixture {
         }
         let data = std::sync::Mutex::new(dir.path().join("data"));
         let trap = sandbox::ArtifactServer::start(Default::default());
-        Self { dir, server: Default::default(), trap, data, ports: Vec::new() }
+        Self { dir, server: Default::default(), trap, data, ports: Default::default() }
     }
 
     fn command(&self, args: &[&str]) -> Command {

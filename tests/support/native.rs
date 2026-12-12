@@ -420,6 +420,42 @@ fn answer(mut stream: TcpStream, files: &BTreeMap<String, Vec<u8>>) -> std::io::
     }
 }
 
+/// Separate state directories share one host. Coordinate fixtures across test
+/// processes from allocation through the last restart, including secondary ports.
+#[derive(Default)]
+pub struct FixturePorts(std::sync::Mutex<BTreeMap<u16, stack::state::FileLock>>);
+
+impl FixturePorts {
+    pub fn hold(&self, ports: impl IntoIterator<Item = u16>) -> bool {
+        let mut held = self.0.lock().unwrap();
+        let mut pending = BTreeMap::new();
+        for port in ports {
+            if held.contains_key(&port) {
+                continue;
+            }
+            let path = std::env::current_exe().unwrap().with_file_name("stack-fixture-ports").join(port.to_string());
+            let Some(lock) = stack::state::FileLock::try_acquire(&path).unwrap() else { return false };
+            pending.insert(port, lock);
+        }
+        held.append(&mut pending);
+        true
+    }
+
+    /// Only a competing fixture can trigger reassignment. CLI errors and failed
+    /// starts are never retried. Run the compiler outside the mutex.
+    pub fn compile(&self, args: &[&str], run: impl Fn(&[&str]) -> Value) -> Value {
+        for attempt in 0..8 {
+            let data = if attempt == 0 { run(args) } else { run(&[args, &["--reassign-ports"]].concat()) };
+            let ports = data["ports"].as_object().unwrap_or_else(|| panic!("missing fixture ports: {data}")).values();
+            let secondary = data["secondary_ports"].as_object().into_iter().flat_map(|ports| ports.values());
+            if self.hold(ports.chain(secondary).map(|p| u16::try_from(p.as_u64().unwrap()).unwrap())) {
+                return data;
+            }
+        }
+        panic!("could not reserve a disjoint set of fixture ports")
+    }
+}
+
 /// A temporary sandbox for native commands; see the module documentation.
 pub struct Sandbox {
     dir: TempDir,

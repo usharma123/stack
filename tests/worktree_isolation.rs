@@ -85,6 +85,7 @@ struct Fleet {
     dir: tempfile::TempDir,
     worktrees: Vec<PathBuf>,
     native: Native,
+    ports: native::FixturePorts,
 }
 
 impl Fleet {
@@ -95,7 +96,7 @@ impl Fleet {
         let lock = native::Sandbox::serving(tools.clone()).lock();
         let data = dir.path().join("data");
         let native = Native { server: native::ArtifactServer::start(tools.iter().map(|t| (t.path(), t.payload.bytes.clone())).collect()), lock, data };
-        Fleet { dir, worktrees: Vec::new(), native }
+        Fleet { dir, worktrees: Vec::new(), native, ports: Default::default() }
     }
 
     /// Give commands `other`'s store from now on.
@@ -188,7 +189,8 @@ impl Fleet {
 
     /// `--json <args>` in `dir`, which must succeed; its `data`.
     fn ok(&self, dir: &Path, args: &[&str]) -> Value {
-        self.ok_with(dir, args, &[])
+        let run = |args: &[&str]| self.ok_with(dir, args, &[]);
+        if args.starts_with(&["compile"]) { self.ports.compile(args, run) } else { run(args) }
     }
 
     /// [`Fleet::ok`] with `env` set over this process's environment.
