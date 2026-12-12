@@ -194,11 +194,12 @@ the lease is kept and `owner_unknown` says
   remaining time. This limit leaves inherited descriptors unchanged. Programs using them
   directly handle their own output, and a blocking stdout or MCP transport still needs a reader.
   **Limits:** `cleanup.status: "confirmed"` means two consecutive complete scans of the process
-  table (assuming a stable `/proc` view on Linux) observed no remaining live processes or thread
-  groups in the session within the sweep's limits (reducing a fork race, though two clean
-  observations alone cannot atomically prove a secondary worker did not fork and exit behind a
-  pass's PID snapshot without kernel containment; an incomplete or unbound result on an earlier
-  pass can clear if two clean passes follow before the budget expires). The two-second session
+  table observed no remaining live processes or thread groups in the session. Each Linux
+  scan holds one open `/proc` directory for namespace and mount checks, listing and process
+  metadata. Processes and mount options can still change during a scan. Two clean scans
+  reduce the risk of missing a worker that forks and exits after its PID was listed. Without
+  kernel containment they cannot rule it out. An incomplete or unbound result can clear if
+  two clean passes follow before the budget expires. The two-second session
   sweep limit is a cooperative deadline checked between scans, during per-PID enumeration and
   between member signals (blocking syscalls or directory reads precede per-PID budget checks and
   can overrun without a known maximum); leader reaping waits up to one second outside the process
