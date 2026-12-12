@@ -23,12 +23,18 @@ builds the artifact that releases promote and does the following:
   RustSec database at a pinned commit, offline (`scripts/ci/dependency-policy.sh pinned`),
   so a pull request's result depends on its own content. `audit.yml` checks the newest
   advisories and yanked crates weekly, on main and on demand.
-- Runs locked Rust tests and Clippy (`-D warnings`) on each supported OS and CPU, and on
-  Linux Clippy for the musl target that ships as well.
+- Runs the Node suite and locked Rust tests on all four platforms. Checks use Nextest
+  0.9.152 with the `ci` profile in `.config/nextest.toml`. All selected tests run even after
+  a failure, with no automatic retries. Intel Macs finish installing Rust before running
+  the timing-sensitive Node tests. The other three runners overlap those steps.
+- Runs Clippy (`-D warnings`) for both Linux hosts, both musl release targets and both
+  macOS targets. Apple Silicon checks both macOS targets. Intel Macs still build and
+  execute the Intel binary and tests.
 - Builds with Rust 1.93.1 and executes each native binary to verify its version.
-- Model-checks each TLA+ verify skill (baseline, historical mutants, witnesses and limits,
-  with the TLC 1.7.4 jar checked against its SHA-256 on every use) and runs the Rust tests
-  linked to it, one job per skill, with psql required so no linked check passes by skipping.
+- Model-checks each TLA+ verify skill in its own job. Each job checks the TLC 1.7.4 jar's
+  SHA-256 and runs the baseline, historical mutants, witnesses and limits within a budget
+  of four workers. The exhaustive ports and MCP search uses two of those workers.
+  One separate job runs every skill's linked Rust regressions and requires `psql`.
 - Tests OCI publication, digest replay, moved-tag updates, and rejected uploads
   against a real Docker registry, with assertions and nonzero failure exits.
 - Runs the packaged binary of Linux x64, Linux arm64 and macOS arm64 (checked against its
@@ -45,16 +51,23 @@ builds the artifact that releases promote and does the following:
 Actions are pinned to commit SHAs. CI checks the SHA-256 of the downloaded linters, cargo-deny,
 mise archives and TLC jar. Dependabot proposes action and Cargo updates a week after their
 release. Builds use Cargo.lock and no
-shared caches. Each platform's release build is a job of its own: packaging starts as soon
-as the four builds pass, and each platform's service tests as soon as its own does, while the
-tests and Clippy on each platform and the other checks run beside them and still block the
-final `CI passed` result. At most four macOS jobs of one run are in progress at once. The four-runner install matrix tests the uploaded
-tarball; packaging does not repeat its Linux smoke test. Every runner job and step
-has a timeout. Script subprocesses have hard kill deadlines: 30 seconds for local
-checks, 60 seconds for each GitHub API command, and three minutes for npm install
-or publish. Workflows default to no token permissions; jobs grant only the reads
-they need, with OIDC limited to publication; `tests/ci.test.mjs` keeps these policies,
-and no `run:` script interpolates an expression. Checkouts never persist credentials.
+release build on a main push or a manual dispatch restores cached dependencies. After
+uploading its verified binary, a main build can seed that platform's dependency cache
+for pull requests. Separately, Checks writes the debug dependency cache for each OS and
+CPU. Services, OCI and the Rust verification job can read it and build normally on a miss.
+CI verifies the SHA-256 of each Nextest archive before extracting it.
+
+Packaging starts when all four native builds pass. Each Services job waits only for its
+own binary. Its two scenario workers share one port registry. Once the second worker
+exits, the first runs the three scenarios that check machine-wide reclamation in sequence.
+All four platforms install the uploaded tarball. The two macOS installs run
+in sequence to keep each workflow run at or below four simultaneous macOS jobs.
+
+Every runner job and step has a timeout. Script subprocesses have hard kill deadlines of
+30 seconds for local checks, 60 seconds for each GitHub API command, and three minutes
+for npm install or publish. Workflows default to no token permissions. Jobs grant only
+the reads they need, with OIDC limited to publication. `tests/ci.test.mjs` checks these
+policies. No `run:` script interpolates an expression. Checkouts never persist credentials.
 A newer run of a pull request replaces its older one, and a newer dispatch on a branch replaces
 an older dispatch on that branch (branch names compared ignoring case), never a pull request's
 run. Each main push, dispatch on `main` (or a case variant of it) and tag dispatch runs in a

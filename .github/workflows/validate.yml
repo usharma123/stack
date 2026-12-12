@@ -68,18 +68,22 @@ jobs:
         with:
           node-version: '24.16.0'
           package-manager-cache: false
-      # Node tests use stand-ins for Cargo. Overlap them with the toolchain download,
-      # then join both before the cache and CPU-heavy compilation. Intel lint runs on Arm.
+      # Node tests use stand-ins for Cargo. Overlap them with rustup except on Intel
+      # Macs, where contention can exhaust the cancellation tests' five-second limit.
+      # Intel lint runs on Arm, so only the other three runners need Clippy.
       - name: Install Rust and run Node tests
         timeout-minutes: 5
         run: |
           set -- toolchain install 1.93.1 --profile minimal --target "$TARGET"
-          if [ "$PLATFORM" != darwin-x64 ]; then set -- "$@" --component clippy; fi
-          rustup "$@" &
-          installer=$!
-          result=0
+          result=0 installer=
+          if [ "$PLATFORM" = darwin-x64 ]; then
+            rustup "$@" || result=$?
+          else
+            rustup "$@" --component clippy &
+            installer=$!
+          fi
           node --test tests/*.test.mjs || result=$?
-          wait "$installer" || result=$?
+          if [ -n "$installer" ]; then wait "$installer" || result=$?; fi
           exit "$result"
       # The compiled dependencies (never this crate's own output), keyed by runner, toolchain and
       # Cargo.lock. Checks builds all targets, so it alone saves this platform's debug cache.
