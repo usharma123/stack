@@ -940,26 +940,67 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_hanging_fnox_is_killed_with_its_process_group_and_reported_without_its_output() {
-        use std::os::unix::fs::PermissionsExt;
+        use std::fs::{File, OpenOptions};
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::time::Instant;
+
+        // Only the descendant opens the read end. A nonblocking open for writing succeeds
+        // exactly while it has a reader, independent of PID reuse or when init reaps it.
+        fn writer(gate: &Path) -> Option<File> {
+            match OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(gate) {
+                Ok(file) => Some(file),
+                Err(e) if e.raw_os_error() == Some(libc::ENXIO) => None,
+                Err(e) => panic!("opening the fnox fixture's gate failed: {e}"),
+            }
+        }
+
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("fnox");
-        let pid_file = dir.path().join("child");
-        std::fs::write(&exe, format!("#!/bin/sh\necho SENTINEL-partial\necho SENTINEL-err >&2\nsleep 30 &\necho $! >{}\nwait\n", pid_file.display())).unwrap();
+        let gate = dir.path().join("gate");
+        assert!(Command::new("mkfifo").arg(&gate).status().unwrap().success());
+        std::fs::write(&exe, "#!/bin/sh\nset -e\necho SENTINEL-partial\necho SENTINEL-err >&2\nread -r release <gate &\nwait \"$!\"\n").unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
         let env = IndexMap::new();
         let request = Request { root: dir.path(), cache: dir.path(), pin: ToolSpec::new("1.39.0"), env: &env, removed: &[], exe: exe.clone() };
-        let start = std::time::Instant::now();
-        let e = run_within(&request, &exe, &["env", "--json", "--describe"], "describe", &["K".into()], Duration::from_millis(1500)).unwrap_err();
-        assert!(start.elapsed() < Duration::from_secs(5));
+
+        // Let capture start its clock only once the child is waiting. Hold the writer
+        // through the exit check. Even if capture stops honoring its timeout, the test's
+        // own timeout drops the writer and lets the child exit before joining the worker.
+        let timeout = Duration::from_millis(1500);
+        let limit = Duration::from_secs(5);
+        let (_writer, e) = std::thread::scope(|scope| {
+            let (ready, wait) = std::sync::mpsc::channel();
+            let (send, recv) = std::sync::mpsc::channel();
+            let start = Instant::now();
+            scope.spawn(move || {
+                let _hook = process::on_next_spawn(Box::new(move |_| {
+                    let _ = wait.recv_timeout(limit);
+                }));
+                let result = run_within(&request, &exe, &["env", "--json", "--describe"], "describe", &["K".into()], timeout);
+                let _ = send.send((Instant::now(), result));
+            });
+            let held = loop {
+                if let Some(file) = writer(&gate) {
+                    break file;
+                }
+                assert!(start.elapsed() < limit, "fnox's descendant never opened the gate");
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            let began = Instant::now();
+            ready.send(()).unwrap();
+            let (end, result) = recv.recv_timeout(limit.saturating_sub(start.elapsed())).expect("fnox did not return within five seconds");
+            assert!(end - began >= timeout, "fnox returned before the timeout after {:?}", end - began);
+            assert!(end - start < limit, "fnox took {:?}", end - start);
+            (held, result.unwrap_err())
+        });
         assert_eq!(e.code, "secret_unavailable");
         assert_eq!((e.details[0]["timed_out"].clone(), e.details[0]["kind"].clone()), (json!(true), json!("timed_out")));
         assert_clean(&e);
-        let child: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while crate::state::pid_alive(child as u32) && std::time::Instant::now() < deadline {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while writer(&gate).is_some() {
+            assert!(Instant::now() < deadline, "fnox's descendant survived the deadline");
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(!crate::state::pid_alive(child as u32), "fnox's descendant survived the deadline");
     }
 
 }
