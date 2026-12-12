@@ -108,31 +108,55 @@ fn stop(mut child: std::process::Child) -> bool {
     alive
 }
 
+/// Release the shell without waiting for EOF: a sibling fork may hold a copy of
+/// the writer. Keep our own writer open too, and observe the exit without reaping.
+fn release_probe_child(child: &mut std::process::Child) {
+    let pid = child.id();
+    child.stdin.as_mut().unwrap().write_all(b"\n").unwrap_or_else(|e| panic!("releasing probe child {pid}: {e}"));
+    let until = Instant::now() + Duration::from_secs(5);
+    while !has_exited(pid) {
+        assert!(Instant::now() < until, "probe child {pid} did not exit after release");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(matches!(child_state(pid), ChildState::Exited), "probe child {pid} was already reaped");
+}
+
 #[test]
 fn shutdown_waits_for_a_live_probe_group_member_and_ignores_its_zombie() {
+    use std::os::{fd::OwnedFd, unix::net::UnixStream};
     use std::process::{Command, Stdio};
 
-    let wait_for_exit = |pid| {
-        let until = Instant::now() + Duration::from_secs(5);
-        while !has_exited(pid) {
-            assert!(Instant::now() < until, "{pid} did not exit");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(matches!(child_state(pid), ChildState::Exited));
-    };
     // Two direct children let us control both exits and reaps. Keep the member alive after
     // the leader is reaped, as if its SIGKILL had not yet taken effect.
     let dir = tempfile::tempdir().unwrap();
     // Linux truncates the name at 15 bytes, halfway through the final character.
     let helper = dir.path().join("probe-worker-0é");
     std::os::unix::fs::symlink("/bin/sh", &helper).unwrap();
-    let mut leader = Command::new("sh").args(["-c", "read line; exit 0"]).stdin(Stdio::piped()).process_group(0).spawn().unwrap();
+    let mut leader = Command::new("sh").args(["-c", "read line && exit 0"]).stdin(Stdio::piped()).process_group(0).spawn().unwrap();
     let group = leader.id();
-    let mut member = Command::new(helper).args(["-c", "read line; exit 17"]).stdin(Stdio::piped()).process_group(group as i32).spawn().unwrap();
+    // On Linux spawn can return before exec has published the new comm. A byte
+    // from the shell proves it is running under the helper's name.
+    let (mut ready, signal) = UnixStream::pair().unwrap();
+    ready.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut member = Command::new(helper)
+        .args(["-c", "printf + && read line && exit 17"])
+        .stdin(Stdio::piped())
+        .stdout(OwnedFd::from(signal))
+        .process_group(group as i32)
+        .spawn()
+        .unwrap();
+    let mut ack = [0];
+    ready.read_exact(&mut ack).unwrap_or_else(|e| panic!("probe member {} did not signal readiness after exec: {e}", member.id()));
+    assert_eq!(ack, *b"+", "unexpected readiness byte from probe member {}", member.id());
     #[cfg(target_os = "linux")]
-    assert!(fs::read_to_string(format!("/proc/{}/stat", member.id())).is_err_and(|e| e.kind() == std::io::ErrorKind::InvalidData));
-    drop(leader.stdin.take());
-    wait_for_exit(group);
+    {
+        let stat = fs::read_to_string(format!("/proc/{}/stat", member.id()));
+        assert!(
+            stat.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::InvalidData),
+            "expected a truncated non-UTF-8 comm for ready member {}: {stat:?}", member.id()
+        );
+    }
+    release_probe_child(&mut leader);
     let mut probes = ProbeGroups::default();
     let status = probes.finish_with(group, |pid, signal| {
         assert_eq!((pid, signal), (group, libc::SIGKILL));
@@ -161,8 +185,7 @@ fn shutdown_waits_for_a_live_probe_group_member_and_ignores_its_zombie() {
     let same_boot = State { probe_groups_boot: procinfo::boot_id(), ..state };
     write_state(dir.path(), &same_boot).unwrap();
     assert_eq!(wait_gone(dir.path(), None).unwrap_err().code, "stop_unconfirmed");
-    drop(member.stdin.take());
-    wait_for_exit(member.id());
+    release_probe_child(&mut member);
     assert!(probes.poll(true) && probes.groups.is_empty(), "an unreaped zombie delayed shutdown");
     wait_gone(dir.path(), None).unwrap();
     let cleared = read_state(dir.path()).unwrap().unwrap();
@@ -175,12 +198,13 @@ fn shutdown_never_signals_or_waits_for_a_reused_probe_group() {
     use std::process::{Command, Stdio};
 
     let dir = tempfile::tempdir().unwrap();
-    let mut replacement = Command::new("sh").args(["-c", "read line; exit 17"]).stdin(Stdio::piped()).process_group(0).spawn().unwrap();
+    let mut replacement = Command::new("sh").args(["-c", "read line && exit 17"]).stdin(Stdio::piped()).process_group(0).spawn().unwrap();
     // The old leader was reaped. A process with its PID now leads an unrelated group.
     let state = State { unconfirmed_probe_groups: vec![replacement.id()], ..State::default() };
     write_state(dir.path(), &state).unwrap();
     shutdown(dir.path()).unwrap();
     assert!(read_state(dir.path()).unwrap().unwrap().unconfirmed_probe_groups.is_empty());
+    release_probe_child(&mut replacement);
     assert_eq!(replacement.wait().unwrap().code(), Some(17), "the replacement was signalled");
 }
 
