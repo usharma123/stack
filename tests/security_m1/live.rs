@@ -14,7 +14,7 @@ const PREFIX: &str = "stack_m1_";
 const DEPLOY: &str = "m1-local-plain-7cab6ded";
 
 #[track_caller]
-fn safe(bytes: &[u8]) {
+pub(super) fn safe(bytes: &[u8]) {
     let text = String::from_utf8_lossy(bytes);
     assert!(!text.contains(PREFIX) && !text.contains(DEPLOY), "secret in output or persistent record");
 }
@@ -309,12 +309,20 @@ fn clients(live: &Live, check_data: &Value, unix: bool) {
         assert_eq!(out.stdout, b"postgres\nPONG\n");
     }
 
-    let rpc = live.f.mcp(&["--scope", "."], &[
-        call("stack_env", json!({})),
-        call("stack_exec", json!({"command":["sh","-ec",r#"test -z "$AWS_SECRET_ACCESS_KEY"; printf '%s,%s' "$PGPASSWORD" "$REDIS_URL""#], "clean_env":true, "require_all":true})),
-        call("stack_run", json!({"task":"proof","clean_env":true})),
-        call("stack_status", json!({})),
-    ]);
+    let print_connections = r#"
+        test -z "$AWS_SECRET_ACCESS_KEY"
+        printf '%s,%s' "$PGPASSWORD" "$REDIS_URL"
+        printf %s "$REDISCLI_AUTH" >&2
+    "#;
+    let rpc = live.f.mcp(
+        &["--scope", "."],
+        &[
+            call("stack_env", json!({})),
+            call("stack_exec", json!({"command":["sh","-ec",print_connections], "clean_env":true, "require_all":true})),
+            call("stack_run", json!({"task":"proof","clean_env":true})),
+            call("stack_status", json!({})),
+        ],
+    );
     for result in &rpc[1..] {
         safe(result.to_string().as_bytes());
         assert_eq!(result["result"]["structuredContent"]["ok"], true, "{result}");
@@ -324,6 +332,7 @@ fn clients(live: &Live, check_data: &Value, unix: bool) {
     for key in ["PGPASSWORD", "REDISCLI_AUTH"] {
         assert!(expected["env"].get(key).is_none());
     }
+    assert_eq!(rpc[2]["result"]["structuredContent"]["data"]["stderr"], "[redacted:REDISCLI_AUTH]");
     for r in &rpc[2..=3] {
         let data = &r["result"]["structuredContent"]["data"];
         assert_eq!(data["exit_code"], 0, "{r}");

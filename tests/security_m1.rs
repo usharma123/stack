@@ -52,7 +52,8 @@ impl Fixture {
     }
 
     fn mcp(&self, args: &[&str], requests: &[Value]) -> Vec<Value> {
-        let mut child = self.command().arg("mcp").args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut child = self.command().arg("mcp").args(args)
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         {
             let mut stdin = child.stdin.take().unwrap();
             writeln!(stdin, "{}", json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}})).unwrap();
@@ -64,6 +65,10 @@ impl Fixture {
             }
         }
         let out = child.wait_with_output().unwrap();
+        // Cover the entire transcript, including the server's diagnostics
+        // and the text mirror, before parsing or displaying any reply.
+        live::safe(&out.stdout);
+        live::safe(&out.stderr);
         assert!(out.status.success());
         let mut replies: Vec<Value> = String::from_utf8(out.stdout).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         replies.sort_by_key(|v| v["id"].as_u64().unwrap());
