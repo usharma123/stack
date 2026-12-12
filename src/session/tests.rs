@@ -105,16 +105,93 @@ fn an_interrupted_warm_keeps_the_completed_install_step() {
     assert_eq!(recorded.as_array().unwrap().len(), 2);
 }
 
+fn warm_commands(probe: &str, helper: &str) -> (tempfile::TempDir, supervisor::ServiceSpec) {
+    let (dir, env) = fake_client("postgres", probe);
+    fs::copy(dir.path().join("postgres"), dir.path().join("initdb")).unwrap();
+    let spec = supervisor::ServiceSpec {
+        argv: vec!["/bin/sh".into(), "-c".into(), helper.into()],
+        env,
+        cwd: dir.path().into(),
+        port: 5432,
+        ready: supervisor::Ready::Spawned,
+        stop_signal: libc::SIGINT,
+        data_dir: None,
+        retries: 0,
+        want: false,
+        start_seq: 0,
+        store_leases: Vec::new(),
+    };
+    (dir, spec)
+}
+
+#[test]
+fn a_direct_version_probe_and_the_helper_share_one_budget_on_a_miss() {
+    let (dir, spec) = warm_commands("echo 'postgres (PostgreSQL) 17.12'", r#"echo "$0" > budget; echo '{"status":"skipped","reason":"miss"}'"#);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let _deadline = crate::process::deadline_scope(Some(deadline));
+    let _hook = crate::process::on_next_spawn(Box::new(|_| sleep(Duration::from_millis(150))));
+    let (result, _) = warm_template(&spec, dir.path(), Some(dir.path()), Some("17.12"));
+    assert_eq!(result, Ok(crate::pgtemplate::Warmed::Skipped { reason: "miss".into() }));
+    let budget = fs::read_to_string(dir.path().join("budget")).unwrap();
+    let (ms, parent) = budget.trim().strip_prefix(supervisor::WARM_ARG).unwrap().split_once(',').unwrap();
+    assert_eq!(parent, std::process::id().to_string());
+    assert!((1..=9850).contains(&ms.parse::<u64>().unwrap()), "{budget}");
+    assert_eq!(crate::process::deadline(), Some(deadline));
+}
+
+#[test]
+fn a_direct_version_probe_that_prints_the_pin_then_hangs_cannot_report_a_hit_or_start_a_helper() {
+    use crate::process;
+    let (dir, spec) = warm_commands("echo 'postgres (PostgreSQL) 17.12'\necho $$ > probe\nexec sleep 30", "touch helper");
+    for cancel in [false, true] {
+        let call = process::Cancel::new();
+        let _cancel = process::cancellation_scope(Some(call.clone()));
+        let deadline = Instant::now() + Duration::from_secs(if cancel { 10 } else { 1 });
+        let _deadline = process::deadline_scope(Some(deadline));
+        let probe = dir.path().join("probe");
+        let _hook = cancel.then(|| {
+            // Fire the cancellation only once the version has definitely been written.
+            let started = probe.clone();
+            let cancel = call.clone();
+            process::on_next_spawn(Box::new(move |_| {
+                while !started.exists() && Instant::now() < deadline {
+                    sleep(Duration::from_millis(5));
+                }
+                cancel.cancel();
+            }))
+        });
+        let started = Instant::now();
+        let (result, cleanup) = warm_template(&spec, dir.path(), Some(dir.path()), Some("17.12"));
+        assert!(started.elapsed() < Duration::from_secs(8), "the stalled probe was not stopped promptly");
+        let reason = if cancel { "cancellation" } else { "deadline" };
+        assert!(matches!(result, Err(Unwarmed::Failed(ref why)) if why.contains(reason)), "{result:?}");
+        assert!(cleanup.unwrap().cleanup.confirmed());
+        assert_eq!(call.is_cancelled(), cancel);
+        if !cancel {
+            assert_eq!(process::deadline(), Some(deadline), "the call's deadline is restored");
+        }
+        let pid = fs::read_to_string(&probe).unwrap().trim().parse().unwrap();
+        assert!(crate::procinfo::process(pid).is_none(), "version probe {pid} is still running");
+        fs::remove_file(&probe).unwrap();
+        let (_, cleanup) = warm_template(&spec, dir.path(), Some(dir.path()), Some("17.12"));
+        assert!(cleanup.is_none() && !probe.exists(), "nothing else starts after cancellation or expiry");
+        assert!(!dir.path().join("helper").exists());
+    }
+}
+
 #[test]
 fn a_warm_whose_cleanup_is_unconfirmed_says_so() {
-    let unverifiable = WarmCleanup { cleanup: crate::process::Cleanup::Unverifiable { reason: "the session helper was unavailable".into(), pids: vec![4242] }, reap_error: None };
+    let unverifiable = WarmCleanup { job: WarmJob::Helper, cleanup: crate::process::Cleanup::Unverifiable { reason: "the session helper was unavailable".into(), pids: vec![4242] }, reap_error: None };
     let (entry, warnings) = warm_entry("postgres", Err(Unwarmed::Unknown("ended by signal 9".into())), Some(&unverifiable));
     assert_eq!(entry["status"], "skipped");
     assert_eq!(entry["cleanup"], json!({ "status": "unverifiable", "reason": "the session helper was unavailable", "pids": [4242] }));
     assert_eq!(warnings.len(), 2, "{warnings:?}");
     assert_eq!(warnings[0], "postgres template for postgres: outcome unknown (ended by signal 9); it may or may not have been built, and the first `stack up` that makes its data directory checks it or builds it if it can, and otherwise initialises the directory with initdb");
     assert_eq!(warnings[1], "postgres template for postgres: its warm's cleanup could not be confirmed for pids [4242] (the session helper was unavailable); its initdb may still be running");
-    let reaped = WarmCleanup { cleanup: crate::process::Cleanup::Confirmed, reap_error: Some("ECHILD".into()) };
+    let probe = WarmCleanup { job: WarmJob::Probe, ..unverifiable };
+    let (_, warnings) = warm_entry("postgres", Err(Unwarmed::Failed("version probe timed out".into())), Some(&probe));
+    assert!(warnings[1].ends_with("its version probe may still be running"), "{warnings:?}");
+    let reaped = WarmCleanup { job: WarmJob::Helper, cleanup: crate::process::Cleanup::Confirmed, reap_error: Some("ECHILD".into()) };
     let (entry, warnings) = warm_entry("postgres", Ok(crate::pgtemplate::Warmed::Cached { dir: "/t".into() }), Some(&reaped));
     assert!(entry.get("cleanup").is_none());
     assert_eq!(entry["reap_error"], "ECHILD");
@@ -124,7 +201,7 @@ fn a_warm_whose_cleanup_is_unconfirmed_says_so() {
     assert_eq!(entry, json!({ "status": "skipped", "reason": "exit status 1: stack: LOCPATH is set" }));
     assert_eq!(warnings, ["postgres template for postgres: not built (exit status 1: stack: LOCPATH is set); the first `stack up` that makes its data directory uses a template already there or builds one if it can, and otherwise initialises the directory with initdb"]);
     // Confirmed: nothing added.
-    let confirmed = WarmCleanup { cleanup: crate::process::Cleanup::Confirmed, reap_error: None };
+    let confirmed = WarmCleanup { job: WarmJob::Helper, cleanup: crate::process::Cleanup::Confirmed, reap_error: None };
     let (entry, warnings) = warm_entry("postgres", Ok(crate::pgtemplate::Warmed::Cached { dir: "/t".into() }), Some(&confirmed));
     assert_eq!(entry, json!({ "status": "cached", "dir": "/t" }));
     assert!(warnings.is_empty());

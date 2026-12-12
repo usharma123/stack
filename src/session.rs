@@ -12,7 +12,7 @@ use crate::manifest::{Service, Task};
 use crate::ports;
 use crate::runtime::preset::Preset;
 use crate::project::{self, Ctx, Report};
-use crate::supervisor::{self, DaemonStatus};
+use crate::supervisor::{self, DaemonStatus, WARM_OUTPUT};
 use crate::secrets::{self, Grant};
 use crate::state::{now, pid_alive, project_key, project_lock, read_json, write_json};
 use crate::timing::Timings;
@@ -927,6 +927,10 @@ fn recorded_exits(dir: &Path, services: &[&str]) -> supervisor::State {
     }
 }
 
+fn service_pin<'a>(report: &'a Report, name: &str) -> Option<&'a str> {
+    report.versions.iter().find(|v| v.kind == "service" && v.name == name).and_then(|v| v.resolved.as_deref())
+}
+
 /// Each preset runs its own release first on PATH. The supervisor leases every
 /// store entry left on a service's final PATH, including tools from the project.
 fn service_specs(ctx: &Ctx, report: &Report, tools: &native::ServiceEnv) -> Result<IndexMap<String, supervisor::ServiceSpec>> {
@@ -961,7 +965,7 @@ fn service_specs(ctx: &Ctx, report: &Report, tools: &native::ServiceEnv) -> Resu
                 })?;
                 let dir = data_dir_for(ctx, name);
                 writable_natively(ctx, "start_failed", name, &dir, &format!("{name} was not started"))?;
-                let pinned = report.versions.iter().find(|v| v.kind == "service" && v.name == *name).and_then(|v| v.resolved.as_deref());
+                let pinned = service_pin(report, name);
                 // Its own pin's server first on its PATH, whatever other releases of the preset
                 // the stack installs.
                 let path = tools.preset_path(name, service_env.get("PATH").map_or("", String::as_str))?;
@@ -2912,22 +2916,19 @@ fn warm_interrupted(steps: Steps, signal: Option<i32>, warnings: &[String]) -> R
     Err(steps.fail("postgres_template", e, false))
 }
 
-/// How long `stack install` gives the build of one Postgres template (one `initdb`, about a
-/// second, and its flush): the helper's own budget (see [`supervisor::WARM_ARG`]).
+/// How long `stack install` gives the lookup and build of one Postgres template.
+/// The helper receives what is left after any lookup (see [`supervisor::WARM_ARG`]).
 const WARM_TIMEOUT: Duration = Duration::from_secs(60);
 /// How much longer than its budget install waits for the helper to report before killing it.
 const WARM_GRACE: Duration = Duration::from_secs(5);
-/// The most install reads of each of the helper's streams. Its report is one short JSON line
-/// (a status and a path); one longer is an error, never read cut short.
-const WARM_OUTPUT: usize = 64 * 1024;
 /// How much of the helper's standard error a warning carries: its end.
 const WARM_STDERR: usize = 1024;
 
-/// Build the Postgres template each Postgres preset service of `report` will be made from, so
-/// its first start clones one: the service's own `stack __preset` command with
-/// [`supervisor::WARM_ARG`], run with the argv, environment and working directory `up` gives the
-/// supervisor for it ([`service_specs`]), so the template is keyed and built exactly as that
-/// start would key and build it (see [`crate::pgtemplate::warm`]). Bounded by [`WARM_TIMEOUT`]
+/// Look up the Postgres template each Postgres preset service of `report` will be made from,
+/// and build it on a miss with the service's own `stack __preset` command. Both use the
+/// environment and working directory `up` gives the supervisor ([`service_specs`]), so the
+/// template is keyed and built exactly as that start would key and build it
+/// (see [`crate::pgtemplate::warm`]). Bounded by [`WARM_TIMEOUT`]
 /// and by the call's deadline and cancellation (an MCP cancel): the command's process group is
 /// killed and its build, never renamed into place, published nothing. Best effort: by service,
 /// what became of its template (`built`, `cached` or `skipped` with the reason), and a warning
@@ -2936,18 +2937,18 @@ const WARM_STDERR: usize = 1024;
 fn warm_templates(ctx: &Ctx, report: &Report, releases: &native::Releases<'_>) -> (IndexMap<String, Value>, Vec<String>) {
     let mut out = IndexMap::new();
     let mut warnings = Vec::new();
-    let pinned = |name: &str| report.versions.iter().find(|v| v.kind == "service" && v.name == name).and_then(|v| v.resolved.clone());
     let wanted: Vec<&String> = report
         .stack
         .services
         .iter()
         .filter(|(_, entry)| entry.value.preset.as_deref() == Some("postgres"))
         .map(|(name, _)| name)
-        .filter(|name| pinned(name).as_deref().and_then(supervisor::parse_major).is_none_or(|major| crate::pgtemplate::LAYOUTS.iter().any(|l| major.parse() == Ok(l.major))))
+        .filter(|name| service_pin(report, name).and_then(supervisor::parse_major).is_none_or(|major| crate::pgtemplate::verified_major(&major)))
         .collect();
     if wanted.is_empty() {
         return (out, warnings);
     }
+    let _timings = Timings::new("postgres_template");
     // `up` refuses to start Postgres as root (`refuse_root`), and initdb refuses to run.
     // SAFETY: geteuid has no preconditions.
     if unsafe { libc::geteuid() } == 0 {
@@ -2956,9 +2957,13 @@ fn warm_templates(ctx: &Ctx, report: &Report, releases: &native::Releases<'_>) -
         }
         return (out, warnings);
     }
+    let templates = crate::pgtemplate::root(&ctx.state);
+    // A cold install needs only the helper's probe. The template path must be
+    // representable exactly as the supervisor passes it in the preset's argv.
+    let lookup = templates.is_absolute() && templates.to_str().is_some() && templates.is_dir();
     let environment = releases.service_env();
     let specs = match &environment {
-        Ok(tools) => service_specs(ctx, report, tools).map_err(|e| e.message),
+        Ok(tools) => service_specs(ctx, report, tools).map(|specs| (tools, specs)).map_err(|e| e.message),
         Err(e) => Err(e.message.clone()),
     };
     for name in wanted {
@@ -2968,9 +2973,12 @@ fn warm_templates(ctx: &Ctx, report: &Report, releases: &native::Releases<'_>) -
         }
         let (warmed, cleanup) = match &specs {
             Err(why) => (Err(Unwarmed::Failed(why.clone())), None),
-            Ok(specs) => match specs.get(name) {
+            Ok((tools, specs)) => match specs.get(name) {
                 None => (Err(Unwarmed::Failed("it has no port".to_string())), None),
-                Some(spec) => warm_template(spec),
+                Some(spec) => {
+                    let probe_bin = tools.own_bin(name).filter(|bin| lookup && can_probe_directly(spec, bin));
+                    warm_template(spec, &templates, probe_bin.as_deref(), service_pin(report, name))
+                }
             },
         };
         let (entry, said) = warm_entry(name, warmed, cleanup.as_ref());
@@ -2981,7 +2989,7 @@ fn warm_templates(ctx: &Ctx, report: &Report, releases: &native::Releases<'_>) -
 }
 
 /// One service's `postgres_template` entry and its warnings: what became of its template, and,
-/// when the helper's processes were not confirmed stopped, that cleanup (as a setup's is
+/// when the warm's processes were not confirmed stopped, that cleanup (as a setup's is
 /// reported: `cleanup`, `reap_error`).
 fn warm_entry(name: &str, warmed: std::result::Result<crate::pgtemplate::Warmed, Unwarmed>, cleanup: Option<&WarmCleanup>) -> (Value, Vec<String>) {
     let mut warnings = Vec::new();
@@ -3001,7 +3009,11 @@ fn warm_entry(name: &str, warmed: std::result::Result<crate::pgtemplate::Warmed,
     if let Some(cleanup) = cleanup {
         if let Some(summary) = cleanup.cleanup.unconfirmed_summary() {
             entry["cleanup"] = cleanup.cleanup.json();
-            warnings.push(format!("postgres template for {name}: its warm's {summary}; its initdb may still be running"));
+            let program = match cleanup.job {
+                WarmJob::Probe => "version probe",
+                WarmJob::Helper => "initdb",
+            };
+            warnings.push(format!("postgres template for {name}: its warm's {summary}; its {program} may still be running"));
         }
         if let Some(reap_err) = &cleanup.reap_error {
             entry["reap_error"] = json!(reap_err);
@@ -3011,9 +3023,16 @@ fn warm_entry(name: &str, warmed: std::result::Result<crate::pgtemplate::Warmed,
     (entry, warnings)
 }
 
-/// How the warm helper's processes were stopped, from its capture.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum WarmJob {
+    Probe,
+    Helper,
+}
+
+/// How the warm's processes were stopped, from the capture.
 #[derive(Debug, Clone, PartialEq)]
 struct WarmCleanup {
+    job: WarmJob,
     cleanup: crate::process::Cleanup,
     reap_error: Option<String>,
 }
@@ -3028,36 +3047,135 @@ enum Unwarmed {
     Unknown(String),
 }
 
-/// Run one Postgres service's `stack __preset ... warm=<ms>` as the supervisor would run the
-/// service (see [`warm_templates`]), with the time left of [`WARM_TIMEOUT`] (and of the call's
-/// deadline) as its budget, killed [`WARM_GRACE`] after it if it has not reported.
-fn warm_template(spec: &supervisor::ServiceSpec) -> (std::result::Result<crate::pgtemplate::Warmed, Unwarmed>, Option<WarmCleanup>) {
+type WarmResult<T> = (std::result::Result<T, Unwarmed>, Option<WarmCleanup>);
+
+/// On Linux the kernel's parent-death signal stops the native server, whose
+/// --version runs in one process. It does not reach a script's workers. Keep
+/// the preset's group cleanup for wrappers and injected code. On macOS the
+/// existing session helper can stop the whole group when install dies.
+#[cfg(target_os = "linux")]
+fn can_probe_directly(spec: &supervisor::ServiceSpec, bin: &Path) -> bool {
+    use std::io::Read;
+    if ["LD_PRELOAD", "LD_AUDIT"].iter().any(|&k| spec.env.get(k).is_some_and(|v| !v.is_empty())) {
+        return false;
+    }
+    let Ok(Some((mut server, _))) = supervisor::open_regular(&bin.join(Preset::Postgres.server())) else { return false };
+    let mut magic = [0; 4];
+    server.read_exact(&mut magic).is_ok() && &magic == b"\x7fELF"
+}
+
+#[cfg(not(target_os = "linux"))]
+fn can_probe_directly(_spec: &supervisor::ServiceSpec, _bin: &Path) -> bool {
+    cfg!(target_os = "macos")
+}
+
+/// Probe the service's own server before keying, just as the preset does. Only a
+/// complete hit can bypass the helper. A miss gives the helper the remaining budget
+/// to recheck in its own process, settle, take the lock and build if still needed.
+fn warm_template(
+    spec: &supervisor::ServiceSpec, templates: &Path, probe_bin: Option<&Path>, pinned: Option<&str>,
+) -> WarmResult<crate::pgtemplate::Warmed> {
     let Some((program, args)) = spec.argv.split_first() else { return (Err(Unwarmed::Failed("the service has no command".into())), None) };
-    let budget = crate::process::bounded(WARM_TIMEOUT).max(Duration::from_millis(1));
-    let mut command = std::process::Command::new(program);
-    command.args(args).arg(format!("{}{},{}", supervisor::WARM_ARG, budget.as_millis(), std::process::id())).env_clear().envs(&spec.env).current_dir(&spec.cwd);
-    // In a session of its own, swept however it ends (its version probe and `initdb` run in
-    // groups of their own, and must not outlive it, also when it is killed from outside), and
-    // a signal stack receives is passed on to it, as to a setup.
-    match crate::process::capture_swept(&mut command, budget + WARM_GRACE, WARM_OUTPUT) {
-        Ok(ran) => (warm_outcome(&ran), Some(WarmCleanup { cleanup: ran.cleanup.clone(), reap_error: ran.reap_error.clone() })),
+    let limit = Instant::now() + WARM_TIMEOUT;
+    let deadline = crate::process::deadline().map_or(limit, |at| at.min(limit));
+    if let Some(bin) = probe_bin {
+        let _deadline = crate::process::deadline_scope(Some(deadline));
+        let mut lookup = Timings::new("postgres_template.lookup");
+        let (marker, cleanup) = probe_postgres(spec, bin, pinned);
+        let marker = match marker {
+            Ok(marker) => marker,
+            Err(why) => return (Err(why), cleanup),
+        };
+        let env = spec.env.iter().map(|(k, v)| (k.into(), v.into())).collect();
+        let cached = crate::pgtemplate::cached(templates, &marker, &env);
+        if let Some(why) = crate::pgtemplate::stopped() {
+            return (Err(Unwarmed::Failed(why)), cleanup);
+        }
+        if let Some(hit) = cached {
+            lookup.mark("hit");
+            return (Ok(hit), cleanup);
+        }
+        if cleanup.as_ref().is_some_and(|c| !c.cleanup.confirmed() || c.reap_error.is_some()) {
+            return (Err(Unwarmed::Failed("could not confirm cleanup of the Postgres version probe".into())), cleanup);
+        }
+    }
+    let budget = crate::process::bounded(deadline.saturating_duration_since(Instant::now()));
+    if budget.as_millis() == 0 || crate::process::cancelled() || crate::process::passed_on().is_some() {
+        return (Err(Unwarmed::Failed("stopped before the template helper could start".into())), None);
+    }
+    let mut helper = spec.command(Path::new(program));
+    helper.args(args).arg(format!("{}{},{}", supervisor::WARM_ARG, budget.as_millis(), std::process::id()));
+    capture_warm(WarmJob::Helper, &mut helper, budget + WARM_GRACE, warm_outcome)
+}
+
+/// Check the same release directory and PATH as `__preset ... bin=<dir>`. A
+/// version printed before the probe failed or stalled cannot authorize a hit.
+fn probe_postgres(spec: &supervisor::ServiceSpec, bin: &Path, pinned: Option<&str>) -> WarmResult<String> {
+    let path = spec.env.get("PATH").map(std::ffi::OsStr::new);
+    let binary = match supervisor::from_entry(Preset::Postgres, bin, path) {
+        Ok(binary) => binary,
+        Err(why) => return (Err(Unwarmed::Failed(warm_stderr(&why))), None),
+    };
+    if let Some(why) = crate::pgtemplate::stopped() {
+        return (Err(Unwarmed::Failed(why)), None);
+    }
+    let server = supervisor::Server { preset: Preset::Postgres, binary };
+    let mut probe = spec.command(&server.binary);
+    capture_warm(WarmJob::Probe, probe.arg(server.version_arg()), WARM_TIMEOUT, |ran| {
+        let failed = |why: String| {
+            let said = warm_stderr(&ran.stderr);
+            let how = format!("the Postgres version probe {why}");
+            Unwarmed::Failed(if said.is_empty() { how } else { format!("{how}: {said}") })
+        };
+        if ran.timed_out || crate::pgtemplate::stopped().is_some() || crate::process::passed_on().is_some() {
+            return Err(failed("was stopped by the deadline or a cancellation".into()));
+        }
+        match (ran.exit_code, ran.signal) {
+            (Some(0), _) if ran.stdout_truncated || ran.stderr_truncated => Err(failed(format!("wrote more than {WARM_OUTPUT} bytes"))),
+            (Some(0), _) => supervisor::marker_from_output(&server, pinned, &format!("{}{}", ran.stdout, ran.stderr)).map_err(|e| Unwarmed::Failed(warm_stderr(&e))),
+            (Some(code), _) => Err(failed(format!("exited with status {code}"))),
+            (None, Some(signal)) => Err(failed(format!("ended by signal {signal}"))),
+            (None, None) => Err(failed("returned no exit status".into())),
+        }
+    })
+}
+
+/// A signal is passed on to the command, as to a setup. Sweep its session however it
+/// ends, including a probe or initdb in a process group of its own.
+fn capture_warm<T>(
+    job: WarmJob, command: &mut Command, timeout: Duration, read: impl FnOnce(&crate::process::Captured) -> std::result::Result<T, Unwarmed>,
+) -> WarmResult<T> {
+    let capture = match job {
+        WarmJob::Probe => crate::process::capture_probe,
+        WarmJob::Helper => crate::process::capture_swept,
+    };
+    match capture(command, timeout, WARM_OUTPUT) {
+        Ok(ran) => (read(&ran), Some(WarmCleanup { job, cleanup: ran.cleanup, reap_error: ran.reap_error })),
         Err(e) => {
             // It ran, and its wait failed: what its teardown confirmed, as for a setup.
-            let cleanup = crate::process::wait_error_detail(&e).map(|d| WarmCleanup { cleanup: d.cleanup.clone().unwrap_or_default(), reap_error: d.reap_error.clone() });
-            let outcome = if cleanup.is_some() { Unwarmed::Unknown(format!("waiting for it failed: {e}")) } else { Unwarmed::Failed(format!("cannot run {program}: {e}")) };
+            let cleanup = crate::process::wait_error_detail(&e).map(|d| WarmCleanup { job, cleanup: d.cleanup.clone().unwrap_or_default(), reap_error: d.reap_error.clone() });
+            let outcome = match (job, &cleanup) {
+                (_, None) => Unwarmed::Failed(format!("cannot run {}: {e}", command.get_program().to_string_lossy())),
+                (WarmJob::Helper, _) => Unwarmed::Unknown(format!("waiting for it failed: {e}")),
+                (WarmJob::Probe, _) => Unwarmed::Failed(format!("waiting for the version probe failed: {e}")),
+            };
             (Err(outcome), cleanup)
         }
     }
 }
 
+fn warm_stderr(text: &str) -> String {
+    let mut start = text.trim_end().len().saturating_sub(WARM_STDERR);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    text.trim_end()[start..].trim_start().escape_debug().collect()
+}
+
 /// What the helper's run says: its report, or why there is none, with the end of its standard
 /// error (at most [`WARM_STDERR`] bytes, escaped).
 fn warm_outcome(ran: &crate::process::Captured) -> std::result::Result<crate::pgtemplate::Warmed, Unwarmed> {
-    let mut start = ran.stderr.trim_end().len().saturating_sub(WARM_STDERR);
-    while !ran.stderr.is_char_boundary(start) {
-        start += 1;
-    }
-    let said: String = ran.stderr.trim_end()[start..].trim_start().escape_debug().collect();
+    let said = warm_stderr(&ran.stderr);
     let with = |how: String| if said.is_empty() { how } else { format!("{how}: {said}") };
     if ran.timed_out {
         return Err(Unwarmed::Unknown(with("stopped by install's deadline or a cancellation before it reported".into())));

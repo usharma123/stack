@@ -1699,6 +1699,61 @@ fn gc_removes_only_templates_nothing_can_use_and_judges_each_under_its_lock() {
 }
 
 #[test]
+fn a_read_only_warm_needs_a_settled_install_verified_layout_and_current_record() {
+    let tmp = tempfile::tempdir().unwrap();
+    let install = tmp.path().join("install");
+    let bin = fake_install(&install, "#!/bin/sh\nexit 1\n");
+    let root = tmp.path().join("templates");
+    let env = path_env(&bin);
+    let recipe = Recipe::new(&bin.join("initdb"), &env).unwrap();
+    let dir = fake_template(&root, &recipe.key, &install, None, &|r| r.recipe.clone_from(&recipe.text));
+    let lookup = || cached(&root, "postgres:17", &env);
+    assert_eq!(lookup(), None, "a matching record cannot bypass settling");
+    let _settled = Settled::new();
+    let hit = Some(Warmed::Cached { dir: dir.clone() });
+    assert_eq!(lookup(), hit);
+    assert_eq!(cached(&root, "postgres:16", &env), None, "unverified layout");
+    assert_eq!(cached(&root, "postgres:17", &vars(&bin, &[("TZ", "UTC")])), None);
+    #[cfg(target_os = "linux")]
+    for key in ["LOCPATH", "LOCALE_ARCHIVE", "LOCALE_ARCHIVE_2_27"] {
+        for value in ["", "/locales"] {
+            assert_eq!(cached(&root, "postgres:17", &vars(&bin, &[(key, value)])), None, "{key}={value:?}");
+        }
+    }
+    let record = read_any_record(&dir).unwrap();
+    let saved = tmp.path().join("saved");
+    fs::rename(dir.join(RECORD), &saved).unwrap();
+    std::os::unix::fs::symlink(&saved, dir.join(RECORD)).unwrap();
+    assert_eq!(lookup(), None, "only regular records can be read in-process");
+    fs::remove_file(dir.join(RECORD)).unwrap();
+    let edit = |change: &dyn Fn(&mut Record)| {
+        let mut r = record.clone();
+        change(&mut r);
+        fs::write(dir.join(RECORD), serde_json::to_vec(&r).unwrap()).unwrap();
+    };
+    edit(&|r| r.format.push_str("-other"));
+    assert_eq!(lookup(), None);
+    edit(&|r| r.recipe.push_str("different settings"));
+    assert_eq!(lookup(), None);
+    edit(&|r| { r.full_flush = false; r.boot = Some("another boot".into()); });
+    assert_eq!(lookup(), None);
+    if let Some(boot) = crate::procinfo::boot_id() {
+        edit(&|r| { r.full_flush = false; r.boot = Some(boot.clone()); });
+        assert_eq!(lookup(), hit);
+    }
+    // A replacement after the read must fail the second directory identity check.
+    let replaced = dir.clone();
+    BETWEEN_READS.with(|h| *h.borrow_mut() = Some((2, Box::new(move || {
+        fs::rename(&replaced, replaced.with_extension("old")).unwrap();
+        fs::create_dir(&replaced).unwrap();
+    }))));
+    edit(&|_| {});
+    assert_eq!(lookup(), None);
+    assert!(dir.with_extension("old").exists());
+    assert!(!root.join(format!("{}.lock", recipe.key)).exists(), "no build lock on a miss");
+}
+
+#[test]
 fn warm_builds_the_template_a_first_start_then_clones() {
     let bin = pg_or_skip!().remove(0);
     let tmp = tempfile::tempdir().unwrap();

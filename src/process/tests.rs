@@ -967,7 +967,7 @@ fn macos_session_helper_refuses_other_session_group_and_kills_same_session_group
             exec sleep 60
         "#;
     command.args(["-c", script, "sh"]).arg(&moved_file).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    let pending = own_session(&mut command).unwrap();
+    let pending = own_session(&mut command, false).unwrap();
     let mut child = command.spawn().unwrap();
     let mut helper = pending.finish(child.id());
     let helper_pid = helper.pid().expect("in-session helper started");
@@ -3057,7 +3057,7 @@ fn lost_waitability_skips_numeric_group_and_session_signalling() {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let pending = own_session(&mut command).unwrap();
+    let pending = own_session(&mut command, false).unwrap();
     let child = command.spawn().unwrap();
     let mut owned = OwnedChild::leading_session(child, pending);
     wait_for("background sleeper pid", || pid_file.exists());
@@ -4202,7 +4202,7 @@ fn linux_sigchld_auto_reap_echild() {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let pending = own_session(&mut command).unwrap();
+    let pending = own_session(&mut command, false).unwrap();
     let child = command.spawn().unwrap();
     let mut owned = OwnedChild::leading_session(child, pending);
     wait_for("background sleeper pid", || pid_file.exists());

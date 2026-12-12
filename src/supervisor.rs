@@ -263,6 +263,15 @@ pub struct ServiceSpec {
     pub(crate) store_leases: Vec<crate::runtime::store::LeaseTarget>,
 }
 
+impl ServiceSpec {
+    /// Run the service, its warm or its version probe in exactly the same environment.
+    pub(crate) fn command(&self, program: &Path) -> std::process::Command {
+        let mut command = std::process::Command::new(program);
+        command.env_clear().envs(&self.env).current_dir(&self.cwd);
+        command
+    }
+}
+
 /// When a started service counts as running.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -474,7 +483,7 @@ fn not_a_file(kind: &str) -> std::io::Error {
 /// opened non-blocking, without following a link or taking a terminal, and what the descriptor
 /// names is checked again (the path may have been replaced between the look and the open).
 /// Only the last component is not followed: the directories above it are Stack's own.
-fn open_regular(path: &Path) -> std::io::Result<Option<(fs::File, fs::Metadata)>> {
+pub(crate) fn open_regular(path: &Path) -> std::io::Result<Option<(fs::File, fs::Metadata)>> {
     use std::os::unix::fs::OpenOptionsExt;
     let absent = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
     match fs::symlink_metadata(path) {
@@ -2593,14 +2602,11 @@ fn spawn_service(name: &str, s: &ServiceSpec, log: LogSender) -> std::io::Result
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, format!("{program} is not on the service's PATH")))?,
     };
     let (reader, writer) = output_pipe()?;
-    let mut command = std::process::Command::new(program);
+    let mut command = s.command(&program);
     let stop_signal = s.stop_signal;
     let parent = std::process::id() as libc::pid_t;
     command
         .args(args)
-        .env_clear()
-        .envs(&s.env)
-        .current_dir(&s.cwd)
         .stdin(std::process::Stdio::null())
         .stdout(writer.try_clone()?)
         .stderr(writer);
@@ -3200,27 +3206,19 @@ fn server_args(preset: Preset, data_dir: &str, port: u16, secondary: &Secondary)
     }
 }
 
-/// The executable selected for a preset in this process.
+/// The executable selected for a preset.
 pub(crate) struct Server {
     pub preset: Preset,
     pub binary: PathBuf,
 }
 
-/// The version of the preset's server first on PATH, from its version output
-/// (`postgres (PostgreSQL) 17.12`, `Redis server v=8.10.3`, `Valkey server v=8.1.12`,
-/// `Build Tag: v25.4.20`, `nats-server: v2.15.3`, `spicedb v1.57.1`), and whether that output
-/// names Valkey (the redis preset's server in the native runtime).
-fn server_version(p: &Server) -> std::result::Result<(String, bool), String> {
-    let args: &[&str] = match p.preset {
-        Preset::CockroachDb | Preset::SpiceDb => &["version"],
-        _ => &["--version"],
-    };
-    // Bounded by this thread's deadline and cancellation, which only a warm has (see `WARM_ARG`).
-    let out = crate::process::output(std::process::Command::new(&p.binary).args(args))
-        .map_err(|e| format!("cannot run {}: {e}", p.binary.display()))?;
-    let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
-    let version = parse_version(&text).ok_or_else(|| format!("cannot read a version from `{} {}`: {:?}", p.binary.display(), args.join(" "), text.trim()))?;
-    Ok((version, is_valkey(&text)))
+impl Server {
+    pub(crate) fn version_arg(&self) -> &'static str {
+        match self.preset {
+            Preset::CockroachDb | Preset::SpiceDb => "version",
+            _ => "--version",
+        }
+    }
 }
 
 /// Whether a server's version output is Valkey's (`Valkey server v=8.1.12 sha=...`).
@@ -3244,12 +3242,36 @@ pub fn parse_major(text: &str) -> Option<String> {
     parse_version(text).and_then(|v| v.split('.').next().map(str::to_string))
 }
 
+/// The most install keeps of a warm's version output or helper report per
+/// stream. Neither a version nor a report can be trusted if it was cut short.
+pub(crate) const WARM_OUTPUT: usize = 64 * 1024;
+
 /// What a fresh data directory of `p` records, `<preset>:<major>`, by the version of the server
 /// on PATH; for the redis preset run by Valkey, `redis:valkey-<major>`, so data Redis wrote is
 /// never taken for Valkey's. A server whose version is not exactly the pinned one is an error
 /// (see [`init_data`]).
 fn preset_marker(p: &Server, pinned: Option<&str>) -> std::result::Result<String, String> {
-    let (version, valkey) = server_version(p)?;
+    // Bounded by this thread's deadline and cancellation, which only a warm has (see `WARM_ARG`).
+    let out = crate::process::output(std::process::Command::new(&p.binary).arg(p.version_arg()))
+        .map_err(|e| format!("cannot run {}: {e}", p.binary.display()))?;
+    if p.preset == Preset::Postgres {
+        if out.stdout.len() > WARM_OUTPUT || out.stderr.len() > WARM_OUTPUT {
+            return Err(format!("the Postgres version probe wrote more than {WARM_OUTPUT} bytes"));
+        }
+        if !out.status.success() {
+            let how = format!("the Postgres version probe failed ({})", out.status);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(if stderr.trim().is_empty() { how } else { format!("{how}: {}", stderr.trim()) });
+        }
+    }
+    let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    marker_from_output(p, pinned, &text)
+}
+
+/// Both the preset and install's direct probe check the live server's version against
+/// the entire pin before deciding which major's data it can use.
+pub(crate) fn marker_from_output(p: &Server, pinned: Option<&str>, text: &str) -> std::result::Result<String, String> {
+    let version = parse_version(text).ok_or_else(|| format!("cannot read a version from `{} {}`: {:?}", p.binary.display(), p.version_arg(), text.trim()))?;
     if let Some(pinned) = pinned.filter(|v| parse_version(v).as_deref() == Some(*v)) {
         if version != pinned {
             return Err(format!(
@@ -3258,7 +3280,7 @@ fn preset_marker(p: &Server, pinned: Option<&str>) -> std::result::Result<String
             ));
         }
     }
-    Ok(marker_for(p.preset.name(), &version, valkey))
+    Ok(marker_for(p.preset.name(), &version, is_valkey(text)))
 }
 
 /// The marker of preset `name`'s data for a server of `version` (Valkey's when `valkey`).
@@ -3425,7 +3447,7 @@ pub const BIN_ARG: &str = "bin=";
 
 /// `bin` must contain the server and its helpers, and lead the service's PATH so a
 /// missing program cannot fall through to a different installation.
-fn from_entry(preset: Preset, bin: &Path, path: Option<&std::ffi::OsStr>) -> std::result::Result<PathBuf, String> {
+pub(crate) fn from_entry(preset: Preset, bin: &Path, path: Option<&std::ffi::OsStr>) -> std::result::Result<PathBuf, String> {
     if !bin.is_absolute() {
         return Err(format!("{BIN_ARG}{} is not an absolute directory", bin.display()));
     }

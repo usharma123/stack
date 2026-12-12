@@ -234,11 +234,16 @@ it ends before it could report, the warning says the outcome is unknown, since a
 published by one rename that may have just happened, and that first `up` checks the template
 or builds it. A signal that stops it stops `install` with `cancelled`: the `install` step is
 still reported completed, with what it installed, and the interrupted warm is a failed
-`postgres_template` step. If Stack cannot confirm the build's processes stopped, the entry
-carries `cleanup` (as a setup's does) and a warning says its `initdb` may still be running. As
-root nothing is built.
-A stack without such a service is unchanged. With one, a cached `install` takes about 20 ms
-more per Postgres service (one helper process: the version probe and the template lookup).
+`postgres_template` step. If Stack cannot confirm the processes stopped, the entry
+carries `cleanup` (as a setup's does) and a warning names the version probe or `initdb`
+that may still be running. As root nothing is built.
+
+A cached `install` still checks the installed files and runs `postgres --version` in the
+service's environment and working directory. When the pinned server matches and the
+template record is valid for that environment, Stack can report `cached` without starting
+the template helper. Linux keeps the helper for wrapper scripts and servers using
+`LD_PRELOAD` or `LD_AUDIT` so it can stop their workers if `install` dies. The first
+`up` still checks the cluster when it clones it.
 
 ## up
 

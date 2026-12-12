@@ -506,9 +506,26 @@ fn install_builds_the_postgres_template_the_first_up_clones() {
     assert!(first.get("warnings").is_none(), "{first}");
     let again = fleet.ok_with(&repo, &["install"], install_env);
     assert_eq!(template(&again), serde_json::json!({ "status": "cached", "dir": built }), "{again}");
-    // Human output says it too.
-    let human = String::from_utf8_lossy(&fleet.stack_with(&repo, &["install"], install_env).stdout).into_owned();
+    // The real server takes install's direct path. Human output says cached too.
+    let hit = fleet.stack_with(&repo, &["install"], |command| {
+        install_env(command);
+        command.env("STACK_TIMINGS", "1").env("LD_PRELOAD", "").env("LD_AUDIT", "");
+    });
+    let timings = String::from_utf8_lossy(&hit.stderr);
+    assert!(timings.contains("stack: timing postgres_template.lookup.hit "), "{timings}");
+    let human = String::from_utf8_lossy(&hit.stdout);
     assert!(human.contains("postgres     postgres template cached"), "{human}");
+
+    // Same key and real cluster, but not durable across boots. Install must rebuild
+    // through the preset and the next lookup must accept the replacement.
+    let path = built.join("template.json");
+    let mut stale: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    stale["full_flush"] = Value::Bool(false);
+    stale["boot"] = Value::String("previous boot".into());
+    std::fs::write(&path, serde_json::to_vec(&stale).unwrap()).unwrap();
+    let rebuilt = fleet.ok_with(&repo, &["install"], install_env);
+    assert_eq!(template(&rebuilt), serde_json::json!({ "status": "built", "dir": built }), "{rebuilt}");
+    assert_eq!(template(&fleet.ok_with(&repo, &["install"], install_env)), template(&again));
 
     fleet.ok_with(&repo, &["up", "--timeout", "2m"], template_env);
     let lines = stack_lines(&fleet, &repo);

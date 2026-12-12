@@ -703,7 +703,19 @@ fn retire(root: &Path, key: &str, dir: &Path, copied: &Record, check: bool, held
 }
 
 fn read_any_record(dir: &Path) -> Option<Record> {
-    serde_json::from_slice(&fs::read(dir.join(RECORD)).ok()?).ok()
+    // Install reads this in-process too. A damaged record must not block on a
+    // FIFO or exhaust memory. A record holds a recipe and digests, no tree.
+    const LIMIT: u64 = 16 * 1024 * 1024;
+    let (file, meta) = crate::supervisor::open_regular(&dir.join(RECORD)).ok()??;
+    if meta.len() > LIMIT {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > LIMIT {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
 }
 
 /// The template's record when it is for exactly `recipe`, and was fully flushed or built in
@@ -973,7 +985,7 @@ fn initialise_waiting(root: &Path, recipe: &Recipe, initdb: &Path, marker: &str,
 pub fn make(templates: Option<&Path>, marker: &str, target: &Path, env: &Env) -> Result<Vec<String>, String> {
     let initdb = var(env, "PATH").and_then(|path| find(&path, "initdb"));
     let major = marker.rsplit_once(':').map_or(marker, |(_, m)| m);
-    let verified = LAYOUTS.iter().any(|l| major.parse() == Ok(l.major));
+    let verified = verified_major(major);
     let attempt = match (templates, &initdb) {
         (None, _) => Err(Failure::Fallback(String::new())),
         (Some(_), _) if !verified => Err(fallback(format!("no template for Postgres {major}: Stack has not verified its pg_control layout"))),
@@ -1011,6 +1023,28 @@ pub enum Warmed {
     Skipped { reason: String },
 }
 
+pub(crate) fn verified_major(major: &str) -> bool {
+    LAYOUTS.iter().any(|l| major.parse() == Ok(l.major))
+}
+
+/// The same absolute initdb and recipe for install's lookup and the helper's build.
+fn warm_recipe(env: &Env) -> Result<(PathBuf, Recipe), String> {
+    let initdb = var(env, "PATH").and_then(|path| find(&path, "initdb")).ok_or("initdb is not found on PATH by an absolute directory")?;
+    let recipe = Recipe::new(&initdb, env)?;
+    Ok((initdb, recipe))
+}
+
+/// A read-only warm, after probing the actual server in the service's environment.
+/// Leave settling, locking, rebuilding and all diagnostics on a miss to the helper.
+pub(crate) fn cached(root: &Path, marker: &str, env: &Env) -> Option<Warmed> {
+    if !verified_major(marker.strip_prefix("postgres:")?) {
+        return None;
+    }
+    let (_, recipe) = warm_recipe(env).ok()?;
+    let dir = root.join(&recipe.key);
+    (recipe.settled() && generation(&dir, &recipe).is_some()).then_some(Warmed::Cached { dir })
+}
+
 /// Build the template a data directory with `marker` would be made from (see [`make`]), as
 /// `env` finds Postgres, without making a data directory: `stack install`, so the first start
 /// clones instead of building. It runs in the service's own `stack __preset` process (see
@@ -1027,11 +1061,10 @@ pub enum Warmed {
 pub fn warm(root: &Path, marker: &str, env: &Env) -> Result<Warmed, String> {
     let skipped = |reason: String| Ok(Warmed::Skipped { reason });
     let major = marker.rsplit_once(':').map_or(marker, |(_, m)| m);
-    if !LAYOUTS.iter().any(|l| major.parse() == Ok(l.major)) {
+    if !verified_major(major) {
         return skipped(format!("no template for Postgres {major}: Stack has not verified its pg_control layout"));
     }
-    let initdb = var(env, "PATH").and_then(|path| find(&path, "initdb")).ok_or("initdb is not found on PATH by an absolute directory")?;
-    let mut recipe = Recipe::new(&initdb, env)?;
+    let (initdb, mut recipe) = warm_recipe(env)?;
     if !recipe.settled() {
         std::thread::sleep(crate::process::bounded(recipe.settles_in()));
         recipe = Recipe::new(&initdb, env)?;
