@@ -4753,6 +4753,22 @@ fn nats_diagnostics(fixture: &Fixture, (client, monitor): (u16, u16), since: Ins
 }
 
 #[test]
+fn a_dependency_can_create_a_local_tools_bin_directory_for_the_next_service() {
+    let bundle = format!(r#"[bundle]
+name = "test"
+[tools]
+helper = "path:local"
+[services.builder]
+run = '''mkdir -p local/bin && cp hello local/bin/helper || exit 1; {LISTEN}'''
+[services.web]
+depends_on = ["builder"]
+run = '''helper || exit 1; {LISTEN}'''
+ready_cmd = "helper"
+"#);
+    start_with_local_helper(&bundle);
+}
+
+#[test]
 fn service_setup_can_create_a_local_tools_bin_directory_before_launch() {
     let bundle = format!(r#"[bundle]
 name = "test"
@@ -4763,7 +4779,11 @@ setup = "mkdir -p local/bin && cp hello local/bin/helper"
 run = '''helper && {LISTEN}'''
 ready_cmd = "helper"
 "#);
-    let fixture = Fixture::with_bundle(&bundle);
+    start_with_local_helper(&bundle);
+}
+
+fn start_with_local_helper(bundle: &str) {
+    let fixture = Fixture::with_bundle(bundle);
     let app = fixture.dir.path().join("app");
     fs::create_dir(app.join("local")).unwrap();
     write_exe(&app.join("hello"), "#!/bin/sh\necho ok > helper-ran\n");

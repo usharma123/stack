@@ -109,7 +109,7 @@ A known gap, not modeled: dependency readiness. `start_in_order` starts services
 `up_within` checks the service environment before stopping a previous generation.
 `restart_within` and `with_stopped` require installed releases before stopping a live
 service. These early failures leave the old session and processes alone. The CLI holds
-leases through startup and refreshes them after setup before dropping the old set.
+the same leases through startup and refreshes local paths after setup and before each dependent wave.
 Lease handoff to the supervisor is outside the model. The native preset regressions
 check the process IDs after failed preflight and the lease during restart.
 

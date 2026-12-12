@@ -1331,7 +1331,7 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
     let services = if report.stack.services.is_empty() {
         None
     } else {
-        Some(releases.into_service_env().map_err(|e| steps.clone().fail("start", e, false))?)
+        Some(releases.service_env().map_err(|e| steps.clone().fail("start", e, false))?)
     };
     let mut warnings = steps.skills(ctx, &report);
     // Recorded before anything starts, so a deleted project's services can still be found.
@@ -1808,10 +1808,8 @@ fn start_in_order(ctx: &Ctx, report: &Report, names: &[String], tools: &mut nati
         let ran_setup = run_setups(ctx, report, &tools.env, wave)
             .and_then(|ran| cancelled(wave).map(|()| ran))
             .map_err(|e| if e.code == "cancelled" && waves.len() > 1 { e.with_detail(later()) } else { e })?;
-        // A setup can change local tool directories or install files. Acquire the
-        // new leases before releasing the old ones.
         if ran_setup {
-            *tools = native::ServiceEnv::load(ctx, report)?;
+            tools.refresh_local()?;
         }
         let specs = service_specs(ctx, report, tools)?;
         let mut timings = Timings::new("start");
@@ -1820,10 +1818,8 @@ fn start_in_order(ctx: &Ctx, report: &Report, names: &[String], tools: &mut nati
         // What depends on this wave starts only once Stack verified it and its declared
         // readiness passes.
         if i < last {
-            await_readiness(ctx, report, &tools.env, wave).map_err(|e| {
-                let waiting: Vec<&String> = waves[i + 1..].iter().flatten().collect();
-                e.with_detail(json!({ "not_started": waiting }))
-            })?;
+            await_readiness(ctx, report, &tools.env, wave).map_err(|e| e.with_detail(later()))?;
+            tools.refresh_local().map_err(|e| e.with_detail(later()))?;
         }
     }
     Ok(())
@@ -2548,7 +2544,9 @@ fn restart_within(ctx: &Ctx, services: &[String], changed_only: bool) -> Result<
 
     // Check the entire release set and hold its leases across the stop. A missing
     // executable must not cost the checkout its healthy service.
-    let mut tools = native::ServiceEnv::load(ctx, &report).map_err(|e| steps.clone().fail("stop", e, false))?;
+    let preflight = |e| steps.clone().fail("stop", e, false);
+    let releases = native::Releases::lookup(ctx, &report, native::Trust::Lookup).map_err(preflight)?;
+    let mut tools = releases.service_env().map_err(preflight)?;
     if let Err(e) = prerequisites_ready(ctx, &report, &tools.env, &names, &names) {
         return Err(steps.fail("dependencies", e, false));
     }
@@ -2673,6 +2671,7 @@ pub fn with_stopped(
         )
         .hint("run `stack down`, which stops what it can show is this checkout's, then retry"));
     }
+    let releases;
     let mut resume = None;
     let mut stopping: Vec<String> = confirm.iter().filter(|n| report.stack.services.contains_key(*n) && live(n)).cloned().collect();
     if !stopping.is_empty() {
@@ -2687,7 +2686,9 @@ pub fn with_stopped(
         // What holds connections to a stopped service is stopped with it and started after it.
         let dependents: Vec<String> = dependents_of(&report.stack.services, &stopping).into_iter().filter(|n| live(n)).collect();
         stopping.extend(dependents);
-        resume = Some(native::ServiceEnv::load(ctx, &report).map_err(|e| steps.clone().fail("stop", e, false))?);
+        let preflight = |e| steps.clone().fail("stop", e, false);
+        releases = native::Releases::lookup(ctx, &report, native::Trust::Lookup).map_err(preflight)?;
+        resume = Some(releases.service_env().map_err(preflight)?);
         steps.begin("stop");
         if let Err(e) = stop_and_wait(ctx, &stopping, session.as_ref()) {
             return Err(steps.fail("stop", e, true));
@@ -2823,12 +2824,12 @@ pub fn install(ctx: &Ctx) -> Result<InstallReport> {
     };
     steps.ok("compile", json!({ "ports": report.ports }));
     steps.begin("install");
-    // Held until every template is built from the entries.
+    // Hold the entries through template warming and skill discovery.
     let (mut detail, releases) = match native::install(ctx, &report, native::Trust::Verify) {
         Ok(installed) => installed,
         Err(e) => return Err(steps.fail("install", e, false)),
     };
-    let (templates, mut warnings) = warm_templates(ctx, &report, releases);
+    let (templates, mut warnings) = warm_templates(ctx, &report, &releases);
     if !templates.is_empty() {
         detail["postgres_template"] = json!(templates);
     }
@@ -2874,7 +2875,7 @@ const WARM_STDERR: usize = 1024;
 /// what became of its template (`built`, `cached` or `skipped` with the reason), and a warning
 /// for each that failed. Nothing is looked up for a stack without a Postgres preset whose
 /// release has a verified layout.
-fn warm_templates(ctx: &Ctx, report: &Report, releases: native::Releases<'_>) -> (IndexMap<String, Value>, Vec<String>) {
+fn warm_templates(ctx: &Ctx, report: &Report, releases: &native::Releases<'_>) -> (IndexMap<String, Value>, Vec<String>) {
     let mut out = IndexMap::new();
     let mut warnings = Vec::new();
     let pinned = |name: &str| report.versions.iter().find(|v| v.kind == "service" && v.name == name).and_then(|v| v.resolved.clone());
@@ -2897,7 +2898,7 @@ fn warm_templates(ctx: &Ctx, report: &Report, releases: native::Releases<'_>) ->
         }
         return (out, warnings);
     }
-    let environment = releases.into_service_env();
+    let environment = releases.service_env();
     let specs = match &environment {
         Ok(tools) => service_specs(ctx, report, tools).map_err(|e| e.message),
         Err(e) => Err(e.message.clone()),

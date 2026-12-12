@@ -132,7 +132,7 @@ pub(super) struct Releases<'a> {
 }
 
 impl<'a> Releases<'a> {
-    fn lookup(ctx: &'a Ctx, report: &'a Report, trust: Trust) -> Result<Self> {
+    pub(super) fn lookup(ctx: &'a Ctx, report: &'a Report, trust: Trust) -> Result<Self> {
         let mut rows = needed(report)?;
         let store = store(ctx);
         let mut leases = Vec::with_capacity(rows.len());
@@ -198,7 +198,7 @@ impl<'a> Releases<'a> {
         })
     }
 
-    pub(super) fn into_service_env(self) -> Result<ServiceEnv> {
+    pub(super) fn service_env(&self) -> Result<ServiceEnv<'_>> {
         self.require_installed("run `stack install` in this checkout, then retry")?;
         let env = self.compose()?;
         let slots = self.rows.iter().filter_map(|row| {
@@ -217,7 +217,7 @@ impl<'a> Releases<'a> {
                 let bin = dir.join("bin");
                 Some((p.name.clone(), if bin.is_dir() { bin } else { dir }))
             }).collect();
-        Ok(ServiceEnv { env, slots, local, _leases: self.leases })
+        Ok(ServiceEnv { releases: self, env, slots, local })
     }
 }
 
@@ -253,17 +253,22 @@ struct Slot {
 /// release can be put first on its `PATH` ([`ServiceEnv::preset_path`]) and the entries left on
 /// its `PATH` named for the supervisor to lease ([`ServiceEnv::leases_on`]). The caller holds it
 /// until the supervisor holds its own leases.
-pub(super) struct ServiceEnv {
+pub(super) struct ServiceEnv<'a> {
+    releases: &'a Releases<'a>,
     pub env: IndexMap<String, String>,
     slots: Vec<Slot>,
     /// A `path:` tool's directory on `PATH`, by tool name.
     local: Vec<(String, PathBuf)>,
-    _leases: Vec<Lease>,
 }
 
-impl ServiceEnv {
-    pub(super) fn load(ctx: &Ctx, report: &Report) -> Result<Self> {
-        Releases::lookup(ctx, report, Trust::Lookup)?.into_service_env()
+impl ServiceEnv<'_> {
+    /// A setup or a dependency may have created a local bin directory. The
+    /// immutable releases stay leased across every wave.
+    pub(super) fn refresh_local(&mut self) -> Result<()> {
+        if !self.local.is_empty() {
+            *self = self.releases.service_env()?;
+        }
+        Ok(())
     }
 
     /// `path` (preset service `service`'s `PATH`) with its own release's `bin` directories first
