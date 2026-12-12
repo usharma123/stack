@@ -3343,7 +3343,10 @@ fn preset_marker(p: &Server, pinned: Option<&str>) -> std::result::Result<String
             return Err(if stderr.trim().is_empty() { how } else { format!("{how}: {}", stderr.trim()) });
         }
     } else if !out.status.success() {
-        return Err(format!("the {} version probe failed ({})", p.preset.name(), out.status));
+        return Err(format!(
+            "cannot read a version from `{} {}`: the {} version probe failed ({})",
+            p.binary.display(), p.version_args().join(" "), p.preset.name(), out.status
+        ));
     }
     let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
     marker_from_output(p, pinned, &text)
