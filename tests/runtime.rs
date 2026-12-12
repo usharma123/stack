@@ -11,6 +11,10 @@ use tempfile::TempDir;
 
 #[path = "support/child.rs"]
 mod child;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[path = "runtime/interrupted.rs"]
+mod interrupted;
+
 #[path = "support/python.rs"]
 mod python;
 #[path = "support/servers.rs"]
