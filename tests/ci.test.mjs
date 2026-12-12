@@ -754,7 +754,7 @@ const PINNED = {
         permissions: READ, name: 'Formal verification (${{ matrix.skill }})',
         strategy: { 'fail-fast': false, matrix: { skill: ['pgtemplate', 'session', 'snapshot', 'endpoints', 'bundles', 'ports-mcp'] } },
         'runs-on': 'ubuntu-24.04', 'timeout-minutes': 50,
-        env: { SKILL: '${{ matrix.skill }}', CARGO: 'cargo +1.93.1', CARGO_BUILD_JOBS: '4', STACK_REQUIRE_PSQL: '1' },
+        env: { SKILL: '${{ matrix.skill }}', CARGO: 'cargo +1.93.1', CARGO_BUILD_JOBS: '4', STACK_REQUIRE_PSQL: '1', VERIFY_TLC_JOBS: '4' },
         steps: STEPS.formal,
       },
       'services-linux-x64': servicesJob('linux-x64'),
@@ -801,7 +801,7 @@ function pin(actual, expected, where) {
 const JOB_ENV = {
   checks: leg => ({ TARGET: native[leg.platform].target, PLATFORM: leg.platform }),
   build: leg => ({ TARGET: native[leg.platform].target, PLATFORM: leg.platform }),
-  formal: leg => ({ SKILL: leg.skill, CARGO: 'cargo +1.93.1', CARGO_BUILD_JOBS: '4', STACK_REQUIRE_PSQL: '1' }),
+  formal: leg => ({ SKILL: leg.skill, CARGO: 'cargo +1.93.1', CARGO_BUILD_JOBS: '4', STACK_REQUIRE_PSQL: '1', VERIFY_TLC_JOBS: '4' }),
 };
 
 // Every job of every workflow, with its steps, for the policies that hold everywhere.
