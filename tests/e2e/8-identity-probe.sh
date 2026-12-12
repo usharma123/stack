@@ -14,6 +14,12 @@ cp -r "$EX/bundles/webid" "$bundle"
 cat >"$bundle/probe-override.sh" <<'EOF'
 # The probe runs in the checkout: prefer the port in its `probe-port` file, if any.
 if [ -s probe-port ]; then WEB_PORT=$(cat probe-port); export WEB_PORT; fi
+# Save a complete reply from the refused up. Its deadline can cut the last attempt short.
+if [ -d observe ]; then
+  "$@" >observe/pending || exit $?
+  mv observe/pending observe/reply || exit 1
+  exec cat observe/reply
+fi
 exec "$@"
 EOF
 probe='command = "python3 {{bundle_dir}}/probe.py"'
@@ -53,11 +59,14 @@ if stack status --json >"$T/status-appG.json"; then fail "status called appG hea
 assert_wrong '.ok and (.data.healthy | not) and (.data.checks[0] | .service == "web" and .ready == false and .reason_code == "wrong_instance" and .reason == $wrong)' "$T/status-appG.json"
 expect_error service_unavailable stack exec --require web --json -- true
 assert_wrong '.error.details[0].service == "web" and .error.details[0].reason == $wrong' "$T/expect-error.out"
-# `up` refuses too. It keeps probing until its deadline (90 s by default); 30 s is room for the
-# steps before verifying on a slow runner. A probe its deadline cuts short says it did not
-# answer, so only the step and the service are asserted here; the answer is checked above, and
-# again after, on the same launch.
-if stack up --timeout 30s --json >"$T/up-appG-refused.json"; then fail "appG verified against appF's server"; fi
+# Both servers are already running. Allow a full 5 s probe and 3 s for the warm start.
+# Require a reply from appF during this call, even if the last attempt timed out.
+mkdir observe
+if stack up --timeout 8s --json >"$T/up-appG-refused.json"; then fail "appG verified against appF's server"; fi
+[[ -s observe/reply ]] || fail 'up never completed an identity probe'
+mv observe/reply "$T/up-appG-identity.out"
+mv observe "$T/up-appG-observed"
+[[ $(cat "$T/up-appG-identity.out") == "$f_token" ]] || fail "up did not probe appF's server"
 assert_json '.ok == false and .error.code == "timed_out" and .error.details[0].cause.code == "not_ready" and .error.details[0].cause.details[0].service == "web"' "$T/up-appG-refused.json"
 if stack status --json >"$T/status-appG.json"; then fail "status called appG healthy after up was refused"; fi
 assert_wrong '.data.checks[0] | .ready == false and .reason_code == "wrong_instance" and .reason == $wrong' "$T/status-appG.json"
