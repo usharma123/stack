@@ -71,12 +71,16 @@ Only for a command with at least one grant, after services verify:
    `exec` earlier, with `tools_not_installed`; run `stack install`. `stack run` installs it
    first, like any other missing pin of the task, so a fresh checkout's first secret task works.
 2. Stack runs `fnox env --json --describe`, which reads no values, then `fnox env --json --keys
-   <names>`, both non-interactive and bounded by 30 seconds. File secrets, leases and keys that
-   cannot be injected into an environment are refused before any value is requested.
+   <names>`, both non-interactively. File secrets, leases and keys that cannot be injected into
+   an environment are refused before any value is requested.
 3. Only the requested keys are set. Stack also protects any variable it sets or withholds
    while planning the command. If fnox asks to set a protected variable, nothing is applied
    (`invalid_secret`). If it asks to remove one, the variable is kept and the result says so
    in `warnings`.
+
+Each fnox call has up to 30 seconds, less if the command's deadline comes first. At the
+deadline Stack tries to stop fnox and its process group. The error tells you if fnox was
+still running at the last check or if Stack could not confirm that it stopped.
 
 Nothing fnox prints reaches you through stack, because its output can quote configuration lines
 and therefore values. Errors carry stack's own message, key names, fnox's error kind, the exit

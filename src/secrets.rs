@@ -8,11 +8,11 @@
 //!
 //! Values are resolved only after services are verified, by running the fnox release stack.lock
 //! pins, twice: `fnox env --json --describe` (value-free) to refuse keys stack cannot inject,
-//! then `fnox env --json --keys <names>`. Both are non-interactive, bounded in time and output,
-//! and killed with their process group at the deadline. The whole response is validated before
-//! anything is applied. Nothing fnox prints (stdout, stderr, or a message inside its protocol)
-//! is forwarded anywhere: errors carry stack's own text, key names, fnox's error kind, the exit
-//! status and whether the deadline passed.
+//! then `fnox env --json --keys <names>`. Both calls are non-interactive with time and output
+//! limits. Stack tries to stop fnox and its process group at the deadline. The whole response
+//! is validated before anything is applied. Nothing fnox prints (stdout, stderr, or a message
+//! inside its protocol) is forwarded. Errors carry Stack's own text, key names, fnox's error
+//! kind, the exit status and whether the deadline passed.
 //!
 //! Values never enter stack.lock, generated configuration, session records, timings or any
 //! report. They live in the planned environment of one command and in the [`Redactor`] that
@@ -261,11 +261,15 @@ fn run_within(request: &Request<'_>, exe: &Path, args: &[&str], step: &str, requ
 fn protocol(out: Captured, step: &str, requested: &[String], timeout: Duration) -> Result<serde_json::Map<String, Value>> {
     let detail = |kind: &str| json!({ "step": step, "kind": kind, "exit_code": out.exit_code, "timed_out": out.timed_out });
     if out.timed_out {
-        return Err(unavailable(
-            format!("fnox env ({step}) did not answer within {}s and was killed", process::bounded(timeout).as_secs().max(1)),
-            detail("timed_out"),
-        )
-        .hint("fnox must resolve without prompting; check its provider can answer non-interactively"));
+        // The call's remaining budget after capture says nothing about how long fnox had.
+        let limit = if process::expired() { "before the deadline".into() } else { format!("within {}s", timeout.as_secs_f64()) };
+        let outcome = match out.cleanup {
+            process::Cleanup::Confirmed => "was killed",
+            process::Cleanup::StillRunning { .. } => "was still running when Stack last checked",
+            process::Cleanup::Unverifiable { .. } => "Stack could not confirm that fnox stopped",
+        };
+        return Err(unavailable(format!("fnox env ({step}) did not answer {limit} and {outcome}"), detail("timed_out"))
+            .hint("fnox must resolve without prompting; check its provider can answer non-interactively"));
     }
     if out.stdout_truncated {
         return Err(unavailable(format!("fnox env ({step}) printed more than {RESOLVE_OUTPUT_LIMIT} bytes"), detail("oversized")));
@@ -780,13 +784,40 @@ mod tests {
         assert_eq!(e.details[0]["kind"], "unknown");
         let e = protocol(captured(r#"{"schema":1,"error":{"kind":"invalid_keys","unknown":["DEPLOY_KEY"]}}"#, Some(1)), "keys", &keys, RESOLVE_TIMEOUT).unwrap_err();
         assert_eq!(e.details, vec![json!({ "key": "DEPLOY_KEY", "reason": "unknown" })]);
-        let mut timed_out = captured("{", None);
-        timed_out.timed_out = true;
-        let e = protocol(timed_out, "describe", &keys, RESOLVE_TIMEOUT).unwrap_err();
-        assert_eq!((e.code, e.details[0]["timed_out"].clone()), ("secret_unavailable", json!(true)));
         let mut big = captured("{}", Some(0));
         big.stdout_truncated = true;
         assert_eq!(protocol(big, "keys", &keys, RESOLVE_TIMEOUT).unwrap_err().details[0]["kind"], "oversized");
+    }
+
+    #[test]
+    fn a_fnox_timeout_names_an_expired_call_deadline() {
+        let mut out = captured("SENTINEL-partial", None);
+        out.timed_out = true;
+        let _deadline = process::deadline_scope(Some(std::time::Instant::now()));
+        let e = protocol(out, "describe", &["DEPLOY_KEY".into()], RESOLVE_TIMEOUT).unwrap_err();
+        assert_eq!(e.code, "secret_unavailable");
+        assert_eq!(e.details[0]["timed_out"], true);
+        assert!(e.message.contains("before the deadline") && e.message.contains("was killed"), "{}", e.message);
+        assert_clean(&e);
+    }
+
+    #[test]
+    fn a_timeout_does_not_claim_fnox_was_killed_when_cleanup_is_unconfirmed() {
+        use crate::process::Cleanup;
+        for (cleanup, expected) in [
+            (Cleanup::StillRunning { pids: vec![123], reason: "SENTINEL".into() }, "still running"),
+            (Cleanup::Unverifiable { pids: vec![], reason: "SENTINEL".into() }, "could not confirm"),
+        ] {
+            let mut out = captured("SENTINEL-partial", None);
+            out.timed_out = true;
+            out.cleanup = cleanup;
+            let e = protocol(out, "keys", &["DEPLOY_KEY".into()], RESOLVE_TIMEOUT).unwrap_err();
+            assert_eq!(e.code, "secret_unavailable");
+            assert_eq!(e.details, [json!({ "step": "keys", "kind": "timed_out", "exit_code": null, "timed_out": true })]);
+            assert!(e.message.contains("within 30s"), "{}", e.message);
+            assert!(!e.message.contains("was killed") && e.message.contains(expected), "{}", e.message);
+            assert_clean(&e);
+        }
     }
 
     #[test]
