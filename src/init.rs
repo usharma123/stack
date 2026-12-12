@@ -694,7 +694,7 @@ run = "secret-command"
   db: {image: postgres:17, environment: {POSTGRES_DB: search, POSTGRES_USER: dev}, command: "echo before, image: nats:2, after"}
   data:
     image: postgres:17
-    environment: [POSTGRES_DB=analytics, "POSTGRES_PASSWORD=private, POSTGRES_DB=wrong, value"]
+    environment: [POSTGRES_DB=analytics, "POSTGRES_PASSWORD=fixture-password-741, POSTGRES_DB=wrong, value"]
   cache: {image: redis:7, labels: {foo: bar, image: redis-stack:7.4, baz: test}}
   app: {command: 'echo # test', image: nginx:1.27} # image: nats
   metrics:
@@ -709,7 +709,7 @@ run = "secret-command"
         assert!(report.images[1].unsupported[0].contains("POSTGRES_DB=analytics"));
         assert!(report.images[2].unsupported.is_empty());
         assert!(report.images[4].unsupported[0].contains("POSTGRES_DB=metrics"));
-        assert!(!serde_json::to_string(&report).unwrap().contains("private"));
+        assert!(!serde_json::to_string(&report).unwrap().contains("fixture-password-741"));
     }
 
     #[test]
