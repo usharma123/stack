@@ -10,8 +10,8 @@
 | `stack up [--ttl 30m] [--owner-pid N \| ancestor:NAME] [--timeout D] [--reassign-ports] [--no-init \| --reinit S] [--from-snapshot NAME] [--label K=V]...` | Start services, verify them, run pending [init tasks](data.md), record a session |
 | `stack status [--project[=PATH] \| --all] [--label K=V]...` | Verify every service now (exit 1 if any fails in a started checkout) and renew the lease; with a [fleet selection](#fleet-selections), of every matching checkout |
 | `stack restart [service... \| --changed] [--timeout D]` | Restart services (all when none named) and verify again |
-| `stack run [--timeout D] [--up [--ttl D]] <task> [args]` | Run a `[tasks.<name>]` once the services it declares verify |
-| `stack exec [--require S \| --require-all] [--timeout D] [--secret KEY]... [--up [--ttl D]] [--install] -- <cmd>` | Run a command with the stack's tools and env |
+| `stack run [--clean-env] [--timeout D] [--up [--ttl D]] <task> [args]` | Run a `[tasks.<name>]` once the services it declares verify |
+| `stack exec [--clean-env] [--require S \| --require-all] [--timeout D] [--secret KEY]... [--up [--ttl D]] [--install] -- <cmd>` | Run a command with the stack's tools and env |
 | `stack secrets import <PATH\|->` | [Import a dotenv file](secrets.md#store-values) from disk or stdin |
 | `stack secrets set NAME` | Read one value from a pipe or redirected stdin |
 | `stack secrets list` | List stored names in sorted order |
@@ -580,6 +580,33 @@ neither mark, and `[env]` cannot set it.
 - `--install` installs pinned tools that are missing, as `stack install` would, instead of
   failing with `tools_not_installed`. It is listed under `prepared` too (`step` `install`,
   with the `missing` pins), only when it ran.
+
+### Clean command environments
+
+Use `stack exec --clean-env -- env` or `stack run --clean-env test` to drop ambient
+variables such as cloud tokens, `SSH_AUTH_SOCK`, `FNOX_PROFILE` and libpq routing overrides.
+To require this for the checkout, add the following to `stack.toml`.
+
+```toml
+[security]
+clean_env = true
+```
+
+The default is ordinary inheritance. Clean mode keeps only `HOME`, `TMPDIR`, `USER`, `LOGNAME`,
+`SHELL`, `TERM`, `COLORTERM`, `NO_COLOR`, `CI`, `LANG`, `LC_ALL`, `LC_CTYPE`, `LC_COLLATE`, `TZ`,
+`XDG_CACHE_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_CONFIG_HOME`, `STACK_STATE_DIR`,
+`STACK_CACHE_DIR` and `STACK_DATA_DIR`. Other locale categories such as `LC_NUMERIC` are dropped.
+Stack builds the normal `PATH` including the caller's search path and applies tool settings,
+project `[env]`, verified endpoints, Stack's own variables and explicitly granted secrets.
+Use a trusted `PATH` and home directory. A program can still read files and use the network.
+
+Endpoint checks, client fallback and fnox resolution use the filtered environment before
+the command runs. When `--up` needs to start services, it also filters setup, new service
+processes, probes and init tasks. Existing processes keep their original environment.
+The project setting applies to service startup and verification even outside `--up`.
+Stack itself and its trusted Git, registry and artifact installation helpers still use the
+operator's configuration and credentials. `stack env` describes a shell overlay and cannot
+clear your shell. It checks endpoints with the shell's ambient settings.
 
 ## run
 

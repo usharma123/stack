@@ -327,6 +327,7 @@ const EXEC_SESSION: &str = "Own session. The timeout starts at planning, after q
 
 /// `up` and `ttl` of `stack_exec` and `stack_run`.
 fn prepare_schemas(props: &mut Value) {
+    props["clean_env"] = json!({ "type": "boolean", "description": "Limit inherited env" });
     props["up"] = json!({ "type": "boolean", "description": "Start if needed" });
     props["ttl"] = json!({ "type": "string", "description": "Lease with up, e.g. 30m" });
 }

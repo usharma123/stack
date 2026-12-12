@@ -20,6 +20,8 @@ use std::time::Duration;
 pub struct UpOptions {
     /// Scoped MCP skips the machine-wide garbage collection pass.
     pub checkout_only: bool,
+    /// Filter the caller environment during planning and execution.
+    pub clean_env: bool,
     /// On `port_conflict` with a program Stack does not own, move this checkout's conflicting
     /// (unpinned) ports and continue.
     pub reassign_ports: bool,
@@ -85,6 +87,8 @@ fn failed_step(error: &StackError) -> Option<&str> {
 pub struct Prepare {
     /// Forward the MCP checkout restriction when preparation needs startup.
     pub checkout_only: bool,
+    /// Filter the caller environment during planning and execution.
+    pub clean_env: bool,
     /// `--up`: start the stack first when there is no session, or it is stale, expired,
     /// incomplete, unhealthy or still needs initialization.
     pub up: bool,
@@ -240,7 +244,7 @@ fn start(ctx: &Ctx, prepare: Prepare, reason: &str) -> Result<Value> {
     if timeout.is_zero() {
         return Err(StackError::new("timed_out", "no time is left to start the stack"));
     }
-    let started = up_with(ctx, lease, timeout, UpOptions { checkout_only: prepare.checkout_only, ..UpOptions::default() })?;
+    let started = up_with(ctx, lease, timeout, UpOptions { checkout_only: prepare.checkout_only, clean_env: prepare.clean_env, ..UpOptions::default() })?;
     Ok(json!({
         "step": "up",
         "reason": reason,

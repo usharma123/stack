@@ -41,6 +41,10 @@ its project (`project: true`), is unaffected, as is the CLI's `stack down --labe
 
 ### Restrict checkout selection
 
+Set `clean_env: true` on `stack_exec` or `stack_run` to
+[limit inherited variables](commands.md#clean-command-environments). Setting it to false
+cannot override a checkout's `[security] clean_env = true`.
+
 Register `stack mcp --scope /absolute/path/to/checkout` to allow only that directory tree.
 An explicit absolute `dir` wins. Without one, the server uses the single client root, or the
 scope itself if there are no roots. Multiple roots need an explicit choice. If the roots

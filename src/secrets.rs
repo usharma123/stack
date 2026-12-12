@@ -242,6 +242,7 @@ pub struct Request<'a> {
     pub pin: ToolSpec,
     pub env: &'a IndexMap<String, String>,
     pub removed: &'a [String],
+    pub clean_env: bool,
     /// The pinned fnox executable: the file in its verified store entry, run by that path.
     pub exe: PathBuf,
 }
@@ -325,6 +326,7 @@ fn run(request: &Request<'_>, exe: &Path, args: &[&str], step: &str, requested: 
 
 fn run_within(request: &Request<'_>, exe: &Path, args: &[&str], step: &str, requested: &[String], timeout: Duration) -> Result<serde_json::Map<String, Value>> {
     let mut command = Command::new(exe);
+    crate::security::base(&mut command, request.clean_env);
     for var in request.removed {
         command.env_remove(var);
     }
@@ -530,7 +532,7 @@ fn contained_exe(dir: &Path, exe: &Path) -> Option<PathBuf> {
 fn describe(root: &Path, cache: &Path, pin: ToolSpec, exe: &Path, declared: &[String], source: &str) -> DoctorReport {
     let version = pin.version.clone();
     let env = IndexMap::new();
-    let request = Request { root, cache, pin, env: &env, removed: &[], exe: exe.to_path_buf() };
+    let request = Request { root, cache, pin, env: &env, removed: &[], clean_env: false, exe: exe.to_path_buf() };
     let report = |ok: bool, detail: String| DoctorReport { ok, detail, hint: None };
     let described = match run(&request, exe, &["env", "--json", "--describe"], "describe", declared) {
         Ok(described) => described,
@@ -1179,7 +1181,7 @@ mod tests {
         std::fs::write(&exe, "#!/bin/sh\nset -e\necho SENTINEL-partial\necho SENTINEL-err >&2\nread -r release <gate &\nwait \"$!\"\n").unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
         let env = IndexMap::new();
-        let request = Request { root: dir.path(), cache: dir.path(), pin: ToolSpec::new("1.39.0"), env: &env, removed: &[], exe: exe.clone() };
+        let request = Request { root: dir.path(), cache: dir.path(), pin: ToolSpec::new("1.39.0"), env: &env, removed: &[], clean_env: false, exe: exe.clone() };
 
         // Let capture start its clock only once the child is waiting. Hold the writer
         // through the exit check. Even if capture stops honoring its timeout, the test's

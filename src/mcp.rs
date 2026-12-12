@@ -327,6 +327,7 @@ fn dispatch(name: &str, args: &Value, ctx: &Ctx, here: Option<PathBuf>, checkout
                 timeout,
                 session::UpOptions {
                     checkout_only,
+                    clean_env: false,
                     reassign_ports: args["reassign_ports"] == true,
                     no_init: args["no_init"] == true,
                     reinit: strings(args, "reinit")?,
@@ -506,7 +507,7 @@ fn exec(args: &Value, ctx: &Ctx, here: Option<PathBuf>, checkout_only: bool) -> 
 /// `up`, `ttl` and (`stack_exec` only) `install`, checked before anything runs.
 fn prepare(args: &Value, install: bool, checkout_only: bool) -> Result<session::Prepare> {
     let ttl_secs = args["ttl"].as_str().map(parse_duration).transpose()?;
-    Ok(session::Prepare { up: args["up"] == true, ttl_secs, install, checkout_only })
+    Ok(session::Prepare { up: args["up"] == true, ttl_secs, install, checkout_only, clean_env: args["clean_env"] == true })
 }
 
 /// An array-of-strings argument: omitted (or `null`) is empty, and anything else is refused

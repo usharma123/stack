@@ -463,7 +463,7 @@ pub fn run(ctx: &Ctx, report: &mut session::UpReport, stack: &Composed, options:
         }
         for task in list.iter().skip(completed.len()) {
             let started = Instant::now();
-            match run_task(ctx, task) {
+            match run_task(ctx, task, options.clean_env) {
                 Ok(result) => {
                     completed.push(CompletedTask { task: task.clone(), digest: task_digest(stack, task) });
                     outcome.ran.push(task.clone());
@@ -513,7 +513,7 @@ fn tail(v: &Value) -> Value {
 
 /// One init task, exactly as `stack run <task>` runs it (captured, with its declared secrets),
 /// within what is left of `up`'s deadline. On failure, the error and the captured result.
-fn run_task(ctx: &Ctx, task: &str) -> std::result::Result<Value, Box<(StackError, Option<Value>)>> {
+fn run_task(ctx: &Ctx, task: &str, clean_env: bool) -> std::result::Result<Value, Box<(StackError, Option<Value>)>> {
     let remaining = crate::process::deadline().map_or(session::DEFAULT_STARTUP_TIMEOUT, |d| d.saturating_duration_since(Instant::now()));
     if remaining.is_zero() {
         return Err(Box::new((StackError::new("timed_out", format!("no time left to run init task '{task}'")), None)));
@@ -522,7 +522,7 @@ fn run_task(ctx: &Ctx, task: &str) -> std::result::Result<Value, Box<(StackError
         let message = format!("init task '{task}' could not start: {}", e.message);
         Box::new((StackError::new("init_failed", message).hint(retry_hint(task)).with_detail(json!({ "cause": e })), None))
     };
-    let mut plan = session::plan_task(ctx, task, &[], true).map_err(failed)?;
+    let mut plan = session::Prepare { clean_env, ..Default::default() }.task(ctx, task, &[], true).map_err(failed)?;
     let result = crate::run::run_and_finish(ctx, &mut plan, remaining.max(Duration::from_secs(1)), "raise `stack up --timeout`").map_err(failed)?;
     if result["timed_out"] == true {
         return Err(Box::new((StackError::new("timed_out", format!("init task '{task}' did not finish before `up`'s deadline")), Some(result))));

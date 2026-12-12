@@ -31,6 +31,10 @@ impl Fixture {
         cmd.current_dir(&self.app)
             .env_clear()
             .env("HOME", self.work.join("home"))
+            .env("LC_NUMERIC", "C")
+            .env("CI", "yes")
+            .env("AWS_SECRET_ACCESS_KEY", "fixture-only")
+            .env("SSH_AUTH_SOCK", "/nonexistent/test-agent")
             .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
             .env("STACK_STATE_DIR", self.work.join("state"))
             .env("STACK_CACHE_DIR", self.work.join("cache"))
@@ -201,4 +205,57 @@ fn scoped_mcp_keeps_shared_snapshot_and_fleet_operations_out_of_both_profiles() 
     std::os::unix::fs::symlink(other.join("stack.toml"), f.app.join("stack.toml")).unwrap();
     let inv = f.mcp(&["--scope", "."], &[call("stack_inspect", json!({}))]);
     assert_eq!(inv[1]["result"]["structuredContent"]["error"]["code"], "scope_denied");
+}
+
+#[test]
+fn clean_env_is_opt_in_for_cli_and_mcp_and_a_project_can_require_it() {
+    use std::os::unix::ffi::OsStringExt;
+    let f = Fixture::new();
+    let project = r#"[env]
+MARK = "explicit"
+[tasks.show]
+run = "env"
+services = []
+"#;
+    let manifest = f.app.join("stack.toml");
+    fs::write(&manifest, project).unwrap();
+    let clean = |text: &str| {
+        for var in ["MARK=explicit", "HOME=", "PATH=", "CI=yes", "STACK_DATA_DIR=", "STACK_STATE_DIR="] {
+            assert!(text.lines().any(|line| line.starts_with(var)), "{var} missing from {text}");
+        }
+        for var in ["AWS_SECRET_ACCESS_KEY", "SSH_AUTH_SOCK", "LC_NUMERIC", "FNOX_PROFILE", "NONUTF8"] {
+            assert!(!text.contains(var), "{var} in {text}");
+        }
+    };
+    let interactive = |args: &[&str]| {
+        let out = f.command().args(args).env("NONUTF8", std::ffi::OsString::from_vec(vec![0xff])).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    assert!(f.command().arg("compile").output().unwrap().status.success());
+    assert!(interactive(&["exec", "--", "env"]).contains("AWS_SECRET_ACCESS_KEY=fixture-only"));
+    clean(&interactive(&["exec", "--clean-env", "--", "env"]));
+    clean(&interactive(&["run", "--clean-env", "show"]));
+    let replies = f.mcp(&["--scope", "."], &[
+        call("stack_exec", json!({"command":["env"],"clean_env":true})),
+        call("stack_run", json!({"task":"show","clean_env":true})),
+        call("stack_exec", json!({"command":["env"],"clean_env":"true"})),
+        call("stack_exec", json!({"command":["env"]})),
+    ]);
+    for v in &replies[1..=2] {
+        clean(v["result"]["structuredContent"]["data"]["stdout"].as_str().unwrap());
+    }
+    assert_eq!(replies[3]["result"]["structuredContent"]["error"]["code"], "usage");
+    assert!(replies[4].to_string().contains("AWS_SECRET_ACCESS_KEY=fixture-only"));
+    fs::write(&manifest, format!("{project}\n[security]\nclean_env = true\n")).unwrap();
+    clean(&interactive(&["exec", "--", "env"]));
+    let replies = f.mcp(&["--scope", "."], &[call("stack_run", json!({"task":"show","clean_env":false}))]);
+    clean(replies[1]["result"]["structuredContent"]["data"]["stdout"].as_str().unwrap());
+    let out = f.command().args(["run", "--json", "show"]).output().unwrap();
+    assert!(out.status.success());
+    clean(serde_json::from_slice::<Value>(&out.stdout).unwrap()["data"]["stdout"].as_str().unwrap());
+
+    fs::write(manifest, "[security]\nclean_en = true\n").unwrap();
+    let bad = f.command().args(["exec", "--", "touch", "ran"]).output().unwrap();
+    assert!(!bad.status.success() && !f.app.join("ran").exists());
 }

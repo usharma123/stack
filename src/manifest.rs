@@ -180,6 +180,15 @@ pub struct ProjectManifest {
     /// Session defaults (`default_ttl`). Project only; a bundle cannot set it.
     #[serde(default)]
     pub session: Option<SessionSettings>,
+    /// Project-only settings. Bundles cannot relax the checkout's policy.
+    #[serde(default)]
+    pub security: Security,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Security {
+    pub clean_env: bool,
 }
 
 /// `[session]` in stack.toml.

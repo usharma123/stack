@@ -168,6 +168,8 @@ pub struct Report {
     /// `[session] default_ttl` of the project, in seconds.
     #[serde(skip)]
     pub default_ttl_secs: Option<u64>,
+    #[serde(skip)]
+    pub(crate) security: crate::manifest::Security,
     /// The version 4 lock this report was compiled against (as written, when the command
     /// writes).
     #[serde(skip)]

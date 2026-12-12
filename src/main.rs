@@ -194,6 +194,9 @@ enum Cmd {
         /// injection only. The command runs as you
         #[arg(long = "secret", value_name = "KEY")]
         secret: Vec<String>,
+        /// Keep only a small set of caller variables, then apply the Stack environment
+        #[arg(long)]
+        clean_env: bool,
         /// Run `stack up` for missing, stale, expired or unhealthy sessions and pending or failed init
         #[arg(long)]
         up: bool,
@@ -217,6 +220,9 @@ enum Cmd {
         /// call: planning, including installing missing pins, is included. Default: no limit
         #[arg(long, value_name = "DURATION")]
         timeout: Option<String>,
+        /// Keep only a small set of caller variables, then apply the Stack environment
+        #[arg(long)]
+        clean_env: bool,
         /// Run `stack up` for missing, stale, expired or unhealthy sessions and pending or failed init
         #[arg(long)]
         up: bool,
@@ -794,7 +800,7 @@ fn dispatch(cli: Cli) -> ExitCode {
             });
             if passed { code } else { ExitCode::from(contract::exit::UNHEALTHY) }
         }),
-        Cmd::Exec { require, require_all, timeout, secret, up, ttl, install, cmd } => {
+        Cmd::Exec { require, require_all, timeout, secret, up, ttl, install, clean_env, cmd } => {
             let req = if *require_all {
                 Require::All
             } else if require.is_empty() {
@@ -802,7 +808,7 @@ fn dispatch(cli: Cli) -> ExitCode {
             } else {
                 Require::Only(require.clone())
             };
-            prepare(*up, ttl.as_deref(), *install).and_then(|prepare| {
+            prepare(*up, ttl.as_deref(), *install, *clean_env).and_then(|prepare| {
                 run_command(&ctx, cli.json, timeout.as_deref(), |captured| {
                     prepare.exec(&ctx, cmd, &req, &Grant { keys: secret.clone(), captured, refuse_store: false }).map(|mut plan| {
                         plan.dir = child_dir.clone();
@@ -811,7 +817,7 @@ fn dispatch(cli: Cli) -> ExitCode {
                 })
             })
         }
-        Cmd::Run { task, timeout, up, ttl } => prepare(*up, ttl.as_deref(), false).and_then(|prepare| {
+        Cmd::Run { task, timeout, up, ttl, clean_env } => prepare(*up, ttl.as_deref(), false, *clean_env).and_then(|prepare| {
             let (task, args) = task_and_args(task);
             run_command(&ctx, cli.json, timeout.as_deref(), |captured| {
                 prepare.task(&ctx, task, args, captured)
@@ -967,9 +973,9 @@ fn subcommand() -> String {
 }
 
 /// `--up`, `--ttl` and `--install` of `exec` and `run`, checked before anything runs.
-fn prepare(up: bool, ttl: Option<&str>, install: bool) -> Result<session::Prepare> {
+fn prepare(up: bool, ttl: Option<&str>, install: bool, clean_env: bool) -> Result<session::Prepare> {
     let ttl_secs = ttl.map(parse_duration).transpose()?;
-    Ok(session::Prepare { up, ttl_secs, install, ..Default::default() })
+    Ok(session::Prepare { up, ttl_secs, install, clean_env, ..Default::default() })
 }
 
 /// `--project[=PATH]`: the project directory (the checkout's own without a path), canonicalized

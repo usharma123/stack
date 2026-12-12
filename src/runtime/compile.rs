@@ -254,6 +254,7 @@ pub(crate) fn compile_checked(opts: &Options, native: &Native, preflight: Prefli
         skills: None,
         provider_skills: None,
         default_ttl_secs: project.default_ttl_secs()?,
+        security: project.security,
         skills_dir: project.skills.map(|s| s.dir),
     })
 }

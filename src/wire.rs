@@ -48,15 +48,19 @@ const MESSAGE_COUNT_LIMIT: usize = 256;
 
 /// The variables a client run with `env` (the provider's environment) over Stack's own would
 /// see, by name.
-fn client_vars(env: &IndexMap<String, String>) -> Vec<String> {
-    let mut names: Vec<String> = std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()).collect();
+fn client_vars(env: &IndexMap<String, String>, clean: bool) -> Vec<String> {
+    let mut names: Vec<String> = std::env::vars_os().filter(|(k, _)| crate::security::inherit(k, clean)).filter_map(|(k, _)| k.into_string().ok()).collect();
     names.extend(env.keys().cloned());
     names
 }
 
 /// `psql <url> -Atc <query>` over the wire: each row's fields joined by `|`, one row per line.
 pub fn postgres(url: &str, env: &IndexMap<String, String>, query: &str) -> Asked {
-    postgres_seeing(url, &client_vars(env), query)
+    postgres_in(url, env, query, false)
+}
+
+pub(crate) fn postgres_in(url: &str, env: &IndexMap<String, String>, query: &str, clean: bool) -> Asked {
+    postgres_seeing(url, &client_vars(env, clean), query)
 }
 
 /// [`postgres`] for a client that would see the variables named `vars`.
@@ -82,7 +86,11 @@ fn postgres_seeing(url: &str, vars: &[String], query: &str) -> Asked {
 /// `redis-cli -u <url> --no-auth-warning config get dir` over the wire: the reply's elements,
 /// one per line.
 pub fn redis_dir(url: &str, env: &IndexMap<String, String>) -> Asked {
-    redis_dir_seeing(url, &client_vars(env))
+    redis_dir_in(url, env, false)
+}
+
+pub(crate) fn redis_dir_in(url: &str, env: &IndexMap<String, String>, clean: bool) -> Asked {
+    redis_dir_seeing(url, &client_vars(env, clean))
 }
 
 /// [`redis_dir`] for a client that would see the variables named `vars`.
