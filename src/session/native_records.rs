@@ -388,7 +388,11 @@ fn a_start_failure_says_how_the_service_ended_once_its_supervisor_records_it() {
             project: None,
             token: None,
         };
-        fs::write(dir.join("state.json"), serde_json::to_vec(&state).unwrap()).unwrap();
+        // Publish like the supervisor. Truncating the live record can make the
+        // concurrent reader see no service and stop waiting for its exit.
+        let mut tmp = tempfile::NamedTempFile::new_in(dir).unwrap();
+        serde_json::to_writer(&mut tmp, &state).unwrap();
+        tmp.persist(dir.join("state.json")).unwrap();
     };
     // Reaped, not recorded yet: still `starting`, with no exit.
     write(&dir, "starting", None);
