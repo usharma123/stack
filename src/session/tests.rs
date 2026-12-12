@@ -460,6 +460,46 @@ fn an_expired_startup_reports_timed_out_with_the_cut_short_step_and_its_progress
 }
 
 #[test]
+fn a_setup_with_no_time_left_never_spawns() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = Ctx { root: dir.path().to_owned(), state: dir.path().join("state"), data: dir.path().join("data"), cache: dir.path().join("cache") };
+    fs::write(ctx.root.join("stack.toml"), "[services.db]\nsetup='touch setup-ran'\nrun='true'\n").unwrap();
+    let report = ctx.compile(crate::source::Mode::UseLock, false).unwrap();
+    let _deadline = crate::process::deadline_scope(Some(Instant::now()));
+    let error = run_setups(&ctx, &report, &IndexMap::new(), &["db".into()]).unwrap_err();
+    assert_eq!(error.code, "timed_out");
+    assert!(error.message.contains("before db's setup"), "{error}");
+    assert!(!ctx.root.join("setup-ran").exists());
+}
+
+#[test]
+fn a_wave_first_seen_ready_after_the_deadline_cannot_release_its_dependents() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = Ctx { root: dir.path().to_owned(), state: dir.path().join("state"), data: dir.path().join("data"), cache: dir.path().join("cache") };
+    fs::write(ctx.root.join("stack.toml"), "[services.db]\nrun='true'\n[services.api]\nrun='true'\ndepends_on=['db']\n").unwrap();
+    let mut report = ctx.compile(crate::source::Mode::UseLock, false).unwrap();
+    // The last listing already shows a running service, listening on its assigned port.
+    // Hold the listener ourselves so the very same verification can run on either side
+    // of the deadline without timing a process suspension.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    report.ports["db"] = port;
+    let live = supervisor::Proc::observe(std::process::id()).unwrap();
+    let state = json!({
+        "supervisor": live,
+        "services": { "db": { "process": live, "status": "running", "port": port, "stop_signal": libc::SIGTERM } }
+    });
+    let path = supervisor_dir(&ctx);
+    fs::create_dir_all(&path).unwrap();
+    fs::write(path.join("state.json"), state.to_string()).unwrap();
+    let check = || await_readiness(&ctx, &report, &IndexMap::new(), &["db".into()]);
+    check().unwrap();
+    let _deadline = crate::process::deadline_scope(Some(Instant::now()));
+    let error = check().unwrap_err();
+    assert!(error.message.contains("db") && error.message.contains("deadline"), "{error}");
+}
+
+#[test]
 fn a_startup_timeout_too_long_to_track_is_refused_not_lifted() {
     let ten_minutes = startup_deadline(DEFAULT_STARTUP_TIMEOUT).unwrap();
     assert!(ten_minutes > Instant::now() + Duration::from_secs(590));

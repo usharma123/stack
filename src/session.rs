@@ -1805,23 +1805,33 @@ fn start_in_order(ctx: &Ctx, report: &Report, names: &[String], tools: &mut nati
     let waves = dependency_waves(&report.stack.services, names);
     let last = waves.len().saturating_sub(1);
     for (i, wave) in waves.iter().enumerate() {
-        let later = || json!({ "not_started": waves[i + 1..].iter().flatten().collect::<Vec<_>>() });
-        prerequisites_ready(ctx, report, &tools.env, wave, names).map_err(|e| if waves.len() > 1 { e.with_detail(later()) } else { e })?;
+        // Once the spec is published this wave may run, even if the supervisor never
+        // acknowledges it. Before publication this wave belongs in not_started too.
+        let skipped = |from: usize| json!({ "not_started": waves[from..].iter().flatten().collect::<Vec<_>>() });
+        let unpublished = |e: StackError| e.with_detail(skipped(i));
+        let later = |e: StackError| if i < last { e.with_detail(skipped(i + 1)) } else { e };
+        if crate::process::expired() {
+            return Err(unpublished(StackError::new("timed_out", format!("the deadline passed before starting {}", wave.join(", ")))));
+        }
+        // Dependency and signal errors already name the current wave in not_started.
+        prerequisites_ready(ctx, report, &tools.env, wave, names).map_err(later)?;
         let ran_setup = run_setups(ctx, report, &tools.env, wave)
             .and_then(|ran| cancelled(wave).map(|()| ran))
-            .map_err(|e| if e.code == "cancelled" && waves.len() > 1 { e.with_detail(later()) } else { e })?;
+            .map_err(|e| if e.code == "cancelled" { later(e) } else { unpublished(e) })?;
         if ran_setup {
-            tools.refresh_local()?;
+            tools.refresh_local().map_err(unpublished)?;
         }
-        let specs = service_specs(ctx, report, tools)?;
+        let specs = service_specs(ctx, report, tools).map_err(unpublished)?;
         let mut timings = Timings::new("start");
-        supervisor::start(&supervisor_dir(ctx), &ctx.root, &specs, wave)?;
+        let dir = supervisor_dir(ctx);
+        let request = supervisor::publish_start(&dir, &ctx.root, &specs, wave).map_err(unpublished)?;
+        supervisor::apply_published(request).map_err(later)?;
         timings.mark("spawn");
         // What depends on this wave starts only once Stack verified it and its declared
         // readiness passes.
         if i < last {
-            await_readiness(ctx, report, &tools.env, wave).map_err(|e| e.with_detail(later()))?;
-            tools.refresh_local().map_err(|e| e.with_detail(later()))?;
+            await_readiness(ctx, report, &tools.env, wave).map_err(later)?;
+            tools.refresh_local().map_err(later)?;
         }
     }
     Ok(())
@@ -1966,7 +1976,12 @@ fn run_setups(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, names:
             sh.env("PORT", port.to_string());
         }
         cancelled(names)?;
-        let out = crate::process::capture_redacted(&mut sh, crate::process::bounded(SETUP_TIMEOUT), SETUP_OUTPUT_LIMIT, None)
+        // Capture spawns the command even with a zero timeout.
+        let timeout = crate::process::bounded(SETUP_TIMEOUT);
+        if timeout.is_zero() {
+            return Err(StackError::new("timed_out", format!("the deadline passed before {name}'s setup")));
+        }
+        let out = crate::process::capture_redacted(&mut sh, timeout, SETUP_OUTPUT_LIMIT, None)
             .map_err(|e| setup_capture_error(name, e))?;
         setup_outcome(name, setup, names, &out, crate::process::passed_on(), crate::process::expired(), crate::process::cancelled())?;
     }
@@ -2137,6 +2152,10 @@ fn await_readiness(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, n
                 .collect()
         };
         if pending.is_empty() {
+            // The last listing or readiness check can itself run past the caller's deadline.
+            if crate::process::expired() {
+                return Err(StackError::new("start_failed", format!("{} verified ready only after the deadline", names.join(", "))));
+            }
             return Ok(());
         }
         if out_of_time {
@@ -2254,12 +2273,22 @@ fn with_readiness(ctx: &Ctx, report: &Report, names: &[String], error: StackErro
     error.with_detail(json!({ "readiness": failing }))
 }
 
-/// [`with_readiness`], except for a cancelled start: the caller asked that nothing more run.
+/// Diagnose only the services this start requested. A skipped dependent's ready_cmd
+/// could run before its setup and report a failure unrelated to the timeout.
 fn with_readiness_unless_cancelled(ctx: &Ctx, report: &Report, names: &[String], error: StackError) -> StackError {
-    if error.code == "cancelled" {
+    if error.code == "cancelled" || crate::process::cancelled() {
         return error;
     }
-    with_readiness(ctx, report, names, error)
+    let skipped: std::collections::BTreeSet<_> = error.details.iter()
+        .filter_map(|d| d["not_started"].as_array())
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let requested: Vec<_> = names.iter().filter(|n| !skipped.contains(n.as_str())).cloned().collect();
+    if requested.is_empty() {
+        return error;
+    }
+    with_readiness(ctx, report, &requested, error)
 }
 
 /// Time a failed or cut-short start may take to run each `ready_cmd` once more for its report.
@@ -2627,7 +2656,8 @@ pub struct StoppedReport {
 /// report and the supervisor listing taken once they stopped. Services that run must belong to
 /// the current, verified session; a stale or incomplete one is refused (`session_stale`). If
 /// the operation fails after stopping, the services are started again before the error is
-/// returned.
+/// returned, except when a restore left data in doubt. Restart and verification have a
+/// fresh startup deadline after the copy.
 pub fn with_stopped(
     ctx: &Ctx,
     names: &[String],
@@ -2745,6 +2775,9 @@ pub fn with_stopped(
         }
     }
     if let (Some(mut session), Some(mut tools)) = (session, resume) {
+        // A large copy (including a failed one) can spend the whole snapshot budget.
+        // Restart and verify what we stopped on a fresh budget, still subject to cancellation.
+        let _restart_deadline = crate::process::deadline_scope(Some(startup_deadline(DEFAULT_STARTUP_TIMEOUT)?));
         let started_at = now_ms();
         for name in &stopping {
             if let Some(record) = session.services.get_mut(name) {

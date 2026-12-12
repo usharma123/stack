@@ -257,12 +257,18 @@ as usual.
   `owner_not_found`, listing the ancestors it saw, and starts nothing. With neither flag, a
   project's `[session] default_ttl` (in `stack.toml`, e.g. `default_ttl = "30m"`) is the TTL;
   without that, the session lives until `stack down`. See [leases](#leases).
-- **Timeout.** The default is 10 minutes, covering downloads, installs and readiness. On
-  expiry you get `timed_out` (exit 124). Services may still be starting: check `status`, retry
-  `up`, or run `down` before fixing a service that will never become ready. A service whose
-  `ready_cmd` does not pass is named in the hint with how it answers (`web's ready_cmd exits 7
-  (curl: (7) Failed to connect …)`), and `details` keep its exit status and last output lines
-  under `readiness`; the same goes for a failed `restart`.
+- **Timeout.** The default is 10 minutes, including downloads, installs and readiness.
+  Stack checks the deadline before each group of services in dependency order and again
+  after preparing the group's start request, just before publishing it to the supervisor.
+  Once Stack sees that time has run out, it starts no new group and discards any unpublished
+  request. The supervisor can still finish a request already published.
+  On expiry you get `timed_out` (exit 124). If the start step times out before Stack
+  requests every service, `error.details[0].cause.details[].not_started` lists those it
+  skipped. They may already be running from a previous call. Check `status`, retry `up`,
+  or run `down` before fixing a service that will never become ready. For services this
+  call requested, the hint names a failing `ready_cmd` and its answer (`web's ready_cmd
+  exits 7 (curl: (7) Failed to connect …)`). The `readiness` details keep the exit status
+  and last output lines, including on a failed `restart`.
 - **Port conflicts.** If another program is listening on one of this checkout's ports, `up`
   fails with `port_conflict`, naming the port and, where it can, the program. Pass
   `up --reassign-ports`, which gives only the conflicting services new ports and carries on;
@@ -423,7 +429,8 @@ repository. See [service data](data.md#snapshots).
 ## restart
 
 Stops the named services (all when none are named), waits until they are gone, starts them
-again and verifies the whole stack. Other services keep running. Fails with `no_session`
+again and verifies the whole stack. Other services keep running. The [startup deadline](#up)
+applies here too, including time spent stopping services. Fails with `no_session`
 before `up`, `session_stale` when the configuration changed since `up` (run `up`), and
 `session_busy` while commands are running in the session. `session_busy` (from `up` too)
 lists each Stack process running a command (`details[].pid` and `command`). `down` is not
