@@ -70,7 +70,9 @@ stop() {
   local pid=$1 tenths=0
   kill -TERM -- "-$pid" 2>/dev/null || true
   if running "$pid"; then kill -TERM "$pid" 2>/dev/null || true; fi
-  while { running "$pid" || group "$pid"; } && [ "$tenths" -lt 50 ]; do
+  # Most stalled commands still have a group. Check it with the shell builtin before
+  # starting a pipeline to look for a leader that might have left it.
+  while { group "$pid" || running "$pid"; } && [ "$tenths" -lt 50 ]; do
     sleep 0.1
     tenths=$((tenths + 1))
   done
