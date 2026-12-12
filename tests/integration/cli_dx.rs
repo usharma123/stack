@@ -372,23 +372,44 @@ fn mcp_logs_read_from_a_cursor_across_services() {
 
 #[test]
 fn follow_prints_new_lines_until_interrupted() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::process::ExitStatusExt;
+    use std::time::Duration;
+
     let fixture = Fixture::new(TWO);
-    fixture.logs("web", "one\n");
+    let expected = ["one\n", "two\n", "two\n", "last\n"];
+    fixture.logs("web", expected[0]);
     fixture.logs("worker", "");
-    let child = fixture.command_in(&fixture.app(), &["logs", "web", "--follow"]).stdout(Stdio::piped()).spawn().unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(1500));
-    fixture.logs("web", "two\n");
-    std::thread::sleep(std::time::Duration::from_millis(1500));
-    // The same line again in a later poll: printed again (no window is matched up).
-    fixture.logs("web", "two\n");
-    std::thread::sleep(std::time::Duration::from_millis(2500));
+    let mut child = fixture.command_in(&fixture.app(), &["logs", "web", "--follow"]).stdout(Stdio::piped()).spawn().unwrap();
+    let mut pipe = BufReader::new(child.stdout.take().unwrap());
+    let (printed, lines) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut output = String::new();
+        while pipe.read_line(&mut output).unwrap() != 0 {
+            printed.send(()).unwrap();
+        }
+        output
+    });
+    // Append after each flush so the repeated line comes from a later poll. The final
+    // marker catches a replay of the previous line. Stop the child even on a timeout.
+    let mut seen = 0;
+    for (i, line) in expected.iter().enumerate() {
+        if i > 0 {
+            fixture.logs("web", line);
+        }
+        if lines.recv_timeout(Duration::from_secs(5)).is_err() {
+            break;
+        }
+        seen += 1;
+    }
     // SAFETY: signals a child this test started and has not reaped.
     unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
-    let out = child.wait_with_output().unwrap();
+    let status = child.wait().unwrap();
+    let output = reader.join().unwrap();
     // Like `tail -f`: the interrupt ends it, after every line read so far was written.
-    use std::os::unix::process::ExitStatusExt;
-    assert_eq!(out.status.signal(), Some(libc::SIGINT), "{:?}", out.status);
-    assert_eq!(stdout(&out), "one\ntwo\ntwo\n");
+    assert_eq!(status.signal(), Some(libc::SIGINT), "{status:?}");
+    assert_eq!(seen, expected.len(), "timed out waiting for live output: {output:?}");
+    assert_eq!(output, expected.concat());
 
     let out = fixture.command_in(&fixture.app(), &["logs", "--follow", "--json"]).output().unwrap();
     assert_eq!(json_result(&out)["error"]["code"], "usage");
