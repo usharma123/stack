@@ -185,82 +185,87 @@ fn assign_outside(
     ephemeral: &RangeInclusive<u16>,
 ) -> Result<IndexMap<String, u16>> {
     let (file, lock) = paths(state);
-    let _guard = FileLock::acquire(&lock)?;
-    let mut reg: Registry = read_json(&file)?;
-    let before = reserved(&reg);
-
-    // Only checkouts shown to be gone: one merely out of reach (its volume not mounted, a
-    // lookup refused) keeps its ports for when it is back.
-    reg.reservations.retain(|r| !r.checkout_gone());
-    // A command run in this checkout adopts the path's records (see
-    // [`crate::checkout::Recorded`]), keeping what they knew of its mount where nothing can be
-    // learned now, even for reservations given up below.
-    let previous_at = reg.reservations.iter().find(|r| r.project == project && r.project_at.location.is_some()).map(|r| r.project_at.clone()).unwrap_or_default();
-    let at = crate::checkout::Recorded::adopted(project, &previous_at);
-    // Never chosen for a service: the ports this checkout gives up when reassigning, and those
-    // any of its services pins (a pin later in `requests` is not reserved yet).
-    let pins: Vec<u16> = requests.iter().filter_map(|q| q.fixed).collect();
-    let mut excluded = pins.clone();
-    if reassign {
-        excluded.extend(reg.reservations.iter().filter(|r| r.project == project).map(|r| r.port));
-    }
-    // Of this checkout's reservations, only those of services it still requests are kept (none
-    // when reassigning), and of those not one on a port another of its services now pins: a pin
-    // configured after Stack gave that port to a service of the same checkout takes it, and that
-    // service is assigned another (a pinned port is excluded from what it is chosen from).
-    reg.reservations.retain(|r| {
-        let wanted = requests.iter().find(|q| q.service == r.service);
-        r.project != project
-            || (!reassign && wanted.is_some_and(|q| !pins.contains(&r.port) || q.fixed == Some(r.port)))
-    });
-
-    let mut out = IndexMap::new();
-    for req in requests {
-        let mine = |r: &Reservation| r.project == project && r.service == req.service;
-        let port = if let Some(port) = req.fixed {
-            if let Some(other) = reg.reservations.iter().find(|r| r.port == port && !mine(r)) {
-                return Err(StackError::new(
-                    "port_conflict",
-                    format!(
-                        "service '{}' pins port {port}, already reserved for '{}' in {}",
-                        req.service,
-                        other.service,
-                        other.project.display()
-                    ),
-                )
-                .hint("pick another port in [override.services], or remove the pin to let stack assign one"));
-            }
-            port
-        } else if let Some(existing) = reg.reservations.iter().find(|r| mine(r) && !ephemeral.contains(&r.port)) {
-            existing.port
-        } else {
-            find_free(&reg, project, &req.service, ephemeral, &excluded)?
-        };
-        let project_at = match reg.reservations.iter().find(|r| mine(r)) {
-            Some(previous) => at.clone().or_kept(&previous.project_at),
-            None => at.clone(),
-        };
-        reg.reservations.retain(|r| !mine(r));
-        reg.reservations.push(Reservation { port, project: project.to_path_buf(), service: req.service.clone(), project_at });
-        out.insert(req.service.clone(), port);
-    }
-
-    // Every command of every checkout comes through here, nearly always to be given the ports
-    // it already has: the registry is written (and synced) only when what it reserves changed.
-    // The order of its entries, which the loop above changes, means nothing. A registry that
-    // does not exist yet is still created, as it always was.
-    if reserved(&reg) != before || !file.exists() {
-        write_json(&file, &reg)?;
-    }
-    Ok(out)
+    crate::state::update_registry(&file, &lock, |reg: &mut Registry| {
+        let (ports, changed) = reg.assign(project, requests, reassign, ephemeral)?;
+        Ok((ports, changed || !file.exists()))
+    })
 }
 
-/// What a registry reserves, whatever the order of its entries.
-fn reserved(reg: &Registry) -> Vec<(PathBuf, String, u16, crate::checkout::Recorded)> {
-    let mut all: Vec<(PathBuf, String, u16, crate::checkout::Recorded)> =
-        reg.reservations.iter().map(|r| (r.project.clone(), r.service.clone(), r.port, r.project_at.clone())).collect();
-    all.sort_unstable_by(|a, b| (&a.0, &a.1, a.2).cmp(&(&b.0, &b.1, b.2)));
-    all
+impl Registry {
+    fn assign(
+        &mut self,
+        project: &Path,
+        requests: &[Request],
+        reassign: bool,
+        ephemeral: &RangeInclusive<u16>,
+    ) -> Result<(IndexMap<String, u16>, bool)> {
+        let before = self.reservations.len();
+        // Only checkouts shown to be gone: one merely out of reach (its volume not mounted, a
+        // lookup refused) keeps its ports for when it is back.
+        self.reservations.retain(|r| !r.checkout_gone());
+        // A command run in this checkout adopts the path's records (see
+        // [`crate::checkout::Recorded`]), keeping what they knew of its mount where nothing can be
+        // learned now, even for reservations given up below.
+        let previous_at = self.reservations.iter().find(|r| r.project == project && r.project_at.location.is_some()).map(|r| r.project_at.clone()).unwrap_or_default();
+        let at = crate::checkout::Recorded::adopted(project, &previous_at);
+        // Never chosen for a service: the ports this checkout gives up when reassigning, and those
+        // any of its services pins (a pin later in `requests` is not reserved yet).
+        let pins: Vec<u16> = requests.iter().filter_map(|q| q.fixed).collect();
+        let mut excluded = pins.clone();
+        if reassign {
+            excluded.extend(self.reservations.iter().filter(|r| r.project == project).map(|r| r.port));
+        }
+        // One record per requested service. A new pin takes precedence over a port
+        // Stack once assigned to another service, regardless of declaration order.
+        let mut kept = std::collections::HashSet::new();
+        self.reservations.retain(|r| {
+            if r.project != project {
+                return true;
+            }
+            let Some(req) = requests.iter().find(|q| q.service == r.service) else {
+                return false;
+            };
+            let keep = req.fixed == Some(r.port) || (!reassign && !pins.contains(&r.port));
+            keep && kept.insert(&req.service)
+        });
+
+        let mut changed = self.reservations.len() != before;
+        let mut out = IndexMap::with_capacity(requests.len());
+        for req in requests {
+            let mine = |r: &Reservation| r.project == project && r.service == req.service;
+            let port = if let Some(port) = req.fixed {
+                if let Some(other) = self.reservations.iter().find(|r| r.port == port && !mine(r)) {
+                    return Err(StackError::new(
+                        "port_conflict",
+                        format!(
+                            "service '{}' pins port {port}, already reserved for '{}' in {}",
+                            req.service,
+                            other.service,
+                            other.project.display()
+                        ),
+                    )
+                    .hint("pick another port in [override.services], or remove the pin to let stack assign one"));
+                }
+                port
+            } else if let Some(existing) = self.reservations.iter().find(|r| mine(r) && !ephemeral.contains(&r.port)) {
+                existing.port
+            } else {
+                find_free(self, project, &req.service, ephemeral, &excluded)?
+            };
+            if let Some(previous) = self.reservations.iter_mut().find(|r| mine(r)) {
+                let project_at = at.clone().or_kept(&previous.project_at);
+                changed |= previous.port != port || previous.project_at != project_at;
+                previous.port = port;
+                previous.project_at = project_at;
+            } else {
+                self.reservations.push(Reservation { port, project: project.to_path_buf(), service: req.service.clone(), project_at: at.clone() });
+                changed = true;
+            }
+            out.insert(req.service.clone(), port);
+        }
+
+        Ok((out, changed))
+    }
 }
 
 /// Give `services` of `project` new ports (after another program took theirs), keeping its
@@ -406,6 +411,35 @@ mod tests {
 
     fn requests(services: &[(&str, Option<u16>)]) -> Vec<Request> {
         services.iter().map(|(s, fixed)| Request { service: s.to_string(), fixed: *fixed }).collect()
+    }
+
+    #[test]
+    fn unchanged_checkouts_can_plan_together_but_changes_require_exclusive_access() {
+        use crate::state::SharedLock;
+        use std::time::{Duration, Instant};
+        let state = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let (state, project) = (state.path(), project.path());
+        let services = requests(&[("web", None), ("db", None)]);
+        let ports = assign(state, project, &services, false).unwrap();
+        let names = ["web".to_string()];
+        let tokens = crate::identity::assign(state, project, &names).unwrap();
+
+        let _ports = SharedLock::shared(&paths(state).1).unwrap();
+        let _identities = SharedLock::shared(&state.join("identities.lock")).unwrap();
+        let _deadline = crate::process::deadline_scope(Some(Instant::now() + Duration::from_millis(500)));
+        let reversed = requests(&[("db", None), ("web", None)]);
+        let reused = assign(state, project, &reversed, false).unwrap();
+        assert_eq!(reused, ports);
+        assert_eq!(reused.keys().map(String::as_str).collect::<Vec<_>>(), ["db", "web"]);
+        assert_eq!(crate::identity::assign(state, project, &names).unwrap(), tokens);
+
+        let _expired = crate::process::deadline_scope(Some(Instant::now()));
+        assert_eq!(assign(state, project, &services, true).unwrap_err().code, "lock_busy");
+        assert_eq!(assign(state, project, &services[..1], false).unwrap_err().code, "lock_busy");
+        assert_eq!(crate::identity::assign(state, project, &[]).unwrap_err().code, "lock_busy");
+        assert_eq!(lookup(state, project).unwrap(), ports);
+        assert_eq!(crate::identity::lookup(state, project).unwrap(), tokens);
     }
 
     #[test]

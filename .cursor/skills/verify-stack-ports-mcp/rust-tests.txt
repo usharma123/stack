@@ -2,6 +2,8 @@
 # follow and CLI parsing behavior the model leaves to them (see SKILL.md). Library tests by path;
 # integration tests as `tests/<crate>.rs <name>` (`tests/integration.rs <module>::<name>` for a module of tests/integration); the `stack` binary's own as `src/main.rs <name>`.
 # ports: assign / reassign / release / release_gone, presence, pins, the ephemeral range
+state::tests::registry_writers_replan_after_reading_the_same_snapshot
+ports::tests::unchanged_checkouts_can_plan_together_but_changes_require_exclusive_access
 ports::tests::a_seeded_sequence_of_registry_operations_keeps_every_reservation_promise
 ports::tests::checkouts_assigning_at_once_never_share_a_port_and_each_keeps_what_it_was_given
 ports::tests::compile_reassign_gives_every_assigned_service_a_new_port_and_keeps_pins

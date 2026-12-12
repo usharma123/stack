@@ -38,37 +38,37 @@ fn paths(state: &Path) -> (PathBuf, PathBuf) {
 /// reach keeps its tokens) are dropped.
 pub fn assign(state: &Path, project: &Path, services: &[String]) -> Result<IndexMap<String, String>> {
     let (file, lock) = paths(state);
-    let _guard = FileLock::acquire(&lock)?;
-    let mut reg: Registry = read_json(&file)?;
-    let before = reg.tokens.len();
-    reg.tokens.retain(|t| !crate::checkout::gone(&t.project, &t.project_at) && (t.project != project || services.contains(&t.service)));
-    let mut changed = reg.tokens.len() != before;
-    // This checkout's tokens record where it is now: a compile of it adopts the path's records
-    // (see [`crate::checkout::Recorded`]), keeping what they knew where nothing can be learned.
-    let at = crate::checkout::Recorded::of(project);
-    for t in reg.tokens.iter_mut().filter(|t| t.project == project) {
-        let now = at.clone().or_kept(&t.project_at);
-        changed |= now != t.project_at;
-        t.project_at = now;
-    }
-    let mut out = IndexMap::new();
-    for service in services {
-        let existing = reg.tokens.iter().find(|t| t.project == project && t.service == *service);
-        let token = match existing {
-            Some(t) => t.token.clone(),
-            None => {
-                let token = random_token()?;
-                reg.tokens.push(Token { project: project.to_path_buf(), service: service.clone(), token: token.clone(), project_at: at.clone() });
-                changed = true;
-                token
-            }
-        };
-        out.insert(service.clone(), token);
-    }
-    if changed {
-        write_json(&file, &reg)?;
-    }
-    Ok(out)
+    crate::state::update_registry(&file, &lock, |reg: &mut Registry| {
+        let before = reg.tokens.len();
+        reg.tokens.retain(|t| !crate::checkout::gone(&t.project, &t.project_at) && (t.project != project || services.contains(&t.service)));
+        let mut changed = reg.tokens.len() != before;
+        // This checkout's tokens record where it is now: a compile of it adopts the path's records
+        // (see [`crate::checkout::Recorded`]), keeping what they knew where nothing can be learned.
+        if services.is_empty() {
+            return Ok((IndexMap::new(), changed));
+        }
+        let at = crate::checkout::Recorded::of(project);
+        for t in reg.tokens.iter_mut().filter(|t| t.project == project) {
+            let now = at.clone().or_kept(&t.project_at);
+            changed |= now != t.project_at;
+            t.project_at = now;
+        }
+        let mut out = IndexMap::new();
+        for service in services {
+            let existing = reg.tokens.iter().find(|t| t.project == project && t.service == *service);
+            let token = match existing {
+                Some(t) => t.token.clone(),
+                None => {
+                    let token = random_token()?;
+                    reg.tokens.push(Token { project: project.to_path_buf(), service: service.clone(), token: token.clone(), project_at: at.clone() });
+                    changed = true;
+                    token
+                }
+            };
+            out.insert(service.clone(), token);
+        }
+        Ok((out, changed))
+    })
 }
 
 /// Existing tokens, without creating any.

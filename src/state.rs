@@ -81,18 +81,8 @@ impl Backoff {
 
 impl FileLock {
     pub fn acquire(path: &Path) -> Result<Self> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| io_error(parent.display(), e))?;
-        }
         // Keep the inode: unlinking a lock file lets other processes lock a different inode.
-        // The kernel releases this lock even if its holder crashes.
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
-            .map_err(|e| io_error(path.display(), e))?;
+        let file = open_lock(path)?;
         if !crate::process::interruptible() {
             file.lock_exclusive().map_err(|e| io_error(path.display(), e))?;
             return Ok(Self { _file: file, _gate: None });
@@ -126,7 +116,6 @@ impl FileLock {
     }
 }
 
-/// A lock that many holders may share, and one holder may take alone (see [`SharedLock`]).
 fn open_lock(path: &Path) -> Result<File> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| io_error(parent.display(), e))?;
@@ -168,7 +157,7 @@ impl SharedLock {
                 Ok(true) => file = open_lock(path)?,
                 Ok(false) if crate::process::expired() => {
                     return Err(StackError::new("lock_busy", format!("{} is still locked by another stack command", path.display()))
-                        .hint("another checkout's `stack down` may be stopping this supervisor; retry when it finishes"))
+                        .hint("retry when the other Stack command finishes"))
                 }
                 Ok(false) => backoff.wait(crate::process::bounded(Backoff::LONGEST)),
                 Err(e) => return Err(io_error(path.display(), e)),
@@ -280,6 +269,34 @@ pub fn read_json<T: DeserializeOwned + Default>(path: &Path) -> Result<T> {
     }
 }
 
+/// Plan from a registry under a shared lock. A change must be planned again under
+/// the exclusive lock, since another checkout may have written in between. The
+/// callback only edits its private snapshot and reports whether it needs saving.
+pub(crate) fn update_registry<T, R>(
+    file: &Path,
+    lock: &Path,
+    plan: impl Fn(&mut T) -> Result<(R, bool)>,
+) -> Result<R>
+where
+    T: DeserializeOwned + Default + Serialize,
+{
+    {
+        let _reader = SharedLock::shared(lock)?;
+        let mut current = read_json(file)?;
+        let (result, changed) = plan(&mut current)?;
+        if !changed {
+            return Ok(result);
+        }
+    }
+    let _writer = FileLock::acquire(lock)?;
+    let mut current = read_json(file)?;
+    let (result, changed) = plan(&mut current)?;
+    if changed {
+        write_json(file, &current)?;
+    }
+    Ok(result)
+}
+
 /// Atomic write: temp file then rename.
 pub fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     write_json_with(path, value, true)
@@ -379,6 +396,46 @@ mod tests {
         let shown = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
         assert!(!run.timed_out, "{name} did not finish within 60s\n{shown}");
         assert!(run.exit_code == Some(0) && run.stdout.contains("1 passed"), "{shown}");
+    }
+
+    #[test]
+    fn registry_writers_replan_after_reading_the_same_snapshot() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("registry.json");
+        let lock = dir.path().join("registry.lock");
+        write_json(&file, &Vec::<u8>::new()).unwrap();
+        std::thread::scope(|scope| {
+            let (ready, planned) = mpsc::channel();
+            let mut writers = Vec::new();
+            for id in [1, 2] {
+                let (resume, wait) = mpsc::channel();
+                writers.push(resume);
+                let (file, lock, ready) = (&file, &lock, ready.clone());
+                scope.spawn(move || {
+                    let first = std::cell::Cell::new(true);
+                    update_registry(file, lock, |values: &mut Vec<u8>| {
+                        if first.replace(false) {
+                            assert!(values.is_empty());
+                            ready.send(id).unwrap();
+                            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                        }
+                        values.push(id);
+                        Ok(((), true))
+                    }).unwrap();
+                });
+            }
+            for _ in &writers {
+                planned.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            for writer in writers {
+                writer.send(()).unwrap();
+            }
+        });
+        let mut both: Vec<u8> = read_json(&file).unwrap();
+        both.sort_unstable();
+        assert_eq!(both, [1, 2]);
     }
 
     #[test]
