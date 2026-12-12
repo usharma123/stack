@@ -207,10 +207,14 @@ the lease is kept and `owner_unknown` says
   `still_running` (last observed) only if cleanup was otherwise confirmed (any earlier
   `unverifiable` status is retained). If the reaper cannot start, Stack reports the failure
   and keeps the child for a nonblocking reap. The signal dispatcher collects any remaining
-  exit status without signalling the group again. On macOS, the two-second helper startup limit bounds the
-  post-spawn handshake after `spawn()` returns (pre-exec setup runs during spawn under the
-  registry lock), and the 500 ms helper shutdown limit bounds waiting for EOF on the helper's
-  acknowledgement pipe rather than waiting for helper process exit. Timed and captured commands
+  exit status without signalling the group again.
+  On macOS, Stack prepares the helper and runs the session launch outside the registry lock.
+  Signals arriving during launch count toward cancellation and reach the group once Stack
+  has a waitable child. Older macOS versions use private FIFOs in `/tmp`, unlinked before
+  launch, so unrelated commands cannot inherit the helper's control descriptors on exec.
+  The two-second startup limit covers the handshake after `spawn()` returns. The 500 ms
+  shutdown limit covers waiting for EOF on the acknowledgement pipe.
+  Timed and captured commands
   share one budget from planning through execution. Stack checks it just before spawning.
   A synchronous spawn or helper handshake already in progress can finish after the deadline,
   leaving no time to wait for the command.

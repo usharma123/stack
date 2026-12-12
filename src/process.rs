@@ -1050,15 +1050,15 @@ impl OwnedChild {
 /// using the kernel's same-session `setpgid` check without ever sending a numeric group signal
 /// to a potentially recycled PGID.
 #[cfg(target_os = "macos")]
-fn own_session(command: &mut Command, stop_with_parent: bool) -> io::Result<PendingSessionHelper> {
-    PendingSessionHelper::prepare(command, stop_with_parent)
+fn own_session(command: &mut Command, stop_with_parent: bool, mask: Option<libc::sigset_t>) -> io::Result<PendingSessionHelper> {
+    PendingSessionHelper::prepare(command, stop_with_parent, mask)
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
 struct PendingSessionHelper;
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn own_session(command: &mut Command, stop_with_parent: bool) -> io::Result<PendingSessionHelper> {
+fn own_session(command: &mut Command, stop_with_parent: bool, mask: Option<libc::sigset_t>) -> io::Result<PendingSessionHelper> {
     use std::os::unix::process::CommandExt;
     let parent = std::process::id() as libc::pid_t;
     // SAFETY: only raw syscalls in the child before exec.
@@ -1083,10 +1083,19 @@ fn own_session(command: &mut Command, stop_with_parent: bool) -> io::Result<Pend
                     return Err(io::Error::from_raw_os_error(libc::EINTR));
                 }
             }
-            Ok(())
+            restore_child_mask(mask.as_ref())
         });
     }
     Ok(PendingSessionHelper)
+}
+
+#[cfg(unix)]
+fn restore_child_mask(mask: Option<&libc::sigset_t>) -> io::Result<()> {
+    if let Some(mask) = mask {
+        // SAFETY: the mask is valid and sigprocmask is async-signal-safe.
+        os_check(unsafe { libc::sigprocmask(libc::SIG_SETMASK, mask, std::ptr::null_mut()) })?;
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -1193,10 +1202,15 @@ fn validate_helper_handshake(buf: &[u8; std::mem::size_of::<[libc::pid_t; 2]>()]
     (sid == leader_pid).then_some(pid)
 }
 
+#[cfg(target_os = "macos")]
+mod macos_pipe;
+
 /// Pipes created before spawning a session-leading command on macOS. Dropped after `spawn()`
 /// returns (closing the parent's copies of the child's pipe ends) via [`finish`](Self::finish).
 #[cfg(target_os = "macos")]
 struct PendingSessionHelper {
+    // Command retains its pre_exec closures across failed and repeated launches.
+    _armed: std::sync::Arc<()>,
     _req_r: std::os::fd::OwnedFd,
     req_w: std::os::fd::OwnedFd,
     ack_r: std::os::fd::OwnedFd,
@@ -1205,45 +1219,35 @@ struct PendingSessionHelper {
 
 #[cfg(target_os = "macos")]
 impl PendingSessionHelper {
-    fn prepare(command: &mut Command, stop_with_parent: bool) -> io::Result<Self> {
-        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    fn prepare(command: &mut Command, stop_with_parent: bool, mask: Option<libc::sigset_t>) -> io::Result<Self> {
+        use std::os::fd::AsRawFd;
         use std::os::unix::process::CommandExt;
-        let make_pipe = || -> io::Result<(OwnedFd, OwnedFd)> {
-            let mut fds = [0 as libc::c_int; 2];
-            // SAFETY: pipe writes two new descriptors into `fds`.
-            if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            // SAFETY: descriptors just returned by pipe are owned solely here.
-            let r = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-            let w = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-            for fd in [r.as_raw_fd(), w.as_raw_fd()] {
-                // SAFETY: plain fcntl on descriptors owned here.
-                os_check(unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) })?;
-            }
-            Ok((r, w))
-        };
-        let (req_r, req_w) = make_pipe()?;
-        let (ack_r, ack_w) = make_pipe()?;
-        // Prevent SIGPIPE if the helper exits before Stack writes a request (sys/fcntl.h).
-        const F_SETNOSIGPIPE: libc::c_int = 73;
-        // SAFETY: F_SETNOSIGPIPE is a standard macOS fcntl on a live pipe descriptor.
-        os_check(unsafe { libc::fcntl(req_w.as_raw_fd(), F_SETNOSIGPIPE, 1) })?;
+        let (req_r, req_w) = macos_pipe::make()?;
+        let (ack_r, ack_w) = macos_pipe::make()?;
+        nonblocking(&ack_r)?;
+        // SAFETY: prevent SIGPIPE if the helper exits before Stack writes a request.
+        os_check(unsafe { libc::fcntl(req_w.as_raw_fd(), libc::F_SETNOSIGPIPE, 1) })?;
         let req_r_raw = req_r.as_raw_fd();
         let ack_w_raw = ack_w.as_raw_fd();
+        let armed = std::sync::Arc::new(());
+        let active = std::sync::Arc::downgrade(&armed);
         // SAFETY: pre_exec calls only raw syscalls (setsid, fork, waitpid, setpgid, getsid,
         // getpgrp, signal, sigprocmask, proc_pidinfo, close, read, write, kill, _exit) with no
-        // heap allocation.
+        // heap allocation. The weak count check is just an atomic load. A later use of
+        // the same Command must not send stale descriptor numbers to a new helper.
         unsafe {
             command.pre_exec(move || {
+                if active.strong_count() == 0 {
+                    return Ok(());
+                }
                 if libc::setsid() < 0 {
                     return Err(io::Error::last_os_error());
                 }
                 spawn_session_helper(req_r_raw, ack_w_raw, stop_with_parent);
-                Ok(())
+                restore_child_mask(mask.as_ref())
             });
         }
-        Ok(Self { _req_r: req_r, req_w, ack_r, _ack_w: ack_w })
+        Ok(Self { _armed: armed, _req_r: req_r, req_w, ack_r, _ack_w: ack_w })
     }
 
     /// Close the parent's copies of the helper's pipe ends, read `[helper_pid, helper_sid]`
@@ -1255,7 +1259,7 @@ impl PendingSessionHelper {
     /// fired right after `spawn()`, the helper is still needed to sweep the session.
     fn finish(self, leader_pid: u32) -> SessionHelper {
         use std::os::fd::AsRawFd;
-        let Self { _req_r, req_w, ack_r, _ack_w } = self;
+        let Self { _req_r, req_w, ack_r, _ack_w, .. } = self;
         drop(_req_r);
         drop(_ack_w);
         let mut buf = [0u8; std::mem::size_of::<[libc::pid_t; 2]>()];
@@ -1284,18 +1288,12 @@ impl PendingSessionHelper {
 /// recycled cannot be accepted as the live helper's identity.
 #[cfg(target_os = "macos")]
 fn fd_still_open(fd: libc::c_int) -> bool {
-    loop {
-        let mut pfd = libc::pollfd { fd, events: 0, revents: 0 };
-        // SAFETY: polling one live descriptor owned by the caller with timeout 0.
-        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
-        if rc < 0 {
-            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return false;
-        }
-        return (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) == 0;
-    }
+    // Darwin poll does not reliably report EOF on a FIFO. No data is expected
+    // between the hello and the first request. Only EAGAIN proves an open writer.
+    let mut byte = 0u8;
+    // SAFETY: this pipe end is nonblocking and byte is valid for one byte.
+    let n = unsafe { libc::read(fd, std::ptr::addr_of_mut!(byte).cast(), 1) };
+    n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock
 }
 
 /// A lightweight helper process living inside a command's session on macOS (in its own process
@@ -1603,35 +1601,35 @@ fn read_exact_timeout(fd: libc::c_int, buf: &mut [u8], timeout: Duration) -> Res
     let deadline = Instant::now() + timeout;
     let mut filled = 0;
     while filled < buf.len() {
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            return Err("timed out waiting for in-session helper".into());
-        };
-        let millis = remaining.as_micros().div_ceil(1000).clamp(1, libc::c_int::MAX as u128) as libc::c_int;
-        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-        // SAFETY: pfd points to a valid local pollfd.
-        let rc = unsafe { libc::poll(&mut pfd, 1, millis) };
-        if rc < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(format!("poll on in-session helper failed ({err})"));
-        }
-        if rc == 0 {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             return Err("timed out waiting for in-session helper".into());
         }
-        // SAFETY: reads into the unfilled rest of `buf`.
+        // SAFETY: reads into the unfilled rest of buf. The descriptor is nonblocking.
         let n = unsafe { libc::read(fd, buf[filled..].as_mut_ptr().cast(), buf.len() - filled) };
         if n > 0 {
             filled += n as usize;
-        } else if n == 0 {
+            continue;
+        }
+        if n == 0 {
             return Ok(false);
-        } else {
+        }
+        let err = io::Error::last_os_error();
+        match err.kind() {
+            io::ErrorKind::Interrupted => continue,
+            io::ErrorKind::WouldBlock => {}
+            _ => return Err(format!("read from in-session helper failed ({err})")),
+        }
+        // poll wakes on data, but can miss FIFO EOF on Darwin. Check read again
+        // periodically so a closed writer does not cost the whole timeout.
+        let millis = remaining.as_millis().clamp(1, 10) as libc::c_int;
+        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        // SAFETY: pfd points to a valid local pollfd.
+        if unsafe { libc::poll(&mut pfd, 1, millis) } < 0 {
             let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(format!("poll on in-session helper failed ({err})"));
             }
-            return Err(format!("read from in-session helper failed ({err})"));
         }
     }
     Ok(true)
@@ -2405,10 +2403,8 @@ fn capture_with(command: &mut Command, timeout: Duration, limit: usize, redactor
     forwarder()?;
     let held = forwarded_set();
     let caller_mask = set_mask(libc::SIG_BLOCK, &held)?;
-    // A user's command leads a session, ended with it when it is cut short. Prepare
-    // `own_session` inside `spawn_named_session` while holding `REGISTRY` so no overlapping
-    // spawn can inherit transient macOS helper pipe descriptors between `pipe` and `FD_CLOEXEC`,
-    // then finish the helper handshake outside `REGISTRY`.
+    // A user's command leads a session, ended with it when it is cut short.
+    // Session setup and the helper handshake run outside the registry lock.
     let spawned = if passing {
         spawn_named_session(piped(command), caller_mask, mode == Capture::Probe, at)
             .map(|(child, passed, pending)| (OwnedChild::leading_session(child, pending), Some(passed)))
@@ -2565,9 +2561,8 @@ fn collect(
 /// Commands running with signals passed on to them: those of [`output`] (several threads may
 /// each run one) and of `run_with_deadline`. The handler, installed once and kept, only
 /// writes the signal to a pipe with its arrival number; [`forwarder`] does the rest in an
-/// ordinary thread, holding this lock. Commands are spawned and named here, and leave it and
-/// are reaped, under the same lock, so a group is signalled only between its command's spawn
-/// and its reaping: never a group ID that is not yet named, or one already free for reuse.
+/// ordinary thread. Admission, publication of the waitable child, forwarding and retirement
+/// all take this lock. No numeric signal is sent before publication or after reaping.
 #[cfg(unix)]
 struct Registry {
     commands: Vec<Named>,
@@ -2583,6 +2578,10 @@ struct Registry {
 #[cfg(unix)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
+    /// A macOS session launch has crossed admission but has no waitable child yet.
+    /// Keep the first signal and the one that ends the grace, never a numeric target.
+    #[cfg(target_os = "macos")]
+    Launching { ticket: u64, pending: [libc::c_int; 2] },
     /// Actively running: signals with `arrival > since` are forwarded to `group`.
     Running,
     /// Wait ended without an explicit cut-short; settling in-flight signals outside the lock
@@ -2641,8 +2640,8 @@ impl Named {
 
     fn received(&self, arrival: u64, signal: libc::c_int) -> bool {
         let in_window = match self.phase {
-            Phase::Running | Phase::Settling | Phase::Sweeping => self.since < arrival,
             Phase::Reaped { until } => self.since < arrival && arrival <= until,
+            _ => self.since < arrival,
         };
         in_window && self.eligible_for_signal(signal)
     }
@@ -3051,6 +3050,10 @@ fn snapshot_shutdown_state(reg: &mut Registry, signal: libc::c_int) -> (Vec<Stri
         .iter()
         .filter(|c| c.is_live_eligible(signal))
         .map(|c| {
+            #[cfg(target_os = "macos")]
+            if matches!(c.phase, Phase::Launching { .. }) {
+                return format!("{} (starting)", c.program);
+            }
             if c.program.is_empty() {
                 format!("pid {}", c.group)
             } else {
@@ -3182,7 +3185,7 @@ static READER_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Where a command is in its admission (see [`spawn_named`]) or retirement (see [`retire`]),
 /// for a test that delivers a signal there: `Deciding` before it takes the registry's lock,
-/// `Admitted` holding it, its boundary checked, before the spawn, `Registered` once it is named
+/// `Admitted` after the admission boundary, before the spawn, `Registered` once it is named
 /// and the lock released, before its run watches it, and `Retiring` once its run is done
 /// watching, before retirement takes the lock.
 #[cfg(all(unix, test))]
@@ -3465,12 +3468,7 @@ fn forwarder() -> io::Result<()> {
                         };
                         let (targets, goes_on) = decide(&mut registry.commands, arrival, signal);
                         for (group, leader) in &targets {
-                            if u32::try_from(*group).is_ok_and(|pid| inspect_waitable_pid(pid) == Waitability::Waitable) {
-                                // SAFETY: the group (or a leader's PID) is that of a command whose
-                                // leader was just confirmed waitable and cannot be reaped while
-                                // this lock is held.
-                                unsafe { libc::kill(if *leader { *group } else { -group }, signal) };
-                            }
+                            forward_to_waitable(*group, *leader, signal);
                         }
                         // Stack still owes the signal its end once the command is done, also
                         // when the command was unnamed (it was exiting) before this was read:
@@ -3565,6 +3563,13 @@ fn decide(commands: &mut [Named], arrival: u64, signal: libc::c_int) -> (Vec<(i3
     for command in commands.iter_mut().filter(|c| c.received(arrival, signal)) {
         any = true;
         all_passing &= command.passing;
+        #[cfg(target_os = "macos")]
+        if let Phase::Launching { pending, .. } = &mut command.phase {
+            if let Some(next) = pending.get_mut(command.forwarded as usize) {
+                *next = signal;
+                command.forwarded += 1;
+            }
+        }
         if command.forwards() {
             command.forwarded += 1;
             targets.push((command.group, command.leader));
@@ -3598,16 +3603,9 @@ impl Drop for SpawnHook {
     }
 }
 
-/// Spawn `command` and name its process group (see [`Registry`]), under the registry's lock.
-/// A signal arriving from the moment the spawn begins is the command's too. A `leader` command
-/// stays in stack's own group; its PID names it. Nothing is spawned while a signal that
-/// already arrived is still to be handled (see [`settle`]): one that ends stack does so first.
-/// Returns the command with what watches it for the signals passed on to it, which counts
-/// from its naming, not from when its run gets to watching.
-/// Spawn a session-leading user command under `REGISTRY`: prepares [`own_session`] (including
-/// macOS helper pipes + `FD_CLOEXEC`) while `REGISTRY` is held so overlapping spawns cannot
-/// inherit transient control descriptors, then releases `REGISTRY` before the caller finishes
-/// the helper handshake.
+/// The forwarded signals stay blocked while the helper is forked. On macOS reserve
+/// admission before spawn, then publish the waitable leader after exec. In between,
+/// independent launches and signal delivery to other commands must still make progress.
 #[cfg(unix)]
 fn spawn_named_session(
     command: &mut Command,
@@ -3615,45 +3613,100 @@ fn spawn_named_session(
     stop_with_parent: bool,
     at: Option<Instant>,
 ) -> io::Result<(Child, Passed, PendingSessionHelper)> {
-    use std::os::unix::process::CommandExt;
     check_sigchld_waitable()?;
-    let (mut registry, since) = admitted()?;
-    #[cfg(test)]
-    stage(Stage::Admitted);
-    let pending = own_session(command, stop_with_parent)?;
-    // SAFETY: sigprocmask is async-signal-safe, as pre_exec requires; registered after
-    // `own_session` so forwarded signals stay blocked while the helper is forked.
-    unsafe {
-        command.pre_exec(move || os_check(libc::sigprocmask(libc::SIG_SETMASK, &caller_mask, std::ptr::null_mut())));
-    }
+    let pending = own_session(command, stop_with_parent, Some(caller_mask))?;
+    // Check after admission and helper preparation, immediately before spawning.
+    // Both paths release the reservation on failure without registering a child.
+    let spawn = |command: &mut Command| {
+        if expired() || cancelled() || at.is_some_and(|at| Instant::now() >= at) {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, LaunchExpired));
+        }
+        command.spawn()
+    };
+    #[cfg(target_os = "macos")]
+    let (child, passed) = spawn_macos_session(command, spawn)?;
+    #[cfg(not(target_os = "macos"))]
+    let (child, passed) = spawn_named(command, true, false, spawn)?;
+    Ok((child, passed, pending))
+}
+
+#[cfg(target_os = "macos")]
+fn spawn_macos_session(command: &mut Command, spawn: impl FnOnce(&mut Command) -> io::Result<Child>) -> io::Result<(Child, Passed)> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let ticket = NEXT.fetch_add(1, Ordering::Relaxed);
     let program = command.get_program().to_string_lossy().into_owned();
-    // Admission can wait for a signal or another spawn. Check after that wait and helper
-    // preparation, before there is a child to register, signal, sweep or reap.
-    if expired() || cancelled() || at.is_some_and(|at| Instant::now() >= at) {
-        return Err(io::Error::new(io::ErrorKind::TimedOut, LaunchExpired));
-    }
-    let child = command.spawn()?;
-    let group = child.id() as i32;
-    registry.commands.push(Named {
-        group,
+    let (mut reg, since) = admitted()?;
+    reg.commands.push(Named {
+        group: 0,
         program,
         passing: true,
         since,
-        phase: Phase::Running,
+        phase: Phase::Launching { ticket, pending: [0; 2] },
         leader: false,
         forwarded: 0,
         unconfirmed: None,
     });
-    let passed = Passed { group, seen: PASSED_ON.load(std::sync::atomic::Ordering::SeqCst), forwarded: 0, first: None };
-    drop(registry);
+    drop(reg);
+    #[cfg(test)]
+    stage(Stage::Admitted);
+    let result = spawn(command);
+    let mut reg = registry();
+    let (index, pending) = reg
+        .commands
+        .iter()
+        .enumerate()
+        .find_map(|(index, c)| match c.phase {
+            Phase::Launching { ticket: id, pending } if id == ticket => Some((index, pending)),
+            _ => None,
+        })
+        .expect("live launch reservation");
+    let child = match result {
+        Ok(child) => child,
+        Err(error) => {
+            reg.commands.remove(index);
+            drop(reg);
+            notify_shutdown_waiter();
+            return Err(error);
+        }
+    };
+    let named = &mut reg.commands[index];
+    let group = child.id() as i32;
+    named.group = group;
+    named.phase = Phase::Running;
+    for signal in pending.into_iter().filter(|signal| *signal != 0) {
+        forward_to_waitable(group, false, signal);
+    }
+    let passed = Passed {
+        group,
+        seen: PASSED_ON.load(Ordering::SeqCst),
+        forwarded: named.forwarded,
+        first: (named.forwarded > 0).then(Instant::now),
+    };
+    drop(reg);
+    report_spawn(child.id());
+    Ok((child, passed))
+}
+
+#[cfg(unix)]
+fn forward_to_waitable(group: i32, leader: bool, signal: libc::c_int) {
+    if group > 1 && inspect_waitable_pid(group as u32) == Waitability::Waitable {
+        // SAFETY: the named leader is still waitable. All callers hold REGISTRY
+        // through this check and the signal so it cannot be reaped between them.
+        unsafe { libc::kill(if leader { group } else { -group }, signal) };
+    }
+}
+
+#[cfg(unix)]
+fn report_spawn(pid: u32) {
     #[cfg(test)]
     stage(Stage::Registered);
     if let Some(hook) = ON_SPAWN.with(|h| h.borrow_mut().take()) {
-        hook(child.id());
+        hook(pid);
     }
-    Ok((child, passed, pending))
 }
 
+/// For commands without a macOS session helper, spawn and publish under the same lock.
 #[cfg(unix)]
 fn spawn_named(command: &mut Command, passing: bool, leader: bool, spawn: impl FnOnce(&mut Command) -> io::Result<Child>) -> io::Result<(Child, Passed)> {
     check_sigchld_waitable()?;
@@ -3675,17 +3728,13 @@ fn spawn_named(command: &mut Command, passing: bool, leader: bool, spawn: impl F
     });
     let passed = Passed { group, seen: PASSED_ON.load(std::sync::atomic::Ordering::SeqCst), forwarded: 0, first: None };
     drop(registry);
-    #[cfg(test)]
-    stage(Stage::Registered);
-    if let Some(hook) = ON_SPAWN.with(|h| h.borrow_mut().take()) {
-        hook(child.id());
-    }
+    report_spawn(child.id());
     Ok((child, passed))
 }
 
 /// The registry's lock, with every signal that arrived so far handled, and that arrival
 /// number: one decision, so a signal is either already handled (and one that ends stack did
-/// so) or arrives after it, for the command spawned under this lock. Handling takes the lock,
+/// so) or arrives after it, for the command admitted under this lock. Handling takes the lock,
 /// and [`HANDLED`] moves only under it, so until it is released no report handled meanwhile
 /// can change the decision. Settling waits without the lock, then decides again.
 #[cfg(unix)]
@@ -3863,8 +3912,8 @@ fn retire(child: &mut OwnedChild, cut_short: bool, kill_group: bool) {
 fn forget_settled(registry: &mut Registry) {
     let handled = HANDLED.load(std::sync::atomic::Ordering::SeqCst);
     registry.commands.retain(|c| match c.phase {
-        Phase::Running | Phase::Settling | Phase::Sweeping => true,
         Phase::Reaped { until } => until > handled,
+        _ => true,
     });
 }
 

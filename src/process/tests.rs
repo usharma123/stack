@@ -1089,6 +1089,136 @@ fn a_users_command_that_ends_in_time_leaves_what_moved_to_another_group() {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_helper_descriptors_are_sealed_before_concurrent_exec() {
+    // An unrelated test forking at the instant we check EOF could transiently
+    // hold one of our descriptors until its own exec.
+    passes_alone("macos_helper_descriptor_inheritance");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "run by macos_helper_descriptors_are_sealed_before_concurrent_exec"]
+fn macos_helper_descriptor_inheritance() {
+    use std::os::fd::AsRawFd;
+
+    if std::env::var_os(ALONE).is_none() {
+        return;
+    }
+
+    for fallback in [false, true] {
+        macos_pipe::FORCE_FIFO.with(|flag| flag.set(fallback));
+        let mut unused = Command::new("true");
+        let pipes = own_session(&mut unused, false, None).unwrap();
+        macos_pipe::FORCE_FIFO.with(|flag| flag.set(false));
+        for end in [&pipes._req_r, &pipes.req_w, &pipes.ack_r, &pipes._ack_w] {
+            // SAFETY: query a descriptor owned by this test.
+            let flags = unsafe { libc::fcntl(end.as_raw_fd(), libc::F_GETFD) };
+            assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0, "inheritable control descriptor");
+        }
+        assert!(fd_still_open(pipes.ack_r.as_raw_fd()));
+        // An unrelated exec, deliberately outside Stack's registry. Its success is
+        // a barrier: any descriptor it inherited would now be held until we release it.
+        let mut other = std::thread::spawn(|| Command::new("cat").stdin(Stdio::piped()).spawn().unwrap()).join().unwrap();
+        drop(pipes._ack_w);
+        drop(pipes._req_r);
+        let writer_leaked = fd_still_open(pipes.ack_r.as_raw_fd());
+        let reader_leaked = write_all_fd(pipes.req_w.as_raw_fd(), &[0]);
+        assert!(other.try_wait().unwrap().is_none());
+        drop(other.stdin.take());
+        assert!(other.wait().unwrap().success());
+        assert!(!writer_leaked && !reader_leaked, "fallback={fallback}: writer={writer_leaked} reader={reader_leaked}");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_legacy_control_pipes_run_a_real_helper_and_disarm_old_callbacks() {
+    for fallback in [true, false] {
+        macos_pipe::FORCE_FIFO.with(|flag| flag.set(fallback));
+        let mut command = Command::new("cat");
+        command.stdin(Stdio::piped()).stdout(Stdio::null());
+        // A failed spawn or a refused admission leaves its callbacks on Command.
+        drop(own_session(&mut command, false, None).unwrap());
+        let pending = own_session(&mut command, false, None).unwrap();
+        macos_pipe::FORCE_FIFO.with(|flag| flag.set(false));
+        let mut child = command.spawn().unwrap();
+        let helper = pending.finish(child.id());
+        let pid = helper.pid().expect("a handshake on this attempt's descriptors");
+        assert_eq!(crate::procinfo::session(pid), Some(child.id()));
+        helper.shutdown();
+        assert!(ends_soon(pid), "helper {pid} held open after shutdown");
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_stalled_macos_pre_exec_allows_spawns_and_accounts_for_both_signals() {
+    passes_alone("macos_pre_exec_stall");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "run by a_stalled_macos_pre_exec_allows_spawns_and_accounts_for_both_signals"]
+fn macos_pre_exec_stall() {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+    use std::os::unix::process::CommandExt;
+    use std::sync::atomic::Ordering::SeqCst;
+    if std::env::var_os(ALONE).is_none() {
+        return;
+    }
+    forwarder().unwrap();
+    let mut sentinel = Sentinel::start();
+    let mut arrival = 0;
+    for ignore in [false, true] {
+        let (mut gate, child_gate) = UnixStream::pair().unwrap();
+        gate.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let worker = std::thread::spawn(move || {
+            let mut command = Command::new("sleep");
+            command.arg("30");
+            // SAFETY: only async-signal-safe syscalls after fork. This blocks the
+            // actual spawn until the parent has exercised the in-flight reservation.
+            unsafe {
+                command.pre_exec(move || {
+                    let fd = child_gate.as_raw_fd();
+                    if ignore {
+                        libc::signal(libc::SIGTERM, libc::SIG_IGN);
+                    }
+                    let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+                    if !write_all_raw(fd, b"R") || libc::poll(&mut pfd, 1, 15_000) != 1 || !read_exact_raw(fd, &mut [0]) {
+                        return Err(io::Error::from_raw_os_error(libc::ETIMEDOUT));
+                    }
+                    Ok(())
+                });
+            }
+            capture_redacted(&mut command, Duration::from_secs(5), 1024, None).unwrap()
+        });
+        gate.read_exact(&mut [0]).unwrap();
+        assert!(try_lock_registry().is_some(), "pre_exec held the registry");
+        let other = capture_redacted(&mut Command::new("true"), Duration::from_secs(5), 1024, None).unwrap();
+        assert_eq!(other.exit_code, Some(0));
+        for _ in 0..if ignore { 2 } else { 1 } {
+            arrival += 1;
+            terminate_self(arrival);
+            wait_for("dispatch during pre_exec", || HANDLED.load(SeqCst) == arrival);
+        }
+        gate.write_all(b"G").unwrap();
+        let result = worker.join().unwrap();
+        assert!(!result.timed_out && result.cleanup.confirmed(), "{:?}", result.cleanup);
+        assert_eq!(result.signal, Some(if ignore { libc::SIGKILL } else { libc::SIGTERM }));
+        assert!(registry().commands.is_empty());
+        assert!(sentinel.alive());
+    }
+    let mut missing = Command::new("/nonexistent/stack-missing-test-executable");
+    assert!(capture_redacted(&mut missing, Duration::from_secs(5), 1024, None).is_err());
+    assert!(registry().commands.is_empty(), "failed exec left an admission behind");
+}
+
 /// On macOS, the in-session helper uses the kernel's same-session `setpgid` check before
 /// `kill(0, SIGKILL)`: asking it to target a live process group in another session (as if a
 /// secondary PGID were recycled) is refused by XNU without delivering any signal, while a
@@ -1097,6 +1227,13 @@ fn a_users_command_that_ends_in_time_leaves_what_moved_to_another_group() {
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_session_helper_refuses_other_session_group_and_kills_same_session_group() {
+    for fallback in [false, true] {
+        exercise_session_helper(fallback);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn exercise_session_helper(fallback: bool) {
     let dir = tempfile::tempdir().unwrap();
     let moved_file = dir.path().join("moved");
     let mut bystander = Sentinel::start();
@@ -1108,7 +1245,9 @@ fn macos_session_helper_refuses_other_session_group_and_kills_same_session_group
             exec sleep 60
         "#;
     command.args(["-c", script, "sh"]).arg(&moved_file).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    let pending = own_session(&mut command, false).unwrap();
+    macos_pipe::FORCE_FIFO.with(|flag| flag.set(fallback));
+    let pending = own_session(&mut command, false, None).unwrap();
+    macos_pipe::FORCE_FIFO.with(|flag| flag.set(false));
     let mut child = command.spawn().unwrap();
     let mut helper = pending.finish(child.id());
     let helper_pid = helper.pid().expect("in-session helper started");
@@ -3300,7 +3439,7 @@ fn lost_waitability_skips_numeric_group_and_session_signalling() {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let pending = own_session(&mut command, false).unwrap();
+    let pending = own_session(&mut command, false, None).unwrap();
     let child = command.spawn().unwrap();
     let mut owned = OwnedChild::leading_session(child, pending);
     wait_for("background sleeper pid", || pid_file.exists());
@@ -4445,7 +4584,7 @@ fn linux_sigchld_auto_reap_echild() {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let pending = own_session(&mut command, false).unwrap();
+    let pending = own_session(&mut command, false, None).unwrap();
     let child = command.spawn().unwrap();
     let mut owned = OwnedChild::leading_session(child, pending);
     wait_for("background sleeper pid", || pid_file.exists());
