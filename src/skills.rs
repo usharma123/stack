@@ -840,8 +840,8 @@ fn replace_link(dir: &Path, link: &Path, recorded: &Path, target: &Path) -> std:
     result
 }
 
-/// The `skills` step of `up` and `install` on either runtime: `dir` checked, then `discover`
-/// run (only when `dir` is valid), then sync. Its outcome is never an error.
+/// Validate the destination before discovering skills. `up` and `install` report
+/// sync failures as warnings.
 pub fn sync_discovered(root: &Path, dir: &str, discover: impl FnOnce() -> Discovery) -> SyncReport {
     let dir = match validate_dir(dir) {
         Ok(d) => d,

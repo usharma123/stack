@@ -2673,6 +2673,8 @@ fn up_and_restart_results_carry_one_check_per_service_and_leave_internals_to_the
         assert_eq!(data["checks"][0]["port"], json!(assigned_port(&fixture, "web")));
         assert!(data["steps"].as_array().unwrap().iter().all(|s| s.get("detail").is_none()), "{result}");
         assert!(data.get("reaped").is_none() && data.get("warnings").is_none(), "{result}");
+        assert_eq!(result["project"], json!(fixture.dir.path().join("app").canonicalize().unwrap()));
+        assert!(data["steps"].as_array().unwrap().iter().all(|s| s["step"] != "stop_previous"), "{result}");
         assert!(result.to_string().len() < 800, "{} bytes: {result}", result.to_string().len());
     }
     // The record keeps everything stack itself needs.

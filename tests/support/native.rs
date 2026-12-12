@@ -689,8 +689,7 @@ pub fn json_of(out: &Output) -> Value {
     serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {} {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
 }
 
-/// One `stack mcp` session run by `command` (either runtime), each call made with `dir`: each
-/// call's tool envelope, in order.
+/// Run the calls in one MCP session at `dir` and return their envelopes in order.
 pub fn mcp_session(mut command: Command, dir: &Path, calls: &[(&str, Value)]) -> Vec<Value> {
     let mut input = json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}).to_string();
     input.push('\n');

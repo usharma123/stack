@@ -1035,7 +1035,6 @@ impl Steps {
     /// worst; the returned messages are the result's `warnings`.
     fn skills(&mut self, ctx: &Ctx, report: &Report) -> Vec<String> {
         let Some(dir) = report.skills_dir.as_deref() else { return Vec::new() };
-        // On either runtime: the discovery `inspect` runs, then the same sync.
         let sync = crate::skills::sync_discovered(&ctx.root, dir, || report.discover_skills());
         let mut warnings: Vec<String> = sync
             .warnings
@@ -1243,7 +1242,7 @@ fn compact_steps(steps: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-/// Preserve every observed launch identity before further provider calls can fail.
+/// Save launch identities before the next supervisor request can fail.
 fn record_launch_observations(ctx: &Ctx, statuses: &[DaemonStatus]) -> Result<()> {
     let Some(mut launch) = load(ctx)?.filter(|session| session.launching) else { return Ok(()) };
     let before = launch.clone();
@@ -1363,6 +1362,8 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
     if restart || unrecorded {
         match down_locked(ctx) {
             Err(e) => return Err(steps.fail("stop_previous", e, true)),
+            // A fresh checkout still needs the stray check, but nothing was stopped.
+            Ok(down) if !restart && down.stopped.is_empty() => {}
             // Processes no record accounted for are worth saying; the rest is routine.
             Ok(down) => {
                 let unrecorded: Vec<&Value> = down.stopped.iter().filter(|s| s["unrecorded"] == true).collect();
@@ -5836,7 +5837,7 @@ fn busy(session: &Session, operation: &str) -> StackError {
 }
 
 /// A note when this checkout's running session was started from a configuration other than
-/// `report` (such as an edited `[env]`), for `inspect`. Read-only: no lock, no provider calls.
+/// `report` (such as an edited `[env]`). `inspect` reads the record without taking a lock.
 pub fn stale_session(ctx: &Ctx, report: &Report) -> Option<String> {
     let session = load(ctx).ok()??;
     (!same_config(&session, report)).then(|| {
