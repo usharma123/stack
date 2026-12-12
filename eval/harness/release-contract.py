@@ -25,14 +25,17 @@ with tempfile.TemporaryDirectory(prefix='scontract-',dir='/tmp') as work:
         (out/(name+'.stdout')).write_text(p.stdout)
         (out/(name+'.stderr')).write_text(p.stderr)
         body=json.loads(p.stdout)
-        if not isinstance(body, dict) or p.returncode==0 or body.get('ok') is not False or not isinstance(body.get('error'), dict) or body['error'].get('code')!=code:
+        status = 2 if code == 'usage' else 70
+        if (p.returncode != status or not p.stdout.endswith('\n') or not isinstance(body, dict)
+                or body.get('ok') is not False or body.get('passed') is not False
+                or not isinstance(body.get('error'), dict) or body['error'].get('code') != code):
             raise SystemExit(f'{name}: unexpected result {p.returncode} {p.stdout!r} {p.stderr!r}')
         rows.append({'case':name,'exit_code':p.returncode,'error_code':body['error']['code'],'single_json_object':True})
     check('invalid-subcommand',['not-a-command'],'usage')
     (w/'stack.toml').write_text('[tools]\nnode = "99.0.0"\n')
     check('impossible-version',['compile'],'resolve_failed')
     (w/'stack.toml').write_text('[tools]\ndefinitely-not-a-pkg-zz = "latest"\n')
-    check('unknown-tool',['compile'],'resolve_failed')
+    check('unknown-tool',['compile'],'tool_unsupported')
     for name,value in [('a','one'),('b','two')]:
         (w/name).mkdir()
         (w/name/'bundle.toml').write_text(f'[bundle]\nname = "{name}"\n[env]\nVALUE = "{value}"\n')

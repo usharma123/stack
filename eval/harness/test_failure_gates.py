@@ -58,14 +58,23 @@ class FailureGateTests(unittest.TestCase):
                 code = result.returncode
             if script == 'release-contract.py':
                 name = frame.f_locals['name']
-                expected = frame.f_locals['code']
-                code, body = contract if contract else (2 if name == 'invalid-subcommand' else 1, {'ok': False, 'error': {'code': expected}})
-                stdout = json.dumps(body)
+                status, error = {
+                    'invalid-subcommand': (2, 'usage'),
+                    'impossible-version': (70, 'resolve_failed'),
+                    'unknown-tool': (70, 'tool_unsupported'),
+                    'conflicting-bundles': (70, 'conflict'),
+                }[name]
+                code, body = contract or (status, {'ok': False, 'passed': False, 'error': {'code': error}})
+                stdout = json.dumps(body) + '\n'
             if kwargs.get('text') and isinstance(stdout, bytes):
                 stdout = stdout.decode()
             return subprocess.CompletedProcess(command, code, stdout, '' if kwargs.get('text') else b'')
 
         def output(command, **kwargs):
+            if script == 'stack-lock.py' and '--json' in command:
+                (Path(kwargs['cwd']) / 'stack.lock').touch()
+                pin = {'commit': 'unchanged', 'content_hash': 'unchanged'}
+                return json.dumps({'ok': True, 'passed': True, 'data': {'bundles': [pin]}})
             return 'current\n' if command[0] == 'git' else 'offline\n'
 
         real_run = subprocess.run
@@ -151,10 +160,10 @@ class FailureGateTests(unittest.TestCase):
 
     def test_bad_contract_is_rejected_with_raw_output_under_optimization(self):
         import shutil
-        for result in [(0, {'ok': False, 'error': {'code': 'usage'}}),
-                       (2, {'ok': True, 'error': {'code': 'usage'}}),
-                       (2, {'ok': False, 'error': {'code': 'wrong'}}),
-                       (2, {'ok': 0, 'error': {'code': 'usage'}})]:
+        usage = {'ok': False, 'passed': False, 'error': {'code': 'usage'}}
+        for result in [(0, usage), (70, usage), (2, dict(usage, ok=True)),
+                       (2, dict(usage, passed=True)), (2, dict(usage, error={'code': 'wrong'})),
+                       (2, dict(usage, ok=0))]:
             with self.subTest(result=result):
                 with self.assertRaises(SystemExit):
                     self.execute('release-contract.py', contract=result)
@@ -167,6 +176,14 @@ class FailureGateTests(unittest.TestCase):
         rows = json.loads((self.base / 'contract/summary.json').read_text())
         self.assertEqual(rows[0]['exit_code'], 2)
         self.assertEqual(rows[0]['error_code'], 'usage')
+        self.assertEqual(rows[2]['error_code'], 'tool_unsupported')
+
+    def test_unmoved_tag_cannot_pass_the_update_check_under_optimization(self):
+        results = self.base / 'git-lock'
+        with self.assertRaisesRegex(SystemExit, 'update'):
+            self.execute('stack-lock.py', tool=str(results))
+        self.assertTrue((results / 'updated.json').exists())
+        self.assertFalse((results / 'summary.json').exists())
 
     def test_e2e_and_native_wrong_commit_stop_before_workloads(self):
         self.info['commit'] = 'wrong'

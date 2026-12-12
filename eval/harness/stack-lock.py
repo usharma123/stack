@@ -24,7 +24,8 @@ with tempfile.TemporaryDirectory(prefix="stack-lock-") as temp:
         output = run(app, str(binary), "compile", "--json", *flags)
         (results / (label + ".json")).write_text(output)
         data = json.loads(output)
-        assert data["ok"]
+        if data.get("ok") is not True or data.get("passed") is not True:
+            raise SystemExit(f"{label}: compile failed")
         return data["data"]["bundles"][0]
     run(bundle, "git", "init", "-q")
     run(bundle, "git", "config", "user.email", "benchmark@example.invalid")
@@ -49,9 +50,12 @@ with tempfile.TemporaryDirectory(prefix="stack-lock-") as temp:
         shutil.copy(app / filename, fresh / filename)
     env["STACK_CACHE_DIR"] = str(root / "cache2")
     pinned = compile_to(fresh, "fresh-cache-locked", "--locked")
-    assert pinned["commit"] == first["commit"] and pinned["content_hash"] == first["content_hash"]
+    if pinned["commit"] != first["commit"] or pinned["content_hash"] != first["content_hash"]:
+        raise SystemExit("locked compile changed the original pin in an empty cache")
     updated = compile_to(fresh, "updated", "--update")
-    assert updated["commit"] != first["commit"] and updated["content_hash"] != first["content_hash"]
-    assert updated["moved_from"] == first["commit"]
+    if updated["commit"] == first["commit"] or updated["content_hash"] == first["content_hash"]:
+        raise SystemExit("explicit update did not pick up the moved tag")
+    if updated.get("moved_from") != first["commit"]:
+        raise SystemExit("explicit update did not report the original commit")
     (results / "summary.json").write_text(json.dumps({"ok": True, "fresh_cache_preserved_pin": True, "explicit_update_reported_move": True}, indent=2) + "\n")
     print("Moved tag preserved across fresh cache; explicit update reported new commit.")
