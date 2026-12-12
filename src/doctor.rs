@@ -1,8 +1,10 @@
 //! `stack doctor`: check what Stack relies on before the first `up` fails on it.
 
 use crate::error::{Result, StackError};
-use crate::project::Ctx;
+use crate::project::{Ctx, Report};
+use crate::runtime::{compile::host_key, store};
 use serde::Serialize;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -34,7 +36,8 @@ pub fn run(ctx: &Ctx) -> Result<Vec<Check>> {
             for detail in crate::init::conflicts(root, r) {
                 checks.push(Check { name: "compatibility", ok: false, detail, hint: None, storage: None });
             }
-            let store = crate::runtime::store::Store::open(r.store.clone());
+            let store = store::Store::open(r.store.clone());
+            checks.extend(store_checks(r, &store));
             if let Some(f) = crate::secrets::doctor_native(root, cache, &r.stack, r.native_lock.as_ref(), &r.host, &store) {
                 let hint = (!f.ok).then(|| f.hint.unwrap_or("run `fnox env --json --describe` in the project to see fnox's own message; stack never shows it"));
                 checks.push(Check { name: "fnox", ok: f.ok, detail: f.detail, hint, storage: None });
@@ -62,6 +65,48 @@ pub fn run(ctx: &Ctx) -> Result<Vec<Check>> {
     }
     Err(StackError::new("doctor_failed", format!("{failed} check(s) failed"))
         .details(checks.iter().map(|c| serde_json::to_value(c).expect("check serializes")).collect()))
+}
+
+/// Verify each distinct entry this project uses on the host. Only the fnox tool gets its
+/// own full check before it describes secrets. A service named fnox is still checked here.
+fn store_checks(report: &Report, store: &store::Store) -> Vec<Check> {
+    let Some(lock) = &report.native_lock else { return Vec::new() };
+    let check = |ok, detail, hint| Check { name: "store", ok, detail, hint, storage: None };
+    let tools = lock.tools.iter().filter(|p| p.name != crate::secrets::FNOX);
+    let mut seen = HashSet::new();
+    let mut checks = Vec::new();
+    for pin in tools.chain(&lock.services).filter(|p| !p.is_local()) {
+        let platform = host_key(pin, &report.host);
+        let tool = pin.tool.as_deref().unwrap_or(&pin.name);
+        let version = &pin.resolved;
+        // Preview already rejected an outdated lock. A recorded miss can still pass under
+        // best-effort locking, but this machine cannot install that release.
+        let Some(target) = pin.target(&platform) else {
+            checks.push(check(
+                false,
+                format!("{tool} {version} has no build for this machine ({platform})"),
+                Some("pin a release that builds for this machine and run `stack compile`"),
+            ));
+            continue;
+        };
+        let request = store::request_for(pin, target);
+        if !seen.insert(store::key(&request)) {
+            continue;
+        }
+        checks.push(match store.verify(&request) {
+            Ok(Some(_)) => check(true, format!("{tool} {version} matches its store manifest"), None),
+            Ok(None) => check(true, format!("{tool} {version} is pinned but not installed. Run `stack install` to install it"), None),
+            Err(e) => {
+                let hint = if e.code == "artifact_mismatch" {
+                    Some("inspect the path, move the damaged entry aside and run `stack install`")
+                } else {
+                    e.info().map(|info| info.hint)
+                };
+                check(false, e.message, hint)
+            }
+        });
+    }
+    checks
 }
 
 fn tool(name: &'static str, program: &str, args: &[&str], hint: &'static str) -> Check {

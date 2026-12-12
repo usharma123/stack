@@ -965,6 +965,15 @@ fn snapshot(dir: &Path) -> Vec<(String, u32)> {
 }
 
 #[test]
+fn store_corruption_reports_a_path_that_is_not_utf8() {
+    let path = Path::new(OsStr::from_bytes(b"/data-\xff/store"));
+    for error in [not_a_store_directory(path), not_a_store_file(path), corrupted_at("demo", "1.0.0", path, "missing receipt")] {
+        assert_eq!(error.code, "artifact_mismatch");
+        assert_eq!(error.details[0]["path"], "/data-\u{fffd}/store");
+    }
+}
+
+#[test]
 fn a_link_in_place_of_a_store_directory_is_refused_and_never_followed() {
     // The root is given as the store's directory, with a trailing `/` or `/.` that would make
     // the system resolve a link there before Stack looked at it.

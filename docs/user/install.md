@@ -33,8 +33,9 @@ size and SHA-256 against `stack.lock` before unpacking anything, and seals the u
 read-only before any command can use it. An entry is keyed by everything that shapes it (tool,
 version, platform and the exact artifacts), so two checkouts pinning the same release share one
 entry and different pins never collide. There is no setup step: `stack setup` without
-`--gc-agent` only says so. `stack doctor` checks the machine and, inside a project, that it
-compiles, that the detected tool and service requirements match, and that a pinned fnox is installed intact.
+`--gc-agent` only says so. Inside a project, [`stack doctor`](commands.md#doctor-and-setup)
+checks the machine, the project configuration and detected requirements. It verifies installed
+tools and presets against their manifests and reports any that still need `stack install`.
 
 ### Platforms for services
 
