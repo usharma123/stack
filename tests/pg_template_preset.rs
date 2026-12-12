@@ -17,6 +17,10 @@
 //!   their extents with the template (`reflink`) or not (`copy`), as `FIEMAP` reports them.
 //! - `STACK_PGTEMPLATE_DIR` puts the templates and data directories on the filesystem under test.
 //! - `STACK_TEST_BINARY` runs a packaged binary in place of this build's.
+//! - `STACK_TEST_RUNTIME=native` runs each `stack __preset` as the native runtime's supervisor
+//!   starts it: told to record a fresh data directory's version in `.stack-daemon-version`
+//!   (`marker=stack`) and to run the preset's programs from the release's own `bin` and nowhere
+//!   else (`bin=<dir>`).
 //!
 //! Each clone must be its own cluster: a system identifier unlike the template's and the other
 //! clone's, which the running server reports, and data written in one never seen in another.
@@ -90,6 +94,35 @@ fn psql_mismatch(bin: &Path, version: &str) -> Option<String> {
         .then(|| format!("{} --version reported {:?} ({}), not {version}", psql.display(), text.trim(), out.status))
 }
 
+// TEMPORARY: the switch goes at the 0.2.0 cutover, when the native runtime is the only one.
+/// Whether this run is the native runtime's (`STACK_TEST_RUNTIME=native`, see the module
+/// documentation); unset, the default path's.
+fn native() -> bool {
+    match std::env::var("STACK_TEST_RUNTIME").as_deref() {
+        Err(_) | Ok("") => false,
+        Ok("native") => true,
+        Ok(other) => panic!("STACK_TEST_RUNTIME={other} is not a runtime; use `native` or leave it unset"),
+    }
+}
+
+/// What the native runtime's supervisor appends to a preset's arguments for a release whose
+/// programs are in `bin` (`stack::supervisor::preset_argv_marked`); nothing on the default path.
+fn runtime_args(bin: &Path) -> Vec<String> {
+    if !native() {
+        return Vec::new();
+    }
+    vec![stack::supervisor::MARKER_ARG.to_string(), format!("{}{}", stack::supervisor::BIN_ARG, bin.display())]
+}
+
+/// The file a fresh data directory records its version in: Stack's own on the native runtime.
+fn marker_file() -> &'static str {
+    if native() {
+        ".stack-daemon-version"
+    } else {
+        ".mise-daemon-version"
+    }
+}
+
 fn stack_bin() -> PathBuf {
     std::env::var_os("STACK_TEST_BINARY").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_stack")))
 }
@@ -100,6 +133,7 @@ fn run_preset(bin: &Path, version: &str, data: &Path, templates: &Path, log: &Pa
     let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let mut child = Command::new(stack_bin())
         .args(["__preset", "postgres", data.to_str().unwrap(), &port.to_string(), version, &format!("templates={}", templates.display())])
+        .args(runtime_args(bin))
         .env_clear()
         .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
         .env("LC_ALL", "C.UTF-8")
@@ -375,7 +409,7 @@ fn the_preset_clones_a_template_and_falls_back_to_initdb_when_it_cannot() {
         assert!(log.contains("running initdb for this data directory: cannot create"), "{version}: {log}");
         assert!(cloned(&log).is_none(), "{version}: {log}");
         for d in ["a", "b", "c"] {
-            assert_eq!(std::fs::read_to_string(tmp.path().join(d).join("postgres/.mise-daemon-version")).unwrap(), format!("postgres:{}", version.split('.').next().unwrap()));
+            assert_eq!(std::fs::read_to_string(tmp.path().join(d).join("postgres").join(marker_file())).unwrap(), format!("postgres:{}", version.split('.').next().unwrap()));
         }
     }
 }
@@ -415,6 +449,7 @@ fn warm_command(bin: &Path, data: &Path, templates: &Path) -> Command {
     let mut command = Command::new(stack_bin());
     command
         .args(["__preset", "postgres", data.to_str().unwrap(), "5432", "-", &format!("templates={}", templates.display())])
+        .args(runtime_args(bin))
         .current_dir(data.with_file_name("cwd"))
         .env_clear()
         .env("PATH", format!("{}:/usr/bin:/bin", bin.display()));

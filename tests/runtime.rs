@@ -42,31 +42,31 @@ fn sentinel(log: &Path) -> String {
 /// Why a test does not run on the native runtime yet: one of a fixed few.
 #[derive(Clone, Copy)]
 enum NotNative {
-    /// It starts a service preset (`postgres`, `redis`, `nats`), which the native runtime
-    /// cannot install yet.
-    Preset,
-    /// It installs tools in ways the loopback download fixture here does not stand in for yet
-    /// (a stalled or refused install, a required-artifact policy over other platforms).
-    Download,
     /// It tests only the external tool (or its supervisor, its lock or its version checks):
     /// deleted with it.
     ExternalTool,
     /// It checks Stack's own behaviour through the fakes' files (a planted Pitchfork session
     /// record, the provider's generated configuration): to be rewritten against Stack's own
-    /// state, not deleted.
+    /// state, not deleted. With the record naming Stack's own (dead) supervisor instead (what
+    /// [`Fixture::start_web`] plants natively), native `gc` decides differently from what these
+    /// assert of a Pitchfork record, and some of those decisions are open questions (reported
+    /// with the batch), so each needs its own native expectation rather than this one.
     Rewrite,
     /// What it checks of the default path is checked natively by `tests/native_runtime.rs`.
     Covered,
+    /// Its native arm is written, but fails on a native behaviour that needs a change in `src/`:
+    /// a cold install's download does not end at the command's `--timeout` (the store's
+    /// download timeout is a fixed 30 minutes, `runtime::store::DOWNLOAD_TIMEOUT`).
+    NeedsSrc,
 }
 
 impl NotNative {
     fn reason(self) -> &'static str {
         match self {
-            NotNative::Preset => "needs a service preset",
-            NotNative::Download => "needs a download fixture this file lacks",
             NotNative::ExternalTool => "tests only the external tool (to be deleted)",
             NotNative::Rewrite => "checks Stack through the fakes' files (to be rewritten)",
             NotNative::Covered => "covered by tests/native_runtime.rs",
+            NotNative::NeedsSrc => "a native cold download does not end at the run's timeout (needs a src change)",
         }
     }
 }
@@ -475,10 +475,11 @@ fn untracked(dir: &Path, under: &str) -> Vec<String> {
 
 #[test]
 fn generated_files_are_ignored_by_each_checkouts_own_gitignore_and_user_files_are_not() {
-    if skip_native(NotNative::Rewrite) {
-        return;
-    }
-    let fixture = Fixture::with_bundle("[bundle]\nname='test'\n[tools]\njq='1.7.1'\n");
+    // On the native runtime Stack generates nothing under `.config/mise` (no provider config,
+    // no rendered lock), so what it ignores there is the default path's alone: natively a mise
+    // config there stays the user's, and `.stack/` is what is ignored. (jq is left out natively:
+    // no tool is needed to generate these files, and a catalog tool would need a pin.)
+    let fixture = if native() { Fixture::new() } else { Fixture::with_bundle("[bundle]\nname='test'\n[tools]\njq='1.7.1'\n") };
     let top = fixture.dir.path();
     git(top, &["init", "-q"]);
     let exclude = top.join(".git/info/exclude");
@@ -488,16 +489,21 @@ fn generated_files_are_ignored_by_each_checkouts_own_gitignore_and_user_files_ar
     let mine = "# mine\n*.log\n";
     fs::write(&exclude, format!("{mine}\n# stack: generated files of /elsewhere/app\n/app/.claude/skills/mine/\n/app/.config/mise/config.toml\n# stack: end of /elsewhere/app\n")).unwrap();
     // Files of the user's own beside stack's: a mise config and a hand-written skill.
+    fs::create_dir_all(top.join("app/.config/mise")).unwrap();
     fs::write(top.join("app/.config/mise/config.toml"), "[tools]\n").unwrap();
     fs::create_dir_all(top.join("app/.claude/skills/mine")).unwrap();
     fs::write(top.join("app/.claude/skills/mine/SKILL.md"), "mine\n").unwrap();
     fs::write(top.join("app/stack.toml"), "[[use]]\nbundle='path:../bundle'\n[skills]\ndir='.claude/skills'\n").unwrap();
     fixture.ok(&["up"]);
-    // What mise writes beside them when a lock is rendered (this fake locks nothing).
-    fs::write(top.join("app/.config/mise/mise.lock"), "").unwrap();
-    fs::create_dir_all(top.join("app/.config/mise/locks")).unwrap();
-    fs::write(top.join("app/.config/mise/locks/x"), "").unwrap();
-    assert!(top.join("app/.config/mise/conf.d/stack.toml").exists() && top.join("app/.stack").exists());
+    if native() {
+        assert!(top.join("app/.stack/.gitignore").is_file() && !top.join("app/.config/mise/conf.d").exists());
+    } else {
+        // What mise writes beside them when a lock is rendered (this fake locks nothing).
+        fs::write(top.join("app/.config/mise/mise.lock"), "").unwrap();
+        fs::create_dir_all(top.join("app/.config/mise/locks")).unwrap();
+        fs::write(top.join("app/.config/mise/locks/x"), "").unwrap();
+        assert!(top.join("app/.config/mise/conf.d/stack.toml").exists() && top.join("app/.stack").exists());
+    }
     assert_eq!(
         untracked(top, "app/"),
         ["app/.claude/skills/mine/SKILL.md", "app/.config/mise/config.toml", "app/stack.lock", "app/stack.toml"],
@@ -505,8 +511,12 @@ fn generated_files_are_ignored_by_each_checkouts_own_gitignore_and_user_files_ar
     // The shared exclude holds the user's lines only: the old block, and what it hid, are gone.
     assert_eq!(fs::read_to_string(&exclude).unwrap(), mine);
     assert!(!top.join(".git/info/exclude.lock").exists());
-    let ignore = fs::read_to_string(top.join("app/.config/mise/.gitignore")).unwrap();
-    assert!(ignore.starts_with("# Generated by stack") && ignore.contains("\n/.gitignore\n/conf.d/stack.toml\n/mise.lock\n/locks/\n"), "{ignore}");
+    if native() {
+        assert!(!top.join("app/.config/mise/.gitignore").exists(), "nothing of Stack's is there to ignore");
+    } else {
+        let ignore = fs::read_to_string(top.join("app/.config/mise/.gitignore")).unwrap();
+        assert!(ignore.starts_with("# Generated by stack") && ignore.contains("\n/.gitignore\n/conf.d/stack.toml\n/mise.lock\n/locks/\n"), "{ignore}");
+    }
 
     // A worktree of the same repository: its own ignore files; the shared exclude is untouched.
     git(top, &["add", "bundle", "app/stack.toml", "app/stack.lock"]);
@@ -515,9 +525,26 @@ fn generated_files_are_ignored_by_each_checkouts_own_gitignore_and_user_files_ar
     git(top, &["worktree", "add", "-q", wt.to_str().unwrap()]);
     let out = fixture.command_at(&wt.join("app"), &["compile"]).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert!(wt.join("app/.config/mise/conf.d/stack.toml").exists() && wt.join("app/.config/mise/.gitignore").exists());
+    if !native() {
+        assert!(wt.join("app/.config/mise/conf.d/stack.toml").exists() && wt.join("app/.config/mise/.gitignore").exists());
+    }
     assert_eq!(untracked(&wt, "app/"), Vec::<String>::new());
     assert_eq!(fs::read_to_string(&exclude).unwrap(), mine);
+    if native() {
+        // A `.gitignore` of the user's in `.stack/` is never changed. (The warning about what one
+        // leaves unignored is checked natively for a skills directory, `tests/skills.rs`.)
+        fs::write(top.join("app/.stack/.gitignore"), "# mine\n/session.json\n").unwrap();
+        fixture.ok(&["--json", "compile"]);
+        assert_eq!(fs::read_to_string(top.join("app/.stack/.gitignore")).unwrap(), "# mine\n/session.json\n");
+        // Outside a repository nothing is written anywhere.
+        fs::remove_dir_all(top.join(".git")).unwrap();
+        fs::remove_dir_all(wt.join("app/.stack")).ok();
+        let out = fixture.command_at(&wt.join("app"), &["compile"]).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(!top.join(".git").exists() && !wt.join("app/.stack/.gitignore").exists());
+        fixture.ok(&["down"]);
+        return;
+    }
 
     // A .gitignore of the user's is never changed: stack warns about what it leaves unignored.
     fs::write(top.join("app/.config/mise/.gitignore"), "# mine\n/conf.d/stack.toml\n").unwrap();
@@ -1378,11 +1405,9 @@ fn printed(stdout: &str) -> std::collections::BTreeMap<String, String> {
 
 #[test]
 fn unverified_endpoints_keep_an_unresolvable_host_for_every_host_form() {
-    if skip_native(NotNative::Preset) {
-        return;
-    }
-    let fixture = Fixture::with_bundle(
+    let fixture = Fixture::with_pins(
         "[bundle]\nname='test'\n[services.postgres]\npreset='postgres'\n[services.redis]\npreset='redis'\n",
+        &[postgres_pin("postgres"), valkey_pin("redis")],
     );
     fixture.ok(&["install"]);
     // The caller's own values must not leak through either, whether poisoned or removed.
@@ -1782,24 +1807,25 @@ fn non_unicode_caller_variables_are_inherited_raw_or_withheld_without_crashing()
     );
     assert_eq!(results[0]["structuredContent"]["data"]["exit_code"], 0);
     assert_eq!(dumped(&fixture)["UNRELATED_RAW"], unrelated, "MCP exec");
-    if skip_native(NotNative::Preset) {
-        return;
-    }
 
     // An unverified service: relevant values are poisoned or removed even when not Unicode,
     // and unrelated ones still pass through untouched.
-    let fixture =
-        Fixture::with_bundle("[bundle]\nname='test'\n[services.postgres]\npreset='postgres'\n");
+    let fixture = Fixture::with_pins("[bundle]\nname='test'\n[services.postgres]\npreset='postgres'\n", &[postgres_pin("postgres")]);
     fixture.ok(&["install"]);
+    // The URL withheld is the one commands would get: on the default path the caller's (this
+    // fake provider renders none), on the native runtime the one Stack renders for the preset,
+    // which wins over the caller's as a provider's would.
+    let withheld_url = if native() {
+        format!("postgresql://postgres@{UNVERIFIED}:{}/", assigned_port(&fixture, "postgres"))
+    } else {
+        format!("postgresql://u@{UNVERIFIED}:5432/")
+    };
     let check_withheld = |context: &str| {
         let seen = dumped(&fixture);
         assert_eq!(seen["UNRELATED_RAW"], unrelated, "{context}");
         let url = String::from_utf8(seen["DATABASE_URL"].clone())
             .unwrap_or_else(|_| panic!("{context}: raw DATABASE_URL passed through"));
-        assert!(
-            url.starts_with("postgresql://u@unverified.stack.invalid:5432/"),
-            "{context}: {url}"
-        );
+        assert!(url.starts_with(&withheld_url), "{context}: {url}");
         assert_eq!(seen["PGHOST"], UNVERIFIED.as_bytes(), "{context}");
         assert_eq!(seen["PGHOSTADDR"], UNVERIFIED.as_bytes(), "{context}");
         assert!(!seen.contains_key("PGPASSWORD"), "{context}");
@@ -1903,9 +1929,6 @@ const UNVERIFIED: &str = "unverified.stack.invalid";
 
 #[test]
 fn libpq_never_reaches_a_listener_through_a_withheld_postgres_endpoint() {
-    if skip_native(NotNative::Preset) {
-        return;
-    }
     let Some(psql) = std::env::split_paths(&std::env::var_os("PATH").unwrap())
         .map(|d| d.join("psql"))
         .find(|p| p.is_file())
@@ -1915,8 +1938,10 @@ fn libpq_never_reaches_a_listener_through_a_withheld_postgres_endpoint() {
         eprintln!("skipping: psql is not on PATH");
         return;
     };
-    let fixture =
-        Fixture::with_bundle("[bundle]\nname='test'\n[services.postgres]\npreset='postgres'\n");
+    // On the native runtime the release's own `psql` comes first on a command's PATH. The
+    // stand-in's is not libpq, so the release is served without it and the machine's `psql`
+    // (libpq, as the published release's is) is the one asked.
+    let fixture = Fixture::with_pins("[bundle]\nname='test'\n[services.postgres]\npreset='postgres'\n", &[postgres_release_pin("postgres", "17.12", "latest", &["bin/psql"])]);
     let listeners = Listeners::start();
     fixture.ok(&["install"]);
     let (port, dir) = (
@@ -4192,6 +4217,18 @@ impl Fixture {
         let mut session: Value = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
         self.ok(&["down"]);
         let service = Detached::spawn();
+        if native() {
+            // On the native runtime: as Stack's own supervisor left it when it died. The record
+            // names that supervisor, as `up` wrote it, and the detached process as the service;
+            // the supervisor's state says the service runs.
+            session["services"]["web"]["pid"] = json!(service.0);
+            for path in [index, self.dir.path().join("app/.stack/session.json")] {
+                fs::write(path, session.to_string()).unwrap();
+            }
+            self.supervisor_tracks(service.0, port);
+            let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+            return Running { service, port, listener: Some(listener) };
+        }
         session["provider"] = json!({ "pitchfork": self.dir.path().join("bin/pitchfork"), "state_dir": self.dir.path().join("pfs") });
         session["services"]["web"]["pid"] = json!(service.0);
         session["services"]["web"]["provider_id"] = json!(WEB_ID);
@@ -4202,8 +4239,17 @@ impl Fixture {
         Running { service, port, listener: Some(listener) }
     }
 
-    /// What the supervisor says it tracks under the recorded id, and what `stop` kills.
+    /// What the supervisor says it tracks under the recorded id, and what `stop` kills. On the
+    /// native runtime, Stack's own supervisor's state: `web` running as `pid` on `port`, its
+    /// supervisor gone.
     fn supervisor_tracks(&self, pid: u32, port: u16) {
+        if native() {
+            let started = stack::procinfo::process(pid).unwrap().started;
+            let state = json!({ "supervisor": null, "applied": 1, "services": { "web": { "status": "running", "process": { "pid": pid, "started": started, "boot": stack::procinfo::boot_id() }, "port": port, "stop_signal": 15 } } });
+            fs::create_dir_all(self.supervisor_dir()).unwrap();
+            fs::write(self.supervisor_dir().join("state.json"), state.to_string()).unwrap();
+            return;
+        }
         fs::write(
             self.dir.path().join("pf-status.json"),
             json!({ "id": WEB_ID, "status": "running", "pid": pid, "active_port": port }).to_string(),
@@ -4258,13 +4304,23 @@ impl Fixture {
 
     /// Make the bundle's `web` a Postgres preset served by the stand-ins of
     /// `support/servers.rs` (installed in `bin/`), and compile again; its port is kept.
+    /// On the native runtime the server is PostgreSQL 17.12's release, packed from the same
+    /// stand-ins, served and pinned (see [`postgres_release_pin`]); Stack renders its
+    /// `DATABASE_URL` itself.
     fn postgres_web(&self) -> u16 {
-        servers::install(&self.dir.path().join("bin"));
+        if native() {
+            lock_tools(self, &[postgres_release_pin("web", "17.12", "17", &[])]);
+        } else {
+            servers::install(&self.dir.path().join("bin"));
+        }
         let path = self.dir.path().join("bundle/bundle.toml");
         let bundle = fs::read_to_string(&path).unwrap();
         fs::write(&path, bundle.replace("[services.web]\nrun='true'", "[services.web]\npreset='postgres'\nversion='17'")).unwrap();
         self.ok(&["compile"]);
         let port = assigned_port(self, "web");
+        if native() {
+            return port;
+        }
         // What mise renders from the generated configuration's `[env]` (the fake answers from
         // `env.json`).
         self.set_env(&[("DATABASE_URL", format!("postgresql://postgres@127.0.0.1:{port}/postgres"))]);
@@ -4281,6 +4337,21 @@ impl Fixture {
         fs::write(data.join(".mise-daemon-version"), "postgres:17").unwrap();
         let app = self.dir.path().join("app").canonicalize().unwrap();
         fs::write(state.join("state.json"), json!({ "root": app }).to_string()).unwrap();
+        data
+    }
+
+    /// `web`'s data directory as an earlier Stack left it for this checkout before markers
+    /// existed, initialised for Postgres 17: on the default path where mise's preset kept it
+    /// ([`Fixture::legacy_data`]); on the native runtime, which never writes the old provider's
+    /// state directory (and refuses data there, see `tests/native_presets.rs`), where Stack
+    /// keeps it, its version marker Stack's own (`.stack-daemon-version`).
+    fn earlier_data(&self) -> std::path::PathBuf {
+        if !native() {
+            return self.legacy_data("0123");
+        }
+        let data = stack::supervisor::new_data_dir(&self.dir.path().join("state"), &self.dir.path().join("app").canonicalize().unwrap(), "web");
+        fs::create_dir_all(&data).unwrap();
+        fs::write(data.join(".stack-daemon-version"), "postgres:17").unwrap();
         data
     }
 
@@ -4648,9 +4719,6 @@ fn an_active_command_protects_a_deleted_projects_services_until_it_finishes() {
 
 #[test]
 fn watch_mode_reclaims_an_expired_lease_without_another_up_but_not_a_renewed_one() {
-    if skip_native(NotNative::Rewrite) {
-        return;
-    }
     let fixture = Fixture::with_bundle(WEB);
     let running = fixture.start_web(&["--ttl", "2s"]);
     // Renewed throughout: the watcher must not reclaim it.
@@ -4862,7 +4930,7 @@ fn gc_releases_a_removed_checkouts_ports_and_removes_its_data_only_when_asked_an
     let fixture = Fixture::with_bundle(WEB);
     let dir = fixture.dir.path();
     let app = dir.join("app");
-    let (port, data) = if native() { plain_web_with_data(&fixture) } else { (fixture.postgres_web(), fixture.legacy_data("0123")) };
+    let (port, data) = (fixture.postgres_web(), fixture.earlier_data());
     fs::write(data.join("rows"), "seeded").unwrap();
     let token = stack::checkout::token(&app).unwrap();
     fixture.ok(&["up"]);
@@ -5532,13 +5600,11 @@ fn a_signal_to_the_mcp_server_during_setup_cancels_the_start_and_ends_the_server
 
 #[test]
 fn data_a_previous_checkout_at_this_path_left_is_moved_aside_and_this_checkouts_is_kept() {
-    if skip_native(NotNative::Preset) {
-        return;
-    }
     let fixture = Fixture::with_bundle(WEB);
     fixture.postgres_web();
-    // Data mise's preset kept for this path before markers existed is found and adopted.
-    let data = fixture.legacy_data("0123");
+    // Data kept for this path before markers existed is found and adopted.
+    let data = fixture.earlier_data();
+    let marker_file = if native() { ".stack-daemon-version" } else { ".mise-daemon-version" };
     let marker = data.with_file_name("web.stack-checkout");
     let token = stack::checkout::token(&fixture.dir.path().join("app")).unwrap();
     let aside = || fs::read_dir(data.parent().unwrap()).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with("web.replaced-")).collect::<Vec<_>>();
@@ -5567,7 +5633,7 @@ fn data_a_previous_checkout_at_this_path_left_is_moved_aside_and_this_checkouts_
     assert!(moved_dir.join("legacy").exists(), "kept, not deleted");
     assert!(!data.join("legacy").exists(), "this checkout starts empty");
     assert!(fs::read_to_string(fixture.dir.path().join("initdb.log")).unwrap().contains("-U postgres --auth=trust"), "a new cluster");
-    assert_eq!(fs::read_to_string(data.join(".mise-daemon-version")).unwrap(), "postgres:17");
+    assert_eq!(fs::read_to_string(data.join(marker_file)).unwrap(), "postgres:17");
     let owner: Value = serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
     assert_eq!(owner["checkout"], token.as_str());
     fixture.ok(&["down"]);
@@ -6541,6 +6607,34 @@ fn nats_pin(service: &str, version: &str) -> sandbox::Tool {
     servers::install_nats(dir.path());
     let script = fs::read_to_string(dir.path().join("nats-server")).unwrap();
     sandbox::Tool::service(service, "nats-server", version, sandbox::Payload::tar_gz("nats-server", &script)).requested(version)
+}
+
+/// Where `usharma123/stack-binaries` publishes the preset servers' releases.
+const STACK_BINARIES: &str = "https://github.com/usharma123/stack-binaries/releases/download";
+
+/// PostgreSQL 17.12, the release `postgres` preset service `service` runs on the native runtime
+/// when it names no version: the stand-ins of `support/servers.rs` packed as `stack-binaries`
+/// publishes it, for [`Fixture::with_pins`].
+fn postgres_pin(service: &str) -> sandbox::Tool {
+    postgres_release_pin(service, "17.12", "latest", &[])
+}
+
+/// PostgreSQL `version` as `postgres` preset service `service` requests it (`requested`), its
+/// release without the files at `missing` (see [`postgres_pin`]).
+fn postgres_release_pin(service: &str, version: &str, requested: &str, missing: &[&str]) -> sandbox::Tool {
+    let platform = sandbox::platform();
+    let payload = sandbox::Payload { format: sandbox::Format::TarGz, bytes: servers::postgres_archive_without(version, &platform, python::python(), missing), bin: vec!["bin".into()], name: None };
+    let url = format!("{STACK_BINARIES}/postgres-{version}/postgresql-{version}-{platform}.tar.gz");
+    sandbox::Tool::service(service, "postgres", version, payload).requested(requested).published(&url, 1)
+}
+
+/// Valkey 8.1.12, the release `redis` preset service `service` runs on the native runtime (see
+/// [`postgres_pin`]).
+fn valkey_pin(service: &str) -> sandbox::Tool {
+    let platform = sandbox::platform();
+    let payload = sandbox::Payload { format: sandbox::Format::TarGz, bytes: servers::valkey_archive("8.1.12", &platform, python::python()), bin: vec!["bin".into()], name: None };
+    let url = format!("{STACK_BINARIES}/valkey-8.1.12/valkey-8.1.12-{platform}.tar.gz");
+    sandbox::Tool::service(service, "valkey", "8.1.12", payload).published(&url, 1)
 }
 
 /// fnox 1.39.0 (the fake) as a verified artifact.
@@ -7536,6 +7630,109 @@ fn mismatched_jq(extra: &str) -> (Fixture, sandbox::Tool) {
     (fixture, locked)
 }
 
+/// jq 1.7.1 as a loopback artifact that prints `jq-1.7.1`.
+fn served_jq() -> sandbox::Tool {
+    sandbox::Tool::artifact("jq", "1.7.1", sandbox::Payload::tar_gz("jq", "#!/bin/sh\necho jq-1.7.1\n"))
+}
+
+/// On the native runtime, a bundle of [`served_jq`] and `rest`, served and pinned in a version
+/// 4 lock and compiled; nothing is installed yet.
+fn served_jq_fixture(rest: &str) -> Fixture {
+    let jq = served_jq();
+    Fixture::with_pins(&format!("[bundle]\nname='test'\n[tools]\n{}{rest}", jq.declaration()), &[jq])
+}
+
+/// [`lock_of`] artifact `tools`, each built for `platform` alone instead of this machine: a lock
+/// made on another machine.
+fn lock_for(tools: &[sandbox::Tool], platform: &str) -> String {
+    let here = sandbox::platform();
+    lock_of(tools)
+        .lines()
+        .map(|line| {
+            if line.starts_with("platforms = [") {
+                format!("platforms = [\"{platform}\"]")
+            } else if line.trim_start().starts_with("url = \"https://fixture.invalid/") && !line.contains('{') {
+                // The URL its template gives for that platform (Go's names, as the fixture's).
+                let (os, arch) = platform.split_once('-').unwrap();
+                let os = if os == "macos" { "darwin" } else { os };
+                let arch = if arch.starts_with("x64") { "amd64" } else { "arm64" };
+                let (head, tail) = line.rsplit_once('-').unwrap();
+                let (head, _) = head.rsplit_once('-').unwrap();
+                let suffix = tail.split_once('.').map_or(String::new(), |(_, s)| format!(".{s}"));
+                format!("{head}-{os}-{arch}{suffix}")
+            } else {
+                line.replace(&format!("platform = \"{here}\""), &format!("platform = \"{platform}\""))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n"
+}
+
+/// Compile kept `jq` (its row in a compile report) checked for `platform`. On the default
+/// path the report says so (`artifacts.<platform>.state`); a native report names no coverage,
+/// so stack.lock is read instead: its jq row builds for `platform`, with a checksum.
+fn assert_pinned_for(fixture: &Fixture, jq: &Value, platform: &str) {
+    if !native() {
+        assert_eq!(jq["artifacts"][platform]["state"], "verified", "{jq}");
+        return;
+    }
+    assert_eq!(jq["resolved"], "1.7.1", "{jq}");
+    let lock: toml::Table = fs::read_to_string(fixture.dir.path().join("app/stack.lock")).unwrap().parse().unwrap();
+    let row = lock["tool"].as_array().unwrap().iter().find(|t| t["name"].as_str() == Some("jq")).unwrap();
+    let target = row["target"].as_array().unwrap().iter().find(|t| t["platform"].as_str() == Some(platform)).unwrap_or_else(|| panic!("no {platform} target: {row}"));
+    assert_eq!(target["artifact"][0]["sha256"].as_str(), Some(served_jq().payload.sha256().as_str()), "{row}");
+}
+
+/// A loopback server that accepts every connection and answers nothing until the client goes:
+/// a download that stalls.
+struct Stall {
+    port: u16,
+    accepted: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    open: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Stall {
+    fn start() -> Stall {
+        use std::io::Read;
+        use std::sync::atomic::Ordering;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (accepted, open) = (std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)), std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+        let (a, o) = (accepted.clone(), open.clone());
+        thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                a.fetch_add(1, Ordering::SeqCst);
+                o.fetch_add(1, Ordering::SeqCst);
+                let o = o.clone();
+                thread::spawn(move || {
+                    let mut buf = [0u8; 1024];
+                    while matches!(stream.read(&mut buf), Ok(n) if n > 0) {}
+                    o.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+        Stall { port, accepted, open }
+    }
+
+    fn origin(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    fn accepted(&self) -> usize {
+        self.accepted.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Whether every connection was closed by its client within two seconds.
+    fn all_closed(&self) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while self.open.load(std::sync::atomic::Ordering::SeqCst) > 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        self.open.load(std::sync::atomic::Ordering::SeqCst) == 0
+    }
+}
+
 fn artifact_fixture(extra: &str) -> (Fixture, String) {
     let fixture = Fixture::with_bundle(TOOLS_BUNDLE);
     let platform = stack::artifacts::current_platform();
@@ -7829,7 +8026,23 @@ fn a_tasks_failed_ref_install_says_to_run_the_task_again() {
 
 #[test]
 fn a_tasks_missing_pins_install_before_it_runs_and_a_warm_run_installs_nothing() {
-    if skip_native(NotNative::Download) {
+    if native() {
+        // The pin is downloaded into the store from stack.lock before the task starts; a warm
+        // run downloads nothing. (How mise was asked, split by coverage, is the default path's.)
+        let fixture = served_jq_fixture("[tasks.q]\nrun='jq --version'\n");
+        assert_eq!(fixture.served(), 0, "compile keeps the pin");
+        let data = json_result(&fixture.command(&["--json", "run", "q"]).output().unwrap())["data"].clone();
+        assert_eq!((data["exit_code"].clone(), data["stdout"].clone()), (json!(0), json!("jq-1.7.1\n")), "{data}");
+        assert_eq!(fixture.served(), 1, "one download, before the task ran");
+        assert!(fixture.dir.path().join("data/store/jq/1.7.1").is_dir());
+        for route in ["cli", "mcp"] {
+            let data = match route {
+                "cli" => json_result(&fixture.command(&["--json", "run", "q"]).output().unwrap())["data"].clone(),
+                _ => fixture.mcp(&[("stack_run", json!({ "task": "q" }))], &[])[0]["structuredContent"]["data"].clone(),
+            };
+            assert_eq!(data["exit_code"], 0, "{route}: {data}");
+            assert_eq!(fixture.served(), 1, "{route}: a warm run downloads nothing");
+        }
         return;
     }
     let (fixture, _) = artifact_fixture("[tasks.q]\nrun='jq --version'\n");
@@ -7862,7 +8075,26 @@ fn a_tasks_missing_pins_install_before_it_runs_and_a_warm_run_installs_nothing()
 
 #[test]
 fn a_cold_tasks_install_loads_the_projects_configuration_and_the_task_gets_the_planned_env() {
-    if skip_native(NotNative::Download) {
+    if native() {
+        // Cold on each route (an empty store): the pin is installed from the project's own
+        // stack.lock, and the task gets the project's `[env]` (literal text natively; mise's
+        // templates are the default path's).
+        let fixture = served_jq_fixture("[tasks.q]\nrun='echo \"$TASK_ENV\"'\n");
+        let dir = fixture.dir.path();
+        for route in ["cli", "mcp", "terminal"] {
+            let data = dir.join(format!("data-{route}"));
+            fixture.set_data(data.clone());
+            fixture.set_env(&[("TASK_ENV", "from-project".into())]);
+            let before = fixture.served();
+            let stdout = match route {
+                "cli" => json_result(&fixture.command(&["--json", "run", "q"]).output().unwrap())["data"]["stdout"].as_str().unwrap().to_string(),
+                "mcp" => fixture.mcp(&[("stack_run", json!({ "task": "q" }))], &[])[0]["structuredContent"]["data"]["stdout"].as_str().unwrap().to_string(),
+                _ => String::from_utf8(fixture.command(&["run", "q"]).output().unwrap().stdout).unwrap(),
+            };
+            assert_eq!(stdout, "from-project\n", "{route}");
+            assert_eq!(fixture.served(), before + 1, "{route}: installed before the task ran");
+            assert!(data.join("store/jq/1.7.1").is_dir(), "{route}");
+        }
         return;
     }
     let (fixture, _) = artifact_fixture("[env]\nTASK_ENV='{{ \"from-project\" }}'\n[tasks.q]\nrun='echo \"$TASK_ENV\"'\n");
@@ -7928,7 +8160,58 @@ fn a_task_whose_pins_mise_refuses_fails_with_stacks_remedy_before_it_runs() {
 
 #[test]
 fn a_stalled_cold_install_is_cut_short_by_the_runs_timeout_and_the_next_call_runs() {
-    if skip_native(NotNative::Download) {
+    if skip_native(NotNative::NeedsSrc) {
+        return;
+    }
+    if native() {
+        // The download stalls (a loopback server that answers nothing); the run's timeout cuts
+        // the install short, the connection is dropped, and the next call (from the server
+        // that answers) installs and runs.
+        let fixture = served_jq_fixture("[tasks.q]\nrun='touch \"$REVIEW_FIXTURE/q-ran\"; jq --version'\n");
+        let dir = fixture.dir.path();
+        let stall = Stall::start();
+        let stalled = |args: &[&str]| {
+            let mut command = fixture.command(args);
+            command.env("STACK_TEST_ARTIFACT_ORIGIN", stall.origin());
+            command
+        };
+        let ran = || dir.join("q-ran").exists();
+        for route in ["cli", "terminal", "mcp"] {
+            // Cold: an empty store.
+            fixture.set_data(dir.join(format!("data-{route}")));
+            let _ = fs::remove_file(dir.join("q-ran"));
+            let asked = stall.accepted();
+            let start = Instant::now();
+            let error = match route {
+                "cli" => {
+                    let out = output_within(&mut stalled(&["--json", "run", "--timeout", "1s", "q"]), None, dir, route, Duration::from_secs(20));
+                    assert_eq!(out.status.code(), Some(124), "{route}: {}", String::from_utf8_lossy(&out.stdout));
+                    json_result(&out)["error"].clone()
+                }
+                "terminal" => {
+                    let out = output_within(&mut stalled(&["run", "--timeout", "1s", "q"]), None, dir, route, Duration::from_secs(20));
+                    assert_eq!(out.status.code(), Some(124), "{route}: {}", String::from_utf8_lossy(&out.stderr));
+                    assert!(String::from_utf8_lossy(&out.stderr).contains("timed_out"), "{route}");
+                    json!({ "code": "timed_out", "details": [{ "cause": {} }] })
+                }
+                _ => {
+                    // The same server answers the next call once the stalled one gave up.
+                    let results = fixture.mcp_with(stalled(&["mcp"]), &[("stack_run", json!({ "task": "q", "timeout_secs": 1 })), ("stack_status", json!({}))]);
+                    assert_eq!(results[1]["structuredContent"]["ok"], true, "{route}: {}", results[1]);
+                    results[0]["structuredContent"]["error"].clone()
+                }
+            };
+            assert!(start.elapsed() < Duration::from_secs(8), "{route}: took {:?}", start.elapsed());
+            assert_eq!(error["code"], "timed_out", "{route}: {error}");
+            assert!(error["details"][0].get("cause").is_some(), "{route}: what was cut short: {error}");
+            assert!(stall.accepted() > asked, "{route}: the download was asked for");
+            assert!(stall.all_closed(), "{route}: the stalled download is dropped");
+            assert!(!ran(), "{route}: the task never started");
+            // Nothing is held: a call that can download installs and runs.
+            let data = json_result(&fixture.command(&["--json", "run", "--timeout", "30s", "q"]).output().unwrap())["data"].clone();
+            assert_eq!(data["exit_code"], 0, "{route}: {data}");
+            assert!(ran(), "{route}");
+        }
         return;
     }
     let (fixture, _) = artifact_fixture("[tasks.q]\nrun='touch \"$REVIEW_FIXTURE/q-ran\"; jq --version'\n");
@@ -8062,17 +8345,24 @@ fn snapshot(fixture: &Fixture) -> std::collections::BTreeMap<String, Option<Vec<
 
 #[test]
 fn every_locked_operation_refuses_an_unlisted_platform_under_required_and_ordinary_compile_does_not() {
-    if skip_native(NotNative::Download) {
-        return;
-    }
-    let fixture = Fixture::with_bundle("[bundle]\nname='test'\n[tools]\njq='1.7.1'\n[tasks.lint]\nrun='true'\n");
     let other = if stack::artifacts::current_platform() == "linux-x64" { "linux-arm64" } else { "linux-x64" };
-    fs::write(fixture.dir.path().join("mise-lock.toml"), tool_lock(other).split("[[tools.rust]]").next().unwrap()).unwrap();
+    let fixture = if native() {
+        // Native compile resolves a new release over the network, which no test reaches: the
+        // lock is made as on another machine, jq a loopback artifact built for `other` alone.
+        let jq = served_jq();
+        let fixture = Fixture::with_pins(&format!("[bundle]\nname='test'\n[tools]\n{}[tasks.lint]\nrun='true'\n", jq.declaration()), std::slice::from_ref(&jq));
+        fs::write(fixture.dir.path().join("app/stack.lock"), lock_for(&[jq], other)).unwrap();
+        fixture
+    } else {
+        let fixture = Fixture::with_bundle("[bundle]\nname='test'\n[tools]\njq='1.7.1'\n[tasks.lint]\nrun='true'\n");
+        fs::write(fixture.dir.path().join("mise-lock.toml"), tool_lock(other).split("[[tools.rust]]").next().unwrap()).unwrap();
+        fixture
+    };
     fs::write(fixture.dir.path().join("app/stack.toml"), format!("[[use]]\nbundle='path:../bundle'\n[lock]\nplatforms=['{other}']\nartifacts='required'\n")).unwrap();
     // Locking for another platform is ordinary compile's job, from any machine.
     let compiled = json_result(&fixture.ok(&["compile", "--json"]));
     let jq = compiled["data"]["versions"].as_array().unwrap().iter().find(|v| v["name"] == "jq").unwrap().clone();
-    assert_eq!(jq["artifacts"][other]["state"], "verified", "{jq}");
+    assert_pinned_for(&fixture, &jq, other);
 
     let before = snapshot(&fixture);
     let calls = mise_log(&fixture).len();
@@ -8114,6 +8404,7 @@ fn every_locked_operation_refuses_an_unlisted_platform_under_required_and_ordina
     assert!(!fixture.dir.path().join("app/ran").exists(), "the command never ran");
     let log = &mise_log(&fixture)[calls..];
     assert!(log.is_empty(), "no provider call before the refusal:\n{log}");
+    assert_eq!(fixture.served(), 0, "nothing was downloaded");
     assert_eq!(snapshot(&fixture), before, "nothing was written");
 }
 
@@ -8122,16 +8413,20 @@ fn every_locked_operation_refuses_an_unlisted_platform_under_required_and_ordina
 /// and leaves stack.lock as it was.
 #[test]
 fn every_locked_operation_runs_under_required_on_a_listed_platform_with_every_pin_checked() {
-    if skip_native(NotNative::Download) {
-        return;
-    }
-    let fixture = Fixture::with_bundle("[bundle]\nname='test'\n[tools]\njq='1.7.1'\n[tasks.lint]\nrun='true'\n");
     let platform = stack::artifacts::current_platform();
-    fs::write(fixture.dir.path().join("mise-lock.toml"), tool_lock(&platform).split("[[tools.rust]]").next().unwrap()).unwrap();
+    let fixture = if native() {
+        // jq a loopback artifact pinned for this machine.
+        let jq = served_jq();
+        Fixture::with_pins(&format!("[bundle]\nname='test'\n[tools]\n{}[tasks.lint]\nrun='true'\n", jq.declaration()), &[jq])
+    } else {
+        let fixture = Fixture::with_bundle("[bundle]\nname='test'\n[tools]\njq='1.7.1'\n[tasks.lint]\nrun='true'\n");
+        fs::write(fixture.dir.path().join("mise-lock.toml"), tool_lock(&platform).split("[[tools.rust]]").next().unwrap()).unwrap();
+        fixture
+    };
     fs::write(fixture.dir.path().join("app/stack.toml"), "[[use]]\nbundle='path:../bundle'\n[lock]\nplatforms=['current']\nartifacts='required'\n").unwrap();
     let compiled = json_result(&fixture.ok(&["compile", "--json"]));
     let jq = compiled["data"]["versions"].as_array().unwrap().iter().find(|v| v["name"] == "jq").unwrap().clone();
-    assert_eq!(jq["artifacts"][platform.as_str()]["state"], "verified", "{jq}");
+    assert_pinned_for(&fixture, &jq, &platform);
     let lock = fs::read(fixture.dir.path().join("app/stack.lock")).unwrap();
 
     let calls = mise_log(&fixture).len();
@@ -8165,8 +8460,14 @@ fn every_locked_operation_runs_under_required_on_a_listed_platform_with_every_pi
         assert_ne!(result["isError"], true, "{i}: {result}");
     }
     assert!(fixture.dir.path().join("app/ran").exists(), "the MCP command ran");
-    let log = &mise_log(&fixture)[calls..];
-    assert!(log.lines().any(|l| l.trim() == "install --locked --yes --quiet jq"), "mise installs with the lock:\n{log}");
+    if native() {
+        // Installed once, from the lock, into the store.
+        assert_eq!(fixture.served(), 1);
+        assert!(fixture.dir.path().join("data/store/jq/1.7.1").is_dir());
+    } else {
+        let log = &mise_log(&fixture)[calls..];
+        assert!(log.lines().any(|l| l.trim() == "install --locked --yes --quiet jq"), "mise installs with the lock:\n{log}");
+    }
     assert_eq!(fs::read(fixture.dir.path().join("app/stack.lock")).unwrap(), lock, "no locked operation rewrites stack.lock");
 }
 
@@ -8245,31 +8546,11 @@ fn a_mise_too_old_for_the_lock_stops_install_before_rendering_and_doctor_says_so
 
 // ---- machine-wide commands -------------------------------------------------------------------
 
-/// `web`, a Postgres preset, started by Stack's supervisor with the data directory mise's preset
-/// kept for this checkout (see `legacy_data`), holding `bytes` bytes; `up` records it (marker,
-/// machine data record).
-/// On the native runtime, which has no preset whose `up` records a data directory yet: make
-/// the bundle's `web` a listening plain service, and record a data directory for it as `up`
-/// records a preset's (Stack's own location, its marker naming the checkout, the ledger entry
-/// naming Stack's supervisor). Its port and the empty directory.
-fn plain_web_with_data(fixture: &Fixture) -> (u16, std::path::PathBuf) {
-    let port = assigned_port(fixture, "web");
-    supervise_listener(fixture, port);
-    let state = fixture.dir.path().join("state");
-    let app = fixture.dir.path().join("app").canonicalize().unwrap();
-    let token = stack::checkout::token(&app).unwrap();
-    let dir = stack::supervisor::new_data_dir(&state, &app, "web");
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.with_file_name("web.stack-checkout"), json!({ "checkout": token }).to_string()).unwrap();
-    let (location, identity) = stack::datadirs::locate(&dir);
-    let supervisor = stack::datadirs::Supervisor { pitchfork: None, state_dir: state.join("supervisors").join(stack::state::project_key(&app)), id: "web".into() };
-    let entry = stack::datadirs::Entry { project: app.clone(), service: "web".into(), dir: dir.clone(), checkout: token, supervisor: Some(supervisor), location, identity, project_at: stack::checkout::Recorded::of(&app) };
-    stack::datadirs::record(&state, entry).unwrap();
-    (port, dir)
-}
-
+/// `web`, a Postgres preset, started by Stack's supervisor with the data directory an earlier
+/// Stack kept for this checkout (see [`Fixture::earlier_data`]), holding `bytes` bytes; `up`
+/// records it (marker, machine data record).
 fn up_with_data(fixture: &Fixture, up_args: &[&str], bytes: usize) -> (u16, std::path::PathBuf) {
-    let (port, data) = if native() { plain_web_with_data(fixture) } else { (fixture.postgres_web(), fixture.legacy_data("0123")) };
+    let (port, data) = (fixture.postgres_web(), fixture.earlier_data());
     fs::write(data.join("rows"), vec![b'x'; bytes]).unwrap();
     fixture.ok(&[&["up"], up_args].concat());
     (port, data)
@@ -8933,9 +9214,6 @@ impl Fixture {
 /// with no launch record left to say so.
 #[test]
 fn a_snapshot_is_never_restored_under_a_server_a_dead_supervisor_left_running() {
-    if skip_native(NotNative::Preset) {
-        return;
-    }
     let fixture = Fixture::with_bundle(WEB);
     let (_port, data) = up_with_data(&fixture, &[], 64);
     fs::write(data.join("rows"), "before").unwrap();
@@ -8968,11 +9246,11 @@ fn a_snapshot_is_never_restored_under_a_server_a_dead_supervisor_left_running() 
 /// PATH offers first. (A stack has one Postgres service: a second is `invalid_service`.)
 #[test]
 fn each_preset_service_runs_its_own_pinned_release() {
-    if skip_native(NotNative::Preset) {
-        return;
-    }
     for (pinned, other) in [("18.1", "17.6"), ("17.6", "17.11")] {
-        let fixture = Fixture::with_bundle(&format!("[bundle]\nname='test'\n[services.pg]\npreset='postgres'\nversion='{pinned}'\n"));
+        let bundle = format!("[bundle]\nname='test'\n[services.pg]\npreset='postgres'\nversion='{pinned}'\n");
+        // On the native runtime the pinned release is served and locked; the other is only on
+        // the caller's PATH, first.
+        let fixture = Fixture::with_pins(&bundle, &[postgres_release_pin("pg", pinned, pinned, &[])]);
         let bin = fixture.dir.path().join("bin");
         servers::install(&bin);
         let (dp, dother) = (servers::postgres_release(fixture.dir.path(), &bin, pinned), servers::postgres_release(fixture.dir.path(), &bin, other));
@@ -8980,7 +9258,11 @@ fn each_preset_service_runs_its_own_pinned_release() {
         fs::write(fixture.dir.path().join("env.json"), json!({ "PATH": path }).to_string()).unwrap();
         // Which release started is the question, not whether this fixture's environment
         // lets it verify.
-        let _ = fixture.command(&["up", "--timeout", "10s"]).output().unwrap();
+        let mut up = fixture.command(&["up", "--timeout", "10s"]);
+        if native() {
+            up.env("PATH", &path);
+        }
+        let _ = up.output().unwrap();
         let port = assigned_port(&fixture, "pg");
         let ran = fs::read_to_string(fixture.dir.path().join(format!("postgres-{port}.version"))).unwrap_or_default();
         assert_eq!(ran.trim(), pinned, "ran {other}, which PATH lists first");

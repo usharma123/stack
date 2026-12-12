@@ -1,7 +1,8 @@
 #![cfg(unix)]
 //! Labels, `ps` selections and the fleet forms of `status`, `logs` and `down`, across two
-//! worktrees of one repository running a listening service under Stack's own supervisor (with
-//! the fake mise in tests/fakes).
+//! worktrees of one repository running a listening service under Stack's own supervisor, on
+//! both runtimes (with the fake mise in tests/fakes, and on Stack's own runtime in a native
+//! sandbox).
 
 use serde_json::{json, Value};
 use std::fs;
@@ -10,43 +11,65 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use tempfile::TempDir;
 
+#[path = "support/native.rs"]
+mod native;
 #[path = "support/python.rs"]
 mod python;
+
+use native::{Runtime, Sandbox};
 
 const FAKE_MISE: &str = include_str!("fakes/mise.sh");
 
 /// A service that listens on its port, says so, and waits.
 const LISTEN: &str = r#"exec "$REVIEW_PYTHON" -c 'import os,socket,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", int(os.environ["PORT"]))); s.listen(); print("web listening", flush=True); time.sleep(600)'"#;
 
+/// The repository, its worktrees and the bundle under one directory: on the default path a
+/// temporary directory holding the fake provider and the files it answers from, natively a
+/// [`Sandbox`].
 struct Fixture {
-    dir: TempDir,
+    _dir: Option<TempDir>,
+    sandbox: Option<Sandbox>,
+    root: PathBuf,
 }
 
 impl Fixture {
     /// `repo` (branch main) and its worktree `wt` (branch feature), each a checkout of the
     /// bundle's one service, compiled; `extra`, a third worktree with a stack.toml that nothing
     /// was ever run in.
-    fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+    fn new(runtime: Runtime) -> Self {
+        let (dir, sandbox, root) = match runtime {
+            Runtime::Default => {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path().to_path_buf();
+                (Some(dir), None, root)
+            }
+            Runtime::Native => {
+                let sandbox = Sandbox::new();
+                let root = sandbox.work().to_path_buf();
+                (None, Some(sandbox), root)
+            }
+        };
         for name in ["bin", "bundle", "repo"] {
-            fs::create_dir_all(dir.path().join(name)).unwrap();
+            fs::create_dir_all(root.join(name)).unwrap();
         }
-        fs::write(dir.path().join("bundle/bundle.toml"), format!("[bundle]\nname='test'\n[services.web]\nrun='''{LISTEN}'''\n")).unwrap();
-        fs::write(dir.path().join("daemons.json"), "[]").unwrap();
-        let path = format!("{}:{}", dir.path().join("bin").display(), std::env::var("PATH").unwrap());
-        fs::write(dir.path().join("env.json"), json!({ "PATH": path }).to_string()).unwrap();
-        let mise = dir.path().join("bin/mise");
-        fs::write(&mise, FAKE_MISE).unwrap();
-        fs::set_permissions(mise, fs::Permissions::from_mode(0o755)).unwrap();
-        let fixture = Self { dir };
+        fs::write(root.join("bundle/bundle.toml"), format!("[bundle]\nname='test'\n[services.web]\nrun='''{LISTEN}'''\n")).unwrap();
+        if sandbox.is_none() {
+            fs::write(root.join("daemons.json"), "[]").unwrap();
+            let path = format!("{}:{}", root.join("bin").display(), std::env::var("PATH").unwrap());
+            fs::write(root.join("env.json"), json!({ "PATH": path }).to_string()).unwrap();
+            let mise = root.join("bin/mise");
+            fs::write(&mise, FAKE_MISE).unwrap();
+            fs::set_permissions(mise, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let fixture = Self { _dir: dir, sandbox, root };
         let repo = fixture.path("repo");
         git(&repo, &["init", "-q"]);
         fs::write(repo.join("stack.toml"), "[[use]]\nbundle='path:../bundle'\n").unwrap();
         fs::write(repo.join(".gitignore"), ".stack/\nstack.lock\n").unwrap();
         git(&repo, &["add", "."]);
         git(&repo, &["commit", "-q", "-m", "stack"]);
-        git(&repo, &["worktree", "add", "-q", "-b", "feature", fixture.dir.path().join("wt").to_str().unwrap()]);
-        git(&repo, &["worktree", "add", "-q", "-b", "extra", fixture.dir.path().join("extra").to_str().unwrap()]);
+        git(&repo, &["worktree", "add", "-q", "-b", "feature", fixture.root.join("wt").to_str().unwrap()]);
+        git(&repo, &["worktree", "add", "-q", "-b", "extra", fixture.root.join("extra").to_str().unwrap()]);
         for checkout in ["repo", "wt"] {
             fixture.ok(&["-C", fixture.path(checkout).to_str().unwrap(), "compile"]);
         }
@@ -54,20 +77,31 @@ impl Fixture {
     }
 
     fn path(&self, name: &str) -> PathBuf {
-        self.dir.path().join(name).canonicalize().unwrap()
+        self.root.join(name).canonicalize().unwrap()
     }
 
     fn command(&self, args: &[&str]) -> Command {
+        if let Some(sandbox) = &self.sandbox {
+            let mut command = sandbox.command_of(env!("CARGO_BIN_EXE_stack"), args);
+            // Git, and `lsof` (which names a port's listener, in /usr/sbin on macOS), as a
+            // caller's PATH has them.
+            command
+                .current_dir(self.path("repo"))
+                .env("PATH", format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", sandbox.bin().display()))
+                .env("REVIEW_PYTHON", python::python())
+                .stdin(Stdio::null());
+            return command;
+        }
         let mut command = Command::new(env!("CARGO_BIN_EXE_stack"));
         command
             .current_dir(self.path("repo"))
             .args(args)
-            .env("PATH", format!("{}:{}", self.dir.path().join("bin").display(), std::env::var("PATH").unwrap()))
-            .env("REVIEW_FIXTURE", self.dir.path())
+            .env("PATH", format!("{}:{}", self.root.join("bin").display(), std::env::var("PATH").unwrap()))
+            .env("REVIEW_FIXTURE", &self.root)
             .env("REVIEW_PYTHON", python::python())
-            .env("STACK_STATE_DIR", self.dir.path().join("state"))
-            .env("STACK_CACHE_DIR", self.dir.path().join("cache"))
-            .env("PITCHFORK_STATE_DIR", self.dir.path().join("pfs"))
+            .env("STACK_STATE_DIR", self.root.join("state"))
+            .env("STACK_CACHE_DIR", self.root.join("cache"))
+            .env("PITCHFORK_STATE_DIR", self.root.join("pfs"))
             .stdin(Stdio::null());
         command
     }
@@ -111,10 +145,14 @@ impl Fixture {
 }
 
 impl Drop for Fixture {
-    /// Nothing a test started outlives it, whatever it asserted.
+    /// Nothing a test started outlives it, whatever it asserted; natively, no provider ran and
+    /// nothing of the default path's was written.
     fn drop(&mut self) {
         for checkout in ["repo", "wt"] {
-            let _ = self.command(&["-C", self.dir.path().join(checkout).to_str().unwrap(), "down"]).output();
+            let _ = self.command(&["-C", self.root.join(checkout).to_str().unwrap(), "down"]).output();
+        }
+        if let Some(sandbox) = self.sandbox.as_ref().filter(|_| !std::thread::panicking()) {
+            sandbox.assert_untouched();
         }
     }
 }
@@ -147,9 +185,13 @@ fn row<'a>(report: &'a Value, path: &Path) -> &'a Value {
     report["checkouts"].as_array().unwrap().iter().find(|c| Path::new(c["path"].as_str().unwrap()) == path).unwrap_or_else(|| panic!("{path:?} in {report}"))
 }
 
-#[test]
-fn labels_are_checked_recorded_merged_and_kept_by_up() {
-    let fixture = Fixture::new();
+both_runtimes! {
+    labels_are_checked_recorded_merged_and_kept_by_up,
+    ps_status_logs_and_down_act_on_a_projects_worktrees_or_a_label,
+}
+
+fn labels_are_checked_recorded_merged_and_kept_by_up(runtime: Runtime) {
+    let fixture = Fixture::new(runtime);
     let repo = fixture.path("repo");
     let repo_dir = repo.to_str().unwrap();
 
@@ -188,9 +230,8 @@ fn labels_are_checked_recorded_merged_and_kept_by_up() {
     assert!(up["session"].get("labels").is_none(), "{up}");
 }
 
-#[test]
-fn ps_status_logs_and_down_act_on_a_projects_worktrees_or_a_label() {
-    let fixture = Fixture::new();
+fn ps_status_logs_and_down_act_on_a_projects_worktrees_or_a_label(runtime: Runtime) {
+    let fixture = Fixture::new(runtime);
     let (repo, wt, extra) = (fixture.path("repo"), fixture.path("wt"), fixture.path("extra"));
     let (repo_dir, wt_dir) = (repo.to_str().unwrap(), wt.to_str().unwrap());
     fixture.ok(&["-C", repo_dir, "up", "--label", "agent=claude", "--label", "task=api"]);

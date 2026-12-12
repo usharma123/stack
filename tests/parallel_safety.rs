@@ -1,6 +1,7 @@
 #![cfg(unix)]
 //! Parallel safety and leases: GC that never waits on another checkout, `gc --dry-run`, the
-//! structured lease, and fewer round-trips, against the fake mise of tests/fakes.
+//! structured lease, and fewer round-trips, on both runtimes: against the fake mise of
+//! tests/fakes, and on Stack's own runtime in a native sandbox.
 
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -12,8 +13,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
+#[path = "support/native.rs"]
+mod native;
 #[path = "support/python.rs"]
 mod python;
+
+use native::{Payload, Runtime, Sandbox, Tool};
 
 const FAKE_MISE: &str = include_str!("fakes/mise.sh");
 
@@ -64,34 +69,95 @@ case "$1" in
 esac
 "#;
 
+/// jq 1.8.2 on the native runtime: served from loopback and pinned in the lock.
+fn jq() -> Tool {
+    Tool::catalog("jq", "1.8.2", Payload::tar_gz("jq", "#!/bin/sh\n"))
+}
+
+/// `bundle/` and `app/` under one directory: on the default path a temporary directory holding
+/// the fake provider, the fake Pitchfork and the files they answer from; natively a [`Sandbox`],
+/// with the fake Pitchfork only where a legacy session names it (see [`Fixture::pitchfork`]).
 struct Fixture {
-    dir: TempDir,
+    _dir: Option<TempDir>,
+    sandbox: Option<Sandbox>,
+    root: PathBuf,
 }
 
 impl Fixture {
-    fn new() -> Self {
-        Self::with_bundle("[bundle]\nname='test'\n")
+    fn new(runtime: Runtime) -> Self {
+        Self::with_bundle(runtime, "[bundle]\nname='test'\n")
     }
 
-    fn with_bundle(bundle: &str) -> Self {
-        let dir = tempfile::tempdir().unwrap();
+    fn with_bundle(runtime: Runtime, bundle: &str) -> Self {
+        Self::with_tools(runtime, bundle, Vec::new())
+    }
+
+    /// [`Fixture::with_bundle`]; natively with `tools` served and pinned in stack.lock before the
+    /// first compile, so it reaches no network.
+    fn with_tools(runtime: Runtime, bundle: &str, tools: Vec<Tool>) -> Self {
+        let (dir, sandbox, root) = match runtime {
+            Runtime::Default => {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path().to_path_buf();
+                (Some(dir), None, root)
+            }
+            Runtime::Native => {
+                let sandbox = Sandbox::serving(tools);
+                let root = sandbox.work().to_path_buf();
+                (None, Some(sandbox), root)
+            }
+        };
         for name in ["bin", "bundle", "app"] {
-            fs::create_dir(dir.path().join(name)).unwrap();
+            fs::create_dir_all(root.join(name)).unwrap();
         }
-        fs::write(dir.path().join("bundle/bundle.toml"), bundle).unwrap();
-        fs::write(dir.path().join("app/stack.toml"), "[[use]]\nbundle='path:../bundle'\n").unwrap();
-        fs::write(dir.path().join("daemons.json"), "[]").unwrap();
-        let path = format!("{}:{}", dir.path().join("bin").display(), std::env::var("PATH").unwrap());
-        fs::write(dir.path().join("env.json"), json!({ "PATH": path }).to_string()).unwrap();
-        write_exe(&dir.path().join("bin/mise"), FAKE_MISE);
-        write_exe(&dir.path().join("bin/pitchfork"), PITCHFORK);
-        let fixture = Self { dir };
+        fs::write(root.join("bundle/bundle.toml"), bundle).unwrap();
+        let lock = if sandbox.is_some() { native::lock_table() } else { String::new() };
+        fs::write(root.join("app/stack.toml"), format!("{lock}[[use]]\nbundle='path:../bundle'\n")).unwrap();
+        match &sandbox {
+            Some(sandbox) => {
+                if !sandbox.tools().is_empty() {
+                    sandbox.write_lock(&root.join("app"));
+                }
+                write_exe(&root.join("fake-pitchfork/pitchfork"), PITCHFORK);
+            }
+            None => {
+                fs::write(root.join("daemons.json"), "[]").unwrap();
+                let path = format!("{}:{}", root.join("bin").display(), std::env::var("PATH").unwrap());
+                fs::write(root.join("env.json"), json!({ "PATH": path }).to_string()).unwrap();
+                write_exe(&root.join("bin/mise"), FAKE_MISE);
+                write_exe(&root.join("bin/pitchfork"), PITCHFORK);
+            }
+        }
+        let fixture = Self { _dir: dir, sandbox, root };
         fixture.ok(&["compile"]);
         fixture
     }
 
+    fn native(&self) -> bool {
+        self.sandbox.is_some()
+    }
+
     fn path(&self, rel: &str) -> PathBuf {
-        self.dir.path().join(rel)
+        self.root.join(rel)
+    }
+
+    /// The fake Pitchfork a legacy session names: on the default path the one on PATH; natively
+    /// outside `bin`, where the failing sentinel stands for any Pitchfork Stack would look up.
+    fn pitchfork(&self) -> PathBuf {
+        if self.native() {
+            self.path("fake-pitchfork/pitchfork")
+        } else {
+            self.path("bin/pitchfork")
+        }
+    }
+
+    /// What the provider was asked: the fake's log; natively what the failing sentinels logged
+    /// (nothing, unless a provider ran).
+    fn provider_calls(&self) -> String {
+        match &self.sandbox {
+            Some(sandbox) => sandbox.sentinel_log(),
+            None => fs::read_to_string(self.path("mise.log")).unwrap_or_default(),
+        }
     }
 
     /// Another checkout using the same bundle, compiled.
@@ -108,12 +174,19 @@ impl Fixture {
     }
 
     fn command_at(&self, dir: &Path, args: &[&str]) -> Command {
+        if let Some(sandbox) = &self.sandbox {
+            let mut command = sandbox.command_at(dir, args);
+            // `lsof`, which names a port's listener, is in /usr/sbin on macOS: a caller's PATH
+            // has it, as the default path's (this process's) does.
+            command.env("PATH", format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", sandbox.bin().display())).env("REVIEW_PYTHON", python::python());
+            return command;
+        }
         let mut command = Command::new(env!("CARGO_BIN_EXE_stack"));
         command
             .args(["-C", dir.to_str().unwrap()])
             .args(args)
             .env("PATH", format!("{}:{}", self.path("bin").display(), std::env::var("PATH").unwrap()))
-            .env("REVIEW_FIXTURE", self.dir.path())
+            .env("REVIEW_FIXTURE", &self.root)
             .env("REVIEW_PYTHON", python::python())
             .env("STACK_STATE_DIR", self.path("state"))
             .env("STACK_CACHE_DIR", self.path("cache"))
@@ -175,12 +248,32 @@ impl Fixture {
     fn gc(&self, extra: &[&str]) -> (bool, Value) {
         let mut args = vec!["gc", "--json"];
         args.extend_from_slice(extra);
-        let out = self.command_at(self.dir.path(), &args).output().unwrap();
+        let out = self.command_at(&self.root, &args).output().unwrap();
         (out.status.success(), serde_json::from_slice(&out.stdout).unwrap_or(Value::Null))
+    }
+
+    /// The sessions a `gc --json` result reclaimed: natively `data` is `{"reclaimed": [...],
+    /// "store": {...}}`, the store pass beside the sessions; on the default path the list itself.
+    fn reclaimed(&self, result: &Value) -> Value {
+        if !self.native() {
+            return result["data"].clone();
+        }
+        assert!(result["data"]["store"].is_object(), "{result}");
+        result["data"]["reclaimed"].clone()
+    }
+}
+
+impl Drop for Fixture {
+    /// Natively, no provider ran and nothing of the default path's was written.
+    fn drop(&mut self) {
+        if let Some(sandbox) = self.sandbox.as_ref().filter(|_| !thread::panicking()) {
+            sandbox.assert_untouched();
+        }
     }
 }
 
 fn write_exe(path: &Path, script: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, script).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
@@ -193,11 +286,29 @@ fn gc_step(up: &Value) -> Value {
     up["data"]["steps"].as_array().unwrap().iter().find(|s| s["step"] == "gc").cloned().unwrap()
 }
 
+both_runtimes! {
+    up_skips_another_checkouts_busy_expired_session_instead_of_waiting_for_it,
+    a_gc_problem_is_a_warning_of_up_never_its_failure,
+    standalone_gc_never_locks_a_session_that_is_not_a_candidate,
+    gc_dry_run_reports_what_would_be_reclaimed_and_changes_nothing,
+    stop_orphans_stops_a_deleted_checkouts_service_only_when_every_recorded_fact_matches,
+    stop_orphans_never_stops_a_service_whose_supervisor_reports_another_pid,
+    status_renews_a_lease_and_status_and_up_report_it_structured,
+    renew_sets_the_ttl_and_a_session_without_a_lease_says_how_to_give_it_one,
+    owner_pid_can_name_the_nearest_ancestor_by_command_name,
+    exec_up_starts_the_stack_only_when_needed_and_keeps_the_lease,
+    exec_up_and_run_up_never_start_a_session_that_lives_forever,
+    exec_install_installs_missing_pins_instead_of_failing,
+    up_reassign_ports_moves_a_port_another_program_holds_and_leaves_the_program_alone,
+    a_repeated_up_skips_the_install_only_while_every_pin_is_installed,
+    commands_in_one_checkout_plan_side_by_side_and_every_one_is_recorded_then_released,
+    a_command_waits_while_a_lifecycle_command_holds_the_project_and_plans_beside_others,
+}
+
 // ---- gc inside up ------------------------------------------------------------------------
 
-#[test]
-fn up_skips_another_checkouts_busy_expired_session_instead_of_waiting_for_it() {
-    let fixture = Fixture::new();
+fn up_skips_another_checkouts_busy_expired_session_instead_of_waiting_for_it(runtime: Runtime) {
+    let fixture = Fixture::new(runtime);
     let other = fixture.add_project("other");
     fixture.ok_at(&other, &["up", "--ttl", "1s"]);
     thread::sleep(Duration::from_millis(2100));
@@ -222,9 +333,8 @@ fn up_skips_another_checkouts_busy_expired_session_instead_of_waiting_for_it() {
     assert_eq!(fixture.index_files().len(), 1);
 }
 
-#[test]
-fn a_gc_problem_is_a_warning_of_up_never_its_failure() {
-    let fixture = Fixture::new();
+fn a_gc_problem_is_a_warning_of_up_never_its_failure(runtime: Runtime) {
+    let fixture = Fixture::new(runtime);
     fs::create_dir_all(fixture.path("state/sessions")).unwrap();
     fs::write(fixture.path("state/sessions/broken.json"), "not json").unwrap();
 
@@ -240,28 +350,26 @@ fn a_gc_problem_is_a_warning_of_up_never_its_failure() {
     assert_eq!(result["error"]["details"][0]["reason"], "session record unreadable", "{result}");
 }
 
-#[test]
-fn standalone_gc_never_locks_a_session_that_is_not_a_candidate() {
-    let fixture = Fixture::new();
+fn standalone_gc_never_locks_a_session_that_is_not_a_candidate(runtime: Runtime) {
+    let fixture = Fixture::new(runtime);
     let other = fixture.add_project("other");
     fixture.ok_at(&other, &["up"]);
     let held = stack::state::project_lock(&fixture.path("state"), &other.canonicalize().unwrap()).unwrap();
-    let mut child = fixture.command_at(fixture.dir.path(), &["gc", "--json"]).stdout(Stdio::piped()).spawn().unwrap();
+    let mut child = fixture.command_at(&fixture.root, &["gc", "--json"]).stdout(Stdio::piped()).spawn().unwrap();
     let deadline = Instant::now() + Duration::from_secs(15);
     while child.try_wait().unwrap().is_none() {
         assert!(Instant::now() < deadline, "gc waited for the lock of a session it had no reason to reclaim");
         thread::sleep(Duration::from_millis(20));
     }
     let out = child.wait_with_output().unwrap();
-    assert_eq!(json_result(&out)["data"], json!([]));
+    assert_eq!(fixture.reclaimed(&json_result(&out)), json!([]));
     drop(held);
 }
 
 // ---- gc --dry-run ------------------------------------------------------------------------
 
-#[test]
-fn gc_dry_run_reports_what_would_be_reclaimed_and_changes_nothing() {
-    let fixture = Fixture::new();
+fn gc_dry_run_reports_what_would_be_reclaimed_and_changes_nothing(runtime: Runtime) {
+    let fixture = Fixture::new(runtime);
     fixture.ok(&["up", "--ttl", "1s"]);
     fixture.edit_session(|s| s["services"] = json!({ "worker": { "port": 41234, "pid": 999_999, "identity": "liveness", "verified_at": 0, "provider_id": "app-x/worker" } }));
     // A deleted checkout with no session left: a port reservation and a data directory.
@@ -314,11 +422,11 @@ fn gc_dry_run_reports_what_would_be_reclaimed_and_changes_nothing() {
     let deleted = result["data"]["deleted_checkouts"].as_array().unwrap().iter().find(|d| d["project"] == json!(gone)).cloned().unwrap();
     assert_eq!(deleted["data"][0]["action"], "remove_if_safe", "{deleted}");
     assert_eq!(before, state_files(), "a dry run changed a record");
-    let log = fs::read_to_string(fixture.path("mise.log")).unwrap_or_default();
+    let log = fixture.provider_calls();
     assert!(!log.contains("daemons stop"), "{log}");
     assert!(!fixture.path("pitchfork.log").exists(), "a dry run asked the supervisor");
 
-    let out = fixture.command_at(fixture.dir.path(), &["gc", "--dry-run"]).output().unwrap();
+    let out = fixture.command_at(&fixture.root, &["gc", "--dry-run"]).output().unwrap();
     let human = String::from_utf8_lossy(&out.stdout);
     assert!(human.contains("would stop") && human.contains("port 41999 would be released"), "{human}");
     let (ok, result) = fixture.gc(&["--dry-run", "--watch"]);
@@ -381,7 +489,7 @@ impl Fixture {
         let mut session: Value = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
         self.ok(&["down"]);
         let service = Detached::spawn();
-        session["provider"] = json!({ "pitchfork": self.path("bin/pitchfork"), "state_dir": self.path("pfs") });
+        session["provider"] = json!({ "pitchfork": self.pitchfork(), "state_dir": self.path("pfs") });
         session["services"]["web"]["pid"] = json!(service.0);
         session["services"]["web"]["provider_id"] = json!(WEB_ID);
         for path in [index, self.path("app/.stack/session.json")] {
@@ -411,9 +519,8 @@ impl Fixture {
     }
 }
 
-#[test]
-fn stop_orphans_stops_a_deleted_checkouts_service_only_when_every_recorded_fact_matches() {
-    let fixture = Fixture::with_bundle(WEB);
+fn stop_orphans_stops_a_deleted_checkouts_service_only_when_every_recorded_fact_matches(runtime: Runtime) {
+    let fixture = Fixture::with_bundle(runtime, WEB);
     let mut running = fixture.start_web();
     let pid = running.service.0;
     let started = stack::procinfo::process(pid).and_then(|p| p.started_unix_ms()).expect("start time readable");
@@ -442,16 +549,16 @@ fn stop_orphans_stops_a_deleted_checkouts_service_only_when_every_recorded_fact_
     drop(running.listener.take());
     let (ok, result) = fixture.gc(&["--stop-orphans"]);
     assert!(ok, "{result}");
-    let outcome = result["data"][0]["services"][0]["outcome"].as_str().unwrap();
+    let reclaimed = fixture.reclaimed(&result);
+    let outcome = reclaimed[0]["services"][0]["outcome"].as_str().unwrap_or_else(|| panic!("{result}"));
     assert!(outcome.contains("stopped by --stop-orphans"), "{outcome}");
     assert!(!running.service.alive(), "the matching service was not stopped");
     assert!(fixture.index_files().is_empty(), "record kept after a confirmed stop");
     assert!(fixture.pitchfork_log().lines().any(|l| l.ends_with(&format!("stop -- {WEB_ID}"))), "{}", fixture.pitchfork_log());
 }
 
-#[test]
-fn stop_orphans_never_stops_a_service_whose_supervisor_reports_another_pid() {
-    let fixture = Fixture::with_bundle(WEB);
+fn stop_orphans_never_stops_a_service_whose_supervisor_reports_another_pid(runtime: Runtime) {
+    let fixture = Fixture::with_bundle(runtime, WEB);
     let running = fixture.start_web();
     let other = Detached::spawn();
     fixture.supervisor_tracks(other.0, running.port);
@@ -472,9 +579,8 @@ fn unix_now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
 }
 
-#[test]
-fn status_renews_a_lease_and_status_and_up_report_it_structured() {
-    let fixture = Fixture::new();
+fn status_renews_a_lease_and_status_and_up_report_it_structured(runtime: Runtime) {
+    let fixture = Fixture::new(runtime);
     let up = fixture.json(&["up", "--json", "--ttl", "30m"]);
     let lease = &up["data"]["lease"];
     assert_eq!((lease["kind"].as_str(), lease["ttl_secs"].as_u64(), lease["expired"].as_bool()), (Some("ttl"), Some(1800), Some(false)), "{up}");
@@ -516,9 +622,8 @@ fn status_renews_a_lease_and_status_and_up_report_it_structured() {
     assert_eq!(results[0]["data"]["lease"]["kind"], "none", "{}", results[0]);
 }
 
-#[test]
-fn renew_sets_the_ttl_and_a_session_without_a_lease_says_how_to_give_it_one() {
-    let fixture = Fixture::new();
+fn renew_sets_the_ttl_and_a_session_without_a_lease_says_how_to_give_it_one(runtime: Runtime) {
+    let fixture = Fixture::new(runtime);
     fixture.ok(&["up"]);
     let out = fixture.command(&["renew", "--json"]).output().unwrap();
     let error = &json_result(&out)["error"];
@@ -536,9 +641,8 @@ fn renew_sets_the_ttl_and_a_session_without_a_lease_says_how_to_give_it_one() {
     assert_eq!(results[0]["error"]["code"], "usage", "{}", results[0]);
 }
 
-#[test]
-fn owner_pid_can_name_the_nearest_ancestor_by_command_name() {
-    let fixture = Fixture::new();
+fn owner_pid_can_name_the_nearest_ancestor_by_command_name(runtime: Runtime) {
+    let fixture = Fixture::new(runtime);
     // This test process is the parent of the stack command it runs.
     let me = stack::procinfo::named(std::process::id()).unwrap();
     let up = fixture.json(&["up", "--json", "--owner-pid", &format!("ancestor:{}", me.comm)]);
@@ -547,14 +651,13 @@ fn owner_pid_can_name_the_nearest_ancestor_by_command_name() {
     assert_eq!(up["data"]["lease"]["owner_alive"], true);
     fixture.ok(&["down"]);
 
-    let log = fixture.path("mise.log");
-    let calls = fs::read_to_string(&log).unwrap_or_default().lines().count();
+    let calls = fixture.provider_calls().lines().count();
     let out = fixture.command(&["up", "--json", "--owner-pid", "ancestor:no-such-runner"]).output().unwrap();
     let error = &json_result(&out)["error"];
     assert_eq!(error["code"], "owner_not_found", "{error}");
     assert!(error["message"].as_str().unwrap().contains(&format!("{} {}", std::process::id(), me.comm)), "{error}");
     assert!(error["hint"].as_str().unwrap().contains("--ttl"), "{error}");
-    assert_eq!(fs::read_to_string(&log).unwrap_or_default().lines().count(), calls, "lifecycle work ran");
+    assert_eq!(fixture.provider_calls().lines().count(), calls, "lifecycle work ran");
     assert!(!fixture.path("app/.stack/session.json").exists());
 
     let out = fixture.command(&["up", "--json", "--owner-pid", "abc"]).output().unwrap();
@@ -577,9 +680,8 @@ fn saved_session(fixture: &Fixture) -> Value {
     serde_json::from_slice(&fs::read(fixture.path("app/.stack/session.json")).unwrap()).unwrap()
 }
 
-#[test]
-fn exec_up_starts_the_stack_only_when_needed_and_keeps_the_lease() {
-    let fixture = Fixture::with_bundle("[bundle]\nname='test'\n[tasks.t]\nrun='true'\n");
+fn exec_up_starts_the_stack_only_when_needed_and_keeps_the_lease(runtime: Runtime) {
+    let fixture = Fixture::with_bundle(runtime, "[bundle]\nname='test'\n[tasks.t]\nrun='true'\n");
     let result = json_result(&fixture.ok(&["--json", "exec", "--up", "--ttl", "5m", "--", "true"]));
     assert_eq!(result["data"]["exit_code"], 0);
     assert_eq!(result["data"]["prepared"][0]["step"], "up", "{result}");
@@ -626,9 +728,8 @@ fn exec_up_starts_the_stack_only_when_needed_and_keeps_the_lease() {
     fixture.ok(&["down"]);
 }
 
-#[test]
-fn exec_up_and_run_up_never_start_a_session_that_lives_forever() {
-    let fixture = Fixture::with_bundle("[bundle]\nname='test'\n[tasks.t]\nrun='true'\n");
+fn exec_up_and_run_up_never_start_a_session_that_lives_forever(runtime: Runtime) {
+    let fixture = Fixture::with_bundle(runtime, "[bundle]\nname='test'\n[tasks.t]\nrun='true'\n");
     // No --ttl and no [session] default_ttl: 30 minutes, not a session until `stack down`.
     let result = json_result(&fixture.ok(&["--json", "exec", "--up", "--", "true"]));
     assert_eq!(result["data"]["prepared"][0]["step"], "up", "{result}");
@@ -676,9 +777,8 @@ fn exec_up_and_run_up_never_start_a_session_that_lives_forever() {
     assert!(error["message"].as_str().unwrap().contains("default_ttl"), "{error}");
 }
 
-#[test]
-fn exec_install_installs_missing_pins_instead_of_failing() {
-    let fixture = Fixture::with_bundle("[bundle]\nname='test'\n[tools]\njq='1.8.2'\n");
+fn exec_install_installs_missing_pins_instead_of_failing(runtime: Runtime) {
+    let fixture = Fixture::with_tools(runtime, "[bundle]\nname='test'\n[tools]\njq='1.8.2'\n", vec![jq()]);
     let out = fixture.command(&["--json", "exec", "--", "true"]).output().unwrap();
     let error = &json_result(&out)["error"];
     assert_eq!(error["code"], "tools_not_installed");
@@ -696,9 +796,8 @@ fn exec_install_installs_missing_pins_instead_of_failing() {
     assert_eq!(results[1]["error"]["code"], "usage", "stack_run installs a task's pins itself: {}", results[1]);
 }
 
-#[test]
-fn up_reassign_ports_moves_a_port_another_program_holds_and_leaves_the_program_alone() {
-    let fixture = Fixture::with_bundle(WEB);
+fn up_reassign_ports_moves_a_port_another_program_holds_and_leaves_the_program_alone(runtime: Runtime) {
+    let fixture = Fixture::with_bundle(runtime, WEB);
     // web listens on whatever port it is assigned when it starts, as a real daemon would.
     fs::write(fixture.path("bundle/bundle.toml"), listening_web()).unwrap();
     fixture.ok(&["compile"]);
@@ -729,11 +828,14 @@ fn up_reassign_ports_moves_a_port_another_program_holds_and_leaves_the_program_a
     fixture.ok(&["down"]);
 }
 
-#[test]
-fn a_repeated_up_skips_the_install_only_while_every_pin_is_installed() {
-    let fixture = Fixture::with_bundle("[bundle]\nname='test'\n[tools]\njq='1.8.2'\n");
+fn a_repeated_up_skips_the_install_only_while_every_pin_is_installed(runtime: Runtime) {
+    let fixture = Fixture::with_tools(runtime, "[bundle]\nname='test'\n[tools]\njq='1.8.2'\n", vec![jq()]);
     let step = |up: &Value| up["data"]["steps"].as_array().unwrap().iter().find(|s| s["step"] == "install").cloned().unwrap();
-    let installs = || fs::read_to_string(fixture.path("install.log")).unwrap_or_default().lines().count();
+    // Installs so far: the fake provider's install log; natively the downloads served.
+    let installs = || match &fixture.sandbox {
+        Some(sandbox) => sandbox.served(),
+        None => fs::read_to_string(fixture.path("install.log")).unwrap_or_default().lines().count(),
+    };
     let first = fixture.json(&["up", "--json"]);
     assert_eq!(first["ok"], true, "{first}");
     let after_first = installs();
@@ -742,13 +844,34 @@ fn a_repeated_up_skips_the_install_only_while_every_pin_is_installed() {
     assert_eq!(second["ok"], true, "{second}");
     let (first, second) = (step(&first), step(&second));
     assert!(first["detail"]["skipped"].is_null(), "the first up installs: {first}");
-    assert_eq!(second["detail"]["skipped"], "every pinned release is already installed", "{second}");
-    let named = [&second["detail"]["locked"], &second["detail"]["plain"]];
-    assert!(named.iter().any(|n| n.as_array().is_some_and(|a| a.contains(&json!("jq")))), "the step still names what it covers: {second}");
+    if fixture.native() {
+        // The native install has no step to skip: it leases what the store already holds, and
+        // `up` reports that routine step without its detail. `stack install` says what it found.
+        assert_eq!(second["status"], "ok", "{second}");
+        let install = json_result(&fixture.ok(&["install", "--json"]));
+        let detail = install["data"]["steps"].as_array().unwrap().iter().find(|s| s["step"] == "install").unwrap()["detail"].clone();
+        assert_eq!(detail["installed"], json!([]), "{install}");
+        assert!(detail["cached"].as_array().unwrap().iter().any(|c| c.as_str().unwrap().contains("jq")), "it names what it covers: {install}");
+    } else {
+        assert_eq!(second["detail"]["skipped"], "every pinned release is already installed", "{second}");
+        let named = [&second["detail"]["locked"], &second["detail"]["plain"]];
+        assert!(named.iter().any(|n| n.as_array().is_some_and(|a| a.contains(&json!("jq")))), "the step still names what it covers: {second}");
+    }
     assert_eq!(installs(), after_first, "mise install was not run again");
 
-    // The release removed behind stack's back: the next up installs it again.
-    fs::write(fixture.path("installed"), "").unwrap();
+    // The release removed behind stack's back: the next up installs it again. Natively, its
+    // store entry (sealed read-only, so made writable first).
+    match &fixture.sandbox {
+        Some(sandbox) => {
+            let entries = sandbox.entries("jq", "1.8.2");
+            assert!(!entries.is_empty(), "the first up installed jq into the store");
+            for entry in entries {
+                native::walk(&entry, &mut |_| {});
+                fs::remove_dir_all(&entry).unwrap();
+            }
+        }
+        None => fs::write(fixture.path("installed"), "").unwrap(),
+    }
     let third = fixture.json(&["up", "--json"]);
     assert_eq!(third["ok"], true, "{third}");
     assert!(step(&third)["detail"]["skipped"].is_null(), "{third}");
@@ -774,9 +897,8 @@ impl Drop for Held {
     }
 }
 
-#[test]
-fn commands_in_one_checkout_plan_side_by_side_and_every_one_is_recorded_then_released() {
-    let fixture = Fixture::new();
+fn commands_in_one_checkout_plan_side_by_side_and_every_one_is_recorded_then_released(runtime: Runtime) {
+    let fixture = Fixture::new(runtime);
     fixture.ok(&["up"]);
     let index = fixture.index_files().pop().unwrap();
     let session = || serde_json::from_str::<Value>(&fs::read_to_string(&index).unwrap()).unwrap();
@@ -834,9 +956,8 @@ fn commands_in_one_checkout_plan_side_by_side_and_every_one_is_recorded_then_rel
     fixture.ok(&["down"]);
 }
 
-#[test]
-fn a_command_waits_while_a_lifecycle_command_holds_the_project_and_plans_beside_others() {
-    let fixture = Fixture::new();
+fn a_command_waits_while_a_lifecycle_command_holds_the_project_and_plans_beside_others(runtime: Runtime) {
+    let fixture = Fixture::new(runtime);
     let (state, root) = (fixture.path("state"), fixture.path("app").canonicalize().unwrap());
     fixture.ok(&["exec", "--", "true"]);
     let exec = || fixture.command(&["exec", "--", "true"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
@@ -873,9 +994,11 @@ fn a_command_waits_while_a_lifecycle_command_holds_the_project_and_plans_beside_
     waiter.join().unwrap();
 }
 
+/// Default path only: mise's trust of a generated configuration, deleted with it (the native
+/// runtime generates no configuration for a provider to trust).
 #[test]
 fn exec_asks_mise_to_trust_a_generated_configuration_once_until_it_changes() {
-    let fixture = Fixture::new();
+    let fixture = Fixture::new(Runtime::Default);
     let trusts = || fs::read_to_string(fixture.path("mise.log")).unwrap_or_default().lines().filter(|l| l.starts_with("trust ")).count();
     fixture.ok(&["exec", "--", "true"]);
     let after_first = trusts();
