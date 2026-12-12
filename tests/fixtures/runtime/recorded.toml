@@ -17,6 +17,13 @@
 "https://github.com/nats-io/nats-server.git/info/refs?service=git-upload-pack" = "nats-server/info-refs.txt"
 "https://github.com/nats-io/nats-server/releases/download/v2.15.3/SHA256SUMS" = "nats-server/v2.15.3/SHA256SUMS"
 "https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/SHASUMS256.txt" = "bun/bun-v1.4.5/SHASUMS256.txt"
+"https://github.com/usharma123/stack-binaries.git/info/refs?service=git-upload-pack" = "stack-binaries/info-refs.txt"
+"https://github.com/usharma123/stack-binaries/releases/download/postgres-17.12/postgresql-17.12-linux-arm64.tar.gz.sha256" = "stack-binaries/postgres-17.12/postgresql-17.12-linux-arm64.tar.gz.sha256"
+"https://github.com/usharma123/stack-binaries/releases/download/postgres-17.12/postgresql-17.12-linux-x64.tar.gz.sha256" = "stack-binaries/postgres-17.12/postgresql-17.12-linux-x64.tar.gz.sha256"
+"https://github.com/usharma123/stack-binaries/releases/download/postgres-17.12/postgresql-17.12-macos-arm64.tar.gz.sha256" = "stack-binaries/postgres-17.12/postgresql-17.12-macos-arm64.tar.gz.sha256"
+"https://github.com/usharma123/stack-binaries/releases/download/valkey-8.1.12/valkey-8.1.12-linux-arm64.tar.gz.sha256" = "stack-binaries/valkey-8.1.12/valkey-8.1.12-linux-arm64.tar.gz.sha256"
+"https://github.com/usharma123/stack-binaries/releases/download/valkey-8.1.12/valkey-8.1.12-linux-x64.tar.gz.sha256" = "stack-binaries/valkey-8.1.12/valkey-8.1.12-linux-x64.tar.gz.sha256"
+"https://github.com/usharma123/stack-binaries/releases/download/valkey-8.1.12/valkey-8.1.12-macos-arm64.tar.gz.sha256" = "stack-binaries/valkey-8.1.12/valkey-8.1.12-macos-arm64.tar.gz.sha256"
 "https://go.dev/dl/?mode=json&include=all" = "go/index.json"
 "https://nodejs.org/dist/index.json" = "node/index.json"
 "https://nodejs.org/dist/v24.23.0/SHASUMS256.txt" = "node/v24.23.0/SHASUMS256.txt"
@@ -53,6 +60,12 @@
 "https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-linux-aarch64.zip" = 51133631
 "https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-linux-x64-baseline.zip" = 51336091
 "https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-linux-x64.zip" = 51336055
+"https://github.com/usharma123/stack-binaries/releases/download/postgres-17.12/postgresql-17.12-linux-arm64.tar.gz" = 30188544
+"https://github.com/usharma123/stack-binaries/releases/download/postgres-17.12/postgresql-17.12-linux-x64.tar.gz" = 31570112
+"https://github.com/usharma123/stack-binaries/releases/download/postgres-17.12/postgresql-17.12-macos-arm64.tar.gz" = 28418288
+"https://github.com/usharma123/stack-binaries/releases/download/valkey-8.1.12/valkey-8.1.12-linux-arm64.tar.gz" = 1257472
+"https://github.com/usharma123/stack-binaries/releases/download/valkey-8.1.12/valkey-8.1.12-linux-x64.tar.gz" = 1302528
+"https://github.com/usharma123/stack-binaries/releases/download/valkey-8.1.12/valkey-8.1.12-macos-arm64.tar.gz" = 1148018
 "https://nodejs.org/dist/v24.23.0/node-v24.23.0-darwin-arm64.tar.gz" = 53173205
 "https://nodejs.org/dist/v24.23.0/node-v24.23.0-linux-arm64.tar.gz" = 58175392
 "https://nodejs.org/dist/v24.23.0/node-v24.23.0-linux-x64.tar.gz" = 58497812

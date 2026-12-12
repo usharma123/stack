@@ -486,6 +486,9 @@ fn compose_image(line: &str) -> Option<(&'static str, Option<String>)> {
     let tag = tag.trim_start_matches("pg").trim_start_matches('v');
     let major: String = tag.chars().take_while(char::is_ascii_digit).collect();
     let numeric = !major.is_empty() && major.len() <= 4 && !tag[major.len()..].starts_with(|c: char| c.is_ascii_alphanumeric());
+    // The redis preset runs Valkey 8.1 and accepts only Redis majors 7 and 8 (see
+    // `runtime::compile`); another major is left out rather than written and refused.
+    let numeric = numeric && (preset != "redis" || matches!(major.as_str(), "7" | "8"));
     Some((preset, numeric.then_some(major)))
 }
 
@@ -641,6 +644,17 @@ mod tests {
                 item("tool", "go", "1.23.1", ".tool-versions"),
             ]
         );
+    }
+
+    #[test]
+    fn detect_writes_only_redis_majors_the_redis_preset_accepts() {
+        for (image, value) in [("redis:7", "redis@7"), ("redis:8.0.2-alpine", "redis@8"), ("redis-stack:7.2.0-v0", "redis@7"), ("redis:6", "redis"), ("redis:6.2.14", "redis"), ("redis:9", "redis"), ("bitnami/redis:5.0", "redis")] {
+            let dir = project(&[("compose.yaml", &format!("services:\n  cache:\n    image: {image}\n"))]);
+            assert_eq!(found(dir.path()), [item("service", "redis", value, "compose.yaml")], "{image}");
+        }
+        // Other presets keep their major.
+        let dir = project(&[("compose.yaml", "services:\n  db:\n    image: postgres:16\n")]);
+        assert_eq!(found(dir.path()), [item("service", "postgres", "postgres@16", "compose.yaml")]);
     }
 
     #[test]

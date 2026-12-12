@@ -158,6 +158,7 @@ pub(crate) fn compile_checked(opts: &Options, native: &Native, preflight: Prefli
             warnings.push(format!("{} has no build for {}: {}", u.name, u.platform, u.reason));
         }
         let mut lock = refreshed.lock;
+        check_built(&lock, &refreshed.unsupported)?;
         lock.bundles = locked.clone();
         if policy.required() {
             check_required(&lock, &policy)?;
@@ -174,6 +175,10 @@ pub(crate) fn compile_checked(opts: &Options, native: &Native, preflight: Prefli
         l
     });
     let versions = versions(&requests, new_lock.as_ref(), &previous);
+    if opts.write && opts.mode != Mode::Frozen {
+        warnings.extend(relocked_warnings(&versions, &previous));
+    }
+    let notice = if opts.write && opts.mode != Mode::Frozen { ValkeyNotice::pending(&stack, &opts.state, &opts.root) } else { None };
     if let Some(lock) = &new_lock {
         preflight(&stack, lock)?;
     }
@@ -209,6 +214,10 @@ pub(crate) fn compile_checked(opts: &Options, native: &Native, preflight: Prefli
         warnings.push(format!("stack.lock was last written by {other}, and this is {}; check which `stack` your PATH runs (`stack doctor`)", crate::lock::writer()));
     }
     warnings.extend(ignore_warning);
+    if let Some((notice, text)) = notice {
+        warnings.extend(text);
+        notice.given();
+    }
     let native_lock = if opts.write || opts.mode == Mode::Frozen { new_lock } else { current.cloned() };
     Ok(Report {
         lock: None,
@@ -335,17 +344,53 @@ struct Requested {
     origin: String,
 }
 
-/// The catalog tool a preset runs on the native runtime. Presets Stack is still to build
-/// itself are refused; an unknown preset has none.
-fn preset_tool(name: &str, preset: &str, origin: &str) -> Result<Option<&'static str>> {
+/// The catalog tool a preset runs on the native runtime; an unknown preset has none. The
+/// `redis` preset runs Valkey.
+fn preset_tool(preset: &str) -> Option<&'static str> {
     match preset {
-        "cockroachdb" => Ok(Some("cockroach")),
-        "nats" => Ok(Some("nats-server")),
-        "spicedb" => Ok(Some("spicedb")),
-        "postgres" | "redis" => Err(StackError::new("tool_unsupported", format!("services.{name} ({origin}) uses preset '{preset}', which Stack's own runtime cannot install yet"))
-            .hint(format!("give services.{name} your own `run` command, or remove it"))
-            .with_detail(json!({ "service": name, "origin": origin, "preset": preset }))),
-        _ => Ok(None),
+        "cockroachdb" => Some("cockroach"),
+        "nats" => Some("nats-server"),
+        "postgres" => Some("postgres"),
+        "redis" => Some("valkey"),
+        "spicedb" => Some("spicedb"),
+        _ => None,
+    }
+}
+
+/// The versions the `redis` preset accepts, all meaning Valkey 8.1.x.
+const REDIS_VERSIONS: [&str; 3] = ["latest", "7", "8"];
+
+/// The `redis` preset runs Valkey 8.1, so it accepts no version, `latest`, `7` or `8`; any other
+/// (every dotted version among them) is refused before anything is resolved.
+fn check_redis_version(name: &str, version: &str, origin: &str) -> Result<()> {
+    if REDIS_VERSIONS.contains(&version) {
+        return Ok(());
+    }
+    Err(StackError::new("version_unavailable", format!("services.{name} ({origin}): version = {version:?} is not available"))
+        .hint(format!(
+            "the redis preset runs Valkey {}.x, and accepts only \"7\", \"8\", \"latest\" or no version (all select Valkey {}.x); use one of those, or omit version",
+            catalog::binaries::VALKEY_LINE,
+            catalog::binaries::VALKEY_LINE
+        ))
+        .with_detail(json!({ "service": name, "origin": origin, "preset": "redis", "requested": version, "accepted": REDIS_VERSIONS })))
+}
+
+/// A preset service's version, checked the same way by every mode (compile, `--update`,
+/// `--locked`, `inspect`) before anything is resolved: a version request at all, and for the
+/// presets Stack builds itself, one of the forms those builds answer.
+fn check_preset_version(name: &str, preset: &str, tool: &str, version: &str, origin: &str) -> Result<()> {
+    if preset == "redis" {
+        return check_redis_version(name, version, origin);
+    }
+    let refused = |why: String| {
+        StackError::new("version_unavailable", format!("services.{name} ({origin}): version = {version:?} is not available: {why}"))
+            .hint(format!("use a version the {preset} preset accepts, as the message says, or omit version"))
+            .with_detail(json!({ "service": name, "origin": origin, "preset": preset, "requested": version }))
+    };
+    let spec = catalog::version::Spec::parse(version).map_err(refused)?;
+    match catalog::find(tool) {
+        Some(recipe @ catalog::Recipe::Postgres) => catalog::binaries::check_request(recipe, &spec).map_err(refused),
+        _ => Ok(()),
     }
 }
 
@@ -364,9 +409,10 @@ fn requests(stack: &Composed, artifacts: &BTreeMap<String, ArtifactSpec>, mode: 
     }
     for (name, e) in &stack.services {
         let Some(preset) = e.value.preset.as_deref() else { continue };
-        match preset_tool(name, preset, &e.origin)? {
+        match preset_tool(preset) {
             Some(tool) => {
                 let version = e.value.version.clone().unwrap_or_else(|| "latest".into());
+                check_preset_version(name, preset, tool, &version, &e.origin)?;
                 out.push(Requested { wanted: Wanted::service(name, tool, &version), origin: e.origin.clone() });
             }
             None if mode == Mode::Frozen => {
@@ -409,6 +455,11 @@ fn migrate(s: &mut Session, old: &Lockfile, wanted: &[Wanted], platforms: &[Stri
         if w.artifact.is_some() || local {
             continue;
         }
+        // Stack's own PostgreSQL and Valkey builds are not the releases an older lock pinned:
+        // those services are locked afresh (see `relocked_warnings`).
+        if w.service.as_deref().is_some_and(relocks_on_migration) {
+            continue;
+        }
         let prior = if w.service.is_some() { old.service(&w.name) } else { old.tool(&w.name) };
         let Some(prior) = prior.filter(|p| p.requested == w.requested && p.tool == w.service && p.options.is_empty()) else { continue };
         let seed = Pin {
@@ -440,6 +491,93 @@ fn migrate(s: &mut Session, old: &Lockfile, wanted: &[Wanted], platforms: &[Stri
         out.services.extend(migrated.lock.services);
     }
     Ok(out)
+}
+
+/// A PostgreSQL or Valkey row with no build on any platform it was resolved for is an error,
+/// never a row without a target: Stack publishes these itself, so a release without assets is
+/// not one it provides.
+fn check_built(lock: &Lock, unsupported: &[resolve::Unsupported]) -> Result<()> {
+    let Some(pin) = lock.services.iter().chain(&lock.tools).find(|p| {
+        let tool = p.tool.as_deref().unwrap_or(&p.name);
+        p.kind != Some(Kind::Artifact) && !p.is_local() && relocks_on_migration(tool) && p.targets.is_empty() && !p.platforms.is_empty()
+    }) else {
+        return Ok(());
+    };
+    let reasons: Vec<String> = unsupported.iter().filter(|u| u.name == pin.name).map(|u| format!("{}: {}", u.platform, u.reason)).collect();
+    let tool = pin.tool.as_deref().unwrap_or(&pin.name);
+    Err(StackError::new("resolve_failed", format!("{tool} {} has no build for any of {}; stack.lock was not changed", pin.resolved, pin.platforms.join(", ")))
+        .hint("check network access to github.com/usharma123/stack-binaries, or request a release it publishes for your platforms")
+        .with_detail(json!({ "name": pin.name, "tool": tool, "resolved": pin.resolved, "platforms": pin.platforms, "reasons": reasons })))
+}
+
+/// Whether a version 1 to 3 pin of a service running `tool` is resolved afresh on migration
+/// rather than kept: Stack's own builds publish the current minor of each PostgreSQL major, and
+/// Valkey where Redis was.
+fn relocks_on_migration(tool: &str) -> bool {
+    matches!(tool, "postgres" | "valkey")
+}
+
+/// A warning for each PostgreSQL or Redis service an older lock pinned: migration locks Stack's
+/// own build in its place, whether or not the version changed.
+fn relocked_warnings(versions: &[VersionReport], previous: &Previous) -> Vec<String> {
+    let Previous::Older(old) = previous else { return Vec::new() };
+    versions
+        .iter()
+        .filter(|v| v.kind == "service" && v.tool.as_deref().is_some_and(relocks_on_migration))
+        .filter_map(|v| {
+            let before = old.service(&v.name)?;
+            let now = v.resolved.as_deref()?;
+            let tool = v.tool.as_deref()?;
+            let was = before.tool.as_deref().unwrap_or(&v.name);
+            Some(format!("services.{}: stack.lock version {} pinned {was} {} from another source; locked Stack's own build of {tool} {now} instead", v.name, old.version, before.resolved))
+        })
+        .collect()
+}
+
+/// The `redis` preset now runs Valkey: said once per project, by the first writing compile,
+/// and recorded under the state directory (never in the checkout).
+struct ValkeyNotice {
+    path: PathBuf,
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Notices {
+    #[serde(default)]
+    valkey_redis: bool,
+}
+
+impl ValkeyNotice {
+    fn path(state: &Path, root: &Path) -> PathBuf {
+        state.join("notices").join(format!("{}.json", crate::state::project_key(root)))
+    }
+
+    /// The notice for each `redis` service, when it has not been given for this project.
+    fn pending(stack: &Composed, state: &Path, root: &Path) -> Option<(ValkeyNotice, Vec<String>)> {
+        let services: Vec<&String> = stack.services.iter().filter(|(_, e)| e.value.preset.as_deref() == Some("redis")).map(|(n, _)| n).collect();
+        if services.is_empty() {
+            return None;
+        }
+        let path = Self::path(state, root);
+        // An unreadable record is not worth failing a compile over: the notice is given again.
+        if crate::state::read_json::<Notices>(&path).is_ok_and(|n| n.valkey_redis) {
+            return None;
+        }
+        let line = catalog::binaries::VALKEY_LINE;
+        let text = services
+            .into_iter()
+            .map(|name| {
+                format!(
+                    "services.{name}: the redis preset runs Valkey {line}.x (BSD-3-Clause), a Redis-compatible server. Redis itself is no longer provided. Valkey 8 speaks the Redis 7.2 protocol and commands; Redis 7.4+/8-only features (hash-field expiry, vector sets) are absent."
+                )
+            })
+            .collect();
+        Some((ValkeyNotice { path }, text))
+    }
+
+    /// Records that the notice was given; best effort, as above.
+    fn given(self) {
+        let _ = crate::state::write_json(&self.path, &Notices { valkey_redis: true });
+    }
 }
 
 /// The key `pin` holds this machine's build under: a catalog pin's may be a build variant

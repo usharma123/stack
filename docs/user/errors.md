@@ -113,5 +113,6 @@ filled in. `stack errors --json` (MCP: `stack_errors`) returns this table.
 | `unlocked_service` | A service uses a preset Stack cannot lock. | Use a supported preset (postgres or redis) or a custom `run` service. | no | - |
 | `unsupported_platform` | `stack setup --gc-agent` knows no user service manager on this platform. | Run `stack gc --watch` under your own supervisor instead. | no | - |
 | `usage` | The arguments are invalid. | Fix the arguments as the message says; `stack --help` (MCP: the tool's inputSchema) lists them. | no | - |
+| `version_unavailable` | Stack does not provide the version a preset service asks for. | Use a version the message lists for that preset, or omit `version`. | no | - |
 
 [All docs](../README.md)

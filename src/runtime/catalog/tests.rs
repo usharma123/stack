@@ -373,9 +373,104 @@ fn every_name_finds_its_recipe() {
     for name in NAMES {
         assert_eq!(find(name).map(Recipe::name), Some(name));
     }
-    assert_eq!(find("postgres"), None);
-    assert_eq!(find("redis"), None);
-    assert_eq!(NAMES.iter().filter(|n| find(n).unwrap().is_service()).count(), 3);
+    assert_eq!(find("redis"), None, "the redis preset runs valkey");
+    let services: Vec<&str> = NAMES.iter().copied().filter(|n| find(n).unwrap().is_service()).collect();
+    assert_eq!(services, ["cockroach", "nats-server", "postgres", "spicedb", "valkey"]);
+}
+
+// ---- stack-binaries: postgres and valkey ----
+
+const BINARIES: &str = "https://github.com/usharma123/stack-binaries";
+
+/// Resolves `wanted` on `platforms` from the recordings, with what each request asked.
+fn binaries(wanted: Wanted, platforms: &[&str], fetch: &Recorded) -> Result<crate::runtime::resolve::Resolved, crate::runtime::resolve::Error> {
+    let mut s = Session::new(fetch);
+    let platforms: Vec<String> = platforms.iter().map(|p| p.to_string()).collect();
+    resolve(&mut s, &wanted, &platforms)
+}
+
+fn never_asks_latest(fetch: &Recorded) {
+    assert!(!fetch.asked("releases/latest"), "stack-binaries releases several tools: {:?}", fetch.log.borrow());
+    assert!(!fetch.asked("api.github.com"));
+}
+
+#[test]
+fn postgres_comes_from_stack_binaries_tags_with_a_sha256_beside_each_asset() {
+    for requested in ["17", "latest", "17.12"] {
+        let fetch = Recorded::load();
+        let p = binaries(Wanted::service("db", "postgres", requested), &["macos-arm64", "linux-x64", "linux-arm64"], &fetch).unwrap().pin;
+        assert_eq!((p.resolved.as_str(), p.tool.as_deref(), p.kind), ("17.12", Some("postgres"), None), "{requested}");
+        assert!(fetch.asked("stack-binaries.git/info/refs"), "{requested}: even an exact version is checked against the tags");
+        never_asks_latest(&fetch);
+        for platform in ["macos-arm64", "linux-x64", "linux-arm64"] {
+            let a = main_artifact(&p, platform, &["bin"]);
+            let name = format!("postgresql-17.12-{platform}.tar.gz");
+            assert_eq!(a.url, format!("{BINARIES}/releases/download/postgres-17.12/{name}"));
+            assert_eq!((a.format, a.strip, a.checksum, a.name.as_deref()), (Format::TarGz, 1, Checksum::Upstream, None));
+            assert!(a.include.is_empty(), "the whole tree is kept: lib/, share/licenses/");
+            assert_eq!(a.sha256, sums_line(&format!("stack-binaries/postgres-17.12/{name}.sha256"), &name));
+        }
+    }
+    assert_eq!(target(&pin(Wanted::service("db", "postgres", "17")), "macos-arm64").artifacts[0].size, 28418288);
+}
+
+#[test]
+fn a_postgres_release_stack_binaries_does_not_publish_fails() {
+    for requested in ["17.6", "16", "17.1", "18"] {
+        let fetch = Recorded::load();
+        let e = binaries(Wanted::service("db", "postgres", requested), &["linux-x64"], &fetch).unwrap_err();
+        assert!(matches!(&e, crate::runtime::resolve::Error::Version { tool, .. } if tool == "postgres"), "{requested}: {e:?}");
+        assert!(!fetch.asked("releases/download"), "{requested}: nothing planned");
+    }
+}
+
+#[test]
+fn valkey_answers_latest_7_and_8_with_the_newest_8_1_release() {
+    for requested in ["latest", "7", "8", "8.1.12"] {
+        let fetch = Recorded::load();
+        let p = binaries(Wanted::service("cache", "valkey", requested), &["macos-arm64", "linux-x64", "linux-arm64"], &fetch).unwrap().pin;
+        assert_eq!((p.resolved.as_str(), p.requested.as_str(), p.tool.as_deref()), ("8.1.12", requested, Some("valkey")), "not 9.0.1 nor 8.0.6");
+        never_asks_latest(&fetch);
+        for platform in ["macos-arm64", "linux-x64", "linux-arm64"] {
+            let a = main_artifact(&p, platform, &["bin"]);
+            let name = format!("valkey-8.1.12-{platform}.tar.gz");
+            assert_eq!(a.url, format!("{BINARIES}/releases/download/valkey-8.1.12/{name}"));
+            assert_eq!((a.format, a.strip, a.checksum), (Format::TarGz, 1, Checksum::Upstream));
+            assert!(a.include.is_empty(), "the redis-* symlinks and share/licenses/ are kept");
+            assert_eq!(a.sha256, sums_line(&format!("stack-binaries/valkey-8.1.12/{name}.sha256"), &name));
+        }
+    }
+    // An exact release (a pin) means itself, when it is published; nothing else is a request.
+    let fetch = Recorded::load();
+    let mut s = Session::new(&fetch);
+    assert_eq!(Recipe::Valkey.pinned("8.1.11", None, &mut s).unwrap().version, "8.1.11");
+    for refused in ["8.1.13", "8.1", "7.2", "9", "6"] {
+        let e = binaries(Wanted::service("cache", "valkey", refused), &["linux-x64"], &Recorded::load()).unwrap_err();
+        assert!(matches!(e, crate::runtime::resolve::Error::Version { .. }), "{refused}: {e:?}");
+    }
+}
+
+#[test]
+fn stack_binaries_has_no_musl_build_and_intel_macos_is_a_miss_until_published() {
+    for (recipe, version) in [(Recipe::Postgres, "17.12"), (Recipe::Valkey, "8.1.12")] {
+        for musl in ["linux-x64-musl", "linux-arm64-musl"] {
+            let planned = recipe.plan(&Release::plain(version), musl).unwrap();
+            assert!(matches!(&planned, Planned::Unsupported(why) if why.contains("glibc")), "{planned:?}");
+        }
+    }
+    // Intel macOS is planned at its URL, so a later build needs no change, and is a miss today.
+    let asset = format!("{BINARIES}/releases/download/postgres-17.12/postgresql-17.12-macos-x64.tar.gz");
+    let fetch = Recorded::load().missing(&format!("{asset}.sha256")).missing(&asset);
+    let r = binaries(Wanted::service("db", "postgres", "17"), &["macos-x64", "linux-x64"], &fetch).unwrap();
+    assert_eq!(r.pin.targets.iter().map(|t| t.platform.as_str()).collect::<Vec<_>>(), ["linux-x64"]);
+    assert_eq!(r.unsupported.len(), 1);
+    assert_eq!(r.unsupported[0].platform, "macos-x64");
+}
+
+#[test]
+fn stack_binaries_naming_is_one_function() {
+    assert_eq!(binaries::naming(Recipe::Postgres, "17.12", "linux-arm64"), ("postgres-17.12".to_string(), "postgresql-17.12-linux-arm64.tar.gz".to_string()));
+    assert_eq!(binaries::naming(Recipe::Valkey, "8.1.12", "macos-arm64"), ("valkey-8.1.12".to_string(), "valkey-8.1.12-macos-arm64.tar.gz".to_string()));
 }
 
 #[test]
@@ -397,4 +492,25 @@ fn generic_declarations_are_checked_before_any_request() {
     assert!(generic::validate("t", &ArtifactSpec { url: Some("http://x/t".into()), ..Default::default() }).is_err());
     assert!(generic::validate("t", &ArtifactSpec { url: Some("https://x/t".into()), github: Some("o/r".into()), ..Default::default() }).is_err());
     assert!(generic::validate("t", &ArtifactSpec { url: Some("https://x/t".into()), bin: vec!["../x".into()], ..Default::default() }).is_err());
+}
+
+#[test]
+fn only_tags_of_a_release_shape_count_and_other_requests_are_refused_unasked() {
+    let url = format!("{BINARIES}.git/info/refs?service=git-upload-pack");
+    let mut refs = std::fs::read_to_string(crate::runtime::resolve::tests::fixtures().join("stack-binaries/info-refs.txt")).unwrap();
+    for decoy in ["postgres-17.12.1", "postgres-17.99.0", "postgres-17", "valkey-8.1.12.1", "valkey-8.1.99-rc1", "valkey-8.1"] {
+        refs.push_str(&format!("0040{} refs/tags/{decoy}\n", "a".repeat(40)));
+    }
+    for (tool, requested, resolved) in [("postgres", "17", "17.12"), ("postgres", "latest", "17.12"), ("valkey", "latest", "8.1.12"), ("valkey", "7", "8.1.12"), ("valkey", "8", "8.1.12")] {
+        let fetch = Recorded::load().body(&url, &refs);
+        let r = binaries(Wanted::service("s", tool, requested), &["linux-x64"], &fetch).unwrap();
+        assert_eq!(r.pin.resolved, resolved, "{tool} {requested}");
+    }
+    // Requests of another shape are refused before anything is asked.
+    for (tool, requested) in [("postgres", "18beta1"), ("postgres", "17.12.1"), ("postgres", "17.12.0"), ("valkey", "8.1.12.1"), ("valkey", "8.1"), ("valkey", "9.0.1"), ("valkey", "8.0.6"), ("valkey", "8.1.12-rc1")] {
+        let offline = Recorded::offline();
+        let e = binaries(Wanted::service("s", tool, requested), &["linux-x64"], &offline).unwrap_err();
+        assert!(matches!(&e, crate::runtime::resolve::Error::Version { .. }), "{tool} {requested}: {e:?}");
+        assert!(offline.log.borrow().is_empty(), "{tool} {requested}: {:?}", offline.log.borrow());
+    }
 }
