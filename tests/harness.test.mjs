@@ -74,6 +74,39 @@ function e2eFixture(stackScript) {
   return { dir, env };
 }
 
+test('a not_ready timeout without a completed probe cannot pass the identity scenario', async () => {
+  // Both warm starts, status and exec give the expected answers. Only the refused up
+  // omits the probe, and its error alone cannot distinguish that from a real refusal.
+  const { dir, env } = e2eFixture(`case "$1" in
+    compile) echo '{"data":{"ports":{"web":21111}}}' ;;
+    up)
+      if [[ "$2" == --timeout ]]; then
+        echo '{"ok":false,"error":{"code":"timed_out","details":[{"cause":{"code":"not_ready","details":[{"service":"web"}]}}]}}'
+        exit 1
+      fi
+      echo '{"ok":true,"data":{"checks":[{"ready":true,"identity":"instance","service":"web","port":22222}]}}' ;;
+    status|exec)
+      if [[ "$PWD" == */appF ]]; then echo stack-test; exit 0; fi
+      reason="identity probe reached a different instance (reported 'stack-test')"
+      if [[ "$1" == status ]]; then
+        jq -n --arg reason "$reason" '{ok:true,data:{healthy:false,checks:[{service:"web",ready:false,reason_code:"wrong_instance",reason:$reason}]}}'
+      else
+        jq -n --arg reason "$reason" '{ok:false,error:{code:"service_unavailable",details:[{service:"web",reason:$reason}]}}'
+      fi
+      exit 1 ;;
+    *) exit 99 ;;
+  esac`);
+  try {
+    const result = await run('bash', ['tests/e2e/8-identity-probe.sh'], {
+      env: { ...env, STACK_E2E_EXAMPLES: path.resolve('examples') },
+    });
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /up never completed an identity probe/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // Whether a process with this PID exists.
 function exists(pid) { try { process.kill(pid, 0); return true; } catch { return false; } }
 
@@ -101,21 +134,28 @@ async function appeared(file, ms = 10000) {
   throw new Error(`${file} never appeared`);
 }
 
-test.alone('within and eventually stop a stalled client, show the diagnosis and fail within their bound', async () => {
+test.alone('within stops a stalled client, shows the diagnosis and fails within its bound', async () => {
   const { dir, env } = e2eFixture('exit 0');
   try {
     const pids = path.join(dir, 'stalled.pids');
     const stalled = stalledClient(pids);
-    const probe = (body) => probeIn(env, body);
     const started = Date.now();
-    let result = await probe(`within 1 ${stalled} </dev/null; echo unreachable`);
+    const result = await probeIn(env, `within 1 ${stalled} </dev/null; echo unreachable`);
     assert.equal(result.status, 1, result.stderr);
     assert.match(result.stderr, /DIAGNOSIS[\s\S]*FAIL: still running after 1s, stopped: bash -c/);
     assert.doesNotMatch(result.stdout, /unreachable/);
     assert.ok(Date.now() - started < 10000, 'within outlived its bound');
     assert.ok(allGone(pids), 'the stalled client survived');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
-    result = await probe(`eventually 1 'the file appeared' test -e ${path.join(dir, 'never')}`);
+test('eventually reports a timeout, within preserves IO and status, and exit stops tracked processes', async () => {
+  const { dir, env } = e2eFixture('exit 0');
+  try {
+    const probe = (body) => probeIn(env, body);
+    let result = await probe(`eventually 1 'the file appeared' test -e ${path.join(dir, 'never')}`);
     assert.equal(result.status, 1);
     assert.match(result.stderr, /DIAGNOSIS[\s\S]*FAIL: the file appeared \(not within 1s\)/);
 
@@ -238,6 +278,30 @@ test('cleanup signals a recorded PID only while the same process holds it', asyn
   }
 });
 
+test('cleanup checks identity before both signals and never revisits a PID it saw exit', async () => {
+  const { dir, env } = e2eFixture('exit 0');
+  try {
+    // The PID names cannot identify real processes. One was stale to begin with, one
+    // disappears and one changes hands while the last process ignores TERM.
+    const result = await probeIn(env, `
+      started() {
+        echo "$1" >>"$T/inspected"
+        if [[ "$1" == reused && -e "$T/ticks" ]]; then echo new; else echo old; fi
+      }
+      kill() {
+        if [[ "$1" == -0 ]]; then [[ "$2" != gone ]]; else echo "$*"; fi
+      }
+      sleep() { echo "$1" >>"$T/ticks"; }
+      halt stale earlier gone old reused old stubborn old`);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, '-TERM gone\n-TERM reused\n-TERM stubborn\n-KILL stubborn\n');
+    assert.equal(readFileSync(path.join(env.STACK_E2E_TMP, 'ticks'), 'utf8'), '0.1\n'.repeat(20));
+    assert.equal(readFileSync(path.join(env.STACK_E2E_TMP, 'inspected'), 'utf8'), 'stale\ngone\nreused\nstubborn\nreused\nstubborn\n');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // Run CALL (STALLED naming a client that ignores TERM) in a scenario shell, send TERM once the
 // client runs, to the shell alone or to its process group as a terminal or CI cancel does, and
 // return how the shell ended, how long after the signal, and whether the client is gone.
@@ -265,21 +329,24 @@ async function cancel(call, group) {
   }
 }
 
+// Bash runs the EXIT trap, then ends by the signal.
+const cancelled = ({ code, signal }) => signal === 'SIGTERM' || code === 143;
+
 test.alone('a scenario cancelled while within waits stops the client', async () => {
-  // bash runs the EXIT trap, then ends by the signal.
-  const cancelled = ({ code, signal }) => signal === 'SIGTERM' || code === 143;
   for (const call of ['within 30 STALLED', 'out=$(within 30 STALLED)', 'echo | within 30 STALLED >/dev/null']) {
     const result = await cancel(call, true);
     assert.ok(cancelled(result) && !/unreachable/.test(result.stdout), `${call}: ${JSON.stringify(result)}`);
     assert.ok(result.seconds < 10, `${call}: cleanup outlived its grace: ${result.seconds}s`);
     assert.ok(result.gone, `${call}: the client survived the cancelled scenario`);
   }
-  // A signal to the scenario's shell alone is taken at once while within runs in that shell;
-  // while it runs in a command substitution, bash takes it once within's limit has stopped the client.
-  let result = await cancel('within 30 STALLED', false);
+  // A signal to the scenario's shell alone is taken at once while within runs in that shell.
+  const result = await cancel('within 30 STALLED', false);
   assert.ok(cancelled(result) && result.seconds < 10 && result.gone, JSON.stringify(result));
-  result = await cancel('out=$(within 3 STALLED)', false);
-  // This path pays for both within's polling and its stop grace before Bash can exit.
+});
+
+test('a cancelled shell waiting on a command substitution exits after within stops the client', async () => {
+  // Bash takes the signal after both within's polling and its stop grace.
+  const result = await cancel('out=$(within 3 STALLED)', false);
   assert.ok(cancelled(result) && result.seconds < 20 && result.gone, JSON.stringify(result));
 });
 
@@ -572,8 +639,8 @@ for (const [fault, says] of Object.entries(faults)) {
 // The shard lists, as tests/e2e/native-shards.sh names them.
 const shardsScript = readFileSync('tests/e2e/native-shards.sh', 'utf8');
 const listed = name => shardsScript.match(new RegExp(`^${name}=\\(([^)]*)\\)`, 'm'))[1].split(/\s+/).filter(Boolean);
-const SHARD_A = listed('shard_a_names');
 const EXCLUSIVE = listed('exclusive');
+const SHARD_A = [...listed('parallel_a'), ...EXCLUSIVE];
 const SHARD_B = ['8-fixture-b', '10-fixture-b', '12-fixture-b', '14-fixture-b'];
 
 // A scratch copy of the native runners whose scenario files are fixtures: each logs to
@@ -667,6 +734,9 @@ test('native shards run at once on one Stack state, each in its own work directo
     const at = spans(events, [...SHARD_A.filter(n => n !== '5-oci'), ...SHARD_B]);
     const begins = names => events.filter(e => e.event === 'begin' && names.includes(e.name));
     const [a, b] = [begins(SHARD_A), begins(SHARD_B)];
+    assert.deepEqual(a.map(e => e.name), SHARD_A.filter(n => n !== '5-oci'));
+    assert.deepEqual(EXCLUSIVE, ['13-port-isolation', '3-leases', '7-deleted-project']);
+    assert.deepEqual(a.slice(-EXCLUSIVE.length).map(e => e.name), EXCLUSIVE);
     assert.equal(new Set([...a, ...b].map(e => e.state)).size, 1, 'the shards did not share one Stack state directory');
     for (const key of ['work', 'home']) {
       const [ours, theirs] = [new Set(a.map(e => e[key])), new Set(b.map(e => e[key]))];
@@ -674,7 +744,7 @@ test('native shards run at once on one Stack state, each in its own work directo
     }
     assert.ok(a.some(x => b.some(y => overlap(at[x.name], at[y.name]))), 'the shards never ran at the same time');
     for (const name of EXCLUSIVE) {
-      for (const other of SHARD_B) assert.ok(!overlap(at[name], at[other]), `${other} ran while ${name} did`);
+      for (const other of SHARD_B) assert.ok(at[other][1] <= at[name][0], `${name} ran before ${other} ended`);
     }
     // Every line of output is a shard's, and each shard reported its result.
     for (const line of result.stdout.split('\n').filter(Boolean)) assert.match(line, /^(\[A\] |\[B\] |shard A: exit 0; shard B: exit 0$)/);
@@ -703,6 +773,23 @@ test('native shards keep the work directory of a shard that ended until the othe
     const at = spans(f.events(), [...SHARD_B, '7-deleted-project']);
     assert.ok(SHARD_B.every(name => at[name][1] < at['7-deleted-project'][0]), 'shard B had not ended when A\'s last scenario ran');
     assert.ok(!existsSync(`${f.env.STACK_E2E_FIXTURE_LOG}.gone`), `removed while the other shard ran: ${existsSync(`${f.env.STACK_E2E_FIXTURE_LOG}.gone`) && readFileSync(`${f.env.STACK_E2E_FIXTURE_LOG}.gone`, 'utf8')}`);
+  } finally {
+    f.remove(output);
+  }
+});
+
+test('native shards finish the exclusive scenarios even if B exits before installing its cleanup trap', async () => {
+  const f = shardFixture();
+  let output = '';
+  try {
+    const native = path.join(f.tree, 'tests/e2e/native.sh');
+    writeFileSync(native, '[ "$STACK_E2E_GATE_ROLE" != follow ] || exit 17\n' + readFileSync(native, 'utf8'));
+    const result = await runShards(f);
+    output = result.stdout + result.stderr;
+    assert.equal(result.status, 1, output);
+    assert.match(result.stdout, /^shard A: exit 0; shard B: exit 17$/m);
+    spans(f.events(), EXCLUSIVE);
+    for (const name of SHARD_B) assert.ok(result.stderr.includes(`${name}: no result`), output);
   } finally {
     f.remove(output);
   }
