@@ -3098,6 +3098,8 @@ fn end_session_rescans_a_retryable_primary_group_refusal_within_a_bounded_grace(
     let clean = |members: Vec<Process>| Ok(SessionScan { members, incomplete: None, unreadable_pids: Vec::new() });
     let reason = format!("primary group {leader} kill refused (Operation not permitted (os error 1))");
     let refused = || SessionSignal::RefusedRetryable(reason.clone());
+    let after = |exit: &str, pids| Cleanup::Unverifiable { reason: format!("{reason}; {exit}"), pids };
+    let last_seen = "processes were last observed running in the command's session after 0s";
     let base = Instant::now();
     let step = |clock: &Cell<Instant>, by: u64| clock.set(clock.get() + Duration::from_millis(by));
 
@@ -3183,7 +3185,7 @@ fn end_session_rescans_a_retryable_primary_group_refusal_within_a_bounded_grace(
         },
         |_, _| refused(),
     );
-    assert_eq!(outcome, Cleanup::Unverifiable { reason: reason.clone(), pids: vec![201] });
+    assert_eq!(outcome, after(last_seen, vec![201]));
 
     //    (b) between members of the first refused pass,
     let clock = Cell::new(base);
@@ -3198,7 +3200,7 @@ fn end_session_rescans_a_retryable_primary_group_refusal_within_a_bounded_grace(
             refused()
         },
     );
-    assert_eq!(outcome, Cleanup::Unverifiable { reason: reason.clone(), pids: vec![201, 202] });
+    assert_eq!(outcome, after("cleanup budget elapsed while signalling session (2s); processes were last observed running", vec![201, 202]));
 
     //    (c) and at the top of the loop, before the next scan.
     let clock = Cell::new(base);
@@ -3224,7 +3226,7 @@ fn end_session_rescans_a_retryable_primary_group_refusal_within_a_bounded_grace(
         |_, _| refused(),
     );
     assert_eq!((scans, checks.get()), (1, 3));
-    assert_eq!(outcome, Cleanup::Unverifiable { reason: reason.clone(), pids: vec![201] });
+    assert_eq!(outcome, after("cleanup budget elapsed (0s) before session cleanup could be confirmed", vec![201]));
 
     // 3d. Progress elsewhere in the session does not resolve the refusal: the primary group
     //     keeps refusing while a secondary member is signalled each pass, and the budget
@@ -3241,7 +3243,7 @@ fn end_session_rescans_a_retryable_primary_group_refusal_within_a_bounded_grace(
         },
         |m, _| if m.pid == 201 { refused() } else { SessionSignal::Delivered },
     );
-    assert_eq!(outcome, Cleanup::Unverifiable { reason: reason.clone(), pids: vec![201, 301] });
+    assert_eq!(outcome, after(last_seen, vec![201, 301]));
     //     The same with the secondary member found gone instead of signalled.
     let clock = Cell::new(base);
     let outcome = end_session_with_clock(
@@ -3256,7 +3258,7 @@ fn end_session_rescans_a_retryable_primary_group_refusal_within_a_bounded_grace(
         |m, _| if m.pid == 201 { refused() } else { SessionSignal::Gone },
     );
     //     (both were listed by the scan that met the deadline)
-    assert_eq!(outcome, Cleanup::Unverifiable { reason: reason.clone(), pids: vec![201, 301] });
+    assert_eq!(outcome, after(last_seen, vec![201, 301]));
 
     // 3e. The grace runs from the first refusal through passes that made progress elsewhere:
     //     the sweep goes on while the secondary member is still signalled (scans 1-8, past the
@@ -3280,7 +3282,7 @@ fn end_session_rescans_a_retryable_primary_group_refusal_within_a_bounded_grace(
     assert_eq!(deadlines.len(), 9, "the grace must not restart after progress elsewhere");
     assert!(deadlines.iter().all(|&d| d == base + Duration::from_secs(2)), "{deadlines:?}");
 
-    //     A pass that no longer gets the refusal resolves it, even one that signalled something
+    //     A complete scan without the primary group resolves it, even one that signalled something
     //     else: the refusal on scan 3 starts a new grace (scans 200ms apart).
     let clock = Cell::new(base);
     let mut scans = 0u32;
@@ -3324,54 +3326,319 @@ fn end_session_rescans_a_retryable_primary_group_refusal_within_a_bounded_grace(
         |_, _| refused(),
     );
     assert_eq!(deadlines, vec![base + Duration::from_secs(2), base + Duration::from_millis(50) + REFUSED_RESCAN_GRACE]);
-    assert_eq!(
-        outcome,
-        Cleanup::Unverifiable { reason: format!("{reason}; cleanup budget elapsed during session enumeration"), pids: vec![201] }
-    );
+    assert_eq!(outcome, after("cleanup budget elapsed during session enumeration", vec![201]));
+}
 
-    // 4. A hard refusal in the same pass still fails fast, as before.
-    let mut scans = 0u32;
-    let outcome = end_session_with_clock(
-        None,
-        Duration::from_secs(2),
-        Instant::now,
-        || Waitability::Waitable,
-        |_| {
-            scans += 1;
-            clean(vec![in_primary(201), in_secondary(301)])
-        },
-        |m, _| {
-            if m.pid == 201 {
-                refused()
-            } else {
-                SessionSignal::Unbound("secondary process group cannot be signalled safely".into())
-            }
-        },
-    );
-    assert_eq!(scans, 1);
-    assert_eq!(
-        outcome,
-        Cleanup::Unverifiable { reason: "secondary process group cannot be signalled safely".into(), pids: vec![201, 301] }
-    );
+mod session_refusal {
+    use super::*;
+    use crate::procinfo::{Process, SessionScan};
+    use crate::stopping::SessionSignal;
 
-    // 5. A refused pass followed by an incomplete scan reports what could not be read.
-    let mut scans = 0u32;
-    let outcome = end_session_with_clock(
-        None,
-        Duration::from_secs(2),
-        Instant::now,
-        || Waitability::Waitable,
-        |_| {
-            scans += 1;
-            if scans == 1 {
-                clean(vec![in_primary(201)])
-            } else {
-                Ok(SessionScan { members: Vec::new(), incomplete: Some("process 555 could not be read".into()), unreadable_pids: vec![555] })
+    const REFUSED: &str = "primary group 100 kill refused (EPERM)";
+    const INCOMPLETE: &str = "process 555 could not be read";
+
+    fn primary(pid: u32) -> Process {
+        Process { pid, parent: 100, group: 100, started: u64::from(pid) }
+    }
+
+    fn secondary(pid: u32) -> Process {
+        Process { group: pid, ..primary(pid) }
+    }
+
+    fn complete(members: Vec<Process>) -> SessionScan {
+        SessionScan { members, ..SessionScan::default() }
+    }
+
+    fn incomplete(members: Vec<Process>) -> SessionScan {
+        SessionScan { members, incomplete: Some(INCOMPLETE.into()), unreadable_pids: vec![555] }
+    }
+
+    fn refuse_primary(member: &Process) -> SessionSignal {
+        if member.group == 100 { SessionSignal::RefusedRetryable(REFUSED.into()) } else { SessionSignal::Delivered }
+    }
+
+    fn after_refusal(exit: &str, pids: Vec<u32>) -> Cleanup {
+        Cleanup::Unverifiable { reason: format!("{REFUSED}; {exit}"), pids }
+    }
+
+    #[test]
+    fn hard_failure_stops_the_first_pass_and_reports_both_reasons() {
+        let base = Instant::now();
+        let mut scan = Some(complete(vec![primary(201), secondary(301)]));
+        let outcome = end_session_with_clock(
+            None, SESSION_END_LIMIT, || base, || Waitability::Waitable,
+            |_| Ok(scan.take().expect("hard failure must stop the sweep")),
+            |m, _| match m.pid {
+                201 => refuse_primary(m),
+                _ => SessionSignal::Unbound("secondary group unavailable".into()),
+            },
+        );
+        assert_eq!(outcome, after_refusal("secondary group unavailable", vec![201, 301]));
+    }
+
+    #[test]
+    fn no_readable_members_does_not_resolve_the_refusal() {
+        let base = Instant::now();
+        let mut scans = [complete(vec![primary(201)]), incomplete(Vec::new())].into_iter();
+        let outcome = end_session_with_clock(
+            None, SESSION_END_LIMIT, || base, || Waitability::Waitable,
+            |_| Ok(scans.next().expect("unexpected rescan")),
+            |m, _| refuse_primary(m),
+        );
+        assert_eq!(outcome, after_refusal(INCOMPLETE, vec![555, 201]));
+    }
+
+    #[test]
+    fn a_hard_secondary_failure_does_not_undo_a_successful_primary_retry() {
+        for retry in [SessionSignal::Delivered, SessionSignal::Gone] {
+            let base = Instant::now();
+            let mut scans = [
+                Ok(complete(vec![primary(201)])),
+                Ok(complete(vec![primary(201), secondary(301)])),
+                Err("session enumeration interrupted".into()),
+            ].into_iter();
+            let mut signals = Vec::new();
+            let outcome = end_session_with_clock(
+                None, SESSION_END_LIMIT, || base, || Waitability::Waitable,
+                |_| scans.next().expect("unexpected rescan"),
+                |m, _| {
+                    signals.push(m.pid);
+                    match signals.len() {
+                        1 => refuse_primary(m),
+                        2 => retry.clone(),
+                        _ => SessionSignal::Unbound("secondary group unavailable".into()),
+                    }
+                },
+            );
+            assert_eq!(signals, [201, 201, 301]);
+            assert_eq!(outcome, Cleanup::Unverifiable { reason: "session enumeration interrupted".into(), pids: vec![] });
+        }
+    }
+
+    #[test]
+    fn incomplete_secondary_only_pass_cannot_clear_a_refusal() {
+        let base = Instant::now();
+        let clock = Cell::new(base);
+        let mut deadlines = Vec::new();
+        let mut signals = Vec::new();
+        let outcome = end_session_with_clock(
+            None, SESSION_END_LIMIT, || clock.get(), || Waitability::Waitable,
+            |deadline| {
+                deadlines.push(deadline);
+                Ok(match deadlines.len() {
+                    1 => complete(vec![primary(201)]),
+                    2 => incomplete(vec![secondary(301)]),
+                    3 => {
+                        clock.set(base + SESSION_END_LIMIT);
+                        complete(vec![primary(201)])
+                    }
+                    _ => panic!("unexpected rescan"),
+                })
+            },
+            |m, _| {
+                signals.push(m.pid);
+                refuse_primary(m)
+            },
+        );
+        assert_eq!(signals, [201, 301]);
+        assert_eq!(deadlines, [base + SESSION_END_LIMIT, base + REFUSED_RESCAN_GRACE, base + SESSION_END_LIMIT]);
+        assert_eq!(outcome, after_refusal("processes were last observed running in the command's session after 2s", vec![201]));
+    }
+
+    #[test]
+    fn complete_scan_resolves_an_absent_group_before_the_budget_check() {
+        // The original member may have disappeared or moved to another group.
+        for remaining in [vec![301], vec![201, 302]] {
+            let base = Instant::now();
+            let clock = Cell::new(base);
+            let mut signals = Vec::new();
+            let mut first = Some(complete(vec![primary(201), secondary(301)]));
+            let outcome = end_session_with_clock(
+                None, SESSION_END_LIMIT, || clock.get(), || Waitability::Waitable,
+                |_| Ok(first.take().unwrap_or_else(|| {
+                    clock.set(base + SESSION_END_LIMIT);
+                    complete(remaining.iter().copied().map(secondary).collect())
+                })),
+                |m, _| {
+                    signals.push(m.pid);
+                    refuse_primary(m)
+                },
+            );
+            assert_eq!(signals, [201, 301]);
+            assert_eq!(outcome, Cleanup::StillRunning {
+                pids: remaining,
+                reason: "processes were last observed running in the command's session after 2s".into(),
+            });
+        }
+    }
+
+    #[test]
+    fn first_incomplete_pass_reports_the_refusal_at_expiry_between_or_after_signals() {
+        for members in [vec![primary(201)], vec![primary(201), secondary(301)]] {
+            let base = Instant::now();
+            let clock = Cell::new(base);
+            let mut signals = Vec::new();
+            let outcome = end_session_with_clock(
+                None, SESSION_END_LIMIT, || clock.get(), || Waitability::Waitable,
+                |_| Ok(incomplete(members.clone())),
+                |m, _| {
+                    signals.push(m.pid);
+                    clock.set(base + SESSION_END_LIMIT);
+                    refuse_primary(m)
+                },
+            );
+            assert_eq!(signals, [201]);
+            let mut pids: Vec<_> = members.iter().map(|m| m.pid).collect();
+            pids.push(555);
+            assert_eq!(outcome, after_refusal(INCOMPLETE, pids));
+        }
+    }
+
+    #[test]
+    fn incomplete_rescan_at_grace_expiry_retains_the_first_refusal_and_hidden_member() {
+        let base = Instant::now();
+        let clock = Cell::new(base);
+        let mut scans = [complete(vec![primary(201)]), incomplete(vec![primary(202)])].into_iter();
+        let outcome = end_session_with_clock(
+            None, SESSION_END_LIMIT, || clock.get(), || Waitability::Waitable,
+            |_| Ok(scans.next().expect("the original grace must not restart")),
+            |m, _| {
+                if m.pid == 201 {
+                    return refuse_primary(m);
+                }
+                clock.set(base + REFUSED_RESCAN_GRACE);
+                SessionSignal::RefusedRetryable("later refusal".into())
+            },
+        );
+        assert_eq!(outcome, after_refusal(INCOMPLETE, vec![202, 555, 201]));
+    }
+
+    #[test]
+    fn waitability_failure_stops_before_the_next_scan_or_signal_and_keeps_the_refusal() {
+        for (failure, before_scan, before_signal) in [
+            (
+                Waitability::Lost,
+                "leader process is no longer waitable; numeric group and session signalling skipped",
+                "leader process lost waitability during session cleanup",
+            ),
+            (
+                Waitability::InspectionFailed("synthetic waitid failure".into()),
+                "cannot inspect leader waitability (synthetic waitid failure); numeric group and session signalling skipped",
+                "cannot inspect leader waitability during session cleanup (synthetic waitid failure); numeric group and session signalling skipped",
+            ),
+        ] {
+            // Check 3 either opens the next pass or guards a second member of the
+            // first. Check 4 guards the first signal after a partial rescan.
+            for (scans, fail_at, exit, pids) in [
+                (vec![complete(vec![primary(201)])], 3, before_scan, vec![201]),
+                (vec![incomplete(vec![primary(201), secondary(301)])], 3, before_signal, vec![201, 301, 555]),
+                (vec![complete(vec![primary(201)]), incomplete(vec![secondary(301)])], 4, before_signal, vec![301, 555, 201]),
+            ] {
+                let base = Instant::now();
+                let clock = Cell::new(base);
+                let mut checks = 0;
+                let mut scans = scans.into_iter();
+                let mut signals = Vec::new();
+                let outcome = end_session_with_clock(
+                    None, SESSION_END_LIMIT, || clock.get(),
+                    || {
+                        checks += 1;
+                        if checks < fail_at {
+                            return Waitability::Waitable;
+                        }
+                        // Even a coincident deadline cannot mask the failed check.
+                        clock.set(base + SESSION_END_LIMIT);
+                        failure.clone()
+                    },
+                    |_| Ok(scans.next().expect("must not rescan after losing waitability")),
+                    |m, _| {
+                        signals.push(m.pid);
+                        refuse_primary(m)
+                    },
+                );
+                assert_eq!((checks, signals), (fail_at, vec![201]));
+                assert_eq!(outcome, after_refusal(exit, pids));
             }
-        },
-        |_, _| refused(),
-    );
-    assert_eq!(outcome, Cleanup::Unverifiable { reason: "process 555 could not be read".into(), pids: vec![555] });
+        }
+    }
+
+    #[test]
+    fn budget_expiring_after_secondary_progress_keeps_only_unresolved_pids() {
+        for (secondary_result, pids) in [(SessionSignal::Delivered, vec![201, 301]), (SessionSignal::Gone, vec![201])] {
+            let base = Instant::now();
+            let clock = Cell::new(base);
+            let outcome = end_session_with_clock(
+                None, SESSION_END_LIMIT, || clock.get(), || Waitability::Waitable,
+                |_| Ok(complete(vec![primary(201), secondary(301)])),
+                |m, _| {
+                    if m.pid == 201 {
+                        return refuse_primary(m);
+                    }
+                    clock.set(base + SESSION_END_LIMIT);
+                    secondary_result.clone()
+                },
+            );
+            assert_eq!(outcome, after_refusal(
+                "cleanup budget elapsed (2s) after signalling; survival of previously observed processes could not be confirmed",
+                pids,
+            ));
+        }
+    }
+
+    #[test]
+    fn interrupted_pass_cannot_restore_a_gone_pid_or_duplicate_an_unreadable_one() {
+        let base = Instant::now();
+        let clock = Cell::new(base);
+        let mut scans = [
+            complete(vec![primary(201), secondary(301), secondary(555)]),
+            incomplete(vec![secondary(301), secondary(302)]),
+        ].into_iter();
+        let mut signals = Vec::new();
+        let outcome = end_session_with_clock(
+            None, SESSION_END_LIMIT, || clock.get(), || Waitability::Waitable,
+            |_| Ok(scans.next().expect("unexpected rescan")),
+            |m, _| {
+                signals.push(m.pid);
+                if signals.len() == 4 {
+                    clock.set(base + SESSION_END_LIMIT);
+                    SessionSignal::Gone
+                } else {
+                    refuse_primary(m)
+                }
+            },
+        );
+        assert_eq!(signals, [201, 301, 555, 301]);
+        assert_eq!(outcome, after_refusal(INCOMPLETE, vec![302, 555, 201]));
+    }
+
+    #[test]
+    fn grace_starts_at_the_end_of_a_slow_first_pass_and_never_extends_the_budget() {
+        for millis in [500, 1900] {
+            let base = Instant::now();
+            let clock = Cell::new(base);
+            let end = base + Duration::from_millis(millis);
+            let mut deadlines = Vec::new();
+            let outcome = end_session_with_clock(
+                None, SESSION_END_LIMIT, || clock.get(), || Waitability::Waitable,
+                |deadline| {
+                    deadlines.push(deadline);
+                    if deadlines.len() == 1 {
+                        Ok(complete(vec![primary(201), primary(202)]))
+                    } else {
+                        Err("session enumeration interrupted".into())
+                    }
+                },
+                |m, _| {
+                    if m.pid == 202 {
+                        clock.set(end);
+                    }
+                    refuse_primary(m)
+                },
+            );
+            assert_eq!(deadlines, [base + SESSION_END_LIMIT, (end + REFUSED_RESCAN_GRACE).min(base + SESSION_END_LIMIT)]);
+            assert_eq!(outcome, after_refusal("session enumeration interrupted", vec![201, 202]));
+        }
+    }
 }
 
 /// Pins the XNU behaviour the retryable refusal relies on, then drives the real primary
@@ -3388,17 +3655,21 @@ fn a_stale_scan_of_a_group_only_its_exited_leader_pins_is_confirmed_on_macos() {
     unsafe {
         command.pre_exec(|| if libc::setsid() < 0 { Err(io::Error::last_os_error()) } else { Ok(()) });
     }
-    // Reaps the leader through its owned handle however the test ends, also when it fails
-    // before the final wait (`kill` and `wait` do nothing once it is reaped).
-    struct Reaped(std::process::Child);
-    impl Drop for Reaped {
+    // `true` exits on its own. Reap it on early failure, but never signal a PID
+    // that might have been reused. Both waitid checks disarm the guard on ECHILD.
+    struct ReapOnDrop {
+        child: Child,
+        waitable: bool,
+    }
+    impl Drop for ReapOnDrop {
         fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+            if self.waitable {
+                let _ = self.child.wait();
+            }
         }
     }
-    let mut child = Reaped(command.spawn().expect("spawn session leader"));
-    let leader = child.0.id();
+    let mut guard = ReapOnDrop { child: command.spawn().expect("spawn session leader"), waitable: true };
+    let leader = guard.child.id();
     // Block until the leader has exited, leaving it unreaped (WNOWAIT): no sleeping.
     loop {
         // SAFETY: waitid only writes the zeroed siginfo; WNOWAIT leaves the child waitable.
@@ -3407,6 +3678,9 @@ fn a_stale_scan_of_a_group_only_its_exited_leader_pins_is_confirmed_on_macos() {
             break;
         }
         let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ECHILD) {
+            guard.waitable = false;
+        }
         assert_eq!(err.kind(), io::ErrorKind::Interrupted, "waitid: {err}");
     }
     // SAFETY: the leader is our unreaped child, so its group number cannot be reused.
@@ -3414,8 +3688,7 @@ fn a_stale_scan_of_a_group_only_its_exited_leader_pins_is_confirmed_on_macos() {
     let raw = (rc, io::Error::last_os_error().raw_os_error());
 
     let mut scans = 0u32;
-    let mut waitable = true;
-    let outcome = end_session_listed(leader, &mut waitable, None, |deadline| {
+    let outcome = end_session_listed(leader, &mut guard.waitable, None, |deadline| {
         scans += 1;
         if scans == 1 {
             let stale = Process { pid: leader, parent: std::process::id(), group: leader, started: 0 };
@@ -3424,7 +3697,9 @@ fn a_stale_scan_of_a_group_only_its_exited_leader_pins_is_confirmed_on_macos() {
             crate::procinfo::in_session_before(leader, Some(deadline))
         }
     });
-    let reaped = child.0.wait();
+    assert!(guard.waitable, "lost the session leader during the sweep");
+    guard.waitable = false;
+    let reaped = guard.child.wait();
 
     assert_eq!(raw, (-1, Some(libc::EPERM)), "an exited, unreaped leader's group must refuse SIGKILL with EPERM");
     assert_eq!(outcome, Cleanup::Confirmed);
