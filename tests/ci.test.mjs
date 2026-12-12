@@ -1128,8 +1128,10 @@ test('every platform runs every check, and builds its release binary once for pa
 // prefix, and every name must still be exactly one test, so a rename cannot drop it silently.
 test('checks run the tests under nextest\'s ci profile: every failure reported, none retried, a hung test terminated', () => {
   const settings = readFileSync('.config/nextest.toml', 'utf8').split('\n').map(l => l.trim()).filter(l => l && !l.startsWith('#'));
-  const overrides = settings.slice(8);
-  assert.deepEqual(settings.slice(0, 8), [
+  const early = ['supervisor_failure_preserves_ownership_instead_of_confirming_cleanup',
+    'watch_mode_reclaims_an_expired_lease_without_another_up_but_not_a_renewed_one'];
+  const overrides = settings.slice(11);
+  assert.deepEqual(settings.slice(0, 11), [
     '[profile.ci]',
     'test-threads = 8',
     'fail-fast = false',
@@ -1137,6 +1139,9 @@ test('checks run the tests under nextest\'s ci profile: every failure reported, 
     'slow-timeout = { period = "60s", terminate-after = 4 }',
     '[test-groups]',
     'tight-deadline = { max-threads = 4 }',
+    '[[profile.ci.overrides]]',
+    `filter = 'test(/(^|::)(${early.join('|')})$/)'`,
+    'priority = 1',
     '[[profile.ci.overrides]]',
   ]);
   const blocks = ['[[profile.ci.overrides]]', ...overrides].join('\n').split('[[profile.ci.overrides]]\n').slice(1);
@@ -1153,7 +1158,9 @@ test('checks run the tests under nextest\'s ci profile: every failure reported, 
   assert.equal(new Set(names).size, names.length, 'each test in one override');
   const sources = (dir) => readdirSync(dir, { recursive: true }).filter(f => f.endsWith('.rs')).map(f => readFileSync(path.join(dir, f), 'utf8'));
   const code = [...sources('src'), ...sources('tests')].join('\n');
-  for (const name of names) {
+  // Priority and thread limits are independent. The lease test still needs both.
+  assert.ok(names.includes(early[1]), 'the prioritized lease test keeps its thread limit');
+  for (const name of new Set([...names, ...early])) {
     const defined = code.match(new RegExp(`#\\[test\\]\\s*(?:#\\[[^\\]]*\\]\\s*)*fn ${name}\\(`, 'g')) ?? [];
     assert.equal(defined.length, 1, `${name}: one #[test] of that name`);
   }

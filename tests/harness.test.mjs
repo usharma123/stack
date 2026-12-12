@@ -138,21 +138,28 @@ async function appeared(file, ms = 10000) {
   throw new Error(`${file} never appeared`);
 }
 
-test.alone('within and eventually stop a stalled client, show the diagnosis and fail within their bound', async () => {
+test.alone('within stops a stalled client, shows the diagnosis and fails within its bound', async () => {
   const { dir, env } = e2eFixture('exit 0');
   try {
     const pids = path.join(dir, 'stalled.pids');
     const stalled = stalledClient(pids);
-    const probe = (body) => probeIn(env, body);
     const started = Date.now();
-    let result = await probe(`within 1 ${stalled} </dev/null; echo unreachable`);
+    const result = await probeIn(env, `within 1 ${stalled} </dev/null; echo unreachable`);
     assert.equal(result.status, 1, result.stderr);
     assert.match(result.stderr, /DIAGNOSIS[\s\S]*FAIL: still running after 1s, stopped: bash -c/);
     assert.doesNotMatch(result.stdout, /unreachable/);
     assert.ok(Date.now() - started < 10000, 'within outlived its bound');
     assert.ok(allGone(pids), 'the stalled client survived');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
-    result = await probe(`eventually 1 'the file appeared' test -e ${path.join(dir, 'never')}`);
+test('eventually reports a timeout, within preserves IO and status, and exit stops tracked processes', async () => {
+  const { dir, env } = e2eFixture('exit 0');
+  try {
+    const probe = (body) => probeIn(env, body);
+    let result = await probe(`eventually 1 'the file appeared' test -e ${path.join(dir, 'never')}`);
     assert.equal(result.status, 1);
     assert.match(result.stderr, /DIAGNOSIS[\s\S]*FAIL: the file appeared \(not within 1s\)/);
 
@@ -283,21 +290,24 @@ async function cancel(call, group) {
   }
 }
 
+// Bash runs the EXIT trap, then ends by the signal.
+const cancelled = ({ code, signal }) => signal === 'SIGTERM' || code === 143;
+
 test.alone('a scenario cancelled while within waits stops the client', async () => {
-  // bash runs the EXIT trap, then ends by the signal.
-  const cancelled = ({ code, signal }) => signal === 'SIGTERM' || code === 143;
   for (const call of ['within 30 STALLED', 'out=$(within 30 STALLED)', 'echo | within 30 STALLED >/dev/null']) {
     const result = await cancel(call, true);
     assert.ok(cancelled(result) && !/unreachable/.test(result.stdout), `${call}: ${JSON.stringify(result)}`);
     assert.ok(result.seconds < 10, `${call}: cleanup outlived its grace: ${result.seconds}s`);
     assert.ok(result.gone, `${call}: the client survived the cancelled scenario`);
   }
-  // A signal to the scenario's shell alone is taken at once while within runs in that shell;
-  // while it runs in a command substitution, bash takes it once within's limit has stopped the client.
-  let result = await cancel('within 30 STALLED', false);
+  // A signal to the scenario's shell alone is taken at once while within runs in that shell.
+  const result = await cancel('within 30 STALLED', false);
   assert.ok(cancelled(result) && result.seconds < 10 && result.gone, JSON.stringify(result));
-  result = await cancel('out=$(within 3 STALLED)', false);
-  // This path pays for both within's polling and its stop grace before Bash can exit.
+});
+
+test('a cancelled shell waiting on a command substitution exits after within stops the client', async () => {
+  // Bash takes the signal after both within's polling and its stop grace.
+  const result = await cancel('out=$(within 3 STALLED)', false);
   assert.ok(cancelled(result) && result.seconds < 20 && result.gone, JSON.stringify(result));
 });
 
