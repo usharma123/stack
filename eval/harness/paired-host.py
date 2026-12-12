@@ -13,7 +13,7 @@ import tempfile
 import time
 
 from paired import distribution, host_lock, sha
-from pilot import isolated_env
+from pilot import isolated_env, remove_workdir
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -198,6 +198,11 @@ class Benchmark:
                         raise RuntimeError(f'down unconfirmed: {stdout!r}')
             except Exception as error:
                 self.cleanup_errors.append(str(error))
+        if not self.cleanup_errors:
+            try:
+                remove_workdir(self.work)
+            except OSError as error:
+                self.cleanup_errors.append(str(error))
 
     def summary(self):
         result = {}
@@ -284,13 +289,11 @@ def main():
             samples = [r for r in run.rows if r.get('phase') in ('measurement', 'warmup')]
             valid = error is None and not run.cleanup_errors and all(r['exit_code'] == 0 and not r['timed_out'] for r in samples)
             summary = {'valid': valid, 'error': error, 'cleanup_errors': run.cleanup_errors,
-                       'results': run.summary(), 'work_retained': bool(run.cleanup_errors),
+                       'results': run.summary(), 'work_retained': work.exists(),
                        'limits': ['One host; warmed caches; not a cold install or agent productivity study.',
                                   'Successful sample distributions are not usable as a win claim if valid is false.',
                                   'Paired deltas are descriptive; no significance or universal win claim.']}
             (out / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
-            if not run.cleanup_errors:
-                shutil.rmtree(work)
         print(json.dumps(summary, indent=2))
         return 0 if valid else 1
 

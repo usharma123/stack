@@ -57,6 +57,14 @@ def alive(pid):
     return bool(out) and not out.startswith("Z")
 
 
+def remove_workdir(path):
+    """Unseal only directories inside this run. Files can share inodes with external caches."""
+    for _, _, _, fd in os.fwalk(path, follow_symlinks=False):
+        if not os.fstat(fd).st_mode & 0o200:
+            os.fchmod(fd, 0o700)
+    shutil.rmtree(path)
+
+
 def isolated_env(work, inherited=None):
     """Keep authentication/PATH, but give Stack and XDG a HOME of their own under `work`:
     Stack's state, cache and tool store included, so no inherited Stack directory is used."""

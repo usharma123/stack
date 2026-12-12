@@ -27,6 +27,12 @@ if 'exec' in args and args[-1].startswith('command -v '):
     if os.environ.get('FAKE_MISSING_EXECUTABLE') == args[-1].split()[-1]: sys.exit(1)
     print(pathlib.Path(__file__).resolve()); sys.exit(0)
 if 'install' in args:
+    if os.environ.get('FAKE_SEALED'):
+        root = pathlib.Path(os.environ['STACK_DATA_DIR']) / 'store' / 'uv'
+        root.mkdir(parents=True)
+        (root / 'tool').write_text('sealed')
+        (root / 'link').symlink_to(os.environ['FAKE_SEALED'])
+        root.chmod(0o555)
     sys.exit(0)
 if 'compile' in args:
     pathlib.Path('stack.lock').write_text('fake lock\\n'); sys.exit(0)
@@ -67,7 +73,10 @@ class PairedHostTest(unittest.TestCase):
 
     def test_receipts_order_isolation_and_cleanup(self):
         with tempfile.TemporaryDirectory() as temp:
-            process, out, summary = self.run_fake(Path(temp))
+            external = Path(temp) / 'external'
+            external.mkdir(mode=0o500)
+            process, out, summary = self.run_fake(Path(temp), FAKE_SEALED=str(external))
+            self.assertEqual(external.stat().st_mode & 0o777, 0o500)
             self.assertEqual(process.returncode, 0, process.stderr + process.stdout)
             self.assertTrue(summary['valid'])
             rows = [json.loads(line) for line in (out / 'events.jsonl').read_text().splitlines()]
