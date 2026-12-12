@@ -364,7 +364,7 @@ fn a_running_service_holds_its_store_entry_until_it_stops() {
     for (tool, version) in [("postgres", "17.12"), ("valkey", "8.1.12")] {
         let file = fs::File::open(f.lease_file(tool, version)).unwrap();
         eventually(&format!("the lease on {tool} is released once its service stopped"), || file.try_lock_exclusive().is_ok());
-        file.unlock().unwrap();
+        FileExt::unlock(&file).unwrap();
     }
     f.sandbox.assert_untouched();
 }
