@@ -460,7 +460,9 @@ const UPLOAD_ACTION = 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f
 const DOWNLOAD_ACTION = 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333';
 // Test and debug builds keep line tables only; never set for the release builds.
 const TEST_DEBUG = { CARGO_PROFILE_DEV_DEBUG: 'line-tables-only' };
-const RUST_CACHE = { uses: 'Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0', 'timeout-minutes': 5 };
+const CACHE_ACTION = { uses: 'Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0', 'timeout-minutes': 5 };
+// Checks writes the debug dependencies for each OS and CPU. Other test jobs only read them.
+const RUST_CACHE = { ...CACHE_ACTION, with: { 'shared-key': 'checks', 'save-if': false } };
 const CHECKOUT = { uses: CHECKOUT_ACTION, 'timeout-minutes': 5, with: { 'persist-credentials': false } };
 const SETUP_NODE = { uses: SETUP_NODE_ACTION, 'timeout-minutes': 5, with: { 'node-version': '24.16.0', 'package-manager-cache': false } };
 const RUST = { 'timeout-minutes': 5, run: 'rustup toolchain install 1.93.1 --profile minimal' };
@@ -541,11 +543,10 @@ const CLIPPY_DARWIN_X64 = { if: "${{ !cancelled() && matrix.platform == 'darwin-
   'rustup target add --toolchain 1.93.1 x86_64-apple-darwin',
   'cargo +1.93.1 clippy --locked --all-targets --target x86_64-apple-darwin -- -D warnings',
 ) };
+const BUILD_CACHE = { ...CACHE_ACTION, if: "${{ github.event_name == 'pull_request' }}" };
+const SEED_CACHE = { ...CACHE_ACTION, if: "${{ github.event_name == 'push' }}", with: { 'lookup-only': true } };
 // The steps only some platforms' legs run, and those platforms (beside the Linux-only ones).
-// A pull request's run of the macOS x64 release build restores its compiled dependencies.
-const BUILD_CACHE = { ...RUST_CACHE, if: "${{ matrix.platform == 'darwin-x64' && github.event_name == 'pull_request' }}" };
 const PLATFORM_ONLY = new Map([
-  [BUILD_CACHE, ['darwin-x64']],
   [CLIPPY, platforms.filter(p => p !== 'darwin-x64')],
   [CLIPPY_DARWIN_X64, ['darwin-arm64']],
 ]);
@@ -554,7 +555,7 @@ const STEPS = {
     CHECKOUT,
     SETUP_NODE,
     RUST_FOR_TARGET,
-    { ...RUST_CACHE, env: TEST_DEBUG },
+    { ...CACHE_ACTION, with: { 'shared-key': 'checks' }, env: TEST_DEBUG },
     MUSL,
     { run: 'node --test tests/*.test.mjs', 'timeout-minutes': 5 },
     CLIPPY,
@@ -582,6 +583,7 @@ const STEPS = {
     { 'timeout-minutes': 15, env: { MACOSX_DEPLOYMENT_TARGET: '13.0' }, run: 'cargo +1.93.1 build --locked --release --target "$TARGET"' },
     { 'timeout-minutes': 5, run: 'node scripts/artifact.mjs "$PLATFORM" "target/$TARGET/release/stack"' },
     { uses: UPLOAD_ACTION, 'timeout-minutes': 5, with: { name: 'native-${{ matrix.platform }}', path: 'artifacts/${{ matrix.platform }}/', 'if-no-files-found': 'error', 'retention-days': 7 } },
+    SEED_CACHE,
   ],
   services: [
     CHECKOUT,
@@ -678,7 +680,7 @@ const STEPS = {
       'fi',
       'psql --version',
     ) }, // Require psql
-    { run: 'verification/check.sh', 'timeout-minutes': 30 },
+    { run: 'verification/check.sh', 'timeout-minutes': 30, env: { CARGO: 'cargo +1.93.1' } },
     { if: 'always()', uses: UPLOAD_ACTION, 'timeout-minutes': 5, with: { name: 'verification-rust', path: 'target/verification/*.*/', 'if-no-files-found': 'warn', 'retention-days': 14 } },
   ],
   package: [
@@ -728,7 +730,7 @@ const content = step => {
 const READ = { contents: 'read' };
 // The Rust regressions' job's environment.
 const FORMAL_RUST_ENV = {
-  CARGO: 'cargo +1.93.1', CARGO_PROFILE_DEV_DEBUG: 'line-tables-only', STACK_REQUIRE_PSQL: '1', VERIFY_SKIP_MODELS: '1',
+  CARGO_PROFILE_DEV_DEBUG: 'line-tables-only', STACK_REQUIRE_PSQL: '1', VERIFY_SKIP_MODELS: '1',
   VERIFY_TARGET_DIR: '${{ github.workspace }}/target',
 };
 const NATIVE_ENV = { TARGET: '${{ matrix.target }}', PLATFORM: '${{ matrix.platform }}' };
@@ -1043,12 +1045,18 @@ test('each Services leg compiles exactly the test targets its later steps run', 
 // did not. Clippy emits no debug info, so it is not one of them.
 test('every job that restores rust-cache builds its tests and debug binaries with line tables only', () => {
   const builds = /cargo \+1\.93\.1 (?:test|build|nextest) |^verification\/check\.sh/m;
-  // The release builds are not among them: one restores a cache of release objects (see the build test).
+  // The release builds use separate caches of release objects (see the build test).
   const cached = Object.entries(validate.jobs).filter(([name, job]) => !name.startsWith('build-') && job.steps?.some(step => step.uses?.startsWith('Swatinem/rust-cache@')));
   assert.deepEqual(cached.map(([name]) => name).toSorted(),
     ['checks', 'formal-rust', 'oci', 'services-darwin-arm64', 'services-linux-arm64', 'services-linux-x64']);
   for (const [name, job] of cached) {
     const using = job.steps.filter(step => step.uses?.startsWith('Swatinem/rust-cache@') || builds.test(String(step.run ?? '')));
+    const [cache] = using;
+    assert.equal(cache.uses, CACHE_ACTION.uses, `${name}: restore before compiling`);
+    assert.equal(cache.with['shared-key'], 'checks', `${name}: reuse the platform's checks cache`);
+    assert.equal(cache.with['save-if'] ?? true, name === 'checks', `${name}: only checks saves debug dependencies`);
+    const env = { ...job.env, ...cache.env };
+    assert.deepEqual(Object.keys(env).filter(key => key.startsWith('CARGO')), ['CARGO_PROFILE_DEV_DEBUG'], `${name}: same Cargo cache key inputs`);
     assert.ok(using.length > 1, `${name}: builds nothing after the cache`);
     for (const step of using) {
       assert.equal({ ...job.env, ...step.env }.CARGO_PROFILE_DEV_DEBUG, 'line-tables-only', `${name}: ${label(step)}`);
@@ -1102,16 +1110,14 @@ test('every platform runs every check, and builds its release binary once for pa
     assert.equal(interpolate(upload.with.name, { matrix: leg }), `native-${platform}`);
     assert.equal(interpolate(upload.with.path, { matrix: leg }), `artifacts/${platform}/`);
     assert.equal(upload.with['if-no-files-found'], 'error');
-    // Only a pull request's run of the macOS x64 leg restores a cache. Every other leg, and every
-    // run a release can promote (a push to main, a dispatch), builds as the release always was.
-    for (const event of ['pull_request', 'push', 'workflow_dispatch']) {
-      const cached = platform === 'darwin-x64' && event === 'pull_request';
-      const steps = ran(name, job, leg, event);
-      assert.equal(steps.filter(step => step.uses?.startsWith('Swatinem/rust-cache@')).length, cached ? 1 : 0, `${name} on ${event}: restores a cache`);
-      assert.doesNotMatch(JSON.stringify(steps.filter(step => !step.uses?.startsWith('Swatinem/rust-cache@'))), /actions\/cache|rust-cache|nextest|CARGO_PROFILE/, `${name} on ${event}: built as the release always was`);
-      assert.deepEqual(steps.filter(step => !step.uses?.startsWith('Swatinem/rust-cache@')), ran(name, job, leg, 'push'), `${name} on ${event}: the same build`);
-    }
-    assert.deepEqual(job.steps.map(content).filter(step => /rust-cache/.test(JSON.stringify(step))), [BUILD_CACHE], `${name}: one cache step, conditional`);
+    // Dispatches and pushes to main can supply a release. Neither may restore a cache.
+    const clean = ran(name, job, leg, 'workflow_dispatch');
+    assert.doesNotMatch(JSON.stringify(clean), /actions\/cache|rust-cache|nextest|CARGO_PROFILE/, `${name}: clean dispatch`);
+    assert.deepEqual(clean.at(-1), content(upload), `${name}: dispatch ends at upload`);
+    assert.deepEqual(ran(name, job, leg, 'push'), [...clean, SEED_CACHE], `${name}: seed only after upload on main`);
+    const index = clean.findIndex(step => step.run === build.run);
+    assert.ok(index > 0, `${name}: release build`);
+    assert.deepEqual(ran(name, job, leg), clean.toSpliced(index, 0, BUILD_CACHE), `${name}: restore only before a PR build`);
   }
   assert.deepEqual(needsOf(validate.jobs.package).toSorted(), builds.toSorted(), 'package waits for every build and nothing else');
 });
@@ -1269,7 +1275,7 @@ test('every matrix leg runs exactly its job\'s steps: on macOS, all but the Linu
       assert.ok(steps, `${file}: job ${name} is not pinned`);
       for (const leg of legs(name, job)) {
         const os = osOf(runner(name, job, leg));
-        assert.deepEqual(ran(name, job, leg), steps.filter(step => (os === 'Linux' || !LINUX_ONLY.includes(step)) && (PLATFORM_ONLY.get(step)?.includes(leg.platform) ?? true)),
+        assert.deepEqual(ran(name, job, leg), steps.filter(step => step !== SEED_CACHE && (os === 'Linux' || !LINUX_ONLY.includes(step)) && (PLATFORM_ONLY.get(step)?.includes(leg.platform) ?? true)),
           `${file}: job ${name} (${JSON.stringify(leg)}, ${os}): the steps that run`);
       }
     }
@@ -1363,11 +1369,10 @@ test('"CI passed" requires every validation job to succeed, none skipped', () =>
   };
   for (const [name, job] of Object.entries(validate.jobs)) {
     if ('if' in job) allowed(job.if, ['needs'], name);
-    // One step reads the event: the release builds' cache step, which only a pull request's run
-    // of the macOS x64 leg takes (ran() models the event). It adds a restore; it gates no check.
+    // Only the two cache steps in each release build read the event, as modeled by ran().
     for (const step of job.steps) {
       if (!('if' in step)) continue;
-      const cache = name.startsWith('build-') && step.if === BUILD_CACHE.if && step.uses === BUILD_CACHE.uses;
+      const cache = name.startsWith('build-') && step.uses === CACHE_ACTION.uses && [BUILD_CACHE.if, SEED_CACHE.if].includes(step.if);
       allowed(step.if, ['matrix'], `${name}: ${label(step)}`, cache ? ['runner.os', 'github.event_name'] : ['runner.os']);
     }
   }

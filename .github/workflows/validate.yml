@@ -72,14 +72,17 @@ jobs:
         timeout-minutes: 5
         run: rustup toolchain install 1.93.1 --profile minimal --component clippy --target "$TARGET"
       # The compiled dependencies (never this crate's own output), keyed by runner, toolchain and
-      # Cargo.lock. Checks, oci, formal-rust and Services restore one each; the build jobs compile
-      # the release from nothing, except macOS x64 in a pull request's run (see build-linux-x64).
+      # Cargo.lock. Checks builds all targets, so it alone saves this platform's debug cache.
+      # OCI, formal-rust and Services can read it and build normally on a miss. Release builds
+      # use separate caches only on pull requests (see build-linux-x64).
       # Test builds keep line tables (file:line backtraces) but no other debug info: smaller
       # objects, faster links. Set per step because this job's env is the build jobs' too; the
       # cache keys on CARGO* variables, so it sees the setting the test run builds with. The test
       # profile inherits dev's; clippy emits no debug info.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         timeout-minutes: 5
+        with:
+          shared-key: checks
         env: &test-debug
           CARGO_PROFILE_DEV_DEBUG: line-tables-only
       # This step has reached its timeout twice. Every apt command is bounded; only the network
@@ -171,11 +174,10 @@ jobs:
         timeout-minutes: 5
         run: rustup toolchain install 1.93.1 --profile minimal --component clippy --target "$TARGET"
       - *install-musl
-      # The macOS x64 build is the slowest job of a run. In a pull request's run, and only there,
-      # it restores its compiled dependencies. A push to main or a dispatch still compiles the
-      # release from nothing: a release promotes that artifact, never a pull request's.
+      # Only pull requests restore compiled dependencies. Releases promote an artifact from a
+      # main push or a dispatch, both built from scratch.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: ${{ matrix.platform == 'darwin-x64' && github.event_name == 'pull_request' }}
+        if: ${{ github.event_name == 'pull_request' }}
         timeout-minutes: 5
       - run: cargo +1.93.1 build --locked --release --target "$TARGET"
         timeout-minutes: 15
@@ -191,6 +193,14 @@ jobs:
           path: artifacts/${{ matrix.platform }}/
           if-no-files-found: error
           retention-days: 7
+      # A cache saved on a PR is private to that PR. After the clean artifact is uploaded,
+      # let main seed the same job's cache for new PRs. Lookup checks for an existing key
+      # without downloading it. On a miss the post step saves just the dependencies.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: ${{ github.event_name == 'push' }}
+        timeout-minutes: 5
+        with:
+          lookup-only: true
   build-linux-arm64:
     permissions:
       contents: read
@@ -239,10 +249,12 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install 1.93.1 --profile minimal
         timeout-minutes: 5
-      # A debug build only ci-oci.sh runs: its dependencies from rust-cache, line tables only, as
-      # in `checks`.
+      # Readers never race to save a partial build before checks finishes.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         timeout-minutes: 5
+        with: &read-checks-cache
+          shared-key: checks
+          save-if: false
         env: *test-debug
       - run: cargo +1.93.1 build --locked
         timeout-minutes: 15
@@ -303,7 +315,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     env:
-      CARGO: cargo +1.93.1
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       STACK_REQUIRE_PSQL: '1'
       VERIFY_SKIP_MODELS: '1'
@@ -317,6 +328,7 @@ jobs:
         timeout-minutes: 5
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         timeout-minutes: 5
+        with: *read-checks-cache
       - name: Require psql
         timeout-minutes: 5
         run: |
@@ -326,6 +338,9 @@ jobs:
           psql --version
       - run: verification/check.sh
         timeout-minutes: 30
+        # Only the verifier needs this override. At restore it would change the cache key.
+        env:
+          CARGO: cargo +1.93.1
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         timeout-minutes: 5
@@ -446,12 +461,9 @@ jobs:
       - name: Install Rust for the packaged-binary tests
         timeout-minutes: 5
         run: rustup toolchain install 1.93.1 --profile minimal
-      # The test harnesses' compiled dependencies, as in `checks` (rust-cache keys them by job, so
-      # each Services job has its own). The binary under test is never from it: it is the build
-      # job's, checked by SHA-256 above. Every step below that compiles or runs a test builds with
-      # line tables only, as `checks` does, so none rebuilds what another built.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         timeout-minutes: 5
+        with: *read-checks-cache
         env: *test-debug
       # The tests that every platform runs below; the Linux-only ones are compiled after.
       - name: Install Postgres 17 and Redis 8 and compile the packaged-binary tests
