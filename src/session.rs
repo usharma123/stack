@@ -22,11 +22,13 @@ use crate::timing::Timings;
 use crate::lease::LeaseSummary;
 
 mod gc_pass;
+mod native;
 mod prepare;
 use crate::commands;
 pub use crate::commands::RunningCommand;
 pub use prepare::{needs_up, plan_prepared, up_with, Prepare, ReassignedPort, UpOptions};
 pub(crate) use gc_pass::readable_session;
+pub use native::StoreGc;
 pub use gc_pass::{gc_plan, gc_with, DeletedPlan, GcDryRun, GcOptions, GcPass, GcPlanned, GcSkipped, PlannedData, PlannedPort, PlannedService};
 use crate::tool::ToolSpec;
 use indexmap::IndexMap;
@@ -55,6 +57,11 @@ pub struct Ctx {
     pub root: PathBuf,
     pub cache: PathBuf,
     pub state: PathBuf,
+    /// Which runtime installs and runs this checkout's tools (see [`crate::runtime::Mode`]).
+    pub runtime: crate::runtime::Mode,
+    /// Stack's data directory (see [`crate::runtime::data_dir`]); the native store is its
+    /// `store`.
+    pub data: PathBuf,
 }
 
 impl Ctx {
@@ -72,7 +79,14 @@ impl Ctx {
     }
 
     fn compile(&self, write: bool) -> Result<Report> {
-        project::compile_locked(&self.options(write))
+        match self.runtime {
+            crate::runtime::Mode::Default => project::compile_locked(&self.options(write)),
+            crate::runtime::Mode::Native => native::compile(self, write, &|_, _| Ok(())),
+        }
+    }
+
+    fn native(&self) -> bool {
+        self.runtime == crate::runtime::Mode::Native
     }
 
     /// The locked, writing compile of `install` and `up`. mise must be new enough for the
@@ -80,6 +94,9 @@ impl Ctx {
     /// reservations, the generated config. A provider failure belongs to the `install` step,
     /// whose requirement it is; anything else to `compile`.
     fn compile_to_install(&self) -> std::result::Result<Report, (&'static str, StackError)> {
+        if self.native() {
+            return self.compile(true).map_err(|e| ("compile", e));
+        }
         let provider_failed = std::cell::Cell::new(false);
         project::compile_checked(&self.options(true), &|stack, lock| {
             let checked = mise::require_in(&self.state, &self.root, &project::requirements(stack, Some(lock))).map(drop);
@@ -351,6 +368,11 @@ const VERIFY_CONCURRENCY: usize = 8;
 
 /// Check every service now. Services are independent, so they are checked concurrently; the
 /// result keeps manifest order.
+/// Whether `report` was compiled on Stack's own runtime.
+fn native_report(report: &Report) -> bool {
+    report.provider == "native"
+}
+
 fn verify_all(
     root: &Path,
     report: &Report,
@@ -392,7 +414,7 @@ fn verify_some(
         };
         let token = report.identities.get(name).map(String::as_str);
         let started = Instant::now();
-        let verified = verify_one(root, service, port, status, env, token);
+        let verified = verify_one_in(native_report(report), root, service, port, status, env, token);
         if timings.enabled() {
             timings.record(&format!("verify.{name}"), started.elapsed());
         }
@@ -455,7 +477,22 @@ fn concurrently<T: Sync, R: Send>(items: &[T], limit: usize, f: impl Fn(&T) -> R
     done.into_iter().map(|(_, r)| r).collect()
 }
 
+#[cfg(test)]
 fn verify_one(
+    root: &Path,
+    service: &Service,
+    port: Option<u16>,
+    status: Option<&DaemonStatus>,
+    env: &IndexMap<String, String>,
+    token: Option<&str>,
+) -> std::result::Result<Identity, (ReasonCode, String)> {
+    verify_one_in(false, root, service, port, status, env, token)
+}
+
+/// `native`: the report was compiled on Stack's own runtime, whose probes get no provider
+/// configuration.
+fn verify_one_in(
+    native: bool,
     root: &Path,
     service: &Service,
     port: Option<u16>,
@@ -490,7 +527,7 @@ fn verify_one(
             return match &service.identity {
                 Some(probe) => {
                     let token = token.ok_or((R::NoToken, "no instance token assigned; run `stack compile`".to_string()))?;
-                    run_identity_probe(root, probe, env, token).map(|()| Identity::Instance).map_err(|why| {
+                    run_identity_probe(native, root, probe, env, token).map(|()| Identity::Instance).map_err(|why| {
                         // The one answer that is not a failure to probe.
                         let code = if why.starts_with("identity probe reached a different instance") { R::WrongInstance } else { R::ProbeFailed };
                         (code, why)
@@ -543,6 +580,7 @@ const IDENTITY_OUTPUT_LIMIT: usize = 4096;
 /// token from the service. Its process group is killed at the deadline or on completion, and
 /// its output is bounded.
 fn run_identity_probe(
+    native: bool,
     root: &Path,
     probe: &crate::manifest::IdentityProbe,
     env: &IndexMap<String, String>,
@@ -551,7 +589,9 @@ fn run_identity_probe(
     let timeout = Duration::from_secs(probe.timeout_secs());
     let mut command = Command::new("sh");
     command.args(["-c", &probe.command]).current_dir(root);
-    mise::configure_command(&mut command, root);
+    if !native {
+        mise::configure_command(&mut command, root);
+    }
     command.envs(env.iter().filter(|(k, _)| !k.starts_with("STACK_IDENTITY_")));
     for (key, _) in std::env::vars_os() {
         if key.to_str().is_some_and(|k| k.starts_with("STACK_IDENTITY_")) {
@@ -939,7 +979,7 @@ fn exited_on_start(ctx: &Ctx, statuses: &[DaemonStatus], names: &[String]) -> Re
 /// checkout's token and the service's `$PORT` (a project's `[env]` value wins, as under mise).
 fn service_specs(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>) -> Result<IndexMap<String, supervisor::ServiceSpec>> {
     let token = crate::checkout::token(&ctx.root);
-    let dropped = mise::inherited_config_keys();
+    let dropped = if ctx.native() { Vec::new() } else { mise::inherited_config_keys() };
     let base: IndexMap<String, String> = inherited_env()
         .into_iter()
         .filter(|(k, _)| !k.starts_with("STACK_") && !dropped.contains(k))
@@ -1330,21 +1370,31 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
         return Err(steps.fail("compile", e, false));
     }
 
-    let plan = match prepare_install(ctx, &report) {
-        Ok(plan) => plan,
-        Err(e) => return Err(steps.fail("install", e, false)),
-    };
-    let recorded_trust = match mise::trust_once(&ctx.state, &ctx.root) {
-        Ok(skipped) => skipped,
-        Err(e) => return Err(steps.fail("install", e, false)),
-    };
-    steps.begin("install");
-    match install_partitioned(ctx, &plan, &report, recorded_trust) {
-        Ok(detail) => steps.ok("install", detail),
-        Err(e) => return Err(steps.fail("install", e, false)),
+    if ctx.native() {
+        steps.begin("install");
+        // Warm entries are used as sealed; `stack install` checks them in full.
+        match native::install(ctx, &report, native::Trust::Lookup) {
+            Ok(detail) => steps.ok("install", detail),
+            Err(e) => return Err(steps.fail("install", e, false)),
+        }
+    } else {
+        let plan = match prepare_install(ctx, &report) {
+            Ok(plan) => plan,
+            Err(e) => return Err(steps.fail("install", e, false)),
+        };
+        let recorded_trust = match mise::trust_once(&ctx.state, &ctx.root) {
+            Ok(skipped) => skipped,
+            Err(e) => return Err(steps.fail("install", e, false)),
+        };
+        steps.begin("install");
+        match install_partitioned(ctx, &plan, &report, recorded_trust) {
+            Ok(detail) => steps.ok("install", detail),
+            Err(e) => return Err(steps.fail("install", e, false)),
+        }
     }
     timings.mark("install");
-    let mut warnings = steps.skills(ctx, &report);
+    // Skills of Stack's own store entries are linked by a later change.
+    let mut warnings = if ctx.native() { Vec::new() } else { steps.skills(ctx, &report) };
     // Recorded before anything starts, so a deleted project's services can still be found.
     let provider = (!report.stack.services.is_empty()).then(|| ProviderRecord::native(supervisor_dir(ctx)));
     let project_dir_id = dir_id(&ctx.root);
@@ -1978,7 +2028,9 @@ fn run_setups(ctx: &Ctx, report: &Report, names: &[String]) -> Result<()> {
     for (name, setup) in wanted {
         let mut sh = Command::new("sh");
         sh.args(["-c", setup]).current_dir(&ctx.root);
-        mise::configure_command(&mut sh, &ctx.root);
+        if !ctx.native() {
+            mise::configure_command(&mut sh, &ctx.root);
+        }
         sh.envs(&env);
         if let Some(port) = report.ports.get(name) {
             sh.env("PORT", port.to_string());
@@ -2048,7 +2100,7 @@ fn prerequisites_ready(ctx: &Ctx, report: &Report, starting: &[String], names: &
         let Some(entry) = report.stack.services.get(name) else { continue };
         let status = statuses.iter().find(|d| d.name == *name);
         let token = report.identities.get(name).map(String::as_str);
-        let reason = match (verify_one(&ctx.root, &entry.value, report.ports.get(name).copied(), status, &env, token), &entry.value.ready_cmd) {
+        let reason = match (verify_one_in(ctx.native(), &ctx.root, &entry.value, report.ports.get(name).copied(), status, &env, token), &entry.value.ready_cmd) {
             (Err((_, reason)), _) => Some((reason, None)),
             // A declared ready_cmd runs once, kept with what it answered when it fails. One that
             // cannot be run says nothing of readiness, so it does not pass either.
@@ -2171,7 +2223,9 @@ fn await_readiness(ctx: &Ctx, report: &Report, names: &[String]) -> Result<()> {
 fn run_ready_cmd(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, name: &str, command: &str) -> std::io::Result<crate::process::Captured> {
     let mut sh = Command::new("sh");
     sh.args(["-c", command]).current_dir(&ctx.root);
-    mise::configure_command(&mut sh, &ctx.root);
+    if !ctx.native() {
+        mise::configure_command(&mut sh, &ctx.root);
+    }
     sh.envs(env);
     if let Some(port) = report.ports.get(name) {
         sh.env("PORT", port.to_string());
@@ -2507,7 +2561,9 @@ fn restart_within(ctx: &Ctx, services: &[String], changed_only: bool) -> Result<
     crate::snapshot::refuse_pending(&ctx.state, &ctx.root, "restart")?;
     let report = ctx.compile(true)?;
     refuse_root(&report)?;
-    mise::trust_once(&ctx.state, &ctx.root)?;
+    if !ctx.native() {
+        mise::trust_once(&ctx.state, &ctx.root)?;
+    }
     if legacy_provider(Some(&session)).is_some() {
         return Err(StackError::new("session_stale", "these services were started by an older Stack under Pitchfork")
             .hint("run `stack up`; it stops them there and starts them under Stack's own supervisor, keeping their data"));
@@ -2667,7 +2723,9 @@ pub fn with_stopped(
         }
     }
     refuse_root(&report)?;
-    mise::trust_once(&ctx.state, &ctx.root)?;
+    if !ctx.native() {
+        mise::trust_once(&ctx.state, &ctx.root)?;
+    }
     if legacy_provider(session.as_ref()).is_some() {
         return Err(StackError::new("session_stale", "these services were started by an older Stack under Pitchfork")
             .hint("run `stack up` (or `stack down`) first, then retry"));
@@ -2839,6 +2897,16 @@ pub fn install(ctx: &Ctx) -> Result<InstallReport> {
         Err((step, e)) => return Err(steps.fail(step, e, false)),
     };
     steps.ok("compile", json!({ "ports": report.ports }));
+    if ctx.native() {
+        steps.begin("install");
+        return match native::install(ctx, &report, native::Trust::Verify) {
+            Ok(detail) => {
+                steps.ok("install", detail);
+                Ok(InstallReport { steps: steps.0, ports: report.ports, versions: report.versions, warnings: Vec::new() })
+            }
+            Err(e) => Err(steps.fail("install", e, false)),
+        };
+    }
     let plan = match prepare_install(ctx, &report) {
         Ok(plan) => plan,
         Err(e) => return Err(steps.fail("install", e, false)),
@@ -4608,6 +4676,10 @@ pub struct ExecPlan {
     /// The command's entry in the checkout's command registry (see `crate::commands`), removed
     /// when the plan is dropped or finished, after the command ends. `None` for `stack env`.
     pub command: Option<commands::Registration>,
+    /// Leases on the store entries the command runs from (Stack's own runtime), held until it
+    /// ends so `stack gc` leaves them in place.
+    #[allow(dead_code, reason = "held, never read: dropping the plan releases the leases")]
+    pub(crate) store_leases: Vec<crate::runtime::store::Lease>,
 }
 
 /// Host that can never resolve (RFC 2606), so a poisoned endpoint fails loudly and says why.
@@ -4912,6 +4984,9 @@ fn provider_pins(report: &Report) -> Vec<mise::Pin> {
 /// mise's (see [`mise::provide`]).
 /// The command mark is Stack's alone: never taken from the provider (see `crate::commands`).
 fn provider_env(ctx: &Ctx, report: &Report) -> Result<IndexMap<String, String>> {
+    if ctx.native() {
+        return native::environment(ctx, report);
+    }
     let mut env = mise::provide_env(&ctx.state, &ctx.cache, &ctx.root, &provider_pins(report))?;
     env.shift_remove(crate::checkout::COMMAND_VAR);
     Ok(env)
@@ -5038,6 +5113,7 @@ fn plan(ctx: &Ctx, target: Target<'_>) -> Result<ExecPlan> {
     let report = match target {
         Target::Command { .. } => ctx.compile(true)?,
         // An unknown task is refused before the compile writes anything.
+        Target::Task { name, .. } if ctx.native() => native::compile(ctx, true, &|stack, _| declared_task(stack, name).map(drop))?,
         Target::Task { name, .. } => {
             project::compile_checked(&ctx.options(true), &|stack, _| declared_task(stack, name).map(drop))?
         }
@@ -5078,91 +5154,94 @@ fn plan(ctx: &Ctx, target: Target<'_>) -> Result<ExecPlan> {
             return Err(unknown_service(&report, name));
         }
     }
-    // A pin that is not installed leaves its directory off the provider's PATH, and the
-    // command (or anything it starts) would find whatever release is next on PATH. Asked while
-    // the provider prepares the environment (or answered with it from Stack's cache), and
-    // answered before anything runs on that PATH (identity probes included). A command is
-    // refused; a task's missing pins are installed below, before it starts.
-    let pins = provider_pins(&report);
-    let trusted = mise::trust_once(&ctx.state, &ctx.root);
-    // Written and trusted: from here the provider only reads the configuration, as other
-    // planners do.
-    drop(writing.take());
-    timings.mark("trust");
-    let provide = || {
-        let (env, missing) = mise::provide(&ctx.state, &ctx.cache, &ctx.root, &pins);
-        let observe = !report.stack.services.is_empty();
-        (env.map(|env| (env, observe.then(|| observed(ctx, &report, session.as_ref())))), missing)
-    };
-    let (provided, missing) = match trusted {
-        Ok(skipped) => match provide() {
-            // mise may have dropped its own record of a configuration Stack remembers trusting
-            // (its state was cleared, or `mise trust --untrust` ran): trusted again, and asked
-            // once more.
-            (Err(_), _) if skipped => {
-                let retrust = write_lock().and_then(|_writing| {
-                    mise::forget_trust(&ctx.state, &ctx.root);
-                    mise::trust_once(&ctx.state, &ctx.root).map(drop)
-                });
-                match retrust {
-                    Ok(()) => provide(),
-                    Err(e) => (Err(e), scratch::not_installed(&ctx.cache, &pins)),
+    // The store's entries this command uses, leased until it ends (native runtime only).
+    let mut store_leases = Vec::new();
+    let mut store_bins = BTreeMap::new();
+    let (mut env, checks) = if ctx.native() {
+        drop(writing.take());
+        let provided = native::provide(ctx, &report, matches!(target, Target::Task { .. }), &required, session.as_ref(), &mut timings)?;
+        store_leases = provided.leases;
+        store_bins = provided.bins;
+        (provided.env, provided.checks)
+    } else {
+        // A pin that is not installed leaves its directory off the provider's PATH, and the
+        // command (or anything it starts) would find whatever release is next on PATH. Asked while
+        // the provider prepares the environment (or answered with it from Stack's cache), and
+        // answered before anything runs on that PATH (identity probes included). A command is
+        // refused; a task's missing pins are installed below, before it starts.
+        let pins = provider_pins(&report);
+        let trusted = mise::trust_once(&ctx.state, &ctx.root);
+        // Written and trusted: from here the provider only reads the configuration, as other
+        // planners do.
+        drop(writing.take());
+        timings.mark("trust");
+        let provide = || {
+            let (env, missing) = mise::provide(&ctx.state, &ctx.cache, &ctx.root, &pins);
+            let observe = !report.stack.services.is_empty();
+            (env.map(|env| (env, observe.then(|| observed(ctx, &report, session.as_ref())))), missing)
+        };
+        let (provided, missing) = match trusted {
+            Ok(skipped) => match provide() {
+                // mise may have dropped its own record of a configuration Stack remembers trusting
+                // (its state was cleared, or `mise trust --untrust` ran): trusted again, and asked
+                // once more.
+                (Err(_), _) if skipped => {
+                    let retrust = write_lock().and_then(|_writing| {
+                        mise::forget_trust(&ctx.state, &ctx.root);
+                        mise::trust_once(&ctx.state, &ctx.root).map(drop)
+                    });
+                    match retrust {
+                        Ok(()) => provide(),
+                        Err(e) => (Err(e), scratch::not_installed(&ctx.cache, &pins)),
+                    }
                 }
+                other => other,
+            },
+            Err(e) => (Err(e), scratch::not_installed(&ctx.cache, &pins)),
+        };
+        let missing = missing?;
+        if let Target::Command { .. } = target {
+            require_installed(&missing)?;
+        }
+        let (mut env, statuses) = provided?;
+        timings.mark("env");
+        let checks = match statuses {
+            None => Vec::new(),
+            Some(statuses) => {
+                let checks = verify_session(ctx, &report, &env, &statuses, session.as_ref(), &timings);
+                timings.mark("verify");
+                checks
             }
-            other => other,
-        },
-        Err(e) => (Err(e), scratch::not_installed(&ctx.cache, &pins)),
-    };
-    let missing = missing?;
-    if let Target::Command { .. } = target {
-        require_installed(&missing)?;
-    }
-    let (mut env, statuses) = provided?;
-    timings.mark("env");
-    let checks = match statuses {
-        None => Vec::new(),
-        Some(statuses) => {
-            let checks = verify_session(ctx, &report, &env, &statuses, session.as_ref(), &timings);
-            timings.mark("verify");
-            checks
+        };
+        // Before a task installs anything: a task refused for a required service that is down
+        // installs neither its missing pins nor its `ref:` tools.
+        if let Some(e) = unavailable_error(&checks, &required) {
+            return Err(e);
         }
-    };
-    let unavailable: Vec<Value> = checks
-        .iter()
-        .filter(|c| !c.ready && required.contains(&&c.service))
-        .map(|c| json!({ "service": c.service, "reason": c.reason }))
-        .collect();
-    // Before a task installs anything: a task refused for a required service that is down
-    // installs neither its missing pins nor its `ref:` tools.
-    if !unavailable.is_empty() {
-        return Err(StackError::new(
-            "service_unavailable",
-            format!("{} required service(s) not verified", unavailable.len()),
-        )
-        .hint("run `stack up`, or `stack status` to see why")
-        .details(unavailable));
-    }
-    // Under the lock, against what this compile wrote and the stack.lock it validated.
-    if let Target::Task { .. } = target {
-        // A `ref:` request is no pin, so nothing above asked about it; a missing one is
-        // installed before the task starts.
-        let mut missing = missing;
-        missing.extend(scratch::not_installed(&ctx.cache, &ref_requests(&report))?);
-        if !missing.is_empty() {
-            install_task_tools(ctx, &report, &missing)?;
-            // A pin's directory joins the provider's PATH only once it is installed, and a
-            // granted secret is resolved through the pinned fnox on that PATH: read the
-            // environment again after installing.
-            env = provider_env(ctx, &report)?;
-            timings.mark("env");
+        // Under the lock, against what this compile wrote and the stack.lock it validated.
+        if let Target::Task { .. } = target {
+            // A `ref:` request is no pin, so nothing above asked about it; a missing one is
+            // installed before the task starts.
+            let mut missing = missing;
+            missing.extend(scratch::not_installed(&ctx.cache, &ref_requests(&report))?);
+            if !missing.is_empty() {
+                install_task_tools(ctx, &report, &missing)?;
+                // A pin's directory joins the provider's PATH only once it is installed, and a
+                // granted secret is resolved through the pinned fnox on that PATH: read the
+                // environment again after installing.
+                env = provider_env(ctx, &report)?;
+                timings.mark("env");
+            }
         }
-    }
+        (env, checks)
+    };
 
     // Unsetting is not enough: apps often fall back to a default like localhost:5432, which may
     // be some other server. Poison host-bearing values so connections fail loudly instead.
     // A variable only the caller set is still inherited by the command, so it is withheld too.
     let inherited = inherited_env();
-    let mut removed = mise::inherited_config_keys();
+    // Stack's own runtime neither reads nor withholds the provider's variables.
+    let mut removed = if ctx.native() { Vec::new() } else { mise::inherited_config_keys() };
     let mut seen: Vec<&String> = Vec::new();
     for check in &checks {
         let preset = report
@@ -5203,7 +5282,7 @@ fn plan(ctx: &Ctx, target: Target<'_>) -> Result<ExecPlan> {
     let granted = if grant.keys.is_empty() {
         None
     } else {
-        let resolved = resolve_secrets(ctx, &report, &env, &removed, &checks, grant)?;
+        let resolved = resolve_secrets(ctx, &report, &env, &removed, &checks, grant, &store_bins)?;
         timings.mark("secrets");
         Some(resolved)
     };
@@ -5317,6 +5396,21 @@ fn plan(ctx: &Ctx, target: Target<'_>) -> Result<ExecPlan> {
         task_script,
         dir: None,
         command,
+        store_leases,
+    })
+}
+
+/// `service_unavailable` naming each service in `required` that did not verify, if any.
+fn unavailable_error(checks: &[Check], required: &[&String]) -> Option<StackError> {
+    let unavailable: Vec<Value> = checks
+        .iter()
+        .filter(|c| !c.ready && required.contains(&&c.service))
+        .map(|c| json!({ "service": c.service, "reason": c.reason }))
+        .collect();
+    (!unavailable.is_empty()).then(|| {
+        StackError::new("service_unavailable", format!("{} required service(s) not verified", unavailable.len()))
+            .hint("run `stack up`, or `stack status` to see why")
+            .details(unavailable)
     })
 }
 
@@ -5423,6 +5517,7 @@ fn resolve_secrets(
     removed: &[String],
     checks: &[Check],
     grant: &Grant,
+    store_bins: &BTreeMap<String, Vec<PathBuf>>,
 ) -> Result<secrets::Resolved> {
     let resolved = report
         .versions
@@ -5435,7 +5530,28 @@ fn resolve_secrets(
                 .with_detail(json!({ "step": "locate", "kind": "not_locked", "timed_out": false }))
         })?;
     let spec = report.stack.tools.get(secrets::FNOX).map(|e| e.value.at(resolved.as_str())).unwrap_or_else(|| ToolSpec::new(resolved));
-    let request = secrets::Request { root: &ctx.root, cache: &ctx.cache, pin: spec, env, removed };
+    // On Stack's own runtime, fnox is the executable in its leased store entry: run by that
+    // path, found without asking anything and without the command's PATH.
+    let resolved = spec.version.clone();
+    let exe = if ctx.native() {
+        let in_entry = store_bins.get(secrets::FNOX).map(|bins| bins.iter().map(|b| b.join(secrets::FNOX)).find(|p| p.is_file()));
+        Some(match in_entry {
+            Some(Some(exe)) => exe,
+            Some(None) => {
+                return Err(StackError::new("secret_unavailable", format!("fnox {resolved} in Stack's store has no fnox executable in its bin directories"))
+                    .hint("check the fnox pin's `bin` in stack.toml")
+                    .with_detail(json!({ "step": "locate", "kind": "not_in_entry", "timed_out": false })))
+            }
+            None => {
+                return Err(StackError::new("secret_unavailable", format!("fnox {resolved} (pinned by stack.lock) is not installed in Stack's store"))
+                    .hint("run `stack install`")
+                    .with_detail(json!({ "step": "locate", "kind": "not_installed", "timed_out": false })))
+            }
+        })
+    } else {
+        None
+    };
+    let request = secrets::Request { root: &ctx.root, cache: &ctx.cache, pin: spec, env, removed, exe };
     let protected = |key: &str| {
         secrets::protected(key, &report.stack).is_some()
             || env.contains_key(key)
@@ -5564,6 +5680,8 @@ fn gc_locked(state: &Path, path: &Path, stop_orphans: bool) -> Result<Option<GcE
         root: session.project.clone(),
         cache: PathBuf::new(),
         state: state.to_path_buf(),
+        runtime: crate::runtime::Mode::Default,
+        data: crate::runtime::data_dir(),
     };
     let consumed = reconcile_executions(state, &ctx.root, &mut session);
     let checkout = checkout_state(&session);
@@ -6097,6 +6215,44 @@ pub fn gc_checked(state: &Path, remove_data: bool, stop_orphans: bool) -> Result
     .details(entries.iter().map(|e| serde_json::to_value(e).expect("gc entry serializes")).collect()))
 }
 
+/// What `stack gc` did: the sessions it reclaimed (or left alone), and on Stack's own runtime
+/// what it did with the store. Without a store pass it is the list of sessions alone, as it
+/// always was.
+#[derive(Debug)]
+pub struct GcReport {
+    pub entries: Vec<GcEntry>,
+    pub store: Option<StoreGc>,
+}
+
+impl Serialize for GcReport {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        match &self.store {
+            None => self.entries.serialize(serializer),
+            Some(store) => json!({ "reclaimed": self.entries, "store": store }).serialize(serializer),
+        }
+    }
+}
+
+/// [`gc_checked`] on `runtime`: on Stack's own runtime, then a pass over the store in `data`
+/// (see `native::collect`).
+pub fn gc_checked_in(state: &Path, data: &Path, runtime: crate::runtime::Mode, remove_data: bool, stop_orphans: bool) -> Result<GcReport> {
+    let entries = gc_checked(state, remove_data, stop_orphans)?;
+    let store = match runtime {
+        crate::runtime::Mode::Default => None,
+        crate::runtime::Mode::Native => Some(native::collect(state, data, false)?),
+    };
+    Ok(GcReport { entries, store })
+}
+
+/// [`gc_plan`] on `runtime`: on Stack's own runtime, with the store entries a pass would remove.
+pub fn gc_plan_in(state: &Path, data: &Path, runtime: crate::runtime::Mode, reclaim_data: bool) -> Result<GcDryRun> {
+    let mut plan = gc_plan(state, reclaim_data)?;
+    if runtime == crate::runtime::Mode::Native {
+        plan.store = Some(native::collect(state, data, true)?);
+    }
+    Ok(plan)
+}
+
 fn gc_hint(entries: &[GcEntry]) -> String {
     if entries.iter().any(|e| e.reason == gc_pass::UNREADABLE) {
         return "a checkout's session record cannot be read: nothing of it was stopped, reclaimed or released; run `stack down` in that checkout, then `stack gc` again".into();
@@ -6471,7 +6627,7 @@ fn confirmed_gone(session: &Session) -> bool {
 /// Record `session` for the checkout at `root`, in the machine index and the checkout's own
 /// copy, as every lifecycle command does: for `stack mv` (see [`crate::fleet`]).
 pub(crate) fn save_at(state: &Path, root: &Path, session: &Session) -> Result<()> {
-    save(&Ctx { root: root.to_path_buf(), cache: PathBuf::new(), state: state.to_path_buf() }, session)
+    save(&Ctx { root: root.to_path_buf(), cache: PathBuf::new(), state: state.to_path_buf(), runtime: crate::runtime::Mode::Default, data: PathBuf::new() }, session)
 }
 
 fn save(ctx: &Ctx, session: &Session) -> Result<()> {
@@ -6864,6 +7020,8 @@ impl ExecutionGuard {
             root: self.root.clone(),
             cache: PathBuf::new(),
             state: self.state.clone(),
+            runtime: crate::runtime::Mode::Default,
+            data: PathBuf::new(),
         };
         let completed_at = now();
         // The lock is waited for briefly whatever the call's deadline: an expired one still
@@ -6976,6 +7134,9 @@ fn now_ms() -> u64 {
 /// The digest of stack.lock as far as it decides what runs: without the provider-only Pitchfork
 /// pin and without `written_by`.
 fn normalized_lock_digest(root: &Path, stack: &Composed) -> String {
+    if let Some(digest) = normalized_v4_digest(root) {
+        return digest;
+    }
     match crate::lock::read(root) {
         Ok(Some(lock)) => {
             let mut lock = project::without_provider_pitchfork(lock, stack);
@@ -6984,6 +7145,22 @@ fn normalized_lock_digest(root: &Path, stack: &Composed) -> String {
         }
         _ => String::new(),
     }
+}
+
+/// A version 4 lock's digest: its canonical text without who last wrote it. `None` for a lock
+/// of another version (or none); a version 4 lock that cannot be read digests to nothing, as
+/// an unreadable older one does.
+fn normalized_v4_digest(root: &Path) -> Option<String> {
+    let text = fs::read_to_string(root.join(crate::lock::LOCK_FILE)).ok()?;
+    let table: toml::Table = toml::from_str(&text).ok()?;
+    if table.get("version").and_then(toml::Value::as_integer) != Some(i64::from(crate::runtime::lock::VERSION)) {
+        return None;
+    }
+    let canonical = crate::runtime::lock::parse(&text)
+        .and_then(|lock| crate::runtime::lock::render(&crate::runtime::lock::Lock { written_by: None, ..lock }))
+        .map(|text| sha256_hex(text.as_bytes()))
+        .unwrap_or_default();
+    Some(canonical)
 }
 
 fn lock_digest(root: &Path) -> String {
@@ -6995,6 +7172,23 @@ fn lock_digest(root: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A version 4 lock counts by its content, without who last wrote it, as an older one does.
+    #[test]
+    fn a_version_4_lock_digests_by_its_canonical_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = |by: &str, version: &str| {
+            format!("# Generated by `stack compile`. Commit this file.\nversion = 4\n{by}\n[[tool]]\nname = \"sh\"\nkind = \"system\"\n\n[[tool]]\nname = \"local\"\nkind = \"path\"\npath = \"{version}\"\n")
+        };
+        let digest = |text: &str| {
+            fs::write(dir.path().join("stack.lock"), text).unwrap();
+            normalized_lock_digest(dir.path(), &Composed::default())
+        };
+        let first = digest(&lock("", "tools/a"));
+        assert!(!first.is_empty());
+        assert_eq!(digest(&lock("written_by = \"stack 9.9.9\"", "tools/a")), first);
+        assert_ne!(digest(&lock("", "tools/b")), first);
+    }
 
     #[test]
     fn a_port_is_mentioned_only_as_a_whole_number() {
@@ -7011,7 +7205,7 @@ mod tests {
     #[test]
     fn a_legacy_digest_with_tasks_spells_an_empty_services_list_as_omitted() {
         let dir = tempfile::tempdir().unwrap();
-        let ctx = Ctx { root: dir.path().to_path_buf(), cache: dir.path().join("cache"), state: dir.path().join("state") };
+        let ctx = Ctx { root: dir.path().to_path_buf(), cache: dir.path().join("cache"), state: dir.path().join("state"), runtime: crate::runtime::Mode::Default, data: dir.path().join("data") };
         let report = |services: Option<Vec<String>>| {
             let mut stack = Composed::default();
             let task = Task { run: "true".into(), description: None, services, secrets: Vec::new() };
@@ -7188,7 +7382,7 @@ mod tests {
             fs::create_dir_all(dir.path().join("app")).unwrap();
             dir.path().join("app").canonicalize().unwrap()
         });
-        let ctx = Ctx { root: root.clone(), cache: dir.path().join("cache"), state: dir.path().join("state") };
+        let ctx = Ctx { root: root.clone(), cache: dir.path().join("cache"), state: dir.path().join("state"), runtime: crate::runtime::Mode::Default, data: dir.path().join("data") };
         let session = Session { id: "s".into(), project: root, ..Default::default() };
         fs::create_dir_all(ctx.index_file().parent().unwrap()).unwrap();
         fs::write(ctx.index_file(), "").unwrap();
@@ -8289,6 +8483,7 @@ mod tests {
             task_script: task.script,
             dir: None,
             command: None,
+            store_leases: Vec::new(),
         }
     }
 

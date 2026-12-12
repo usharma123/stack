@@ -430,3 +430,19 @@ fn an_override_of_disagreeing_artifacts_records_every_layer_it_replaced() {
     let record = r.stack.overrides.iter().find(|o| o.kind == "tools" && o.key == "t").unwrap();
     assert_eq!(record.replaced, ["bundle:b", "project"]);
 }
+
+#[test]
+fn a_linux_machine_whose_c_library_cannot_be_told_is_lock_outdated_naming_both_keys() {
+    let c = Checkout::new(JQ_ONLY);
+    c.run(Mode::UseLock, true, &Recorded::load(), &linux()).unwrap();
+    let unknown = Host { libc: Some(Libc::Undetected), ..linux() };
+    let e = c.run(Mode::Frozen, true, &Recorded::offline(), &unknown).unwrap_err();
+    assert_eq!(e.code, "lock_outdated", "{e:?}");
+    let hint = e.hint.as_deref().unwrap();
+    assert!(hint.contains("linux-x64 or linux-x64-musl"), "{hint}");
+    assert_eq!(e.details[0]["candidates"], json!(["linux-x64", "linux-x64-musl"]));
+    // A stack of local tools needs no key.
+    let local = Checkout::new("[tools]\nsh = \"system\"\n");
+    local.run(Mode::UseLock, true, &Recorded::offline(), &linux()).unwrap();
+    local.run(Mode::Frozen, true, &Recorded::offline(), &unknown).unwrap();
+}

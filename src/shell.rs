@@ -51,6 +51,8 @@ pub fn plan(ctx: &Ctx) -> Result<EnvReport> {
     // `sh` stands in for the command: planning needs one on the stack's PATH. Nothing runs, so
     // nothing is registered as running.
     let plan = session::plan_env(ctx)?;
+    // Stack's own runtime sets none of the provider's variables, and leaves the caller's alone.
+    let provider_key = |key: &str| ctx.runtime == crate::runtime::Mode::Default && provider_key(key);
     let mut env = IndexMap::new();
     let mut skipped = Vec::new();
     for (key, value) in &plan.env {

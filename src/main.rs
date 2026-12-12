@@ -472,7 +472,14 @@ fn main() -> ExitCode {
             StackError::new("exec_failed", format!("cannot establish waitable SIGCHLD disposition: {e}")),
         );
     }
-    stack::setup::use_managed_tools();
+    let runtime = match stack::runtime::Mode::from_env() {
+        Ok(runtime) => runtime,
+        Err(e) => return fail(json_requested(), e),
+    };
+    // Stack's own runtime puts nothing of the default path's on PATH.
+    if runtime == stack::runtime::Mode::Default {
+        stack::setup::use_managed_tools();
+    }
     let words: Vec<String> = args.iter().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     if let Some(e) = project_spelling(&words) {
         return fail(json_requested(), e);
@@ -531,7 +538,7 @@ fn main() -> ExitCode {
     // Steps as they start and end, for people at a terminal only.
     let _progress = (!cli.json && !cli.quiet).then(stack::progress::Terminal::if_tty).flatten().map(stack::progress::observe);
     update_call(|c| c.dir = Some(root.clone()));
-    let ctx = Ctx { root: root.clone(), cache: default_cache_dir(), state: default_state_dir() };
+    let ctx = Ctx { root: root.clone(), cache: default_cache_dir(), state: default_state_dir(), runtime, data: stack::runtime::data_dir() };
     let opts = |mode, write, reassign_ports| Options {
         root: root.clone(),
         mode,
@@ -556,7 +563,7 @@ fn main() -> ExitCode {
         Cmd::Compile { update, locked, reassign_ports } => {
             let mode = if *update { Mode::Update } else if *locked { Mode::Frozen } else { Mode::UseLock };
             stack::progress::started("compile");
-            let compiled = project::compile(&opts(mode, true, *reassign_ports));
+            let compiled = project::compile_in(&opts(mode, true, *reassign_ports), runtime, &ctx.data);
             stack::progress::notify(stack::progress::Event {
                 step: "compile",
                 phase: if compiled.is_ok() { stack::progress::Phase::Ok } else { stack::progress::Phase::Failed },
@@ -568,7 +575,7 @@ fn main() -> ExitCode {
                 report(cli.json, &r)
             })
         }
-        Cmd::Inspect { all_skills } => project::compile(&opts(project::inspect_mode(&root), false, false)).map(|mut r| {
+        Cmd::Inspect { all_skills } => project::compile_in(&opts(project::inspect_mode(&root), false, false), runtime, &ctx.data).map(|mut r| {
             r.warnings.extend(session::stale_session(&ctx, &r));
             r.attach_skills(&ctx.cache, *all_skills);
             report(cli.json, &r)
@@ -618,7 +625,7 @@ fn main() -> ExitCode {
                 if let Some(detail) = r.steps.iter().find(|s| s["step"] == "install").map(|s| &s["detail"]) {
                     let names = |key: &str| detail[key].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(" ")).unwrap_or_default();
                     // A line for each kind of install that ran; an empty one says nothing.
-                    for (label, key) in [("checked (mise install --locked)", "locked"), ("unchecked (mise install)", "plain")] {
+                    for (label, key) in [("checked (mise install --locked)", "locked"), ("unchecked (mise install)", "plain"), ("installed (store)", "installed"), ("cached (store)", "cached")] {
                         let names = names(key);
                         if !names.is_empty() {
                             println!("{label}: {names}");
@@ -816,9 +823,15 @@ fn main() -> ExitCode {
         Cmd::Gc { watch: true, interval, max_passes, reclaim_data, stop_orphans, .. } => {
             gc_watch(&ctx.state, cli.json, interval.as_deref(), *max_passes, *reclaim_data, *stop_orphans)
         }
-        Cmd::Gc { dry_run: true, reclaim_data, .. } => session::gc_plan(&ctx.state, *reclaim_data).map(|r| emit(cli.json, &r, || print_gc_plan(&r))),
-        Cmd::Gc { reclaim_data, stop_orphans, .. } => session::gc_checked(&ctx.state, *reclaim_data, *stop_orphans).map(|r| {
-            emit(cli.json, &r, || print_gc(&r))
+        Cmd::Gc { dry_run: true, reclaim_data, .. } => session::gc_plan_in(&ctx.state, &ctx.data, runtime, *reclaim_data).map(|r| emit(cli.json, &r, || print_gc_plan(&r))),
+        Cmd::Gc { reclaim_data, stop_orphans, .. } => session::gc_checked_in(&ctx.state, &ctx.data, runtime, *reclaim_data, *stop_orphans).map(|r| {
+            emit(cli.json, &r, || {
+                print_gc_entries(&r.entries);
+                let store_said = r.store.as_ref().is_some_and(print_store_gc);
+                if r.entries.is_empty() && !store_said {
+                    println!("nothing to reclaim");
+                }
+            })
         }),
         Cmd::Ps { no_size, project, state, labels, worktrees } => stack::labels::parse_all(labels)
             .and_then(|labels| {
@@ -840,12 +853,13 @@ fn main() -> ExitCode {
             emit(cli.json, &r, || println!("published {}\nuse: bundle = \"{}\"", r["digest"], r["pinned"].as_str().unwrap_or_default()))
         }),
         Cmd::Setup { gc_agent: true, print, remove, enable, .. } => gc_agent(cli.json, *print, *remove, *enable),
-        Cmd::Setup { force, .. } => stack::setup::run(*force).map(|r| {
-            emit(cli.json, &r, || {
+        Cmd::Setup { force, .. } => stack::setup::run_in(runtime, *force).map(|outcome| match outcome {
+            stack::setup::Outcome::Default(r) => emit(cli.json, &r, || {
                 let how = if r.installed { "installed" } else { "already available" };
                 println!("mise {} {how} at {}", r.version, r.mise.display());
                 println!("ready; run `stack doctor` to check the rest");
-            })
+            }),
+            stack::setup::Outcome::Native(r) => emit(cli.json, &r, || println!("{}", r.detail)),
         }),
         Cmd::Env { shell } if cli.json && shell.is_some() => Err(stack::shell::json_conflict()),
         Cmd::Env { shell } => stack::shell::plan(&ctx).map(|r| {
@@ -1079,12 +1093,36 @@ fn print_gc_plan(plan: &session::GcDryRun) {
     for w in &plan.warnings {
         eprintln!("warning: {w}");
     }
-    if plan.would_reclaim.is_empty() && plan.deleted_checkouts.is_empty() && plan.unreadable.is_empty() && plan.unavailable.is_empty() && plan.templates.is_empty() {
+    let store_said = plan.store.as_ref().is_some_and(print_store_gc);
+    if plan.would_reclaim.is_empty() && plan.deleted_checkouts.is_empty() && plan.unreadable.is_empty() && plan.unavailable.is_empty() && plan.templates.is_empty() && !store_said {
         println!("nothing to reclaim");
     }
 }
 
+/// Prints what `stack gc` did with Stack's store (or would do); whether it printed a line on
+/// stdout.
+fn print_store_gc(store: &session::StoreGc) -> bool {
+    let verb = if store.dry_run { "would remove" } else { "removed" };
+    for entry in &store.removed {
+        println!("store: {verb} {entry}");
+    }
+    if let Some(why) = &store.held_back {
+        println!("store: nothing removed: {why}");
+    }
+    for w in &store.warnings {
+        eprintln!("warning: store: {w}");
+    }
+    !store.removed.is_empty() || store.held_back.is_some()
+}
+
 fn print_gc(entries: &[session::GcEntry]) {
+    print_gc_entries(entries);
+    if entries.is_empty() {
+        println!("nothing to reclaim");
+    }
+}
+
+fn print_gc_entries(entries: &[session::GcEntry]) {
     for e in entries {
         let outcome = if e.left_alone {
             "left alone"
@@ -1102,9 +1140,6 @@ fn print_gc(entries: &[session::GcEntry]) {
                 println!("  {}: {outcome}", service.service);
             }
         }
-    }
-    if entries.is_empty() {
-        println!("nothing to reclaim");
     }
 }
 

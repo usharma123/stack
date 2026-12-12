@@ -847,7 +847,7 @@ fn a_command_that_cannot_start_and_cannot_be_recorded_says_so_with_its_error() {
 fn cannot_start_cannot_record_holder() {
     let Some(app) = std::env::var_os("CANNOT_RECORD_APP").map(std::path::PathBuf::from) else { return };
     let var = |name: &str| std::env::var_os(name).unwrap_or_else(|| panic!("{name} is not set"));
-    let ctx = stack::session::Ctx { root: app.clone(), state: var("STACK_STATE_DIR").into(), cache: var("STACK_CACHE_DIR").into() };
+    let ctx = stack::session::Ctx { root: app.clone(), state: var("STACK_STATE_DIR").into(), cache: var("STACK_CACHE_DIR").into(), runtime: stack::runtime::Mode::Default, data: stack::runtime::data_dir() };
     let command = [var("CANNOT_RECORD_COMMAND").into_string().unwrap()];
     let mut plan = stack::session::plan_exec(&ctx, &command, &stack::session::Require::Nothing).unwrap();
     let lock = stack::state::project_lock(&ctx.state, &ctx.root).unwrap();
