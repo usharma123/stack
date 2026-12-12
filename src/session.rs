@@ -3241,11 +3241,12 @@ pub fn service_names(ctx: &Ctx) -> Result<Vec<String>> {
 /// recorded start on, at the precision of the supervisor's timestamps; with `since` (Unix
 /// seconds), only output written at or after it.
 pub fn logs_since(ctx: &Ctx, service: &str, tail: usize, since_start: bool, since: Option<u64>) -> Result<LogsReport> {
-    logs_since_checked(ctx, service, tail, since_start, since, &[])
+    logs_since_with_project(ctx, service, tail, since_start, since).map(|(logs, _)| logs)
 }
 
-/// Validate additional service names against this same manifest before reading the log.
-pub(crate) fn logs_since_checked(ctx: &Ctx, service: &str, tail: usize, since_start: bool, since: Option<u64>, check: &[String]) -> Result<LogsReport> {
+/// The same read with its compiled project, so a follower can finish validating a
+/// selection without another compile or log read if the reader goes away.
+pub(crate) fn logs_since_with_project(ctx: &Ctx, service: &str, tail: usize, since_start: bool, since: Option<u64>) -> Result<(LogsReport, Report)> {
     let (session, started_ms) = {
         let _guard = project_lock(&ctx.state, &ctx.root)?;
         let session = load(ctx)?;
@@ -3257,11 +3258,7 @@ pub(crate) fn logs_since_checked(ctx: &Ctx, service: &str, tail: usize, since_st
         return Err(retired_supervisor(ctx, session));
     }
     let report = ctx.compile_locked(false)?;
-    for name in std::iter::once(service).chain(check.iter().map(String::as_str)) {
-        if !report.stack.services.contains_key(name) {
-            return Err(unknown_service(&report, name));
-        }
-    }
+    check_service(&report, service)?;
     let started_at = started_ms.map(|ms| ms / 1000);
     let dir = supervisor_dir(ctx);
     if session.is_none() && !supervisor::log_path(&dir, service).exists() {
@@ -3280,7 +3277,7 @@ pub(crate) fn logs_since_checked(ctx: &Ctx, service: &str, tail: usize, since_st
     let (records, truncated, pos) = supervisor::tail(&dir, service, tail, since_ms).map_err(|e| StackError::new("logs_failed", format!("cannot read {service}'s output: {e}")))?;
     let (stamps, lines): (Vec<u64>, Vec<String>) = records.into_iter().map(|r| (r.at_ms, r.line)).unzip();
     let skip = lines.len().saturating_sub(tail);
-    Ok(LogsReport {
+    let logs = LogsReport {
         service: service.to_string(),
         lines: lines[skip..].to_vec(),
         truncated,
@@ -3292,7 +3289,16 @@ pub(crate) fn logs_since_checked(ctx: &Ctx, service: &str, tail: usize, since_st
         more: false,
         stamps: stamps[skip..].to_vec(),
         pos,
-    })
+    };
+    Ok((logs, report))
+}
+
+pub(crate) fn check_service(report: &Report, name: &str) -> Result<()> {
+    if report.stack.services.contains_key(name) {
+        Ok(())
+    } else {
+        Err(unknown_service(report, name))
+    }
 }
 
 /// When Stack last started `service`'s current process (Unix ms), if recorded.

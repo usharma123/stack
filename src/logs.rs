@@ -350,23 +350,24 @@ pub fn follow(ctx: &Ctx, q: &Query, interval: Duration) -> Result<()> {
     let mut pos: IndexMap<String, LogPos> = IndexMap::new();
     let mut from = crate::state::now();
     for (index, name) in names.iter().enumerate() {
-        // Validate the whole selection on the first compile. If stdout then fails, stop
-        // immediately without opening the remaining services' logs.
-        let check = if index == 0 { &names[1..] } else { &[] };
-        let report = match session::logs_since_checked(ctx, name, MAX_LINES, q.since_start, q.since(), check) {
-            Ok(r) => Some(r),
+        let (report, project) = match session::logs_since_with_project(ctx, name, MAX_LINES, q.since_start, q.since()) {
+            Ok(r) => r,
             Err(e) if e.code == "logs_failed" && names.len() > 1 => {
                 crate::diagnostic!("# {name}: {}", e.message);
-                None
+                continue;
             }
             Err(e) => return Err(e),
         };
-        let raw = report.as_ref().map(|r| r.lines.clone()).unwrap_or_default();
-        let shown: Vec<String> = raw.iter().filter(|l| q.matches(l)).cloned().collect();
+        let shown: Vec<String> = report.lines.into_iter().filter(|l| q.matches(l)).collect();
         if print_lines(name, width, &shown[shown.len().saturating_sub(q.tail)..]).is_err() {
+            // Preserve the normal order of output and errors. Once stdout is gone,
+            // validate the rest against this project without opening any more logs.
+            for other in &names[index + 1..] {
+                session::check_service(&project, other)?;
+            }
             return Ok(());
         }
-        if let Some(p) = report.and_then(|r| r.pos) {
+        if let Some(p) = report.pos {
             pos.insert(name.clone(), p);
         }
     }

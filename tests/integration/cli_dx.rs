@@ -372,36 +372,38 @@ fn follow_checks_all_names_but_reads_no_more_logs_after_losing_stdout() {
 
     let fixture = Fixture::new(TWO);
     fixture.logs("web", "one\n");
+    let follow = |name, out: Stdio| {
+        let mut child = fixture.command_in(&fixture.app(), &["logs", "--follow", "web", name])
+            .stdout(out).stderr(Stdio::piped()).spawn().unwrap();
+        let start = Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            if start.elapsed() > Duration::from_secs(10) {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("logs --follow did not stop");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        child.wait_with_output().unwrap()
+    };
+    // Keep the output and validation order on a healthy stream.
+    let healthy = follow("nope", Stdio::piped());
+    assert_eq!(healthy.status.code(), Some(70));
+    assert_eq!(stdout(&healthy), "web  | one\n");
+    assert!(String::from_utf8_lossy(&healthy.stderr).contains("error[unknown_service]"));
+
     // Reading worker's absent log would warn. An unknown name must still be rejected.
     for name in ["worker", "nope"] {
-        for closed in [true, false] {
-            let out = if closed {
-                let (reader, writer) = std::io::pipe().unwrap();
-                drop(reader);
-                Stdio::from(writer)
-            } else {
-                Stdio::from(fs::File::open("/dev/null").unwrap())
-            };
-            let mut child = fixture.command_in(&fixture.app(), &["logs", "--follow", "web", name])
-                .stdout(out).stderr(Stdio::piped()).spawn().unwrap();
-            let start = Instant::now();
-            while child.try_wait().unwrap().is_none() {
-                if start.elapsed() > Duration::from_secs(10) {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    panic!("logs --follow continued past a failed write");
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            let output = child.wait_with_output().unwrap();
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        for (out, closed) in [(Stdio::from(writer), true), (Stdio::from(fs::File::open("/dev/null").unwrap()), false)] {
+            let output = follow(name, out);
             let said = String::from_utf8_lossy(&output.stderr);
             let unknown = name == "nope";
             assert_eq!(output.status.code(), Some(if unknown || !closed { 70 } else { 0 }), "{said}");
             assert_eq!(said.contains("error[unknown_service]"), unknown, "{said}");
             assert!(!said.contains("# worker:"), "{said}");
-            if !unknown {
-                assert_eq!(said.matches("error[io]").count(), usize::from(!closed), "{said}");
-            }
+            assert_eq!(said.matches("error[io]").count(), usize::from(!closed), "{said}");
         }
     }
 }
