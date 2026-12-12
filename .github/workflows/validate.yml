@@ -68,9 +68,19 @@ jobs:
         with:
           node-version: '24.16.0'
           package-manager-cache: false
-      - name: Install Rust
+      # Node tests use stand-ins for Cargo. Overlap them with the toolchain download,
+      # then join both before the cache and CPU-heavy compilation. Intel lint runs on Arm.
+      - name: Install Rust and run Node tests
         timeout-minutes: 5
-        run: rustup toolchain install 1.93.1 --profile minimal --component clippy --target "$TARGET"
+        run: |
+          set -- toolchain install 1.93.1 --profile minimal --target "$TARGET"
+          if [ "$PLATFORM" != darwin-x64 ]; then set -- "$@" --component clippy; fi
+          rustup "$@" &
+          installer=$!
+          result=0
+          node --test tests/*.test.mjs || result=$?
+          wait "$installer" || result=$?
+          exit "$result"
       # The compiled dependencies (never this crate's own output), keyed by runner, toolchain and
       # Cargo.lock. Checks builds all targets, so it alone saves this platform's debug cache.
       # OCI, formal-rust and Services can read it and build normally on a miss. Release builds
@@ -106,8 +116,6 @@ jobs:
           [ "$fetched" = true ]
           sudo timeout -k 10 90 apt-get -qq install -y --no-download musl-tools
           command -v musl-gcc
-      - run: node --test tests/*.test.mjs
-        timeout-minutes: 5
       # darwin-x64 is linted on darwin-arm64 instead (below).
       - run: cargo +1.93.1 clippy --locked --all-targets -- -D warnings
         if: matrix.platform != 'darwin-x64'
@@ -172,7 +180,7 @@ jobs:
           package-manager-cache: false
       - name: Install Rust
         timeout-minutes: 5
-        run: rustup toolchain install 1.93.1 --profile minimal --component clippy --target "$TARGET"
+        run: rustup toolchain install 1.93.1 --profile minimal --target "$TARGET"
       - *install-musl
       # Only pull requests restore compiled dependencies. Releases promote an artifact from a
       # main push or a dispatch, both built from scratch.
