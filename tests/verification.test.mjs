@@ -1,6 +1,6 @@
 // verification/lib.sh checks the TLC jar against its pinned SHA-256 on every download and every
 // use of a cached copy: a jar that does not match never runs. verify_model runs every config,
-// one at a time or VERIFY_TLC_JOBS at once, and reports them in table order either way.
+// within VERIFY_TLC_JOBS worker slots, and reports them in table order.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, existsSync, readdirSync, readFileSync, rmSync } from 'node:fs';
@@ -52,11 +52,17 @@ test('a failed download is reported and leaves nothing behind', () => {
 // runs, its exit code, its distinct states and the invariant it reports (- for a pass). The
 // stand-in records when each config starts and ends, with the JVM flags it was given.
 const FAKE_JAVA = `#!/usr/bin/env bash
-cfg= flags=
+cfg= flags= workers=
 while [ $# -gt 0 ]; do
-  case $1 in -config) cfg=$2; shift ;; -XX:*|-Xmx*) flags="$flags $1" ;; -Djava.io.tmpdir=*) [ -d "\${1#*=}" ] && echo "$1" >>"$FAKE_DIR/tmpdirs" ;; esac
+  case $1 in
+    -config) cfg=$2; shift ;;
+    -workers) workers=$2; shift ;;
+    -XX:*|-Xmx*) flags="$flags $1" ;;
+    -Djava.io.tmpdir=*) [ -d "\${1#*=}" ] && echo "$1" >>"$FAKE_DIR/tmpdirs" ;;
+  esac
   shift
 done
+echo "$workers" >"$FAKE_DIR/$cfg.workers"
 echo "start $cfg$flags" >>"$FAKE_DIR/events"
 read -r delay code states inv <"$FAKE_DIR/\${cfg%.cfg}.fake"
 if [ "$delay" = forever ]; then echo $$ >>"$FAKE_DIR/pids"; exec sleep 60; fi
@@ -90,6 +96,7 @@ const verifyModel = (fake, jobs, script = VERIFY) => spawnSync('bash', ['-c', sc
   env: { ...process.env, PATH: `${fake.bin}:${process.env.PATH}`, FAKE_DIR: fake.dir, EV: fake.evidence, SKILL: fake.skill, VERIFY_TLC_JOBS: jobs },
   encoding: 'utf8', timeout: 60000, killSignal: 'SIGKILL' });
 const events = fake => readFileSync(path.join(fake.dir, 'events'), 'utf8').trim().split('\n');
+const workers = (fake, cfg) => Number(readFileSync(path.join(fake.dir, `${cfg}.workers`), 'utf8'));
 
 const ROWS = [
   ['A.cfg', '0.6', 0, 10, '-', 11], // a mismatch, reported first, and the others still run
@@ -106,7 +113,8 @@ const SUMMARY = [
 test('with one job, configs run one at a time in table order with the usual JVM flags, all of them after a mismatch', () => {
   const fake = fakeSkill(ROWS);
   try {
-    const result = verifyModel(fake, '1');
+    const result = verifyModel(fake, '1', `${VERIFY} C.cfg`);
+    assert.equal(workers(fake, 'C.cfg'), 1, 'a serial run keeps a single worker');
     assert.equal(result.status, 1, result.stderr);
     assert.deepEqual(events(fake), ['start A.cfg -XX:+UseParallelGC', 'end A.cfg', 'start B.cfg -XX:+UseParallelGC', 'end B.cfg',
       'start C.cfg -XX:+UseParallelGC', 'end C.cfg', 'start D.cfg -XX:+UseParallelGC', 'end D.cfg']);
@@ -122,6 +130,7 @@ test('with several jobs, configs run at once, largest first, and are reported an
     const result = verifyModel(fake, '2');
     assert.equal(result.status, 1, result.stderr);
     const log = events(fake);
+    assert.ok(ROWS.every(([cfg]) => workers(fake, cfg) === 1), 'no parallel search unless requested');
     const starts = log.filter(e => e.startsWith('start '));
     for (const s of starts) assert.match(s, /^start [A-D]\.cfg -XX:\+UseSerialGC -Xmx[0-9]+m$/);
     const started = starts.map(e => e.split(' ')[1]);
@@ -134,6 +143,33 @@ test('with several jobs, configs run at once, largest first, and are reported an
     assert.equal(readFileSync(path.join(fake.evidence, 'summary.tsv'), 'utf8'), SUMMARY);
     assert.deepEqual(result.stdout.trim().split('\n').map(line => line.split(/\s+/)[0]), ['A.cfg', 'B.cfg', 'C.cfg', 'D.cfg']);
     assert.match(result.stderr, /expected exit 0, -, 11 distinct states/);
+  } finally { rmSync(fake.dir, { recursive: true, force: true }); }
+});
+
+test('an exhaustive search can take two slots while counterexamples and mismatches keep exact counts', () => {
+  const fake = fakeSkill(ROWS);
+  try {
+    // B and C start first. The single remaining slot cannot fit A, whose count is wrong.
+    const result = verifyModel(fake, '3', `${VERIFY} A.cfg`);
+    assert.equal(result.status, 1, result.stderr);
+    assert.deepEqual(ROWS.map(([cfg]) => workers(fake, cfg)), [2, 1, 1, 1]);
+    let active = 0;
+    for (const event of events(fake)) {
+      const [verb, cfg] = event.split(' ');
+      active += (verb === 'start' ? 1 : -1) * workers(fake, cfg);
+      assert.ok(active >= 0 && active <= 3, `${event}: ${active} workers`);
+    }
+    assert.equal(active, 0);
+    assert.equal(readFileSync(path.join(fake.evidence, 'summary.tsv'), 'utf8'), SUMMARY);
+  } finally { rmSync(fake.dir, { recursive: true, force: true }); }
+});
+
+test('even a named counterexample runs with a single worker', () => {
+  const fake = fakeSkill([['B.cfg', '0.1', 12, 30, 'Inv']]);
+  try {
+    const result = verifyModel(fake, '4', `${VERIFY} B.cfg`);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(workers(fake, 'B.cfg'), 1);
   } finally { rmSync(fake.dir, { recursive: true, force: true }); }
 });
 
@@ -220,7 +256,15 @@ test('VERIFY_SKIP_MODELS=1 with VERIFY_SKIP_RUST=1 refuses to check nothing', ()
 test('every skill\'s check.sh checks its model and then its own Rust list', () => {
   for (const skill of SKILLS) {
     const lines = readFileSync(`.cursor/skills/verify-stack-${skill}/check.sh`, 'utf8').split('\n');
-    assert.ok(lines.some(line => /^verify_model "\$skill" \w+\.tla$/.test(line)), `${skill}: verify_model`);
-    assert.ok(lines.includes('verify_rust_list "$skill/rust-tests.txt"'), `${skill}: verify_rust_list`);
+    const models = lines.filter(line => line.startsWith('verify_model '));
+    assert.equal(models.length, 1, `${skill}: verify_model`);
+    if (skill === 'ports-mcp') {
+      assert.equal(models[0], 'verify_model "$skill" PortAndMcpContract.tla FALSE.cfg');
+      const table = readFileSync('.cursor/skills/verify-stack-ports-mcp/expected.tsv', 'utf8');
+      assert.match(table, /^FALSE\.cfg\t0\t-\t[1-9]\d*$/m, 'only an exhaustive baseline may use two workers');
+    } else {
+      assert.match(models[0], /^verify_model "\$skill" \w+\.tla$/, `${skill}: one worker per config`);
+    }
+    assert.ok(lines.indexOf('verify_rust_list "$skill/rust-tests.txt"') > lines.indexOf(models[0]), `${skill}: verify_rust_list after the model`);
   }
 });

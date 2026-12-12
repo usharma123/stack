@@ -1,6 +1,6 @@
 # shellcheck shell=bash
 # Shared by the TLA+ verify skills under .cursor/skills/verify-stack-*/: source it, then call
-# `verify_model <skill dir> <spec>` and `verify_rust <test>...` (or `verify_rust_list <file>`).
+# `verify_model <skill dir> <spec> [parallel config]` and `verify_rust <test>...` (or `verify_rust_list <file>`).
 # Needs bash, Java 11+, git, curl, and sha256sum or shasum.
 set -euo pipefail
 
@@ -58,17 +58,18 @@ verify_evidence() {
   printf 'Evidence: %s\n' "$EVIDENCE"
 }
 
-# Check the spec $2 in the skill directory $1 under every config `expected.tsv` lists, each
-# with one worker so counts are reproducible, and compare the exit code, the violated invariant
-# (or `-` for a pass) and the distinct states with the table. Every config file in the directory
+# Check the spec $2 in the skill directory $1 under every config `expected.tsv` lists. Compare
+# the exit code, the violated invariant (or `-` for a pass) and the distinct states with the
+# table. Every config file in the directory
 # must be listed, and a table that lists none fails. The last row counts without a trailing
 # newline, and TLC reads its standard input from /dev/null, never from the table. Every config
 # runs even when an earlier one fails. Writes `<config>.log` and a `summary.tsv` to $EVIDENCE.
 # VERIFY_SKIP_MODELS=1 checks no model (and needs no Java), for a run of the Rust tests alone.
-# VERIFY_TLC_JOBS (default 1) runs up to that many configs at once, the largest expected state
-# count first, each still with one worker; results are reported and `summary.tsv` written in
-# table order either way. With more than one job each JVM gets the serial collector and a heap
-# of half the machine's memory divided by the job count (verify_tlc_heap_mb).
+# VERIFY_TLC_JOBS (default 1) limits workers across all JVMs. With two or more slots, $3 can
+# name an exhaustive search to use two. A counterexample always gets one worker because its
+# state count depends on which violation is found first. Parallel runs start the largest
+# expected state count first and still report in table order. Each JVM then gets the serial
+# collector and a heap of half the machine's memory divided by the slot count (verify_tlc_heap_mb).
 verify_model() {
   if [ "${VERIFY_SKIP_MODELS:-0}" = 1 ]; then
     echo "Models skipped (VERIFY_SKIP_MODELS=1)"
@@ -87,10 +88,14 @@ verify_model() {
     fi
   done
   # The table's rows, in order.
-  local cfgs=() exits=() invariants=() counts=() n=0
+  local cfgs=() exits=() invariants=() counts=() workers=() n=0
   while IFS=$'\t' read -r cfg exit invariant states || [ -n "$cfg" ]; do
     case "$cfg" in ''|'#'*|config) continue ;; esac
     cfgs[n]=$cfg exits[n]=$exit invariants[n]=$invariant counts[n]=$states
+    workers[n]=1
+    if [ "$jobs" -gt 1 ] && [ "$cfg" = "${3:-}" ] && [ "$exit" = 0 ] && [ "$invariant" = - ]; then
+      workers[n]=2
+    fi
     n=$((n + 1))
   done <"$dir/expected.tsv"
   printf 'config\texit\tviolated\tdistinct_states\tverdict\n' >"$EVIDENCE/summary.tsv"
@@ -112,29 +117,32 @@ verify_model() {
     trap 'verify_tlc_stop; trap - EXIT; exit 130' INT
     trap 'verify_tlc_stop; trap - EXIT; exit 143' TERM
   fi
+  local before_collect
   while [ "$reported" -lt "$n" ]; do
     # Start configs while there is room: one at a time in the foreground, as always, with one job.
-    while [ "$next" -lt "$n" ] && [ "$running" -lt "$jobs" ]; do
+    while [ "$next" -lt "$n" ]; do
       i=${order[next]}
+      [ "$((running + workers[i]))" -le "$jobs" ] || break
       next=$((next + 1))
       if [ "$jobs" -eq 1 ]; then
         statuses[i]=0
-        (verify_tlc_run "$dir" "$spec" "${cfgs[i]}" "${java[@]}") || statuses[i]=$?
+        (verify_tlc_run "$dir" "$spec" "${cfgs[i]}" "${workers[i]}" "${java[@]}") || statuses[i]=$?
         break
       else
-        verify_tlc_run "$dir" "$spec" "${cfgs[i]}" "${java[@]}" &
+        verify_tlc_run "$dir" "$spec" "${cfgs[i]}" "${workers[i]}" "${java[@]}" &
         VERIFY_TLC_PIDS[i]=$!
-        running=$((running + 1))
+        running=$((running + workers[i]))
       fi
     done
     # Collect the configs that have finished (no `wait -n` in bash 3.2).
+    before_collect=$running
     for ((i = 0; i < n; i++)); do
       pid=${VERIFY_TLC_PIDS[i]-}
       if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
         statuses[i]=0
         wait "$pid" || statuses[i]=$?
         VERIFY_TLC_PIDS[i]=
-        running=$((running - 1))
+        running=$((running - workers[i]))
       fi
     done
     # Report, in table order, every finished config up to the first still running.
@@ -144,7 +152,8 @@ verify_model() {
       checked=$((checked + 1))
       verify_tlc_report "${cfgs[i]}" "${exits[i]}" "${invariants[i]}" "${counts[i]}" "${statuses[i]}" || failed=1
     done
-    if [ "$running" -gt 0 ] && { [ "$running" -ge "$jobs" ] || [ "$next" -ge "$n" ]; }; then
+    # A single free slot may not fit the next config. Try again immediately only on progress.
+    if [ "$running" -gt 0 ] && [ "$running" -eq "$before_collect" ]; then
       sleep 1
     fi
   done
@@ -198,18 +207,18 @@ verify_tlc_heap_mb() {
   echo "$mb"
 }
 
-# Become TLC with one worker on the spec $2 in the directory $1 under the config $3, run by the
-# java command $4..., writing `<config>.log` and `<config>.states` in $EVIDENCE. Call it in a
+# Become TLC with $4 workers on the spec $2 in the directory $1 under the config $3, run by the
+# java command $5..., writing `<config>.log` and `<config>.states` in $EVIDENCE. Call it in a
 # subshell, `( … )` or `&`: it changes directory and replaces the shell, so a background
 # config's PID is its JVM's.
 verify_tlc_run() {
-  local dir=$1 spec=$2 cfg=$3 tmp=()
-  shift 3
+  local dir=$1 spec=$2 cfg=$3 count=$4 tmp=()
+  shift 4
   if [ -n "${own_tmp-}" ]; then
     mkdir -p "$EVIDENCE/.tmp/${cfg%.cfg}" || return 1
     tmp=("-Djava.io.tmpdir=$EVIDENCE/.tmp/${cfg%.cfg}")
   fi
-  cd "$dir" && exec "$@" ${tmp[@]+"${tmp[@]}"} -cp "$TLA_JAR" tlc2.TLC -workers 1 -metadir "$EVIDENCE/${cfg%.cfg}.states" \
+  cd "$dir" && exec "$@" ${tmp[@]+"${tmp[@]}"} -cp "$TLA_JAR" tlc2.TLC -workers "$count" -metadir "$EVIDENCE/${cfg%.cfg}.states" \
     -config "$cfg" "$spec" </dev/null >"$EVIDENCE/${cfg%.cfg}.log" 2>&1
 }
 
