@@ -1020,7 +1020,7 @@ fn single_binary_presets_recognize_their_own_versions_before_touching_data() {
         assert_eq!(preset_marker(&server, Some(version)).unwrap(), marker_for(preset.name(), version, false));
         assert_eq!(server_release(preset, "some other binary 1.35.0"), None);
         assert!(init_data(&server, &data, Some("1.99.0"), None).unwrap_err().contains("stack.lock pins 1.99.0"));
-        fs::write(&server.binary, format!("#!/bin/sh\necho '{output}'\nexit 3\n")).unwrap();
+        write_probe_script(&server.binary, &format!("#!/bin/sh\necho '{output}'\nexit 3\n"));
         assert!(init_data(&server, &data, Some(version), None).unwrap_err().contains("version probe failed"));
         assert!(!data.exists());
     }
@@ -1053,12 +1053,24 @@ fn existing_data_is_kept_only_for_the_same_major_version() {
 
 /// The preset `name` with a "server" that prints `version_output`, in `dir`.
 fn fake_server(dir: &Path, name: &str, server: &str, version_output: &str) -> Server {
-    use std::os::unix::fs::PermissionsExt;
     fs::create_dir_all(dir).unwrap();
     let script = dir.join(server);
-    fs::write(&script, format!("#!/bin/sh\necho '{version_output}'\n")).unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    write_probe_script(&script, &format!("#!/bin/sh\necho '{version_output}'\n"));
     Server { preset: Preset::find(name).unwrap(), binary: script }
+}
+
+/// Open the executable for writing only in a child. Otherwise a concurrent test can
+/// fork with the writer open and keep Linux from executing the script (ETXTBSY)
+/// even after this thread closes it.
+fn write_probe_script(path: &Path, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let status = std::process::Command::new("/bin/sh")
+        .args(["-c", r#"printf '%s' "$1" > "$2""#, "sh", script])
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success(), "writing {} failed: {status}", path.display());
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 /// What is in `dir` with each file's contents (a directory's are empty), to show nothing
@@ -2194,8 +2206,7 @@ fn http_probe_command_reaches_its_executable_through_sh() {
     let odd = dir.path().join("it's a $HOME dir");
     fs::create_dir(&odd).unwrap();
     let exe = odd.join("stack");
-    fs::write(&exe, "#!/bin/sh\nprintf '%s\\n' \"$0\" \"$@\"\n").unwrap();
-    fs::set_permissions(&exe, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    write_probe_script(&exe, "#!/bin/sh\nprintf '%s\\n' \"$0\" \"$@\"\n");
     let out = std::process::Command::new("/bin/sh").args(["-c", &http_probe_command(&exe, 21001, PROBE_PATH)]).output().unwrap();
     assert!(out.status.success(), "{out:?}");
     assert_eq!(String::from_utf8(out.stdout).unwrap(), format!("{}\n{HTTP_PROBE}\n21001\n{PROBE_PATH}\n", exe.display()));
