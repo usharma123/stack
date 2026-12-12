@@ -437,17 +437,20 @@ fn a_services_output_is_in_its_log_before_its_exit_is_recorded() {
     sup.shutdown();
 }
 
-/// A helper a service starts in a session of its own, keeping the service's output open (as a
-/// short-lived helper of a real service does) after the service ends; its pid in
-/// `$OUT/helper-<n>`. Python, whose environment macOS shows (see [`STUBBORN`]).
-const HELPER: &str = r#""$PY" -c 'import os,sys,time; os.setsid(); open(os.environ["OUT"]+"/helper-"+sys.argv[1],"w").write(str(os.getpid())); time.sleep(60)'"#;
+/// The helper keeps the service's output open in a session of its own. It exits when
+/// the fixture directory disappears, even if setup failed before we saw its PID.
+const HELPER: &str = r#""$PY" -c 'import os,sys,time
+os.setsid()
+out = os.environ["OUT"]
+with open(out+"/helper-"+sys.argv[1], "w") as ready:
+    print(os.getpid(), file=ready)
+deadline = time.monotonic()+60
+while os.path.isdir(out) and time.monotonic() < deadline:
+    time.sleep(0.05)'"#;
 
-/// The helpers' pids, ended when dropped.
-struct Helpers(Vec<u32>);
-
-impl Drop for Helpers {
-    fn drop(&mut self) {
-        self.0.iter().for_each(|pid| end(*pid));
+fn wait_for_helpers(sup: &Supervisor, count: usize) {
+    for i in 0..count {
+        sup.file_pid(&format!("helper-{i}"));
     }
 }
 
@@ -460,7 +463,7 @@ fn helpers_holding_output_open_never_hold_up_a_shutdown() {
     let services: serde_json::Map<String, Value> = (0..17).map(|i| (format!("s{i}"), sup.service(&format!("{HELPER} {i} & exec sleep 600")))).collect();
     sup.spec(Value::Object(services), false);
     sup.start();
-    let _helpers = Helpers((0..17).map(|i| sup.file_pid(&format!("helper-{i}"))).collect());
+    wait_for_helpers(&sup, 17);
     sup.until(10, "every service runs", |s| (0..17).all(|i| s["services"][format!("s{i}")]["status"] == "running"));
     let asked = Instant::now();
     sup.shutdown();
@@ -472,11 +475,18 @@ fn helpers_holding_output_open_never_hold_up_a_shutdown() {
 #[test]
 fn exits_reaped_together_share_one_bounded_wait_for_their_output() {
     let sup = Supervisor::new();
-    let services: serde_json::Map<String, Value> = (0..6).map(|i| (format!("s{i}"), sup.service(&format!("{HELPER} {i} & sleep 0.5; exit 1")))).collect();
+    // Let every helper detach before any service exits. A slow Python startup
+    // otherwise leaves it in the service group when the supervisor reaps it.
+    let gate = r#"exec "$PY" -c 'import os,sys,time
+while not os.path.exists(os.environ["OUT"]+"/exit-now"):
+    time.sleep(0.01)
+sys.exit(1)'"#;
+    let services: serde_json::Map<String, Value> = (0..6).map(|i| (format!("s{i}"), sup.service(&format!("{HELPER} {i} & {gate}")))).collect();
     sup.spec(Value::Object(services), false);
     sup.start();
-    let _helpers = Helpers((0..6).map(|i| sup.file_pid(&format!("helper-{i}"))).collect());
+    wait_for_helpers(&sup, 6);
     let started = Instant::now();
+    fs::write(sup.dir.path().join("exit-now"), "").unwrap();
     sup.until(20, "every exit is recorded", |s| (0..6).all(|i| s["services"][format!("s{i}")]["exit"].is_string()));
     assert!(started.elapsed() < Duration::from_secs(4), "the exits took {:?} to be recorded", started.elapsed());
     sup.shutdown();
@@ -538,7 +548,7 @@ fn one_held_pipe_does_not_cost_another_exit_its_output() {
     sup.start_with(&[("STACK_TEST_LOG_WRITE_DELAY_MS", "400")]);
     sup.until_file(10, "a-ready", "a handles SIGUSR1");
     sup.until_file(10, "b-ready", "b handles SIGUSR1");
-    let _helpers = Helpers(vec![sup.file_pid("helper-0")]);
+    wait_for_helpers(&sup, 1);
     let state = sup.until(10, "both run", |s| s["services"]["a"]["status"] == "running" && s["services"]["b"]["status"] == "running");
     let pid = |s: &str| state["services"][s]["process"]["pid"].as_u64().unwrap() as i32;
     let supervisor = sup.supervisor_pid() as i32;
