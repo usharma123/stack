@@ -58,7 +58,7 @@ pub(crate) fn version(recipe: Recipe, spec: &Spec, s: &mut Session) -> Result<St
     if let Some(v) = spec.exact(3) {
         return Ok(v.to_string());
     }
-    if *spec == Spec::Latest {
+    if matches!(spec, Spec::Latest) {
         let url = latest_url(repo);
         let location = s.location(&url)?;
         let tag = location
@@ -139,7 +139,7 @@ fn pnpm_plan(repo: &str, tag: &str, v: &str, p: Platform) -> Planned {
             let asset = format!("pnpm-{}-{arch}{musl}.tar.gz", p.go_os());
             Planned::Plan(Plan::new(&["."], vec![Download::archive(download_url(repo, tag, &asset), Format::TarGz, 0, Digest::Computed)]))
         }
-        Some(10) => {
+        Some(9 | 10) => {
             let os = match (p.os, p.musl) {
                 (Os::Macos, _) => "macos",
                 (Os::Linux, false) => "linux",
@@ -148,7 +148,7 @@ fn pnpm_plan(repo: &str, tag: &str, v: &str, p: Platform) -> Planned {
             let asset = format!("pnpm-{os}-{arch}");
             Planned::Plan(Plan::new(&["."], vec![Download::bin(download_url(repo, tag, &asset), "pnpm", Digest::Computed)]))
         }
-        _ => Planned::Unsupported(format!("Stack's catalog has standalone pnpm builds from pnpm 10 on, not {v}")),
+        _ => Planned::Unsupported(format!("Stack's catalog has standalone pnpm builds from pnpm 9 on, not {v}")),
     }
 }
 

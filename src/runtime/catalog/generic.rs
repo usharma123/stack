@@ -85,7 +85,7 @@ fn placeholders(template: &str) -> Result<(), String> {
 /// The exact version a generic artifact names: it is never looked up.
 pub(crate) fn version(name: &str, requested: &str) -> Result<String, Error> {
     match Spec::parse(requested).map_err(|why| Error::Invalid(format!("tools.{name}: {why}")))? {
-        Spec::Latest => Err(Error::Invalid(format!("tools.{name}: a verified artifact needs an exact version, not latest"))),
+        Spec::Latest | Spec::NodeRange { .. } => Err(Error::Invalid(format!("tools.{name}: a verified artifact needs an exact version, not {requested}"))),
         Spec::Numeric { text, .. } | Spec::Exact(text) => Ok(text),
     }
 }

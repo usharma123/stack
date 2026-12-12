@@ -195,6 +195,15 @@ mytool = "path:tools/mytool"                   # a local directory, unverified
 an exact release. Checksums come from what each upstream publishes; only where it publishes none
 (pnpm) does Stack hash the download itself when it locks.
 
+Node also accepts npm ranges such as `node = ">=20 <23"`. Stack locks the newest matching
+stable release. Pair this with an exact manager pin such as `pnpm = "9.15.9"` if your
+`package.json` requests it, so pnpm has no reason to fetch a different version at startup.
+
+A new Rust lock includes the compiler, Cargo, the standard library and, when available for
+that target, rustfmt and Clippy. To add them to an older lock, run `stack compile --update`,
+review the lock diff (other floating pins may move too), then run `stack install`.
+Use `stack exec -- cargo fmt --check` and `stack exec -- cargo clippy` in the project.
+
 **Verified artifacts.** Any other tool released as a download can be declared by where it
 lives: `github = "owner/repo"` with an `asset` file name, or a `url` (HTTPS). `version` must be
 an exact release, never `latest`. The `asset` and `url` may use `{version}`, `{os}` (`darwin`,

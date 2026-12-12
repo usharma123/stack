@@ -65,6 +65,10 @@ argument whose name does not say it all, and the standard MCP annotations: a `ti
 and `stack_snapshot_rm`, and `idempotentHint` for those that are
 safe to repeat (`stack_up`, `stack_down`, `stack_compile` and `stack_install` among them).
 
+With `stack_init` and `detect: true`, read `data.warnings` and `data.images` as well as
+`data.detected`. An image can suggest a preset and still list unsupported features. Check
+`stack_doctor` after compiling and resolve version or service conflicts before running tests.
+
 Definitions are kept short, since a client may put every one in its model's context; what a
 result means is said once, in the server's instructions and on this page, not in every tool.
 Clients that pay for each tool can register only the daily loop:

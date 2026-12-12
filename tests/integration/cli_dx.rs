@@ -642,7 +642,46 @@ fn init_detect_adds_what_the_checkout_suggests_on_the_cli_and_over_mcp() {
     let replies = fixture.mcp(&fixture.app(), &[("stack_init", json!({ "dir": mcp, "detect": true })), ("stack_init", json!({ "dir": plain }))]);
     assert_eq!(replies[0]["data"]["tools"], json!(["python", "uv"]), "{}", replies[0]);
     assert_eq!(replies[0]["data"]["detected"][0], json!({ "kind": "tool", "name": "python", "value": "3.12", "source": ".python-version" }), "{}", replies[0]);
+    assert_eq!(replies[0]["data"]["images"], result["data"]["images"]);
+    assert_eq!(replies[0]["data"]["images"][0]["proposed"], "postgres@17");
+    for field in ["warnings", "images"] {
+        assert!(replies[1]["data"].get(field).is_none(), "{}", replies[1]);
+    }
     // Without detect, the result is what it always was: no `detected` key.
     assert!(replies[1]["data"].get("detected").is_none(), "{}", replies[1]);
     assert_eq!(replies[1]["data"]["tools"], json!([]), "{}", replies[1]);
+}
+
+#[test]
+fn detection_discloses_migration_gaps_on_both_transports_without_echoing_secrets() {
+    const INPUT: &str = "mise.toml";
+    const ORIGINAL: &str = "[env]\nACCESS_TOKEN='private-value'\n";
+    let fixture = Fixture::new("[bundle]\nname='test'\n");
+    let make = |name: &str| {
+        let dir = fixture.root().join(name);
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("package.json"), r#"{"engines":{"node":">=20 <23"},"packageManager":"pnpm@9.15.9"}"#).unwrap();
+        fs::write(dir.join(INPUT), ORIGINAL).unwrap();
+        fs::write(dir.join("compose.yml"), "services:\n  db:\n    image: pgvector/pgvector:pg17\n    environment:\n      POSTGRES_DB: search\n      POSTGRES_PASSWORD: private-value\n").unwrap();
+        dir.canonicalize().unwrap()
+    };
+    let cli = make("cli");
+    let mcp = make("mcp");
+    let out = fixture.command_in(&cli, &["-C", cli.to_str().unwrap(), "init", "--detect", "--json"]).output().unwrap();
+    let result = json_result(&out);
+    let replies = fixture.mcp(&fixture.app(), &[("stack_init", json!({ "dir": mcp, "detect": true }))]);
+    for field in ["warnings", "images", "detected"] {
+        assert_eq!(replies[0]["data"][field], result["data"][field]);
+    }
+    assert!(result["data"]["warnings"][0].as_str().unwrap().contains("ACCESS_TOKEN"));
+    let gaps = result["data"]["images"][0]["unsupported"].to_string();
+    assert!(gaps.contains("pgvector") && gaps.contains("POSTGRES_DB=search"), "{gaps}");
+    for (dir, reply) in [(&cli, &result), (&mcp, &replies[0])] {
+        let written = fs::read_to_string(dir.join("stack.toml")).unwrap();
+        assert!(written.contains("node = \">=20 <23\"") && written.contains("pnpm = \"9.15.9\""), "{written}");
+        assert!(!reply.to_string().contains("private-value") && !written.contains("private-value"));
+        // Remove only the unchanged input before the sandbox checks for provider files.
+        assert_eq!(fs::read_to_string(dir.join(INPUT)).unwrap(), ORIGINAL);
+        fs::remove_file(dir.join(INPUT)).unwrap();
+    }
 }

@@ -56,6 +56,26 @@ fn linux() -> Host {
 const JQ_ONLY: &str = "[tools]\njq = \"1.8.2\"\n";
 
 #[test]
+fn node_range_pins_are_checked_even_without_the_network() {
+    let c = Checkout::new("[tools]\nnode = '>=20 <25'\npnpm = '10.34.9'\n");
+    let fetch = Recorded::load();
+    c.run(Mode::UseLock, true, &fetch, &linux()).unwrap();
+    let lock = c.lock();
+    assert!(lock.contains("requested = \">=20 <25\""));
+    let package = c.root.join("package.json");
+    fs::write(&package, r#"{"engines":{"node":"^24"},"packageManager":"pnpm@10.34.9"}"#).unwrap();
+    let report = c.run(Mode::Frozen, false, &fetch, &linux()).unwrap();
+    assert!(crate::init::conflicts(&c.root, &report).is_empty());
+    fs::write(&package, r#"{"engines":{"node":"20.x || 22.x"},"packageManager":"pnpm@9.15.9"}"#).unwrap();
+    let issues = crate::init::conflicts(&c.root, &report);
+    assert_eq!(issues.len(), 2);
+    assert!(issues[0].contains("24.23.0") && issues[1].contains("pnpm@9.15.9"));
+    c.write_lock(&lock.replace("resolved = \"24.23.0\"", "resolved = \"26.14.0\""));
+    let err = c.run(Mode::Frozen, false, &fetch, &linux()).unwrap_err();
+    assert!(err.message.contains("does not satisfy"), "{err}");
+}
+
+#[test]
 fn a_fresh_compile_writes_a_version_4_lock_and_nothing_for_a_provider() {
     let c = Checkout::new(JQ_ONLY);
     let fetch = Recorded::load();
@@ -494,12 +514,12 @@ fn skill_discovery_starts_no_subprocess_and_reads_the_store() {
 
 #[test]
 fn a_migrated_release_without_a_build_on_any_listed_platform_fails() {
-    let c = Checkout::new("[tools]\npnpm = \"9\"\n");
-    let v3 = "version = 3\n\n[[tool]]\nname = \"pnpm\"\nrequested = \"9\"\nresolved = \"9.15.4\"\n";
+    let c = Checkout::new("[tools]\npnpm = \"8\"\n");
+    let v3 = "version = 3\n\n[[tool]]\nname = \"pnpm\"\nrequested = \"8\"\nresolved = \"8.15.9\"\n";
     c.write_lock(v3);
     let e = c.run(Mode::UseLock, true, &Recorded::load(), &linux()).unwrap_err();
     assert_eq!(e.code, "resolve_failed", "{e:?}");
-    assert!(e.message.contains("pins pnpm 9.15.4"), "{}", e.message);
+    assert!(e.message.contains("pins pnpm 8.15.9"), "{}", e.message);
     assert!(e.hint.as_deref().unwrap().contains("stack compile --update"));
     assert_eq!(c.lock(), v3);
 }

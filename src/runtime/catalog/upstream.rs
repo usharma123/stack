@@ -204,7 +204,7 @@ pub(super) fn rust_release(spec: &Spec, s: &mut Session) -> Result<Release, Erro
     let channel = match spec {
         Spec::Latest => "stable".to_string(),
         Spec::Numeric { parts, .. } if parts.len() == 1 => "stable".to_string(),
-        Spec::Numeric { text, .. } | Spec::Exact(text) => text.clone(),
+        _ => spec.text().to_string(),
     };
     let url = rust_manifest_url(&channel);
     let Some(text) = s.text_opt(&url)? else {

@@ -49,6 +49,7 @@ impl Ctx {
             detail: None,
         });
         let mut report = result?;
+        report.warnings.extend(crate::init::conflicts(&self.root, &report));
         report.attach_skills(false);
         Ok(report)
     }
@@ -61,6 +62,7 @@ impl Ctx {
     pub fn inspect(&self, all_skills: bool) -> Result<Report> {
         let mut report = self.preview()?;
         report.warnings.extend(crate::session::stale_session(self, &report));
+        report.warnings.extend(crate::init::conflicts(&self.root, &report));
         report.attach_skills(all_skills);
         Ok(report)
     }

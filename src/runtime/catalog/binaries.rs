@@ -72,7 +72,7 @@ fn wants(recipe: Recipe, spec: &Spec) -> Result<Wants, String> {
         (_, Spec::Latest) => Some(Wants::Newest(valkey_line())),
         (Recipe::Postgres, Spec::Numeric { parts, .. }) if parts.len() == 1 => Some(Wants::Newest(parts.clone())),
         (Recipe::Valkey, Spec::Numeric { parts, .. }) if parts[..] == [7] || parts[..] == [8] => Some(Wants::Newest(valkey_line())),
-        (_, Spec::Numeric { text, .. } | Spec::Exact(text)) => exact(text),
+        _ => exact(spec.text()),
     };
     found.ok_or_else(|| match recipe {
         Recipe::Postgres => "Stack's PostgreSQL builds answer latest, a major (17) or an exact major.minor release (17.12)".to_string(),
@@ -97,7 +97,16 @@ fn release(recipe: Recipe, spec: &Spec, s: &mut Session) -> Result<Release, Erro
         Wants::Exactly(v) => published.iter().find(|(_, p)| p == v),
         Wants::Newest(start) => published.iter().filter(|(parts, _)| parts.starts_with(start)).max_by(|a, b| a.0.cmp(&b.0)),
     };
-    chosen.map(|(_, v)| Release::plain(v.clone())).ok_or_else(|| Error::version(recipe.name(), spec, format!("{REPO} publishes no matching {} release", recipe.name())))
+    chosen.map(|(_, v)| Release::plain(v.clone())).ok_or_else(|| {
+        let mut offered: Vec<_> = published.iter().map(|(parts, _)| parts[0]).collect();
+        offered.sort_unstable();
+        offered.dedup();
+        let mut why = format!("{REPO} publishes no matching {} release", recipe.name());
+        if !offered.is_empty() {
+            why.push_str(&format!(" (published majors: {})", offered.iter().map(u64::to_string).collect::<Vec<_>>().join(", ")));
+        }
+        Error::version(recipe.name(), spec, why)
+    })
 }
 
 pub(super) fn postgres_release(spec: &Spec, s: &mut Session) -> Result<Release, Error> {

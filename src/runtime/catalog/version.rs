@@ -5,17 +5,18 @@
 //! three or more components names exactly that release. A shorter one is a prefix: the newest
 //! stable release (all-numeric components) whose components start with it, so Go's `1.20` is
 //! `1.20.14`, not the release once named `go1.20`. The selector forms 0.1.x took (`prefix:`, `ref:`,
-//! `sub-1:`) and ranges are not version requests.
+//! `sub-1:`) are unsupported. Only Node accepts npm ranges, from `engines.node` or a tool pin.
 
 use std::cmp::Ordering;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) enum Spec {
     Latest,
     /// Numeric components, as written (`3.13` is `[3, 13]`); `text` is the request itself.
     Numeric { parts: Vec<u64>, text: String },
     /// Anything else that may name a release: only that release.
     Exact(String),
+    NodeRange { text: String, range: js_semver::Range },
 }
 
 impl Spec {
@@ -44,6 +45,27 @@ impl Spec {
         }
     }
 
+    /// Keep the requested range in the lock. Only stable Node releases compete for it.
+    pub(crate) fn node(text: &str) -> Result<Spec, String> {
+        if text.trim().is_empty() || text.len() > 512 || text.chars().any(char::is_control) {
+            return Err("expected a Node version or npm range".into());
+        }
+        if text == "latest" || text.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            || text.starts_with(|c: char| c.is_ascii_digit()) && js_semver::Version::parse(text).is_ok()
+        {
+            return Self::parse(text);
+        }
+        let range = js_semver::Range::parse(text).map_err(|_| format!("{text:?} is not a Node version or npm range"))?;
+        Ok(Self::NodeRange { text: text.to_string(), range })
+    }
+
+    pub(crate) fn text(&self) -> &str {
+        match self {
+            Self::Latest => "latest",
+            Self::Numeric { text, .. } | Self::Exact(text) | Self::NodeRange { text, .. } => text,
+        }
+    }
+
     /// The one version this request names without looking anything up, when it names one:
     /// an exact version, or a numeric one with at least `full` components.
     pub(crate) fn exact(&self, full: usize) -> Option<&str> {
@@ -61,6 +83,7 @@ impl Spec {
             Spec::Numeric { parts, text } if parts.len() >= 3 => version == text,
             Spec::Numeric { parts, .. } => numeric(version).is_some_and(|v| v.starts_with(parts)),
             Spec::Exact(v) => version == v,
+            Spec::NodeRange { range, .. } => js_semver::Version::parse(version).is_ok_and(|v| range.satisfies(&v)),
         }
     }
 

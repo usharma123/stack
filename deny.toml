@@ -49,6 +49,7 @@ allow = [
   "Zlib",
 ]
 confidence-threshold = 0.93
+exceptions = [{ crate = "js-semver", allow = ["MIT-0"] }]
 
 [licenses.private]
 # Stack itself is `publish = false` and carries no license field.

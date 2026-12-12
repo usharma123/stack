@@ -316,6 +316,7 @@ impl Recipe {
     pub(crate) fn check_request(self, version: &str) -> Result<(), String> {
         match self {
             Recipe::Postgres | Recipe::Valkey => binaries::check_request(self, &Spec::parse(version)?),
+            Recipe::Node => Spec::node(version).map(drop),
             _ => Spec::validate(version),
         }
     }
@@ -376,6 +377,7 @@ impl Recipe {
 /// - a Python pin's `tag` is its standalone build, and every target is that build's
 ///   `install_only` archive for the platform;
 /// - nothing else carries a tag;
+/// - a catalog Node release must satisfy its requested version or npm range;
 /// - a PostgreSQL or Valkey pin resolves to a release of the published shape that its own
 ///   request selects, and every target is that release's `stack-binaries` asset.
 pub(crate) fn check_pin(pin: &crate::runtime::lock::Pin) -> Result<(), String> {
@@ -388,6 +390,14 @@ pub(crate) fn check_pin(pin: &crate::runtime::lock::Pin) -> Result<(), String> {
         }
         (_, _, Some(_)) => Err("only a github artifact or a python pin takes a tag".into()),
         (_, None, None) => match find(pin.tool.as_deref().unwrap_or(&pin.name)) {
+            Some(Recipe::Node) if pin.kind == Some(Kind::Catalog) => {
+                let spec = Spec::node(&pin.requested)?;
+                if spec.admits(&pin.resolved) {
+                    Ok(())
+                } else {
+                    Err(format!("Node {} does not satisfy {:?}", pin.resolved, pin.requested))
+                }
+            }
             Some(recipe @ (Recipe::Postgres | Recipe::Valkey)) if !pin.is_local() => binaries::check_pin(recipe, pin),
             _ => Ok(()),
         },

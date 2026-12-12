@@ -87,6 +87,14 @@ fn node_comes_from_nodejs_org_and_skips_prereleases() {
         assert_eq!((a.format, a.strip, a.checksum), (Format::TarGz, 1, Checksum::Upstream));
         assert_eq!(a.sha256, sums_line("node/v24.23.0/SHASUMS256.txt", &name));
     }
+    for request in [">=20 <25", "^22.4 || ^24.1", "24.x", ">= 20.0.0 < 25.0.0", "24.0 - 24.23", "v24.23.0"] {
+        let pin = tool("node", request);
+        assert_eq!((&pin.requested[..], &pin.resolved[..]), (request, "24.23.0"));
+    }
+    for bad in ["", ">=cat", "ref:main", ">=20\n<23"] {
+        assert!(Recipe::Node.check_request(bad).is_err(), "{bad:?}");
+    }
+    assert!(Recipe::Python.check_request(">=3.12 <4").is_err());
     // The index's newest entry is a pre-release (27.0.0-alpha): latest is the newest stable.
     let fetch = Recorded::load();
     let mut s = Session::new(&fetch);
@@ -94,7 +102,7 @@ fn node_comes_from_nodejs_org_and_skips_prereleases() {
 }
 
 #[test]
-fn pnpm_12_is_an_archive_and_pnpm_10_a_raw_executable_both_hashed_by_stack() {
+fn pnpm_uses_raw_binaries_for_9_and_10_then_archives() {
     let p = tool("pnpm", "12.26.0");
     for (platform, asset) in [("macos-arm64", "darwin-arm64"), ("linux-x64", "linux-x64"), ("linux-arm64", "linux-arm64")] {
         let a = main_artifact(&p, platform, &["."]);
@@ -108,6 +116,13 @@ fn pnpm_12_is_an_archive_and_pnpm_10_a_raw_executable_both_hashed_by_stack() {
         assert_eq!((a.format, a.name.as_deref(), a.checksum), (Format::Bin, Some("pnpm"), Checksum::Computed));
     }
     let release = Release::plain("9.15.9");
+    for (platform, asset) in [("linux-x64", "linux-x64"), ("linux-arm64-musl", "linuxstatic-arm64"), ("macos-arm64", "macos-arm64")] {
+        let Planned::Plan(plan) = Recipe::Pnpm.plan(&release, platform).unwrap() else { panic!("{platform}") };
+        let bin = &plan.downloads[0];
+        assert_eq!(bin.url, format!("https://github.com/pnpm/pnpm/releases/download/v9.15.9/pnpm-{asset}"));
+        assert_eq!(bin.format, Format::Bin);
+    }
+    let release = Release::plain("8.15.9");
     assert!(matches!(Recipe::Pnpm.plan(&release, "linux-x64").unwrap(), Planned::Unsupported(_)));
 }
 

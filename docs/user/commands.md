@@ -131,7 +131,8 @@ stack init --tool python=3.13 --tool uv --service postgres@17 --service cache=re
 |---|---|
 | `.python-version`, `pyproject.toml` (`requires-python`), `requirements.txt` | `python`: the version a version file names, or the `major.minor` a lower bound such as `>=3.12` names, else `latest` |
 | `uv.lock`, or `[tool.uv]` in `pyproject.toml` | `uv` |
-| `.nvmrc`, `.node-version`, `package.json` | `node`, at the version file's number when it is one (`20`, `22.11`) |
+| `.nvmrc`, `.node-version`, `package.json` | `node` at a version file's number, otherwise the `engines.node` range when present |
+| `package.json` with `packageManager` | the exact `pnpm` or `bun` release, including when the field ends in a Corepack hash |
 | `pnpm-lock.yaml`; `bun.lock` or `bun.lockb` | `pnpm`; `bun` |
 | `rust-toolchain.toml` (a numeric `channel`), `rust-toolchain`, `Cargo.toml` | `rust` |
 | `go.mod` | `go`, at its `go` directive |
@@ -144,6 +145,26 @@ win over a detected entry of the same name, which is then not listed. Detection 
 files at the top of the directory: it never runs project code, reads at most 256 KiB of a file
 (a larger one counts as present, unread), and ignores a link that leads out of the directory.
 Without `--detect` nothing is read and the result has no `detected` key.
+
+Review `warnings` before compiling. For instance, a mise file can supply tool pins, but
+its environment and tasks have to be ported separately. Stack lists the skipped names and
+leaves the original file alone.
+
+For Compose, `images` lists each literal service image it found, its proposed preset (or
+`null`), any replacement server and known gaps in `unsupported`. A proposal describes the
+image even if you override it. Detection reads simple service entries, without expanding
+variables, following includes or importing containers. Check these common differences.
+
+- The PostgreSQL preset uses the `postgres` database. It does not import `POSTGRES_DB`
+  or include pgvector or PostGIS. Keep a custom service if you need those extensions.
+- A requested PostgreSQL major must have a published build. Stack keeps the requested major
+  and fails compilation if it cannot supply it. Check the available majors before changing it.
+- The `redis` preset uses Valkey 8.1.x. Redis Stack modules and Redis 7.4 field expiry
+  (`HEXPIRE`) are unavailable.
+
+`stack compile` and `stack inspect` warn about conflicts with the resolved Node and package
+manager versions or a detected preset. `stack doctor` fails those checks. Review unsupported
+images separately, since Stack cannot check services it did not import.
 
 ## compile
 

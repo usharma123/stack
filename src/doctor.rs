@@ -31,6 +31,9 @@ pub fn run(ctx: &Ctx) -> Result<Vec<Check>> {
     if root.join(crate::manifest::PROJECT_FILE).exists() {
         let compiled = ctx.preview();
         if let Ok(r) = &compiled {
+            for detail in crate::init::conflicts(root, r) {
+                checks.push(Check { name: "compatibility", ok: false, detail, hint: None, storage: None });
+            }
             let store = crate::runtime::store::Store::open(r.store.clone());
             if let Some(f) = crate::secrets::doctor_native(root, cache, &r.stack, r.native_lock.as_ref(), &r.host, &store) {
                 let hint = (!f.ok).then(|| f.hint.unwrap_or("run `fnox env --json --describe` in the project to see fnox's own message; stack never shows it"));

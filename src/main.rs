@@ -556,6 +556,17 @@ fn main() -> ExitCode {
                 for d in &r.detected {
                     println!("detected {} {} = {} ({})", d.kind, d.name, d.value, d.source);
                 }
+                for image in &r.images {
+                    let proposal = image.proposed.as_ref().map(|spec| format!("suggested {spec}")).unwrap_or_else(|| "skipped".into());
+                    let replacement = image.replacement.as_ref().map(|name| format!(" ({name})")).unwrap_or_default();
+                    println!("{} {} -> {proposal}{replacement}", image.source, image.image);
+                    for missing in &image.unsupported {
+                        eprintln!("warning: {}: {missing}", image.image);
+                    }
+                }
+                for warning in &r.warnings {
+                    eprintln!("warning: {warning}");
+                }
                 println!("wrote {}", r.path.display());
                 println!("next: {}", r.next.join(", then "));
             })

@@ -19,6 +19,7 @@ clap_complete = "4"
 flate2 = "1"
 fs2 = "0.4"
 indexmap = { version = "2", features = ["serde"] }
+js-semver = "1.0.2"
 libc = "0.2"
 percent-encoding = "2"
 serde = { version = "1", features = ["derive"] }

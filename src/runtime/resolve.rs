@@ -64,11 +64,7 @@ impl Error {
     }
 
     pub(crate) fn version(tool: &str, spec: &Spec, why: impl Into<String>) -> Error {
-        let requested = match spec {
-            Spec::Latest => "latest".to_string(),
-            Spec::Numeric { text, .. } | Spec::Exact(text) => text.clone(),
-        };
-        Error::Version { tool: tool.to_string(), requested, why: why.into() }
+        Error::Version { tool: tool.to_string(), requested: spec.text().to_string(), why: why.into() }
     }
 }
 
@@ -313,7 +309,8 @@ pub(crate) fn resolve(s: &mut Session, wanted: &Wanted, platforms: &[String]) ->
     let lock_platforms = wanted.lock_platforms(platforms)?;
     let source = match (wanted.recipe()?, &wanted.artifact) {
         (Some(recipe), _) => {
-            let spec = Spec::parse(&wanted.requested).map_err(|why| Error::Invalid(format!("{} = {:?}: {why}", wanted.name, wanted.requested)))?;
+            let parse = if recipe == Recipe::Node { Spec::node } else { Spec::parse };
+            let spec = parse(&wanted.requested).map_err(|why| Error::Invalid(format!("{} = {:?}: {why}", wanted.name, wanted.requested)))?;
             Source::Catalog(recipe, recipe.release(&spec, s)?)
         }
         (None, Some(spec)) => {
