@@ -5214,7 +5214,7 @@ fn down_confirms_only_once_a_lost_service_is_gone_even_when_it_outlives_its_port
     let token = stack::checkout::token(&fixture.dir.path().join("app")).unwrap();
     // Its listener closes the port on SIGTERM, keeps running, and is reparented once its
     // wrapper dies: still the same process, so it is killed before anything is confirmed.
-    let lost = lost_service_with(port, &token, true, false);
+    let lost = lost_service_with(port, &token, OnTerm::ClosePort);
     let down = json_result(&fixture.ok(&["down", "--json"]));
     assert_eq!(down["data"]["confirmed"], true, "{down}");
     assert!(!pid_alive(lost.listener), "confirmed while the listener lived");
@@ -5226,7 +5226,7 @@ fn down_confirms_only_once_every_process_of_a_lost_service_is_gone() {
     let port = assigned_port(&fixture, "web");
     let token = stack::checkout::token(&fixture.dir.path().join("app")).unwrap();
     // A worker beside the listener ignores SIGTERM and holds no port.
-    let lost = lost_service_with(port, &token, false, true);
+    let lost = lost_service_with(port, &token, OnTerm::KeepWorker);
     let worker = lost.worker.unwrap();
     let down = json_result(&fixture.ok(&["down", "--json"]));
     assert_eq!(down["data"]["confirmed"], true, "{down}");
@@ -5240,9 +5240,8 @@ fn down_stops_a_process_a_lost_service_starts_while_it_stops() {
     let port = assigned_port(&fixture, "web");
     let token = stack::checkout::token(&fixture.dir.path().join("app")).unwrap();
     let respawned = fixture.dir.path().join("respawned");
-    std::env::set_var("LOST_RESPAWNED", &respawned);
     // Its listener starts a worker, carrying its environment, as SIGTERM ends it.
-    let lost = lost_service_with_mode(port, &token, "2", false);
+    let lost = lost_service_with(port, &token, OnTerm::Respawn(&respawned));
     let down = json_result(&fixture.ok(&["down", "--json"]));
     let worker: u32 = fs::read_to_string(&respawned).unwrap().trim().parse().unwrap();
     let cleanup = Lost { wrapper: worker, listener: worker, worker: Some(worker) };
@@ -5297,22 +5296,21 @@ impl Drop for Lost {
 }
 
 fn lost_service(port: u16, token: &str) -> Lost {
-    lost_service_with(port, token, false, false)
+    lost_service_with(port, token, OnTerm::Exit)
 }
 
-/// [`lost_service`]; a `stubborn` listener closes its port on SIGTERM but keeps running, and
-/// `worker` adds a process beside it.
-fn lost_service_with(port: u16, token: &str, stubborn: bool, worker: bool) -> Lost {
-    lost_service_with_mode(port, token, if stubborn { "1" } else { "0" }, worker)
+enum OnTerm<'a> {
+    Exit,
+    ClosePort,
+    KeepWorker,
+    Respawn(&'a Path),
 }
 
-/// [`lost_service_with`] by the listener's SIGTERM `mode`: "0" ends, "1" closes its port and
-/// keeps running, "2" starts a worker (its PID written to `$LOST_RESPAWNED`) and ends.
-fn lost_service_with_mode(port: u16, token: &str, mode: &str, worker: bool) -> Lost {
+fn lost_service_with(port: u16, token: &str, mode: OnTerm<'_>) -> Lost {
     let script = r#"
 import os, subprocess, sys
 if sys.argv[1] == "launch":
-    wrapper = subprocess.Popen([sys.executable, "-c", sys.argv[2], "wrap", sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]], start_new_session=True, stdout=subprocess.PIPE, text=True)
+    wrapper = subprocess.Popen([sys.executable, "-c", sys.argv[2], "wrap", *sys.argv[2:]], start_new_session=True, stdout=subprocess.PIPE, text=True)
     print(wrapper.pid, wrapper.stdout.readline().strip(), flush=True)
     os._exit(0)
 listen = """
@@ -5322,22 +5320,32 @@ def respawn(*_):
     worker = subprocess.Popen([sys.executable, '-c', 'import time; [time.sleep(1) for _ in range(600)]'])
     open(os.environ['LOST_RESPAWNED'], 'w').write(str(worker.pid))
     os._exit(0)
-if sys.argv[2] == '1': signal.signal(signal.SIGTERM, lambda *_: s.close())
-if sys.argv[2] == '2': signal.signal(signal.SIGTERM, respawn)
+if sys.argv[2] == 'close': signal.signal(signal.SIGTERM, lambda *_: s.close())
+if sys.argv[2] == 'respawn': signal.signal(signal.SIGTERM, respawn)
 print('ready', flush=True)
 [time.sleep(1) for _ in range(600)]
 """
 child = subprocess.Popen([sys.executable, "-c", listen, sys.argv[3], sys.argv[4]], stdout=subprocess.PIPE, text=True)
 child.stdout.readline()
 worker = None
-if sys.argv[5] == "1":
+if sys.argv[4] == "worker":
     worker = subprocess.Popen([sys.executable, "-c", "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('ready', flush=True); [time.sleep(1) for _ in range(600)]"], stdout=subprocess.PIPE, text=True)
     worker.stdout.readline()
 print(child.pid, worker.pid if worker else 0, flush=True)
 child.wait()
 "#;
-    let out = Command::new(python::python())
-        .args(["-c", script, "launch", script, &port.to_string(), mode, if worker { "1" } else { "0" }])
+    let mut command = Command::new(python::python());
+    let action = match mode {
+        OnTerm::Exit => "exit",
+        OnTerm::ClosePort => "close",
+        OnTerm::KeepWorker => "worker",
+        OnTerm::Respawn(path) => {
+            command.env("LOST_RESPAWNED", path);
+            "respawn"
+        }
+    };
+    let out = command
+        .args(["-c", script, "launch", script, &port.to_string(), action])
         .env("STACK_CHECKOUT_TOKEN", token)
         .stderr(Stdio::inherit())
         .output()

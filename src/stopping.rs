@@ -177,6 +177,11 @@ impl Bound {
         let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, p.pid as libc::pid_t, 0) } as libc::c_int;
         if fd < 0 {
             let err = std::io::Error::last_os_error();
+            // A reaped leader can still name a process group. Some kernels return EINVAL
+            // for that number until its last member exits. Check the process independently.
+            if err.raw_os_error() == Some(libc::EINVAL) && crate::procinfo::liveness(p.pid) == crate::procinfo::Liveness::Gone {
+                return Ok(None);
+            }
             return classify_pidfd_open_error(&err).map(|()| None);
         }
         // SAFETY: `fd` was just returned by the kernel and is owned by nothing else.
@@ -742,11 +747,29 @@ mod tests {
         assert_eq!(choose_session_target(&group_one, 100, true, false, true), SessionTarget::Unbound);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_reaped_group_leader_is_gone_while_its_group_number_is_still_in_use() {
+        let mut leader = sleeper(true);
+        let top = crate::procinfo::process(leader.id()).unwrap();
+        let mut worker = std::process::Command::new("sleep").arg("30").process_group(top.pid as i32).spawn().unwrap();
+        leader.kill().unwrap();
+        leader.wait().unwrap();
+        let result = Bound::open_reason(&top);
+        let alive = worker.try_wait().unwrap().is_none();
+        let _ = worker.kill();
+        worker.wait().unwrap();
+        assert!(alive);
+        assert!(matches!(result, Ok(None)), "leader {}: {:?}", top.pid, result.err());
+    }
+
     #[test]
     fn pidfd_error_classification_distinguishes_gone_nosys_and_refused() {
         assert!(classify_pidfd_open_error(&std::io::Error::from_raw_os_error(libc::ESRCH)).is_ok());
         assert!(classify_pidfd_open_error(&std::io::Error::from_raw_os_error(libc::ENOSYS)).unwrap_err().contains("does not support"));
-        assert!(classify_pidfd_open_error(&std::io::Error::from_raw_os_error(libc::EPERM)).unwrap_err().contains("refused"));
+        for errno in [libc::EPERM, libc::EINVAL] {
+            assert!(classify_pidfd_open_error(&std::io::Error::from_raw_os_error(errno)).unwrap_err().contains("refused"));
+        }
 
         assert_eq!(classify_pidfd_send_error(&std::io::Error::from_raw_os_error(libc::ESRCH)), SessionSignal::Gone);
         assert!(matches!(
