@@ -992,16 +992,15 @@ reported with its size and kept; `--reclaim-data` removes it. Data is removed on
   put in its place marker and all, is left alone; it is removed through the directory checked,
   never by looking its path up again. Data recorded before its directory existed is kept until
   an `up` sees it,
-- nothing of it is on another mount: the directory is no mount point itself and nothing under
-  it is one, a bind mount of the same filesystem included, whether of a directory or of a
-  single file (Linux tells those apart by the kernel's mount id, from `statx`, else
-  `/proc/self/fdinfo`; a kernel that gives neither keeps the data). Each directory is checked
-  as it was opened and each other entry as named in the directory held open, not as a path
-  names it. A mount found keeps all of the data, and one put there while the data is being
-  removed stops the removal before it; either way the result says where, and the record is
-  kept. Everything is checked before anything is removed: a directory that cannot be listed
-  whole (`readdir` failing), or opened, keeps all of the data. Links inside are removed
-  themselves, never followed,
+- the data directory and everything in it are on its parent's mount. Stack checks the whole
+  tree before deleting anything. It keeps the data if a directory cannot be opened or listed,
+  or a mount is present. On Linux this includes a bind mount of a single file. Stack reads
+  mount IDs from `statx` or `/proc/self/fdinfo` on Linux and real filesystem IDs on macOS.
+  It checks each directory again by name after listing it and before descending. It removes
+  links themselves without following them. A mount detected during deletion stops the walk
+  and leaves the record. Files removed earlier stay deleted. Avoid moving or mounting over
+  a directory during cleanup. After its last check, Stack can still remove files from the
+  original directory through its open handle,
 - the supervisor recorded with it confirms the service is not running, and
 - no process carrying the checkout's token runs.
 

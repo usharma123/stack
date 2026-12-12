@@ -1105,9 +1105,9 @@ fn a_save_checks_every_service_before_copying_any() {
 fn a_mount_that_appears_while_a_save_copies_fails_it_and_the_copy_is_removed() {
     let (r, data) = held_data();
     let dst = r.ctx.state.join("copy");
-    // The check before the copy asks about `sub` twice (as named, as opened) and finds
-    // none; the one after it does.
-    let _b = Boundary::set(datadirs::tests::Mounted::new(&[(&data.location.join("sub"), false, 2)]));
+    // The name, opened directory and name after listing all agree before the copy.
+    // The check after copying sees the mount.
+    let _b = Boundary::set(datadirs::tests::Mounted::new(&[(&data.location.join("sub"), false, 3)]));
     let e = copy_one_mount(tree(&data), &dst).unwrap_err();
     assert_eq!(e.code, "snapshot_unsupported", "{e}");
     assert!(e.message.contains("sub is a mount point"), "{e}");
@@ -1185,9 +1185,9 @@ fn a_mount_found_while_a_restore_copies_discards_every_copy_and_keeps_its_code()
     let r = Restore::new(&["db", "cache"], true);
     write(&r.snapshot.join("data/cache/sub/more"), "45");
     let before = r.identities();
-    // `sub` is asked about twice by each check: the first pass and the one before cache's
-    // copy find nothing, the one after it does, once db was copied.
-    let _b = Boundary::set(datadirs::tests::Mounted::new(&[(&r.snapshot.join("data/cache/sub"), false, 4)]));
+    // The first two checks of `sub` finish before the mount appears. The check
+    // after copying cache sees it, once db has also been copied.
+    let _b = Boundary::set(datadirs::tests::Mounted::new(&[(&r.snapshot.join("data/cache/sub"), false, 6)]));
     let e = r.run().unwrap_err();
     assert_eq!(e.code, "snapshot_unsupported", "{e}");
     assert!(e.message.contains("sub is a mount point"), "{e}");
@@ -1228,8 +1228,8 @@ fn a_mount_put_in_a_data_directory_while_a_restore_copies_refuses_it_before_the_
     let r = Restore::new(&["db", "cache"], true);
     write(&r.target("cache").join("sub/more"), "45");
     let before = r.identities();
-    // The first pass asks about `sub` twice and finds nothing; the check once copied does.
-    let _b = Boundary::set(datadirs::tests::Mounted::new(&[(&r.target("cache").join("sub"), true, 2)]));
+    // The mount appears after the first pass over `sub`. The post-copy check sees it.
+    let _b = Boundary::set(datadirs::tests::Mounted::new(&[(&r.target("cache").join("sub"), true, 3)]));
     let e = r.run().unwrap_err();
     assert_eq!(e.code, "snapshot_unsupported", "{e}");
     assert!(e.message.contains("inside cache's data directory is a mount point"), "{e}");
@@ -1360,7 +1360,7 @@ fn a_copy_that_fails_on_a_mount_is_refused_as_one_and_otherwise_keeps_its_error(
     }
     // The copy fails once it has started (file by file, on a file it cannot read), so a
     // partial copy exists; a mount over `sub` from after the check before the copy (which
-    // asks about it twice) is what the failure is reported as. With none, or with a check
+    // asks about it three times) is what the failure is reported as. With none, or with a check
     // that cannot finish, the copy's own error stands. The partial copy is removed always.
     for case in ["mounted", "none", "unanswerable"] {
         let (r, data) = held_data();
@@ -1371,10 +1371,10 @@ fn a_copy_that_fails_on_a_mount_is_refused_as_one_and_otherwise_keeps_its_error(
         let sub = data.location.join("sub");
         let _denied = crate::cow::deny(&[Step::TreeClone]);
         let _b = match case {
-            "mounted" => Boundary::set(datadirs::tests::Mounted::new(&[(&sub, false, 2)])),
+            "mounted" => Boundary::set(datadirs::tests::Mounted::new(&[(&sub, false, 3)])),
             "none" => Boundary::set(datadirs::tests::Mounted::new(&[])),
-            // The check before the copy asks about its five entries, then no more answers.
-            _ => Boundary::set(AnsweredUntil { after: 5, asked: Default::default() }),
+            // Five entries and the second name check for sub, then no more answers.
+            _ => Boundary::set(AnsweredUntil { after: 6, asked: Default::default() }),
         };
         let e = copy_one_mount(tree(&data), &dst).unwrap_err();
         assert!(!dst.exists(), "{case}: the partial copy is removed");

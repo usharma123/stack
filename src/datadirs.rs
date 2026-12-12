@@ -472,7 +472,7 @@ mod imp {
         pub(crate) fn size_within(&self, boundary: &dyn Boundary) -> u64 {
             let Ok(st) = fstat(&self.dir) else { return 0 };
             let Ok(mount) = boundary.mount(&self.dir, &st) else { return 0 };
-            walk(&self.dir, Walk::Size, &Within { mount, boundary }, Path::new("")).unwrap_or(0)
+            walk(&self.dir, Walk::Size, &Within { mount, boundary }, Path::new(""), None).unwrap_or(0)
         }
 
         /// Remove everything in the held directory, then the directory and the `suffix` file
@@ -504,8 +504,9 @@ mod imp {
                 )));
             }
             let within = Within { mount, boundary };
-            walk(&self.dir, Walk::Check, &within, Path::new(""))?;
-            let bytes = walk(&self.dir, Walk::Remove, &within, Path::new(""))?;
+            let root = NamedDir { parent: &self.parent, name: &self.name, identity: self.identity };
+            walk(&self.dir, Walk::Check, &within, Path::new(""), Some(root))?;
+            let bytes = walk(&self.dir, Walk::Remove, &within, Path::new(""), Some(root))?;
             let now = stat_at(&self.parent, &self.name)?;
             if id(&now) != self.identity {
                 return Err(io::Error::other("the directory was replaced while it was being removed; what replaced it is left alone"));
@@ -679,11 +680,7 @@ mod imp {
             if !mount.same(&parent) {
                 return Ok(Some(mount.differs(&parent)));
             }
-            let st = stat_at(&self.parent, &self.name)?;
-            if id(&st) != self.identity {
-                return Err(io::Error::other("the data directory was replaced since it was checked"));
-            }
-            let named = boundary.entry_mount(&self.parent, &self.name, &st)?;
+            let named = NamedDir { parent: &self.parent, name: &self.name, identity: self.identity }.mount(boundary)?;
             Ok((!named.same(&parent)).then(|| named.differs(&parent)))
         }
 
@@ -808,7 +805,7 @@ mod imp {
     /// The first entry under `dir` (`at` below the directory walked from) on another mount than
     /// `within`'s, or `None`.
     fn nested(dir: &OwnedFd, within: &Within, at: &Path) -> io::Result<Option<Nested>> {
-        match walk(dir, Walk::Check, within, at) {
+        match walk(dir, Walk::Check, within, at, None) {
             Ok(_) => Ok(None),
             Err(e) if e.get_ref().is_some_and(|inner| inner.is::<Nested>()) => Ok(e.into_inner().and_then(|inner| inner.downcast::<Nested>().ok()).map(|n| *n)),
             Err(e) => Err(e),
@@ -870,9 +867,7 @@ mod imp {
         }
     }
 
-    /// Which mount a directory is on: its filesystem's device and, on Linux, the kernel's id of
-    /// the mount, which tells a bind mount of the same filesystem (same device) from the
-    /// directory it is mounted on.
+    /// Device plus the Linux mount ID or the real filesystem ID on macOS.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct Mount {
         pub dev: u64,
@@ -881,9 +876,8 @@ mod imp {
 
     impl Mount {
         /// Whether `self` and `other` are one mount. Where the kernel gives both a mount id
-        /// (Linux), the ids alone decide: a file on an overlay whose layers are on different
-        /// filesystems (`xino=off`) can have another device than its directory on the same
-        /// mount. Without ids (macOS, where every mount has its own device), the devices decide.
+        /// the ids decide. A Linux overlay can show different devices on one mount,
+        /// while two APFS volumes can present the same device.
         /// An id for only one of them is never taken for the same mount.
         pub fn same(&self, other: &Mount) -> bool {
             match (self.id, other.id) {
@@ -945,8 +939,8 @@ mod imp {
     /// The kernel's answer, from the open directory itself, or the entry named in it (so a mount
     /// put at its path after it was opened changes nothing). Linux: `statx`'s mount id, else
     /// `/proc/self/fdinfo` (see [`crate::mounts`]); neither answering refuses, since without it a
-    /// bind mount of the same filesystem cannot be told from a directory. macOS has no bind
-    /// mounts: every mount is a filesystem of its own, with its own device.
+    /// bind mount cannot be distinguished. On macOS use the real filesystem ID even
+    /// when two APFS volumes present the same device number.
     pub(crate) struct Kernel;
 
     impl Boundary for Kernel {
@@ -963,6 +957,23 @@ mod imp {
     struct Within<'a> {
         mount: Mount,
         boundary: &'a dyn Boundary,
+    }
+
+    #[derive(Clone, Copy)]
+    struct NamedDir<'a> {
+        parent: &'a OwnedFd,
+        name: &'a CStr,
+        identity: [u64; 2],
+    }
+
+    impl NamedDir<'_> {
+        fn mount(&self, boundary: &dyn Boundary) -> io::Result<Mount> {
+            let st = stat_at(self.parent, self.name)?;
+            if id(&st) != self.identity {
+                return Err(io::Error::other("the data directory was replaced since it was checked"));
+            }
+            boundary.entry_mount(self.parent, self.name, &st)
+        }
     }
 
     /// What a [`walk`] does: count bytes (a mount inside is not counted), check that nothing
@@ -982,9 +993,22 @@ mod imp {
     /// directory looked at, and on the walk's mount; every other entry is checked on the walk's
     /// mount as named in the directory held open (a file mounted over is not), just before it
     /// is removed. A directory is removed only while its name still is the directory emptied.
-    fn walk(dir: &OwnedFd, mode: Walk, within: &Within, at: &Path) -> io::Result<u64> {
+    fn walk(dir: &OwnedFd, mode: Walk, within: &Within, at: &Path, named: Option<NamedDir<'_>>) -> io::Result<u64> {
+        let entries = within.boundary.list(dir)?;
+        // A mount or replacement at the name leaves an open directory unchanged.
+        // Check the name after listing and before descending, on both passes.
+        if let Some(named) = named {
+            let current = named.mount(within.boundary)?;
+            if !current.same(&within.mount) {
+                let differs = current.differs(&within.mount);
+                if at.as_os_str().is_empty() {
+                    return Err(io::Error::other(format!("it is a mount point ({differs}), and nothing was removed")));
+                }
+                return Err(io::Error::other(Nested { at: at.to_owned(), differs, mode }));
+            }
+        }
         let mut bytes = 0;
-        for name in within.boundary.list(dir)? {
+        for name in entries {
             let st = match stat_at(dir, &name) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 other => other?,
@@ -1013,7 +1037,8 @@ mod imp {
                     }
                     return Err(refuse(&mount));
                 }
-                bytes += walk(&child, mode, within, &shown)?;
+                let named = (mode != Walk::Size).then_some(NamedDir { parent: dir, name: &name, identity: id(&opened) });
+                bytes += walk(&child, mode, within, &shown, named)?;
                 if mode == Walk::Remove {
                     match stat_at(dir, &name) {
                         Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -1282,14 +1307,14 @@ pub(crate) mod tests {
         assert!(!moved.join("data").exists() && !moved.join("data.stack-checkout").exists());
         assert_eq!(std::fs::read(moved.join("unsaved.txt")).unwrap(), b"keep me");
 
-        // The data directory itself swapped for a copy after the check: its contents may go
-        // with the checked directory's handle, but the copy's name is not removed for it.
+        // If the directory itself was swapped out, keep both it and what replaced it.
         let root = tempfile::tempdir().unwrap();
         let (parent, entry) = recorded(root.path());
         let found = held(hold(&entry));
         std::fs::rename(parent.join("data"), root.path().join("checked")).unwrap();
         copy(&root.path().join("checked"), &parent.join("data"));
         assert!(found.remove(".stack-checkout").unwrap_err().to_string().contains("replaced"));
+        assert_eq!(std::fs::read(root.path().join("checked/rows")).unwrap(), b"123");
         assert!(parent.join("data/rows").exists() && parent.join("data.stack-checkout").exists());
     }
 
@@ -1358,8 +1383,7 @@ pub(crate) mod tests {
             let mut asked = self.asked.borrow_mut();
             let n = asked.entry(ino).or_default();
             *n += 1;
-            // Every answer has a mount id, as on Linux, so a bind mount can be told apart where
-            // the kernel gives none (macOS).
+            // Simulate Linux bind mounts even on platforms without mount IDs.
             let real = imp::Mount { id: real.id.or(Some(0)), ..real };
             match self.at.iter().find(|(i, _, after)| *i == ino && *n > *after) {
                 Some((_, true, _)) => imp::Mount { id: real.id.map(|i| i + 1000), ..real },
@@ -1424,6 +1448,58 @@ pub(crate) mod tests {
             assert!(e.contains("sub inside it is a mount point") && e.contains("nothing was removed"), "{e}");
             assert!(e.contains(if bind { "of the same filesystem" } else { "device" }), "{e}");
             assert!(intact(&parent), "bind {bind}");
+        }
+    }
+
+    // A mount can cover a name without changing the directory descriptor already open.
+    #[cfg(unix)]
+    #[test]
+    fn a_mount_covering_a_held_name_preserves_the_directory_under_it() {
+        use std::os::fd::OwnedFd;
+        use std::os::unix::fs::MetadataExt;
+
+        struct Covered {
+            inode: u64,
+            after_lists: usize,
+            listed: std::cell::Cell<usize>,
+        }
+
+        impl imp::Boundary for Covered {
+            fn mount(&self, dir: &OwnedFd, st: &libc::stat) -> std::io::Result<imp::Mount> {
+                imp::Kernel.mount(dir, st)
+            }
+
+            fn entry_mount(&self, dir: &OwnedFd, name: &std::ffi::CStr, st: &libc::stat) -> std::io::Result<imp::Mount> {
+                let mut mount = imp::Kernel.entry_mount(dir, name, st)?;
+                #[allow(clippy::unnecessary_cast)]
+                if st.st_ino as u64 == self.inode && self.listed.get() >= self.after_lists {
+                    mount.id = Some(mount.id.unwrap_or_default().wrapping_add(1));
+                }
+                Ok(mount)
+            }
+
+            fn list(&self, dir: &OwnedFd) -> std::io::Result<Vec<std::ffi::CString>> {
+                let entries = imp::Kernel.list(dir)?;
+                if std::fs::File::from(dir.try_clone()?).metadata()?.ino() == self.inode {
+                    self.listed.set(self.listed.get() + 1);
+                }
+                Ok(entries)
+            }
+        }
+
+        for (directory, after_lists) in [("data", 0), ("data", 1), ("data", 2), ("data/sub", 1), ("data/sub", 2)] {
+            let root = tempfile::tempdir().unwrap();
+            let (parent, entry) = recorded(root.path());
+            let found = held(hold(&entry));
+            let inode = std::fs::metadata(parent.join(directory)).unwrap().ino();
+            let boundary = Covered { inode, after_lists, listed: 0.into() };
+            let error = found.remove_within(Some(".stack-checkout"), &boundary).unwrap_err();
+            assert!(error.to_string().contains("mount point"), "{directory} after {after_lists}: {error}");
+            assert_eq!(std::fs::read(parent.join("data/sub/more")).unwrap(), b"45");
+            assert!(parent.join("data.stack-checkout").exists());
+            if directory == "data" || after_lists < 2 {
+                assert!(intact(&parent), "{directory} after {after_lists}");
+            }
         }
     }
 
@@ -1632,9 +1708,9 @@ pub(crate) mod tests {
     fn a_mount_put_inside_the_data_during_its_removal_stops_it_there() {
         let root = tempfile::tempdir().unwrap();
         let (parent, entry) = recorded(root.path());
-        // `sub` is asked about twice by the check (as named, then as opened), as named by the
-        // removal, then, now mounted, as opened by it.
-        let mounted = Mounted::new(&[(&parent.join("data/sub"), true, 3)]);
+        // The check observes the name, the descriptor and the name after listing.
+        // During removal the mount appears between the name check and open.
+        let mounted = Mounted::new(&[(&parent.join("data/sub"), true, 4)]);
         let e = held(hold(&entry)).remove_within(Some(".stack-checkout"), &mounted).unwrap_err().to_string();
         assert!(e.contains("sub inside it is a mount point") && e.contains("removal stopped there"), "{e}");
         assert_eq!(std::fs::read(parent.join("data/sub/more")).unwrap(), b"45", "what the mount holds is untouched");
@@ -1777,10 +1853,7 @@ pub(crate) mod tests {
             imp::Boundary::mount(&imp::Kernel, &fd, &st).unwrap()
         };
         assert_eq!(mount(root.path()), mount(&root.path().join("a/b")));
-        #[cfg(target_os = "linux")]
-        assert!(mount(root.path()).id.is_some(), "Linux tells mounts apart");
-        #[cfg(not(target_os = "linux"))]
-        assert_eq!(mount(root.path()).id, None);
+        assert_eq!(mount(root.path()).id.is_some(), cfg!(any(target_os = "linux", target_os = "macos")));
     }
 
     #[cfg(unix)]

@@ -239,9 +239,9 @@ the lease is kept and `owner_unknown` says
   inherits the old inode on a filesystem without creation times.
 - **Data is removed only where Stack recorded it.** `down --purge` and `gc --reclaim-data`
   remove only the data directory `up` recorded, reached with no link followed, as that same
-  directory, its marker naming the checkout, and never across a mount: data that is a mount
-  point or holds one, a bind mount of the same filesystem included, is kept and reported (see
-  [gc](commands.md#gc)).
+  directory, its marker naming the checkout. A mount found during preflight keeps the whole
+  directory. A mount found during deletion stops the walk. Avoid mounting over or moving
+  directories during cleanup. [gc](commands.md#gc) explains what can already be gone.
 - **Secrets go only where granted.** A command receives exactly the fnox secrets it was
   granted. Values never enter `stack.lock`, generated config, session records or logs, and
   are redacted from output captured with `--json` or MCP. Terminal output is not redacted, and
