@@ -829,6 +829,18 @@ fn a_detached_command_still_running_is_left_alone() {
 // A released worker must also exit before its TempDir drops, or it can miss the file.
 struct ReleaseOnDrop(std::path::PathBuf);
 
+impl ReleaseOnDrop {
+    fn finish(self, pid: u32) {
+        drop(self);
+        assert!(ends_soon(pid), "fixture worker {pid} missed the release");
+    }
+
+    fn finish_sweep(self) {
+        let pid = pid_in(&self.0.with_file_name("moved")).expect("missing sweep worker PID");
+        self.finish(pid as u32);
+    }
+}
+
 impl Drop for ReleaseOnDrop {
     fn drop(&mut self) {
         let _ = std::fs::write(&self.0, "go\n");
@@ -918,9 +930,8 @@ fn a_users_command_cut_short_ends_what_moved_to_another_group_but_not_what_left_
         assert!(timed_out && start.elapsed() < Duration::from_secs(8), "deadline_run={deadline_run}");
         assert!(ends_soon(moved), "deadline_run={deadline_run}: {moved} moved to another group and survived");
         let detached = alive(left as i32);
-        drop(release);
+        release.finish(left);
         assert!(detached, "deadline_run={deadline_run}: {left} left the session and was killed");
-        assert!(ends_soon(left), "detached worker {left} missed the release");
     }
     assert!(sentinel.alive(), "an unrelated process was signalled");
 }
@@ -1141,8 +1152,7 @@ fn forwarded_sigterm_sweeps_secondary_group(deadline_run: bool) {
     // Check disappearance and survival while both workers remain gated (no PID-based SIGKILL).
     let moved_gone = ends_soon(moved);
     let detached_kept = alive(left as i32);
-    drop(release);
-    assert!(ends_soon(left), "detached worker {left} missed the release");
+    release.finish(left);
     assert!(!timed_out, "deadline_run={deadline_run}: should not report timed_out");
     assert_eq!(code, Some(128 + libc::SIGTERM), "deadline_run={deadline_run}: wrapper SIGTERM status lost");
     assert_eq!(passed_on(), Some(libc::SIGTERM));
@@ -1697,6 +1707,63 @@ fn provider_overlap_ignoring_wrapper_grace_expiry() {
     panic!("still running after grace expiry should have swept and ended stack");
 }
 
+/// Hold a cancellation sweep past the test's shutdown limit, with a provider
+/// also running. The parent releases the secondary worker after checking exit.
+fn stall_sweep_with_provider(dir: &std::path::Path, enter_secs: u64, watchdog_secs: u64) {
+    let moved_file = dir.join("moved");
+    let release_file = dir.join("release");
+    let provider_file = dir.join("provider");
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    *SWEEP_HOOK.lock().unwrap() = Some(Box::new(move || {
+        let _ = entered_tx.send(());
+        std::thread::sleep(Duration::from_secs(30));
+    }));
+    let cancel = Cancel::new();
+    let cancel_runner = cancel.clone();
+    let moved_arg = moved_file.clone();
+    let release_arg = release_file.clone();
+    let script = r#"
+            perl -e '
+                setpgrp(0, 0);
+                $SIG{TERM} = "IGNORE";
+                open my $f, ">", "$ARGV[0].tmp" or die;
+                print $f "$$\n";
+                close $f;
+                rename "$ARGV[0].tmp", $ARGV[0];
+                my $deadline = time() + $ARGV[2];
+                while (!-e $ARGV[1] && time() < $deadline) { select(undef, undef, undef, 0.02); }
+            ' "$1" "$2" "$3" >/dev/null 2>&1 &
+            until [ -s "$1" ]; do sleep 0.02; done
+            exec sleep "$3"
+        "#;
+    let _sweeping = std::thread::spawn(move || {
+        let _scope = cancellation_scope(Some(cancel_runner));
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", script, "sh"]).arg(moved_arg).arg(release_arg).arg(watchdog_secs.to_string());
+        capture_redacted(&mut cmd, Duration::from_secs(30), 1024, None)
+    });
+    wait_for("moved worker to start", || moved_file.exists());
+    cancel.cancel();
+    entered_rx.recv_timeout(Duration::from_secs(enter_secs)).expect("user command entered Sweeping");
+
+    let prov_arg = provider_file.clone();
+    let prov_release = release_file;
+    let _provider = std::thread::spawn(move || {
+        let _deadline = deadline_scope(Some(Instant::now() + Duration::from_secs(30)));
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            r#"echo $$ > "$1.tmp" && mv "$1.tmp" "$1"; i=0; while [ ! -e "$2" ] && [ $i -lt "$3" ]; do sleep 0.1; i=$((i+1)); done"#,
+            "sh",
+        ])
+        .arg(prov_arg)
+        .arg(prov_release)
+        .arg((watchdog_secs * 10).to_string());
+        output(&mut cmd)
+    });
+    wait_for("provider command to start", || provider_file.exists());
+}
+
 /// B1 regression: deferred default-action shutdown closes new admissions immediately
 /// (independently of `HANDLED`) and, if a live user command does not retire within the
 /// shutdown wait limit, explicitly reports unconfirmed cleanup on stderr before terminating
@@ -1704,8 +1771,7 @@ fn provider_overlap_ignoring_wrapper_grace_expiry() {
 #[test]
 fn deferred_shutdown_closes_admissions_and_reports_limit_overrun_on_stderr() {
     let dir = tempfile::tempdir().unwrap();
-    let release = dir.path().join("release");
-    let _release_guard = ReleaseOnDrop(release);
+    let release = ReleaseOnDrop(dir.path().join("release"));
     let run = run_alone("deferred_shutdown_limit_overrun", dir.path());
     let shown = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
     assert_eq!((run.exit_code, run.signal), (None, Some(libc::SIGTERM)), "{shown}");
@@ -1717,6 +1783,7 @@ fn deferred_shutdown_closes_admissions_and_reports_limit_overrun_on_stderr() {
         run.stderr.contains("shutdown limit elapsed") && run.stderr.contains("cleanup could not be confirmed"),
         "stderr must explicitly report unconfirmed cleanup when shutdown limit elapses\n{shown}"
     );
+    release.finish_sweep();
 }
 
 /// B1 regression: a full, unread stderr pipe must never make deferred shutdown hang past its
@@ -1727,8 +1794,7 @@ fn deferred_shutdown_bounds_full_stderr_pipe_without_blocking() {
     use std::os::unix::process::ExitStatusExt;
 
     let dir = tempfile::tempdir().unwrap();
-    let release = dir.path().join("release");
-    let _release_guard = ReleaseOnDrop(release.clone());
+    let release = ReleaseOnDrop(dir.path().join("release"));
 
     // Create a real blocking pipe and fill its kernel buffer completely before spawning the
     // child so any blocking write to stderr stalls until the parent drains the read end.
@@ -1792,6 +1858,7 @@ fn deferred_shutdown_bounds_full_stderr_pipe_without_blocking() {
     };
     let status = status.unwrap_or_else(|msg| panic!("{msg}"));
     assert_eq!(status.signal(), Some(libc::SIGTERM), "child must still terminate by SIGTERM: {status:?}");
+    release.finish_sweep();
 }
 
 #[test]
@@ -1800,58 +1867,8 @@ fn deferred_shutdown_stalled_stderr_child() {
     let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
     forwarder().unwrap();
     *SHUTDOWN_LIMIT_OVERRIDE.lock().unwrap() = Some(Duration::from_millis(400));
-    let moved_file = dir.join("moved");
-    let release_file = dir.join("release");
-    let provider_file = dir.join("provider");
     let signal_sent = dir.join("signal_sent");
-    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-    *SWEEP_HOOK.lock().unwrap() = Some(Box::new(move || {
-        let _ = entered_tx.send(());
-        std::thread::sleep(Duration::from_secs(30));
-    }));
-    let cancel = Cancel::new();
-    let cancel_runner = cancel.clone();
-    let moved_arg = moved_file.clone();
-    let release_arg = release_file.clone();
-    let script = r#"
-            perl -e '
-                setpgrp(0, 0);
-                $SIG{TERM} = "IGNORE";
-                open my $f, ">", "$ARGV[0].tmp" or die;
-                print $f "$$\n";
-                close $f;
-                rename "$ARGV[0].tmp", $ARGV[0];
-                my $deadline = time() + 30;
-                while (!-e $ARGV[1] && time() < $deadline) { select(undef, undef, undef, 0.02); }
-            ' "$1" "$2" >/dev/null 2>&1 &
-            until [ -s "$1" ]; do sleep 0.02; done
-            exec sleep 30
-        "#;
-    let _sweeping = std::thread::spawn(move || {
-        let _scope = cancellation_scope(Some(cancel_runner));
-        let mut cmd = Command::new("sh");
-        cmd.args(["-c", script, "sh"]).arg(&moved_arg).arg(&release_arg);
-        capture_redacted(&mut cmd, Duration::from_secs(30), 1024, None)
-    });
-    wait_for("moved worker to start", || moved_file.exists());
-    cancel.cancel();
-    entered_rx.recv_timeout(Duration::from_secs(10)).expect("user command entered Sweeping");
-
-    let prov_arg = provider_file.clone();
-    let prov_release = release_file.clone();
-    let _provider = std::thread::spawn(move || {
-        let _deadline = deadline_scope(Some(Instant::now() + Duration::from_secs(30)));
-        let mut cmd = Command::new("sh");
-        cmd.args([
-            "-c",
-            r#"echo $$ > "$1.tmp" && mv "$1.tmp" "$1"; i=0; while [ ! -e "$2" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done"#,
-            "sh",
-        ])
-        .arg(&prov_arg)
-        .arg(&prov_release);
-        output(&mut cmd)
-    });
-    wait_for("provider command to start", || provider_file.exists());
+    stall_sweep_with_provider(&dir, 10, 30);
 
     std::fs::write(&signal_sent, "sent\n").unwrap();
     terminate_self(1);
@@ -1864,8 +1881,7 @@ fn deferred_shutdown_stalled_stderr_child() {
 #[test]
 fn deferred_shutdown_releases_registry_and_bounds_stalled_diagnostic_sink() {
     let dir = tempfile::tempdir().unwrap();
-    let release = dir.path().join("release");
-    let _release_guard = ReleaseOnDrop(release);
+    let release = ReleaseOnDrop(dir.path().join("release"));
     let run = run_alone("deferred_shutdown_stalled_sink_child", dir.path());
     let shown = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
     assert_eq!((run.exit_code, run.signal), (None, Some(libc::SIGTERM)), "{shown}");
@@ -1873,6 +1889,7 @@ fn deferred_shutdown_releases_registry_and_bounds_stalled_diagnostic_sink() {
         dir.path().join("registry_unlocked_during_sink").exists(),
         "REGISTRY must be released before writing shutdown diagnostics\n{shown}"
     );
+    release.finish_sweep();
 }
 
 /// B1 regression: if spawning the bounded diagnostic writer thread fails, deferred shutdown
@@ -1881,8 +1898,7 @@ fn deferred_shutdown_releases_registry_and_bounds_stalled_diagnostic_sink() {
 #[test]
 fn deferred_shutdown_skips_stderr_write_when_writer_thread_cannot_spawn() {
     let dir = tempfile::tempdir().unwrap();
-    let release = dir.path().join("release");
-    let _release_guard = ReleaseOnDrop(release);
+    let release = ReleaseOnDrop(dir.path().join("release"));
     let run = run_alone("deferred_shutdown_spawn_fail_child", dir.path());
     let shown = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
     assert_eq!((run.exit_code, run.signal), (None, Some(libc::SIGTERM)), "{shown}");
@@ -1890,6 +1906,7 @@ fn deferred_shutdown_skips_stderr_write_when_writer_thread_cannot_spawn() {
         !run.stderr.contains("shutdown limit elapsed"),
         "must skip stderr write when writer thread spawn fails instead of writing to blocking fd\n{shown}"
     );
+    release.finish_sweep();
 }
 
 #[test]
@@ -1900,57 +1917,7 @@ fn deferred_shutdown_spawn_fail_child() {
     forwarder().unwrap();
     FORCE_DIAG_SPAWN_FAIL.store(true, SeqCst);
     *SHUTDOWN_LIMIT_OVERRIDE.lock().unwrap() = Some(Duration::from_millis(300));
-    let moved_file = dir.join("moved");
-    let release_file = dir.join("release");
-    let provider_file = dir.join("provider");
-    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-    *SWEEP_HOOK.lock().unwrap() = Some(Box::new(move || {
-        let _ = entered_tx.send(());
-        std::thread::sleep(Duration::from_secs(30));
-    }));
-    let cancel = Cancel::new();
-    let cancel_runner = cancel.clone();
-    let moved_arg = moved_file.clone();
-    let release_arg = release_file.clone();
-    let script = r#"
-            perl -e '
-                setpgrp(0, 0);
-                $SIG{TERM} = "IGNORE";
-                open my $f, ">", "$ARGV[0].tmp" or die;
-                print $f "$$\n";
-                close $f;
-                rename "$ARGV[0].tmp", $ARGV[0];
-                my $deadline = time() + 30;
-                while (!-e $ARGV[1] && time() < $deadline) { select(undef, undef, undef, 0.02); }
-            ' "$1" "$2" >/dev/null 2>&1 &
-            until [ -s "$1" ]; do sleep 0.02; done
-            exec sleep 30
-        "#;
-    let _sweeping = std::thread::spawn(move || {
-        let _scope = cancellation_scope(Some(cancel_runner));
-        let mut cmd = Command::new("sh");
-        cmd.args(["-c", script, "sh"]).arg(&moved_arg).arg(&release_arg);
-        capture_redacted(&mut cmd, Duration::from_secs(30), 1024, None)
-    });
-    wait_for("moved worker to start", || moved_file.exists());
-    cancel.cancel();
-    entered_rx.recv_timeout(Duration::from_secs(10)).expect("user command entered Sweeping");
-
-    let prov_arg = provider_file.clone();
-    let prov_release = release_file.clone();
-    let _provider = std::thread::spawn(move || {
-        let _deadline = deadline_scope(Some(Instant::now() + Duration::from_secs(30)));
-        let mut cmd = Command::new("sh");
-        cmd.args([
-            "-c",
-            r#"echo $$ > "$1.tmp" && mv "$1.tmp" "$1"; i=0; while [ ! -e "$2" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done"#,
-            "sh",
-        ])
-        .arg(&prov_arg)
-        .arg(&prov_release);
-        output(&mut cmd)
-    });
-    wait_for("provider command to start", || provider_file.exists());
+    stall_sweep_with_provider(&dir, 10, 30);
 
     terminate_self(1);
     std::thread::sleep(Duration::from_secs(10));
@@ -1964,8 +1931,7 @@ fn deferred_shutdown_spawn_fail_child() {
 fn deferred_shutdown_exits_128_plus_signal_once_when_default_raise_returns() {
     use std::os::unix::process::ExitStatusExt;
     let dir = tempfile::tempdir().unwrap();
-    let release = dir.path().join("release");
-    let _release_guard = ReleaseOnDrop(release);
+    let release = ReleaseOnDrop(dir.path().join("release"));
     let name = format!("{}::deferred_shutdown_non_terminating_raise_child", module_path!().split_once("::").unwrap().1);
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args([name.as_str(), "--exact", "--ignored", "--test-threads=1", "--nocapture"])
@@ -2002,6 +1968,7 @@ fn deferred_shutdown_exits_128_plus_signal_once_when_default_raise_returns() {
         1,
         "must print the overrun warning exactly once\nstderr:\n{stderr}"
     );
+    release.finish_sweep();
 }
 
 #[test]
@@ -2012,57 +1979,7 @@ fn deferred_shutdown_non_terminating_raise_child() {
     forwarder().unwrap();
     SIMULATE_NON_TERMINATING_RAISE.store(true, SeqCst);
     *SHUTDOWN_LIMIT_OVERRIDE.lock().unwrap() = Some(Duration::from_millis(300));
-    let moved_file = dir.join("moved");
-    let release_file = dir.join("release");
-    let provider_file = dir.join("provider");
-    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-    *SWEEP_HOOK.lock().unwrap() = Some(Box::new(move || {
-        let _ = entered_tx.send(());
-        std::thread::sleep(Duration::from_secs(30));
-    }));
-    let cancel = Cancel::new();
-    let cancel_runner = cancel.clone();
-    let moved_arg = moved_file.clone();
-    let release_arg = release_file.clone();
-    let script = r#"
-            perl -e '
-                setpgrp(0, 0);
-                $SIG{TERM} = "IGNORE";
-                open my $f, ">", "$ARGV[0].tmp" or die;
-                print $f "$$\n";
-                close $f;
-                rename "$ARGV[0].tmp", $ARGV[0];
-                my $deadline = time() + 30;
-                while (!-e $ARGV[1] && time() < $deadline) { select(undef, undef, undef, 0.02); }
-            ' "$1" "$2" >/dev/null 2>&1 &
-            until [ -s "$1" ]; do sleep 0.02; done
-            exec sleep 30
-        "#;
-    let _sweeping = std::thread::spawn(move || {
-        let _scope = cancellation_scope(Some(cancel_runner));
-        let mut cmd = Command::new("sh");
-        cmd.args(["-c", script, "sh"]).arg(&moved_arg).arg(&release_arg);
-        capture_redacted(&mut cmd, Duration::from_secs(30), 1024, None)
-    });
-    wait_for("moved worker to start", || moved_file.exists());
-    cancel.cancel();
-    entered_rx.recv_timeout(Duration::from_secs(10)).expect("user command entered Sweeping");
-
-    let prov_arg = provider_file.clone();
-    let prov_release = release_file.clone();
-    let _provider = std::thread::spawn(move || {
-        let _deadline = deadline_scope(Some(Instant::now() + Duration::from_secs(30)));
-        let mut cmd = Command::new("sh");
-        cmd.args([
-            "-c",
-            r#"echo $$ > "$1.tmp" && mv "$1.tmp" "$1"; i=0; while [ ! -e "$2" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done"#,
-            "sh",
-        ])
-        .arg(&prov_arg)
-        .arg(&prov_release);
-        output(&mut cmd)
-    });
-    wait_for("provider command to start", || provider_file.exists());
+    stall_sweep_with_provider(&dir, 10, 30);
 
     terminate_self(1);
     std::thread::sleep(Duration::from_secs(10));
@@ -2294,9 +2211,6 @@ fn deferred_shutdown_stalled_sink_child() {
     let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
     forwarder().unwrap();
     *SHUTDOWN_LIMIT_OVERRIDE.lock().unwrap() = Some(Duration::from_millis(400));
-    let moved_file = dir.join("moved");
-    let release_file = dir.join("release");
-    let provider_file = dir.join("provider");
     let unlocked_proof = dir.join("registry_unlocked_during_sink");
     let unlocked_in_sink = unlocked_proof.clone();
     let (_stall_tx, stall_rx) = std::sync::mpsc::channel::<()>();
@@ -2318,54 +2232,7 @@ fn deferred_shutdown_stalled_sink_child() {
         // bounds the sink and still terminates Stack by SIGTERM.
         let _ = stall_rx.lock().unwrap().recv_timeout(Duration::from_secs(30));
     }));
-    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-    *SWEEP_HOOK.lock().unwrap() = Some(Box::new(move || {
-        let _ = entered_tx.send(());
-        std::thread::sleep(Duration::from_secs(30));
-    }));
-    let cancel = Cancel::new();
-    let cancel_runner = cancel.clone();
-    let moved_arg = moved_file.clone();
-    let release_arg = release_file.clone();
-    let script = r#"
-            perl -e '
-                setpgrp(0, 0);
-                $SIG{TERM} = "IGNORE";
-                open my $f, ">", "$ARGV[0].tmp" or die;
-                print $f "$$\n";
-                close $f;
-                rename "$ARGV[0].tmp", $ARGV[0];
-                my $deadline = time() + 30;
-                while (!-e $ARGV[1] && time() < $deadline) { select(undef, undef, undef, 0.02); }
-            ' "$1" "$2" >/dev/null 2>&1 &
-            until [ -s "$1" ]; do sleep 0.02; done
-            exec sleep 30
-        "#;
-    let _sweeping = std::thread::spawn(move || {
-        let _scope = cancellation_scope(Some(cancel_runner));
-        let mut cmd = Command::new("sh");
-        cmd.args(["-c", script, "sh"]).arg(&moved_arg).arg(&release_arg);
-        capture_redacted(&mut cmd, Duration::from_secs(30), 1024, None)
-    });
-    wait_for("moved worker to start", || moved_file.exists());
-    cancel.cancel();
-    entered_rx.recv_timeout(Duration::from_secs(10)).expect("user command entered Sweeping");
-
-    let prov_arg = provider_file.clone();
-    let prov_release = release_file.clone();
-    let _provider = std::thread::spawn(move || {
-        let _deadline = deadline_scope(Some(Instant::now() + Duration::from_secs(30)));
-        let mut cmd = Command::new("sh");
-        cmd.args([
-            "-c",
-            r#"echo $$ > "$1.tmp" && mv "$1.tmp" "$1"; i=0; while [ ! -e "$2" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done"#,
-            "sh",
-        ])
-        .arg(&prov_arg)
-        .arg(&prov_release);
-        output(&mut cmd)
-    });
-    wait_for("provider command to start", || provider_file.exists());
+    stall_sweep_with_provider(&dir, 10, 30);
 
     terminate_self(1);
     std::thread::sleep(Duration::from_secs(10));
@@ -2838,9 +2705,6 @@ fn deferred_shutdown_limit_overrun() {
     let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
     forwarder().unwrap();
     *SHUTDOWN_LIMIT_OVERRIDE.lock().unwrap() = Some(Duration::from_millis(300));
-    let moved_file = dir.join("moved");
-    let release_file = dir.join("release");
-    let provider_file = dir.join("provider");
     let rejected_file = dir.join("admission_rejected");
     // Gate the 300ms shutdown clock until the admission-rejection check has run and written
     // its proof file, eliminating any scheduling race on slow runners.
@@ -2850,55 +2714,7 @@ fn deferred_shutdown_limit_overrun() {
             .recv_timeout(Duration::from_secs(30))
             .expect("SHUTDOWN_WAIT_HOOK watchdog expired before admission check completed");
     }));
-    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-    // Hold the sweep longer than the overridden 300ms shutdown limit so the limit expires.
-    *SWEEP_HOOK.lock().unwrap() = Some(Box::new(move || {
-        let _ = entered_tx.send(());
-        std::thread::sleep(Duration::from_secs(30));
-    }));
-    let cancel = Cancel::new();
-    let cancel_runner = cancel.clone();
-    let moved_arg = moved_file.clone();
-    let release_arg = release_file.clone();
-    let script = r#"
-            perl -e '
-                setpgrp(0, 0);
-                $SIG{TERM} = "IGNORE";
-                open my $f, ">", "$ARGV[0].tmp" or die;
-                print $f "$$\n";
-                close $f;
-                rename "$ARGV[0].tmp", $ARGV[0];
-                my $deadline = time() + 60;
-                while (!-e $ARGV[1] && time() < $deadline) { select(undef, undef, undef, 0.02); }
-            ' "$1" "$2" >/dev/null 2>&1 &
-            until [ -s "$1" ]; do sleep 0.02; done
-            exec sleep 60
-        "#;
-    let _sweeping = std::thread::spawn(move || {
-        let _scope = cancellation_scope(Some(cancel_runner));
-        let mut cmd = Command::new("sh");
-        cmd.args(["-c", script, "sh"]).arg(&moved_arg).arg(&release_arg);
-        capture_redacted(&mut cmd, Duration::from_secs(30), 1024, None)
-    });
-    wait_for("moved worker to start", || moved_file.exists());
-    cancel.cancel();
-    entered_rx.recv_timeout(Duration::from_secs(20)).expect("user command entered Sweeping");
-
-    let prov_arg = provider_file.clone();
-    let prov_release = release_file.clone();
-    let _provider = std::thread::spawn(move || {
-        let _deadline = deadline_scope(Some(Instant::now() + Duration::from_secs(30)));
-        let mut cmd = Command::new("sh");
-        cmd.args([
-            "-c",
-            r#"echo $$ > "$1.tmp" && mv "$1.tmp" "$1"; i=0; while [ ! -e "$2" ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done"#,
-            "sh",
-        ])
-        .arg(&prov_arg)
-        .arg(&prov_release);
-        output(&mut cmd)
-    });
-    wait_for("provider command to start", || provider_file.exists());
+    stall_sweep_with_provider(&dir, 20, 60);
 
     terminate_self(1);
     wait_for("forwarder to advance HANDLED during deferred shutdown", || HANDLED.load(SeqCst) >= 1);
@@ -3076,7 +2892,7 @@ fn reap_wait_outside_registry() {
     // `wait_exited_unreaped` outside `REGISTRY`!
     let dir = tempfile::tempdir().unwrap();
     let release = dir.path().join("release");
-    let _release_guard = ReleaseOnDrop(release.clone());
+    let guard = ReleaseOnDrop(release.clone());
     let mut cmd = Command::new("sh");
     cmd.args([
         "-c",
@@ -3107,7 +2923,7 @@ fn reap_wait_outside_registry() {
     release_tx.send(()).expect("REAP_WAIT_HOOK exited before test sent release");
     let cleanup = retiring.join().unwrap();
     // Release the gate so the sleeper exits cleanly and the background reaper finishes promptly.
-    let _ = std::fs::write(&release, "go\n");
+    guard.finish(child_pid);
     assert!(
         matches!(cleanup, Cleanup::StillRunning { ref pids, .. } if pids == &[child_pid]),
         "handoff_reaper must report StillRunning with leader PID, got {cleanup:?}"
@@ -3175,7 +2991,7 @@ fn forwarder_after_lost_waitability() {
     forwarder().unwrap();
     let pid_file = dir.join("sleeper");
     let release = dir.join("release");
-    let _release_guard = ReleaseOnDrop(release.clone());
+    let guard = ReleaseOnDrop(release.clone());
     let gate = READER_GATE.lock().unwrap();
     let mut command = Command::new("sh");
     command
@@ -3219,7 +3035,7 @@ fn forwarder_after_lost_waitability() {
     let survived = crate::procinfo::process(sleeper_pid as u32).is_some();
     // Clean up the registry entry and release the sleeper gate.
     retire(&mut owned, true, true);
-    let _ = std::fs::write(&release, "go\n");
+    guard.finish(sleeper_pid as u32);
     assert!(survived, "forwarder sent numeric kill(-group, SIGTERM) after waitability was lost");
 }
 
@@ -3228,7 +3044,7 @@ fn lost_waitability_skips_numeric_group_and_session_signalling() {
     let dir = tempfile::tempdir().unwrap();
     let pid_file = dir.path().join("sleeper");
     let release = dir.path().join("release");
-    let _release_guard = ReleaseOnDrop(release.clone());
+    let guard = ReleaseOnDrop(release.clone());
     let mut command = Command::new("sh");
     command
         .args([
@@ -3262,7 +3078,7 @@ fn lost_waitability_skips_numeric_group_and_session_signalling() {
     assert!(matches!(owned.cleanup, Cleanup::Unverifiable { .. }), "{:?}", owned.cleanup);
     std::thread::sleep(Duration::from_millis(100));
     let survived = alive(sleeper_pid);
-    let _ = std::fs::write(&release, "go\n");
+    guard.finish(sleeper_pid as u32);
     assert!(survived, "numeric group or session signal ran after waitability was lost");
 }
 
@@ -4066,7 +3882,7 @@ fn linux_sigchld_auto_reap_echild() {
     let go = dir.join("go");
     fifo(&go);
     let release = dir.join("release");
-    let _release_guard = ReleaseOnDrop(release.clone());
+    let guard = ReleaseOnDrop(release.clone());
     let mut command = Command::new("sh");
     command
         .args([
@@ -4094,7 +3910,7 @@ fn linux_sigchld_auto_reap_echild() {
     owned.terminate();
     std::thread::sleep(Duration::from_millis(100));
     let survived = alive(sleeper_pid);
-    let _ = std::fs::write(&release, "go\n");
+    guard.finish(sleeper_pid as u32);
     assert!(survived, "numeric group or session signal ran after Linux auto-reap ECHILD");
 }
 
