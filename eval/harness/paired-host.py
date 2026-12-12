@@ -1,10 +1,7 @@
 #!/usr/bin/env python3
 """Paired direct-host Stack command-entry benchmark of two Stack binaries. See eval/BENCHMARK.md."""
 import argparse
-import fcntl
-import hashlib
 import json
-import math
 import os
 from pathlib import Path
 import platform
@@ -15,13 +12,10 @@ import subprocess
 import tempfile
 import time
 
+from paired import distribution, host_lock, sha
 from pilot import isolated_env
 
 ROOT = Path(__file__).resolve().parents[2]
-
-
-def sha(path):
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
 # Executables each case needs, resolved through `stack exec` as the measured command sees them.
@@ -38,13 +32,6 @@ def executable_artifact(path, tool):
     if not path.is_file() or not os.access(path, os.X_OK):
         raise RuntimeError(f'{tool}: not an executable file: {path}')
     return {'path': str(path), 'sha256': sha(path)}
-
-
-def distribution(values):
-    values = sorted(values)
-    def percentile(q):
-        return values[max(0, math.ceil(q * len(values)) - 1)] if values else None
-    return {'n': len(values), 'p50_ms': percentile(.50), 'p95_ms': percentile(.95)}
 
 
 def invoke(command, cwd, env, timeout):
@@ -263,11 +250,7 @@ def main():
         raise KeyboardInterrupt(f'signal {signum}')
     signal.signal(signal.SIGTERM, interrupt)
     # One host benchmark at a time. Other tools must be kept idle by the caller.
-    with open(Path(tempfile.gettempdir()) / 'stack-paired-host.lock', 'a') as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            parser.error('another paired-host benchmark holds the host lock')
+    with host_lock(parser):
         out = args.out.resolve()
         out.mkdir(parents=True, exist_ok=False)
         work = Path(tempfile.mkdtemp(prefix='sph.', dir='/tmp')).resolve()
@@ -277,7 +260,7 @@ def main():
                     'platform': platform.platform(), 'python': platform.python_version(), 'cpus': os.cpu_count(),
                     'work': str(work), 'baseline_build_info': info,
                     'hashes': {key: sha(getattr(args, key)) for key in ('baseline', 'candidate')},
-                    'harness_sha256': sha(__file__), 'isolation_helper_sha256': sha(ROOT / 'eval/harness/pilot.py'),
+                    'harness_sha256': sha(__file__), 'paired_sha256': sha(ROOT / 'eval/harness/paired.py'), 'isolation_helper_sha256': sha(ROOT / 'eval/harness/pilot.py'),
                     'timing': 'perf_counter_ns, host process launch through child exit; setup excluded',
                     'percentiles': 'nearest-rank; successes only, failures reported separately'}
         (out / 'metadata.json').write_text(json.dumps(metadata, indent=2) + '\n')

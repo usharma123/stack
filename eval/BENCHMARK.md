@@ -1,18 +1,41 @@
-# Command-entry benchmark
+# Runtime benchmarks
 
-Scope: command-entry latency of `stack exec` only. For agent task completion, see the
-matched benchmark in [`bench/`](../bench/README.md). The 26-tool competitor benchmark is
-retired to [`archive/competitor-20261006`](archive/competitor-20261006/README.md).
+Use the worktree benchmark for batches of agent calls and the direct host benchmark for
+a single command with installed tools or running services. The [agent benchmark](../bench/README.md)
+measures task completion separately.
 
-No numbers for Stack 0.2.0 have been measured with this harness. The last recorded run
-(2026-10-05) compared the released 0.1.4 with a candidate on the runtime 0.2.0 replaced. Its
-report and evidence are kept as a record in [`archive/PERFORMANCE.md`](archive/PERFORMANCE.md)
-and [`archive/evidence/`](archive/evidence/), and its numbers do not describe 0.2.0.
+## Concurrent worktrees
+
+Run this offline with Git, Python 3.9+ and two Stack binaries that read the same lock format.
+
+```sh
+python3 eval/harness/paired_worktrees.py \
+  --baseline /path/to/baseline/stack --candidate target/release/stack \
+  --worktrees 120 --jobs 8 --pairs 80 --out eval/results/worktrees-NEW-RUN
+```
+
+The baseline compiles each linked worktree in an isolated home. All worktrees share one
+registry. Each reserves ports for three services that stay stopped. The first eight worktrees
+receive simultaneous calls. For each batch the harness measures elapsed time until every
+response arrives. CLI batches launch separate processes. MCP batches send one request per
+worktree to a persistent server for each binary. Request encoding and result validation
+happen outside the MCP timer.
+
+The harness alternates which binary goes first and discards four warmup pairs per command.
+It checks the ports returned by `compile --locked` and `inspect`, the working directory printed
+by `exec` and `run`, both forms of each MCP response, and every final reservation. A failed
+check aborts the run. A successful run writes `results.json` with the inputs, binary and
+source hashes, raw batch times, and nearest-rank p50 and p95. Report these as batch times.
+They exclude installation and service startup.
+
+## Direct host command entry
+
+Historical results comparing the released 0.1.4 with a candidate on the previous runtime
+are in [archive/PERFORMANCE.md](archive/PERFORMANCE.md) and [archive/evidence](archive/evidence/).
 
 `harness/paired-host.py` compares two Stack binaries, a baseline and a candidate, both 0.2.0
 or later. It launches both directly on the same host, without Docker transport. Run it once
-the candidate is built and other performance work has stopped. Its host lock prevents
-overlapping copies of this harness, not unrelated builds or benchmarks.
+the candidate is built and other performance work has stopped. Both benchmarks use the same host lock. Other builds and tests can still interfere.
 
 ```sh
 python3 eval/harness/paired-host.py \

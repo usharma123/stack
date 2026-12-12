@@ -59,7 +59,8 @@ class PairedHostTest(unittest.TestCase):
         command = [sys.executable, str(HERE / 'paired-host.py'), '--baseline', str(binary),
                    '--candidate', str(binary), '--baseline-build-info', str(info),
                    '--pairs', '3', '--warmup', '1', '--out', str(out)]
-        env = dict(os.environ, **env_overrides)
+        # The fake binary never measures the host. Its lock belongs to this fixture.
+        env = dict(os.environ, TMPDIR=str(directory), **env_overrides)
         process = subprocess.run(command, env=env, capture_output=True, text=True, timeout=30)
         self.assertTrue((out / 'summary.json').exists(), process.stderr)
         return process, out, json.loads((out / 'summary.json').read_text())
