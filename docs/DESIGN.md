@@ -616,8 +616,11 @@ disk references, unused for 14 days, whose lease and lock it can take without wa
   `schema_version`. Plain records use 1. A spec with store leases needs 2. Service
   grants require a version 4 spec so older supervisors cannot launch without a grant.
   A state with unconfirmed readiness probe groups needs 3 so an older reader cannot
-  discard those groups and report a successful shutdown. Clearing the groups restores
-  the ordinary state version. Stack reads an unversioned record from 0.1.24 or earlier
+  discard those groups and report a successful shutdown. Managed endpoints and their
+  dependent services require a version 5 spec. State with a credential generation also
+  needs 5. Each record uses the highest version its remaining fields require. Clearing
+  the last generation leaves state at version 3 if any probe groups remain, otherwise 1.
+  Stack reads an unversioned record from 0.1.24 or earlier
   as version 1. A newer version yields `state_invalid`. `up`, `restart`, `down` and `gc` stop, start, write and
   remove nothing on its word, `up` checks both records before its port check could take a
   listed-as-gone service for a stray, and a supervisor refuses to start over such a state. A start asked of a

@@ -26,6 +26,9 @@ pub struct Withheld {
 
 #[derive(Debug, Serialize)]
 pub struct EnvReport {
+    /// Only the shell renderer has the generation-specific read instructions.
+    #[serde(skip)]
+    credentials: Vec<Credential>,
     /// Variables to set, as `exec` sets them (withheld endpoints already poisoned).
     pub env: IndexMap<String, String>,
     /// Variables to unset.
@@ -34,6 +37,17 @@ pub struct EnvReport {
     pub withheld: Vec<Withheld>,
     /// Variables left out: names a shell cannot export.
     pub skipped: Vec<String>,
+}
+
+/// No plaintext, even in this in-memory description. The password is
+/// line one of a private file that ceases to exist at the end of the run.
+#[derive(Debug)]
+struct Credential {
+    file: String,
+    key: &'static str,
+    url: &'static str,
+    before: String,
+    after: String,
 }
 
 fn exportable(key: &str) -> bool {
@@ -61,13 +75,31 @@ pub fn plan(ctx: &Ctx) -> Result<EnvReport> {
             unset.push(key.clone());
         }
     }
+    let mut credentials = Vec::new();
+    for binding in plan.checks.iter().filter_map(|c| c.binding.as_ref()) {
+        let creds = &binding.creds;
+        let kind = creds.endpoint.kind;
+        let key = kind.password_var();
+        let url = kind.url_var();
+        env.shift_remove(key);
+        let value = env.shift_remove(url).ok_or_else(|| StackError::new("state_invalid", "missing managed connection URL"))?;
+        let (before, after) = value.split_once(&creds.password).ok_or_else(|| StackError::new("state_invalid", "inconsistent managed connection URL"))?;
+        env.extend(creds.bindings(false));
+        if !unset.iter().any(|k| k == key) {
+            unset.push(key.into());
+        }
+        credentials.push(Credential {
+            file: creds.file.to_str().ok_or_else(|| StackError::new("state_invalid", "invalid credential path"))?.to_owned(),
+            key, url, before: before.into(), after: after.into(),
+        });
+    }
     let withheld = plan
         .checks
         .iter()
         .filter(|c| !c.ready)
         .map(|c| Withheld { service: c.service.clone(), reason: c.reason.clone(), vars: c.withheld.clone() })
         .collect();
-    Ok(EnvReport { env, unset, withheld, skipped })
+    Ok(EnvReport { env, unset, withheld, skipped, credentials })
 }
 
 fn sh_quote(value: &str) -> String {
@@ -106,6 +138,34 @@ pub fn render(report: &EnvReport, shell: Shell) -> String {
         out.push_str(&match shell {
             Shell::Bash | Shell::Zsh => format!("unset {key}\n"),
             Shell::Fish => format!("set -e {key}\n"),
+        });
+    }
+    // Do not print a password, send it through a command argument or
+    // evaluate file data as shell code. A stale export cannot read a later
+    // generation. On read failure leave a poisoned URL and no password.
+    for Credential { file, key, url, before, after } in &report.credentials {
+        let bad = if *key == "PGPASSWORD" { "postgresql://unverified.stack.invalid" } else { "redis://unverified.stack.invalid" };
+        out.push_str(&match shell {
+            Shell::Bash | Shell::Zsh => format!(
+                "if IFS= read -r {key} < {}
+then
+  export {key}
+  export {url}={}\"${key}\"{}
+else
+  unset {key}
+  export {url}={bad}
+fi
+",
+                sh_quote(file), sh_quote(before), sh_quote(after)),
+            Shell::Fish => format!(
+                "if read -gx {key} < {}
+  set -gx {url} {}\"${key}\"{}
+else
+  set -e {key}
+  set -gx {url} {bad}
+end
+",
+                fish_quote(file), fish_quote(before), fish_quote(after)),
         });
     }
     out
@@ -159,6 +219,7 @@ mod tests {
         env.insert("PATH".into(), "/a:/b".into());
         env.insert("QUOTE".into(), "it's".into());
         EnvReport {
+            credentials: Vec::new(),
             env,
             unset: vec!["PGPORT".into()],
             withheld: vec![Withheld { service: "postgres".into(), reason: Some("not running\nat all".into()), vars: vec!["DATABASE_URL".into(), "PGPORT".into()] }],

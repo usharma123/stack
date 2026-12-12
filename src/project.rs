@@ -168,8 +168,13 @@ pub struct Report {
     /// `[session] default_ttl` of the project, in seconds.
     #[serde(skip)]
     pub default_ttl_secs: Option<u64>,
+    /// Project-level execution and endpoint policy, omitted at the defaults.
+    #[serde(skip_serializing_if = "crate::manifest::Security::is_default")]
+    pub security: crate::manifest::Security,
+    /// Effective for this operation only. A command flag may tighten
+    /// inheritance without changing the checkout's session identity.
     #[serde(skip)]
-    pub(crate) security: crate::manifest::Security,
+    pub(crate) clean_env: bool,
     /// The version 4 lock this report was compiled against (as written, when the command
     /// writes).
     #[serde(skip)]

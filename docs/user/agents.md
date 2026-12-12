@@ -81,7 +81,7 @@ project runs. An agent allowed to call `stack_exec` can run any command as the s
 | `stack_init` | Writes a starting `stack.toml` (`tools`, `services`, and `detect: true` to add what the checkout's files suggest), like `stack init` |
 | `stack_snapshot_save`, `stack_snapshot_restore`, `stack_snapshot_list`, `stack_snapshot_rm` | Save a checkout's Postgres and Redis data and restore it in any checkout of the project, like `stack snapshot` ([service data](data.md)) |
 | `stack_errors` | Lists every [error code](errors.md): its meaning, default hint, `retryable` and `next` (CLI: `stack errors`) |
-| `stack_env` | The environment `stack_exec` would give a command, with what is withheld. Prefer `stack_exec`, which checks every time |
+| `stack_env` | The command environment with withheld settings and without managed passwords. Prefer `stack_exec`, which checks every time |
 
 Each tool has a short description that says when to use it, a one-line description for every
 argument whose name does not say it all, and the standard MCP annotations: a `title`, `readOnlyHint` for `stack_status`,
@@ -145,6 +145,12 @@ A few things that are easy to get wrong:
   `<NAME>_PORT` and, for your own services, `<NAME>_URL` (`http://127.0.0.1:<port>`) are set
   for every command. Ports differ per checkout, so never hardcode one. `status` and `up` list a
   verified service's variables and values under `endpoints` in its check.
+- **Keep managed credentials out of transcripts.** With [authenticated endpoints](local-endpoints.md),
+  `stack_env`, CLI JSON and reported endpoints contain password-free URLs. Shell exports
+  read private credentials only when evaluated. Pass the command as an argv list and
+  let the client read its environment. Stack masks exact generated passwords in both
+  captured streams of `stack_exec` and `stack_run`, service logs and startup diagnostics.
+  Code running as the server user can still read or transform secrets.
 - **Declare `depends_on` for a service that holds connections to another**, such as an API to
   Postgres. Then a restart or recovery of Postgres restarts the API too; without it, the API
   keeps its dead connection while every check still passes.

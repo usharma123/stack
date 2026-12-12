@@ -59,6 +59,7 @@ fn a_legacy_digest_with_tasks_spells_an_empty_services_list_as_omitted() {
             artifact_policy: Default::default(),
             default_ttl_secs: None,
             security: Default::default(),
+            clean_env: false,
             native_lock: None,
             lock_digest: String::new(),
             config_digest: Default::default(),
@@ -111,6 +112,8 @@ fn warm_commands(probe: &str, helper: &str) -> (tempfile::TempDir, supervisor::S
     fs::copy(dir.path().join("postgres"), dir.path().join("initdb")).unwrap();
     let spec = supervisor::ServiceSpec {
         argv: vec!["/bin/sh".into(), "-c".into(), helper.into()],
+        managed: None,
+        endpoint_grants: IndexMap::new(),
         env,
         secrets: Vec::new(),
         secret_socket: None,
@@ -654,6 +657,8 @@ fn lease_expiry() {
 #[test]
 fn checks_show_people_their_redacted_urls_and_never_a_made_up_port() {
     let check = |ready: bool, port: Option<u16>, endpoints: &[(&str, &str)]| Check {
+        binding: None,
+        uds: false,
         service: "db".into(),
         ready,
         port,
@@ -744,6 +749,7 @@ fn concurrently_never_exceeds_its_limit() {
 #[test]
 fn only_a_launch_found_unchanged_is_saved_without_waiting_for_the_disk() {
     let record = |pid: u32, verified_at: u64| ServiceRecord {
+        uds: false,
         port: 20001,
         pid: Some(pid),
         data_dir: Some("/data/pg".into()),
@@ -838,6 +844,8 @@ fn dependencies_start_first_and_restarting_one_restarts_what_depends_on_it() {
 #[test]
 fn a_postgres_cluster_that_is_not_utf8_is_warned_about_and_a_utf8_one_is_not() {
     let check = |data_dir: &str| Check {
+        binding: None,
+        uds: false,
         service: "postgres".into(),
         ready: true,
         port: Some(1),

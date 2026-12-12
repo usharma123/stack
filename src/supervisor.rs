@@ -43,6 +43,9 @@ mod grants;
 
 use crate::error::{io_error, Result, StackError};
 use crate::procinfo;
+use crate::security::{auth, Managed};
+
+mod managed;
 use crate::runtime::preset::{Preset, Secondary, SPICEDB_KEY};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
@@ -118,7 +121,11 @@ fn exempt_for(dir: &Path) -> crate::commands::Exempt {
 /// change older readers would misread: an added field with a default is not one (every reader
 /// ignores unknown fields), unless ignoring it would do harm, as with [`LEASES_SCHEMA_VERSION`].
 /// Each record is written with the lowest version that reads it right ([`Versioned`]).
-pub const SCHEMA_VERSION: u64 = GRANTS_SCHEMA_VERSION;
+pub const SCHEMA_VERSION: u64 = AUTH_SCHEMA_VERSION;
+
+/// Older supervisors must never interpret an authenticated launch as a
+/// legacy one. They refuse this schema before reading or acknowledging it.
+const AUTH_SCHEMA_VERSION: u64 = 5;
 
 /// A version 3 supervisor checks probe groups but would launch a service without its grant.
 const GRANTS_SCHEMA_VERSION: u64 = 4;
@@ -141,13 +148,21 @@ trait Versioned {
 
 impl Versioned for State {
     fn schema_version(&self) -> u64 {
-        if self.unconfirmed_probe_groups.is_empty() { 1 } else { PROBE_GROUPS_SCHEMA_VERSION }
+        if self.services.values().any(|s| s.generation.is_some()) {
+            AUTH_SCHEMA_VERSION
+        } else if !self.unconfirmed_probe_groups.is_empty() {
+            PROBE_GROUPS_SCHEMA_VERSION
+        } else {
+            1
+        }
     }
 }
 
 impl Versioned for Spec {
     fn schema_version(&self) -> u64 {
-        if self.services.values().any(|s| !s.secrets.is_empty()) {
+        if self.services.values().any(|s| s.managed.is_some() || !s.endpoint_grants.is_empty()) {
+            AUTH_SCHEMA_VERSION
+        } else if self.services.values().any(|s| !s.secrets.is_empty()) {
             GRANTS_SCHEMA_VERSION
         } else if self.services.values().any(|s| !s.store_leases.is_empty()) {
             LEASES_SCHEMA_VERSION
@@ -191,13 +206,15 @@ fn logs_dir(dir: &Path) -> std::io::Result<std::os::fd::OwnedFd> {
 
 /// A log file `name` in the log directory `logs`, opened with `flags`: the file itself, never a
 /// link in its place, and only a regular file (a FIFO there would hold a reader forever).
-fn log_file(logs: &std::os::fd::OwnedFd, name: &std::ffi::CStr, flags: libc::c_int) -> std::io::Result<fs::File> {
+fn log_file(logs: &std::os::fd::OwnedFd, name: &std::ffi::CStr, flags: libc::c_int, private: bool) -> std::io::Result<fs::File> {
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
     let shown = Path::new(std::ffi::OsStr::from_bytes(name.to_bytes()));
+    let mode = if private { 0o600 } else { 0o666 };
     // SAFETY: openat on a descriptor this function borrows, with a NUL-terminated name; the
     // mode is read only with O_CREAT.
-    let fd = unsafe { libc::openat(logs.as_raw_fd(), name.as_ptr(), flags | libc::O_NOFOLLOW | libc::O_CLOEXEC, 0o666 as libc::c_uint) };
+    let opening = if private { flags & !libc::O_TRUNC } else { flags };
+    let fd = unsafe { libc::openat(logs.as_raw_fd(), name.as_ptr(), opening | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK, mode as libc::c_uint) };
     if fd < 0 {
         return Err(unfollowed(shown, std::io::Error::last_os_error()));
     }
@@ -205,6 +222,17 @@ fn log_file(logs: &std::os::fd::OwnedFd, name: &std::ffi::CStr, flags: libc::c_i
     let file = unsafe { fs::File::from_raw_fd(fd) };
     if !file.metadata()?.file_type().is_file() {
         return Err(std::io::Error::other(format!("{} is not a regular file", shown.display())));
+    }
+    if private {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = file.metadata()?;
+        if meta.uid() != crate::security::socket::uid() || meta.nlink() != 1 {
+            return Err(std::io::Error::other("cannot make a shared service log private"));
+        }
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        if flags & libc::O_TRUNC != 0 {
+            file.set_len(0)?;
+        }
     }
     Ok(file)
 }
@@ -244,6 +272,11 @@ pub struct Spec {
 /// How to run one service, and whether it should run.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ServiceSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) managed: Option<Managed>,
+    /// Name to generation digest. No credential is persisted here.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub(crate) endpoint_grants: IndexMap<String, String>,
     /// Program and arguments, run directly (a `run` command is `sh -c <run>`).
     pub argv: Vec<String>,
     /// The non-secret environment. The supervisor inherits nothing else.
@@ -291,6 +324,8 @@ impl ServiceSpec {
 pub enum Ready {
     /// As soon as it was spawned.
     Spawned,
+    /// A private, peer-checked Unix listener.
+    UnixSocket,
     /// Once a TCP connection to 127.0.0.1 on this port succeeds.
     Port { port: u16 },
     /// Once this command, run through `sh -c` with the service's environment, exits 0.
@@ -365,6 +400,9 @@ impl Proc {
 /// One service as the supervisor last saw it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Instance {
+    /// Pins the private endpoint record to this supervised process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) generation: Option<String>,
     /// `starting`, `running`, `stopping`, `stopped` or `failed`.
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -865,6 +903,7 @@ fn settled(services: &IndexMap<String, Instance>) -> IndexMap<String, Instance> 
         .map(|(n, i)| {
             let mut i = i.clone();
             if i.live().is_none() {
+                i.generation = None;
                 i.process = None;
                 i.group = None;
                 if i.status != "failed" {
@@ -924,6 +963,11 @@ pub(crate) fn publish_start<'a>(
         let previous = std::mem::take(&mut spec.services);
         for (name, mut def) in specs {
             let before = previous.get(&name);
+            if let Some(previous) = before.filter(|_| !names.contains(&name)) {
+                // A later wave must not erase the verified generation pins
+                // of a service that has already started.
+                def.endpoint_grants.clone_from(&previous.endpoint_grants);
+            }
             def.want = names.contains(&name) || before.is_some_and(|p| p.want);
             def.start_seq = before.map_or(0, |p| p.start_seq) + u64::from(names.contains(&name));
             spec.services.insert(name, def);
@@ -1222,8 +1266,11 @@ fn wait_gone_with(dir: &Path, names: Option<&[String]>, accounted: Option<&Expec
         // Recovery also rechecks any groups the supervisor could not verify, and clears
         // their numbers from the record only once it can show them gone.
         let pending_probes = names.is_none() && !state.unconfirmed_probe_groups.is_empty();
-        if left.is_empty() && !supervisor && !exiting && !pending_probes {
-            return Ok(());
+        // The supervisor retires a generation after it reaps the child
+        // and its output. A selective stop must not race that cleanup.
+        let retiring = !gone && names.is_some_and(|names| names.iter().any(|n| state.services.get(n).is_some_and(|i| i.generation.is_some())));
+        if left.is_empty() && !supervisor && !exiting && !retiring && !pending_probes {
+            return cleanup_stopped(dir, names);
         }
         if gone && !exiting {
             // Recovering: the expected token, never what the spec says now.
@@ -1242,11 +1289,11 @@ fn wait_gone_with(dir: &Path, names: Option<&[String]>, accounted: Option<&Expec
                     None => replace_state(dir, &settled_state)?,
                 }
             }
-            return Ok(());
+            return cleanup_stopped(dir, names);
         }
         if Instant::now() >= deadline {
             let mut details = left;
-            if supervisor || exiting {
+            if supervisor || exiting || retiring {
                 details.push(serde_json::json!({ "supervisor": last_supervisor }));
             }
             return Err(StackError::new("stop_unconfirmed", "services did not stop")
@@ -1258,12 +1305,23 @@ fn wait_gone_with(dir: &Path, names: Option<&[String]>, accounted: Option<&Expec
     }
 }
 
+fn cleanup_stopped(dir: &Path, names: Option<&[String]>) -> Result<()> {
+    if let Err(e) = dir.join("auth").symlink_metadata() {
+        return if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(io_error(dir.display(), e)) };
+    }
+    let result = match names {
+        Some(names) => names.iter().try_for_each(|name| auth::clear(dir, name)),
+        None => auth::clear_all(dir),
+    };
+    result.map_err(|e| io_error(dir.join("auth").display(), e))
+}
+
 /// Remove the supervisor directory `dir` (its spec, state and the services' logs) once nothing
 /// it recorded runs. Whether it was removed (or was not there).
 pub fn forget(dir: &Path) -> bool {
     // A record that cannot be read (damaged, or of a newer Stack) is no evidence nothing runs.
     let Ok(state) = read_state(dir).map(Option::unwrap_or_default) else { return false };
-    if read_spec(dir).is_err() || alive(&state) || !unresolved(dir).is_empty() {
+    if read_spec(dir).is_err() || alive(&state) || !unresolved(dir).is_empty() || auth::clear_all(dir).is_err() {
         return false;
     }
     match fs::remove_dir_all(dir) {
@@ -1645,7 +1703,7 @@ fn open_log(dir: &Path, service: &str, older: bool) -> std::io::Result<Option<Op
         Err(e) if absent(&e) => return Ok(None),
         logs => logs?,
     };
-    let file = match log_file(&logs, &name, libc::O_RDONLY | libc::O_NONBLOCK) {
+    let file = match log_file(&logs, &name, libc::O_RDONLY | libc::O_NONBLOCK, false) {
         Err(e) if absent(&e) => return Ok(None),
         file => file?,
     };
@@ -1935,14 +1993,15 @@ fn take_leases(store: Option<&Path>, targets: &[crate::runtime::store::LeaseTarg
 
 /// Leases `s`'s store entries in `store` ([`take_leases`]), then spawns it: a lease that cannot
 /// be taken starts nothing, and a spawn that fails drops the leases.
-fn launch(name: &str, s: &ServiceSpec, log: LogSender, store: Option<&Path>) -> std::result::Result<(Proc, std::sync::mpsc::Receiver<()>, Vec<crate::runtime::store::Lease>), String> {
+fn launch(name: &str, s: &ServiceSpec, log: LogSender, store: Option<&Path>, redactor: crate::process::Redactor) -> std::result::Result<(Proc, std::sync::mpsc::Receiver<()>, Vec<crate::runtime::store::Lease>), String> {
     let leases = take_leases(store, &s.store_leases)?;
-    let (process, output) = spawn_service(name, s, log).map_err(|e| e.to_string())?;
+    let (process, output) = spawn_service(name, s, log, redactor).map_err(|e| e.to_string())?;
     Ok((process, output, leases))
 }
 
 /// One service process the supervisor runs.
 struct Live {
+    own: Option<managed::Owner>,
     process: Proc,
     /// Told once its log holds all of its output.
     output: std::sync::mpsc::Receiver<()>,
@@ -2056,6 +2115,7 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
     if !left.is_empty() {
         return Err(std::io::Error::other(format!("processes an earlier supervisor left could not be confirmed stopped, so nothing was started: {}", serde_json::Value::Array(left))));
     }
+    auth::clear_all(dir)?;
     let mut stopped: IndexMap<String, Instance> = settled(&previous.services);
     let mut live: IndexMap<String, Live> = IndexMap::new();
     let mut retry_at: IndexMap<String, Instant> = IndexMap::new();
@@ -2063,7 +2123,7 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
     // Readiness probes of services that stopped or exited, killed with their groups until reaped.
     let mut orphan_probes: Vec<u32> = Vec::new();
     let mut probe_groups = ProbeGroups::default();
-    let mut writers = LogWriters::default();
+    let mut writers = LogWriters { private: spec.services.values().any(|s| s.managed.is_some()), ..LogWriters::default() };
     let mut applied = previous.applied;
     let mut stamp = spec_stamp(dir);
     let mut last_written: Option<State> = None;
@@ -2118,6 +2178,11 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
             }
         }
         for (name, l, how) in reaped {
+            if let Some(owner) = &l.own {
+                if let Err(e) = auth::retire(dir, &name, owner.socket.as_ref()) {
+                    writers.line(dir, &name, &format!("stack: cannot clean up private endpoint: {e}"));
+                }
+            }
             let was_stopping = l.stopping.is_some();
             orphan_probes.extend(l.probe.map(|(pid, _)| pid));
             let retries = spec.services.get(&name).map_or(0, |s| s.retries);
@@ -2130,6 +2195,7 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
             stopped.insert(
                 name.clone(),
                 Instance {
+                    generation: None,
                     status: if was_stopping { "stopped" } else { "failed" }.into(),
                     process: None,
                     group: None,
@@ -2199,12 +2265,17 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
                 };
                 started_seq.insert(name.clone(), s.start_seq);
                 let started_at_ms = now_ms();
-                match launch(name, s, writers.sender(dir, name), store.as_deref()) {
-                    Ok((process, output, leases)) => {
+                let launched = managed::prepare(dir, name, s, &live).map_err(|e| e.to_string()).and_then(|request| {
+                    launch(name, &request.spec, writers.sender(dir, name), store.as_deref(), request.redactor)
+                        .map(|spawned| (spawned, request.own, request.probe_env))
+                });
+                match launched {
+                    Ok(((process, output, leases), own, probe_env)) => {
                         stopped.shift_remove(name);
                         live.insert(
                             name.clone(),
                             Live {
+                                own,
                                 process,
                                 output,
                                 status: if s.ready == Ready::Spawned { "running" } else { "starting" },
@@ -2212,7 +2283,7 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
                                 data_dir: s.data_dir.clone(),
                                 stop_signal: s.stop_signal,
                                 ready: s.ready.clone(),
-                                env: s.env.clone(),
+                                env: probe_env,
                                 cwd: s.cwd.clone(),
                                 started_at_ms,
                                 spawned: now,
@@ -2226,10 +2297,16 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
                         );
                     }
                     Err(e) => {
+                        if s.managed.is_some() {
+                            if let Err(why) = auth::clear(dir, name) {
+                                writers.line(dir, name, &format!("stack: cannot clean up private endpoint: {why}"));
+                            }
+                        }
                         writers.line(dir, name, &format!("stack: cannot start {name}: {e}"));
                         stopped.insert(
                             name.clone(),
                             Instance {
+                                generation: None,
                                 status: "failed".into(),
                                 process: None,
                                 group: None,
@@ -2250,6 +2327,16 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
         for l in live.values_mut().filter(|l| l.status == "starting") {
             match l.ready.clone() {
                 Ready::Spawned => l.status = "running",
+                Ready::UnixSocket => {
+                    if now >= l.next_check {
+                        let socket = l.own.as_ref().and_then(|creds| creds.socket.as_ref());
+                        if socket.is_some_and(|dir| crate::security::socket::connect(dir, &l.process).is_ok()) {
+                            l.status = "running";
+                        } else {
+                            l.checked(now);
+                        }
+                    }
+                }
                 Ready::Port { port } => {
                     if now >= l.next_check {
                         if std::net::TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_millis(50)).is_ok() {
@@ -2283,6 +2370,9 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
                 },
             }
         }
+        for service in live.values_mut().filter(|l| l.status == "running" && !l.env.is_empty()) {
+            service.env.clear();
+        }
         applied = applied.max(spec.revision);
         let stopping_probes = shutting && live.is_empty() && orphan_probes.is_empty();
         let done = probe_groups.poll(stopping_probes);
@@ -2294,6 +2384,7 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
             services.insert(
                 name.clone(),
                 Instance {
+                    generation: l.own.as_ref().map(|c| c.generation.clone()),
                     status: l.status.into(),
                     process: Some(l.process.clone()),
                     group: Some(l.process.pid),
@@ -2608,7 +2699,7 @@ fn output_pipe() -> std::io::Result<(fs::File, fs::File)> {
 
 /// Spawn `s`, its output pumped to `log`. Returns the process and what is told once the log
 /// holds all of its output (see [`OUTPUT_WRITTEN_WAIT`]).
-fn spawn_service(name: &str, s: &ServiceSpec, log: LogSender) -> std::io::Result<(Proc, std::sync::mpsc::Receiver<()>)> {
+fn spawn_service(name: &str, s: &ServiceSpec, log: LogSender, redactor: crate::process::Redactor) -> std::io::Result<(Proc, std::sync::mpsc::Receiver<()>)> {
     use std::os::unix::process::CommandExt;
     let (program, args) = s.argv.split_first().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no command"))?;
     // Looked up on the service's PATH, not the supervisor's (which is empty).
@@ -2630,7 +2721,7 @@ fn spawn_service(name: &str, s: &ServiceSpec, log: LogSender) -> std::io::Result
         .stdout(writer.try_clone()?)
         .stderr(writer);
     // Resolve only into this command, never into the reusable spec or the probe environment.
-    let redactor = grants::receive(s, &mut command)?;
+    let redactor = grants::receive(s, &mut command, redactor)?;
     // SAFETY: child_setup makes only async-signal-safe calls.
     unsafe { command.pre_exec(move || child_setup(stop_signal, parent)) };
     let child = command.spawn()?;
@@ -2646,7 +2737,7 @@ fn spawn_service(name: &str, s: &ServiceSpec, log: LogSender) -> std::io::Result
         if redactor.is_empty() {
             pump(reader, log, Some(written));
         } else {
-            pump(grants::redacted(reader, &redactor), log, Some(written));
+            pump(redactor.reader(reader), log, Some(written));
         }
     });
     Ok((process, output))
@@ -2826,6 +2917,7 @@ impl LogSender {
 /// generations still draining included) queues its records here, so only one thread writes the
 /// file and rotates it.
 struct LogWriters {
+    private: bool,
     senders: IndexMap<String, LogSender>,
     done_tx: std::sync::mpsc::Sender<()>,
     done_rx: std::sync::mpsc::Receiver<()>,
@@ -2835,12 +2927,13 @@ struct LogWriters {
 impl Default for LogWriters {
     fn default() -> Self {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
-        Self { senders: IndexMap::new(), done_tx, done_rx, spawned: 0 }
+        Self { private: false, senders: IndexMap::new(), done_tx, done_rx, spawned: 0 }
     }
 }
 
 impl LogWriters {
     fn sender(&mut self, dir: &Path, service: &str) -> LogSender {
+        let private = self.private;
         let done = self.done_tx.clone();
         let spawned = &mut self.spawned;
         self.senders
@@ -2851,7 +2944,7 @@ impl LogWriters {
                 let (dir, service) = (dir.to_path_buf(), service.to_string());
                 *spawned += 1;
                 std::thread::spawn(move || {
-                    write_log(&queue, &dir, &service);
+                    write_log(&queue, &dir, &service, private);
                     let _ = done.send(());
                 });
                 sender
@@ -2922,6 +3015,7 @@ fn dropped_note(records: u64, bytes: u64) -> Vec<u8> {
 
 /// One service's log, open for its writer, with the log directory it is in (for rotating it).
 struct LogOut {
+    private: bool,
     logs: std::os::fd::OwnedFd,
     file: fs::File,
     /// Its length: only its writer appends to it.
@@ -2937,15 +3031,15 @@ impl LogOut {
     /// reader ever finds a file of this writer without one, a crash at any point included (what
     /// a crash leaves under the other name is replaced by the next file made). A file that is
     /// there but empty (cut by hand, or made by an older writer) is given a header first.
-    fn open(dir: &Path, service: &str) -> std::io::Result<LogOut> {
+    fn open(dir: &Path, service: &str, private: bool) -> std::io::Result<LogOut> {
         use std::os::fd::AsRawFd;
         use std::os::unix::fs::FileExt;
         let logs = logs_dir(dir)?;
         let name = log_name(service, false)?;
-        let mut file = match log_file(&logs, &name, libc::O_RDWR | libc::O_APPEND) {
+        let mut file = match log_file(&logs, &name, libc::O_RDWR | libc::O_APPEND, private) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let fresh = std::ffi::CString::new(format!("{service}.log.new")).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-                let mut file = log_file(&logs, &fresh, libc::O_RDWR | libc::O_APPEND | libc::O_CREAT | libc::O_TRUNC)?;
+                let mut file = log_file(&logs, &fresh, libc::O_RDWR | libc::O_APPEND | libc::O_CREAT | libc::O_TRUNC, private)?;
                 file.write_all(&log_header(new_generation()))?;
                 // SAFETY: renameat within a directory descriptor this function owns, NUL-terminated names.
                 if unsafe { libc::renameat(logs.as_raw_fd(), fresh.as_ptr(), logs.as_raw_fd(), name.as_ptr()) } != 0 {
@@ -2963,7 +3057,7 @@ impl LogOut {
         if len > 0 {
             file.read_exact_at(&mut last, len - 1)?;
         }
-        Ok(LogOut { logs, file, len, cut: last[0] != b'\n' })
+        Ok(LogOut { private, logs, file, len, cut: last[0] != b'\n' })
     }
 
     /// Append `chunk` (whole records). A write that fails is undone where the file can be cut
@@ -2998,7 +3092,7 @@ impl LogOut {
         if unsafe { libc::renameat(self.logs.as_raw_fd(), from.as_ptr(), self.logs.as_raw_fd(), to.as_ptr()) } != 0 {
             return Err(std::io::Error::last_os_error());
         }
-        LogOut::open(dir, service)
+        LogOut::open(dir, service, self.private)
     }
 }
 
@@ -3025,8 +3119,8 @@ fn test_write_delay() {
     }
 }
 
-fn write_log(queue: &LogQueue, dir: &Path, service: &str) {
-    let open = || LogOut::open(dir, service).ok();
+fn write_log(queue: &LogQueue, dir: &Path, service: &str, private: bool) {
+    let open = || LogOut::open(dir, service, private).ok();
     let mut log = open();
     // Records (and bytes) dropped by the queue or lost to a failed write, not yet noted.
     let mut lost = (0u64, 0u64);
@@ -3479,13 +3573,17 @@ pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
     let [preset_name, data_dir, port, rest @ ..] = args else { return usage() };
     // The warm argument never stands where a pin may: one there would be dropped, and the
     // service started.
-    if rest.first().is_some_and(|p| std::os::unix::ffi::OsStrExt::as_bytes(p.as_os_str()).starts_with(WARM_ARG.as_bytes())) {
+    if rest.first().is_some_and(|p| {
+        let bytes = std::os::unix::ffi::OsStrExt::as_bytes(p.as_os_str());
+        bytes.starts_with(WARM_ARG.as_bytes()) || bytes.starts_with(managed::ARG.as_bytes())
+    }) {
         return usage();
     }
     let pinned = rest.first().and_then(|p| p.to_str()).filter(|p| *p != "-" && !p.contains('='));
     let mut secondary = Secondary::new();
     let mut templates = None;
     let mut warm = None;
+    let mut record = None;
     let mut bin = None;
     for arg in rest.iter().skip(1) {
         // TEMPORARY: accepted and ignored until 0.3.0, for a supervisor spec Stack 0.1.x wrote.
@@ -3498,6 +3596,12 @@ pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
         }
         if let Some(dir) = arg.to_str().and_then(|a| a.strip_prefix(TEMPLATES_ARG)) {
             templates = Some(PathBuf::from(dir));
+            continue;
+        }
+        if let Some(value) = arg.to_str().and_then(|a| a.strip_prefix(managed::ARG)) {
+            if value.is_empty() || record.replace(Path::new(value)).is_some() {
+                return usage();
+            }
             continue;
         }
         if let Some(value) = arg.to_str().and_then(|a| a.strip_prefix(WARM_ARG)) {
@@ -3527,7 +3631,7 @@ pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
         return 2;
     };
     if preset.requires_secondary_ports() && preset.roles().iter().any(|(role, _)| !secondary.contains_key(*role)) {
-        eprintln!("stack: missing a reserved {} listener; run `stack compile`", preset.name());
+        crate::diagnostic!("stack: missing a reserved {} listener; run `stack compile`", preset.name());
         return 2;
     }
     let binary = match bin.as_deref() {
@@ -3549,7 +3653,18 @@ pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
         crate::diagnostic!("stack: {e}");
         return 1;
     }
-    let err = p.server_command(&dir, port, &secondary).exec();
+    let mut command = match record {
+        Some(file) => match managed::args(&p, &dir, port, file) {
+            Ok(args) => {
+                let mut command = p.command();
+                command.args(args);
+                command
+            }
+            Err(e) => { crate::diagnostic!("stack: {e}"); return 1; }
+        },
+        None => p.server_command(&dir, port, &secondary),
+    };
+    let err = command.exec();
     crate::diagnostic!("stack: cannot run {}: {err}", p.binary.display());
     127
 }

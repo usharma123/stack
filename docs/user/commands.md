@@ -405,7 +405,7 @@ stale or did not finish starting. The result carries a [`lease`](#leases) object
 
 ### Endpoints
 
-A verified service lists the connection variables commands receive under `endpoints` in
+A verified service lists public connection variables under `endpoints` in
 `status`, `up` and `restart`.
 
 | Service | Connection variables |
@@ -425,7 +425,14 @@ A project's `[env]` override appears only when it selects the local listener res
 that variable. Stack matches `SMTP_HOST` and `SMTP_PORT` together, independently of `SMTP_URL`.
 An explicit external SMTP relay or web UI stays available when Mailpit stops. A local URL
 that selects Mailpit's port is withheld even when the port has leading zeros.
-Stack omits SpiceDB's preshared key and URL fragments and masks passwords with `***`.
+Stack omits SpiceDB's preshared key and URL fragments and masks legacy passwords with `***`.
+
+For [authenticated local endpoints](local-endpoints.md), Stack builds the public URLs
+without password fields. Both `local_endpoints = "auth"` and `"uds"` require a password.
+`uds: true` means TCP is disabled. The number selects the PostgreSQL socket and remains
+reserved for Valkey. Use `stack exec --require postgres -- psql -X -w` with the generated
+`PG*` environment. Use `redis-cli -s "$REDIS_SOCKET"` inside an authorized command for
+Valkey on Unix sockets. It reads `REDISCLI_AUTH`. Keep private URLs out of arguments.
 A service that fails verification lists its variables under `withheld` and has no `endpoints`.
 
 Without `--json`, `up`, `restart` and `status` show each verified service's URLs and addresses
@@ -497,6 +504,10 @@ you pass `-C`. `STACK_PROJECT` always names the project directory, and `STACK_CO
 marks the command as this checkout's (see [`down`](#commands-still-running)); `stack env` sets
 neither mark, and `[env]` cannot set it.
 
+When the command receives [managed endpoint passwords](local-endpoints.md), Stack
+filters them from stdout and stderr even in plain mode. Both outputs then use pipes.
+Programs that check for a terminal may disable prompts or buffer their output.
+
 - Services that do not verify keep their variables, but with the host replaced by
   `unverified.stack.invalid`, so an app that falls back to `localhost` fails loudly instead of
   reaching another server. `--require <service>` or `--require-all` refuses to run instead
@@ -510,8 +521,8 @@ neither mark, and `[env]` cannot set it.
   the synchronous spawn and macOS helper handshake can finish after the deadline. The
   first wait check then ends the command unless it has already exited, in which case its
   own exit status wins. The command starts in a session of its own with stdin set to `/dev/null` and no
-  controlling terminal (opening `/dev/tty` returns `ENXIO`; inherited stdout and stderr can
-  still be TTYs). When the deadline expires, Stack kills the command's primary group and sweeps
+  controlling terminal (opening `/dev/tty` returns `ENXIO`). Inherited stdout and stderr can
+  still be TTYs unless Stack filters managed passwords. When the deadline expires, Stack kills the command's primary group and sweeps
   visible live processes and thread groups still in its session, whatever process group they
   moved to (a command, or anything it starts, can move to a group of its own), and exits 124 (`timed_out`). For captured timeouts
   after command start (`--json` and MCP), `error.details[0].cleanup` reports the cleanup status
@@ -583,7 +594,7 @@ neither mark, and `[env]` cannot set it.
 
 ### Clean command environments
 
-Use `stack exec --clean-env -- env` or `stack run --clean-env test` to drop ambient
+Use `stack exec --clean-env -- python -V` or `stack run --clean-env test` to drop ambient
 variables such as cloud tokens, `SSH_AUTH_SOCK`, `FNOX_PROFILE` and libpq routing overrides.
 To require this for the checkout, add the following to `stack.toml`.
 
@@ -602,7 +613,8 @@ Use a trusted `PATH` and home directory. A program can still read files and use 
 
 Endpoint checks, client fallback and fnox resolution use the filtered environment before
 the command runs. When `--up` needs to start services, it also filters setup, new service
-processes, probes and init tasks. Existing processes keep their original environment.
+processes, probes and init tasks. The filter also applies to PostgreSQL template warming
+during `exec --install`. Existing processes keep their original environment.
 The project setting applies to service startup and verification even outside `--up`.
 Stack itself and its trusted Git, registry and artifact installation helpers still use the
 operator's configuration and credentials. `stack env` describes a shell overlay and cannot
@@ -703,6 +715,11 @@ See [secret grants](secrets.md) for location, modes, limits and fnox fallback.
 
 ## logs
 
+In an authenticated session the supervisor filters the exact passwords granted to each
+service from stdout and stderr before storing, splitting or truncating records. It writes
+private logs, including rotations. An old cursor still reads filtered records after a
+restart or `down`. Existing log contents from older sessions are unchanged.
+
 Prints up to `--tail` lines (default 100, at most 10000) that the supervisor kept for a
 service. With no service named, or several, it shows each one with lines prefixed
 `<service> | `; with `--json` the result is `{services: {<name>: {lines, ...}}, errors}`, where
@@ -771,6 +788,11 @@ unverified service's connection variables are poisoned or unset just as `exec` d
 a TTL lease as `exec` does, but records no command as running. A
 comment, and a line on stderr, names each unverified service and what was withheld.
 `--json` returns `{env, unset, withheld, skipped}`.
+
+For [managed connections](local-endpoints.md), CLI JSON and MCP `stack_env` give
+password-free URLs and include the managed password keys in `unset`. Shell output
+loads the live passwords from private files when evaluated. Disable shell tracing
+and treat the resulting environment as sensitive. Use `exec` for fresh verification.
 
 A variable whose name a shell cannot export is left out (`skipped`).
 
@@ -1148,6 +1170,9 @@ data directory, with the directory's size on disk. `state` is `running` (every s
 shown to be gone and no session of it is left, so gc releases its ports and reports its data, which
 `--reclaim-data` removes where it is safe. `totals` adds it all up, with the data of reclaimable
 checkouts in `reclaimable_bytes`.
+
+For `uds: true`, `ps` checks only the PID. It reports `port_accepting: false` and
+omits the TCP endpoint even when another process listens at that number.
 
 The checks are liveness only, and the field names say so: `pid_alive` (a process with the
 recorded pid exists) and `port_accepting` (something accepts connections on the port, which may

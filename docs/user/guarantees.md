@@ -5,10 +5,10 @@ differs.
 
 ## Scope
 
-- **Generally available presets: Postgres and Redis.** Locked to an exact release, started by
-  Stack's supervisor on loopback, verified before every command to be this checkout's own server
-  (over the app's `DATABASE_URL` or `REDIS_URL`, by the data directory it reports), and covered
-  by init tasks, snapshots and `down --purge`.
+- **Postgres and Redis** are generally available. Stack locks an exact release, starts
+  the server on loopback by default or on a private Unix socket on request, and checks the
+  server's reported data directory before each command. Both presets support init tasks,
+  snapshots and `down --purge`.
 - **Experimental presets** include CockroachDB, Mailpit, Meilisearch, NATS, Qdrant, SpiceDB
   and Temporal. Stack locks and starts them, reserves their [application ports](commands.md#endpoints)
   and checks liveness. Instance verification requires an [identity probe](identity-probes.md).
@@ -67,9 +67,11 @@ differs.
   earlier version that fall in that range. Bundles cannot pin ports.
   Stack reserves additional HTTP, gRPC, UI, monitoring and metrics ports per checkout the
   same way. Temporal also allocates ephemeral loopback ports for its internal services.
-- **A command never reaches the wrong instance.** Before every `exec` and `run`, each service is
-  checked live. Postgres and Redis are confirmed, over the app's own `DATABASE_URL` and
-  `REDIS_URL`, to be this checkout's server. Other services can add an [identity
+- **Stack checks connections before each command.** Before `exec` and `run`, Stack checks
+  PostgreSQL and Valkey using the app's URLs in legacy mode. With
+  [authenticated endpoints](local-endpoints.md), it checks the process and generation,
+  authenticates directly, then compares the server's data directory with the checkout's.
+  A service can change after this check. Other services can add an [identity
   probe](identity-probes.md); without one they are checked for liveness only, and labelled
   that way. The address of a service that fails is replaced with `unverified.stack.invalid`, so
   an app that falls back to `localhost` fails loudly. `--require` refuses to run instead, as
@@ -124,8 +126,8 @@ the lease is kept and `owner_unknown` says
 - **A command cut short sweeps its session and reports whether cleanup was confirmed.** `exec` and
   `run` with `--timeout`, `--json` (even without `--timeout`) or over MCP start the command in a
   session of its own, so it has no controlling terminal (opening `/dev/tty` fails with `ENXIO`,
-  and stdin is `/dev/null`; plain `exec`/`run --timeout` still inherits stdout and stderr even
-  when they are TTYs). When the deadline passes, the call is cancelled before the retirement
+  and stdin is `/dev/null`). Plain `exec` and `run --timeout` inherit stdout and stderr unless
+  Stack supplies [managed passwords](local-endpoints.md), when it filters both through pipes. When the deadline passes, the call is cancelled before the retirement
   decision closes, a forwarded `SIGTERM`/`SIGINT`/`SIGHUP` interrupts the command (even if the
   wrapper exits promptly on the first signal), or the grace after a forwarded signal ends, Stack
   kills the command's primary process group while the direct child stays waitable and then sweeps
@@ -248,7 +250,7 @@ the lease is kept and `owner_unknown` says
   in time (with no deadline expiry, cancellation or forwarded signal) keeps what it started
   outside its primary group, as before.
 - **`down` confirms only what is gone.** `down` reports a checkout confirmed only once its
-  services' processes are gone, their ports closed, and no command Stack started for it
+  services' processes are gone, their TCP listeners closed, and no command Stack started for it
   (`exec`, `run`, an MCP call) still runs, or could be shown to. `down` itself signals no such
   command, and no process the registry shows to be another checkout's command, whatever its
   environment holds: it stops the services and reports `stop_unconfirmed`, and so does every
@@ -293,13 +295,21 @@ The [doctor security report](commands.md#doctor-and-setup) observes OS support, 
 enforcement separately. It makes no changes to host policy. Its `ok` field confirms the
 report ran even when a probe was denied or inconclusive.
 
-- **Loopback is trusted.** Services listen on `127.0.0.1` without authentication: Postgres
-  with `trust` authentication, Redis without a password, CockroachDB `--insecure`, SpiceDB with
+- **Default presets trust loopback.** By default, services listen on `127.0.0.1` without authentication. Postgres
+  uses `trust` authentication, Redis starts without a password, CockroachDB uses `--insecure`
+  and SpiceDB uses
   a well-known development key. Mailpit accepts any or no SMTP credentials in plaintext.
   Meilisearch, Qdrant and Temporal allow unauthenticated access. Any process on the machine,
   of any user, can connect to them.
   Do not put data in them that other local users must not read or change, and do not run
   Stack on a host shared with users you do not trust.
+- **Managed passwords restrict client access.** Both opt-in modes require authentication.
+  PostgreSQL uses SCRAM-SHA-256. Valkey receives `AUTH` before it identifies its directory.
+  TCP lacks encryption and a replacement listener can receive the Valkey password. The
+  Unix option disables TCP and Stack checks the peer's user, PID and process generation.
+  Neither mode protects against code running as you. Avoid putting connection URLs in
+  arguments. Secure physical copies of PostgreSQL data, including its salted verifier.
+  See [authenticated local endpoints](local-endpoints.md) for the limits.
 - **Your user is the boundary.** Stack, its supervisors, its services and `stack mcp` run as
   you, with your files and environment. The supervisor's records are readable by your user
   alone, but any process running as you can read or change Stack's state, including the secret

@@ -10,6 +10,7 @@ pub mod store;
 
 use crate::compose::Composed;
 use crate::error::{Result, StackError};
+use crate::manifest::Security;
 use crate::process::{self, Captured, Redactor};
 use crate::runtime::preset::{Preset, Secondary};
 use crate::tool::ToolSpec;
@@ -113,6 +114,12 @@ pub fn malformed(keys: &[String]) -> Result<()> {
 /// Check one grant's names against the stack: format, duplicates, protected variables, and
 /// an exact release if fnox is among the tools. `invalid_secret` lists every problem.
 pub fn validate(keys: &[String], stack: &Composed, origin: Origin<'_>) -> Result<()> {
+    validate_for(keys, stack, origin, Security::default())
+}
+
+/// Reject reserved endpoint names before consulting fnox, whether the
+/// service is running, stopped or has never been started.
+pub(crate) fn validate_for(keys: &[String], stack: &Composed, origin: Origin<'_>, security: Security) -> Result<()> {
     if keys.is_empty() {
         return Ok(());
     }
@@ -136,6 +143,8 @@ pub fn validate(keys: &[String], stack: &Composed, origin: Origin<'_>) -> Result
             detail(key, "protected: the service's assigned port".into());
         } else if let Some(why) = protected(key, stack) {
             detail(key, format!("protected: {why}"));
+        } else if security.owns(stack, key) {
+            detail(key, "protected: managed endpoint variable".into());
         }
     }
     let fnox = stack.tools.get(FNOX);
@@ -192,13 +201,13 @@ pub(crate) fn validate_bundle_names(bundle: &crate::manifest::BundleManifest) ->
 }
 
 /// Check the final composed grants, including bundle definitions and project overrides.
-pub fn validate_declarations(stack: &Composed) -> Result<()> {
+pub fn validate_declarations(stack: &Composed, security: Security) -> Result<()> {
     for (name, e) in &stack.services {
-        validate(&e.value.secrets, stack, Origin::Service(name))
+        validate_for(&e.value.secrets, stack, Origin::Service(name), security)
             .map_err(|err| StackError { message: format!("{} ({})", err.message, e.origin), ..err })?;
     }
     for (name, e) in &stack.tasks {
-        validate(&e.value.secrets, stack, Origin::Task(name))
+        validate_for(&e.value.secrets, stack, Origin::Task(name), security)
             .map_err(|err| StackError { message: format!("{} ({})", err.message, e.origin), ..err })?;
     }
     Ok(())
@@ -318,8 +327,8 @@ fn exit_text(code: Option<i32>) -> String {
     code.map_or("by signal".into(), |c| c.to_string())
 }
 
-/// Run fnox once in the command's environment, non-interactively, and return its protocol
-/// object. Every failure is reported without anything fnox printed.
+/// Run fnox in the command's environment less managed credentials. Every
+/// failure is reported without anything fnox printed.
 fn run(request: &Request<'_>, exe: &Path, args: &[&str], step: &str, requested: &[String]) -> Result<serde_json::Map<String, Value>> {
     run_within(request, exe, args, step, requested, RESOLVE_TIMEOUT)
 }
@@ -330,8 +339,16 @@ fn run_within(request: &Request<'_>, exe: &Path, args: &[&str], step: &str, requ
     for var in request.removed {
         command.env_remove(var);
     }
+    // The provider resolves a grant for the command. It does not need
+    // the command's database credentials (including copies inside URLs).
+    for (key, value) in request.env {
+        if crate::security::auth::contains_password(value) {
+            command.env_remove(key);
+        } else {
+            command.env(key, value);
+        }
+    }
     command
-        .envs(request.env)
         .env("FNOX_NON_INTERACTIVE", "1")
         .env("NO_COLOR", "1")
         // fnox's resolution daemon detaches into a session of its own, so the process-group
@@ -826,7 +843,7 @@ mod tests {
         // No grant, no requirement.
         validate(&[], &s, Origin::Command).unwrap();
         s.tasks.insert("t".into(), Entry { value: Task { run: "x".into(), description: None, services: None, secrets: vec!["K".into()] }, origin: "bundle:b".into() });
-        let e = validate_declarations(&s).unwrap_err();
+        let e = validate_declarations(&s, Security::default()).unwrap_err();
         assert!(e.message.ends_with("(bundle:b)"), "{}", e.message);
     }
 
@@ -1155,6 +1172,26 @@ mod tests {
         let answer = object(r#"{"schema":1,"set":{"FNOX_KEY":"fnox-value-12345"},"remove":["STORED","HIDDEN"]}"#);
         let a = interpret_fnox(answer, &["FNOX_KEY".into()], &["STORED".into(), "FNOX_KEY".into()], &none).unwrap();
         assert_eq!(a.remove, ["HIDDEN"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolving_a_grant_does_not_give_fnox_the_commands_managed_passwords() {
+        let dir = tempfile::tempdir().unwrap();
+        let password = format!("stack_m1_{}", "a".repeat(64));
+        let env = IndexMap::from([
+            ("PGPASSWORD".into(), password.clone()),
+            ("REDIS_URL".into(), format!("redis://:{password}@127.0.0.1:12345")),
+            ("ALIAS".into(), password),
+            ("PROJECT_SETTING".into(), "kept".into()),
+        ]);
+        use std::os::unix::fs::PermissionsExt;
+        let exe = dir.path().join("fnox");
+        let request = Request { root: dir.path(), cache: dir.path(), pin: ToolSpec::new("1.39.0"), env: &env, removed: &[], clean_env: true, exe: exe.clone() };
+        let script = r#"test -z "$PGPASSWORD$REDIS_URL$ALIAS" && test "$PROJECT_SETTING" = kept && echo '{"schema":1}'"#;
+        std::fs::write(&exe, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        run_within(&request, &exe, &["env", "--json", "--describe"], "describe", &["K".into()], Duration::from_secs(3)).unwrap();
     }
 
     #[cfg(unix)]

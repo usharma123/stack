@@ -5186,3 +5186,16 @@ fn a_wait_for_a_child_ends_when_it_exits_and_leaves_it_to_be_reaped() {
     watch.wait(Duration::from_millis(50));
     assert!(start.elapsed() >= Duration::from_millis(50));
 }
+
+#[test]
+fn a_live_log_releases_decided_lines_and_holds_multiline_secret_prefixes() {
+    let r = redactor(&[("A", "a_long_value_split\nacross_a_newline"), ("B", "second-value")]);
+    let mut s = r.stream();
+    assert_eq!(s.push(b"on\n"), b"on\n");
+    assert_eq!(s.push(b"more: a_long_value_split\n"), b"more: ");
+    assert_eq!(s.push(b"across_a_newline and second-value\n"), b"[redacted:A] and [redacted:B]\n");
+    let input = b"hello a_long_value_split\n".as_slice().chain(b"across_a_newline.".as_slice());
+    let mut out = String::new();
+    r.reader(input).read_to_string(&mut out).unwrap();
+    assert_eq!(out, "hello [redacted:A].");
+}

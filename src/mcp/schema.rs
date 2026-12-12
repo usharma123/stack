@@ -424,7 +424,7 @@ fn tool_definitions() -> Vec<Value> {
                 "cursor": { "type": "string", "description": "A result's cursor: only newer output (\"\" to begin)" }
             }), "Read", false), &[])),
         tool("stack_env", annotations("Command env", true, None, true, false),
-            "Get stack_exec env for unwrapped tools.",
+            "Env for unwrapped tools. Omits managed passwords.",
             schema(json!({}), &[])),
         tool("stack_status", annotations("Check services", true, None, true, false),
             "Check services and renew the lease. If watched files change, nothing reloads them, so call stack_restart.",

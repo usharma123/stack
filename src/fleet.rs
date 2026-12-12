@@ -109,6 +109,8 @@ pub struct SessionSummary {
 #[derive(Debug, Serialize)]
 pub struct ServiceRow {
     pub name: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub uds: bool,
     /// The port the session recorded, else the reserved one.
     pub port: Option<u16>,
     /// The reservation, when it differs from the recorded port (configuration changed since `up`).
@@ -249,6 +251,7 @@ impl Records {
             for (name, record) in &s.services {
                 rows.insert(name.clone(), ServiceRow {
                     name: name.clone(),
+                    uds: record.uds,
                     port: (record.port != 0).then_some(record.port),
                     reserved_port: None,
                     pid: record.pid,
@@ -266,7 +269,9 @@ impl Records {
                 Some(row) if row.port.is_none() => row.port = Some(r.port),
                 Some(row) => row.reserved_port = Some(r.port),
                 None => {
-                    rows.insert(r.service.clone(), ServiceRow::empty(&r.service, Some(r.port)));
+                    let mut row = ServiceRow::empty(&r.service, Some(r.port));
+                    row.uds = r.uds;
+                    rows.insert(r.service.clone(), row);
                 }
             }
         }
@@ -277,7 +282,7 @@ impl Records {
         let mut services: Vec<ServiceRow> = rows
             .into_values()
             .map(|mut row| {
-                row.port_accepting = row.port.is_some_and(accepting);
+                row.port_accepting = !row.uds && row.port.is_some_and(accepting);
                 row
             })
             .collect();
@@ -298,7 +303,9 @@ impl Records {
         if let Some(s) = session.filter(|_| dir_exists && live_count > 0) {
             let manifest = manifest::read_project(&path).ok();
             for row in services.iter_mut().filter(|r| r.live()) {
-                row.endpoint = row.port.and_then(|port| endpoint(manifest.as_ref(), &row.name, row.data_dir.as_deref(), port));
+                if !row.uds {
+                    row.endpoint = row.port.and_then(|port| endpoint(manifest.as_ref(), &row.name, row.data_dir.as_deref(), port));
+                }
                 let started = s.services.get(&row.name).and_then(|r| r.started_at_ms);
                 let watch = manifest.as_ref().map(|m| watch_of(m, &row.name)).unwrap_or_default();
                 if let (false, Some(started)) = (watch.is_empty(), started) {
@@ -392,7 +399,12 @@ pub fn ps_with(state: &Path, sizes: bool, opts: &PsOptions) -> Result<PsReport> 
             totals.reclaimable_bytes += bytes;
         }
     }
-    Ok(PsReport { checks: PS_CHECKS, checkouts, totals })
+    let checks = if checkouts.iter().flat_map(|c| &c.services).any(|s| s.uds) {
+        "liveness only. Stack checks pids and TCP listeners, and checks only pids for Unix sockets. Run `stack status` to verify each instance"
+    } else {
+        PS_CHECKS
+    };
+    Ok(PsReport { checks, checkouts, totals })
 }
 
 /// Worktrees of the repository holding `base` that have a stack.toml where `base` has its
@@ -439,7 +451,7 @@ impl Checkout {
 
 impl ServiceRow {
     fn empty(name: &str, port: Option<u16>) -> Self {
-        Self { name: name.to_string(), port, reserved_port: None, pid: None, pid_alive: None, port_accepting: false, data_dir: None, data_bytes: None, endpoint: None }
+        Self { name: name.to_string(), uds: false, port, reserved_port: None, pid: None, pid_alive: None, port_accepting: false, data_dir: None, data_bytes: None, endpoint: None }
     }
 
     /// Its pid is alive, or without a recorded pid its port accepts connections.
@@ -623,6 +635,8 @@ pub fn print_ps(report: &PsReport) {
         }
         for r in &c.services {
             let live = match (r.pid_alive, r.port_accepting) {
+                (Some(true), _) if r.uds => "pid alive, Unix socket",
+                (None, _) if r.uds => "Unix socket",
                 (Some(true), true) => "pid alive, port open",
                 (Some(true), false) => "pid alive, port closed",
                 (Some(false), true) => "pid gone, port open",
@@ -1073,7 +1087,12 @@ pub fn mv(state: &Path, base: &Path, old: &Path, new: &Path) -> Result<MvReport>
     // Changes start here. Each step undoes the earlier ones if it fails.
     let (ports_moved, ports_replaced) = ports::rekey(state, &old, &new)?;
     // Nothing runs from the old path (checked above): its supervisor's records and logs go.
-    crate::supervisor::forget(&crate::supervisor::dir(state, &old));
+    let old_supervisor = crate::supervisor::dir(state, &old);
+    if !crate::supervisor::forget(&old_supervisor) && old_supervisor.join("auth").symlink_metadata().is_ok() {
+        let _ = ports::rekey(state, &new, &old);
+        return Err(StackError::new("mv_services_running", "could not safely remove the old supervisor's private endpoints")
+            .hint("move the checkout back, confirm the private directory is intact and run `stack down` before retrying"));
+    }
     let (tokens_moved, tokens_replaced) = identity::rekey(state, &old, &new).inspect_err(|_| {
         let _ = ports::rekey(state, &new, &old);
     })?;
@@ -1219,7 +1238,7 @@ fn still_running(session: Option<&Session>, own: &[datadirs::Entry], token: Opti
             if let Some(pid) = record.pid.filter(|p| pid_alive(*p)) {
                 reasons.push(format!("{name}: pid {pid} is alive"));
             }
-            if record.port != 0 && accepting(record.port) {
+            if !record.uds && record.port != 0 && accepting(record.port) {
                 reasons.push(format!("{name}: port {} accepts connections (possibly another program)", record.port));
             }
             if let Some(provider) = &session.provider {
@@ -1469,7 +1488,7 @@ mod tests {
             services: services
                 .iter()
                 .map(|(name, port, pid, started)| {
-                    (name.to_string(), session::ServiceRecord { port: *port, pid: *pid, data_dir: None, identity: session::Identity::Liveness, verified_at: 1, started_at_ms: *started, provider_id: None })
+                    (name.to_string(), session::ServiceRecord { uds: false, port: *port, pid: *pid, data_dir: None, identity: session::Identity::Liveness, verified_at: 1, started_at_ms: *started, provider_id: None })
                 })
                 .collect(),
             labels: labels.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),

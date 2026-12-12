@@ -329,6 +329,7 @@ fn a_data_record_is_confirmed_stopped_from_the_supervisor_state() {
         services: [(
             "db".to_string(),
             supervisor::Instance {
+                generation: None,
                 status: "running".into(),
                 process: Some(supervisor::Proc { pid: me.pid, started: me.started, boot: crate::procinfo::boot_id() }),
                 group: None,
@@ -368,6 +369,7 @@ fn a_start_failure_says_how_the_service_ended_once_its_supervisor_records_it() {
     let me = crate::procinfo::process(std::process::id()).unwrap();
     let write = move |dir: &Path, status: &str, exit: Option<&str>| {
         let instance = supervisor::Instance {
+            generation: None,
             status: status.into(),
             process: None,
             group: None,
@@ -482,7 +484,7 @@ fn a_deleted_checkouts_session_is_kept_while_its_supervisor_record_cannot_be_rea
             project_dir_created: dir_created(&root),
             project_location: here.location.clone(),
             provider: Some(ProviderRecord::native(sup.clone())),
-            services: [("web".to_string(), ServiceRecord { port: 0, pid: None, data_dir: None, identity: Identity::Liveness, verified_at: 1, started_at_ms: None, provider_id: None })].into_iter().collect(),
+            services: [("web".to_string(), ServiceRecord { uds: false, port: 0, pid: None, data_dir: None, identity: Identity::Liveness, verified_at: 1, started_at_ms: None, provider_id: None })].into_iter().collect(),
             ..Session::default()
         };
         write_json(&index_path(&state, &root), &session).unwrap();

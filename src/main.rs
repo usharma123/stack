@@ -19,7 +19,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 #[derive(Parser)]
-#[command(name = "stack", version, about = "Reusable, agent-safe development stacks")]
+#[command(name = "stack", version, about = "Reusable development stacks for people and agents")]
 struct Cli {
     /// Project directory containing stack.toml (default: the nearest one at or above the
     /// working directory, searching up to the Git worktree root)
@@ -349,8 +349,8 @@ enum Cmd {
         #[arg(long, requires = "gc_agent")]
         enable: bool,
     },
-    /// Print the environment `stack exec` would give a command, for `eval "$(stack env)"`;
-    /// unverified services' addresses are withheld as exec withholds them
+    /// Print shell settings for `eval "$(stack env)"`. Unverified addresses are withheld.
+    /// Shells load managed passwords from private files. JSON omits them.
     Env {
         /// Shell syntax (default: from $SHELL, else bash)
         #[arg(long, value_enum)]
@@ -1374,6 +1374,9 @@ fn report(as_json: bool, r: &Report) -> ExitCode {
         }
         // Custom services have no release to resolve; list them too.
         for (name, entry) in &s.services {
+            if let Some(transport) = r.security.transport(&entry.value) {
+                println!("service {name}: {transport}");
+            }
             if !r.versions.iter().any(|v| v.kind == "service" && v.name == *name) {
                 let kind = if entry.value.preset.is_some() { "preset" } else { "custom" };
                 outln!("service {name} ({kind}, {})", entry.origin);
@@ -1419,7 +1422,7 @@ fn run_command(
 ) -> Result<ExitCode> {
     let timeout = timeout.map(parse_duration).transpose()?.map(Duration::from_secs);
     // Captured output is redacted, so values too short to redact are refused there; on the
-    // terminal nothing is captured or redacted. The timeout covers planning too, and the
+    // plain CLI only managed endpoint passwords are filtered. The timeout covers planning too, and the
     // command gets what is left of it while the deadline scope lives.
     let (plan, _deadline) = session::plan_within(timeout, "raise --timeout", || plan(as_json))?;
     if as_json {
@@ -1513,13 +1516,13 @@ fn exec(ctx: &Ctx, plan: session::ExecPlan, timeout: Option<Duration>) -> Result
         None => {
             // Like a shell: a command ended by a signal reports 128 + its number.
             use std::os::unix::process::ExitStatusExt;
-            let status = plan.start(&ctx.root, None, "raise --timeout", |command, _| stack::process::run_attached(command))?.map_err(start_error)?;
+            let status = plan.start_cli(&ctx.root, None, |command, _| stack::process::run_attached(command))?.map_err(start_error)?;
             status.code().or_else(|| status.signal().map(|s| 128 + s))
         }
         Some(timeout) => {
             // What planning left of the timeout, spent from before the spawn.
             let run = plan
-                .start(&ctx.root, Some(timeout), "raise --timeout", |command, left| stack::process::run_with_deadline(command, left.unwrap_or_default()))?
+                .start_cli(&ctx.root, Some(timeout), |command, left| stack::process::run_with_deadline(command, left.unwrap_or_default()))?
                 .map_err(start_error)?;
             if run.timed_out {
                 note(format_args!("stack: {}", run::timed_out_message(timeout, &run.cleanup)));

@@ -1,7 +1,7 @@
 //! Startup options and the lifecycle steps a command may request while planning.
 
 use super::{
-    install, native, startup_deadline, startup_timed_out, up_within, Check, Ctx, ExecPlan, Grant, LeaseOptions, Report, Require, Session, Target, Timings, UpReport,
+    install_for, native, startup_deadline, startup_timed_out, up_within, Check, Ctx, ExecPlan, Grant, LeaseOptions, Report, Require, Session, Target, Timings, UpReport,
     DEFAULT_PREPARED_TTL, DEFAULT_STARTUP_TIMEOUT,
 };
 #[cfg(test)]
@@ -140,7 +140,7 @@ impl Prepare {
                     started = true;
                 }
                 ControlFlow::Break(Step::Install(missing)) => {
-                    let installed = install(ctx)?;
+                    let installed = install_for(ctx, self.clean_env)?;
                     prepared.push(json!({ "step": "install", "missing": missing, "warnings": installed.warnings }));
                     self.install = false;
                 }

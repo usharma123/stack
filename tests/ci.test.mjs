@@ -643,6 +643,13 @@ const STEPS = {
       'echo "STACK_TEST_RELEASES=$RUNNER_TEMP/service-releases/releases" >> "$GITHUB_ENV"',
       'cargo +1.93.1 test --locked --no-run --lib --test worktree_isolation --test pg_template_preset --test data_lifecycle',
     ) },
+    { 'timeout-minutes': 15, env: { STACK_TEST_BINARY: '${{ github.workspace }}/dist-bin/stack', STACK_REQUIRE_M1: '1', CARGO_PROFILE_DEV_DEBUG: 'line-tables-only' }, run: script(
+      'set -o pipefail',
+      'scripts/ci/prepare-m1.sh',
+      'cargo +1.93.1 test --locked --no-run --test security_m1',
+      'cargo +1.93.1 test --locked --test security_m1 -- --nocapture --test-threads=2 2>&1 | tee "$RUNNER_TEMP/security-m1.log"',
+      "grep -Fx 'M1 verified with packaged Stack, PostgreSQL 17 and Valkey 8' \"$RUNNER_TEMP/security-m1.log\"",
+    ) },
     COMPILE_NAMESPACES,
     PREPARE_PG18,
     { 'timeout-minutes': 15, env: { STACK_REQUIRE_PGTEMPLATE: '1', ...TEST_DEBUG }, run: script(
@@ -1144,6 +1151,22 @@ test('Services needs a successful library run and a verified clone on the reques
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('packaged M1 is required after service installation on both Linux musl legs and macOS arm64', () => {
+  for (const platform of ['linux-x64', 'linux-arm64', 'darwin-arm64']) {
+    const steps = validate.jobs[`services-${platform}`].steps;
+    const installed = steps.findIndex(s => s.run?.includes('scripts/ci/service-releases.sh dist-bin/stack'));
+    const m1 = steps.findIndex(s => s.run?.includes('--test security_m1 --'));
+    assert.ok(installed >= 0 && installed < m1, platform);
+    const gate = steps[m1];
+    assert.equal(gate.if, undefined);
+    assert.equal(gate['continue-on-error'], undefined);
+    assert.equal(gate.env.STACK_TEST_BINARY, '${{ github.workspace }}/dist-bin/stack');
+    assert.equal(gate.env.STACK_REQUIRE_M1, '1');
+    assert.match(gate.run, /^scripts\/ci\/prepare-m1\.sh$/m);
+    assert.match(gate.run, /grep -Fx 'M1 verified with packaged Stack, PostgreSQL 17 and Valkey 8'/);
   }
 });
 

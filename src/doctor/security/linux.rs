@@ -212,8 +212,8 @@ mod tests {
         // SAFETY: install a deny-only filter in this disposable child.
         // Synchronize the process leader too, which /proc/self/status describes.
         unsafe {
-            assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
-            assert_eq!(libc::syscall(libc::SYS_seccomp, 1u32, 1u32, &prog), 0);
+            assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0, "PR_SET_NO_NEW_PRIVS: {}", std::io::Error::last_os_error());
+            assert_eq!(libc::syscall(libc::SYS_seccomp, 1u32, 1u32, &prog), 0, "seccomp filter with TSYNC: {}", std::io::Error::last_os_error());
         }
         let host = probe();
         expect(&host.pidfd, Unavailable, Unknown, Unavailable, Enforcement::None);

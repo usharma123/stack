@@ -478,6 +478,18 @@ jobs:
           scripts/ci/service-releases.sh dist-bin/stack "$RUNNER_TEMP/service-releases"
           echo "STACK_TEST_RELEASES=$RUNNER_TEMP/service-releases/releases" >> "$GITHUB_ENV"
           cargo +1.93.1 test --locked --no-run --lib --test worktree_isolation --test pg_template_preset --test data_lifecycle
+      - name: Authenticated TCP and Unix endpoints with the packaged binary
+        timeout-minutes: 15
+        env:
+          STACK_TEST_BINARY: ${{ github.workspace }}/dist-bin/stack
+          STACK_REQUIRE_M1: '1'
+          CARGO_PROFILE_DEV_DEBUG: line-tables-only
+        run: |
+          set -o pipefail
+          scripts/ci/prepare-m1.sh
+          cargo +1.93.1 test --locked --no-run --test security_m1
+          cargo +1.93.1 test --locked --test security_m1 -- --nocapture --test-threads=2 2>&1 | tee "$RUNNER_TEMP/security-m1.log"
+          grep -Fx 'M1 verified with packaged Stack, PostgreSQL 17 and Valkey 8' "$RUNNER_TEMP/security-m1.log"
       - name: Compile the Linux namespace tests
         if: runner.os == 'Linux'
         timeout-minutes: 10

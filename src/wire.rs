@@ -18,6 +18,10 @@
 //! would read, or no complete answer within the deadline (5 seconds, or the caller's earlier
 //! one; connecting gets at most 3, as `PGCONNECT_TIMEOUT=3` gives psql).
 
+// Managed endpoints have a separate entry point. They never use a client
+// program or downgrade to a passwordless connection.
+pub(crate) mod managed;
+
 use indexmap::IndexMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
@@ -77,7 +81,7 @@ fn postgres_seeing(url: &str, vars: &[String], query: &str) -> Asked {
         Ok(conn) => conn,
         Err(why) => return Asked::Failed(format!("cannot connect to {}: {why}", target.addr)),
     };
-    match postgres_conversation(&mut conn, &target, query) {
+    match postgres_conversation(&mut conn, &target, query, None) {
         Ok(answer) => answer,
         Err(why) => Asked::Failed(format!("postgres at {}: {why}", target.addr)),
     }
@@ -177,9 +181,30 @@ fn decode(text: &str) -> Option<String> {
 
 // ---- connection ----------------------------------------------------------------------------
 
+enum Stream {
+    Tcp(TcpStream),
+    Unix(std::os::unix::net::UnixStream),
+}
+
+impl Stream {
+    fn read(&mut self, left: Duration, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Tcp(s) => { s.set_read_timeout(Some(left))?; s.read(buf) }
+            Self::Unix(s) => { s.set_read_timeout(Some(left))?; s.read(buf) }
+        }
+    }
+
+    fn write(&mut self, left: Duration, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Tcp(s) => { s.set_write_timeout(Some(left))?; s.write(buf) }
+            Self::Unix(s) => { s.set_write_timeout(Some(left))?; s.write(buf) }
+        }
+    }
+}
+
 /// A connection bounded by one deadline and a read budget.
 struct Conn {
-    stream: TcpStream,
+    stream: Stream,
     deadline: Instant,
     read: usize,
 }
@@ -193,7 +218,7 @@ impl Conn {
         }
         let stream = TcpStream::connect_timeout(&addr, total.min(CONNECT_TIMEOUT)).map_err(|e| e.to_string())?;
         let _ = stream.set_nodelay(true);
-        Ok(Self { stream, deadline, read: 0 })
+        Ok(Self { stream: Stream::Tcp(stream), deadline, read: 0 })
     }
 
     fn left(&self) -> Result<Duration, String> {
@@ -204,10 +229,16 @@ impl Conn {
         Ok(left)
     }
 
-    fn send(&mut self, bytes: &[u8]) -> Result<(), String> {
-        let left = self.left()?;
-        self.stream.set_write_timeout(Some(left)).map_err(|e| e.to_string())?;
-        self.stream.write_all(bytes).map_err(|e| format!("cannot send: {e}"))
+    fn send(&mut self, mut bytes: &[u8]) -> Result<(), String> {
+        while !bytes.is_empty() {
+            match self.stream.write(self.left()?, bytes) {
+                Ok(0) => return Err("connection closed while writing".into()),
+                Ok(n) => bytes = &bytes[n..],
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(format!("cannot send: {e}")),
+            }
+        }
+        Ok(())
     }
 
     fn fill(&mut self, buf: &mut [u8]) -> Result<(), String> {
@@ -218,8 +249,7 @@ impl Conn {
         let mut at = 0;
         while at < buf.len() {
             let left = self.left()?;
-            self.stream.set_read_timeout(Some(left)).map_err(|e| e.to_string())?;
-            match self.stream.read(&mut buf[at..]) {
+            match self.stream.read(left, &mut buf[at..]) {
                 Ok(0) => return Err("closed the connection before a complete answer".into()),
                 Ok(n) => at += n,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
@@ -241,7 +271,7 @@ impl Conn {
 
 // ---- Postgres (protocol 3.0) ----------------------------------------------------------------
 
-fn postgres_conversation(conn: &mut Conn, target: &PostgresTarget, query: &str) -> Result<Asked, String> {
+fn postgres_conversation(conn: &mut Conn, target: &PostgresTarget, query: &str, scram: Option<&crate::security::auth::Scram>) -> Result<Asked, String> {
     let mut body = Vec::new();
     body.extend(196_608u32.to_be_bytes()); // 3.0
     // No `client_encoding`: like psql on a pipe, the text comes in the server's encoding, so the
@@ -275,6 +305,11 @@ fn postgres_conversation(conn: &mut Conn, target: &PostgresTarget, query: &str) 
         Ok((kind, body))
     };
 
+    // For a managed server require the entire SCRAM exchange here, before
+    // accepting the single AuthenticationOk shared by both paths.
+    if let Some(keys) = scram {
+        managed::authenticate(conn, &mut next, keys)?;
+    }
     let mut authenticated = false;
     loop {
         let (kind, body) = next(conn)?;
@@ -282,6 +317,9 @@ fn postgres_conversation(conn: &mut Conn, target: &PostgresTarget, query: &str) 
             b'R' => {
                 let code = be_i32(&body, 0).ok_or("sent a malformed authentication request")?;
                 if code != 0 {
+                    if scram.is_some() {
+                        return Err("unexpected authentication request after SCRAM".into());
+                    }
                     // AuthenticationOk only: anything else needs credentials or a mechanism
                     // this module does not have; psql may.
                     return Ok(Asked::Fallback(format!("the server asks for authentication (method {code})")));
@@ -294,6 +332,7 @@ fn postgres_conversation(conn: &mut Conn, target: &PostgresTarget, query: &str) 
             // Starting up, shutting down or recovering: psql is refused the same way. Any
             // other refusal (no such role or database, a pg_hba.conf line that wants SSL or
             // GSS encryption, which psql would try first) is psql's to answer.
+            b'E' if scram.is_some() => return Err("authenticated connection refused".into()),
             b'E' if field(&body, b'C').as_deref() == Some("57P03") => return Err(format!("refused the connection: {}", error_text(&body))),
             b'E' => return Ok(Asked::Fallback(format!("the server refused a plain connection: {}", error_text(&body)))),
             b'N' => notice(&body)?,

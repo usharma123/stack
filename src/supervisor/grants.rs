@@ -5,7 +5,7 @@
 
 use super::ServiceSpec;
 use crate::error::{Result, StackError};
-use crate::process::{RedactStream, Redactor};
+use crate::process::Redactor;
 use crate::secrets::{self, Resolved};
 use indexmap::IndexMap;
 use std::fs;
@@ -121,10 +121,10 @@ fn check_peer(peer: &UnixStream) -> io::Result<()> {
 
 /// Inject only into the process about to run. No parser or socket diagnostic may quote
 /// anything received. Independently check the names and redaction before spawning.
-pub(super) fn receive(spec: &ServiceSpec, command: &mut std::process::Command) -> io::Result<Redactor> {
+pub(super) fn receive(spec: &ServiceSpec, command: &mut std::process::Command, mut redactor: Redactor) -> io::Result<Redactor> {
     let invalid = || io::Error::other("service secret grant unavailable or invalid, run stack up again");
     if spec.secrets.is_empty() {
-        return if spec.secret_socket.is_none() { Ok(Redactor::default()) } else { Err(invalid()) };
+        return if spec.secret_socket.is_none() { Ok(redactor) } else { Err(invalid()) };
     }
     let socket = spec.secret_socket.as_ref().ok_or_else(invalid)?;
     let peer = UnixStream::connect(socket).map_err(|_| invalid())?;
@@ -143,37 +143,10 @@ pub(super) fn receive(spec: &ServiceSpec, command: &mut std::process::Command) -
     }) {
         return Err(invalid());
     }
-    let redactor = Redactor::granted(&set);
+    redactor.extend_grant(&set);
     if !redactor.conflicts().is_empty() {
         return Err(invalid());
     }
     command.envs(set);
     Ok(redactor)
-}
-
-/// Match the raw stream before the log pump timestamps, splits long records or drops lines.
-/// A single value may cross reads, a record boundary or a newline.
-pub(super) fn redacted<'a, R: Read + 'a>(reader: R, redactor: &'a Redactor) -> impl Read + 'a {
-    Redacted { reader, stream: redactor.stream(), ready: io::Cursor::default(), eof: false }
-}
-
-struct Redacted<'a, R> {
-    reader: R,
-    stream: RedactStream<'a>,
-    ready: io::Cursor<Vec<u8>>,
-    eof: bool,
-}
-
-impl<R: Read> Read for Redacted<'_, R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        loop {
-            let n = self.ready.read(buf)?;
-            if n != 0 || self.eof || buf.is_empty() {
-                return Ok(n);
-            }
-            let n = self.reader.read(buf)?;
-            self.eof = n == 0;
-            self.ready = io::Cursor::new(if self.eof { self.stream.finish() } else { self.stream.push(&buf[..n]) });
-        }
-    }
 }

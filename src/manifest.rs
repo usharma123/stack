@@ -185,10 +185,21 @@ pub struct ProjectManifest {
     pub security: Security,
 }
 
-#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Security {
     pub clean_env: bool,
+    pub local_endpoints: LocalEndpoints,
+}
+
+/// How the native Postgres and Redis presets listen and authenticate.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalEndpoints {
+    #[default]
+    Legacy,
+    Auth,
+    Uds,
 }
 
 /// `[session]` in stack.toml.

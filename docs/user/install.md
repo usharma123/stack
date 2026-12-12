@@ -23,7 +23,8 @@ existing path. The copy runs without npm and stays at that version across npm up
 an upgrade, install to a new path and switch the worker to it.
 
 Postgres and Redis are generally available. The [other service presets](bundles.md#services)
-are experimental. Services listen on loopback without authentication. See
+are experimental. The defaults trust the local host. PostgreSQL and Valkey can
+[require passwords](local-endpoints.md) on loopback or on private Unix sockets. See
 [scope and security model](guarantees.md#scope) before running Stack on a shared host.
 
 Tools go into Stack's store, `$STACK_DATA_DIR/store` (by default

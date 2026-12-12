@@ -43,6 +43,8 @@ pub(super) fn at_evidence_seam(at: &'static str) {
 /// process (if any) and the supervisor's as given, and the state naming its checkout.
 fn record(project: &str, token: &str, process: Option<Proc>, supervisor: Option<Proc>, applied: u64) -> (Spec, State) {
     let service = ServiceSpec {
+        managed: None,
+        endpoint_grants: IndexMap::new(),
         argv: vec!["true".into()],
         env: IndexMap::new(),
         cwd: PathBuf::from("/"),
@@ -59,6 +61,7 @@ fn record(project: &str, token: &str, process: Option<Proc>, supervisor: Option<
     };
     let spec = Spec { revision: applied.max(1), shutdown: false, project: Some(project.into()), project_at: Default::default(), token: Some(token.into()), services: IndexMap::from([("web".to_string(), service)]) };
     let instance = Instance {
+        generation: None,
         status: if process.is_some() { "running" } else { "stopped" }.into(),
         group: process.as_ref().map(|p| p.pid),
         process,
@@ -324,6 +327,34 @@ fn pending_probe_groups_require_a_reader_that_rechecks_them() {
 }
 
 #[test]
+fn endpoint_generations_do_not_hide_service_grants_or_pending_probe_groups() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut spec, mut state) = record("/checkouts/mine", "mine-token", None, None, 3);
+    spec.services["web"].secrets = vec!["API_KEY".into()];
+    let generation = "a".repeat(64);
+    spec.services["web"].endpoint_grants.insert("redis".into(), generation.clone());
+    state.services["web"].generation = Some(generation);
+    state.unconfirmed_probe_groups = vec![123, 456];
+    state.probe_groups_boot = procinfo::boot_id();
+
+    for (path, bytes) in [(spec_path(dir.path()), record_bytes(&spec)), (state_path(dir.path()), record_bytes(&state))] {
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["schema_version"], 5);
+        assert_eq!(check_schema_upto(&path, &value, 4).unwrap_err().code, "state_invalid");
+    }
+    assert_eq!(parse_record::<Spec>(&spec_path(dir.path()), &record_bytes(&spec)).unwrap(), spec);
+    assert_eq!(parse_record::<State>(&state_path(dir.path()), &record_bytes(&state)).unwrap(), state);
+
+    spec.services["web"].endpoint_grants.clear();
+    state.services["web"].generation = None;
+    assert_eq!(spec.schema_version(), 4);
+    assert_eq!(state.schema_version(), 3);
+    state.unconfirmed_probe_groups.clear();
+    state.probe_groups_boot = None;
+    assert_eq!(state.schema_version(), 1);
+}
+
+#[test]
 fn a_service_grant_requires_a_supervisor_that_understands_it() {
     let dir = tempfile::tempdir().unwrap();
     let (mut spec, _) = record("/checkouts/mine", "mine-token", None, None, 3);
@@ -336,7 +367,7 @@ fn a_service_grant_requires_a_supervisor_that_understands_it() {
     assert_eq!(check_schema_upto(&path, &grant, 3).unwrap_err().code, "state_invalid");
     assert_eq!(parse_record::<Spec>(&path, &bytes).unwrap(), spec);
     let mut command = std::process::Command::new("true");
-    let err = grants::receive(&spec.services["web"], &mut command).unwrap_err();
+    let err = grants::receive(&spec.services["web"], &mut command, Default::default()).unwrap_err();
     assert!(err.to_string().contains("grant unavailable"));
     assert_eq!(command.get_envs().count(), 0);
 }
@@ -367,12 +398,12 @@ fn a_grant_is_single_use_and_never_applies_an_incomplete_or_unsafe_answer() {
             peer.write_all(answer.as_bytes()).unwrap();
         });
         let mut command = std::process::Command::new("true");
-        let err = grants::receive(service, &mut command).unwrap_err();
+        let err = grants::receive(service, &mut command, Default::default()).unwrap_err();
         server.join().unwrap();
         assert_eq!(command.get_envs().count(), 0);
         assert!(!err.to_string().contains(fake));
         // A socket inode left behind by a dead sender is not a grant.
-        assert!(grants::receive(service, &mut command).is_err());
+        assert!(grants::receive(service, &mut command, Default::default()).is_err());
         fs::remove_file(&socket).unwrap();
     }
 }
@@ -393,7 +424,7 @@ fn a_grant_for_a_kept_service_expires_when_the_request_finishes() {
     drop(delivery);
     assert!(!socket.exists() && !socket.parent().unwrap().exists());
     let mut command = std::process::Command::new("true");
-    assert!(grants::receive(&spec.services["web"], &mut command).is_err());
+    assert!(grants::receive(&spec.services["web"], &mut command, Default::default()).is_err());
     assert_eq!(command.get_envs().count(), 0);
 }
 
@@ -410,7 +441,7 @@ fn service_redaction_streams_complete_lines_without_waiting_for_another_write() 
     let mut raw = vec![b'x'; LOG_RECORD_BYTES - 3];
     raw.extend_from_slice(b"fake-grant-001 fake\nmultiline");
     let mut safe = Vec::new();
-    grants::redacted(&raw[..], &redactor).read_to_end(&mut safe).unwrap();
+    redactor.reader(&raw[..]).read_to_end(&mut safe).unwrap();
     assert_eq!(&safe[LOG_RECORD_BYTES - 3..], b"[redacted:API_KEY] [redacted:MULTI]");
 }
 
@@ -1215,6 +1246,8 @@ fn a_service_holds_its_store_leases_until_it_is_reaped_and_starts_without_none()
     let target = store_entry(&store);
     let started = tmp.path().join("started");
     let spec = |leases: Vec<crate::runtime::store::LeaseTarget>| ServiceSpec {
+        managed: None,
+        endpoint_grants: IndexMap::new(),
         argv: vec!["sh".into(), "-c".into(), format!("touch '{}'; exec sleep 30", started.display())],
         env: IndexMap::from([("PATH".to_string(), "/bin:/usr/bin".to_string())]),
         cwd: tmp.path().to_path_buf(),
@@ -1235,7 +1268,7 @@ fn a_service_holds_its_store_leases_until_it_is_reaped_and_starts_without_none()
     // An entry that is not installed: nothing is started, and why names it.
     let mut missing = target.clone();
     missing.version = "9.9.9".into();
-    let e = launch("web", &spec(vec![target.clone(), missing]), writers.sender(&logs, "web"), Some(&store)).map(|_| ()).unwrap_err();
+    let e = launch("web", &spec(vec![target.clone(), missing]), writers.sender(&logs, "web"), Some(&store), Default::default()).map(|_| ()).unwrap_err();
     assert!(e.contains("tool/9.9.9/") && e.contains("is not installed") && e.contains("run `stack install`"), "{e}");
     assert!(released(&target), "the lease taken before the refusal is dropped");
     // A target naming another store, or a relative one: refused, and no lease file is made
@@ -1245,14 +1278,14 @@ fn a_service_holds_its_store_leases_until_it_is_reaped_and_starts_without_none()
     let other_lease = other_store.join(format!("tool/1.0.0/.lease-{}", target.name));
     fs::remove_file(&other_lease).unwrap();
     let foreign = crate::runtime::store::LeaseTarget { store: other_store.clone(), ..target.clone() };
-    let e = launch("web", &spec(vec![foreign.clone()]), writers.sender(&logs, "web"), Some(&store)).map(|_| ()).unwrap_err();
+    let e = launch("web", &spec(vec![foreign.clone()]), writers.sender(&logs, "web"), Some(&store), Default::default()).map(|_| ()).unwrap_err();
     assert!(e.contains("not this supervisor's"), "{e}");
     assert!(!other_lease.exists(), "nothing made in the other store");
     let relative = crate::runtime::store::LeaseTarget { store: PathBuf::from("store"), ..target.clone() };
-    let e = launch("web", &spec(vec![relative]), writers.sender(&logs, "web"), Some(&store)).map(|_| ()).unwrap_err();
+    let e = launch("web", &spec(vec![relative]), writers.sender(&logs, "web"), Some(&store), Default::default()).map(|_| ()).unwrap_err();
     assert!(e.contains("not this supervisor's"), "{e}");
     // A supervisor not told its store leases nothing.
-    let e = launch("web", &spec(vec![target.clone()]), writers.sender(&logs, "web"), None).map(|_| ()).unwrap_err();
+    let e = launch("web", &spec(vec![target.clone()]), writers.sender(&logs, "web"), None, Default::default()).map(|_| ()).unwrap_err();
     assert!(e.contains("not told where Stack's store is"), "{e}");
     assert!(released(&target));
     // Told only an absolute path, once, at its start.
@@ -1263,13 +1296,13 @@ fn a_service_holds_its_store_leases_until_it_is_reaped_and_starts_without_none()
     // A target that is not a store entry's name: refused, nothing started.
     let mut traversal = target.clone();
     traversal.name = "../../etc".into();
-    let e = launch("web", &spec(vec![traversal]), writers.sender(&logs, "web"), Some(&store)).map(|_| ()).unwrap_err();
+    let e = launch("web", &spec(vec![traversal]), writers.sender(&logs, "web"), Some(&store), Default::default()).map(|_| ()).unwrap_err();
     assert!(e.contains("cannot be leased"), "{e}");
     std::thread::sleep(Duration::from_millis(100));
     assert!(!started.exists(), "no process was spawned");
 
     // Leased before it runs, held while it runs, released once it is reaped and dropped.
-    let (process, _output, leases) = launch("web", &spec(vec![target.clone()]), writers.sender(&logs, "web"), Some(&store)).unwrap();
+    let (process, _output, leases) = launch("web", &spec(vec![target.clone()]), writers.sender(&logs, "web"), Some(&store), Default::default()).unwrap();
     assert_eq!(leases.len(), 1);
     assert!(leased(&target), "a collection cannot take the lease while the service runs");
     signal_group(process.pid, libc::SIGKILL);
@@ -1284,7 +1317,7 @@ fn a_service_holds_its_store_leases_until_it_is_reaped_and_starts_without_none()
     assert!(released(&target));
 
     // A spec without leases starts as before, and one from an older Stack reads with none.
-    let (process, _output, leases) = launch("web", &spec(Vec::new()), writers.sender(&logs, "web"), Some(&store)).unwrap();
+    let (process, _output, leases) = launch("web", &spec(Vec::new()), writers.sender(&logs, "web"), Some(&store), Default::default()).unwrap();
     assert!(leases.is_empty());
     signal_group(process.pid, libc::SIGKILL);
     while !has_exited(process.pid) {
@@ -1305,6 +1338,7 @@ fn a_listing_reads_only_files_and_start_times() {
     let dir = tempfile::tempdir().unwrap();
     let me = procinfo::process(std::process::id()).unwrap();
     let instance = |status: &str, process: Option<Proc>| Instance {
+        generation: None,
         status: status.into(),
         process,
         group: None,
@@ -1505,7 +1539,7 @@ fn the_writer_notes_dropped_output_in_the_log() {
     assert!(s.send(b"1 ................\n".to_vec(), Duration::ZERO));
     assert!(!s.send(b"2 lost one\n".to_vec(), Duration::ZERO));
     drop(s);
-    write_log(&q, dir.path(), "svc");
+    write_log(&q, dir.path(), "svc", false);
     let text = fs::read_to_string(&path).unwrap();
     // A file the writer made begins with its header, then the records.
     assert!(header_generation(text.as_bytes()).is_some(), "{text}");
@@ -1535,7 +1569,7 @@ fn the_end_of_a_process_output_is_acknowledged_only_once_the_log_holds_it() {
     assert!(!log.exists());
     let writing = {
         let (q, dir) = (q.clone(), dir.path().to_path_buf());
-        std::thread::spawn(move || write_log(&q, &dir, "web"))
+        std::thread::spawn(move || write_log(&q, &dir, "web", false))
     };
     output.recv_timeout(Duration::from_secs(10)).expect("acknowledged once written");
     let text = fs::read_to_string(&log).unwrap();
@@ -1641,7 +1675,7 @@ fn a_log_is_read_and_written_only_as_a_file_of_the_checkouts_own_log_directory()
     let s = q.sender();
     assert!(s.send(b"2 a dummy record\n".to_vec(), Duration::ZERO));
     drop(s);
-    write_log(&q, dir.path(), "web");
+    write_log(&q, dir.path(), "web", false);
     assert_eq!(fs::read_to_string(&outside).unwrap(), "1 dummy line of another checkout\n", "written through the link");
     fs::remove_file(logs.join("web.log")).unwrap();
     symlink(&outside, logs.join("web.log.1")).unwrap();
@@ -1685,7 +1719,7 @@ fn a_record_left_cut_in_the_log_is_ended_before_the_note_of_what_was_dropped() {
     assert!(!s.send(b"4 dropped\n".to_vec(), Duration::ZERO));
     drop(s);
     // The record that was kept is written; the one dropped after it is noted at the end.
-    write_log(&q, dir.path(), "svc");
+    write_log(&q, dir.path(), "svc", false);
     let text = fs::read_to_string(&path).unwrap();
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines[..3], ["1 first", "2 cut sho", "3 kept"], "{text}");
@@ -1696,12 +1730,12 @@ fn a_record_left_cut_in_the_log_is_ended_before_the_note_of_what_was_dropped() {
 
     // A write that fails with nothing written leaves the file as it was: no line is ended
     // that was not cut.
-    let mut out = LogOut::open(dir.path(), "svc").unwrap();
+    let mut out = LogOut::open(dir.path(), "svc", false).unwrap();
     assert!(!out.cut);
     out.file = fs::File::open(&path).unwrap();
     assert!(out.append(b"5 never\n").is_err());
     assert_eq!(fs::read_to_string(&path).unwrap(), text);
-    let mut again = LogOut::open(dir.path(), "svc").unwrap();
+    let mut again = LogOut::open(dir.path(), "svc", false).unwrap();
     again.append(b"6 after\n").unwrap();
     assert_eq!(fs::read_to_string(&path).unwrap(), format!("{text}6 after\n"));
 }
@@ -1882,7 +1916,7 @@ fn the_writer_heads_every_file_it_makes_with_a_generation_of_its_own() {
     let generation = |path: &Path| header_generation(&fs::read(path).unwrap());
     // What a crash between making a file and renaming it into place leaves is replaced.
     fs::write(dir.path().join("logs/svc.log.new"), "junk").unwrap();
-    let mut out = LogOut::open(dir.path(), "svc").unwrap();
+    let mut out = LogOut::open(dir.path(), "svc", false).unwrap();
     let first = generation(&path).expect("a header");
     assert!(!dir.path().join("logs/svc.log.new").exists());
     assert_eq!((out.len, out.cut), (HEADER_LEN as u64, false));
@@ -1893,12 +1927,12 @@ fn the_writer_heads_every_file_it_makes_with_a_generation_of_its_own() {
     assert_ne!(first, second);
     drop(out);
     // Opened again (a restart): the file is kept, header and all.
-    let mut again = LogOut::open(dir.path(), "svc").unwrap();
+    let mut again = LogOut::open(dir.path(), "svc", false).unwrap();
     again.append(b"2 b\n").unwrap();
     assert_eq!(generation(&path), Some(second));
     // An empty file in its place (cut by hand, or an older writer's) is given one.
     fs::write(&path, "").unwrap();
-    LogOut::open(dir.path(), "svc").unwrap();
+    LogOut::open(dir.path(), "svc", false).unwrap();
     assert!(generation(&path).is_some_and(|g| g != second));
     // Readers never see a header as a record, at the start of a window or of a read.
     fs::write(&path, [log_header(9), b"3 c\n4 d\n".to_vec()].concat()).unwrap();
@@ -2226,4 +2260,46 @@ fn http_probe_ignores_proxy_variables() {
     assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
     server.join().unwrap();
     assert!(!asked_for_the_check(&proxy));
+}
+
+#[test]
+fn only_records_requiring_authenticated_endpoints_need_schema_five() {
+    use crate::manifest::LocalEndpoints;
+    use crate::security::Kind;
+    let (mut spec, mut state) = record("/example", "checkout", None, None, 1);
+    assert_eq!(spec.schema_version(), 1);
+    assert_eq!(state.schema_version(), 1);
+    spec.services["web"].endpoint_grants.insert("db".into(), "generation".into());
+    assert_eq!(spec.schema_version(), AUTH_SCHEMA_VERSION);
+    spec.services["web"].endpoint_grants.clear();
+    spec.services["web"].managed = Some(Managed { kind: Kind::Redis, mode: LocalEndpoints::Uds });
+    state.services["web"].generation = Some("generation".into());
+    for bytes in [record_bytes(&spec), record_bytes(&state)] {
+        let value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(check_schema_upto(Path::new("record"), &value, 4).unwrap_err().code, "state_invalid");
+        check_schema(Path::new("record"), &value).unwrap();
+    }
+    state.services = settled(&state.services);
+    assert_eq!(state.schema_version(), 1);
+}
+
+#[test]
+fn private_log_rotation_and_a_hard_link_in_the_staging_slot() {
+    use std::os::unix::fs::MetadataExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::create_dir(dir.join("logs")).unwrap();
+    let preserved = dir.join("other");
+    fs::write(&preserved, b"keep").unwrap();
+    let staging = dir.join("logs/db.log.new");
+    fs::hard_link(&preserved, &staging).unwrap();
+    assert!(LogOut::open(dir, "db", true).is_err());
+    assert_eq!(fs::read(&preserved).unwrap(), b"keep");
+    fs::remove_file(staging).unwrap();
+    let mut log = LogOut::open(dir, "db", true).unwrap();
+    log.append(b"1234 fixture\n").unwrap();
+    let _log = log.rotate(dir, "db").unwrap();
+    for name in ["db.log", "db.log.1"] {
+        assert_eq!(fs::metadata(dir.join("logs").join(name)).unwrap().mode() & 0o777, 0o600);
+    }
 }

@@ -2,6 +2,13 @@
 //! STACK_TEST_BINARY selects the packaged artifact in the Services matrix.
 #![cfg(unix)]
 
+#[path = "support/releases.rs"]
+mod releases;
+#[path = "security_m1/live.rs"]
+mod live;
+#[path = "security_m1/probes.rs"]
+mod probes;
+
 use serde_json::{json, Value};
 use std::fs;
 use std::io::Write;
@@ -13,16 +20,18 @@ struct Fixture {
     _dir: tempfile::TempDir,
     work: PathBuf,
     app: PathBuf,
+    data: PathBuf,
+    state: PathBuf,
 }
 
 impl Fixture {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
         let work = dir.path().canonicalize().unwrap();
         for d in ["home", "state", "cache", "data", "app"] {
             fs::create_dir(work.join(d)).unwrap();
         }
-        Self { _dir: dir, app: work.join("app"), work }
+        Self { _dir: dir, app: work.join("app"), data: work.join("data"), state: work.join("state"), work }
     }
 
     fn command(&self) -> Command {
@@ -36,9 +45,9 @@ impl Fixture {
             .env("AWS_SECRET_ACCESS_KEY", "fixture-only")
             .env("SSH_AUTH_SOCK", "/nonexistent/test-agent")
             .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-            .env("STACK_STATE_DIR", self.work.join("state"))
+            .env("STACK_STATE_DIR", &self.state)
             .env("STACK_CACHE_DIR", self.work.join("cache"))
-            .env("STACK_DATA_DIR", self.work.join("data"));
+            .env("STACK_DATA_DIR", &self.data);
         cmd
     }
 
@@ -136,6 +145,20 @@ fn advisory_security_check_is_read_only_and_passes_through_doctor_failures_and_m
     assert_eq!(&report["error"]["details"][4], row);
     assert_eq!(fs::read_dir(&f.app).unwrap().count(), 0);
     fs::set_permissions(&f.app, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(f.app.join("stack.toml"), "[env]\nMARK = 'explicit'\n").unwrap();
+    let rpc = f.mcp(&["--scope", "."], &[call("stack_doctor", json!({}))]);
+    let sample = &rpc[1]["result"]["structuredContent"]["data"];
+    let names: Vec<_> = sample.as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["git", "tar", "state_dir", "storage", "security", "stack", "project"]);
+    assert_eq!(sample[6]["ok"], true);
+    fs::write(f.app.join("stack.toml"), "[security]\nlocal_endpoints = 'unknown'\n").unwrap();
+    let invalid = f.command().args(["doctor", "--json"]).output().unwrap();
+    let reply: Value = serde_json::from_slice(&invalid.stdout).unwrap();
+    assert_eq!(reply["error"]["code"], "doctor_failed");
+    assert_eq!(reply["error"]["details"][4]["ok"], true);
+    assert_eq!(reply["error"]["details"][6]["name"], "project");
+    assert_eq!(reply["error"]["details"][6]["ok"], false);
+    assert!(!f.app.join("stack.lock").exists());
 }
 
 #[test]
@@ -258,4 +281,49 @@ services = []
     fs::write(manifest, "[security]\nclean_en = true\n").unwrap();
     let bad = f.command().args(["exec", "--", "touch", "ran"]).output().unwrap();
     assert!(!bad.status.success() && !f.app.join("ran").exists());
+}
+
+#[test]
+fn incompatible_managed_endpoints_are_refused_before_locks_or_data() {
+    let f = Fixture::new();
+    for (mode, service, extra, code) in [
+        ("auth", "preset = 'postgres'\nversion = '16'", "", "invalid_service"),
+        ("uds", "preset = 'postgres'\nversion = '17'\nready_port = 9876", "", "invalid_service"),
+        ("auth", "preset = 'redis'\nversion = '8'", "[tools]\nfnox = '1.39.0'\n[tasks.test]\nrun = 'true'\nsecrets = ['REDISCLI_AUTH']", "invalid_secret"),
+        ("auth", "preset = 'redis'\nversion = '8'", "[services.worker]\nrun = 'true'\nsecrets = ['REDISCLI_AUTH']", "invalid_secret"),
+        ("uds", "preset = 'redis'\nversion = '8'", "[services.worker]\nrun = 'true'\nsecrets = ['VALKEYCLI_AUTH']", "invalid_secret"),
+        ("uds", "preset = 'redis'\nversion = '8'", "[tools]\nfnox = '1.39.0'\n[tasks.test]\nrun = 'true'\nsecrets = ['REDIS_SOCKET']", "invalid_secret"),
+        ("auth", "preset = 'redis'\nversion = '6'", "", "invalid_service"),
+        ("auth", "preset = 'redis'\nversion = '8'", "[services.redis]\nrun = 'true'", "invalid_service"),
+        ("auth", "preset = 'postgres'\nversion = '17'", "[services.database]\nrun = 'true'", "invalid_service"),
+        ("auth", "preset = 'redis'\nversion = '8'", "[env]\nVALKEYCLI_AUTH='synthetic'", "invalid_env"),
+        ("auth", "preset = 'nats'\nversion = 'latest'", "", "invalid_service"),
+        ("auth", "run = 'sleep 1'", "", "invalid_service"),
+        ("auth", "preset = 'postgres'\nversion = '17'", "[env]\nDATABASE_URL='postgresql://localhost/other'", "invalid_env"),
+        ("uds", "preset = 'postgres'\nversion = '17'", "[env]\nPGHOSTADDR='127.0.0.2'", "invalid_env"),
+        ("auth", "preset = 'redis'\nversion = '8'", "[env]\nREDISCLI_AUTH='synthetic'", "invalid_env"),
+        ("uds", "preset = 'redis'\nversion = '8'", "[env]\nREDIS_SOCKET='/tmp/other'", "invalid_env"),
+    ] {
+        let manifest = format!("[security]\nlocal_endpoints = '{mode}'\n[services.db]\n{service}\n{extra}\n");
+        fs::write(f.app.join("stack.toml"), manifest).unwrap();
+        let out = f.command().args(["compile", "--json"]).output().unwrap();
+        let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(!out.status.success(), "{result}");
+        assert_eq!(result["error"]["code"], code, "{result}");
+        assert!(!f.app.join("stack.lock").exists());
+        assert!(!f.state.join("data").exists());
+        assert!(!f.state.join("supervisors").exists());
+    }
+}
+
+#[test]
+fn legacy_keeps_explicit_endpoint_settings_and_caller_redis_variables() {
+    let f = Fixture::new();
+    fs::write(f.app.join("stack.toml"), "[env]\nREDIS_URL='redis://user:disposable%21@localhost:65000'\n").unwrap();
+    assert!(f.command().arg("compile").output().unwrap().status.success());
+    let result = f.command().env("REDISCLI_AUTH", "synthetic").env("REDIS_SOCKET", "/fixture")
+        .args(["exec", "--json", "--", "sh", "-c", r#"printf '%s:%s:%s' "$REDIS_URL" "$REDISCLI_AUTH" "$REDIS_SOCKET""#]).output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let result: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(result["data"]["stdout"], "redis://user:disposable%21@localhost:65000:synthetic:/fixture");
 }

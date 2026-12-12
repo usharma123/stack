@@ -663,3 +663,57 @@ fn resp_lengths_must_be_written_as_redis_writes_them() {
     failed(&ask(b"*00\r\n"), "malformed reply");
     assert_eq!(ask(b"*2\r\n$3\r\ndir\r\n$0\r\n\r\n"), Asked::Answer("dir\n\n".into()));
 }
+
+#[test]
+fn managed_postgres_refuses_trust_plaintext_and_unexpected_messages_without_fallback() {
+    let keys = crate::security::auth::Scram::new("synthetic-only").unwrap();
+    for reply in [
+        [auth(0), ready()].concat(),
+        auth(3),
+        auth(5),
+        auth(11),
+        auth(12),
+        msg(b'R', b"\0\0\0\x0aSCRAM-SHA-1\0\0"),
+        msg(b'R', b"\0\0\0\x0aSCRAM-SHA-256\0\0extra"),
+        error("synthetic-private-sentinel"),
+    ] {
+        let (addr, server) = scripted(vec![Step::ReadStartup, Step::Write(reply)]);
+        let mut conn = Conn::open(addr).unwrap();
+        let target = postgres_target(&pg_url(addr)).unwrap();
+        let failure = postgres_conversation(&mut conn, &target, "select 1", Some(&keys)).unwrap_err();
+        assert!(!failure.contains("synthetic-private-sentinel"));
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn managed_valkey_requires_auth_and_exactly_the_dir_pair() {
+    let ask = |auth: &[u8], answer: Step| {
+        let (addr, server) = scripted(vec![Step::ReadCommand, Step::Write(auth.to_vec()), Step::ReadCommand, answer]);
+        let mut conn = Conn::open(addr).unwrap();
+        let result = managed::redis(&mut conn, "synthetic-only");
+        drop(conn);
+        server.join().unwrap();
+        result
+    };
+    let ok = b"+OK\r\n";
+    let pair = b"*2\r\n$3\r\ndir\r\n$4\r\n/tmp\r\n";
+    assert_eq!(ask(ok, Step::Write(pair.to_vec())).unwrap(), "/tmp");
+    for response in [
+        b"*1\r\n$4\r\n/tmp\r\n".as_slice(),
+        b"*2\r\n$3\r\nbad\r\n$4\r\n/tmp\r\n",
+        b"*2\r\n$3\r\ndir\r\n$5\r\n\n/tmp\r\n",
+        b"*2\r\n$3\r\ndir\r\n$04\r\n/tmp\r\n",
+        b"*2\r\n$3\r\ndir\r\n$99999999\r\n",
+        b"*2\r\n$3\r\ndir\r\n$4\r\n/tmp--",
+        b"*3\r\n$3\r\ndir\r\n$4\r\n/bad\r\n$4\r\n/tmp\r\n",
+    ] {
+        assert!(ask(ok, Step::Write(response.to_vec())).is_err());
+    }
+    let failure = ask(b"-WRONGPASS synthetic-only\r\n", Step::Write(pair.to_vec())).unwrap_err();
+    assert!(!failure.contains("synthetic-only"));
+    let _deadline = within(150);
+    let started = Instant::now();
+    assert!(ask(ok, Step::Trickle(pair.to_vec(), Duration::from_millis(35))).is_err());
+    assert!(started.elapsed() < Duration::from_millis(700));
+}
