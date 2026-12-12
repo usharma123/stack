@@ -40,7 +40,8 @@ pub fn assign(state: &Path, project: &Path, services: &[String]) -> Result<Index
     let (file, lock) = paths(state);
     crate::state::update_registry(&file, &lock, |reg: &mut Registry| {
         let before = reg.tokens.len();
-        reg.tokens.retain(|t| !crate::checkout::gone(&t.project, &t.project_at) && (t.project != project || services.contains(&t.service)));
+        let mut present = crate::checkout::Present::default();
+        reg.tokens.retain(|t| (t.project != project || services.contains(&t.service)) && present.keep(&t.project, &t.project_at));
         let mut changed = reg.tokens.len() != before;
         // This checkout's tokens record where it is now: a compile of it adopts the path's records
         // (see [`crate::checkout::Recorded`]), keeping what they knew where nothing can be learned.

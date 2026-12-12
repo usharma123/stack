@@ -53,6 +53,7 @@ struct Registry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(from = "StoredReservation")]
 pub struct Reservation {
     pub port: u16,
     pub project: PathBuf,
@@ -61,6 +62,28 @@ pub struct Reservation {
     /// [`crate::checkout::Recorded`]); absent in reservations an earlier Stack made.
     #[serde(flatten)]
     pub project_at: crate::checkout::Recorded,
+}
+
+// Every inspect reads all reservations. Decode the flat fields directly so
+// serde doesn't build a temporary map of mount evidence for every service.
+#[derive(Deserialize)]
+struct StoredReservation {
+    port: u16,
+    project: PathBuf,
+    service: String,
+    project_device: Option<u64>,
+    project_location: Option<crate::checkout::Location>,
+}
+
+impl From<StoredReservation> for Reservation {
+    fn from(row: StoredReservation) -> Self {
+        Self {
+            port: row.port,
+            project: row.project,
+            service: row.service,
+            project_at: crate::checkout::Recorded { device: row.project_device, location: row.project_location },
+        }
+    }
 }
 
 impl Reservation {
@@ -202,7 +225,8 @@ impl Registry {
         let before = self.reservations.len();
         // Only checkouts shown to be gone: one merely out of reach (its volume not mounted, a
         // lookup refused) keeps its ports for when it is back.
-        self.reservations.retain(|r| !r.checkout_gone());
+        let mut present = crate::checkout::Present::default();
+        self.reservations.retain(|r| present.keep(&r.project, &r.project_at));
         // A command run in this checkout adopts the path's records (see
         // [`crate::checkout::Recorded`]), keeping what they knew of its mount where nothing can be
         // learned now, even for reservations given up below.
@@ -411,6 +435,24 @@ mod tests {
 
     fn requests(services: &[(&str, Option<u16>)]) -> Vec<Request> {
         services.iter().map(|(s, fixed)| Request { service: s.to_string(), fixed: *fixed }).collect()
+    }
+
+    #[test]
+    fn reservation_reads_preserve_legacy_and_current_checkout_evidence() {
+        let mut row = serde_json::json!({"port": 24680, "project": "/w", "service": "api"});
+        let mut r: Reservation = serde_json::from_value(row.clone()).unwrap();
+        assert_eq!(r.project_at, crate::checkout::Recorded::default());
+        row["project_device"] = 29.into();
+        r = serde_json::from_value(row.clone()).unwrap();
+        assert_eq!(r.project_at.device, Some(29));
+        row["project_location"] = serde_json::json!({
+            "mount_root": "/", "root": [29, 1], "root_born": "12.34",
+            "mount": {"id": 87, "boot": "b", "namespace": 8, "unique": 500}
+        });
+        r = serde_json::from_value(row.clone()).unwrap();
+        assert_eq!(serde_json::to_value(r).unwrap(), row);
+        row["project_location"]["root"] = false.into();
+        assert!(serde_json::from_value::<Reservation>(row).is_err());
     }
 
     #[test]
