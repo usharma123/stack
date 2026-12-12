@@ -5,7 +5,8 @@ cd "$root"
 originals=(1-independent-checkouts 2-wrong-instance 3-leases 4-mcp)
 pass2=(13-port-isolation 14-run-logs-cursor 15-mcp-eof)
 # The original four run in order through the one chosen (each leaves what the next needs). A
-# Pass 2 scenario runs after the first, which sets up git and mise's tools; `pass2` runs all three.
+# Pass 2 scenario runs after the first, which sets up git and installs the locked tools; `pass2`
+# runs all three.
 case "${1:-}" in
   1-independent-checkouts|2-wrong-instance|3-leases|4-mcp)
     scenarios=()
@@ -31,7 +32,6 @@ read -r -a cargo <<<"${CARGO:-cargo}"
 binary="$target_dir/debug/stack"
 {
   "$binary" --version
-  command -v mise
   command -v jq
   printf 'Scenario: %s\n' "$1"
 } | tee "$evidence/doctor.log"

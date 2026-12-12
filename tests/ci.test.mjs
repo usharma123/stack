@@ -82,6 +82,24 @@ test('the services job installs nothing on its runners but through the packaged 
   const at = (pattern) => { const i = services.search(pattern); assert.ok(i >= 0, `no ${pattern}`); return i; };
   assert.ok(at(/bash tests\/e2e\/clean-machine\.sh dist-bin\/stack/) < at(/rustup toolchain install/), 'the smoke runs before the toolchain is installed');
   assert.ok(at(/scripts\/ci\/service-releases\.sh dist-bin\/stack /) < at(/--test worktree_isolation -- --nocapture/), 'the releases are installed before the tests that use them');
+  assert.match(services, /echo "STACK_TEST_RELEASES=\$RUNNER_TEMP\/service-releases\/releases" >> "\$GITHUB_ENV"/, 'the tests are told where the releases are');
+  assert.ok(at(/scripts\/ci\/service-releases\.sh dist-bin\/stack /) < at(/STACK_TEST_PG_BIN="\$pg_bin" PATH="\$pg_bin:\$valkey_bin:\$PATH" cargo \+1\.93\.1 test --locked --lib /), 'the library tests run on the installed Postgres and Valkey');
+});
+
+// The whole-tree gate and the runtime tripwire run on every pull request: the lint job runs both
+// self-tests and the gate, and every services platform runs every tripwire scenario against its
+// packaged binary.
+const [gate, tripwire] = ['verification/no-mise', 'tests/e2e/no-mise-tripwire'];
+test('lint runs the retired-tool gate and both self-tests; services runs every tripwire scenario', () => {
+  const lint = jobs(workflows['validate.yml']).find(j => j.name === 'lint').text;
+  const runs = runScripts(lint).map(r => r.text.trim());
+  for (const script of [`${gate}/self-test.sh`, `${tripwire}/self-test.sh`]) {
+    assert.ok(runs.includes(script), `lint does not run ${script}`);
+  }
+  assert.ok(runs.includes(`${gate}/gate.sh --enforce`), 'lint does not enforce the gate');
+  const services = jobs(workflows['validate.yml']).find(j => j.name === 'services').text;
+  assert.ok(runScripts(services).some(r => r.text.trim() === `${tripwire}/run.sh --network dist-bin/stack`),
+    'services does not run every tripwire scenario against the packaged binary');
 });
 
 test('the release keeps one ordered queue and promotes only the tested main artifact', () => {

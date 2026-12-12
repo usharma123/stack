@@ -1155,7 +1155,7 @@ pub fn mv(state: &Path, base: &Path, old: &Path, new: &Path) -> Result<MvReport>
     let moved: Vec<(PathBuf, PathBuf)> =
         done.iter().flat_map(|(e, to)| e.location.iter().chain([&e.dir]).map(move |from| (from.clone(), to.clone()))).collect();
     crate::init_tasks::rekey(state, &old, &new, &moved);
-    // Data that came from where mise's presets kept it for an older Stack leaves mise's own
+    // Data that came from where the old presets kept it for Stack 0.1.x leaves that tool's own
     // small record of the old path behind; nothing of Stack's stays at the old path.
     if let Some((from, _)) = done.iter().find(|(e, _)| e.dir.components().any(|c| c.as_os_str() == "daemons")) {
         let record = from.dir.parent().and_then(Path::parent).map(|p| p.display().to_string()).unwrap_or_default();
@@ -1222,7 +1222,7 @@ fn still_running(session: Option<&Session>, own: &[datadirs::Entry], token: Opti
             }
             if let Some(provider) = &session.provider {
                 let id = record.provider_id.clone().unwrap_or_else(|| name.clone());
-                let supervisor = datadirs::Supervisor { pitchfork: provider.pitchfork.clone(), state_dir: provider.state_dir.clone(), id };
+                let supervisor = datadirs::Supervisor { retired_binary: provider.retired_binary.clone(), state_dir: provider.state_dir.clone(), id };
                 reasons.extend(stopped(&supervisor).map(|why| format!("{name}: {why}")));
             }
         }

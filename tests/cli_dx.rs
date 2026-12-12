@@ -429,7 +429,7 @@ fn env_withholds_exactly_what_exec_withholds(runtime: Runtime) {
     assert!(data["unset"].as_array().unwrap().contains(&json!("WEB_PORT")), "{env}");
     let withheld: Vec<&str> = data["withheld"].as_array().unwrap().iter().map(|w| w["service"].as_str().unwrap()).collect();
     assert_eq!(withheld, ["web", "worker"], "{env}");
-    assert!(data["env"].as_object().unwrap().keys().all(|k| !k.starts_with("MISE_")), "{env}");
+    assert!(data["env"].as_object().unwrap().keys().all(|k| !native::retired::VARIABLE_PREFIXES.iter().any(|p| k.starts_with(p))), "{env}");
 
     // Shell output says so in a comment and evaluates to the same values.
     let out = fixture.ok(&["env", "--shell", "bash"]);

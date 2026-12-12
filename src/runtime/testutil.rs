@@ -168,3 +168,25 @@ pub(crate) fn serve(response: Vec<u8>) -> RedirectFixture {
 pub(crate) fn plain_http() -> ureq::config::Config {
     crate::runtime::fetch::config(std::time::Duration::from_secs(60)).https_only(false).proxy(None).build()
 }
+
+/// Each release of `tool` installed in Stack's store under `data` (an entry
+/// `<data>/store/<tool>/<version>/<entry>`) whose `bin` holds every one of `bins`, as its
+/// numeric version components and that `bin`, oldest first. Real-server tests use it to find
+/// servers `stack install` put there.
+pub(crate) fn store_bins(data: &std::path::Path, tool: &str, bins: &[&str]) -> Vec<(Vec<u32>, std::path::PathBuf)> {
+    let mut found = Vec::new();
+    let Ok(versions) = std::fs::read_dir(data.join("store").join(tool)) else { return found };
+    for version in versions.flatten() {
+        let name = version.file_name().to_string_lossy().into_owned();
+        let Some(parts) = name.split('.').map(|p| p.parse().ok()).collect::<Option<Vec<u32>>>() else { continue };
+        let Ok(entries) = std::fs::read_dir(version.path()) else { continue };
+        for entry in entries.flatten() {
+            let bin = entry.path().join("bin");
+            if bins.iter().all(|b| bin.join(b).is_file()) {
+                found.push((parts.clone(), bin));
+            }
+        }
+    }
+    found.sort();
+    found
+}

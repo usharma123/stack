@@ -1,9 +1,12 @@
 #![cfg(unix)]
 //! `stack doctor` and MCP `stack_doctor` on Stack's own runtime: no
 //! provider check, a native compile, and fnox checked in the store. Every command runs with a
-//! failing `mise` (and `pitchfork`) first on PATH, which logs any run; no test may leave a log
-//! or any of the default path's files. Artifacts come from a loopback HTTP fixture. Each case
+//! failing sentinel for each program of the provider Stack 0.1.x ran first on PATH, which logs
+//! any run; no test may leave a log or any of that provider's files (see `support/retired.rs`). Artifacts come from a loopback HTTP fixture. Each case
 //! runs on the CLI and over MCP, which must give the same payload.
+
+#[path = "support/retired.rs"]
+mod retired;
 
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -18,9 +21,6 @@ use tempfile::TempDir;
 
 /// The tripwire's stand-in for a provider: any run is logged and fails.
 const SENTINEL: &str = "#!/bin/sh\nprintf '%s %s\\n' \"${0##*/}\" \"$*\" >> \"$NATIVE_SENTINEL_LOG\"\necho \"sentinel: ${0##*/} was run\" >&2\nexit 87\n";
-
-/// Files only the default path writes.
-const DEFAULT_PATH_FILES: [&str; 5] = ["mise-version.json", "mise.first", ".mise-daemon-version", "mise.lock", "mise.toml"];
 
 /// What the fake fnox prints that must never reach a report.
 const LEAK: &str = "leak-sentinel";
@@ -96,7 +96,7 @@ impl Fixture {
         for sub in ["bin", "app", "home", "state", "cache", "data"] {
             fs::create_dir_all(work.join(sub)).unwrap();
         }
-        for name in ["mise", "pitchfork"] {
+        for name in retired::PROGRAMS {
             write_exe(&work.join("bin").join(name), SENTINEL);
         }
         let (platform, go_os, go_arch) = host();
@@ -203,24 +203,18 @@ impl Fixture {
         fs::read_to_string(self.work().join("fnox.log")).unwrap_or_default().lines().map(String::from).collect()
     }
 
-    /// No provider ran, and nothing of the default path's was written anywhere in the fixture.
+    /// No retired program ran, and none of the retired provider's files was written anywhere in
+    /// the fixture.
     fn assert_untouched(&self) {
         let log = fs::read_to_string(self.work().join("sentinel.log")).unwrap_or_default();
         assert!(log.is_empty(), "a provider ran: {log}");
         let mut found = Vec::new();
         walk(&self.work(), &mut |path| {
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
-            let s = path.to_string_lossy();
-            if DEFAULT_PATH_FILES.contains(&name.as_ref())
-                || name.ends_with(".provider-env.json")
-                || (name == "mise" && !path.starts_with(self.work().join("bin")))
-                || s.contains(".stack/provider-config")
-                || s.contains(".config/mise")
-            {
+            if retired::is_retired_file(path, &self.work().join("bin")) {
                 found.push(path.to_path_buf());
             }
         });
-        assert!(found.is_empty(), "the default path's files: {found:?}");
+        assert!(found.is_empty(), "the retired provider's files: {found:?}");
     }
 }
 
@@ -268,7 +262,7 @@ fn check(payload: &Value, name: &str) -> Value {
 /// The checks every native doctor gives: no provider among them.
 fn assert_native(payload: &Value) {
     let names: Vec<String> = checks(payload).iter().map(|c| c["name"].as_str().unwrap().to_string()).collect();
-    assert!(!names.iter().any(|n| n == "mise" || n == "mise_release"), "{names:?}");
+    assert!(!names.iter().any(|n| retired::PROGRAMS.iter().any(|p| n.starts_with(p))), "{names:?}");
     for name in ["git", "tar", "state_dir", "storage", "stack", "project"] {
         assert!(names.iter().any(|n| n == name), "no {name} check: {names:?}");
     }

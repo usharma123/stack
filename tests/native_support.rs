@@ -65,9 +65,10 @@ fn a_stack_without_pinned_tools_compiles_offline_and_the_tripwire_notices_a_prov
     sandbox.assert_untouched();
 
     // A provider run, as the default path would make one, trips it.
-    let out = sandbox.command_at(&app, &["exec", "--", "mise", "--version"]).output().unwrap();
+    let program = native::retired::PROGRAMS[0];
+    let out = sandbox.command_at(&app, &["exec", "--", program, "--version"]).output().unwrap();
     assert!(!out.status.success());
-    assert_eq!(sandbox.sentinel_log(), "mise --version\n");
+    assert_eq!(sandbox.sentinel_log(), format!("{program} --version\n"));
     let tripped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sandbox.assert_untouched()));
     assert!(tripped.is_err(), "assert_untouched missed a provider run");
 }
@@ -80,7 +81,8 @@ fn the_tripwire_notices_a_provider_run_whose_arguments_are_not_utf8() {
     fs::create_dir(&app).unwrap();
     fs::write(app.join("stack.toml"), "").unwrap();
     sandbox.ok_at(&app, &["--json", "compile"]);
-    let out = sandbox.command_at(&app, &["exec", "--", "sh", "-c", "mise \"$(printf '\\377')\""]).output().unwrap();
+    let script = format!("{} \"$(printf '\\377')\"", native::retired::PROGRAMS[0]);
+    let out = sandbox.command_at(&app, &["exec", "--", "sh", "-c", &script]).output().unwrap();
     assert!(!out.status.success());
     let tripped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sandbox.assert_untouched()));
     assert!(tripped.is_err(), "assert_untouched missed a provider run with a non-UTF-8 argument");

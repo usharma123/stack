@@ -191,16 +191,16 @@ fn fnox_takes_digests_and_sizes_from_its_attestation_and_ships_no_skills_yet() {
 }
 
 #[test]
-fn a_packslip_for_another_release_or_asset_url_is_refused() {
-    let text = std::fs::read_to_string(crate::runtime::resolve::tests::fixtures().join("fnox/v1.39.0/packslip.sigstore.json")).unwrap();
-    assert!(github::parse_packslip(&text, "1.39.0").is_ok());
-    assert!(github::parse_packslip(&text, "1.40.0").unwrap_err().contains("not for fnox 1.40.0"));
+fn an_fnox_attestation_for_another_release_or_asset_url_is_refused() {
+    let text = std::fs::read_to_string(crate::runtime::resolve::tests::fixtures().join("fnox/v1.39.0/release-attestation.sigstore.json")).unwrap();
+    assert!(github::parse_fnox_attestation(&text, "1.39.0").is_ok());
+    assert!(github::parse_fnox_attestation(&text, "1.40.0").unwrap_err().contains("not for fnox 1.40.0"));
     let bundle: serde_json::Value = serde_json::from_str(&text).unwrap();
     let payload = base64_decode(bundle["dsseEnvelope"]["payload"].as_str().unwrap()).unwrap();
     let tampered = String::from_utf8(payload).unwrap().replace("releases/download/v1.39.0/fnox-aarch64-apple-darwin", "releases/download/v1.39.0/../evil");
     let mut bundle = bundle;
     bundle["dsseEnvelope"]["payload"] = serde_json::Value::String(base64_encode(tampered.as_bytes()));
-    assert!(github::parse_packslip(&bundle.to_string(), "1.39.0").unwrap_err().contains("release download URL"));
+    assert!(github::parse_fnox_attestation(&bundle.to_string(), "1.39.0").unwrap_err().contains("release download URL"));
 }
 
 fn base64_encode(bytes: &[u8]) -> String {

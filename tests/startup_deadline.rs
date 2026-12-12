@@ -55,18 +55,12 @@ impl Project {
             ("STACK_STATE_DIR", "state"),
             ("STACK_DATA_DIR", "data"),
             ("STACK_CACHE_DIR", "cache"),
-            ("MISE_DATA_DIR", "mise/data"),
-            ("MISE_CONFIG_DIR", "mise/config"),
-            ("MISE_CACHE_DIR", "mise/cache"),
-            ("MISE_STATE_DIR", "mise/state"),
-            ("MISE_GLOBAL_CONFIG_FILE", "mise/global.toml"),
-            ("MISE_SYSTEM_CONFIG_FILE", "mise/system.toml"),
-            ("PITCHFORK_CONFIG_DIR", "pitchfork/config"),
-            ("PITCHFORK_STATE_DIR", "pitchfork/state"),
-            ("PITCHFORK_LOGS_DIR", "pitchfork/logs"),
             ("UV_CACHE_DIR", "uv"),
         ] {
             command.env(var, self.path(rel));
+        }
+        for var in native::retired::VARIABLES {
+            command.env(var, self.path("retired").join(var));
         }
         command
     }

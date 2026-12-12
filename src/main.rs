@@ -50,7 +50,7 @@ enum Cmd {
         #[arg(long)]
         detect: bool,
     },
-    /// Resolve bundles, write stack.lock and the generated provider config
+    /// Resolve bundles and versions, write stack.lock and assign ports
     Compile {
         /// Re-resolve every bundle ref (tags and branches may move)
         #[arg(long)]
@@ -359,7 +359,7 @@ enum Cmd {
         #[arg(value_enum)]
         shell: clap_complete::Shell,
     },
-    /// Check that git and tar are usable, the project compiles and its installed tools are intact
+    /// Check git, tar, the state directory, and that the project compiles and its pinned fnox is intact
     Doctor,
     /// List every error code with its meaning, default hint and whether a retry can succeed
     Errors {
@@ -1217,13 +1217,6 @@ fn report(as_json: bool, r: &Report) -> ExitCode {
             let resolved = v.resolved.as_deref().unwrap_or("(not locked yet)");
             let moved = v.moved_from.as_deref().map(|m| format!("  (moved from {m})")).unwrap_or_default();
             println!("{} {} {} -> {resolved}{moved}", v.kind, v.name, v.requested);
-            if let Some(artifacts) = &v.artifacts {
-                let states: Vec<String> = artifacts
-                    .iter()
-                    .map(|(platform, a)| format!("{platform} {}{}", a.state.name(), a.change.map(|c| format!(" ({c})")).unwrap_or_default()))
-                    .collect();
-                println!("  artifacts: {}", states.join(", "));
-            }
         }
         // Custom services have no release to resolve; list them too.
         for (name, entry) in &s.services {
@@ -1258,7 +1251,7 @@ fn report(as_json: bool, r: &Report) -> ExitCode {
             eprintln!("warning: {w}");
         }
         if r.written {
-            println!("wrote {}{}", r.output.display(), if r.lock_changed { " and stack.lock" } else { "" });
+            println!("wrote {}", r.output.display());
         }
     })
 }

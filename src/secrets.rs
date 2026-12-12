@@ -864,10 +864,10 @@ mod tests {
 
     #[test]
     fn answers_apply_only_requested_keys_and_never_touch_protected_variables() {
-        let protected = |k: &str| ["DATABASE_URL", "PGHOST", "PATH", "MISE_X", "__MISE_Y", "STACK_Z"].contains(&k);
+        let protected = |k: &str| ["DATABASE_URL", "PGHOST", "PATH", "PROTECTED_X", "__PROTECTED_Y", "STACK_Z"].contains(&k);
         let answer = object(
             r#"{"schema":1,"set":{"DEPLOY_KEY":"deploy-value-123","DEP":"dependency-value-9"},"files":{},
-                "remove":["HIDDEN","DATABASE_URL","PGHOST","PATH","MISE_X","__MISE_Y","STACK_Z","bad=name"],"missing":[],"leases":[]}"#,
+                "remove":["HIDDEN","DATABASE_URL","PGHOST","PATH","PROTECTED_X","__PROTECTED_Y","STACK_Z","bad=name"],"missing":[],"leases":[]}"#,
         );
         let r = interpret(answer, &grant(&["DEPLOY_KEY"], true), &protected).unwrap();
         assert_eq!(r.keys, ["DEPLOY_KEY"]);

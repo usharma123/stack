@@ -1,6 +1,6 @@
 # Development and validation
 
-Install Rust and Node.js 22.14 or newer. CI uses Rust 1.93.1. Service tests also need mise; the Docker suite needs Docker.
+Install Rust and Node.js 22.14 or newer. CI uses Rust 1.93.1. Some service tests need real PostgreSQL and Valkey builds, and skip, saying why, without them; the Docker suite needs Docker.
 
 ```sh
 cargo build --locked --release
@@ -14,13 +14,13 @@ node --test tests/*.test.mjs
 ```sh
 cargo test                       # unit + integration tests (real git repos in temp dirs)
 cargo run -- -C examples/app inspect
-tests/e2e/run.sh                 # Docker: real mise + Stack's supervisor + OCI registry, all scenarios
-tests/e2e/native.sh target/release/stack   # same scenarios on this macOS/Linux host (needs mise)
+tests/e2e/run.sh                 # Docker: Stack's store and supervisor + OCI registry, all scenarios
+tests/e2e/native.sh target/release/stack   # same scenarios on this macOS/Linux host
 python3 eval/harness/pilot.py --stack target/release/stack   # scripted concurrency pilot
 ```
 
-`eval/` holds the competitor evaluation (Flox, devbox, devenv, mise) that shaped this design:
-[eval/REPORT.md](../../eval/REPORT.md).
+`eval/archive/` holds the competitor evaluation (Flox, devbox, devenv and other tool managers) that shaped this design,
+made with Stack 0.1.x: [eval/archive/REPORT.md](../../eval/archive/REPORT.md).
 
 ## Architecture and releases
 

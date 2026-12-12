@@ -255,7 +255,7 @@ pub(crate) enum ReleaseData {
     /// The release's channel manifest.
     Rust { manifest: toml::Table },
     /// fnox's release attestation.
-    Fnox(github::Packslip),
+    Fnox(github::FnoxAttestation),
 }
 
 impl Release {

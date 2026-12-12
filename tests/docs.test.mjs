@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
@@ -61,12 +61,12 @@ test('errors.md lists the codes the agent docs mention', () => {
 
 // Runs examples/isolated-stack.sh under a temporary HOME, with stand-ins for npm and stack. The
 // stand-in stack logs each call, fails a call that starts with an entry in `fail`, hangs on one
-// in `hang` and reports `supervisor` as the supervisor's status. A call in `resist` ignores
+// in `hang`, and finds no program `stack exec -- sh -c 'command -v ...'` looks for. A call in `resist` ignores
 // signals and succeeds after a second; so does npm when `npm` is 'resist', while 'hang' makes
 // it hang. Hanging and resisting stand-ins touch `<dir>/busy` first, and all of them stop on
 // their own within 20 seconds. `command` receives the temporary directory and returns argv;
 // `grace` replaces the script's; `interrupt` signals the running script.
-async function isolatedRun({ fail = [], hang = [], resist = [], npm = '', supervisor = 'down', command = () => ['true'],
+async function isolatedRun({ fail = [], hang = [], resist = [], npm = '', command = () => ['true'],
   prepare = () => {}, env = {}, grace, interrupt }, check) {
   const dir = mkdtempSync(path.join(tmpdir(), 'stack-docs-'));
   try {
@@ -81,14 +81,13 @@ async function isolatedRun({ fail = [], hang = [], resist = [], npm = '', superv
     writeFileSync(path.join(dir, 'isolated-stack.sh'), script);
     for (const sub of ['bin', 'home', 'checkout']) mkdirSync(path.join(dir, sub));
     for (const [name, lines] of Object.entries({ fail, hang, resist })) writeFileSync(path.join(dir, name), lines.map(f => `${f}\n`).join(''));
-    writeFileSync(path.join(dir, 'supervisor'), supervisor);
     writeFileSync(path.join(dir, 'bin/stack'), `#!/bin/bash
 echo "$*" >>"$DOCS_STUB_DIR/calls"
 listed() { local list=$1; shift; while IFS= read -r f; do case "$*" in "$f"|"$f "*) return 0 ;; esac; done <"$DOCS_STUB_DIR/$list"; return 1; }
 listed fail "$@" && exit 1
 listed hang "$@" && { touch "$DOCS_STUB_DIR/busy"; sleep 20; exit 0; }
 listed resist "$@" && { trap '' INT TERM HUP; touch "$DOCS_STUB_DIR/busy"; sleep 1; exit 0; }
-[ "$*" = "exec -- pitchfork supervisor status --json" ] && printf '{"status":"%s"}\\n' "$(cat "$DOCS_STUB_DIR/supervisor")"
+case "$*" in 'exec -- sh -c command -v '*) exit 1 ;; esac
 exit 0
 `, { mode: 0o755 });
     writeFileSync(path.join(dir, 'bin/npm'), `#!/bin/bash
@@ -161,7 +160,7 @@ async function gone(file) {
   return false;
 }
 
-const CLEANUP = ['down', 'exec -- pitchfork supervisor stop', 'exec -- pitchfork supervisor status --json', 'gc'];
+const CLEANUP = ['down', 'gc'];
 
 function assertCleanedUp(calls) {
   const order = CLEANUP.map(c => calls.indexOf(c));
@@ -174,8 +173,7 @@ const TASK = ['bash', '-c', 'echo $$ >"$DOCS_STUB_DIR/task.pid"; touch "$DOCS_ST
 const STUBBORN = ['bash', '-c', 'trap "" INT TERM HUP; echo $$ >"$DOCS_STUB_DIR/task.pid"; touch "$DOCS_STUB_DIR/started"; sleep 20; touch "$DOCS_STUB_DIR/finished"'];
 
 test('isolated-stack.sh keeps HOME, moves every store under its root and removes only that root', async () => {
-  const inherited = ['MISE_DATA_DIR', 'MISE_ENV', '__MISE_DIFF', 'PITCHFORK_CONFIG_DIR', 'PITCHFORK_STATE_DIR',
-    'PITCHFORK_LOGS_DIR', 'STACK_STATE_DIR', 'STACK_DATA_DIR', 'STACK_CACHE_DIR', 'npm_config_globalconfig',
+  const inherited = ['STACK_STATE_DIR', 'STACK_DATA_DIR', 'STACK_CACHE_DIR', 'npm_config_globalconfig',
     'npm_config_registry', 'NPM_CONFIG_USERCONFIG'];
   await isolatedRun({
     env: Object.fromEntries(inherited.map(k => [k, '/sentinel'])),
@@ -188,16 +186,12 @@ test('isolated-stack.sh keeps HOME, moves every store under its root and removes
     const env = JSON.parse(readFileSync(path.join(dir, 'env.json'), 'utf8'));
     assert.equal(env.HOME, path.join(dir, 'home'));
     assert.ok(Object.values(env).every(v => !v.includes('/sentinel')));
-    assert.ok(!('MISE_ENV' in env) && !('__MISE_DIFF' in env) && !('npm_config_registry' in env));
-    for (const key of ['STACK_STATE_DIR', 'STACK_DATA_DIR', 'STACK_CACHE_DIR', 'MISE_DATA_DIR', 'MISE_CACHE_DIR',
-      'MISE_STATE_DIR', 'MISE_CONFIG_DIR', 'MISE_GLOBAL_CONFIG_FILE', 'PITCHFORK_CONFIG_DIR', 'PITCHFORK_STATE_DIR',
-      'PITCHFORK_LOGS_DIR', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME', 'UV_CACHE_DIR',
-      'npm_config_cache', 'npm_config_userconfig', 'npm_config_globalconfig', 'npm_config_prefix']) {
+    assert.ok(!('npm_config_registry' in env));
+    for (const key of ['STACK_STATE_DIR', 'STACK_DATA_DIR', 'STACK_CACHE_DIR', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME',
+      'XDG_CACHE_HOME', 'XDG_STATE_HOME', 'UV_CACHE_DIR', 'npm_config_cache', 'npm_config_userconfig',
+      'npm_config_globalconfig', 'npm_config_prefix']) {
       assert.ok(env[key]?.startsWith(`${root}/`), `${key}: ${env[key]}`);
     }
-    // Pitchfork's socket is $PITCHFORK_STATE_DIR/sock/main.sock; macOS sun_path holds 104 bytes.
-    const documented = `/private/tmp/stack-iso.XXXXXX${env.PITCHFORK_STATE_DIR.slice(root.length)}/sock/main.sock`;
-    assert.ok(Buffer.byteLength(documented) < 104, documented);
     assertCleanedUp(calls);
   });
 });
@@ -205,16 +199,12 @@ test('isolated-stack.sh keeps HOME, moves every store under its root and removes
 test('isolated-stack.sh keeps its root and fails when cleanup is not confirmed', async () => {
   const cases = [
     { fail: ['down'] },
-    { fail: ['exec -- pitchfork supervisor stop'] },
-    { fail: ['exec -- pitchfork supervisor status --json'] },
-    { supervisor: 'unknown' },
-    { supervisor: 'up' },
     { fail: ['gc'] },
   ];
   for (const options of cases) {
     await isolatedRun(options, ({ root, status, stderr }) => {
       assert.notEqual(status, 0, JSON.stringify(options));
-      assert.ok(existsSync(path.join(root, 'global-before')), `${JSON.stringify(options)}\n${stderr}`);
+      assert.ok(existsSync(root), `${JSON.stringify(options)}\n${stderr}`);
     });
   }
 });
@@ -223,35 +213,8 @@ test('isolated-stack.sh stops services after a failed start and reports the fail
   await isolatedRun({ fail: ['up'], command: dir => ['touch', `${dir}/ran`] }, ({ dir, root, calls, status }) => {
     assert.notEqual(status, 0);
     assert.ok(!existsSync(path.join(dir, 'ran')));
-    assert.ok(calls.includes('down') && calls.includes('exec -- pitchfork supervisor stop'), calls.join('\n'));
-    // The kept receipt lists HOME's missing provider files as absent rather than skipping them.
-    const home = path.join(dir, 'home');
-    assert.match(readFileSync(path.join(root, 'global-before'), 'utf8'), new RegExp(`^absent ${home}/\\.config/pitchfork/config\\.toml$`, 'm'));
-  });
-});
-
-test('isolated-stack.sh keeps its root when a global provider file changes', async () => {
-  await isolatedRun({
-    prepare: dir => mkdirSync(path.join(dir, 'home/.config/mise'), { recursive: true }),
-    command: () => ['bash', '-c', 'echo "[tools]" >"$HOME/.config/mise/config.toml"'],
-  }, ({ root, status }) => {
-    assert.notEqual(status, 0);
-    assert.ok(existsSync(path.join(root, 'global-before')));
-  });
-});
-
-test('isolated-stack.sh refuses to start when a global provider file cannot be read', { skip: process.getuid?.() === 0 }, async () => {
-  await isolatedRun({
-    prepare: dir => {
-      const file = path.join(dir, 'home/.config/pitchfork/config.toml');
-      mkdirSync(path.dirname(file), { recursive: true });
-      writeFileSync(file, '');
-      chmodSync(file, 0o000);
-    },
-  }, ({ root, calls, status }) => {
-    assert.notEqual(status, 0);
+    assertCleanedUp(calls);
     assert.ok(existsSync(root));
-    assert.deepEqual(calls, [], 'nothing installed or started');
   });
 });
 
@@ -264,7 +227,7 @@ test('isolated-stack.sh cancels the command and cleans up on a signal to the scr
       assert.ok(!existsSync(path.join(dir, 'finished')), signal);
       assert.ok(await gone(path.join(dir, 'task.pid')), signal);
       assertCleanedUp(calls);
-      assert.ok(existsSync(path.join(root, 'global-before')), 'the root and its receipts are kept');
+      assert.ok(existsSync(root), 'the root is kept');
       assert.match(stderr, new RegExp(`^interrupted by ${signal}$`, 'm'));
       assert.match(stderr, /interrupted; everything it started is stopped; keeping /);
     });
@@ -324,7 +287,7 @@ test('isolated-stack.sh starts nothing more after a signal during setup', async 
       assert.ok(elapsed < 5_000, `${npm}: ${elapsed}ms`);
       assert.deepEqual(calls.filter(c => !c.startsWith('npm ')), [], npm);
       assert.ok(!existsSync(path.join(dir, 'ran')));
-      assert.ok(existsSync(path.join(root, 'global-before')), npm);
+      assert.ok(existsSync(root), npm);
     });
   }
 });
@@ -345,8 +308,8 @@ test('isolated-stack.sh stops cleaning up and keeps its root after a signal duri
       assert.equal(status, 143, `${JSON.stringify(options)}\n${stderr}`);
       assert.ok(elapsed < 5_000, `${elapsed}ms`);
       assert.ok(calls.includes('down'));
-      assert.ok(!calls.includes('exec -- pitchfork supervisor stop') && !calls.includes('gc'), calls.join('\n'));
-      assert.ok(existsSync(path.join(root, 'global-before')));
+      assert.ok(!calls.includes('gc'), calls.join('\n'));
+      assert.ok(existsSync(root));
     });
   }
 });

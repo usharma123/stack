@@ -1,9 +1,10 @@
-//! The keys a machine is named by, and the `[lock]` policy that lists it (`artifacts::Policy`,
+//! The keys a machine is named by, and the `[lock]` policy that lists it (`runtime::policy::Policy`,
 //! which the compile uses). The machines here are SIMULATED (`Host` values); no Alpine or
 //! non-AVX2 machine runs these tests. The compile takes this machine as it is, so locked
 //! operations on a simulated one are covered by `runtime::compile`'s unit tests.
 
-use stack::artifacts::{self, Host, Libc};
+use stack::runtime::platform::{Host, Libc};
+use stack::runtime::policy::Policy;
 
 fn host(os: &str, arch: &str, libc: Option<Libc>, avx2: bool) -> Host {
     Host { os: os.into(), arch: arch.into(), libc, avx2 }
@@ -35,10 +36,10 @@ fn native_each_simulated_machine_names_bun_by_its_build_variant_and_other_tools_
 }
 
 #[test]
-fn current_names_the_simulated_machine_as_mise_does() {
+fn current_names_the_simulated_machine_by_its_platform() {
     // The compile takes this machine as it is, so the simulated one is given to the policy alone.
     let settings = stack::manifest::LockSettings { platforms: Some(vec!["current".into()]), artifacts: Some("required".into()) };
-    let policy = artifacts::Policy::from_settings_on(&settings, &alpine(true)).unwrap();
+    let policy = Policy::from_settings_on(&settings, &alpine(true)).unwrap();
     assert_eq!(policy.platforms, ["linux-x64-musl"]);
     policy.check_host(&alpine(true)).unwrap();
 }
@@ -47,9 +48,9 @@ fn current_names_the_simulated_machine_as_mise_does() {
 fn required_policies_list_machines_by_the_keys_they_need() {
     use stack::manifest::LockSettings;
     let policy = |platforms: &[&str]| {
-        artifacts::Policy::from_settings(&LockSettings { platforms: Some(platforms.iter().map(|p| p.to_string()).collect()), artifacts: Some("required".into()) }).unwrap()
+        Policy::from_settings(&LockSettings { platforms: Some(platforms.iter().map(|p| p.to_string()).collect()), artifacts: Some("required".into()) }).unwrap()
     };
-    let listed = |p: &artifacts::Policy, machine: &Host| p.check_host(machine).is_ok();
+    let listed = |p: &Policy, machine: &Host| p.check_host(machine).is_ok();
     assert!(listed(&policy(&["linux-x64"]), &alpine(true)));
     assert!(listed(&policy(&["linux-x64"]), &glibc(false)));
     assert!(listed(&policy(&["linux-x64-musl"]), &alpine(true)));

@@ -19,13 +19,14 @@ python3 eval/harness/pilot.py --stack target/release/stack --projects 3 --rounds
   --phases fresh,cached --failures service_kill,runner_death
 ```
 
-- Needs `mise` on PATH and port 5432 free (or occupied: withheld endpoints must never reach it).
-- HOME, XDG, Stack, mise and Pitchfork config and state directories are isolated under a short
-  `/tmp/spl.*` directory, and inherited `MISE_*`, `PITCHFORK_*` and Stack overrides are dropped.
-  `fresh` starts with no installed tools or downloads; `cached` reuses that HOME with new
-  project checkouts.
+- Needs only the Stack binary under test, Python 3.9+, and port 5432 free (or occupied:
+  withheld endpoints must never reach it).
+- HOME, XDG and Stack's state, data and cache directories are isolated under a short
+  `/tmp/spl.*` directory, and inherited Stack overrides are dropped. `fresh` starts with an
+  empty store and no downloads; `cached` reuses that HOME, and so its store, with new project
+  checkouts.
 - Each round runs every project concurrently. A worker starts the stack with `--owner-pid` of a
-  stand-in runner process, runs the bundled task (`uv sync`, `pytest`, `mise run seed`, the
+  stand-in runner process, runs the bundled task (`uv sync`, `pytest`, `stack run seed`, the
   bundled `acme` CLI), checks over the app's own `DATABASE_URL`/`REDIS_URL` which Postgres data
   directory and Redis directory it reached, samples verified `exec` latency, then stops.
 - Controlled failures, assigned deterministically: `service_kill` SIGKILLs a project's Postgres
@@ -33,7 +34,7 @@ python3 eval/harness/pilot.py --stack target/release/stack --projects 3 --rounds
   `runner_death` kills the runner without `down` and requires `stack gc` alone to reclaim
   exactly that project's services.
 - Output: a new `eval/results/pilot-<run id>/` with `metadata.json` (stack version, binary
-  hash, source commit and dirtiness, mise version, platform), `events.jsonl` (every command,
+  hash, source commit and dirtiness, platform), `events.jsonl` (every command,
   exit code, latency), `logs/` (full output of each command) and `summary.json` (per phase:
   tasks attempted/succeeded, wrong-instance incidents, orphaned service processes, controlled
   failures injected/handled, latency distributions). The exit code is nonzero if any task
@@ -65,22 +66,20 @@ independent agents, not scripts, use stack concurrently.
   over at least 3 rounds; one round per arm starts from an empty tool cache.
 - **Controlled faults.** In a fixed, pre-registered subset of runs: a foreign Postgres on 5432,
   killing a service mid-task, killing the agent runner (expect lease reclamation), deleting a
-  checkout while its services run (expect `stack gc` to report `gc_incomplete` and keep the
-  ownership record; by design it never stops a gone project's daemons by name, see
-  [DESIGN.md](DESIGN.md#runtime-contract). Recreating the directory does not restore
-  ownership: a new directory at the old path is a different project and gets
-  `session_conflict`. The orphan count for this fault measures what the explicit recovery
-  path leaves behind, not what GC removes: identify the recorded supervisor daemon from the
-  indexed session (`provider_id`, `provider.state_dir`), stop it with Pitchfork directly, then
-  retry `stack gc`), a foreign listener on a checkout's
+  checkout while its services run (expect `stack gc` to stop what the checkout's supervisor
+  recorded, each process only while its pid and start time still match, and then reclaim the
+  checkout; see [DESIGN.md](DESIGN.md#runtime-contract). Recreating the directory does not
+  restore ownership: a new directory at the old path is a different project and gets
+  `session_conflict`. The orphan count for this fault measures what GC leaves behind), a
+  foreign listener on a checkout's
   assigned port (expect `port_conflict` and recovery through `stack compile --reassign-ports`).
 - **Isolation.** Every agent runs in the [isolated environment](user/worktrees.md#isolated-runs),
   with `HOME` preserved, its own supervisor and the global receipts taken before and after. A
   run that changed a receipt is invalid: keep it and report it beside the rerun.
 - **Recorded per run.** Task outcome (hidden test), wall time, agent tool calls, stack errors by
   code, every connection's reached instance (Postgres `data_directory`, Redis `dir`, logged by
-  a wrapper), service processes alive after the agent finished and after `stack gc`, stack and
-  provider versions, machine metadata.
+  a wrapper), service processes alive after the agent finished and after `stack gc`, the Stack version and
+  the releases `stack.lock` pins, machine metadata.
 - **Reported.** Completion rate per arm with confidence intervals, wrong-instance incidents and
   orphan counts (absolute), latency distributions. Nothing is reported as a speedup unless both
   arms ran under identical conditions in the same session.

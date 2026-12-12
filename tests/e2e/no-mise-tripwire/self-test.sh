@@ -98,6 +98,15 @@ expect 'a mise in a --path-dir is refused' 2 "$root/misebin/mise is on the comma
   sh -c 'exit 0'
 expect 'TMPDIR is inside the work directory' 0 'tripwire clean' \
   sh -c 'test "$TMPDIR" = "$TRIPWIRE_WORK/tmp" && touch "$TMPDIR/x"'
+chmod 444 "$root/outside/file"
+expect 'a read-only tree (as Stack'"'"'s store keeps) is removed after a clean run' 0 'tripwire clean' \
+  sh -c 'd="$STACK_DATA_DIR/store/t/1"; mkdir -p "$d" && touch "$d/f" && ln -s "'"$root/outside/file"'" "$d/out" &&
+    ln -s "'"$root/outside"'" "$d/outdir" && chmod 444 "$d/f" && chmod 555 "$d" "${d%/*}"'
+# shellcheck disable=SC2012 # ls -l, not find -perm: the mode as one string
+if [ "$(ls -l "$root/outside/file" | cut -c1-10)" = -r--r--r-- ] && [ "$(ls -ld "$root/outside" | cut -c1-10)" = drwxr-xr-x ]; then
+  pass 'making the work directory writable follows no symlink out of it'
+else flunk 'the removal changed the mode of a file outside the work directory'; fi
+chmod 644 "$root/outside/file"
 
 expect 'mise is logged and fails' 3 'mise	cwd=.*argv=install node@20' \
   sh -c 'mise install node@20 || true'
@@ -277,6 +286,19 @@ out=$(cd "$root/s" && TRIPWIRE_LOG="$root/s/no/such/dir/log" ./mise x 2>&1); got
 if [ "$got" -eq 87 ] && printf '%s\n' "$out" | grep -q 'could not write its log'; then
   pass 'sentinel that cannot log says so and still exits 87'
 else flunk "sentinel without a log: exit $got" "$out"; fi
+
+# The scenario table: run.sh --check accepts it, and refuses a pending row, a missing script, a
+# script that lacks the id and an unknown `needs`.
+if out=$("$here/run.sh" --check 2>&1); then pass "run.sh --check accepts scenarios.tsv ($out)"
+else flunk 'run.sh --check refuses scenarios.tsv' "$out"; fi
+mkdir "$root/table"
+cp "$here/run.sh" "$here/scenarios.sh" "$root/table/"
+for bad in 'pending	none	still pending' 'nosuch.sh	none	a missing script' 'scenarios.sh	none	a script without the id' 'scenarios.sh	sometimes	an unknown need'; do
+  { printf 'id\tscript\tneeds\tcovers\n'; printf 'compile-install\tscenarios.sh\tnetwork\tfine\n'; printf 'unknown-id\t%s\n' "$bad"; } >"$root/table/scenarios.tsv"
+  case "$bad" in *'unknown need') sed -i.bak 's/^unknown-id/down/' "$root/table/scenarios.tsv" ;; esac
+  if out=$("$root/table/run.sh" --check 2>&1); then flunk "run.sh --check accepts a row with ${bad##*	}" "$out"
+  else pass "run.sh --check refuses ${bad##*	}"; fi
+done
 
 echo "$passed passed, $failed failed"
 [ "$failed" -eq 0 ]

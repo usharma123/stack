@@ -1,18 +1,21 @@
-"""Time Stack's own runtime (`STACK_RUNTIME=native`) against the default runtime on the same
-scenarios, command by command, cold and warm.
+"""Time Stack's runtime command by command, cold and warm, and, on the AgentDX projects,
+the external comparison arm in `bench/existing/` on the steps it has.
 
     python3 bench/runtime_compare.py --stack target/debug/stack --out <dir>
 
-The default arm is Stack as shipped: its runtime drives the external provider, which stays the
-baseline. The native arm is the same binary with `STACK_RUNTIME=native`. Each arm runs every
-scenario it supports in fresh, isolated roots (`arms.isolated_env`); a scenario an arm cannot run
-is recorded as skipped with its reason, never dropped.
+The `stack` arm times compile, install, env, exec, run, up and down. The `existing` arm is the
+benchmark's external baseline (`bench/existing/arm.py`: the project's own tool config and
+`dev.py`); it has no compile, env or task runner, so it is timed on install (its `setup`), exec,
+up and down only, and needs its own program on PATH. Each arm runs every scenario it supports
+in fresh, isolated roots (`arms.isolated_env`); a scenario an arm cannot run is recorded as
+skipped with its reason, never dropped.
 
 No network by default. Verified artifacts come from a loopback HTTP server, through the
 debug-build variable `STACK_TEST_ARTIFACT_ORIGIN` (as in `tests/native_runtime.rs`), so the
-native artifact scenarios need a debug build; an untimed redirect probe checks that first and
-skips them otherwise. Every proxy variable points at a loopback trap. Scenarios pinning catalog
-tools or presets need `--network`, which downloads real releases into each fresh root.
+artifact scenarios need a debug build; an untimed redirect probe checks that first and skips
+them otherwise. Every proxy variable points at a loopback trap. Scenarios pinning catalog tools
+or presets need `--network`: they download real releases into each fresh root, the postgres
+and redis presets from Stack's published builds (usharma123/stack-binaries).
 
 Wall-clock times on a shared machine are illustrative. See bench/README.md, "Runtime
 comparison", for how to read the output.
@@ -39,19 +42,15 @@ import time
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import arms  # noqa: E402
+from existing import arm as existing_arm  # noqa: E402
 
-ARMS = ('default', 'native')
-SCHEMA = 'stack-runtime-compare/2'
+ARMS = ('stack', 'existing')
+SCHEMA = 'stack-runtime-compare/3'
 FIXTURE_HOST = 'https://fixture.invalid'
 # Node 22's darwin-arm64 release unpacks to about 6,000 files and 190 MB; the synthetic large
 # tool defaults to roughly that, so warm verification hashes a realistic amount.
 LARGE_FILES = 6000
 LARGE_MB = 180
-# The default runtime's environment cache rejects install entries changed in the last two seconds.
-DEFAULT_SETTLE = 2.5
-# The default runtime's provider: its path and version are recorded, and its `lock` subcommand is
-# looked for in the process log of a warm compile.
-EXTERNAL_TOOL = 'mise'
 
 
 # ---- scenarios ----
@@ -138,16 +137,12 @@ class Scenario:
         self.network, self.fixture, self.has_services = network, fixture, has_services
 
     def skip_reason(self, arm, network):
-        """Why `arm` cannot run this scenario, or None. Native refusals mirror what native
-        compile refuses or leaves out today."""
+        """Why `arm` cannot run this scenario, or None. Whether the existing arm's program is
+        on PATH is checked once, in `main`."""
         if self.network and not network:
             return 'pins catalog releases or presets, which need the network; pass --network'
-        if arm == 'native':
-            refused = [p for p in self.presets if p in {'postgres', 'redis'}]
-            if refused:
-                return f"native compile refuses the {' and '.join(refused)} preset(s) until a later layer"
-        if arm == 'default' and self.artifacts:
-            return 'the default runtime does not read verified-artifact tool keys (url, github, asset, bin)'
+        if arm == 'existing' and not self.fixture:
+            return 'the existing arm (bench/existing/) has a setup only for the AgentDX projects'
         return None
 
     def stack_toml(self):
@@ -220,7 +215,7 @@ class Origin:
 
 class ProxyTrap:
     """Without --network every proxy variable points here. A program that honours them (Stack's
-    downloads, Git, the external tool) reaches only this loopback listener, which records the
+    downloads, Git) reaches only this loopback listener, which records the
     request line (a CONNECT names the host, which the client then never resolves) and refuses it."""
 
     def __init__(self):
@@ -276,19 +271,15 @@ def read_process_log(text):
     """Programs started through PATH, by distinct PID. A shim that `exec`s into another shimmed
     program keeps its PID, so the pair is one process, named by the first name it logged."""
     first = {}
-    calls = []
     for line in text.splitlines():
         parts = line.split('\t', 2)
         if len(parts) < 2 or not parts[0].isdigit():
             continue
-        name, arg = parts[1], parts[2] if len(parts) > 2 else ''
-        calls.append((name, arg))
-        first.setdefault(parts[0], name)
+        first.setdefault(parts[0], parts[1])
     names = {}
     for name in first.values():
         names[name] = names.get(name, 0) + 1
-    return {'count': len(first), 'names': dict(sorted(names.items())),
-            'external_lock': any(name == EXTERNAL_TOOL and arg == 'lock' for name, arg in calls)}
+    return {'count': len(first), 'names': dict(sorted(names.items()))}
 
 
 # ---- running one arm ----
@@ -318,8 +309,8 @@ class Harness:
     """What one harness run shares: the binary, its options, the order of every invocation, the
     proxy trap, and each project that ran `up` and has not stopped."""
 
-    def __init__(self, binary, work, network, settle, timeout=600):
-        self.binary, self.work, self.network, self.settle, self.timeout = binary, work, network, settle, timeout
+    def __init__(self, binary, work, network, timeout=600):
+        self.binary, self.work, self.network, self.timeout = binary, work, network, timeout
         self.seq = 0
         self.upped = {}
         self.trap = None if network else ProxyTrap()
@@ -331,10 +322,9 @@ class Harness:
 
     def down_all(self):
         """`down` in every project that ran `up` and did not stop, whatever ended the run."""
-        for key, (app, env) in list(self.upped.items()):
+        for key, (down, app, env) in list(self.upped.items()):
             try:
-                subprocess.run([str(self.binary), '--json', '-C', str(app), 'down'], env=env, capture_output=True,
-                               timeout=120, stdin=subprocess.DEVNULL)
+                subprocess.run(down, cwd=app, env=env, capture_output=True, timeout=120, stdin=subprocess.DEVNULL)
             except (OSError, subprocess.SubprocessError):
                 pass
             self.upped.pop(key, None)
@@ -344,18 +334,43 @@ class Harness:
             self.trap.close()
 
 
-# Commands after which a store entry or the lock may have just changed: the default runtime's
-# environment cache rejects entries changed in the last two seconds, so warm steps wait first.
-DIRTYING = {'compile', 'install', 'up', 'run'}
-
-
 class Runner:
-    def __init__(self, harness, arm, scenario, origin, label, shims=None):
-        self.h, self.arm, self.scenario, self.origin, self.shims = harness, arm, scenario, origin, shims
-        self.base = harness.work / f'{scenario.name}-{arm}-{label}'
+    """One pass of the `stack` arm over one scenario. Steps are named by Stack's command line
+    (`args`); `ExistingRunner` maps the ones the existing arm has onto its own commands."""
+
+    arm = 'stack'
+
+    def __init__(self, harness, scenario, origin, label, shims=None):
+        self.h, self.scenario, self.origin, self.shims = harness, scenario, origin, shims
+        self.base = harness.work / f'{scenario.name}-{self.arm}-{label}'
         self.invocations, self.steps, self.problems = [], [], []
         self.pending = None
-        self.dirty = False
+
+    def write_project(self, app):
+        (app / 'stack.toml').write_text(self.scenario.stack_toml())
+        lock = self.scenario.lock()
+        if lock:
+            (app / 'stack.lock').write_text(lock)
+
+    def argv(self, app, args):
+        return [str(self.h.binary), '--json', '-C', str(app), *args]
+
+    def outcome(self, record, code, stdout, stderr):
+        """`ok`, Stack's own duration, the error and the install detail, from the JSON envelope."""
+        try:
+            envelope = json.loads(stdout.splitlines()[0]) if stdout else {}
+        except (ValueError, IndexError):
+            envelope = {}
+        record['ok'] = bool(envelope.get('ok')) and code == 0
+        record['stack_ms'] = envelope.get('duration_ms')
+        if not record['ok']:
+            error = envelope.get('error') or {}
+            record['error'] = {'code': error.get('code'), 'message': error.get('message'), 'stderr': stderr[-1500:]}
+        steps = (envelope.get('data') or {}).get('steps')
+        if steps:
+            record['steps'] = [s.get('step') for s in steps]
+            detail = next((s.get('detail') for s in steps if s.get('step') == 'install'), None) or {}
+            record['install'] = {k: detail[k] for k in ('installed', 'cached', 'postgres_template') if k in detail}
 
     def fresh(self, phase):
         """A fresh root and a fresh copy of the project, which is its own new Git repository:
@@ -367,17 +382,10 @@ class Runner:
             shutil.copytree(HERE / 'fixtures' / self.scenario.fixture, app)
         else:
             app.mkdir(parents=True)
-        (app / 'stack.toml').write_text(self.scenario.stack_toml())
-        lock = self.scenario.lock()
-        if lock:
-            (app / 'stack.lock').write_text(lock)
+        self.write_project(app)
         env = arms.isolated_env(root)
         for sub in ('stack/state', 'stack/data', 'stack/cache'):
             (root / sub).mkdir(parents=True, exist_ok=True)
-        env.pop('STACK_RUNTIME', None)
-        env.pop('STACK_TIMINGS', None)
-        if self.arm == 'native':
-            env['STACK_RUNTIME'] = 'native'
         if self.origin:
             env['STACK_TEST_ARTIFACT_ORIGIN'] = self.origin.url
         if self.h.trap:
@@ -397,11 +405,11 @@ class Runner:
             log.write_text('')
         before = len(self.origin.requests) if self.origin else 0
         if args[0] == 'up':
-            self.h.upped[str(app)] = (app, env)
-        argv = [str(self.h.binary), '--json', '-C', str(app), *args]
+            self.h.upped[str(app)] = (self.argv(app, ['down']), app, env)
+        argv = self.argv(app, args)
         seq, start_unix, start = self.h.next_seq(), time.time(), time.perf_counter()
         try:
-            done = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=self.h.timeout, stdin=subprocess.DEVNULL)
+            done = subprocess.run(argv, cwd=app, env=env, capture_output=True, text=True, timeout=self.h.timeout, stdin=subprocess.DEVNULL)
             code, stdout, stderr = done.returncode, done.stdout, done.stderr
         except subprocess.TimeoutExpired as e:
             partial = e.stdout or ''
@@ -409,20 +417,7 @@ class Runner:
         wall_ms = (time.perf_counter() - start) * 1000
         record = {'args': args, 'kind': kind, 'seq': seq, 'start_unix': round(start_unix, 3), 'end_unix': round(time.time(), 3),
                   'exit_code': code, 'wall_ms': round(wall_ms, 1)}
-        try:
-            envelope = json.loads(stdout.splitlines()[0]) if stdout else {}
-        except (ValueError, IndexError):
-            envelope = {}
-        record['ok'] = bool(envelope.get('ok')) and code == 0
-        record['stack_ms'] = envelope.get('duration_ms')
-        if not record['ok']:
-            error = envelope.get('error') or {}
-            record['error'] = {'code': error.get('code'), 'message': error.get('message'), 'stderr': stderr[-1500:]}
-        steps = (envelope.get('data') or {}).get('steps')
-        if steps:
-            record['steps'] = [s.get('step') for s in steps]
-            detail = next((s.get('detail') for s in steps if s.get('step') == 'install'), None) or {}
-            record['install'] = {k: detail[k] for k in ('installed', 'cached', 'postgres_template') if k in detail}
+        self.outcome(record, code, stdout, stderr)
         if self.origin:
             record['downloads'] = len(self.origin.requests) - before
         if log:
@@ -430,11 +425,9 @@ class Runner:
             record['phases'] = [line.removeprefix('stack: timing ') for line in stderr.splitlines() if line.startswith('stack: timing ')]
         if args[0] == 'down' and record['ok']:
             self.h.upped.pop(str(app), None)
-        if args[0] in DIRTYING or '--install' in args:
-            self.dirty = True
         self.invocations.append({k: record[k] for k in ('seq', 'kind', 'args', 'start_unix', 'end_unix', 'exit_code', 'ok')})
         if kind != 'timed' and not record['ok']:
-            problem = f'{kind} `stack {" ".join(args)}` failed (exit {code}, {(record["error"] or {}).get("code")})'
+            problem = f'{kind} `{self.arm} {" ".join(args)}` failed (exit {code}, {(record["error"] or {}).get("code")})'
             if kind == 'cleanup':
                 self.problems.append(problem)
             else:
@@ -459,11 +452,7 @@ class Runner:
         self.steps.append(record)
 
     def warm(self, label, app, env, args):
-        """A warm step: after the settle interval if anything may have just changed, and after
-        one untimed priming run of the same command."""
-        if self.dirty:
-            time.sleep(self.h.settle)
-            self.dirty = False
+        """A warm step: after one untimed priming run of the same command."""
         self.invoke(app, env, args, 'prime')
         if args[0] == 'up':
             self.invoke(app, env, ['down'], 'prime')
@@ -474,6 +463,15 @@ class Runner:
             self.invoke(app, env, ['down'], 'cleanup')
 
     def phases(self):
+        """Run `measure`, then stop whatever is still up and remove every root."""
+        try:
+            self.measure()
+        finally:
+            self.h.down_all()
+            writable_rmtree(self.base)
+        return {'steps': self.steps, 'invocations': self.invocations, 'problems': self.problems}
+
+    def measure(self):
         """Every measured step, in order, each phase in a fresh root.
 
         A: compile cold (no lock when compile can write one offline; empty state) and warm,
@@ -481,40 +479,80 @@ class Runner:
         B: exec --install cold (empty store).   C: run cold (empty store).
         D: up cold (empty store), down, up warm, down.
         """
-        try:
-            root, app, env = self.fresh('a')
-            self.timed('compile', 'cold', app, env, ['compile'])
-            self.warm('compile', app, env, ['compile'])
-            self.warm('compile --locked', app, env, ['compile', '--locked'])
-            self.timed('install', 'cold', app, env, ['install'])
-            self.warm('install', app, env, ['install'])
-            self.warm('env', app, env, ['env'])
-            self.warm('exec', app, env, ['exec', '--', 'true'])
-            self.warm('run', app, env, ['run', 'hello'])
+        root, app, env = self.fresh('a')
+        self.timed('compile', 'cold', app, env, ['compile'])
+        self.warm('compile', app, env, ['compile'])
+        self.warm('compile --locked', app, env, ['compile', '--locked'])
+        self.timed('install', 'cold', app, env, ['install'])
+        self.warm('install', app, env, ['install'])
+        self.warm('env', app, env, ['env'])
+        self.warm('exec', app, env, ['exec', '--', 'true'])
+        self.warm('run', app, env, ['run', 'hello'])
+        self.cleanup(app, env)
+        for phase, label, args in (('b', 'exec', ['exec', '--install', '--', 'true']), ('c', 'run', ['run', 'hello'])):
+            root, app, env = self.fresh(phase)
+            self.invoke(app, env, ['compile'], 'setup')
+            self.timed(label, 'cold', app, env, args)
             self.cleanup(app, env)
-            for phase, label, args in (('b', 'exec', ['exec', '--install', '--', 'true']), ('c', 'run', ['run', 'hello'])):
-                root, app, env = self.fresh(phase)
-                self.invoke(app, env, ['compile'], 'setup')
-                self.timed(label, 'cold', app, env, args)
-                self.cleanup(app, env)
-            if self.scenario.has_services:
-                root, app, env = self.fresh('d')
-                self.invoke(app, env, ['compile'], 'setup')
-                self.timed('up', 'cold', app, env, ['up'])
-                self.timed('down', 'cold', app, env, ['down'])
-                self.warm('up', app, env, ['up'])
-                self.timed('down', 'warm', app, env, ['down'])
-                self.cleanup(app, env)
-            if self.pending:
-                self.problems.append(self.pending)
-        finally:
-            self.h.down_all()
-            writable_rmtree(self.base)
-        return {'steps': self.steps, 'invocations': self.invocations, 'problems': self.problems}
+        if self.scenario.has_services:
+            root, app, env = self.fresh('d')
+            self.invoke(app, env, ['compile'], 'setup')
+            self.timed('up', 'cold', app, env, ['up'])
+            self.timed('down', 'cold', app, env, ['down'])
+            self.warm('up', app, env, ['up'])
+            self.timed('down', 'warm', app, env, ['down'])
+            self.cleanup(app, env)
+        if self.pending:
+            self.problems.append(self.pending)
+
+
+class ExistingRunner(Runner):
+    """One pass of the existing arm over an AgentDX project: `install` is its setup, `exec` its
+    exec, `up` and `down` its own. Phase A times install cold and warm and exec warm; phase D,
+    for a project with services, up cold, down, up warm, down. It has no compile, env, task
+    runner or install-on-exec, so those rows stay empty for it."""
+
+    arm = 'existing'
+
+    def write_project(self, app):
+        project = self.scenario.fixture
+        existing_arm.prepare(project, arms.PROJECTS[project], arms.PINS, app)
+
+    def argv(self, app, args):
+        steps = existing_arm.commands(arms.PROJECTS[self.scenario.fixture], ['true'])
+        named = {'install': steps['setup'][0], 'up': (steps['up'] or [None])[0], 'down': steps['down'],
+                 'exec': steps['verify']}
+        return named[args[0]]
+
+    def outcome(self, record, code, stdout, stderr):
+        record['ok'] = code == 0
+        record['stack_ms'] = None
+        if not record['ok']:
+            record['error'] = {'code': f'exit {code}', 'message': None, 'stderr': stderr[-1500:]}
+
+    def measure(self):
+        root, app, env = self.fresh('a')
+        self.timed('install', 'cold', app, env, ['install'])
+        self.warm('install', app, env, ['install'])
+        self.warm('exec', app, env, ['exec'])
+        self.cleanup(app, env)
+        if self.scenario.has_services:
+            root, app, env = self.fresh('d')
+            self.invoke(app, env, ['install'], 'setup')
+            self.timed('up', 'cold', app, env, ['up'])
+            self.timed('down', 'cold', app, env, ['down'])
+            self.warm('up', app, env, ['up'])
+            self.timed('down', 'warm', app, env, ['down'])
+            self.cleanup(app, env)
+        if self.pending:
+            self.problems.append(self.pending)
+
+
+RUNNERS = {'stack': Runner, 'existing': ExistingRunner}
 
 
 def probe_redirect(harness):
-    """One untimed native install of a small artifact, which the loopback origin must see. A
+    """One untimed install of a small artifact, which the loopback origin must see. A
     binary that ignores STACK_TEST_ARTIFACT_ORIGIN (any release build) fails it; its attempt at
     the fixture's own URL goes to the proxy trap (or, with --network, to an `.invalid` name that
     never resolves) and is not counted against the run."""
@@ -522,7 +560,7 @@ def probe_redirect(harness):
     origin = Origin([artifact])
     trapped = len(harness.trap.requests) if harness.trap else 0
     try:
-        runner = Runner(harness, 'native', Scenario('redirect-probe', '', task('true'), artifacts=[artifact]), origin, 'probe')
+        runner = Runner(harness, Scenario('redirect-probe', '', task('true'), artifacts=[artifact]), origin, 'probe')
         try:
             root, app, env = runner.fresh('p')
             runner.invoke(app, env, ['compile'], 'probe')
@@ -563,8 +601,6 @@ def summarize(arm_result):
         if counted and index < len(counted):
             c = counted[index]
             row['processes'] = c['processes']['count'] if c['valid'] else None
-            if c['step'] == 'compile' and c['temp'] == 'warm' and c['valid']:
-                row['external_lock_in_warm_compile'] = c['processes']['external_lock']
         rows.append(row)
     return rows
 
@@ -572,35 +608,33 @@ def summarize(arm_result):
 def suspects(results):
     """Two known costs, made visible rather than fixed."""
     out = {}
-    large = results.get('artifact-large', {}).get('native', {})
+    large = results.get('artifact-large', {}).get('stack', {})
     rows = {(r['step'], r['temp']): r for r in summarize(large) or []}
     if rows:
         out['warm_verify'] = {
-            'what': 'native install and up verify every store entry on a warm run (hashing every file); exec, env and run only look it up',
-            'artifact-large native warm ms': {k: rows[(k, 'warm')]['wall_ms'] for k in ('install', 'up', 'exec', 'env', 'run')
-                                              if (k, 'warm') in rows and rows[(k, 'warm')]['wall_ms'] is not None},
+            'what': 'install and up verify every store entry on a warm run (hashing every file); exec, env and run only look it up',
+            'artifact-large warm ms': {k: rows[(k, 'warm')]['wall_ms'] for k in ('install', 'up', 'exec', 'env', 'run')
+                                       if (k, 'warm') in rows and rows[(k, 'warm')]['wall_ms'] is not None},
         }
     else:
-        out['warm_verify'] = {'what': 'not measured: artifact-large did not run natively', 'detail': large.get('reason', 'artifact-large was not selected')}
+        out['warm_verify'] = {'what': 'not measured: artifact-large did not run', 'detail': large.get('reason', 'artifact-large was not selected')}
     template = {}
     for name, arms_result in results.items():
-        for arm, result in arms_result.items():
-            for row in summarize(result) or []:
-                if row['step'] == 'install' and row['temp'] == 'cold':
-                    reported = (row.get('install') or {}).get('postgres_template')
-                    template[f'{name}/{arm}'] = {'reported': reported is not None or 'postgres_template' in (row.get('steps') or []),
-                                                 'detail': reported}
+        for row in summarize(arms_result.get('stack', {})) or []:
+            if row['step'] == 'install' and row['temp'] == 'cold':
+                reported = (row.get('install') or {}).get('postgres_template')
+                template[name] = {'reported': reported is not None or 'postgres_template' in (row.get('steps') or []),
+                                  'detail': reported}
     out['postgres_template'] = {
-        'what': 'whether a cold `stack install` reports install.detail.postgres_template (the default runtime prewarms the template; native install does not)',
-        'by scenario/arm': template,
-        'note': "native compile refuses the postgres preset today, so no native run can show it yet; bench-ledger (with --network) shows the default arm's",
+        'what': 'whether a cold `stack install` reports install.detail.postgres_template (the postgres template prepared at install)',
+        'by scenario': template,
+        'note': 'only bench-ledger (with --network) has a postgres preset',
     }
     return out
 
 
 PROCS_NOTE = ('procs: programs started through PATH, by distinct PID, from a separate untimed pass run after all timing. '
-              "In that pass the external tool is a shell-script shim, which the default runtime will not cache as its provider, "
-              "so the default arm's counts describe slightly different behaviour.")
+              'The existing arm has no compile, env or task runner and no install-on-exec, so those rows are empty for it.')
 
 
 def table(results):
@@ -633,17 +667,6 @@ def table(results):
     return '\n'.join(lines) + '\n'
 
 
-def external_tool(env):
-    path = shutil.which(EXTERNAL_TOOL, path=env.get('PATH'))
-    version = None
-    if path:
-        try:
-            version = subprocess.run([path, '--version'], env=env, capture_output=True, text=True, timeout=60).stdout.strip() or None
-        except (OSError, subprocess.SubprocessError):
-            pass
-    return {'name': EXTERNAL_TOOL, 'path': path, 'version': version}
-
-
 def raise_on_signal(signum, frame):
     raise SystemExit(128 + signum)
 
@@ -657,7 +680,6 @@ def main(argv=None):
     parser.add_argument('--repeat', type=int, default=1, help='timed iterations per arm and scenario; arm order alternates (median reported)')
     parser.add_argument('--count-processes', action='store_true', help='one extra untimed pass, after all timing, counting programs started through PATH')
     parser.add_argument('--network', action='store_true', help='also run scenarios that download real releases (not run by default)')
-    parser.add_argument('--settle', type=float, default=DEFAULT_SETTLE, help='seconds to wait, untimed, before a warm step after a compile or install')
     parser.add_argument('--large-files', type=int, default=LARGE_FILES)
     parser.add_argument('--large-mb', type=int, default=LARGE_MB)
     args = parser.parse_args(argv)
@@ -670,14 +692,14 @@ def main(argv=None):
     if args.scenario and len(chosen) != len(set(args.scenario)):
         parser.error(f'unknown scenario in {args.scenario}')
     selected = [arm for arm in ARMS if not args.arm or arm in args.arm]
-    harness = Harness(binary, out / 'work', args.network, args.settle)
+    harness = Harness(binary, out / 'work', args.network)
     previous = {sig: signal.signal(sig, raise_on_signal) for sig in (signal.SIGTERM, signal.SIGHUP)}
     origins, results, order, probe = {}, {}, {}, None
     try:
         version = subprocess.run([str(binary), '--version'], capture_output=True, text=True, timeout=60).stdout.strip()
         tool_env = arms.isolated_env(out / 'work' / 'tool-version') | (harness.trap.env() if harness.trap else {})
-        tool = external_tool(tool_env)
-        if 'native' in selected and any(s.artifacts and s.skip_reason('native', args.network) is None for s in chosen):
+        tool = existing_arm.tool_info(tool_env)
+        if 'stack' in selected and any(s.artifacts and s.skip_reason('stack', args.network) is None for s in chosen):
             print('probing the loopback redirect ...', file=sys.stderr, flush=True)
             probe = probe_redirect(harness)
         for scenario in chosen:
@@ -687,6 +709,8 @@ def main(argv=None):
                 reason = scenario.skip_reason(arm, args.network)
                 if arm not in selected:
                     reason = 'not selected (--arm)'
+                elif reason is None and arm == 'existing' and not tool['path']:
+                    reason = f"the existing arm's program ({tool['name']}) is not on PATH"
                 elif reason is None and scenario.artifacts and probe and not probe['honoured']:
                     reason = ('the binary did not fetch from the loopback origin in the redirect probe; only debug builds read '
                               'STACK_TEST_ARTIFACT_ORIGIN, and without it the artifact URLs are not loopback')
@@ -700,7 +724,7 @@ def main(argv=None):
                 order[scenario.name].append(arms_now)
                 for arm in arms_now:
                     print(f'{scenario.name} / {arm} / iteration {i + 1} ...', file=sys.stderr, flush=True)
-                    results[scenario.name][arm]['iterations'].append(Runner(harness, arm, scenario, origin, f'it{i}').phases())
+                    results[scenario.name][arm]['iterations'].append(RUNNERS[arm](harness, scenario, origin, f'it{i}').phases())
         if args.count_processes:
             shim_dir, log = out / 'work' / 'shims', out / 'work' / 'shims.log'
             make_shims(shim_dir, log, os.environ.get('PATH', ''))
@@ -708,8 +732,8 @@ def main(argv=None):
                 for arm in ARMS:
                     if results[scenario.name][arm]['status'] == 'ran':
                         print(f'{scenario.name} / {arm} / counting ...', file=sys.stderr, flush=True)
-                        results[scenario.name][arm]['counted'] = Runner(harness, arm, scenario, origins[scenario.name], 'count',
-                                                                        shims=(shim_dir, log)).phases()
+                        results[scenario.name][arm]['counted'] = RUNNERS[arm](harness, scenario, origins[scenario.name], 'count',
+                                                                              shims=(shim_dir, log)).phases()
     finally:
         harness.down_all()
         for origin in origins.values():
@@ -723,9 +747,9 @@ def main(argv=None):
     report = {
         'schema': SCHEMA,
         'stack': {'path': str(binary), 'sha256': hashlib.sha256(binary.read_bytes()).hexdigest(), 'version': version},
-        'external_tool': tool,
+        'existing_tool': tool,
         'host': {'platform': host()[0], 'python': platform.python_version(), 'cpus': os.cpu_count()},
-        'options': {'repeat': args.repeat, 'count_processes': args.count_processes, 'network': args.network, 'settle_s': args.settle,
+        'options': {'repeat': args.repeat, 'count_processes': args.count_processes, 'network': args.network,
                     'large_files': args.large_files, 'large_mb': args.large_mb},
         'note': 'wall-clock times from one host; illustrative unless the host was otherwise idle',
         'scenarios': {s.name: s.summary for s in chosen},

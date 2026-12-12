@@ -16,12 +16,9 @@ binary,_=released_binary(base)
 rows=[]
 with tempfile.TemporaryDirectory(prefix='scontract-',dir='/tmp') as work:
     w=Path(work)
-    env={k:v for k,v in os.environ.items() if not k.startswith(('MISE_','__MISE','PITCHFORK_','STACK_'))}
+    env={k:v for k,v in os.environ.items() if not k.startswith('STACK_')}
     env.update(PATH=str(host_tools(base))+os.pathsep+os.environ['PATH'],HOME=str(w/'home'),
-               STACK_CACHE_DIR=str(w/'cache'),STACK_STATE_DIR=str(w/'state'))
-    # STACK_DATA_DIR is set here with the native runtime (post-cutover), not before: on Stack 0.1.x,
-    # $STACK_DATA_DIR/bin holds the managed mise and its mise.first marker, so setting it would
-    # change which mise Stack runs.
+               STACK_CACHE_DIR=str(w/'cache'),STACK_STATE_DIR=str(w/'state'),STACK_DATA_DIR=str(w/'data'))
     (w/'home').mkdir()
     def check(name,args,code):
         p=subprocess.run([str(binary),'-C',str(w),'--json']+args,env=env,capture_output=True,text=True,timeout=90)

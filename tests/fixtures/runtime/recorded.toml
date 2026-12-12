@@ -12,7 +12,7 @@
 "https://github.com/astral-sh/uv/releases/download/0.12.23/sha256.sum" = "uv/0.12.23/sha256.sum"
 "https://github.com/astral-sh/uv/releases/download/0.13.13/sha256.sum" = "uv/0.13.13/sha256.sum"
 "https://github.com/authzed/spicedb/releases/download/v1.57.1/checksums.txt" = "spicedb/v1.57.1/checksums.txt"
-"https://github.com/jdx/fnox/releases/download/v1.39.0/packslip.sigstore.json" = "fnox/v1.39.0/packslip.sigstore.json"
+"https://github.com/jdx/fnox/releases/download/v1.39.0/packslip.sigstore.json" = "fnox/v1.39.0/release-attestation.sigstore.json"
 "https://github.com/jqlang/jq/releases/download/jq-1.8.2/sha256sum.txt" = "jq/jq-1.8.2/sha256sum.txt"
 "https://github.com/nats-io/nats-server.git/info/refs?service=git-upload-pack" = "nats-server/info-refs.txt"
 "https://github.com/nats-io/nats-server/releases/download/v2.15.3/SHA256SUMS" = "nats-server/v2.15.3/SHA256SUMS"

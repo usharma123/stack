@@ -1,10 +1,14 @@
-//! Tool requests: a version and the provider options stack allows for that tool.
+//! Tool requests: a version, and the options 0.1.x accepted for some tools.
 //!
-//! `tools.<name>` is a version request (`"1.93"`) or a table with `version` and options from a
-//! typed allowlist (`{ version = "1.93", mr_boxington = true }`). Both forms canonicalise to one
-//! [`ToolSpec`], so `"1.93"` and `{ version = "1.93" }` are the same value for composition,
-//! locking and rendering. The allowlist keeps stack's configuration contract from absorbing
-//! every installation and trust setting the provider has; extending it is a code change.
+//! `tools.<name>` is a version request (`"1.93"`) or a table with `version` (and, on Stack's
+//! own runtime, a verified artifact's keys: [`take_artifact`]). Both forms canonicalise to one
+//! [`ToolSpec`], so `"1.93"` and `{ version = "1.93" }` are the same value for composition and
+//! locking.
+//!
+//! The options of 0.1.x ([`ALLOWED`]: a Cargo build-cache wrapper switch for Rust and four
+//! signer settings) are still parsed and checked as they were, so a stack that sets one is
+//! refused by name with the reason it would have been, and otherwise by [`check_native`],
+//! which supports none.
 
 use crate::error::{Result, StackError};
 use serde::{Deserialize, Serialize, Serializer};
@@ -16,15 +20,6 @@ use std::collections::BTreeMap;
 pub enum OptionValue {
     Bool(bool),
     String(String),
-}
-
-impl OptionValue {
-    pub fn to_toml(&self) -> toml::Value {
-        match self {
-            Self::Bool(b) => toml::Value::Boolean(*b),
-            Self::String(s) => toml::Value::String(s.clone()),
-        }
-    }
 }
 
 /// Options in a canonical (sorted) order, so equal requests compare and serialise equal.
@@ -120,40 +115,17 @@ impl ToolSpec {
         Ok(Self { version, options })
     }
 
-    /// The provider config value: the version alone, or an inline table with the options.
-    pub fn to_toml(&self) -> toml::Value {
-        if self.options.is_empty() {
-            return toml::Value::String(self.version.clone());
-        }
-        let mut table = toml::Table::new();
-        table.insert("version".into(), toml::Value::String(self.version.clone()));
-        for (key, value) in &self.options {
-            table.insert(key.clone(), value.to_toml());
-        }
-        toml::Value::Table(table)
-    }
-
-    /// Packslip trust options on a registry name: valid only if mise's registry installs the
-    /// tool through packslip, which compile asks mise before resolving.
-    pub fn needs_packslip_backend(&self, name: &str) -> bool {
-        is_registry_name(name) && self.has_packslip_options()
-    }
-
-    pub fn has_packslip_options(&self) -> bool {
-        self.options.keys().any(|k| PACKSLIP_OPTIONS.contains(&k.as_str()))
-    }
-
-    /// `mr_boxington = true`: mise publishes a Cargo wrapper that builds through Mr Boxington.
-    pub fn mr_boxington(&self) -> bool {
-        self.options.get(MR_BOXINGTON) == Some(&OptionValue::Bool(true))
+    /// Whether the request turns the Cargo build-cache wrapper on ([`CACHE_WRAPPER_OPTION`]).
+    pub fn wraps_cargo(&self) -> bool {
+        self.options.get(CACHE_WRAPPER_OPTION) == Some(&OptionValue::Bool(true))
     }
 }
 
-pub const MR_BOXINGTON: &str = "mr_boxington";
+/// The 0.1.x option that built Rust through Mr Boxington's Cargo wrapper.
+pub const CACHE_WRAPPER_OPTION: &str = "mr_boxington";
 
-/// mise renders tool versions and option strings as templates whenever it loads a config,
-/// `exec()` included, so a value with template syntax would run commands wherever stack asks
-/// mise about the tool (resolution, discovery), not only where the project's config is used.
+/// Template syntax is refused in versions and option strings: 0.1.x rendered them as templates
+/// (`exec()` included), so a stack that relied on it is told rather than read literally.
 const TEMPLATE: &str = "must not contain template syntax (`{{`, `{%` or `{#`)";
 
 /// Requests that name something other than a release (`system`, `path:`, `ref:`), so no
@@ -163,7 +135,7 @@ pub fn unversioned(request: &str) -> bool {
     r == "system" || ["path:", "ref:"].iter().any(|p| r.starts_with(p))
 }
 
-/// Text mise would render as a template.
+/// Text with template syntax (`{{`, `{%` or `{#`).
 pub fn templated(value: &str) -> bool {
     ["{{", "{%", "{#"].iter().any(|t| value.contains(t))
 }
@@ -194,44 +166,44 @@ struct Allowed {
     check: fn(&str) -> Option<&'static str>,
 }
 
-/// The v1 allowlist. Extending it is a code change with a test, documented in commands.md.
+/// The 0.1.x options, each checked as 0.1.x checked it so that a stack setting one is refused
+/// with the same reason; [`check_native`] refuses any that passes.
 const ALLOWED: &[Allowed] = &[
-    Allowed { key: MR_BOXINGTON, kind: Kind::Bool, eligible: is_rust, applies_to: "applies only to `rust`", check: |_| None },
-    Allowed { key: "pubkey", kind: Kind::String, eligible: may_be_packslip, applies_to: PACKSLIP_ONLY, check: minisign_key },
-    Allowed { key: "identity", kind: Kind::String, eligible: may_be_packslip, applies_to: PACKSLIP_ONLY, check: nonempty },
-    Allowed { key: "identity_prefix", kind: Kind::String, eligible: may_be_packslip, applies_to: PACKSLIP_ONLY, check: nonempty },
-    Allowed { key: "issuer", kind: Kind::String, eligible: may_be_packslip, applies_to: PACKSLIP_ONLY, check: nonempty },
+    Allowed { key: CACHE_WRAPPER_OPTION, kind: Kind::Bool, eligible: is_rust, applies_to: "applies only to `rust`", check: |_| None },
+    Allowed { key: "pubkey", kind: Kind::String, eligible: may_use_signer_backend, applies_to: SIGNER_ONLY, check: minisign_key },
+    Allowed { key: "identity", kind: Kind::String, eligible: may_use_signer_backend, applies_to: SIGNER_ONLY, check: nonempty },
+    Allowed { key: "identity_prefix", kind: Kind::String, eligible: may_use_signer_backend, applies_to: SIGNER_ONLY, check: nonempty },
+    Allowed { key: "issuer", kind: Kind::String, eligible: may_use_signer_backend, applies_to: SIGNER_ONLY, check: nonempty },
 ];
 
-const PACKSLIP_ONLY: &str = "applies only to tools installed through mise's packslip backend (`packslip:<host>/<owner>/<repo>`, or a registry name whose backend is packslip)";
+/// Completes "option `<key>` ..." for a signer option on a tool 0.1.x could not have installed
+/// through its signed-release backend.
+const SIGNER_ONLY: &str = "applies only to tools installed through mise's packslip backend (`packslip:<host>/<owner>/<repo>`, or a registry name whose backend is packslip)";
 
-/// The Rust toolchain as mise names it.
-pub fn is_rust(name: &str) -> bool {
+/// The Rust toolchain, by its plain or `core:` name.
+fn is_rust(name: &str) -> bool {
     matches!(name, "rust" | "core:rust")
 }
 
-/// A tool named with mise's packslip backend (`packslip:<host>/<owner>/<repo>`).
-pub fn is_packslip(name: &str) -> bool {
+/// A tool named with 0.1.x's signed-release backend (`<backend>:<host>/<owner>/<repo>`).
+fn names_signer_backend(name: &str) -> bool {
     name.strip_prefix("packslip:").is_some_and(|rest| !rest.is_empty())
 }
 
-/// A registry short name (`fnox`): mise's registry decides its backend.
-pub fn is_registry_name(name: &str) -> bool {
+/// A registry short name (`fnox`), with no backend prefix.
+fn is_registry_name(name: &str) -> bool {
     !name.is_empty() && !name.contains(':')
 }
 
-/// Packslip trust options may apply: the name says packslip, or it is a registry name whose
-/// backend only mise can tell (see [`ToolSpec::needs_packslip_backend`]).
-fn may_be_packslip(name: &str) -> bool {
-    is_packslip(name) || is_registry_name(name)
+/// The signer options may apply: the name says the signed-release backend, or it is a
+/// registry name that 0.1.x could have installed through it.
+fn may_use_signer_backend(name: &str) -> bool {
+    names_signer_backend(name) || is_registry_name(name)
 }
 
-/// The packslip signer policy options in the allowlist.
-pub const PACKSLIP_OPTIONS: &[&str] = &["pubkey", "identity", "identity_prefix", "issuer"];
-
-/// Mr Boxington itself (`mbx`, `mr-boxington`, or a backend-qualified `.../mr-boxington`),
-/// which mise requires among the active tools for `mr_boxington` to take effect.
-pub fn is_mr_boxington(name: &str) -> bool {
+/// Mr Boxington itself (`mbx`, or its full name, plain or backend-qualified), which
+/// [`CACHE_WRAPPER_OPTION`] needed among the tools.
+pub fn is_cache_wrapper(name: &str) -> bool {
     matches!(name.rsplit([':', '/']).next(), Some("mbx" | "mr-boxington"))
 }
 
@@ -240,8 +212,8 @@ fn nonempty(value: &str) -> Option<&'static str> {
 }
 
 /// A minisign public key line: base64 of the `Ed` algorithm tag, an 8-byte key id and a 32-byte
-/// key (42 bytes, 56 characters, so always starting `RW`). mise also accepts a path to a `.pub`
-/// file, but a path resolved against an unspecified directory does not pin the key's contents.
+/// key (42 bytes, 56 characters, so always starting `RW`). A path to a `.pub` file was never
+/// accepted: resolved against an unspecified directory, it does not pin the key's contents.
 fn minisign_key(value: &str) -> Option<&'static str> {
     let base64 = |b: u8| b.is_ascii_alphanumeric() || b == b'+' || b == b'/';
     let ok = value.len() == 56 && value.starts_with("RW") && value.bytes().all(base64);
@@ -258,7 +230,7 @@ pub fn accepted(name: &str) -> String {
     if options.is_empty() {
         format!("tools.{name} accepts a version string or {{ version = \"...\" }}; no options are supported for this tool")
     } else {
-        let note = if is_registry_name(name) && may_be_packslip(name) {
+        let note = if is_registry_name(name) {
             "; the packslip options only where mise's registry installs it through packslip"
         } else {
             ""
@@ -270,8 +242,7 @@ pub fn accepted(name: &str) -> String {
 // ---- the native runtime ----
 
 /// The keys of a generic verified artifact, `tools.<name> = { version, github | url, asset,
-/// strip, bin }`. Only the native runtime reads them ([`take_artifact`]); on the default path
-/// they stay unsupported options.
+/// strip, bin }`, taken out of the request by [`take_artifact`] before [`ToolSpec::parse`].
 pub(crate) const ARTIFACT_KEYS: [&str; 5] = ["github", "url", "asset", "strip", "bin"];
 
 /// Removes the generic artifact keys from `tools.<name>` as written in `origin` and returns
@@ -320,14 +291,13 @@ pub(crate) fn take_artifact(name: &str, value: &mut toml::Value, origin: &str) -
     Ok(Some(spec))
 }
 
-/// Version selectors the default path understood and Stack's own runtime does not.
+/// Version selectors 0.1.x understood and Stack's own runtime does not.
 const RETIRED_SELECTORS: [&str; 2] = ["ref:", "prefix:"];
 
 /// Whether the native runtime can honour the composed request `tools.<name>` (defined by
 /// `origin`), `artifact` saying whether it declares a verified artifact:
 /// - a backend-qualified name (`npm:`, `aqua:`, `core:`, ...) is `tool_unsupported`;
-/// - a retired selector (`ref:`, `prefix:`, `sub-<n>:`) or any option the default path's
-///   allowlist accepts is `invalid_tool`;
+/// - a retired selector (`ref:`, `prefix:`, `sub-<n>:`) or any 0.1.x option is `invalid_tool`;
 /// - `system` and `path:<dir>` are accepted for any name;
 /// - otherwise the tool is a catalog recipe or a verified artifact, else `tool_unsupported`.
 pub(crate) fn check_native(name: &str, spec: &ToolSpec, origin: &str, artifact: bool) -> Result<()> {
@@ -392,34 +362,24 @@ mod tests {
         assert_eq!(a, b);
         assert_eq!(serde_json::to_value(&a).unwrap(), serde_json::to_value(&b).unwrap());
         assert_eq!(serde_json::to_value(&a).unwrap(), serde_json::json!("1.7"));
-        assert_eq!(a.to_toml(), toml::Value::String("1.7".into()));
     }
 
     #[test]
-    fn rust_accepts_mr_boxington_as_a_boolean() {
+    fn options_of_0_1_still_parse_so_that_they_are_refused_by_name() {
         let spec = parse("rust", "{ version = \"1.93\", mr_boxington = true }").unwrap();
-        assert!(spec.mr_boxington());
-        assert_eq!(serde_json::to_value(&spec).unwrap(), serde_json::json!({ "version": "1.93", "mr_boxington": true }));
-        assert_eq!(spec.at("1.93.1").to_toml().to_string(), "{ version = \"1.93.1\", mr_boxington = true }");
-        assert!(!parse("core:rust", "{ version = \"1.93\", mr_boxington = false }").unwrap().mr_boxington());
-    }
-
-    #[test]
-    fn packslip_tools_accept_trust_options() {
+        assert!(spec.wraps_cargo());
+        assert!(!parse("core:rust", "{ version = \"1.93\", mr_boxington = false }").unwrap().wraps_cargo());
         let spec = parse(
             "packslip:example.com/acme/tool",
             &format!("{{ version = \"1\", pubkey = \"{KEY}\", identity = \"a\", identity_prefix = \"b\", issuer = \"c\" }}"),
         )
         .unwrap();
-        assert_eq!(spec.options.len(), 4);
         // Canonical order is sorted, whatever order the table used.
         let keys: Vec<&str> = spec.options.keys().map(String::as_str).collect();
         assert_eq!(keys, ["identity", "identity_prefix", "issuer", "pubkey"]);
-        assert!(!spec.needs_packslip_backend("packslip:example.com/acme/tool"));
-        // A registry name is accepted here; compile asks mise which backend it has.
+        // A registry name may set them too; a table with options serialises as one.
         let fnox = parse("fnox", "{ version = \"1.39.0\", identity = \"https://ci/x\" }").unwrap();
-        assert!(fnox.needs_packslip_backend("fnox"));
-        assert!(!parse("fnox", "\"1.39.0\"").unwrap().needs_packslip_backend("fnox"));
+        assert_eq!(serde_json::to_value(&fnox).unwrap(), serde_json::json!({ "version": "1.39.0", "identity": "https://ci/x" }));
     }
 
     #[test]
@@ -478,12 +438,12 @@ mod tests {
     }
 
     #[test]
-    fn mr_boxington_is_recognised_by_any_name_mise_uses() {
+    fn the_cache_wrapper_is_recognised_by_any_of_its_names() {
         for name in ["mbx", "mr-boxington", "packslip:github.com/jdx/mr-boxington", "github:jdx/mr-boxington", "aqua:jdx/mbx"] {
-            assert!(is_mr_boxington(name), "{name}");
+            assert!(is_cache_wrapper(name), "{name}");
         }
         for name in ["rust", "mbx-extra", "cargo:mbxd"] {
-            assert!(!is_mr_boxington(name), "{name}");
+            assert!(!is_cache_wrapper(name), "{name}");
         }
     }
 
@@ -502,7 +462,7 @@ mod tests {
         // Nothing to take from a plain request.
         assert_eq!(take_artifact("jq", &mut value("\"1.8\""), "project").unwrap(), None);
         assert_eq!(take_artifact("jq", &mut value("{ version = \"1.8\" }"), "project").unwrap(), None);
-        // On the default path the same keys are unsupported options, as before.
+        // Left in the request, the same keys are unsupported options.
         let e = ToolSpec::parse("mailpit", &value("{ version = \"1\", github = \"a/b\" }"), "project").unwrap_err();
         assert!(e.message.contains("option `github` is not supported"), "{}", e.message);
         for (text, why) in [

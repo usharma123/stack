@@ -35,7 +35,7 @@ from arms import HERE, TASKS, digest
 LOCK = Path('/tmp/stack-agentdx-bench.lock')
 DEFAULT_LOCALE = {'LANG': 'en_US.UTF-8'}
 INTERVENTION_KINDS = {'clarification', 'hint', 'command_fix', 'environment_repair', 'code_change', 'other'}
-COMMAND_STEM = re.compile(r'(?:agent|(?:agent|final|grade(?:-control)?)-cleanup-(?:down|supervisor-stop)'
+COMMAND_STEM = re.compile(r'(?:agent|(?:agent|final|grade(?:-control)?)-cleanup-down'
                           r'|grade(?:-control)?-(?:setup\d*|up\d*|smoke_exec|smoke_task_loop|verify))'
                           r'(?:-attempt-[1-9]\d*)?')
 
@@ -253,12 +253,6 @@ def teardown(arm, workspace, root, env, binary, out, label, seen=None):
         confirmed = ((last_json(stdout_of(down, out)) or {}).get('data') or {}).get('confirmed')
         result['down_confirmed'] = confirmed
         down_ok = down_ok and confirmed is True
-        # Only Stack 0.1.x leaves a supervisor to stop; its exit code is recorded, never gating.
-        if arms.pitchfork_state(root):
-            stop = invoke([str(binary), 'exec', '--', 'pitchfork', 'supervisor', 'stop'], workspace, env, 60, out / f'{label}-supervisor-stop')
-            result['steps']['supervisor_stop'] = stop['exit_code']
-            if uncertain_command(stop):
-                result['command_cleanup'][stop['receipt']] = stop['stopped']
     deadline = time.monotonic() + 15
     left = arms.residue(arm, workspace, root, tracked)
     while time.monotonic() < deadline and any(left.values()):
@@ -316,7 +310,6 @@ def grade(task_id, arm, binary, out, label, submission, cache, locale, startup_c
     try:
         workspace = arms.prepare(task_id, arm, root, binary, env)
         if arm == 'stack':
-            result['lock_backends'] = arms.lock_backends(workspace)
             sources = arms.lock_sources(workspace)
             if sources:
                 result['lock_sources'] = sources
@@ -949,10 +942,10 @@ def grading_commands(graded, directory, prefix, hashes, problems):
 
 
 def cleanup_commands(cleanup, directory, prefix, hashes, problems):
-    """Require the down receipt, and supervisor stop if that step was recorded."""
+    """Require the down receipt."""
     if not cleanup_schema(cleanup):
         return
-    if set(cleanup['steps']) - {'down', 'supervisor_stop'}:
+    if set(cleanup['steps']) - {'down'}:
         problems.append(f'{prefix} unknown cleanup step')
     stems = []
     for role, code in cleanup['steps'].items():
@@ -1116,8 +1109,7 @@ def derive(result, trial, plan, plan_path, directory):
     if left is not None:
         if left != result.get('left_running_at_agent_exit'):
             problems.append('summary left_running contradicts left-at-agent-exit.json')
-        split = arms.left_services(left) if isinstance(left, dict) else {'services': True, 'supervisor_processes': []}
-        facts.update(left_running=split['services'], supervisor_left=bool(split['supervisor_processes']))
+        facts.update(left_running=arms.left_services(left) if isinstance(left, dict) else True)
     agent_cleanup = receipt(directory, 'agent-cleanup.json', hashes, problems, cleanup_schema)
     cleanup_commands(agent_cleanup, directory, 'agent-cleanup', hashes, problems)
     final_required = 'final-cleanup.json' in hashes or 'final_cleanup' in result or (agent_cleanup is not None and not clean(agent_cleanup))
@@ -1233,7 +1225,7 @@ def report(args):
             if result.get('valid') is not True and not row['problems']:
                 row['problems'].append('trial marked itself invalid')
             row.update({key: facts.get(key) for key in ['outcome', 'agent_seconds', 'agent_exit', 'timed_out', 'startup_seconds',
-                                                         'left_running', 'supervisor_left', 'arm_teardown_clean']})
+                                                         'left_running', 'arm_teardown_clean']})
             row['verified_task'] = facts.get('verified_task') is True and not row['problems']
             review_path = directory / 'review.json'
             review = None
@@ -1266,7 +1258,6 @@ def report(args):
                        'verified_task': sum(row['verified_task'] for row in subset),
                        'startup_failed': sum(row.get('outcome') == 'startup_failed' and row['status'] in scored for row in subset),
                        'left_services_running': sum(bool(row.get('left_running')) for row in subset),
-                       'supervisor_left_running': sum(bool(row.get('supervisor_left')) for row in subset),
                        **{status: sum(row['status'] == status for row in subset)
                           for status in ['passed', 'failed', 'timed_out', 'invalid', 'unreviewed', 'review_invalid', 'not_run']}}
     pairs = []

@@ -2,8 +2,8 @@
 
 Stack is removing mise and Pitchfork (issue #69). The last PR of that series has to show they are
 gone. This gate is that check. It looks at one commit's paths and text and accounts for every
-occurrence of a mise, Pitchfork or provider name. For now it only reports; the cutover PR
-switches CI to `--enforce`.
+occurrence of a mise, Pitchfork or provider name. CI's lint job runs it with `--enforce` on every
+pull request.
 
 ```sh
 verification/no-mise/gate.sh              # report on HEAD: counts by top-level area, exit 0

@@ -1,6 +1,6 @@
 ---- MODULE BundleIntegrity ----
-\* What a compile accepts from a bundle, and what it sends a registry (src/project.rs:
-\* compile_checked, check_committed_artifacts; src/source.rs: fetch_git, fetch_oci, fetch_path;
+\* What a compile accepts from a bundle, and what it sends a registry (src/runtime/compile.rs:
+\* compile_checked, check_locked, check_required; src/source.rs: fetch_git, fetch_oci, fetch_path;
 \* src/hash.rs: hash_keeping, list_files, excluded, first_excluded; src/manifest.rs:
 \* parse_bundle; src/compose.rs: bin_dir, LoadedBundle::new, compose; src/oci.rs: Client::send,
 \* authenticate_with, CredentialEnv::grant, trusted_realm, resolve, pull, verify_cached, layer,
@@ -66,12 +66,12 @@ VARIABLES
     badNamed,           \* history: a value not checked to be a digest named a path or request
     lockedDrift,        \* history: a locked compile accepted pins other than the lock it read
     pinMoved,           \* history: a compile other than --update moved a locked pin
-    unlistedRan,        \* history: a locked operation on an unlisted host fetched or reached mise
-    uncovered,          \* history: under required, a locked operation reached mise, or a compile
+    unlistedRan,        \* history: a locked operation on an unlisted host fetched or reached the store
+    uncovered,          \* history: under required, a locked operation reached the store, or a compile
                         \*          wrote, with a pin unchecked
     credsTo,            \* history: origins the operator's credentials were sent to
     authCross,          \* history: an Authorization header went to an origin it was not for
-    requiredRan         \* witness: under required, a locked operation went ahead to mise
+    requiredRan         \* witness: under required, a locked operation went ahead to the store
 
 vars == <<transport, excl, cred, policy, shape, binNow, upstream, localVer, lock, cache, c, talk,
           accepted, compiles, events, manifestUnhashed, unhashedAccepted, binOutside, notDigest,
@@ -304,10 +304,10 @@ Load ==
     /\ UNCHANGED <<static, world, accepted, compiles, events, flags>>
 
 \* compose (bin_dir again), then: locked, the pins must be the lock's it read (lock_outdated) and,
-\* under required, every pin checked (check_committed_artifacts) before the preflight or the
-\* command reaches mise; compile and --update, under required, unchecked pins fail before
-\* anything is written (unlocked_error), else stack.lock is written. (NoSamePins, a design guard:
-\* locked mode skips same_pins. RefuseRequired, an over-refusal: every locked operation under
+\* under required, every pin checked (check_locked) before the preflight or the
+\* command reaches the store; compile and --update, under required, unchecked pins fail before
+\* anything is written (check_required: artifact_unlocked), else stack.lock is written. (NoSamePins, a design guard:
+\* locked mode skips check_locked's pin comparison. RefuseRequired, an over-refusal: every locked operation under
 \* required is refused, which keeps every safety invariant and loses only the witness.)
 Finish ==
     /\ c.step = "compose"
@@ -412,10 +412,10 @@ LockedAcceptsTheLock == ~lockedDrift
 PinsMoveOnlyByUpdate == ~pinMoved
 
 \* Under required, a locked operation on a machine [lock] platforms does not list fetches nothing
-\* and never reaches mise.
+\* and never reaches the store.
 UnlistedHostRefusedFirst == ~unlistedRan
 
-\* Under required, mise is reached by a locked operation, and stack.lock written by a compile,
+\* Under required, the store is reached by a locked operation, and stack.lock written by a compile,
 \* only with every pin checked.
 RequiredMeansCovered == ~uncovered
 
@@ -427,7 +427,7 @@ CredentialsOnlyWhereBound == credsTo \subseteq (IF cred = "bound" THEN {"R", "A"
 AuthOnlyToItsOrigin == ~authCross
 
 \* Witness (WITNESS configs), not a promise: under required, some locked operation goes ahead to
-\* mise. WITNESS-RequiredLockedRuns must violate it, so a model that refused every locked
+\* the store. WITNESS-RequiredLockedRuns must violate it, so a model that refused every locked
 \* operation under required, keeping RequiredMeansCovered and UnlistedHostRefusedFirst vacuously,
 \* fails the check; WITNESS-RefuseRequired shows that such a model would pass it.
 RequiredLockedNeverRuns == ~requiredRan

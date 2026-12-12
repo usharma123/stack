@@ -1,9 +1,9 @@
 #![cfg(unix)]
 //! Template syntax in a service version is never evaluated.
 //!
-//! mise rendered `[tools]` versions as templates (`exec()` included) whenever it loaded a
-//! config, so a preset service's version with template syntax would have run its command as
-//! soon as Stack 0.1 resolved, locked or discovered the release. These tests drive the stack
+//! The provider Stack 0.1 ran rendered `[tools]` versions as templates (`exec()` included)
+//! whenever it loaded a config, so a preset service's version with template syntax would have run
+//! its command as soon as Stack 0.1 resolved, locked or discovered the release. These tests drive the stack
 //! binary in a native sandbox, where the failing sentinels show no provider ran: a templated
 //! version is refused before anything is written, and a templated pin in an edited lock is
 //! refused by every command. The payload would touch `SENTINEL-RAN` if anything evaluated it.
@@ -138,11 +138,11 @@ fn files(dir: &Path) -> BTreeMap<PathBuf, String> {
 const DELIMITERS: [&str; 3] = ["{{", "{%", "{#"];
 
 both_runtimes! {
-    templated_service_versions_are_refused_before_mise_runs_or_anything_is_written,
-    templated_pins_in_an_edited_lock_never_reach_mise,
+    templated_service_versions_are_refused_before_anything_runs_or_is_written,
+    templated_pins_in_an_edited_lock_are_never_evaluated,
 }
 
-fn templated_service_versions_are_refused_before_mise_runs_or_anything_is_written(runtime: Runtime) {
+fn templated_service_versions_are_refused_before_anything_runs_or_is_written(runtime: Runtime) {
     for (origin, project, bundle) in DECLARATIONS {
         for open in DELIMITERS {
             // Locked commands need a stack.lock, so the project first compiles at a literal
@@ -169,7 +169,7 @@ fn templated_service_versions_are_refused_before_mise_runs_or_anything_is_writte
                     assert_eq!(v["error"]["code"], "invalid_service", "{context}: {v}");
                     assert!(message.starts_with(&format!("service 'db' in {origin}: `version` must not contain template syntax")), "{context}: {message}");
                 }
-                assert_eq!(f.provider_calls(), "", "{context}: mise ran");
+                assert_eq!(f.provider_calls(), "", "{context}: a retired program ran");
                 assert_eq!(f.outputs(), before, "{context}: project files changed");
                 assert!(files(&f.path("cache")).is_empty(), "{context}: {:?}", files(&f.path("cache")));
                 f.assert_never_evaluated(&context);
@@ -179,8 +179,8 @@ fn templated_service_versions_are_refused_before_mise_runs_or_anything_is_writte
 }
 
 /// A stack.lock edited by hand is the other way a templated version could arrive: the
-/// manifest is literal and the pin is not. No command passes it to mise.
-fn templated_pins_in_an_edited_lock_never_reach_mise(runtime: Runtime) {
+/// manifest is literal and the pin is not. No command evaluates it.
+fn templated_pins_in_an_edited_lock_are_never_evaluated(runtime: Runtime) {
     let project = "[tools]\njq = \"1.7\"\n\n[services.db]\npreset = \"postgres\"\nversion = \"17\"\n";
     // The lock pins Stack's 17.12 build.
     for (pinned, quoted) in [("17.12", "\"17.12\""), ("1.7.1", "\"1.7.1\"")] {

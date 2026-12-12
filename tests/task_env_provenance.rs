@@ -2,8 +2,8 @@
 //! A task's `[env]` values: `stack run` runs the task body itself, with the environment planning
 //! read from the project's own configuration, so the value any command gets is the one the task
 //! gets. `[env]` is literal text (only `{{project_root}}` and `{{bundle_dir}}` are expanded) and
-//! mise's templates are refused. An explicit value keeps its precedence over the one a tool sets
-//! (`GOROOT`). Task bodies are no longer templates: one written for mise's is refused.
+//! Stack 0.1's provider's templates are refused. An explicit value keeps its precedence over the one a tool sets
+//! (`GOROOT`). Task bodies are no longer templates: one written for that provider's is refused.
 
 use serde_json::Value;
 use std::fs;
@@ -77,7 +77,7 @@ impl Driver {
 
     /// No task went through a provider: no provider ran at all and nothing of Stack 0.1's
     /// provider files was written.
-    fn assert_no_task_through_mise(&self) {
+    fn assert_no_task_through_a_provider(&self) {
         self.sandbox.assert_untouched();
     }
 }
@@ -104,7 +104,7 @@ fn a_task_sees_the_env_values_planning_read_from_the_project_configuration(runti
     fs::set_permissions(&hello, fs::Permissions::from_mode(0o755)).unwrap();
     fs::write(work.join("app/message.txt"), "harmless-project-message\n").unwrap();
     fs::write(work.join("app/stack.toml"), MANIFEST).unwrap();
-    // mise's templates are not evaluated: the manifest written for them is refused.
+    // The provider's templates are not evaluated: the manifest written for them is refused.
     let (code, refused) = driver.stack(&["compile"]);
     assert_ne!(code, 0, "{refused}");
     assert_eq!(refused["error"]["code"], "manifest_invalid", "{refused}");
@@ -132,10 +132,10 @@ fn a_task_sees_the_env_values_planning_read_from_the_project_configuration(runti
         ["harmless-project-message".to_string(), "harmless-project-message".to_string(), "hello-from-bundle-path".to_string()],
         "{ran:?}"
     );
-    driver.assert_no_task_through_mise();
+    driver.assert_no_task_through_a_provider();
 }
 
-/// A body written for mise's templates is refused when the project compiles, with what to
+/// A body written for Stack 0.1's provider's templates is refused when the project compiles, with what to
 /// write instead; a bundle's `{{bundle_dir}}`, which Stack expands, is not. No provider is
 /// asked: the body is checked when the stack is composed.
 fn template_syntax_in_a_task_body_is_a_compile_error_with_a_migration_message(runtime: Runtime) {
@@ -167,7 +167,7 @@ fn template_syntax_in_a_task_body_is_a_compile_error_with_a_migration_message(ru
     fs::write(work.join("app/stack.toml"), "[[use]]\nbundle = 'path:../bundle'\n").unwrap();
     let (_, compiled) = driver.stack(&["compile"]);
     assert_eq!(compiled["ok"], true, "{compiled}");
-    driver.assert_no_task_through_mise();
+    driver.assert_no_task_through_a_provider();
 }
 
 const TOOL_SHOW: &str = r#"printf 'java=%s\ngo=%s\ndollar=%s\n' "$JAVA_HOME" "$GOROOT" "$DOLLAR"; cat "$JAVA_HOME/marker.txt" "$GOROOT/marker.txt""#;
@@ -235,5 +235,5 @@ run = """
     let (code, ran) = driver.stack(&["run", "probe"]);
     assert_eq!((code, &ran["data"]["exit_code"]), (0, &Value::from(0)), "{ran}");
     assert_eq!(lines(&ran), planned_lines, "{ran}");
-    driver.assert_no_task_through_mise();
+    driver.assert_no_task_through_a_provider();
 }

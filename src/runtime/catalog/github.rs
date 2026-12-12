@@ -154,30 +154,35 @@ fn pnpm_plan(repo: &str, tag: &str, v: &str, p: Platform) -> Planned {
 
 // ---- fnox ----
 
-/// What fnox's release attestation (`packslip.sigstore.json`) says: the digest and size of
-/// every release asset.
+/// What fnox's release attestation ([`FNOX_ATTESTATION`]) says: the digest and size of every
+/// release asset.
 ///
 /// The attestation's signature is not checked here; like a checksum file, it is trusted as
 /// served over HTTPS by the release, and its digests are what the lock commits to.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Packslip {
+pub(crate) struct FnoxAttestation {
     /// Asset name to (SHA-256, size).
     pub assets: BTreeMap<String, (String, u64)>,
 }
 
-pub(crate) fn packslip_url(version: &str) -> String {
-    download_url("jdx/fnox", &format!("v{version}"), "packslip.sigstore.json")
+/// The file name fnox publishes its release attestation under, as upstream names it.
+pub(crate) const FNOX_ATTESTATION: &str = "packslip.sigstore.json";
+/// The in-toto predicate type of that attestation, as upstream names it.
+const FNOX_PREDICATE: &str = "https://packslip.dev/release/v1";
+
+pub(crate) fn fnox_attestation_url(version: &str) -> String {
+    download_url("jdx/fnox", &format!("v{version}"), FNOX_ATTESTATION)
 }
 
 pub(super) fn fnox_release(spec: &Spec, s: &mut Session) -> Result<Release, Error> {
     let version = version(Recipe::Fnox, spec, s)?;
-    let url = packslip_url(&version);
+    let url = fnox_attestation_url(&version);
     let text = s.text(&url)?;
-    let packslip = parse_packslip(&text, &version).map_err(|why| Error::upstream(&url, why))?;
-    Ok(Release { version, data: ReleaseData::Fnox(packslip) })
+    let attestation = parse_fnox_attestation(&text, &version).map_err(|why| Error::upstream(&url, why))?;
+    Ok(Release { version, data: ReleaseData::Fnox(attestation) })
 }
 
-pub(crate) fn parse_packslip(text: &str, version: &str) -> Result<Packslip, String> {
+pub(crate) fn parse_fnox_attestation(text: &str, version: &str) -> Result<FnoxAttestation, String> {
     let bundle: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
     let envelope = bundle.get("dsseEnvelope").ok_or("no dsseEnvelope")?;
     if envelope.get("payloadType").and_then(|t| t.as_str()) != Some("application/vnd.in-toto+json") {
@@ -185,8 +190,8 @@ pub(crate) fn parse_packslip(text: &str, version: &str) -> Result<Packslip, Stri
     }
     let payload = envelope.get("payload").and_then(|p| p.as_str()).and_then(base64_decode).ok_or("the envelope's payload is not base64")?;
     let statement: serde_json::Value = serde_json::from_slice(&payload).map_err(|e| format!("statement: {e}"))?;
-    if statement.get("predicateType").and_then(|t| t.as_str()) != Some("https://packslip.dev/release/v1") {
-        return Err("the statement is not a packslip release".into());
+    if statement.get("predicateType").and_then(|t| t.as_str()) != Some(FNOX_PREDICATE) {
+        return Err(format!("the statement's predicate type is not {FNOX_PREDICATE}"));
     }
     let predicate = statement.get("predicate").ok_or("the statement has no predicate")?;
     let field = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_str()).map(String::from);
@@ -218,14 +223,14 @@ pub(crate) fn parse_packslip(text: &str, version: &str) -> Result<Packslip, Stri
             return Err(format!("{name} is listed twice"));
         }
     }
-    Ok(Packslip { assets })
+    Ok(FnoxAttestation { assets })
 }
 
 pub(super) fn fnox_plan(release: &Release, p: Platform) -> Result<Planned, Error> {
-    let ReleaseData::Fnox(packslip) = &release.data else { unreachable!("a fnox release carries its attestation") };
+    let ReleaseData::Fnox(attestation) = &release.data else { unreachable!("a fnox release carries its attestation") };
     let v = &release.version;
     let asset = format!("fnox-{}.tar.gz", p.triple());
-    let Some((sha256, size)) = packslip.assets.get(&asset) else {
+    let Some((sha256, size)) = attestation.assets.get(&asset) else {
         return Ok(Planned::Unsupported(format!("fnox {v} attests no {asset}")));
     };
     let main = Download::archive(

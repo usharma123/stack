@@ -1,20 +1,21 @@
-# Scenarios the cutover PR must run through harness.sh, each as a script that drives $STACK_BIN
-# from $TRIPWIRE_PROJECT. Tab-separated: id, status, what it covers. Status is pending until the
-# scenario exists and passes on macOS and Linux; then it is the script path, relative to this
-# directory. Today's Stack needs mise, so none can pass yet.
-id	status	covers
-compile-install	pending	stack compile, compile --locked and a frozen stack install of examples/app from an empty store
-preset-postgres	pending	up, a query over DATABASE_URL, down for the postgres preset
-preset-redis	pending	up, PING over REDIS_URL, down for the redis preset
-preset-cockroachdb	pending	up, a query, down for the cockroachdb preset
-preset-nats	pending	up, native HTTP readiness, down for the nats preset
-preset-spicedb	pending	up, native HTTP readiness, down for the spicedb preset
-exec-run-cli	pending	stack exec and stack run from the CLI, tools on PATH from the store
-exec-run-mcp	pending	the same exec and run through stack mcp tool calls
-secrets-fnox	pending	fnox secret grants and redaction, CLI and MCP, with fnox from the store
-skills	pending	stack skill discovery and links from store skill trees
-restart	pending	stack restart of a running preset service, data kept
-snapshot-restore	pending	stack snapshot and restore of a postgres database
-down	pending	stack down stops every service, ports closed, no process left
-digest-refusal	pending	a corrupted store tree or mismatched lock digest is refused with artifact_mismatch before anything runs
-concurrent-worktrees	pending	two worktrees of one repo installing and running at once, isolated ports, one store extraction
+# Scenarios run through harness.sh (run.sh runs them all), each driving $STACK_BIN from
+# $TRIPWIRE_PROJECT with an empty store. Tab-separated: id, script (in this directory, run as
+# `bash <script> <id>`), needs (`network` when it downloads the releases stack.lock pins, so it
+# runs in CI's services job with `run.sh --network`; `none` otherwise) and what it covers.
+# run.sh --check refuses a row that is pending, names a missing script or one that lacks the id.
+id	script	needs	covers
+compile-install	scenarios.sh	network	stack compile, compile --locked and stack install of examples/app (python, uv, jq, postgres, valkey) from an empty store, the lock and checkout unchanged, every tool run from the store
+preset-postgres	scenarios.sh	network	up, a query over DATABASE_URL, down for the postgres preset
+preset-redis	scenarios.sh	network	up, PING over REDIS_URL, down for the redis preset (Valkey)
+preset-cockroachdb	scenarios.sh	network	up, a query over COCKROACH_URL, down for the cockroachdb preset
+preset-nats	scenarios.sh	network	up, native HTTP readiness, the monitoring endpoint, down for the nats preset
+preset-spicedb	scenarios.sh	network	up, native HTTP readiness, the health endpoint, down for the spicedb preset
+exec-run-cli	scenarios.sh	network	stack exec and stack run from the CLI, plain and --json, jq on PATH from the store
+exec-run-mcp	scenarios.sh	network	stack_install, stack_exec and stack_run through stack mcp, jq from the store
+secrets-fnox	scenarios.sh	network	fnox secret grants and redaction, CLI and MCP, with fnox from the store and nothing written to disk
+skills	scenarios.sh	network	skill discovery from the store and [skills] links; with no shipped skill tree yet, discovery answers and links nothing
+restart	scenarios.sh	network	stack restart of a running postgres service: a new process, data kept
+snapshot-restore	scenarios.sh	network	stack snapshot save, list and restore of a postgres database
+down	scenarios.sh	network	stack down stops postgres and redis: confirmed, ports closed, no store process left, status reports no session
+digest-refusal	scenarios.sh	network	a mismatched lock digest and a tampered store entry are refused with artifact_mismatch before anything is installed or run
+concurrent-worktrees	scenarios.sh	network	two worktrees of one repo starting postgres and redis at once: isolated ports and data, one store extraction per release

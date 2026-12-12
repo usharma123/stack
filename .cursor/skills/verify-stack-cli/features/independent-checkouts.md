@@ -18,4 +18,4 @@ Both checkouts run their task, use distinct ports and PostgreSQL data directorie
 
 ## Gotchas
 
-The app fixture requires mise-managed Python, uv, PostgreSQL, and Redis.
+The app fixture installs Python, uv, PostgreSQL and Valkey (the `redis` preset) into the isolated store, so a fresh run needs network access.

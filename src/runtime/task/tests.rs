@@ -3,8 +3,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
 
 /// One row of the parity table: a task body and its arguments, and what the task printed and
-/// exited with under `mise run --skip-deps --no-timings <task> -- <args>`, recorded with mise
-/// 2026.9.18 (macOS arm64, `/bin/sh`, isolated `HOME` and mise directories).
+/// exited with under Stack 0.1.x's old task runner, recorded with the release it pinned
+/// (macOS arm64, `/bin/sh`, isolated `HOME` and runner directories).
 struct Row {
     case: &'static str,
     body: &'static str,
@@ -32,7 +32,7 @@ const ROWS: &[Row] = &[
         exit: 0,
     },
     Row {
-        case: "characters mise left unquoted",
+        case: "characters the old runner left unquoted",
         body: "printf '[%s]'",
         args: &["[a]", "?", "{x}", "a,b", "x:y", "^", "@", "+", "%", "-", ".", "/"],
         stdout: "[[a]][?][{x}][a,b][x:y][^][@][+][%][-][.][/]",
@@ -100,7 +100,7 @@ fn launch(program: &Path, args: &[String], path: &str, env: &[(&str, &str)], cwd
     (String::from_utf8(out.stdout).unwrap(), out.status.code().expect("exited"))
 }
 
-/// A body whose outcome differs from mise 2026.9.18's, deliberately: what that release did
+/// A body whose outcome differs from the old runner's, deliberately: what that release did
 /// (recorded as for [`ROWS`]) and what Stack does.
 struct Difference {
     case: &'static str,
@@ -109,29 +109,29 @@ struct Difference {
     /// The task's `PATH` holds only these programs, each a script the test writes, when not
     /// `None` ([`SYSTEM_PATH`] then).
     path_only: Option<&'static [&'static str]>,
-    mise: (&'static str, i32),
+    old: (&'static str, i32),
     stack: std::result::Result<(&'static str, i32), &'static str>,
 }
 
 const KNOWN_DIFFERENCES: &[Difference] = &[
-    // mise left `{a,b}` unquoted; bash as `sh` (macOS) expanded it into two words.
-    Difference { case: "braces in an argument", body: "printf '[%s]'", args: &["{a,b}"], path_only: None, mise: ("[a][b]", 0), stack: Ok(("[{a,b}]", 0)) },
-    // mise ran a body it judged one simple external command directly, without `sh`, printing
+    // The old runner left `{a,b}` unquoted; bash as `sh` (macOS) expanded it into two words.
+    Difference { case: "braces in an argument", body: "printf '[%s]'", args: &["{a,b}"], path_only: None, old: ("[a][b]", 0), stack: Ok(("[{a,b}]", 0)) },
+    // The old runner ran a body it judged one simple external command directly, without `sh`, printing
     // `[direct] $ basename /tmp/example x` on stderr; Stack runs every body without `#!` in
     // `sh`, so with no `sh` on the task's PATH it is not found. (A body with a pipe failed
-    // under mise too.)
+    // under the old runner too.)
     Difference {
         case: "a simple command with no `sh` on PATH",
         body: "basename /tmp/example",
         args: &["x"],
         path_only: Some(&["basename"]),
-        mise: ("example\n", 0),
+        old: ("example\n", 0),
         stack: Err("command_not_found"),
     },
 ];
 
 #[test]
-fn task_bodies_run_as_mise_2026_9_18_ran_them() {
+fn task_bodies_run_as_stack_0_1_ran_them() {
     let cache = tempfile::tempdir().unwrap();
     for row in ROWS {
         let (stdout, exit, _) = run(row.body, row.args, cache.path(), &[]);
@@ -158,8 +158,8 @@ fn task_bodies_run_as_mise_2026_9_18_ran_them() {
         };
         let outcome = task.program.resolve(Some(&path), cache.path()).map_err(|e| e.code).map(|program| launch(&program, &task.args, &path, &[], cache.path()));
         let outcome = outcome.as_ref().map(|(stdout, exit)| (stdout.as_str(), *exit)).map_err(|code| *code);
-        assert_eq!(outcome, row.stack, "{} (mise 2026.9.18: {:?})", row.case, row.mise);
-        assert_ne!(outcome, Ok(row.mise), "{}", row.case);
+        assert_eq!(outcome, row.stack, "{} (Stack 0.1.x: {:?})", row.case, row.old);
+        assert_ne!(outcome, Ok(row.old), "{}", row.case);
     }
 }
 
@@ -183,7 +183,7 @@ fn a_value_in_the_environment_is_not_expanded_again() {
     assert_eq!((stdout.as_str(), exit), ("FOO=a $HOME b\n", 0));
 }
 
-/// A deliberate difference (see [`KNOWN_DIFFERENCES`]): mise left `{a,b}` unquoted, and bash
+/// A deliberate difference (see [`KNOWN_DIFFERENCES`]): the old runner left `{a,b}` unquoted, and bash
 /// as `sh` expanded it.
 #[test]
 fn braces_reach_the_task_as_written() {
@@ -212,7 +212,7 @@ fn a_shebang_script_is_private_and_removed_with_its_plan() {
     assert_eq!((&task.program, task.args.is_empty()), (&Program::Script(script.clone()), true));
     assert_eq!((stdout.trim_end(), exit), (script.to_str().unwrap(), 0));
     assert!(script.starts_with(cache.path().canonicalize().unwrap().join("tasks")), "{}", script.display());
-    // Written trimmed, as mise wrote it: the `#!` first, no trailing newline.
+    // Written trimmed, as the old runner wrote it: the `#!` first, no trailing newline.
     assert_eq!(std::fs::read_to_string(&script).unwrap(), "#!/bin/sh\necho \"$0\"");
     let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
     let entry = script.parent().unwrap();
@@ -559,7 +559,7 @@ fn a_script_under_a_cache_path_that_is_not_utf8_runs() {
 
 /// Every `{{`, `{%` and `{#` is refused, wherever it is: in shell syntax, in a comment, in
 /// quotes, in a script. Telling a template from shell text was wrong both ways (`${#x}` then a
-/// later `#}` was one Tera comment to mise; bash's `${#a[${i}]}` is no template at all), so
+/// later `#}` was one Tera comment to the old runner; bash's `${#a[${i}]}` is no template at all), so
 /// until 0.3.0 none is accepted.
 #[test]
 fn template_syntax_is_refused_wherever_it_appears() {
@@ -569,7 +569,7 @@ fn template_syntax_is_refused_wherever_it_appears() {
         ("echo hi {# note #}", "{#"),
         ("echo ${#x}", "{#"),
         ("#!/bin/bash\na=(hello there); i=1; echo \"${#a[${i}]}\"", "{#"),
-        // mise 2026.9.18 printed `start $ end`: one Tera comment from `{#` to `#}`.
+        // Stack 0.1.x printed `start $ end`: one Tera comment from `{#` to `#}`.
         ("x=abc; echo \"start ${#x} body #} end\"", "{#"),
         ("echo ${##}", "{#"),
         ("echo '{{'", "{{"),
@@ -601,7 +601,7 @@ fn the_alternatives_the_refusal_suggests_pass_and_run() {
     let literal = "printf '%s\\n' '{''{' '{''%' '{''#'";
     assert!(literal.contains(LITERAL_ALTERNATIVE));
     let cache = tempfile::tempdir().unwrap();
-    // Characters, not bytes, under a UTF-8 locale: `café` is 4, as mise's `length` gave.
+    // Characters, not bytes, under a UTF-8 locale: `café` is 4, as Tera's `length` gave.
     let locales = std::process::Command::new("/usr/bin/locale").arg("-a").output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
     let utf8 = ["C.UTF-8", "C.utf8", "en_US.UTF-8", "en_US.utf8"].into_iter().find(|l| locales.lines().any(|have| have == *l));
     let accented = (format!("VAR=café; echo {LENGTH_ALTERNATIVE}"), format!("name=café; {DOCUMENTED_LENGTH}"));

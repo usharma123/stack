@@ -2,12 +2,12 @@
 //! library of a Linux host, and the CPU baseline that selects a build variant (Bun's AVX2 or
 //! baseline builds).
 //!
-//! Names follow mise's, so the provider lock and the native store name a machine the same way:
-//! `<os>-<arch>`, with `-musl` on a musl Linux, and Bun's variants added to that.
+//! A machine is named `<os>-<arch>`, with `-musl` on a musl Linux, and Bun's variants added to
+//! that; the lock and the store name it the same way.
 
 use std::path::Path;
 
-/// The platform this process runs on, as mise names it for every backend but Bun's:
+/// The platform this process runs on, as every tool but Bun names it:
 /// `<os>-<arch>`, with `-musl` on a musl Linux (`linux-x64-musl`). See [`Host`].
 pub fn current_platform() -> String {
     Host::current().name()
@@ -25,7 +25,7 @@ fn arch_of(arch: &str) -> &str {
     }
 }
 
-/// A platform name in mise's form. Version 2 locks recorded Rust's names (`macos-aarch64`).
+/// A platform name in Stack's form. Version 2 locks recorded Rust's names (`macos-aarch64`).
 pub fn canonical_platform(name: &str) -> String {
     match name.split_once('-') {
         Some((os, rest)) => {
@@ -37,8 +37,8 @@ pub fn canonical_platform(name: &str) -> String {
     }
 }
 
-/// `<os>-<arch>[-<qualifier>]` with the components mise 2026.10.3 accepts for `--platform`.
-/// Acceptance does not mean a backend publishes an artifact for it.
+/// `<os>-<arch>[-<qualifier>]` with the components `[lock] platforms` accepts. Acceptance does
+/// not mean a release publishes an artifact for it.
 pub(crate) fn valid_platform(name: &str) -> bool {
     let mut parts = name.splitn(3, '-');
     let (Some(os), Some(arch)) = (parts.next(), parts.next()) else { return false };
@@ -47,25 +47,21 @@ pub(crate) fn valid_platform(name: &str) -> bool {
         && parts.next().is_none_or(|q| matches!(q, "gnu" | "glibc" | "musl" | "msvc" | "baseline" | "musl-baseline"))
 }
 
-/// The C library of a Linux machine, as mise decides it.
+/// The C library of a Linux machine (see [`detect_libc`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Libc {
     Gnu,
     Musl,
-    /// Neither `/etc/os-release` nor a dynamic loader in `/lib` or `/lib64` says. mise then
-    /// falls back to the C library its own binary was built for, which stack cannot see.
+    /// Neither `/etc/os-release` nor a dynamic loader in `/lib` or `/lib64` says. Stack does not
+    /// guess from the C library its own binary was built for.
     Undetected,
 }
 
-/// The machine a locked install runs on, as far as mise's choice of lock entry depends on it.
+/// The machine a locked install runs on, as far as the choice of lock entry depends on it.
 ///
-/// mise 2026.9.18 and 2026.10.3 look up `platforms.<key>` with one key per backend
-/// (`get_platform_key`): `<os>-<arch>`, plus `-musl` on a musl Linux, for every backend but
-/// core:bun, which adds its build variant: `-baseline` on an x64 CPU without AVX2, `-musl` or
-/// `-musl-baseline` on musl. Stack withholds `MISE_OS`, `MISE_ARCH` and `MISE_LIBC` and gives
-/// mise no `[settings]` that change them, so mise detects all of this itself; [`Host::detect`]
-/// repeats its detection. The key for a provider-lock entry is `Host::key` in
-/// `crate::artifacts`, which knows the backends.
+/// A release's entry is looked up by one key: `<os>-<arch>`, plus `-musl` on a musl Linux
+/// ([`Host::name`]), except for Bun, which adds its build variant: `-baseline` on an x64 CPU
+/// without AVX2, `-musl` or `-musl-baseline` on musl ([`Host::bun_key`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Host {
     pub os: String,
@@ -95,7 +91,7 @@ impl Host {
         format!("{}-{}", self.os, self.arch)
     }
 
-    /// mise's `Platform::current()`: the key every backend but core:bun requires here.
+    /// The key every release but Bun's is looked up by here.
     pub fn name(&self) -> String {
         match self.libc {
             Some(Libc::Musl) => format!("{}-musl", self.base()),
@@ -106,7 +102,7 @@ impl Host {
     /// Why no key can be named here, if none can.
     pub(crate) fn undetermined(&self) -> Option<String> {
         (self.libc == Some(Libc::Undetected)).then(|| {
-            format!("stack cannot tell whether this {} machine uses glibc or musl (no /etc/os-release ID and no ld-linux-* or ld-musl-* loader in /lib or /lib64), so it cannot name the lock entry mise requires here", self.base())
+            format!("stack cannot tell whether this {} machine uses glibc or musl (no /etc/os-release ID and no ld-linux-* or ld-musl-* loader in /lib or /lib64), so it cannot name the lock entry this machine needs", self.base())
         })
     }
 
@@ -129,11 +125,8 @@ impl Host {
     }
 }
 
-/// mise's `detect_libc` (crates/mise-util/src/platform.rs, identical in 2026.9.18 and
-/// 2026.10.3) up to its last step: a known musl distribution in `/etc/os-release` (`ID`, then
-/// `ID_LIKE`), else a glibc loader, else a musl loader in `/lib` or `/lib64`. mise's last step is
-/// the C library it was built for; stack's own build says nothing about mise's, so that case is
-/// `Undetected` rather than a guess.
+/// A known musl distribution in `/etc/os-release` (`ID`, then `ID_LIKE`), else a glibc loader,
+/// else a musl loader in `/lib` or `/lib64`; otherwise `Undetected` rather than a guess.
 pub(crate) fn detect_libc(root: &Path) -> Libc {
     const MUSL_DISTROS: &[&str] = &["alpine", "postmarketos", "chimera"];
     let release = std::fs::read_to_string(root.join("etc/os-release")).unwrap_or_default();
@@ -156,7 +149,7 @@ pub(crate) fn detect_libc(root: &Path) -> Libc {
     }
 }
 
-/// `ID` then each `ID_LIKE` word, unquoted as mise unquotes them. Nothing without an `ID`.
+/// `ID` then each `ID_LIKE` word, unquoted as a shell would. Nothing without an `ID`.
 pub(crate) fn os_release_ids(text: &str) -> Vec<String> {
     let mut id = None;
     let mut like = String::new();
@@ -192,7 +185,8 @@ fn unquote(value: &str) -> String {
     out
 }
 
-/// mise's Bun check (`is_x86_feature_detected!("avx2")`, false on other architectures).
+/// Whether Bun's AVX2 build runs here (`is_x86_feature_detected!("avx2")`, false on other
+/// architectures).
 fn has_avx2() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
@@ -203,3 +197,6 @@ fn has_avx2() -> bool {
         false
     }
 }
+
+#[cfg(test)]
+mod tests;

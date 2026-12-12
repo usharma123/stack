@@ -166,15 +166,18 @@ class InvokeTest(unittest.TestCase):
 
 
 class ArmsTest(unittest.TestCase):
-    def test_arms_pin_identical_versions_and_backends(self):
+    def test_arms_pin_identical_tool_versions(self):
         for project, spec in arms.PROJECTS.items():
-            stack, native = arms.stack_toml(project), existing_arm.mise_toml(spec, arms.PINS)
+            stack, existing = arms.stack_toml(project), existing_arm.tool_config(spec, arms.PINS)
             for tool in spec['tools']:
                 self.assertIn(f'{tool} = "{arms.PINS[tool]}"', stack)
-                self.assertIn(f'{tool} = "{arms.PINS[tool]}"', native)
+                self.assertIn(f'{tool} = "{arms.PINS[tool]}"', existing)
             for service in spec['services']:
+                backend, version = existing_arm.SERVICE_BACKENDS[service]
                 self.assertIn(f'version = "{arms.PINS[service]}"', stack)
-                self.assertIn(f'"{existing_arm.NATIVE_BACKENDS[service]}" = "{arms.PINS[service]}"', native)
+                self.assertIn(f'"{backend}" = "{version}"', existing)
+        # PostgreSQL is the same release in both arms; redis cannot be (see existing/arm.py).
+        self.assertEqual(existing_arm.SERVICE_BACKENDS['postgres'][1], arms.PINS['postgres'])
 
     def test_readmes_do_not_leak_the_other_arm(self):
         for project in arms.PROJECTS:
@@ -198,7 +201,7 @@ class ArmsTest(unittest.TestCase):
     def test_isolated_env_drops_host_service_and_locale_settings(self):
         saved = dict(os.environ)
         os.environ.update(PGHOST='db.example', PGCLIENTENCODING='UTF8', DATABASE_URL='postgres://x', LC_CTYPE='en_US.UTF-8',
-                          LANG='fr_FR.UTF-8', MISE_DATA_DIR='/home/mise')
+                          LANG='fr_FR.UTF-8', **{existing_arm.ENV_PREFIXES[0] + 'DATA_DIR': '/home/inherited'})
         try:
             env = arms.isolated_env(Path('/tmp/root'), None, {'LC_ALL': 'C'}, Path('/tmp/root/bin'))
         finally:
@@ -207,7 +210,12 @@ class ArmsTest(unittest.TestCase):
         for key in ['PGHOST', 'PGCLIENTENCODING', 'DATABASE_URL', 'LC_CTYPE', 'LANG']:
             self.assertNotIn(key, env)
         self.assertEqual(env['LC_ALL'], 'C')
-        self.assertEqual(env['MISE_DATA_DIR'], '/tmp/root/mise/data')
+        for key, value in existing_arm.isolated_env(Path('/tmp/root')).items():
+            self.assertEqual(env[key], value)
+        self.assertNotIn('/home/inherited', env.values())
+        warm = arms.isolated_env(Path('/tmp/root'), Path('/tmp/cache'))
+        self.assertEqual((warm['STACK_DATA_DIR'], warm['STACK_CACHE_DIR'], warm['STACK_STATE_DIR']),
+                         ('/tmp/cache/stack-data', '/tmp/root/stack/cache', '/tmp/root/stack/state'))
         self.assertTrue(env['PATH'].startswith('/tmp/root/bin' + os.pathsep))
 
     def test_owned_processes_finds_a_child_by_working_directory(self):
