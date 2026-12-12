@@ -532,17 +532,42 @@ const NAMESPACES = { if: "runner.os == 'Linux'", 'timeout-minutes': 10, env: { S
 ) }; // Real bind mounts and PID namespace visibility (Linux namespaces)
 // The steps only Linux legs run; every leg runs every other step of its job.
 const LINUX_ONLY = [MUSL, CLIPPY_MUSL, REGISTRY, XFS, NAMESPACES];
+// darwin-x64's clippy runs on the darwin-arm64 leg, cross-checking, instead of on the Intel runner.
+const CLIPPY = { if: "matrix.platform != 'darwin-x64'", run: 'cargo +1.93.1 clippy --locked --all-targets -- -D warnings', 'timeout-minutes': 15 };
+const CLIPPY_DARWIN_X64 = { if: "${{ !cancelled() && matrix.platform == 'darwin-arm64' }}", 'timeout-minutes': 15, run: script(
+  'rustup target add --toolchain 1.93.1 x86_64-apple-darwin',
+  'cargo +1.93.1 clippy --locked --all-targets --target x86_64-apple-darwin -- -D warnings',
+) };
+// The steps only some platforms' legs run, and those platforms (beside the Linux-only ones).
+const PLATFORM_ONLY = new Map([
+  [CLIPPY, platforms.filter(p => p !== 'darwin-x64')],
+  [CLIPPY_DARWIN_X64, ['darwin-arm64']],
+]);
+// The checks job's test builds keep line tables only; never set for the release builds.
+const TEST_DEBUG = { CARGO_PROFILE_DEV_DEBUG: 'line-tables-only' };
 const STEPS = {
   checks: [
     CHECKOUT,
     SETUP_NODE,
     RUST_FOR_TARGET,
-    RUST_CACHE,
+    { ...RUST_CACHE, env: TEST_DEBUG },
     MUSL,
     { run: 'node --test tests/*.test.mjs', 'timeout-minutes': 5 },
-    { run: 'cargo +1.93.1 clippy --locked --all-targets -- -D warnings', 'timeout-minutes': 15 },
+    CLIPPY,
     CLIPPY_MUSL,
-    { run: 'cargo +1.93.1 test --locked --all-targets', 'timeout-minutes': 15 },
+    { 'timeout-minutes': 5, run: script(
+      'case "$PLATFORM" in',
+      '  linux-x64) asset=x86_64-unknown-linux-musl sha=521c5f790ed07ee69d0a88403d9d86a8c8ab27977f12fc73f22aa4e7e14a0f71 ;;',
+      '  linux-arm64) asset=aarch64-unknown-linux-musl sha=f168dbfe9c9c3a4b247cf10d9c260f3dac90a1373f5c4b1bfd3b0b8ac8d77095 ;;',
+      '  darwin-*) asset=universal-apple-darwin sha=2fadf57df4243e691f088ee3bff4f4ab9af16da0c95a1db84b5cb1685e098a76 ;;',
+      'esac',
+      'scripts/ci/fetch-verified.sh "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-$asset.tar.gz" "$sha" "$RUNNER_TEMP/nextest.tgz"',
+      'mkdir -p "$RUNNER_TEMP/nextest"',
+      'tar -xzf "$RUNNER_TEMP/nextest.tgz" -C "$RUNNER_TEMP/nextest"',
+      'echo "$RUNNER_TEMP/nextest" >> "$GITHUB_PATH"',
+    ) }, // Install nextest
+    { run: 'cargo +1.93.1 nextest run --locked --all-targets --profile ci --no-tests=fail', 'timeout-minutes': 15, env: TEST_DEBUG },
+    CLIPPY_DARWIN_X64,
   ],
   build: [
     CHECKOUT,
@@ -1009,6 +1034,39 @@ test('every platform runs every check, and builds its release binary once for pa
   assert.deepEqual(needsOf(validate.jobs.package).toSorted(), builds.toSorted(), 'package waits for every build and nothing else');
 });
 
+// The checks job's test run: nextest's ci profile, pinned line by line (comments aside). No
+// retries, so a flaky test fails the run; a hung test is terminated well inside the step timeout.
+test('checks run the tests under nextest\'s ci profile: every failure reported, none retried, a hung test terminated', () => {
+  const settings = readFileSync('.config/nextest.toml', 'utf8').split('\n').map(l => l.trim()).filter(l => l && !l.startsWith('#'));
+  assert.deepEqual(settings, [
+    '[profile.ci]',
+    'test-threads = 8',
+    'fail-fast = false',
+    'retries = 0',
+    'slow-timeout = { period = "60s", terminate-after = 4 }',
+  ]);
+  const run = validate.jobs.checks.steps.filter(step => /^cargo \S+ (test|nextest)\b/m.test(step.run ?? ''));
+  assert.deepEqual(run.map(step => step.run), ['cargo +1.93.1 nextest run --locked --all-targets --profile ci --no-tests=fail'], 'one test run, under the ci profile, failing when it runs no test');
+  assert.equal(run[0]['timeout-minutes'], 15);
+});
+
+// Evaluated per leg, so moving a lint between legs cannot drop a target.
+test('clippy lints six targets once each: each Linux host and its musl release target, and both macOS targets', () => {
+  const host = { 'linux-x64': 'x86_64-unknown-linux-gnu', 'linux-arm64': 'aarch64-unknown-linux-gnu', 'darwin-x64': 'x86_64-apple-darwin', 'darwin-arm64': 'aarch64-apple-darwin' };
+  const checks = validate.jobs.checks;
+  const lints = legs('checks', checks).flatMap(leg => ran('checks', checks, leg)
+    .flatMap(step => String(step.run ?? '').split('\n').filter(line => line.startsWith('cargo +1.93.1 clippy ')))
+    .map(line => ({ leg, line, target: line.match(/ --target (\S+)/)?.[1] })));
+  for (const { leg, line, target } of lints) {
+    assert.equal(line.replace(` --target ${target}`, ''), 'cargo +1.93.1 clippy --locked --all-targets -- -D warnings', `checks (${leg.platform}): ${line}`);
+  }
+  const linted = lints.map(({ leg, target }) => target === undefined ? host[leg.platform] : target === '"$TARGET"' ? native[leg.platform].target : target);
+  assert.deepEqual(linted.toSorted(), [
+    'aarch64-apple-darwin', 'aarch64-unknown-linux-gnu', 'aarch64-unknown-linux-musl',
+    'x86_64-apple-darwin', 'x86_64-unknown-linux-gnu', 'x86_64-unknown-linux-musl',
+  ]);
+});
+
 test('ci.yml and validate.yml are printable ASCII: no look-alike or invisible character in a pinned value', () => {
   for (const file of Object.keys(PINNED)) {
     texts[file].split('\n').forEach((line, n) => {
@@ -1097,7 +1155,7 @@ test('every validation job\'s environment, evaluated per matrix leg (beside its 
 });
 
 // Compared by content, so renaming a step fails nothing here either.
-test('every matrix leg runs exactly its job\'s steps: on macOS, all but the Linux-only ones', () => {
+test('every matrix leg runs exactly its job\'s steps: on macOS, all but the Linux-only ones; platform-only ones on their platforms', () => {
   for (const file of Object.keys(PINNED)) {
     for (const [name, job] of Object.entries(workflows[file].jobs)) {
       if (job.uses !== undefined) continue;
@@ -1105,7 +1163,7 @@ test('every matrix leg runs exactly its job\'s steps: on macOS, all but the Linu
       assert.ok(steps, `${file}: job ${name} is not pinned`);
       for (const leg of legs(name, job)) {
         const os = osOf(runner(name, job, leg));
-        assert.deepEqual(ran(name, job, leg), steps.filter(step => os === 'Linux' || !LINUX_ONLY.includes(step)),
+        assert.deepEqual(ran(name, job, leg), steps.filter(step => (os === 'Linux' || !LINUX_ONLY.includes(step)) && (PLATFORM_ONLY.get(step)?.includes(leg.platform) ?? true)),
           `${file}: job ${name} (${JSON.stringify(leg)}, ${os}): the steps that run`);
       }
     }

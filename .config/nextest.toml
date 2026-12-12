@@ -1,0 +1,14 @@
+# cargo-nextest settings. CI runs `cargo nextest run --profile ci` (the checks job in
+# .github/workflows/validate.yml); the default profile is nextest's own.
+
+[profile.ci]
+# The suite waits more than it computes (a few tests sit on a 10-20 s shutdown deadline), so run
+# twice as many tests at once as the largest CI runner has CPUs.
+test-threads = 8
+# Report every failure in one run.
+fail-fast = false
+# No retries: a test that passes only on a second try is a flake to fix, not to hide.
+retries = 0
+# Flag a test as slow after 60 s and terminate it after 4 minutes (SIGTERM, then SIGKILL after the
+# grace period), well inside the step's 15-minute timeout, so a hung test fails by name.
+slow-timeout = { period = "60s", terminate-after = 4 }

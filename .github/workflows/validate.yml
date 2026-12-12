@@ -73,8 +73,14 @@ jobs:
         run: rustup toolchain install 1.93.1 --profile minimal --component clippy --target "$TARGET"
       # The compiled dependencies (never this crate's own output), keyed by runner, toolchain and
       # Cargo.lock. Only these jobs restore it: the build jobs compile the release from nothing.
+      # Test builds keep line tables (file:line backtraces) but no other debug info: smaller
+      # objects, faster links. Set per step because this job's env is the build jobs' too; the
+      # cache keys on CARGO* variables, so it sees the setting the test run builds with. The test
+      # profile inherits dev's; clippy emits no debug info.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         timeout-minutes: 5
+        env: &test-debug
+          CARGO_PROFILE_DEV_DEBUG: line-tables-only
       # This step has reached its timeout twice. Every apt command is bounded; only the network
       # phases (update, download) retry, under the image's own apt acquire settings (on x64 they
       # fail over between mirrors within seconds). Installing what was downloaded runs once.
@@ -98,15 +104,43 @@ jobs:
           command -v musl-gcc
       - run: node --test tests/*.test.mjs
         timeout-minutes: 5
+      # darwin-x64 is linted on darwin-arm64 instead (below).
       - run: cargo +1.93.1 clippy --locked --all-targets -- -D warnings
+        if: matrix.platform != 'darwin-x64'
         timeout-minutes: 15
       # On Linux the host is glibc, the shipped binary musl: lint what ships too, with its libc.
       - name: Clippy for the musl release target
         if: runner.os == 'Linux'
         run: cargo +1.93.1 clippy --locked --all-targets --target "$TARGET" -- -D warnings
         timeout-minutes: 15
-      - run: cargo +1.93.1 test --locked --all-targets
+      # cargo-nextest 0.9.152, checksum-pinned. It runs what `cargo test --all-targets` ran (the
+      # crate has no doctests, and --all-targets runs none), with the settings in
+      # .config/nextest.toml. --no-tests=fail (the default since 0.9.85) fails a run that ran none.
+      - name: Install nextest
+        timeout-minutes: 5
+        run: |
+          case "$PLATFORM" in
+            linux-x64) asset=x86_64-unknown-linux-musl sha=521c5f790ed07ee69d0a88403d9d86a8c8ab27977f12fc73f22aa4e7e14a0f71 ;;
+            linux-arm64) asset=aarch64-unknown-linux-musl sha=f168dbfe9c9c3a4b247cf10d9c260f3dac90a1373f5c4b1bfd3b0b8ac8d77095 ;;
+            darwin-*) asset=universal-apple-darwin sha=2fadf57df4243e691f088ee3bff4f4ab9af16da0c95a1db84b5cb1685e098a76 ;;
+          esac
+          scripts/ci/fetch-verified.sh "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-$asset.tar.gz" "$sha" "$RUNNER_TEMP/nextest.tgz"
+          mkdir -p "$RUNNER_TEMP/nextest"
+          tar -xzf "$RUNNER_TEMP/nextest.tgz" -C "$RUNNER_TEMP/nextest"
+          echo "$RUNNER_TEMP/nextest" >> "$GITHUB_PATH"
+      - run: cargo +1.93.1 nextest run --locked --all-targets --profile ci --no-tests=fail
         timeout-minutes: 15
+        env: *test-debug
+      # darwin-x64's lint, cross-checked on Apple Silicon: the Intel runner is the slowest, and
+      # checking needs no x64 host. Build scripts still compile and run for the x64 target.
+      # Last, and whatever the earlier steps did: when it ran on the Intel leg it neither stopped
+      # this leg's tests nor was stopped by this leg's own lint.
+      - name: Clippy for darwin-x64
+        if: ${{ !cancelled() && matrix.platform == 'darwin-arm64' }}
+        timeout-minutes: 15
+        run: |
+          rustup target add --toolchain 1.93.1 x86_64-apple-darwin
+          cargo +1.93.1 clippy --locked --all-targets --target x86_64-apple-darwin -- -D warnings
   # The release binaries, one job per platform so that each consumer waits only for the binary it
   # takes: Services for its own platform's, package for all four. Each job is a one-row matrix and
   # runs the same steps (a YAML alias of build-linux-x64's).
