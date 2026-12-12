@@ -4384,11 +4384,11 @@ pub fn plan_task(ctx: &Ctx, name: &str, args: &[String], captured: bool) -> Resu
     Prepare::default().task(ctx, name, args, captured)
 }
 
-/// Plan an exec or task (`plan`) under a deadline of `timeout` from now, which bounds the whole
-/// call: waiting for the project lock, compiling, reading the environment, verifying, installing
-/// a task's missing pins and resolving grants, then the command. The deadline stays set on this
-/// thread while the returned scope lives: keep it while the command runs, which then gets only
-/// the time left. Each subprocess planning starts is bounded by it and killed with its process
+/// Start the budget for planning and running an exec or task here, after admission and
+/// checkout discovery. It covers waiting for the project lock, compiling, reading the environment,
+/// verifying, installing a task's missing pins and resolving grants, then the command. Keep
+/// the returned scope alive while the command runs so it gets only the time left.
+/// Each subprocess planning starts is bounded by it and killed with its process
 /// group when it passes, the project lock is released and a task's copy removed. Planning cut
 /// short, or finished with no time left for the command, is `timed_out` with nothing run and
 /// what was cut short as the `cause`. Without a timeout this is `plan()` with no deadline.

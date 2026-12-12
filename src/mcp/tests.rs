@@ -343,8 +343,8 @@ fn exec_and_run_describe_their_deadline_and_session_cleanup() {
         let description = tool["description"].as_str().unwrap();
         for said in [
             "Own session", "timeout starts at planning, after queueing and checkout discovery",
-            "session is swept", "timed_out after start has error.details[0].cleanup", "exec_failed if recorded",
-            "returned result has data.cleanup if unconfirmed", "cancelled call gets no reply",
+            "session is swept", "After launch, timed_out has error.details[0].cleanup", "as does exec_failed if recorded",
+            "Results have data.cleanup if unconfirmed", "cancelled call gets no reply",
         ] {
             assert!(description.contains(said), "{name} omits {said:?}: {description}");
         }

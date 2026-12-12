@@ -2277,6 +2277,10 @@ pub fn capture(command: &mut Command, timeout: Duration, limit: usize) -> io::Re
 /// [conflicts](Redactor::conflicts) is refused before anything runs: its output could not be
 /// shown without a value.
 ///
+/// The timeout includes waiting for the process registry and starting the command.
+/// A deadline already spent at launch returns a `TimedOut` I/O error. Only a command
+/// that started can return a timed-out `Captured`.
+///
 /// Interrupt, terminate and hangup signals stack receives meanwhile are passed on to the
 /// command's group, and stack waits for it (see [`CANCEL_GRACE`]) instead of ending at once and
 /// leaving it running. Whatever is left in the group is killed once the command is done. The
@@ -3857,8 +3861,10 @@ fn restore_dispositions(previous: &[(libc::c_int, libc::sigaction)]) {
     }
 }
 
-/// Run a command on the caller's stdout and stderr until it exits or `timeout` elapses, counted
-/// from this call so that starting the command spends it too, then kill its whole process group. The command gets its own group, in a session of its own, so
+/// Run a command on the caller's stdout and stderr until it exits or `timeout` elapses, then
+/// kill its whole process group. The timeout includes waiting for the process registry and
+/// starting the command. A deadline already spent at launch returns a `TimedOut` I/O error.
+/// The command leads its own group and session, so
 /// descendants are stopped too, and when it is cut short also those that moved to another group
 /// of that session, as a task runner's task may (see [`end_session`]); it therefore cannot
 /// read the terminal (stdin is empty). Interrupt, terminate and

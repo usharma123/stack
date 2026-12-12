@@ -68,8 +68,8 @@ command's failure, `ok: false` is Stack's. Through 0.1.22, Stack's own errors ex
 stops printing silently and keeps the command's status. For other stdout errors, Stack
 attempts one `error[io]` diagnostic on stderr. Commands whose result is the text itself
 (such as `env`, `logs` or `completions`) then exit 70 if they otherwise succeeded. Losing
-a summary of work such as `up` or `down` leaves its exit code intact. These rules apply
-to text Stack prints, excluding clap's help and version output and programs you run.
+a summary of work such as `up` or `down` leaves its exit code intact. Help and version
+output keep their usual behavior. Programs you run handle their own streams.
 Stack's own diagnostics are best effort and [bounded](guarantees.md).
 
 **Exit 70 without a result.** Where `--json` prints a result (not `--help`, `--version`,
@@ -483,12 +483,12 @@ neither mark, and `[env]` cannot set it.
   --require redis`); `--require postgres,redis` names one service called `postgres,redis`.
 - `--timeout` starts when planning begins. Planning, spawn and macOS helper setup all spend the same
   budget. Stack checks the deadline again just before launch, including with `--json` and
-  over MCP. If it has run out
-  (including while a warning waited on a blocked stderr), the requested command does not start
-  and Stack exits 124 (`timed_out`, "nothing ran"), though preparation such as `--up` or
-  `--install` may already have run. Once launch begins, the synchronous spawn and the macOS helper handshake can finish
-  after the deadline; the first wait check then ends the command, unless it is already seen to
-  have exited, in which case its own exit status wins. The command starts in a session of its own with stdin set to `/dev/null` and no
+  over MCP. If it has run out, including while a warning waited on a blocked stderr, the
+  requested command does not start. Stack reports `timed_out` ("nothing ran", CLI exit 124),
+  though preparation such as `--up` or `--install` may already have run. Once launch begins,
+  the synchronous spawn and macOS helper handshake can finish after the deadline. The
+  first wait check then ends the command unless it has already exited, in which case its
+  own exit status wins. The command starts in a session of its own with stdin set to `/dev/null` and no
   controlling terminal (opening `/dev/tty` returns `ENXIO`; inherited stdout and stderr can
   still be TTYs). When the deadline expires, Stack kills the command's primary group and sweeps
   visible live processes and thread groups still in its session, whatever process group they

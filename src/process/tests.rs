@@ -935,23 +935,32 @@ fn deadline_run_with_a_slow_spawn() {
     if std::env::var_os(ALONE).is_none() {
         return;
     }
-    let mut command = Command::new("sleep");
-    command.arg("30");
-    // `spawn` returns only once exec succeeds, so this holds the spawn for three seconds.
-    // SAFETY: sleep(3) is async-signal-safe.
-    unsafe {
-        command.pre_exec(|| {
-            libc::sleep(3);
-            Ok(())
-        });
+    for captured in [false, true] {
+        let mut command = Command::new("sleep");
+        command.arg("30");
+        // `spawn` returns only once exec succeeds, so this holds the spawn for three seconds.
+        // SAFETY: sleep(3) is async-signal-safe.
+        unsafe {
+            command.pre_exec(|| {
+                libc::sleep(3);
+                Ok(())
+            });
+        }
+        let start = Instant::now();
+        let timeout = Duration::from_secs(4);
+        let (timed_out, exit_code) = if captured {
+            let run = capture_redacted(&mut command, timeout, 1024, None).unwrap();
+            (run.timed_out, run.exit_code)
+        } else {
+            let run = run_with_deadline(&mut command, timeout).unwrap();
+            (run.timed_out, run.exit_code)
+        };
+        let took = start.elapsed();
+        assert!(timed_out && exit_code.is_none(), "captured={captured}: timed_out={timed_out}, exit_code={exit_code:?}");
+        // The deadline falls 1 s after the spawn returns. Restarting the clock after the spawn
+        // would take at least 3 + 4 seconds. Allow 2.5 s for the helper handshake, sweep and reap.
+        assert!(took >= Duration::from_secs(3) && took < Duration::from_millis(6500), "captured={captured}: {took:?}");
     }
-    let start = Instant::now();
-    let run = run_with_deadline(&mut command, Duration::from_secs(4)).unwrap();
-    let took = start.elapsed();
-    assert!(run.timed_out && run.exit_code.is_none(), "{run:?}");
-    // The deadline falls 1 s after the spawn returns; a clock started after the spawn would
-    // wait at least 3 + 4 seconds. The gap leaves the helper handshake, sweep and reap 2.5 s.
-    assert!(took >= Duration::from_secs(3) && took < Duration::from_millis(6500), "{took:?}");
 }
 
 #[test]
