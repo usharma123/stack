@@ -8,7 +8,7 @@
 //! a call waits without a thread while its checkout is busy or every worker is, and once
 //! [`MAX_WAITING`] calls wait, a new one is refused at once with a JSON-RPC error saying to retry.
 //! A waiting call can be cancelled; it never runs and is not answered. When input ends, every
-//! call already accepted still runs and is answered. Input is read a line (one message) at a
+//! accepted call can finish unless cancelled or interrupted by shutdown. Input is read a line (one message) at a
 //! time, at most [`MAX_FRAME`] bytes of it: a longer line is skipped to its end and answered with
 //! an `invalid request` error (id `null`), nothing else changing. At most [`MAX_PENDING_FRAMES`]
 //! lines read wait to be handled; the reader waits past that (the client's writes then block),
@@ -88,6 +88,11 @@ enum Event {
 /// Serve `profile`'s tools until `input` ends, then let calls in flight finish and answer them.
 /// `tools/list` lists only the tools `profile` offers, and `tools/call` refuses the others.
 pub fn serve(input: impl BufRead + Send + 'static, output: impl Write + Send + 'static, profile: Profile, policy: Policy) -> std::io::Result<()> {
+    // The dispatcher can still end signal shutdown if any worker, heartbeat
+    // or the server loop itself is blocked in Out::send. Ordinary EOF drains
+    // accepted calls without starting a shutdown clock.
+    #[cfg(unix)]
+    crate::process::start_mcp_shutdown()?;
     serve_with(input, output, Arc::new(move |params, target| call_at(profile, params, target)), profile, policy)
 }
 
@@ -110,7 +115,7 @@ fn serve_signalled(input: impl BufRead + Send + 'static, output: impl Write + Se
     let result = loop {
         // A signal that would have ended the server was passed on to the command a call ran
         // instead: nothing more starts, and the server ends as the signal asked once the calls
-        // in flight are answered.
+        // in flight are answered or the dispatcher's deadline expires.
         if server.stopping() {
             server.drop_waiting();
             break Ok(());

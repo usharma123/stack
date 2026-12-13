@@ -9,9 +9,8 @@ source "${STACK_E2E_ASSERT:-/tmp/stack-e2e-assert.sh}"
 # reported it killed. Judged by what the task does, not by
 # what Stack reports: through `stack run`, `stack run --json` and MCP `stack_run`, a task that
 # also ignores SIGTERM is gone when the call returns and never writes its last line.
-# STACK_E2E_CALL_SECONDS (default 30) bounds each call and STACK_E2E_SETUP_SECONDS (default 600)
-# the compile.
-calls=${STACK_E2E_CALL_SECONDS:-30} setup=${STACK_E2E_SETUP_SECONDS:-600}
+# Give cold startup its own allowance before measuring the three warm calls.
+calls=${STACK_E2E_CALL_SECONDS:-30} setup=${STACK_E2E_SETUP_SECONDS:-600} warmup=${STACK_E2E_WARMUP_SECONDS:-120}
 # The secondary-group worker is started through Perl.
 command -v perl >/dev/null 2>&1 || fail "scenario 16 needs perl on PATH to start its secondary-group worker"
 mkdir -p "$W/appU"
@@ -53,15 +52,42 @@ echo began >>"$T/deadline-\$PROBE"
 sleep 8
 echo finished >>"$T/deadline-\$PROBE"
 '''
+
+[tasks.warm]
+run = 'true'
 TOML
-within "$setup" stack compile >/dev/null
-diagnose() {
-  local file
-  for file in "$T"/deadline-*; do
-    [[ -f "$file" ]] && printf -- '--- %s\n%s\n' "$file" "$(tail -c 2000 "$file")"
-  done
-  return 0
+
+# Redirect only the command that within starts. The scenario shell keeps
+# its own stderr without passing a saved descriptor to any descendants.
+log_call() {
+  local log=$1
+  shift
+  exec "$@" >"$log" 2>&1
 }
+finish_deadline() {
+  local status=$? file
+  trap - EXIT ERR
+  if ((status != 0)); then
+    set +e
+    snapshot_processes "$T"/deadline-*.proc
+    for file in "$T"/deadline-*; do
+      [[ -f "$file" ]] || continue
+      printf -- '--- %s\n' "$file" >&2
+      tail -c 2000 "$file" >&2
+      printf '\n' >&2
+    done
+  fi
+  stop_tracked
+  exit "$status"
+}
+trap finish_deadline EXIT
+within "$setup" stack compile >/dev/null
+within "$warmup" log_call "$T/deadline-warm.out" stack run warm || {
+  status=$?
+  echo "FAIL: warm-up exited $status" >&2
+  exit "$status"
+}
+
 # Whether a process recorded for a probe is still running. Zombies have exited and cannot write
 # the final marker, so a container whose PID 1 delays reaping must not fail this check.
 pid_runs() {
@@ -99,15 +125,15 @@ cut_short() {
 
 echo 'stack run --timeout ends the task with the call'
 status=0
-PROBE=plain within "$calls" stack run --timeout 3s probe >"$T/deadline-plain.out" 2>&1 || status=$?
-[[ "$status" == 124 ]] || fail "plain: exit $status: $(cat "$T/deadline-plain.out")"
-grep -q 'session cleanup confirmed' "$T/deadline-plain.out" || fail "plain: expected confirmed cleanup diagnostic: $(cat "$T/deadline-plain.out")"
+PROBE=plain within "$calls" log_call "$T/deadline-plain.out" stack run --timeout 3s probe || status=$?
+[[ "$status" == 124 ]] || fail "plain: exit $status"
+grep -q 'session cleanup confirmed' "$T/deadline-plain.out" || fail "plain: expected confirmed cleanup diagnostic"
 cut_short plain
 
 echo 'stack run --json --timeout ends the task with the call'
 status=0
 PROBE=json within "$calls" stack run --json --timeout 3s probe >"$T/deadline-json.out" || status=$?
-[[ "$status" == 124 ]] || fail "json: exit $status: $(cat "$T/deadline-json.out")"
+[[ "$status" == 124 ]] || fail "json: exit $status"
 assert_json '.error.code == "timed_out" and .error.details[0].timed_out == true and .error.details[0].cleanup.status == "confirmed"' "$T/deadline-json.out"
 cut_short json
 
@@ -118,7 +144,7 @@ echo 'MCP stack_run with a timeout ends the task with the call'
   jq -nc --arg dir "$W/appU" '{jsonrpc: "2.0", id: 2, method: "tools/call", params: {name: "stack_run", arguments: {dir: $dir, task: "probe", timeout_secs: 3}}}'
 } | PROBE=mcp within "$calls" stack mcp >"$T/deadline-mcp.out"
 jq -se 'map(select(.id == 2)) | length == 1 and .[0].result.structuredContent.error.code == "timed_out" and .[0].result.structuredContent.error.details[0].cleanup.status == "confirmed"' "$T/deadline-mcp.out" >/dev/null \
-  || fail "mcp: $(cat "$T/deadline-mcp.out")"
+  || fail "mcp: expected one timed_out response with confirmed cleanup"
 cut_short mcp
 
 echo 'No task finished after its deadline'

@@ -165,21 +165,20 @@ the lease is kept and `owner_unknown` says
   attempt reaping on inspection errors). When `SIGTERM`/`SIGINT`/`SIGHUP` arrives while an
   eligible user command overlaps one of Stack's own non-passing provider commands (such as
   `stack_doctor` alongside `stack_exec` over MCP), Stack closes new command admissions and defers
-  its default termination action for a cooperative 17-second retirement wait (starting when the
-  dispatcher claims deferred shutdown) until eligible active user commands finish retiring and
-  sweeping their sessions, while keeping signal dispatch active for subsequent signals.
-  Unconfirmed cleanup reports from retiring user commands are preserved through each command's
-  signal-arrival boundary (identified by command name and PID), written best-effort to stderr
-  outside the process registry within a bounded portion of that 17-second limit (skipped
-  immediately if the bounded writer thread cannot start so a blocked stderr pipe cannot hang
-  shutdown), and CLI and MCP return paths yield to the deferred-shutdown owner so Stack terminates
-  with the original signal rather than exiting normally — or exits with `128 + signal` without a
-  stdio flush if raising the default signal returns (for example as Linux PID 1); if the process
-  registry cannot be snapshotted before the cooperative retirement wait expires, Stack attempts a
-  best-effort generic unconfirmed-cleanup warning to stderr instead of per-command details before
-  terminating.
-  Attached
-  terminal commands that do not accept forwarded `SIGINT`/`SIGHUP` never claim deferred shutdown
+  its default termination action while eligible user commands retire and sweep their sessions.
+  Signal dispatch stays active. One cooperative 17-second budget starts when the dispatcher reads
+  the first report or a returning caller first sees it pending, whichever comes first. It covers
+  registry access, forwarding, retirement, the exit path and up to 500 ms for diagnostics.
+  Later signals do not restart the clock. The dispatcher and exit fallback request at most
+  10 ms per timed wait. Scheduling, a system call in progress and one final wait can delay exit.
+
+  Stack preserves unconfirmed cleanup reports through each command's signal-arrival boundary.
+  It attempts to write the command name, PID and details to stderr outside the registry.
+  If the registry stays busy, even on the first signal, Stack attempts a generic warning
+  instead. If time runs out or the writer cannot start, the warning may be missing. Stack
+  terminates with the original signal. If raising it returns (for example as Linux PID 1),
+  Stack exits with `128 + signal` without flushing stdio.
+  Attached terminal commands that do not accept forwarded `SIGINT`/`SIGHUP` never claim deferred shutdown
   for those signals and take Stack's immediate default action. When an explicit MCP
   `notifications/cancelled` discards a call result whose session cleanup was unconfirmed and
   deferred shutdown did not take ownership of that command's report, Stack still sends no JSON-RPC
@@ -187,28 +186,43 @@ the lease is kept and `owner_unknown` says
   writer runs at a time, and additional warnings while that writer is occupied (or if its thread
   cannot start) are dropped and counted internally (not shown in CLI or MCP results) rather than
   accumulating blocked threads.
+  `stack mcp` installs signal handling before accepting requests, including when it runs as
+  Linux PID 1. Signals inherited as ignored stay ignored. When a signal reaches only user
+  commands, the server allows running calls to reply within the same 17-second budget.
+  It exits with `128 + signal`, even if a client has stopped draining output. A reply can
+  be incomplete or missing. Closing input alone starts no shutdown timer.
+
   Stack waits up to two seconds in total per process for its other stderr diagnostics,
   including argument errors and progress. It can abandon a blocked writer at exit and
   skips further diagnostics once that budget runs out. A closed or full stderr leaves the
   command's exit status intact. A warning before launch can still spend the command's
   remaining time. This limit leaves inherited descriptors unchanged. Programs using them
-  directly handle their own output, and a blocking stdout or MCP transport still needs a reader.
+  directly handle their own output. Outside signal shutdown, a blocking stdout or MCP
+  transport still needs a reader.
+
   **Limits:** `cleanup.status: "confirmed"` means two consecutive complete scans of the process
-  table (assuming a stable `/proc` view on Linux) observed no remaining live processes or thread
-  groups in the session within the sweep's limits (reducing a fork race, though two clean
-  observations alone cannot atomically prove a secondary worker did not fork and exit behind a
-  pass's PID snapshot without kernel containment; an incomplete or unbound result on an earlier
-  pass can clear if two clean passes follow before the budget expires). The two-second session
+  table observed no remaining live processes or thread groups in the session. Each Linux
+  scan holds one open `/proc` directory for namespace and mount checks, listing and process
+  metadata. Processes and mount options can still change during a scan. Two clean scans
+  reduce the risk of missing a worker that forks and exits after its PID was listed. Without
+  kernel containment they cannot rule it out. An incomplete or unbound result can clear if
+  two clean passes follow before the budget expires. The two-second session
   sweep limit is a cooperative deadline checked between scans, during per-PID enumeration and
   between member signals (blocking syscalls or directory reads precede per-PID budget checks and
   can overrun without a known maximum); leader reaping waits up to one second outside the process
   registry before handing an unstopped leader to a background reaper thread and reporting
   `still_running` (last observed) only if cleanup was otherwise confirmed (any earlier
-  `unverifiable` status is retained); on macOS, the two-second helper startup limit bounds the
-  post-spawn handshake after `spawn()` returns (pre-exec setup runs during spawn under the
-  registry lock), and the 500 ms helper shutdown limit bounds waiting for EOF on the helper's
-  acknowledgement pipe rather than waiting for helper process exit. Timed and captured commands
-  share one budget from planning through execution. Stack checks it just before spawning.
+  `unverifiable` status is retained). If the reaper cannot start, Stack reports the failure
+  and keeps the child for a nonblocking reap. The signal dispatcher collects any remaining
+  exit status without signalling the group again.
+  On macOS, Stack prepares the helper and runs the session launch outside the registry lock.
+  Signals arriving during launch count toward cancellation and reach the group once Stack
+  has a waitable child. Older macOS versions use private FIFOs in `/tmp`, unlinked before
+  launch, so unrelated commands cannot inherit the helper's control descriptors on exec.
+  The two-second startup limit covers the handshake after `spawn()` returns. The 500 ms
+  shutdown limit covers waiting for EOF on the acknowledgement pipe.
+  Timed and captured commands share one budget from planning through execution.
+  Stack checks it just before spawning.
   A synchronous spawn or helper handshake already in progress can finish after the deadline,
   leaving no time to wait for the command.
   On macOS, a primary group whose members have just exited can still refuse a signal with
