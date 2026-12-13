@@ -1698,31 +1698,47 @@ const SESSION_END_LIMIT: Duration = Duration::from_secs(2);
 
 /// How long [`end_session`] keeps rescanning while the only outcome of each pass is a
 /// [`crate::stopping::SessionSignal::RefusedRetryable`] primary-group kill, measured from the
-/// first such pass. A member listed by a scan may finish exiting before the kill (on macOS the
-/// group then refuses it with `EPERM`), and one still in the kernel's exiting state can be listed
-/// by several fast scans in a row under load, so this is a time rather than a pass count.
+/// end of the first refused pass. A member listed by a scan may finish exiting before the kill
+/// (on macOS the group then refuses it with `EPERM`), and one still in the kernel's exiting state
+/// can be listed by several fast scans in a row under load, so this is a time rather than a pass count.
 #[cfg(unix)]
 const REFUSED_RESCAN_GRACE: Duration = Duration::from_millis(250);
 
-/// An unresolved retryable refusal of the primary group: when the first pass of the run that got
-/// it ended, the first refusal's reason, the members the latest pass listed, and whether that
-/// pass got nothing but the refusal (no signal delivered and no member found gone elsewhere).
-/// Progress elsewhere in the session does not resolve it; only a pass that no longer gets it does.
+/// The first retryable primary-group refusal and the PIDs retained across scans. The
+/// refusal matters immediately, but its grace starts only when that first pass finishes.
 #[cfg(unix)]
 struct Refusal {
-    since: Instant,
+    group: u32,
     reason: String,
     pids: Vec<u32>,
-    only: bool,
+    grace_until: Option<Instant>,
 }
 
-/// `reason` prefixed with an unresolved refusal's reason, so neither is lost.
+/// Keep the current scan's order, followed by any IDs it could not account for.
 #[cfg(unix)]
-fn after_refusal(refused: Option<&Refusal>, reason: String) -> String {
-    match refused {
-        Some(r) => format!("{}; {reason}", r.reason),
-        None => reason,
+fn merge_pids(mut pids: Vec<u32>, extra: &[u32]) -> Vec<u32> {
+    pids.extend_from_slice(extra);
+    if pids.len() > 1 {
+        let mut seen = std::collections::HashSet::with_capacity(pids.len());
+        pids.retain(|pid| seen.insert(*pid));
     }
+    pids
+}
+
+/// Every exit from the sweep comes here. An unresolved refusal makes survival
+/// unverifiable, even when the last scan saw live processes at the deadline.
+#[cfg(unix)]
+fn settle_session_sweep(outcome: Cleanup, refused: Option<Refusal>) -> Cleanup {
+    let Some(r) = refused else { return outcome };
+    let (reason, pids) = match outcome {
+        Cleanup::Confirmed => {
+            // Two complete empty scans always clear the refusal. Fail closed if that changes.
+            return Cleanup::Unverifiable { reason: r.reason, pids: r.pids };
+        }
+        Cleanup::Unverifiable { reason, pids } | Cleanup::StillRunning { reason, pids } => (reason, pids),
+    };
+    let reason = if reason == r.reason { reason } else { format!("{}; {reason}", r.reason) };
+    Cleanup::Unverifiable { reason, pids: merge_pids(pids, &r.pids) }
 }
 
 /// Core bounded session sweep loop, parameterized by clock, waitability, enumeration, and
@@ -1742,48 +1758,36 @@ fn end_session_with_clock(
     // Require two consecutive complete empty scans so a fork racing the initial kill or a prior
     // pass's kill is less likely to be mistaken for an empty session.
     let mut empty_passes: u8 = 0;
-    // Set while every pass since a retryable refusal got it again, whatever else the pass did;
-    // reset by a pass that did not get it (an empty scan, or the primary group signalled or gone).
     let mut refused: Option<Refusal> = None;
+    let mut scan_deadline = deadline;
 
-    loop {
+    let outcome = 'sweep: loop {
         match waitable() {
             Waitability::Waitable => {}
             Waitability::Lost => {
-                return Cleanup::Unverifiable {
+                break Cleanup::Unverifiable {
                     reason: "leader process is no longer waitable; numeric group and session signalling skipped".into(),
                     pids: Vec::new(),
                 };
             }
             Waitability::InspectionFailed(why) => {
-                return Cleanup::Unverifiable {
+                break Cleanup::Unverifiable {
                     reason: format!("cannot inspect leader waitability ({why}); numeric group and session signalling skipped"),
                     pids: Vec::new(),
                 };
             }
         }
         if now() >= deadline {
-            if let Some(Refusal { reason, pids, .. }) = refused {
-                return Cleanup::Unverifiable { reason, pids };
-            }
-            return Cleanup::Unverifiable {
+            break Cleanup::Unverifiable {
                 reason: format!("cleanup budget elapsed ({}s) before session cleanup could be confirmed", budget.as_secs()),
                 pids: Vec::new(),
             };
         }
-        // A rescan after a pass that got nothing but the refusal is bounded by what is left of the
-        // grace too, so it cannot overrun it.
-        let scan_deadline = match &refused {
-            Some(r) if r.only => deadline.min(r.since + REFUSED_RESCAN_GRACE),
-            _ => deadline,
-        };
-        let mut scan = match list(scan_deadline) {
+        let scan = match list(scan_deadline) {
             Ok(scan) => scan,
-            Err(reason) => {
-                let pids = refused.as_ref().map(|r| r.pids.clone()).unwrap_or_default();
-                return Cleanup::Unverifiable { reason: after_refusal(refused.as_ref(), reason), pids };
-            }
+            Err(reason) => break Cleanup::Unverifiable { reason, pids: Vec::new() },
         };
+        scan_deadline = deadline;
         // Exclude ONLY the verified helper process itself (matching both PID and start time).
         // Never exclude by numeric PID alone (protects against PID reuse if the helper exited)
         // and never exclude other members that joined the helper's process group.
@@ -1793,170 +1797,46 @@ fn end_session_with_clock(
             .filter(|m| !helper.is_some_and(|h| h.same(m)))
             .collect();
 
-        if members.is_empty() {
-            refused = None;
-            if let Some(reason) = scan.incomplete {
-                return Cleanup::Unverifiable { reason, pids: scan.unreadable_pids };
+        // A complete scan supersedes the previous PID list even when the budget
+        // expires before the next signal. A partial scan cannot establish absence.
+        if let (Some(r), None) = (&mut refused, &scan.incomplete) {
+            if members.iter().any(|m| m.group == r.group) {
+                r.pids.clear();
+                r.pids.extend(members.iter().map(|m| m.pid));
+            } else {
+                refused = None;
             }
-            empty_passes += 1;
-            if empty_passes >= 2 {
-                if now() >= deadline {
-                    return Cleanup::Unverifiable {
-                        reason: "cleanup budget elapsed before an empty session scan could be confirmed".into(),
-                        pids: Vec::new(),
-                    };
-                }
-                return Cleanup::Confirmed;
+        }
+        if members.is_empty() {
+            if let Some(reason) = scan.incomplete {
+                break Cleanup::Unverifiable { reason, pids: scan.unreadable_pids };
             }
             if now() >= deadline {
-                return Cleanup::Unverifiable {
+                break Cleanup::Unverifiable {
                     reason: "cleanup budget elapsed before an empty session scan could be confirmed".into(),
                     pids: Vec::new(),
                 };
+            }
+            empty_passes += 1;
+            if empty_passes >= 2 {
+                break Cleanup::Confirmed;
             }
             std::thread::sleep(Duration::from_millis(1));
             continue;
         }
 
         empty_passes = 0;
-        let combined_pids = |gone: &[u32], extra: &[u32]| {
-            let mut pids: Vec<u32> = members
-                .iter()
-                .map(|m| m.pid)
-                .filter(|pid| !gone.contains(pid))
-                .collect();
-            for &pid in extra {
-                if !pids.contains(&pid) {
-                    pids.push(pid);
-                }
-            }
+        let combined_pids = |gone: &[u32]| {
+            let mut pids = merge_pids(members.iter().map(|m| m.pid).collect(), &scan.unreadable_pids);
+            pids.retain(|pid| !gone.contains(pid));
             pids
         };
-
-        if now() >= deadline {
-            let pids = combined_pids(&[], &scan.unreadable_pids);
-            return if let Some(reason) = scan.incomplete {
-                Cleanup::Unverifiable { reason: after_refusal(refused.as_ref(), reason), pids }
-            } else if let Some(Refusal { reason, .. }) = refused {
-                Cleanup::Unverifiable { reason, pids }
-            } else {
-                Cleanup::StillRunning {
-                    pids,
-                    reason: format!("processes were last observed running in the command's session after {}s", budget.as_secs()),
-                }
-            };
-        }
-
-        let mut delivered_any = false;
-        let mut gone_any = false;
-        let mut gone_pids: Vec<u32> = Vec::new();
-        let mut unbound_reason: Option<String> = None;
-        let mut retryable_reason: Option<String> = None;
-
-        for (idx, member) in members.iter().enumerate() {
-            let Some(remaining) = deadline.checked_duration_since(now()).filter(|r| !r.is_zero()) else {
-                let pids = combined_pids(&gone_pids, &scan.unreadable_pids);
-                return if let Some(reason) = scan.incomplete {
-                    Cleanup::Unverifiable { reason: after_refusal(refused.as_ref(), reason), pids }
-                } else if let Some(reason) = refused.map(|r| r.reason).or(retryable_reason) {
-                    Cleanup::Unverifiable { reason, pids }
-                } else if idx > 0 && (delivered_any || gone_any) {
-                    Cleanup::Unverifiable {
-                        reason: format!(
-                            "cleanup budget elapsed ({}s) after signalling; survival of previously observed processes could not be confirmed",
-                            budget.as_secs()
-                        ),
-                        pids,
-                    }
-                } else {
-                    Cleanup::StillRunning {
-                        pids,
-                        reason: format!("cleanup budget elapsed while signalling session ({}s); processes were last observed running", budget.as_secs()),
-                    }
-                };
-            };
-            match waitable() {
-                Waitability::Waitable => {}
-                Waitability::Lost => {
-                    return Cleanup::Unverifiable {
-                        reason: "leader process lost waitability during session cleanup".into(),
-                        pids: combined_pids(&gone_pids, &scan.unreadable_pids),
-                    };
-                }
-                Waitability::InspectionFailed(why) => {
-                    return Cleanup::Unverifiable {
-                        reason: format!("cannot inspect leader waitability during session cleanup ({why}); numeric group and session signalling skipped"),
-                        pids: combined_pids(&gone_pids, &scan.unreadable_pids),
-                    };
-                }
-            }
-            match signal(member, remaining) {
-                crate::stopping::SessionSignal::Delivered => delivered_any = true,
-                crate::stopping::SessionSignal::Gone => {
-                    gone_any = true;
-                    gone_pids.push(member.pid);
-                }
-                crate::stopping::SessionSignal::Unbound(reason) => {
-                    if unbound_reason.is_none() {
-                        unbound_reason = Some(reason);
-                    }
-                }
-                crate::stopping::SessionSignal::RefusedRetryable(reason) => {
-                    if retryable_reason.is_none() {
-                        retryable_reason = Some(reason);
-                    }
-                }
-            }
-        }
-
-        // When every live member in this pass could not be signalled in a bound way (e.g. pidfd
-        // denied by seccomp, kernel < 5.3, missing helper, helper-group member, or permission
-        // denied on every member), stop at once and report unconfirmed cleanup instead of
-        // spinning out the full budget.
-        //
-        // A retryable refusal of the primary group (a member the scan listed may have exited
-        // before the kill) is neither. It stays unresolved until a pass no longer gets it, whatever
-        // else that pass signalled, and every deadline exit reports it. Its grace runs from the
-        // first refusal and is not restarted by progress elsewhere; while other members are still
-        // being signalled the sweep goes on, and the first pass after the grace that gets nothing
-        // but the refusal ends the sweep unconfirmed with its reason.
-        let progress = delivered_any || gone_any;
-        let at = now();
-        refused = match retryable_reason {
-            Some(reason) => {
-                let (since, reason) = refused.take().map_or((at, reason), |r| (r.since, r.reason));
-                let pids = combined_pids(&gone_pids, &scan.unreadable_pids);
-                Some(Refusal { since, reason, pids, only: !progress && unbound_reason.is_none() })
-            }
-            None => None,
-        };
-        if !progress {
-            if let Some(reason) = unbound_reason {
-                return Cleanup::Unverifiable {
-                    reason,
-                    pids: combined_pids(&gone_pids, &scan.unreadable_pids),
-                };
-            }
-            if let Some(r) = refused.take_if(|r| at.saturating_duration_since(r.since) >= REFUSED_RESCAN_GRACE) {
-                return Cleanup::Unverifiable { reason: r.reason, pids: r.pids };
-            }
-            if refused.is_none() {
-                if let Some(reason) = scan.incomplete.take() {
-                    return Cleanup::Unverifiable {
-                        reason,
-                        pids: combined_pids(&gone_pids, &scan.unreadable_pids),
-                    };
-                }
-            }
-        }
-
-        if now() >= deadline {
-            let pids = combined_pids(&gone_pids, &scan.unreadable_pids);
-            return if let Some(reason) = scan.incomplete {
-                Cleanup::Unverifiable { reason: after_refusal(refused.as_ref(), reason), pids }
-            } else if let Some(Refusal { reason, .. }) = refused {
-                Cleanup::Unverifiable { reason, pids }
-            } else if delivered_any || gone_any {
+        let last_seen = || format!("processes were last observed running in the command's session after {}s", budget.as_secs());
+        let budget_exit = |gone: &[u32], progress: bool, reason: String| {
+            let pids = combined_pids(gone);
+            if let Some(reason) = &scan.incomplete {
+                Cleanup::Unverifiable { reason: reason.clone(), pids }
+            } else if progress {
                 Cleanup::Unverifiable {
                     reason: format!(
                         "cleanup budget elapsed ({}s) after signalling; survival of previously observed processes could not be confirmed",
@@ -1965,14 +1845,97 @@ fn end_session_with_clock(
                     pids,
                 }
             } else {
-                Cleanup::StillRunning {
-                    pids,
-                    reason: format!("processes were last observed running in the command's session after {}s", budget.as_secs()),
-                }
+                Cleanup::StillRunning { pids, reason }
+            }
+        };
+
+        if now() >= deadline {
+            break budget_exit(&[], false, last_seen());
+        }
+
+        let mut progress = false;
+        let mut gone_pids: Vec<u32> = Vec::new();
+        let mut unbound_reason: Option<String> = None;
+        let mut primary_unbound = false;
+        let mut refused_this_pass = false;
+
+        for member in &members {
+            let Some(remaining) = deadline.checked_duration_since(now()).filter(|r| !r.is_zero()) else {
+                let reason = format!("cleanup budget elapsed while signalling session ({}s); processes were last observed running", budget.as_secs());
+                break 'sweep budget_exit(&gone_pids, progress, reason);
             };
+            match waitable() {
+                Waitability::Waitable => {}
+                Waitability::Lost => {
+                    break 'sweep Cleanup::Unverifiable {
+                        reason: "leader process lost waitability during session cleanup".into(),
+                        pids: combined_pids(&gone_pids),
+                    };
+                }
+                Waitability::InspectionFailed(why) => {
+                    break 'sweep Cleanup::Unverifiable {
+                        reason: format!("cannot inspect leader waitability during session cleanup ({why}); numeric group and session signalling skipped"),
+                        pids: combined_pids(&gone_pids),
+                    };
+                }
+            }
+            match signal(member, remaining) {
+                crate::stopping::SessionSignal::Delivered => progress = true,
+                crate::stopping::SessionSignal::Gone => {
+                    progress = true;
+                    gone_pids.push(member.pid);
+                    if let Some(r) = &mut refused {
+                        r.pids.retain(|&pid| pid != member.pid);
+                    }
+                }
+                crate::stopping::SessionSignal::Unbound(reason) => {
+                    primary_unbound |= refused.as_ref().is_some_and(|r| member.group == r.group);
+                    unbound_reason.get_or_insert(reason);
+                }
+                crate::stopping::SessionSignal::RefusedRetryable(reason) => {
+                    // This pass can still stop before the next signal. Every such
+                    // exit already carries the current scan's PIDs.
+                    refused_this_pass = true;
+                    refused.get_or_insert(Refusal { group: member.group, reason, pids: Vec::new(), grace_until: None });
+                }
+            }
+        }
+
+        let at = now();
+        // A hard failure with no progress always stops the sweep, even during the grace.
+        if !progress {
+            if let Some(reason) = unbound_reason {
+                break Cleanup::Unverifiable { reason, pids: combined_pids(&gone_pids) };
+            }
+        }
+
+        match &mut refused {
+            Some(r) if refused_this_pass => {
+                let pids = combined_pids(&gone_pids);
+                r.pids = if scan.incomplete.is_some() { merge_pids(pids, &r.pids) } else { pids };
+                // Progress elsewhere neither restarts the grace nor shortens the next
+                // scan. Only a refusal-only pass caps enumeration at the grace deadline.
+                let until = *r.grace_until.get_or_insert(at + REFUSED_RESCAN_GRACE);
+                if !progress {
+                    if at >= until {
+                        let reason = scan.incomplete.unwrap_or_else(|| r.reason.clone());
+                        break Cleanup::Unverifiable { reason, pids: Vec::new() };
+                    }
+                    scan_deadline = deadline.min(until);
+                }
+            }
+            // Every retry in the primary group succeeded or found its member gone.
+            // A hard failure in a different group has no bearing on that result.
+            Some(_) if scan.incomplete.is_none() && !primary_unbound => refused = None,
+            _ => {}
+        }
+
+        if now() >= deadline {
+            break budget_exit(&gone_pids, progress, last_seen());
         }
         std::thread::sleep(Duration::from_millis(1));
-    }
+    };
+    settle_session_sweep(outcome, refused)
 }
 
 #[cfg(unix)]

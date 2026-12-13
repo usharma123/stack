@@ -202,6 +202,12 @@ the lease is kept and `owner_unknown` says
   acknowledgement pipe rather than waiting for helper process exit. On plain `--timeout`, the
   command's computed wait begins after spawn and macOS helper setup return, so startup overhead
   can consume time outside that wait.
+  On macOS, a primary group whose members have just exited can still refuse a signal with
+  `EPERM`. Stack rescans within the two-second budget. When only the refusal persists, Stack
+  allows 250 ms from the end of the first refused pass. A complete scan that finds no member
+  of that group clears the refusal even if other groups remain. An incomplete scan cannot
+  clear it. If another error stops cleanup while the refusal is unresolved, `unverifiable`
+  reports both reasons and the combined process IDs, excluding members found gone.
   Cleanup is reported as `unverifiable` (never `confirmed`) whenever observation is incomplete —
   a mismatched `/proc` PID namespace, `/proc` mounted with `hidepid`, ambiguous stacked `/proc`
   mounts or unreadable `mountinfo`, directory iteration errors, or unreadable live processes or
