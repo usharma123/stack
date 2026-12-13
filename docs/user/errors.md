@@ -86,7 +86,7 @@ filled in. `stack errors --json` (MCP: `stack_errors`) returns this table.
 | `snapshot_exists` | A snapshot of that name already exists for this project. | Choose another name, or run `stack snapshot save <name> --force` to replace it. | no | - |
 | `snapshot_failed` | A snapshot could not be saved or restored; the checkout's data is unchanged. | Run `stack up` once so the service is configured and check free disk space, then retry the snapshot command. | yes | `stack up` |
 | `snapshot_incompatible` | The snapshot holds a different service kind or major version than this checkout pins. | Restore it in a checkout that pins the same version, or save a new snapshot with `stack snapshot save <name>`. | no | - |
-| `snapshot_invalid` | A snapshot's metadata cannot be read. | Remove it with `stack snapshot rm <name>` and save it again. | no | - |
+| `snapshot_invalid` | A snapshot's metadata is unreadable or unsupported, or its stored data no longer matches its manifest. | Use a compatible version of Stack or save a new snapshot from known-good data. | no | - |
 | `snapshot_not_found` | This project has no snapshot of that name. | Run `stack snapshot list` to see the names, or save one with `stack snapshot save <name>`. | no | - |
 | `snapshot_unsupported` | The service or its data directory cannot be snapshotted (only postgres and redis data in real directories on one filesystem, with no mount inside). | Use the service's own dump and restore tools through `stack exec` instead. | no | - |
 | `source_invalid` | A bundle source or publish target is malformed. | Use a valid source, such as path:../b, git+https://...?ref=v1 or oci:<registry>/<repo>:<tag>. | no | - |

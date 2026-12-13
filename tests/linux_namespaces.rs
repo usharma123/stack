@@ -11,7 +11,8 @@
 //!   restore check of it as a destination, are refused; the data directory bind-mounted on
 //!   itself is refused by the restore check as a destination; a directory bind-mounted at a
 //!   snapshot's stored service data (`data/<service>`) is refused by the restore check of the
-//!   snapshot; once unmounted, each goes ahead;
+//!   snapshot; a bind mount in stale staging is left untouched by recovery;
+//!   once unmounted, each goes ahead;
 //! - a fresh PID namespace with its own `/proc`: a lease owner named from outside, still running
 //!   but invisible here, is unknown, never exited; one named here is judged by its start time.
 //!
@@ -299,6 +300,20 @@ fn bind_mounts_and_snapshots(base: &Path) {
     assert!(e.message.contains(&format!("{} is a mount point", stored.display())) && e.message.contains("of the same filesystem"), "{e}");
     unmount(&stored);
     stack::snapshot::stored_on_one_mount(&generation, "postgres").unwrap();
+
+    // A manifest walk can reject a mount in staging. Neither discarding the
+    // copy nor recovering it on the next command may delete the mounted files.
+    let ctx = stack::project::Ctx { root: base.into(), cache: base.join("cache"), state: base.join("state"), data: base.join("tools") };
+    let stage = stack::snapshot::store_dir(&ctx.state, &ctx.root).join(format!(".tmp-base-{}-1", std::process::id()));
+    let nested = stage.join("data/postgres/sub");
+    std::fs::create_dir_all(&nested).unwrap();
+    bind(&elsewhere, &nested);
+    let recover = || assert_eq!(stack::snapshot::rm(&ctx, "absent").unwrap_err().code, "snapshot_not_found");
+    recover();
+    assert_eq!(std::fs::read(elsewhere.join("kept")).unwrap(), b"6789");
+    unmount(&nested);
+    recover();
+    assert!(!stage.exists(), "once unmounted the stale copy is cleaned up");
 }
 
 /// This PID namespace's `/proc` is its own: the owner outside is not visible, and is unknown.

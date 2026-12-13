@@ -5,6 +5,10 @@ fn write(path: &Path, text: &str) {
     fs::write(path, text).unwrap();
 }
 
+fn read_meta(state: &Path, project: &ProjectId, name: &str) -> Result<Meta> {
+    read_generation(state, project, name).map(|g| g.meta)
+}
+
 #[test]
 fn copies_drop_run_files_keep_modes_and_carry_no_server_path() {
     use std::os::unix::fs::PermissionsExt;
@@ -666,7 +670,7 @@ fn restored_data_carries_the_init_state_it_was_saved_with() {
 
 /// A complete snapshot directory of `name`, created at `created_at`, holding `data`.
 fn snapshot_dir(path: &Path, name: &str, created_at: u64, data: &str) {
-    let meta = Meta { name: name.into(), format: 1, project: "p".into(), created_at, source: "/src".into(), services: IndexMap::new() };
+    let meta = Meta { name: name.into(), format: 1, project: "p".into(), created_at, source: "/src".into(), services: IndexMap::new(), manifest_digest: None };
     write(&path.join("data/db/PG_VERSION"), data);
     write(&path.join(META), &serde_json::to_string(&meta).unwrap());
 }
@@ -1422,7 +1426,8 @@ fn a_snapshot_saved_by_0_1_27_still_restores() {
         "services": { "db": { "preset": "postgres", "version": "17.1", "major": "17", "files": 2, "bytes": 7, "init": "done", "init_digest": "d1" } }
     });
     write(&at.join(META), &meta.to_string());
-    let generation = read_generation(&r.ctx.state, &project, "base").unwrap();
+    let generation = preflight(&r.ctx.state, &project, "base").unwrap();
+    assert!(generation.meta.manifest_digest.is_none());
     let snap = generation.meta.services["db"].clone();
     let restored = restore_services(&r.ctx, "base", &generation.dir, &r.plan(&snap), &mut Vec::new()).unwrap();
     assert_eq!(restored.len(), 1, "{restored:?}");
@@ -1494,4 +1499,191 @@ fn a_saved_marker_that_cannot_be_read_fails_the_save() {
     fs::remove_file(copy.join(crate::supervisor::STACK_VERSION_FILE)).unwrap();
     fs::create_dir(copy.join(crate::supervisor::STACK_VERSION_FILE)).unwrap();
     assert_eq!(saved_marker("cache", &copy).unwrap_err().code, "snapshot_failed");
+}
+
+/// Index the synthetic stored trees exactly as save does and read the published metadata.
+fn indexed(r: &Restore) -> Generation {
+    let (digest, tallies) = manifest::save(&r.snapshot, &r.names).unwrap();
+    let services = tallies.into_iter().map(|(name, t)| (name, SnapService { files: t.files, bytes: t.bytes, ..plain() })).collect();
+    let meta = Meta {
+        name: "base".into(), format: 1, project: "p".into(), created_at: 1, source: r.ctx.root.clone(),
+        services, manifest_digest: Some(digest),
+    };
+    write_json(&r.snapshot.join(META), &meta).unwrap();
+    let (meta, held) = meta_at(&r.snapshot, "base").unwrap().unwrap();
+    Generation::new((r.snapshot.clone(), meta, held)).unwrap()
+}
+
+fn invalid_index(generation: &Generation, reason: &str) -> StackError {
+    let error = manifest::verify(generation).unwrap_err();
+    assert_eq!(error.code, "snapshot_invalid", "{error}");
+    assert!(error.message.contains(reason), "expected {reason:?} in {error}");
+    error
+}
+
+#[test]
+fn a_manifest_uses_stored_metadata_in_raw_path_order_without_reading_files() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let r = Restore::new(&["db"], false);
+    let data = r.snapshot.join("data/db");
+    write(&data.join("dir/file"), "secret");
+    write(&data.join("dir-more"), "a");
+    fs::create_dir(data.join("empty")).unwrap();
+    fs::set_permissions(data.join("empty"), fs::Permissions::from_mode(0o1750)).unwrap();
+    let file = data.join("file");
+    fs::File::open(&file).unwrap().set_modified(std::time::UNIX_EPOCH - std::time::Duration::new(3, 123_456_789)).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+    let st = fs::metadata(&file).unwrap();
+    let generation = indexed(&r);
+    manifest::verify(&generation).unwrap();
+
+    let bytes = fs::read(r.snapshot.join("manifest.json")).unwrap();
+    assert!(!bytes.contains(&b'\n'));
+    assert_eq!(generation.meta.manifest_digest, Some(format!("sha256:{}", sha256_hex(&bytes))));
+    assert_eq!(generation.meta.format, 1);
+    let service = &generation.meta.services["db"];
+    assert_eq!((service.files, service.bytes), (3, 13));
+    let manifest: Value = serde_json::from_slice(&bytes).unwrap();
+    let entries = manifest["services"]["db"].as_array().unwrap();
+    let paths: Vec<_> = entries.iter().map(|e| e["path"].as_str().unwrap()).collect();
+    assert_eq!(paths, [".", "dir", "dir-more", "dir/file", "empty", "file"]);
+    assert!(entries.iter().all(|e| e.get("sha256").is_none()), "{entries:?}");
+    assert_eq!(entries[0]["kind"], "directory");
+    assert_eq!(entries[4]["mode"], 0o1750);
+    assert_eq!(entries[4]["size"], fs::metadata(data.join("empty")).unwrap().len());
+    assert_eq!(entries[5], json!({
+        "path": "file", "kind": "file", "size": 6, "mode": 0,
+        "mtime": st.mtime(), "mtime_nsec": st.mtime_nsec(),
+    }));
+    assert!(st.mtime() < 0 && st.mtime_nsec() > 0);
+}
+
+#[test]
+fn a_same_size_edit_is_detected_to_the_nanosecond_but_contents_are_not_hashed() {
+    use std::os::unix::fs::MetadataExt;
+    use std::time::{Duration, UNIX_EPOCH};
+    let r = Restore::new(&["db"], false);
+    let path = r.snapshot.join("data/db/file");
+    let file = fs::File::open(&path).unwrap();
+    let then = UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_780);
+    file.set_modified(then).unwrap();
+    let generation = indexed(&r);
+    fs::write(&path, "edited").unwrap();
+    file.set_modified(then + Duration::from_nanos(1)).unwrap();
+    assert_eq!(file.metadata().unwrap().mtime_nsec(), 123_456_781);
+    invalid_index(&generation, "file mtime changed");
+    file.set_modified(then).unwrap();
+    manifest::verify(&generation).unwrap();
+}
+
+#[test]
+fn a_stored_tree_must_match_its_index_including_types_modes_and_empty_directories() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let check = |reason: &str, edit: fn(&Path, &Path)| {
+        let r = Restore::new(&["db"], false);
+        let data = r.snapshot.join("data/db");
+        let file = data.join("file");
+        fs::create_dir(data.join("empty")).unwrap();
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).unwrap();
+        let generation = indexed(&r);
+        edit(&data, &file);
+        invalid_index(&generation, reason);
+    };
+    check("file size changed", |_, file| fs::write(file, "different").unwrap());
+    check("file missing", |_, file| fs::remove_file(file).unwrap());
+    check("added extra", |data, _| fs::write(data.join("added"), "x").unwrap());
+    check("file mode changed", |_, file| fs::set_permissions(file, fs::Permissions::from_mode(0o711)).unwrap());
+    check("file kind changed", |_, file| {
+        fs::remove_file(file).unwrap();
+        fs::create_dir(file).unwrap();
+    });
+    check("file is not a regular", |data, file| {
+        fs::remove_file(file).unwrap();
+        symlink(data, file).unwrap();
+    });
+    check("empty missing", |data, _| fs::remove_dir(data.join("empty")).unwrap());
+    check(". mode changed", |data, _| fs::set_permissions(data, fs::Permissions::from_mode(0o750)).unwrap());
+    check("unexpected service", |data, _| fs::create_dir(data.with_file_name("unlisted")).unwrap());
+}
+
+#[test]
+fn the_exact_manifest_bytes_are_required_from_a_regular_file_in_the_generation() {
+    let r = Restore::new(&["db"], false);
+    let mut generation = indexed(&r);
+    let mut corrupt = serde_json::to_value(&generation.meta).unwrap();
+    corrupt["manifest_digest"] = Value::Null;
+    assert!(serde_json::from_value::<Meta>(corrupt).is_err(), "a null digest would bypass verification");
+    let path = r.snapshot.join("manifest.json");
+    let aside = r.snapshot.join("original");
+    let mut bytes = fs::read(&path).unwrap();
+    fs::rename(&path, &aside).unwrap();
+    invalid_index(&generation, "manifest.json");
+    std::os::unix::fs::symlink(&aside, &path).unwrap();
+    invalid_index(&generation, "regular file");
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    invalid_index(&generation, "regular file");
+    fs::remove_dir(&path).unwrap();
+
+    bytes.push(b'\n'); // Identical JSON value, different bytes.
+    fs::write(&path, &bytes).unwrap();
+    invalid_index(&generation, "digest");
+    for (text, reason) in [("{", "invalid manifest.json"), (r#"{"services":{}}"#, "different services"), (r#"{"services":{"db":[],"cache":[]}}"#, "different services")] {
+        fs::write(&path, text).unwrap();
+        generation.meta.manifest_digest = Some(format!("sha256:{}", sha256_hex(text.as_bytes())));
+        invalid_index(&generation, reason);
+    }
+}
+
+#[test]
+fn verification_reads_manifest_and_data_from_the_held_generation() {
+    let r = Restore::new(&["db"], false);
+    let chosen = indexed(&r);
+    let aside = r.snapshot.with_file_name("aside");
+    fs::rename(&r.snapshot, &aside).unwrap();
+    write(&r.snapshot.join("data/db/file"), "replacement");
+    let replacement = indexed(&r);
+    assert_eq!(check_same(&chosen, &replacement, &r.names).unwrap_err().code, "snapshot_failed");
+    manifest::verify(&chosen).unwrap();
+    fs::write(aside.join("data/db/file"), "changed").unwrap();
+    invalid_index(&chosen, "file size changed");
+    manifest::verify(&replacement).unwrap();
+}
+
+#[test]
+fn a_manifest_never_crosses_a_mount_even_at_data_or_a_single_file() {
+    let r = Restore::new(&["db"], false);
+    write(&r.snapshot.join("data/db/nested/child"), "rows");
+    let generation = indexed(&r);
+    for mounted in ["data", "data/db", "data/db/nested", "data/db/nested/child"] {
+        let _b = Boundary::set(datadirs::tests::Mounted::new(&[(&r.snapshot.join(mounted), true, 0)]));
+        let error = manifest::verify(&generation).unwrap_err();
+        assert_eq!(error.code, "snapshot_unsupported", "{mounted}: {error}");
+        assert!(error.message.contains(&format!("{mounted} is a mount point")), "{error}");
+        let error = manifest::save(&r.snapshot, &r.names).unwrap_err();
+        assert_eq!(error.code, "snapshot_unsupported", "{mounted}: {error}");
+    }
+    for after in [0, 1] {
+        let _b = Boundary::set(datadirs::tests::Mounted::new(&[(&r.snapshot.join("manifest.json"), true, after)]));
+        invalid_index(&generation, "manifest.json");
+    }
+    manifest::verify(&generation).unwrap();
+}
+
+#[test]
+fn manifest_errors_bound_the_number_and_length_of_escaped_paths() {
+    let r = Restore::new(&["db"], false);
+    let data = r.snapshot.join("data/db");
+    let paths: Vec<_> = (0..100).map(|i| data.join(format!("bad\n\x1b{}-{i:03}", "x".repeat(210)))).collect();
+    for path in &paths {
+        fs::write(path, "before").unwrap();
+    }
+    let generation = indexed(&r);
+    for path in &paths {
+        fs::write(path, "after").unwrap();
+    }
+    let error = invalid_index(&generation, "97 more");
+    assert!(error.message.contains("bad\\n\\u{1b}"), "{error}");
+    assert!(!error.message.chars().any(char::is_control) && error.message.len() < 800, "{error}");
+    assert_eq!(error.message.matches("size changed").count(), 3);
 }

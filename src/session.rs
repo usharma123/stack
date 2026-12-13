@@ -1368,6 +1368,12 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
         || changed_ports.is_some_and(|s| running_ports_changed(ctx, s, &report));
     let changed = restart || changed_ports.is_some();
     let unrecorded = previous.is_none() && !report.stack.services.is_empty();
+    // Installation may have taken long enough for another checkout to replace
+    // the snapshot. Verify the generation we will use before stopping or claiming.
+    let seed = match opts.from_snapshot.as_deref().map(|name| crate::snapshot::prepare_seed(ctx, &report, name)).transpose() {
+        Ok(seed) => seed,
+        Err(e) => return Err(steps.fail("restore_snapshot", e, false)),
+    };
     if restart || unrecorded {
         match down_locked(ctx) {
             Err(e) => return Err(steps.fail("stop_previous", e, true)),
@@ -1432,8 +1438,8 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
         }
         timings.mark("data");
         // After the claim: each data directory is recorded for this checkout and marked as its.
-        if let Some(name) = opts.from_snapshot.as_deref() {
-            match crate::snapshot::restore_before_start(ctx, &report, &statuses, name) {
+        if let Some(seed) = seed {
+            match crate::snapshot::restore_seed(ctx, &statuses, seed) {
                 Ok((detail, copied_in_full)) => {
                     warnings.extend(copied_in_full);
                     steps.ok("restore_snapshot", detail);
@@ -2671,7 +2677,7 @@ pub struct StoppedReport {
 /// report and the supervisor listing taken once they stopped. Services that run must belong to
 /// the current, verified session; a stale or incomplete one is refused (`session_stale`). If
 /// the operation fails after stopping, the services are started again before the error is
-/// returned, except when a restore left data in doubt. Restart and verification have a
+/// returned, unless a restore remains incomplete. Restart and verification have a
 /// fresh startup deadline after the copy.
 pub fn with_stopped(
     ctx: &Ctx,
@@ -2777,7 +2783,9 @@ pub fn with_stopped(
     let mut checks = Vec::new();
     // Data a restore could not finish (or put back) is not started on: the services stay
     // stopped until the restore is finished or undone (see `snapshot::recover_restore`).
-    let left_stopped = matches!(&outcome, Err(e) if e.code == "restore_incomplete");
+    // The final snapshot check can also fail before an earlier journal was recovered.
+    let left_stopped = matches!(&outcome, Err(e) if e.code == "restore_incomplete"
+        || crate::snapshot::refuse_pending(&ctx.state, &ctx.root, "restart").is_err());
     if left_stopped {
         if let Some(mut session) = session.take().filter(|_| !stopping.is_empty()) {
             for name in &stopping {
