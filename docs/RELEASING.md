@@ -44,6 +44,10 @@ builds the artifact that releases promote and does the following:
   the Postgres template clone with the path it must take (copy on ext4, clonefile on APFS,
   reflink on a loop-mounted XFS image). Linux also runs the bind mount and PID namespace
   regressions in namespaces of their own. macOS x64 is built, tested and install-smoked only.
+- Runs the full library suite in Services with Stack's PostgreSQL 17 and Valkey 8.
+  Both Linux architectures also run the `pgtemplate` library tests with PostgreSQL 18.
+  Each run requires a complete install and checks the major reported by a restarted
+  server that retained the writes to its clone.
 - Checks each artifact's commit, version, platform, and SHA-256 before packing.
 - Installs the packed tarball on all four runners with scripts disabled and tests
   version/help, argument errors, compilation in a path with spaces, and locked replay.
@@ -56,6 +60,14 @@ uploading its verified binary, a main build can seed that platform's dependency 
 for pull requests. Separately, Checks writes the debug dependency cache for each OS and
 CPU. Services, OCI and the Rust verification job can read it and build normally on a miss.
 CI verifies the SHA-256 of each Nextest archive before extracting it.
+
+The PostgreSQL 18.7 fixture comes from [theseus-rs/postgresql-binaries 18.7.0](https://github.com/theseus-rs/postgresql-binaries/releases/tag/18.7.0).
+It stays under the runner's temporary directory, outside Stack's store and off `PATH`.
+To refresh it, verify the x86_64 and aarch64 Linux GNU archives against the publisher's
+`.sha256` files and release asset digests. Update the URL and both hashes in
+`validate.yml` and the matching pins in `tests/ci.test.mjs`, then run both Linux jobs.
+To require the tests locally, set `STACK_REQUIRE_PGTEMPLATE=1` and `STACK_TEST_PG_BIN`
+to a PostgreSQL 17 or 18 `bin` directory and run `cargo +1.93.1 test --locked --lib pgtemplate:: -- --nocapture`.
 
 Packaging starts when all four native builds pass. Each Services job waits only for its
 own binary. Its two scenario workers share one port registry. Once the second worker

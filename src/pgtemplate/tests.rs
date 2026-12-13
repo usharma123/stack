@@ -67,43 +67,114 @@ impl Drop for Settled {
 
 // ---- real Postgres -------------------------------------------------------------------------
 
-fn has_tools(dir: &Path) -> bool {
-    ["initdb", "postgres", "psql", "pg_controldata", "pg_checksums", "pg_waldump"].iter().all(|b| dir.join(b).is_file())
+const PG_TOOLS: &[&str] = &["postgres", "initdb", "psql", "pg_controldata", "pg_checksums", "pg_waldump"];
+
+#[derive(Clone, Debug)]
+struct PgBin {
+    path: PathBuf,
+    major: u32,
 }
 
-/// One Postgres `bin` directory per installed major (the newest release of each): from
-/// `STACK_TEST_PG_BIN` alone when set, else Stack's store (see
-/// [`crate::runtime::testutil::store_bins`]), else the first on PATH with a verified layout and a supported install tree. Empty skips the
-/// real-Postgres tests, which say so.
-fn pg_bins() -> Vec<PathBuf> {
-    if let Some(dir) = std::env::var_os("STACK_TEST_PG_BIN").map(PathBuf::from).filter(|d| has_tools(d)) {
-        return vec![dir.canonicalize().unwrap()];
+impl std::ops::Deref for PgBin {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.path
     }
-    let mut by_major: std::collections::BTreeMap<u32, (Vec<u32>, PathBuf)> = Default::default();
-    let tools = ["initdb", "postgres", "psql", "pg_controldata", "pg_checksums", "pg_waldump"];
-    for (parts, bin) in crate::runtime::testutil::store_bins(&crate::runtime::data_dir(), "postgres", &tools).into_iter().filter(|(p, _)| p.len() >= 2) {
-        let slot = by_major.entry(parts[0]).or_insert_with(|| (Vec::new(), bin.clone()));
-        if parts > slot.0 {
-            *slot = (parts, bin);
+}
+
+/// Pin the majors independently of LAYOUTS. Losing a layout must break a real test.
+fn pg_bin(dir: &Path) -> Result<PgBin, String> {
+    let path = dir.canonicalize().map_err(|e| format!("{}: {e}", dir.display()))?;
+    for name in PG_TOOLS {
+        let program = path.join(name);
+        if !fs::metadata(&program).is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0) {
+            return Err(format!("{} is missing or not executable", program.display()));
         }
     }
-    let mut bins: Vec<PathBuf> = by_major.into_values().map(|(_, b)| b.canonicalize().unwrap()).collect();
-    if bins.is_empty() {
-        // An unrelated system Postgres can run initdb but cannot exercise cloning.
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        bins.extend(std::env::split_paths(&path).filter(|d| has_tools(d)).filter_map(|d| d.canonicalize().ok()).find(|d| {
-            let version = major(d);
-            LAYOUTS.iter().any(|l| l.major == version) && d.parent().is_some_and(|root| install_snapshot(root).is_ok())
-        }));
+    install_snapshot(path.parent().ok_or("no Postgres install directory")?)?;
+    let postgres = path.join("postgres");
+    let mut command = std::process::Command::new(&postgres);
+    command.arg("--version").env("LC_ALL", "C");
+    let run = crate::process::capture(&mut command, Duration::from_secs(10), 4096)
+        .map_err(|e| format!("{} --version: {e}", postgres.display()))?;
+    let version = run.stdout.strip_prefix("postgres (PostgreSQL) ").and_then(|s| s.split_ascii_whitespace().next());
+    let major = match version.and_then(|v| v.split_once('.')) {
+        Some((major @ ("17" | "18"), minor)) if run.exit_code == Some(0) && !run.stdout_truncated
+            && !minor.is_empty() && minor.bytes().all(|b| b.is_ascii_digit()) => major.parse().unwrap(),
+        _ => return Err(format!("{} --version: expected PostgreSQL 17 or 18, got {:?} (exit {:?}, timed out: {})",
+            postgres.display(), run.stdout.trim(), run.exit_code, run.timed_out)),
+    };
+    Ok(PgBin { path, major })
+}
+
+/// An explicit bin directory is authoritative. CI must name one. For local discovery,
+/// take the newest usable release per major from the store, else the first on PATH.
+fn pg_bins() -> Result<Vec<PgBin>, String> {
+    if let Some(dir) = std::env::var_os("STACK_TEST_PG_BIN") {
+        return pg_bin(Path::new(&dir)).map(|bin| vec![bin]).map_err(|why| format!("STACK_TEST_PG_BIN: {why}"));
     }
-    bins
+    if std::env::var_os("STACK_REQUIRE_PGTEMPLATE").is_some() {
+        return Err("set STACK_TEST_PG_BIN to the PostgreSQL bin directory to test".into());
+    }
+    let mut by_major = std::collections::BTreeMap::new();
+    let installed = crate::runtime::testutil::store_bins(&crate::runtime::data_dir(), "postgres", PG_TOOLS);
+    for (parts, dir) in installed.into_iter().rev() {
+        if parts.len() < 2 || by_major.contains_key(&parts[0]) {
+            continue;
+        }
+        let Ok(bin) = pg_bin(&dir) else { continue };
+        if bin.major == parts[0] {
+            by_major.insert(bin.major, bin);
+        }
+    }
+    if !by_major.is_empty() {
+        return Ok(by_major.into_values().collect());
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path).find_map(|dir| pg_bin(&dir).ok()).map(|bin| vec![bin])
+        .ok_or_else(|| "no template-compatible PostgreSQL 17 or 18 in Stack's store or on PATH".into())
+}
+
+fn real_postgres() -> Option<Vec<PgBin>> {
+    static BINS: std::sync::OnceLock<Result<Vec<PgBin>, String>> = std::sync::OnceLock::new();
+    match BINS.get_or_init(pg_bins) {
+        Ok(bins) => Some(bins.clone()),
+        Err(why) if std::env::var_os("STACK_REQUIRE_PGTEMPLATE").is_some() => panic!("STACK_REQUIRE_PGTEMPLATE is set: {why}"),
+        Err(why) => {
+            eprintln!("skipping: {why}");
+            None
+        }
+    }
+}
+
+/// The recipe and the real initdb must see the same locale data. When the runner
+/// redirects glibc, run only this test with the system locales. Never edit the
+/// process environment shared with the other tests.
+#[cfg(target_os = "linux")]
+fn rerun_with_system_locales() -> bool {
+    let overrides: Vec<_> = std::env::vars_os().filter(|(name, value)| !value.is_empty() && locale_data_var(name)).collect();
+    if overrides.is_empty() {
+        return false;
+    }
+    let thread = std::thread::current();
+    let name = thread.name().expect("libtest names its test threads");
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command.args(["--exact", name, "--nocapture"]).env("LC_ALL", "C");
+    for (name, _) in overrides {
+        command.env_remove(name);
+    }
+    let run = crate::process::capture(&mut command, Duration::from_secs(360), 1 << 20).unwrap();
+    print!("{}", run.stdout);
+    eprint!("{}", run.stderr);
+    assert!(run.exit_code == Some(0) && run.stdout.contains("test result: ok. 1 passed;"), "{name} did not pass with system locales");
+    true
 }
 
 macro_rules! pg_or_skip {
     () => {{
-        let bins = pg_bins();
-        if bins.is_empty() {
-            eprintln!("skipping: no template-compatible Postgres in Stack's store or on PATH");
+        let Some(bins) = real_postgres() else { return };
+        #[cfg(target_os = "linux")]
+        if rerun_with_system_locales() {
             return;
         }
         bins
@@ -116,11 +187,6 @@ fn env_for(bin: &Path) -> Env {
     let mut env = process_env();
     env.insert("PATH".into(), bin.into());
     env
-}
-
-fn major(bin: &Path) -> u32 {
-    let out = std::process::Command::new(bin.join("postgres")).arg("--version").output().unwrap();
-    crate::supervisor::parse_major(&String::from_utf8_lossy(&out.stdout)).unwrap().parse().unwrap()
 }
 
 fn control(bin: &Path, data: &Path, field: &str) -> String {
@@ -217,11 +283,11 @@ fn recipe_for(bin: &Path) -> Recipe {
     Recipe::new(&bin.join("initdb"), &env_for(bin)).unwrap()
 }
 
-fn marker(bin: &Path) -> String {
-    format!("postgres:{}", major(bin))
+fn marker(bin: &PgBin) -> String {
+    format!("postgres:{}", bin.major)
 }
 
-fn make(root: &Path, bin: &Path, target: &Path) -> Result<String, Failure> {
+fn make(root: &Path, bin: &PgBin, target: &Path) -> Result<String, Failure> {
     initialise(root, &recipe_for(bin), &bin.join("initdb"), &marker(bin), target, &env_for(bin))
 }
 
@@ -289,10 +355,15 @@ fn a_clone_is_a_fresh_cluster_of_its_own_on_every_installed_major() {
         server.stop();
         let (server, port) = Server::start(&bin, &second);
         assert_eq!(psql(&bin, port, "select count(*) from t"), "2");
+        let major = psql(&bin, port, "show server_version_num").parse::<u32>().unwrap() / 10_000;
+        assert_eq!(major, bin.major);
         server.stop();
         let record = read_any_record(template.parent().unwrap()).unwrap();
         assert_eq!(tree_digest(&template).unwrap().0, record.digest, "the template was never touched");
         assert!(record.full_flush, "macOS and Linux flush a template fully before publishing it");
+        // One write to the CI log even when another test's initdb is writing to it.
+        let proof = format!("pgtemplate: PostgreSQL {major} clone and restart verified\n");
+        eprint!("{proof}");
     }
 }
 
@@ -646,6 +717,81 @@ fn fake_install(at: &Path, initdb_script: &str) -> PathBuf {
     fs::write(at.join("share/postgres.bki"), "bki").unwrap();
     fs::write(at.join("share/extension/plpgsql.control"), "control").unwrap();
     bin.canonicalize().unwrap()
+}
+
+fn fake_pg_bin(at: &Path, version: &str) -> PathBuf {
+    let bin = fake_install(at, "#!/bin/sh\nexit 1\n");
+    fs::write(bin.join("postgres"), format!("#!/bin/sh\necho 'postgres (PostgreSQL) {version}'\n")).unwrap();
+    for tool in ["psql", "pg_controldata", "pg_checksums", "pg_waldump"] {
+        fs::copy(bin.join("initdb"), bin.join(tool)).unwrap();
+    }
+    bin
+}
+
+#[test]
+fn the_template_fixture_requires_a_supported_server_and_every_tool() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = fake_pg_bin(tmp.path(), "18.7");
+    assert_eq!(pg_bin(&bin).unwrap().major, 18);
+    for script in [
+        "echo 'postgres (PostgreSQL) 14.8'",
+        "echo 'unrelated tool 17.12'",
+        "echo 'postgres (PostgreSQL) 18.1beta1'",
+        "echo 'postgres (PostgreSQL) 17.12'; exit 1",
+    ] {
+        fs::write(bin.join("postgres"), format!("#!/bin/sh\n{script}\n")).unwrap();
+        assert!(pg_bin(&bin).is_err(), "{script}");
+    }
+    fs::write(bin.join("postgres"), "#!/bin/sh\necho 'postgres (PostgreSQL) 17.12 (test build)'\n").unwrap();
+    assert_eq!(pg_bin(&bin).unwrap().major, 17);
+    fs::set_permissions(bin.join("pg_waldump"), fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(pg_bin(&bin).unwrap_err().contains("pg_waldump is missing or not executable"));
+}
+
+#[test]
+fn the_required_template_fixture_never_substitutes_the_server_on_path() {
+    const CHILD: &str = "STACK_TEST_PGTEMPLATE_DISCOVERY_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let bins = pg_or_skip!();
+        if cfg!(target_os = "linux") {
+            assert!(!process_env().keys().any(|name| locale_data_var(name)));
+            assert_eq!(std::env::var("LOCALE_ARCHIVEX").unwrap(), "kept");
+        }
+        eprintln!("selected PostgreSQL {} at {}", bins[0].major, bins[0].display());
+        return;
+    }
+
+    // Give the test a complete 17 on PATH even when the explicitly chosen 18 is broken.
+    let tmp = tempfile::tempdir().unwrap();
+    let fallback = fake_pg_bin(&tmp.path().join("fallback"), "17.12");
+    let selected = fake_pg_bin(&tmp.path().join("selected"), "18.7");
+    let run = |bin: Option<&Path>, required: bool, success: bool, message: &str| {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", "pgtemplate::tests::the_required_template_fixture_never_substitutes_the_server_on_path", "--nocapture"])
+            .env_clear().env(CHILD, "1").env("STACK_DATA_DIR", tmp.path()).env("PATH", &fallback)
+            .env("LOCPATH", "/test").env("LOCALE_ARCHIVE", "/test").env("LOCALE_ARCHIVE_9_99", "/test").env("LOCALE_ARCHIVEX", "kept");
+        if let Some(bin) = bin {
+            child.env("STACK_TEST_PG_BIN", bin);
+        }
+        if required {
+            child.env("STACK_REQUIRE_PGTEMPLATE", "1");
+        }
+        let out = crate::process::capture(&mut child, Duration::from_secs(30), 1 << 20).unwrap();
+        let expected = if success { 0 } else { 101 };
+        assert!(out.exit_code == Some(expected) && out.stderr.contains(message), "expected {message}: {}\n{}", out.stdout, out.stderr);
+    };
+    run(None, false, true, "selected PostgreSQL 17");
+    // Local discovery prefers the newest usable store entry whose server matches its label.
+    let store = tmp.path().join("store/postgres");
+    fake_pg_bin(&store.join("18.1/older"), "18.1");
+    let current = fake_pg_bin(&store.join("18.7/current"), "18.7");
+    fake_pg_bin(&store.join("18.8/mislabelled"), "17.12");
+    run(None, false, true, &format!("selected PostgreSQL 18 at {}", current.display()));
+    run(Some(&selected), true, true, &format!("selected PostgreSQL 18 at {}", selected.display()));
+    run(None, true, false, "STACK_REQUIRE_PGTEMPLATE is set");
+    fs::remove_file(selected.join("pg_checksums")).unwrap();
+    run(Some(&selected), false, true, "skipping: STACK_TEST_PG_BIN");
+    run(Some(&selected), true, false, "pg_checksums is missing");
 }
 
 fn path_env(bin: &Path) -> Env {
