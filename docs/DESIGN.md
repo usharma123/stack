@@ -468,9 +468,13 @@ disk references, unused for 14 days, whose lease and lock it can take without wa
     directory; if that fails too, both errors are reported.
   - *Clone.* `clonefile` of the directory on macOS, and nothing else: on another volume, or a
     filesystem that cannot clone (HFS+), `initdb` runs at the data directory, since a copy saves
-    little and would need every file flushed. On Linux `FICLONE` per file (Btrfs, XFS), else
-    `sendfile`, then `syncfs` (the per-file clone is `src/cow.rs`, which snapshots share). On
-    Linux, CI's `services` jobs exercise both the copy-and-`syncfs` fallback on the runners' ext4
+    little and would need every file flushed. On Linux Stack tries `FICLONE` per file (Btrfs,
+    XFS) and falls back to `sendfile` or a read/write loop in `src/cow.rs`. For each file
+    written again, Stack checks both lengths against the original and compares the copy with
+    the template byte for byte before `syncfs` and the identity edit. On a mismatch or read
+    error Stack discards the copy and runs `initdb`. The template stays if its metadata digest
+    still matches. Neither a successful reflink nor a macOS directory clone incurs these reads.
+    On Linux, CI's `services` jobs exercise both the copy-and-`syncfs` fallback on the runners' ext4
     filesystem and the `FICLONE` success path for Postgres templates on a loop-mounted XFS
     (`reflink=1`) image (checking shared extents with `FIEMAP`); a snapshot save and restore run
     on the same mount and must report `reflink`, and on ext4 `copy` with its warning; Btrfs is

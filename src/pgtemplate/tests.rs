@@ -13,6 +13,9 @@ thread_local! {
     static BETWEEN_READS: std::cell::RefCell<Option<(u8, ReadHook)>> = std::cell::RefCell::new(None);
     /// Run on a fresh copy before the identity edit.
     static BEFORE_EDIT: std::cell::RefCell<Option<CopyHook>> = std::cell::RefCell::new(None);
+    /// Leave a wrong byte outside the WAL header after a successful file transfer.
+    #[cfg(not(target_os = "macos"))]
+    static DAMAGE_WAL_COPY: Cell<bool> = const { Cell::new(false) };
 }
 
 type CopyHook = Box<dyn FnOnce(&Path)>;
@@ -31,6 +34,19 @@ pub(super) fn between_reads(point: u8) {
 pub(super) fn before_edit(data: &Path) {
     if let Some(hook) = BEFORE_EDIT.with(|h| h.borrow_mut().take()) {
         hook(data);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(super) fn after_transfer(to: &Path) {
+    if to.ends_with("pg_wal/000000010000000000000001") && DAMAGE_WAL_COPY.replace(false) {
+        use std::os::unix::fs::FileExt;
+        let file = fs::File::options().read(true).write(true).open(to).unwrap();
+        let len = file.metadata().unwrap().len();
+        let mut byte = [0];
+        file.read_exact_at(&mut byte, len - 1).unwrap();
+        file.write_all_at(&[!byte[0]], len - 1).unwrap();
+        assert_eq!(file.metadata().unwrap().len(), len);
     }
 }
 
@@ -471,6 +487,67 @@ fn whole_second_times_wait_and_a_held_build_lock_times_out_to_initdb() {
 }
 
 // ---- without a server ----------------------------------------------------------------------
+
+#[test]
+fn only_plain_copies_are_read_back_even_in_a_mixed_tree() {
+    use crate::cow::Cloned::{Copied, Shared};
+    let tmp = tempfile::tempdir().unwrap();
+    let (from, to) = (tmp.path().join("source"), tmp.path().join("copy"));
+    let mut buffer = None;
+    // Neither path exists: even opening a shared file for comparison would fail.
+    check_transfer(&from, &to, Shared, &mut buffer).unwrap();
+
+    fs::write(&from, b"").unwrap();
+    fs::write(&to, b"").unwrap();
+    check_transfer(&from, &to, Copied(0), &mut buffer).unwrap();
+    fs::write(&to, b"x").unwrap();
+    assert_eq!(check_transfer(&from, &to, Copied(0), &mut buffer).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+
+    fs::remove_file(&from).unwrap();
+    fs::remove_file(&to).unwrap();
+    check_transfer(&from, &to, Shared, &mut buffer).unwrap();
+    assert_eq!(check_transfer(&from, &to, Copied(0), &mut buffer).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+}
+
+#[test]
+fn a_refused_file_clone_counts_even_an_empty_copy_but_does_not_affect_a_tree_clone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (src, dst) = (tmp.path().join("template"), tmp.path().join("data"));
+    fs::create_dir_all(src.join("base")).unwrap();
+    fs::write(src.join("base/empty"), b"").unwrap();
+    let _copy = crate::cow::deny(&[crate::cow::Step::FileClone]);
+    let how = clone_tree(&src, &dst).unwrap();
+    assert_eq!(how, if cfg!(target_os = "macos") { "clonefile" } else { "copy" });
+    assert_eq!(fs::metadata(dst.join("base/empty")).unwrap().len(), 0);
+}
+
+#[test]
+fn plain_copies_must_match_every_chunk_and_the_original_length() {
+    use std::os::unix::fs::FileExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let (from, to) = (tmp.path().join("source"), tmp.path().join("copy"));
+    let len = 256 * 1024 + 1;
+    let source = fs::File::create(&from).unwrap();
+    source.set_len(len).unwrap();
+    source.write_all_at(b"last", len - 4).unwrap();
+    let copy = fs::File::create(&to).unwrap();
+    copy.set_len(len).unwrap();
+    copy.write_all_at(b"last", len - 4).unwrap();
+    let mut buffer = None;
+    let mut check = || check_transfer(&from, &to, crate::cow::Cloned::Copied(len), &mut buffer);
+    check().unwrap();
+    // A changed byte in the hole, then one in the final short chunk.
+    copy.write_all_at(b"x", 128 * 1024).unwrap();
+    assert_eq!(check().unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+    copy.write_all_at(&[0], 128 * 1024).unwrap();
+    check().unwrap();
+    copy.write_all_at(b"x", len - 1).unwrap();
+    assert_eq!(check().unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+    copy.set_len(len - 1).unwrap();
+    assert_eq!(check().unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+    source.set_len(len - 1).unwrap();
+    assert_eq!(check().unwrap_err().kind(), std::io::ErrorKind::InvalidData, "both shorter than the length at copy time");
+}
 
 #[test]
 fn a_coarse_template_is_cloned_only_once_settle_has_passed_since_its_newest_entry() {
@@ -1122,6 +1199,36 @@ fn a_failure_writing_the_copy_keeps_a_good_template() {
     assert!(notes[0].contains("No space left on device") && notes[0].contains("passes the check, so it was kept"), "{notes:?}");
     assert!(p.dir.join(RECORD).exists());
     assert!(p.make("c").unwrap()[0].contains("initialised from the template"));
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn a_wrong_byte_in_a_plain_copy_discards_the_copy_and_keeps_the_template() {
+    use crate::cow::{deny, Step};
+    let _settled = Settled::new();
+    let p = Published::new();
+    let record = p.record();
+    DAMAGE_WAL_COPY.set(true);
+    let result = {
+        let _copy = deny(&[Step::FileClone]);
+        p.initialise("bad", Duration::ZERO)
+    };
+    assert!(!DAMAGE_WAL_COPY.get(), "the transfer was damaged");
+    let Err(Failure::Fallback(why)) = result else { panic!("{result:?}") };
+    assert!(why.contains("000000010000000000000001") && why.contains("differ"), "{why}");
+    assert!(!p.tmp.path().join("staging/bad").exists());
+    assert_eq!(p.record(), record);
+    assert_eq!(tree_digest(&p.dir.join("data")).unwrap().0, record.digest);
+
+    // Also force the read/write loop and take the fallback through the preset.
+    let _manual = deny(&[Step::FileClone, Step::KernelCopy]);
+    DAMAGE_WAL_COPY.set(true);
+    let notes = p.make("fallback").unwrap();
+    assert!(notes[0].contains("running initdb for this data directory") && notes[0].contains("differ"), "{notes:?}");
+    let wal = "pg_wal/000000010000000000000001";
+    assert_eq!(fs::read(p.tmp.path().join("staging/fallback").join(wal)).unwrap(), fs::read(p.good.join(wal)).unwrap());
+    let note = p.initialise("retry", Duration::ZERO).unwrap();
+    assert!(note.contains("(copy,") && !note.contains("built now"), "{note}");
 }
 
 #[test]

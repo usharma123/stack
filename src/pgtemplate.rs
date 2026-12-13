@@ -30,7 +30,8 @@
 //!   ([`UNCONSTRAINED`]). A build the edit refuses may be damaged: it is discarded, and the data
 //!   directory is initialised by `initdb`. One that probed a machine short of shared memory is
 //!   used for that one data directory and not kept.
-//! - **Never changed unseen.** Stack never starts a server on a template. After each clone the
+//! - **Never changed unseen.** Stack never starts a server on a template. Each file written
+//!   again instead of cloned is compared byte for byte with its source. After each clone the
 //!   template's digest is taken again and must be the one recorded at build: any write, chmod,
 //!   link, rename or new file since then changes some entry's change time, which no one can set
 //!   back, so the clone is of what was built. On a filesystem with whole-second times, a template
@@ -925,7 +926,7 @@ fn initialise_waiting(root: &Path, recipe: &Recipe, initdb: &Path, marker: &str,
         return Err(fallback(format!("the template in {} is on a filesystem with whole-second times and was built in the last {}s", dir.display(), SETTLE.as_secs())));
     }
     let cloned = clone_tree(&dir.join("data"), target);
-    // The template must still be exactly what was built: then the clone, made since, is too.
+    // Even if a copy failed, check whether the template itself changed since it was built.
     // (A template replaced since its record was read fails this too: the digest names inodes.
     // `retire` then leaves the new one alone.)
     let unchanged = tree_digest(&dir.join("data")).is_ok_and(|(digest, ..)| digest == record.digest);
@@ -1078,8 +1079,9 @@ pub(crate) fn stopped() -> Option<String> {
 /// Copy the directory `src` to `dst` (which must not exist), modes and times kept where the
 /// platform clones. On macOS one `clonefile` or nothing (an error: a plain copy saves little
 /// over `initdb`, and would need every file flushed). Elsewhere directory by directory, each
-/// file reflinked (`FICLONE` on Linux, which Btrfs and XFS support) or copied, then the
-/// filesystem flushed (`syncfs`). Only directories and regular files are copied.
+/// file reflinked (`FICLONE` on Linux, which Btrfs and XFS support) or copied and compared
+/// byte for byte, then the filesystem flushed (`syncfs`). Only directories and regular
+/// files are copied.
 pub fn clone_tree(src: &Path, dst: &Path) -> std::io::Result<&'static str> {
     #[cfg(target_os = "macos")]
     {
@@ -1087,8 +1089,9 @@ pub fn clone_tree(src: &Path, dst: &Path) -> std::io::Result<&'static str> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let mut reflinked = true;
-        copy_dir(src, dst, &mut reflinked)?;
+        // The first plain copy, even an empty file, gets the buffer for the whole tree.
+        let mut buffer = None;
+        copy_dir(src, dst, &mut buffer)?;
         #[cfg(target_os = "linux")]
         {
             // A plain copy wrote every byte: on disk before the cluster is used, as initdb's are.
@@ -1099,12 +1102,12 @@ pub fn clone_tree(src: &Path, dst: &Path) -> std::io::Result<&'static str> {
                 return Err(std::io::Error::last_os_error());
             }
         }
-        Ok(if reflinked { "reflink" } else { "copy" })
+        Ok(if buffer.is_none() { "reflink" } else { "copy" })
     }
 }
 
 #[cfg(not(target_os = "macos"))]
-fn copy_dir(src: &Path, dst: &Path, reflinked: &mut bool) -> std::io::Result<()> {
+fn copy_dir(src: &Path, dst: &Path, buffer: &mut Option<Vec<u8>>) -> std::io::Result<()> {
     let meta = fs::symlink_metadata(src)?;
     fs::DirBuilder::new().mode(0o700).create(dst)?;
     for entry in fs::read_dir(src)? {
@@ -1112,14 +1115,49 @@ fn copy_dir(src: &Path, dst: &Path, reflinked: &mut bool) -> std::io::Result<()>
         let (from, to) = (entry.path(), dst.join(entry.file_name()));
         let m = fs::symlink_metadata(&from)?;
         if m.is_dir() {
-            copy_dir(&from, &to, reflinked)?;
+            copy_dir(&from, &to, buffer)?;
         } else if m.is_file() {
-            *reflinked &= crate::cow::clone_file(&from, &to)? == crate::cow::Cloned::Shared;
+            let cloned = crate::cow::clone_file(&from, &to)?;
+            #[cfg(test)]
+            tests::after_transfer(&to);
+            check_transfer(&from, &to, cloned, buffer)
+                .map_err(|e| std::io::Error::new(e.kind(), format!("cannot verify the copy of {}: {e}", from.display())))?;
         } else {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{} is not a regular file or directory", from.display())));
         }
     }
     fs::set_permissions(dst, fs::Permissions::from_mode(meta.mode() & 0o7777))
+}
+
+/// Only a transfer that rewrote the bytes needs a comparison. Check both files against
+/// the length of the open source at copy time, including a trailing hole or an empty file.
+#[cfg(any(not(target_os = "macos"), test))]
+fn check_transfer(from: &Path, to: &Path, cloned: crate::cow::Cloned, buffer: &mut Option<Vec<u8>>) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let crate::cow::Cloned::Copied(len) = cloned else { return Ok(()) };
+    let open = |path: &Path| {
+        // As in clone_file, neither follow a replacement link nor block on a FIFO.
+        let file = fs::File::options().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.len() != len {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{} is not a regular file of {len} bytes", path.display())));
+        }
+        Ok(file)
+    };
+    let (mut source, mut copy) = (open(from)?, open(to)?);
+    const CHUNK: usize = 64 * 1024;
+    let (expected, actual) = buffer.get_or_insert_with(|| vec![0; 2 * CHUNK]).split_at_mut(CHUNK);
+    let mut left = len;
+    while left != 0 {
+        let n = left.min(CHUNK as u64) as usize;
+        source.read_exact(&mut expected[..n])?;
+        copy.read_exact(&mut actual[..n])?;
+        if expected[..n] != actual[..n] {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "the copied bytes differ from the template"));
+        }
+        left -= n as u64;
+    }
+    Ok(())
 }
 
 // ---- telling clusters apart ----------------------------------------------------------------

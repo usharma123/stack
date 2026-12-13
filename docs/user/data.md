@@ -334,6 +334,9 @@ directory is a copy of it, made in milliseconds. On APFS, Btrfs and XFS the copy
 template's blocks until either is written, so a new database takes almost no space at first
 (`stack ps` still counts each one in full). On macOS a data directory on another volume than
 Stack's state directory, or on a filesystem that cannot clone, is made by `initdb` as before.
+On Linux, when the filesystem cannot share a file's blocks, Stack compares the copied file
+with the template byte for byte. If the comparison fails, Stack discards the copy and runs
+`initdb` for that database.
 
 - `stack install` builds the template ahead of time; otherwise the first start that needs it
   does, and checkouts starting at the same time wait for that one build instead of each running
