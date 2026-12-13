@@ -1,2 +1,3 @@
-# Rust library test that injects a replacement at each lookup stage of `generation` (see SKILL.md).
+# Rust library tests for replacement during a start and a read-only install lookup (see SKILL.md).
 pgtemplate::tests::a_template_replaced_while_its_record_is_read_is_read_again_under_the_lock
+pgtemplate::tests::a_read_only_warm_needs_a_settled_install_verified_layout_and_current_record

@@ -408,13 +408,31 @@ disk references, unused for 14 days, whose lease and lock it can take without wa
     `::1` resolved, which do not matter while the preset listens on 127.0.0.1 only. The key
     includes device numbers, so a volume renumbered across boots orphans its templates until
     `stack gc`.
-  - *Build.* `stack install` builds the template of each Postgres preset service whose major
-    has a verified layout by running that service's own `stack __preset postgres ... warm`
-    with the argv, environment and working directory `up` gives the supervisor for it (the same
-    `service_specs`), so the version probe, the key and `initdb` see exactly what that start's
-    would (`pgtemplate::warm`). The store seals the directory read-only after installing all
-    files. A fresh release is eligible immediately when the receipt identifies that directory
-    and full key, and the newest input change time matches the seal with subsecond precision.
+  - *Lookup during install.* After verifying the store entry, `stack install` uses the same
+    `service_specs` as `up`. When the template store exists, install checks the release's
+    `bin` and its place on the service's PATH and can run `postgres --version` directly with
+    the service's complete environment and working directory. The probe shares the warm's
+    deadline and cancellation and runs in a session swept on exit. If install dies, the
+    macOS session helper stops the probe's group on loss of the control pipe. On Linux,
+    `PR_SET_PDEATHSIG` stops the native server's single-process version check. A script
+    could leave a worker behind, so Linux keeps the preset helper unless the release's
+    server is a regular ELF file and neither `LD_PRELOAD` nor `LD_AUDIT` supplies code.
+    Both paths run the actual server. A failed, interrupted, truncated or mismatched
+    probe cannot give a cache hit. For a verified server major, `pgtemplate::cached`
+    keys the recipe from that same environment, checks that the install has settled and reads
+    the record through `generation` (stable directory identity, matching format and recipe,
+    fully flushed or same boot). The record must be a regular file of at most 16 MiB.
+    Only then can install report `cached` without running `stack __preset`. The cluster
+    digest is checked at clone time. `STACK_TIMINGS=1` reports `postgres_template.lookup.hit`
+    for a direct hit and `postgres_template.total` for the whole warm.
+  - *Build.* On a cold install or a miss, the service's own `stack __preset postgres ... warm`
+    checks the server, key and record with the time left in the budget. This repeats the
+    probe on a miss. When the template store is absent, only the helper probes. It runs
+    with the argv, environment and working directory `up` gives the supervisor, so
+    `initdb` sees exactly what that start's would (`pgtemplate::warm`). The store seals
+    the directory read-only after installing all files. A fresh release is eligible
+    immediately when the receipt identifies that directory and full key, and the newest
+    input change time matches the seal with subsecond precision.
     The build still checks the full recipe again before publishing. Other changes in the last
     two seconds make `up` use `initdb` directly. A warm waits once, then skips a still-changing
     install. A warm also skips a held `<key>.lock`. It builds exactly as a start does, without making
@@ -439,19 +457,16 @@ disk references, unused for 14 days, whose lease and lock it can take without wa
     on, as to a setup, after which install stops with `cancelled`: the install step stays
     recorded as completed, with what it installed, and the interrupted warm is a failed
     `postgres_template` step. Install waits 5 seconds past the budget before killing the helper.
-    Its report (one JSON line) is read whole, up to 64 KiB; one longer is an error, not read cut
-    short. As root nothing is run (`up` refuses Postgres as root). The install step reports
-    `built`, `cached` or `skipped` per service. A helper that failed is a warning (not built)
-    carrying the end of its standard error (at most 1 KiB, escaped); a sweep that could not
-    confirm the helper's processes stopped adds the setup-style `cleanup` (and `reap_error`) to
-    its entry and a warning that its `initdb` may still run, also in a cancellation's details;
-    one stopped by install's
-    deadline or a cancellation before it reported, or whose report cannot be read, is a warning
-    that the outcome is unknown, for the reason above. Neither fails `install`. A cached install
-    costs one helper per service (about 20 ms: process start, version probe, install scan,
-    record read); skipping it would mean keying outside the service's environment. Otherwise,
-    or when the key changed since, a missing template is built by the first start that needs it
-    under `<key>.lock`:
+    Install rejects a helper report (one JSON line) or version stream over 64 KiB. As
+    root nothing is run (`up` refuses Postgres as root). The install step reports
+    `built`, `cached` or `skipped` per service. A failed helper produces a warning with
+    the end of its standard error (at most 1 KiB, escaped). If the sweep cannot confirm
+    the processes stopped, the entry includes `cleanup` and any `reap_error`. A warning
+    names the version probe or `initdb`, including in a cancellation's details. A direct
+    probe cannot publish anything. A helper interrupted before it can report, or whose
+    report cannot be read, may have already published, so the warning calls its outcome
+    unknown. These warnings leave `install` successful. If the template is still missing or
+    the key has changed, the first start that needs it builds it under `<key>.lock` with
     `initdb` into `.build-<key>-*`, the marker written and flushed, a digest of every entry of
     the cluster (path, kind, mode, size, inode, link count, modification and change time), the
     recipe checked again, the record written and flushed, then on macOS one `F_FULLFSYNC` (the

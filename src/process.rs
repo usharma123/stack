@@ -1023,19 +1023,41 @@ impl OwnedChild {
 /// using the kernel's same-session `setpgid` check without ever sending a numeric group signal
 /// to a potentially recycled PGID.
 #[cfg(target_os = "macos")]
-fn own_session(command: &mut Command) -> io::Result<PendingSessionHelper> {
-    PendingSessionHelper::prepare(command)
+fn own_session(command: &mut Command, stop_with_parent: bool) -> io::Result<PendingSessionHelper> {
+    PendingSessionHelper::prepare(command, stop_with_parent)
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
 struct PendingSessionHelper;
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn own_session(command: &mut Command) -> io::Result<PendingSessionHelper> {
+fn own_session(command: &mut Command, stop_with_parent: bool) -> io::Result<PendingSessionHelper> {
     use std::os::unix::process::CommandExt;
-    // SAFETY: setsid is async-signal-safe, as pre_exec requires.
+    let parent = std::process::id() as libc::pid_t;
+    // SAFETY: only raw syscalls in the child before exec.
     unsafe {
-        command.pre_exec(|| if libc::setsid() < 0 { Err(io::Error::last_os_error()) } else { Ok(()) });
+        command.pre_exec(move || {
+            if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if stop_with_parent {
+                #[cfg(target_os = "linux")]
+                if libc::prctl(
+                    libc::PR_SET_PDEATHSIG,
+                    libc::SIGKILL as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                ) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // The parent may already have died before we armed the signal.
+                if libc::getppid() != parent {
+                    return Err(io::Error::from_raw_os_error(libc::EINTR));
+                }
+            }
+            Ok(())
+        });
     }
     Ok(PendingSessionHelper)
 }
@@ -1066,7 +1088,8 @@ const DISPOSABLE_EXIT_UNBOUND: i32 = 5;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const DISPOSABLE_EXIT_RECYCLED_SESSION: i32 = 6;
 
-/// Disposable-child sequence for joining and signalling a secondary process group on macOS.
+/// Join and signal a group on macOS from a process that can die with it (a
+/// disposable child, or the probe's session helper just before it exits).
 ///
 /// XNU's `setpgid(0, pgid)` checks session membership, drops the group reference, and then calls
 /// `enterpgrp`, which looks `pgid` up again without another session check. To prevent signalling
@@ -1155,7 +1178,7 @@ struct PendingSessionHelper {
 
 #[cfg(target_os = "macos")]
 impl PendingSessionHelper {
-    fn prepare(command: &mut Command) -> io::Result<Self> {
+    fn prepare(command: &mut Command, stop_with_parent: bool) -> io::Result<Self> {
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
         use std::os::unix::process::CommandExt;
         let make_pipe = || -> io::Result<(OwnedFd, OwnedFd)> {
@@ -1189,7 +1212,7 @@ impl PendingSessionHelper {
                 if libc::setsid() < 0 {
                     return Err(io::Error::last_os_error());
                 }
-                spawn_session_helper(req_r_raw, ack_w_raw);
+                spawn_session_helper(req_r_raw, ack_w_raw, stop_with_parent);
                 Ok(())
             });
         }
@@ -1335,7 +1358,7 @@ impl SessionHelper {
 }
 
 #[cfg(target_os = "macos")]
-unsafe fn spawn_session_helper(req_r: libc::c_int, ack_w: libc::c_int) {
+unsafe fn spawn_session_helper(req_r: libc::c_int, ack_w: libc::c_int, stop_with_parent: bool) {
     let mid = libc::fork();
     if mid < 0 {
         return;
@@ -1355,11 +1378,11 @@ unsafe fn spawn_session_helper(req_r: libc::c_int, ack_w: libc::c_int) {
     if helper != 0 {
         libc::_exit(0);
     }
-    run_session_helper(req_r, ack_w);
+    run_session_helper(req_r, ack_w, stop_with_parent);
 }
 
 #[cfg(target_os = "macos")]
-unsafe fn run_session_helper(req_r: libc::c_int, ack_w: libc::c_int) -> ! {
+unsafe fn run_session_helper(req_r: libc::c_int, ack_w: libc::c_int, stop_with_parent: bool) -> ! {
     // Own process group inside the command's session, so signals to the primary group miss us.
     if libc::setpgid(0, 0) != 0 {
         libc::_exit(1);
@@ -1393,11 +1416,9 @@ unsafe fn run_session_helper(req_r: libc::c_int, ack_w: libc::c_int) -> ! {
     let half = std::mem::size_of::<libc::pid_t>();
     hello[..half].copy_from_slice(&my_pid.to_ne_bytes());
     hello[half..].copy_from_slice(&my_sid.to_ne_bytes());
-    if !write_all_raw(ack_w, &hello) {
-        libc::_exit(1);
-    }
+    let connected = write_all_raw(ack_w, &hello);
     let mut req = [0u8; std::mem::size_of::<libc::pid_t>()];
-    while read_exact_raw(req_r, &mut req) {
+    while connected && read_exact_raw(req_r, &mut req) {
         let pgid = libc::pid_t::from_ne_bytes(req);
         let reply = if pgid <= 1 || pgid == my_pid {
             HELPER_UNBOUND
@@ -1408,7 +1429,18 @@ unsafe fn run_session_helper(req_r: libc::c_int, ack_w: libc::c_int) -> ! {
             break;
         }
     }
-    libc::_exit(0);
+    // A direct probe has no intervening Stack helper to notice its parent's
+    // death. Losing the control pipe is our last chance to stop it. Normally
+    // the leader has already been reaped. Never signal a numeric group here:
+    // join it and recheck that it is still in our session before signalling.
+    // This helper is itself disposable now, so no more forks are needed.
+    if stop_with_parent {
+        disposable_join_and_kill(
+            my_sid, my_pid, my_pid, my_sid,
+            real_getsid, real_setpgid, real_getpgrp, real_kill_self_group,
+        );
+    }
+    libc::_exit(if connected { 0 } else { 1 });
 }
 
 #[cfg(target_os = "macos")]
@@ -2222,7 +2254,7 @@ fn wait_readable(fds: &[std::os::fd::RawFd], wait: Duration) -> io::Result<()> {
 /// meanwhile are passed on to the command's group and then end stack, as for [`output`].
 #[cfg(unix)]
 pub fn capture(command: &mut Command, timeout: Duration, limit: usize) -> io::Result<Captured> {
-    capture_with(command, timeout, limit, None, false, false)
+    capture_with(command, timeout, limit, None, Capture::Provider)
 }
 
 /// [`capture`] for a user's command (`exec --json`, `run --json`, MCP), with every value of
@@ -2243,7 +2275,7 @@ pub fn capture_redacted(command: &mut Command, timeout: Duration, limit: usize, 
     if redactor.is_some_and(|r| !r.conflicts.is_empty()) {
         return Err(io::Error::other("a granted value could be reproduced by its redaction marker, so output cannot be captured safely"));
     }
-    capture_with(command, timeout, limit, redactor, true, false)
+    capture_with(command, timeout, limit, redactor, Capture::User)
 }
 
 /// [`capture_redacted`] with nothing to redact, for a command of stack's own that must leave
@@ -2251,15 +2283,32 @@ pub fn capture_redacted(command: &mut Command, timeout: Duration, limit: usize, 
 /// cleanly or not (a helper killed from outside, whose children run in groups of their own).
 #[cfg(unix)]
 pub fn capture_swept(command: &mut Command, timeout: Duration, limit: usize) -> io::Result<Captured> {
-    capture_with(command, timeout, limit, None, true, true)
+    capture_with(command, timeout, limit, None, Capture::Helper)
 }
 
-/// [`capture`], [`capture_redacted`] and [`capture_swept`]: the command is named for forwarding
-/// (`passing` for a user's command, which a signal reaches without ending stack), and its group
-/// is killed when it is done, timed out, or stopped after a passed-on signal; with `sweep`, its
-/// session is swept then too, as for a command cut short.
+/// Like [`capture_swept`], for a version probe that must stop even if Stack itself
+/// dies. On Linux the kernel signals the probe, on macOS its session helper
+/// stops its group on loss of the control pipe. A build helper watches its own
+/// parent so it can stop its children first, and must not use this mode.
 #[cfg(unix)]
-fn capture_with(command: &mut Command, timeout: Duration, limit: usize, redactor: Option<&Redactor>, passing: bool, sweep: bool) -> io::Result<Captured> {
+pub(crate) fn capture_probe(command: &mut Command, timeout: Duration, limit: usize) -> io::Result<Captured> {
+    capture_with(command, timeout, limit, None, Capture::Probe)
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq)]
+enum Capture {
+    Provider,
+    User,
+    Helper,
+    Probe,
+}
+
+/// Every command's group is killed on completion. User commands and Stack's
+/// helpers and probes receive signals without ending Stack. Their sessions are
+/// swept on interruption, and for helpers and probes also on ordinary completion.
+#[cfg(unix)]
+fn capture_with(command: &mut Command, timeout: Duration, limit: usize, redactor: Option<&Redactor>, mode: Capture) -> io::Result<Captured> {
     use std::os::unix::process::CommandExt;
     forwarder()?;
     let held = forwarded_set();
@@ -2268,8 +2317,8 @@ fn capture_with(command: &mut Command, timeout: Duration, limit: usize, redactor
     // `own_session` inside `spawn_named_session` while holding `REGISTRY` so no overlapping
     // spawn can inherit transient macOS helper pipe descriptors between `pipe` and `FD_CLOEXEC`,
     // then finish the helper handshake outside `REGISTRY`.
-    let spawned = if passing {
-        spawn_named_session(command, caller_mask, spawn_leading)
+    let spawned = if mode != Capture::Provider {
+        spawn_named_session(command, caller_mask, mode == Capture::Probe, spawn_leading)
             .map(|(child, passed, pending)| (OwnedChild::leading_session(child, pending), Some(passed)))
     } else {
         // SAFETY: sigprocmask is async-signal-safe, as pre_exec requires.
@@ -2289,7 +2338,7 @@ fn capture_with(command: &mut Command, timeout: Duration, limit: usize, redactor
     let piped = set_mask(libc::SIG_SETMASK, &caller_mask).and_then(|_| {
         collect(&mut child, bounded(timeout), limit, redactor, passed, |child, cut_short| {
             let _ = set_mask(libc::SIG_BLOCK, &held);
-            retire(child, cut_short || sweep || cancelled(), true);
+            retire(child, cut_short || matches!(mode, Capture::Helper | Capture::Probe) || cancelled(), true);
             retired = true;
         })
     });
@@ -3484,6 +3533,7 @@ impl Drop for SpawnHook {
 fn spawn_named_session(
     command: &mut Command,
     caller_mask: libc::sigset_t,
+    stop_with_parent: bool,
     spawn: impl FnOnce(&mut Command) -> io::Result<Child>,
 ) -> io::Result<(Child, Passed, PendingSessionHelper)> {
     use std::os::unix::process::CommandExt;
@@ -3491,7 +3541,7 @@ fn spawn_named_session(
     let (mut registry, since) = admitted()?;
     #[cfg(test)]
     stage(Stage::Admitted);
-    let pending = own_session(command)?;
+    let pending = own_session(command, stop_with_parent)?;
     // SAFETY: sigprocmask is async-signal-safe, as pre_exec requires; registered after
     // `own_session` so forwarded signals stay blocked while the helper is forked.
     unsafe {
@@ -3840,7 +3890,7 @@ pub fn run_with_deadline(command: &mut Command, timeout: Duration) -> io::Result
         caller_mask: libc::sigset_t,
     ) -> io::Result<DeadlineRun> {
         command.stdin(Stdio::null());
-        let (child, mut passed, pending) = spawn_named_session(command, caller_mask, Command::spawn)?;
+        let (child, mut passed, pending) = spawn_named_session(command, caller_mask, false, Command::spawn)?;
         let mut child = OwnedChild::leading_session(child, pending);
         let mut watch = ExitWatch::new(child.pid());
         // Returns Ok((timed_out, cut_short)).
